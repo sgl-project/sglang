@@ -373,12 +373,20 @@ class TestRoutedExpertsForcing(CustomTestCase):
                     rows = req.routed_experts_forcing_state.held.segments[0].routes
                     os.truncate(rows.base.path, 1)
                 elif failure == "peer":
-                    reduce.side_effect = lambda flag, **kw: flag.fill_(1)
+                    reduce.side_effect = lambda flag, **kw: flag.fill_(2)
                 with (
                     _disk_full() if failure == "disk_full" else contextlib.nullcontext()
                 ):
                     engine.finish(req)
                 self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+                self.assertEqual(
+                    req.finished_reason.message,
+                    f"{REFUSED_ROUTES_MISSING}: storage failed",
+                )
+                self.assertEqual(
+                    req.routed_experts_forcing_state.meta_info()["refused"],
+                    REFUSED_ROUTES_MISSING,
+                )
                 self.assertEqual(engine.forcing.dropped_commits, 1)
                 _, refusal = engine.request("s", list(range(8)), force_len=4)
                 self.assertEqual(
@@ -387,7 +395,7 @@ class TestRoutedExpertsForcing(CustomTestCase):
 
     def test_invalid_capture_joins_peer_vote(self):
         group = SimpleNamespace(world_size=2, cpu_group=object())
-        for fault in ("missing", "short", "id", "layers", "retract"):
+        for fault in ("missing", "short", "id", "layers", "peer", "retract"):
             with (
                 self.subTest(fault=fault),
                 tempfile.TemporaryDirectory() as directory,
@@ -402,8 +410,17 @@ class TestRoutedExpertsForcing(CustomTestCase):
                 reduce.reset_mock()
                 if fault == "retract":
                     engine.host.fill_(LAYOUT.num_logical_experts)
-                    engine.retract(req)
+                    self.assertFalse(
+                        engine.forcing.snapshot_on_retract(
+                            req, req_to_token=engine.req_to_token
+                        )
+                    )
                     self.assertIsInstance(req.discard_output_reason, FINISH_ABORT)
+                    self.assertIsInstance(req.to_finish, FINISH_ABORT)
+                    self.assertEqual(
+                        req.to_finish.message,
+                        f"{REFUSED_ROUTES_MISSING}: capture failed on retract",
+                    )
                     self.assertEqual(
                         req.routed_experts_forcing_state.retract_snapshots, 0
                     )
@@ -415,40 +432,172 @@ class TestRoutedExpertsForcing(CustomTestCase):
                         req.routed_experts = req.routed_experts[:-1]
                     elif fault == "layers":
                         req.routed_experts = req.routed_experts[:, :1]
+                    elif fault == "peer":
+                        reduce.side_effect = lambda flag, **kw: flag.fill_(1)
                     else:
                         req.routed_experts.fill_(LAYOUT.num_logical_experts)
                     engine.forcing.commit_on_finish(req)
-                    self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+                    self.assertIsNone(req.finished_reason)
+                    self.assertEqual(engine.forcing.dropped_commits, 1)
+                    _, refusal = engine.request("s", list(range(8)), force_len=4)
+                    self.assertEqual(
+                        refusal, f"{REFUSED_ROUTES_MISSING}: held=0 requested=4"
+                    )
                 reduce.assert_called_once()
-                self.assertEqual(reduce.call_args.args[0].tolist(), [1])
+                if fault != "peer":
+                    self.assertEqual(reduce.call_args.args[0].tolist(), [1])
                 self.assertIs(reduce.call_args.kwargs["group"], group.cpu_group)
 
     def test_failed_batch_read_discards_only_the_affected_request(self):
-        """A damaged prefix must not poison another session in the batch."""
-        with tempfile.TemporaryDirectory() as directory:
-            engine, req = self._file_session(directory)
-            other, _ = engine.request("other", list(range(8)), force_len=0)
-            rows = req.routed_experts_forcing_state.held.segments[0].routes
-            os.truncate(rows.base.path, 1)
-            batch = engine.forcing.build_batch(
-                reqs=[other, req], prefix_lens=[0, 0], extend_lens=[8, 8]
-            )
-            self.assertFalse(batch.mask.any())
-            self.assertIsInstance(req.discard_output_reason, FINISH_ABORT)
-            self.assertTrue(req.skip_radix_cache_insert)
-            self.assertIsNone(other.discard_output_reason)
+        """A damaged prefix on this rank or a TP peer must discard only the
+        affected request and keep sibling sessions' forced routes intact."""
+        group = SimpleNamespace(world_size=2, cpu_group=object())
+        for fault in ("local", "peer"):
+            with (
+                self.subTest(fault=fault),
+                tempfile.TemporaryDirectory() as directory,
+                get_parallel().override(
+                    tp_size=2, attn_tp_size=2, moe_tp_size=2, tp_group=group
+                ),
+                patch("torch.distributed.all_reduce") as reduce,
+            ):
+                engine, req = self._file_session(directory)
+                other_first, _ = engine.request("other", list(range(8)), force_len=0)
+                engine.extend(other_first, 0, 8)
+                other_first.output_ids.append(8)
+                engine.finish(other_first)
+                other, refusal = engine.request("other", list(range(8)), force_len=4)
+                self.assertIsNone(refusal)
+                reduce.reset_mock()
+                if fault == "local":
+                    rows = req.routed_experts_forcing_state.held.segments[0].routes
+                    os.truncate(rows.base.path, 1)
+                else:
+                    reduce.side_effect = lambda flags, **kw: flags.__setitem__(1, 1)
+                batch = engine.forcing.build_batch(
+                    reqs=[other, req], prefix_lens=[0, 0], extend_lens=[8, 8]
+                )
+                reduce.assert_called_once()
+                self.assertIs(reduce.call_args.kwargs["group"], group.cpu_group)
+                self.assertTrue(batch.mask[:4].all())
+                self.assertFalse(batch.mask[4:8].any())
+                self.assertFalse(batch.mask[8:].any())
+                self.assertTrue((batch.routes[8:] == 0).all())
+                self.assertIsInstance(req.discard_output_reason, FINISH_ABORT)
+                self.assertEqual(
+                    req.discard_output_reason.message,
+                    f"{REFUSED_ROUTES_MISSING}: storage failed",
+                )
+                self.assertTrue(req.skip_radix_cache_insert)
+                self.assertIsNone(other.discard_output_reason)
 
     def test_failed_retract_write_discards_output(self):
-        """A retracted request cannot resume with a missing snapshot."""
+        """A retracted request whose snapshot write fails must abort instead of
+        re-entering the waiting queue for re-prefill."""
+        from sglang.srt.managers.schedule_batch import retract_all
+        from sglang.srt.managers.scheduler_components.request_retirer import (
+            RequestRetirer,
+        )
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
+        from sglang.srt.mem_cache.kv.decl import MHAGeometry, kv_layer_decls
+        from sglang.srt.mem_cache.kv.plan import plan_kv_storage
+        from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+        from sglang.test.unified_allocator_fixtures import setup_allocator_context
+
+        setup_allocator_context()
+        geometry = MHAGeometry(
+            head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+        )
+        plan = plan_kv_storage(
+            kv_layer_decls(full_layer_ids=(0,), full_geometry=geometry), page_size=1
+        )
+        sized = size_plan(
+            plan,
+            KVSizingInputs(
+                full_tokens=64,
+                window_tokens=0,
+                state_slots=0,
+                max_running_requests=4,
+                context_len=64,
+                req_to_token_row_width=64,
+                alignment=1,
+            ),
+        )
+        storage = build_kv_storage(
+            plan,
+            sized,
+            UnifiedBuildContext(
+                device="cpu",
+                start_layer=0,
+                end_layer=1,
+                enable_memory_saver=False,
+                need_sort=False,
+                max_num_reqs=4,
+                lazy_compaction=True,
+            ),
+        )
+        tree_cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=True,
+                req_to_token_pool=storage.requests,
+                token_to_kv_pool_allocator=storage.allocator,
+                page_size=1,
+                tree_slots=storage.tree_slots(),
+                tree_core_backend="python",
+            )
+        )
+        aborted = []
+        retirer = RequestRetirer(
+            tree_cache=tree_cache,
+            beam_coordinator=SimpleNamespace(retire_group=lambda _req: None),
+            hisparse_coordinator=None,
+            uocr_runtime=None,
+            sampling_params_pool=SimpleNamespace(release=lambda _req: None),
+            send_abort_output=lambda abort_req, r: aborted.append((abort_req, r)),
+            stream_output=lambda *_a, **_kw: None,
+        )
+
         with tempfile.TemporaryDirectory() as directory:
             engine, req = self._file_session(directory)
-            engine.extend(req, 0, 8)
-            req.output_ids.append(9)
+            engine.req_to_token = storage.requests.req_to_token
+            other, _ = engine.request("other", list(range(8)), force_len=0)
+
+            for r, generated in ((other, False), (req, True)):
+                (row,) = storage.requests.alloc([r])
+                r.kv.req_pool_idx = row
+                slots = storage.allocator.alloc(8)
+                storage.requests.req_to_token[row, :8] = slots
+                r.kv.set_row_len(8)
+                r.kv.kv_allocated_len = 8
+                r.kv.kv_committed_len = 8
+                for layer in LAYOUT.moe_layer_ids:
+                    engine.host[slots, layer] = engine.gate(torch.arange(8), layer)[0]
+                if generated:
+                    r.output_ids.extend([9, 10])
+
             with _disk_full():
-                engine.retract(req)
+                reqs_to_abort = retract_all(reqs=[other, req], request_retirer=retirer)
+            requeued = []
+            for r in (other, req):
+                if r in reqs_to_abort:
+                    retirer.abort_retracted(r, reason=r.to_finish)
+                else:
+                    requeued.append(r)
+
+            self.assertEqual(reqs_to_abort, [req])
+            self.assertEqual(requeued, [other])
+            self.assertEqual([a.rid for a, _ in aborted], [req.rid])
+            self.assertEqual(
+                aborted[0][0].finished_reason["message"],
+                f"{REFUSED_ROUTES_MISSING}: storage failed",
+            )
             self.assertIsInstance(req.discard_output_reason, FINISH_ABORT)
             self.assertTrue(req.skip_radix_cache_insert)
             self.assertEqual(req.routed_experts_forcing_state.retract_snapshots, 0)
+            self.assertFalse(req.kv.holds_kv)
+            self.assertFalse(other.kv.holds_kv)
 
     def test_failed_commit_refuses_next_turn(self):
         """A commit that comes after another attempt of its turn committed, or
@@ -476,6 +625,7 @@ class TestRoutedExpertsForcing(CustomTestCase):
                 elif spoil == "missing":
                     attempts[0].routed_experts = None
                 engine.forcing.commit_on_finish(attempts[0])
+                self.assertIsNone(attempts[0].finished_reason)
                 self.assertEqual(engine.forcing.dropped_commits, 1)
                 _, refusal = engine.request("s", tokens + [4], force_len=9)
                 self.assertEqual(

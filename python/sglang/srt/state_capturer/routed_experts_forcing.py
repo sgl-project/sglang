@@ -239,27 +239,34 @@ class RoutedExpertsForcing:
                 offset += length
         return batch
 
-    def _abort_storage(self, req: Req, *, finished: bool) -> None:
+    def _abort_storage(
+        self, req: Req, *, finished: bool, detail: str = "storage failed"
+    ):
         from sglang.srt.managers.req_types import FINISH_ABORT
 
-        self.store.invalidate(req.routed_experts_forcing_state.key)
+        state = req.routed_experts_forcing_state
+        self.store.invalidate(state.key)
+        state.refused = REFUSED_ROUTES_MISSING
         reason = FINISH_ABORT(
-            "Routed-experts storage failed", HTTPStatus.SERVICE_UNAVAILABLE
+            f"{REFUSED_ROUTES_MISSING}: {detail}", HTTPStatus.SERVICE_UNAVAILABLE
         )
         if finished:
             req.finish_outside_step(reason)
         else:
             req.skip_radix_cache_insert = True
             req.request_discard(reason)
+        return reason
 
-    def snapshot_on_retract(self, req: Req, *, req_to_token: torch.Tensor) -> None:
+    def snapshot_on_retract(self, req: Req, *, req_to_token: torch.Tensor) -> bool:
         """Hold the rows a retracted request computed past its held rows.
 
-        Runs before the request releases its KV slots, which index the capture table.
+        Runs before the request releases its KV slots, which index the capture
+        table. Returns False if the snapshot failed and the request must abort
+        instead of resuming.
         """
         state = req.routed_experts_forcing_state
         if state is None or not req.kv.holds_kv or not req.output_ids:
-            return
+            return True
         # Skip the last kept token's row: under overlap scheduling its forward may
         # still be in flight, with its capture not written yet.
         end = min(
@@ -267,7 +274,7 @@ class RoutedExpertsForcing:
         )
         start = state.held.end
         if end <= start:
-            return
+            return True
         try:
             with self.store.synchronized_capture():
                 slots = req_to_token[req.kv.req_pool_idx, start:end].to(
@@ -277,19 +284,28 @@ class RoutedExpertsForcing:
                 if len(rows) != end - start:
                     raise ValueError(f"{len(rows)} rows for [{start}, {end})")
                 kept = self.store.keep(rows)
-        except (OSError, ValueError, IndexError):
+        except OSError:
             logger.exception("Failed to save held routes on retract for %s", req.rid)
-            self._abort_storage(req, finished=False)
-            return
+            req.request_finish(self._abort_storage(req, finished=False))
+            return False
+        except (ValueError, IndexError):
+            logger.exception("Failed to capture held routes on retract for %s", req.rid)
+            req.request_finish(
+                self._abort_storage(
+                    req, finished=False, detail="capture failed on retract"
+                )
+            )
+            return False
         state.held = state.held.extended(RouteSegment(start=start, routes=kept))
         state.retract_snapshots += 1
+        return True
 
     def commit_on_finish(self, req: Req) -> None:
         """Commit the session's rows: held rows below the force length, then this
         request's collected routed experts.
 
-        A rejected commit invalidates the key for the next turn. Capture and
-        storage failures also abort the current turn on file-backed TP peers.
+        A rejected commit invalidates the key for the next turn without failing
+        the finished turn; storage I/O failures also abort the current turn.
         """
         state = req.routed_experts_forcing_state
         if state is None:
@@ -321,8 +337,11 @@ class RoutedExpertsForcing:
             ):
                 return
             reason = "the key's rows changed after it was admitted"
-        except (OSError, ValueError, IndexError) as error:
+        except OSError as error:
             self._abort_storage(req, finished=True)
+            reason = str(error)
+        except (ValueError, IndexError) as error:
+            self.store.invalidate(state.key)
             reason = str(error)
         self.dropped_commits += 1
         if get_parallel().tp_rank == 0:

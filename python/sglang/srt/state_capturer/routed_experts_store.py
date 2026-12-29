@@ -23,6 +23,9 @@ import torch
 logger = logging.getLogger(__name__)
 
 _TORCH_DTYPES = {np.dtype(np.uint8): torch.uint8, np.dtype(np.int16): torch.int16}
+_SYNC_OK = 0
+_SYNC_CAPTURE_ERROR = 1
+_SYNC_STORAGE_ERROR = 2
 
 
 class RouteLayout(msgspec.Struct, frozen=True, kw_only=True):
@@ -237,18 +240,37 @@ class HeldRoutesStore:
         )
         return flags.bool().tolist()
 
+    def _sync_status(self, status: int) -> int:
+        if self._cpu_group is None:
+            return status
+        flag = torch.tensor([status], dtype=torch.int32, device="cpu")
+        torch.distributed.all_reduce(
+            flag, op=torch.distributed.ReduceOp.MAX, group=self._cpu_group
+        )
+        return int(flag.item())
+
     @contextmanager
     def synchronized_capture(self) -> Iterator[None]:
         """Agree before publishing rows or evicting any other session."""
-        error = None
+        error: Optional[Exception] = None
+        status = _SYNC_OK
         try:
             yield
-        except (OSError, ValueError, IndexError) as exc:
+        except OSError as exc:
             error = exc
-        if self.sync_failures([error is not None])[0]:
+            status = _SYNC_STORAGE_ERROR
+        except (ValueError, IndexError) as exc:
+            error = exc
+            status = _SYNC_CAPTURE_ERROR
+        agreed = self._sync_status(status)
+        if agreed == _SYNC_STORAGE_ERROR:
+            if isinstance(error, OSError):
+                raise error
+            raise OSError("Held-route I/O failed on a TP peer") from error
+        if agreed == _SYNC_CAPTURE_ERROR:
             if error is not None:
                 raise error
-            raise OSError("Held-route capture or I/O failed on a TP peer")
+            raise ValueError("Held-route capture failed on a TP peer")
 
     def keep(self, rows: np.ndarray) -> Rows:
         """``rows`` where the store keeps rows: a file of its directory, if it has one."""
