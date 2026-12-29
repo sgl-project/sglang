@@ -824,7 +824,7 @@ class TestTargetedPrefixCheckpoints(CustomTestCase):
                     tree_cache=cache,
                     token_to_kv_pool_allocator=allocator,
                     running_batch=None,
-                    new_token_ratio=1.0,
+                    estimator=DecodeTokenEstimator.fixed(1.0),
                     rem_input_tokens=64,
                     rem_chunk_tokens=chunk_limit,
                 )
