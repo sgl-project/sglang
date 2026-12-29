@@ -215,6 +215,54 @@ class TestFusedMarlinMoe(CustomTestCase):
             float((out.float() - ref.float()).norm() / ref.float().norm()), 0.02
         )
 
+    def test_fp8_moe_64_token_blocks(self):
+        """Blocks of 64 routes with 128-wide FP8 scale groups stay within the
+        99 KiB of shared memory SM89 and SM12x allow per block."""
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.quantization.marlin_utils_fp8 import (
+            prepare_moe_fp8_layer_for_marlin,
+        )
+
+        # 75 routes per expert select 64-token blocks; 1024 columns the 256-wide tile.
+        tokens, experts, topk, hidden, inter = 300, 8, 2, 1024, 512
+        torch.manual_seed(0)
+
+        def fp8_experts(n: int, k: int):
+            weight = (torch.randn(experts, n, k) * 30).to(torch.float8_e4m3fn)
+            scale = (torch.rand(experts, n // 128, k // 128) + 0.5) / 512
+            wide = scale.repeat_interleave(128, 1).repeat_interleave(128, 2)
+            return weight, scale, (weight.float() * wide).bfloat16()
+
+        w13, s13, ref13 = fp8_experts(2 * inter, hidden)
+        w2, s2, ref2 = fp8_experts(hidden, inter)
+        layer = SimpleNamespace(
+            w13_weight=w13,
+            w2_weight=w2,
+            w13_weight_scale_inv=s13,
+            w2_weight_scale_inv=s2,
+        )
+        prepare_moe_fp8_layer_for_marlin(layer, [128, 128], torch.bfloat16)
+        x = torch.randn(tokens, hidden, dtype=torch.bfloat16)
+        score = torch.randn(tokens, experts)
+        weights, ids = torch.topk(score.softmax(-1), topk)
+        out = fused_marlin_moe(
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+            score,
+            weights,
+            ids.int(),
+            num_bits=8,
+            quant_type_id=scalar_types.float8_e4m3fn.id,
+        )
+        ref = torch_experts(x, ref13, ref2, weights, ids)
+        self.assertLess(
+            float((out.float() - ref.float()).norm() / ref.float().norm()), 0.02
+        )
+
     def test_fused_marlin_moe(self):
         test_cases = marlin_moe_generate_valid_test_cases()
 

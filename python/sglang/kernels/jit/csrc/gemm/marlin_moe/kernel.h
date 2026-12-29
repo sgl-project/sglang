@@ -23,6 +23,12 @@
 namespace sglang {
 
 namespace device::marlin_moe {
+// Size in int4 words of the tables at the start of shared memory: output row, input row and router weight,
+// 4 bytes a route each, padded to 256 bytes. Shared by the kernel's layout and get_kernel_cache_size.
+constexpr int route_tables_int4(int moe_block_size) {
+  return (3 * (moe_block_size / 4) + 15) / 16 * 16;
+}
+
 template <
     typename scalar_t,                   // compute dtype, half or nv_float16
     const host::ScalarTypeId w_type_id,  // weight ScalarType id
