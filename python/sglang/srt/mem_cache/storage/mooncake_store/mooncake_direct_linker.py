@@ -4,8 +4,10 @@ import hashlib
 import logging
 import threading
 import time
+from collections import defaultdict
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from queue import Empty, Queue
@@ -38,6 +40,7 @@ from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
     LookupCoverage,
+    TransferReady,
     UnifiedCacheLinker,
 )
 from sglang.srt.runtime_context import get_parallel
@@ -49,6 +52,12 @@ device_module = get_device_module()
 DEFAULT_LOAD_LAYER_GROUP = 8
 DEFAULT_LOAD_THREADS = 4
 MAX_RANGES_PER_READ = 4096
+# Scheduling heuristics. A single read larger than the key limit stays intact.
+MAX_PREFETCH_LOOKUPS = 16
+MAX_PREFETCH_READS = 8
+MAX_PREFETCH_KEYS = 2048
+
+_PrefetchTask = tuple[Future[bool], list[PoolTransfer], TransferReady, int]
 
 
 def _storage_suffix(
@@ -145,8 +154,48 @@ def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> lis
     raise ValueError(f"Unsupported pool hit policy under PP: {transfer.hit_policy}")
 
 
+def _queued_batches(queue: Queue, limit: int, *, reads: bool = False):
+    carry = None
+    while True:
+        item = carry if carry is not None else queue.get()
+        carry = None
+        batch = []
+        keys = 0
+        try:
+            while item is not None:
+                if reads:
+                    if not isinstance(item[0], Future):
+                        if batch:
+                            carry = item
+                        else:
+                            batch.append(item)
+                        break
+                    keys += sum(len(t.keys) for t in item[1] if t.keys)
+                    if batch and keys > MAX_PREFETCH_KEYS:
+                        carry = item
+                        break
+                batch.append(item)
+                if len(batch) == limit or keys >= MAX_PREFETCH_KEYS:
+                    break
+                try:
+                    item = queue.get_nowait()
+                except Empty:
+                    break
+            if batch:
+                yield batch
+        finally:
+            for _ in batch:
+                queue.task_done()
+            if item is None:
+                queue.task_done()
+        if item is None:
+            return
+
+
 class MooncakeDirectLinker(UnifiedCacheLinker):
     supports_batched_lookup = True
+    supports_batched_prefetch = True
+    _staged_prefetches: list[tuple[Future[bool], list[PoolTransfer], int]] | None = None
     # Set when this rank's KV objects are several head groups per page.
     page_staging: LinkerPageStaging | None = None
 
@@ -355,9 +404,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             tuple[Future[list[int]], str, list[PoolTransfer]] | None
         ] = Queue()
         self.load_queue: Queue[
-            tuple[int, dict[str, list[PoolTransfer]], object]
-            | tuple[Future[bool], list[PoolTransfer], object, int]
-            | None
+            tuple[int, dict[str, list[PoolTransfer]], object] | _PrefetchTask | None
         ] = Queue()
         self.offload_queue: Queue[
             tuple[list[PoolTransfer], int, list[object], str | None] | None
@@ -472,36 +519,55 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     def lookup_many(
         self, requests: Sequence[tuple[str, list[PoolTransfer]]]
     ) -> list[list[int]]:
-        # Under PP, one query probes every stage's keys of every request.
-        if self.pp_stage_suffixes is None or self.pp_rank != 0:
+        # Only PP0 looks up other stages. Window lookups keep their probe/lease policy.
+        stages = self.pp_stage_suffixes if self.pp_rank == 0 else None
+        if stages is None and (
+            self.load_mode != "prefetch"
+            or any(
+                t.name != PoolName.KV for _, transfers in requests for t in transfers
+            )
+        ):
             return super().lookup_many(requests)
         keys: list[str] = []
         plans = []
-        for index, (rid, transfers) in enumerate(requests):
+        for index, (_, transfers) in enumerate(requests):
             expanded = self.pool_group.resolve_transfers(transfers)
-            kv = next(
-                transfer for transfer in transfers if transfer.name == PoolName.KV
-            )
-            page_keys = list(kv.keys)
-            if not expanded or not page_keys:
+            if not expanded:
                 continue
+            kv = next(t for t in transfers if t.name == PoolName.KV)
+            page_keys = list(kv.keys)
             rows = []
-            for stage_suffixes in self.pp_stage_suffixes:
+            for stage in stages or (None,):
                 for transfer in expanded:
-                    component_keys, _ = self.storage._get_hybrid_page_component_keys(
-                        page_keys, transfer, stage_suffixes[transfer.name]
+                    suffix = None if stage is None else stage[transfer.name]
+                    component_keys, width = (
+                        self.storage._get_hybrid_page_component_keys(
+                            page_keys, transfer, suffix
+                        )
                     )
-                    rows.append((transfer, len(keys)))
+                    rows.append((transfer, len(keys), width))
                     keys.extend(self.storage._tag_keys(component_keys))
             plans.append((index, len(page_keys), rows))
         exists = self.storage._batch_exist(keys) if keys else []
         results: list[list[int]] = [[] for _ in requests]
+        if len(exists) != len(keys):
+            # PP peers still need to intersect the same number of prefix masks.
+            logger.warning(
+                "Mooncake lookup returned %d results for %d keys, treating the batch as misses",
+                len(exists),
+                len(keys),
+            )
+            return results
         for index, num_pages, rows in plans:
             restorable = set(range(1, num_pages + 1))
-            for transfer, start in rows:
-                page_exists = [
-                    result == 1 for result in exists[start : start + num_pages]
-                ]
+            for transfer, start, width in rows:
+                if width == 1:
+                    page_exists = [v == 1 for v in exists[start : start + num_pages]]
+                else:
+                    page_exists = [
+                        all(v == 1 for v in exists[i : i + width])
+                        for i in range(start, start + num_pages * width, width)
+                    ]
                 restorable.intersection_update(
                     _restorable_prefixes(transfer, page_exists)
                 )
@@ -591,6 +657,36 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.pending_loads[rid] = expanded
         return True
 
+    @contextmanager
+    def batch_prefetches(self):
+        # One fence recorded after the last allocation covers the whole submission.
+        assert self._staged_prefetches is None
+        staged = []
+        self._staged_prefetches = staged
+        try:
+            yield
+        finally:
+            self._staged_prefetches = None
+            if staged:
+                self._flush_prefetches(staged)
+
+    def _flush_prefetches(
+        self, staged: list[tuple[Future[bool], list[PoolTransfer], int]]
+    ) -> None:
+        queued = 0
+        try:
+            self.freeze_gc_once()
+            ready = self.record_transfer_ready()
+            for future, transfers, tokens in staged:
+                self.load_queue.put((future, transfers, ready, tokens))
+                queued += 1
+        except Exception:
+            # The worker owns every future already queued, even on partial failure.
+            for future, _, _ in staged[queued:]:
+                if not future.cancelled():
+                    future.set_result(False)
+            logger.exception("Mooncake prefetch submission failed")
+
     def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
         if self.load_mode != "prefetch" or not self.load_thread.is_alive():
             return None
@@ -602,10 +698,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         kv_tokens = sum(
             len(t.keys) * self.page_size for t in transfers if t.name == PoolName.KV
         )
-        self.freeze_gc_once()
-        ready = self.record_transfer_ready()
         future = Future()
-        self.load_queue.put((future, expanded, ready, kv_tokens))
+        if self._staged_prefetches is not None:
+            self._staged_prefetches.append((future, expanded, kv_tokens))
+        else:
+            self.freeze_gc_once()
+            ready = self.record_transfer_ready()
+            self.load_queue.put((future, expanded, ready, kv_tokens))
         return future
 
     def load_all_layers(self, transfers: list[PoolTransfer]) -> bool:
@@ -631,27 +730,52 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             finally:
                 self.storage.store.batch_get_session_end(keys)
             return True
+        if self.page_staging is None:
+            return self._read_prefetch_batch([transfers])[0]
         for transfer in transfers:
-            keys, multiplier = self.storage._get_hybrid_page_component_keys(
+            keys, _ = self.storage._get_hybrid_page_component_keys(
                 list(transfer.keys), transfer
             )
+            if not self._load_staged_pages(transfer, self.storage._tag_keys(keys)):
+                return False
+        return True
+
+    def _read_prefetch_batch(self, requests: list[list[PoolTransfer]]) -> list[bool]:
+        by_pool = defaultdict(list)
+        for index, transfers in enumerate(requests):
+            for transfer in transfers:
+                if transfer.keys:
+                    by_pool[transfer.name].append((index, transfer))
+
+        success = [True] * len(requests)
+        for name, rows in by_pool.items():
+            pages = [key for _, transfer in rows for key in transfer.keys]
+            keys, width = self.storage._get_hybrid_page_component_keys(
+                pages, rows[0][1]
+            )
             keys = self.storage._tag_keys(keys)
-            if self.page_staging is not None:
-                if not self._load_staged_pages(transfer, keys):
-                    return False
-                continue
+            indices = [t.host_indices for _, t in rows]
             ptrs, sizes = self.storage._build_pool_buffer_meta(
-                self.pools[transfer.name],
-                transfer.host_indices,
+                self.pools[name],
+                torch.cat(indices) if len(indices) > 1 else indices[0],
                 keys,
-                multiplier,
+                width,
                 None,
             )
             received = self.storage._get_batch_zero_copy_impl(keys, ptrs, sizes)
-            # Require every byte of every layer, including short reads.
-            if list(received) != [sum(s) if isinstance(s, list) else s for s in sizes]:
-                return False
-        return True
+            if len(received) != len(keys):
+                raise RuntimeError("Mooncake returned an incomplete prefetch batch.")
+            # A short object invalidates only the request that owns its destination.
+            offset = 0
+            for index, transfer in rows:
+                end = offset + len(transfer.keys) * width
+                success[index] &= all(
+                    received[i]
+                    == (sum(sizes[i]) if isinstance(sizes[i], list) else sizes[i])
+                    for i in range(offset, end)
+                )
+                offset = end
+        return success
 
     def _load_staged_pages(self, transfer: PoolTransfer, keys: list[str]) -> bool:
         """Read whole objects into staging a slot at a time and scatter them."""
@@ -751,57 +875,72 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             )
 
     def load_thread_func(self) -> None:
-        while True:
-            task = self.load_queue.get()
+        for batch in _queued_batches(self.load_queue, MAX_PREFETCH_READS, reads=True):
+            if isinstance(batch[0][0], Future):
+                if self.staging is None and self.page_staging is None:
+                    self._run_prefetch_batch(batch)
+                else:
+                    for task in batch:
+                        self._run_prefetch_batch([task])
+                continue
+            completion, pending, ready = batch[0]
             try:
-                if task is None:
-                    return
-                completion, pending, ready = task[:3]
-                prefetch = isinstance(completion, Future)
-                if prefetch and not completion.set_running_or_notify_cancel():
-                    continue
-                try:
-                    if prefetch:
-                        ready.synchronize()
-                        t0 = time.perf_counter()
-                        ok = self.load_all_layers(pending)
-                        kv_tokens = task[3]
-                        if ok and kv_tokens > 0:
-                            self.total_prefetch_tokens += kv_tokens
-                            self.total_prefetch_busy_us += max(
-                                1, int((time.perf_counter() - t0) * 1e6)
-                            )
-                            self.total_prefetch_reqs += 1
-                        completion.set_result(ok)
-                    else:
-                        self.load_layer_wise(completion, list(pending.values()), ready)
-                except BaseException as error:
-                    if prefetch:
-                        completion.set_result(False)
-                    else:
-                        self.layer_done_counter.fail(completion, error)
-                    logger.exception(
-                        "Mooncake %s load batch failed",
-                        "prefetch" if prefetch else "layer-wise",
-                    )
-            finally:
-                self.load_queue.task_done()
+                self.load_layer_wise(completion, list(pending.values()), ready)
+            except BaseException as error:
+                self.layer_done_counter.fail(completion, error)
+                logger.exception("Mooncake layer-wise load batch failed")
+
+    def _run_prefetch_batch(self, batch: list[_PrefetchTask]) -> None:
+        active = [task for task in batch if task[0].set_running_or_notify_cancel()]
+        if not active:
+            return
+        try:
+            previous = None
+            for _, _, ready, _ in active:
+                if ready is not previous:
+                    ready.synchronize()
+                    previous = ready
+            t0 = time.perf_counter()
+            if len(active) == 1:
+                results = [self.load_all_layers(active[0][1])]
+            else:
+                results = self._read_prefetch_batch([t for _, t, _, _ in active])
+            landed = [
+                tokens
+                for (_, _, _, tokens), ok in zip(active, results, strict=True)
+                if ok and tokens
+            ]
+            if landed:
+                self.total_prefetch_tokens += sum(landed)
+                self.total_prefetch_busy_us += max(
+                    1, int((time.perf_counter() - t0) * 1e6)
+                )
+                self.total_prefetch_reqs += len(landed)
+        except Exception:
+            results = [False] * len(active)
+            logger.exception("Mooncake prefetch load batch failed")
+        for (future, _, _, _), ok in zip(active, results, strict=True):
+            future.set_result(ok)
 
     def lookup_thread_func(self) -> None:
-        while True:
-            task = self.lookup_queue.get()
+        for batch in _queued_batches(self.lookup_queue, MAX_PREFETCH_LOOKUPS):
+            active = [task for task in batch if task[0].set_running_or_notify_cancel()]
+            if not active:
+                continue
             try:
-                if task is None:
-                    return
-                future, rid, transfers = task
-                if not future.set_running_or_notify_cancel():
-                    continue
-                try:
-                    future.set_result(self.lookup(rid, transfers))
-                except BaseException as error:
+                if len(active) == 1:
+                    _, rid, transfers = active[0]
+                    results = [self.lookup(rid, transfers)]
+                else:
+                    results = self.lookup_many([(rid, t) for _, rid, t in active])
+                    if len(results) != len(active):
+                        raise RuntimeError("Mooncake returned the wrong lookup count.")
+            except Exception as error:
+                for future, _, _ in active:
                     future.set_exception(error)
-            finally:
-                self.lookup_queue.task_done()
+            else:
+                for (future, _, _), result in zip(active, results, strict=True):
+                    future.set_result(result)
 
     def load_layer_wise(
         self,

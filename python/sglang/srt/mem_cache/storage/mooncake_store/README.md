@@ -60,6 +60,12 @@ Set `prefetch_policy` in the same JSON:
   `prefetch_timeout_base` + tokens / 1024 * `prefetch_timeout_per_ki_token` seconds.
   These JSON options default to 1 and 0.25 respectively.
 
+Set `"prefetch_async_lookup": true` to batch queued lookups for full KV.
+The linker also groups queued reads that do not use staging. Neither worker
+waits for a batch to fill. With a dedicated full KV pool, a hit can wait for
+in-flight reads to release capacity before eviction. The same stop policy
+applies while the hit is waiting.
+
 Stopping the wait cancels queued reads. Running reads retain their private slots
 until every rank stops writing, then discard them without publishing. Pending
 slots count toward GPU capacity. Reset and shutdown drain reads before freeing slots.
