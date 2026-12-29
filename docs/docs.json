@@ -10,6 +10,14 @@
   },
   "redirects": [
     {
+      "source": "/cookbook/autoregressive/overview",
+      "destination": "/cookbook/autoregressive/intro"
+    },
+    {
+      "source": "/cookbook/diffusion/overview",
+      "destination": "/cookbook/diffusion/intro"
+    },
+    {
       "source": "/cookbook/use-cases/robotics-physical-ai",
       "destination": "/cookbook/browse/by-use-case#robotics"
     },
