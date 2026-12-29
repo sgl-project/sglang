@@ -52,7 +52,6 @@ RUN --mount=type=bind,source=.,target=/sgl-src,rw \
     && cd /sgl-src \
     && IS_BLACKWELL=${IS_BLACKWELL} INSTALL_GDRCOPY=1 SGLANG_CI_IMAGE_BUILD=1 LD_LIBRARY_PATH=/tmp/cuda-stub \
         bash scripts/ci/cuda/ci_install_dependency.sh \
-    && test -s /opt/sglang-ci-py3.12/.image-dependencies \
     && : > /opt/sglang-ci-py3.12/env.sh \
     && rm -rf /tmp/cuda-stub "${XDG_CACHE_HOME}/uv" /root/.cache "${SGLANG_CACHE_DIR}" \
         "${XDG_CACHE_HOME}/flashinfer-wheels" "${XDG_CACHE_HOME}"/sglang-cargo-target* \

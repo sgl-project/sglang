@@ -1207,7 +1207,7 @@ main() {
     if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
         python3 "${SCRIPT_DIR}/rootless_runtime_contract.py" environment
     fi
-    if [ "${SGLANG_CI_EPHEMERAL:-0}" = 1 ] || [ "${SGLANG_CI_IMAGE_BUILD:-0}" = 1 ]; then
+    if [ "${SGLANG_CI_EPHEMERAL:-0}" = 1 ]; then
         source "${SCRIPT_DIR}/ci_install_ephemeral.sh"
     fi
     detect_host
@@ -1248,12 +1248,6 @@ main() {
     set_diffusion_cache_root
     verify_imports
     if [ -n "$UV_VENV_COMPLETE_MARKER" ]; then
-        if [ "${SGLANG_CI_IMAGE_BUILD:-0}" = 1 ]; then
-            image_fingerprint > "$UV_VENV/.image-dependencies"
-        elif [ -f "$UV_VENV/.image-dependencies" ]; then
-            # A full install may have changed the environment.
-            rm -f "$UV_VENV/.image-dependencies"
-        fi
         touch "$UV_VENV_COMPLETE_MARKER"
     fi
 }
