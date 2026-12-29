@@ -1,3 +1,4 @@
+import copy
 import gc
 import os
 import pathlib
@@ -38,6 +39,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
     mixin,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
+    staged as staged_weights,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     RESIDENCY_LIFETIME_PERMANENT,
     RESIDENCY_LIFETIME_STAGE,
@@ -47,6 +51,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     LayerwiseOffloadManager,
     compute_streamed_layers,
+    is_offload_placeholder,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
@@ -220,6 +225,7 @@ class _LayerwiseComponent(torch.nn.Module, LayerwiseOffloadableModuleMixin):
 
 
 class _TestServerArgs(SimpleNamespace):
+    layerwise_background_copy = ServerArgs.layerwise_background_copy
     canonical_residency_mode = ServerArgs.canonical_residency_mode
     configured_residency_mode = ServerArgs.configured_residency_mode
     explicit_residency_mode = ServerArgs.explicit_residency_mode
@@ -2109,6 +2115,17 @@ def test_blocking_prepare_waits_for_residents_only(monkeypatch):
     assert all(entry[2] is True for entry in after)
 
 
+def test_release_orders_the_copy_stream_after_compute(monkeypatch):
+    # the allocator waits for the allocating stream alone before it unmaps memory
+    _patch_fake_device(monkeypatch)
+    manager = _resident_manager(_MultiBlockModel(2), num_layers=2)
+    manager.prefetch_layer(1)
+    waits: list = []
+    monkeypatch.setattr(manager.copy_stream, "wait_stream", waits.append)
+    manager.release_layer(1)
+    assert len(waits) == 1
+
+
 def test_warmup_prepare_prefetches_the_layer_that_runs_first(monkeypatch):
     # At load time residency is not armed yet, so there is no resident set and
     # the forward will start at layer 0 whatever the policy says. Deriving the
@@ -2682,6 +2699,47 @@ class _RunnableBlockModel(torch.nn.Module):
     def __init__(self, n: int) -> None:
         super().__init__()
         self.blocks = torch.nn.ModuleList([_OrderedLinearLayer(1.0) for _ in range(n)])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_background_copies_deliver_current_host_weights(monkeypatch):
+    """A layer runs on its complete host weights, even updated before its copy is joined."""
+    monkeypatch.setattr(staged_weights, "_SLOT_BYTES", 1 << 16)
+    reference = torch.nn.Sequential(*[torch.nn.Linear(1024, 1024) for _ in range(4)])
+    # a transposed weight keeps its own strided host buffer
+    reference[1].weight.data = reference[1].weight.data.t().contiguous().t()
+    model = torch.nn.Module()
+    model.blocks = copy.deepcopy(reference)
+    reference.cuda()
+    with torch.inference_mode():
+        manager = LayerwiseOffloadManager(
+            model=model,
+            layers_attr_str="blocks",
+            num_layers=4,
+            enabled=True,
+            pin_cpu_memory=False,
+            background_copy=True,
+        )
+        hidden = torch.randn(8, 1024, device="cuda")
+        for _ in range(3):
+            assert torch.equal(model.blocks(hidden), reference(hidden))
+            # the forward leaves the first layer's copy for the next one in flight
+            assert 0 in manager._staged_copies
+            assert is_offload_placeholder(model.blocks[0].weight)
+            update = torch.randn(1024, 1024)
+            manager.update_cpu_weights({"blocks.0.weight": update})
+            reference[0].weight.copy_(update)
+        manager.set_use_dtype(torch.bfloat16)
+        reference.bfloat16()
+        hidden = hidden.bfloat16()
+        for _ in range(2):
+            assert torch.equal(model.blocks(hidden), reference(hidden))
+            # models read the dtype while the first layer is still in flight
+            assert 0 in manager._staged_copies
+            assert model.blocks[0].weight.dtype == torch.bfloat16
+        manager.load_all_layers()
+        manager.remove_forward_hooks()
+        assert torch.equal(model.blocks(hidden), reference(hidden))
 
 
 def test_strided_forward_leaves_exactly_the_resident_set(monkeypatch):

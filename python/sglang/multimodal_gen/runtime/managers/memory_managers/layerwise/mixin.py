@@ -398,6 +398,7 @@ class LayerwiseOffloadableModuleMixin:
                 pin_component_name=pin_component_name,
                 pin_during_initialization=pin_during_initialization,
                 prefer_mapped=self.layerwise_prefer_mapped,
+                background_copy=server_args.layerwise_background_copy,
                 prefetch_size=prefetch_size,
                 resident_layers=resident_layers,
                 initialize=False,

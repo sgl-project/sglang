@@ -40,6 +40,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components
     RESIDENCY_POLICY_STRIDED,
     normalize_residency_lifetime,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.staged import (
+    StagedCopier,
+    StagedCopy,
+    shared_copier,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -250,6 +255,7 @@ class LayerwiseOffloadManager:
         pin_component_name: str = "layerwise offload",
         pin_during_initialization: bool = True,
         prefer_mapped: bool = False,
+        background_copy: bool = False,
     ) -> None:
         self.model = model
         self.layers_attr_str = layers_attr_str
@@ -267,6 +273,13 @@ class LayerwiseOffloadManager:
         self._pin_component_name = pin_component_name
         self._pin_during_initialization = pin_during_initialization
         self._prefer_mapped = prefer_mapped
+        self._background_copy = background_copy
+        self._staging_failed = False
+        self._staged_copier: StagedCopier | None = None
+        # layer_idx -> its copy and device tensors, until the compute thread binds them
+        self._staged_copies: Dict[
+            int, Tuple[StagedCopy, Dict[torch.dtype | str, torch.Tensor]]
+        ] = {}
         self._layer_hosting: Dict[int, str] = {}
         # an explicit MPS zero avoids staging the next layer alongside the
         # active one; MPS has no transfer overlap to recover from that cost
@@ -648,7 +661,7 @@ class LayerwiseOffloadManager:
                 "Layerwise offload: %s pins %d of %d layers (%.2f GiB of %.2f GiB "
                 "spendable). Of the rest, %d are copied into pageable host memory "
                 "and %d stay on the checkpoint mapping. Pinning every layer would "
-                "need %.2f GiB.",
+                "need %.2f GiB.%s",
                 self._pin_component_name,
                 counts["pinned"],
                 len(totals),
@@ -657,6 +670,10 @@ class LayerwiseOffloadManager:
                 counts["pageable"],
                 counts["mapped"],
                 sum(totals.values()) / 1024**3,
+                " Layers that stay pageable can stall compute while they copy. On "
+                "NVIDIA GPUs, --layerwise-background-copy can overlap the two."
+                if counts["pageable"] and not self._background_copy
+                else "",
             )
         return hosting, pinned_bytes
 
@@ -1064,7 +1081,7 @@ class LayerwiseOffloadManager:
     def _release_unneeded_streamed_layers(self, *, keep: Set[int]) -> None:
         """Free streamed layers that are on GPU but not in ``keep`` or resident."""
         retain = set(self._retained_set) | keep
-        for layer_idx in list(self._gpu_layers):
+        for layer_idx in [*self._gpu_layers, *self._staged_copies]:
             if layer_idx not in retain:
                 self.release_layer(layer_idx)
 
@@ -1331,6 +1348,10 @@ class LayerwiseOffloadManager:
             self._reset_mapped_courier()
         if layer_idx in self._gpu_layers:
             return
+        if layer_idx in self._staged_copies:
+            if not non_blocking:
+                self._join_staged_copy(layer_idx)
+            return
         if layer_idx in self._courier_inflight:
             if non_blocking:
                 return
@@ -1391,6 +1412,12 @@ class LayerwiseOffloadManager:
                         # while a layer is staged and computed; twelve streams
                         # within one shard measured ~3 GiB/s on a GB10.
                         self._populate_ahead(layer_idx)
+
+        if self._stages_layer(layer_idx):
+            self._submit_staged_copy(layer_idx)
+            if not non_blocking:
+                self._join_staged_copy(layer_idx)
+            return
 
         # create gpu buffer and load from CPU buffer
         gpu_buffers: Dict[torch.dtype, torch.Tensor] = {}
@@ -1476,6 +1503,89 @@ class LayerwiseOffloadManager:
             self._gpu_layers.add(layer_idx)
         elif not non_blocking:
             self._collect_mapped_layer(layer_idx)
+
+    def _stages_layer(self, layer_idx: int) -> bool:
+        if (
+            not self._background_copy
+            or self._staging_failed
+            # the first load runs before the pin layout is final
+            or not self._configured
+            or self._layer_hosting.get(layer_idx) != "pageable"
+        ):
+            return False
+        if self._staged_copier is None:
+            try:
+                self._staged_copier = shared_copier(self.device)
+            except RuntimeError as exc:
+                logger.warning(
+                    "--layerwise-background-copy is off for %s: its staging memory "
+                    "could not be pinned (%s)",
+                    self._pin_component_name,
+                    exc,
+                )
+                self._staging_failed = True
+                return False
+        return True
+
+    def _submit_staged_copy(self, layer_idx: int) -> None:
+        # the parameters stay placeholders until the copy is joined
+        stores = {
+            **self._consolidated_cpu_weights.get(layer_idx, {}),
+            **self._strided_cpu_weights.get(layer_idx, {}),
+        }
+        with (
+            torch.inference_mode(False),
+            torch.no_grad(),
+            torch.get_device_module().stream(self.copy_stream),
+        ):
+            tensors = {
+                key: torch.empty_strided(
+                    store.shape,
+                    store.stride(),
+                    dtype=(
+                        self._use_dtype
+                        if self._use_dtype is not None and store.is_floating_point()
+                        else store.dtype
+                    ),
+                    device=self.device,
+                )
+                for key, store in stores.items()
+            }
+            if self._use_dtype is not None:
+                # models read the cast dtype from the first layer before its hook runs
+                for name, meta in self._weight_metadata[layer_idx].items():
+                    target = self.get_target_with_name(name)
+                    key = name if meta.get("preserve_strides", False) else meta["dtype"]
+                    target.data = self._get_shared_empty_tensor_for_target(
+                        target, tensors[key].dtype
+                    )
+        copy = self._staged_copier.submit(
+            [(store, tensors[key]) for key, store in stores.items()],
+            stream=self.copy_stream,
+        )
+        self._staged_copies[layer_idx] = (copy, tensors)
+
+    def _join_staged_copy(self, layer_idx: int) -> None:
+        copy, tensors = self._staged_copies[layer_idx]
+        try:
+            copied = copy.wait()
+        except Exception:
+            self.release_layer(layer_idx, force=True)
+            raise
+        del self._staged_copies[layer_idx]
+        torch.get_device_module().current_stream().wait_event(copied)
+        self._prefetch_events[layer_idx] = copied
+        with torch.inference_mode(False), torch.no_grad():
+            for name, meta in self._weight_metadata[layer_idx].items():
+                target = self.get_target_with_name(name)
+                if meta.get("preserve_strides", False):
+                    tensor = tensors[name]
+                else:
+                    tensor = tensors[meta["dtype"]][
+                        meta["offset"] : meta["offset"] + meta["numel"]
+                    ].as_strided(meta["shape"], meta["stride"])
+                target.data = self._wrap_for_target(target, tensor)
+        self._gpu_layers.add(layer_idx)
 
     def _blocking_load_via_courier(self) -> bool:
         """Whether a blocking load should still go through the courier.
@@ -1623,8 +1733,16 @@ class LayerwiseOffloadManager:
         # clear prefetch event, since it's useless and needs to be reset
         self._prefetch_events.pop(layer_idx, None)
 
-        if layer_idx not in self._gpu_layers:
+        if layer_idx in self._staged_copies:
+            copy, _ = self._staged_copies.pop(layer_idx)
+            copy.cancel()
+        elif layer_idx not in self._gpu_layers:
             return
+
+        if self.copy_stream is not None:
+            # the allocator unmaps these buffers once copy_stream is idle, so it
+            # has to follow the kernels that still read them
+            self.copy_stream.wait_stream(torch.get_device_module().current_stream())
 
         with torch.inference_mode(False), torch.no_grad():
             for name, meta in self._weight_metadata.get(layer_idx, {}).items():
@@ -1679,7 +1797,7 @@ class LayerwiseOffloadManager:
         for layer_idx in list(self._courier_inflight):
             self._collect_mapped_layer(layer_idx)
 
-        for layer_idx in list(self._gpu_layers):
+        for layer_idx in [*self._gpu_layers, *self._staged_copies]:
             # `force` is what overrides release_layer's own skip of the resident
             # set, so not forcing is all it takes to leave that set alone.
             self.release_layer(layer_idx, force=drop_resident)
@@ -1737,6 +1855,8 @@ class LayerwiseOffloadManager:
                         layer_idx,
                         non_blocking=not bool(self._mapped_cpu_weights.get(layer_idx)),
                     )
+            for layer_idx in list(self._staged_copies):
+                self._join_staged_copy(layer_idx)
         finally:
             self._materializing_all = False
         if self.copy_stream is not None:
@@ -1890,6 +2010,9 @@ class LayerwiseOffloadManager:
             meta_layer = self._weight_metadata.get(layer_idx)
             if meta_layer is None or name not in meta_layer:
                 continue
+
+            if layer_idx in self._staged_copies:
+                self._join_staged_copy(layer_idx)
 
             meta = meta_layer[name]
             local_loaded_weight = self._to_local_tensor(loaded_weight)

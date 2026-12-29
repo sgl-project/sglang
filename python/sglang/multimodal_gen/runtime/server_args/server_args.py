@@ -456,6 +456,7 @@ class ServerArgs(DisaggServerArgsMixin):
     layerwise_residency_lifetime: dict[str, str] | str | None = field(
         default_factory=dict
     )
+    layerwise_background_copy: bool = False
     offload_during_compile: bool = True
     text_encoder_cpu_offload: bool | None = None
     image_encoder_cpu_offload: bool | None = None
@@ -3151,6 +3152,16 @@ class ServerArgs(DisaggServerArgsMixin):
             "them.",
         )
         parser.add_argument(
+            "--layerwise-background-copy",
+            action=StoreBoolean,
+            default=ServerArgs.layerwise_background_copy,
+            help="Copy layerwise-offloaded layers that stay in pageable host memory from "
+            "a background thread, so their transfer can overlap compute instead of "
+            "stalling it. Outputs do not change. A GPU worker that copies such a "
+            "layer pins 256 MiB more host memory and uses more CPU threads and time. "
+            "NVIDIA GPUs with separate host and device memory only. Disabled by default.",
+        )
+        parser.add_argument(
             "--dit-layerwise-residency-policy",
             type=str,
             choices=RESIDENCY_POLICIES,
@@ -4380,6 +4391,15 @@ class ServerArgs(DisaggServerArgsMixin):
             )
         if self.backend == Backend.DIFFUSERS and self.component_residency is not None:
             resolve_diffusers_pipeline_offload(self.component_residency)
+
+        if self.layerwise_background_copy and (
+            not current_platform.is_cuda()
+            or current_platform.device_shares_host_memory()
+        ):
+            raise ValueError(
+                "--layerwise-background-copy needs an NVIDIA GPU with separate host "
+                "and device memory. Remove the option on this device."
+            )
 
         # validate dit_offload_prefetch_size
         if self.dit_offload_prefetch_size > 1 and (

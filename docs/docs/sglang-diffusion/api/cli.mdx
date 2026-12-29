@@ -588,6 +588,8 @@ The `component=value` maps take the loaded component's name — `transformer`, `
 
 A component without an entry keeps the group default, so adding these options changes nothing until one is set. All of these trade VRAM for transfer. The lifetime decides *whose* VRAM: with `stage`, only the component that is running holds its resident layers, so the peak is the largest single component's set; with `permanent`, every component's resident layers are on the GPU at once, so the peak is their sum. Pick `permanent` when that sum fits alongside the activations — it also frees the pinned host memory the copies would have held — and `stage` when it does not. Measure before raising any of them.
 
+`--layerwise-background-copy` applies to every streamed component. A layer that does not fit the pinned-memory budget can stay in pageable host memory, and copying it to the GPU can stall compute. With this option, a background thread makes the copy, so it can overlap compute. Outputs are unchanged. The startup log reports layers that are `copied into pageable host memory`, and they can still be pinned later. Each GPU worker that makes such copies pins 256 MiB more host memory outside the budget and uses more CPU threads and time. If that memory cannot be pinned, the worker logs a warning and keeps the direct copy. The option needs an NVIDIA GPU with separate host and device memory.
+
 ## Serve
 
 `sglang serve` starts the HTTP server and keeps the model loaded for repeated requests.
