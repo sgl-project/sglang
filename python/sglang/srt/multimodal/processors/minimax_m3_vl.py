@@ -552,7 +552,6 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         self.video_fps = self.video_config.pop("fps", None)
         self.video_frame_max_size = self.video_config.pop("frame_max_size", None)
         self.video_max_frames = self.video_config.pop("max_frames", None)
-        self._requests_in_flight = 0
 
         self.mm_tokens = MultimodalSpecialTokens(
             image_token=self.IMAGE_TOKEN,
@@ -682,17 +681,6 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         input_text: str | list[int],
         request_obj,
         **kwargs,
-    ) -> dict:
-        self._requests_in_flight += 1
-        try:
-            return await self._process_request(
-                image_data=image_data, input_text=input_text, request_obj=request_obj
-            )
-        finally:
-            self._requests_in_flight -= 1
-
-    async def _process_request(
-        self, *, image_data: Optional[list], input_text: str | list[int], request_obj
     ) -> MultimodalProcessorOutput:
         video_data = request_obj.video_data
         base_output = await self.load_mm_data(
@@ -704,8 +692,6 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
 
         images_resized, video_metadata = False, None
         decodes_videos = bool(base_output.videos)
-        # decided before the decode slot: a request that waited for it was not alone
-        offload = self._requests_in_flight > 1
         async with (
             self._hold_decode_slot(base_output) if decodes_videos else nullcontext()
         ):
@@ -717,19 +703,17 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
                     image_data=image_data,
                     video_data=video_data,
                 )
-                # On the event loop this per-image work stalls the other requests;
-                # a lone request skips the worker round trip, which costs it latency.
-                if offload and decodes_videos:
-                    # one video request decodes at a time, as on the event loop
+                # Always offload off the event loop: a lone multimodal request still
+                # shares the tokenizer loop with concurrent text streams and health checks.
+                if decodes_videos:
+                    # one video request decodes at a time to bound host frame memory
                     resized = await self.video_preprocess_executor.run_to_completion(
                         resize
                     )
-                elif offload:
+                else:
                     resized = await asyncio.get_running_loop().run_in_executor(
                         self.io_executor, resize
                     )
-                else:
-                    resized = resize()
                 (
                     base_output.images,
                     images_resized,
