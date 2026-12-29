@@ -848,9 +848,8 @@ class DsparkStepObservers:
         planner = self._planner
         self._maybe_record_sts_collect(
             confidence_raw=confidence_raw,
-            # Cap-accept checks every draft and only then cuts the count, so the
-            # uncut count labels all of them; compact never checks past the window.
-            num_correct_drafts=num_correct_drafts + cap_trim_lens,
+            num_correct_drafts=num_correct_drafts,
+            cap_trim_lens=cap_trim_lens,
             verify_lens=(
                 layout.verify_lens
                 if planner.is_compact_mode and layout is not None
@@ -941,6 +940,7 @@ class DsparkStepObservers:
         *,
         confidence_raw: Optional[torch.Tensor],
         num_correct_drafts: torch.Tensor,
+        cap_trim_lens: torch.Tensor,
         verify_lens: Optional[torch.Tensor],
     ) -> None:
         if not self._sts_collect_path or confidence_raw is None:
@@ -953,6 +953,8 @@ class DsparkStepObservers:
             )
         self._sts_recorder.record(
             confidence_raw=confidence_raw,
-            num_correct_drafts=num_correct_drafts,
+            # Cap-accept checks every draft and only then cuts the count, so the
+            # uncut count labels all of them; compact never checks past the window.
+            num_correct_drafts=num_correct_drafts + cap_trim_lens,
             verify_lens=verify_lens,
         )
