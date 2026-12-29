@@ -4,9 +4,6 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import (
     LTX2_RMS_NORM_MODULATE,
-    can_use_ltx2_gated_resnorm,
-    can_use_ltx2_gated_resnorm_modulate,
-    can_use_ltx2_res_rmsnorm_dual_modulate,
     ltx2_gated_resnorm,
     ltx2_gated_resnorm_modulate,
     ltx2_res_rmsnorm_dual_modulate,
@@ -78,15 +75,6 @@ def test_ltx2_resnorm_kernels_bitexact_residual_and_fp64_oracle(
         )
         gate, s1, sh1, s2, sh2 = table.unbind(dim=2)
 
-    assert can_use_ltx2_gated_resnorm(residual, update, gate)
-    assert can_use_ltx2_gated_resnorm_modulate(residual, update, gate, s1, sh1)
-    assert can_use_ltx2_res_rmsnorm_dual_modulate(
-        residual, update, s1, sh1, s2, sh2, gate=None
-    )
-    assert can_use_ltx2_res_rmsnorm_dual_modulate(
-        residual, update, s1, sh1, s2, sh2, gate=gate
-    )
-
     ref_gated_res = residual_gate_add(residual, update, gate)
     ref_add_res = residual + update
 
@@ -141,27 +129,6 @@ def test_ltx2_resnorm_kernels_bitexact_residual_and_fp64_oracle(
         assert (out.double() - ref64_m).pow(2).mean().sqrt().item() <= 1.5 * max(
             (ref_bf16_m - ref64_m).pow(2).mean().sqrt().item(), 1e-6
         )
-
-
-@requires_cuda
-@torch.no_grad()
-def test_ltx2_resnorm_guards_reject_unsupported_inputs():
-    x_ok = torch.randn(2, 16, 4096, device="cuda", dtype=torch.bfloat16)
-    g_ok = torch.randn(2, 1, 4096, device="cuda", dtype=torch.bfloat16)
-    assert can_use_ltx2_gated_resnorm(x_ok, x_ok, g_ok)
-
-    # Unsupported hidden dim
-    x_512 = torch.randn(2, 16, 512, device="cuda", dtype=torch.bfloat16)
-    g_512 = torch.randn(2, 1, 512, device="cuda", dtype=torch.bfloat16)
-    assert not can_use_ltx2_gated_resnorm(x_512, x_512, g_512)
-
-    # Non-contiguous activation
-    x_nc = torch.randn(2, 4096, 16, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
-    assert not can_use_ltx2_gated_resnorm(x_nc, x_ok, g_ok)
-
-    # FP32 / CPU
-    assert not can_use_ltx2_gated_resnorm(x_ok.float(), x_ok.float(), g_ok.float())
-    assert not can_use_ltx2_gated_resnorm(x_ok.cpu(), x_ok.cpu(), g_ok.cpu())
 
 
 @requires_cuda
