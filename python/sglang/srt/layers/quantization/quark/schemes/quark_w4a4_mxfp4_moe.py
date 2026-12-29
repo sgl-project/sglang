@@ -169,7 +169,8 @@ _W4A16_W13_ROWS = "gate rows first"
 # (e.g. Qwen3.5-35B-A3B) uses them too. Qwen4 at TP4 keeps the default for up to
 # 4 tokens, where tuned tiles did not speed up serving with NEXTN. Prefill buckets
 # (> 512 tokens) keep block_k <= 128: at block_m=128, block_k=256 exceeds gfx942's
-# 64 KiB LDS.
+# 64 KiB LDS. The last bucket is open-ended: at Qwen4 TP1, w2's 64 / 128 / 64 tile
+# (block_m / n / k) gave wrong values from 32768 tokens.
 _GFX942_W4A16_OPT_FLAGS = {
     (128, 6144, 1536): {
         "w13": {
@@ -246,7 +247,7 @@ _GFX942_W4A16_OPT_FLAGS = {
             2048: dict(block_n=128, block_k=64, num_warps=4),
             4096: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
             8192: dict(block_m=64, block_n=128, block_k=64, num_warps=4, split_k=1),
-            16384: dict(block_m=64, block_n=128, block_k=64, num_warps=4, split_k=1),
+            16384: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
         },
     },
     (256, 2048, 256): {  # Qwen4-35B-A3B at TP2

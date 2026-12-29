@@ -548,7 +548,8 @@ class TestGfx942Qwen4TilesOnDevice(unittest.TestCase):
             scheme, layer = self.layers[shape]
             table = scheme._w4a16_tile_table
             self.assertIs(table, _GFX942_W4A16_OPT_FLAGS[QWEN4_SHAPES[shape]])
-            for num_tokens in (1, 8, 32, 128, 512, 513, 2048, 4096, 8192, 16384):
+            # The last bucket is open-ended: 32768 is a common prefill chunk.
+            for num_tokens in (1, 8, 32, 128, 512, 513, 2048, 4096, 8192, 16384, 32768):
                 with self.subTest(shape=shape, num_tokens=num_tokens):
                     dispatch_output = _dispatch(
                         num_tokens,
