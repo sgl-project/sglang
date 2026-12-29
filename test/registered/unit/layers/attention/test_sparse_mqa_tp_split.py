@@ -628,23 +628,46 @@ class TestSparseMqaTpSplit(CustomTestCase):
                 if kwargs["num_rows"] == 256:
                     self.assertTrue(torch.equal(out, ref_slots))
 
-        # Capture mode via full CUDA graph capture AND BCG (#60502).
-        for label, ctx_fn in (
-            ("model_capture_mode", model_capture_mode),
-            ("breakable_cuda_graph", enable_breakable_cuda_graph),
-        ):
-            with self.subTest(case=label):
-                tp_group = _FakeTpGroup(world_size=4, rank=0)
-                with ctx_fn():
-                    out = self._run_topk_slots(
-                        _build_backend(),
-                        tp_group=tp_group,
-                        num_rows=256,
-                        seq_lens_cpu=seq_lens_cpu,
-                        extend_seq_lens_cpu=extend_seq_lens_cpu,
-                    )
-                self.assertEqual(tp_group.calls, [])
-                self.assertTrue(torch.equal(out, ref_slots))
+        # Full CUDA graph capture stays unsplit; eager BCG replay breaks still split.
+        with self.subTest(case="model_capture_mode"):
+            tp_group = _FakeTpGroup(world_size=4, rank=0)
+            with model_capture_mode():
+                out = self._run_topk_slots(
+                    _build_backend(),
+                    tp_group=tp_group,
+                    num_rows=256,
+                    seq_lens_cpu=seq_lens_cpu,
+                    extend_seq_lens_cpu=extend_seq_lens_cpu,
+                )
+            self.assertEqual(tp_group.calls, [])
+            self.assertTrue(torch.equal(out, ref_slots))
+
+        with self.subTest(case="breakable_cuda_graph_eager_break"):
+            tp_group = _FakeTpGroup(world_size=4, rank=0)
+            with enable_breakable_cuda_graph():
+                out = self._run_topk_slots(
+                    _build_backend(),
+                    tp_group=tp_group,
+                    num_rows=256,
+                    seq_lens_cpu=seq_lens_cpu,
+                    extend_seq_lens_cpu=extend_seq_lens_cpu,
+                )
+            self.assertEqual(len(tp_group.calls), 1)
+            self.assertEqual(out.shape, (256, 2048))
+
+        with self.subTest(case="breakable_cuda_graph_stream_capturing"):
+            tp_group = _FakeTpGroup(world_size=4, rank=0)
+            with enable_breakable_cuda_graph():
+                out = self._run_topk_slots(
+                    _build_backend(),
+                    tp_group=tp_group,
+                    num_rows=256,
+                    seq_lens_cpu=seq_lens_cpu,
+                    extend_seq_lens_cpu=extend_seq_lens_cpu,
+                    stream_capturing=True,
+                )
+            self.assertEqual(tp_group.calls, [])
+            self.assertTrue(torch.equal(out, ref_slots))
 
 
 if __name__ == "__main__":

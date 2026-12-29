@@ -42,6 +42,9 @@ from sglang.srt.mem_cache.sparse_mqa_kv_pool import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.model_executor.runner_utils.capture_mode import (
     get_capture_attention_variant,
     get_is_capture_mode,
@@ -636,7 +639,8 @@ class SparseMqaAttnBackend(AttentionBackend):
             and decode is None
             and not self.ordered
             and forward_batch.forward_mode.is_extend_without_speculative()
-            and not get_is_capture_mode()
+            # BCG replay keeps is_in_breakable_cuda_graph() on while _topk_slots runs eagerly.
+            and not (get_is_capture_mode() and not is_in_breakable_cuda_graph())
             and not torch.cuda.is_current_stream_capturing()
             and forward_batch.seq_lens_cpu is not None
             and forward_batch.extend_seq_lens_cpu is not None
