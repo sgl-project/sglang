@@ -96,6 +96,7 @@ configure_environment() {
         uv python install --upgrade "$CI_PYTHON_VER" --python-preference only-managed
     fi
 
+    IMAGE_FINGERPRINT=""
     UV_VENV_COMPLETE_MARKER=""
     if [ "$USE_VENV" = "1" ]; then
         UV_VENV="/tmp/sglang-ci-${GITHUB_RUN_ID:-norun}-${GITHUB_JOB:-nojob}-$$"
@@ -113,6 +114,11 @@ configure_environment() {
             fi
             rm -rf "$UV_VENV"
             uv venv "$UV_VENV" --python "$CI_PYTHON_VER" --python-preference only-managed --seed
+        fi
+        # Only the image build writes a nonempty marker. Consume it even on
+        # a mismatch so a later job cannot reuse a modified environment.
+        if [ -s "$UV_VENV_COMPLETE_MARKER" ]; then
+            IMAGE_FINGERPRINT=$(cat "$UV_VENV_COMPLETE_MARKER")
         fi
         rm -f "$UV_VENV_COMPLETE_MARKER"
     fi
@@ -511,6 +517,10 @@ setup_pip_toolchain() {
     PIP_UNINSTALL_CMD="uv pip uninstall"
     PIP_UNINSTALL_SUFFIX=""
 
+    mark_step_done "${FUNCNAME[0]}"
+}
+
+remove_conflicting_packages() {
     # Remove both the legacy source distribution and the SGLang wheel before
     # resolving the pyproject pin. They own the same deep_ep module files, so
     # leaving either installed can make pip preserve a mixed installation.
@@ -662,7 +672,7 @@ require_prebuilt_rust_exts() {
         return
     fi
     # Stages whose download succeeded set this to none. Runs before
-    # setup_pip_toolchain uninstalls sglang, so clearing it here still reaches
+    # remove_conflicting_packages uninstalls sglang, so clearing it here still reaches
     # install_sglang below - setup.py reads it from the environment at build time.
     if [ "${SGLANG_BUILD_RUST_EXTS:-}" != "none" ]; then
         if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
@@ -710,7 +720,7 @@ require_prebuilt_rust_exts() {
     mark_step_done "${FUNCNAME[0]}"
 }
 
-install_sglang() {
+install_checkout() {
     EXTRAS="dev,runai,tracing"
     if [ -n "$OPTIONAL_DEPS" ]; then
         EXTRAS="dev,runai,tracing,${OPTIONAL_DEPS}"
@@ -728,7 +738,11 @@ install_sglang() {
     # The extra index keeps the cu134 torch build in scope for pip, which
     # ignores the pyproject's [tool.uv.sources] entry for torch.
     UV_CACHE_DIR="$editable_cache_dir" $PIP_CMD install -e "python[${EXTRAS}]" $PIP_INSTALL_SUFFIX \
-        --extra-index-url "https://download.pytorch.org/whl/${CU_VERSION}"
+        --extra-index-url "https://download.pytorch.org/whl/${CU_VERSION}" "$@"
+}
+
+install_sglang() {
+    install_checkout
 
     # Defensive: some runners ended up with nvidia-cusparselt-cu13 metadata
     # present but libcusparseLt.so.0 missing on disk, breaking any torch import.
@@ -1113,7 +1127,7 @@ set_diffusion_cache_root() {
 }
 
 verify_imports() {
-    $PIP_CMD list
+    $PIP_CMD list || return 1
 
     # One process; torch/cutlass do not import sglang, so the find_spec check
     # still runs ahead of any sglang import.
@@ -1177,7 +1191,7 @@ if os.environ["SGLANG_CI_OPTIONAL_DEPS"] != "diffusion":
         except Exception as exc:
             raise SystemExit(f"{name} is present but does not load: {exc!r}")
         print(f"{name} loads")
-'
+' || return 1
 
     mark_step_done "${FUNCNAME[0]}"
 }
@@ -1185,6 +1199,62 @@ if os.environ["SGLANG_CI_OPTIONAL_DEPS"] != "diffusion":
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
+# Include the installed inventory so a changed or missing distribution
+# invalidates the image even if the checkout still specifies the same pins.
+image_fingerprint() {
+    python3 -I - "$CU_VERSION" "$IS_BLACKWELL" "$ARCH" "$OPTIONAL_DEPS" <<'PYTHON'
+import hashlib
+import importlib.metadata
+from pathlib import Path
+import sys
+
+digest = hashlib.sha256()
+for path in (
+    "python/pyproject.toml",
+    "python/setup.py",
+    "python/sglang/kernels/aot/pyproject.toml",
+    "scripts/ci/cuda/ci_install_dependency.sh",
+    "scripts/ci/cuda/ci_download_flashinfer_jit_cache.sh",
+    "scripts/ci/cuda/ci_check_flashinfer_jit_cache.sh",
+):
+    digest.update(hashlib.sha256(Path(path).read_bytes()).digest())
+for line in Path("docker/Dockerfile").read_bytes().splitlines():
+    if line.startswith(b"ARG MSA_COMMIT="):
+        digest.update(line)
+packages = sorted((d.name, d.version) for d in importlib.metadata.distributions())
+digest.update(repr((sys.argv[1:], sys.version, packages)).encode())
+print(digest.hexdigest())
+PYTHON
+}
+
+image_matches() {
+    [ -n "$IMAGE_FINGERPRINT" ] || return 1
+    [ "${SGLANG_CI_IMAGE_BUILD:-0}" != 1 ] || return 1
+    [ "${CUSTOM_BUILD_SGL_KERNEL:-}" != true ] || return 1
+    [ "${SGLANG_BUILD_RUST_EXTS:-}" = none ] || return 1
+    local current
+    current=$(image_fingerprint) || return 1
+    [ "$IMAGE_FINGERPRINT" = "$current" ] || return 1
+    bash "${SCRIPT_DIR}/ci_check_flashinfer_jit_cache.sh"
+}
+
+install_full_stack() {
+    remove_conflicting_packages
+    remove_stale_cuda12_nvidia_wheels
+    uninstall_stale_flashinfer
+    install_pytorch_stack
+    setup_cargo_cache
+    install_sglang
+    release_cargo_cache_lock
+    install_sglang_kernel
+    install_flashinfer_cubin
+    download_flashinfer_cache
+    stabilize_flashinfer_jit_paths
+    install_extra_deps
+    install_msa
+    install_nccl
+}
 
 main() {
     if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
@@ -1202,25 +1272,33 @@ main() {
     clean_site_packages
     require_prebuilt_rust_exts
     setup_pip_toolchain
-    remove_stale_cuda12_nvidia_wheels
-    uninstall_stale_flashinfer
-    install_pytorch_stack
-    setup_cargo_cache
-    install_sglang
-    release_cargo_cache_lock
-    install_sglang_kernel
-    install_flashinfer_cubin
-    download_flashinfer_cache
-    stabilize_flashinfer_jit_paths
-    install_extra_deps
-    install_msa
-    install_nccl
+    local reused=0
+    if image_matches && install_checkout --no-deps --reinstall-package sglang; then
+        echo "Reusing CUDA image dependencies for this checkout"
+        install_sglang_kernel
+        reused=1
+    else
+        install_full_stack
+    fi
     prepare_runner
     setup_ld_library_path
     set_diffusion_cache_root
-    verify_imports
+    if [ "$reused" = 1 ]; then
+        if ! verify_imports; then
+            echo "::warning::Image validation failed, retrying with the full install"
+            install_full_stack
+            setup_ld_library_path
+            verify_imports
+        fi
+    else
+        verify_imports
+    fi
     if [ -n "$UV_VENV_COMPLETE_MARKER" ]; then
-        touch "$UV_VENV_COMPLETE_MARKER"
+        if [ "${SGLANG_CI_IMAGE_BUILD:-0}" = 1 ]; then
+            image_fingerprint > "$UV_VENV_COMPLETE_MARKER"
+        else
+            touch "$UV_VENV_COMPLETE_MARKER"
+        fi
     fi
 }
 
