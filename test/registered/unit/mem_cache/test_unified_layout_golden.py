@@ -480,6 +480,17 @@ def _kv(heads, dim, v=None):
     )
 
 
+def _full_window_draft(full_geometry, window_geometry, *, window_len):
+    return _Draft(
+        num_layers=2,
+        full=(0,),
+        full_geometry=full_geometry,
+        window=(1,),
+        window_geometry=window_geometry,
+        window_len=window_len,
+    )
+
+
 _LATENT = DraftMLAGeometry(kv_lora_rank=16, qk_rope_head_dim=8)
 _DRAFT_STATE = DraftStateGeometry(
     conv_state_shapes=((3, 16), (3, 16), (3, 16)),
@@ -609,60 +620,25 @@ _FUSED = {
     # Window layers: one sharing the target's window, ones in bands of their own.
     "matched_window": (
         _SWA,
-        _Draft(
-            num_layers=2,
-            full=(0,),
-            full_geometry=_kv(2, 8),
-            window=(1,),
-            window_geometry=_kv(1, 8),
-            window_len=32,
-        ),
+        _full_window_draft(_kv(2, 8), _kv(1, 8), window_len=32),
     ),
     "unmatched_window_mha": (
         _TRI,
-        _Draft(
-            num_layers=2,
-            full=(0,),
-            full_geometry=_kv(1, 8),
-            window=(1,),
-            window_geometry=_kv(2, 8),
-            window_len=64,
-        ),
+        _full_window_draft(_kv(1, 8), _kv(2, 8), window_len=64),
     ),
     "unmatched_window_mla": (
         _MLA_KDA,
-        _Draft(
-            num_layers=2,
-            full=(0,),
-            full_geometry=_LATENT,
-            window=(1,),
-            window_geometry=_LATENT,
-            window_len=128,
-        ),
+        _full_window_draft(_LATENT, _LATENT, window_len=128),
     ),
     # Several target window sub-pools: a draft window equal to the longer one
     # shares that sub-pool; one equal to neither gets a band of its own.
     "two_windows_draft_in_longer": (
         _TWO_WINDOWS,
-        _Draft(
-            num_layers=2,
-            full=(0,),
-            full_geometry=_kv(2, 8),
-            window=(1,),
-            window_geometry=_kv(1, 8),
-            window_len=128,
-        ),
+        _full_window_draft(_kv(2, 8), _kv(1, 8), window_len=128),
     ),
     "two_windows_draft_unmatched": (
         _TWO_WINDOWS,
-        _Draft(
-            num_layers=2,
-            full=(0,),
-            full_geometry=_kv(2, 8),
-            window=(1,),
-            window_geometry=_kv(1, 8),
-            window_len=64,
-        ),
+        _full_window_draft(_kv(2, 8), _kv(1, 8), window_len=64),
     ),
     # A draft whose every layer attends through the target's window: it
     # rides in the window sub-pool alone, the full sub-pool carries nothing.
@@ -687,14 +663,7 @@ _FUSED = {
     # Full and window draft layers over a short-conv state trunk.
     "full_and_window_over_sconv": (
         _SCONV,
-        _Draft(
-            num_layers=2,
-            full=(0,),
-            full_geometry=_kv(2, 16),
-            window=(1,),
-            window_geometry=_kv(1, 16),
-            window_len=127,
-        ),
+        _full_window_draft(_kv(2, 16), _kv(1, 16), window_len=127),
     ),
 }
 

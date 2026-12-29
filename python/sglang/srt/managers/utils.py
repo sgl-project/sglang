@@ -34,6 +34,7 @@ from sglang.srt.utils.device import is_cuda, is_pin_memory_available
 from sglang.srt.utils.weight_versions import compute_weight_version_spans
 
 if TYPE_CHECKING:
+    from sglang.srt.dllm.overlap import DllmBlock
     from sglang.srt.managers.async_d2h_copy_worker import HostCopyDone
     from sglang.srt.managers.auxiliary_output import (
         DeviceAuxiliaryOutput,
@@ -112,6 +113,62 @@ def _async_d2h_rows(rows: List[Any]) -> List[Any]:
     return [next(host_rows) if torch.is_tensor(row) else row for row in rows]
 
 
+class PinnedSmallD2HRing:
+    """Reusable pinned host buffers for small per-step async D2H copies.
+
+    Callers must finish reading a step's tensors before its slot wraps after
+    eight steps. The overlap scheduler keeps at most two results in flight.
+    """
+
+    _RING_SIZE = 8
+    _MAX_NUMEL = 4096
+
+    def __init__(self) -> None:
+        self._step_idx = 0
+        self._slots: dict[tuple[str, torch.dtype], list[torch.Tensor]] = {}
+        self._pin_available: dict[str, bool] = {}
+
+    def next_slot(self) -> int:
+        idx = self._step_idx
+        self._step_idx = (idx + 1) & (self._RING_SIZE - 1)
+        return idx
+
+    def copy(
+        self,
+        slot_idx: int,
+        name: str,
+        tensor: torch.Tensor,
+        stream,
+    ) -> torch.Tensor:
+        dev_type = tensor.device.type
+        if dev_type == "cpu":
+            return tensor
+        pin_ok = self._pin_available.get(dev_type)
+        if pin_ok is None:
+            pin_ok = is_pin_memory_available(tensor.device)
+            self._pin_available[dev_type] = pin_ok
+        numel = tensor.numel()
+        if numel > self._MAX_NUMEL or not tensor.is_contiguous() or not pin_ok:
+            return _async_d2h(tensor)
+        key = (name, tensor.dtype)
+        ring = self._slots.get(key)
+        if ring is None:
+            cap = max(numel, 64)
+            ring = [
+                torch.empty((cap,), dtype=tensor.dtype, pin_memory=True)
+                for _ in range(self._RING_SIZE)
+            ]
+            self._slots[key] = ring
+        buf = ring[slot_idx]
+        if buf.numel() < numel:
+            buf = torch.empty((numel,), dtype=tensor.dtype, pin_memory=True)
+            ring[slot_idx] = buf
+        host = buf[:numel].view(tensor.shape)
+        host.copy_(tensor, non_blocking=True)
+        tensor.record_stream(stream)
+        return host
+
+
 class PrefillDraftHostRows(msgspec.Struct, frozen=True, kw_only=True):
     """Host copies of a PD prefill result's EAGLE draft rows, one row per request."""
 
@@ -119,6 +176,19 @@ class PrefillDraftHostRows(msgspec.Struct, frozen=True, kw_only=True):
     topk_p: torch.Tensor
     topk_index: torch.Tensor
     dsa_topk_indices: Optional[torch.Tensor]
+
+    @classmethod
+    def from_draft_input(cls, draft_input) -> PrefillDraftHostRows:
+        return cls(
+            hidden_states=_async_d2h(draft_input.hidden_states),
+            topk_p=_async_d2h(draft_input.topk_p),
+            topk_index=_async_d2h(draft_input.topk_index),
+            dsa_topk_indices=(
+                None
+                if draft_input.dsa_topk_indices is None
+                else _async_d2h(draft_input.dsa_topk_indices)
+            ),
+        )
 
 
 @dataclasses.dataclass
@@ -135,11 +205,19 @@ class GenerationBatchResult:
     # FDFO dLLM batching: per-request accepted block length and carried algo state.
     accept_length_per_req_cpu: Optional[List[int]] = None
     dllm_algo_state: Optional[List[Any]] = None
+    # Block identities at launch. The corresponding token tensor is copied
+    # independently, so the next forward can consume its device rows.
+    dllm_blocks: Optional[tuple[DllmBlock, ...]] = None
+    dllm_block_done: Optional[torch.Tensor] = None
+    # The canvas decision can precede sampling and self-conditioning.
+    dllm_output_ready: Optional[torch.cuda.Event] = None
+    # Host stop bits are sufficient for scheduling a continuing canvas.
+    dllm_decision_ready: Optional[torch.cuda.Event] = None
     can_run_cuda_graph: bool = False
 
-    # PP skip output comm: True when output send/recv was skipped and
-    # next_token_ids are placeholder zeros. Used by process_batch_result_prefill
-    # to validate that skipped output is never consumed.
+    # PP: no output came over the ring and next_token_ids are placeholder zeros.
+    # A regular prefill result must never consume them; a PD prefill stage off
+    # the ring does, and leaves decode's aux to the last stage.
     skipped_output_comm: bool = False
     # Requests whose external-linker load failed on this or an earlier PP stage.
     pp_failed_load_rids: tuple[str, ...] = ()
@@ -236,8 +314,9 @@ class GenerationBatchResult:
     # ForwardObserver output, copied together with the sampling observer's.
     forward_auxiliary_output: Optional[DeviceAuxiliaryOutput] = None
     auxiliary_host_output: Optional[HostAuxiliaryOutput] = None
-    # PD prefill under PP: host copies of the draft rows, taken with the result's
-    # host copies (`copy_pp_prefill_result_to_host`).
+    # PD prefill: host copies of the EAGLE draft rows, taken in
+    # `EAGLEWorkerV2._forward_prefill_batch` (`pp_size == 1`) or
+    # `copy_pp_prefill_result_to_host` (`pp_size > 1`).
     prefill_draft_host: Optional[PrefillDraftHostRows] = None
 
     @property
@@ -245,13 +324,26 @@ class GenerationBatchResult:
         """True when this iter produced next tokens (sampled, or a beam placeholder);
         False when none were produced this rank/split (a non-last PP rank or a
         non-final prefill split)."""
-        return isinstance(self.next_token_ids, torch.Tensor)
+        return self.dllm_blocks is None and isinstance(
+            self.next_token_ids, torch.Tensor
+        )
+
+    @property
+    def has_draft_proposals(self) -> bool:
+        """Whether to record this verification in speculative acceptance statistics."""
+        return True
 
     def get_num_generated_tokens(self, batch_size: int) -> int:
         return self.num_correct_drafts + batch_size * self.num_non_draft_tokens_per_req
 
     @torch.profiler.record_function("copy_result_to_cpu")
-    def copy_to_cpu(self, return_logprob: bool, return_hidden_states: bool = True):
+    def copy_to_cpu(
+        self,
+        return_logprob: bool,
+        return_hidden_states: bool = True,
+        pinned_ring: Optional[PinnedSmallD2HRing] = None,
+        copy_stream=None,
+    ):
         """Copy tensors to CPU in overlap scheduling.
         Only the tensors which are needed for processing results are copied,
         e.g., next_token_ids, logits outputs
@@ -275,20 +367,49 @@ class GenerationBatchResult:
                 self.logits_output.next_token_token_ids_logprobs_val = _async_d2h_rows(
                     self.logits_output.next_token_token_ids_logprobs_val
                 )
+            if self.logits_output.input_token_ids_logprobs_val:
+                # One tensor per request (a read at token_indices_to_pool). Left on the
+                # device, the scheduler's .tolist() waits for the next forward.
+                self.logits_output.input_token_ids_logprobs_val = _async_d2h_rows(
+                    self.logits_output.input_token_ids_logprobs_val
+                )
         if return_hidden_states and self.logits_output.hidden_states is not None:
             self.logits_output.hidden_states = _async_d2h(
                 self.logits_output.hidden_states
             )
-        self.next_token_ids = _async_d2h(self.next_token_ids)
+        if self.dllm_block_done is not None:
+            self.dllm_block_done = _async_d2h(self.dllm_block_done)
+            if self.dllm_output_ready is not None:
+                self.dllm_decision_ready = torch.cuda.Event()
+                self.dllm_decision_ready.record()
+        if pinned_ring is not None and copy_stream is not None:
+            slot_idx = pinned_ring.next_slot()
+            self.next_token_ids = pinned_ring.copy(
+                slot_idx, "next_token_ids", self.next_token_ids, copy_stream
+            )
+            if self.accept_lens is not None:
+                self.accept_lens = pinned_ring.copy(
+                    slot_idx, "accept_lens", self.accept_lens, copy_stream
+                )
+            if self.block_accept_lens is not None:
+                self.block_accept_lens = pinned_ring.copy(
+                    slot_idx, "block_accept_lens", self.block_accept_lens, copy_stream
+                )
+            if self.cap_lens is not None:
+                self.cap_lens = pinned_ring.copy(
+                    slot_idx, "cap_lens", self.cap_lens, copy_stream
+                )
+        else:
+            self.next_token_ids = _async_d2h(self.next_token_ids)
 
-        if self.accept_lens is not None:
-            self.accept_lens = _async_d2h(self.accept_lens)
+            if self.accept_lens is not None:
+                self.accept_lens = _async_d2h(self.accept_lens)
 
-        if self.block_accept_lens is not None:
-            self.block_accept_lens = _async_d2h(self.block_accept_lens)
+            if self.block_accept_lens is not None:
+                self.block_accept_lens = _async_d2h(self.block_accept_lens)
 
-        if self.cap_lens is not None:
-            self.cap_lens = _async_d2h(self.cap_lens)
+            if self.cap_lens is not None:
+                self.cap_lens = _async_d2h(self.cap_lens)
 
         # Sub-objects only declare their device fields; the single copy+safety
         # primitive (_async_d2h: pinned D2H + record_stream) is injected here so
@@ -507,6 +628,11 @@ def get_logprob_dict_from_result(result: GenerationBatchResult) -> dict:
         "input_token_logprobs": result.logits_output.input_token_logprobs,
         "input_top_logprobs_val": result.logits_output.input_top_logprobs_val,
         "input_top_logprobs_idx": result.logits_output.input_top_logprobs_idx,
+        **(
+            {"input_logprob_columns": logits_output.input_logprob_columns}
+            if logits_output.input_logprob_columns is not None
+            else {}
+        ),
         "input_token_ids_logprobs_val": result.logits_output.input_token_ids_logprobs_val,
         "input_token_ids_logprobs_idx": result.logits_output.input_token_ids_logprobs_idx,
     }
@@ -525,25 +651,21 @@ def pp_output_rows_to_host(tensor_dict: dict) -> bool:
     return copied
 
 
-def copy_pp_prefill_result_to_host(result: GenerationBatchResult) -> None:
-    """Start host copies of a PD prefill result's sampled ids and EAGLE draft rows
-    on the current stream; an event recorded after them on that stream retires them."""
+def copy_pp_prefill_result_to_host(
+    result: GenerationBatchResult, *, copy_draft: bool
+) -> None:
+    """Start host copies of a PD prefill result's sampled ids and (when
+    ``copy_draft`` is True) EAGLE draft rows on the current stream; an event
+    recorded after them on that stream retires them."""
+    result.next_token_ids = _async_d2h(result.next_token_ids)
+    if not copy_draft:
+        return
     from sglang.srt.speculative.eagle_info import EagleDraftInput
 
-    result.next_token_ids = _async_d2h(result.next_token_ids)
     draft_input = result.next_draft_input
     if not isinstance(draft_input, EagleDraftInput):
         return
-    result.prefill_draft_host = PrefillDraftHostRows(
-        hidden_states=_async_d2h(draft_input.hidden_states),
-        topk_p=_async_d2h(draft_input.topk_p),
-        topk_index=_async_d2h(draft_input.topk_index),
-        dsa_topk_indices=(
-            None
-            if draft_input.dsa_topk_indices is None
-            else _async_d2h(draft_input.dsa_topk_indices)
-        ),
-    )
+    result.prefill_draft_host = PrefillDraftHostRows.from_draft_input(draft_input)
 
 
 def pp_output_rows_to_lists(tensor_dict: dict, rows_ready: torch.Event) -> None:
@@ -593,6 +715,7 @@ def get_logprob_from_pp_outputs(
         input_token_logprobs=next_pp_outputs["input_token_logprobs"],
         input_top_logprobs_val=next_pp_outputs["input_top_logprobs_val"],
         input_top_logprobs_idx=next_pp_outputs["input_top_logprobs_idx"],
+        input_logprob_columns=next_pp_outputs.tensors.get("input_logprob_columns"),
         input_token_ids_logprobs_val=next_pp_outputs["input_token_ids_logprobs_val"],
         input_token_ids_logprobs_idx=next_pp_outputs["input_token_ids_logprobs_idx"],
     )

@@ -25,23 +25,23 @@ def record_construction(model: nn.Module) -> Any:
     Called by ``SnapshotLoader._record_construction``. The record refers to the
     model and its objects weakly; ``export`` takes it."""
     module_level = ModuleLevel()
-    walk = walk_model(model, module_level=module_level, keep_objects=True)
+    walk = walk_model(model, module_level=module_level)
     refs = {}
     for path, desc in walk.values.items():
         if desc[0] in ("c", "o", "x", "g") and (ref := _weak(walk.objects[path])):
             refs[path] = ref
     hooks = {
         name: tuple((f, k, _weak(h) or h) for f, k, h in _hooks(m))
-        for name, m in model.named_modules()
+        for name, m in walk.unique_modules()
     }
     children = {
         name: tuple(k for k, v in m._modules.items() if v is not None)
-        for name, m in walk.modules
+        for name, m in walk.modules.items()
     }
     return Baseline(
         model=weakref.ref(model),
-        structure=structure_digest(model),
-        modules={name: (type(m), _weak(m)) for name, m in walk.modules},
+        structure=structure_digest(walk.modules),
+        modules={name: (type(m), _weak(m)) for name, m in walk.modules.items()},
         children=children,
         hooks=hooks,
         values=walk.values,
@@ -108,16 +108,9 @@ class Baseline(msgspec.Struct):
         return built[2] == id(value) and (ref is None or ref() is value)
 
 
-def _module_changes(
-    baseline: Baseline, after: Walk, model: nn.Module
-) -> Tuple[Dict[str, int], List[str], List[str]]:
-    """The modules now (name -> id), the names loading removed, and the
-    problems: modules added, replaced or re-classed, hooks changed, and what
-    the walks could not read."""
+def _module_changes(baseline: Baseline, after: Walk) -> Tuple[List[str], List[str]]:
     problems = list(after.problems) + list(baseline.problems)
-    modules_now: Dict[str, int] = {}
-    for name, module in after.modules:
-        modules_now[name] = id(module)
+    for name, module in after.modules.items():
         built = baseline.modules.get(name)
         if built is None or built[1] is None or built[1]() is not module:
             what = "added" if built is None else "replaced"
@@ -129,11 +122,10 @@ def _module_changes(
             f"{name or '<model>'}: a {type(module).__qualname__} module that "
             f"loading {what}"
         )
-    removed = [name for name in baseline.modules if name not in modules_now]
-    modules_by_name = dict(after.modules)
+    removed = [name for name in baseline.modules if name not in after.modules]
     for name in removed:
         parent, _, leaf = name.rpartition(".")
-        parent_mod = modules_by_name.get(parent)
+        parent_mod = after.modules.get(parent)
         if (
             parent_mod is not None
             and leaf in parent_mod._modules
@@ -143,7 +135,7 @@ def _module_changes(
                 f"{name}: module slot was set to None; a reader cannot "
                 "distinguish it from deletion"
             )
-    for name, module in after.modules:
+    for name, module in after.modules.items():
         built_children = baseline.children.get(name)
         if built_children is None:
             continue
@@ -154,9 +146,9 @@ def _module_changes(
             k for k in cur_children if k in built_set
         ]:
             problems.append(f"{name or '<model>'}: loading reordered child modules")
-    for name, module in model.named_modules():
+    for name, module in after.unique_modules():
         if not _same_hooks(baseline.hooks.get(name, ()), _hooks(module)):
             problems.append(
                 f"{name or '<model>'}: loading added, removed or reordered hooks"
             )
-    return modules_now, removed, problems
+    return removed, problems

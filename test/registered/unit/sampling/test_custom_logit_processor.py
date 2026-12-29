@@ -37,6 +37,7 @@ from sglang.srt.sampling.sampling_batch_info import (
     SamplingBatchInfo,
     SamplingFacts,
 )
+from sglang.srt.sampling.sampling_params import REQUEST_REASONING_END_TOKEN_IDS_KEY
 from sglang.srt.sampling.sampling_params_pool import SamplingRows
 from sglang.test.test_utils import CustomTestCase
 
@@ -181,6 +182,31 @@ class TestDisallowedTokensLogitsProcessor(CustomTestCase):
         with self.assertRaises(AssertionError):
             self.processor(logits, params)
 
+    def test_rows_without_token_ids_stay_unmasked(self):
+        """A request that selects the processor without token_ids must not crash
+        sampling; its row stays unmasked while other rows keep their mask."""
+        result = self.processor(torch.ones(1, 10), [None])
+        torch.testing.assert_close(result, torch.ones(1, 10))
+
+        params = [
+            {"token_ids": [2, 5]},
+            None,
+            {REQUEST_REASONING_END_TOKEN_IDS_KEY: [7]},
+            {"token_ids": [2, 5]},
+        ]
+        result = self.processor(torch.ones(4, 10), params)
+        expected = torch.ones(4, 10)
+        expected[0, [2, 5]] = -float("inf")
+        expected[3, [2, 5]] = -float("inf")
+        torch.testing.assert_close(result, expected)
+
+
+def _assert_logits_unchanged(test, params):
+    logits = test._logits()
+    original = logits.clone()
+    result = test.processor(logits, params)
+    test.assertTrue(torch.equal(result, original))
+
 
 # ThinkingBudgetLogitProcessor (using Qwen3 variant)
 class TestThinkingBudgetLogitProcessor(CustomTestCase):
@@ -243,10 +269,7 @@ class TestThinkingBudgetLogitProcessor(CustomTestCase):
         """Test skip when THINKING_START is absent (no thinking phase)."""
         req = _make_req(origin_input_ids=[100, 101], output_ids=[102])
         params = [{"thinking_budget": 0, "__req__": req}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_skips_when_thinking_already_ended(self):
         """Test skip when THINKING_END already appeared."""
@@ -255,42 +278,27 @@ class TestThinkingBudgetLogitProcessor(CustomTestCase):
             output_ids=[100, self.END, 200],
         )
         params = [{"thinking_budget": 0, "__req__": req}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_skips_when_budget_is_none(self):
         """Test that thinking_budget=None is ignored even during thinking phase."""
         req = _make_req(origin_input_ids=[self.START], output_ids=[100] * 10)
         params = [{"thinking_budget": None, "__req__": req}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_skips_when_budget_is_negative(self):
         """Test that negative thinking_budget is treated as disabled (no enforcement)."""
         req = _make_req(origin_input_ids=[self.START], output_ids=[100] * 10)
         params = [{"thinking_budget": -1, "__req__": req}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_none_params_returns_unchanged(self):
         """Test that passing None as param list returns logits unchanged."""
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, None)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, None)
 
     def test_empty_params_returns_unchanged(self):
         """Test that passing empty param list returns logits unchanged."""
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, [])
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, [])
 
     def test_budget_zero_forces_immediate_end(self):
         """Test that budget=0 forces thinking to end immediately."""
@@ -329,10 +337,7 @@ class TestThinkingBudgetLogitProcessor(CustomTestCase):
         # Most recent START at index 3, tokens_after_start = 2
         # Budget=4 → 2 < 4 → no modification (index 0 would have given 5)
         params = [{"thinking_budget": 4, "__req__": req}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_inkling_end_token_in_prompt_does_not_disable_budget(self):
         proc = InklingThinkingBudgetLogitProcessor()
@@ -472,35 +477,23 @@ class TestDeepseekOCRNoRepeatNGramLogitProcessor(CustomTestCase):
         """ngram_size=0 is invalid and should be skipped (no modification)."""
         req = _make_req(output_ids=[1, 2, 1, 2])
         params = [{"__req__": req, "ngram_size": 0, "window_size": 100}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_window_size_zero_skips(self):
         """Test that window_size=0 disables ngram checking (no modification)."""
         req = _make_req(output_ids=[1, 2, 1, 2])
         params = [{"__req__": req, "ngram_size": 2, "window_size": 0}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_empty_params_returns_unchanged(self):
         """Test that None param list returns logits unchanged (early return)."""
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, None)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, None)
 
     def test_short_sequence_skips(self):
         """Sequence shorter than ngram_size should be skipped."""
         req = _make_req(output_ids=[1])
         params = [{"__req__": req, "ngram_size": 3, "window_size": 100}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_unigram_mode(self):
         """ngram_size=1 bans any token already seen in the window."""
@@ -518,19 +511,13 @@ class TestDeepseekOCRNoRepeatNGramLogitProcessor(CustomTestCase):
     def test_none_req_skips(self):
         """If __req__ is missing, the batch item should be skipped."""
         params = [{"ngram_size": 2, "window_size": 100}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_invalid_ngram_size_type_skips(self):
         """Non-numeric ngram_size should be handled gracefully."""
         req = _make_req(output_ids=[1, 2, 1, 2])
         params = [{"__req__": req, "ngram_size": "invalid", "window_size": 100}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_falsy_params_in_list_skipped(self):
         """A falsy entry (None, {}, 0) in param list should be skipped."""
@@ -551,10 +538,7 @@ class TestDeepseekOCRNoRepeatNGramLogitProcessor(CustomTestCase):
         # search_end (2) <= search_start (2) → skip
         req = _make_req(output_ids=[1, 2, 3, 4])
         params = [{"__req__": req, "ngram_size": 3, "window_size": 2}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_invalid_whitelist_type_handled(self):
         """Test graceful handling of non-iterable whitelist_token_ids."""

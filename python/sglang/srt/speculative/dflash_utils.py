@@ -16,7 +16,7 @@ from sglang.kernels.ops.speculative.verify_sampling import (
     tree_speculative_sampling_target_only,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.sampler import top_p_normalize_probs_torch
 from sglang.srt.layers.sampling_renorm import (
@@ -30,6 +30,7 @@ from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
 from sglang.srt.runtime_context import (
     get_context,
     get_model,
+    get_parallel,
     get_resources,
     get_schedule,
     get_spec,
@@ -195,47 +196,6 @@ def dflash_draft_cell_size_per_token(
     num_kv_heads = draft_model_config.get_num_kv_heads(tp_size)
     kv_dim_per_head = draft_model_config.head_dim + draft_model_config.v_head_dim
     return int(num_kv_heads * kv_dim_per_head * int(draft_num_layers) * dtype_size)
-
-
-def scale_kv_cell_size_per_token_for_dflash(
-    *,
-    target_cell_size_per_token: int,
-    target_num_layers: int,
-    draft_num_layers: int,
-    draft_cell_size_per_token: Optional[int] = None,
-) -> int:
-    """Compute bytes/token budget for combined target+draft KV pools (DFLASH).
-
-    DFLASH runs a separate draft runner with its own KV pool. The target runner's
-    token capacity must fit both pools in aggregate.
-
-    Returns:
-        Approximate per-token bytes for (target KV + draft KV), expressed as a
-        scaled version of `target_cell_size_per_token`, unless an explicit
-        `draft_cell_size_per_token` is provided (in which case we sum them).
-    """
-    if target_cell_size_per_token <= 0:
-        raise ValueError(
-            "target_cell_size_per_token must be positive, "
-            f"got {target_cell_size_per_token}."
-        )
-
-    if draft_cell_size_per_token is not None:
-        draft_cell_size_per_token = int(draft_cell_size_per_token)
-        if draft_cell_size_per_token <= 0:
-            raise ValueError(
-                "draft_cell_size_per_token must be positive when provided, "
-                f"got {draft_cell_size_per_token}."
-            )
-        return int(target_cell_size_per_token) + int(draft_cell_size_per_token)
-
-    if target_num_layers <= 0 or draft_num_layers <= 0:
-        return int(target_cell_size_per_token)
-
-    total_layers = int(target_num_layers) + int(draft_num_layers)
-    return (
-        int(target_cell_size_per_token) * int(total_layers) + int(target_num_layers) - 1
-    ) // int(target_num_layers)
 
 
 def resolve_dflash_verify_mask_policy(attn_backend: Any) -> tuple[str, bool]:
@@ -571,12 +531,8 @@ def validate_dflash_mla_draft_config(draft_hf_config: Any) -> None:
 def mla_draft_compact_window_narrows(
     *, dcp_size: int, page_size: int, megakernel: bool
 ) -> bool:
-    return (
-        megakernel
-        # dcp_size must divide page_size so each compact slot keeps its owner.
-        and (dcp_size == 1 or page_size % dcp_size == 0)
-        and not envs.SGLANG_DISABLE_DFLASH_COMPACT_SWA_WINDOW.get()
-    )
+    # dcp_size must divide page_size so each compact slot keeps its owner.
+    return megakernel and (dcp_size == 1 or page_size % dcp_size == 0)
 
 
 def resolve_mla_draft_compact_window(
@@ -1470,6 +1426,14 @@ def validate_dflash_request(req: Req, bound_runtime: bool) -> Optional[str]:
         )
 
     return None
+
+
+def dspark_split_accept_group():
+    """The DP-TP group that dense top-p accept sampling splits its requests over, or None."""
+    if get_parallel().pp_size != 1:
+        return None
+    group = get_dp_tp_group()
+    return group if group.world_size > 1 else None
 
 
 def is_dmtp_draft_config(draft_hf_config: Any) -> bool:
