@@ -225,11 +225,28 @@ On a 96 GiB RTX PRO 6000 Blackwell, use `dit=resident` and omit both DiT offload
 
 With a compatible MAGI-2 Base GPTQ checkpoint, set `SGLANG_MAGI2_BASE_TIER=gptq_int4` and `--quality high`. Use a separate model directory with the packed shards and index under `base/`. This tier requires asymmetric 4-bit expert weights with group size 64. It cannot quantize a BF16 checkpoint at startup.
 
-Keep TP at 1, use one Ulysses rank per GPU and start with Cache-DiT off. The loader checks the weight index, so the directory name does not need a `-gptq` suffix. Each head unpacks to BF16 for grouped GEMMs.
+Point `MODEL_PATH` at the GPTQ checkpoint on local NVMe. The loader checks the weight index, so the directory name does not need a `-gptq` suffix. Keep TP at 1 and use one Ulysses rank per GPU.
 
-- **4 or 8 H200s** can keep the packed experts sharded across GPUs.
-- **One H200** can keep dense layers on GPU with `dit=resident` while streaming experts from host memory.
-- **1, 2 or 4 RTX 5090s** require DiT layerwise offload. Use the [single-GPU command above](#nvfp4-experts-on-blackwell) with the GPTQ model directory and `SGLANG_MAGI2_BASE_TIER=gptq_int4`. For two or four GPUs, set `CUDA_VISIBLE_DEVICES` to `0,1` or `0,1,2,3` and set both `--num-gpus` and `--ulysses-degree` to the GPU count. Keep the checkpoint on local NVMe. Each rank streams its expert shard from shared file-backed weights.
+```bash Two H200s, 5-second clip with automatic placement
+N=2
+PYTORCH_ALLOC_CONF=expandable_segments:True SGLANG_MAGI2_BASE_TIER=gptq_int4 \
+sglang generate --model-path "$MODEL_PATH" \
+  --num-gpus "$N" --ulysses-degree "$N" --tp-size 1 --attention-backend fa \
+  --use-fsdp-inference false --warmup-mode off --disable-conditioning-cache \
+  --quality high --enable-cache-dit false --seed 17 --guidance-scale 1 \
+  --num-inference-steps 16 --width 1280 --height 720 --num-frames 126 --fps 25 \
+  --save-output --prompt 'A close medium shot of an adult clockmaker with curly dark hair, round silver glasses and a burgundy vest. She holds up a brass watch and says "It runs again." A steady tick is audible.'
+```
+
+Leave DiT residency unset for automatic placement. The loader uses the smallest available GPU memory budget across ranks and reserves 32 GiB per GPU for activations and workspace. This is a planning estimate. Longer clips and more references can require more memory.
+
+Set `N` to the GPU count. We observed these placements during loading.
+
+- **4 × H200** kept dense layers and each rank's packed experts on GPU.
+- **1 or 2 × H200** kept dense layers on GPU and streamed expert heads from host memory. With two GPUs, each rank streamed eight heads per MoE layer.
+- **2 × RTX 5090** streamed expert heads and offloaded dense layers layer by layer.
+
+The earlier RTX 5090 benchmarks on 1, 2 and 4 GPUs explicitly enabled DiT layerwise offload with zero resident layers and one prefetched layer. To reproduce that placement, add the three offload options from the [single-GPU example](#nvfp4-experts-on-blackwell).
 
 ### Three starting configurations
 
@@ -742,20 +759,21 @@ The target is a **5-second clip with audio** at 1280 × 720, 126 frames and 25 f
   </tbody>
 </table>
 
-**RTX 5090 · estimated time for 16 steps**
+**H200 and RTX 5090 · estimated time for 16 steps**
 
 <table>
   <thead><tr><th>GPUs</th><th>Estimated time</th><th>Observed peak allocated / NVML (GiB per GPU)</th></tr></thead>
   <tbody>
+    <tr><td>2 × H200</td><td>≈ 12 min</td><td>52.04 / 61.29</td></tr>
     <tr><td>1 × RTX 5090</td><td>≈ 48 min</td><td>21.66 / 27.64</td></tr>
     <tr><td>2 × RTX 5090</td><td>≈ 21 min</td><td>19.14 / 26.24</td></tr>
     <tr><td>4 × RTX 5090</td><td>≈ 14 min</td><td>14.24 / 21.54</td></tr>
   </tbody>
 </table>
 
-Estimates add 14 times the mean denoising step time to each two-step request, counting fixed overhead once. The single-GPU steps took 146 s and 214 s, so its estimate is especially uncertain. Memory peaks cover only the observed steps and may rise during a full run.
+Estimates add 14 times the mean denoising step time to each two-step request, counting fixed overhead once. On two H200s, the request took 93.78 s including steps of 44.49 s and 46.82 s. The single RTX 5090 steps took 146 s and 214 s, so its estimate is especially uncertain. Memory peaks in this table cover only the short runs and may rise during a full run.
 
-Peak process RSS including file mappings reached **286 GiB** on one H200 and **323 GiB** on one RTX 5090. Leave additional host memory for the OS and other processes. Each row represents one run. The single-GPU and dual-GPU runs used earlier builds.
+Peak process RSS including file mappings reached **286 GiB** on one H200 and **323 GiB** on one RTX 5090. Leave additional host memory for the OS and other processes. Each row represents one run. Only the dual-H200 timing used automatic placement. The other timings come from earlier builds.
 
 <a id="sol-mi355x-results" />
 
