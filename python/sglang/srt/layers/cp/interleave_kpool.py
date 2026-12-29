@@ -8,6 +8,7 @@ from sglang.srt.layers.cp.interleave import (
     is_interleave_extend,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.device import async_h2d
 
 
 def local_query_inputs(forward_batch, metadata):
@@ -18,7 +19,7 @@ def local_query_inputs(forward_batch, metadata):
     counts = interleave_rows_per_request(
         forward_batch.extend_seq_lens_cpu, parallel.attn_cp_rank, parallel.attn_cp_size
     )
-    indices = torch.tensor(
+    indices = async_h2d(
         [i for i, count in enumerate(counts) if count],
         dtype=torch.long,
         device=forward_batch.req_pool_indices.device,
