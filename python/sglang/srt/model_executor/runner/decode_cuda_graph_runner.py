@@ -41,7 +41,7 @@ from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_co
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs, k31_dflash_runtime_enabled
-from sglang.srt.kernel_plugins.nvidia.binding import (
+from sglang.srt.kernel_plugins.megakernel.binding import (
     megakernel_can_run_graph,
     megakernel_tensor_graph_variants,
     megakernel_verify_variants,

@@ -24,7 +24,8 @@ from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_disable_reasons,
     selected_monokernel,
 )
-from sglang.srt.kernel_plugins.nvidia.binding import handle_nvidia_megakernel
+from sglang.srt.kernel_plugins.megakernel.lifecycle import resolve_megakernel
+from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_xpu_ci
@@ -213,27 +214,22 @@ class TestXpuMonokernel(CustomTestCase):
         cfg = server_args(enable_megakernel=True)
         with (
             patch(
-                "sglang.srt.kernel_plugins.nvidia.binding.current_platform",
-                SimpleNamespace(is_cuda=lambda: True),
+                "sglang.srt.platforms.current_platform",
+                CudaSRTPlatform(),
+            ),
+            patch("sglang.srt.arg_groups.model_override_base.model_config_of"),
+            patch(
+                "sglang.srt.kernel_plugins.amd.binding.msa_serves", return_value=False
             ),
             patch(
-                "sglang.srt.kernel_plugins.nvidia.binding.resolving_view",
-                return_value=cfg,
-            ),
-            patch("sglang.srt.kernel_plugins.nvidia.binding.model_config_of"),
-            patch(
-                "sglang.srt.kernel_plugins.nvidia.binding.msa_serves",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.kernel_plugins.nvidia.binding.plugin_reasons",
+                "sglang.srt.kernel_plugins.nvidia.settings.plugin_reasons",
                 return_value=["x"],
             ),
         ):
             with self.assertRaisesRegex(
                 ValueError, "--enable-xpu-monokernel is also set"
             ):
-                handle_nvidia_megakernel(cfg)
+                resolve_megakernel(cfg)
 
 
 class TestXpuCclDefaults(CustomTestCase):

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 import msgspec
 import torch
 
-from sglang.srt.kernel_plugins.nvidia.binding import (
+from sglang.srt.kernel_plugins.megakernel.binding import (
     megakernel_agree,
     megakernel_draft_sampler,
 )

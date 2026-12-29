@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+from sglang.srt.kernel_plugins.nvidia.settings import megakernel_enabled
 
 LOW_LATENCY_GEMM_PLAN_ATTR = "_low_latency_gemm_plan"
 

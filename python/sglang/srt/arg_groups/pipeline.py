@@ -284,12 +284,13 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(handle_model_specific_adjustments, server_args)
 
-    from sglang.srt.kernel_plugins.megakernel import (
-        select_oot_megakernel,
-        validate_oot_megakernel,
+    from sglang.srt.kernel_plugins.megakernel.lifecycle import (
+        resolve_megakernel,
+        select_megakernel,
+        validate_megakernel,
     )
 
-    run_hook(select_oot_megakernel, server_args)
+    run_hook(select_megakernel, server_args)
     run_hook(default_unset_prefill_decode_interval, server_args)
     # After the model overrides: Qwen4-Exp declares the PLE offload default there.
     run_hook(handle_offload_compatibility, server_args)
@@ -438,12 +439,9 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     # needs the resolved CUDA-graph, attention-backend and speculative settings
     from sglang.srt.kernel_plugins.amd.binding import handle_monokernel
-    from sglang.srt.kernel_plugins.nvidia.binding import (
-        handle_nvidia_megakernel,
-    )
 
     # first, so a server with both kernel flags gets every reason in one error
-    run_hook(handle_nvidia_megakernel, server_args)
+    run_hook(resolve_megakernel, server_args)
     run_hook(handle_monokernel, server_args)
 
     finalize_cuda_graph_prefill_max_context(server_args)
@@ -459,7 +457,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # Validate after all batch-size declarations are visible.
     run_hook(validate_deepep_v2_speculative_draft, server_args)
     run_hook(validate_deepep_v2_dispatch_token_budget, server_args)
-    run_hook(validate_oot_megakernel, server_args)
+    run_hook(validate_megakernel, server_args)
     run_hook(validate_mlu_cnclep_prefill, server_args)
 
     # Elastic live serving depends on the final graph and overlap settings.

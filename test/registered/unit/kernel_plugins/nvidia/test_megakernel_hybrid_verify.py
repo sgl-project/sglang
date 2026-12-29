@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.kernel_plugins.nvidia import binding as mb
+from sglang.srt.kernel_plugins.megakernel import binding as mb
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
@@ -124,8 +124,8 @@ class TestHybridVerify(unittest.TestCase):
         with (
             patch.object(mb, "get_attn_backend", return_value=self.f.backend),
             patch.object(
-                torch.cuda,
-                "is_current_stream_capturing",
+                self.f.binding,
+                "is_capturing",
                 return_value=capturing,
             ),
         ):
@@ -173,7 +173,9 @@ class TestHybridVerify(unittest.TestCase):
         f.mamba.size = 2
         f.pool.full_kv_pool.size = 64
         model = torch.nn.Module()
-        model.__dict__["_megakernel"] = NS(binding=f.binding)
+        model.__dict__["_megakernel"] = mb._InstalledMegakernel(
+            built=None, binding=f.binding, prepare=None
+        )
         view = mb.refresh_megakernel_pool_view(model)
         self.assertIs(f.binding.prepared_view, view)
         self.assertEqual(view.hybrid.kda.capacity, 2)

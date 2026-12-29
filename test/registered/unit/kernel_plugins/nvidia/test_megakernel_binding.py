@@ -8,7 +8,8 @@ from unittest.mock import patch
 import torch
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
-from sglang.srt.kernel_plugins.nvidia import binding as mb
+from sglang.srt.kernel_plugins.megakernel import binding as mb
+from sglang.srt.kernel_plugins.megakernel import views
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -191,23 +192,23 @@ class TestMegakernelBindingDsa(CustomTestCase):
 
     def test_the_pool_view_offers_the_mla_and_index_k_buffers(self):
         pool = DsaPool()
-        view = mb.KvPoolView(pool)
+        view = views.KvPoolView(pool)
         self.assertIs(view.get_key_buffer(1), pool.keys[1])
         self.assertIs(view.get_index_k_with_scale_buffer(0), pool.index_k[0])
         self.assertEqual(view.index_page_size, 64)
         self.assertEqual(view.set_mla_kv_buffer(1, 2, 3, 4), (1, 2, 3, 4))
         # a pool without index-K pages
-        self.assertIsNone(mb.KvPoolView(SimpleNamespace()).index_page_size)
+        self.assertIsNone(views.KvPoolView(SimpleNamespace()).index_page_size)
 
     def test_the_pool_view_offers_the_swa_key_layout(self):
         pool = SimpleNamespace(get_swa_key_layout=lambda: KVLayout.V41_NEW)
-        self.assertIs(mb.KvPoolView(pool).get_swa_key_layout(), KVLayout.V41_NEW)
+        self.assertIs(views.KvPoolView(pool).get_swa_key_layout(), KVLayout.V41_NEW)
 
     def test_the_kv_store_layout_is_the_pools_row_format(self):
         """MK's in-kernel KV write checks its compiled row layout against this one."""
         fp8 = torch.float8_e4m3fn
         # fp8_ds_mla: [512 FP8 nope | 4 FP32 scales, one per 128 nope | 64 BF16 rope]
-        scaled = mb.kv_store_layout(
+        scaled = views.kv_store_layout(
             nope=512,
             rope=64,
             row_elements=656,
@@ -227,7 +228,7 @@ class TestMegakernelBindingDsa(CustomTestCase):
         self.assertTrue(scaled.scale_ue8m0)
         self.assertFalse(scaled.raw_fp8)
         # raw FP8 (trtllm / prims_ts): [512 FP8 nope | 64 FP8 rope], no scales
-        raw = mb.kv_store_layout(
+        raw = views.kv_store_layout(
             nope=512,
             rope=64,
             row_elements=576,
@@ -240,7 +241,7 @@ class TestMegakernelBindingDsa(CustomTestCase):
         )
         self.assertIs(raw.rope_dtype, fp8)
         self.assertTrue(raw.raw_fp8)
-        bf16 = mb.kv_store_layout(
+        bf16 = views.kv_store_layout(
             nope=512,
             rope=64,
             row_elements=576,
@@ -253,7 +254,7 @@ class TestMegakernelBindingDsa(CustomTestCase):
         for row, scaled_row in ((600, True), (656, False)):
             with self.subTest(row=row, scaled=scaled_row):
                 with self.assertRaises(ValueError):
-                    mb.kv_store_layout(
+                    views.kv_store_layout(
                         nope=512,
                         rope=64,
                         row_elements=row,

@@ -1,14 +1,19 @@
 """CPU checks of lazy megakernel registration and device target selection."""
 
+import sys
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
-from sglang.srt.kernel_plugins.nvidia import binding
+from sglang.srt.kernel_plugins.megakernel import binding
 from sglang.test.ci.ci_register import register_cpu_ci
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _fakes import FORWARD  # noqa: E402
 
 register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
 
@@ -38,6 +43,30 @@ class TestMegakernelRegistry(unittest.TestCase):
         self.addCleanup(registry_patch.stop)
         registry.register(architecture=ARCH, path="default_provider:SPEC")
         registry.register(architecture=ARCH, target=OOT, path="target_provider:SPEC")
+
+    def test_cuda_checks_extension_fields_at_launch_and_on_each_worker(self):
+        spec = make_spec("plain", CUDA)
+        config = SimpleNamespace(architectures=[ARCH])
+        with (
+            patch.object(
+                registry.importlib,
+                "import_module",
+                return_value=SimpleNamespace(SPEC=spec),
+            ),
+            patch.object(binding, "get_device", return_value=SimpleNamespace(gpu_id=0)),
+            patch.object(FORWARD, "get_device_target", return_value=CUDA),
+            patch.object(binding, "_gather_tp", side_effect=lambda value: [value]),
+        ):
+            self.assertEqual(
+                registry.find_spec(architectures=[ARCH], isa=CUDA), (spec, "")
+            )
+            selected, reasons = FORWARD.megakernel_disable_reasons(
+                cfg=SimpleNamespace(), hf_config=config, isa=CUDA
+            )
+            self.assertIsNone(selected)
+            self.assertIn("plain lacks forward", reasons[0])
+            with self.assertRaisesRegex(ValueError, "rank 0: plain lacks forward"):
+                FORWARD.find_spec_on_every_rank(hf_config=config, is_draft=False)
 
     def test_requirements_expose_device_targets(self):
         targets = frozenset({CUDA})
@@ -121,7 +150,7 @@ class TestMegakernelRegistry(unittest.TestCase):
         with (
             patch.object(binding, "get_device", return_value=SimpleNamespace(gpu_id=3)),
             patch.object(
-                binding, "get_device_target", return_value=CUDA
+                FORWARD, "get_device_target", return_value=CUDA
             ) as get_device_target,
             patch.object(binding, "_gather_tp", side_effect=lambda result: [result]),
             patch.object(
@@ -131,12 +160,12 @@ class TestMegakernelRegistry(unittest.TestCase):
             ),
         ):
             self.assertIsNone(
-                binding._find_spec_on_every_rank(hf_config=config, is_draft=True)
+                FORWARD.find_spec_on_every_rank(hf_config=config, is_draft=True)
             )
             get_device_target.assert_called_once_with(3)
             get_device_target.return_value = OOT
             with self.assertRaisesRegex(ValueError, "provider unavailable"):
-                binding._find_spec_on_every_rank(hf_config=config, is_draft=True)
+                FORWARD.find_spec_on_every_rank(hf_config=config, is_draft=True)
 
 
 if __name__ == "__main__":

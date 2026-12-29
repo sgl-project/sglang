@@ -11,7 +11,8 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_config
-from sglang.srt.kernel_plugins.nvidia import binding as nvidia_binding
+from sglang.srt.kernel_plugins.megakernel import binding, lifecycle
+from sglang.srt.kernel_plugins.nvidia import adapters
 from sglang.srt.kernel_plugins.nvidia.kimi_k31_verify_dsa_binding import (
     K31SparseVerifyHostBinding,
 )
@@ -302,37 +303,41 @@ class TestDSparkCaptureStreamFromDraftConfig(CustomTestCase):
                     model=SimpleNamespace(dspark_aux_hidden_stream=stream)
                 )
             )
-            hooks = []
-
-            def install():
-                nvidia_binding._install_spec(
-                    model=wrapper,
-                    spec=spec,
-                    hf_config=SimpleNamespace(architectures=["DSparkTarget"]),
-                    capture_tail_hooks=hooks,
-                    is_draft=False,
-                    tokens=8,
-                    tensor_verify=True,
-                )
-
+            provider = binding.ForwardBinding()
+            provider.adapters = adapters
+            runner = SimpleNamespace(
+                model=wrapper,
+                server_args=SimpleNamespace(enable_megakernel=True),
+                model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=["DSparkTarget"])
+                ),
+                capture_tail_hooks=[],
+                is_draft_worker=False,
+            )
             with (
                 self.subTest(stream=stream),
                 get_context().override_server_args(
                     model_path="dummy", context_length=4096
                 ),
-                patch.object(nvidia_binding, "_gather_tp", return_value=[stream]),
-                patch.object(
-                    nvidia_binding.torch.cuda, "mem_get_info", return_value=(0, 0)
-                ),
-                patch.object(K31SparseVerifyHostBinding, "weights_view"),
+                patch.object(lifecycle, "_provider_binding", return_value=provider),
+                patch.object(lifecycle, "_gather_tp", side_effect=lambda x: [x]),
+                patch.object(provider, "find_spec_on_every_rank", return_value=spec),
+                patch.object(provider, "requirement_reasons", return_value=[]),
+                patch.object(provider, "free_memory", return_value=0),
+                patch.object(binding, "_tokens_per_request", return_value=8),
+                patch.object(binding, "_gather_tp", return_value=[stream]),
+                patch.object(K31SparseVerifyHostBinding, "weights_view") as weights,
             ):
                 if stream == "prefix":
-                    install()
-                    self.assertEqual(hooks, [])
+                    lifecycle.install_megakernel(runner)
+                    weights.assert_not_called()
+                    self.assertEqual(runner.capture_tail_hooks, [])
                     self.assertNotIn("_megakernel", wrapper.__dict__)
                 else:
-                    with self.assertRaises(_Built):
-                        install()
+                    with self.assertRaisesRegex(
+                        ValueError, "build failed: rank 0: _Built"
+                    ):
+                        lifecycle.install_megakernel(runner)
 
     def test_ranks_disagreeing_on_the_aux_stream_fail_together(self):
         """Ranks holding different streams would run different code; all must raise."""
@@ -343,14 +348,10 @@ class TestDSparkCaptureStreamFromDraftConfig(CustomTestCase):
         )
         entry = K31SparseVerifyHostBinding(SimpleNamespace(model=wrapper))
         with (
-            patch.object(
-                nvidia_binding, "_gather_tp", return_value=["prefix", "attn_res"]
-            ),
+            patch.object(binding, "_gather_tp", return_value=["prefix", "attn_res"]),
             self.assertRaisesRegex(RuntimeError, "DSPARK aux hidden stream"),
         ):
-            nvidia_binding._tensor_verify_serves_aux_stream(
-                entry, spec_name="k31-sparse-verify"
-            )
+            adapters.supports_tensor_verify(entry, spec_name="k31-sparse-verify")
 
     def test_target_without_stream_choice_warns_only_for_a_non_prefix_stream(self):
         """A target that cannot select a stream already captures prefix, so it must

@@ -12,7 +12,7 @@ from sglang.srt.model_executor.runner_utils.capture_mode import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
+    from sglang.srt.kernel_plugins.megakernel.binding import MegakernelBinding
 
 
 class K31DecodeGraphVariants:
