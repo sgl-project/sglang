@@ -84,7 +84,7 @@ validation remain pending. Tracking: https://github.com/sgl-project/sglang/issue
 
 ## api.v1 generate capabilities
 
-**Contract.** `GetServerInfoResponse.supported_generate_fields` (proto field 17) lists the `GenerateRequest` fields this server acts on that an older server would drop without an error, since protobuf ignores unknown fields; today only `mm_routing_labels`. A client checks it before sending such a field. `KvEventSource.format` (field 5) is the publisher's KV event format; only `dynamo` events carry `mm_routing_spans`.
+**Contract.** `GetServerInfoResponse.supported_generate_fields` (proto field 18) lists the `GenerateRequest` fields this server acts on that an older server would drop without an error, since protobuf ignores unknown fields; today only `mm_routing_labels`. A client checks it before sending such a field, not `proto_version` (field 17): that names the schema the server was built with, and stays the same between releases while fields are added. `KvEventSource.format` (field 5) is the publisher's KV event format; only `dynamo` events carry `mm_routing_spans`. It is reported per `kv_event_sources` entry only: the gRPC `SubscribeKvEvents` stream reports its block size (`grpc_kv_events_block_size`) but not its format yet.
 
 **Compatibility.** Older peers omit both fields; decoders read an empty list and an empty format, which a client treats as unsupported.
 
