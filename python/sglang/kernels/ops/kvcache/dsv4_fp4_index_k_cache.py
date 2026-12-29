@@ -203,3 +203,102 @@ def gather_fp4_index_k(
             num_warps=4,
         )
     return payload.view(torch.int8), scales
+
+
+@triton.jit
+def _e2m1_nibble_to_fp32(code):
+    sign = (code & 8).to(tl.uint32) << 28
+    mag = code & 7
+    e = mag >> 1
+    m = mag & 1
+    mag_bits = tl.where(
+        mag == 0,
+        0,
+        tl.where(
+            mag == 1,
+            0x3F000000,
+            ((126 + e).to(tl.uint32) << 23) | (m.to(tl.uint32) << 22),
+        ),
+    )
+    return (sign | mag_bits).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _dequant_fp4_index_k_kernel(
+    cache_ptr,
+    cache_stride,
+    slots_ptr,
+    out_ptr,
+    n,
+    page_size: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    IS_HIP: tl.constexpr,
+):
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS).to(
+        tl.int64
+    )
+    valid = rows < n
+    slot = tl.load(slots_ptr + rows, mask=valid, other=0).to(tl.int64)
+    page = slot // page_size
+    off = slot - page * page_size
+    page_base = cache_ptr + page * cache_stride
+
+    boffs = tl.arange(0, 64)
+    packed = tl.load(
+        page_base[:, None] + off[:, None] * 64 + boffs[None, :],
+        mask=valid[:, None],
+        other=0,
+    ).to(tl.uint32)
+    scale_u8 = tl.load(
+        page_base[:, None] + page_size * 64 + off[:, None] * 4 + (boffs // 16)[None, :],
+        mask=valid[:, None],
+        other=0,
+    ).to(tl.uint32)
+
+    is_zero_exp = scale_u8 == 0
+    scale = tl.where(is_zero_exp, 0x00800000, scale_u8 << 23).to(
+        tl.float32, bitcast=True
+    )
+    lo = _e2m1_nibble_to_fp32(packed & 0xF)
+    hi = _e2m1_nibble_to_fp32((packed >> 4) & 0xF)
+    lo_bf16 = (tl.where(is_zero_exp, lo * 0.5, lo) * scale).to(tl.bfloat16)
+    hi_bf16 = (tl.where(is_zero_exp, hi * 0.5, hi) * scale).to(tl.bfloat16)
+    out = tl.interleave(lo_bf16, hi_bf16)
+    if IS_HIP:
+        bits = out.to(tl.uint16, bitcast=True)
+        out = (
+            tl.where((bits & 0x7FFF) > 0x7F80, 0x7FC0, bits)
+            .to(tl.uint16)
+            .to(tl.bfloat16, bitcast=True)
+        )
+    out_cols = tl.arange(0, 128)
+    tl.store(
+        out_ptr + rows[:, None] * 128 + out_cols[None, :],
+        out,
+        mask=valid[:, None],
+    )
+
+
+def dequant_fp4_index_k(
+    cache: torch.Tensor, slots: torch.Tensor, *, page_size: int
+) -> torch.Tensor:
+    """Dequantize packed fp4 index-K rows at ``slots`` into bf16 ``[n, 128]``."""
+    assert cache.shape[1] == page_size * INDEX_K_SLOT_BYTES and cache.stride(1) == 1
+    slots = slots.contiguous()
+    n = slots.shape[0]
+    out = torch.empty((n, 128), device=cache.device, dtype=torch.bfloat16)
+    if n > 0:
+        cache_u8 = cache.view(torch.uint8)
+        block_rows = 32
+        _dequant_fp4_index_k_kernel[(triton.cdiv(n, block_rows),)](
+            cache_u8,
+            cache_u8.stride(0),
+            slots,
+            out,
+            n,
+            page_size,
+            BLOCK_ROWS=block_rows,
+            IS_HIP=torch.version.hip is not None,
+            num_warps=4,
+        )
+    return out

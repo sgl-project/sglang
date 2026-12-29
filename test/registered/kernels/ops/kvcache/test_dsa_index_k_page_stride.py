@@ -23,6 +23,7 @@ from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
 )
 from sglang.kernels.ops.kvcache.dsa_index_k_cache import _get_k_and_s_triton
 from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache import (
+    dequant_fp4_index_k,
     gather_fp4_index_k,
     store_fp4_index_k_cache,
 )
@@ -303,6 +304,69 @@ def test_store_past_int32_offsets(writer):
         ref = gather_fp4_index_k(packed, loc, page_size=PAGE_SIZE)
         out = gather_fp4_index_k(strided, loc, page_size=PAGE_SIZE)
         assert torch.equal(out[0], ref[0]) and torch.equal(out[1], ref[1])
+        dq_ref = dequant_fp4_index_k(packed, loc, page_size=PAGE_SIZE)
+        dq_out = dequant_fp4_index_k(strided, loc, page_size=PAGE_SIZE)
+        assert torch.equal(dq_out.view(torch.int16), dq_ref.view(torch.int16))
+
+
+def test_dequant_fp4_index_k_bit_exact():
+    """All 4,096 (E2M1 x UE8M0) combinations match the PyTorch reference bitwise."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from sglang.srt.layers.quantization.fp8 import DSV4_DEQUANT_FP4_TABLE
+
+    num_pages = 4
+    cache = torch.zeros((num_pages, FP4_PAGE_BYTES), dtype=torch.uint8, device="cuda")
+    packed_codes = torch.tensor(
+        [(c & 0xF) | (((c + 5) & 0xF) << 4) for c in range(64)],
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    for exp in range(256):
+        pg, off = exp // PAGE_SIZE, exp % PAGE_SIZE
+        cache[pg, off * 64 : (off + 1) * 64] = packed_codes
+        cache[pg, PAGE_SIZE * 64 + off * 4 : PAGE_SIZE * 64 + (off + 1) * 4] = (
+            torch.tensor(
+                [(exp + b * 64) & 0xFF for b in range(4)],
+                dtype=torch.uint8,
+                device="cuda",
+            )
+        )
+
+    def ref_dequant(buf, slots):
+        s = slots.to(torch.int64)
+        page, off = (s // PAGE_SIZE).unsqueeze(-1), s % PAGE_SIZE
+        pcols = (off * 64).unsqueeze(-1) + torch.arange(64, device=buf.device)
+        scols = (PAGE_SIZE * 64 + off * 4).unsqueeze(-1) + torch.arange(
+            4, device=buf.device
+        )
+        u = buf[page, pcols].view(torch.uint8)
+        codes = torch.stack([u & 0x0F, (u >> 4) & 0x0F], dim=-1)
+        vals = DSV4_DEQUANT_FP4_TABLE.to(buf.device)[codes.long()].flatten(1)
+        exps = buf[page, scols].to(torch.int32) & 0xFF
+        scales = torch.exp2(exps.float() - 127).repeat_interleave(32, dim=-1)
+        return (vals * scales).to(torch.bfloat16)
+
+    slots = torch.arange(256, device="cuda", dtype=torch.int32)
+    out = dequant_fp4_index_k(cache, slots, page_size=PAGE_SIZE)
+    ref = ref_dequant(cache, slots)
+    assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+
+    # Non-contiguous int64 slots, int8 strided cache, and empty slots.
+    padded = torch.full(
+        (num_pages, FP4_PAGE_BYTES + 128), SENTINEL, dtype=torch.uint8, device="cuda"
+    )
+    padded[:, :FP4_PAGE_BYTES] = cache
+    strided = padded[:, :FP4_PAGE_BYTES].view(torch.int8)
+    nc_slots = torch.arange(256, device="cuda", dtype=torch.int64)[::3]
+    assert torch.equal(
+        dequant_fp4_index_k(strided, nc_slots, page_size=PAGE_SIZE).view(torch.int16),
+        ref_dequant(strided, nc_slots).view(torch.int16),
+    )
+    empty = dequant_fp4_index_k(
+        cache, torch.empty((0,), dtype=torch.int64, device="cuda"), page_size=PAGE_SIZE
+    )
+    assert empty.shape == (0, HEAD_DIM) and empty.dtype == torch.bfloat16
 
 
 def _deep_gemm_or_skip(min_major: int):
