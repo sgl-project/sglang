@@ -139,10 +139,6 @@ class KeyedReqList(ReqList):
         return req in self._reqs
 
 
-def _identity(item: Req) -> Req:
-    return item
-
-
 class IndexedReqList(ReqList):
     """The default list: items in an order the owner sets, held in a list, for a
     queue scanned in order and dropped from in batches. An owner that wraps each
@@ -153,7 +149,7 @@ class IndexedReqList(ReqList):
         kind: ListKind,
         *,
         abort: Optional[Callable[[AbortReq], None]] = None,
-        req_of: Callable[[Any], Req] = _identity,
+        req_of: Callable[[Any], Req] = lambda x: x,
         on_leave: Optional[Callable[[List[Req]], None]] = None,
         track_predicate: Optional[Callable[[Req], bool]] = None,
     ) -> None:
@@ -164,6 +160,7 @@ class IndexedReqList(ReqList):
         self._track_predicate = track_predicate
         self._tracked: set[Req] = set()
         self._wait_entry_floor = 0.0
+        self._wait_pending = 0
         self._abort_width = 0
         self._abort_index: Optional[Dict[str, List[Req]]] = None
         # May still hold items whose request left: a leave only clears the
@@ -181,18 +178,17 @@ class IndexedReqList(ReqList):
 
     def _compact(self) -> None:
         if self._num_left:
-            self._abort_index = None
             self._items = [
                 item for item in self._items if self._req_of(item).owner_list is self
             ]
             self._num_left = 0
+            self._abort_index = None
 
     def _join(self, items: Iterable, *, at: Optional[int] = None) -> None:
         """Add the given items in order: at the back, or before position `at`."""
         items = list(items)
         # Before the adopt: a request rejoining would keep its old item.
         self._compact()
-        self._wait_entry_floor = 0.0
         self._abort_width = 0
         self._abort_index = None
         adopted = [self._req_of(item) for item in items]
@@ -203,7 +199,10 @@ class IndexedReqList(ReqList):
                     self._tracked.add(req)
         if at is None:
             self._items.extend(items)
+            if self._wait_entry_floor > 0:
+                self._wait_pending += len(items)
         else:
+            self._wait_entry_floor = 0.0
             self._items[at:at] = items
 
     def reorder(self, items: Iterable) -> None:
@@ -215,6 +214,8 @@ class IndexedReqList(ReqList):
             id(self._req_of(item)) for item in items
         } != {id(self._req_of(item)) for item in self._items}:
             raise RuntimeError(f"A reorder of {self.kind.name} changed its requests")
+        if self._wait_pending:
+            self._wait_entry_floor = 0.0
         self._items = items
 
     def _leave(self, reqs: Iterable[Req]) -> None:
@@ -236,13 +237,19 @@ class IndexedReqList(ReqList):
     def waiting_before(self, deadline: float) -> List[Req]:
         """Return timed-out requests in queue order, even after priority changes."""
         if deadline <= self._wait_entry_floor:
-            return []
-
-        # Leaving or reordering cannot lower the earliest entry time. A join
-        # invalidates the bound, and a zero timestamp may still be stamped.
-        earliest = float("inf")
+            if not self._wait_pending:
+                return []
+            # New entries can be stamped after joining. Departures can only
+            # shorten the unexamined suffix, so a longer suffix remains safe.
+            self._compact()
+            waiting = map(self._req_of, self._items[-self._wait_pending :])
+            earliest = self._wait_entry_floor
+        else:
+            waiting = iter(self)
+            earliest = float("inf")
+        self._wait_pending = 0
         expired = []
-        for req in self:
+        for req in waiting:
             entry = req.time_stats.wait_queue_entry_time
             if entry < earliest:
                 earliest = entry
@@ -284,8 +291,6 @@ class IndexedReqList(ReqList):
 
     def __iter__(self) -> Iterator[Req]:
         self._compact()
-        if self._req_of is _identity:
-            return iter(self._items)
         return map(self._req_of, self._items)
 
     def __len__(self) -> int:
