@@ -642,6 +642,32 @@ mod tests {
                 }
             }
         }
+        // Invalid `ignore_eos` also fails before request logging on the lowered-fallback path.
+        for ignore_eos in ["null", "\"bogus\""] {
+            let body = format!(
+                r#"{{"model":"model","messages":[{{"role":"user","content":"hi"}}],"ignore_eos":{ignore_eos}}}"#
+            );
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.clone()))
+                .unwrap();
+            let response = oneshot(app.clone(), request).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            assert!(
+                body_json(response).await["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("ignore_eos")),
+                "{body}"
+            );
+            assert!(log.logged_lines().is_empty(), "{body}");
+            assert_eq!(
+                submissions.load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "{body}"
+            );
+        }
     }
 
     #[tokio::test]

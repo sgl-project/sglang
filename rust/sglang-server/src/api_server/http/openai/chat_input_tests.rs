@@ -7,7 +7,7 @@ use std::sync::{
 use axum::Router;
 use serde_json::{Value, json};
 use sglang_processor::{
-    ChatFormatter, ChatFormatterOptions, DynamoTokenizer, select_chat_formatter,
+    ChatFormatter, ChatFormatterOptions, DynamoTokenizer, TextTokenizer, select_chat_formatter,
 };
 
 use super::host_parity as reference;
@@ -305,12 +305,18 @@ async fn tool_schema_patterns_are_validated_on_raw_and_pretokenized_chat() {
 }
 
 #[tokio::test]
-async fn raw_roles_preserve_model_validation_and_full_history_on_fallback() {
+async fn compat_fallback_rejects_unported_roles_and_preserves_sglang_effort_and_tools() {
     let tok = tiny_tok();
     let compat_fmt = checkpoint_formatter(
         &json!({"model_type": "llama"}),
         "[THINK]{{ reasoning_effort | default('') }}{{ messages[0].content }}{% if tools %}{{ tools[0].function.name }}{% endif %}",
     );
+    let expected_ids: Vec<i64> = tok
+        .encode("[THINK]noneredping", false)
+        .unwrap()
+        .into_iter()
+        .map(i64::from)
+        .collect();
     for lowering in [false, true] {
         let (compat_app, compat_intake, _) = app_with(
             compat_fmt.clone(),
@@ -321,6 +327,29 @@ async fn raw_roles_preserve_model_validation_and_full_history_on_fallback() {
             false,
             false,
         );
+        // Empty `messages` still validates `tools` and `continue_final_message`, and keeps
+        // `model_error` ahead of `"messages cannot be empty"` even with `input_ids`.
+        assert_chat_400(
+            compat_app.clone(),
+            json!({"model": "model:adapter", "messages": [], "tools": "not-an-array"}),
+            "tools",
+            &compat_intake,
+        )
+        .await;
+        assert_chat_400(
+            compat_app.clone(),
+            json!({"model": "model:adapter", "messages": [], "continue_final_message": "bogus"}),
+            "expected a boolean",
+            &compat_intake,
+        )
+        .await;
+        assert_chat_400(
+            compat_app.clone(),
+            json!({"model": "model:adapter", "messages": [], "input_ids": [2, 3]}),
+            "LoRA adapter",
+            &compat_intake,
+        )
+        .await;
         assert_chat_400(
             compat_app.clone(),
             json!({"model": "model", "messages": [{"role": "latest_reminder", "content": "red"}]}),
@@ -356,7 +385,7 @@ async fn raw_roles_preserve_model_validation_and_full_history_on_fallback() {
         )
         .await;
         assert_eq!(resp.status(), 200);
-        assert!(!compat_intake.try_recv().unwrap().ids.is_empty());
+        assert_eq!(compat_intake.try_recv().unwrap().ids, expected_ids);
     }
 }
 
