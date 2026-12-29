@@ -5002,6 +5002,33 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(chat._engine_prompt(mm, True), ("input_ids", [1]))
         self.assertEqual(got, (True, False, "low", True, q, "tool_calls", "stop", 500))
 
+    def test_gpt_oss_rejects_reasoning_effort_none_from_all_inputs(self):
+        """GPT-OSS Harmony models must reject reasoning_effort='none' regardless of input field."""
+        self.tm.model_config.hf_config.model_type = "gpt_oss"
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        msg = [{"role": "user", "content": "hi"}]
+        for payload in (
+            {"model": "m", "messages": msg, "reasoning_effort": "none"},
+            {"model": "m", "messages": msg, "reasoning_effort": "off"},
+            {"model": "m", "messages": msg, "reasoning": {"effort": "none"}},
+            {
+                "model": "m",
+                "messages": msg,
+                "chat_template_kwargs": {"reasoning_effort": "none"},
+            },
+        ):
+            req = ChatCompletionRequest.model_validate(payload)
+            with self.assertRaisesRegex(
+                ValueError, "Harmony does not support reasoning effort none"
+            ):
+                chat._prepare_reasoning_effort(req)
+
+        ok_req = ChatCompletionRequest.model_validate(
+            {"model": "m", "messages": msg, "reasoning_effort": "high"}
+        )
+        chat._prepare_reasoning_effort(ok_req)
+        self.assertEqual(ok_req.reasoning_effort, "high")
+
 
 class TestProcessToolCallsWithRequiredToolChoice(unittest.TestCase):
     """Test _process_tool_calls with tool_choice='required' uses model-specific parser."""
