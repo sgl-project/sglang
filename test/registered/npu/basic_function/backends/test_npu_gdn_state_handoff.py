@@ -25,7 +25,7 @@ class TestNpuGDNStateHandoff(CustomTestCase):
     a non-symmetric initial state: a transposed writeback or readback breaks
     the handoff even though a fresh-prefill-only check still passes.
 
-    [Test Category] Model
+    [Test Category] Basic Function
     [Test Target] GDN vendor bridge (causal conv + chunk/decode state layout)
     """
 

@@ -114,7 +114,8 @@ def chunk_state_from_pool(
     ssm_states: torch.Tensor, cache_indices: torch.Tensor
 ) -> torch.Tensor:
     """Gather pool rows ``[N, H, V, K]`` into the chunk kernel's ``[N, H, K, V]``."""
-    return ssm_states.transpose(-1, -2)[cache_indices].contiguous()
+    safe_indices = cache_indices.clamp_min(0)
+    return ssm_states.transpose(-1, -2)[safe_indices].contiguous()
 
 
 def chunk_gating_to_kernel(
