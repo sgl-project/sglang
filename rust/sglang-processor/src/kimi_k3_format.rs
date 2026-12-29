@@ -10,6 +10,7 @@ pub(crate) const TOOLS_CLOSE: &str = "<|close|>tools<|sep|>";
 pub(crate) const MESSAGE_CLOSE: &str = "<|close|>message<|sep|>";
 pub(crate) const CALL_OPEN: &str = "<|open|>call";
 pub(crate) const CALL_CLOSE: &str = "<|close|>call<|sep|>";
+pub(crate) const ARGUMENT_CLOSE: &str = "<|close|>argument<|sep|>";
 
 /// `_PARTIAL_MARKER_SUFFIXES`: where `max_tokens` can cut a marker before `<|sep|>`.
 const PARTIAL_MARKER_SUFFIXES: [&str; 8] = [

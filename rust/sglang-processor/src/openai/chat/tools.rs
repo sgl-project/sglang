@@ -7,7 +7,9 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
 use super::{Unsupported, schema_is_standard};
-use crate::openai::tag::deepseek::{Calls, Dsml, deepseek_dsml, deepseek_tool_tag};
+use crate::openai::tag::Calls;
+use crate::openai::tag::deepseek::{Dsml, deepseek_dsml, deepseek_tool_tag};
+use crate::openai::tag::kimi_k3::{kimi_k3_auto_tool_call_tag, kimi_k3_tool_tag};
 
 const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
 
@@ -159,11 +161,20 @@ impl Parsers<'_> {
     fn deepseek_dsml(&self) -> Option<&'static Dsml> {
         deepseek_dsml(self.tool_call, self.chat_encoding_spec, self.reasoning)
     }
+
+    fn is_kimi_k3(&self) -> bool {
+        self.tool_call == Some("kimi_k3") && self.chat_encoding_spec == Some("kimi_k3")
+    }
 }
 
 pub(super) enum ToolConstraint {
     JsonSchema(Value),
-    StructuralTag(Value),
+    StructuralTag {
+        tag: Value,
+        /// `protocol.py`: a forced call clears a JSON `response_format` when
+        /// the renderer states `response_format` in the prompt.
+        clear_json_schema: bool,
+    },
 }
 
 impl RequestTools {
@@ -209,45 +220,103 @@ impl RequestTools {
         }
         let parser_constrains = self.choice.forces_call() || self.strict();
         let parsed = parsers.tool_call.is_some() || parsers.chat_encoding_spec.is_some();
-        match parser_constrains && parsed && parsers.deepseek_dsml().is_none() {
+        let native_tag_supported = parsers.deepseek_dsml().is_some() || parsers.is_kimi_k3();
+        match parser_constrains && parsed && !native_tag_supported {
             true => Err(Unsupported("tool_choice")),
             false => Ok(()),
         }
     }
 
-    /// The output's constraint, given whether the request is `constrained` already.
+    /// The output's constraint, given whether the request already carries a
+    /// non-JSON (`regex`/`ebnf`/`structural_tag`) or `json_schema` constraint.
     ///
     /// # Errors
-    /// A forced call next to another constraint, which `to_sampling_params`
-    /// refuses, a DeepSeek tag next to one, and what the tags do not reproduce.
+    /// A forced call next to an incompatible constraint, a DeepSeek tag next
+    /// to one, and what the tags do not reproduce.
     pub(super) fn constraint(
         &self,
         parsers: &Parsers<'_>,
         parallel_tool_calls: bool,
-        constrained: bool,
+        allow_auto_structural_tag: bool,
+        has_non_json_constraint: bool,
+        has_json_schema: bool,
+        strip_excludes: &[&str],
     ) -> Result<Option<ToolConstraint>, Unsupported> {
-        let Some(dsml) = parsers.deepseek_dsml() else {
-            let Some(schema) = self.json_schema_constraint(parallel_tool_calls)? else {
+        let constrained = has_non_json_constraint || has_json_schema;
+        if let Some(dsml) = parsers.deepseek_dsml() {
+            let calls = match &self.choice {
+                ToolChoice::Required => Calls::Required,
+                ToolChoice::Named(name) => Calls::Named(name),
+                ToolChoice::Auto => Calls::Auto,
+                ToolChoice::None => return Ok(None),
+            };
+            let functions: Vec<_> = self.functions().collect();
+            let Some(tag) = deepseek_tool_tag(dsml, calls, &functions, parallel_tool_calls)? else {
                 return Ok(None);
             };
             return match constrained {
-                true => Err(Unsupported("invalid_request")),
-                false => Ok(Some(ToolConstraint::JsonSchema(schema))),
+                true => Err(Unsupported("tool_choice")),
+                false => Ok(Some(ToolConstraint::StructuralTag {
+                    tag,
+                    clear_json_schema: false,
+                })),
             };
-        };
-        let calls = match &self.choice {
-            ToolChoice::Required => Calls::Required,
-            ToolChoice::Named(name) => Calls::Named(name),
-            ToolChoice::Auto => Calls::Auto,
-            ToolChoice::None => return Ok(None),
-        };
-        let functions: Vec<_> = self.functions().collect();
-        let Some(tag) = deepseek_tool_tag(dsml, calls, &functions, parallel_tool_calls)? else {
+        }
+        if parsers.is_kimi_k3() {
+            let functions: Vec<_> = self.functions().collect();
+            return match &self.choice {
+                ToolChoice::Required | ToolChoice::Named(_) => {
+                    // Kimi-K3's renderer states `response_format` in the prompt,
+                    // so `protocol.py` clears JSON `response_format` and only
+                    // conflicts with `regex`/`ebnf`/`structural_tag`.
+                    if has_non_json_constraint {
+                        return Err(Unsupported("invalid_request"));
+                    }
+                    let calls = match &self.choice {
+                        ToolChoice::Required => Calls::Required,
+                        ToolChoice::Named(name) => Calls::Named(name),
+                        _ => unreachable!(),
+                    };
+                    let tag =
+                        kimi_k3_tool_tag(calls, &functions, parallel_tool_calls, strip_excludes)?;
+                    Ok(tag.map(|tag| ToolConstraint::StructuralTag {
+                        tag,
+                        clear_json_schema: true,
+                    }))
+                }
+                ToolChoice::Auto => {
+                    if constrained {
+                        return Ok(None);
+                    }
+                    let tag = if self.strict() {
+                        kimi_k3_tool_tag(
+                            Calls::Auto,
+                            &functions,
+                            parallel_tool_calls,
+                            strip_excludes,
+                        )?
+                    } else if allow_auto_structural_tag {
+                        if !self.tools.iter().all(|tool| tool.reproduced(true)) {
+                            return Err(Unsupported("tool_definition"));
+                        }
+                        kimi_k3_auto_tool_call_tag(&functions, parallel_tool_calls, strip_excludes)?
+                    } else {
+                        None
+                    };
+                    Ok(tag.map(|tag| ToolConstraint::StructuralTag {
+                        tag,
+                        clear_json_schema: false,
+                    }))
+                }
+                ToolChoice::None => Ok(None),
+            };
+        }
+        let Some(schema) = self.json_schema_constraint(parallel_tool_calls)? else {
             return Ok(None);
         };
         match constrained {
-            true => Err(Unsupported("tool_choice")),
-            false => Ok(Some(ToolConstraint::StructuralTag(tag))),
+            true => Err(Unsupported("invalid_request")),
+            false => Ok(Some(ToolConstraint::JsonSchema(schema))),
         }
     }
 

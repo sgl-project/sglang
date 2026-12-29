@@ -8,9 +8,29 @@ use serde_json::{Value, json};
 pub(super) mod deepseek;
 pub(super) mod kimi_k3;
 
+/// The calls a tool-call structural tag allows.
+pub(in crate::openai) enum Calls<'a> {
+    Required,
+    Named(&'a str),
+    Auto,
+}
+
+/// `(name, parameters, strict)` of a declared tool.
+pub(in crate::openai) type Function<'a> = (&'a str, &'a Value, Option<bool>);
+
 /// `StructuralTag`.
 pub(super) fn structural_tag(format: Value) -> Value {
     json!({"type": "structural_tag", "format": format})
+}
+
+/// `AnyTextFormat`.
+pub(super) fn any_text(excludes: &[&str]) -> Value {
+    json!({
+        "type": "any_text",
+        "excludes": excludes,
+        "max_tokens": null,
+        "max_chars": null,
+    })
 }
 
 /// `ConstStringFormat`.
@@ -31,9 +51,29 @@ pub(super) fn json_schema(schema: Value, style: &str) -> Value {
     })
 }
 
+/// `OptionalFormat`.
+pub(super) fn optional(content: Value) -> Value {
+    json!({"type": "optional", "content": content})
+}
+
+/// `OrFormat`.
+pub(super) fn or(elements: Vec<Value>) -> Value {
+    json!({"type": "or", "elements": elements})
+}
+
+/// `RegexFormat`.
+pub(super) fn regex(pattern: &str) -> Value {
+    json!({"type": "regex", "pattern": pattern})
+}
+
 /// `SequenceFormat`.
 pub(super) fn sequence(elements: Vec<Value>) -> Value {
     json!({"type": "sequence", "elements": elements})
+}
+
+/// `StarFormat`.
+pub(super) fn star(content: Value) -> Value {
+    json!({"type": "star", "content": content})
 }
 
 /// `TagFormat`; `end` is a string or a `TokenFormat`.
@@ -70,6 +110,51 @@ pub(super) fn tags_with_separator(tags: Vec<Value>, separator: &str, at_least_on
     })
 }
 
+/// `strip_structural_tag_excludes`: remove `tokens` from every `excludes` list
+/// in `node`, in place.
+pub(super) fn strip_structural_tag_excludes(node: &mut Value, tokens: &[&str]) {
+    if tokens.is_empty() {
+        return;
+    }
+    match node {
+        Value::Array(items) => {
+            for item in items {
+                strip_structural_tag_excludes(item, tokens);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(Value::Array(excludes)) = map.get_mut("excludes") {
+                excludes.retain(|item| !item.as_str().is_some_and(|s| tokens.contains(&s)));
+            }
+            for key in ["format", "content", "tags", "elements"] {
+                if let Some(child) = map.get_mut(key) {
+                    strip_structural_tag_excludes(child, tokens);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `is_root_structure_ref` anywhere in `schema`.
+pub(super) fn has_root_structure_ref(schema: &Value) -> bool {
+    match schema {
+        Value::Object(map) => {
+            let root_ref = map
+                .get("$ref")
+                .and_then(Value::as_str)
+                .is_some_and(|reference| {
+                    (reference == "#" || reference.starts_with("#/"))
+                        && !reference.starts_with("#/$defs/")
+                        && !reference.starts_with("#/definitions/")
+                });
+            root_ref || map.values().any(has_root_structure_ref)
+        }
+        Value::Array(items) => items.iter().any(has_root_structure_ref),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,6 +186,14 @@ mod tests {
         assert_eq!(
             python_json(&separated, true),
             r#"{"type": "structural_tag", "format": {"type": "sequence", "elements": [{"type": "const_string", "value": "<b>"}, {"type": "tags_with_separator", "tags": [{"type": "tag", "begin": "b", "content": {"type": "const_string", "value": "x"}, "end": "e"}], "separator": ",", "at_least_one": true, "stop_after_first": false}]}}"#
+        );
+        let combinators = structural_tag(or(vec![
+            optional(star(regex("[a-z]+"))),
+            any_text(&["<e>"]),
+        ]));
+        assert_eq!(
+            python_json(&combinators, true),
+            r#"{"type": "structural_tag", "format": {"type": "or", "elements": [{"type": "optional", "content": {"type": "star", "content": {"type": "regex", "pattern": "[a-z]+"}}}, {"type": "any_text", "excludes": ["<e>"], "max_tokens": null, "max_chars": null}]}}"#
         );
     }
 }

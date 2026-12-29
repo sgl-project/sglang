@@ -151,7 +151,9 @@ fn check_case(
             .map(|(body, responder)| (body, Responder::Completion(Box::new(responder)))),
     };
     let (generate, mut responder) = match (lowered, case["unsupported"].as_bool()) {
-        (Err(reason), None) if checkpoint.is_none() && reason.0 == "no_tokenizer" => {
+        (Err(reason), _)
+            if checkpoint.is_none() && matches!(reason.0, "no_tokenizer" | "render") =>
+        {
             return Ok(false);
         }
         (Err(_), Some(true)) => return Ok(true),
