@@ -1520,5 +1520,365 @@ class TestDSV4LowRatioBudget(CustomTestCase):
                 self.assertEqual(smaller.max_total_num_tokens, tokens - page)
 
 
+class TestHybridSWADefaultFloor(CustomTestCase):
+    BUDGET_5090 = 5_693_882_368
+
+    def _make_inkling_runner(
+        self,
+        *,
+        explicit_ratio=None,
+        disable_radix_cache=False,
+        max_running_requests=None,
+        max_total_tokens=None,
+        context_length=None,
+        chunked_prefill_size=4096,
+        kv_cache_dtype="auto",
+        full_layers=8,
+        swa_layers=40,
+        sliding_window_size=1023,
+        page_size=128,
+        default_ratio=0.1,
+    ):
+        from sglang.srt.arg_groups.overrides import declare_resolution
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.server_args import ServerArgs
+
+        mr = _make_model_runner(
+            self,
+            num_kv_heads=8,
+            head_dim=128,
+            v_head_dim=128,
+            num_layers=full_layers + swa_layers,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=list(range(full_layers)),
+            swa_attention_layer_ids=list(range(full_layers, full_layers + swa_layers)),
+            swa_num_kv_heads=8,
+            swa_head_dim=128,
+            swa_v_head_dim=128,
+            sliding_window_size=sliding_window_size,
+            page_size=page_size,
+        )
+        mr.kv_cache_dtype_str = kv_cache_dtype
+
+        sa = ServerArgs(
+            model_path="dummy",
+            swa_full_tokens_ratio=explicit_ratio,
+            page_size=page_size,
+            disable_radix_cache=disable_radix_cache,
+            chunked_prefill_size=chunked_prefill_size,
+            max_running_requests=max_running_requests,
+            max_total_tokens=max_total_tokens,
+            context_length=context_length,
+            kv_cache_dtype=kv_cache_dtype,
+        )
+        sa.resolve_once()
+        if explicit_ratio is None:
+            declare_resolution(
+                sa, "inkling_overrides", swa_full_tokens_ratio=default_ratio
+            )
+        get_context().set_server_args(sa)
+        mr.server_args = sa
+        return mr
+
+    def test_budget_scaling_bf16_mxfp8_and_large_gpu(self):
+        import torch
+
+        from sglang.srt.runtime_context import override_platform
+
+        mr = self._make_inkling_runner()
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            config = _make_configurator(mr).calculate_pool_sizes(self.BUDGET_5090, 128)
+        used = _actual_memory_used(mr, config)
+        self.assertLessEqual(used, self.BUDGET_5090)
+        self.assertGreater(used, self.BUDGET_5090 * 0.995)
+        self.assertGreaterEqual(config.full_max_total_num_tokens, 8 * 9216)
+        self.assertGreaterEqual(config.swa_max_total_num_tokens, 8 * 2304)
+
+        mr_mxfp8 = self._make_inkling_runner(kv_cache_dtype="mxfp8")
+        with (
+            mock_cpu_env(kv_size=1, swa_eviction_interval=128),
+            patch(
+                "torch._utils._element_size",
+                side_effect=lambda dt: 2 if dt == torch.bfloat16 else 1,
+            ),
+            override_platform(is_sm120=True, is_sm90=False, is_sm100=False),
+        ):
+            cfg_mxfp8 = _make_configurator(mr_mxfp8)
+            config_mxfp8 = cfg_mxfp8.calculate_pool_sizes(self.BUDGET_5090, 128)
+        used_mxfp8 = (
+            config_mxfp8.full_max_total_num_tokens * cfg_mxfp8._full_cell_bytes()
+            + config_mxfp8.swa_max_total_num_tokens * cfg_mxfp8._swa_cell_bytes()
+        )
+        self.assertLessEqual(used_mxfp8, self.BUDGET_5090)
+        self.assertGreater(config_mxfp8.full_max_total_num_tokens, 131_072)
+        self.assertGreaterEqual(config_mxfp8.swa_max_total_num_tokens, 12 * 2304)
+
+        mr_large = self._make_inkling_runner(chunked_prefill_size=8192)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            large = _make_configurator(mr_large).calculate_pool_sizes(
+                100 * (1 << 30), 128
+            )
+        self.assertEqual(large.full_max_total_num_tokens, 2_184_448)
+        self.assertEqual(large.swa_max_total_num_tokens, 218_368)
+
+    def test_floor_skip_guards_and_caps(self):
+        from sglang.srt.runtime_context import (
+            get_context,
+            is_swa_ratio_caller_supplied,
+        )
+
+        # Explicit ratio, context/token limits, unchunked prefill, and low concurrency cap preserve base split.
+        for kwargs, expected in (
+            (dict(explicit_ratio=0.1), (115_840, 11_520)),
+            (dict(explicit_ratio=0.3), (69_504, 20_736)),
+            (dict(context_length=98_304), (115_840, 11_520)),
+            (dict(max_total_tokens=9_216), (115_840, 11_520)),
+            (dict(chunked_prefill_size=-1), (115_840, 11_520)),
+            (dict(max_running_requests=4), (115_840, 11_520)),
+        ):
+            with self.subTest(**kwargs):
+                mr = self._make_inkling_runner(**kwargs)
+                with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+                    cfg = _make_configurator(mr).calculate_pool_sizes(
+                        self.BUDGET_5090, 128
+                    )
+                self.assertEqual(
+                    (cfg.full_max_total_num_tokens, cfg.swa_max_total_num_tokens),
+                    expected,
+                )
+
+        mr_override = self._make_inkling_runner()
+        self.assertFalse(is_swa_ratio_caller_supplied())
+        get_context().override("test", swa_full_tokens_ratio=0.1)
+        self.assertTrue(is_swa_ratio_caller_supplied())
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            perm = _make_configurator(mr_override).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+        self.assertEqual(
+            (perm.full_max_total_num_tokens, perm.swa_max_total_num_tokens),
+            (115_840, 11_520),
+        )
+
+        # Radix off lowers per-request SWA while still covering retained window + overlap lag.
+        mr_radix = self._make_inkling_runner(disable_radix_cache=False)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            with_radix = _make_configurator(mr_radix).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+        mr_no_radix = self._make_inkling_runner(disable_radix_cache=True)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            no_radix = _make_configurator(mr_no_radix).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+        self.assertLess(
+            no_radix.swa_max_total_num_tokens, with_radix.swa_max_total_num_tokens
+        )
+        self.assertGreater(
+            no_radix.full_max_total_num_tokens, with_radix.full_max_total_num_tokens
+        )
+
+        mr_small_chunk = self._make_inkling_runner(
+            disable_radix_cache=True, chunked_prefill_size=512
+        )
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            small_cfg = _make_configurator(mr_small_chunk).calculate_pool_sizes(
+                460 * (1 << 20), 128
+            )
+        self.assertGreaterEqual(small_cfg.swa_max_total_num_tokens, 2_304)
+
+    def test_pp_consistency_and_budget_shrink_monotonicity(self):
+        stage0_budget = 640 * (1 << 20)
+        stage1_budget = 600 * (1 << 20)
+        mr0 = self._make_inkling_runner(
+            full_layers=3, swa_layers=8, chunked_prefill_size=8192
+        )
+        mr1 = self._make_inkling_runner(
+            full_layers=5, swa_layers=8, chunked_prefill_size=8192
+        )
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            cfg0, cfg1 = _make_configurator(mr0), _make_configurator(mr1)
+            s0 = cfg0.calculate_pool_sizes(stage0_budget, 128)
+            s1 = cfg1.calculate_pool_sizes(stage1_budget, 128)
+            synced_full = min(s0.max_total_num_tokens, s1.max_total_num_tokens)
+            s0 = cfg0.calculate_pool_sizes_from_max_tokens(synced_full, 128)
+            s1 = cfg1.calculate_pool_sizes_from_max_tokens(synced_full, 128)
+        self.assertEqual(s0.swa_max_total_num_tokens, s1.swa_max_total_num_tokens)
+        self.assertLessEqual(_actual_memory_used(mr0, s0), stage0_budget)
+        self.assertLessEqual(_actual_memory_used(mr1, s1), stage1_budget)
+
+        mr = self._make_inkling_runner()
+        prev = None
+        for budget in (
+            30 * (1 << 30),
+            28_130 * (1 << 20),
+            self.BUDGET_5090,
+            self.BUDGET_5090 - (1 << 20),
+        ):
+            with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+                cur = _make_configurator(mr).calculate_pool_sizes(budget, 128)
+            self.assertLessEqual(_actual_memory_used(mr, cur), budget)
+            if prev is not None:
+                self.assertLessEqual(
+                    cur.full_max_total_num_tokens, prev.full_max_total_num_tokens
+                )
+                self.assertLessEqual(
+                    cur.swa_max_total_num_tokens, prev.swa_max_total_num_tokens
+                )
+            prev = cur
+
+    def test_idle_prefix_hit_admission(self):
+        from array import array
+        from unittest.mock import MagicMock
+
+        import torch
+
+        from sglang.srt.managers.req import Req
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            AddReqResult,
+            PrefillAdder,
+        )
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+        from sglang.srt.mem_cache.unified_cache.components import ComponentType
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+        from sglang.srt.sampling.sampling_params import SamplingParams
+        from sglang.test.tree_slots import tree_slots_of
+
+        cases = (
+            (
+                "inkling_uncapped_1152mib",
+                dict(),
+                1_152 * (1 << 20),
+                None,
+                128,
+                1023,
+                4096,
+                1024,
+                5120,
+                128,
+            ),
+            (
+                "gpt_oss_capped_8192",
+                dict(
+                    full_layers=12,
+                    swa_layers=12,
+                    sliding_window_size=127,
+                    page_size=64,
+                    chunked_prefill_size=8_192,
+                    default_ratio=0.8,
+                ),
+                None,
+                8_192,
+                64,
+                127,
+                8_192,
+                128,
+                8_100,
+                1,
+            ),
+        )
+        for (
+            label,
+            runner_kwargs,
+            budget,
+            cap,
+            ps,
+            window,
+            chunk,
+            hit_len,
+            prompt_len,
+            max_new,
+        ) in cases:
+            with self.subTest(case=label):
+                mr = self._make_inkling_runner(**runner_kwargs)
+                with mock_cpu_env(kv_size=2, swa_eviction_interval=ps):
+                    cfg = _make_configurator(mr)
+                    pool_cfg = (
+                        cfg.calculate_pool_sizes(budget, ps)
+                        if cap is None
+                        else cfg.calculate_pool_sizes_from_max_tokens(cap, ps)
+                    )
+                    kvcache = MagicMock(
+                        spec=BaseSWAKVPool,
+                        full_kv_pool=None,
+                        swa_kv_pool=None,
+                        swa_req_ring_size=None,
+                    )
+                    alloc = SWATokenToKVPoolAllocator(
+                        size=pool_cfg.full_max_total_num_tokens,
+                        size_swa=pool_cfg.swa_max_total_num_tokens,
+                        page_size=ps,
+                        dtype=torch.bfloat16,
+                        device="cpu",
+                        kvcache=kvcache,
+                        need_sort=False,
+                    )
+                    kvcache.full_to_swa_index_mapping = alloc.full_to_swa_index_mapping
+                    kvcache.translate_loc_from_full_to_swa.side_effect = lambda loc: (
+                        kvcache.full_to_swa_index_mapping[loc]
+                    )
+                    req_pool = ReqToTokenPool(
+                        size=4,
+                        row_width=pool_cfg.full_max_total_num_tokens,
+                        device="cpu",
+                        enable_memory_saver=False,
+                    )
+                    cache = UnifiedRadixCache(
+                        CacheInitParams(
+                            disable=False,
+                            tree_core_backend="python",
+                            req_to_token_pool=req_pool,
+                            token_to_kv_pool_allocator=alloc,
+                            page_size=ps,
+                            sliding_window_size=window,
+                            tree_slots=tree_slots_of(
+                                (ComponentType.FULL, ComponentType.SWA), window=window
+                            ),
+                        )
+                    )
+                    prompt = array("q", range(10_000, 10_000 + prompt_len))
+                    zeros = torch.tensor([0], dtype=torch.int64)
+                    lens = torch.tensor([hit_len], dtype=torch.int64)
+                    kv_ids = alloc.alloc_extend(
+                        prefix_lens=zeros,
+                        prefix_lens_cpu=zeros,
+                        seq_lens=lens,
+                        seq_lens_cpu=lens,
+                        last_loc=torch.tensor([-1], dtype=torch.int64),
+                        extend_num_tokens=hit_len,
+                    )
+                    cache.insert(
+                        InsertParams(key=RadixKey(prompt[:hit_len]), value=kv_ids)
+                    )
+                    adder = PrefillAdder(
+                        page_size=ps,
+                        tree_cache=cache,
+                        token_to_kv_pool_allocator=alloc,
+                        running_batch=SimpleNamespace(reqs=[]),
+                        new_token_ratio=0.7,
+                        rem_input_tokens=16_384,
+                        rem_chunk_tokens=chunk,
+                        max_running_requests=16,
+                    )
+                    req = Req(
+                        rid=f"idle-hit-{label}",
+                        origin_input_text="",
+                        origin_input_ids=prompt,
+                        sampling_params=SamplingParams(max_new_tokens=max_new),
+                    )
+                    req.init_next_round_input(cache)
+                    res = adder.add_one_req(
+                        req, has_chunked_req=False, truncation_align_size=None
+                    )
+                    self.assertNotEqual(res, AddReqResult.NO_TOKEN)
+                    self.assertIn(req, adder.can_run_list)
+                    self.assertGreater(req.extend_len, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

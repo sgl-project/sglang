@@ -9,6 +9,7 @@ from available GPU memory using a unified coeff+bias model:
 from __future__ import annotations
 
 import logging
+import math
 from bisect import bisect_right
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
@@ -65,6 +66,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     uses_draft_swa_ring,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import (
+    retained_window_tokens,
     window_retire_interval,
     window_retirement,
 )
@@ -94,6 +96,7 @@ from sglang.srt.runtime_context import (
     get_platform,
     get_schedule,
     get_spec,
+    is_swa_ratio_caller_supplied,
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.utils.common import ceil_align, ceil_div
@@ -1033,11 +1036,15 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         )
 
 
+_DEFAULT_SWA_CONCURRENCY_FLOOR = 24
+
+
 class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
     """Splits memory between the full and SWA pools of MHA/MLA sliding-window models."""
 
     def __init__(self, kvc: KVCacheConfigurator):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
+        self._attn_dp_size = getattr(kvc, "attn_dp_size", 1) or 1
         model_config = kvc.model_config
         kv_cache_dtype = kvc.kv_cache_dtype
         kv_size = torch._utils._element_size(kv_cache_dtype)
@@ -1274,6 +1281,73 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 + self._swa_full_tokens_ratio * self._swa_cell_bytes()
             )
 
+    def _swa_tokens_for_full(self, full_tokens: int, page_size: int) -> int:
+        """Page-aligned SWA token count for ``full_tokens``, applying the
+        concurrency floor when ``swa_full_tokens_ratio`` is unset."""
+        base_swa = (
+            int(full_tokens * self._swa_full_tokens_ratio) // page_size
+        ) * page_size
+        schedule = get_schedule()
+        chunk = schedule.chunked_prefill_size or 0
+        is_decode_node = get_disagg().disaggregation_mode == "decode"
+        if (
+            self._enable_unified_memory
+            or not self._sliding_window_size
+            or self._sliding_window_size <= 0
+            or get_model().context_length is not None
+            or schedule.max_total_tokens is not None
+            or (not is_decode_node and chunk <= 0)
+            or is_swa_ratio_caller_supplied()
+        ):
+            return base_swa
+
+        window = int(self._sliding_window_size)
+        radix_enabled = not get_memory().disable_radix_cache
+        kept = retained_window_tokens(
+            window,
+            page_size,
+            supports_prefix_sharing=radix_enabled,
+        )
+        retirement = window_retirement(shares_prefixes=radix_enabled)
+        own_window = retirement.kept_bound(
+            window,
+            page_size,
+            ahead=get_max_decode_ahead(page_size),
+            checkpoint_interval=0,
+        )
+        per_req_swa = own_window + (kept if radix_enabled else 0)
+
+        if is_decode_node:
+            prefill_peak = per_req_swa
+        elif radix_enabled:
+            prefill_peak = ceil_align(max(chunk, window), page_size) + page_size
+        else:
+            # Unretired prefill chunks stay resident behind the retained window.
+            prefill_peak = (
+                ceil_align(kept + retirement.prefill_retire_lag + chunk, page_size)
+                + 2 * page_size
+            )
+        inflight_extra = max(page_size, prefill_peak - per_req_swa)
+
+        ref_full_per_req = max(8 * kept, kept / self._swa_full_tokens_ratio)
+        eff_cap = _DEFAULT_SWA_CONCURRENCY_FLOOR
+        if schedule.max_running_requests is not None:
+            eff_cap = min(
+                eff_cap, max(1, schedule.max_running_requests // self._attn_dp_size)
+            )
+        active_reqs = min(float(eff_cap), max(1.0, full_tokens / ref_full_per_req))
+        floor_swa = ceil_align(
+            math.ceil(active_reqs * per_req_swa) + inflight_extra, page_size
+        )
+        if radix_enabled and not is_decode_node:
+            # Split-node prefix lock + one prefill chunk.
+            prefix_lock_bound = max(kept, 2 * kept - page_size)
+            floor_swa = max(
+                floor_swa,
+                ceil_align(prefix_lock_bound + prefill_peak + 1, page_size),
+            )
+        return min(full_tokens, max(base_swa, floor_swa))
+
     def _draft_pool_bytes_per_token(self) -> int:
         return int(self._draft_full_cell_bytes + self._draft_swa_cell_bytes)
 
@@ -1345,7 +1419,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
 
         # Hybrid: full_tokens = max_total_num_tokens, swa_tokens = full_tokens * ratio
         full_tokens = align_page_size(max_total_num_tokens)
-        swa_tokens = align_page_size(int(full_tokens * self._swa_full_tokens_ratio))
+        swa_tokens = self._swa_tokens_for_full(full_tokens, page_size)
 
         if not self._enable_unified_memory:
             self.validate_swa_pool_size(
@@ -1397,9 +1471,55 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             max_total_num_tokens = self._max_unified_full_tokens(
                 available_bytes, page_size
             )
-        else:
-            max_total_num_tokens = int(available_bytes // self._cell_size)
-        return self._solve_pool_sizes(max_total_num_tokens, page_size)
+            return self._solve_pool_sizes(max_total_num_tokens, page_size)
+
+        base_max_tokens = int(available_bytes // self._cell_size)
+        if self._full_layers_num == 0:
+            return self._solve_pool_sizes(base_max_tokens, page_size)
+
+        base_full = (base_max_tokens // page_size) * page_size
+        base_swa = (
+            int(base_full * self._swa_full_tokens_ratio) // page_size
+        ) * page_size
+        if (
+            base_full <= 0
+            or self._swa_tokens_for_full(base_full, page_size) <= base_swa
+        ):
+            return self._solve_pool_sizes(base_max_tokens, page_size)
+
+        full_row_bytes = self._full_cell_bytes()
+        swa_row_bytes = self._swa_cell_bytes()
+
+        def allocation_bytes(full_pages: int) -> int:
+            ft = full_pages * page_size
+            return (
+                ft * full_row_bytes
+                + self._swa_tokens_for_full(ft, page_size) * swa_row_bytes
+            )
+
+        full_pages = (
+            bisect_right(
+                range(base_full // page_size + 1), available_bytes, key=allocation_bytes
+            )
+            - 1
+        )
+        full_tokens = max(full_pages, 0) * page_size
+        swa_tokens = self._swa_tokens_for_full(full_tokens, page_size)
+        recomputed_base_swa = (
+            int(full_tokens * self._swa_full_tokens_ratio) // page_size
+        ) * page_size
+        if swa_tokens > recomputed_base_swa:
+            logger.info(
+                "Raised SWA KV pool from %d to %d tokens "
+                "(effective swa_full_tokens_ratio=%.3f, full_layer_tokens=%d) "
+                "to cover concurrent %d-token windows and prefill pages.",
+                recomputed_base_swa,
+                swa_tokens,
+                swa_tokens / full_tokens,
+                full_tokens,
+                int(self._sliding_window_size) + 1,
+            )
+        return self._solve_pool_sizes(full_tokens, page_size)
 
     def calculate_pool_sizes_from_max_tokens(
         self, max_total_num_tokens: int, page_size: int

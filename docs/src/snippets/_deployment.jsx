@@ -3530,8 +3530,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       Number(topology.ring_degree) > 1 && `Ring ${topology.ring_degree}`,
     ].filter(Boolean);
     const activeTopoText = activeFactors.join(", ");
+    const deviceLabel = config.hardware?.find((hw) => hw.id === sel.hw)?.vendor === "npu" ? "NPU" : "GPU";
     const fixedResourceLabel = [
-      `${totalGpus} GPU${totalGpus === 1 ? "" : "s"}`,
+      `${totalGpus} ${deviceLabel}${totalGpus === 1 ? "" : "s"}`,
       ...activeFactors,
     ].join(", ");
     const showTopologyToggle = hasResourceControls || totalGpus > 1;
