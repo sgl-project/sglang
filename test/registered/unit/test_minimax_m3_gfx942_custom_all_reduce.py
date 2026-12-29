@@ -39,6 +39,7 @@ def _keeps_custom_all_reduce(
 
 class TestMiniMaxM3Gfx942CustomAllReduce(CustomTestCase):
     def test_m31_quark_keeps_custom_all_reduce_within_kv_heads(self):
+        # the INT4 default writes os.environ; keep it out of the other tests
         with patch.dict(os.environ, {}, clear=False):
             for tp_size in (2, 4):
                 with self.subTest(tp_size=tp_size):
@@ -73,6 +74,9 @@ class TestMiniMaxM3Gfx942CustomAllReduce(CustomTestCase):
                 with patch.dict(
                     os.environ, {"ROCM_QUICK_REDUCE_QUANTIZATION": preset}, clear=False
                 ):
+                    os.environ.pop(
+                        "SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4", None
+                    )
                     self.assertTrue(_keeps_custom_all_reduce(2, M31_QUARK))
                     self.assertEqual(
                         os.environ.get("ROCM_QUICK_REDUCE_QUANTIZATION"), preset
@@ -91,6 +95,7 @@ class TestMiniMaxM3Gfx942CustomAllReduce(CustomTestCase):
     def test_m31_quark_tp8_does_not_set_quick_reduce_int4(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("ROCM_QUICK_REDUCE_QUANTIZATION", None)
+            os.environ.pop("SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4", None)
             self.assertTrue(_keeps_custom_all_reduce(8, M31_QUARK, attn_dp_size=2))
             self.assertNotIn("ROCM_QUICK_REDUCE_QUANTIZATION", os.environ)
 

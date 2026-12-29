@@ -169,7 +169,7 @@ def _m31_gfx950_all_reduce(cfg: Any) -> None:
     if cfg.tp_size != 4:
         return
     # INT4 measured faster on the long-prefill all-reduce with GSM8K unchanged. A level
-    # already set stays: an INT8 the ROCm images export reads the same as one the user chose
+    # already set stays
     level = "ROCM_QUICK_REDUCE_QUANTIZATION"
     _m31_set_quick_reduce_int4()
     if (
