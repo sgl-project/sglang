@@ -174,6 +174,20 @@ def _deliver(detok, outputs):
     return received
 
 
+def _run_steps(detok, steps):
+    """Feed one row step by step; return its texts and the decode window after each step."""
+    sent, texts, windows = {}, [], []
+    for ids, header, finished in steps:
+        out = detok.handle_batch_token_id_out(
+            _output(sent, [("r", ids, header, finished)])
+        )
+        texts += out.output_strs
+        s = detok.detokenize_state_table.get("r")
+        if s is not None:
+            windows.append(len(s.decode_ids) - s.surr_offset)
+    return texts, windows
+
+
 class TestDetokenizeState(CustomTestCase):
     def setUp(self) -> None:
         self.enterContext(get_context().override_server_args(kv_canary="none"))
@@ -217,25 +231,15 @@ class TestDetokenizeState(CustomTestCase):
     def test_a_long_run_of_skipped_special_tokens_keeps_the_window_short(self):
         """Ids that decode to no text (e.g. ignore_eos padding) must not make
         every step re-decode the whole run, and the text around them is unchanged."""
-        detok = _detokenizer()
-        sent = {}
         run = 10 * EMPTY_TEXT_COMMIT_LEN
         steps = [([3], _header([1]), False)]
         steps += [([SPECIAL], None, False)] * run
         steps += [([4], None, False), ([5], None, True)]
 
-        texts, windows = [], []
-        for ids, header, finished in steps:
-            out = detok.handle_batch_token_id_out(
-                _output(sent, [("r", ids, header, finished)])
-            )
-            texts += out.output_strs
-            s = detok.detokenize_state_table.get("r")
-            if s is not None:
-                windows.append(len(s.decode_ids) - s.surr_offset)
+        texts, windows = _run_steps(_detokenizer(), steps)
 
         self.assertEqual(texts, ["3."] + [""] * run + ["4.", "5."])
-        self.assertLessEqual(max(windows), 2 * EMPTY_TEXT_COMMIT_LEN + 2)
+        self.assertLessEqual(max(windows), EMPTY_TEXT_COMMIT_LEN + 2)
 
     def test_a_run_of_skipped_special_tokens_keeps_the_spacing_of_the_next_word(self):
         """After a run is compacted, the next word is still decoded after the last
@@ -250,20 +254,11 @@ class TestDetokenizeState(CustomTestCase):
             with self.subTest(run=run):
                 detok = _detokenizer()
                 detok.tokenizer = _SpacedTokenizer()
-                sent = {}
                 steps = [([1], _header([]), False)]
                 steps += [([SPECIAL], None, False)] * run
                 steps += [([2], None, False), ([3], None, True)]
 
-                texts, windows = [], []
-                for ids, header, finished in steps:
-                    out = detok.handle_batch_token_id_out(
-                        _output(sent, [("r", ids, header, finished)])
-                    )
-                    texts += out.output_strs
-                    s = detok.detokenize_state_table.get("r")
-                    if s is not None:
-                        windows.append(len(s.decode_ids) - s.surr_offset)
+                texts, windows = _run_steps(detok, steps)
 
                 self.assertEqual(texts, ["alpha"] + [""] * run + [" beta", " gamma"])
                 # The last visible word, up to EMPTY_TEXT_COMMIT_LEN ids that
