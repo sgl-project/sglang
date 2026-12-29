@@ -991,17 +991,14 @@ def download_safetensors_index_file_from_hf(
             )
 
 
-def filter_safetensors_files_by_weight_name(
+def _select_used_safetensors_files(
     hf_weights_files: List[str],
-    is_unused_weight: Optional[Callable[[str], bool]],
+    is_unused_weight: Callable[[str], bool],
     *,
     hf_folder: Optional[str] = None,
     index_file: Optional[str] = None,
 ) -> List[str]:
-    """Keep shards containing at least one weight required by the model."""
-    if is_unused_weight is None:
-        return hf_weights_files
-
+    """Return shards containing at least one weight required by the model."""
     from sglang.srt.utils.runai_utils import (
         is_runai_obj_uri,
         read_safetensors_header,
@@ -1039,6 +1036,25 @@ def filter_safetensors_files_by_weight_name(
             with safetensors.safe_open(path, framework="pt") as weights:
                 if any(not is_unused_weight(name) for name in weights.keys()):
                     kept.append(path)
+    return kept
+
+
+def filter_safetensors_files_by_weight_name(
+    hf_weights_files: List[str],
+    is_unused_weight: Optional[Callable[[str], bool]],
+    *,
+    hf_folder: Optional[str] = None,
+    index_file: Optional[str] = None,
+) -> List[str]:
+    """Keep shards containing at least one weight required by the model."""
+    if is_unused_weight is None:
+        return hf_weights_files
+    kept = _select_used_safetensors_files(
+        hf_weights_files=hf_weights_files,
+        is_unused_weight=is_unused_weight,
+        hf_folder=hf_folder,
+        index_file=index_file,
+    )
     # Preserve the model's existing missing-weight validation on empty selection.
     return kept or hf_weights_files
 
@@ -2125,6 +2141,51 @@ def composed_weight_loader(
     return composed_loader
 
 
+def _resolve_runai_is_distributed(
+    is_distributed: bool,
+    load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+) -> bool:
+    # RunAI's distributed mode spans the whole world; a stage-local draft load
+    # must stream independently to avoid waiting for the other PP stages.
+    if not is_distributed or load_group is None:
+        return False
+    if (
+        load_group is not _DEFAULT_LOAD_GROUP
+        and torch.distributed.is_initialized()
+        and load_group.world_size != torch.distributed.get_world_size()
+    ):
+        return False
+    return True
+
+
+def _sync_runai_selected_files(
+    files: List[str],
+    kept: List[str],
+    *,
+    is_distributed: bool,
+    load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+) -> List[str]:
+    """Align selected shards across ranks whenever RunAI streams distributed."""
+    if (
+        _resolve_runai_is_distributed(is_distributed, load_group)
+        and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size() > 1
+    ):
+        from sglang.srt.distributed.parallel_state import model_parallel_is_initialized
+
+        if load_group is not _DEFAULT_LOAD_GROUP and load_group is not None:
+            gathered = load_group.all_gather_object(kept)
+        elif model_parallel_is_initialized():
+            gathered = get_parallel().world_group.all_gather_object(kept)
+        else:
+            gathered = [None] * torch.distributed.get_world_size()
+            torch.distributed.all_gather_object(gathered, kept)
+        needed = {path for rank_files in gathered for path in rank_files}
+        kept = [path for path in files if path in needed]
+    # Preserve the model's existing missing-weight validation on empty selection.
+    return kept or files
+
+
 def runai_safetensors_weights_iterator(
     hf_weights_files: List[str],
     is_distributed: bool = False,
@@ -2136,14 +2197,7 @@ def runai_safetensors_weights_iterator(
 
     from sglang.srt.distributed.parallel_state import model_parallel_is_initialized
 
-    # RunAI's distributed mode spans the whole world; a stage-local draft load
-    # must stream independently to avoid waiting for the other PP stages.
-    if load_group is None or (
-        load_group is not _DEFAULT_LOAD_GROUP
-        and torch.distributed.is_initialized()
-        and load_group.world_size != torch.distributed.get_world_size()
-    ):
-        is_distributed = False
+    is_distributed = _resolve_runai_is_distributed(is_distributed, load_group)
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )

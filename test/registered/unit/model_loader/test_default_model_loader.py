@@ -95,7 +95,7 @@ class TestDefaultCheckpointSelection(CustomTestCase):
         resolved = self.loader.resolve_model_weights(self.config, SimpleNamespace())
         self.assertEqual(set(resolved[0].weight_files), set(self.files))
 
-    def test_unadapted_deepseek_keeps_original_shards(self):
+    def test_deepseek_v2_main_skips_nextn_shard(self):
         from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
 
         model = DeepseekV2ForCausalLM.__new__(DeepseekV2ForCausalLM)
@@ -106,7 +106,7 @@ class TestDefaultCheckpointSelection(CustomTestCase):
                 {f"model.layers.{layer}.weight": torch.tensor([value])}, path
             )
         resolved = self.loader.resolve_model_weights(self.config, model)
-        self.assertEqual(set(resolved[0].weight_files), set(self.files))
+        self.assertEqual(resolved[0].weight_files, (self.files[0],))
 
     def test_prefixed_secondary_source_is_not_filtered_in_wrong_name_domain(self):
         source = DefaultModelLoader.Source.init_new(self.config, self.model)

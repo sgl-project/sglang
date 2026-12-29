@@ -137,6 +137,8 @@ from sglang.srt.model_loader.weight_utils import (
     CheckpointFilePrefetchHandle,
     _drop_file_cache_after_load,
     _prefetch_all_checkpoints,
+    _select_used_safetensors_files,
+    _sync_runai_selected_files,
     buffered_multi_thread_safetensors_weights_iterator,
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
@@ -4656,11 +4658,17 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                 else hf_folder
             )
             index_file = os.path.abspath(os.path.join(index_dir, index_file))
-        return filter_safetensors_files_by_weight_name(
+        kept = _select_used_safetensors_files(
             hf_weights_files=files,
             is_unused_weight=source.is_unused_weight,
             hf_folder=hf_folder,
             index_file=index_file,
+        )
+        return _sync_runai_selected_files(
+            files=files,
+            kept=kept,
+            is_distributed=bool(self._is_distributed),
+            load_group=self.load_config.load_group,
         )
 
     def _get_weights_iterator(

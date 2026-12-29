@@ -6,12 +6,14 @@ import tempfile
 import threading
 import types
 import unittest
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
 import safetensors.torch
 import torch
+import torch.distributed as dist
 
 import sglang.srt.model_loader.loader as loader_mod
 import sglang.srt.model_loader.utils as model_loader_utils
@@ -28,7 +30,7 @@ from sglang.srt.models.deepseek_v4 import (
 from sglang.srt.models.deepseek_v4_nextn import DeepseekV4ForCausalLMNextN
 from sglang.srt.utils import runai_utils
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -36,6 +38,89 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 class _FakeModel:
     def eval(self):
         return self
+
+
+def _distributed_shard_selection_worker(
+    rank: int, store_path: str, folder: str, files: list[str]
+) -> None:
+    backbone_path, tidar_path, unused_path = files
+    store = dist.FileStore(store_path, 2)
+    dist.init_process_group(
+        "gloo", store=store, rank=rank, world_size=2, timeout=timedelta(seconds=60)
+    )
+    try:
+        config = SimpleNamespace(
+            model_path=folder, revision=None, hf_config=SimpleNamespace()
+        )
+
+        # Rank 0 skips diffusion heads (non-last PP stage); rank 1 keeps them.
+        # Both ranks skip the unused shard.
+        model = SimpleNamespace(
+            is_unused_checkpoint_weight=lambda name: (
+                name.startswith("unused.")
+                or (rank == 0 and name.startswith("diffusion_"))
+            )
+        )
+        dist_loader = loader_mod.RunaiModelStreamerLoader(
+            LoadConfig(
+                load_format=LoadFormat.RUNAI_STREAMER,
+                model_loader_extra_config={"distributed": True},
+            )
+        )
+        source = dist_loader.Source.init_new(config, model)
+        assert dist_loader._select_safetensors_files(source, files, folder) == [
+            backbone_path,
+            tidar_path,
+        ]
+
+        # Even when one rank selects nothing, union runs before empty fallback.
+        rank1_only_model = SimpleNamespace(
+            is_unused_checkpoint_weight=lambda name: (
+                rank == 0 or not name.startswith("diffusion_")
+            )
+        )
+        rank1_only_source = dist_loader.Source.init_new(config, rank1_only_model)
+        assert dist_loader._select_safetensors_files(
+            rank1_only_source, files, folder
+        ) == [tidar_path]
+
+        # When every rank selects nothing, both keep the full file list.
+        empty_model = SimpleNamespace(is_unused_checkpoint_weight=lambda _: True)
+        empty_source = dist_loader.Source.init_new(config, empty_model)
+        assert dist_loader._select_safetensors_files(empty_source, files, folder) == (
+            files
+        )
+
+        # A stage-local load_group disables RunAI distributed streaming, so rank 1
+        # must select independently without waiting for rank 0.
+        if rank == 1:
+            stage_loader = loader_mod.RunaiModelStreamerLoader(
+                LoadConfig(
+                    load_format=LoadFormat.RUNAI_STREAMER,
+                    model_loader_extra_config={"distributed": True},
+                    load_group=SimpleNamespace(world_size=1),
+                )
+            )
+            assert stage_loader._select_safetensors_files(
+                rank1_only_source, files, folder
+            ) == [tidar_path]
+        dist.barrier()
+
+        # Non-distributed RunAI loads keep each rank's own selection.
+        local_loader = loader_mod.RunaiModelStreamerLoader(
+            LoadConfig(
+                load_format=LoadFormat.RUNAI_STREAMER,
+                model_loader_extra_config={"distributed": False},
+            )
+        )
+        expected_local = [backbone_path] if rank == 0 else [backbone_path, tidar_path]
+        assert (
+            local_loader._select_safetensors_files(source, files, folder)
+            == expected_local
+        )
+        assert unused_path not in expected_local
+    finally:
+        dist.destroy_process_group()
 
 
 class TestRunaiModelStreamerLoader(CustomTestCase):
@@ -518,6 +603,33 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
             self.assertEqual(
                 loader._select_safetensors_files(source, files, folder),
                 files,
+            )
+
+    def test_select_safetensors_files_unions_across_distributed_ranks(self):
+        """Distributed RunAI streaming broadcasts across the world group, so all
+        participating ranks must receive the identical union of selected shards,
+        while stage-local and non-distributed loads stay rank-local."""
+        with tempfile.TemporaryDirectory() as folder:
+            backbone_path = os.path.join(folder, "backbone.safetensors")
+            tidar_path = os.path.join(folder, "tidar.safetensors")
+            unused_path = os.path.join(folder, "unused.safetensors")
+            safetensors.torch.save_file(
+                {"model.layers.0.weight": torch.tensor([1.0])}, backbone_path
+            )
+            safetensors.torch.save_file(
+                {"diffusion_output_layer.weight": torch.tensor([2.0])}, tidar_path
+            )
+            safetensors.torch.save_file(
+                {"unused.weight": torch.tensor([3.0])}, unused_path
+            )
+            fork_ranks(
+                _distributed_shard_selection_worker,
+                args=(
+                    os.path.join(folder, "store"),
+                    folder,
+                    [backbone_path, tidar_path, unused_path],
+                ),
+                nprocs=2,
             )
 
 
