@@ -57,6 +57,7 @@ from sglang.srt.layers.hyperconnection import (
     GatedResidual,
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
+    prepare_hc_weights,
 )
 from sglang.srt.layers.joint_schema_head import JointSchemaHead, JointSchemaPooler
 from sglang.srt.layers.layer_boundary import (
@@ -3230,6 +3231,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for module in self.modules():
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
+        self.post_load_weights(loaded_params=loaded_params)
 
         if (
             isinstance(self.pooler, JointSchemaPooler)
@@ -3241,6 +3243,12 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             )
 
         return loaded_params
+
+    def post_load_weights(self, loaded_params: Optional[Set[str]] = None) -> None:
+        prepare_hc_weights(self, refresh_only=True, loaded_params=loaded_params)
+
+    def prepare_serving_weights(self) -> None:
+        prepare_hc_weights(self, refresh_only=False)
 
     def _validate_disk_weight_update_source(
         self, model_path: str, revision: Optional[str]
