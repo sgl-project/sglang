@@ -401,5 +401,161 @@ class TestMoeSortQuant(CustomTestCase):
             S._pending_fp4_input.reset(tok)
 
 
+@unittest.skipUnless(_gfx950(), "gfx950 (MI35x) only")
+class TestMoeSortingEp(CustomTestCase):
+    """EP (expert_mask) sort in one launch, plus the per-1x128 fp8 input quant it hands to aiter's 1-stage path
+    (GLM-5 DEP8: 256 experts, 32 on this rank, top-8, hidden 6144)."""
+
+    E, TOPK, DIM, LO = 256, 8, 6144, 64
+
+    @classmethod
+    def setUpClass(cls):
+        import aiter.fused_moe as fm
+
+        from sglang.kernels.ops.moe import moe_sorting_small as S
+
+        cls.S, cls.fm = S, fm
+        orig_sort, orig_get_quant = fm._moe_sorting_impl, fm.get_quant
+        if not S.apply_aiter_small_moe_sort_patch():
+            raise unittest.SkipTest("the pinned aiter keeps its own MoE sort")
+        if fm._moe_sorting_impl is orig_sort:  # patched by an earlier import
+            orig_sort = fm._moe_sorting_impl.__wrapped__
+            orig_get_quant = fm.get_quant.__wrapped__
+        cls.orig_sort = staticmethod(orig_sort)
+        cls.orig_get_quant = staticmethod(orig_get_quant)
+        cls.dev = torch.device("cuda", 0)
+        cls.mask = torch.zeros(cls.E, dtype=torch.int32, device=cls.dev)
+        cls.mask[cls.LO : cls.LO + 32] = 1
+
+    def _routing(self, m, seed):
+        g = torch.Generator(device="cpu").manual_seed(seed)
+        ids = torch.stack(
+            [torch.randperm(self.E, generator=g)[: self.TOPK] for _ in range(m)]
+        )
+        wts = torch.rand(m, self.TOPK, generator=g)
+        return ids.to(self.dev, torch.int32), wts.to(self.dev)
+
+    def _segments(self, ret, bm):
+        si, sw, se, nv = ret[:4]
+        n = int(nv[0])
+        e = se[: n // bm].repeat_interleave(bm)
+        # rows of one expert may come in any order: compare each expert's (id, weight) multiset
+        return (
+            nv.tolist(),
+            se[: n // bm].tolist(),
+            {
+                int(x): sorted(zip(si[:n][e == x].tolist(), sw[:n][e == x].tolist()))
+                for x in torch.unique(e)
+            },
+        )
+
+    def test_ep_sort_rechecks_a_reloaded_mask_at_the_same_address(self):
+        from sglang.kernels.ops.moe.ep_moe_sort_gfx950 import _local_count
+
+        mask = self.mask.clone()
+        self.assertEqual(_local_count(mask), 32)
+        reloaded = mask.detach()
+        reloaded.fill_(1)
+        self.assertEqual(_local_count(reloaded), self.E)
+
+    def test_ep_sort_matches_aiter(self):
+        for m in (1, 4, 33, 128, 256):
+            for bm in (16, 32):
+                ids, wts = self._routing(m, m + bm)
+                args = (
+                    ids,
+                    wts,
+                    self.E,
+                    self.DIM,
+                    torch.bfloat16,
+                    bm,
+                    self.mask,
+                    None,
+                    2,
+                    True,
+                )
+                ref = self.orig_sort(*args)
+                got = self.fm._moe_sorting_impl(*args)
+                self.assertEqual(
+                    self._segments(got, bm), self._segments(ref, bm), f"m={m} bm={bm}"
+                )
+                self.assertEqual(got[4].abs().max().item(), 0.0)
+
+    def test_ep_sort_drops_dp_pad_rows(self):
+        """dp-attention MAX_LEN padding: the sort drops pad rows' pairs itself, like aiter's sort on ids masked by
+        mask_dp_pad_moe_topk_ids (pad rows routed to an expert of another EP rank)."""
+        from sglang.kernels.ops.moe.ep_moe_sort_gfx950 import ep_moe_sort
+
+        for max_len, real in (
+            (4, (4, 0, 1, 0, 0, 0, 0, 2)),
+            (16, (16, 3, 0, 0, 7, 0, 0, 0)),
+        ):
+            m = 8 * max_len
+            ids, wts = self._routing(m, max_len)
+            counts = torch.tensor(real, dtype=torch.int32, device=self.dev)
+            pad = torch.tensor(
+                [r % max_len >= real[r // max_len] for r in range(m)], device=self.dev
+            )
+            masked = torch.where(
+                pad[:, None], torch.zeros_like(ids), ids
+            )  # expert 0: not local here
+            ref = self.orig_sort(
+                masked,
+                wts,
+                self.E,
+                self.DIM,
+                torch.bfloat16,
+                32,
+                self.mask,
+                None,
+                2,
+                True,
+            )
+            mp = ids.numel() + self.E * 32 - self.TOPK
+            got = (
+                torch.empty(mp, dtype=torch.int32, device=self.dev),
+                torch.empty(mp, device=self.dev),
+                torch.empty((mp + 31) // 32, dtype=torch.int32, device=self.dev),
+                torch.empty(2, dtype=torch.int32, device=self.dev),
+                torch.ones(m, self.DIM, dtype=torch.bfloat16, device=self.dev),
+            )
+            ep_moe_sort(ids, wts, self.mask, 32, *got, dp_pad=(counts, max_len))
+            self.assertEqual(
+                self._segments(got, 32), self._segments(ref, 32), f"max_len={max_len}"
+            )
+            self.assertEqual(got[4].abs().max().item(), 0.0)
+
+    def test_ep_sort_hands_fp8_quant_to_aiter(self):
+        from aiter import QuantType, dtypes
+
+        m = 128
+        ids, wts = self._routing(m, 7)
+        x = torch.randn(m, self.DIM, device=self.dev).bfloat16()
+        x[5] = 0
+        ref_q, ref_s = self.orig_get_quant(QuantType.per_1x128)(
+            x, scale=None, quant_dtype=dtypes.fp8, transpose_scale=True, num_rows=None
+        )
+        tok_in = self.S._pending_fp8_input.set(x)
+        tok_out = self.S._emitted_fp8_quant.set(None)
+        try:
+            self.fm._moe_sorting_impl(
+                ids, wts, self.E, self.DIM, torch.bfloat16, 32, self.mask, None, 2, True
+            )
+            self.assertIsNotNone(self.S._emitted_fp8_quant.get())
+            q, s = self.fm.get_quant(QuantType.per_1x128)(
+                x,
+                scale=None,
+                quant_dtype=dtypes.fp8,
+                transpose_scale=True,
+                num_rows=None,
+            )
+            self.assertIsNone(self.S._emitted_fp8_quant.get())  # consumed once
+        finally:
+            self.S._emitted_fp8_quant.reset(tok_out)
+            self.S._pending_fp8_input.reset(tok_in)
+        self.assertTrue(torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8)))
+        self.assertTrue(torch.equal(s.flatten(), ref_s.flatten()))
+
+
 if __name__ == "__main__":
     unittest.main()

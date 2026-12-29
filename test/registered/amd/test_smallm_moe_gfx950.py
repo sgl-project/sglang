@@ -277,7 +277,7 @@ class TestSmallMMoeGfx950I512(TestSmallMMoeGfx950):
 class TestSmallMMoeFp8Gfx950(CustomTestCase):
     """FP8 block-scale (e4m3fn, fp32 scale per 128x128 tile) at the TP4 / TP8 per-rank intermediates 256 / 128."""
 
-    E, DIM, TOPK, CAPS = 16, 4096, 10, {256: 20, 128: 48}
+    E, DIM, TOPK, CAPS, REL_TOL = 16, 4096, 10, {256: 20, 128: 48}, 2e-3
 
     @classmethod
     def setUpClass(cls):
@@ -303,7 +303,7 @@ class TestSmallMMoeFp8Gfx950(CustomTestCase):
             cls.w[inter] = q
 
     def _case(self, tok):
-        # distinct routed experts per token plus the fused shared expert (E-1) in slot 10 for every token
+        # distinct routed experts per token plus the fused shared expert (E-1) in the last slot for every token
         ids = torch.stack([torch.randperm(self.E - 1)[: self.TOPK] for _ in range(tok)])
         ids = torch.cat([ids, torch.full((tok, 1), self.E - 1)], 1)
         ids = ids.to(self.dev, torch.int32).contiguous()
@@ -330,7 +330,9 @@ class TestSmallMMoeFp8Gfx950(CustomTestCase):
                 ref = torch.einsum("tjdn,tjn,tj->td", d2[ids.long()], h.float(), wts)
                 ref = ref.bfloat16().float()
                 rel = ((out - ref).norm() / ref.norm()).item()
-                self.assertLess(rel, 2e-3, f"inter={inter} tok={tok}: rel_l2={rel:.3e}")
+                self.assertLess(
+                    rel, self.REL_TOL, f"inter={inter} tok={tok}: rel_l2={rel:.3e}"
+                )
             # above the cap, with per-channel or non-contiguous FP8 scales, or unshuffled weights: stay on aiter
             x, ids, _ = self._case(cap + 1)
             self.assertFalse(self._supported(x, ids, w13, s13, w2, s2))
@@ -341,6 +343,14 @@ class TestSmallMMoeFp8Gfx950(CustomTestCase):
             self.assertFalse(self._supported(x, ids, w13, s13, w2.clone(), s2))
             s13_strided = s13.mT.contiguous().mT
             self.assertFalse(self._supported(x, ids, w13, s13_strided, w2, s2))
+
+
+@unittest.skipUnless(_gfx950(), "gfx950 (MI35x) only")
+class TestSmallMMoeFp8Glm5Gfx950(TestSmallMMoeFp8Gfx950):
+    """GLM-5 (GlmLoop) at TP8: hidden 6144, top-8 + the fused shared expert, per-rank intermediate 256. Its kernels
+    round gate / up to bf16 before silu(g) * u (p1p + p2 GU), hence the looser tolerance."""
+
+    E, DIM, TOPK, CAPS, REL_TOL = 16, 6144, 8, {256: 14}, 5e-3
 
 
 if __name__ == "__main__":

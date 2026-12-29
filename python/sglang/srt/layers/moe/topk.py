@@ -273,6 +273,8 @@ if _is_cuda or _is_hip or _is_xpu:
     else:
         from sglang.kernels.ops.moe import topk_softmax
 _aiter_topk_gating = None
+if _is_gfx95:
+    from sglang.srt.layers.moe import topk_hip
 if _use_aiter:
     try:
         import aiter
@@ -2257,8 +2259,13 @@ def biased_grouped_topk_gpu(
     num_fused_shared_experts: int = 0,
     routed_scaling_factor: Optional[float] = None,
     apply_routed_scaling_factor_on_output: Optional[bool] = False,
+    num_shared_append: int = 0,
+    shared_append_weight: float = 1.0,
     dp_pad_rows: Optional[_DpPadRows] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``num_shared_append`` > 0 (aiter only, see topk_hip.shared_append_options) asks the
+    aiter router to also return the shared columns (ids N + s, weight
+    ``shared_append_weight``); a route that cannot returns routed columns only."""
     num_tokens = gating_output.shape[0]
     num_experts = gating_output.shape[1]
     experts_per_group = (
@@ -2449,8 +2456,25 @@ def biased_grouped_topk_gpu(
                     route_logits, route_bias, topk, renormalize, scaling
                 )
 
-        topk_weights = torch.empty((token, topk), dtype=torch.float32, device=device)
-        topk_ids = torch.empty((token, topk), dtype=torch.int32, device=device)
+        appended = None
+        if _is_gfx95 and num_shared_append > 0:
+            appended = topk_hip.shared_append_buffers(
+                token,
+                topk,
+                num_shared_append,
+                gating_output.shape[1],
+                shared_append_weight,
+                device,
+            )
+        if appended is not None:
+            # The routed columns of the persistent buffer; its shared columns
+            # already hold (N + s, weight), see shared_append_buffers.
+            topk_weights, topk_ids = appended[0][:, :topk], appended[1][:, :topk]
+        else:
+            topk_weights = torch.empty(
+                (token, topk), dtype=torch.float32, device=device
+            )
+            topk_ids = torch.empty((token, topk), dtype=torch.int32, device=device)
         aiter_biased_grouped_topk(
             route_logits,
             route_bias,
@@ -2461,6 +2485,8 @@ def biased_grouped_topk_gpu(
             renormalize,
             scaling,
         )
+        if appended is not None:
+            return appended
         return topk_weights, topk_ids
     elif _is_musa and (
         gating_output.shape[1] // num_expert_group <= 32
@@ -3404,6 +3430,18 @@ def select_experts(
                     and num_shared_topk_slots == 0
                 ),
             )
+            extra = (
+                topk_hip.shared_append_options(
+                    topk_config,
+                    num_token_non_padded,
+                    expert_location_dispatch_info,
+                    routing_overridden,
+                )
+                if _is_gfx95 and _use_aiter
+                else {}
+            )
+            if dp_pad_rows is not None:
+                extra["dp_pad_rows"] = dp_pad_rows
             topk_weights, topk_ids = biased_grouped_topk(
                 hidden_states=hidden_states,
                 gating_output=router_logits,
@@ -3415,7 +3453,7 @@ def select_experts(
                 num_fused_shared_experts=num_shared_topk_slots_for_gate,
                 routed_scaling_factor=routed_scaling_factor,
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
-                **({"dp_pad_rows": dp_pad_rows} if dp_pad_rows is not None else {}),
+                **extra,
             )
             padded_rows_masked = route_quant_handoff.take_padded_rows_masked()
     elif torch_native and custom_routing_function is None:

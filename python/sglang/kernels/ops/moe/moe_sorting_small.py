@@ -769,8 +769,14 @@ _pending_fp4_input: ContextVar[torch.Tensor | None] = ContextVar(
 _emitted_fp4_quant: ContextVar[tuple | None] = ContextVar(
     "aiter_emitted_fp4_quant", default=None
 )
-
-
+# EP block-FP8: activations aiter will quantize per 1x128 (transposed scale) for its 1-stage kernel, and that quant
+# once the one-launch EP sort emitted it: (input, a1, a1_scale)
+_pending_fp8_input: ContextVar[torch.Tensor | None] = ContextVar(
+    "aiter_pending_fp8_input", default=None
+)
+_emitted_fp8_quant: ContextVar[tuple | None] = ContextVar(
+    "aiter_emitted_fp8_quant", default=None
+)
 # aiter's leading parameters of _moe_sorting_impl and the stage1 quant-sort ops, which the
 # wrappers bind by position
 _SORT_PARAMS = (
@@ -803,6 +809,11 @@ def apply_aiter_small_moe_sort_patch() -> bool:
     if not is_gfx95_supported():
         return False
 
+    from sglang.kernels.ops.moe.ep_moe_sort_gfx950 import (
+        ep_moe_sort,
+        ep_moe_sort_supported,
+    )
+
     try:
         import aiter.fused_moe as fm
         from aiter import dtypes
@@ -810,6 +821,7 @@ def apply_aiter_small_moe_sort_patch() -> bool:
         orig_fused_moe = fm.fused_moe
         orig_sorting_impl = fm._moe_sorting_impl
         orig_mx_quant = fm.fused_dynamic_mxfp8_quant_moe_sort
+        orig_get_quant = fm.get_quant
     except (ImportError, AttributeError) as exc:
         logger.info("aiter small-batch MoE sorting patch not applied: %s", exc)
         return False
@@ -917,6 +929,20 @@ def apply_aiter_small_moe_sort_patch() -> bool:
             and hidden_states.is_contiguous()
             and hidden_states.shape[0] >= fp4_act_min_tokens
         )
+        # EP block-FP8 decode: aiter's 1-stage path (> 32 tokens by default) quantizes the input per 1x128
+        emit_fp8 = (
+            quant_type in (fm.QuantType.per_128x128, fm.QuantType.per_1x128)
+            and w1.dtype == dtypes.fp8
+            and kwargs.get("expert_mask") is not None
+            and kwargs.get("a1_scale") is None
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.dim() == 2
+            and hidden_states.is_contiguous()
+            and hidden_states.shape[1] % 128 == 0
+            and hidden_states.shape[0] > 32
+        )
+        fp8_input_token = _pending_fp8_input.set(hidden_states if emit_fp8 else None)
+        fp8_emitted_token = _emitted_fp8_quant.set(None)
         input_token = _pending_quant_input.set(hidden_states if emit else None)
         fp4_token = _pending_quant_fp4.set(sort_fp4)
         emitted_token = _emitted_quant.set(None)
@@ -927,6 +953,8 @@ def apply_aiter_small_moe_sort_patch() -> bool:
                 hidden_states, w1, w2, topk_weight, topk_ids, *args, **kwargs
             )
         finally:
+            _emitted_fp8_quant.reset(fp8_emitted_token)
+            _pending_fp8_input.reset(fp8_input_token)
             _emitted_fp4_quant.reset(fp4_emitted_token)
             _pending_fp4_input.reset(fp4_input_token)
             _emitted_quant.reset(emitted_token)
@@ -986,6 +1014,13 @@ def apply_aiter_small_moe_sort_patch() -> bool:
         )
         zero_moe_buf = accumulate and addend is None
         unmasked_sort = plain_sort and expert_mask is None and num_local_tokens is None
+        ep_sort = (
+            small_sort
+            and expert_mask is not None
+            and num_local_tokens is None
+            and zero_moe_buf
+            and ep_moe_sort_supported(topk_ids, topk_weights, expert_mask, block_size)
+        )
         if small_sort and _small_sort_supported(
             topk_ids,
             int(block_size),
@@ -1046,6 +1081,52 @@ def apply_aiter_small_moe_sort_patch() -> bool:
                 )
             elif quant_ret is not None:
                 _emitted_quant.set(quant_ret)
+            return (
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+                moe_buf if addend is None else addend,
+            )
+        if ep_sort:
+            device = topk_ids.device
+            M, topk = topk_ids.shape
+            max_num_tokens_padded = int(
+                topk_ids.numel() + num_experts * block_size - topk
+            )
+            max_num_m_blocks = int(
+                (max_num_tokens_padded + block_size - 1) // block_size
+            )
+            sorted_ids = torch.empty(
+                max_num_tokens_padded, dtype=dtypes.i32, device=device
+            )
+            sorted_weights = torch.empty(
+                max_num_tokens_padded, dtype=dtypes.fp32, device=device
+            )
+            sorted_expert_ids = torch.empty(
+                max_num_m_blocks, dtype=dtypes.i32, device=device
+            )
+            num_valid_ids = torch.empty(2, dtype=dtypes.i32, device=device)
+            moe_buf = (
+                output
+                if output is not None
+                else torch.empty((M, model_dim), dtype=moebuf_dtype, device=device)
+            )
+            fp8_input = _pending_fp8_input.get()
+            quant = ep_moe_sort(
+                topk_ids,
+                topk_weights,
+                expert_mask,
+                int(block_size),
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+                moe_buf,
+                x=fp8_input,
+            )
+            if quant is not None:
+                _emitted_fp8_quant.set((fp8_input, *quant))
             return (
                 sorted_ids,
                 sorted_weights,
@@ -1129,6 +1210,31 @@ def apply_aiter_small_moe_sort_patch() -> bool:
             return pre
         return orig_mx_quant(input, sorted_ids, *args, **kwargs)
 
+    @functools.wraps(orig_get_quant)
+    def get_quant_wrapper(quant_type):
+        quant_func = orig_get_quant(quant_type)
+        if quant_type != fm.QuantType.per_1x128:
+            return quant_func
+
+        def per_1x128_quant(x, *args, **kwargs):
+            pre = _emitted_fp8_quant.get()
+            if (
+                pre is not None
+                and pre[0] is x
+                and not args
+                and kwargs.get("transpose_scale")
+                and kwargs.get("scale") is None
+                and kwargs.get("num_rows") is None
+                and kwargs.get("quant_dtype") == dtypes.fp8
+                and set(kwargs)
+                <= {"transpose_scale", "scale", "num_rows", "quant_dtype"}
+            ):
+                _emitted_fp8_quant.set(None)
+                return pre[1], pre[2]
+            return quant_func(x, *args, **kwargs)
+
+        return per_1x128_quant
+
     # Patch the sort FIRST and confirm it reached a live binding. Only then
     # rewrite the remaining entry points, so a failed sort patch never leaves
     # fused_moe/quant half-rewritten while reporting "not applied".
@@ -1153,6 +1259,7 @@ def apply_aiter_small_moe_sort_patch() -> bool:
         return False
 
     fm.fused_moe = fused_moe_wrapper
+    fm.get_quant = get_quant_wrapper
     fm.fused_dynamic_mxfp8_quant_moe_sort = mx_quant_wrapper
     if orig_fp4_quant is not None:
 

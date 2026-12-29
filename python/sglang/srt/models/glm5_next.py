@@ -215,6 +215,14 @@ if _use_aiter_gfx95:
 
 logger = logging.getLogger(__name__)
 
+# Expert geometries validated for HIP shared-expert fusion (the shared expert as
+# AITER fused-MoE slot E): (model_type, hidden_size, moe_intermediate_size,
+# n_routed_experts, num_experts_per_tok) -> the SiLU G1U1 clamp (swiglu_limit).
+_HIP_SHARED_FUSION_GEOMETRIES = {
+    ("glm5_next_text", 4096, 2048, 288, 8): 10.0,  # GLM-5.3-Flash
+    ("glm_loop_text", 6144, 2048, 256, 8): None,  # GLM LoopLM
+}
+
 # Matches deepseek_v4_mhc.MHC_POST_MULT_VALUE; the fused and unfused boundaries
 # must agree on it.
 _MHC_POST_MULT_VALUE = 2.0
@@ -2279,24 +2287,30 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 or parallel.moe_tp_size != parallel.tp_size
             ):
                 return "HIP shared experts fusion is validated only for TP4 and TP8."
-            if (
-                getattr(text_config, "model_type", None) != "glm5_next_text"
-                or getattr(text_config, "hidden_size", None) != 4096
-                or getattr(text_config, "moe_intermediate_size", None) != 2048
-                or getattr(text_config, "n_routed_experts", None) != 288
-                or getattr(text_config, "num_experts_per_tok", None) != 8
-            ):
+            geometry = tuple(
+                getattr(text_config, key, None)
+                for key in (
+                    "model_type",
+                    "hidden_size",
+                    "moe_intermediate_size",
+                    "n_routed_experts",
+                    "num_experts_per_tok",
+                )
+            )
+            if geometry not in _HIP_SHARED_FUSION_GEOMETRIES:
                 return (
                     "HIP shared experts fusion is validated only for the "
-                    "GLM-5.3-Flash E=288/topk=8 expert geometry."
+                    "GLM-5.3-Flash (E=288/topk=8) and GLM LoopLM (E=256/topk=8) "
+                    "expert geometries."
                 )
             if (
                 getattr(text_config, "hidden_act", None) != "silu"
-                or getattr(text_config, "swiglu_limit", None) != 10.0
+                or getattr(text_config, "swiglu_limit", None)
+                != _HIP_SHARED_FUSION_GEOMETRIES[geometry]
             ):
                 return (
                     "HIP shared experts fusion requires the validated "
-                    "clamped SiLU G1U1 activation."
+                    "SiLU G1U1 activation of the expert geometry."
                 )
             if quant_config is not None and quant_config.get_name() == "quark":
                 return cls._quark_mxfp4_shared_fusion_disable_reason(
