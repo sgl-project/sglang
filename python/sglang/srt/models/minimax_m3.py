@@ -159,8 +159,16 @@ else:
 
 # Import-time CUDA kernels would block processor imports on CPU CI.
 if _is_cuda:
+    from sglang.kernels.ops.attention.minimax_qknorm_rope import (
+        minimax_qknorm_rope,
+        minimax_qknorm_rope_grouped,
+        minimax_qknorm_rope_grouped_fp8,
+    )
     from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
 else:
+    minimax_qknorm_rope = minimax_qknorm_rope_grouped = (
+        minimax_qknorm_rope_grouped_fp8
+    ) = None
     tiny_gemm_bf16 = None
 
 _FP8_KV_DTYPES = (
@@ -1245,6 +1253,8 @@ class MiniMaxM3Attention(nn.Module):
             and self.head_dim == 128
             and self.rotary_dim == _M3_FUSED_QKNORM_ROPE_ROTARY_DIM
             and getattr(self.rotary_emb, "is_neox_style", False)
+            and self.rotary_emb.cos_sin_cache.dtype == torch.float32
+            and self.q_norm.weight.dtype == torch.bfloat16
         )
 
         self._fuse_qkv_index_enabled = self.is_sparse_attention_layer and (
@@ -1259,7 +1269,6 @@ class MiniMaxM3Attention(nn.Module):
             self.is_sparse_attention_layer
             and self._use_fused_qknorm_rope
             and self.idx_head_dim == 128
-            and self.rotary_emb.cos_sin_cache.dtype == torch.float32
         )
         # only the Blackwell NVFP4 backend consumes FP8 Q; gate on the predicate that selects it
         self._fp8_q_epilogue_ok = (
@@ -1826,10 +1835,6 @@ class MiniMaxM3Attention(nn.Module):
             if self._combined_qknorm_ok:
                 groups = self._qknorm_groups()
                 if self._fp8_q_epilogue_ok:
-                    from sglang.kernels.ops.attention.minimax_qknorm_rope import (
-                        minimax_qknorm_rope_grouped_fp8,
-                    )
-
                     num_tokens = fused_out.shape[0]
                     fp8_q = fused_out.new_empty(
                         (num_tokens, self.num_heads, self.head_dim),
@@ -1851,10 +1856,6 @@ class MiniMaxM3Attention(nn.Module):
                         group_b=_QKNORM_GROUP_INDEX_Q,
                     )
                 else:
-                    from sglang.kernels.ops.attention.minimax_qknorm_rope import (
-                        minimax_qknorm_rope_grouped,
-                    )
-
                     minimax_qknorm_rope_grouped(
                         fused_out,
                         groups,
@@ -1876,10 +1877,6 @@ class MiniMaxM3Attention(nn.Module):
             qkv, _ = self.qkv_proj(hidden_states)
 
         if self._use_fused_qknorm_rope:
-            from sglang.kernels.ops.attention.minimax_qknorm_rope import (
-                minimax_qknorm_rope,
-            )
-
             minimax_qknorm_rope(
                 qkv,
                 self.q_norm.weight,
@@ -1904,16 +1901,7 @@ class MiniMaxM3Attention(nn.Module):
                 idx_qkv, _ = self.index_qkv_proj(hidden_states)
 
             if main_qk_already_normed:
-                use_fused_index_norm_rope = (
-                    self._use_fused_qknorm_rope
-                    and self.idx_head_dim == 128
-                    and self.index_rotary_emb.cos_sin_cache.dtype == torch.float32
-                )
-                if use_fused_index_norm_rope:
-                    from sglang.kernels.ops.attention.minimax_qknorm_rope import (
-                        minimax_qknorm_rope,
-                    )
-
+                if self._combined_qknorm_ok:
                     minimax_qknorm_rope(
                         idx_qkv,
                         self.index_q_norm.weight,

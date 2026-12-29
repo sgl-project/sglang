@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -808,45 +810,29 @@ void minimax_decode_topk(
     tvm::ffi::TensorView score,     // [H, B, S] fp32
     tvm::ffi::TensorView seq_lens,  // [B] int32/int64
     tvm::ffi::TensorView topk_idx,  // [H, B, T] int32
-    int64_t block_size,
-    int64_t topk) {
+    int32_t block_size,
+    int32_t topk) {
   using namespace host;
+
+  CHECK_HOST(block_size > 0) << block_size;
+  CHECK_HOST(topk >= 1 && topk <= static_cast<int32_t>(TopKTrait::kMaxTopK)) << topk;
 
   SymbolicSize H = {"num_heads"};
   SymbolicSize B = {"batch"};
   SymbolicSize S = {"max_seqblock"};
-  SymbolicSize T = {"topk"};
   SymbolicDevice device_;
   device_.set_options<kDLGPU>();
 
   TensorMatcher({H, B, S}).with_dtype<fp32_t>().with_device(device_).verify(score);
   TensorMatcher({B}).with_dtype<SeqLenT>().with_device(device_).verify(seq_lens);
-  TensorMatcher({H, B, T}).with_dtype<int32_t>().with_device(device_).verify(topk_idx);
+  TensorMatcher({H, B, topk}).with_dtype<int32_t>().with_device(device_).verify(topk_idx);
 
-  const int num_heads = static_cast<int>(H.unwrap());
-  const int batch = static_cast<int>(B.unwrap());
-  const int max_seqblock = static_cast<int>(S.unwrap());
-  const int topk_i = static_cast<int>(T.unwrap());
-  const DLDevice device = device_.unwrap();
+  CHECK_HOST(S.unwrap() <= TopKTrait::kMaxNumBlocks) << S.unwrap();
 
-  RuntimeCheck(
-      static_cast<int64_t>(topk_i) == topk,
-      "minimax_decode_topk: topk arg (",
-      topk,
-      ") must match topk_idx last dim (",
-      topk_i,
-      ")");
-  RuntimeCheck(block_size > 0, "block_size must be > 0, got ", block_size);
-  RuntimeCheck(
-      topk >= 1 && topk <= static_cast<int64_t>(TopKTrait::kMaxTopK),
-      "topk must be in [1, kMaxTopK] (ascending-sort smem buffer)");
-  RuntimeCheck(
-      max_seqblock <= static_cast<int>(TopKTrait::kMaxNumBlocks),
-      "max_seqblock (",
-      max_seqblock,
-      ") exceeds kMaxNumBlocks (",
-      TopKTrait::kMaxNumBlocks,
-      ")");
+  const auto num_heads = static_cast<int>(H.unwrap());
+  const auto batch = static_cast<int>(B.unwrap());
+  const auto max_seqblock = static_cast<int>(S.unwrap());
+  const auto device = device_.unwrap();
   if (batch == 0 || num_heads == 0) return;
 
   const dim3 grid(static_cast<unsigned>(batch), static_cast<unsigned>(num_heads));
@@ -866,8 +852,8 @@ void minimax_decode_topk(
             batch,
             num_heads,
             max_seqblock,
-            static_cast<int>(block_size),
-            topk_i);
+            block_size,
+            topk);
     return;
   }
 #endif
@@ -881,8 +867,8 @@ void minimax_decode_topk(
             batch,
             num_heads,
             max_seqblock,
-            static_cast<int>(block_size),
-            topk_i);
+            block_size,
+            topk);
   };
 #ifdef USE_ROCM
   launch(minimax_decode_topk_block_kernel<SeqLenT, kUsePDL, TopKTrait, TopKTrait::kMaxNumBlocks, kEarlyRelease>);
@@ -924,9 +910,9 @@ void minimax_decode_topk_page_table(
     tvm::ffi::TensorView slot_ids,      // [B] int64 (req_pool_indices)
     tvm::ffi::TensorView page_table,    // [B*H, max_sparse_pages] int32 (out)
     tvm::ffi::TensorView seq_lens_out,  // [B*H] int32 (effective KV length, out)
-    int64_t block_size,
-    int64_t topk,
-    int64_t page_size) {
+    int32_t block_size,
+    int32_t topk,
+    int32_t page_size) {
   using namespace host;
 
   SymbolicSize H = {"num_heads"};
@@ -941,40 +927,29 @@ void minimax_decode_topk_page_table(
 
   TensorMatcher({H, B, S}).with_dtype<fp32_t>().with_device(device_).verify(score);
   TensorMatcher({B}).with_dtype<SeqLenT>().with_device(device_).verify(seq_lens);
-  TensorMatcher({R, KV}).with_dtype<int32_t>().with_device(device_).verify(req_to_token);
+  TensorMatcher({R, KV}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device_).verify(req_to_token);
   TensorMatcher({B}).with_dtype<int64_t>().with_device(device_).verify(slot_ids);
   TensorMatcher({BH, P}).with_dtype<int32_t>().with_device(device_).verify(page_table);
   TensorMatcher({BH}).with_dtype<int32_t>().with_device(device_).verify(seq_lens_out);
 
-  const int num_heads = static_cast<int>(H.unwrap());
-  const int batch = static_cast<int>(B.unwrap());
-  const int max_seqblock = static_cast<int>(S.unwrap());
-  const int max_kv_len = static_cast<int>(KV.unwrap());
-  const int max_sparse_pages = static_cast<int>(P.unwrap());
-  const int r2t_stride = static_cast<int>(req_to_token.stride(0));
-  const DLDevice device = device_.unwrap();
+  CHECK_HOST(BH.unwrap() == B.unwrap() * H.unwrap()) << BH.unwrap() << ' ' << B.unwrap() << ' ' << H.unwrap();
+  CHECK_HOST(block_size > 0 && page_size > 0 && block_size % page_size == 0) << block_size << ' ' << page_size;
+  CHECK_HOST(topk >= 1 && topk <= static_cast<int32_t>(TopKTrait::kMaxTopK)) << topk;
+  CHECK_HOST(S.unwrap() <= TopKTrait::kMaxNumBlocks) << S.unwrap();
+  const auto required_sparse_pages = static_cast<int64_t>(topk) * (block_size / page_size);
+  CHECK_HOST(P.unwrap() >= required_sparse_pages) << P.unwrap() << ' ' << required_sparse_pages;
 
-  RuntimeCheck(
-      BH.unwrap() == static_cast<int64_t>(batch) * num_heads,
-      "page_table rows (",
-      BH.unwrap(),
-      ") must equal batch*num_heads (",
-      static_cast<int64_t>(batch) * num_heads,
-      ")");
-  RuntimeCheck(
-      block_size > 0 && page_size > 0 && block_size % page_size == 0,
-      "block_size must be a positive multiple of page_size");
-  RuntimeCheck(
-      topk >= 1 && topk <= static_cast<int64_t>(TopKTrait::kMaxTopK),
-      "topk must be in [1, kMaxTopK] for page-table mode");
-  RuntimeCheck(
-      max_seqblock <= static_cast<int>(TopKTrait::kMaxNumBlocks),
-      "max_seqblock (",
-      max_seqblock,
-      ") exceeds kMaxNumBlocks (",
-      TopKTrait::kMaxNumBlocks,
-      ")");
+  const auto num_heads = static_cast<int>(H.unwrap());
+  const auto batch = static_cast<int>(B.unwrap());
   if (batch == 0 || num_heads == 0) return;
+
+  CHECK_HOST(R.unwrap() > 0 && KV.unwrap() > 0) << R.unwrap() << ' ' << KV.unwrap();
+
+  const auto max_seqblock = static_cast<int>(S.unwrap());
+  const auto max_kv_len = static_cast<int>(KV.unwrap());
+  const auto max_sparse_pages = static_cast<int>(P.unwrap());
+  const auto r2t_stride = static_cast<int>(req_to_token.stride(0));
+  const auto device = device_.unwrap();
 
   const dim3 grid(static_cast<unsigned>(batch), static_cast<unsigned>(num_heads));
 #ifdef USE_ROCM
@@ -991,9 +966,9 @@ void minimax_decode_topk_page_table(
             batch,
             num_heads,
             max_seqblock,
-            static_cast<int>(block_size),
-            static_cast<int>(topk),
-            static_cast<int>(page_size),
+            block_size,
+            topk,
+            page_size,
             r2t_stride,
             max_kv_len,
             max_sparse_pages);
@@ -1013,9 +988,9 @@ void minimax_decode_topk_page_table(
             batch,
             num_heads,
             max_seqblock,
-            static_cast<int>(block_size),
-            static_cast<int>(topk),
-            static_cast<int>(page_size),
+            block_size,
+            topk,
+            page_size,
             r2t_stride,
             max_kv_len,
             max_sparse_pages);
