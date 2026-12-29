@@ -125,7 +125,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         none, dflash = SpeculativeAlgorithm.NONE, SpeculativeAlgorithm.DFLASH
         peer = "127.0.0.1"
         top_p_only = {"top_p": 0.7}
-        zero_output = {"max_new_tokens": 0, "top_k": 1}
+        zero_output = {"max_new_tokens": 0}
         for mode, host, spec, params, error in (
             (null, None, none, {"top_k": 64, "min_p": 0.2}, None),
             (null, None, none, {"top_k": 65, "top_p": 0.7}, "1 <= top_k <= 64"),
@@ -152,7 +152,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                     self.assertIn(error, message)
 
     def test_capture_limits_skip_requests_that_do_not_need_them(self):
-        """The support bound is for masks; the PD limit is for captures."""
+        """The support bound is for masks; the PD metadata switch is for captures."""
         enter_scope(self, published_topology())
         null, decode = DisaggregationMode.NULL, DisaggregationMode.DECODE
         none, dspark = SpeculativeAlgorithm.NONE, SpeculativeAlgorithm.DSPARK

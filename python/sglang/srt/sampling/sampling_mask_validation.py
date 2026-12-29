@@ -29,7 +29,7 @@ def validate_sampling_mask_request(
     """Return an error when this server cannot serve the request's sampling flags.
 
     The sampler, not this check, enforces each row's exact size."""
-    if req.captures_sampling and disaggregation_mode == DisaggregationMode.DECODE:
+    if disaggregation_mode == DisaggregationMode.DECODE:
         if (
             transfer_backend == TransferBackend.FAKE
             or req.bootstrap_host == FAKE_BOOTSTRAP_HOST
