@@ -8,6 +8,7 @@ use dynamo_multimodal::audio::decode::{
 };
 use dynamo_multimodal::image::decode::{DecodeLimits, decode_rgb_exif_transposed};
 use dynamo_multimodal::image::resize::Resample;
+use dynamo_multimodal::models::nemotron_vl::NemotronVlSpec;
 use dynamo_multimodal::processor::{
     DecodedMedia, Geometry, MmFamilyProcessor, Modality, NamedTensors, PositionOutput, Tensor,
     TensorData, TextEncoder,
@@ -36,8 +37,8 @@ pub struct MmProcessor {
     limits: DecodeLimits,
     /// One SGLang item per feature run, as Python's Llama 4 items.
     split_runs: bool,
-    /// One SGLang item for all of a request's videos, as Python's Nemotron item.
-    merge_videos: bool,
+    /// Set for Nemotron, which holds a request's videos in one SGLang item.
+    nemotron: Option<NemotronVlSpec>,
     /// `apply_exif_orientation`: decode as `exif_transpose(...).convert("RGB")`, where
     /// GLM, Inkling and Llama 4 decode as their own processors do.
     exif_transpose: bool,
@@ -96,7 +97,10 @@ impl MmProcessor {
         };
         Ok(Self {
             split_runs: matches!(spec, ProcessorSpec::Llama4(_)),
-            merge_videos: matches!(spec, ProcessorSpec::NemotronVl(_)),
+            nemotron: match &spec {
+                ProcessorSpec::NemotronVl(spec) => Some(spec.clone()),
+                _ => None,
+            },
             exif_transpose: !matches!(
                 spec,
                 ProcessorSpec::Glm5NextImage(_)
@@ -125,6 +129,20 @@ impl MmProcessor {
         videos: usize,
         text: &dyn TextEncoder,
     ) -> Result<Option<Vec<i32>>, ProcessorError> {
+        // The family keeps a spare `<video>` as text, where `load_mm_data` refuses it.
+        if let Some(video) = self.nemotron.as_ref().and_then(|spec| spec.video.as_ref())
+            && videos > 0
+        {
+            let prompt = text.decode(input_ids).map_err(mm_error)?;
+            let placeholders = prompt.matches(&video.placeholder).count();
+            if placeholders > videos {
+                return Err(format!(
+                    "Prompt has {placeholders} video placeholders but {videos} video inputs \
+                     were provided"
+                )
+                .into());
+            }
+        }
         (self.family)
             .rewrite_prompt(input_ids, &vec![Modality::Video; videos], text)
             .map_err(mm_error)
@@ -248,7 +266,7 @@ impl MmProcessor {
             if let Some((name, _)) = aux.iter_mut().find(|(name, _)| name == "grid_thws") {
                 *name = "image_grid_thw".into();
             }
-            if self.merge_videos
+            if self.nemotron.is_some()
                 && let Some(Geometry::FrameGroups { tokens, .. }) = &item.geometry
             {
                 let count = |n: usize| Tensor {
@@ -272,7 +290,7 @@ impl MmProcessor {
         if self.split_runs {
             items = items.into_iter().flat_map(split_runs).collect();
         }
-        if self.merge_videos && modalities[0] == Modality::Video {
+        if self.nemotron.is_some() && modalities[0] == Modality::Video {
             items = merge_videos(items).into_iter().collect();
         }
         Ok(MmOutput {
@@ -384,7 +402,6 @@ impl MmProcessor {
     }
 }
 
-/// The frames at `indices`, each resized to `presize` when set.
 fn decode_frames(
     source: Video,
     bytes: &[u8],

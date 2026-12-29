@@ -23,7 +23,7 @@ use sglang_processor::dynamo_multimodal::video_decode::{
 };
 use sglang_processor::dynamo_multimodal::{MmError, content_hash_bytes};
 use sglang_processor::{
-    MmDecoded, MmOutput, MmProcessor, MmVideo, NemotronValues, SourceFrames, VideoHints,
+    MmDecoded, MmOutput, MmProcessor, MmVideo, NemotronValues, NoText, SourceFrames, VideoHints,
     VideoPolicy, VideoSampling, frame_indices, spec_from_model_dir,
 };
 use sha2::{Digest, Sha256};
@@ -390,58 +390,36 @@ impl TextEncoder for Texts {
     }
 }
 
-fn glm(patch: Value) -> MmProcessor {
-    let dir = fixtures().join("glm-5.3-flash");
-    let (spec, video) = spec_from_model_dir(&dir, Resampler::AtenU8, None).unwrap();
-    let spec = spec.merge_patch(patch.as_object().unwrap()).unwrap();
-    MmProcessor::from_spec(spec, video).unwrap()
-}
-
-/// A request's videos share one token budget, so the family takes them in one
-/// call: under a 32-token budget Python gives these grids, and per-video calls do not.
+/// Values from Python's GLM processor: a request's videos share one token budget, so the
+/// family takes them in one call, and a request's `fps` lowers the processor's 2 fps.
 #[test]
-fn glm_videos_share_the_request_budget() {
-    let processor = glm(json!({"video": {"max_image_tokens": 32}}));
-    let clips = fixture_bytes(
-        "videos",
-        &json!(["vp9_64x48_300f.webm", "vp9_64x48_30f.webm"]),
-    );
-    let videos: Vec<MmVideo> = (clips.iter())
-        .map(|bytes| MmVideo {
-            bytes,
-            hints: VideoHints::default(),
-        })
-        .collect();
-    let ids = [
-        154822, 154824, 154827, 154832, 154855, 154833, 154832, 154855, 154833, 74198, 13,
-    ];
-    let output = (processor.process_media(&ids, &[], &videos, &[], &Texts)).unwrap();
+fn glm_videos_match_python() {
+    let dir = fixtures().join("glm-5.3-flash");
+    let run = |patch: Value, clips: Value, fps| {
+        let (spec, video) = spec_from_model_dir(&dir, Resampler::AtenU8, None).unwrap();
+        let spec = spec.merge_patch(patch.as_object().unwrap()).unwrap();
+        let hints = VideoHints {
+            fps,
+            ..Default::default()
+        };
+        let clips = fixture_bytes("videos", &clips);
+        let videos: Vec<MmVideo> = (clips.iter())
+            .map(|bytes| MmVideo { bytes, hints })
+            .collect();
+        let ids = [154832, 154855, 154833].repeat(clips.len());
+        let processor = MmProcessor::from_spec(spec, video).unwrap();
+        case_summary(&(processor.process_media(&ids, &[], &videos, &[], &Texts)).unwrap())
+    };
+    let budget = json!({"video": {"max_image_tokens": 32}});
+    let clips = json!(["vp9_64x48_300f.webm", "vp9_64x48_30f.webm"]);
     assert_eq!(
-        case_summary(&output)["grids"],
+        run(budget, clips, None)["grids"],
         json!([[10, 2, 2], [1, 4, 6]])
     );
-}
-
-/// A request's `fps` lowers the processor's 2 fps, as Python's GLM path does; the hash is
-/// of Python's features.
-#[test]
-fn glm_video_takes_an_fps_hint() {
-    let processor = glm(json!({}));
-    let clip = fixture_bytes("videos", &json!(["vp9_64x48_300f.webm"])).remove(0);
-    let ids = [154822, 154824, 154827, 154832, 154855, 154833, 74198, 13];
-    let hints = VideoHints {
-        fps: Some(1.0),
-        ..Default::default()
-    };
-    let videos = [MmVideo {
-        bytes: &clip,
-        hints,
-    }];
-    let output = (processor.process_media(&ids, &[], &videos, &[], &Texts)).unwrap();
-    let summary = case_summary(&output);
-    assert_eq!(summary["grids"], json!([[5, 4, 6]]));
+    let slow = run(json!({}), json!(["vp9_64x48_300f.webm"]), Some(1.0));
+    assert_eq!(slow["grids"], json!([[5, 4, 6]]));
     assert_eq!(
-        summary["feature_sha256"],
+        slow["feature_sha256"],
         json!(["546b0e288bfc3838e9e18acc3a53d03f9bd76ce4d906b8cbbfffd7eed6b815d2"])
     );
 }
@@ -566,11 +544,13 @@ fn nemotron_rewrites_one_video_placeholder_per_video() {
     let (spec, video) = nemotron(0);
     let processor = MmProcessor::from_spec(spec, video).unwrap();
     let words = Words(&["<s>", "hi", "<video>", "there"]);
-    let rewrite = |videos| (processor.rewrite_prompt(&[0, 1, 2, 3, 2], videos, &words)).unwrap();
-    assert_eq!(rewrite(2), Some(vec![0, 1, 18, 3, 18]));
-    // A `<video>` past the request's videos stays text, as in Python.
-    assert_eq!(rewrite(1), Some(vec![0, 1, 18, 3, 2]));
-    assert_eq!(rewrite(0), None);
+    let rewrite = |videos| processor.rewrite_prompt(&[0, 1, 2, 3, 2], videos, &words);
+    assert_eq!(rewrite(2).unwrap(), Some(vec![0, 1, 18, 3, 18]));
+    assert_eq!(
+        rewrite(1).unwrap_err().to_string(),
+        "Prompt has 2 video placeholders but 1 video inputs were provided"
+    );
+    assert_eq!(rewrite(0).unwrap(), None);
 }
 
 /// The server's values replace the checkpoint's 1024-patch frame target, and a value the
@@ -633,17 +613,16 @@ fn python_only_inputs_are_client_errors() {
     let dir = fixtures().join("muse-spark-open-816b-a42b-quark-mxfp4");
     let (spec, video) = spec_from_model_dir(&dir, Resampler::Pil, None).unwrap();
     let muse = MmProcessor::from_spec(spec, video).unwrap();
-    let empty = Timestamps(HashMap::new());
     let image = fixture_bytes("images", &json!(["rgb_333x251.jpg"])).remove(0);
     let webm = fixture_bytes("videos", &json!(["vp9_64x48_30f.webm"])).remove(0);
     let mixed = vec![
         decode_image(&image).unwrap(),
         black_video((90, 160, 30.0), &[0]),
     ];
-    let audio = |bytes: &[u8]| muse.process_media(&[200038], &[], &[], &[bytes], &empty);
+    let audio = |bytes: &[u8]| muse.process_media(&[200038], &[], &[], &[bytes], &NoText);
     for (result, want) in [
         (
-            nemotron.process_decoded(&[18, 18], mixed, &empty),
+            nemotron.process_decoded(&[18, 18], mixed, &NoText),
             "this family does not take mixed-modality prompts",
         ),
         (

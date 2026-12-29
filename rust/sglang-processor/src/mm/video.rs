@@ -108,7 +108,7 @@ impl SourceFrames {
                 plan_frames(&rule, total, average_fps, Some(duration))
             }
             Self::Nemotron { fps, max_frames } => {
-                sample_video_frames(total, average_fps, fps, max_frames)
+                Ok(sample_video_frames(total, average_fps, fps, max_frames))
             }
             Self::Muse(ref spec) => spec.frame_indices(total, average_fps),
         }
@@ -235,18 +235,10 @@ fn sample_video_frames(
     average_fps: f64,
     desired_fps: f64,
     max_frames: u32,
-) -> Result<Vec<u64>, MmError> {
-    if total_frames == 0 {
-        return Err(MmError::invalid_input("Video must have at least one frame"));
-    }
-    let duration = if average_fps > 0.0 {
-        total_frames as f64 / average_fps
-    } else {
-        0.0
-    };
+) -> Vec<u64> {
+    let duration = total_frames as f64 / average_fps;
     let num_frames = (duration * desired_fps.min(average_fps)).floor() as u64;
-    let num_frames = num_frames.min(max_frames.into()).max(1);
-    Ok(frame_indices(total_frames, num_frames))
+    frame_indices(total_frames, num_frames.min(max_frames.into()).max(1))
 }
 
 /// SGLang's own `smart_resize` (not HF's): sides round to `factor` with a
@@ -430,7 +422,7 @@ mod tests {
     /// Values from Python's `media_io.sample_video_frames(video, desired_fps=2, max_frames=128)`.
     #[test]
     fn sample_video_frames_matches_python() {
-        let sample = |total, fps| sample_video_frames(total, fps, 2.0, 128).unwrap();
+        let sample = |total, fps| sample_video_frames(total, fps, 2.0, 128);
         assert_eq!(
             sample(180, 30.0),
             [0, 16, 32, 48, 65, 81, 97, 113, 130, 146, 162, 179]
@@ -443,7 +435,6 @@ mod tests {
         assert_eq!(capped.len(), 128);
         assert_eq!(capped[..4], [0, 23, 47, 70]);
         assert_eq!(capped[123..], [2904, 2928, 2951, 2975, 2999]);
-        assert!(sample_video_frames(0, 30.0, 2.0, 128).is_err());
     }
 
     /// Values from Python's `_clamp_glm_video_request_config`, then

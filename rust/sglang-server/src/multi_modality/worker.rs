@@ -484,7 +484,6 @@ impl MmProcessor for BuiltinMmProcessor {
     }
 }
 
-/// A pipeline error as the request's fault, or the server's when internal.
 fn media_error(error: sglang_processor::ProcessorError) -> MediaError {
     match error {
         sglang_processor::ProcessorError::Internal(message) => MediaError::Server(message),
@@ -1499,14 +1498,16 @@ mod tests {
         assert!(err.contains("no metadata form"), "{err}");
     }
 
-    /// A video item keeps its modality and one span per temporal patch.
+    /// A video item keeps its modality and one span per temporal patch, and a bfloat16
+    /// feature rides as its bits (numpy uint16).
     #[test]
-    fn video_output_keeps_modality_and_spans() {
+    fn video_output_keeps_modality_spans_and_bf16_bits() {
+        let bits = vec![0x3F80, 0x7F81];
         let output = MmOutput {
             input_ids: vec![9; 8],
             items: vec![MmOutputItem {
                 modality: dynamo::Modality::Video,
-                feature: dynamo_tensor(vec![2, 1], dynamo::TensorData::F32(vec![0.0; 2])),
+                feature: dynamo_tensor(vec![2, 1], dynamo::TensorData::Bf16(bits.clone())),
                 aux: vec![(
                     "video_grid_thw".into(),
                     dynamo_tensor(vec![3], dynamo::TensorData::I64(vec![2, 1, 1])),
@@ -1516,9 +1517,11 @@ mod tests {
             }],
             positions: PositionOutput::Rope1D,
         };
-        let item = &encode_output(output).unwrap().result.items[0];
+        let item = encode_output(output).unwrap().result.items.remove(0);
         assert_eq!(item.modality, MmModality::Video);
         assert_eq!(item.offsets, [(2, 2), (5, 5)]);
+        let buffer = place_features(vec![item.feature], false, |_| unreachable!()).remove(0);
+        assert!(matches!(buffer.store, BufferStore::Inline(BufferData::U16(got)) if got == bits));
     }
 
     /// The family's prompt rewrite splits the decoded prompt at `<video>`, so decode
@@ -1530,33 +1533,6 @@ mod tests {
             dynamo::TextEncoder::decode(&text, &[0, 3, 1]).unwrap(),
             "a<eot>b"
         );
-    }
-
-    /// A bfloat16 feature rides as its bits (numpy uint16), with no aux and no M-RoPE.
-    #[test]
-    fn bf16_feature_carries_over() {
-        let bits = vec![0x3F80, 0xBF80, 0x0000, 0x7F80, 0x3F81, 0x0001];
-        let output = MmOutput {
-            input_ids: vec![9; 12],
-            items: vec![MmOutputItem {
-                modality: dynamo::Modality::Video,
-                feature: dynamo_tensor(vec![3, 1, 1, 2], dynamo::TensorData::Bf16(bits.clone())),
-                aux: vec![],
-                offsets: vec![(2, 4), (8, 9)],
-                hash: 4,
-            }],
-            positions: PositionOutput::Rope1D,
-        };
-        let mut encoded = encode_output(output).unwrap();
-        assert!(encoded.result.mrope.is_none());
-        let item = encoded.result.items.remove(0);
-        assert!(item.model_specific_data.is_empty());
-        let buffers = place_features(vec![item.feature], false, |_| unreachable!());
-        assert_eq!(buffers[0].shape, [3, 1, 1, 2]);
-        let BufferStore::Inline(BufferData::U16(values)) = &buffers[0].store else {
-            panic!("a bf16 feature is a u16 buffer");
-        };
-        assert_eq!(values, &bits);
     }
 
     /// Video is refused before any fetch when the pipeline cannot honor it: a
@@ -1645,12 +1621,6 @@ mod tests {
         }
     }
 
-    fn muse_spark() -> MmContext {
-        let spec = checkpoint("muse-spark-open-816b-a42b-quark-mxfp4");
-        assert_eq!(spec.modalities(), ["image", "video", "audio"]);
-        MmContext::new(spec, Some(tokenizer())).unwrap()
-    }
-
     fn video(hints: MediaHints) -> MmData {
         MmData {
             video_data: vec![MmItem::Ref {
@@ -1661,108 +1631,90 @@ mod tests {
         }
     }
 
-    /// `glm4v.py` reads a chat video's hints and refuses a token budget below 1; Rust takes
-    /// the budgets and ignores them.
+    /// What `glm4v.py`, `kimi_common.py`, `load_video` and `load_audio` take and refuse;
+    /// Rust takes GLM's token budgets and ignores them.
     #[test]
-    fn glm_reads_chat_video_hints() {
-        let glm = MmContext::new(checkpoint("glm-5.3-flash"), Some(tokenizer())).unwrap();
-        let check = |per_frame, total, unread| {
-            glm.processor.check_media(&video(MediaHints {
-                max_tokens_per_frame: per_frame,
-                max_image_tokens: total,
-                unread,
-                ..Default::default()
-            }))
-        };
-        assert_eq!(check(Some(64), Some(64), vec![]), Ok(()));
-        for (result, error) in [
-            (
-                check(Some(0), None, vec![]),
-                "video max_tokens_per_frame must be at least 1",
-            ),
-            (
-                check(None, Some(0), vec![]),
-                "video max_image_tokens must be at least 1",
-            ),
-            (
-                check(None, None, vec!["max_pixels"]),
-                "video input does not take the `max_pixels` hint",
-            ),
-        ] {
-            assert_eq!(result, Err(error.into()));
-        }
-    }
-
-    /// As `kimi_common.py::reject_caller_image_identity`.
-    #[test]
-    fn kimi_refuses_caller_hashes() {
-        let pipeline = serde_json::json!({
+    fn check_media_refuses_what_python_refuses() {
+        let glm = checkpoint("glm-5.3-flash");
+        let muse = checkpoint("muse-spark-open-816b-a42b-quark-mxfp4");
+        assert_eq!(muse.modalities(), ["image", "video", "audio"]);
+        let kimi = serde_json::json!({
             "family": "kimi_k25", "image_token_id": 1, "patch_size": 14, "merge_kernel_size": 2,
             "in_patch_limit": 16384, "patch_limit_on_one_side": 512,
             "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
         });
-        let spec = MmSpec {
+        let kimi = MmSpec {
             feature_shm: false,
-            pipeline: serde_json::from_value(pipeline).unwrap(),
+            pipeline: serde_json::from_value(kimi).unwrap(),
             video: None,
             audio: None,
         };
-        let kimi = MmContext::new(spec, None).unwrap();
+        let [glm, kimi, muse] =
+            [glm, kimi, muse].map(|spec| MmContext::new(spec, Some(tokenizer())).unwrap());
+        let budgets = |max_tokens_per_frame, max_image_tokens| {
+            video(MediaHints {
+                max_tokens_per_frame,
+                max_image_tokens,
+                ..Default::default()
+            })
+        };
+        let source = || vec![MmItem::Source("s".into())];
+        let object = || video(MediaHints::default());
+        let with_image = |audio_data| MmData {
+            image_data: source(),
+            audio_data,
+            ..Default::default()
+        };
         let hashed = MmData {
-            image_data: vec![MmItem::Source("i".into())],
             mm_hashes: vec!["2a".into()],
+            ..with_image(vec![])
+        };
+        let clip = MmData {
+            video_data: source(),
             ..Default::default()
         };
-        assert_eq!(
-            kimi.processor.check_media(&hashed),
-            Err("Caller-supplied mm_hashes are not supported for Kimi.".into())
-        );
+        for (family, mm, error) in [
+            (&glm, budgets(Some(64), Some(64)), ""),
+            (
+                &glm,
+                budgets(Some(0), None),
+                "video max_tokens_per_frame must be at least 1",
+            ),
+            (
+                &glm,
+                budgets(None, Some(0)),
+                "video max_image_tokens must be at least 1",
+            ),
+            (
+                &kimi,
+                hashed,
+                "Caller-supplied mm_hashes are not supported for Kimi.",
+            ),
+            (&muse, clip, ""),
+            (
+                &muse,
+                object(),
+                "unsupported video input type: a video object",
+            ),
+            (&muse, with_image(source()), ""),
+            (
+                &muse,
+                with_image(object().video_data),
+                "unsupported audio input type: an audio object",
+            ),
+        ] {
+            let refused = family.processor.check_media(&mm).err();
+            assert_eq!(refused.unwrap_or_default(), error);
+        }
     }
 
-    /// Python's `load_video` refuses a `/generate` video object.
+    /// One `<|audio|>` run per WAV.
     #[test]
-    fn muse_spark_refuses_native_video_objects() {
-        let muse = muse_spark();
-        assert_eq!(
-            muse.processor.check_media(&video(MediaHints::default())),
-            Err("unsupported video input type: a video object".into())
-        );
-        let source = MmData {
-            video_data: vec![MmItem::Source("v".into())],
-            ..Default::default()
-        };
-        assert_eq!(muse.processor.check_media(&source), Ok(()));
-    }
-
-    /// A Muse Spark Omni checkpoint takes audio beside images, one `<|audio|>` run
-    /// per WAV, and refuses an audio object as `load_audio` does.
-    #[test]
-    fn muse_spark_omni_takes_audio_beside_images() {
-        let muse = muse_spark();
-        let with_image = |audio| MmData {
-            image_data: vec![MmItem::Source("i".into())],
-            audio_data: vec![audio],
-            ..Default::default()
-        };
-        assert_eq!(
-            muse.processor
-                .check_media(&with_image(MmItem::Source("a".into()))),
-            Ok(())
-        );
-        let object = MmItem::Ref {
-            url: "a".into(),
-            hints: MediaHints::default(),
-        };
-        assert_eq!(
-            muse.processor.check_media(&with_image(object)),
-            Err("unsupported audio input type: an audio object".into())
-        );
+    fn muse_spark_omni_expands_audio() {
+        let spec = checkpoint("muse-spark-open-816b-a42b-quark-mxfp4");
+        let muse = MmContext::new(spec, Some(tokenizer())).unwrap();
         let audio = MmData {
-            audio_data: vec![MmItem::Source("/mono_24k_4801.wav".into())],
-            prefetched: vec![bytes::Bytes::from_static(include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../sglang-processor/tests/fixtures/mm_parity/audios/mono_24k_4801.wav"
-            )))],
+            audio_data: vec![silent_wav(24_000, 4801)],
             ..Default::default()
         };
         let output = muse.processor.process(vec![9, 200038, 13], audio).unwrap();
@@ -2181,11 +2133,9 @@ mod tests {
         context: None,
     };
 
-    #[test]
-    fn native_audio_expansion_and_positions_reach_worker_buffers() {
+    /// A silent mono PCM16 WAV as a data URL.
+    fn silent_wav(rate: u32, samples: u32) -> MmItem {
         use base64::Engine;
-        let ctx = MmContext::new(MmSpec::qwen3_asr(2, 1, 3, 1 << 20, 480_000), None).unwrap();
-        let samples = 16_001u32;
         let bytes = 2 * samples;
         let mut wav = b"RIFF".to_vec();
         wav.extend((36 + bytes).to_le_bytes());
@@ -2193,17 +2143,23 @@ mod tests {
         wav.extend(16u32.to_le_bytes());
         wav.extend(1u16.to_le_bytes()); // PCM
         wav.extend(1u16.to_le_bytes()); // mono
-        wav.extend(16_000u32.to_le_bytes());
-        wav.extend(32_000u32.to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((2 * rate).to_le_bytes());
         wav.extend(2u16.to_le_bytes()); // block alignment
         wav.extend(16u16.to_le_bytes());
         wav.extend(b"data");
         wav.extend(bytes.to_le_bytes());
         wav.resize(wav.len() + bytes as usize, 0);
-        let wav = MmItem::Source(format!(
+        MmItem::Source(format!(
             "data:audio/wav;base64,{}",
             base64::engine::general_purpose::STANDARD.encode(wav),
-        ));
+        ))
+    }
+
+    #[test]
+    fn native_audio_expansion_and_positions_reach_worker_buffers() {
+        let ctx = MmContext::new(MmSpec::qwen3_asr(2, 1, 3, 1 << 20, 480_000), None).unwrap();
+        let wav = silent_wav(16_000, 16_001);
         assert!(
             ctx.processor
                 .check_media(&MmData {

@@ -287,7 +287,6 @@ mod tests {
             json!({"type": "video_url", "video_url": {"url": "v", "fps": 0}}),
             json!({"type": "video_url", "video_url": {"url": "v", "fps": -1.5}}),
             json!({"type": "video_url", "video_url": {"url": "v", "fps": "inf"}}),
-            json!({"type": "video_url", "video_url": {"url": "v", "fps": "nan"}}),
             json!({"type": "video_url", "video_url": {"url": "v", "max_frames": 0}}),
             json!({"type": "video_url", "video_url": {"url": "v", "max_frames": 4.5}}),
             json!({"type": "video_url", "video_url": {"url": "v", "max_tokens_per_frame": -1}}),

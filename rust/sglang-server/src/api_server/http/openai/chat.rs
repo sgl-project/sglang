@@ -1795,7 +1795,6 @@ mod tests {
     /// parts, or any media for a text-only model, are refused.
     #[test]
     fn chat_media_follow_python_and_refuse_other_media() {
-        let image = |url: &str| serde_json::json!({"type": "image_url", "image_url": {"url": url}});
         let video = |url: &str| serde_json::json!({"type": "video_url", "video_url": {"url": url}});
         let messages = serde_json::json!([
             {"role": "user", "content": [image("a"), video("v1"), {"type": "text", "text": "x"}]},
