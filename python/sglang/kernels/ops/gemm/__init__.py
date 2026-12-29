@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from sglang.kernels.ops.gemm.cutedsl_dual_gemm import DualGemmQuantMode
     from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
 
+_SM80_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))})
 _SM120 = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 _KDA_PACKAGE = "sglang.kernels.kda_kernels"
 
@@ -600,7 +601,7 @@ register_op(
     target="sglang.kernels.ops.gemm.sm120_nvfp4_moe:try_nvfp4_moe",
 )
 register_op(
-    "gemm.gptq_marlin_gemm", KernelBackend.JIT, spec.CUDA_ONLY, module="gptq_marlin"
+    "gemm.gptq_marlin_gemm", KernelBackend.JIT, _SM80_PLUS, module="gptq_marlin"
 )
 register_op(
     "gemm.rel_proj_small_t",
