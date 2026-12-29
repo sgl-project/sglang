@@ -137,6 +137,127 @@ class TestFlatOutputTokenLogprobs(CustomTestCase):
                 self.assertEqual(values, [-0.5, -2.25])
                 self.assertEqual(token_ids, [42, 99])
 
+    def test_mixed_batch_zero_budget_has_no_sampled_output_logprobs(self):
+        for mode in ("nested", "flat", "base64"):
+            for zero_budget_index in (0, 1):
+                with self.subTest(mode=mode, zero_budget_index=zero_budget_index):
+                    zero_budget = _make_state(
+                        sampling_params={"max_new_tokens": 0},
+                        return_logprob=True,
+                        return_flat_raw_output_token_logprobs=mode != "nested",
+                        return_flat_raw_output_token_logprobs_b64=mode == "base64",
+                    )
+                    generating = _make_state(
+                        sampling_params={"max_new_tokens": 3},
+                        return_logprob=True,
+                        return_flat_raw_output_token_logprobs=mode != "nested",
+                        return_flat_raw_output_token_logprobs_b64=mode == "base64",
+                    )
+                    states = (
+                        [zero_budget, generating]
+                        if zero_budget_index == 0
+                        else [generating, zero_budget]
+                    )
+                    zero_budget.output_ids = []
+                    generating.output_ids = [42]
+
+                    # A mixed scheduler batch can include a sampled candidate
+                    # for the zero-budget row even though it emitted no token.
+                    recv_obj = SimpleNamespace(
+                        input_token_logprobs_val=None,
+                        output_token_logprobs_val=[
+                            [-2.0] if index == zero_budget_index else [-0.5]
+                            for index in range(2)
+                        ],
+                        output_token_logprobs_idx=[
+                            [99] if index == zero_budget_index else [42]
+                            for index in range(2)
+                        ],
+                    )
+
+                    for index, state in enumerate(states):
+                        _TokenizerManagerStub().convert_logprob_style(
+                            {},
+                            state,
+                            top_logprobs_num=0,
+                            token_ids_logprob=None,
+                            return_text_in_logprobs=False,
+                            recv_obj=recv_obj,
+                            recv_obj_index=index,
+                            finished=True,
+                        )
+                        meta_info = {}
+                        _TokenizerManagerStub().add_logprob_to_meta_info(
+                            meta_info, state, 0, None, False, finished=True
+                        )
+                        if index == zero_budget_index:
+                            self.assertEqual(
+                                meta_info["output_token_logprobs_length"], 0
+                            )
+                            if mode == "nested":
+                                self.assertEqual(
+                                    meta_info["output_token_logprobs"], []
+                                )
+                            elif mode == "flat":
+                                self.assertEqual(
+                                    meta_info["output_token_logprobs_val_flat"], []
+                                )
+                                self.assertEqual(
+                                    meta_info["output_token_logprobs_idx_flat"], []
+                                )
+                            else:
+                                self.assertEqual(
+                                    base64.b64decode(
+                                        meta_info["output_token_logprobs_val_flat_b64"]
+                                    ),
+                                    b"",
+                                )
+                                self.assertEqual(
+                                    base64.b64decode(
+                                        meta_info["output_token_logprobs_idx_flat_b64"]
+                                    ),
+                                    b"",
+                                )
+                        else:
+                            self.assertEqual(
+                                meta_info["output_token_logprobs_length"], 1
+                            )
+                            if mode == "nested":
+                                self.assertEqual(
+                                    meta_info["output_token_logprobs"],
+                                    [(-0.5, 42, None)],
+                                )
+                            elif mode == "flat":
+                                self.assertEqual(
+                                    meta_info["output_token_logprobs_val_flat"], [-0.5]
+                                )
+                                self.assertEqual(
+                                    meta_info["output_token_logprobs_idx_flat"], [42]
+                                )
+                            else:
+                                self.assertEqual(
+                                    np.frombuffer(
+                                        base64.b64decode(
+                                            meta_info[
+                                                "output_token_logprobs_val_flat_b64"
+                                            ]
+                                        ),
+                                        dtype="<f4",
+                                    ).tolist(),
+                                    [-0.5],
+                                )
+                                self.assertEqual(
+                                    np.frombuffer(
+                                        base64.b64decode(
+                                            meta_info[
+                                                "output_token_logprobs_idx_flat_b64"
+                                            ]
+                                        ),
+                                        dtype="<i4",
+                                    ).tolist(),
+                                    [42],
+                                )
+
     def test_rejects_incompatible_options(self):
         for kwargs in (
             {"return_flat_raw_output_token_logprobs_b64": True},
