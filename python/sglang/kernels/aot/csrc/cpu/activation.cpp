@@ -15,7 +15,10 @@ void act_and_mul_kernel_impl(
   using fVec = at::vec::Vectorized<float>;
 
   constexpr int64_t kVecSize = bVec::size();
-  at::parallel_for(0, num_tokens, 0, [&](int64_t begin, int64_t end) {
+  // Avoid OpenMP fork/join overhead for tiny decode batches (e.g. M=1..4).
+  constexpr int64_t kMinElemsPerThread = 8192;
+  const int64_t grain_size = std::max<int64_t>(1, kMinElemsPerThread / std::max<int64_t>(1, dim));
+  at::parallel_for(0, num_tokens, grain_size, [&](int64_t begin, int64_t end) {
     for (int64_t i = begin; i < end; ++i) {
       // local ptrs
       const scalar_t* __restrict__ input_ptr = input + i * 2 * dim;
@@ -179,11 +182,7 @@ at::Tensor gelu_tanh_and_mul_cpu(const at::Tensor& input) {
           float tanh_arg = sqrt_2_div_pi * (x + 0.044715f * x3);
           return 0.5f * x * (1.f + std::tanh(tanh_arg));
         },
-        [sqrt_2_div_pi](Vec x) {
-          Vec x3 = x * x * x;
-          Vec tanh_arg = Vec(sqrt_2_div_pi) * (x + Vec(0.044715f) * x3);
-          return Vec(0.5f) * x * (Vec(1.f) + tanh_arg.tanh());
-        });
+        [](Vec x) { return fast_gelu_tanh(x); });
   });
 
   return out;
