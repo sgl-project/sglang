@@ -107,6 +107,29 @@ class TestGemma4Renoise(unittest.TestCase):
         algorithm.prepare_inputs(runner, batch, states)
         return states
 
+    @patch("sglang.srt.dllm.config.ModelConfig.from_server_args")
+    def test_prefill_budget_must_fit_one_canvas(self, model_config):
+        """A canvas wider than the pass budget would wait forever after prefill."""
+        model_config.return_value = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["DiffusionGemmaForBlockDiffusion"], canvas_length=256
+            )
+        )
+        args = SimpleNamespace(
+            dllm_algorithm="Gemma4Renoise",
+            model_path="dummy",
+            revision=None,
+            max_running_requests=1,
+            max_prefill_tokens=255,
+            dllm_algorithm_config=None,
+            dllm_fdfo=True,
+        )
+        with self.assertRaisesRegex(ValueError, "Gemma4Renoise.*max_prefill_tokens"):
+            DllmConfig.from_server_args(args)
+
+        args.max_prefill_tokens = 256
+        self.assertEqual(DllmConfig.from_server_args(args).block_size, 256)
+
     def test_overlap_preserves_renoise_state_across_reorder_and_early_exit(self):
         # Row a runs once, row b joins it, then a finishes one step before b.
         for confidence, steps in [(1.0, 2), (0.0, 4)]:

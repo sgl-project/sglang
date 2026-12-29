@@ -13,6 +13,7 @@ from sglang.srt.arg_groups.overrides import (
     _page_size_default,
     _pipeline_parallel_overlap_disable,
     _sampling_backend_default,
+    _shortest_prefill_age_cap_default,
     declare_resolution,
     run_post_process_pass,
 )
@@ -137,6 +138,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
     )
 
     run_hook(handle_pre_model_mxfp4_compatibility, server_args)
+    # Model-independent: reads only the schedule, pipeline and dLLM flags.
+    run_post_process_pass(server_args, _shortest_prefill_age_cap_default)
     if cfg.model_path.lower() in ["none", "dummy"]:
         from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
 
@@ -286,6 +289,13 @@ def run_resolution_pipeline(server_args: Any) -> None:
     )
 
     run_hook(handle_model_specific_adjustments, server_args)
+
+    from sglang.srt.kernel_plugins.megakernel import (
+        select_oot_megakernel,
+        validate_oot_megakernel,
+    )
+
+    run_hook(select_oot_megakernel, server_args)
     run_hook(default_unset_prefill_decode_interval, server_args)
     # After the model overrides: Qwen4-Exp declares the PLE offload default there.
     run_hook(handle_offload_compatibility, server_args)
@@ -365,6 +375,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         validate_deepep_v2_dispatch_token_budget,
         validate_deepep_v2_speculative_draft,
         validate_flashinfer_a2a_token_budget,
+        validate_mlu_cnclep_prefill,
     )
 
     run_hook(handle_moe_kernel_config, server_args)
@@ -456,6 +467,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # Validate after all batch-size declarations are visible.
     run_hook(validate_deepep_v2_speculative_draft, server_args)
     run_hook(validate_deepep_v2_dispatch_token_budget, server_args)
+    run_hook(validate_oot_megakernel, server_args)
+    run_hook(validate_mlu_cnclep_prefill, server_args)
 
     # Reads the final speculative, overlap, offload and parallel settings.
     from sglang.srt.arg_groups.validation_hook import validate_training_free_loop

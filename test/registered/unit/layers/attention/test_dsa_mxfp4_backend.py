@@ -256,7 +256,8 @@ class TestDSAMXFP4Backend(CustomTestCase):
                     side_effect=AssertionError("decode lane"),
                 ),
             ):
-                obj.forward_extend(**inputs(name, split=False))
+                result = obj.forward_extend(**inputs(name, split=False))
+            self.assertIs(result, call.return_value)
             self.assertEqual(call.call_count, 1)
             self.assertEqual(obj._check_kpool_tail_backend.call_args.args[2], "prefill")
 
@@ -370,6 +371,10 @@ class TestDSAMXFP4Backend(CustomTestCase):
             mock.patch.object(consumer, "glm53_mxfp4_decode"),
         ):
             obj.forward_decode(**args)
+        rows = args["topk_indices"].shape[0]
+        torch.testing.assert_close(
+            obj.mxfp4_lane.page_table_result[:rows], args["topk_indices"]
+        )
         self.assertEqual(
             transform_call.call_args.kwargs["result"].data_ptr(),
             obj.mxfp4_lane.page_table_result.data_ptr(),

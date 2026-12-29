@@ -94,24 +94,34 @@ def make_indexer():
 class TestDSAMXFP4IndexerGraph(CustomTestCase):
     def test_fast_topk_writes_only_a_matching_destination(self):
         logits, lengths, out, _ = data()
-        with mock.patch.object(
-            torch.ops.sgl_kernel, "fast_topk", create=True
-        ) as kernel:
+        with (
+            mock.patch.object(
+                topk.DSATopKBackend, "should_use_topk_v2", return_value=False
+            ),
+            mock.patch.object(
+                torch.ops.sgl_kernel, "fast_topk", create=True
+            ) as kernel,
+        ):
             result = topk.DSATopKBackend.SGL_KERNEL.topk_func(
                 logits, lengths, 2048, out=out
             )
+            for wrong in (out[:, :1024], out.float()):
+                with self.assertRaises(ValueError):
+                    topk.DSATopKBackend.SGL_KERNEL.topk_func(
+                        logits, lengths, 2048, out=wrong
+                    )
         self.assertIs(result, out)
         self.assertIs(kernel.call_args.args[1], out)
-        for wrong in (out[:, :1024], out.float()):
-            with self.assertRaises(ValueError):
-                topk.DSATopKBackend.SGL_KERNEL.topk_func(
-                    logits, lengths, 2048, out=wrong
-                )
 
     def test_no_destination_keeps_the_existing_wrapper_path(self):
         logits, lengths, _, _ = data()
         kernel = mock.Mock(return_value=object())
-        with fake_sgl_kernel(fast_topk_v2=kernel):
+        with (
+            mock.patch.object(
+                topk.DSATopKBackend, "should_use_topk_v2", return_value=False
+            ),
+            fake_sgl_kernel(fast_topk_v2=kernel),
+        ):
             result = topk.DSATopKBackend.SGL_KERNEL.topk_func(logits, lengths, 2048)
         self.assertIs(result, kernel.return_value)
 
@@ -302,6 +312,7 @@ class TestDSAMXFP4IndexerGraph(CustomTestCase):
     def test_forward_passes_static_topk_for_all_three_eagle_lanes(self):
         for mode in ("decode", "verify", "draft_extend"):
             obj, result = self._forward(mode, [65, 65])
+            self.assertTrue(torch.all(result == 65))
             self.assertEqual(
                 obj._get_topk_paged.call_args.kwargs["out"].data_ptr(),
                 result.data_ptr(),

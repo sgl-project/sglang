@@ -107,7 +107,7 @@ A low p-value is evidence that the text carries the keyed watermark. It is not a
 
 ```bash
 chmod 600 /run/secrets/sglang-watermark.json
-python -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3-8B \
   --enable-watermark \
   --watermark-config /run/secrets/sglang-watermark.json

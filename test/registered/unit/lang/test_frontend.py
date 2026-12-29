@@ -39,7 +39,7 @@ class _SglangServerHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(payload or {}).encode())
 
     def do_GET(self):  # noqa: N802
-        if self.path == "/get_model_info":
+        if self.path == "/model_info":
             self._reply(200, {"model_path": "stub-model"})
         else:
             self._reply(404)
