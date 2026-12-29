@@ -153,6 +153,7 @@ def serving_chat(
         server_args=server_args,
         tokenizer=tokenizer,
         processor=None,
+        mm_processor=None,
         model_path=path,
         served_model_name=getattr(server_args, "served_model_name", model),
         config_value=lambda name: get_context().config_leaf(name),
