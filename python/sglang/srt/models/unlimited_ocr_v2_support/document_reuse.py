@@ -41,8 +41,9 @@ if TYPE_CHECKING:
     from sglang.srt.layers.attention.unlimited_ocr_v2_backend import (
         UnlimitedOCRV2AttnBackend,
     )
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
-    from sglang.srt.managers.schedule_policy import PrefillAdder
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
 logger = logging.getLogger(__name__)
@@ -768,22 +769,19 @@ class DocReuse:
         self,
         *,
         output_tokens_buf: Optional[torch.Tensor],
-        relay: Optional[torch.Tensor],
     ) -> None:
         """Replace relayed decode inputs before the next forward reads them."""
         if not self._input_overrides:
             return
         items = list(self._input_overrides.items())
         self._input_overrides.clear()
+        if output_tokens_buf is None:
+            return
         rows = torch.tensor([r for r, _ in items], dtype=torch.int64)
         toks = torch.tensor([t for _, t in items], dtype=torch.int64)
-        # Prefill-only paths have no future map.
-        for target in (output_tokens_buf, relay):
-            if target is None:
-                continue
-            target[rows.to(target.device)] = toks.to(
-                device=target.device, dtype=target.dtype
-            )
+        output_tokens_buf[rows.to(output_tokens_buf.device)] = toks.to(
+            device=output_tokens_buf.device, dtype=output_tokens_buf.dtype
+        )
 
     def note_prompt_lens(self, batch: ScheduleBatch) -> None:
         """Tell the backend each extending request's generation start and page base.
@@ -1014,7 +1012,9 @@ class DocReuse:
         return True
 
     def _admission_need(self, req) -> int:
-        from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            CLIP_MAX_NEW_TOKENS,
+        )
 
         max_new = max(req.sampling_params.max_new_tokens - len(req.output_ids), 0)
         return (
@@ -1080,7 +1080,7 @@ class DocReuse:
                 req.rid,
             )
             return True
-        if has_reuse and nothing_running and not adder.can_run_list:
+        if has_reuse and nothing_running and not adder.counted_reqs:
             logger.info(
                 "[Unlimited-OCR v2] %s: pool too small for reuse; recomputing", req.rid
             )

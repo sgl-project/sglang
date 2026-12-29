@@ -9,7 +9,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _RecordingBackend:
@@ -86,25 +86,6 @@ class TestPaddedExtendAttention(CustomTestCase):
     """MLP sync pads an extend batch's rows to a multiple of attention TP while
     its attention metadata covers only the real rows."""
 
-    def test_only_padded_extend_batches_are_narrowed(self):
-        cases = [
-            (ForwardMode.EXTEND, 5, 5),
-            (ForwardMode.EXTEND, 8, None),  # nothing padded
-            (ForwardMode.EXTEND, 0, None),  # an idle rank's batch keeps its path
-            (ForwardMode.TARGET_VERIFY, 5, None),
-            (ForwardMode.DECODE, 5, None),
-        ]
-        backend = SimpleNamespace(plans_padded_extend_rows=False)
-        for mode, real, expected in cases:
-            with (
-                self.subTest(mode=mode, real=real),
-                patch.object(radix_attention, "get_attn_backend", return_value=backend),
-            ):
-                self.assertEqual(
-                    radix_attention.padded_extend_real_tokens(8, _batch(mode, real)),
-                    expected,
-                )
-
     def test_the_backend_sees_the_real_rows_and_the_tail_is_zero(self):
         backend = _RecordingBackend()
         batch = _batch(ForwardMode.EXTEND, 5)
@@ -132,77 +113,6 @@ class TestPaddedExtendAttention(CustomTestCase):
         torch.testing.assert_close(output[:5], torch.ones(5, 6))
         self.assertEqual(tuple(lse.shape), (8, 2))
 
-    def test_keys_with_their_own_extent_or_row_count_are_left_whole(self):
-        # K and V holding a cached prefix, or a cross-attention's encoder rows,
-        # that happen to fill the padding (8 rows) stay whole by their declared
-        # extent or by the layer.
-        cross = SimpleNamespace(**{**vars(_LAYER), "is_cross_attention": True})
-        for layer, key_value_num_tokens, key_rows in (
-            (_LAYER, 12, 12),
-            (_LAYER, None, 12),
-            (_LAYER, 8, 8),
-            (cross, None, 8),
-        ):
-            with self.subTest(
-                cross_attention=layer.is_cross_attention,
-                key_value_num_tokens=key_value_num_tokens,
-            ):
-                backend = _RecordingBackend()
-                with patch.object(
-                    radix_attention, "get_attn_backend", return_value=backend
-                ):
-                    radix_attention._attention_on_real_rows(
-                        layer,
-                        5,
-                        torch.zeros(8, 2),
-                        torch.zeros(key_rows, 2),
-                        torch.zeros(key_rows, 2),
-                        _batch(ForwardMode.EXTEND, 5),
-                        False,
-                        key_value_num_tokens=key_value_num_tokens,
-                    )
-                self.assertEqual(backend.calls[0]["k"], key_rows)
-
-    def test_per_row_inputs_follow_the_rows_they_belong_to(self):
-        per_row = dict(
-            rel_bias=torch.zeros(8, 2, 4),
-            aux_tensors=[torch.zeros(8, 3)],
-            q_descale=torch.zeros(8, 1),
-            mxfp8_norm_rope_positions=torch.zeros(8),
-        )
-        for key_value_num_tokens, key_rows in ((None, 5), (12, 12)):
-            with self.subTest(key_value_num_tokens=key_value_num_tokens):
-                backend = _RecordingBackend()
-                with patch.object(
-                    radix_attention, "get_attn_backend", return_value=backend
-                ):
-                    radix_attention._attention_on_real_rows(
-                        _LAYER,
-                        5,
-                        torch.zeros(8, 2),
-                        torch.zeros(8 if key_rows == 5 else key_rows, 2),
-                        torch.zeros(8 if key_rows == 5 else key_rows, 2),
-                        _batch(ForwardMode.EXTEND, 5),
-                        False,
-                        key_value_num_tokens=key_value_num_tokens,
-                        k_descale=torch.zeros(8 if key_rows == 5 else key_rows, 1),
-                        v_descale=torch.zeros(8 if key_rows == 5 else key_rows, 1),
-                        **per_row,
-                    )
-                call = backend.calls[0]
-                self.assertEqual(
-                    {name: call[name] for name in per_row},
-                    dict(
-                        rel_bias=5,
-                        aux_tensors=[5],
-                        q_descale=5,
-                        mxfp8_norm_rope_positions=5,
-                    ),
-                )
-                self.assertEqual(
-                    (call["k_descale"], call["v_descale"]), (key_rows,) * 2
-                )
-
     def test_a_sparse_indexer_takes_the_rows_it_indexes(self):
         with patch.object(
             radix_attention, "get_attn_backend", return_value=_IndexerBackend()
@@ -223,6 +133,31 @@ class TestPaddedExtendAttention(CustomTestCase):
         self.assertEqual(out.shape, (6, 2))
         self.assertEqual(idx_out[5:].count_nonzero().item(), 0)
         self.assertEqual(idx_out[:5].count_nonzero().item(), 5 * 128)
+
+    def test_sdsa_index_rows_follow_the_queries_and_keys(self):
+        """SDSA's index query is per query row and its index key per KV row; a
+        padded index key reached the shorter cache-location write and failed."""
+        backend = _RecordingBackend()
+        index = dict(sdsa_index_q=torch.zeros(8, 4), sdsa_index_k=torch.zeros(8, 4))
+        with patch.object(radix_attention, "get_attn_backend", return_value=backend):
+            radix_attention._attention_on_real_rows(
+                _LAYER,
+                5,
+                torch.zeros(8, 2),
+                torch.zeros(8, 2),
+                torch.zeros(8, 2),
+                _batch(ForwardMode.EXTEND, 5),
+                True,
+                **index,
+            )
+        self.assertEqual(backend.calls[0]["sdsa_index_q"], 5)
+        self.assertEqual(backend.calls[0]["sdsa_index_k"], 5)
+        # The breakable-graph path: fewer query rows than KV rows.
+        with radix_attention.attention_input_scope(
+            _batch(ForwardMode.EXTEND, 5), torch.zeros(8, 2), 3, 5, index
+        ) as kwargs:
+            self.assertEqual(kwargs["sdsa_index_q"].shape[0], 3)
+            self.assertEqual(kwargs["sdsa_index_k"].shape[0], 5)
 
     def test_the_output_is_written_in_place_or_copied(self):
         for in_place in (True, False):

@@ -86,8 +86,8 @@ pub struct TokenizerRegistry {
 }
 
 /// Image placeholder tokens the chat renderers emit, by their spelling in
-/// `tokenizer.json`'s added tokens (DeepSeek-V4 family).
-pub(crate) const MEDIA_TOKENS: &[&str] = &["<｜deepseek_image｜>"];
+/// `tokenizer.json`'s added tokens (DeepSeek-V4 and GLM-V families).
+pub(crate) const MEDIA_TOKENS: &[&str] = &["<｜deepseek_image｜>", "<|image|>"];
 
 /// Ids that follow each image placeholder in a chat's routing ids (see
 /// [`tag_images`]): [`MEDIA_TAG_MARK`], then two from the image's identity.
@@ -235,10 +235,7 @@ impl TokenizerRegistry {
                 .and_then(|config| config.as_object().cloned())
                 .unwrap_or_default(),
             // Read from the chat formatter below.
-            always_thinks: false,
-            reasoning_toggle: None,
-            chat_encoding_spec: None,
-            deepseek: None,
+            ..ChatModel::default()
         };
         me.inner.insert(m.id.clone(), t);
         me.stats = stats;
@@ -365,6 +362,16 @@ impl TokenizerRegistry {
         self.formatters.contains_key(model_id)
     }
 
+    pub fn renders_image_chat(&self, model_id: &str) -> bool {
+        let Some(entry) = self.formatters.get(model_id) else {
+            return false;
+        };
+        let Some(tokenizer) = self.get(model_id) else {
+            return false;
+        };
+        entry.formatter.renders_image_chat(&tokenizer)
+    }
+
     /// Whether `model_id` is MiniMax-M3.1 (see [`ChatFormatter::is_minimax_m31`]).
     pub fn is_minimax_m31(&self, model_id: &str) -> bool {
         self.formatters
@@ -380,7 +387,7 @@ impl TokenizerRegistry {
 
     /// Render with dynamo-render and tokenize; return `None` when unavailable or unsuccessful.
     pub fn encode_chat(&self, model_id: &str, request: &serde_json::Value) -> Option<Vec<u32>> {
-        crate::off_worker::run(|| self.encode_chat_now(model_id, request, false))
+        self.encode_chat_for_worker(model_id, request, false, false)
     }
 
     /// [`Self::encode_chat`] for routing: a chat with images carries its images'
@@ -390,35 +397,50 @@ impl TokenizerRegistry {
         model_id: &str,
         request: &serde_json::Value,
     ) -> Option<Vec<u32>> {
-        crate::off_worker::run(|| self.encode_chat_now(model_id, request, true))
+        self.encode_chat_for_worker(model_id, request, true, false)
     }
 
-    fn encode_chat_now(
+    pub(crate) fn encode_chat_for_worker(
         &self,
         model_id: &str,
         request: &serde_json::Value,
         routing: bool,
+        mistral_common: bool,
     ) -> Option<Vec<u32>> {
-        // Clone the Arc and drop the DashMap guard before the CPU-bound
-        // render+encode (mirrors `get`), so no shard read-lock is held across it.
-        let entry = Arc::clone(&*self.formatters.get(model_id)?);
-        let tokenizer = self.get(model_id)?;
-        let ids = if routing {
-            entry.formatter.encode_for_routing(&tokenizer, request)
-        } else {
-            entry.formatter.encode(&tokenizer, request)
-        };
-        match ids {
-            Ok(ids) if !ids.is_empty() => Some(ids),
-            Ok(_) => {
-                entry.log_fallback(model_id, "rendered prompt tokenized to zero tokens");
-                None
+        self.encode_chat_for_worker_counted(model_id, request, routing, mistral_common)
+            .map(|(ids, _)| ids)
+    }
+
+    pub(crate) fn encode_chat_for_worker_counted(
+        &self,
+        model_id: &str,
+        request: &serde_json::Value,
+        routing: bool,
+        mistral_common: bool,
+    ) -> Option<(Vec<u32>, usize)> {
+        crate::off_worker::run(|| {
+            // Clone the Arc and drop the DashMap guard before the CPU-bound
+            // render+encode (mirrors `get`), so no shard read-lock is held across it.
+            let entry = Arc::clone(&*self.formatters.get(model_id)?);
+            let tokenizer = self.get(model_id)?;
+            let ids = entry.formatter.encode_for_worker_counted(
+                &tokenizer,
+                request,
+                routing,
+                mistral_common,
+            );
+            match ids {
+                Ok((ids, untagged_len)) if !ids.is_empty() => Some((ids, untagged_len)),
+                Ok(_) => {
+                    entry.log_fallback(model_id, "rendered prompt tokenized to zero tokens");
+                    None
+                }
+                Err(e) => {
+                    entry.log_fallback(model_id, &format!("render or tokenize failed: {e:#}"));
+                    None
+                }
             }
-            Err(e) => {
-                entry.log_fallback(model_id, &format!("render or tokenize failed: {e:#}"));
-                None
-            }
-        }
+        })
     }
 
     pub fn ids(&self) -> Vec<String> {
@@ -767,6 +789,107 @@ mod tests {
             {"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}}
         ]}]});
         assert!(formatter.encode(&tokenizer, &video_chat).is_err());
+    }
+
+    #[test]
+    fn glm_vlm_image_chat_encodes_for_routing() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("tokenizer.json");
+        const PLACEHOLDER: u32 = 257;
+        let mut json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string("tests/fixtures/tiny_tokenizer.json").unwrap(),
+        )
+        .unwrap();
+        json["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": PLACEHOLDER, "content": "<|image|>", "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+            }));
+        std::fs::write(&tok, serde_json::to_vec(&json).unwrap()).unwrap();
+        let template = "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>\
+            {% for m in messages %}<|{{ m.role }}|>\
+            {% if m.content is string %}{{ m.content }}{% else %}\
+            {% for item in m.content %}\
+            {% if item.type == 'text' %}{{ item.text }}\
+            {% elif item.type in ['image', 'image_url'] %}<|image|>{% endif %}\
+            {% endfor %}{% endif %}{% endfor %}";
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::to_vec(&serde_json::json!({"chat_template": template})).unwrap(),
+        )
+        .unwrap();
+        let formatter = ChatFormatter::load("m", tok.to_str().unwrap())
+            .unwrap()
+            .expect("GLM VLM formatter");
+        let (tokenizer, _) = adapter::load_with(
+            tok.to_str().unwrap(),
+            crate::config::TokenizerConfig::default(),
+        )
+        .unwrap();
+        let image_chat = serde_json::json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "text", "text": "look"}
+        ]}]});
+        let ids = formatter
+            .encode_for_routing(&tokenizer, &image_chat)
+            .expect("GLM VLM image chat renders for routing");
+        let other_chat = serde_json::json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/b.png"}},
+            {"type": "text", "text": "look"}
+        ]}]});
+        let other = formatter
+            .encode_for_routing(&tokenizer, &other_chat)
+            .unwrap();
+        let at = ids
+            .iter()
+            .position(|&id| id == PLACEHOLDER)
+            .expect("one <|image|> placeholder");
+        assert_eq!(ids.iter().filter(|&&id| id == PLACEHOLDER).count(), 1);
+        assert_eq!(other.len(), ids.len());
+        assert_eq!(other[..=at], ids[..=at]);
+        let tag = at + 1..at + 1 + MEDIA_TAG_LEN;
+        assert_eq!(ids[tag.start], MEDIA_TAG_MARK);
+        assert_ne!(other[tag.clone()], ids[tag.clone()]);
+        assert_eq!(other[tag.end..], ids[tag.end..]);
+        let counted = formatter.encode(&tokenizer, &image_chat).unwrap();
+        assert_eq!(counted.len() + MEDIA_TAG_LEN, ids.len());
+        assert!(!counted.contains(&MEDIA_TAG_MARK));
+        assert_eq!(counted, formatter.encode(&tokenizer, &other_chat).unwrap());
+        let video_chat = serde_json::json!({"messages": [{"role": "user", "content": [
+            {"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}}
+        ]}]});
+        assert!(formatter
+            .encode_for_routing(&tokenizer, &video_chat)
+            .is_err());
+
+        let m3_dir = tempfile::tempdir().unwrap();
+        let m3_tok = m3_dir.path().join("tokenizer.json");
+        std::fs::copy("tests/fixtures/tiny_tokenizer.json", &m3_tok).unwrap();
+        std::fs::write(
+            m3_dir.path().join("config.json"),
+            r#"{"model_type":"minimax_m3_vl"}"#,
+        )
+        .unwrap();
+        let m3_template = "<mm:think>{% for m in messages %}<|{{ m.role }}|>\
+            {% if m.content is string %}{{ m.content }}{% else %}\
+            {% for item in m.content %}\
+            {% if item.type == 'text' %}{{ item.text }}\
+            {% elif item.type == 'image' %}]<]image[>[{% endif %}\
+            {% endfor %}{% endif %}{% endfor %}";
+        std::fs::write(
+            m3_dir.path().join("tokenizer_config.json"),
+            serde_json::to_vec(&serde_json::json!({"chat_template": m3_template})).unwrap(),
+        )
+        .unwrap();
+        let m3 = ChatFormatter::load("m3", m3_tok.to_str().unwrap())
+            .unwrap()
+            .expect("MiniMax-M3 formatter");
+        assert!(!m3.renders_image_chat(&tokenizer));
+        assert!(m3.encode(&tokenizer, &image_chat).is_err());
+        assert!(m3.encode_for_routing(&tokenizer, &image_chat).is_err());
+        assert!(m3.encode_for_routing(&tokenizer, &other_chat).is_err());
     }
 
     #[test]
