@@ -3899,13 +3899,20 @@ class Scheduler(
             else None
         )
         # A PD decode binding window tails runs no prefill: each window keeps
-        # its tail plus the decode growth its receive admission charges.
-        growth_clip = (
-            CLIP_MAX_NEW_TOKEN
-            if self.disaggregation_mode == DisaggregationMode.DECODE
-            and self.disagg_decode_prealloc_queue.preallocator.bind_window_tails
-            else None
-        )
+        # its tail plus the decode growth its receive admission charges, which
+        # is at least the decode reservation.
+        growth_clip = growth_floor = None
+        if self.disaggregation_mode == DisaggregationMode.DECODE:
+            prealloc_queue = self.disagg_decode_prealloc_queue
+            if prealloc_queue is not None and (
+                prealloc_queue.preallocator.bind_window_tails
+            ):
+                growth_clip = CLIP_MAX_NEW_TOKEN
+                growth_floor = (
+                    0
+                    if get_memory().disable_radix_cache
+                    else prealloc_queue.preallocator.reserve
+                )
         max_new_tokens = self.token_to_kv_pool_allocator.max_new_tokens_for_memory(
             input_tokens=input_len,
             max_new_tokens=blocks.span(requested) if blocks else requested,
@@ -3914,9 +3921,7 @@ class Scheduler(
             sliding_window_size=self.sliding_window_size,
             # Admission never splits a block-bidirectional prompt: price it whole.
             chunk_size=None if req.bidir_prefix_len >= 0 else self.chunked_prefill_size,
-            prefill_retire_lag=(
-                0 if growth_clip is not None else retirement.prefill_retire_lag
-            ),
+            prefill_retire_lag=retirement.prefill_retire_lag,
             decode_retire_lag=retirement.decode_retire_lag,
             eviction_interval=retirement.eviction_interval,
             checkpoint_interval=self.tree_cache.window_checkpoint_interval(),
@@ -3925,6 +3930,7 @@ class Scheduler(
             chunk_align=self.truncation_align_size,
             shares_prefixes=retirement.shares_prefixes,
             window_growth_clip=growth_clip,
+            window_growth_floor=growth_floor,
         )
         if blocks is not None and max_new_tokens is not None:
             max_new_tokens = blocks.clip(requested=requested, available=max_new_tokens)

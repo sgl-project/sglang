@@ -490,7 +490,7 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
                 req = self._new_req(max_new_tokens=32, input_len=size_full // 2 + 60)
                 req.set_finish_with_abort = lambda msg: None
                 scheduler.disagg_decode_prealloc_queue = SimpleNamespace(
-                    preallocator=SimpleNamespace(bind_window_tails=tails)
+                    preallocator=SimpleNamespace(bind_window_tails=tails, reserve=0)
                 )
                 with patch(
                     "sglang.srt.managers.scheduler.window_retirement",
@@ -512,7 +512,7 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         aborts = []
         req.set_finish_with_abort = aborts.append
         scheduler.disagg_decode_prealloc_queue = SimpleNamespace(
-            preallocator=SimpleNamespace(bind_window_tails=True)
+            preallocator=SimpleNamespace(bind_window_tails=True, reserve=0)
         )
         scheduler.init_req_max_new_tokens(req)
         self.assertEqual(aborts, [])
