@@ -226,32 +226,6 @@ jobs:
         run: |
           npu-smi info
 
-      - name: Check RDMA and network devices
-        shell: bash
-        run: |
-          set +e
-          echo "===== IP addresses ====="
-          ip -4 addr show || ifconfig -a
-          echo "===== RDMA devices (sysfs) ====="
-          ls -l /sys/class/infiniband
-          echo "===== RDMA device nodes ====="
-          ls -l /dev/infiniband
-          echo "===== libibverbs providers ====="
-          ls -l /etc/libibverbs.d
-          ldconfig -p | grep -E "libibverbs|libmlx5|libefa"
-          echo "===== ibv_devices ====="
-          command -v ibv_devices && ibv_devices
-          command -v ibv_devinfo && ibv_devinfo
-          echo "===== RDMA netdevs ====="
-          for hca in /sys/class/infiniband/*; do
-            [ -e "${hca}" ] || continue
-            echo "$(basename "${hca}"): $(ls "${hca}/device/net" 2>/dev/null | tr '\n' ' ')"
-          done
-          echo "===== URMA devices ====="
-          ls -l /dev/uburma* /dev/urma*
-          echo "===== relevant env ====="
-          env | grep -Ei 'SGLANG_HOST_IP|HOST_IP|POD_IP|RDMA|URMA|HCCN|HCCL_SOCKET|GLOO_SOCKET'
-
       - name: Install sglang dependencies
         if: ${{ inputs.install_sglang_deps == true }}
         shell: bash
