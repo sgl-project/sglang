@@ -473,7 +473,7 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
             )
         )
 
-    def _make_linker(self, cluster, *, mla, load_mode, head_partition):
+    def _make_linker(self, cluster, *, mla, load_mode, head_partition, revision=None):
         pool_kwargs = dict(
             size=PAGES * PAGE_SIZE,
             page_size=PAGE_SIZE,
@@ -504,6 +504,7 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
             patch.dict("sys.modules", _fake_mooncake_modules(cluster)),
             get_context().override_server_args(
                 served_model_name="org/model",
+                revision=revision,
                 hicache_storage_key_scheme="unified",
                 hicache_storage_head_partition=head_partition,
             ),
@@ -526,6 +527,37 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
         )
         linker.gc_frozen = True
         return linker, pool
+
+    def test_linker_reuses_pages_only_from_the_same_revision(self):
+        """A linker must find a page the controller wrote for its revision,
+        and miss pages written for another revision of the same model ID."""
+        cluster = _FakeCluster()
+        with get_context().override_server_args(revision="release/a"):
+            model_name = storage_model_name("org/model", HostKVCache, torch.bfloat16)
+        writer = _Rank(
+            cluster,
+            mla=False,
+            tp_rank=0,
+            tp_size=1,
+            head_partition=2,
+            layer_partition=None,
+            model_name=model_name,
+        )
+        writer.fill_from(_logical_pages(False, count=1), host_pages=[1])
+        self.assertEqual(writer.store.batch_set_v1(["p0"], _page_indices([1])), [True])
+        transfer = PoolTransfer(
+            name=PoolName.KV, keys=["p0"], device_indices=_page_indices([0])
+        )
+        for revision, expected in (("release/a", [1]), ("release-a", []), (None, [])):
+            with self.subTest(revision=revision):
+                linker, _ = self._make_linker(
+                    cluster,
+                    mla=False,
+                    load_mode="prefetch",
+                    head_partition=2,
+                    revision=revision,
+                )
+                self.assertEqual(linker.lookup("request", [transfer]), expected)
 
     def _load(self, linker, transfer):
         if linker.load_mode == "prefetch":

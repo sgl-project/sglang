@@ -4,6 +4,8 @@ The unified pool's host mirror stores whole page envelopes, whose bytes are
 token-major entries. A page persisted under another format has the same size,
 so only the key can keep it from being read back as a unified page: the
 storage model name carries the pool's format tag, and an untagged page misses.
+The served model's pinned revision namespaces the name the same way, so two
+checkpoints of one model ID never share pages.
 
 CPU-only.
 
@@ -30,6 +32,7 @@ from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.storage.fast_file.fast_file_store import HiCacheFastFile
+from sglang.srt.runtime_context import get_context
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -46,6 +49,11 @@ def _config(model_name):
         is_page_first_layout=True,
         model_name=model_name,
     )
+
+
+def _revision_name(revision, host_pool=HostKVCache):
+    with get_context().override_server_args(revision=revision):
+        return storage_model_name("org/model", host_pool, torch.bfloat16)
 
 
 class TestStorageModelName(CustomTestCase):
@@ -75,19 +83,12 @@ class TestStorageModelName(CustomTestCase):
         pool = LogicalHostPool(size=4, page_size=2)
         digest = hashlib.sha256(b"refs/pr/1").hexdigest()[:24]
         self.assertEqual(
-            storage_model_name("org/model", pool, torch.bfloat16, revision="refs/pr/1"),
-            f"org/model-rev_{digest}-dtype_bfloat16",
+            _revision_name("refs/pr/1", pool), f"org/model-rev_{digest}-dtype_bfloat16"
         )
         # Distinct revision names must stay distinct after encoding.
-        self.assertNotEqual(
-            storage_model_name("org/model", pool, torch.bfloat16, revision="release/a"),
-            storage_model_name("org/model", pool, torch.bfloat16, revision="release-a"),
-        )
-        # No revision keeps existing keys unchanged.
-        self.assertEqual(
-            storage_model_name("org/model", pool, torch.bfloat16, revision=None),
-            "org/model-dtype_bfloat16",
-        )
+        self.assertNotEqual(_revision_name("release/a"), _revision_name("release-a"))
+        # An unpinned model keeps its existing keys.
+        self.assertEqual(_revision_name(None, pool), "org/model-dtype_bfloat16")
 
     def test_long_revisions_round_trip_on_fast_file(self):
         """Ref names can be long; keys must stay within filename limits and
@@ -96,14 +97,7 @@ class TestStorageModelName(CustomTestCase):
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         prefix = "release/" + "x" * 100
         backends = [
-            HiCacheFastFile(
-                _config(
-                    storage_model_name(
-                        "org/model", HostKVCache, torch.bfloat16, revision=prefix + end
-                    )
-                ),
-                file_path=root,
-            )
+            HiCacheFastFile(_config(_revision_name(prefix + end)), file_path=root)
             for end in ("a", "b")
         ]
         key = hashlib.sha256(b"page-0").hexdigest()  # page keys are hashes
@@ -117,22 +111,8 @@ class TestStorageModelName(CustomTestCase):
         pages must still never alias on disk."""
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
-        old = HiCacheFile(
-            _config(
-                storage_model_name(
-                    "org/model", HostKVCache, torch.bfloat16, revision="rev-a"
-                )
-            ),
-            file_path=root,
-        )
-        new = HiCacheFile(
-            _config(
-                storage_model_name(
-                    "org/model", HostKVCache, torch.bfloat16, revision="rev-b"
-                )
-            ),
-            file_path=root,
-        )
+        old = HiCacheFile(_config(_revision_name("rev-a")), file_path=root)
+        new = HiCacheFile(_config(_revision_name("rev-b")), file_path=root)
         self.assertTrue(old.set("page-0", torch.zeros(64, dtype=torch.uint8)))
         self.assertTrue(old.exists("page-0"))
         self.assertFalse(new.exists("page-0"))
@@ -205,17 +185,9 @@ class TestStorageModelName(CustomTestCase):
         parallel = SimpleNamespace(
             tp_rank=0, tp_size=1, pp_rank=0, pp_size=1, attn_dcp_size=1, attn_dcp_rank=0
         )
-        model = SimpleNamespace(revision="rev-a")
         with (
+            get_context().override_server_args(revision="rev-a"),
             patch.object(cache_controller, "get_parallel", return_value=parallel),
-            patch.object(cache_controller, "get_model", return_value=model),
-            patch.object(
-                cache_controller,
-                "get_context",
-                return_value=SimpleNamespace(
-                    is_config_namespace_published=lambda name: name == "model"
-                ),
-            ),
             patch.object(
                 cache_controller, "is_dp_attention_enabled", return_value=False
             ),
@@ -254,10 +226,9 @@ class TestStorageModelName(CustomTestCase):
                             )
                             self.assertEqual(
                                 config.model_name,
-                                storage_model_name(
-                                    "org/model", HostKVCache, dtype, revision="rev-a"
-                                ),
+                                storage_model_name("org/model", HostKVCache, dtype),
                             )
+                            self.assertIn("-rev_", config.model_name)
 
 
 if __name__ == "__main__":

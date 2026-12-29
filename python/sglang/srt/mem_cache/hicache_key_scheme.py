@@ -216,6 +216,41 @@ def resolve_head_group_num(local_kv_heads: int) -> int:
     return local_kv_heads // head_group
 
 
+def storage_revision_tag() -> str | None:
+    """Key part for the served model's pinned revision, or None.
+
+    Two revisions of one model ID usually share every shape and dtype, so
+    without this part a server started from a new checkpoint would load KV
+    pages computed by the old weights. Refs can contain path separators or
+    exceed backend filename limits, so the revision is hashed. Standalone
+    storage clients can be built without a published model, and an unpinned
+    model keeps its existing keys.
+    """
+    from sglang.srt.runtime_context import get_context, get_model
+
+    if not get_context().is_config_namespace_published("model"):
+        return None
+    revision = get_model().revision
+    if not revision:
+        return None
+    return f"rev_{hashlib.sha256(revision.encode()).hexdigest()[:24]}"
+
+
+def storage_model_id(
+    model_name: str | None, *, dtype: str | None = None, format_tag: str | None = None
+) -> str:
+    """Storage model id shared by the HiCache controller and direct linkers.
+
+    Every component that names L3 pages derives the checkpoint part here, so
+    a writer and a reader of one checkpoint agree on the key and different
+    checkpoints never share one.
+    """
+    parts = [model_name, storage_revision_tag(), format_tag]
+    if dtype is not None:
+        parts.append(f"dtype_{dtype}")
+    return "-".join(part for part in parts if part)
+
+
 def normalize_dtype(dtype: object) -> str:
     """``torch.bfloat16`` -> ``"bfloat16"``."""
     return str(dtype).removeprefix("torch.")
