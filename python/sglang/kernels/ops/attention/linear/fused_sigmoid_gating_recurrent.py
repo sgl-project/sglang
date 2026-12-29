@@ -20,6 +20,7 @@ _is_gfx95 = is_gfx95_supported()
 # The narrow-tile PTX add below has no AMDGCN form and is CUDA-only;
 # other backends (e.g. Ascend NPU) must keep the generic add.
 _PTX_NARROW_KDA_ADD = tl.constexpr(is_cuda() and not _is_hip)
+_is_sm80 = is_cuda() and get_device_sm() == 80
 _is_sm90 = is_sm90_supported()
 _is_sm103 = is_cuda() and get_device_sm() == 103
 _is_sm107 = is_cuda() and get_device_sm() == 107
@@ -161,6 +162,36 @@ def _select_recurrent_launch_config(
         # updates independently, so BV=4 spreads the serial per-token chain
         # over 8x the CTAs with identical output (6.99 vs 13.66 us isolated).
         return 4, 1
+    if (
+        _is_sm80
+        and not _is_hip
+        and not is_kda
+        and n > 0
+        and k == 128
+        and v == 128
+    ):
+        # Tuned on SM80 (A100-SXM4, 108 SMs): narrower single-warp V tiles
+        # increase SM occupancy and cut register pressure while remaining
+        # bit-identical to BV=32 for both FP32 and BF16 states.
+        programs = n * hv
+        if target_verify:
+            if dense_verify:
+                if programs <= 64:
+                    return 4, 1
+                if programs <= 512:
+                    return 8, 1
+            elif bf16_io_fp32_state:
+                if programs <= 32:
+                    return 4, 1
+                if n <= 64:
+                    return 8, 1
+            elif programs <= 64:
+                return 8, 1
+        else:
+            if programs <= 64:
+                return 4, 1
+            if programs <= 1024:
+                return 16, 1
     return min(triton.next_power_of_2(v), 32), 1
 
 

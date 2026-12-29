@@ -16,7 +16,12 @@ from sglang.srt.utils import get_device_sm, is_gfx95_supported, is_sm90_supporte
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 try:
+    from sglang.kernels.ops.attention.fla import (
+        fused_recurrent as fused_recurrent_module,
+    )
     from sglang.kernels.ops.attention.fla.fused_recurrent import (
+        _gdn_packed_decode_value_tile,
+        fused_recurrent_gated_delta_rule_packed_decode,
         fused_recurrent_gated_delta_rule_update,
     )
     from sglang.kernels.ops.attention.linear import (
@@ -273,7 +278,14 @@ def test_sm120_verify_launch_config_is_narrow(monkeypatch):
     assert recurrent_module._is_sm120 == (
         torch.version.hip is None and get_device_sm() == 120
     )
-    for flag in ("_is_hip", "_is_gfx95", "_is_sm90", "_is_sm103", "_is_sm107"):
+    for flag in (
+        "_is_hip",
+        "_is_gfx95",
+        "_is_sm80",
+        "_is_sm90",
+        "_is_sm103",
+        "_is_sm107",
+    ):
         monkeypatch.setattr(recurrent_module, flag, False)
     monkeypatch.setattr(recurrent_module, "_is_sm120", True)
     # Lossless tuple verify (dense_verify=False): narrow tiles through N<=64.
@@ -420,7 +432,14 @@ def test_sm103_verify_launch_config_is_narrow(monkeypatch):
     assert recurrent_module._is_sm103 == (
         torch.version.hip is None and get_device_sm() == 103
     )
-    for flag in ("_is_hip", "_is_gfx95", "_is_sm90", "_is_sm107", "_is_sm120"):
+    for flag in (
+        "_is_hip",
+        "_is_gfx95",
+        "_is_sm80",
+        "_is_sm90",
+        "_is_sm107",
+        "_is_sm120",
+    ):
         monkeypatch.setattr(recurrent_module, flag, False)
     monkeypatch.setattr(recurrent_module, "_is_sm103", True)
 
@@ -449,6 +468,148 @@ def test_sm103_verify_launch_config_is_narrow(monkeypatch):
 @pytest.mark.parametrize("H,HV", [(16, 32), (16, 48)])
 def test_sm103_verify_launch_is_bit_exact(N: int, T: int, H: int, HV: int):
     _check_verify_launch(N, T, H, HV, dense_bv=4, tuple_bv=4 if N <= 8 else 32)
+
+
+_requires_sm80 = pytest.mark.skipif(
+    torch.version.hip is not None or get_device_sm() != 80,
+    reason="requires SM80",
+)
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+def test_sm80_launch_config_selection(monkeypatch):
+    assert recurrent_module._is_sm80 == (
+        torch.version.hip is None and get_device_sm() == 80
+    )
+    for flag in (
+        "_is_hip",
+        "_is_gfx95",
+        "_is_sm90",
+        "_is_sm103",
+        "_is_sm107",
+        "_is_sm120",
+    ):
+        monkeypatch.setattr(recurrent_module, flag, False)
+    monkeypatch.setattr(recurrent_module, "_is_sm80", True)
+
+    def select(n=1, h=16, hv=32, dim=128, kda=False, verify=True, **kwargs):
+        return _select_recurrent_launch_config(
+            n, h, hv, dim, dim, kda, verify, **kwargs
+        )
+
+    # Dense verify (dense_verify=True)
+    assert select(2, 16, 32, dense_verify=True) == (4, 1)
+    assert select(16, 16, 32, dense_verify=True) == (8, 1)
+    assert select(17, 16, 32, dense_verify=True) == (32, 1)
+
+    # Lossless tuple verify (dense_verify=False): fp32 vs bf16 state
+    assert select(1, 16, 32, dense_verify=False, bf16_io_fp32_state=True) == (4, 1)
+    assert select(2, 16, 32, dense_verify=False, bf16_io_fp32_state=True) == (8, 1)
+    assert select(64, 16, 48, dense_verify=False, bf16_io_fp32_state=True) == (8, 1)
+    assert select(65, 16, 32, dense_verify=False, bf16_io_fp32_state=True) == (32, 1)
+    assert select(2, 16, 32, dense_verify=False, bf16_io_fp32_state=False) == (8, 1)
+    assert select(3, 16, 32, dense_verify=False, bf16_io_fp32_state=False) == (32, 1)
+
+    # Non-packed decode (target_verify=False)
+    assert select(2, 16, 32, verify=False) == (4, 1)
+    assert select(32, 16, 32, verify=False) == (16, 1)
+    assert select(33, 16, 32, verify=False) == (32, 1)
+
+    # KDA and non-128 dims remain unchanged
+    assert select(1, 16, 32, kda=True, verify=True, dense_verify=True) == (32, 1)
+    assert select(1, 16, 32, dim=64, verify=True, dense_verify=True) == (32, 1)
+
+    # Packed decode helper
+    monkeypatch.setattr(fused_recurrent_module, "is_cuda", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (8, 0))
+    dummy_qkv = torch.empty(1, 1, dtype=torch.bfloat16)
+    dummy_fp32 = torch.empty(1, dtype=torch.float32)
+    dummy_bf16 = torch.empty(1, dtype=torch.bfloat16)
+    assert (
+        _gdn_packed_decode_value_tile(16, 32, 128, 128, 8192, dummy_qkv, dummy_fp32)
+        == 4
+    )
+    assert (
+        _gdn_packed_decode_value_tile(64, 32, 128, 128, 8192, dummy_qkv, dummy_fp32)
+        == 8
+    )
+    assert (
+        _gdn_packed_decode_value_tile(128, 32, 128, 128, 8192, dummy_qkv, dummy_fp32)
+        == 32
+    )
+    assert (
+        _gdn_packed_decode_value_tile(4, 32, 128, 128, 8192, dummy_qkv, dummy_bf16) == 4
+    )
+    assert (
+        _gdn_packed_decode_value_tile(128, 32, 128, 128, 8192, dummy_qkv, dummy_bf16)
+        == 16
+    )
+    assert (
+        _gdn_packed_decode_value_tile(256, 32, 128, 128, 8192, dummy_qkv, dummy_bf16)
+        == 32
+    )
+    assert (
+        _gdn_packed_decode_value_tile(1, 32, 64, 64, 4096, dummy_qkv, dummy_fp32) == 32
+    )
+
+
+@_requires_sm80
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+@pytest.mark.parametrize("N", [1, 4, 16])
+@pytest.mark.parametrize("T", [4, 8])
+@pytest.mark.parametrize("H,HV", [(4, 8), (8, 16), (16, 32), (16, 48)])
+@pytest.mark.parametrize("tree", [False, True])
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_sm80_verify_launch_is_bit_exact(
+    N: int, T: int, H: int, HV: int, tree: bool, state_dtype: torch.dtype
+):
+    programs = N * HV
+    dense_bv = 4 if programs <= 64 else 8 if programs <= 512 else 32
+    if state_dtype == torch.float32:
+        tuple_bv = 4 if programs <= 32 else 8 if N <= 64 else 32
+    else:
+        tuple_bv = 8 if programs <= 64 else 32
+    _check_verify_launch(
+        N,
+        T,
+        H,
+        HV,
+        dense_bv=dense_bv,
+        tuple_bv=tuple_bv,
+        state_dtype=state_dtype,
+        tree=tree,
+    )
+
+
+@_requires_sm80
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("N,H,HV", [(1, 4, 8), (4, 8, 16), (16, 16, 32)])
+def test_sm80_packed_decode_is_bit_exact(state_dtype, N: int, H: int, HV: int):
+    K = V = 128
+    inputs, state, indices, _ = _make_tensors(N, 1, H, HV, K, V)
+    A_log, dt_bias = inputs[0], inputs[1]
+    state = state.to(state_dtype)
+    qkv_dim = 2 * H * K + HV * V
+    mixed_qkv = torch.randn(N, qkv_dim, dtype=torch.bfloat16, device="cuda")
+    a_1d = torch.randn(N, HV, dtype=torch.bfloat16, device="cuda")
+    b_1d = torch.randn(N, HV, dtype=torch.bfloat16, device="cuda")
+    scale = K**-0.5
+    st_tuned = state.clone()
+    st_ref = state.clone()
+    o_tuned = torch.empty(N, 1, HV, V, dtype=torch.bfloat16, device="cuda")
+    o_ref = torch.empty_like(o_tuned)
+    fused_recurrent_gated_delta_rule_packed_decode(
+        mixed_qkv, a_1d, b_1d, A_log, dt_bias, scale, st_tuned, o_tuned, indices, True
+    )
+    with patch.object(
+        fused_recurrent_module, "_gdn_packed_decode_value_tile", return_value=32
+    ):
+        fused_recurrent_gated_delta_rule_packed_decode(
+            mixed_qkv, a_1d, b_1d, A_log, dt_bias, scale, st_ref, o_ref, indices, True
+        )
+    assert torch.equal(o_tuned, o_ref)
+    assert torch.equal(st_tuned, st_ref)
 
 
 @pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
