@@ -167,6 +167,7 @@ class SchedulerProfilerManager:
         self.profile_prefix = profile_prefix
         self.detailed_annotations = detailed_annotations
 
+        self.profiler_start_forward_ct = None
         if start_step:
             self.profiler_start_forward_ct = max(start_step, self.get_forward_ct() + 1)
 
@@ -540,6 +541,7 @@ class SchedulerProfilerManager:
 
         self.profile_in_progress = False
         self.profiler_start_forward_ct = None
+        self.profiler_target_forward_ct = None
 
         self._apply_detailed_annotations(False)
         if native_stop_error is not None:
