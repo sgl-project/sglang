@@ -33,11 +33,18 @@ class NpuPostLoad(PostLoad):
 
 
 class NpuExpertStore(HostExpertStore):
+    supports_precopy = True
+
     def __init__(self, rows, num_experts, pool, layout_key=None):
         sizes = [
             num_experts * math.prod(shape) * dtype.itemsize
             for shape, dtype in rows.values()
         ]
+        self.row_bytes_total = sum(
+            math.prod(shape) * dtype.itemsize
+            for shape, dtype in rows.values()
+            if math.prod(shape) > 0
+        )
         padded = [(size + 15) // 16 * 16 for size in sizes]
         allocation = (
             pool.allocate(sum(padded), layout_key=layout_key) if any(sizes) else None
@@ -106,17 +113,21 @@ class NpuExpertStore(HostExpertStore):
     def decide_and_gather(
         self, residency, topk, weights, run_ids, run_w, host_ids: bool = False
     ):
+        args = residency.decide_args(topk, weights, run_ids, run_w)
+        extra = dict(
+            slot_freq=getattr(residency, "slot_freq", None),
+            use_freq=bool(getattr(residency, "use_freq", False)),
+            stats=getattr(residency, "stats", None),
+        )
         if self.backend.fused and not host_ids:
-            self.backend.decide_and_gather(
-                residency.decide_args(topk, weights, run_ids, run_w)
-            )
+            self.backend.decide_and_gather(args, **extra)
         else:
-            super().decide_and_gather(
-                residency, topk, weights, run_ids, run_w, host_ids=host_ids
-            )
+            npu.paged_experts_decide(*args, host_ids=int(host_ids), **extra)
+            if not host_ids:
+                self.gather(src=residency.src, dst=residency.dst, count=residency.count)
 
-    def gather(self, src, dst, count, blocks=256):
-        self.backend.gather(src, dst, count)
+    def gather(self, src, dst, count, blocks=48):
+        self.backend.gather(src, dst, count, blocks=blocks)
 
     @override
     def page_in(self, layer, loads):
@@ -176,7 +187,7 @@ def _word_layout(tables):
 
 
 class TritonPageIn:
-    """Mapped ACL rows copied in 2- or 4-byte words."""
+    """Mapped ACL rows copied in 2- or 4-byte words with a persistent AIV grid."""
 
     alignment = 2
     fused = False
@@ -185,11 +196,13 @@ class TritonPageIn:
         self.gather_args = _gather_args(tables, device)
         self.layout = _word_layout(tables)
 
-    def gather(self, src, dst, count):
+    def gather(self, src, dst, count, blocks: int = 48):
         from sglang.kernels.ops.moe.paged_experts_npu_gather import triton_page_in
 
         if self.layout:
-            triton_page_in(*self.gather_args, src, dst, count, self.layout)
+            triton_page_in(
+                *self.gather_args, src, dst, count, self.layout, blocks=blocks
+            )
 
     def eager_page_in(self, direct, staged, loads, device):
         from sglang.kernels.ops.moe.paged_experts_npu_gather import triton_page_in
@@ -223,13 +236,23 @@ class MemFabricPageIn:
     def __init__(self, offload):
         self.offload = offload
         self.descriptors = None
+        self.precopy_descriptors = None
         self._desc_host = None
         self._desc_device = None
         self._desc_event = None
 
+    def _alloc_descriptors(self, entries: int, device):
+        return (
+            torch.empty(entries, dtype=torch.int64, device=device),
+            torch.empty(entries, dtype=torch.int64, device=device),
+            torch.empty(entries, dtype=torch.uint32, device=device),
+            torch.empty(1, dtype=torch.uint32, device=device),
+        )
+
     def bind(self, tables, num_slots, num_experts, device):
         if not tables:
             self.descriptors = None
+            self.precopy_descriptors = None
             return
         if any(size >= 1 << 32 for _, _, size in tables):
             raise RuntimeError(
@@ -247,30 +270,26 @@ class MemFabricPageIn:
         )
         self.device = device
         entries = len(tables) * num_slots
-        self.descriptors = (
-            torch.empty(entries, dtype=torch.int64, device=device),
-            torch.empty(entries, dtype=torch.int64, device=device),
-            torch.empty(entries, dtype=torch.uint32, device=device),
-            torch.empty(1, dtype=torch.uint32, device=device),
-        )
+        self.descriptors = self._alloc_descriptors(entries, device)
+        self.precopy_descriptors = self._alloc_descriptors(entries, device)
 
     @property
     def fused(self):
         return self.descriptors is not None
 
-    def decide_and_gather(self, args):
+    def decide_and_gather(self, args, **extra):
         npu.paged_experts_decide(
-            *args, gather=self.gather_args, descriptors=self.descriptors
+            *args, gather=self.gather_args, descriptors=self.descriptors, **extra
         )
         self._submit(*self.descriptors, self.device)
 
-    def gather(self, src, dst, count):
-        if self.descriptors is None:
+    def gather(self, src, dst, count, blocks: int = 48):
+        del blocks
+        desc = self.precopy_descriptors if self.precopy_descriptors is not None else self.descriptors
+        if desc is None:
             return
-        npu.prepare_gather_descriptors(
-            self.gather_args, src, dst, count, self.descriptors
-        )
-        self._submit(*self.descriptors, src.device)
+        npu.prepare_gather_descriptors(self.gather_args, src, dst, count, desc)
+        self._submit(*desc, src.device)
 
     def _submit(self, *args):
         status = self.offload.sparse_copy(*args)

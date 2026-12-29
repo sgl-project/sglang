@@ -313,5 +313,156 @@ class TestAscendPageIn(CustomTestCase):
         self._check_replay(memfabric=True)
 
 
+@unittest.skipUnless(is_npu(), "requires an Ascend NPU")
+class TestAscendPagedExpertsExtensions(CustomTestCase):
+    def test_prior_seeding_and_frequency_protected_eviction(self):
+        from sglang.srt.layers.moe.paged_experts.residency import (
+            FrequencyProtectedLRUPolicy,
+        )
+
+        # Seed slots with prior experts [7, 5, 3, 1] instead of 0..3.
+        prior = [7, 5, 3, 1]
+        state = DeviceResidency(
+            E, K, "npu", initial_experts=prior, use_freq=True, prior_seeded=True
+        )
+        self.assertEqual(state.slot_expert.tolist(), prior)
+        self.assertEqual(state.expert_slot.tolist(), _expert_slots(prior, E))
+        # Hit expert 7 repeatedly so it accumulates high frequency protection.
+        from sglang.kernels.ops.moe import paged_experts_npu as npu
+
+        w = torch.ones(2, dtype=torch.float32, device="npu")
+        run_ids = torch.empty(2, dtype=torch.int32, device="npu")
+        run_w = torch.empty(2, dtype=torch.float32, device="npu")
+        for _ in range(6):
+            npu.paged_experts_decide(
+                torch.tensor([7, 5], dtype=torch.int32, device="npu"),
+                w,
+                state.step,
+                state.slot_expert,
+                state.expert_slot,
+                state.slot_lastuse,
+                state.src,
+                state.dst,
+                state.count,
+                run_ids,
+                run_w,
+                slot_freq=state.slot_freq,
+                use_freq=True,
+                stats=state.stats,
+            )
+        # Introduce cold bursts on other experts; hot expert 7 must remain resident
+        # ahead of lower-frequency experts.
+        for cold_pair in ([0, 2], [4, 6]):
+            npu.paged_experts_decide(
+                torch.tensor(cold_pair, dtype=torch.int32, device="npu"),
+                w,
+                state.step,
+                state.slot_expert,
+                state.expert_slot,
+                state.slot_lastuse,
+                state.src,
+                state.dst,
+                state.count,
+                run_ids,
+                run_w,
+                slot_freq=state.slot_freq,
+                use_freq=True,
+                stats=state.stats,
+            )
+        self.assertGreaterEqual(int(state.expert_slot[7].item()), 0)
+        stats = state.stats.cpu().tolist()
+        self.assertEqual(stats[0], 16)  # 8 steps * 2 routed entries
+        self.assertEqual(stats[1], 12)  # 6 steps * 2 hits
+        self.assertEqual(stats[2], 4)  # 4 unique cold misses
+        self.assertEqual(stats[3], 8)  # 8 steps
+
+        # Host FrequencyProtectedLRUPolicy matches hot-expert preservation.
+        host_policy = FrequencyProtectedLRUPolicy(
+            K, initial_experts=prior, prior_seeded=True
+        )
+        for _ in range(6):
+            host_policy.place([7, 5])
+        host_policy.place([0, 2])
+        host_policy.place([4, 6])
+        self.assertIn(7, host_policy.resident)
+
+    def test_npu_precopy_plan_and_tally(self):
+        from sglang.kernels.ops.moe import paged_experts_npu as npu
+
+        state = DeviceResidency(E, K, "npu")
+        src = torch.zeros(K, dtype=torch.int32, device="npu")
+        dst = torch.zeros(K, dtype=torch.int32, device="npu")
+        count = torch.zeros(1, dtype=torch.int32, device="npu")
+        last = torch.full((K,), -1, dtype=torch.int32, device="npu")
+        last_stamp = torch.zeros(1, dtype=torch.int32, device="npu")
+        counts = torch.zeros(4, dtype=torch.int32, device="npu")
+
+        # Predict top-2 = [6, 7] (both cold), max_copies = 2.
+        logits = torch.tensor(
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8.0, 6.0],
+            dtype=torch.bfloat16,
+            device="npu",
+        )
+        npu.paged_experts_precopy_plan(
+            logits,
+            2,
+            0.0,
+            2,
+            state.step,
+            state.slot_expert,
+            state.expert_slot,
+            state.slot_lastuse,
+            src,
+            dst,
+            count,
+            last,
+            last_stamp,
+            counts,
+        )
+        self.assertEqual(int(count.item()), 2)
+        self.assertEqual(src[:2].tolist(), [6, 7])
+        self.assertGreaterEqual(int(state.expert_slot[6].item()), 0)
+        self.assertGreaterEqual(int(state.expert_slot[7].item()), 0)
+
+        # Next decide uses expert 6 (hit!) and misses on 5 (expert 7 was unused).
+        w = torch.ones(2, dtype=torch.float32, device="npu")
+        run_ids = torch.empty(2, dtype=torch.int32, device="npu")
+        run_w = torch.empty(2, dtype=torch.float32, device="npu")
+        npu.paged_experts_decide(
+            torch.tensor([6, 5], dtype=torch.int32, device="npu"),
+            w,
+            state.step,
+            state.slot_expert,
+            state.expert_slot,
+            state.slot_lastuse,
+            state.src,
+            state.dst,
+            state.count,
+            run_ids,
+            run_w,
+        )
+        # Second precopy tallies the first: 1 used (6), 1 wasted (7).
+        npu.paged_experts_precopy_plan(
+            logits,
+            2,
+            0.0,
+            2,
+            state.step,
+            state.slot_expert,
+            state.expert_slot,
+            state.slot_lastuse,
+            src,
+            dst,
+            count,
+            last,
+            last_stamp,
+            counts,
+        )
+        planned, used, wasted, _skipped = counts.tolist()
+        self.assertGreaterEqual(planned, 2)
+        self.assertEqual(used, 1)
+        self.assertEqual(wasted, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

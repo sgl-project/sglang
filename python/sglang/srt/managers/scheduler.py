@@ -5891,9 +5891,56 @@ class Scheduler(
                 return None, running_batch
             prefill_delayer_single_pass = None
 
+        # Opt-in WAIT dual-constraint admission control (Mamba occupancy + mainline
+        # paged-experts sliding-window miss rate) to prevent decode cache thrashing.
+        wait_max_prefill_bs = None
+        wait_chunked_prefill_cap = None
+        if (
+            os.environ.get("SGLANG_NPU_WAIT_ADMISSION", "0") == "1"
+            and len(running_batch.reqs) > 0
+            and self.chunked_req is None
+        ):
+            mamba_ratio_limit = float(
+                os.environ.get("SGLANG_NPU_WAIT_MAMBA_RATIO", "0.75")
+            )
+            miss_thr = float(os.environ.get("SGLANG_NPU_WAIT_MISS_THR", "0.05"))
+            wait_cap = int(os.environ.get("SGLANG_NPU_WAIT_PREFILL_CAP", "4"))
+
+            mamba_usage = 0.0
+            try:
+                observer = getattr(self, "pool_stats_observer", None)
+                if observer is not None:
+                    pstats = observer.get_pool_stats()
+                    if pstats.mamba_usage is not None:
+                        mamba_usage = float(pstats.mamba_usage)
+            except Exception:
+                mamba_usage = 0.0
+            if mamba_usage >= mamba_ratio_limit:
+                return None, running_batch
+            if mamba_usage >= mamba_ratio_limit * 0.75:
+                wait_max_prefill_bs = wait_cap
+
+            try:
+                from sglang.srt.layers.moe.paged_experts import telemetry as pe_telemetry
+
+                if (
+                    pe_telemetry.has_active_layers()
+                    and pe_telemetry.recent_miss_rate() > miss_thr
+                ):
+                    wait_max_prefill_bs = (
+                        min(wait_max_prefill_bs, 2)
+                        if wait_max_prefill_bs is not None
+                        else 2
+                    )
+                    wait_chunked_prefill_cap = 512
+            except Exception:
+                pass
+
         adder = self._create_prefill_adder(
             running_batch=running_batch,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
+            max_prefill_bs_override=wait_max_prefill_bs,
+            chunked_prefill_size_cap=wait_chunked_prefill_cap,
         )
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
@@ -6021,6 +6068,8 @@ class Scheduler(
         *,
         running_batch: ScheduleBatch,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
+        max_prefill_bs_override: Optional[int] = None,
+        chunked_prefill_size_cap: Optional[int] = None,
     ) -> PrefillAdder:
         # Determine chunked_prefill_size for this batch
         chunked_prefill_size = self.chunked_prefill_size
@@ -6029,6 +6078,8 @@ class Scheduler(
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
+        if chunked_prefill_size_cap is not None:
+            chunked_prefill_size = min(chunked_prefill_size, chunked_prefill_size_cap)
         max_prefill_tokens = self.max_prefill_tokens
         num_mixed_decode_tokens = len(running_batch.reqs) if self.is_mixed_chunk else 0
 
@@ -6039,6 +6090,12 @@ class Scheduler(
             prefill_tile_block_m = attn_backend.extend_attention_block_m
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
+
+        effective_max_prefill_bs = int(self.max_prefill_bs)
+        if max_prefill_bs_override is not None:
+            effective_max_prefill_bs = min(
+                effective_max_prefill_bs, max_prefill_bs_override
+            )
 
         schedule = get_schedule()
         return PrefillAdder(
@@ -6051,7 +6108,7 @@ class Scheduler(
             chunked_prefill_size,
             num_mixed_decode_tokens,
             self.priority_scheduling_preemption_threshold,
-            max_prefill_bs=int(self.max_prefill_bs),
+            max_prefill_bs=effective_max_prefill_bs,
             max_running_requests=self.get_max_running_requests(),
             prefill_max_requests=schedule.prefill_max_requests,
             max_prefill_mm_patch_tokens=schedule.max_prefill_mm_patch_tokens,
@@ -6889,6 +6946,10 @@ class Scheduler(
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         """Run a batch."""
+        if os.environ.get("SGLANG_PAGED_EXPERTS_STATS_FILE"):
+            from sglang.srt.layers.moe.paged_experts import telemetry as pe_telemetry
+
+            pe_telemetry.maybe_write_stats_file()
         launch = self._on_step_launch(batch)
 
         if self.forward_sleep_time is not None:

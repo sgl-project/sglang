@@ -508,7 +508,10 @@ def _commit_ple_batch(batch: Optional[_PLEBatch], forward_batch: ForwardBatch) -
     if batch.use_decode_fast_path:
         # Decode advances every two-token history by exactly one column.  Slicing
         # preserves the int64 values while avoiding arange + gather launches.
+        # Materialize contiguous tensor on NPU to avoid CANN aclnnIndexPut faults.
         next_context = context[:, batch.tokens_per_seq :]
+        if _is_npu:
+            next_context = next_context.contiguous()
         ngram.set_context(batch.state_indices, next_context)
         track = _ple_track_targets(forward_batch, batch)
         if track is not None:
@@ -1068,6 +1071,58 @@ def _gather_ple_embedding_from_pinned_kernel(
     )
 
 
+@triton.jit
+def _gather_ple_embedding_cached_kernel(
+    weight_ptr,
+    ids_ptr,
+    output_ptr,
+    cache_keys_ptr,
+    cache_vals_ptr,
+    embedding_dim,
+    tp_vocab_start,
+    tp_vocab_end,
+    CACHE_MASK: tl.constexpr,
+    is_fp8: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Lossless, graph-capturable PLE lookup with an HBM direct-mapped hot-row cache.
+
+    Cache hits serve directly from HBM ``cache_vals_ptr``; misses fall back to the
+    exact UVA host table ``weight_ptr`` inside the kernel so outputs are bit-exact
+    under both eager execution and captured ACLGraphs.
+    """
+    row_id = tl.program_id(0)
+    global_idx = tl.load(ids_ptr + row_id)
+    in_range = (global_idx >= tp_vocab_start) & (global_idx < tp_vocab_end)
+    local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0)
+    slot = ((local_idx * 2654435761) >> 16) & CACHE_MASK
+    cached_key = tl.load(cache_keys_ptr + slot)
+    hit = in_range & (cached_key == local_idx)
+    offsets = tl.arange(0, BLOCK_D)
+    mask = offsets < embedding_dim
+    if hit:
+        values = tl.load(
+            cache_vals_ptr + slot * embedding_dim + offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.bfloat16)
+    else:
+        if is_fp8:
+            w_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))
+        else:
+            w_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
+        values = tl.load(
+            w_ptr + local_idx * embedding_dim + offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.bfloat16)
+    tl.store(
+        output_ptr + row_id * embedding_dim + offsets,
+        tl.where(in_range, values, 0.0),
+        mask=mask,
+    )
+
+
 class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     """Host PLE table (pinned or mmap), gathered directly through UVA on NPU.
 
@@ -1216,16 +1271,68 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 if mapping is not None
                 else table.data_ptr()
             )
-            _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
-                weight_ptr,
-                ids,
-                output,
-                embedding_dim=self.embedding_dim,
-                tp_vocab_start=vocab_start,
-                tp_vocab_end=vocab_end,
-                is_fp8=self.weight.dtype == torch.float8_e4m3fn,
-                BLOCK_D=self._block_d,
+            use_npu_ple_cache = (
+                _is_npu
+                and mapping is not None
+                and os.environ.get("SGLANG_NPU_PLE_HBM_CACHE", "0").strip() == "1"
             )
+            if use_npu_ple_cache:
+                cache_sz = 65536
+                cache_keys = getattr(self, "_npu_ple_cache_keys", None)
+                if cache_keys is None or cache_keys.device != flat_ids.device:
+                    cache_keys = torch.full(
+                        (cache_sz,), -1, dtype=torch.int64, device=flat_ids.device
+                    )
+                    cache_vals = torch.zeros(
+                        (cache_sz, self.embedding_dim),
+                        dtype=torch.bfloat16,
+                        device=flat_ids.device,
+                    )
+                    self._npu_ple_cache_keys = cache_keys
+                    self._npu_ple_cache_vals = cache_vals
+                else:
+                    cache_vals = self._npu_ple_cache_vals
+                _gather_ple_embedding_cached_kernel[(flat_ids.numel(),)](
+                    weight_ptr,
+                    ids,
+                    output,
+                    cache_keys,
+                    cache_vals,
+                    embedding_dim=self.embedding_dim,
+                    tp_vocab_start=vocab_start,
+                    tp_vocab_end=vocab_end,
+                    CACHE_MASK=cache_sz - 1,
+                    is_fp8=self.weight.dtype == torch.float8_e4m3fn,
+                    BLOCK_D=self._block_d,
+                )
+                # Populate the HBM hot-row cache during eager steps (prefill / non-captured)
+                # so subsequent ACLGraph replays hit HBM with zero sync and zero staleness.
+                if not torch.npu.is_current_stream_capturing():
+                    in_range = (ids >= vocab_start) & (ids < vocab_end)
+                    local_ids = torch.where(in_range, ids - vocab_start, 0)
+                    slots = ((local_ids * 2654435761) >> 16) & (cache_sz - 1)
+                    out_2d = output.reshape(-1, self.embedding_dim)
+                    valid_pos = torch.nonzero(in_range, as_tuple=False).squeeze(-1)
+                    if valid_pos.numel():
+                        v_slots = slots.index_select(0, valid_pos)
+                        v_lids = local_ids.index_select(0, valid_pos)
+                        v_vals = out_2d.index_select(0, valid_pos)
+                        cache_keys.index_copy_(0, v_slots, v_lids)
+                        winners = cache_keys.index_select(0, v_slots) == v_lids
+                        cache_vals.index_copy_(
+                            0, v_slots[winners], v_vals[winners]
+                        )
+            else:
+                _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
+                    weight_ptr,
+                    ids,
+                    output,
+                    embedding_dim=self.embedding_dim,
+                    tp_vocab_start=vocab_start,
+                    tp_vocab_end=vocab_end,
+                    is_fp8=self.weight.dtype == torch.float8_e4m3fn,
+                    BLOCK_D=self._block_d,
+                )
         return output
 
     def _gathers_on_host(self, flat_ids: torch.Tensor) -> bool:
@@ -1438,13 +1545,28 @@ class Qwen4ExpPLELayer(nn.Module):
                     groups=self.conv_channels,
                 ).squeeze(-1)
             next_state = conv_input[:, :, batch.tokens_per_seq :]
-            if not fused_state:
-                conv_state[batch.state_indices] = next_state.to(dtype=conv_state.dtype)
+            if _is_npu:
+                next_state_c = next_state.to(dtype=conv_state.dtype).contiguous()
+                if not fused_state:
+                    conv_state.index_copy_(
+                        0, batch.state_indices.to(torch.int64), next_state_c
+                    )
+                track = _ple_track_targets(forward_batch, batch)
+                if track is not None:
+                    track_indices, _ = track
+                    conv_state.index_copy_(
+                        0, track_indices.to(torch.int64), next_state_c
+                    )
+            else:
+                if not fused_state:
+                    conv_state[batch.state_indices] = next_state.to(
+                        dtype=conv_state.dtype
+                    )
 
-            track = _ple_track_targets(forward_batch, batch)
-            if track is not None:
-                track_indices, _ = track
-                conv_state[track_indices] = next_state.to(dtype=conv_state.dtype)
+                track = _ple_track_targets(forward_batch, batch)
+                if track is not None:
+                    track_indices, _ = track
+                    conv_state[track_indices] = next_state.to(dtype=conv_state.dtype)
             return F.silu(conv_output)
 
         state = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
@@ -1526,15 +1648,26 @@ class Qwen4ExpPLELayer(nn.Module):
                 )
 
             next_state = _gather_at(batch.lengths)
-            conv_state[batch.state_indices] = next_state.to(dtype=conv_state.dtype)
+            if _is_npu:
+                conv_state.index_copy_(
+                    0,
+                    batch.state_indices.to(torch.int64),
+                    next_state.to(dtype=conv_state.dtype).contiguous(),
+                )
+            else:
+                conv_state[batch.state_indices] = next_state.to(dtype=conv_state.dtype)
 
             # Same boundary mamba uses, into the slot the radix tree reads.
             track = _ple_track_targets(forward_batch, batch)
             if track is not None:
                 track_indices, track_offsets = track
-                conv_state[track_indices] = _gather_at(track_offsets).to(
-                    dtype=conv_state.dtype
-                )
+                tracked_val = _gather_at(track_offsets).to(dtype=conv_state.dtype)
+                if _is_npu:
+                    conv_state.index_copy_(
+                        0, track_indices.to(torch.int64), tracked_val.contiguous()
+                    )
+                else:
+                    conv_state[track_indices] = tracked_val
 
         return F.silu(conv_output[batch.req_indices, batch.token_offsets])
 
