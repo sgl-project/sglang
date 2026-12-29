@@ -5,7 +5,9 @@ from unittest.mock import patch
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.mem_cache.ple_state_pool import ShortConvPool
+from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
+from sglang.srt.mem_cache.kv.router import KVLayerRouter
+from sglang.srt.mem_cache.ple_state_pool import SHORT_CONV_PART, ShortConvPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -49,17 +51,24 @@ class TestNpuQwen4PLE(CustomTestCase):
         )
         conv_state = pool.layer_cache(0)
         initial_conv_state = conv_state.normal_().clone()
-        router = SimpleNamespace(
-            read=lambda *_: SimpleNamespace(view=pool, view_layer_id=0)
+        token_to_kv_pool = SimpleNamespace(layer_transfer_counter=None)
+        token_to_kv_pool.layer_router = KVLayerRouter.from_layer_maps(
+            token_to_kv_pool, []
+        )
+        token_to_kv_pool.layer_router.bind_part(
+            sub_pool="mamba",
+            part=SHORT_CONV_PART,
+            view=pool,
+            indices=pool.layer_map,
         )
         # The first request uses slot 2 and saves a prefix in slot 4.
         # A request shorter than 9 tokens must keep part of its old history.
         state_indices = [2, 3, 1]
-        state_slots = SimpleNamespace(working=torch.tensor(state_indices))
+        state_slots = ForwardStateSlots(working=torch.tensor(state_indices))
         track_indices = torch.tensor([4, 0, 0])
         backend = SimpleNamespace(
             req_to_token_pool=SimpleNamespace(),
-            token_to_kv_pool=SimpleNamespace(layer_router=router),
+            token_to_kv_pool=token_to_kv_pool,
             forward_state_slots=lambda *_: state_slots,
             linear_attn_backend=SimpleNamespace(state_tracking_indices=track_indices),
         )
