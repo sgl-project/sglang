@@ -198,7 +198,6 @@ common_sources = [
     "csrc/elementwise/topk.cu",
     "csrc/gemm/per_token_group_quant_8bit.cu",
     "csrc/gemm/per_token_group_quant_8bit_v2.cu",
-    "csrc/gemm/per_token_quant_fp8.cu",
     "csrc/grammar/apply_token_bitmask_inplace_cuda.cu",
     "csrc/kvcacheio/transfer.cu",
     "csrc/mamba/causal_conv1d.cu",
