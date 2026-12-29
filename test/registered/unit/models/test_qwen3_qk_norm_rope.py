@@ -206,14 +206,14 @@ def test_prefill_path_follows_architecture_family(arch, should_prefill):
     assert layer.use_prefill_qk_norm_rope == should_prefill
 
 
-@pytest.mark.parametrize("excluded", ["caller", "backend", "weights"])
+@pytest.mark.parametrize("excluded", ["caller", "backend", "head_dim", "weights"])
 def test_prefill_fallbacks(runtime, excluded):
     settings = (
         {**runtime, "attention_backend": "triton"} if excluded == "backend" else runtime
     )
     with get_context().override_server_args(**settings):
         layer = make_layer(
-            d=128,
+            d=64 if excluded == "head_dim" else 128,
             enable_prefill_qk_norm_rope=excluded != "caller",
         )
     if excluded == "weights":
@@ -264,7 +264,7 @@ class _StubQuantConfig(QuantizationConfig):
         return None
 
 
-@pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.parametrize("d", [128, 256])
 @pytest.mark.parametrize("attn_tp_size", [1, 2, 4])
 @pytest.mark.parametrize("use_quant_config", [False, True])
 def test_prefill_head_dim_tp_and_quant_dispatch(d, attn_tp_size, use_quant_config):
