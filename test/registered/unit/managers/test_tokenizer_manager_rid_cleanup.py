@@ -349,7 +349,7 @@ def _make_tokenizer_manager(case) -> TokenizerManager:
     return tm
 
 
-def _make_req_state(rid: str = "test_rid") -> ReqState:
+def _make_req_state(rid: str = "test_rid", **obj_fields) -> ReqState:
     """Create a minimal ReqState for testing."""
     obj = Mock(spec=GenerateReqInput)
     obj.rid = rid
@@ -360,6 +360,8 @@ def _make_req_state(rid: str = "test_rid") -> ReqState:
     obj.return_sampling_mask = False
     obj.lora_path = None
     obj.log_metrics = False
+    for name, value in obj_fields.items():
+        setattr(obj, name, value)
     return ReqState(
         out_list=[],
         finished=False,
@@ -2479,7 +2481,7 @@ class TestAbortBeforeDispatch(CustomTestCase):
         tm.unsent_to_ranks = UnsentToRanks(num_dp_ranks=1)
         kept, aborted = "batch_kept", "batch_aborted"
         for rid in (kept, aborted):
-            tm.rid_to_state[rid] = _make_req_state(rid)
+            tm.rid_to_state[rid] = _make_req_state(rid, return_sampling_logprobs=True)
             tm.rid_to_state[rid].obj.routed_dp_rank = None
             tm.rid_to_state[rid].obj.input_ids = [0] * 4
         tm._count_unsent(tm.rid_to_state.values())
@@ -2487,13 +2489,9 @@ class TestAbortBeforeDispatch(CustomTestCase):
         for rid in (kept, aborted):
             tokenized = MagicMock()
             tokenized.rid = rid
+            tokenized.sampling_params.filters_sampling.return_value = False
             tokenized.mm_inputs = self._mm_inputs()
             tokenized_objs.append(tokenized)
-        aborted_state = tm.rid_to_state[aborted]
-        aborted_state.emits_sampling_output = True
-        aborted_state.obj.return_sampling_logprobs = True
-        aborted_state.obj.return_flat_raw_sampling_mask = False
-        tokenized_objs[1].sampling_params.filters_sampling.return_value = True
 
         async def publish(_mm_inputs):
             # The abort lands while the batch's features are being published.
@@ -2512,7 +2510,7 @@ class TestAbortBeforeDispatch(CustomTestCase):
         out = asyncio.run(drive())
 
         self._assert_finished_as_aborted(tm, aborted, out)
-        self.assertEqual(out["meta_info"]["output_token_sampling_logprobs"], [])
+        self.assertNotIn("output_token_sampling_logprobs", out["meta_info"])
         tm.cuda_vmm_feature_transport.cancel_for_dispatch.assert_called_once_with(
             tokenized_objs[1].mm_inputs.mm_items
         )

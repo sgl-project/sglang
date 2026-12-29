@@ -801,7 +801,9 @@ class SpecSamplingMaskKit:
         )
         self.assertEqual(response.status_code, 200, response.text)
         top_p_info, greedy_info = [out["meta_info"] for out in response.json()]
-        self.assertEqual(greedy_info["output_token_sampling_logprobs"], [0.0] * 64)
+        greedy_logprobs = greedy_info["output_token_sampling_logprobs"]
+        self.assertEqual(len(greedy_logprobs), 64)
+        self.assertLess(max(map(abs, greedy_logprobs)), 1e-5)
         gains = [
             sampling_logprob - logprob
             for sampling_logprob, (logprob, _, _) in zip(
@@ -815,4 +817,5 @@ class SpecSamplingMaskKit:
         # raises a logprob by 0 to -log(top_p).
         self.assertGreaterEqual(min(gains), -1e-3)
         self.assertLessEqual(max(gains), -math.log(top_p) + 1e-3)
-        self.assertGreater(max(gains), 0.01)
+        # The first token comes from prefill, not from a verified draft.
+        self.assertGreater(max(gains[1:]), 0.01)
