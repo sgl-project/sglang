@@ -2757,8 +2757,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     ).slice_for(1, static_num_tokens),
                     deepstack_embeds=layer_kwargs.get("input_deepstack_embeds"),
                 )
-            with prefill_attention_replay_scope(self._attention_breaks, shape_key):
-                hs = self.backend.replay(shape_key, static_forward_batch, **kwargs)
+            self.layer_model.forward = original_layer_forward
+            try:
+                with prefill_attention_replay_scope(
+                    self._attention_breaks, shape_key
+                ):
+                    hs = self.backend.replay(
+                        shape_key, static_forward_batch, **kwargs
+                    )
+            finally:
+                self.layer_model.forward = replay_layer_forward
             hs = self._restore_qwen_bcg_hc_output(hs)
             return _slice_output_rows(hs, raw_num_tokens) if full_path else hs
 

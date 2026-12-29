@@ -302,5 +302,50 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
         )
 
 
+    def test_execute_body_capture_restores_layer_forward_during_replay(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+            PrefillCudaGraphRunner,
+        )
+
+        called_original = []
+
+        def orig_forward(*args, **kwargs):
+            called_original.append(True)
+            return torch.ones((2, 4))
+
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._is_full_backend = False
+        runner.is_dsv41_model = False
+        runner._attention_breaks = []
+        runner.model_runner = SimpleNamespace(
+            pp_group=SimpleNamespace(is_first_rank=False)
+        )
+        runner.buffer_registry = MagicMock()
+        runner.buffer_registry.has_slot.return_value = False
+        runner._restore_qwen_bcg_hc_output = lambda hs: hs
+        runner.layer_model = SimpleNamespace(forward=orig_forward)
+        runner.model = SimpleNamespace(
+            forward=lambda **kw: runner.layer_model.forward()
+        )
+
+        def fake_replay(shape_key, static_batch, **kw):
+            # Simulate --debug-cuda-graph break re-entering layer_model.forward.
+            self.assertIs(runner.layer_model.forward, orig_forward)
+            return runner.layer_model.forward()
+
+        runner.backend = SimpleNamespace(replay=fake_replay)
+
+        fb = SimpleNamespace(mm_input_embeds=None)
+        sfb = SimpleNamespace(mm_input_embeds=None)
+        out = runner._execute_body_capture(fb, sfb, 2, 2, (2,))
+
+        self.assertEqual(called_original, [True])
+        self.assertEqual(tuple(out.shape), (2, 4))
+        self.assertIs(runner.layer_model.forward, orig_forward)
+
+
 if __name__ == "__main__":
     unittest.main()
