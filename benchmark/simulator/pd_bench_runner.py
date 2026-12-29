@@ -52,6 +52,35 @@ class _HiCacheL3Snapshot:
     saved_keys: tuple[str, ...]
 
 
+def _is_sqlite_file(path: str) -> bool:
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return False
+    with open(path, "rb") as f:
+        return f.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER
+
+
+@contextmanager
+def _l3_sqlite_conn(path: str):
+    conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def _l3_write_tx(conn: sqlite3.Connection):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
 def _snapshot_hicache_l3_keys(runners: Sequence) -> Optional[_HiCacheL3Snapshot]:
     l3_runners = tuple(
         r
@@ -64,16 +93,11 @@ def _snapshot_hicache_l3_keys(runners: Sequence) -> Optional[_HiCacheL3Snapshot]
     keys_path = os.path.abspath(Envs.hicache_storage_keys_path())
     if not os.path.exists(keys_path) or os.path.getsize(keys_path) == 0:
         return _HiCacheL3Snapshot(l3_runners, keys_path, False, ())
-    with open(keys_path, "rb") as f:
-        is_sqlite = f.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER
+    is_sqlite = _is_sqlite_file(keys_path)
     if is_sqlite:
-        conn = sqlite3.connect(keys_path, timeout=30.0)
-        try:
-            conn.execute("PRAGMA busy_timeout=30000")
+        with _l3_sqlite_conn(keys_path) as conn:
             rows = conn.execute("SELECT storage_key FROM hicache_entries").fetchall()
             saved = tuple(row[0] for row in rows)
-        finally:
-            conn.close()
     else:
         with open(keys_path, encoding="utf-8", errors="ignore") as f:
             saved = tuple(dict.fromkeys(s for line in f if (s := line.strip())))
@@ -87,27 +111,18 @@ def _restore_hicache_l3_keys(snapshot: Optional[_HiCacheL3Snapshot]) -> None:
         runner.clear_hicache_storage()
     if not snapshot.saved_keys:
         return
-    is_sqlite = snapshot.is_sqlite
-    if os.path.exists(snapshot.keys_path) and os.path.getsize(snapshot.keys_path) > 0:
-        with open(snapshot.keys_path, "rb") as f:
-            is_sqlite = f.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER
+    is_sqlite = (
+        _is_sqlite_file(snapshot.keys_path)
+        if os.path.exists(snapshot.keys_path)
+        and os.path.getsize(snapshot.keys_path) > 0
+        else snapshot.is_sqlite
+    )
     if is_sqlite:
-        conn = sqlite3.connect(snapshot.keys_path, timeout=30.0, isolation_level=None)
-        try:
-            conn.execute("PRAGMA busy_timeout=30000")
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.executemany(
-                    "INSERT OR IGNORE INTO hicache_entries (storage_key) VALUES (?)",
-                    ((k,) for k in snapshot.saved_keys),
-                )
-                conn.execute("COMMIT")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
-        finally:
-            conn.close()
+        with _l3_sqlite_conn(snapshot.keys_path) as conn, _l3_write_tx(conn):
+            conn.executemany(
+                "INSERT OR IGNORE INTO hicache_entries (storage_key) VALUES (?)",
+                ((k,) for k in snapshot.saved_keys),
+            )
     else:
         with open(snapshot.keys_path, "w", encoding="utf-8") as f:
             f.writelines(f"{k}\n" for k in snapshot.saved_keys)
@@ -134,21 +149,11 @@ def _offline_l3_clock_barrier(runners: Sequence, jobs: Sequence[tuple[int, list]
         for pp_rank in range(pp_size)
     ]
     keys_path = os.path.abspath(Envs.hicache_storage_keys_path())
-    is_sqlite = False
-    if (
-        len(l3_instances) >= 2
-        and os.path.exists(keys_path)
-        and os.path.getsize(keys_path) > 0
-    ):
-        with open(keys_path, "rb") as f:
-            is_sqlite = f.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER
-    if not is_sqlite:
+    if len(l3_instances) < 2 or not _is_sqlite_file(keys_path):
         yield
         return
 
-    conn = sqlite3.connect(keys_path, timeout=30.0, isolation_level=None)
-    try:
-        conn.execute("PRAGMA busy_timeout=30000")
+    with _l3_sqlite_conn(keys_path) as conn:
         conn.execute(
             "CREATE TABLE IF NOT EXISTS hicache_clock_frontier ("
             "instance_id TEXT PRIMARY KEY, "
@@ -157,30 +162,26 @@ def _offline_l3_clock_barrier(runners: Sequence, jobs: Sequence[tuple[int, list]
             "owner_pid INTEGER NOT NULL DEFAULT 0"
             ")"
         )
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute("DELETE FROM hicache_clock_frontier")
-        conn.executemany(
-            "INSERT INTO hicache_clock_frontier "
-            "(instance_id, clock, finished, owner_pid) VALUES (?, ?, 0, 0)",
-            l3_entries,
-        )
-        conn.execute("COMMIT")
-        yield
-    finally:
+        with _l3_write_tx(conn):
+            conn.execute("DELETE FROM hicache_clock_frontier")
+            conn.executemany(
+                "INSERT INTO hicache_clock_frontier "
+                "(instance_id, clock, finished, owner_pid) VALUES (?, ?, 0, 0)",
+                l3_entries,
+            )
         try:
+            yield
+        finally:
             cols = {
                 r[1]
                 for r in conn.execute("PRAGMA table_info(hicache_entries)").fetchall()
             }
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute("DELETE FROM hicache_clock_frontier")
-            if "ready_at" in cols:
-                conn.execute(
-                    "UPDATE hicache_entries SET ready_at = 0.0 WHERE ready_at > 0.0"
-                )
-            conn.execute("COMMIT")
-        finally:
-            conn.close()
+            with _l3_write_tx(conn):
+                conn.execute("DELETE FROM hicache_clock_frontier")
+                if "ready_at" in cols:
+                    conn.execute(
+                        "UPDATE hicache_entries SET ready_at = 0.0 WHERE ready_at > 0.0"
+                    )
 
 
 def _prepare_workload_requests(
