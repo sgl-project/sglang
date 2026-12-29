@@ -167,7 +167,8 @@ _W4A16_SMALL_BATCH_GFX942_MAX_ROWS = {
     (2048, 512): 16,
 }
 # An expert's w13 rows as _process_weights_triton_w4a16 swizzles them: as loaded,
-# its gate rows, then its up rows. moe.w4a16_experts_gfx942 takes this order alone.
+# its gate rows, then its up rows. moe.w4a16_experts_gfx942 and
+# moe.w4a16_small_batch take this order alone.
 _W4A16_W13_ROWS = "gate rows first"
 
 # gfx942 (MI300X / MI325X) tile overrides for the two W4A16 grouped GEMMs, keyed by
