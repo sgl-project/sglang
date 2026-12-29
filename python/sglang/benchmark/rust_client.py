@@ -99,6 +99,7 @@ _UNSUPPORTED_OPTIONS = {
     "use_trace_timestamps": False,
     "apply_chat_template": False,
     "plot_throughput": False,
+    "goodput": None,
     "steady_state_concurrency_ratio": None,
     "cache_report": False,
     "pd_separated": False,

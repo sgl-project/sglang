@@ -2,8 +2,10 @@
 
 import argparse
 import asyncio
+import io
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -13,7 +15,7 @@ from unittest.mock import patch
 
 from sglang.benchmark import traffic_requests
 from sglang.benchmark.datasets.common import DatasetRow
-from sglang.benchmark.server_traffic import benchmark
+from sglang.benchmark.server_traffic import benchmark, parse_cli_args
 from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.benchmark.traffic_requests import server_accept_length, set_global_args
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -171,6 +173,18 @@ class TestServerAcceptLength(CustomTestCase):
 
 
 class TestTrafficArgs(CustomTestCase):
+    def test_rust_client_rejects_goodput(self):
+        """The Rust client would silently drop the requested latency targets."""
+        argv = ["server_traffic", "--rust-client", "--goodput", "ttft:500"]
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(sys, "stderr", io.StringIO()) as stderr,
+            self.assertRaises(SystemExit) as raised,
+        ):
+            parse_cli_args()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertRegex(stderr.getvalue(), r"error: .*--rust-client.*goodput")
+
     def test_defaults_are_the_cli_defaults(self):
         parser = argparse.ArgumentParser()
         TrafficArgs.add_cli_args(parser)
