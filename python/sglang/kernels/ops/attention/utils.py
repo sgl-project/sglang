@@ -7,6 +7,7 @@ _is_cuda = is_cuda()
 
 if _is_cuda:
     from sglang.kernels.ops.attention.concat_mla import concat_mla_absorb_q
+    from sglang.kernels.ops.attention.mla_qk_prep import concat_and_cast_q_fp8_heads
 
 
 # When num_kv_heads=1, we have tensors with degenerate strides,
@@ -137,8 +138,23 @@ def mla_quantize_for_fp8_no_rope(
         kv_lora_rank + qk_rope_head_dim,
         dtype=attn_dtype,
     )
-    q_out[..., :kv_lora_rank] = q_nope.to(attn_dtype)
-    q_out[..., kv_lora_rank:] = q_rope.to(attn_dtype)
+    # The kernel uses tl.arange for each nonempty width, which must be a power of two.
+    if (
+        _is_cuda
+        and q_nope.dtype == q_rope.dtype == torch.bfloat16
+        and q_nope.shape == (q_len, num_heads, kv_lora_rank)
+        and q_rope.shape == (q_len, num_heads, qk_rope_head_dim)
+        and q_nope.stride(-1) == 1
+        and kv_lora_rank.bit_count() == 1
+        and (
+            qk_rope_head_dim == 0
+            or (q_rope.stride(-1) == 1 and qk_rope_head_dim.bit_count() == 1)
+        )
+    ):
+        concat_and_cast_q_fp8_heads(q_out, q_nope, q_rope)
+    else:
+        q_out[..., :kv_lora_rank] = q_nope.to(attn_dtype)
+        q_out[..., kv_lora_rank:] = q_rope.to(attn_dtype)
     return q_out, k_nope.to(attn_dtype), k_rope.to(attn_dtype)
 
 
