@@ -170,6 +170,7 @@ class PrefillMQA:
             return q.new_full((rows, k), -1, dtype=torch.int32)
 
         if self.cache is not cache:
+            self.kv = None
             self.kv = gather_mqa_pages(cache, plan.pages)
             self.cache = cache
         if indexer.is_candidate_source:
