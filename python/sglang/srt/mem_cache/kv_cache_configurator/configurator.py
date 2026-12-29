@@ -47,6 +47,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import megakernel_state
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
 )
+from sglang.srt.layers.attention.ling.csa_pending import LingCSAPendingCache
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
@@ -3243,6 +3244,19 @@ class KVCacheConfigurator:
                         tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
                         max_running_requests=(req_to_token_pool.req_to_token.shape[0]),
                     )
+            elif (sparse := self.model_config.ling_sparse_config) is not None:
+                extra_args.update(
+                    use_dsa=True,
+                    index_head_dim=sparse.index_head_dim,
+                    kv_cache_dim=sizing_helpers.calculate_mla_kv_cache_dim(
+                        model_config=self.model_config,
+                        kv_cache_dtype=self.kv_cache_dtype,
+                    ),
+                    index_kpool=sparse.compress_ratio,
+                    request_tail_cache=LingCSAPendingCache(
+                        sparse, full_attention_layer_ids, req_to_token_pool, self.device
+                    ),
+                )
         quant_method = self._build_mha_quant_method(
             num_layers=len(full_attention_layer_ids)
         )
@@ -3479,6 +3493,8 @@ class KVCacheConfigurator:
             )
 
             return NPUMHATokenToKVPool
+        if self.use_mla_backend and self.model_config.ling_sparse_config is not None:
+            return dsa_pool_class
         if self.use_mla_backend:
             return mla_pool_class
         # MXFP8 KV cache needs the block-scaled pool (data + UE8M0 scale

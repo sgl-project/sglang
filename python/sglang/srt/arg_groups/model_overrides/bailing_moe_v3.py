@@ -5,8 +5,10 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    attention_backends_of,
     model_config_of,
     register_dspark_dp_a2a_backends,
+    require_static_dspark_ragged_verify,
     resolving_view,
 )
 from sglang.srt.runtime_context import get_platform
@@ -27,6 +29,9 @@ register_dspark_dp_a2a_backends(
 )
 def _bailing_moe_v3_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
+    model_config = model_config_of(server_args)
+    if model_config.ling_sparse_config is not None:
+        return _ling_csa_overrides(cfg, model_config)
     if (
         cfg.moe_runner_backend != "auto"
         or cfg.device != "cuda"
@@ -39,7 +44,6 @@ def _bailing_moe_v3_overrides(server_args: Any, hf_config: Any) -> dict:
     ):
         return {}
 
-    model_config = model_config_of(server_args)
     if model_config.quantization != "fp8" or not model_config.is_fp4_experts:
         return {}
 
@@ -71,3 +75,39 @@ def _bailing_moe_v3_vl_nextn_overrides(server_args: Any, hf_config: Any) -> dict
         "page_size=64."
     )
     return {"speculative_draft_attention_backend": "trtllm_mla", "page_size": 64}
+
+
+def _ling_csa_overrides(cfg, mc):
+    from torch import bfloat16
+
+    if cfg.device != "cuda" or get_platform().is_hip:
+        raise ValueError("CSA requires CUDA")
+    if set(attention_backends_of(cfg)) - {None, "dsa"}:
+        raise ValueError("CSA requires DSA for both prefill and decode")
+    if mc.dtype != bfloat16 or cfg.kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+        raise ValueError("CSA requires BF16 activations and KV")
+    if cfg.page_size not in (None, 64) or mc.ling_sparse_config.compress_ratio != 4:
+        raise ValueError("CSA requires 16 index keys per 64-token page")
+    cp = cfg.enable_prefill_cp or cfg.dcp_size != 1 or cfg.attn_cp_size != 1
+    if cfg.enable_mixed_chunk or cp:
+        raise ValueError("CSA requires unmixed chunks and replicated index keys")
+    if cfg.enable_lmcache or cfg.enable_unified_memory or cfg.enable_kv_cache_sharding:
+        raise ValueError("CSA requires local paged KV with request-owned tails")
+    if cfg.speculative_algorithm and cfg.speculative_algorithm.upper() != "DSPARK":
+        raise ValueError("CSA speculative decoding requires DSpark")
+    require_static_dspark_ragged_verify(cfg, "CSA")
+    if cfg.disaggregation_mode != "null" and (
+        cfg.disaggregation_transfer_backend
+        not in ("mooncake", "mooncake_tcp", "nixl", "mori")
+        or cfg.disaggregation_decode_host_receive_threshold < 1
+        or cfg.disaggregation_decode_retraction_backup == "host_pool"
+        or cfg.disaggregation_decode_enable_offload_kvcache
+    ):
+        raise ValueError("CSA requires PD device receive and CPU tensor retraction")
+    return {
+        "page_size": 64,
+        "kv_cache_dtype": "bf16",
+        "attention_backend": "dsa",
+        "dsa_prefill_backend": "flashmla_sparse",
+        "dsa_decode_backend": "flashmla_sparse",
+    }

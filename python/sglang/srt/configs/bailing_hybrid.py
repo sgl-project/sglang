@@ -18,9 +18,11 @@ import copy
 import enum
 from typing import Union
 
+from msgspec import convert
 from transformers.configuration_utils import PretrainedConfig
 
 from sglang.srt.configs.draft_model_config import register_draft_model_config
+from sglang.srt.configs.ling import prepare_ling_rope_scaling
 from sglang.srt.configs.mamba_utils import (
     KimiLinearCacheParams,
     KimiLinearStateShape,
@@ -243,8 +245,46 @@ def _resolve_vl_token_id(value, text_config, legacy_name: str, default: int) -> 
     return default if legacy_value is None else legacy_value
 
 
+def _reconcile_vl_rope(text, wrapper, sections, *, require_explicit):
+    rope = text.rope_parameters
+    if not isinstance(rope, dict) or wrapper.get("language_model_only"):
+        raise ValueError("CSA VL requires a multimodal RoPE configuration")
+    if sections is None:
+        sections = rope.get("mrope_section")
+    kind = rope.get("rope_type", rope.get("type", "default"))
+    modes = {
+        source.get(key)
+        for source in (wrapper, vars(text))
+        for key in ("rope_type", "position_embedding_type")
+    } - {None}
+    if kind not in ("default", "yarn", "deepseek_yarn"):
+        modes.add(kind)
+    if "video_rope" in rope:
+        modes.add("video_rope" if convert(rope["video_rope"], bool) else "mrope")
+    if not modes and not require_explicit:
+        modes.add("video_rope")
+    if modes not in ({"mrope"}, {"video_rope"}):
+        raise ValueError("Expected an unambiguous mrope or video_rope layout")
+    video = "video_rope" in modes
+    axes = convert(sections, tuple[int, int, int])
+    valid_width = 2 * sum(axes) == text.qk_rope_head_dim
+    if min(axes) < 0 or not valid_width or (video and axes[1] != axes[2]):
+        raise ValueError(f"Invalid VL mrope_section: {sections!r}")
+    if kind in ("yarn", "deepseek_yarn") and (
+        not video
+        or getattr(text, "full_attention_type", "mla") != "mla"
+        or not 0 < convert(rope.get("factor"), float) < float("inf")
+    ):
+        raise ValueError("YaRN requires MLA VideoRoPE with a scaling factor")
+    text.rope_parameters = prepare_ling_rope_scaling(
+        dict(rope, mrope_section=sections, video_rope=video)
+    )
+    return sections
+
+
 class BailingMoeV3VLConfig(PretrainedConfig):
     model_type = "bailing_moe_v3_vl"
+    attribute_map = {"llm_config": "text_config"}
     ignore_keys_at_rope_validation = {"mrope_section", "video_rope"}
 
     def __init__(
@@ -270,6 +310,9 @@ class BailingMoeV3VLConfig(PretrainedConfig):
         elif vision_config is None:
             vision_config = Qwen3VLMoeVisionConfig(deepstack_visual_indexes=[])
 
+        llm_config = kwargs.pop("llm_config", None)
+        if text_config is None:
+            text_config = llm_config
         if isinstance(text_config, dict):
             text_config = BailingHybridConfig(**text_config)
         elif text_config is None:
@@ -295,21 +338,31 @@ class BailingMoeV3VLConfig(PretrainedConfig):
 
         if mrope_section is None:
             mrope_section = getattr(text_config, "mrope_section", None)
-        if mrope_section is None:
-            mrope_section = text_config.rope_parameters.get(
-                "mrope_section", [8, 12, 12]
+        if getattr(text_config, "index_compress_ratio", 1) > 1:
+            mrope_section = _reconcile_vl_rope(
+                text_config, kwargs, mrope_section, require_explicit=False
             )
+        else:
+            rope = text_config.rope_parameters
+            if mrope_section is None:
+                mrope_section = rope.get("mrope_section", [8, 12, 12])
+            rope.setdefault("rope_type", "default")
+            rope.update(mrope_section=mrope_section, video_rope=True)
         self.mrope_section = mrope_section
-        text_config.rope_parameters.setdefault("rope_type", "default")
-        text_config.rope_parameters.update(
-            mrope_section=mrope_section,
-            video_rope=True,
-        )
 
         if self.text_config.architectures is None:
             self.text_config.architectures = ["BailingMoeV3ForCausalLM"]
 
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
+
+    def normalize_rope_after_override(self, overrides):
+        text = self.text_config
+        if not isinstance(text, PretrainedConfig):
+            raise ValueError("VL text_config must be a config object")
+        if getattr(text, "index_compress_ratio", 1) > 1:
+            self.mrope_section = _reconcile_vl_rope(
+                text, overrides, overrides.get("mrope_section"), require_explicit=True
+            )
 
     def get_nextn_config(self):
         config = copy.deepcopy(self.text_config)
