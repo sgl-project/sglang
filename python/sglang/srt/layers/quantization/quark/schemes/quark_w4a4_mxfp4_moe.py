@@ -153,7 +153,8 @@ def _route_w4a16_experts(arch, topk_ids, topk_weights, num_experts):
 
 _TRITON_W4A16_NUM_WARPS = 8
 # The most rows gfx942 runs in moe.w4a16_experts_gfx942, which takes no more a call;
-# it measured faster than triton_kernels on MI300X at 1, 2, 4 ... 64 rows.
+# it measured faster than triton_kernels at every row count timed, from 1 to 64:
+# MiniMax-M3.1 at TP4 on MI300X, at TP2 and TP8 on MI325X.
 _W4A16_EXPERTS_GFX942_MAX_ROWS = 64
 # An expert's w13 rows as _process_weights_triton_w4a16 swizzles them: as loaded,
 # its gate rows, then its up rows. moe.w4a16_experts_gfx942 takes this order alone.

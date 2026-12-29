@@ -4,7 +4,7 @@ The path replaces the AITER path on consumer RDNA (gfx11 / gfx120) and on gfx942
 (CDNA3, no FP4 MoE kernel); other AMD GPUs, including gfx1250, keep AITER.
 With EP > 1 the dispatcher maps experts owned by other ranks to -1; the W4A16
 path must drop those slots instead of indexing with -1 (a GPU memory fault).
-On gfx942 batches of up to 64 rows of one shape leave triton_kernels for
+On gfx942 batches of up to 64 rows of the covered shapes leave triton_kernels for
 moe.w4a16_experts_gfx942; everything else must stay.
 """
 
@@ -240,6 +240,7 @@ class TestQuarkMxfp4MoeW4A16ExpertParallel(unittest.TestCase):
 class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
     # A shape moe.w4a16_experts_gfx942 covers: MiniMax-M3.1 at TP4.
     COVERED_HIDDEN, COVERED_INTERMEDIATE, COVERED_TOP_K = 6144, 768, 4
+    OTHER_INTERMEDIATES = (384, 1536)  # at TP8 and TP2
 
     @classmethod
     def setUpClass(cls):
@@ -253,8 +254,8 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
             seed=2, hidden=cls.COVERED_HIDDEN, intermediate=cls.COVERED_INTERMEDIATE
         )
 
-    # (scheme, layer) over the covered shape, SwiGLU-OAI unless config says otherwise.
-    def _covered(self, **config):
+    # (scheme, layer) over a covered shape, SwiGLU-OAI unless config says otherwise.
+    def _covered(self, weights=None, **config):
         base = dict(
             activation="silu",
             gemm1_alpha=1.702,
@@ -262,7 +263,7 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
             top_k=self.COVERED_TOP_K,
         )
         return _build_rank(
-            weights=self.weights,
+            weights=self.weights if weights is None else weights,
             experts=slice(None),
             runner_config=MoeRunnerConfig(**base | config),
         )
@@ -292,7 +293,9 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
             self.kernel_module, "w4a16_experts_gfx942", wraps=entry
         )
 
-    def assert_matches_triton_kernels(self, *, scheme, layer, batch, from_kernel):
+    def assert_matches_triton_kernels(
+        self, *, scheme, layer, batch, from_kernel, min_same=0.99
+    ):
         kernel, scheme._w4a16_experts = scheme._w4a16_experts, None
         try:
             stock = _run(scheme, layer, **batch)
@@ -303,7 +306,7 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
         # One routing weight off by 1% is 1.2e-3; a row routed to other experts 0.4.
         self.assertLess(float((got - want).norm() / want.norm()), 1e-3)
         same = from_kernel.view(torch.int16) == stock.view(torch.int16)
-        self.assertGreaterEqual(float(same.float().mean()), 0.99)
+        self.assertGreaterEqual(float(same.float().mean()), min_same)
 
     def test_a_scheme_has_the_kernel_handle_before_its_weights_are_processed(self):
         # The dispatch reads the field on every call,
@@ -345,6 +348,26 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
                 self.assert_matches_triton_kernels(
                     scheme=scheme, layer=layer, batch=batch, from_kernel=from_kernel
                 )
+
+    def test_the_other_widths_take_the_kernel_and_match_triton_kernels(self):
+        for intermediate in self.OTHER_INTERMEDIATES:
+            weights = _random_weights(
+                seed=3, hidden=self.COVERED_HIDDEN, intermediate=intermediate
+            )
+            scheme, layer = self._covered(weights=weights)
+            for num_tokens in (1, 8, 64):
+                batch = self._batch(num_tokens)
+                with self.subTest(intermediate=intermediate, num_tokens=num_tokens):
+                    with self._kernel_calls() as kernel:
+                        from_kernel = _run(scheme, layer, **batch)
+                        self.assertEqual(kernel.call_count, 1)
+                    self.assert_matches_triton_kernels(
+                        scheme=scheme,
+                        layer=layer,
+                        batch=batch,
+                        from_kernel=from_kernel,
+                        min_same=0.96,
+                    )
 
     def test_a_row_that_names_an_expert_twice_counts_it_as_triton_kernels_does(self):
         # No router does this; the two paths must still agree on what it means.

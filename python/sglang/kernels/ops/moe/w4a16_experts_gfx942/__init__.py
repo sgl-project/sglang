@@ -208,7 +208,7 @@ def prepare(
     alpha: float,
     limit: float,
 ) -> Optional[W4a16Experts]:
-    """Check one layer against the coverage and compile the kernels (once a process).
+    """Check one layer against the coverage and compile the kernels (once a width).
 
     ``w13`` / ``w2`` and ``s13`` / ``s2`` are the u8 tensors under the layer's
     triton_kernels weights and scales (``.storage.data``): ``[E, K / 2, N]`` and

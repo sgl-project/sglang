@@ -11,8 +11,9 @@ A wave takes 16 consecutive rows of W2 as the 16 rows of an MFMA, its lanes ``(r
 task is ``HIDDEN / (16 slot_tasks)`` such 16-row groups; wave ``w`` of workgroup ``b``
 takes tasks ``w BLOCKS + b``, ``+ BLOCKS WAVES``, ... Two loop orders, by I:
 
-* I = 768, groups outside: a lane's 192 K of its column's activations stay in
-  registers for the task (96 dwords), so the steps' only memory traffic is the weights.
+* I = 384 or 768, groups outside: a lane's I / 4 K of its column's activations stay in
+  registers for the task (48 or 96 dwords), so the steps' only memory traffic is the
+  weights.
 * I = 1536, steps outside: those would be 192 dwords next to the weights in flight,
   more than a lane has. A task is two groups, so each step's activations are loaded
   once, multiply both groups and are dropped.
@@ -73,9 +74,8 @@ def _step_acts(a, at, st):
 
 # The lane's weights of its row for every step, and the row's scale codes.
 def _group_loads(a, row, q):
-    return [_step_weights(a, row, q, st) for st in range(a["steps"])], _scale_codes(
-        a, row
-    )
+    ws = [_step_weights(a, row, q, st) for st in range(a["steps"])]
+    return ws, _scale_codes(a, row)
 
 
 def _zero_accs():

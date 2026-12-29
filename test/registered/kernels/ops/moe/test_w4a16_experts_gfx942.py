@@ -313,12 +313,14 @@ def _assert_block_matches(*, experts, x, ids, weights):
     if bool(routed.any()):
         g64, w64 = got[routed].double(), want[routed].double()
         # The two products differ by f32 reassociation, which can flip a BF16 rounding
-        # before the SwiGLU. Over 48 random batches a width: up to 5.1e-4 and 2.9%, against
-        # 4.8e-4 and 2.9% for the stock triton_kernels path with this reference.
+        # before the SwiGLU. Over 48 random batches a width: up to 5.1e-4 (at 384 columns,
+        # where the stock triton_kernels path has 2.1e-4) and 2.9% (at 768, as that path).
+        # The fixed batches of these tests stay above 99% at 768 columns.
         # One routing weight off by 1% is 1.2e-3; a row routed to other experts 0.4.
         assert float((g64 - w64).norm() / w64.norm()) < 1e-3
         same = (got[routed].view(torch.int16) == want[routed].view(torch.int16)).sum()
-        assert int(same) >= 0.96 * got[routed].numel()
+        min_same = 0.99 if experts.inter == 768 else 0.96
+        assert int(same) >= min_same * got[routed].numel()
 
 
 def _rows_of(pattern: str):
@@ -489,8 +491,11 @@ def test_prepare_rejects_what_the_kernel_does_not_cover(experts, change):
     packed, changes = experts.packed, {}
     if change == "hidden":
         changes["hidden_size"] = 4096
-    elif change == "intermediate":  # MiniMax-M3.1 on one GPU
-        changes["intermediate_size"] = 3072
+    elif change == "intermediate":  # MiniMax-M3.1 on one GPU, in a valid layout
+        packed = tuple(
+            torch.full((1, n, k), 120, dtype=torch.uint8, device="cuda")
+            for n, k in ((6144, 3072), (6144, 192), (HIDDEN, 1536), (HIDDEN, 96))
+        )
     elif change == "top_k":
         changes["top_k"] = 8
     elif change == "experts":  # one more than the slot table's lanes stand for

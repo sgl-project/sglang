@@ -3,11 +3,11 @@
 arm with its routing bookkeeping, the kernel arm with its slot table.
 
 Cold weights. A timed step runs LAYERS layers that each own their weights (128
-experts, 0.9 GB a layer at TP4), and reads the 7 MB of every expert it hits (twice
-that at TP2). Where a step
-hits few experts, consecutive steps route to disjoint pools of them, so that at every
-row count at least 3.9 GB of other weights go by between two reads of the same bytes:
-15 times MI300X's 256 MB Infinity Cache. A reported time is one step: LAYERS layers.
+experts, 0.9 GB a layer at TP4), and reads the 7 MB of every expert it hits; both are
+half that at TP8 and twice that at TP2. Where a step hits few experts, consecutive
+steps route to disjoint pools of them, so that other weights of several times MI300X's
+256 MB Infinity Cache go by between two reads of the same bytes. A reported time is one
+step: LAYERS layers.
 
 Routing: a row draws its 4 experts from a pool sized so that a step hits about as
 many experts as the decode steps of MiniMax-M3.1-Flash recorded under AgentX traffic
@@ -102,8 +102,9 @@ def _batch(rows: int, seed: int, turn: int) -> StandardDispatchOutput:
     )
 
 
-@marker.parametrize("rows", list(POOLS), [1, 8, 32])
+# The width is the outer axis: _layers keeps the weights of one width.
 @marker.parametrize("intermediate", list(INTERMEDIATES))
+@marker.parametrize("rows", list(POOLS), [1, 8, 32])
 @marker.benchmark("provider", ["triton", "flydsl"], gate=["flydsl"])
 def benchmark(rows: int, intermediate: int, provider: str):
     hip = current_arch().hip
