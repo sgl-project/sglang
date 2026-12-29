@@ -82,12 +82,16 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
     tensor_model_parallel_all_gather,
 )
+from sglang.multimodal_gen.runtime.distributed.device_communicators import (
+    mori_fused_proj,
+)
 from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial import (
     defers_reduce,
     row_parallel_deferred,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_ctx,
+    get_sp_group,
     get_ulysses_ctx,
 )
 from sglang.multimodal_gen.runtime.layers.activation import SiluAndMul
@@ -1687,6 +1691,129 @@ _minimax_h3_attention_core_bcg = eager_on_graph(
     output_factory=lambda attention, q, k, v, **kwargs: q.new_empty(q.shape),
 )
 
+# mori's fused attention projections (SGLANG_DIFFUSION_ENABLE_MORI_FUSED_PROJ) size
+# their windows for the packed rows of H3's longest request on the canvas it is
+# tuned for: 15 s at 1344x768, fl2va with both keyframes, padded to 1024. A longer
+# request keeps SGLang's path.
+_MORI_FUSED_PROJ_LONGEST_SEQUENCE = 112_640
+# backends whose varlen call writes into a given output tensor
+_MORI_FUSED_PROJ_BACKENDS = (AttentionBackendEnum.AITER,)
+
+
+def _minimax_h3_mori_fused_proj_ready(
+    attention: MiniMaxH3Attention,
+    x: torch.Tensor,
+    rope_cache: tuple[torch.Tensor, torch.Tensor] | None,
+) -> bool:
+    """Whether mori's ops serve this call; every rank decides the same."""
+    if (
+        rope_cache is None
+        or attention.hybrid is not None
+        or attention.tp_size != 1
+        or x.shape[0] % mori_fused_proj.GRANULE
+        or torch.compiler.is_compiling()
+        or torch.cuda.is_current_stream_capturing()
+        or (attention.bcg_breakpoint and is_in_breakable_cuda_graph())
+    ):
+        return False
+    # a LoRA wrapper is no LinearBase: the ops would skip its delta
+    for linear in (attention.qkv_proj, attention.out_proj):
+        if not (
+            isinstance(linear, LinearBase)
+            and isinstance(linear.quant_method, UnquantizedLinearMethod)
+        ):
+            return False
+    _minimax_h3_bind_attention_backend(attention, x.dtype)
+    sp = get_sp_group()
+    if (
+        attention._attention_backend_enum not in _MORI_FUSED_PROJ_BACKENDS
+        or sp.ring_world_size != 1
+    ):
+        return False
+    return mori_fused_proj.MORI_FUSED_PROJ.ready(
+        sp.ulysses_group,
+        sp.cpu_group,  # with ring 1, over the Ulysses ranks
+        n_qkv=attention.qkv_proj.weight.shape[0],
+        hidden=attention.qkv_proj.weight.shape[1],
+        inner=attention.out_proj.weight.shape[1],
+        m=x.shape[0],
+        m_max=-(-_MORI_FUSED_PROJ_LONGEST_SEQUENCE // sp.ulysses_world_size),
+    )
+
+
+def _minimax_h3_qk_norm_rope(
+    attention: MiniMaxH3Attention,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``_attend``'s q/k RMSNorm + RoPE."""
+    if not attention._use_fused_qknorm_rope:
+        return _apply_qk_norm_rope(
+            q,
+            k,
+            attention.q_norm,
+            attention.k_norm,
+            attention.head_dim,
+            cos_sin_cache,
+            positions,
+            attention.rotary_emb,
+        )
+    fused_inplace_qknorm_rope(
+        q,
+        k,
+        attention.q_norm.weight,
+        attention.k_norm.weight,
+        cos_sin_cache,
+        positions,
+        is_neox=True,
+        eps=attention.q_norm.eps,
+        head_dim=attention.head_dim,
+        rope_dim=cos_sin_cache.shape[-1],
+        round_norm_before_rope=True,
+    )
+    return q, k
+
+
+def _minimax_h3_mori_fused_attention(
+    attention: MiniMaxH3Attention,
+    x: torch.Tensor,
+    *,
+    rope_cache: tuple[torch.Tensor, torch.Tensor],
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_host: tuple[int, ...] | None,
+    max_seqlen: int,
+) -> torch.Tensor:
+    """Ulysses attention, ``x [M, hidden]`` -> ``[M, hidden]``, with the qkv
+    projection fused into the input all-to-all and the output projection into the
+    output all-to-all. The q/k norm and RoPE work per token and head, so after the
+    exchange they give the bytes they give before it."""
+    state = mori_fused_proj.MORI_FUSED_PROJ
+    world, m = state.world_size, x.shape[0]
+    heads, head_dim = attention.num_heads // world, attention.head_dim
+    rows, width = world * m, heads * head_dim
+    # [world * M, 3 * width]: this rank's heads' q | k | v, every row in order
+    recv = state.gemm_a2a(x, attention.qkv_proj.weight)
+    q, k, v = (
+        recv[:, i * width : (i + 1) * width].view(rows, heads, head_dim)
+        for i in range(3)
+    )
+    q, k = _minimax_h3_qk_norm_rope(
+        attention, q, k, *state.full_sequence_rope(*rope_cache)
+    )
+    send = state.send_buffer(m)
+    attention._attention_impl.forward_varlen(
+        q,
+        k,
+        v,
+        cu_seqlens=cu_seqlens,
+        max_seqlen=max_seqlen,
+        cu_seqlens_host=cu_seqlens_host,
+        out=send.view(rows, heads, head_dim),
+    )
+    return state.a2a_gemm(send, attention.out_proj.weight)
+
 
 class MiniMaxH3Attention(nn.Module):
     def __init__(
@@ -2167,6 +2294,8 @@ class MiniMaxH3Attention(nn.Module):
         Each rank attends the full sequence with heads/world_size local heads,
         so cu_seqlens retains global packed-document semantics. The inverse
         all-to-all restores the row shard before the output projection.
+        ``SGLANG_DIFFUSION_ENABLE_MORI_FUSED_PROJ`` fuses each all-to-all into its
+        projection where it applies (``_minimax_h3_mori_fused_attention``).
         """
         if x.device.type == "mps" and not ulysses_active:
             return self._forward_mps_streamed_attention(
@@ -2174,6 +2303,22 @@ class MiniMaxH3Attention(nn.Module):
                 rope_cache=rope_cache,
                 cu_seqlens=cu_seqlens,
                 cu_seqlens_host=cu_seqlens_host,
+            )
+
+        if (
+            envs.SGLANG_DIFFUSION_ENABLE_MORI_FUSED_PROJ
+            and ulysses_active
+            and not ring_active
+            and project_out
+            and _minimax_h3_mori_fused_proj_ready(self, x, rope_cache)
+        ):
+            return _minimax_h3_mori_fused_attention(
+                self,
+                x,
+                rope_cache=rope_cache,
+                cu_seqlens=cu_seqlens,
+                cu_seqlens_host=cu_seqlens_host,
+                max_seqlen=max_seqlen,
             )
 
         total = x.shape[0]

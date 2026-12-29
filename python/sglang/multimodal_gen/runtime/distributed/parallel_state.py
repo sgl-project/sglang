@@ -1009,6 +1009,11 @@ def destroy_model_parallel() -> None:
     )
     if prepared_sage is not None:
         prepared_sage.shutdown_prepared_sage_ulysses()
+    mori_fused_proj = sys.modules.get(
+        "sglang.multimodal_gen.runtime.distributed.device_communicators.mori_fused_proj"
+    )
+    if mori_fused_proj is not None:
+        mori_fused_proj.MORI_FUSED_PROJ.reset()
 
     if _WORLD is not None and _TP is _WORLD:
         # The standalone topology owns no model-parallel process groups.

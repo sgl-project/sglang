@@ -18,7 +18,7 @@ _logger = logging.getLogger(__name__)
 
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MINIMAX_H3_ADALN_MODALITY_NUM,
-    MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT,
+    minimax_h3_packed_sequence_alignment,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
     _FORWARD_SUPPORTED_KWARGS,
@@ -200,15 +200,12 @@ def _layout_signature_matches(
 def comfyui_layout_to_packed(layout: dict[str, Any]) -> dict[str, Any]:
     """Rebuild the SGLD packed dict from a serialized ComfyUI layout.
 
-    Only pads ``seq_len`` to 64. Row order, RoPE ids, and update masks stay
-    exactly as ComfyUI computed them.
+    Only pads ``seq_len``, to ``minimax_h3_packed_sequence_alignment()`` rows.
+    Row order, RoPE ids, and update masks stay exactly as ComfyUI computed them.
     """
     used = int(layout["seq_len"])
-    seq_len = (
-        (used + MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT - 1)
-        // MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT
-        * MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT
-    )
+    align = minimax_h3_packed_sequence_alignment()
+    seq_len = (used + align - 1) // align * align
     position_ids = layout["position_ids"].to(dtype=torch.float64)
     grid = torch.zeros(seq_len, 3, dtype=torch.float64)
     grid[:used] = position_ids[:used]

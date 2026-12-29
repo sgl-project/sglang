@@ -7,7 +7,19 @@ from sglang.multimodal_gen.configs.models.dits.minimax_h3_vdn import (
 )
 
 MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT = 64
+# with SGLANG_DIFFUSION_ENABLE_MORI_FUSED_PROJ: every Ulysses rank's rows then come
+# in whole 128-row granules of mori's ops, at any Ulysses degree up to 8
+MINIMAX_H3_MORI_FUSED_PROJ_ALIGNMENT = 1024
 MINIMAX_H3_ADALN_MODALITY_NUM = 3
+
+
+def minimax_h3_packed_sequence_alignment() -> int:
+    """Rows the packed sequence is padded to a multiple of."""
+    from sglang.multimodal_gen import envs
+
+    if envs.SGLANG_DIFFUSION_ENABLE_MORI_FUSED_PROJ:
+        return MINIMAX_H3_MORI_FUSED_PROJ_ALIGNMENT
+    return MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT
 
 
 @dataclass
@@ -186,7 +198,9 @@ class MiniMaxH3DiTConfig(DiTConfig):
 
 __all__ = [
     "MINIMAX_H3_ADALN_MODALITY_NUM",
+    "MINIMAX_H3_MORI_FUSED_PROJ_ALIGNMENT",
     "MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT",
     "MiniMaxH3DiTArchConfig",
     "MiniMaxH3DiTConfig",
+    "minimax_h3_packed_sequence_alignment",
 ]
