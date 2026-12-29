@@ -22,11 +22,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
     ComponentUse,
     ResidencyState,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentResidencyStrategy,
 )
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
-    FlowMatchEulerDiscreteScheduler,
+    LTX2FlowMatchScheduler,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
@@ -289,44 +289,6 @@ def _add_ltx2_decoding_stage(pipeline: ComposedPipelineBase):
     )
 
 
-class LTX2FlowMatchScheduler(FlowMatchEulerDiscreteScheduler):
-    """Override ``_time_shift_exponential`` to use torch f32 instead of numpy f64."""
-
-    def set_timesteps(
-        self,
-        num_inference_steps=None,
-        device=None,
-        sigmas=None,
-        mu=None,
-        timesteps=None,
-    ):
-        if sigmas is not None and timesteps is None and mu is None:
-            sigmas = torch.tensor(sigmas, dtype=torch.float32, device=device)
-            timesteps = sigmas * self.config.num_train_timesteps
-            sigmas = torch.cat([sigmas, torch.zeros(1, device=sigmas.device)])
-            self.num_inference_steps = len(timesteps)
-            self.timesteps = timesteps
-            self.sigmas = sigmas
-            self._step_index = None
-            self._begin_index = None
-            return
-
-        return super().set_timesteps(
-            num_inference_steps=num_inference_steps,
-            device=device,
-            sigmas=sigmas,
-            mu=mu,
-            timesteps=timesteps,
-        )
-
-    def _time_shift_exponential(self, mu, sigma, t):
-        if isinstance(t, np.ndarray):
-            t_torch = torch.from_numpy(t).to(torch.float32)
-            result = math.exp(mu) / (math.exp(mu) + (1 / t_torch - 1) ** sigma)
-            return result.numpy()
-        return math.exp(mu) / (math.exp(mu) + (1 / t - 1) ** sigma)
-
-
 class _BaseLTX2Pipeline(LoRAPipeline):
     _required_config_modules = [
         "transformer",
@@ -405,7 +367,7 @@ class _BaseLTX2Pipeline(LoRAPipeline):
             except (OSError, ValueError):
                 return False
         else:
-            from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+            from sglang.multimodal_gen.runtime.loader.weights.hub import (
                 maybe_download_model_index,
             )
 
@@ -520,13 +482,14 @@ class LTX2TwoStageResidencyStrategy(ComponentResidencyStrategy):
         state: ResidencyState,
         *,
         preferred: bool,
-    ) -> None:
+    ) -> bool:
         if not preferred:
             self.finish_use(module, use, state)
-            return
+            return False
         phase = self._phase(use)
         if phase != self.manager._active_phase:
             self.enter_phase(phase)
+        return phase == self.manager._active_phase
 
     def enter_phase(self, phase: str) -> bool:
         return False
@@ -665,6 +628,8 @@ class LTX2TwoStageResidencyController:
 
 class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
     pipeline_name = "LTX2TwoStagePipeline"
+    # stage 2 mounts its own distilled LoRA
+    supports_request_lora = False
     STAGE_2_DISTILLED_SIGMA_VALUES = list(_SHARED_STAGE_2_DISTILLED_SIGMA_VALUES)
     STAGE_1_DISTILLED_LORA_STRENGTH = 0.0
     STAGE_2_DISTILLED_LORA_STRENGTH = 1.0

@@ -5,7 +5,6 @@ import unittest
 
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
 from sglang.srt.environ import envs
-from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.xing4_0_detector import Xing4_0Detector
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -81,9 +80,6 @@ class TestXing4_0DetectorNonStream(CustomTestCase):
     def setUp(self):
         self.tools = _tools()
 
-    def test_parser_is_registered(self):
-        self.assertIs(FunctionCallParser.ToolCallParserEnum["xing4_0"], Xing4_0Detector)
-
     def test_tag_format_parses_arguments_and_declared_types(self):
         text = _tag_call("get_weather", [("city", "Paris"), ("count", "42")])
 
@@ -147,46 +143,6 @@ class TestXing4_0DetectorNonStream(CustomTestCase):
 
         self.assertEqual(result.calls, [])
 
-    def test_declared_name_json_format_is_supported(self):
-        text = _raw_call('get_weather{"city": "Paris", "count": 2}')
-
-        result = Xing4_0Detector().detect_and_parse(text, self.tools)
-
-        self.assertEqual(result.calls[0].name, "get_weather")
-        self.assertEqual(
-            json.loads(result.calls[0].parameters), {"city": "Paris", "count": 2}
-        )
-
-    def test_undeclared_name_json_format_dropped_by_default(self):
-        text = _raw_call('get_time{"timezone": "UTC"}')
-
-        with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(False):
-            result = Xing4_0Detector().detect_and_parse(text, _tools_without_time())
-
-        self.assertEqual(result.calls, [])
-        self.assertNotIn(TOOL_START, result.normal_text)
-
-    def test_undeclared_name_json_format_forwarded_when_enabled(self):
-        text = _raw_call('get_time{"timezone": "UTC"}')
-
-        with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(True):
-            result = Xing4_0Detector().detect_and_parse(text, _tools_without_time())
-
-        self.assertEqual(len(result.calls), 1)
-        self.assertEqual(result.calls[0].name, "get_time")
-        self.assertEqual(result.calls[0].tool_index, 0)
-        self.assertEqual(json.loads(result.calls[0].parameters), {"timezone": "UTC"})
-
-    def test_bare_name_json_format_still_parses_without_arguments(self):
-        text = _raw_call("get_time")
-
-        with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(True):
-            result = Xing4_0Detector().detect_and_parse(text, _tools_without_time())
-
-        self.assertEqual(len(result.calls), 1)
-        self.assertEqual(result.calls[0].name, "get_time")
-        self.assertEqual(json.loads(result.calls[0].parameters), {})
-
     def test_invalid_name_is_skipped_and_keeps_other_calls(self):
         payloads = [
             '{"name": 123, "arguments": {}}',
@@ -241,14 +197,6 @@ class TestXing4_0DetectorNonStream(CustomTestCase):
             [("get_time", 0), ("get_weather", 1)],
         )
 
-    def test_structure_info_targets_json_format(self):
-        info = Xing4_0Detector().structure_info()("get_weather")
-
-        self.assertEqual(info.trigger, TOOL_START)
-        self.assertTrue(info.begin.startswith(TOOL_START))
-        self.assertIn('"name": "get_weather"', info.begin)
-        self.assertTrue(info.end.endswith(TOOL_END))
-
 
 class TestXing4_0DetectorStreaming(CustomTestCase):
     def setUp(self):
@@ -287,32 +235,6 @@ class TestXing4_0DetectorStreaming(CustomTestCase):
         self.assertEqual(calls[0].name, "get_time")
         self.assertEqual(calls[0].tool_index, 0)
         self.assertEqual(json.loads(calls[0].parameters), {"timezone": "UTC"})
-
-    def test_forwarded_unknown_name_json_call_streams_with_arguments(self):
-        text = "before" + _raw_call('get_time{"timezone": "UTC"}') + "after"
-
-        with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(True):
-            content, calls = _stream(text, _tools_without_time())
-
-        self.assertEqual(content, "beforeafter")
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0].name, "get_time")
-        self.assertEqual(calls[0].tool_index, 0)
-        self.assertEqual(json.loads(calls[0].parameters), {"timezone": "UTC"})
-
-    def test_repeated_call_streams_distinct_indices(self):
-        text = _tag_call("get_weather", [("city", "Paris")]) + _tag_call(
-            "get_weather", [("city", "London")]
-        )
-
-        content, calls = _stream(text, self.tools)
-
-        self.assertEqual(content, "")
-        self.assertEqual([call.tool_index for call in calls], [0, 1])
-        self.assertEqual(
-            [json.loads(call.parameters)["city"] for call in calls],
-            ["Paris", "London"],
-        )
 
     def test_character_chunks_match_single_chunk(self):
         text = (

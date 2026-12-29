@@ -54,7 +54,7 @@ fn config() -> Config {
         model: ModelConfig {
             aliases: Vec::new(),
             id: MODEL.into(),
-            tokenizer_path: Some("tests/fixtures/tiny_tokenizer.json".into()),
+            tokenizer_path: Some("tests/fixtures/deepseek_v41_mini/tokenizer.json".into()),
             disable_input_ids_forwarding: false,
             tokenizer: Default::default(),
             policy: PolicyKind::Sticky,
@@ -102,13 +102,17 @@ fn build_ctx(worker_urls: &[String]) -> Arc<AppContext> {
     );
     let registry = Arc::new(WorkerRegistry::default());
     for (i, url) in worker_urls.iter().enumerate() {
-        let _ = registry.add(WorkerSpec {
-            id: WorkerId(format!("w{i}")),
-            url: url.clone(),
-            mode: WorkerMode::Plain,
-            model_ids: vec![ModelId(MODEL.into())],
-            ..Default::default()
-        });
+        let _ = registry.add_with_cb(
+            WorkerSpec {
+                id: WorkerId(format!("w{i}")),
+                url: url.clone(),
+                mode: WorkerMode::Plain,
+                model_ids: vec![ModelId(MODEL.into())],
+                ..Default::default()
+            },
+            None,
+            crate::common::chat_worker_profile(),
+        );
     }
     // Sticky needs no cache-aware deps, so the defaults registry is fine — the
     // ingress tokenizes via `ctx.preprocessor.tokenizers()`, not the policy.

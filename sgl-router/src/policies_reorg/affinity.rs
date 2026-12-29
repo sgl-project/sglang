@@ -41,7 +41,7 @@ pub(super) fn choose(
     }
 }
 
-fn prefer_alternative(
+pub(super) fn prefer_alternative(
     config: &AffinityConfig,
     affinity: &Worker,
     alternative: &Worker,
@@ -51,18 +51,35 @@ fn prefer_alternative(
     if config.mode != AffinityMode::Balanced {
         return false;
     }
-    // Each engine's load if it takes this request.
-    let metric = |engine: &Worker| {
-        let metrics = EngineMetrics::observe(engine, load);
-        match config.balanced_by {
-            BalancedBy::PrefillTokens => metrics
-                .pending_prefill_tokens
-                .map(|pending| pending.saturating_add(uncached_tokens(engine))),
-            BalancedBy::RunningRequests => metrics.running_requests,
-        }
-    };
+    if config.balanced_by == BalancedBy::QueueMs {
+        let queue = |engine: &Worker| {
+            load.fresh_native_cache_load_for_url(&engine.url)?
+                .estimated_prefill_queue_ms
+        };
+        let (Some(a), Some(b)) = (queue(affinity), queue(alternative)) else {
+            return false;
+        };
+        return a > b + config.load_gap() as f64 && a > b * config.load_factor;
+    }
+    let metric = |engine| count_load(config.balanced_by, engine, load, &uncached_tokens);
     let (Some(a), Some(b)) = (metric(affinity), metric(alternative)) else {
         return false;
     };
     a.saturating_sub(b) > config.load_gap() && a as f64 > b as f64 * config.load_factor
+}
+
+/// Integer cost after placement. Queue time is already the first prefill ranking key.
+pub(super) fn count_load(
+    by: BalancedBy,
+    engine: &Worker,
+    load: &EngineReportedLoadSnapshot,
+    uncached_tokens: impl Fn(&Worker) -> u64,
+) -> Option<u64> {
+    match by {
+        BalancedBy::PrefillTokens => EngineMetrics::observe(engine, load)
+            .pending_prefill_tokens
+            .map(|pending| pending.saturating_add(uncached_tokens(engine))),
+        BalancedBy::RunningRequests => EngineMetrics::observe(engine, load).running_requests,
+        BalancedBy::QueueMs => None,
+    }
 }
