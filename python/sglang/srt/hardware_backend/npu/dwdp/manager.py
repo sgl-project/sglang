@@ -32,15 +32,12 @@ class NpuDwdpManager:
             NPUMXFP8MoEMethod,
             NPUW4A8Int8MoEMethod,
         )
-        from sglang.srt.layers.moe.dwdp.layout import build_layer_weight_specs
-        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.layers.moe.dwdp.layout import (
+            build_layer_weight_specs,
+            collect_moe_layers,
+        )
 
-        layers = {}
-        for li, layer in enumerate(getattr(model, "model", model).layers):
-            for module in layer.modules():
-                if isinstance(module, FusedMoE):
-                    layers[li] = module
-                    break
+        layers = dict(collect_moe_layers(model))
         if not layers:
             raise ValueError("NPU DWDP found no FusedMoE layers")
         counts = {experts.num_global_routed_experts for experts in layers.values()}
@@ -91,6 +88,7 @@ class NpuDwdpManager:
         if self._setup_complete:
             return
         from sglang.srt.hardware_backend.npu.dwdp.transport import NpuWeightTransport
+        from sglang.srt.layers.moe.dwdp.layout import build_buffer_slots
         from sglang.srt.model_executor.cuda_graph_config import (
             cuda_graph_fully_disabled,
         )
@@ -103,6 +101,7 @@ class NpuDwdpManager:
             raise ValueError("NPU DWDP requires DCP1")
         layers, specs = self._setup_stage(self._collect_weight_specs, model)
         self._layer_indices = list(layers)
+        self._buffer_slots = build_buffer_slots(self._layer_indices)
         self._positions = {li: i for i, li in enumerate(layers)}
         try:
             transport = self._setup_stage(
@@ -163,7 +162,7 @@ class NpuDwdpManager:
             del data
             torch.npu.empty_cache()
 
-        bind_expert_weights(layers, specs, self._transport)
+        bind_expert_weights(layers, specs, self._transport, self._buffer_slots)
 
     def _allgather_small_params(self, layers) -> None:
         for experts in layers.values():
@@ -186,7 +185,7 @@ class NpuDwdpManager:
 
     def _prefetch_layer(self, position: int) -> None:
         layer = self._layer_indices[position]
-        slot = position % 2
+        slot = self._buffer_slots[layer]
         for i, stream in enumerate(self._copy_streams):
             stream.wait_event(self._consumed[slot])
             self._transport.prefetch(layer, stream.npu_stream, i)
@@ -199,15 +198,15 @@ class NpuDwdpManager:
             self._prefetch_layer(position)
 
     def wait_prefetch(self, layer_idx: int) -> None:
-        slot = self._positions[layer_idx] % 2
+        slot = self._buffer_slots[layer_idx]
         current = torch.npu.current_stream(self.device)
         for event in self._ready[slot]:
             current.wait_event(event)
 
     def record_compute_and_prefetch_next(self, layer_idx: int) -> None:
-        position = self._positions[layer_idx]
-        self._consumed[position % 2].record(torch.npu.current_stream(self.device))
-        following = position + 2
+        slot = self._buffer_slots[layer_idx]
+        self._consumed[slot].record(torch.npu.current_stream(self.device))
+        following = self._positions[layer_idx] + 2
         if following < len(self._layer_indices):
             self._prefetch_layer(following)
 

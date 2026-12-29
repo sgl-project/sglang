@@ -13,6 +13,7 @@ from sglang.srt.layers.moe.dwdp.layout import (
     LayerWeightSpecs,
     MnnvlHandleSet,
     PageAlignedLayout,
+    build_buffer_slots,
 )
 from sglang.srt.layers.moe.dwdp.page_pool import PagePool, compute_slot_sizes
 from sglang.srt.utils.cuda_vmm_utils import (
@@ -46,6 +47,7 @@ class WeightBuffer:
         self._pool_page_size = PagePool.DEFAULT_PAGE_SIZE_MULTIPLIER * self._granularity
         self._page_pool: Optional[PagePool] = None
         self._moe_layer_indices = sorted(layer_weight_specs.keys())
+        self._buffer_slots = build_buffer_slots(self._moe_layer_indices)
         self._layouts: Dict[int, Dict[str, PageAlignedLayout]] = {}
         self._tensors: Dict[int, Dict[str, torch.Tensor]] = {}
         self._remote_slices: Dict[
@@ -80,8 +82,7 @@ class WeightBuffer:
                     pool_granularity=buf._pool_page_size,
                 )
 
-        assignments = {li: buf.buffer_index_for_layer(li) for li in layer_weight_specs}
-        slot_sizes = compute_slot_sizes(buf._layouts, assignments)
+        slot_sizes = compute_slot_sizes(buf._layouts, buf._buffer_slots)
         buf._page_pool = PagePool.create(
             slot_sizes, device_id, page_size=buf._pool_page_size
         )
@@ -195,9 +196,7 @@ class WeightBuffer:
         return list(self._layer_weight_specs[layer_idx].keys())
 
     def buffer_index_for_layer(self, layer_idx: int) -> int:
-        if layer_idx in self._moe_layer_indices:
-            return self._moe_layer_indices.index(layer_idx) % 2
-        return layer_idx % 2
+        return self._buffer_slots.get(layer_idx, layer_idx % 2)
 
     def release(self) -> None:
         if self._released:
