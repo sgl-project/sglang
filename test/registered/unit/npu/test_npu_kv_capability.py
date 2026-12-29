@@ -859,7 +859,9 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
 class TestNpuIndexerSizing(_NpuPatchedTestCase):
     NUM_LAYERS = 3
 
-    def _indexer_bytes(self, dtype, indexer_kv_cache_dtype=None, *, kpool=1):
+    def _indexer_bytes(
+        self, dtype, indexer_kv_cache_dtype=None, *, kpool=1, kv_cache_dtype_str=None
+    ):
         configurator = object.__new__(DefaultPoolConfigurator)
         kvc = SimpleNamespace(
             kv_cache_dtype=dtype,
@@ -883,7 +885,10 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
             ),
         ):
             return configurator._compute_dsa_indexer_cell_size(
-                kvc=kvc, num_layers=self.NUM_LAYERS, allocate_all_layers=True
+                kvc=kvc,
+                num_layers=self.NUM_LAYERS,
+                allocate_all_layers=True,
+                kv_cache_dtype_str=kv_cache_dtype_str,
             )
 
     @staticmethod
@@ -903,7 +908,7 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
             max_running_requests=1,
             qk_rope_head_dim=0,
             indexer_quant_mode=resolve_indexer_quant_mode(
-                None, torch.uint8, kpool_compressed=True
+                None, torch.uint8, main_kv_cache_dtype_str="hif8", kpool_compressed=True
             ),
         )
         self.assertEqual(pool.indexer_quant_mode, QUANT_MODE_TOKEN_FP8)
@@ -912,7 +917,7 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
         self.assertEqual(scales.dtype, torch.float32)
         self.assertEqual(scales.shape, pool.get_index_k_buffer(0).shape[:-1])
         self.assertEqual(
-            self._indexer_bytes(torch.uint8, kpool=4),
+            self._indexer_bytes(torch.uint8, kpool=4, kv_cache_dtype_str="hif8"),
             self.NUM_LAYERS * self._pool_indexer_bytes_per_token(pool) // 4,
         )
 
