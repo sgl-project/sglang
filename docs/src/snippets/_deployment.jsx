@@ -62,9 +62,8 @@
 //                      banner ALONE — no command, header, or copy buttons — for
 //                      cells that only point somewhere else.
 //                      `verified` is the boolean badge baseline.
-//                      `verificationStatus` overrides it with a third state —
-//                      "verified" | "in-progress" | "unverified" — for a recipe
-//                      whose verification round is open rather than absent. It
+//                      `verificationStatus` can also distinguish "in-progress"
+//                      and "offline" (inference tested outside a server). It
 //                      may also be a function of the selection, for a cell whose
 //                      verification depends on an overlay pick (e.g. one
 //                      speculative option still being validated).
@@ -417,12 +416,14 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       background: {
         verified:      isDark ? "#0f2e22" : "#d1fae5",
         "in-progress": isDark ? "#1e3a8a" : "#dbeafe",
+        offline:       isDark ? "#1e293b" : "#e2e8f0",
         unverified:    isDark ? "#431c10" : "#fef3c7",
         error:         isDark ? "#3b1114" : "#fee2e2",
       }[verifyStatusOf(status)],
       color: {
         verified:      isDark ? "#6ee7b7" : "#065f46",
         "in-progress": isDark ? "#bfdbfe" : "#1e40af",
+        offline:       isDark ? "#cbd5e1" : "#334155",
         unverified:    isDark ? "#fde68a" : "#92400e",
         error:         isDark ? "#fca5a5" : "#991b1b",
       }[verifyStatusOf(status)],
@@ -432,7 +433,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     }),
     badgeDot: (status) => ({
       width: "8px", height: "8px", borderRadius: "50%",
-      background: { verified: "#10b981", "in-progress": "#3b82f6", unverified: "#f59e0b", error: "#ef4444" }[
+      background: { verified: "#10b981", "in-progress": "#3b82f6", offline: "#64748b", unverified: "#f59e0b", error: "#ef4444" }[
         verifyStatusOf(status)
       ],
     }),
@@ -739,6 +740,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const VERIFY_LABEL = {
     verified: "Verified",
     "in-progress": "Verifying",
+    offline: "Offline tested",
     unverified: "Not Verified",
     error: "Invalid",
   };

@@ -41,6 +41,47 @@ export const config = (() => {
     (s.hw === "b300" && Number(s.gpus_per_node) === 4) ||
     (s.hw === "h200" && [4, 8].includes(Number(s.gpus_per_node)));
 
+  // Server checks cover the launch profile. Request checks also require a
+  // matching input mode, quality, duration and cache schedule.
+  const verificationFor = (s, n, tp, quality) => {
+    const result = { serve: "unverified", request: "unverified" };
+    if (tp !== 1) return result;
+
+    const dense = s.profile === "dense";
+    const fp8 = s.profile === "fp8_dense" || s.profile === "fp8_sol";
+    const hopper = s.hw === "h200";
+    const bf16Http = hopper && dense;
+    const fp8Http = (hopper || s.hw === "b300") && fp8 && n === 4;
+    if (bf16Http || fp8Http || s.hw === "ascend950") {
+      result.serve = "verified";
+    } else if (
+      (s.hw === "b300" && n === 4 && dense) ||
+      (hopper && n === 8 && fp8) ||
+      (s.hw === "mi355x" && n === 8)
+    ) {
+      result.serve = "offline";
+    }
+
+    if (s.mode !== "text" || result.serve === "unverified" || s.hw === "ascend950") return result;
+    const smoke = s.clip === "smoke";
+    const full = s.clip === "full";
+    const off = s.cache === "off";
+    const s5 = s.cache === "s5";
+    if (
+      (bf16Http && quality === "lossless" && smoke && (off || (n === 4 && s5))) ||
+      (fp8Http && quality === "high" && ((smoke && off) || (full && s5)))
+    ) {
+      result.request = "verified";
+    } else if (
+      (dense && full && off && quality === "lossless") ||
+      (!dense && full && s5 && quality === "high") ||
+      (s.hw === "b300" && dense && smoke && off && quality === "exact")
+    ) {
+      result.request = "offline";
+    }
+    return result;
+  };
+
   const config = {
     modelName: "MAGI-2",
     supportedHardware: ["b300", "b200", "h200", "mi355x", "mi350x", "ascend950"],
@@ -222,12 +263,11 @@ export const config = (() => {
             allowedValues: (s) => s.hw === "ascend950" ? [8] : [4, 8],
           },
         },
-        // Supply per-hardware default shapes without claiming a live HTTP /v1/videos validation run.
         verifiedRecipes: [
-          { id: "ascend950-8", hw: "ascend950", profile: "mxfp8", nodes: 1, gpus_per_node: 8, ulysses_degree: 8, unverified: true },
+          { id: "ascend950-8", hw: "ascend950", profile: "mxfp8", nodes: 1, gpus_per_node: 8, ulysses_degree: 8 },
           { id: "b300-4", hw: "b300", nodes: 1, gpus_per_node: 4, unverified: true },
           { id: "b200-4", hw: "b200", nodes: 1, gpus_per_node: 4, unverified: true },
-          { id: "h200-8", hw: "h200", nodes: 1, gpus_per_node: 8, unverified: true },
+          { id: "h200-8", hw: "h200", nodes: 1, gpus_per_node: 8 },
           { id: "mi355x-8", hw: "mi355x", nodes: 1, gpus_per_node: 8, unverified: true },
           { id: "mi350x-4", hw: "mi350x", nodes: 1, gpus_per_node: 4, unverified: true },
         ],
@@ -351,9 +391,13 @@ export const config = (() => {
 
         flags.push("--host {{HOST_IP}}", "--port {{PORT}}");
 
-        const warnings = [
-          "Validate this exact HTTP server and request combination on your hardware; offline 482B benchmarks are listed below.",
-        ];
+        const verification = errors.length
+          ? { serve: "error", request: "error" }
+          : verificationFor(s, n, Number(t.tp_size), q);
+        const warnings = [];
+        if (verification.serve === "verified" && tier) {
+          warnings.push("FP8 HTTP checks used development weights. Repeat the request with your checkpoint.");
+        }
         if (s.clip === "long") {
           warnings.push("Check memory through VAE decoding for 30s clips. See Fit longer clips for DiT offload settings.");
         }
@@ -363,7 +407,7 @@ export const config = (() => {
           if (s.mode !== "text") warnings.push("Check speech timing and reference identity against FP8 with FlashAttention.");
         }
         if (Number(t.tp_size) > 1) {
-          warnings.push("MAGI-2 tensor parallelism requires the development branch linked in the quick start.");
+          warnings.push("Tensor parallelism can change the output even with the same seed.");
         }
         if (offload && s.cache !== "off") {
           warnings.push("Start with Cache-DiT off. Verify layer streaming and audio on a short cached request before increasing duration.");
@@ -375,11 +419,10 @@ export const config = (() => {
           warnings.push("magi2_s6 skips video at step 6 (speech-onset window); listen carefully to dialogue starts.");
         }
 
-        const status = errors.length ? "error" : "unverified";
         return {
           match: { hw: s.hw },
           nnodes: 1,
-          verified: false,
+          verified: verification.serve === "verified" && verification.request === "verified",
           env,
           flags,
           builder: {
@@ -395,7 +438,7 @@ export const config = (() => {
             },
             errors,
             warnings,
-            verification: { serve: status, request: status },
+            verification,
           },
         };
       },

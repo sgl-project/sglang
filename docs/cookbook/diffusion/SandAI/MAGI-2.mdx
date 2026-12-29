@@ -62,11 +62,32 @@ Select **Ascend 950** in the picker or use the [Ascend launch examples](#launch-
 </Tab>
 </Tabs>
 
-For one H200 or RTX PRO 6000 Blackwell, see the [single-GPU recipe](#single-gpu-bf16-with-flashattention). For multiple GPUs, start with a 2-second 720p clip in BF16 with Cache-DiT off. Then [choose a profile](#three-starting-configurations) for longer clips.
+Start with a 2-second 720p clip and Cache-DiT off. The CUDA installation above includes [BF16 tensor parallelism](#optional-tensor-parallelism-on-nvidia-gpus), [NVFP4](#nvfp4-experts-on-blackwell) and [GPTQ INT4](#gptq-int4-experts).
+
+<table>
+  <thead><tr><th>Hardware</th><th>Where to start</th></tr></thead>
+  <tbody>
+    <tr><td>4 × B300 or B200</td><td>Use BF16 for a reference, FP8 + FlashAttention for speed or <a href="#nvfp4-experts-on-blackwell">mixed NVFP4</a> to reduce GPU memory. The <a href="#nvfp4-on-blackwell">measurements</a> cover B300.</td></tr>
+    <tr><td>4 or 8 × H200</td><td>Start with BF16 or FP8 in the picker. For four H200s with packed weights, see <a href="#gptq-int4-experts">GPTQ INT4</a>.</td></tr>
+    <tr><td>1 or 2 × H200</td><td>Use <a href="#single-gpu-bf16-with-flashattention">single-GPU BF16</a> with about 1 TiB of host RAM or supply a compatible GPTQ INT4 checkpoint.</td></tr>
+    <tr><td>1 × RTX PRO 6000 Blackwell or RTX 5090</td><td>Start with the <a href="#nvfp4-experts-on-blackwell">NVFP4 smoke test</a>. Check <a href="#nvfp4-on-blackwell">host memory use</a> before downloading weights.</td></tr>
+    <tr><td>AMD MI350X / MI355X or Ascend 950</td><td>Choose the platform in the picker and check the <a href="#launch-examples">launch examples</a>.</td></tr>
+  </tbody>
+</table>
+
+Use the picker for 4 or 8 devices. For the 4-bit NVIDIA recipes, follow the commands linked above.
+
+**Verified** on a command means that a server with this hardware, topology and profile handled a video request. The cURL badge also checks the input mode, duration, quality and cache schedule. **Offline tested** means the profile ran outside the HTTP server. **Not Verified** means we have no matching test for that selection.
 
 <Deployment config={config} />
 
-The CUDA installation above includes [BF16 tensor parallelism](#optional-tensor-parallelism-on-nvidia-gpus), [NVFP4](#nvfp4-experts-on-blackwell) and [GPTQ INT4](#gptq-int4-experts). GPTQ INT4 requires a separate prequantized checkpoint.
+<Accordion title="Which HTTP requests have been tested?">
+- **4 or 8 × H200, BF16** ran 2-second text requests at 720p with Lossless and caching off. Four H200s also ran the same request with W8-S5.
+- **4 × B300 or 4 × H200, FP8 with FlashAttention or Sol** ran 2-second text requests with caching off and 10-second text requests with W8-S5 at 720p and High. These checks used development weights. Sol fell back to dense attention on the short request and ran sparse attention on the longer one.
+- **8 × Ascend 950** ran the [waterfall request](#ascend-request) with adaptive Cache-DiT on both profiles. The picker uses different cache settings.
+
+The GPU checks used TP 1, one Ulysses rank per GPU, 25 fps and 16 steps. They show that a request completed with video and audio. They do not guarantee quality or memory headroom for a new prompt.
+</Accordion>
 
 ## 2. Model capabilities
 
@@ -144,7 +165,7 @@ Start with one Ulysses rank per device on a single node. The picker uses this la
 
 ### Optional tensor parallelism on NVIDIA GPUs
 
-For MAGI-2 Base, choose **BF16 dense**, **Lossless** and **Cache-DiT off**. Under **Resources → Advanced topology**, keep Ring at 1 and set Tensor parallel × Ulysses to the GPU count. Expert parallelism (EP) uses the same GPUs in all three layouts.
+For MAGI-2 Base, choose **BF16 dense**, **Lossless** and **Cache-DiT off**. Under **Resources → Topology**, keep Ring at 1 and set Tensor parallel × Ulysses to the GPU count. Expert parallelism (EP) uses the same GPUs in all three layouts.
 
 - **SP4 + EP4** (default) `--num-gpus 4 --tp-size 1 --ulysses-degree 4`
 - **TP2 × SP2 + EP4** `--num-gpus 4 --tp-size 2 --ulysses-degree 2`
@@ -196,7 +217,7 @@ Choose one Base checkpoint per model directory. Keep the text encoder and codecs
 - With `sand-ai/MAGI-2`, SGLang quantizes routed experts at load time. Dense projections keep their original precision.
 - For [mesmertech/MAGI-2-NVFP4](https://huggingface.co/mesmertech/MAGI-2-NVFP4/tree/95c0f349df0df9356a58e0f1babaa47ace4782fa), use a fresh `MODEL_PATH` and replace the Base download command with `hf download mesmertech/MAGI-2-NVFP4 --revision 95c0f349df0df9356a58e0f1babaa47ace4782fa --local-dir "$MODEL_PATH/base"`. SGLang consumes prequantized experts directly. Packed dense projections decode to BF16 and retain their quantization error. Use the official checkpoint for a BF16 reference.
 
-All three tiers store routed expert weights in NVFP4. The tier selects expert activation precision.
+All three tiers share the same NVFP4 routed expert weights. Start with `nvfp4_cost` on four B300s. To change activation precision, set `SGLANG_MAGI2_BASE_TIER` and restart the server. You can reuse the same checkpoint.
 
 - `nvfp4_cost` keeps BF16 activations for the first two steps and all audio and text tokens. Later video tokens use FP4.
 - `nvfp4_w4a4` uses FP4 activations throughout. Check speech quality before deployment.
@@ -221,7 +242,9 @@ On a 96 GiB RTX PRO 6000 Blackwell, use `dit=resident` and omit both DiT offload
 
 ### GPTQ INT4 experts
 
-With a compatible MAGI-2 Base GPTQ checkpoint, set `SGLANG_MAGI2_BASE_TIER=gptq_int4` and `--quality high`. Use a separate model directory with the packed shards and index under `base/`. This tier requires asymmetric 4-bit expert weights with group size 64. It cannot quantize a BF16 checkpoint at startup.
+This recipe requires an existing MAGI-2 Base GPTQ checkpoint. The checkpoint used for the measurements below is private. If you only have the official BF16 weights, use [BF16](#single-gpu-bf16-with-flashattention) or, on supported Blackwell GPUs, [NVFP4](#nvfp4-experts-on-blackwell).
+
+Set `SGLANG_MAGI2_BASE_TIER=gptq_int4` and `--quality high`. Use a separate model directory with the packed shards and index under `base/`. This tier requires asymmetric 4-bit expert weights with group size 64. It cannot quantize a BF16 checkpoint at startup.
 
 Point `MODEL_PATH` at the GPTQ checkpoint on local NVMe. The loader checks the weight index, so the directory name does not need a `-gptq` suffix. Keep TP at 1 and use one Ulysses rank per GPU.
 
@@ -726,7 +749,7 @@ grep -E 'W4A4 routed experts in|using mhMoE|using EagleQBSA|packed MXFP8 Ulysses
 
 ### NVFP4 on Blackwell
 
-For this 5-second text-to-video example with audio, [mixed NVFP4](#nvfp4-experts-on-blackwell) used **124.97 GiB per B300** at peak (NVML). Adding S5 reduced latency from **75.85 s to 55.02 s**. S5 computes 11 video steps and all 16 audio steps. Other rows compute all 16 steps.
+For this 5-second text-to-video example with audio, [mixed NVFP4](#nvfp4-experts-on-blackwell) used **124.97 GiB per B300** at peak (NVML). Adding S5 reduced latency from **75.85 s to 55.02 s**. Both S5 rows compute 11 video steps and all 16 audio steps. All other rows compute 16 video and audio steps.
 
 <table>
   <thead><tr><th>GPUs</th><th>Tier</th><th>Time</th><th>Allocated / NVML (GiB per GPU)</th><th>PSNR ↑</th><th>LPIPS ↓</th><th>PCM cosine ↑</th></tr></thead>
@@ -735,12 +758,14 @@ For this 5-second text-to-video example with audio, [mixed NVFP4](#nvfp4-experts
     <tr><td>4 × B300</td><td>W4A4</td><td>74.42 s</td><td>109.64 / 114.00</td><td>17.37 dB</td><td>0.4298</td><td>0.9193</td></tr>
     <tr><td>4 × B300</td><td>Mixed</td><td>75.85 s</td><td>120.13 / 124.97</td><td>18.64 dB</td><td>0.3214</td><td>0.9768</td></tr>
     <tr><td>4 × B300</td><td>W4A16</td><td>81.76 s</td><td>120.13 / 124.49</td><td>18.78 dB</td><td>0.3172</td><td>0.9841</td></tr>
+    <tr><td>4 × B300</td><td>FP8 + S5</td><td>53.89 s</td><td>169.79 / 177.06</td><td>18.31 dB</td><td>0.3265</td><td>0.9944</td></tr>
     <tr><td>4 × B300</td><td>Mixed + S5</td><td>55.02 s</td><td>127.27 / 133.59</td><td>18.71 dB</td><td>0.3203</td><td>0.9764</td></tr>
     <tr><td>1 × RTX PRO 6000</td><td>W4A4</td><td>1809.67 s</td><td>53.08 / 60.68</td><td>16.60 dB</td><td>0.4843</td><td>0.3031</td></tr>
     <tr><td>1 × RTX 5090</td><td>W4A4</td><td>3322.43 s</td><td>22.35 / 28.80</td><td>14.35 dB</td><td>0.5791</td><td>0.9304</td></tr>
   </tbody>
 </table>
 
+- **FP8 vs. mixed NVFP4** on the same build with S5 and 40 resident layers took 53.89 s and 55.05 s respectively. Mixed NVFP4 saved 42.53 GiB of allocated memory per GPU and took 1.16 s longer. The 55.02 s repeat in the table used a later build with identical raw video and audio.
 - **4 × B300** used the official BF16 checkpoint. NVFP4 quantized experts at load time and kept all 40 layers resident. The BF16 reference used an earlier build with 30 resident layers. Mixed uses `nvfp4_cost`. On a separate three-image request, Mixed + S5 took **64.13 s** versus **103.89 s** for BF16, with 136.38 GiB peak NVML per GPU, 17.49 dB PSNR, 0.3562 LPIPS and 0.9862 PCM cosine.
 - **Single RTX GPU** used the prequantized community checkpoint, which also quantizes some dense layers. Both cards streamed experts from host memory. The PRO 6000 kept dense layers resident and the 5090 offloaded them. Peak process RSS including file mappings reached 300 and 337 GiB respectively. Check speech and timing before choosing W4A4.
 - **Measurement** used 126 frames at 1280 × 720, 25 fps, FlashAttention and seed 17 for the text prompt. Timings include decoding and exclude loading and file encoding. B300 candidates used the second request and RTX used a short warm-up. Each comparison uses the corresponding B300 BF16 output, all raw frames for PSNR and AlexNet LPIPS, and stereo PCM without time alignment. Different checkpoints and layer placement limit direct hardware comparisons.
