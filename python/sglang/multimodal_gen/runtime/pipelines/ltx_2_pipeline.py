@@ -938,6 +938,31 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
             return default_strength
         return float(request_strength)
 
+    def _merge_weights_for_phase(self, phase: str) -> bool | None:
+        if phase == "stage2" or (
+            phase == "stage1" and self.pipeline_name == "LTX2TwoStageHQPipeline"
+        ):
+            return self._should_merge_lora_for_phase(phase)
+        return None
+
+    def phase_lora_model(self, phase: str) -> torch.nn.Module | None:
+        if phase == "stage2" and self._use_premerged_stage2_transformer:
+            return self.get_module("transformer_2")
+        return self.get_module("transformer")
+
+    def phase_default_uses_base_only_lora(self, phase: str) -> bool:
+        if self._distilled_lora_path is None:
+            return True
+        default_strength = self._default_stage_distilled_lora_strength(phase)
+        if self._stage1_distilled_in_base:
+            return default_strength == self._stage1_distilled_base_strength
+        if default_strength == 0.0 and self._stage1_lora_path is None:
+            return True
+        merge_weights = self._merge_weights_for_phase(phase)
+        if merge_weights is not None:
+            return merge_weights
+        return self.server_args.lora_merge_mode != "dynamic"
+
     def uses_nondefault_phase_lora(self, phase: str, batch: Req | None) -> bool:
         if self._distilled_lora_path is None:
             return False
@@ -958,11 +983,7 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
         if not self._stage1_distilled_in_base:
             self._ltx2_residency.enter_phase(phase)
 
-        merge_weights_for_phase: bool | None = None
-        if phase == "stage2" or (
-            phase == "stage1" and self.pipeline_name == "LTX2TwoStageHQPipeline"
-        ):
-            merge_weights_for_phase = self._should_merge_lora_for_phase(phase)
+        merge_weights_for_phase = self._merge_weights_for_phase(phase)
 
         resident_target_matches = (
             self._use_premerged_stage2_transformer

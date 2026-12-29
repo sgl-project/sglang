@@ -2,12 +2,14 @@ import unittest
 from collections import defaultdict
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 
 from sglang.multimodal_gen.configs.sample.ltx_2 import LTX23HQSamplingParams
-from sglang.multimodal_gen.runtime.layers.lora.linear import wrap_with_lora_layer
+from sglang.multimodal_gen.runtime.layers.lora.linear import (
+    BaseLayerWithLoRA,
+    wrap_with_lora_layer,
+)
 from sglang.multimodal_gen.runtime.pipelines.ltx_2_pipeline import (
     LTX2TwoStageHQPipeline,
     LTX2TwoStageResidencyController,
@@ -17,8 +19,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.l
     LTX2DenoisingContext,
     LTX2DenoisingStage,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.denoising import (
+    logger as ltx2_denoising_logger,
+)
 
-_RANK_PATCH = "sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline.dist.get_rank"
 _DISTILLED_PATH = "/distilled.safetensors"
 
 
@@ -43,21 +47,33 @@ class _DummyScheduler:
 
 
 class _CapturedGraphRunner:
-    """Minimal stand-in for BCG: freezes warmup output and replays it unchanged."""
+    """Stand-in for BCG: freezes capture-time branch and weight buffer references."""
 
-    def __init__(self, model: torch.nn.Module) -> None:
+    def __init__(self, model: _TinyDiT) -> None:
         self.model = model
-        self.captured_output: torch.Tensor | None = None
+        self.captured_weight: torch.Tensor | None = None
+        self.captured_dynamic_delta: torch.Tensor | None = None
         self.replays = 0
 
     def capture(self, **kwargs) -> bool:
-        self.captured_output = self.model(**kwargs).detach().clone()
+        if self.captured_weight is not None:
+            return True
+        layer = self.model.linear
+        assert isinstance(layer, BaseLayerWithLoRA)
+        # Keep the live tensor reference without cloning: in-place .copy_() updates
+        # are visible to replay, while rebinding weight.data leaves replay stale.
+        self.captured_weight = layer.base_layer.weight.data
+        x = kwargs["x"]
+        base_out = x @ self.captured_weight.T
+        full_out = self.model(**kwargs).detach()
+        self.captured_dynamic_delta = (full_out - base_out).detach().clone()
         return True
 
     def __call__(self, **kwargs) -> torch.Tensor:
-        if self.captured_output is not None:
+        if self.captured_weight is not None:
             self.replays += 1
-            return self.captured_output.clone()
+            x = kwargs["x"]
+            return x @ self.captured_weight.T + self.captured_dynamic_delta
         return self.model(**kwargs)
 
 
@@ -126,19 +142,17 @@ class _HarnessLTX2HQPipeline(LTX2TwoStageHQPipeline):
             self._ltx2_residency.should_use_premerged
         )
         if mode == "resident":
-            with patch(_RANK_PATCH, return_value=0):
-                self.set_lora(
-                    lora_nickname="ltx2_stage2_distilled",
-                    lora_path=self._distilled_lora_path,
-                    target="transformer_2",
-                    strength=self.STAGE_2_DISTILLED_LORA_STRENGTH,
-                    merge_weights=True,
-                )
+            self.set_lora(
+                lora_nickname="ltx2_stage2_distilled",
+                lora_path=self._distilled_lora_path,
+                target="transformer_2",
+                strength=self.STAGE_2_DISTILLED_LORA_STRENGTH,
+                merge_weights=True,
+            )
             self._ltx2_residency._active_phase = "stage1"
             self._ltx2_residency._sync_refinement_stage_transformer("stage1")
         else:
-            with patch(_RANK_PATCH, return_value=0):
-                self._maybe_merge_stage1_distilled_into_base(self.server_args)
+            self._maybe_merge_stage1_distilled_into_base(self.server_args)
 
     @staticmethod
     def _should_merge_stage2_distilled_lora(server_args) -> bool:
@@ -203,6 +217,41 @@ class TestLTX2PremergedStage2(unittest.TestCase):
             ).should_use_premerged
         )
 
+    def _run_phase_step(
+        self,
+        stage: LTX2DenoisingStage,
+        pipeline: _HarnessLTX2HQPipeline,
+        model: _TinyDiT,
+        phase: str,
+        req: Req,
+        *,
+        is_warmup: bool,
+    ) -> torch.Tensor:
+        ctx = LTX2DenoisingContext(
+            latents=self.x,
+            timesteps=torch.tensor([1.0]),
+            scheduler=_DummyScheduler(),
+            extra_step_kwargs={},
+            target_dtype=torch.float32,
+            autocast_enabled=False,
+            num_inference_steps=1,
+            num_warmup_steps=0,
+            image_kwargs={},
+            pos_cond_kwargs={},
+            neg_cond_kwargs={},
+            boundary_timestep=None,
+            z=None,
+            reserved_frames_mask=None,
+            seq_len=None,
+            guidance=None,
+            audio_scheduler=_DummyScheduler(),
+            stage=phase,
+            is_warmup=is_warmup,
+        )
+        step = SimpleNamespace(current_model=model)
+        stage._before_denoising_loop(ctx, req, pipeline.server_args)
+        return stage._ltx2_call_current_model(ctx, step, {"x": self.x})
+
     def test_resident_hq_stage2_override_updates_transformer_2_and_recovers(self):
         """Resident HQ stage-2 overrides must update transformer_2 weights and restore default strength on the next request."""
         pipeline = _HarnessLTX2HQPipeline(
@@ -215,36 +264,35 @@ class TestLTX2PremergedStage2(unittest.TestCase):
         stage2_zero_req = _hq_batch(stage1=0.25, stage2=0.0)
         stage1_zero_req = _hq_batch(stage1=0.0, stage2=0.5)
 
-        with patch(_RANK_PATCH, return_value=0):
-            # Default request merges 0.25 on transformer and keeps 0.5 on transformer_2.
-            pipeline.switch_lora_phase("stage1", default_req)
-            torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.25))
-            pipeline.switch_lora_phase("stage2", default_req)
-            self.assertIs(pipeline.refinement_stage.transformer, pipeline.dit_2)
-            torch.testing.assert_close(
-                pipeline.refinement_stage.transformer(self.x), self._expected(0.5)
-            )
+        # Default request merges 0.25 on transformer and keeps 0.5 on transformer_2.
+        pipeline.switch_lora_phase("stage1", default_req)
+        torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.25))
+        pipeline.switch_lora_phase("stage2", default_req)
+        self.assertIs(pipeline.refinement_stage.transformer, pipeline.dit_2)
+        torch.testing.assert_close(
+            pipeline.refinement_stage.transformer(self.x), self._expected(0.5)
+        )
 
-            # Overriding stage 2 to 0.0 must deactivate transformer_2 without touching transformer.
-            pipeline.switch_lora_phase("stage1", stage2_zero_req)
-            pipeline.switch_lora_phase("stage2", stage2_zero_req)
-            self.assertIs(pipeline.refinement_stage.transformer, pipeline.dit_2)
-            torch.testing.assert_close(
-                pipeline.refinement_stage.transformer(self.x), self._expected(0.0)
-            )
-            torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.25))
+        # Overriding stage 2 to 0.0 must deactivate transformer_2 without touching transformer.
+        pipeline.switch_lora_phase("stage1", stage2_zero_req)
+        pipeline.switch_lora_phase("stage2", stage2_zero_req)
+        self.assertIs(pipeline.refinement_stage.transformer, pipeline.dit_2)
+        torch.testing.assert_close(
+            pipeline.refinement_stage.transformer(self.x), self._expected(0.0)
+        )
+        torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.25))
 
-            # Next default request must re-merge 0.5 onto transformer_2.
-            pipeline.switch_lora_phase("stage1", default_req)
-            pipeline.switch_lora_phase("stage2", default_req)
-            torch.testing.assert_close(
-                pipeline.refinement_stage.transformer(self.x), self._expected(0.5)
-            )
+        # Next default request must re-merge 0.5 onto transformer_2.
+        pipeline.switch_lora_phase("stage1", default_req)
+        pipeline.switch_lora_phase("stage2", default_req)
+        torch.testing.assert_close(
+            pipeline.refinement_stage.transformer(self.x), self._expected(0.5)
+        )
 
-            # Overriding stage 1 to 0.0 must deactivate transformer instead of short-circuiting.
-            pipeline.switch_lora_phase("stage1", stage1_zero_req)
-            torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.0))
-            torch.testing.assert_close(pipeline.dit_2(self.x), self._expected(0.5))
+        # Overriding stage 1 to 0.0 must deactivate transformer instead of short-circuiting.
+        pipeline.switch_lora_phase("stage1", stage1_zero_req)
+        torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.0))
+        torch.testing.assert_close(pipeline.dit_2(self.x), self._expected(0.5))
 
     def test_resident_hq_restores_adapter_after_external_unmerge(self):
         """External unmerge_lora_weights must not leave resident phase switching returning stale noop."""
@@ -256,23 +304,22 @@ class TestLTX2PremergedStage2(unittest.TestCase):
         )
         default_req = _hq_batch(stage1=0.25, stage2=0.5)
 
-        with patch(_RANK_PATCH, return_value=0):
-            pipeline.switch_lora_phase("stage1", default_req)
-            torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.25))
+        pipeline.switch_lora_phase("stage1", default_req)
+        torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.25))
 
-            pipeline.unmerge_lora_weights(target="transformer")
-            torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.0))
+        pipeline.unmerge_lora_weights(target="transformer")
+        torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.0))
 
-            # The next default stage-1 request must restore the 0.25 distilled adapter.
-            pipeline.switch_lora_phase("stage1", default_req)
-            torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.25))
+        # The next default stage-1 request must restore the 0.25 distilled adapter.
+        pipeline.switch_lora_phase("stage1", default_req)
+        torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.25))
 
-            pipeline.switch_lora_phase("stage2", default_req)
-            pipeline.unmerge_lora_weights(target="transformer_2")
-            torch.testing.assert_close(pipeline.dit_2(self.x), self._expected(0.0))
+        pipeline.switch_lora_phase("stage2", default_req)
+        pipeline.unmerge_lora_weights(target="transformer_2")
+        torch.testing.assert_close(pipeline.dit_2(self.x), self._expected(0.0))
 
-            pipeline.switch_lora_phase("stage2", default_req)
-            torch.testing.assert_close(pipeline.dit_2(self.x), self._expected(0.5))
+        pipeline.switch_lora_phase("stage2", default_req)
+        torch.testing.assert_close(pipeline.dit_2(self.x), self._expected(0.5))
 
     def test_original_hq_stage1_override_bypasses_bcg_and_preserves_base_fast_path(
         self,
@@ -297,58 +344,188 @@ class TestLTX2PremergedStage2(unittest.TestCase):
 
         default_req = _hq_batch(stage1=0.25, stage2=0.5)
         override_req = _hq_batch(stage1=0.125, stage2=0.5)
-        step = SimpleNamespace(current_model=pipeline.dit_1)
 
-        def run_stage1(req: Req, *, is_warmup: bool) -> torch.Tensor:
-            ctx = LTX2DenoisingContext(
-                latents=self.x,
-                timesteps=torch.tensor([1.0]),
-                scheduler=_DummyScheduler(),
-                extra_step_kwargs={},
-                target_dtype=torch.float32,
-                autocast_enabled=False,
-                num_inference_steps=1,
-                num_warmup_steps=0,
-                image_kwargs={},
-                pos_cond_kwargs={},
-                neg_cond_kwargs={},
-                boundary_timestep=None,
-                z=None,
-                reserved_frames_mask=None,
-                seq_len=None,
-                guidance=None,
-                audio_scheduler=_DummyScheduler(),
-                stage="stage1",
-                is_warmup=is_warmup,
+        # Warmup captures the default 0.25 base-only branch.
+        warmup_out = self._run_phase_step(
+            stage, pipeline, pipeline.dit_1, "stage1", default_req, is_warmup=True
+        )
+        torch.testing.assert_close(warmup_out, self._expected(0.25))
+        self.assertEqual(runner.replays, 1)
+
+        # A 0.125 override activates dynamic delta -0.125, bypassing replay and logging once.
+        with self.assertLogs(ltx2_denoising_logger, level="INFO") as logs:
+            override_out = self._run_phase_step(
+                stage, pipeline, pipeline.dit_1, "stage1", override_req, is_warmup=False
             )
-            stage._before_denoising_loop(ctx, req, pipeline.server_args)
-            return stage._ltx2_call_current_model(ctx, step, {"x": self.x})
-
-        with patch(_RANK_PATCH, return_value=0):
-            # Warmup captures the default 0.25 base-only branch.
-            warmup_out = run_stage1(default_req, is_warmup=True)
-            torch.testing.assert_close(warmup_out, self._expected(0.25))
-            self.assertEqual(runner.replays, 1)
-
-            # A 0.125 override must bypass the captured 0.25 graph and run eagerly with delta -0.125,
-            # while leaving the premerged base weights intact.
-            override_out = run_stage1(override_req, is_warmup=False)
-            torch.testing.assert_close(override_out, self._expected(0.125))
-            self.assertEqual(runner.replays, 1)
-            self.assertTrue(pipeline._stage1_distilled_in_base)
-            torch.testing.assert_close(
-                pipeline.dit_1.linear.weight, committed_base, rtol=0, atol=0
+            override_out_repeat = self._run_phase_step(
+                stage, pipeline, pipeline.dit_1, "stage1", override_req, is_warmup=False
             )
+        torch.testing.assert_close(override_out, self._expected(0.125))
+        torch.testing.assert_close(override_out_repeat, self._expected(0.125))
+        self.assertEqual(runner.replays, 1)
+        bypass_logs = [m for m in logs.output if "Bypassing breakable CUDA graph" in m]
+        self.assertEqual(len(bypass_logs), 1)
+        self.assertIn("dynamic (unmerged) LoRA is active", bypass_logs[0])
+        self.assertTrue(pipeline._stage1_distilled_in_base)
+        torch.testing.assert_close(
+            pipeline.dit_1.linear.weight, committed_base, rtol=0, atol=0
+        )
 
-            # Stage 2 still runs dynamic +0.25 delta on the same committed base.
-            pipeline.switch_lora_phase("stage2", override_req)
-            torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.5))
+        # Stage 2 still runs dynamic +0.25 delta on the same committed base.
+        pipeline.switch_lora_phase("stage2", override_req)
+        torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.5))
 
-            # The next default request returns to the premerged base and reuses the captured graph.
-            restored_out = run_stage1(default_req, is_warmup=False)
-            self.assertEqual(runner.replays, 2)
-            torch.testing.assert_close(restored_out, self._expected(0.25))
-            torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.25))
+        # The next default request returns to the premerged base and reuses the captured graph.
+        restored_out = self._run_phase_step(
+            stage, pipeline, pipeline.dit_1, "stage1", default_req, is_warmup=False
+        )
+        self.assertEqual(runner.replays, 2)
+        torch.testing.assert_close(restored_out, self._expected(0.25))
+        torch.testing.assert_close(pipeline.dit_1(self.x), self._expected(0.25))
+
+    def test_resident_hq_inplace_merged_override_preserves_bcg_replay(self):
+        """Resident HQ merged in-place overrides keep BCG replay; output offsets or storage rebinds bypass it."""
+        pipeline = _HarnessLTX2HQPipeline(
+            mode="resident",
+            base_weight=self.base_weight,
+            lora_a=self.lora_a,
+            lora_b=self.lora_b,
+        )
+        stage1 = LTX2DenoisingStage(
+            transformer=pipeline.dit_1,
+            scheduler=_DummyScheduler(),
+            pipeline=pipeline,
+        )
+        stage2 = LTX2DenoisingStage(
+            transformer=pipeline.dit_2,
+            scheduler=_DummyScheduler(),
+            pipeline=pipeline,
+        )
+        runner1 = _CapturedGraphRunner(pipeline.dit_1)
+        runner2 = _CapturedGraphRunner(pipeline.dit_2)
+        stage1._maybe_get_bcg_runner = lambda _model: runner1
+        stage2._maybe_get_bcg_runner = lambda _model: runner2
+
+        default_req = _hq_batch(stage1=0.25, stage2=0.5)
+        override_req = _hq_batch(stage1=0.125, stage2=0.25)
+        zero_req = _hq_batch(stage1=0.0, stage2=0.0)
+        stage1_ptr = pipeline.dit_1.linear.weight.data_ptr()
+        stage2_ptr = pipeline.dit_2.linear.weight.data_ptr()
+
+        # Warmup captures base-only dense graphs on both resident DiTs.
+        torch.testing.assert_close(
+            self._run_phase_step(
+                stage1, pipeline, pipeline.dit_1, "stage1", default_req, is_warmup=True
+            ),
+            self._expected(0.25),
+        )
+        torch.testing.assert_close(
+            self._run_phase_step(
+                stage2, pipeline, pipeline.dit_2, "stage2", default_req, is_warmup=True
+            ),
+            self._expected(0.5),
+        )
+        self.assertEqual(runner1.replays, 1)
+        self.assertEqual(runner2.replays, 1)
+
+        # In-place merged and deactivated overrides update the same buffers and keep replay.
+        torch.testing.assert_close(
+            self._run_phase_step(
+                stage1,
+                pipeline,
+                pipeline.dit_1,
+                "stage1",
+                override_req,
+                is_warmup=False,
+            ),
+            self._expected(0.125),
+        )
+        self.assertEqual(runner1.replays, 2)
+        self.assertEqual(pipeline.dit_1.linear.weight.data_ptr(), stage1_ptr)
+
+        torch.testing.assert_close(
+            self._run_phase_step(
+                stage1, pipeline, pipeline.dit_1, "stage1", zero_req, is_warmup=False
+            ),
+            self._expected(0.0),
+        )
+        self.assertEqual(runner1.replays, 3)
+        self.assertEqual(pipeline.dit_1.linear.weight.data_ptr(), stage1_ptr)
+
+        torch.testing.assert_close(
+            self._run_phase_step(
+                stage2,
+                pipeline,
+                pipeline.dit_2,
+                "stage2",
+                override_req,
+                is_warmup=False,
+            ),
+            self._expected(0.25),
+        )
+        self.assertEqual(runner2.replays, 2)
+        self.assertEqual(pipeline.dit_2.linear.weight.data_ptr(), stage2_ptr)
+
+        # An adapter with output offsets changes the forward branch and must bypass replay.
+        offset = torch.tensor([0.5, -1.0])
+        pipeline.lora_adapters["ltx2_stage1_distilled"]["linear.lora_output_offset"] = (
+            offset
+        )
+        with self.assertLogs(ltx2_denoising_logger, level="INFO") as logs:
+            offset_out = self._run_phase_step(
+                stage1,
+                pipeline,
+                pipeline.dit_1,
+                "stage1",
+                override_req,
+                is_warmup=False,
+            )
+            offset_out_repeat = self._run_phase_step(
+                stage1,
+                pipeline,
+                pipeline.dit_1,
+                "stage1",
+                override_req,
+                is_warmup=False,
+            )
+        torch.testing.assert_close(offset_out, self._expected(0.125) + 0.125 * offset)
+        torch.testing.assert_close(
+            offset_out_repeat, self._expected(0.125) + 0.125 * offset
+        )
+        self.assertEqual(runner1.replays, 3)
+        offset_logs = [m for m in logs.output if "LoRA output offsets are active" in m]
+        self.assertEqual(len(offset_logs), 1)
+
+        # Dropping the offset restores merged in-place replay; rebinding weight storage bypasses it.
+        del pipeline.lora_adapters["ltx2_stage1_distilled"]["linear.lora_output_offset"]
+        torch.testing.assert_close(
+            self._run_phase_step(
+                stage1, pipeline, pipeline.dit_1, "stage1", default_req, is_warmup=False
+            ),
+            self._expected(0.25),
+        )
+        self.assertEqual(runner1.replays, 4)
+
+        pipeline.dit_1.linear.base_layer.weight.data = (
+            pipeline.dit_1.linear.base_layer.weight.data.clone()
+        )
+        with self.assertLogs(ltx2_denoising_logger, level="INFO") as rebind_logs:
+            rebound_out = self._run_phase_step(
+                stage1,
+                pipeline,
+                pipeline.dit_1,
+                "stage1",
+                override_req,
+                is_warmup=False,
+            )
+        torch.testing.assert_close(rebound_out, self._expected(0.125))
+        self.assertEqual(runner1.replays, 4)
+        self.assertTrue(
+            any(
+                "LoRA weight storage changed after graph capture" in m
+                for m in rebind_logs.output
+            )
+        )
 
 
 if __name__ == "__main__":
