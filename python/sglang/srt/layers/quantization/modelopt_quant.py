@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from collections.abc import Callable
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -30,7 +31,11 @@ from sglang.srt.layers.moe.utils import (
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.layers.offloader import NoopOffloader, get_offloader
-from sglang.srt.layers.parameter import ModelWeightParameter, PerTensorScaleParameter
+from sglang.srt.layers.parameter import (
+    ModelWeightParameter,
+    PerTensorScaleParameter,
+    RowvLLMParameter,
+)
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     LinearMethodBase,
@@ -53,12 +58,14 @@ from sglang.srt.layers.quantization.fp8_utils import (
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.layers.quantization.marlin_utils_fp4 import (
     apply_fp4_marlin_linear,
+    check_gated_w13_scale_collapse_for_marlin,
     prepare_moe_nvfp4_layer_for_marlin,
     prepare_nvfp4_layer_for_marlin,
 )
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     prepare_fp8_layer_for_marlin,
 )
+from sglang.srt.layers.quantization.row_fp8_weights import is_row_fp8_checkpoint
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.quantization.utils import (
     convert_to_channelwise,
@@ -81,7 +88,7 @@ if TYPE_CHECKING:
         CombineInput,
         StandardDispatchOutput,
     )
-    from sglang.srt.models.utils import WeightsMapper
+    from sglang.srt.model_loader.auto_loader import WeightsMapper
 
 
 def _make_per_tensor_scale_parameter(
@@ -300,6 +307,47 @@ def _compile_exclusion_pattern(pattern: str) -> re.Pattern[str]:
     return re.compile(pattern.replace(".", r"\.").replace("*", r".*"))
 
 
+def _excludes_shared_expert_body(exclude_modules: List[str]) -> bool:
+    # A BF16 shared-expert body cannot share the packed FusedMoE buffers; the
+    # shared_expert_gate (kept BF16 by e.g. Qwen3-Next NVFP4) is a separate linear.
+    return any(
+        "shared_expert" in name and "shared_expert_gate" not in name
+        for name in exclude_modules
+    )
+
+
+def _routed_expert_quant_algos(quantized_layers: Dict[str, Any]) -> set[str]:
+    return {
+        str(info["quant_algo"]).upper()
+        for name, info in quantized_layers.items()
+        if ".experts" in name
+        and "shared_expert" not in name
+        and isinstance(info, dict)
+        and info.get("quant_algo")
+    }
+
+
+_BARE_LAYER_EXPERTS = re.compile(r"(?:^|\.)layers\.\d+\.experts\b")
+
+
+def _has_bare_layer_expert_names(quantized_layers: Dict[str, Any]) -> bool:
+    # Mistral Large 4's checkpoint names (layers.N.experts, no .mlp. module);
+    # the per-layer walk in can_fuse_shared_expert cannot parse them.
+    return not any(".mlp." in name for name in quantized_layers) and any(
+        _BARE_LAYER_EXPERTS.search(name) for name in quantized_layers
+    )
+
+
+def _shared_expert_algos_match_routed(quantized_layers: Dict[str, Any]) -> bool:
+    shared_algos = {
+        str(info["quant_algo"]).upper()
+        for name, info in quantized_layers.items()
+        if "shared_expert" in name and "shared_expert_gate" not in name
+    }
+    routed_algos = _routed_expert_quant_algos(quantized_layers)
+    return not (shared_algos and routed_algos and shared_algos != routed_algos)
+
+
 class ModelOptQuantConfig(QuantizationConfig):
     def __init__(
         self,
@@ -308,7 +356,14 @@ class ModelOptQuantConfig(QuantizationConfig):
         packed_modules_mapping: Optional[Dict[str, List[str]]],
     ):
         super().__init__()
-        self.packed_modules_mapping = packed_modules_mapping
+        # Default only when absent: a model may pass an empty dict it fills with
+        # fused shard names during construction (e.g. Dots3's
+        # `packed_modules_mapping = {}` plus `fused_qkv_a_g_proj_with_mqa`), and
+        # `or {}` would swap that reference for a fresh dict the model never
+        # populates.
+        self.packed_modules_mapping = (
+            {} if packed_modules_mapping is None else packed_modules_mapping
+        )
         self.exclude_modules = exclude_modules or []
         self.kv_cache_quant_algo = kv_cache_quant_algo
         self.use_per_token_activation = False
@@ -538,6 +593,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         self.quant_config = quant_config
         self.cutlass_fp8_supported = cutlass_fp8_supported()
         self.enable_flashinfer_bmm = flashinfer_per_tensor_fp8_supported()
+        self.should_use_torch_scaled_mm: Callable[[], bool] | None = None
         self.use_marlin = False
         if is_cuda():
             self.use_marlin = (
@@ -659,7 +715,12 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
                 input_scale=layer.input_scale,
                 bias=bias,
             )
-        if self.use_sm120_fp8:
+        use_torch_scaled_mm = (
+            self.should_use_torch_scaled_mm is not None
+            and layer.use_flashinfer_bmm
+            and self.should_use_torch_scaled_mm()
+        )
+        if self.use_sm120_fp8 and not use_torch_scaled_mm:
             from sglang.kernels.ops.gemm import try_sm120_fp8_linear
 
             output = try_sm120_fp8_linear(
@@ -679,6 +740,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
                 input_scale=layer.input_scale,
                 bias=bias,
                 pre_quant_output_dtype=layer.orig_dtype,
+                use_torch_scaled_mm=use_torch_scaled_mm,
             )
         return apply_fp8_linear(
             input=x,
@@ -853,6 +915,21 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
         return ModelOptFp4Config.get_min_capability()
 
     @classmethod
+    def has_nvfp4_routed_experts(
+        cls, quant_cfg: Dict[str, Any], quantization: Optional[str]
+    ) -> bool:
+        """Whether a modelopt_mixed quantization config quantizes every routed expert to NVFP4."""
+        if quantization != "modelopt_mixed":
+            return False
+        quantized_layers = quant_cfg.get("quantized_layers")
+        if quantized_layers is None:
+            # hf_quant_config.json nests the layer table under "quantization".
+            quantized_layers = (quant_cfg.get("quantization") or {}).get(
+                "quantized_layers"
+            )
+        return _routed_expert_quant_algos(quantized_layers or {}) == {"NVFP4"}
+
+    @classmethod
     def from_config(cls, config: Dict[str, Any]) -> ModelOptMixedPrecisionConfig:
         kv_cache_quant_algo = None
         exclude_modules = None
@@ -896,6 +973,18 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             raise ValueError(
                 "MIXED_PRECISION quantization requires a non-empty quantized_layers map."
             )
+
+        for name, recipe in quantized_layers.items():
+            quant_algo_for_layer = recipe.get("quant_algo", "").upper()
+            if quant_algo_for_layer in ("Q8_0", "IQ2_XXS"):
+                from sglang.srt.layers.quantization.modelopt_ggml import (
+                    validate_ggml_recipe,
+                )
+
+                try:
+                    validate_ggml_recipe(quant_algo_for_layer, recipe)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid GGML recipe for {name}: {exc}") from exc
 
         group_size = None
         for layer_info in quantized_layers.values():
@@ -1051,6 +1140,12 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
     def can_fuse_shared_expert(self) -> bool:
         # Fusion puts shared and routed experts in the same packed buffers.
         # MIXED_PRECISION can leave shared experts in BF16 beside NVFP4 experts.
+        if _has_bare_layer_expert_names(self.quantized_layers):
+            # The fusion gate runs before the model renames these checkpoint modules.
+            return not _excludes_shared_expert_body(
+                self.exclude_modules
+            ) and _shared_expert_algos_match_routed(self.quantized_layers)
+
         def algo(prefix: str, *, linear: bool = False) -> Optional[str]:
             if self.is_layer_excluded(prefix) or (
                 linear
@@ -1126,6 +1221,12 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 return ModelOptFp4LinearMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":
                 return ModelOptNvFp4A16LinearMethod(self.nvfp4a16_config)
+            if quant_algo in ("Q8_0", "IQ2_XXS"):
+                from sglang.srt.layers.quantization.modelopt_ggml import (
+                    ModelOptGGMLLinearMethod,
+                )
+
+                return ModelOptGGMLLinearMethod(quant_algo)
             return UnquantizedLinearMethod()
 
         # Must stay after the ParallelLMHead branch: ParallelLMHead subclasses
@@ -1137,6 +1238,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 return None
             if quant_algo == "NVFP4":
                 return ModelOptNvFp4EmbeddingMethod(self.nvfp4_config)
+            if quant_algo == "W4A16_NVFP4":
+                return ModelOptNvFp4EmbeddingMethod(self.nvfp4a16_config)
             return None
 
         if self.kv_cache_quant_algo and isinstance(layer, RadixAttention):
@@ -1159,6 +1262,24 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 return ModelOptNvFp4FusedMoEMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":
                 return ModelOptNvFp4FusedMoEMethod(self.nvfp4a16_config)
+            if quant_algo == "Q8_0":
+                raise ValueError("ModelOpt Q8_0 experts are not supported")
+            if quant_algo == "IQ2_XXS":
+                from sglang.srt.layers.quantization.modelopt_ggml import (
+                    ModelOptGGMLMoEMethod,
+                )
+
+                expert_algos = {
+                    info["quant_algo"].upper()
+                    for candidate in self._quantized_layer_prefix_candidates(prefix)
+                    for name, info in self.quantized_layers.items()
+                    if name == candidate or name.startswith(candidate + ".")
+                }
+                if expert_algos != {quant_algo}:
+                    raise ValueError(
+                        f"Mixed GGML expert formats in {prefix}: {expert_algos}"
+                    )
+                return ModelOptGGMLMoEMethod(quant_algo)
             return None
 
         return None
@@ -1352,10 +1473,17 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
         if self._moe_runner_backend.is_flashinfer_trtllm():
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 align_fp8_moe_weights_for_flashinfer_trtllm,
+                reserve_trtllm_moe_workspace,
             )
 
             # ModelOpt FP8 stores weights in [Up, Gate] order, so we need to swap
             align_fp8_moe_weights_for_flashinfer_trtllm(layer, swap_w13_halves=True)
+            reserve_trtllm_moe_workspace(
+                layer=layer,
+                hidden_size=layer.w2_weight.shape[1],
+                intermediate_size=layer.w2_weight.shape[2],
+                quant_mode="fp8_per_tensor",
+            )
         elif self._moe_runner_backend.is_flashinfer_cutlass():
             assert (
                 hasattr(layer, "w13_input_scale") and layer.w13_input_scale is not None
@@ -1563,6 +1691,8 @@ class ModelOptFp4Config(ModelOptQuantConfig):
     - BF16/FP16/FP8 MoE + per-token FP32 activation scales: use `nvfp4_online`.
     """
 
+    needs_hf_config_for_sidecar = True
+
     def __init__(
         self,
         is_checkpoint_nvfp4_serialized: bool = False,
@@ -1572,6 +1702,7 @@ class ModelOptFp4Config(ModelOptQuantConfig):
         packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
         use_per_token_activation: Optional[bool] = None,
         is_awq: bool = False,
+        excluded_linear_fp8_config: Optional[Fp8Config] = None,
     ) -> None:
         super().__init__(kv_cache_quant_algo, exclude_modules, packed_modules_mapping)
         self.is_checkpoint_nvfp4_serialized = is_checkpoint_nvfp4_serialized
@@ -1579,6 +1710,7 @@ class ModelOptFp4Config(ModelOptQuantConfig):
             logger.info("Detected nvfp4 checkpoint.")
         self.is_awq = is_awq
         self.group_size = group_size
+        self.excluded_linear_fp8_config = excluded_linear_fp8_config
         if not is_checkpoint_nvfp4_serialized:
             if use_per_token_activation:
                 raise ValueError(
@@ -1763,6 +1895,12 @@ class ModelOptFp4Config(ModelOptQuantConfig):
                 "NVFP4 quantization requires group_size and exclude_modules "
                 "specified in the quantization config"
             )
+        excluded_linear_fp8_config = (
+            Fp8Config(is_checkpoint_fp8_serialized=False, activation_scheme="dynamic")
+            if is_checkpoint_nvfp4_serialized
+            and is_row_fp8_checkpoint(config.get("hf_config"))
+            else None
+        )
         quant_config = cls(
             is_checkpoint_nvfp4_serialized,
             kv_cache_quant_algo,
@@ -1771,6 +1909,7 @@ class ModelOptFp4Config(ModelOptQuantConfig):
             config.get("packed_modules_mapping"),
             is_awq="AWQ" in quant_method,
             use_per_token_activation=(False if quant_method == "W4A16_NVFP4" else None),
+            excluded_linear_fp8_config=excluded_linear_fp8_config,
         )
         quant_config.is_w4a16 = quant_method == "W4A16_NVFP4"
         return quant_config
@@ -1789,6 +1928,24 @@ class ModelOptFp4Config(ModelOptQuantConfig):
                     return None
                 return ModelOptNvFp4FusedMoEMethod(self)
             return None
+
+        # Hybrid NVFP4-MLP + per-row FP8 attention/GDN checkpoints store
+        # excluded decoder projections as per-row FP8 and run them via native
+        # dynamic per-channel FP8 while keeping lm_head and vision BF16.
+        if (
+            self.excluded_linear_fp8_config is not None
+            and isinstance(layer, LinearBase)
+            and (
+                is_layer_skipped(
+                    prefix,
+                    self.exclude_modules,
+                    self.packed_modules_mapping or {},
+                )
+                or self.is_layer_excluded(prefix)
+            )
+            and (".self_attn." in prefix or ".linear_attn." in prefix)
+        ):
+            return Fp8LinearMethod(self.excluded_linear_fp8_config)
 
         return self._get_quant_method(
             layer,
@@ -1835,6 +1992,31 @@ class HybridFp8NvFp4Config(Fp8Config):
                     return super().get_quant_method(layer, prefix)
 
                 from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+
+                # TRT-LLM's MXFP4 MoE ships SM100 cubins only. Ask this worker's
+                # GPU; the platform flags describe device 0.
+                capability = _worker_device_capability() if is_cuda() else (0, 0)
+                if capability[0] in (9, 12):
+                    from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
+                        Mxfp4FlashinferCutlassMoEMethod,
+                    )
+                    from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
+                        Mxfp4MarlinMoEMethod,
+                    )
+
+                    # CUTLASS needs 128-aligned widths (e.g. not 576 at TP4 without
+                    # EP); Marlin pads its tiles. FusedMoE pads TRT-LLM-configured
+                    # widths to 128 before create_weights.
+                    width = layer.intermediate_size_per_partition
+                    if layer.use_flashinfer_trtllm_moe:
+                        width = round_up(width, 128)
+                    if width % 128 != 0:
+                        return Mxfp4MarlinMoEMethod(Fp8MoEMethod(self), prefix=prefix)
+
+                    return Mxfp4FlashinferCutlassMoEMethod(
+                        Fp8MoEMethod(self), prefix=prefix
+                    )
+
                 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
                     Mxfp4FlashinferTrtllmMoEMethod,
                 )
@@ -1935,10 +2117,9 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
         # offline. Length == input_size_per_partition; shards along the input dim
         # (input_dim=0) so it splits correctly on row-parallel linears.
         if self.quant_config.is_awq:
-            pre_quant_scale = ModelWeightParameter(
+            pre_quant_scale = RowvLLMParameter(
                 data=torch.ones(input_size_per_partition, dtype=params_dtype),
                 input_dim=0,
-                output_dim=0,
                 weight_loader=weight_loader,
             )
             layer.register_parameter("pre_quant_scale", pre_quant_scale)
@@ -2160,6 +2341,8 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if get_fp4_gemm_runner_backend().is_marlin():
+            if self.quant_config.is_awq:
+                x = x * layer.pre_quant_scale
             return apply_fp4_marlin_linear(
                 input=x,
                 weight=layer.weight,
@@ -2439,6 +2622,53 @@ def _compute_gemm1_alphas(
     return g1_alphas, g1_alphas_up
 
 
+_w13_scale_fold_warned = False
+
+
+def _share_w13_scale(
+    layer: torch.nn.Module,
+    gate_scale: torch.Tensor,
+    up_scale: torch.Tensor,
+    *,
+    up_first: bool,
+) -> torch.Tensor:
+    """Fold w13's halves onto one per-expert scale, the larger of
+    ``gate_scale`` and ``up_scale``, and return it.
+
+    The smaller half's E4M3 block scales absorb the ratio, which is below 1,
+    so none overflows; each takes one more E4M3 rounding, keeps fewer bits
+    below E4M3's normal range, and rounds to zero below its smallest subnormal.
+    An expert whose two scales are equal, zero included, keeps its block
+    scales. ``up_first``: w3's block-scale rows come first.
+    """
+    global _w13_scale_fold_warned
+    shared = torch.maximum(gate_scale, up_scale)
+    untied = gate_scale != up_scale
+    layer._w13_scales_folded = bool(untied.any())
+    if not layer._w13_scales_folded:
+        return shared
+    experts = untied.nonzero().squeeze(1)
+    # Index of the smaller half in each untied expert's block-scale rows.
+    small = ((up_scale[experts] < gate_scale[experts]) ^ up_first).long()
+    ratios = torch.minimum(gate_scale, up_scale)[experts] / shared[experts]
+    if not _w13_scale_fold_warned:
+        _w13_scale_fold_warned = True
+        smallest = (torch.minimum(gate_scale, up_scale) / shared)[untied].min()
+        logger.warning(
+            "w1 and w3 scales differ in %d of this rank's %d experts (the smaller "
+            "down to %.3g of the larger); they are folded onto one GEMM1 scale, "
+            "so the smaller half's E4M3 block scales absorb the ratio.",
+            int(untied.sum()),
+            untied.numel(),
+            smallest.item(),
+        )
+    # Only the smaller halves change, so only they are copied.
+    block_scales = layer.w13_weight_scale.data.unflatten(1, (2, -1))
+    folded = block_scales[experts, small].float() * ratios[:, None, None]
+    block_scales[experts, small] = folded.to(block_scales.dtype)
+    return shared
+
+
 def _worker_device_capability() -> Tuple[int, int]:
     # The GPU this worker runs on, which is not device 0 under --base-gpu-id.
     return get_device_capability(torch.cuda.current_device())
@@ -2452,6 +2682,9 @@ def _worker_is_blackwell(capability: Tuple[int, int]) -> bool:
 def _keeps_w4a16_activations(backend: MoeRunnerBackend) -> bool:
     """Whether ``backend`` keeps W4A16 NVFP4 MoE layers' 16-bit activations."""
     if backend.is_marlin() or backend.is_lora_marlin():
+        return True
+    if backend == MoeRunnerBackend.LORA_CUTEDSL:
+        # Its W4A16 provider takes these layers (lora/moe/families.py).
         return True
     if not envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get():
         return False
@@ -2475,25 +2708,6 @@ def _check_implicit_cutlass_gated_rows(intermediate_size_per_partition: int) -> 
             "FlashInfer CUTLASS is a pending fix; until it lands, choose a tensor "
             "parallel size, or an expert parallel size equal to it, that gives a "
             "per-rank intermediate size that is a multiple of 64."
-        )
-
-
-def _check_implicit_cutlass_global_scales(w13_weight_scale_2: torch.Tensor) -> None:
-    # The CUTLASS runner reads one alpha per expert for both halves of w13.
-    if w13_weight_scale_2.dim() != 2 or w13_weight_scale_2.shape[1] != 2:
-        return
-    num_differ = int(
-        (w13_weight_scale_2[:, 0] != w13_weight_scale_2[:, 1]).sum().item()
-    )
-    if num_differ:
-        raise ValueError(
-            f"{num_differ} of {w13_weight_scale_2.shape[0]} local experts have "
-            "different w1 and w3 global weight scales, but NVFP4 MoE layers run on "
-            "flashinfer_cutlass here without flashinfer_cutlass being passed for "
-            "this model, and it applies one global weight scale per expert to both "
-            "halves. Passing --moe-runner-backend flashinfer_cutlass "
-            "(--speculative-moe-runner-backend flashinfer_cutlass for a draft "
-            "model) skips this check, but w3 is then scaled by w1's global scale."
         )
 
 
@@ -2837,6 +3051,18 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         )
         w2_input_scale._sglang_require_global_experts = True
         layer.register_parameter("w2_input_scale", w2_input_scale)
+        # Set when weight prep rescaled w13's E4M3 block scales in place.
+        layer._w13_scales_folded = False
+
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        # The fold's E4M3 rounding has no inverse, so its blocks stay folded.
+        if getattr(layer, "_w13_scales_folded", False):
+            logger.warning_once(
+                "w1 and w3 global scales differ, so weight prep rescaled w13's "
+                "block scales in place and cannot restore them before a weight "
+                "update: experts the update does not rewrite are folded twice. "
+                "Update every expert tensor."
+            )
 
     def _build_mega_moe_weights(self, layer: torch.nn.Module) -> None:
         assert not self.use_flashinfer_trtllm_weight_layout, (
@@ -2900,13 +3126,21 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         layer._mega_moe_nvfp4 = True
         layer._mega_moe_weights_built = True
 
+    def _w3_rows_first(self, w13_interleaved: bool) -> bool:
+        """Whether w3's block-scale rows come first in w13 at weight prep: the
+        de-interleave's order, or where the loader put the w1 and w3 shards.
+
+        Read only where a fold runs: Muse Spark builds its FP4 experts without
+        create_moe_runner, so the method may have no runner config here.
+        """
+        if w13_interleaved:
+            return self.use_flashinfer_trtllm_weight_layout
+        return self.load_up_proj_weight_first
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Transform packed FP4 MoE weights and scales for the selected backend."""
-        if self._implicit_cutlass and layer.moe_runner_config.is_gated:
-            _check_implicit_cutlass_global_scales(layer.w13_weight_scale_2)
-        if getattr(layer, "inference_moe_w13_interleaved", False) and not getattr(
-            layer, "_w13_deinterleaved", False
-        ):
+        w13_interleaved = getattr(layer, "inference_moe_w13_interleaved", False)
+        if w13_interleaved and not getattr(layer, "_w13_deinterleaved", False):
             up_first = self.use_flashinfer_trtllm_weight_layout
             layer.w13_weight.data = deinterleave_w13(
                 layer.w13_weight.data, up_first=up_first
@@ -2926,26 +3160,38 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         if moe_runner_backend.is_lora_marlin():
             moe_runner_backend = MoeRunnerBackend.MARLIN
         elif moe_runner_backend.is_lora():
-            # lora_cutedsl reads the canonical weights and all scales as loaded.
+            if moe_runner_backend == MoeRunnerBackend.LORA_CUTEDSL:
+                from sglang.srt.lora.moe.quant_info import bind_swizzled_blockscales
+
+                bind_swizzled_blockscales(layer)
             return
         use_nvfp4_dispatch = _use_nvfp4_dispatch()
         if moe_runner_backend.is_marlin():
             # Marlin supports only a single shared w1/w3 weight scale, so collapse
-            # the gate/up columns to the gate scale here. Other backends keep the
-            # raw scale and split the halves later (see _compute_gemm1_alphas).
+            # the gate/up columns to the gate scale here (a shard Marlin pads
+            # refuses columns that are not exactly equal instead). FlashInfer
+            # CUTLASS and CuTe DSL fold the halves onto one scale below
+            # (_share_w13_scale); TRT-LLM keeps both (see _compute_gemm1_alphas)
+            # and folds them only under a GEMM1 clamp.
             if layer.moe_runner_config.is_gated:
                 if layer.w13_weight_scale_2.dim() == 1:
                     # Some checkpoints store a shared scale for w1/w3.
                     w13_weight_scale_2 = layer.w13_weight_scale_2
                 else:
-                    if layer.w13_weight_scale_2.shape[1] >= 2 and not torch.allclose(
-                        layer.w13_weight_scale_2[:, 0],
-                        layer.w13_weight_scale_2[:, 1],
-                    ):
-                        logger.warning_once(
-                            "w1_weight_scale_2 must match w3_weight_scale_2. "
-                            "Accuracy may be affected."
+                    if layer.w13_weight_scale_2.shape[1] >= 2:
+                        check_gated_w13_scale_collapse_for_marlin(
+                            intermediate_size=layer.w13_weight.shape[1] // 2,
+                            w1_global_scale=layer.w13_weight_scale_2[:, 0],
+                            w3_global_scale=layer.w13_weight_scale_2[:, 1],
                         )
+                        if not torch.allclose(
+                            layer.w13_weight_scale_2[:, 0],
+                            layer.w13_weight_scale_2[:, 1],
+                        ):
+                            logger.warning_once(
+                                "w1_weight_scale_2 must match w3_weight_scale_2. "
+                                "Accuracy may be affected."
+                            )
 
                     w13_weight_scale_2 = layer.w13_weight_scale_2[:, 0]
             else:
@@ -2957,6 +3203,27 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             )
             prepare_moe_nvfp4_layer_for_marlin(layer)
             return
+
+        w13_weight_scale_2 = layer.w13_weight_scale_2
+        if (
+            layer.moe_runner_config.is_gated
+            and (
+                self.enable_flashinfer_cutlass_moe or self.enable_flashinfer_cutedsl_moe
+            )
+            and w13_weight_scale_2.dim() == 2
+            and w13_weight_scale_2.shape[1] >= 2
+        ):
+            # These runners take one GEMM1 scale (g1_alphas) for w1 and w3.
+            # Fold before the CuTe DSL interleave, while the halves are contiguous.
+            # The checkpoint's two columns stay as loaded; the alphas carry the
+            # folded scale. A 1-D or single-column scale is already shared
+            # (_compute_gemm1_alphas).
+            w13_weight_scale_2 = _share_w13_scale(
+                layer,
+                w13_weight_scale_2[:, 0],
+                w13_weight_scale_2[:, 1],
+                up_first=self._w3_rows_first(w13_interleaved),
+            )
 
         # Calculate input scales based on strategy
         if self.enable_flashinfer_cutlass_moe or self.enable_flashinfer_trtllm_moe:
@@ -3013,9 +3280,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             w2_input_scale = torch.ones_like(w2_input_scale, dtype=torch.float32)
 
         # Create shared parameters. g1_alphas / g1_alphas_up are the gate (w1)
-        # and up (w3) GEMM1 scales (equal for shared-scale checkpoints).
+        # and up (w3) GEMM1 scales (equal for shared-scale checkpoints and
+        # after the CUTLASS / CuTe DSL fold above).
         g1_alphas, g1_alphas_up = _compute_gemm1_alphas(
-            layer.w13_weight_scale_2,
+            w13_weight_scale_2,
             w13_input_scale,
             layer.moe_runner_config.is_gated,
         )
@@ -3047,21 +3315,16 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             )
             if gemm1_clamp_limit is not None:
                 # The kernel clamps both raw halves with one limit, so move both onto
-                # the larger alpha by rescaling the smaller half's E4M3 block scales.
-                untied = layer.g1_alphas != layer.g1_alphas_up
-                if untied.any():
-                    shared_alphas = torch.maximum(layer.g1_alphas, layer.g1_alphas_up)
-                    # Block-scale rows are [up, gate] in the TRT-LLM weight layout.
-                    ratios = torch.stack([layer.g1_alphas_up, layer.g1_alphas], dim=1)
-                    ratios = torch.where(
-                        untied[:, None], ratios / shared_alphas[:, None], 1.0
-                    )
-                    block_scales = layer.w13_weight_scale.data.unflatten(1, (2, -1))
-                    block_scales.copy_(
-                        block_scales.float().mul_(ratios[:, :, None, None])
-                    )
-                    copy_or_rebind_param(layer, "g1_alphas", shared_alphas)
-                    copy_or_rebind_param(layer, "g1_alphas_up", shared_alphas)
+                # the larger alpha. Both alphas carry w13_input_scale, so their
+                # ratio is the w1 and w3 weight scales' ratio.
+                shared_alphas = _share_w13_scale(
+                    layer,
+                    layer.g1_alphas,
+                    layer.g1_alphas_up,
+                    up_first=self._w3_rows_first(w13_interleaved),
+                )
+                copy_or_rebind_param(layer, "g1_alphas", shared_alphas)
+                copy_or_rebind_param(layer, "g1_alphas_up", shared_alphas)
                 copy_or_rebind_param(
                     layer,
                     "gemm1_clamp_limit",
@@ -3179,6 +3442,19 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             # placeholders from create_weights.
             layer.w13_blockscale_swizzled = layer.w13_weight_scale
             layer.w2_blockscale_swizzled = layer.w2_weight_scale
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                reserve_trtllm_moe_workspace,
+            )
+
+            reserve_trtllm_moe_workspace(
+                layer=layer,
+                hidden_size=layer.w2_weight.size(-2),
+                intermediate_size=layer.w2_weight.size(-1) * 2,
+                quant_mode="nvfp4",
+                use_per_token_scale=bool(self.quant_config.use_per_token_activation),
+                weight_scale_1=layer.w13_weight_scale.view(torch.float8_e4m3fn),
+                weight_scale_2=layer.w2_weight_scale.view(torch.float8_e4m3fn),
+            )
 
         else:
             # CUTLASS processing - handle w13 and w2 separately
@@ -3243,6 +3519,11 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                         layer.w2_weight_scale, (0, intermediate_size_pad // 16)
                     ),
                 )
+                # The padded copies are larger than the blocks they replace, so
+                # the caching allocator cannot reuse those blocks for the next
+                # layer's padded copies. Without a release the reserved pool grows
+                # by the whole MoE weight footprint while weights are processed.
+                torch.cuda.empty_cache()
 
             # Process w2 weights
             w2_blockscale_swizzled = swizzle_blockscale(layer.w2_weight_scale)

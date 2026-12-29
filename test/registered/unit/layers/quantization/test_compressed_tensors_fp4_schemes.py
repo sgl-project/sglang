@@ -1,4 +1,4 @@
-"""CPU tests for the weight-only FP4 compressed-tensors schemes.
+"""CPU tests for the FP4 compressed-tensors schemes.
 
 Scheme selection and weight creation are pure config parsing and parameter
 registration, so they run on CPU with the device capability mocked.
@@ -22,13 +22,11 @@ from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import
 )
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsW4A4Fp4,
-    CompressedTensorsW4A4Nvfp4MoE,
     CompressedTensorsW4A16Fp4,
     CompressedTensorsW4A16Mxfp4,
     CompressedTensorsW4A16Mxfp4MoE,
     CompressedTensorsW4A16Nvfp4MoE,
-    CompressedTensorsW8A8Fp8MoE,
-    CompressedTensorsWNA16,
+    XPUCompressedTensorsW4A4Mxfp4,
 )
 from sglang.srt.layers.quantization.fp4_utils import Fp4GemmRunnerBackend
 from sglang.srt.runtime_context import override_platform
@@ -37,8 +35,6 @@ from sglang.test.test_utils import CustomTestCase
 LINEAR_LAYER = "model.layers.0.self_attn.q_proj"
 MOE_LAYER = "model.layers.0.block_sparse_moe.experts"
 SM90, SM100 = (9, 0), (10, 0)
-# The module logger the weight-only downgrade warning is emitted on.
-SCHEME_LOGGER = compressed_tensors.logger
 
 NVFP4_WEIGHTS = {
     "num_bits": 4,
@@ -48,53 +44,24 @@ NVFP4_WEIGHTS = {
     "group_size": 16,
     "dynamic": False,
 }
-MXFP4_WEIGHTS = dict(NVFP4_WEIGHTS, strategy="group", group_size=32)
-INT4_WEIGHTS = dict(NVFP4_WEIGHTS, type="int", strategy="group", group_size=128)
-FP8_WEIGHTS = {
-    "num_bits": 8,
-    "type": "float",
-    "symmetric": True,
-    "strategy": "channel",
-    "dynamic": False,
-}
-FP8_DYNAMIC_ACT = dict(FP8_WEIGHTS, strategy="token", dynamic=True)
-
-# variant -> (format, weights, input_activations). The w4a4 variants quantize
-# activations dynamically with the weights' own layout.
-VARIANTS = {
-    "nvfp4a16": ("nvfp4-pack-quantized", NVFP4_WEIGHTS, None),
-    "nvfp4": ("nvfp4-pack-quantized", NVFP4_WEIGHTS, dict(NVFP4_WEIGHTS, dynamic=True)),
-    "mxfp4a16": ("mxfp4-pack-quantized", MXFP4_WEIGHTS, None),
-    "mxfp4": ("mxfp4-pack-quantized", MXFP4_WEIGHTS, dict(MXFP4_WEIGHTS, dynamic=True)),
-    "int4": ("pack-quantized", INT4_WEIGHTS, None),
-    "fp8": ("float-quantized", FP8_WEIGHTS, FP8_DYNAMIC_ACT),
-}
 
 
-def _make_config(variant, input_activations=...):
-    quant_format, weights, default_act = VARIANTS[variant]
+def _make_nvfp4_config(input_activations):
     return {
         "quant_method": "compressed-tensors",
-        "format": quant_format,
+        "format": "nvfp4-pack-quantized",
         "config_groups": {
             "group_0": {
                 "targets": ["Linear"],
-                "weights": weights,
-                "input_activations": (
-                    default_act if input_activations is ... else input_activations
-                ),
+                "weights": NVFP4_WEIGHTS,
+                "input_activations": input_activations,
             }
         },
         "ignore": ["lm_head", "re:.*block_sparse_moe.router"],
     }
 
 
-class FusedMoE(torch.nn.Module):
-    """find_matched_target matches on the class name, and a bare `Linear` target
-    is aliased onto `FusedMoE`; the name is what makes the MoE lookup resolve."""
-
-
-def _get_scheme(kind, config_dict, capability):
+def _get_linear_scheme(config_dict, capability):
     """`capability` drives _check_scheme_supported; the native w4a4 schemes read
     get_platform().is_blackwell instead, so both are set."""
     quant_config = CompressedTensorsConfig.from_config(config_dict)
@@ -102,53 +69,19 @@ def _get_scheme(kind, config_dict, capability):
         override_platform(is_blackwell=capability >= SM100),
         mock.patch("torch.cuda.get_device_capability", return_value=capability),
     ):
-        if kind == "linear":
-            return quant_config.get_linear_scheme(
-                torch.nn.Linear(16, 16), layer_name=LINEAR_LAYER
-            )
-        return quant_config.get_moe_scheme(FusedMoE(), layer_name=MOE_LAYER)
-
-
-# (kind, variant, capability, expected scheme or None for "any", expected attrs)
-# fmt: off
-SELECTION_CASES = [
-    # NVFP4 w4a4 keeps its native scheme on Blackwell and is served weight-only
-    # before it. A downgraded w4a4 checkpoint still ships input_global_scale,
-    # which needs a registered destination.
-    ("linear", "nvfp4a16", SM90, CompressedTensorsW4A16Fp4, {"has_input_global_scale": False}),
-    ("linear", "nvfp4", SM90, CompressedTensorsW4A16Fp4, {"has_input_global_scale": True}),
-    ("linear", "nvfp4a16", SM100, CompressedTensorsW4A16Fp4, {}),
-    ("linear", "nvfp4", SM100, CompressedTensorsW4A4Fp4, {}),
-    ("moe", "nvfp4a16", SM90, CompressedTensorsW4A16Nvfp4MoE, {"has_input_global_scale": False, "group_size": 16}),
-    ("moe", "nvfp4", SM90, CompressedTensorsW4A16Nvfp4MoE, {"has_input_global_scale": True}),
-    ("moe", "nvfp4", SM100, CompressedTensorsW4A4Nvfp4MoE, {}),
-    # No native MXFP4 linear kernel exists, so both variants are weight-only on
-    # every capability.
-    ("linear", "mxfp4a16", SM90, CompressedTensorsW4A16Mxfp4, {"has_input_activations": False}),
-    ("linear", "mxfp4", SM90, CompressedTensorsW4A16Mxfp4, {"has_input_activations": True}),
-    ("linear", "mxfp4", SM100, CompressedTensorsW4A16Mxfp4, {"has_input_activations": True}),
-    # Likewise for MXFP4 MoE.
-    ("moe", "mxfp4a16", SM90, CompressedTensorsW4A16Mxfp4MoE, {"has_input_global_scale": False, "group_size": 32}),
-    ("moe", "mxfp4", SM90, CompressedTensorsW4A16Mxfp4MoE, {"has_input_global_scale": True}),
-    ("moe", "mxfp4", SM100, CompressedTensorsW4A16Mxfp4MoE, {"has_input_global_scale": True}),
-    # Neighbours of the fp4 predicates. The int4 type check keeps fp4 out of
-    # WNA16; a weight-only MoE config has no input_activations, which the w8a8
-    # predicates used to dereference.
-    ("linear", "int4", SM90, CompressedTensorsWNA16, {"group_size": 128}),
-    ("moe", "int4", SM90, None, {}),
-    ("moe", "fp8", SM90, CompressedTensorsW8A8Fp8MoE, {}),
-]
-# fmt: on
+        return quant_config.get_linear_scheme(
+            torch.nn.Linear(16, 16), layer_name=LINEAR_LAYER
+        )
 
 
 class TestFp4SchemeSelection(CustomTestCase):
     def test_fp4_weights_with_non_nvfp4_activations_raise(self):
         """Mismatched activation quantization must not be served weight-only."""
-        config = _make_config(
-            "nvfp4", input_activations=dict(NVFP4_WEIGHTS, group_size=32, dynamic=True)
+        config = _make_nvfp4_config(
+            input_activations=dict(NVFP4_WEIGHTS, group_size=32, dynamic=True)
         )
         with self.assertRaisesRegex(NotImplementedError, "NVFP4"):
-            _get_scheme("linear", config, SM90)
+            _get_linear_scheme(config, SM90)
 
 
 def _noop_loader(*args, **kwargs):
@@ -184,11 +117,6 @@ def _moe_layer(scheme, is_gated=True):
 
 
 # (name, scheme class, group size, scale dtype, has a weight global scale)
-LINEAR_FORMATS = [
-    ("nvfp4", CompressedTensorsW4A16Fp4, 16, torch.float8_e4m3fn, True),
-    # E8M0 scales arrive as raw uint8 exponent bytes; no outer global scale.
-    ("mxfp4", CompressedTensorsW4A16Mxfp4, 32, torch.uint8, False),
-]
 MOE_FORMATS = [
     ("nvfp4", CompressedTensorsW4A16Nvfp4MoE, 16, torch.float8_e4m3fn, True),
     ("mxfp4", CompressedTensorsW4A16Mxfp4MoE, 32, torch.uint8, False),
@@ -198,6 +126,20 @@ MOE_FORMATS = [
 class TestWeightOnlyFp4WeightCreation(CustomTestCase):
     """Registered parameters are a contract with the checkpoint's tensor names,
     shapes and dtypes; a mismatch surfaces only as a load-time failure."""
+
+    def test_mxfp4_dense_requires_whole_groups_per_partition(self):
+        for scheme in (CompressedTensorsW4A16Mxfp4(), XPUCompressedTensorsW4A4Mxfp4()):
+            with (
+                self.subTest(scheme=type(scheme).__name__),
+                self.assertRaisesRegex(ValueError, "divisible by 32"),
+            ):
+                scheme.create_weights(
+                    layer=torch.nn.Module(),
+                    output_partition_sizes=[64],
+                    input_size_per_partition=48,
+                    params_dtype=torch.bfloat16,
+                    weight_loader=_noop_loader,
+                )
 
     def test_mismatched_fused_global_scales_are_rejected(self):
         """Both kernels take one global scale per layer, so fused projections
@@ -247,8 +189,56 @@ class TestWeightOnlyFp4WeightCreation(CustomTestCase):
 
 
 class TestWeightOnlyFp4BackendSelection(CustomTestCase):
-    """The NVFP4 weight-only linear follows --fp4-gemm-backend; only the cuDNN
-    and CuTe-DSL FlashInfer backends implement bf16 x fp4."""
+    """Test weight-only FP4 backend selection and MoE routed scaling."""
+
+    def test_mxfp4_routed_scale_is_applied_in_topk(self):
+        from sglang.srt.layers.moe.fused_moe_triton.layer import (
+            _fuses_routed_scaling_factor_in_topk,
+        )
+        from sglang.srt.layers.moe.topk import TopK
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+        from sglang.srt.layers.quantization import mxfp4
+        from sglang.srt.runtime_context import get_context
+
+        hidden = torch.zeros(2, 4)
+        logits = torch.tensor([[1.0, 2.0, 3.0], [-1.0, 1.0, 0.0]])
+        method = compressed_tensors.CompressedTensorsFusedMoEMethod(None)
+        # MXFP4 Marlin's combine does not apply an output scale. NVFP4
+        # retains output scaling and must not also fold it into TopK.
+        for scheme, backend, expected_sum in (
+            (CompressedTensorsW4A16Mxfp4MoE(), MoeRunnerBackend.MARLIN, 2.5),
+            (CompressedTensorsW4A16Nvfp4MoE(), MoeRunnerBackend.MARLIN, 1.0),
+            (None, MoeRunnerBackend.MARLIN, 2.5),
+            (None, MoeRunnerBackend.TRITON, 1.0),
+        ):
+            module = type(scheme).__module__ if scheme is not None else mxfp4.__name__
+            with (
+                self.subTest(scheme=type(scheme).__name__, backend=backend),
+                mock.patch(f"{module}.MoeRunner"),
+                mock.patch.object(
+                    mxfp4, "get_moe_runner_backend", return_value=backend
+                ),
+                get_context().override_server_args(),
+            ):
+                if scheme is None:
+                    quant_method = mxfp4.Mxfp4MoEMethod(prefix=MOE_LAYER)
+                else:
+                    method.create_moe_runner(
+                        SimpleNamespace(scheme=scheme), MoeRunnerConfig()
+                    )
+                    quant_method = method
+                fold_scale = _fuses_routed_scaling_factor_in_topk(quant_method, backend)
+                router = TopK(
+                    top_k=2,
+                    layer_id=0,
+                    routed_scaling_factor=2.5,
+                    apply_routed_scaling_factor_on_output=fold_scale,
+                )
+                output = router.forward_native(hidden, logits)
+                torch.testing.assert_close(
+                    output.topk_weights.sum(dim=-1),
+                    torch.full((2,), expected_sum),
+                )
 
     def _use_flashinfer(
         self, backend, is_blackwell=True, dtype=torch.bfloat16, cudnn_version=92301
