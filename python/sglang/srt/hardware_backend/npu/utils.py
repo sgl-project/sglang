@@ -101,22 +101,9 @@ def get_grouped_matmul_swiglu_quant(*, require_w4a8: bool) -> Optional[Callable]
     return grouped_matmul_swiglu_quant
 
 
-# SoC versions from torch_npu's SocVersion enum: Atlas A3 is
-# Ascend910_9391 (250) through Ascend910_9363 (256).
-ASCEND_A3_SOC_VERSION = 250
 # SoC version reported by Ascend 950 (Atlas A5) devices; later aclnn-only
 # SoCs report higher values and share the same capability gates.
 ASCEND_950_SOC_VERSION = 260
-
-
-@functools.lru_cache(maxsize=1)
-def is_npu_a3() -> bool:
-    """Whether the runtime SoC is Atlas A3 (Ascend910_93 family)."""
-    if not _is_npu:
-        return False
-    from torch_npu.npu._backends import get_soc_version
-
-    return ASCEND_A3_SOC_VERSION <= get_soc_version() < ASCEND_950_SOC_VERSION
 
 
 def is_ascend_950() -> bool:

@@ -34,6 +34,8 @@ logger = logging.getLogger(__name__)
 
 _BUFFER_NAME = "ascend_ops_mega_moe"
 _MX_DISPATCH_QUANT_MODE = 4
+_COMPACT_INDEX_MIN_SOC_VERSION = 250
+_COMPACT_INDEX_SOC_VERSION_LIMIT = 260
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
 _DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
 _MASK_CACHE: dict[tuple[int, torch.device, int, torch.dtype], torch.Tensor] = {}
@@ -421,14 +423,14 @@ def _can_fast_prepare(
     return True
 
 
-def _uses_batched_dispatch_a3(
+def _uses_batched_dispatch(
     hidden: int,
     intermediate: int,
     num_experts: int,
     topk: int,
     ep_size: int,
 ) -> bool:
-    # Mirrors MatchesBatchedDispatchShape(Platform::A3, ...) at
+    # Mirrors the provider's batched-dispatch shape whitelist at
     # ops-transformer e833181ce; arch22 x and output y are bf16.
     gate_up = 2 * intermediate
     return (
@@ -456,19 +458,34 @@ def _uses_batched_dispatch_a3(
     )
 
 
+@lru_cache(maxsize=1)
+def _is_valid_compact_index_soc() -> bool:
+    if not is_npu():
+        return False
+    from torch_npu.npu._backends import get_soc_version
+
+    # torch_npu SocVersion 250..256 are the CompactIndex-capable SoCs;
+    # 260 starts the next generation.
+    return (
+        _COMPACT_INDEX_MIN_SOC_VERSION
+        <= get_soc_version()
+        < _COMPACT_INDEX_SOC_VERSION_LIMIT
+    )
+
+
 def _supports_compact_index_rows(
     state: _MegaMoEState,
     num_experts: int,
     topk: int,
     *,
-    is_a3: bool,
+    valid_soc: bool,
     batched: bool,
     quantized: bool,
     int4: bool,
 ) -> bool:
-    # Mirrors ConfigureA3CompactIndexWindow / SupportsA3CompactIndexShape at
+    # Mirrors the provider's CompactIndex shape and window checks at
     # ops-transformer e833181ce (batched and legacy dispatch).
-    if not (is_a3 and quantized and not int4 and 0 < state.ep_size <= 16):
+    if not (valid_soc and quantized and not int4 and 0 < state.ep_size <= 16):
         return False
     if not (0 < num_experts <= (512 if batched else 1024)):
         return False
@@ -488,9 +505,9 @@ def _compact_index_window_bytes(
     ep_size: int,
     batched: bool,
 ) -> int:
-    """Minimum CCL window bytes for the selected A3 CompactIndex layout.
+    """Minimum CCL window bytes for the selected CompactIndex layout.
 
-    Mirrors GetA3CompactIndexWindowLayout / CalcLeastCclBufferSize at
+    Mirrors the provider's CompactIndex layout and CCL buffer sizing at
     ops-transformer e833181ce.
     """
 
@@ -645,12 +662,12 @@ def run_mega_moe(
         NPUW4A8MXFP4MoEMethod,
         NPUW8A8Int8MoEMethod,
     )
-    from sglang.srt.hardware_backend.npu.utils import is_npu_a3, is_npu_arch35
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
     layer = config.layer
     kernel = layer.w2_kernel
     is_arch35 = is_npu_arch35()
-    is_a3 = is_npu_a3()
+    valid_compact_index_soc = _is_valid_compact_index_soc()
     rows = x.shape[0]
     weight_types = {}
     quantized = False
@@ -704,7 +721,7 @@ def run_mega_moe(
     )
     compact_index = False
     if _can_fast_prepare(x, state, config, is_arch35, num_token_non_padded):
-        batched = _uses_batched_dispatch_a3(
+        batched = _uses_batched_dispatch(
             x.shape[1],
             config.intermediate_size_per_partition,
             config.num_experts,
@@ -715,7 +732,7 @@ def run_mega_moe(
             state,
             config.num_experts,
             topk,
-            is_a3=is_a3,
+            valid_soc=valid_compact_index_soc,
             batched=batched,
             quantized=quantized,
             int4=int4,

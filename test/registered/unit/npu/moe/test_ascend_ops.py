@@ -553,7 +553,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         fail_compact=False,
         ccl_buffer_size=200 * 1024 * 1024,
         arch35=False,
-        a3=True,
+        valid_compact_index_soc=True,
         quantized=True,
     ):
         hidden = _HIDDEN
@@ -662,9 +662,10 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                 "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
                 return_value=arch35,
             ),
-            patch(
-                "sglang.srt.hardware_backend.npu.utils.is_npu_a3",
-                return_value=a3 and not arch35,
+            patch.object(
+                self.mega_mod,
+                "_is_valid_compact_index_soc",
+                return_value=valid_compact_index_soc and not arch35,
             ),
             (
                 patch.object(
@@ -856,8 +857,10 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         for forbidden in ("aten.where", "aten.all", "aten.any"):
             self.assertFalse(any(forbidden in n for n in names), names)
 
-    def test_a2_skips_compact_index(self):
-        fake_op, _, _ = self._run_layers(a3=False, num_non_padded=4)
+    def test_unsupported_soc_skips_compact_index(self):
+        fake_op, _, _ = self._run_layers(
+            valid_compact_index_soc=False, num_non_padded=4
+        )
         kw = fake_op.call_args.kwargs
         self.assertEqual(tuple(kw["x"].shape), (96, _HIDDEN))
         self.assertEqual(kw["x_active_mask"].shape, (96,))
