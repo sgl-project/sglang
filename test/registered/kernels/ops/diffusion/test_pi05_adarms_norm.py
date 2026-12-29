@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from sglang.kernels.ops import diffusion as diffusion_ops
 from sglang.kernels.ops.diffusion import (
     can_use_pi05_adarms_norm,
     can_use_pi05_gated_residual_adarms_norm,
@@ -455,6 +456,49 @@ def test_gates_skip_first_sight_verify_during_graph_capture(monkeypatch, fresh_g
         assert torch.equal(a, b)
     for a, b in zip(act_br, exp_br, strict=True):
         assert torch.equal(a, b)
+
+
+@torch.inference_mode()
+def test_gates_stay_enabled_after_oom(fresh_gates):
+    """An OOM in a fused kernel reaches the caller without turning the fast path off."""
+    pi05_core = fresh_gates
+    torch.manual_seed(6)
+    device = torch.device("cuda")
+    norm = pi05_core.PiGemmaRMSNorm(1024, eps=1e-6, cond_dim=1024).to(
+        device=device, dtype=torch.float32
+    )
+    res = torch.randn(1, 50, 1024, device=device, dtype=torch.bfloat16)
+    upd = torch.randn(1, 50, 1024, device=device, dtype=torch.bfloat16)
+    pg = torch.randn(1, 1, 1024, device=device, dtype=torch.bfloat16)
+    cond = torch.randn(1, 1024, device=device, dtype=torch.float32)
+
+    for gate, op, call in (
+        (
+            pi05_core._PI05_ADARMS_GATE,
+            "fused_adarms_norm_modulate",
+            lambda: norm(res, cond=cond),
+        ),
+        (
+            pi05_core._PI05_GATED_ADARMS_GATE,
+            "fused_gated_residual_adarms_norm",
+            lambda: norm.forward_with_gated_residual(res, upd, pg, cond=cond),
+        ),
+    ):
+        # An OOM before the first-sight check, then one after it.
+        for verified in (False, True):
+            assert gate.verified is verified
+            with (
+                patch.object(
+                    diffusion_ops,
+                    op,
+                    side_effect=torch.OutOfMemoryError("simulated OOM"),
+                ),
+                pytest.raises(torch.OutOfMemoryError),
+            ):
+                call()
+            assert not gate.disabled
+            call()
+            assert gate.verified
 
 
 if __name__ == "__main__":

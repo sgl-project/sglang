@@ -63,6 +63,9 @@ _PI05_GATED_ADARMS_GATE = BitExactFusionGate(
     "Pi0.5 gated-residual+AdaRMS norm+modulate",
     per_signature=True,
 )
+# Allocation failures depend on the request, not on the kernel, so they propagate
+# without disabling a gate.
+_TRANSIENT_ERRORS = (torch.OutOfMemoryError, MemoryError)
 
 
 def _has_forward_hooks(module: nn.Module) -> bool:
@@ -183,6 +186,7 @@ class PiGemmaRMSNorm(nn.Module):
                         sig=sig,
                         equal=tensors_equal,
                         logger=logger,
+                        reraise=_TRANSIENT_ERRORS,
                     )
         return self._eager_adarms_modulate(x, modulation)
 
@@ -240,6 +244,7 @@ class PiGemmaRMSNorm(nn.Module):
                         sig=sig,
                         equal=tensors_equal,
                         logger=logger,
+                        reraise=_TRANSIENT_ERRORS,
                     )
 
         residual_out = gated_residual(residual, update, prev_gate)
