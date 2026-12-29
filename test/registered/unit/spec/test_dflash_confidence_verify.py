@@ -269,7 +269,7 @@ def test_forced_budget_frac_trims_a_compact_plan_without_a_table(monkeypatch):
     controller = types.SimpleNamespace(
         scheduler=types.SimpleNamespace(
             spec_algorithm=worker_mod.SpeculativeAlgorithm.DFLASH,
-            draft_worker=types.SimpleNamespace(set_dspark_forced_budget_frac=None),
+            spec_worker=types.SimpleNamespace(set_dspark_forced_budget_frac=None),
         )
     )
     controller._require_dspark_worker = types.MethodType(
@@ -297,7 +297,9 @@ def test_compact_is_refused_on_a_target_backend_without_ragged_verify(monkeypatc
 
     def init_backends(supports_ragged_verify_graph):
         worker = types.SimpleNamespace(
-            _draft_worker=types.SimpleNamespace(init_attention_backends=lambda: None),
+            draft_model_runner=types.SimpleNamespace(
+                init_attention_backends=lambda: None
+            ),
             _hosts_draft=True,
             _drafts_ahead=False,
             draft_parallel_layout=None,

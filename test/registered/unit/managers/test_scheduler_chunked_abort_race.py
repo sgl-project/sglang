@@ -120,13 +120,15 @@ class TestPendingChunkedAbortRace(CustomTestCase):
 
     def test_req_left_chunked_slot_is_aborted(self):
         req = _FakeReq("zombie_rid")
-        sched = _make_scheduler(req, chunked_req=None, running_reqs=[req])
+        sibling = _FakeReq("zombie_rid-1")
+        sched = _make_scheduler(req, chunked_req=None, running_reqs=[req, sibling])
         sched._pending_chunked_abort_reason = FINISH_ABORT(
             message=_TIMEOUT_MESSAGE, status_code=503
         )
 
         sched.process_pending_chunked_abort()
 
+        self.assertIsNone(sibling.to_finish)
         self.assertIsNotNone(req.to_finish, "recorded abort was never applied")
         self.assertEqual(req.to_finish.status_code, 503)
         self.assertEqual(req.to_finish.message, _TIMEOUT_MESSAGE)

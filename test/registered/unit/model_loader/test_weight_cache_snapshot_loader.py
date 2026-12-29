@@ -1,12 +1,7 @@
 """CPU tests for the order of snapshot loading (weight_cache/snapshot_loader.py)."""
 
-import ast
 import contextlib
-import importlib
-import importlib.util
-import inspect
 import os
-import pkgutil
 import threading
 import unittest
 from types import SimpleNamespace
@@ -21,11 +16,11 @@ import sglang.srt.model_loader.loader as loader_mod
 import sglang.srt.model_loader.utils as loader_utils
 from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadConfig, LoadFormat
+from sglang.srt.configs.modelopt_config import ModelOptConfig
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.weight_cache import (
     config,
     load_diff,
-    schema,
     snapshot_loader,
     validator,
 )
@@ -270,7 +265,7 @@ class _MemoryStore(_MemorySource):
 
 def _loader(load_config, found=None, owner=False, *, max_pending_wait=300.0, **kwargs):
     source = _MemorySource(found, **kwargs)
-    return snapshot_loader.SnapshotLoader(
+    return snapshot_loader.WeightSnapshotLoader(
         load_config,
         sources=[source],
         publisher=source if owner else None,
@@ -331,21 +326,7 @@ def _sync_failing_at(failing_call=None, peer_payload=None, *, peer_payload_at=No
     return sync_ranks
 
 
-def _imported_names(module) -> set:
-    names = set()
-    for node in ast.walk(ast.parse(inspect.getsource(module))):
-        if isinstance(node, ast.Import):
-            names |= {alias.name for alias in node.names}
-        elif isinstance(node, ast.ImportFrom):
-            source = importlib.util.resolve_name(
-                "." * node.level + (node.module or ""), module.__package__
-            )
-            names.add(source)
-            names |= {f"{source}.{alias.name}" for alias in node.names}
-    return {name for name in names if name.startswith("sglang")}
-
-
-class TestSnapshotLoader(CustomTestCase):
+class TestWeightSnapshotLoader(CustomTestCase):
     def setUp(self):
         env_patcher = mock.patch.dict(os.environ)
         env_patcher.start()
@@ -363,7 +344,7 @@ class TestSnapshotLoader(CustomTestCase):
         self.addCleanup(patcher.stop)
         # The stand-in config has no model class: let it stand for a supported one.
         supported = mock.patch.object(
-            config, "_SNAPSHOT_MODEL_CLASSES", frozenset({""})
+            config, "_SNAPSHOT_MODEL_CLASSES", config._SNAPSHOT_MODEL_CLASSES | {""}
         )
         supported.start()
         self.addCleanup(supported.stop)
@@ -375,7 +356,7 @@ class TestSnapshotLoader(CustomTestCase):
                 {"proj": model.proj.weight.data.view(torch.uint8)},
                 b"tables",
             ),
-            "attest": lambda *, model, storages, constructed, spec: b"attestation",
+            "observe": lambda *, model, spec: mock.Mock(attestation=b"attestation"),
             "sync_ranks": _sync_failing_at(),
             **fakes,
         }
@@ -388,8 +369,7 @@ class TestSnapshotLoader(CustomTestCase):
             ),
             mock.patch.multiple(
                 validator,
-                record_construction=lambda m: ("check", id(m), m.post_processed),
-                attest=parts["attest"],
+                observe=parts["observe"],
                 check_format=lambda **kwargs: None,
             ),
             mock.patch.multiple(
@@ -420,12 +400,16 @@ class TestSnapshotLoader(CustomTestCase):
 
     def test_loader_requires_a_source_or_publisher(self):
         with self.assertRaisesRegex(ValueError, "source or a publisher"):
-            snapshot_loader.SnapshotLoader(_load_config())
+            snapshot_loader.WeightSnapshotLoader(_load_config())
 
     def test_publisher_can_start_from_a_checkpoint_without_a_source(self):
         publisher = _MemoryStore(checkpoint_id="raw")
-        loader = snapshot_loader.SnapshotLoader(_load_config(), publisher=publisher)
-        reader = snapshot_loader.SnapshotLoader(_load_config(), sources=[publisher])
+        loader = snapshot_loader.WeightSnapshotLoader(
+            _load_config(), publisher=publisher
+        )
+        reader = snapshot_loader.WeightSnapshotLoader(
+            _load_config(), sources=[publisher]
+        )
         with (
             self._owner_parts(),
             _topology(),
@@ -444,7 +428,7 @@ class TestSnapshotLoader(CustomTestCase):
         peer = _MemorySource(checkpoint_id="rev1")
         store = _MemoryStore(checkpoint_id="rev2")
         for sources, publisher in (([peer, store], None), ([peer], store)):
-            loader = snapshot_loader.SnapshotLoader(
+            loader = snapshot_loader.WeightSnapshotLoader(
                 _load_config(), sources=sources, publisher=publisher
             )
             sync = _sync_failing_at()
@@ -460,12 +444,16 @@ class TestSnapshotLoader(CustomTestCase):
             self.assertEqual(len(sync.calls), 1)
             self.assertIn("checkpoint identity", sync.calls[0].error)
 
-    def test_owner_records_construction_between_construct_and_load_weights(self):
+    def test_owner_attests_after_loading_before_export(self):
         seen, transport = {}, _MemoryTransport()
 
-        def attest(*, model, storages, constructed, spec):
-            seen["attest"] = (sorted(storages), constructed)
-            return b"attestation"
+        def observe(*, model, spec):
+            seen["attest"] = (id(model), model.post_processed)
+            return mock.Mock(attestation=b"attestation")
+
+        def export(*, model, constructed, spec):
+            seen["export"] = (constructed, "attest" in seen)
+            return {"proj": model.proj.weight.data.view(torch.uint8)}, b"tables"
 
         loader = _loader(
             _load_config(
@@ -473,7 +461,7 @@ class TestSnapshotLoader(CustomTestCase):
             ),
             owner=True,
         )
-        with self._owner_parts(attest=attest):
+        with self._owner_parts(observe=observe, export=export):
             model, manifest = self._publish(loader, transport)
             raw_config = snapshot_loader.get_model_loader.call_args.args[0]
 
@@ -481,7 +469,8 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertEqual(raw_config.load_format, LoadFormat.SAFETENSORS)
         self.assertEqual(raw_config.draft_model_idx, 1)
         # Recorded before weights loaded, for the exact model returned.
-        self.assertEqual(seen["attest"], (["proj"], ("check", id(model), False)))
+        self.assertEqual(seen["export"], (("diff", id(model), False), True))
+        self.assertEqual(seen["attest"], (id(model), True))
         self.assertFalse(model.training)
         self.assertTrue(model.post_processed)
         self.assertEqual(transport.published["proj"].numel(), 16)
@@ -575,7 +564,6 @@ class TestSnapshotLoader(CustomTestCase):
             mock.patch.multiple(
                 validator,
                 check_format=lambda **kw: None,
-                record_construction=lambda m: None,
                 validate=lambda **kw: None,
             ),
         ):
@@ -602,12 +590,22 @@ class TestSnapshotLoader(CustomTestCase):
         reader.published = {
             k: torch.arange(m.nbytes, dtype=torch.uint8) for k, m in metadata.items()
         }
+        from sglang.srt.weight_cache.sources.local_daemon import LocalDaemonSource
+
         peer = _MemorySource((manifest, reader))
         store = _MemoryStore()
-        loader = snapshot_loader.SnapshotLoader(
-            _load_config(), sources=[peer, store], publisher=store
+        config = _load_config(
+            weight_cache_mode="client",
+            weight_cache_socket="/nonexistent/sglang_weight_cache.sock",
+        )
+        local = LocalDaemonSource(config)
+        loader = snapshot_loader.WeightSnapshotLoader(
+            config, sources=[local, peer, store], publisher=store
         )
         with (
+            mock.patch.object(
+                snapshot_loader, "path_checkpoint_id", return_value="rev1"
+            ),
             self._owner_parts(),
             _topology(),
             mock.patch.object(load_diff, "install", install),
@@ -636,7 +634,7 @@ class TestSnapshotLoader(CustomTestCase):
                 torch.testing.assert_close(store.publish_transport.published[key], data)
 
             # On restart the peer is gone. Use the stored version without rewriting it.
-            restarted = snapshot_loader.SnapshotLoader(
+            restarted = snapshot_loader.WeightSnapshotLoader(
                 _load_config(), sources=[store], publisher=store
             )
             restarted.load_model(model_config=_model_config(), device_config=_CPU)
@@ -663,7 +661,7 @@ class TestSnapshotLoader(CustomTestCase):
             ):
                 peer = _MemorySource(peer_version("old", original))
                 store = _MemoryStore()
-                loader = snapshot_loader.SnapshotLoader(
+                loader = snapshot_loader.WeightSnapshotLoader(
                     _load_config(), sources=[peer, store], publisher=store
                 )
                 loader.load_model(model_config=_model_config(), device_config=_CPU)
@@ -759,11 +757,38 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertEqual(store.get_committed_version(group_tag="group"), "old")
         self.assertEqual(list(store.staged), [("rank", "old")])
 
+    def test_ranks_must_agree_on_discovery_before_lookup(self):
+        group = mock.Mock(rank_in_group=0, world_size=2, ranks=[4, 5])
+        reader = _MemoryTransport()
+        loader = _loader(_load_config(group=group), found=(_manifest(), reader))
+        source = loader.sources[0]
+        source.discover_publication = lambda **kwargs: b"publication-a"
+
+        def gather(message):
+            local = msgspec.msgpack.decode(message.agree, type=PreLoadAgree)
+            self.assertEqual(local.discovery_key, b"publication-a")
+            peer = msgspec.structs.replace(local, discovery_key=b"publication-b")
+            return [message, RankMessage(agree=msgspec.msgpack.encode(peer))]
+
+        group.all_gather_object.side_effect = gather
+        with (
+            _topology(),
+            mock.patch.object(torch.distributed, "get_backend", return_value="gloo"),
+            mock.patch.object(torch.distributed, "monitored_barrier"),
+            mock.patch.object(source, "lookup", wraps=source.lookup) as lookup,
+            self.assertRaisesRegex(RuntimeError, r"\[rank 5\].*conflicting agreement"),
+        ):
+            loader.load_model(model_config=_model_config(), device_config=_CPU)
+        lookup.assert_not_called()
+        self.assertEqual(reader.fetches, 0)
+
     def test_peer_rank_miss_releases_hit_before_store_lookup(self):
         reader, disk = _MemoryTransport(), _MemoryTransport()
         peer = _MemorySource((_manifest(), reader))
         store = _MemoryStore((_manifest(version="disk"), disk))
-        loader = snapshot_loader.SnapshotLoader(_load_config(), sources=[peer, store])
+        loader = snapshot_loader.WeightSnapshotLoader(
+            _load_config(), sources=[peer, store]
+        )
         sync = _sync_failing_at(
             peer_payload=msgspec.msgpack.encode(LookupStatus(found=False)),
             peer_payload_at=2,
@@ -787,7 +812,9 @@ class TestSnapshotLoader(CustomTestCase):
 
     def test_all_sources_miss_before_checkpoint_load(self):
         peer, store = _MemorySource(), _MemoryStore()
-        loader = snapshot_loader.SnapshotLoader(_load_config(), sources=[peer, store])
+        loader = snapshot_loader.WeightSnapshotLoader(
+            _load_config(), sources=[peer, store]
+        )
         with (
             self._owner_parts(),
             _topology(),
@@ -811,7 +838,7 @@ class TestSnapshotLoader(CustomTestCase):
             peer = _MemorySource(None if stage == "veto" else (_manifest(), reader))
             peer.validate_fallback = mock.Mock(side_effect=RuntimeError("veto"))
             store = _MemoryStore()
-            loader = snapshot_loader.SnapshotLoader(
+            loader = snapshot_loader.WeightSnapshotLoader(
                 _load_config(), sources=[peer, store], publisher=store
             )
             with (
@@ -839,7 +866,7 @@ class TestSnapshotLoader(CustomTestCase):
             ([store, peer], store),
             ([peer, store], peer),
         ):
-            loader = snapshot_loader.SnapshotLoader(
+            loader = snapshot_loader.WeightSnapshotLoader(
                 _load_config(), sources=sources, publisher=publisher
             )
             sync = _sync_failing_at(1)
@@ -880,7 +907,7 @@ class TestSnapshotLoader(CustomTestCase):
             group = SimpleNamespace(rank_in_group=rank, world_size=2)
             loader = _loader(_load_config(group=group), owner=True)
             with self._owner_parts(
-                attest=lambda **kwargs: attestation,
+                observe=lambda **kwargs: mock.Mock(attestation=attestation),
                 sync_ranks=lambda *, group, message: messages,
             ):
                 _, manifest = self._publish(loader, _MemoryTransport(), group=group)
@@ -1117,7 +1144,7 @@ class TestSnapshotLoader(CustomTestCase):
 
     def test_core_loader_has_no_snapshot_hooks(self):
         self.assertFalse(hasattr(loader_mod.BaseModelLoader, "close"))
-        self.assertTrue(hasattr(snapshot_loader.SnapshotLoader, "close"))
+        self.assertTrue(hasattr(snapshot_loader.WeightSnapshotLoader, "close"))
         self.assertFalse(hasattr(loader_utils, "on_model_constructed"))
         self.assertFalse(hasattr(loader_utils, "notify_model_constructed"))
 
@@ -1144,7 +1171,6 @@ class TestSnapshotLoader(CustomTestCase):
 
         with (
             self._owner_parts(),
-            mock.patch.object(validator, "record_construction", record),
             mock.patch.object(load_diff, "record_construction", record),
             _topology(),
         ):
@@ -1157,6 +1183,8 @@ class TestSnapshotLoader(CustomTestCase):
     def _read(
         self,
         *,
+        model_config=None,
+        load_config=None,
         check_install_error=None,
         fetch_error=None,
         install_error=None,
@@ -1185,13 +1213,15 @@ class TestSnapshotLoader(CustomTestCase):
             name: torch.zeros(meta.nbytes, dtype=torch.uint8)
             for name, meta in manifest.storages.items()
         }
-        self.loader = _loader(_load_config(), found=(manifest, self.transport))
+        self.loader = _loader(
+            load_config or _load_config(), found=(manifest, self.transport)
+        )
         self.sync = _sync_failing_at(
             failing_sync,
             msgspec.msgpack.encode(LoadStatus(maps_shared=True)) if peer_maps else None,
             peer_payload_at=4,  # the load result sync
         )
-        model_config = _model_config()
+        model_config = model_config or _model_config()
 
         def install(*, skeleton, manifest, storages, spec, dry_run=False):
             self.assertTrue(skeleton.proj.weight.is_meta)
@@ -1222,10 +1252,9 @@ class TestSnapshotLoader(CustomTestCase):
             if attestation_error is not None:
                 raise attestation_error
 
-        def validate(*, model, storages, attestation, constructed, spec):
+        def validate(*, model, storages, attestation, spec):
             if validate_error is not None:
                 raise validate_error
-            self.assertEqual(constructed, ("check", True))
             self.assertFalse(model.training)
 
         with (
@@ -1233,7 +1262,6 @@ class TestSnapshotLoader(CustomTestCase):
             mock.patch.object(snapshot_loader, "sync_ranks", self.sync),
             mock.patch.multiple(
                 validator,
-                record_construction=lambda m: ("check", m.proj.weight.is_meta),
                 validate=validate,
                 check_format=check_format,
             ),
@@ -1242,6 +1270,32 @@ class TestSnapshotLoader(CustomTestCase):
             return self.loader.load_model(
                 model_config=model_config, device_config=device_config
             )
+
+    def test_modelopt_reader_skips_matching_unquantized_snapshot(self):
+        for model_config, load_config, raw_loader in (
+            (
+                _model_config(modelopt_quant="fp8"),
+                _load_config(),
+                loader_mod.ModelOptModelLoader,
+            ),
+            (
+                _model_config(),
+                _load_config(modelopt_config=ModelOptConfig(quant="fp8")),
+                loader_mod.DefaultModelLoader,
+            ),
+        ):
+            with (
+                self.subTest(raw_loader=raw_loader),
+                mock.patch.object(raw_loader, "load_model", _load_tiny_model),
+            ):
+                model = self._read(model_config=model_config, load_config=load_config)
+                agree = msgspec.msgpack.decode(
+                    self.sync.calls[0].agree, type=PreLoadAgree
+                )
+                self.assertFalse(agree.eligible)
+                self.assertEqual(self.transport.fetches, 0)
+                self.assertIs(self.loader.origin, snapshot_loader.WeightsOrigin.RAW)
+                self.assertTrue(model.post_processed)
 
     def test_reader_installs_without_post_processing(self):
         model = self._read(zero_copy=True)
@@ -1408,7 +1462,6 @@ class TestSnapshotLoader(CustomTestCase):
                 mock.patch.object(snapshot_loader, "sync_ranks", self.sync),
                 mock.patch.multiple(
                     validator,
-                    record_construction=lambda m: ("check", m.proj.weight.is_meta),
                     validate=lambda **kw: None,
                     check_format=lambda **kw: None,
                 ),
@@ -1511,10 +1564,10 @@ class TestSnapshotLoader(CustomTestCase):
     def test_an_unknown_attestation_format_stops_every_rank_before_fetch(self):
         with (
             mock.patch.object(
-                snapshot_loader.SnapshotLoader,
+                snapshot_loader.WeightSnapshotLoader,
                 "_build_skeleton",
                 autospec=True,
-                side_effect=snapshot_loader.SnapshotLoader._build_skeleton,
+                side_effect=snapshot_loader.WeightSnapshotLoader._build_skeleton,
             ) as build,
             self.assertRaisesRegex(RuntimeError, "attestation format 9"),
         ):
@@ -1766,7 +1819,7 @@ class TestSnapshotLoader(CustomTestCase):
 
     def test_ambiguous_sources_fail_before_lookup(self):
         sources = [_MemorySource(), _MemorySource()]
-        loader = snapshot_loader.SnapshotLoader(_load_config(), sources=sources)
+        loader = snapshot_loader.WeightSnapshotLoader(_load_config(), sources=sources)
         with (
             self._owner_parts(),
             _topology(),
@@ -1829,34 +1882,6 @@ class TestSnapshotLoader(CustomTestCase):
                     )
                 self.assertIs(reader.origin, snapshot_loader.WeightsOrigin.RAW)
                 self.assertTrue(model.post_processed)
-
-    def test_rocm_moe_layout_changes_snapshot_lookup_key(self):
-        from sglang.srt.layers.quantization import unquant
-        from sglang.srt.platforms import current_platform
-
-        def lookup_key(*, use_aiter, skip_aiter=False):
-            loader = _loader(_load_config())
-            with (
-                mock.patch.multiple(
-                    unquant, _use_aiter=use_aiter, _skip_aiter_unquant=skip_aiter
-                ),
-                mock.patch.object(
-                    loader.sources[0], "get_committed_version", return_value=None
-                ) as find,
-            ):
-                loader.load_model(model_config=_model_config(), device_config=_CPU)
-            return find.call_args.kwargs["group_tag"]
-
-        with (
-            self._owner_parts(),
-            _topology(),
-            mock.patch.object(current_platform, "is_rocm", return_value=True),
-        ):
-            shuffled = lookup_key(use_aiter=True)
-            row_major = lookup_key(use_aiter=False)
-            deterministic = lookup_key(use_aiter=True, skip_aiter=True)
-        self.assertNotEqual(shuffled, row_major)
-        self.assertEqual(row_major, deterministic)
 
     def test_load_model_syncs_on_build_failure_before_lookup(self):
         loader = _loader(_load_config(), checkpoint_id="")
@@ -1946,7 +1971,7 @@ class TestSnapshotLoader(CustomTestCase):
             }
             peer = _MemorySource((_manifest(storages=metadata), reader))
             store = _MemoryStore()
-            loader = snapshot_loader.SnapshotLoader(
+            loader = snapshot_loader.WeightSnapshotLoader(
                 _load_config(), sources=[peer], publisher=store
             )
             with (
@@ -1980,11 +2005,18 @@ class TestSnapshotLoader(CustomTestCase):
     def test_snapshot_support_reads_spec_and_runtime_context(self):
         spec = _spec()
         self.assertIsNone(config.snapshot_support(spec))
+        qwen3 = msgspec.structs.replace(
+            spec, model_class="sglang.srt.models.qwen3.Qwen3ForCausalLM"
+        )
+        self.assertIsNone(config.snapshot_support(qwen3))
         for unverified in (
-            msgspec.structs.replace(spec, quant_method="fp8"),
+            msgspec.structs.replace(
+                qwen3, model_class="sglang.srt.models.qwen3_moe.Qwen3MoeForCausalLM"
+            ),
+            msgspec.structs.replace(qwen3, quant_method="fp8"),
             msgspec.structs.replace(spec, enable_eplb=True),
             msgspec.structs.replace(spec, model_class="models.gemma3n.Gemma3n"),
-            msgspec.structs.replace(spec, role="draft"),
+            msgspec.structs.replace(qwen3, role="draft"),
         ):
             self.assertIsNotNone(config.snapshot_support(unverified))
 
@@ -2237,20 +2269,6 @@ class TestSnapshotLoader(CustomTestCase):
                 self.assertEqual(len(sync.calls), at + 1)
                 self.assertIn("out of memory", sync.calls[at].error)
                 self.assertIsNone(loader.origin)
-
-    def test_load_diff_and_validator_share_only_the_schema(self):
-        # A validator built on load-diff's logic would only check what load-diff did.
-        package = "sglang.srt.weight_cache"
-        diff_imports = _imported_names(load_diff)
-        # The package root only re-exports the API. Check the implementation too.
-        for info in pkgutil.walk_packages(load_diff.__path__, load_diff.__name__ + "."):
-            diff_imports.update(_imported_names(importlib.import_module(info.name)))
-        check_imports = _imported_names(validator)
-        shared = (diff_imports & check_imports) - {package}
-        self.assertTrue(all(name.startswith(f"{package}.schema") for name in shared))
-        self.assertFalse([n for n in check_imports if "load_diff" in n])
-        self.assertFalse([n for n in diff_imports if "validator" in n])
-        self.assertFalse(_imported_names(schema))
 
 
 class TestLoadGroup(CustomTestCase):

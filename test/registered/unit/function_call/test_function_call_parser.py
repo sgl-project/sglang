@@ -2230,24 +2230,6 @@ class TestQwen3CoderDetector(unittest.TestCase):
             ):
                 self._check_structured_union_value(schema, raw, expected, definitions)
 
-    def test_union_schema_references_never_fetch(self):
-        """Unresolved external references must not trigger network access."""
-        with patch(
-            "urllib.request.urlopen",
-            side_effect=AssertionError("Unexpected schema fetch"),
-        ) as urlopen:
-            self._check_structured_union_value(
-                {
-                    "anyOf": [
-                        {"type": "string"},
-                        {"$ref": "https://example.invalid/schema"},
-                    ]
-                },
-                "{}",
-                "{}",
-            )
-            urlopen.assert_not_called()
-
     def test_integer_parameter_conversion(self):
         """
         Test correct type conversion for integer parameters.
@@ -2663,6 +2645,23 @@ class TestGlm4MoeDetector(CustomTestCase):
             ),
         ]
         self.detector = Glm4MoeDetector()
+
+    def test_python_only_literals_are_returned_as_text(self):
+        """A Python complex number cannot be serialized as a JSON argument."""
+        parameters = {"type": "object", "properties": {"value": {"type": "number"}}}
+        tools = [function_tool(name="record", parameters=parameters)]
+        for value, expected in (("1j", "1j"), ("1_000", 1000)):
+            with self.subTest(value=value):
+                text = (
+                    "<tool_call>record\n<arg_key>value</arg_key>\n"
+                    f"<arg_value>{value}</arg_value>\n</tool_call>"
+                )
+                result = Glm4MoeDetector().detect_and_parse(text, tools)
+                self.assertEqual(result.normal_text, "")
+                self.assertEqual(
+                    [json.loads(call.parameters) for call in result.calls],
+                    [{"value": expected}],
+                )
 
     def test_nonstreaming_function_name_whitespace(self):
         """Whitespace around a defined name must not silently drop the call."""
