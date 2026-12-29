@@ -124,29 +124,41 @@ class TestWoAFp8Gfx950(CustomTestCase):
             self.assertLess(((fused - ref).norm() / ref.norm()).item(), 2e-2, t)
 
     def test_block32_fused_quant(self):
-        """The BMM that quantizes its own output for wo_b gives the bytes of the bf16 BMM
-        followed by wo_b's group-32 mxfp8 quant; the 128x128 weight is refused."""
-        from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import mxfp8_e4m3_quantize
+        """The BMM that quantizes its own output for wo_b matches the bf16 BMM followed by
+        wo_b's group-32 mxfp8 quant, for the group counts of attention TP 4 / 2 / 1 (G = 2,
+        4, 8). aiter may run a split-K shape unsplit, so the GEMM can round differently in
+        fp32 and flip a rare code; the 128x128 weight is refused."""
+        from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
+            dequant_mxfp8_to_bf16,
+            mxfp8_e4m3_quantize,
+        )
 
-        g = 8
-        w, s = _block_fp8(g, 32, seed=21)
-        wq, e = self.m.wo_a_weight_scale_to_e8m0(w, s, g, R)
-        if not self.m.wo_a_fused_quant_supported(wq, e):
-            self.skipTest(
-                "aiter lacks batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant"
-            )
-        for t in (1, 24, 108, 512):
-            o = (torch.randn(t, g, D, device="cuda") * 1.5).bfloat16()
-            o8, os_ = self.m.quant_wo_a_act_mxfp8(o, 32)
-            q, scale = self.m.wo_a_bmm_fused_quant(o8, wq, os_, e)
-            ref = self.m._wo_a_bmm(o8, wq, os_, e).reshape(t, g * R)
-            ref_q, ref_scale = mxfp8_e4m3_quantize(ref)
-            self.assertTrue(
-                torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8)), t
-            )
-            self.assertTrue(
-                torch.equal(scale.reshape(t, -1), ref_scale.view(torch.uint8)), t
-            )
+        for g in (2, 4, 8):
+            w, s = _block_fp8(g, 32, seed=20 + g)
+            wq, e = self.m.wo_a_weight_scale_to_e8m0(w, s, g, R)
+            if not self.m.wo_a_fused_quant_supported(wq, e):
+                self.skipTest(
+                    "aiter lacks batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant"
+                )
+            # 1 to 512 rows: decode, the AgentX verify batches of a DP rank, and M = 48
+            for t in (1, 24, 48, 108, 512):
+                o = (torch.randn(t, g, D, device="cuda") * 1.5).bfloat16()
+                o8, os_ = self.m.quant_wo_a_act_mxfp8(o, 32)
+                q, scale = self.m.wo_a_bmm_fused_quant(o8, wq, os_, e)
+                self.assertEqual(q.shape, (t, g * R))
+                scale = scale.reshape(t, -1)
+                self.assertEqual(scale.shape, (t, g * R // 32))
+                ref = self.m._wo_a_bmm(o8, wq, os_, e).reshape(t, g * R)
+                ref_q, ref_scale = mxfp8_e4m3_quantize(ref)
+                ref_scale = ref_scale.view(torch.uint8)
+                codes_differ = (q.view(torch.uint8) != ref_q.view(torch.uint8)).float()
+                scales_differ = (scale != ref_scale).float()
+                got = dequant_mxfp8_to_bf16(q, scale).float()
+                want = dequant_mxfp8_to_bf16(ref_q, ref_scale).float()
+                err = ((got - want).norm() / want.norm()).item()
+                self.assertLessEqual(codes_differ.mean().item(), 1e-3, (g, t))
+                self.assertLessEqual(scales_differ.mean().item(), 1e-3, (g, t))
+                self.assertLess(err, 1e-2, (g, t))
         w, s = _block_fp8(2, 128, seed=22)
         wq, e = self.m.wo_a_weight_scale_to_e8m0(w, s, 2, R)
         self.assertFalse(self.m.wo_a_fused_quant_supported(wq, e))

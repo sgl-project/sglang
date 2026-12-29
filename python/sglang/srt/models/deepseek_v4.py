@@ -506,7 +506,7 @@ if _is_hip:
         wo_a_weight_scale_to_e8m0,
     )
 
-    _FUSED_ATTN_WO_A = _is_gfx95_supported
+    _FUSED_ATTN_WO_A = _use_aiter and _is_gfx95_supported
 
     if is_wo_a_fp8_mxscale_supported():
         _wo_a_fp8_mxscale = apply_wo_a_fp8_mxscale
@@ -3187,9 +3187,9 @@ class MQALayer(MqaAttentionBase):
         else:
             attn_q = q_padded if q_padded is not None else q
             wo_a_rope = (
-                None
-                if enable_decode_dp_for_prefill_cp
-                else self._fused_attn_wo_a_rope(positions, forward_batch, q_padded)
+                self._fused_attn_wo_a_rope(positions, forward_batch, q_padded)
+                if _FUSED_ATTN_WO_A and not enable_decode_dp_for_prefill_cp
+                else None
             )
             save_kv_cache = False
             if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
@@ -3237,7 +3237,7 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache=save_kv_cache,
                     **attn_kwargs,
                 )
-            if not isinstance(o, tuple):
+            if wo_a_rope is None or not isinstance(o, tuple):
                 o = o[:, tp_slice, :]
         o = self._project_wo_a(
             o,
@@ -3258,8 +3258,7 @@ class MQALayer(MqaAttentionBase):
         operands itself, or None to keep the bf16 output and the separate front end."""
         mode = forward_batch.forward_mode
         if not (
-            _FUSED_ATTN_WO_A
-            and q_padded is None
+            q_padded is None
             and self.wo_a_fp8
             and _wo_a_fp8_mxscale_fused_invrope is not None
             and (mode.is_decode() or mode.is_target_verify())
@@ -3294,7 +3293,7 @@ class MQALayer(MqaAttentionBase):
         return self._wo_a_fused_quant_ok
 
     def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):
-        if isinstance(o, tuple) and wo_a_quant_freqs is None:
+        if _FUSED_ATTN_WO_A and isinstance(o, tuple) and wo_a_quant_freqs is None:
             # the attention already returned the inverse-RoPE'd block32 mxfp8 operands
             G = self.n_local_groups
             if self._wo_a_emits_wo_b_mxfp8():

@@ -3678,7 +3678,7 @@ class DeepseekV4HipRadixBackend(
         pair: q arrives unroped; the V4.1 interleaved aiter_sparse route ropes it inside its
         q quant, any other route ropes it in place first. wo_a_rope=(cos, sin, positions):
         where the V4.1 interleaved route can, return the inverse-RoPE'd block32 wo_a
-        mxfp8 (codes, scales) from one fused aiter launch instead of the bf16 output."""
+        mxfp8 (codes, scales) from one fused aiter call instead of the bf16 output."""
         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
             return q.new_empty(q.shape[0], q.shape[1], layer.v_head_dim)
 

@@ -191,15 +191,17 @@ def _two_source_csr(
 
 @functools.cache
 def aiter_fused_norm_rope_attn_rope_cast():
-    """aiter's fused Q RoPE + two-source MXFP8 sparse attention + inverse RoPE + group32
-    MXFP8 output, or None on an aiter without it."""
+    """(kernel, capability query) of aiter's fused Q RoPE + two-source MXFP8 sparse
+    attention + inverse RoPE + group32 MXFP8 output, or None on an aiter without either:
+    some aiter builds ship the kernel but not the query."""
     try:
         from aiter.ops.fused_norm_rope_attn_rope_cast import (
             fused_norm_rope_attn_rope_cast,
+            is_fused_norm_rope_attn_rope_cast_supported,
         )
     except ImportError:
         return None
-    return fused_norm_rope_attn_rope_cast
+    return fused_norm_rope_attn_rope_cast, is_fused_norm_rope_attn_rope_cast_supported
 
 
 def opus_v41_fused_attention_supported(
@@ -207,11 +209,10 @@ def opus_v41_fused_attention_supported(
 ) -> bool:
     """Whether opus_v41_fused_attention_rope_cast takes this call: MXFP8 caches on both
     sources (the fused entry reads no FP4 rows) and a head count it was built for."""
-    if aiter_fused_norm_rope_attn_rope_cast() is None:
+    fused = aiter_fused_norm_rope_attn_rope_cast()
+    if fused is None:
         return False
-    from aiter.ops.fused_norm_rope_attn_rope_cast import (
-        is_fused_norm_rope_attn_rope_cast_supported,
-    )
+    _, is_fused_norm_rope_attn_rope_cast_supported = fused
 
     mxfp8 = KVLayout.V41_NEW.bytes_per_token
     return (
@@ -239,7 +240,7 @@ def opus_v41_fused_attention_rope_cast(
     csr_cache: Optional[dict] = None,
     q_is_rotated: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """opus_v41_sparse_attention followed by the wo_a front end in one aiter launch:
+    """opus_v41_sparse_attention followed by the wo_a front end in one aiter call:
     returns the inverse-RoPE'd attention output as fp8 [n, h/8, 4096] codes and uint8
     e8m0 [n, h/8, 128] group32 scales, the operands of the block32 wo_a GEMM.
     cos/sin are bf16 [P, 32] adjacent-pair tables and positions [n] index them."""
@@ -263,7 +264,8 @@ def opus_v41_fused_attention_rope_cast(
         extra_topk_length,
         csr_cache,
     )
-    out, out_scale, _ = aiter_fused_norm_rope_attn_rope_cast()(
+    fused_norm_rope_attn_rope_cast, _ = aiter_fused_norm_rope_attn_rope_cast()
+    out, out_scale, _ = fused_norm_rope_attn_rope_cast(
         q.contiguous(),
         prefix_values,
         prefix_scales,

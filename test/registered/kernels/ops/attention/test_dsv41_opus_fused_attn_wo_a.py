@@ -1,9 +1,15 @@
 """DeepSeek-V4.1 opus sparse attention with the wo_a front end fused in (gfx950): the attention,
 the inverse RoPE of its output and the block32 MXFP8 quant for wo_a in one aiter launch, against
-opus_v41_sparse_attention followed by the same inverse RoPE and quant. The fused kernel keeps the
-output in fp32 up to the quant, so its codes may round differently from the bf16 path."""
+opus_v41_sparse_attention followed by the same inverse RoPE and quant. The fused kernel may split the
+attention with its own fp32 reduction, and its inverse RoPE need not round like this test's bf16
+reference, so its codes may round differently. Also the fallbacks: an aiter without the capability query, and SGLANG_USE_AITER=0."""
 
+import os
+import subprocess
+import sys
+import types
 import unittest
+from unittest import mock
 
 import torch
 
@@ -171,6 +177,44 @@ class TestOpusFusedAttentionWoA(CustomTestCase):
         )
         self.assertEqual(codes.shape, (0, HEADS // 8, 8 * DIM))
         self.assertEqual(scales.shape, (0, HEADS // 8, 8 * DIM // 32))
+
+
+@unittest.skipUnless(is_hip(), "ROCm")
+class TestFusedAttentionWoAFallback(CustomTestCase):
+    def test_aiter_with_the_kernel_but_no_capability_query(self):
+        """An aiter that ships fused_norm_rope_attn_rope_cast without
+        is_fused_norm_rope_attn_rope_cast_supported keeps the separate launches."""
+        from sglang.kernels.ops.attention.dsv4 import opus_v41_attention_hip as m
+        from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+
+        older = types.ModuleType("aiter.ops.fused_norm_rope_attn_rope_cast")
+        older.fused_norm_rope_attn_rope_cast = object()
+        m.aiter_fused_norm_rope_attn_rope_cast.cache_clear()
+        self.addCleanup(m.aiter_fused_norm_rope_attn_rope_cast.cache_clear)
+        q = torch.zeros(4, HEADS, DIM, dtype=torch.bfloat16)
+        cache = torch.zeros(
+            1, PAGE_SIZE, 1, KVLayout.V41_NEW.bytes_per_token, dtype=torch.uint8
+        )
+        with mock.patch.dict(sys.modules, {older.__name__: older}):
+            self.assertIsNone(m.aiter_fused_norm_rope_attn_rope_cast())
+            self.assertFalse(m.opus_v41_fused_attention_supported(q, cache, None))
+
+    @unittest.skipUnless(is_gfx95_supported(), "gfx950")
+    def test_aiter_off_keeps_the_separate_front_end(self):
+        """SGLANG_USE_AITER=0 turns the fusion off, as it does the other aiter paths."""
+        code = (
+            "from sglang.srt.models import deepseek_v4 as m; print(m._FUSED_ATTN_WO_A)"
+        )
+        for use_aiter, expected in (("0", "False"), ("1", "True")):
+            with self.subTest(SGLANG_USE_AITER=use_aiter):
+                out = subprocess.run(
+                    [sys.executable, "-c", code],
+                    env={**os.environ, "SGLANG_USE_AITER": use_aiter},
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(out.stdout.strip().splitlines()[-1], expected)
 
 
 if __name__ == "__main__":

@@ -173,7 +173,9 @@ def _wo_a_bmm(
     )
 
 
-def wo_a_fused_quant_supported(weight: torch.Tensor, weight_scale: torch.Tensor) -> bool:
+def wo_a_fused_quant_supported(
+    weight: torch.Tensor, weight_scale: torch.Tensor
+) -> bool:
     """Whether the block32 wo_a BMM can emit wo_b's group-32 mxfp8 operand itself."""
     if _batched_gemm_fused_quant_supported is None:
         return False
@@ -192,8 +194,10 @@ def wo_a_bmm_fused_quant(
     o_scale: torch.Tensor,
     weight_scale: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """[T, G, D] fp8 x [G, R, D] fp8 -> (fp8 [T, G * R], ue8m0 bytes [T, G * R / 32]),
-    byte-identical to ``_wo_a_bmm`` followed by the group-32 mxfp8 quant wo_b runs."""
+    """[T, G, D] fp8 x [G, R, D] fp8 -> (fp8 [T, G * R], ue8m0 bytes [T, G * R / 32]):
+    ``_wo_a_bmm`` followed by the group-32 mxfp8 quant wo_b runs. The quant is exact, but
+    where aiter runs a split-K tuned shape unsplit the GEMM may differ from ``_wo_a_bmm``
+    by an fp32 rounding, so a few codes can differ."""
     y8, y_scale = _batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
         o_fp8, weight, o_scale, weight_scale
     )
