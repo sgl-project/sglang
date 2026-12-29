@@ -950,10 +950,13 @@ def _sm89_bf16_splitk_eligible(
     bias: Optional[torch.Tensor] = None,
     layer: Optional[torch.nn.Module] = None,
 ) -> bool:
-    # MoE routers stay on cuBLAS: Split-K changes reduction order and BF16
-    # rounding can flip top-k expert selection.
+    # Restrict auto dispatch to CUDA graph capture scopes (which warm up and
+    # capture Triton kernels together): 2-stage Python Triton launches cost
+    # more host time than a single eager cuBLASLt call on small shapes.
+    # MoE routers stay on cuBLAS so Split-K reduction order cannot flip top-k.
     return (
         _sm89_bf16_splitk_gemm is not None
+        and (get_is_capture_mode() or is_in_prefill_graph_scope())
         and not getattr(layer, "is_moe_router", False)
         and not torch.compiler.is_compiling()
         and not is_batch_invariant_mode_enabled()

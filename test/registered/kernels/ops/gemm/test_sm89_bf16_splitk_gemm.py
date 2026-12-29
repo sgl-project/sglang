@@ -202,6 +202,10 @@ def test_unquant_integration_apply_into_and_addend(monkeypatch):
         unquant._sm120_qwen_request_rows,
     )
     try:
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            model_capture_mode,
+        )
+
         unquant.initialize_bf16_gemm_config()
         assert unquant._sm89_bf16_splitk_gemm is sm89_bf16_splitk_gemm
 
@@ -209,46 +213,87 @@ def test_unquant_integration_apply_into_and_addend(monkeypatch):
         layer = torch.nn.Module()
         layer.weight = torch.nn.Parameter(w, requires_grad=False)
         method = unquant.UnquantizedLinearMethod()
-
-        y_apply = method.apply(layer, x, bias)
-        torch.testing.assert_close(
-            y_apply, F.linear(x, w, bias), atol=2e-2, rtol=1.6e-2
-        )
-
-        out_buf = torch.empty((8, 24), device="cuda", dtype=torch.bfloat16)
-        y_into = method.apply_into(layer, x, out_buf, bias)
-        assert y_into is out_buf
-        torch.testing.assert_close(y_into, F.linear(x, w, bias), atol=2e-2, rtol=1.6e-2)
-
         addend = torch.randn((8, 24), device="cuda", dtype=torch.bfloat16)
         addend_before = addend.clone()
-        y_add = method.apply_with_addend(layer, x, addend)
-        assert y_add.data_ptr() != addend.data_ptr()
-        assert torch.equal(addend, addend_before)
-        torch.testing.assert_close(
-            y_add, F.linear(x, w) + addend_before, atol=2e-2, rtol=1.6e-2
-        )
 
-        # MoE routers bypass SM89 Split-K and fall back to cuBLAS.
-        router = torch.nn.Module()
-        router.weight = layer.weight
-        router.is_moe_router = True
         calls = []
 
         def spy_sm89(*args, **kwargs):
             calls.append(True)
             return sm89_bf16_splitk_gemm(*args, **kwargs)
 
+        # Eager mode bypasses SM89 Split-K and stays on cuBLASLt.
         with monkeypatch.context() as mp:
             mp.setattr(unquant, "_sm89_bf16_splitk_gemm", spy_sm89)
-            assert torch.equal(method.apply(router, x, bias), F.linear(x, w, bias))
-            router_out = torch.empty((8, 24), device="cuda", dtype=torch.bfloat16)
-            method.apply_into(router, x, router_out)
-            assert torch.equal(router_out, F.linear(x, w))
-            router_add = addend_before.clone()
-            y_router_add = method.apply_with_addend(router, x, router_add)
-            assert y_router_add.data_ptr() == router_add.data_ptr()
+            assert torch.equal(method.apply(layer, x, bias), F.linear(x, w, bias))
+            eager_out = torch.empty((8, 24), device="cuda", dtype=torch.bfloat16)
+            method.apply_into(layer, x, eager_out)
+            assert torch.equal(eager_out, F.linear(x, w))
+            eager_add = addend_before.clone()
+            y_eager_add = method.apply_with_addend(layer, x, eager_add)
+            assert y_eager_add.data_ptr() == eager_add.data_ptr()
             assert calls == []
+
+        with model_capture_mode():
+            with monkeypatch.context() as mp:
+                mp.setattr(unquant, "_sm89_bf16_splitk_gemm", spy_sm89)
+                y_apply = method.apply(layer, x, bias)
+                torch.testing.assert_close(
+                    y_apply, F.linear(x, w, bias), atol=2e-2, rtol=1.6e-2
+                )
+
+                out_buf = torch.empty((8, 24), device="cuda", dtype=torch.bfloat16)
+                y_into = method.apply_into(layer, x, out_buf, bias)
+                assert y_into is out_buf
+                torch.testing.assert_close(
+                    y_into, F.linear(x, w, bias), atol=2e-2, rtol=1.6e-2
+                )
+
+                y_add = method.apply_with_addend(layer, x, addend)
+                assert y_add.data_ptr() != addend.data_ptr()
+                assert torch.equal(addend, addend_before)
+                torch.testing.assert_close(
+                    y_add, F.linear(x, w) + addend_before, atol=2e-2, rtol=1.6e-2
+                )
+                assert len(calls) == 3
+
+            # Warmup + CUDA graph capture + replay through UnquantizedLinearMethod.apply.
+            capture_stream = torch.cuda.Stream()
+            capture_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(capture_stream):
+                method.apply(layer, x, bias)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=capture_stream):
+                    y_graph = method.apply(layer, x, bias)
+            torch.cuda.current_stream().wait_stream(capture_stream)
+            x_new, w_new, bias_new = _make_inputs(8, 24, 5120, seed=100, with_bias=True)
+            x.copy_(x_new)
+            layer.weight.copy_(w_new)
+            bias.copy_(bias_new)
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(
+                y_graph, F.linear(x, layer.weight, bias), atol=2e-2, rtol=1.6e-2
+            )
+
+            # MoE routers bypass SM89 Split-K and fall back to cuBLAS even in capture mode.
+            router = torch.nn.Module()
+            router.weight = layer.weight
+            router.is_moe_router = True
+            calls.clear()
+
+            with monkeypatch.context() as mp:
+                mp.setattr(unquant, "_sm89_bf16_splitk_gemm", spy_sm89)
+                assert torch.equal(
+                    method.apply(router, x, bias), F.linear(x, layer.weight, bias)
+                )
+                router_out = torch.empty((8, 24), device="cuda", dtype=torch.bfloat16)
+                method.apply_into(router, x, router_out)
+                assert torch.equal(router_out, F.linear(x, layer.weight))
+                router_add = addend_before.clone()
+                y_router_add = method.apply_with_addend(router, x, router_add)
+                assert y_router_add.data_ptr() == router_add.data_ptr()
+                assert calls == []
     finally:
         (
             unquant._BF16_GEMM_BACKEND,

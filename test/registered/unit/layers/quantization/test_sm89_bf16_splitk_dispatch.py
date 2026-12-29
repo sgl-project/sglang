@@ -279,7 +279,26 @@ def test_unquant_apply_apply_into_and_addend_dispatch(monkeypatch):
     x = torch.randn((8, 1024), dtype=torch.bfloat16)
     method = unquant.UnquantizedLinearMethod()
 
-    # apply routes to SM89 split-K when eligible.
+    # Eager execution bypasses SM89 split-K to avoid 2-stage Triton launch overhead.
+    monkeypatch.setattr(unquant, "get_is_capture_mode", lambda: False)
+    monkeypatch.setattr(unquant, "is_in_prefill_graph_scope", lambda: False)
+    method.apply(layer, x, bias)
+    method.apply_into(layer, x, torch.empty((8, 24), dtype=torch.bfloat16))
+    with monkeypatch.context() as mp:
+        mp.setattr(unquant, "_can_accumulate_into_addend", lambda **kw: True)
+        method.apply_with_addend(layer, x, torch.randn((8, 24), dtype=torch.bfloat16))
+    assert calls == []
+
+    # Prefill graph scope also enables SM89 split-K dispatch.
+    with monkeypatch.context() as mp:
+        mp.setattr(unquant, "is_in_prefill_graph_scope", lambda: True)
+        y_prefill = method.apply(layer, x, bias)
+        torch.testing.assert_close(y_prefill, F.linear(x, layer.weight, bias))
+    assert calls == [("sm89", (8, 1024), True, False)]
+
+    # CUDA graph capture mode routes apply to SM89 split-K when eligible.
+    calls.clear()
+    monkeypatch.setattr(unquant, "get_is_capture_mode", lambda: True)
     y = method.apply(layer, x, bias)
     assert calls == [("sm89", (8, 1024), True, False)]
     torch.testing.assert_close(y, F.linear(x, layer.weight, bias))
