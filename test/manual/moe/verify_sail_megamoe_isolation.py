@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import ast
 import copy
+import runpy
 import subprocess
 from functools import lru_cache
 from pathlib import Path
@@ -214,6 +215,9 @@ def test_inventory(source):
                     "test_deepseek_loader_validates_before_cast_and_before_post_load": "test_deepseek_loader_validates_before_cast_and_before_packing",
                     "test_lora_checks_the_expert_layout_before_and_after_packing": "test_lora_uses_preloaded_adapter_union_and_explicit_pool",
                 }.get(name, name)
+                assert (owner.name, name) not in inventory, (
+                    f"Duplicate test: {owner.name}.{name}"
+                )
                 inventory[(owner.name, name)] = count
     registrations = [
         dump(node.value)
@@ -226,14 +230,108 @@ def test_inventory(source):
     return inventory, registrations
 
 
+API_TEST = "test/registered/unit/layers/moe/test_mega_moe_deepgemm_api.py"
+ARGS_TEST = "test/registered/unit/server_args/test_server_args.py"
+
+
+def check_test_counts(path, before, after):
+    missing = before.keys() - after.keys()
+    assert not missing, f"Lost test methods: {path}: {sorted(missing)}"
+    for name, count in before.items():
+        assert after[name] >= count, f"Lost assertion/subTest: {path}:{name}"
+
+
+def hardware_tests(ported, path, owner, backend, suite):
+    collect_tests = runpy.run_path(str(ROOT / "python/sglang/test/ci/ci_register.py"))[
+        "collect_tests"
+    ]
+    (entry,) = collect_tests([str(ROOT / path)])
+    assert (entry.backend.name, entry.effective_suite) == (backend, suite), path
+    assert entry.est_time > 0 and not entry.nightly and entry.disabled is None, path
+    tests, registrations = test_inventory(working_source(path))
+    moved = {name: count for (cls, name), count in tests.items() if cls == owner}
+    assert moved, f"Missing hardware tests: {path}:{owner}"
+    if subprocess.check_output(["git", "ls-tree", ported, "--", path], cwd=ROOT):
+        # A post-split reference must retain coverage in each suite independently.
+        old, old_reg = test_inventory(git_source(ported, path))
+        assert registrations == old_reg, f"Changed CI registrations: {path}"
+        check_test_counts(path, old, tests)
+        return {}
+    return moved
+
+
+def fold_split(tests, original, controls, other):
+    assert tests.get(original) and controls.get(other), (
+        f"Lost split test or its assertions: {original}, {other}"
+    )
+    tests[original] += controls.pop(other)
+
+
+def include_moved_tests(path, after, ported):
+    ppu = "PPU", "extra-test-1-gpu-ppu"
+    if path == ARGS_TEST:
+        args = hardware_tests(
+            ported,
+            "test/registered/ppu/test_sail_mega_moe_server_args.py",
+            "TestSailMegaMoEServerArgs",
+            *ppu,
+        )
+        if args:
+            sm = "test_megamoe_requires_sail_sm89_or_newer"
+            cp = "test_glm_interleave_pd_prefill_megamoe_ep"
+            fold_split(args, cp, args, "test_glm_interleave_pd_prefill_other_platforms")
+            for key in (
+                ("TestPrepareServerArgs", sm),
+                ("TestContextParallelServerArgs", cp),
+            ):
+                assert key not in after, f"Duplicate CPU and PPU case: {key}"
+                after[key] = args[key[1]]
+    if path != API_TEST:
+        return
+    sail = hardware_tests(
+        ported,
+        "test/registered/ppu/test_sail_mega_moe_api.py",
+        "TestSailMegaMoEApi",
+        *ppu,
+    )
+    cuda = hardware_tests(
+        ported,
+        "test/registered/moe/test_mega_moe_deepgemm_dispatch.py",
+        "TestMegaMoEDispatch",
+        "CUDA",
+        "base-b-test-1-gpu-small",
+    )
+    if not sail and not cuda:
+        return
+    owner = "TestDeepGemmMegaMoeApi"
+    # Each split retains its original name on PPU and a second, required control.
+    for original, control in {
+        "test_ppu_mma_type_follows_transformed_weights": "test_mma_type_ignores_platform_specific_override",
+        "test_shape_check_preserves_relu2_and_sail_fp8_contracts": "test_shape_check_preserves_relu2_contract",
+    }.items():
+        fold_split(sail, original, after, (owner, control))
+    for original, control in {
+        "test_sail_buffer_collection_owns_stream_scope_and_deduplicates": "test_buffer_collection_avoids_stream_switch",
+        "test_compressed_fp8_deepgemm_stays_in_sail_dispatch": "test_compressed_fp8_rejects_deepgemm_and_keeps_triton",
+        "test_ppu_sm89_and_newer_use_physical_sm_budget": "test_max_num_sms_without_override",
+        "test_kimi_mega_moe_keeps_routed_norm_separate_on_sail": "test_kimi_mega_moe_fuses_routed_norm",
+        "test_kimi_k3_situ_selects_ppu_mma_api_without_changing_cuda_path": "test_kimi_k3_situ_uses_cuda_dispatch",
+    }.items():
+        fold_split(sail, original, cuda, control)
+    assert sail.keys().isdisjoint(cuda), "Duplicate API tests across hardware suites"
+    for name, count in (sail | cuda).items():
+        assert (owner, name) not in after, f"Duplicate CPU and hardware case: {name}"
+        after[owner, name] = count
+
+
 def check_tests(ported, extra_paths=(), *, base=None):
     if base:
         ancestor = subprocess.check_output(
             ["git", "merge-base", base, ported], cwd=ROOT, text=True
         ).strip()
     for path in (
-        "test/registered/unit/layers/moe/test_mega_moe_deepgemm_api.py",
-        "test/registered/unit/server_args/test_server_args.py",
+        API_TEST,
+        ARGS_TEST,
         "test/registered/unit/layers/attention/test_pla_kda_dispatch.py",
     ) + extra_paths:
         before, old_reg = test_inventory(git_source(ported, path))
@@ -248,16 +346,15 @@ def check_tests(ported, extra_paths=(), *, base=None):
                 f"Changed PR registrations: {path}"
             )
             assert upstream_reg == new_reg, f"Changed upstream registrations: {path}"
+            check_test_counts(path, upstream, after)
             for name, count in before.items():
                 if count != shared.get(name):
                     upstream[name] = max(count, upstream.get(name, 0))
             before = upstream
         else:
             assert old_reg == new_reg, f"Changed CI registrations: {path}"
-        missing = before.keys() - after.keys()
-        assert not missing, f"Lost test methods: {path}: {sorted(missing)}"
-        for name, count in before.items():
-            assert after[name] >= count, f"Lost assertion/subTest: {path}:{name}"
+        include_moved_tests(path, after, ported)
+        check_test_counts(path, before, after)
     print(
         "PASS: existing test methods, assertion counts and CI registrations preserved"
     )
