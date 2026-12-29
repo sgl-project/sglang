@@ -3,7 +3,7 @@ import math
 import os
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Callable, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 import cutlass
 import cutlass.cute as cute
@@ -17,6 +17,9 @@ from sglang.kernels.ops.attention.flash_attn.cute.batch_invariance import (
     is_batch_invariant,
 )
 from sglang.kernels.ops.attention.flash_attn.cute_legacy.testing import is_fake_mode
+
+if TYPE_CHECKING:
+    from sglang.kernels.ops.attention.fa4_sm120.compact_wide import CompactWide
 
 if os.environ.get("CUTE_DSL_PTXAS_PATH", None) is not None:
     from sglang.kernels.ops.attention.flash_attn.cute_legacy import (  # noqa: F401
@@ -419,6 +422,7 @@ def _flash_attn_fwd(
     v_sf_vec_size: Optional[int] = None,
     rel_bias_prep_cache: Optional[dict] = None,
     rel_bias_presheared: bool = False,
+    compact_plan: Optional["CompactWide"] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Forward pass for FlashAttention.
 
@@ -437,6 +441,61 @@ def _flash_attn_fwd(
     fake_mode = is_fake_mode()
     arch = _get_device_arch() if _arch is None else _arch
     arch_forward_host = get_forward_host(arch)
+    if compact_plan is not None:
+        assert arch // 10 == 12
+        config = compact_plan.config
+        assert config.supported and qv is None
+        assert causal and pack_gqa and max_seqlen_q == config.max_q_len
+        assert (
+            cu_seqlens_q is not None
+            and seqused_k is not None
+            and page_table is not None
+        )
+        # Fixed-Q graphs have max_q_len rows per slot; ragged tiers have at most that many.
+        slots = seqused_k.numel()
+        token_capacity = config.max_q_len * slots
+        assert 1 <= slots <= config.max_slots and 1 <= q.shape[0] <= token_capacity
+        assert q.shape[1:] == (config.num_q_heads, 128)
+        assert k.shape == v.shape and k.shape[1:] == (1, config.num_kv_heads, 128)
+        assert (
+            q.dtype == torch.bfloat16
+            and k.dtype == torch.bfloat16
+            and v.dtype == torch.bfloat16
+        )
+        assert out is None or out.dtype == torch.bfloat16
+        assert aux_tensors is None and softcap in (None, 0.0)
+        assert all(
+            x is None
+            for x in (
+                score_mod,
+                mask_mod,
+                learnable_sink,
+                rel_bias,
+                window_size_left,
+                window_size_right,
+                block_sparse_tensors,
+                q_descale,
+                k_descale,
+                v_descale,
+                sfq,
+                sfk,
+                sfv,
+            )
+        )
+        tasks, total, splits, token_splits, token_cu = compact_plan.buffers
+        assert total.shape == (1,)
+        assert tasks.shape == (config.grid_size(slots), 6)
+        assert splits.shape == (slots,)
+        assert token_splits.shape == (token_capacity,)
+        assert token_cu.shape == (token_capacity + 1,)
+        assert seqused_q is None and not return_lse
+        assert all(
+            x.device == q.device and x.dtype == torch.int32 and x.is_contiguous()
+            for x in compact_plan.buffers
+        )
+        aux_tensors = [tasks, total]
+        tile_mn = (config.tile_m, config.tile_n)
+        num_splits = config.split_capacity
     requested_num_splits = num_splits
     if (
         not fake_mode
@@ -953,7 +1012,8 @@ def _flash_attn_fwd(
             fake_mode=fake_mode,
             generic_heuristic=num_splits_heuristic,
         )
-        num_splits = arch_forward_plan.num_splits
+        if compact_plan is None:
+            num_splits = arch_forward_plan.num_splits
     elif num_splits < 1:
         split_selector = num_splits_heuristic
         if arch // 10 == 9 and max_seqlen_q == 1:
@@ -1397,6 +1457,7 @@ def _flash_attn_fwd(
         use_block_sparsity,
         block_sparse_broadcast_pattern,
         aux_tensor_metadata,
+        tasks.shape[0] if compact_plan is not None else None,
         aux_scalar_metadata,
         lse is None,
         cu_seqlens_q is None,
@@ -1698,12 +1759,13 @@ def _flash_attn_fwd(
                 paged_kv=page_table is not None,
                 score_mod=score_mod,
                 mask_mod=mask_mod,
-                has_aux_tensors=aux_tensors is not None,
+                has_aux_tensors=aux_tensors is not None and compact_plan is None,
                 is_split_kv=is_split_kv,
                 has_bias=bias is not None,
                 bias_block_size=tile_bias,
                 rel_extent_padded=rel_extent_padded,
                 plan=arch_forward_plan,
+                compact_wide=compact_plan is not None,
             )
         else:
             raise ValueError(
@@ -1936,9 +1998,11 @@ def _flash_attn_fwd(
             lse_partial.transpose(-1, -2),
             out,
             lse.transpose(-1, -2) if lse is not None else None,
-            cu_seqlens_q,
+            token_cu[: q.shape[0] + 1] if compact_plan is not None else cu_seqlens_q,
             seqused_q,
-            max_seqlen_q=max_seqlen_q,
+            num_splits_dynamic_ptr=token_splits if compact_plan is not None else None,
+            max_seqlen_q=1 if compact_plan is not None else max_seqlen_q,
+            per_token=compact_plan is not None,
         )
     if (
         not fake_mode
@@ -2143,6 +2207,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         return_lse: bool = False,
         out: Optional[torch.Tensor] = None,
         rel_bias_presheared: bool = False,
+        compact_plan: Optional["CompactWide"] = None,
     ):
         aux_scalars = tuple(aux_scalars) if aux_scalars else None
         shared_kv = k is v
@@ -2192,6 +2257,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             v_sf_vec_size=v_sf_vec_size,
             rel_bias_prep_cache=rel_bias_prep_cache,
             out=out,
+            compact_plan=compact_plan,
         )
         if ctx is not None:
             ctx.save_for_backward(
@@ -2311,6 +2377,7 @@ def flash_attn_varlen_func(
     return_lse: bool = False,
     out: Optional[torch.Tensor] = None,
     rel_bias_presheared: bool = False,
+    compact_plan: Optional["CompactWide"] = None,
 ):
     """
     Tensor arguments:
@@ -2385,6 +2452,7 @@ def flash_attn_varlen_func(
                 sfq,
                 sfk,
                 sfv,
+                compact_plan,
             )
         )
     ):
@@ -2447,9 +2515,10 @@ def flash_attn_varlen_func(
         return_lse,
         out,
         rel_bias_presheared,
+        compact_plan,
     )
     needs_autograd = False
-    if forward_host is not None or out is not None:
+    if forward_host is not None or out is not None or compact_plan is not None:
         differentiable_tensors = (
             q,
             k,
@@ -2471,6 +2540,8 @@ def flash_attn_varlen_func(
         )
     if needs_autograd and out is not None:
         raise ValueError("out is only supported for forward-only inference")
+    if needs_autograd and compact_plan is not None:
+        raise ValueError("compact_plan is only supported for forward-only inference")
     if not needs_autograd and forward_host is not None:
         return FlashAttnVarlenFunc.forward(None, *autograd_args)
     return FlashAttnVarlenFunc.apply(*autograd_args)
@@ -2487,10 +2558,24 @@ def _compile_fwd_combine(
     has_seqused,
     has_lse,
     has_varlen_batch_idx,
+    per_token=False,
     *,
     use_pdl,
 ):
     """Compile fwd combine kernel using cute fake tensors (no real GPU tensors needed)."""
+    if per_token:
+        assert (
+            head_dim == 128
+            and tile_m == 8
+            and k_block_size == 128
+            and has_cu_seqlens
+            and not has_seqused
+            and not has_lse
+            and not has_varlen_batch_idx
+        ), (
+            "per_token combine requires varlen head_dim=128 without "
+            "lse, seqused, or varlen_batch_idx"
+        )
     sym = cute.sym_int
     div = 128 // dtype_partial.width  # 16-byte alignment in elements
 
@@ -2502,6 +2587,7 @@ def _compile_fwd_combine(
         k_block_size=k_block_size,
         log_max_splits=log_max_splits,
         use_pdl=use_pdl,
+        per_token=per_token,
     )
     if not fa_combine.can_implement(
         dtype,
@@ -2558,7 +2644,9 @@ def _compile_fwd_combine(
     mSeqused = (
         fake_tensor(Int32, (batch_for_1d,), divisibility=1) if has_seqused else None
     )
-    mNumSplitsDynamic = None  # Not parametrized in compile_key
+    mNumSplitsDynamic = (
+        fake_tensor(Int32, (sym(),), divisibility=1) if per_token else None
+    )
     mVarlenBatchIdx = (
         fake_tensor(Int32, (batch_for_1d,), divisibility=1)
         if has_varlen_batch_idx
@@ -2624,6 +2712,7 @@ def _flash_attn_fwd_combine(
     semaphore_to_reset: Optional[torch.Tensor] = None,
     *,
     max_seqlen_q: Optional[int] = None,
+    per_token: bool = False,
 ) -> None:
     """Forward combine kernel for split attention computation.
 
@@ -2678,6 +2767,9 @@ def _flash_attn_fwd_combine(
         seqused,
         varlen_batch_idx,
     )
+    if per_token:
+        assert num_splits_dynamic_ptr is not None
+        compile_key += (True,)
     if compile_key not in _flash_attn_fwd_combine.compile_cache:
         _flash_attn_fwd_combine.compile_cache[compile_key] = _compile_fwd_combine(
             *compile_key, use_pdl=use_pdl

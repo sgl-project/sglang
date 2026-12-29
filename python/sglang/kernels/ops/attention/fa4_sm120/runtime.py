@@ -953,6 +953,7 @@ class Sm120ForwardPolicy:
         bias_block_size: int,
         rel_extent_padded: int,
         plan: Sm120ForwardPlan,
+        compact_wide: bool = False,
     ) -> FlashAttentionForwardSm120:
         if not FlashAttentionForwardSm120.can_implement(
             dtype,
@@ -992,11 +993,15 @@ class Sm120ForwardPolicy:
                 )
         Kernel = FlashAttentionForwardSm120
         if plan.transpose_qk_pv:
+            assert not compact_wide, (
+                "CompactWide scheduling is incompatible with transpose_qk_pv decode"
+            )
             from sglang.kernels.ops.attention.fa4_sm120.flash_fwd_decode import (
                 FlashAttentionForwardSm120DecodeTranspose,
             )
 
             Kernel = FlashAttentionForwardSm120DecodeTranspose
+        extra_kwargs = {"compact_wide": compact_wide} if compact_wide else {}
         return Kernel(
             dtype,
             head_dim,
@@ -1021,6 +1026,7 @@ class Sm120ForwardPolicy:
             paged_kv=paged_kv,
             split_qk_n=plan.split_qk_n,
             split_kv_blocks_per_cta=plan.split_kv_blocks_per_cta,
+            **extra_kwargs,
         )
 
 
