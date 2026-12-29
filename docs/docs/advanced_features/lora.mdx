@@ -66,7 +66,7 @@ from sglang.utils import wait_for_server, terminate_process
 server_process, port = launch_server_cmd(
     # Here we set max-device-loras to 2: one slot for adaptor and another one for base model
     """
-python3 -m sglang.launch_server --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
+sglang serve --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
     --enable-lora \
     --lora-paths lora0=algoprog/fact-generation-llama-3.1-8b-instruct-lora \
     --max-device-loras 2 \
@@ -109,7 +109,7 @@ terminate_process(server_process)
 ```python Example
 server_process, port = launch_server_cmd(
     """
-python3 -m sglang.launch_server --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
+sglang serve --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
     --enable-lora \
     --lora-paths lora0=algoprog/fact-generation-llama-3.1-8b-instruct-lora \
     lora1=Nutanix/Meta-Llama-3.1-8B-Instruct_SFT_lora_4_alpha_16_humaneval_raw_json \
@@ -170,7 +170,7 @@ lora0_new = "philschmid/code-llama-3-1-8b-text-to-sql-lora"  # rank - 256, targe
 os.environ["SGLANG_ADMIN_API_KEY"] = "your-admin-api-key"
 server_process, port = launch_server_cmd(
     """
-    python3 -m sglang.launch_server --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
+    sglang serve --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
     --enable-lora \
     --cuda-graph-max-bs-decode 2 \
     --max-device-loras 2 \
@@ -325,7 +325,7 @@ In the example below, we start a server with `lora1` loaded as pinned, `lora2` a
 ```python Example
 server_process, port = launch_server_cmd(
     """
-    python3 -m sglang.launch_server --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
+    sglang serve --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
     --enable-lora \
     --cuda-graph-max-bs-decode 8 \
     --max-device-loras 3 \
@@ -412,7 +412,7 @@ The `csgmv` backend was recently introduced to improve performance especially at
 ```python Example
 server_process, port = launch_server_cmd(
     """
-    python3 -m sglang.launch_server \
+    sglang serve \
     --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
     --enable-lora \
     --lora-backend csgmv \
@@ -442,7 +442,7 @@ SGLang supports LoRA serving with [data parallel attention (DPA)](/docs/advanced
 The following NVIDIA CUDA example uses four attention-DP ranks:
 
 ```bash
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path MODEL_PATH \
     --tp 4 \
     --attn-dp-size 4 \
@@ -475,7 +475,7 @@ lora2 = "philschmid/code-llama-3-1-8b-text-to-sql-lora"
 
 server_process, port = launch_server_cmd(
     """
-    python3 -m sglang.launch_server \
+    sglang serve \
     --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
     --enable-lora \
     --enable-lora-overlap-loading \

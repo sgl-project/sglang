@@ -238,17 +238,22 @@ def check_tests(ported, extra_paths=(), *, base=None):
     ) + extra_paths:
         before, old_reg = test_inventory(git_source(ported, path))
         after, new_reg = test_inventory(working_source(path))
-        assert old_reg == new_reg, f"Changed CI registrations: {path}"
         if base and path not in extra_paths:
             # Keep all tests from the new PLA parent plus MegaMoE additions.
             # Tests changed only upstream must follow the new parent.
-            shared, _ = test_inventory(git_source(ancestor, path))
+            shared, shared_reg = test_inventory(git_source(ancestor, path))
             upstream, upstream_reg = test_inventory(git_source(base, path))
+            # Follow an upstream suite move only when the PR left registration alone.
+            assert old_reg in (shared_reg, upstream_reg), (
+                f"Changed PR registrations: {path}"
+            )
             assert upstream_reg == new_reg, f"Changed upstream registrations: {path}"
             for name, count in before.items():
                 if count != shared.get(name):
                     upstream[name] = max(count, upstream.get(name, 0))
             before = upstream
+        else:
+            assert old_reg == new_reg, f"Changed CI registrations: {path}"
         missing = before.keys() - after.keys()
         assert not missing, f"Lost test methods: {path}: {sorted(missing)}"
         for name, count in before.items():

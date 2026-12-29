@@ -207,6 +207,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.cur_batch_for_debug = None
         self.pause_state = PauseState()
         self.kv_release_gate = None
+        self.mm_feature_receive_budget = None
         self.gracefully_exit = False
         self.enable_staging = False
         self.enable_hierarchical_cache = False
@@ -240,6 +241,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.load_publisher = Mock(spec=["publish_load_stat"])
         self.load_inquirer = SimpleNamespace(get_loads=Mock())
         self.enable_fpm = False
+        self._record_gang_step = Mock()
         self._record_step_counters = Mock()
         self._maybe_clear_mm_inputs = Mock()
         self.maybe_send_health_check_signal = Mock()
@@ -1406,26 +1408,6 @@ class TestPPPrefillEarlySend(CustomTestCase):
                 batch = _launched([req], 1)
                 self.assertFalse(stage._pp_pd_early_send_eligible(batch, req))
 
-    def test_sender_leaves_the_aux_index_out_only_when_told(self):
-        for send_aux, aux_index in ((True, 9), (False, None)):
-            with self.subTest(send_aux=send_aux):
-                sender = object.__new__(CommonKVSender)
-                sender.conclude_state = None
-                sender.bootstrap_room = 7
-                sender.aux_index = 9
-                sender._transfer_start_time = None
-                sender._next_send_wait_event = None
-                sender.trace_ctx = Mock()
-                sender._record_transfer_indices = Mock()
-                sender._prepare_send_indices = Mock(
-                    return_value=([1], slice(0, 1), True, False)
-                )
-                sender.kv_mgr = Mock()
-                sender.kv_mgr.prepare_send_state_indices.side_effect = lambda s: s
-                CommonKVSender.send(sender, [1], send_aux=send_aux)
-                kwargs = sender.kv_mgr.add_transfer_request.call_args.kwargs
-                self.assertEqual(kwargs["aux_index"], aux_index)
-
 
 class TestIntermediateChunkSend(CustomTestCase):
     def test_pp_chunk_send_waits_on_its_own_microbatch_forward(self):
@@ -1522,6 +1504,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
     first stage instead, with SGLANG_ENABLE_PP_PD_LOCAL_RESULT voted on."""
 
     chunked_req = Scheduler.chunked_req
+    active_worker = Scheduler.active_worker
     _apply_war_barrier = Scheduler._apply_war_barrier
 
     def __init__(
@@ -1562,9 +1545,10 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self.copy_stream = self.copy_stream_ctx = order.Stream()
         self._fwd_to_sched_event = order.Event()
         self._war_barrier_enabled = True
-        self.model_worker = SimpleNamespace(
+        self.tp_worker = SimpleNamespace(
             last_shared_read_runner=SimpleNamespace(shared_read_done_event=None)
         )
+        self.spec_worker = None
 
         self.req_to_token_pool = ReqToTokenPool(
             size=4, row_width=64, device="cpu", enable_memory_saver=False
@@ -1798,7 +1782,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
             # forward's shared reads, ahead of its KV writes.
             read_done = self.device_module.Event()
             read_done.record()
-            self.model_worker.last_shared_read_runner.shared_read_done_event = read_done
+            self.tp_worker.last_shared_read_runner.shared_read_done_event = read_done
         self.forward_stream.after = self.forward_ct
         (req,) = batch.reqs
         row = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx]

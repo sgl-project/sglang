@@ -15,10 +15,10 @@ from sglang.srt.hardware_backend.sail.quantization import mxfp4 as sail_mxfp4
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.layers.quantization import mxfp4
 from sglang.srt.runtime_context import get_flags, override_platform
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_ppu_ci(est_time=5, suite="extra-test-1-gpu-ppu")
 
 
 class TestSailMxfp4W4a16(CustomTestCase):

@@ -40,7 +40,14 @@ def record_mega_moe_counts(group, num_experts):
         ),
         get_parallel().override(moe_ep_group=SimpleNamespace(device_group=group)),
     ):
-        metadata = SimpleNamespace(num_layers=1, num_physical_experts=num_experts)
+        ep_size = group.size()
+        assert num_experts % ep_size == 0
+        metadata = SimpleNamespace(
+            num_layers=1,
+            ep_size=ep_size,
+            num_physical_experts=num_experts,
+            num_local_physical_experts=num_experts // ep_size,
+        )
         recorder = ExpertDistributionRecorder.init_new(metadata, group.rank())
         recorder.start_record()
         with (
