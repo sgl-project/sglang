@@ -10,7 +10,6 @@ import time
 from datetime import datetime, timezone
 from typing import AsyncIterator, Union
 
-import meteorjson
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
@@ -27,6 +26,7 @@ from sglang.srt.entrypoints.ollama.protocol import (
     OllamaTagsResponse,
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.utils.json_response import dumps_json
 
 
 class OllamaServing:
@@ -175,7 +175,7 @@ class OllamaServing:
                         done=False,
                     )
 
-                yield meteorjson.dumps(response.model_dump()) + b"\n"
+                yield dumps_json(response.model_dump()) + b"\n"
 
         return StreamingResponse(
             generate_stream(),
@@ -205,7 +205,7 @@ class OllamaServing:
             if request.stream:
                 # Return streaming response with done=True
                 async def empty_stream() -> AsyncIterator[bytes]:
-                    yield meteorjson.dumps(empty_response.model_dump()) + b"\n"
+                    yield dumps_json(empty_response.model_dump()) + b"\n"
 
                 return StreamingResponse(
                     empty_stream(),
@@ -291,7 +291,7 @@ class OllamaServing:
                         done=False,
                     )
 
-                yield meteorjson.dumps(response.model_dump()) + b"\n"
+                yield dumps_json(response.model_dump()) + b"\n"
 
         return StreamingResponse(
             generate_stream(),
