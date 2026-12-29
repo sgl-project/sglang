@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.multimodal_gen.runtime.layers import usp
+from sglang.multimodal_gen.runtime.layers.attention.parallel import usp
 from sglang.test.test_utils import CustomTestCase
 
 
