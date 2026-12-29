@@ -30,7 +30,7 @@ use crate::message::finish_reason::Matched;
 use crate::message::ids::Rid;
 use crate::message::request::{GenerateRequest, PromptTokenIdsSlot, max_batch_reqs_per_http_req};
 use crate::message::response::ChunkExtras;
-use crate::message::sampling::SamplingParams;
+use crate::message::sampling::{SamplingParams, WatermarkRequestConfig};
 use crate::message::types::{OneOrMany, TokenIds};
 use crate::utils::response::sse_response;
 
@@ -49,6 +49,9 @@ struct CompletionRequest {
     /// `token_ids` and, on its first chunk, the prompt's `prompt_token_ids`.
     #[serde(default)]
     return_token_ids: bool,
+    /// Python's per-request watermark settings, validated with the sampling
+    /// params rather than dropped by the typed OpenAI request.
+    watermark: Option<WatermarkRequestConfig>,
     #[serde(flatten)]
     routing: PDRoutingFields,
 }
@@ -87,6 +90,7 @@ async fn completions(
         request,
         skip_special_tokens,
         return_token_ids,
+        watermark,
         routing,
     } = match body {
         Ok(Json(request)) => request,
@@ -157,6 +161,7 @@ async fn completions(
             return openai_error(StatusCode::BAD_REQUEST, &message, false);
         }
     };
+    sampling.watermark = watermark;
     if let Some(skip_special_tokens) = skip_special_tokens {
         sampling.skip_special_tokens = skip_special_tokens;
     }

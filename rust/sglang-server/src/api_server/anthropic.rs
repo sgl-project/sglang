@@ -671,6 +671,7 @@ impl Anthropic<'_> {
             tools.as_deref().unwrap_or_default(),
             chat_request.parallel_tool_calls,
             self.server_args,
+            None,
         )
         .map_err(AnthropicFailure::invalid)?;
         if let Some(top_k) = request.top_k {
