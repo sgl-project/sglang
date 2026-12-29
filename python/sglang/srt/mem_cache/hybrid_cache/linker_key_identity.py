@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING
 
 import msgspec
 
-from sglang.srt.mem_cache.hicache_key_scheme import normalize_dtype, plan_unified_kv
+from sglang.srt.mem_cache.hicache_key_scheme import (
+    normalize_dtype,
+    plan_unified_kv,
+    storage_model_id,
+)
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolEntry
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
@@ -77,7 +81,9 @@ def build_linker_storage_layout(
     """Match HiCache's page-unified keys and bytes for a dense MHA or MLA pool."""
     memory = get_memory()
     if memory.hicache_storage_key_scheme != "unified":
-        return LinkerStorageLayout(get_model().model_path, None, pool_group.entry_map)
+        return LinkerStorageLayout(
+            storage_model_id(get_model().model_path), None, pool_group.entry_map
+        )
     # Side pools (indexers, windows, Mamba state, drafts) have no page-unified
     # byte order yet, so reject them instead of keying them ad hoc.
     side_pools = sorted(
@@ -102,10 +108,7 @@ def build_linker_storage_layout(
     entry, local_heads = canonical
     parallel = get_parallel()
     dtype = normalize_dtype(entry.device_pool.dtype)
-    # Same model id as cache_controller.storage_model_name for an untagged pool.
-    model_name = "-".join(
-        filter(None, (get_serving().served_model_name, f"dtype_{dtype}"))
-    )
+    model_name = storage_model_id(get_serving().served_model_name, dtype=dtype)
     plan = plan_unified_kv(
         model_id=model_name,
         dtype=dtype,

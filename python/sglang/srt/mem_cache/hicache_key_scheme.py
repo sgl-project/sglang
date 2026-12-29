@@ -216,6 +216,29 @@ def resolve_head_group_num(local_kv_heads: int) -> int:
     return local_kv_heads // head_group
 
 
+def storage_model_id(
+    model_name: str | None, *, dtype: str | None = None, format_tag: str | None = None
+) -> str:
+    """Keep controller and direct-linker checkpoint identity in sync at attach."""
+    from sglang.srt.runtime_context import get_context, get_model, get_serving
+
+    parts = [model_name]
+    # Standalone storage clients can be constructed without a published model.
+    if get_context().is_config_namespace_published("model"):
+        revision = get_model().revision
+        version = get_serving().weight_version
+        # Raw refs can contain path separators or exceed backend filename limits.
+        if revision:
+            parts.append(f"rev_{hashlib.sha256(revision.encode()).hexdigest()[:24]}")
+        if version and version != "default":
+            encoded = msgspec.msgpack.encode(("version", version))
+            parts.append(f"ckpt_{hashlib.sha256(encoded).hexdigest()[:16]}")
+    parts.append(format_tag)
+    if dtype is not None:
+        parts.append(f"dtype_{dtype}")
+    return "-".join(part for part in parts if part)
+
+
 def normalize_dtype(dtype: object) -> str:
     """``torch.bfloat16`` -> ``"bfloat16"``."""
     return str(dtype).removeprefix("torch.")
