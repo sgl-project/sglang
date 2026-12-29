@@ -903,6 +903,48 @@ def run_dp_sharded_vision_model_on_items(
     return embeddings
 
 
+def plan_dp_encoder_item_assignment(
+    items: Sequence,
+    sizes: list[int],
+    num_gpus: int,
+) -> tuple[tuple[list[int], list[int], list[int]], list[bool]]:
+    """Compute a load-balanced DP assignment and mark deferred GPU items to pin.
+
+    Must run before local encoding while every rank still holds identical proxies.
+    """
+    pinned_ranks = [item.model_specific_data.get(DP_ENCODER_RANK_KEY) for item in items]
+    deferred_candidates = [
+        rank is None and _defers_feature_reconstruction(item)
+        for item, rank in zip(items, pinned_ranks)
+    ]
+    to_pin = (
+        deferred_candidates
+        if any(deferred_candidates)
+        and get_mm().mm_feature_transport in ("cuda_ipc", "cuda_vmm")
+        else [False] * len(items)
+    )
+    lb_assignment = get_dp_encoder_lb_assignment(
+        sizes,
+        num_gpus,
+        pinned_ranks if any(rank is not None for rank in pinned_ranks) else None,
+    )
+    return lb_assignment, to_pin
+
+
+def finalize_dp_encoder_item_pins(
+    items: Sequence,
+    to_pin: Sequence[bool],
+    lb_assignment: tuple[list[int], list[int], list[int]],
+    *,
+    local_rank: int,
+) -> None:
+    """Pin deferred items to their encoder rank and release non-owner leases."""
+    if any(to_pin):
+        _pin_items_to_their_encoder_rank(
+            items, to_pin, lb_assignment, local_rank=local_rank
+        )
+
+
 def _defers_feature_reconstruction(item) -> bool:
     # A pool-full fallback keeps the processor's marker but arrives as a tensor.
     return item.model_specific_data.get(
