@@ -15,6 +15,7 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
     DSATopKBackend,
     TopkTransformMethod,
 )
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
@@ -146,12 +147,12 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
         request's length (its KV tokens, draft tokens included), the weight a request
         split balances on; ``dsa_seqlens_expanded`` [rows] holds each row's, from which
         the top-k v2 plan is rebuilt. The paged MQA schedule is rebuilt for
-        ``num_sms``. ``page_table_1`` is dropped, so a route other than v2 PAGED fails
-        on the result; every other field stays the batch's. Device ops only, fixed
-        shapes per (requests, rows_per_req): safe under CUDA-graph capture. ``out``
-        maps field names to destinations of the selected tensors. The result does
-        not depend on the layer: a caller may select once a step and reuse it while
-        ``attn_metadata`` is the same object.
+        ``num_sms``, or left to FlashInfer's logits kernel. ``page_table_1`` is dropped,
+        so a route other than v2 PAGED fails on the result; every other field stays the
+        batch's. Device ops only, fixed shapes per (requests, rows_per_req): safe under
+        CUDA-graph capture. ``out`` maps field names to destinations of the selected
+        tensors. The result does not depend on the layer: a caller may select once a step
+        and reuse it while ``attn_metadata`` is the same object.
         """
         from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
         from sglang.srt.layers.attention.dsa.utils import (
@@ -199,11 +200,16 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
             ctx_lens_2d = select(
                 "paged_mqa_ctx_lens_2d", self.paged_mqa_ctx_lens_2d, zero_pads=True
             )
-            # 64: DeepGEMM's block_kv, as the backend builds the schedule.
-            schedule = resolve_paged_mqa_logits_metadata_fn()(ctx_lens_2d, 64, num_sms)
-            dst = out.get("paged_mqa_schedule_metadata")
-            if dst is not None:
-                schedule = dst.copy_(schedule)
+            # FlashInfer's schedule has the same shape but its own format; its kernel
+            # builds one when it gets none.
+            if get_exec().kernel.dsa_paged_mqa_logits_backend != "flashinfer":
+                # 64: DeepGEMM's block_kv, as the backend builds the schedule.
+                schedule = resolve_paged_mqa_logits_metadata_fn()(
+                    ctx_lens_2d, 64, num_sms
+                )
+                dst = out.get("paged_mqa_schedule_metadata")
+                if dst is not None:
+                    schedule = dst.copy_(schedule)
         indexer_page_table = (
             None
             if self.indexer_page_table is None

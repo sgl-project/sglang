@@ -172,7 +172,7 @@ class TestDraftLoopWithAShardLayout(CustomTestCase):
             ),
             patch.object(eagle_worker_v2, "distributed_argmax", shard_argmax),
         ):
-            _, _, tokens, _ = eagle_worker_v2.EagleDraftWorker.draft_forward(
+            _, _, tokens, _ = eagle_worker_v2.EAGLEWorkerV2.draft_forward(
                 worker, batch, greedy=True
             )
         return tokens.tolist(), batch.positions.tolist()

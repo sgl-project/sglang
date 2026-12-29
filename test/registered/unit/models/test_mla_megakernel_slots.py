@@ -363,7 +363,7 @@ def _indexer_metadata(num_reqs=3, rows_per_req=2):
 
 
 class TestIndexerRequestSplit(CustomTestCase):
-    def _select(self, metadata, **kwargs):
+    def _select(self, metadata, *, logits_backend="auto", **kwargs):
         schedules, plans = [], []
 
         def schedule_fn(ctx_lens_2d, block_kv, num_sms):
@@ -381,6 +381,9 @@ class TestIndexerRequestSplit(CustomTestCase):
                 return_value=schedule_fn,
             ),
             patch("sglang.kernels.ops.attention.dsv4.topk.plan_topk_v2", plan_topk_v2),
+            get_context().override_server_args(
+                dsa_paged_mqa_logits_backend=logits_backend
+            ),
         ):
             local = metadata.select_requests(
                 req_idx=torch.tensor([2, 0]),
@@ -421,6 +424,12 @@ class TestIndexerRequestSplit(CustomTestCase):
         self.assertIsNone(attn.page_table_1)
         self.assertIs(attn.cu_seqlens_q, source.cu_seqlens_q)
         self.assertEqual(source.cache_seqlens_int32.tolist(), [10, 20, 30])
+
+        # DeepGEMM's schedule would pass for FlashInfer's, whose kernel builds its own.
+        local, _, _ = self._select(metadata, logits_backend="flashinfer")
+        self.assertIsNone(local.paged_mqa_schedule_metadata)
+        self.assertIsNone(local.attn_metadata.paged_mqa_schedule_metadata)
+        self.assertEqual(local.paged_mqa_ctx_lens_2d.tolist(), [[29, 30], [0, 0]])
 
         with self.assertRaisesRegex(ValueError, "indexer_page_table has 5 rows"):
             self._select(
