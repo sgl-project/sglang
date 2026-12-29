@@ -336,6 +336,7 @@ class TestHostStack(CustomTestCase):
             hicache_write_policy="write_through",
             hicache_io_backend="kernel",
             hicache_host_memory_mode="default",
+            hicache_mamba_dtype="auto",
         )
         controller = {}
 
