@@ -225,6 +225,23 @@ def _render_sample(sample: dict, failures_only: bool) -> str:
                 parts.append(
                     f"<pre>before: {html.escape(before)}\nafter:  {html.escape(after)}</pre>"
                 )
+            elif ttype in ("table", "table_accuracy"):
+                if ttype == "table":
+                    fields = (
+                        "cell",
+                        "up",
+                        "down",
+                        "left",
+                        "right",
+                        "top_heading",
+                        "left_heading",
+                    )
+                else:
+                    fields = ("cell_text", "relationship", "neighbor_text")
+                expected = "\n".join(
+                    f"{key}: {ti[key]}" for key in fields if ti.get(key) is not None
+                )
+                parts.append(f"<pre>{html.escape(expected or 'Not recorded')}</pre>")
             parts.append("</div>")
             # Right pane — OCR formulas extracted (if math type)
             parts.append('<div class="pane">')
