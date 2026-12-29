@@ -57,40 +57,36 @@ class C_UnifiedRadixCacheHook(BaseHook):
             ):
                 controller = getattr(self, "cache_controller", None)
                 if (
-                    n_storage_hit is not None
-                    and n_storage_hit > 0
+                    n_storage_hit
                     and controller is not None
-                    and bool(
-                        getattr(controller, "prefetch_completion_sync_groups", None)
-                    )
+                    and getattr(controller, "prefetch_completion_sync_groups", None)
                     and not (
                         getattr(self, "pp_size", 1) > 1
                         and getattr(self, "host_memory_mode", "cache") == "buffer_only"
                     )
                 ):
-                    hit_queue = getattr(controller, "prefetch_hit_queue", None)
-                    if hit_queue is not None:
-                        if len(hit_queue.queue) < n_storage_hit:
-                            handle_pending_operations(controller)
-                        ops = list(hit_queue.queue)[:n_storage_hit]
-                        if len(ops) == n_storage_hit:
-                            votes = torch.tensor(
-                                [int(op.storage_hit_count) for op in ops],
-                                dtype=torch.int64,
-                                device="cpu",
+                    hit_queue = controller.prefetch_hit_queue
+                    if len(hit_queue.queue) < n_storage_hit:
+                        handle_pending_operations(controller)
+                    ops = list(hit_queue.queue)[:n_storage_hit]
+                    if len(ops) == n_storage_hit:
+                        votes = torch.tensor(
+                            [int(op.storage_hit_count) for op in ops],
+                            dtype=torch.int64,
+                            device="cpu",
+                        )
+                        self._all_reduce_storage_drain(votes)
+                        for op, agreed in zip(ops, votes.tolist()):
+                            agreed_tokens = (
+                                min(int(op.storage_hit_count), int(agreed))
+                                // self.page_size
+                                * self.page_size
                             )
-                            self._all_reduce_storage_drain(votes)
-                            for op, agreed in zip(ops, votes.tolist()):
-                                agreed_tokens = (
-                                    min(int(op.storage_hit_count), int(agreed))
-                                    // self.page_size
-                                    * self.page_size
-                                )
-                                if agreed_tokens < op.storage_hit_count:
-                                    op.storage_hit_count = agreed_tokens
-                                    op.hash_value = op.hash_value[
-                                        : agreed_tokens // self.page_size
-                                    ]
+                            if agreed_tokens < op.storage_hit_count:
+                                op.storage_hit_count = agreed_tokens
+                                op.hash_value = op.hash_value[
+                                    : agreed_tokens // self.page_size
+                                ]
                 return original_drain_queues(self, n_storage_hit, *args, **kwargs)
 
             target._drain_storage_control_queues_impl = (
@@ -109,14 +105,12 @@ class C_UnifiedRadixCacheHook(BaseHook):
                     operation.completed_tokens = agreed_tokens
                     full_kv_tokens = len(operation.hash_value) * self.page_size
                     matched_ack = None
-                    ack_queue = getattr(controller, "ack_prefetch_queue", None)
-                    if ack_queue is not None:
-                        for ack in list(ack_queue.queue):
-                            if ack is not None and ack.operation is operation:
-                                ack.completed_tokens = agreed_tokens
-                                if agreed_tokens < full_kv_tokens:
-                                    ack.pool_hits = None
-                                matched_ack = ack
+                    for ack in list(controller.ack_prefetch_queue.queue):
+                        if ack is not None and ack.operation is operation:
+                            ack.completed_tokens = agreed_tokens
+                            if agreed_tokens < full_kv_tokens:
+                                ack.pool_hits = None
+                            matched_ack = ack
                     if agreed_tokens < full_kv_tokens:
                         operation.pool_transfers_done = False
                         pool_res = getattr(operation, "pool_storage_result", None)

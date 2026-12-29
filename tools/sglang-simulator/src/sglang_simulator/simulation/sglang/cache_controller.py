@@ -63,21 +63,16 @@ def resolve_multi_rank_prefetch_tokens(controller, operation) -> Optional[int]:
     if not _uses_multi_rank_prefetch_sync(controller, operation):
         return None
     page_size = controller.page_size
-    chunked = getattr(controller, "chunked_prefetch_operation", None)
+    chunked = controller.chunked_prefetch_operation
     if chunked is not None and chunked["operation"] is operation:
         return int(chunked["progress_tokens"]) // page_size * page_size
-    ack_queue = getattr(controller, "ack_prefetch_queue", None)
-    if ack_queue is not None:
-        for ack in list(ack_queue.queue):
-            if ack is not None and ack.operation is operation:
-                return int(ack.completed_tokens or 0) // page_size * page_size
-    if any(
-        queued is operation
-        for queue_attr in ("sim_prefetch_buffer", "prefetch_buffer")
-        for queued in list(getattr(getattr(controller, queue_attr, None), "queue", ()))
-    ):
-        return 0
-    return int(getattr(operation, "completed_tokens", 0)) // page_size * page_size
+    for ack in list(controller.ack_prefetch_queue.queue):
+        if ack is not None and ack.operation is operation:
+            return int(ack.completed_tokens or 0) // page_size * page_size
+    for q in (controller.sim_prefetch_buffer, controller.prefetch_buffer):
+        if q is not None and operation in list(q.queue):
+            return 0
+    return int(operation.completed_tokens) // page_size * page_size
 
 
 def _operation_bytes_per_token(controller, operation, storage_hit_count: int) -> float:
@@ -683,14 +678,15 @@ class C_HybridCacheController(BaseHook):
             if state.consumed or state.ready_event.is_set():
                 return True
             op = state.operation
-            chunked = getattr(controller, "chunked_prefetch_operation", None)
-            if chunked is not None and chunked["operation"] is op:
-                return True
-            for q_name in ("prefetch_buffer", "sim_prefetch_buffer"):
-                q = getattr(controller, q_name, None)
-                if q is not None and op in list(q.queue):
-                    return True
-            return False
+            chunked = controller.chunked_prefetch_operation
+            return (
+                (chunked is not None and chunked["operation"] is op)
+                or (
+                    controller.prefetch_buffer is not None
+                    and op in list(controller.prefetch_buffer.queue)
+                )
+                or op in list(controller.sim_prefetch_buffer.queue)
+            )
 
         def wrapped_init(self, *args, **kwargs):
             result = original_init(self, *args, **kwargs)
@@ -709,13 +705,10 @@ class C_HybridCacheController(BaseHook):
                     try:
                         while time.monotonic() < deadline and thread.is_alive():
                             with self.pp_prefetch_state_lock:
-                                decision = getattr(
-                                    self, "pp_prefetch_decisions", {}
-                                ).get(rid)
+                                decision = self.pp_prefetch_decisions.get(rid)
                                 state = self.pp_prefetch_states.get(rid)
                             if (
-                                decision is not None
-                                and getattr(decision, "name", None) != "TICKETED"
+                                decision is not None and decision.name != "TICKETED"
                             ) or _pp_ticket_dispatched(self, state):
                                 break
                             slept = True
