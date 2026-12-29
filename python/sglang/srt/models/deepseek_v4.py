@@ -4907,7 +4907,7 @@ class DeepseekV4Model(nn.Module):
                 and hidden_states.shape[-1] % 128 == 0
                 and hidden_states.is_contiguous()
             ):
-                from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import (
+                from sglang.srt.hardware_backend.npu.dsv4.tile_kernels import (
                     get_tile_kernels_op,
                 )
 
@@ -5102,7 +5102,7 @@ class DeepseekV4Model(nn.Module):
                 and pre_hc_head.dtype == torch.bfloat16
                 and pre_hc_head.is_contiguous()
             ):
-                from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import (
+                from sglang.srt.hardware_backend.npu.dsv4.tile_kernels import (
                     get_tile_kernels_op,
                 )
 

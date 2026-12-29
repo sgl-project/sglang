@@ -2,8 +2,9 @@
 
 import sys
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -36,33 +37,46 @@ class TestNpuDsv4Mhc(CustomTestCase):
 
     def test_mega_mhc_requires_a_compatible_npu_provider(self):
         """The Ascend kernel rejects nonempty calls on 28-core cards."""
+        from sglang.kernels.ops.layernorm import mhc_mega
         from sglang.srt.hardware_backend.npu import utils as npu_utils
         from sglang.srt.models import deepseek_v4_mhc as mhc
 
         cfg = SimpleNamespace(cp_prefill=False, mult=4, hidden=5120)
-        supported = SimpleNamespace(get_num_sms=lambda: 32, mega_mhc=lambda: None)
-        cases = (
-            (None, True, False),
-            (SimpleNamespace(get_num_sms=lambda: 32), True, False),
-            (
-                SimpleNamespace(get_num_sms=lambda: 28, mega_mhc=lambda: None),
-                True,
-                False,
+        lookup = mhc_mega.get_mega_mhc_kernel
+        lookup.cache_clear()
+        self.addCleanup(lookup.cache_clear)
+        with (
+            patch.object(mhc, "_is_npu", True),
+            patch.object(
+                mhc, "is_batch_invariant_mode_enabled", return_value=False
+            ) as invariant,
+            patch.object(npu_utils, "is_npu_arch35", return_value=True) as arch35,
+            patch.object(
+                torch,
+                "get_device_module",
+                return_value=SimpleNamespace(device=nullcontext),
             ),
-            (supported, False, False),
-            (supported, True, True),
-        )
-        for provider, arch35, expected in cases:
-            with (
-                self.subTest(provider=provider, arch35=arch35),
-                patch.dict(sys.modules, {"deep_gemm": provider}),
-                patch.object(mhc, "_is_npu", True),
-                patch.object(
-                    mhc, "is_batch_invariant_mode_enabled", return_value=False
-                ),
-                patch.object(npu_utils, "is_npu_arch35", return_value=arch35),
-            ):
-                self.assertEqual(mhc._can_use_mega_mhc(cfg), expected)
+            patch.object(mhc_mega, "import_module") as load,
+        ):
+            load.side_effect = ImportError("DeepGEMM not installed")
+            self.assertFalse(mhc.can_use_mega_mhc(cfg, Mock(type="npu")))
+            load.side_effect = None
+            load.return_value = SimpleNamespace()
+            self.assertFalse(mhc.can_use_mega_mhc(cfg, Mock(type="npu")))
+
+            # A second probe on either device would exhaust this sequence.
+            load.return_value = SimpleNamespace(
+                mega_mhc=lambda: None, get_num_sms=Mock(side_effect=[28, 32])
+            )
+            small, large = Mock(type="npu"), Mock(type="npu")
+            for _ in range(2):
+                self.assertFalse(mhc.can_use_mega_mhc(cfg, small))
+                self.assertTrue(mhc.can_use_mega_mhc(cfg, large))
+            invariant.return_value = True
+            self.assertFalse(mhc.can_use_mega_mhc(cfg, large))
+            invariant.return_value = False
+            arch35.return_value = False
+            self.assertFalse(mhc.can_use_mega_mhc(cfg, large))
 
     def test_pre_uses_kernel_default_with_shifted_mix(self):
         """Pinning a backend by CANN version bypassed the fused pre-mix on 9.3."""

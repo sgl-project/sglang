@@ -1,10 +1,36 @@
-"""SGLang DSv4.1 prefill integration of Mega mHC.
+"""DeepGEMM Mega-mHC for CUDA prefill and Ascend prefill and decode.
 
 Credit: DeepSeek's DeepGEMM project provides the fused Mega mHC kernel.
 https://github.com/deepseek-ai/DeepGEMM
 """
 
+from functools import cache
+from importlib import import_module
+from typing import Callable, Optional
+
 import torch
+
+
+@cache
+def get_mega_mhc_kernel(device: torch.device) -> Optional[Callable]:
+    # ROCm tensors also report "cuda" but use AITER instead of DeepGEMM.
+    if device.type != "npu" and not (
+        device.type == "cuda" and torch.version.cuda is not None
+    ):
+        return None
+    try:
+        deep_gemm = import_module("deep_gemm")
+        kernel = deep_gemm.mega_mhc
+        if not callable(kernel):
+            return None
+        if device.type == "npu":
+            # DeepGEMM-Ascend requires 32 AI cores and queries the current device.
+            with torch.get_device_module(device).device(device):
+                if not callable(deep_gemm.get_num_sms) or deep_gemm.get_num_sms() != 32:
+                    return None
+        return kernel
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        return None
 
 
 def mhc_mega_boundary(
@@ -35,7 +61,9 @@ def mhc_mega_boundary(
 
     ``y_fp8`` / ``y_gemm_sf`` also receive the normed rows as a DeepGEMM MXFP8 pair.
     """
-    import deep_gemm
+    kernel = get_mega_mhc_kernel(x.device)
+    if kernel is None:
+        raise RuntimeError(f"DeepGEMM Mega-mHC is unavailable on {x.device}")
 
     rows, hidden = x.shape
     hc = residual.shape[1]
@@ -49,7 +77,7 @@ def mhc_mega_boundary(
     if moe_input is not None:
         assert y_fp8 is None
         y_fp8, y_routed_sf, y_shared_sf, shared_sf_block_m = moe_input
-    deep_gemm.mega_mhc(
+    kernel(
         x=x,
         residual=residual,
         shifted_prev_mix=pre.unsqueeze(-1),

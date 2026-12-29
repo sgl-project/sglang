@@ -29,7 +29,10 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.ops.layernorm.mhc_mega import mhc_mega_boundary
+from sglang.kernels.ops.layernorm.mhc_mega import (
+    get_mega_mhc_kernel,
+    mhc_mega_boundary,
+)
 from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
     MAX_ROWS as DECODE_POST_COMBINE_MAX_ROWS,
 )
@@ -750,7 +753,7 @@ def _compute_triplet(
     return coefficients
 
 
-def _can_use_mega_mhc(cfg: HcConfig) -> bool:
+def can_use_mega_mhc(cfg: HcConfig, device: torch.device) -> bool:
     """Single-pass Mega-mHC boundary.
 
     SM100 keeps DeepGEMM behind its opt-in prefill flag. gfx950 DeepSeek-V4.1
@@ -767,20 +770,12 @@ def _can_use_mega_mhc(cfg: HcConfig) -> bool:
             return False
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
-        if not is_npu_arch35():
-            return False
-        try:
-            import deep_gemm
-
-            # DeepGEMM-Ascend requires 32 AI cores for nonempty Mega-mHC calls.
-            return callable(deep_gemm.mega_mhc) and deep_gemm.get_num_sms() == 32
-        except (ImportError, AttributeError, OSError, RuntimeError):
-            return False
+        return is_npu_arch35() and get_mega_mhc_kernel(device) is not None
     if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get():
         return False
     if _is_hip:
         return _is_gfx95_supported and cfg.mult == 4 and cfg.hidden == 5120
-    return get_platform().is_sm100
+    return get_platform().is_sm100 and get_mega_mhc_kernel(device) is not None
 
 
 def _run_flydsl_mega_mhc(
@@ -841,7 +836,7 @@ def can_use_mega_closed_seam(hc: HcSubLayer) -> bool:
     """Whether gfx950 Mega-mHC can run this hyper-connection at a closed seam."""
     return (
         _is_hip
-        and _can_use_mega_mhc(hc.cfg)
+        and can_use_mega_mhc(hc.cfg, hc.fn.device)
         and make_boundary(hc.norm, accepts_mxfp8=False).norm_fusable
     )
 
@@ -897,8 +892,8 @@ def _post_fusion(
         and next.norm_fusable
         and next.hc is not None
         and (next.extend or _is_npu)
-        and _can_use_mega_mhc(cfg)
         and y.shape[0] > 0
+        and can_use_mega_mhc(cfg, y.device)
     ):
         if _is_hip:
             return _hip_flydsl_mega_mhc(y, residual, pre, post_mix, comb, next.hc)

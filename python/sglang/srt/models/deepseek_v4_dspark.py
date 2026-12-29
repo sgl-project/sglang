@@ -28,7 +28,6 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
@@ -808,10 +807,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             getattr(config, "hc_pre_from_prev_sublayer", False)
         )
         self.use_npu_draft_mega_mhc = (
-            self.hc_pre_from_prev_sublayer
+            _is_npu
+            and self.hc_pre_from_prev_sublayer
             and envs.SGLANG_NPU_DSPARK_MEGA_MHC.get()
-            and _is_npu
-            and is_npu_arch35()
         )
 
         if self.uses_own_vocab_modules:
@@ -1048,7 +1046,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             residual_batch.start(forward_batch)
         # Draft stages do not have recorder layer indices.
         with get_global_expert_distribution_recorder().disable_this_region():
-            if self.use_npu_draft_mega_mhc:
+            if self.use_npu_draft_mega_mhc and mhc.can_use_mega_mhc(
+                self.stages[0].hc_cfg, x.device
+            ):
                 state = mhc.HcState(x, pre=self._entry_premix(x.shape[0], x.device))
                 for stage, (ffn_boundary, next_attention) in zip(
                     self.stages, self._draft_mhc_boundaries
