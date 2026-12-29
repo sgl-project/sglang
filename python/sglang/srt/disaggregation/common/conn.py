@@ -112,6 +112,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
     get_serving,
+    is_scheduler_io_rank,
     linear_attn_tp_size,
     max_prefill_buffer_tokens,
 )
@@ -3234,10 +3235,13 @@ class CommonKVSender(BaseKVSender):
                 get_parallel().load_balance_method != "follow_bootstrap_room"
                 or envs.SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK.get()
             ):
-                self._dp_rank_registration = self.kv_mgr.publish_prefill_dp_rank(
-                    bootstrap_addr=self.bootstrap_server_url,
-                    bootstrap_room=self.bootstrap_room,
-                )
+                # Only the rank that answers the client: it waits in clear() for its
+                # own registration, not for one a peer rank is still sending.
+                if is_scheduler_io_rank():
+                    self._dp_rank_registration = self.kv_mgr.publish_prefill_dp_rank(
+                        bootstrap_addr=self.bootstrap_server_url,
+                        bootstrap_room=self.bootstrap_room,
+                    )
             elif dp_rank != self.bootstrap_room % get_parallel().num_dp_ranks:
                 # follow_bootstrap_room was overridden by external routed_dp_rank
                 self.kv_mgr.record_failure(

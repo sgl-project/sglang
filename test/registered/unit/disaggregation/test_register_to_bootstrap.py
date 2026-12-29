@@ -227,10 +227,13 @@ BAD_ROOM = 13
 class TestRegisterPrefillDpRank(CustomTestCase):
     def setUp(self):
         override = get_context().override_server_args(
-            dp_size=2, load_balance_method="total_tokens"
+            tp_size=2, dp_size=2, load_balance_method="total_tokens"
         )
         override.install()
         self.addCleanup(override.restore)
+        self.enterContext(
+            get_parallel().override(pp_rank=0, attn_tp_rank=0, attn_cp_rank=0)
+        )
         self.server = StalledBootstrapServer()
         patcher = patch("requests.Session.post", self.server.post)
         patcher.start()
@@ -255,9 +258,10 @@ class TestRegisterPrefillDpRank(CustomTestCase):
     def _drain(self, mgr):
         """Let the server answer until nothing is pending."""
         self.server.answer.set()
-        thread = mgr._dp_rank_publisher._thread
+        publisher = mgr._dp_rank_publisher
         mgr.deregister_from_bootstrap()
-        thread.join()
+        if publisher is not None:
+            publisher._thread.join()
 
     def test_a_stalled_bootstrap_server_does_not_hold_the_scheduler(self):
         """The scheduler builds senders while the server withholds its replies; every
@@ -280,6 +284,17 @@ class TestRegisterPrefillDpRank(CustomTestCase):
         threading.Timer(0.1, self.server.answer.set).start()
         sender.clear()
         self.assertEqual(self.server.ranks, {10: 0})
+
+    def test_only_the_rank_answering_the_client_registers_a_room(self):
+        """TP rank 0 waits for its own registration before it answers, not for one a
+        peer is still sending, which would land after the client reused the room."""
+        managers = [self._manager(dp_rank=1) for _ in range(2)]
+        for tp_rank, mgr in enumerate(managers):
+            with get_parallel().override(attn_tp_rank=tp_rank):
+                CommonKVSender(mgr, "127.0.0.1:8998", 10)
+        for mgr in managers:
+            self._drain(mgr)
+        self.assertEqual(self.server.order, [10])
 
     def test_releasing_a_room_does_not_wait_for_the_registrations_ahead_of_it(self):
         """Only a request being sent can still land late. One queued behind a stalled
