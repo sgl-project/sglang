@@ -50,8 +50,6 @@ from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
 
-_is_npu = is_npu()
-
 
 def _mtp_quant_config(quant_config):
     """The quantization the MTP module itself is built with.
@@ -251,12 +249,15 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
 
         self.lm_head = target_lm_head
 
-    def supports_npu_last_token_prefill(self, *, kv_cache_dtype: torch.dtype) -> bool:
+    def supports_last_token_prefill(self, *, kv_cache_dtype: torch.dtype) -> bool:
         from sglang.srt.runtime_context import get_memory
 
+        quant_config = self.quant_config
         return (
-            _is_npu
-            and self.quant_config is None
+            (
+                quant_config is None
+                or (current_platform.is_cuda() and quant_config.get_name() == "fp8")
+            )
             and self.config.model_type == "qwen3_5_text"
             and len(self.model.layers) == 1
             and kv_cache_dtype in (torch.float16, torch.bfloat16)
@@ -268,9 +269,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             and not get_parallel().dcp_enabled
         )
 
-    def _npu_last_token_prefill(
-        self, input_ids, positions, forward_batch, hidden_states
-    ):
+    def _last_token_prefill(self, input_ids, positions, forward_batch, hidden_states):
         from sglang.srt.model_executor.forward_context import (
             forward_context,
             get_attn_backend,
@@ -293,8 +292,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             layer.attn.v_scale,
         )
 
-        # Projection shapes stay identical to the full prefill. In particular,
-        # do not change BF16 FC/QKV GEMMs from L rows to L-1 plus one row.
+        # Keep the full prefill FC/QKV GEMM shapes to preserve draft KV numerics.
         last = (
             forward_batch.extend_start_loc + forward_batch.extend_seq_lens - 1
         ).long()
@@ -402,7 +400,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             if self.is_mrope_enabled and forward_batch.mrope_positions is not None:
                 positions = forward_batch.mrope_positions
             if forward_batch._qwen_mtp_last_token_only:
-                return self._npu_last_token_prefill(
+                return self._last_token_prefill(
                     input_ids, positions, forward_batch, hidden_states
                 )
 

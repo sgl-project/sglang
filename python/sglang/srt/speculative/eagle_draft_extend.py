@@ -670,9 +670,7 @@ def _run_draft_extend_for_prefill(
 
     # The last-token MTP body is selected only for eager draft prefill.
     if (
-        _is_npu
-        and envs.SGLANG_OPT_NPU_MTP_KV_ONLY_PREFILL.get()
-        and draft_runner.prefill_cuda_graph_runner is None
+        draft_runner.prefill_cuda_graph_runner is None
         and forward_batch.forward_mode == ForwardMode.EXTEND
         and len(forward_batch.input_ids) >= 512
         and draft_runner.lora_manager is None
@@ -682,7 +680,7 @@ def _run_draft_extend_for_prefill(
         and mm_input_embeds is None
         and all(length > 0 for length in forward_batch.extend_seq_lens_cpu)
     ):
-        supports = getattr(draft_runner.model, "supports_npu_last_token_prefill", None)
+        supports = getattr(draft_runner.model, "supports_last_token_prefill", None)
         if callable(supports) and supports(kv_cache_dtype=draft_runner.kv_cache_dtype):
             forward_batch._qwen_mtp_last_token_only = True
 

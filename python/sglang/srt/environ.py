@@ -2072,8 +2072,6 @@ class Envs:
     # into a small CUDA graph, collapsing its host dispatch cost to one launch.
     # Experimental; auto-falls back to eager if the backend's prep is not capturable.
     SGLANG_ENABLE_METADATA_GLUE_GRAPH = EnvBool(False)
-    # Qwen MTP draft prefill with full KV writes and last-token attention/FFN.
-    SGLANG_OPT_NPU_MTP_KV_ONLY_PREFILL = EnvBool(False)
     # Experimental: capture the EAGLE verify's sampling, acceptance and state commit
     # in CUDA graphs (speculative/eagle_post_verify_graphs.py).
     SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH = EnvBool(_nv_mega_default)
@@ -3154,6 +3152,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     ),
     "SGLANG_OPT_DSPARK_SPLIT_ACCEPT_SAMPLING": _DeprecatedEnv(
         note="Use SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS to tune the split threshold."
+    ),
+    "SGLANG_OPT_NPU_MTP_KV_ONLY_PREFILL": _DeprecatedEnv(
+        note="Qwen MTP selects last-token prefill automatically for supported batches."
     ),
     "SGLANG_ROCM_K3_FUSE_KDA_INPROJ": _DeprecatedEnv(
         note="Set SGLANG_ROCM_K3_FUSE_KDA_INPROJ_MAX_TOKENS=0 for split projections."
