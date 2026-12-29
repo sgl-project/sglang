@@ -222,6 +222,16 @@ def _tlru_evict_one_leaf(core, tier):
     return torch.cat(device_frees[ComponentType.FULL]).tolist()
 
 
+def _assert_tlru_evicts_leaf(core, tier, expected):
+    if tier == "device":
+        assert _tlru_evict_one_leaf(core, tier) == expected
+        return
+    ps = core.page_size
+    assert len(expected) % ps == 0
+    for end in range(len(expected), 0, -ps):
+        assert _tlru_evict_one_leaf(core, tier) == expected[end - ps : end]
+
+
 def _tlru_insert(core, token_ids, indices, tier):
     key = RadixKey(array("q", token_ids), is_bigram=core.is_eagle)
     if tier == "device":
@@ -758,7 +768,7 @@ def _shared_test_tlru_repeated_tail_eviction_preserves_history(
 
     # Four tokens are safe. A fresh eviction walk must retain the original
     # eight-token high-water mark and protect the shortened conversation.
-    assert _tlru_evict_one_leaf(core, tier) == [16, 17]
-    assert _tlru_evict_one_leaf(core, tier) == [14, 15]
-    assert _tlru_evict_one_leaf(core, tier) == list(range(200, 208))
+    _assert_tlru_evicts_leaf(core, tier, [16, 17])
+    _assert_tlru_evicts_leaf(core, tier, [14, 15])
+    _assert_tlru_evicts_leaf(core, tier, list(range(200, 208)))
     core.sanity_check([], [])
