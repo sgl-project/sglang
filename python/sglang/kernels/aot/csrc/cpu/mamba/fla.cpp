@@ -14,8 +14,9 @@
 //       (2 MB hugepages, L3-resident) with Dv-split inter when num_seqs * Hv < num_threads.
 //     - Optional in-place `out` reuse on both chunk_gated_delta_rule_cpu and chunk_kda_cpu to avoid cold page faults.
 //   * Intra-chunk:
-//     - GDN: fuse chunk-local cumsum, l2norm(q, k), factored exp(g[i] - g[j]) = exp(g[i] - g_ref) / exp(g[j] - g_ref)
-//       decay+mask (zero d_buf, 4 vector exps vs 136 when span <= 152), solve_tril (C=32/64), and recompute_w_u.
+//     - GDN: fuse optional gating (softplus+sigmoid, 2D/3D strided a/b), chunk-local cumsum, l2norm(q, k),
+//       factored exp(g[i] - g[j]) = exp(g[i] - g_ref) / exp(g[j] - g_ref) decay+mask (zero d_buf, 4 vector exps
+//       vs 136 when span <= 152), solve_tril (C=32/64), and recompute_w_u.
 //     - KDA: midpoint-referenced BC=64 (1 BRGEMM) / BC=32 (2 BRGEMMs) intra-chunk Aqk/Akk when block gate
 //       span <= 152 (BC=16/exact fallback for extreme gates); FP32 forward-substitution solve_tril;
 //       fuse qg/k_beta_g/v_beta directly into VNNI2 layout; reuse d_sub in Step 6 & kg_T.
@@ -23,9 +24,10 @@
 //     - Fuse state decay into VNNI2 pack_vnni2, fuse v2' = u - w @ S directly into VNNI2 v_packed, and fuse
 //       [w; qg] @ S into a single AMX BRGEMM.
 //     - Update FP32 state in-place with AMX BF16 BRGEMM: C(FP32) += A(BF16) * B(BF16).
-//   * Recurrent decode (GDN & KDA):
+//   * Recurrent decode & MTP verify (GDN & KDA):
 //     - Two-pass sequential row-major AVX-512 state update (all BV columns in ZMM registers) eliminating strided
-//       passes, single-pass dpbf16 L2-norm, zero host dtype-cast/contiguous copies, and Dv-splitting for small bs * Hv.
+//       passes, single-load dpbf16 L2-norm, _mm512_exp_u20_ps + _mm512_rcp14_nr_ps KDA gate, zero host dtype-cast/
+//       contiguous copies, Dv-splitting for small bs * Hv, and 2-step register-fused WY blocks for linear-chain MTP.
 
 #if defined(CPU_CAPABILITY_AVX512)
 
@@ -1455,80 +1457,91 @@ inline void precompute_delta_rule_step(
     double softplus_threshold,
     bool has_lower_bound,
     float lower_bound_val) {
-  using bVec = at::vec::Vectorized<scalar_t>;
-  using fVec = at::vec::Vectorized<float>;
+  static_assert(std::is_same_v<scalar_t, at::BFloat16>);
   constexpr int64_t D = kHeadDim;
-  constexpr int64_t VecSize = bVec::size();
-  constexpr int64_t fVecSize = fVec::size();
+  constexpr int COLS32 = D / 32;
   constexpr float eps = 1e-5f;
 
+  // Single-load q and k (8 ZMM regs) reused for both L2-norm reduction and FP32 scaling.
+  __m512i vq_raw[COLS32];
+  __m512i vk_raw[COLS32];
   float q_scale = scale;
   float k_scale = 1.0f;
   if (use_qk_l2norm_in_kernel) {
     __m512 vsum_q = _mm512_setzero_ps();
     __m512 vsum_k = _mm512_setzero_ps();
-    for (int64_t d = 0; d < D; d += 32) {
-      __m512bh vq = (__m512bh)_mm512_loadu_si512(q_t + d);
-      __m512bh vk = (__m512bh)_mm512_loadu_si512(k_t + d);
-      vsum_q = _mm512_dpbf16_ps(vsum_q, vq, vq);
-      vsum_k = _mm512_dpbf16_ps(vsum_k, vk, vk);
-    }
+    Unroll<COLS32>{}([&](auto col) {
+      vq_raw[col] = _mm512_loadu_si512(q_t + col * 32);
+      vk_raw[col] = _mm512_loadu_si512(k_t + col * 32);
+      vsum_q = _mm512_dpbf16_ps(vsum_q, (__m512bh)vq_raw[col], (__m512bh)vq_raw[col]);
+      vsum_k = _mm512_dpbf16_ps(vsum_k, (__m512bh)vk_raw[col], (__m512bh)vk_raw[col]);
+    });
     q_scale = scale / std::sqrt(_mm512_reduce_add_ps(vsum_q) + eps);
     k_scale = 1.0f / std::sqrt(_mm512_reduce_add_ps(vsum_k) + eps);
+  } else {
+    Unroll<COLS32>{}([&](auto col) {
+      vq_raw[col] = _mm512_loadu_si512(q_t + col * 32);
+      vk_raw[col] = _mm512_loadu_si512(k_t + col * 32);
+    });
   }
 
-  const fVec q_scale_vec(q_scale);
-  const fVec k_scale_vec(k_scale);
+  const __m512 vq_scale = _mm512_set1_ps(q_scale);
+  const __m512 vk_scale = _mm512_set1_ps(k_scale);
   g_val_exp = 1.0f;
   if constexpr (IS_KDA) {
-    const fVec neg_A_vec(-A_val);
-    const fVec lb_vec(lower_bound_val);
-    const fVec one_vec(1.0f);
-    for (int64_t d = 0; d < D; d += VecSize) {
-      auto [a0, a1] = load_float_vec2(a_t + d);
-      auto [dt0, dt1] = load_float_vec2(dt_t + d);
-      const fVec x0 = a0 + dt0;
-      const fVec x1 = a1 + dt1;
-      fVec g0, g1;
+    const __m512 v_neg_A = _mm512_set1_ps(-A_val);
+    const __m512 v_lb = _mm512_set1_ps(lower_bound_val);
+    const __m512 v_one = _mm512_set1_ps(1.0f);
+    Unroll<COLS32>{}([&](auto col) {
+      const int64_t d = col * 32;
+      __m512i a16 = _mm512_loadu_si512(a_t + d);
+      __m512 a0 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(a16, 0));
+      __m512 a1 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(a16, 1));
+      __m512 x0 = _mm512_add_ps(a0, _mm512_loadu_ps(dt_t + d));
+      __m512 x1 = _mm512_add_ps(a1, _mm512_loadu_ps(dt_t + d + 16));
+      __m512 g0, g1;
       if (has_lower_bound) {
-        g0 = lb_vec / (one_vec + (neg_A_vec * x0).exp_u20());
-        g1 = lb_vec / (one_vec + (neg_A_vec * x1).exp_u20());
+        __m512 e0 = _mm512_exp_u20_ps(_mm512_mul_ps(v_neg_A, x0));
+        __m512 e1 = _mm512_exp_u20_ps(_mm512_mul_ps(v_neg_A, x1));
+        g0 = _mm512_mul_ps(v_lb, _mm512_rcp14_nr_ps(_mm512_add_ps(v_one, e0)));
+        g1 = _mm512_mul_ps(v_lb, _mm512_rcp14_nr_ps(_mm512_add_ps(v_one, e1)));
       } else {
-        g0 = neg_A_vec * softplus(x0, softplus_threshold);
-        g1 = neg_A_vec * softplus(x1, softplus_threshold);
+        g0 = _mm512_mul_ps(v_neg_A, static_cast<__m512>(softplus(at::vec::Vectorized<float>(x0), softplus_threshold)));
+        g1 = _mm512_mul_ps(v_neg_A, static_cast<__m512>(softplus(at::vec::Vectorized<float>(x1), softplus_threshold)));
       }
-      const fVec d0 = g0.exp_u20();
-      const fVec d1 = g1.exp_u20();
-      d0.store(decay_buf + d);
-      d1.store(decay_buf + d + fVecSize);
+      __m512 d0 = _mm512_exp_u20_ps(g0);
+      __m512 d1 = _mm512_exp_u20_ps(g1);
+      _mm512_store_ps(decay_buf + d, d0);
+      _mm512_store_ps(decay_buf + d + 16, d1);
 
-      auto [q0, q1] = load_float_vec2(q_t + d);
-      auto [k0, k1] = load_float_vec2(k_t + d);
-      const fVec kn0 = k0 * k_scale_vec;
-      const fVec kn1 = k1 * k_scale_vec;
-      (q0 * q_scale_vec).store(q_buf + d);
-      (q1 * q_scale_vec).store(q_buf + d + fVecSize);
-      kn0.store(k_buf + d);
-      kn1.store(k_buf + d + fVecSize);
-      (kn0 * d0).store(kd_buf + d);
-      (kn1 * d1).store(kd_buf + d + fVecSize);
-    }
+      __m512 q0 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(vq_raw[col], 0));
+      __m512 q1 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(vq_raw[col], 1));
+      __m512 kn0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(vk_raw[col], 0)), vk_scale);
+      __m512 kn1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(vk_raw[col], 1)), vk_scale);
+      _mm512_store_ps(q_buf + d, _mm512_mul_ps(q0, vq_scale));
+      _mm512_store_ps(q_buf + d + 16, _mm512_mul_ps(q1, vq_scale));
+      _mm512_store_ps(k_buf + d, kn0);
+      _mm512_store_ps(k_buf + d + 16, kn1);
+      _mm512_store_ps(kd_buf + d, _mm512_mul_ps(kn0, d0));
+      _mm512_store_ps(kd_buf + d + 16, _mm512_mul_ps(kn1, d1));
+    });
   } else {
     const float x = static_cast<float>(*a_t) + static_cast<float>(*dt_t);
     g_val_exp = std::exp(-A_val * softplus(x, softplus_threshold));
-    const fVec g_exp_vec(g_val_exp);
-    for (int64_t d = 0; d < D; d += VecSize) {
-      auto [q0, q1] = load_float_vec2(q_t + d);
-      auto [k0, k1] = load_float_vec2(k_t + d);
-      const fVec kn0 = k0 * k_scale_vec;
-      const fVec kn1 = k1 * k_scale_vec;
-      (q0 * q_scale_vec).store(q_buf + d);
-      (q1 * q_scale_vec).store(q_buf + d + fVecSize);
-      kn0.store(k_buf + d);
-      kn1.store(k_buf + d + fVecSize);
-      (kn0 * g_exp_vec).store(kd_buf + d);
-      (kn1 * g_exp_vec).store(kd_buf + d + fVecSize);
-    }
+    const __m512 vg_exp = _mm512_set1_ps(g_val_exp);
+    Unroll<COLS32>{}([&](auto col) {
+      const int64_t d = col * 32;
+      __m512 q0 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(vq_raw[col], 0));
+      __m512 q1 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(vq_raw[col], 1));
+      __m512 kn0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(vk_raw[col], 0)), vk_scale);
+      __m512 kn1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(vk_raw[col], 1)), vk_scale);
+      _mm512_store_ps(q_buf + d, _mm512_mul_ps(q0, vq_scale));
+      _mm512_store_ps(q_buf + d + 16, _mm512_mul_ps(q1, vq_scale));
+      _mm512_store_ps(k_buf + d, kn0);
+      _mm512_store_ps(k_buf + d + 16, kn1);
+      _mm512_store_ps(kd_buf + d, _mm512_mul_ps(kn0, vg_exp));
+      _mm512_store_ps(kd_buf + d + 16, _mm512_mul_ps(kn1, vg_exp));
+    });
   }
   beta_val = 1.0f / (1.0f + std::exp(-static_cast<float>(*b_t)));
 }
