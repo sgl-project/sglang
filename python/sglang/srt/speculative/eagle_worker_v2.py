@@ -29,6 +29,7 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
 )
 from sglang.srt.layers.dp_attention import require_mlp_tp_gather
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.managers.overlap_utils import decide_needs_cpu_seq_lens
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult, PrefillDraftHostRows
@@ -198,6 +199,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
     _simulated_acc_len_rng: Optional[torch.Generator] = None
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
     _async_copy_disagg_draft_to_cpu: bool = False
+    _tail_draft_needs_cpu_seq_lens: Optional[bool] = None
     draft_runner: Optional[ModelRunner] = None
     draft_attn_backend: Optional[Any] = None
     draft_extend_attn_backend: Optional[Any] = None
@@ -790,7 +792,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
                     self.cuda_graph_runner.execute(forward_batch)
                 )
-                if draft_probs is not None:
+                if draft_probs is not None and not with_topology:
                     # draft_probs is the one graph output read after the target
                     # forward rather than by it, and it points into the graph's
                     # private memory pool. The pool recycles that block in the
@@ -813,6 +815,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     )
                 )
 
+        if with_topology:
+            # PP+spec relays the tree so every stage rebuilds the verify input
+            # on the next round; only the flat token chain and topology are read.
+            chain = torch.cat(
+                (draft_input.bonus_tokens.unsqueeze(1), draft_tokens), dim=1
+            ).flatten()
+            return chain, parent_list, top_scores_index
+
         verify_input = build_eagle_verify_input(
             batch,
             draft_input,
@@ -832,11 +842,6 @@ class EAGLEWorkerV2(BaseSpecWorker):
             # Verify and draft extend write the window the draft planned.
             verify_input.iteration_ids = iteration_ids
             verify_input.prepared_out_cache_loc = iteration_ids.write_virtual
-        if with_topology:
-            # PP+spec relays the tree so every stage rebuilds the same verify
-            # input; the mask build needs the topology this one was built from.
-            # Returned rather than stashed on self so the caller owns lifetime.
-            return verify_input, parent_list, top_scores_index
         return verify_input
 
     def draft_forward(self, forward_batch: ForwardBatch, *, greedy: bool):
@@ -1267,18 +1272,28 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 # head-of-iteration draft always sees None (the scheduler
                 # clears it), so mirror that state.
                 batch.input_ids = None
-                # Attention metadata planning reads the CPU copies; one D2H
-                # per round (TODO: async or upper-bound estimate).
-                batch.seq_lens_cpu = batch_output.new_seq_lens.to("cpu")
-                batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+                needs_cpu = getattr(self, "_tail_draft_needs_cpu_seq_lens", None)
+                if needs_cpu is None:
+                    attn_backends = getattr(self, "spec_v2_attn_backends", None)
+                    needs_cpu = (
+                        decide_needs_cpu_seq_lens(attn_backends)
+                        if attn_backends is not None
+                        else True
+                    )
+                    self._tail_draft_needs_cpu_seq_lens = needs_cpu
+                if needs_cpu:
+                    batch.seq_lens_cpu = batch_output.new_seq_lens.to("cpu")
+                    batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+                else:
+                    batch.seq_lens_cpu = None
+                    batch.seq_lens_sum = None
                 with (
                     draft_scope(self.draft_parallel_layout),
                     spec_stage_span("draft"),
                 ):
-                    next_verify_input, parent_list, top_scores_index = self.draft(
-                        batch, with_topology=True
+                    batch_output.next_verify_chain, parent_list, top_scores_index = (
+                        self.draft(batch, with_topology=True)
                     )
-                batch_output.next_verify_chain = next_verify_input.draft_token
                 # The tree shape is data-dependent once topk > 1, so the other
                 # stages cannot re-derive it; relay it alongside the tokens.
                 # clone(): both come out of cuda-graph-owned buffers under

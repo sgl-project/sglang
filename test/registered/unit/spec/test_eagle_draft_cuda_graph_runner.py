@@ -488,7 +488,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
                 def _draft(batch, with_topology=False):
                     seen_at_tail_draft.append(draft_runner.shared_read_done_event)
                     return (
-                        SimpleNamespace(draft_token=torch.zeros(1)),
+                        torch.zeros(1, dtype=torch.int64),
                         torch.zeros(1),
                         torch.zeros(1),
                     )

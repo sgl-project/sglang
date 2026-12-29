@@ -7132,7 +7132,12 @@ class Scheduler(
                     # would block the scheduler until the whole forward has run.
                     if new_seq_lens is not None and new_seq_lens is not batch.seq_lens:
                         batch.seq_lens = new_seq_lens
-                        if batch.seq_lens_cpu is not None:
+                        if is_verify_round and not getattr(
+                            self.future_map, "needs_cpu_seq_lens", True
+                        ):
+                            batch.seq_lens_cpu = None
+                            batch.seq_lens_sum = None
+                        elif batch.seq_lens_cpu is not None:
                             batch.seq_lens_cpu = new_seq_lens.to("cpu")
                             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
                     batch.input_ids = None  # rebuilt next iter from draft_token
