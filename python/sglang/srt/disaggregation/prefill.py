@@ -2746,8 +2746,8 @@ class SchedulerDisaggregationPrefillMixin:
 
         buffers = self.disagg_metadata_buffers
         metadata_on_device = isinstance(buffers, MetadataBuffers) and buffers.on_device
-        if metadata_on_device and prefetched is not None and not host_indices:
-            # This sender takes no event, and no index copy waited for the row.
+        if last and metadata_on_device and not host_indices:
+            # This sender takes no event, and prefetched or empty indices waited for nothing.
             self.device_module.current_stream().synchronize()
         for seg_start, seg_end in segments:
             is_final_segment = seg_end == end_idx
