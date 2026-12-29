@@ -44,6 +44,7 @@ from sglang.srt.arg_groups.model_override_base import (
     ep_offset_joiner_of,
     flashinfer_fa2_serves_head_dims,
     get_default_attn_backend,
+    intel_xpu_serves_model,
     is_attention_backend_not_set,
     mamba_extra_buffer_of,
     model_config_of,
@@ -221,7 +222,7 @@ def kv_event_block_size_of(cfg: Any) -> int:
     """Width KV events are emitted at.
 
     Under DCP the radix tree pages at ``page_size * dcp_size``
-    (`mem_cache/kv_cache_builder.py`), and subscribers key on this.
+    (`mem_cache/tree_cache_builder.py`), and subscribers key on this.
     """
     return cfg.page_size * cfg.dcp_size
 
@@ -1420,6 +1421,23 @@ def _deterministic_is_deepseek_model(view: Any) -> bool:
         return False
 
 
+def _deterministic_intel_xpu_serves_model(view: Any) -> bool:
+    """Whether the intel_xpu kernels serve this config (see
+    `intel_xpu_serves_model`). MLA, speculative decoding and configs that cannot
+    be read take triton, as the non-deterministic default does."""
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.utils.common import parse_connector_type
+
+    if use_mla_backend(view) or view.speculative_algorithm is not None:
+        return False
+    if parse_connector_type(view.model_path) == ConnectorType.INSTANCE:
+        return False
+    try:
+        return intel_xpu_serves_model(view, model_config_of(view))
+    except Exception:
+        return False
+
+
 def _deterministic_flashinfer_serves_head_dims(view: Any) -> bool:
     """Whether flashinfer's FA2 prefill handles the model's head dims (see
     `flashinfer_fa2_serves_head_dims`). Unknown configs keep flashinfer."""
@@ -1694,8 +1712,13 @@ def _deterministic_attention_backend(view: Any) -> dict:
     if view.attention_backend is None:
         # User didn't specify attention backend, fallback based on GPU architecture
         if get_platform().is_xpu:
-            # fa3 and flashinfer have no XPU kernels.
-            backend = "intel_xpu"
+            # fa3 and flashinfer have no XPU kernels, so the choice is intel_xpu
+            # where its kernels serve the config and triton everywhere else. This
+            # pass runs before _attention_backend_default, so the capability guard
+            # has to be applied here too.
+            backend = (
+                "intel_xpu" if _deterministic_intel_xpu_serves_model(view) else "triton"
+            )
         elif get_platform().is_hip:
             backend = "triton"
         elif get_platform().is_sm100 or get_platform().is_sm120:
@@ -2638,9 +2661,8 @@ def flashinfer_a2a_max_dispatch_tokens_per_rank(prefill_buffer_tokens: int) -> i
 
 
 def mamba_cache_chunk_size(server_args: Any) -> int:
-    # For mamba cache with extra buffer, the chunk size is the max of FLA_CHUNK_SIZE
-    # (or mamba_chunk_size if it is defined in the model's config) and page_size.
-    # It is used to determine the caching point in a sequence during prefill.
+    # A cached prefix must end on both a tree page and a state snapshot.
+    # Multimodal wrappers can carry the chunk size only on the text model.
     # A pre-seeded `_mamba_cache_chunk_size` (fixtures supply one so a dummy
     # model never loads an HF config) is honored as-is; otherwise the memo
     # is only kept once the record is resolved, because `page_size` below
@@ -2648,16 +2670,9 @@ def mamba_cache_chunk_size(server_args: Any) -> int:
     from sglang.srt.arg_groups.model_override_base import model_config_of
 
     if not hasattr(server_args, "_mamba_cache_chunk_size"):
-        try:
-            from sglang.kernels.ops.attention.fla.chunk_delta_h import (
-                CHUNK_SIZE as FLA_CHUNK_SIZE,
-            )
-        except ImportError:
-            # Must match sglang.kernels.ops.attention.fla.chunk_delta_h.CHUNK_SIZE
-            FLA_CHUNK_SIZE = 64
+        from sglang.srt.configs.mamba_utils import SnapshotGrid
 
-        hf_config = model_config_of(server_args).hf_config
-        chunk_size = getattr(hf_config, "mamba_chunk_size", FLA_CHUNK_SIZE)
+        chunk_size = SnapshotGrid.for_model(model_config_of(server_args)).chunk_size
         page_size = resolved_view(server_args).page_size
         assert max(chunk_size, page_size) % min(chunk_size, page_size) == 0, (
             f"For SSM models, either chunk_size or page_size must be divisible by the other, got {chunk_size=}, {page_size=}"
