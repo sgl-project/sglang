@@ -718,6 +718,98 @@ def _record_embedding_pool_leases(leases: List[Tuple[torch.device, Any]]) -> Non
         raise first_err
 
 
+_KEPT_TOKENS_KEY = "kept_tokens"
+
+
+def set_kept_tokens(
+    item: MultimodalDataItem,
+    source_token_counts: List[int],
+    kept_token_indices: List[torch.Tensor],
+) -> None:
+    """Record that an encoder kept only some of ``item``'s tokens.
+
+    For each span in ``item.offsets``, ``source_token_counts[i]`` is the token
+    count the unpruned span would have had, and ``kept_token_indices[i]`` the
+    sorted indices, among those, of the tokens the span holds. In 1D-RoPE
+    models, ``prepare_mm_inputs`` then gives each kept token the position its
+    source token had, shifts every later token of the request by the number
+    dropped, and sets ``MultimodalInputs.position_offset`` so decode continues
+    after the last prompt position.
+    """
+    assert item.offsets is not None
+    assert len(source_token_counts) == len(kept_token_indices) == len(item.offsets)
+    for (start, end), count, kept in zip(
+        item.offsets, source_token_counts, kept_token_indices
+    ):
+        assert kept.numel() == end - start + 1 <= count, (
+            f"span [{start}, {end}] holds {end - start + 1} tokens; "
+            f"{kept.numel()} kept of {count}"
+        )
+    item.set(
+        _KEPT_TOKENS_KEY,
+        (list(source_token_counts), [kept.cpu() for kept in kept_token_indices]),
+    )
+
+
+def _kept_token_spans(
+    mm_inputs: MultimodalInputs, end: int
+) -> List[Tuple[int, int, int, torch.Tensor]]:
+    """(start, end, source count, kept indices) of every span with kept
+    tokens that starts before ``end``, in prompt order."""
+    spans = []
+    for item in mm_inputs.mm_items:
+        kept = (
+            item.model_specific_data.get(_KEPT_TOKENS_KEY) if item is not None else None
+        )
+        if kept is None:
+            continue
+        for (start, stop), count, indices in zip(item.offsets, *kept):
+            if start < end:
+                spans.append((start, stop, count, indices))
+    return sorted(spans, key=lambda span: span[0])
+
+
+def apply_kept_token_positions(
+    forward_batch: ForwardBatch,
+    positions: torch.Tensor,
+    mm_inputs_list: List[Optional[MultimodalInputs]],
+) -> None:
+    """Rewrite the 1D positions of this extend for requests whose media kept
+    only some of their tokens (see ``set_kept_tokens``).
+
+    ``mm_inputs_list`` has one entry per request of the batch, ``None`` for a
+    request without multimodal inputs.
+    """
+    host = None
+    base = 0
+    for mm_inputs, prefix, length in zip(
+        mm_inputs_list,
+        forward_batch.extend_prefix_lens_cpu,
+        forward_batch.extend_seq_lens_cpu,
+    ):
+        spans = (
+            _kept_token_spans(mm_inputs, prefix + length) if mm_inputs is not None else []
+        )
+        if spans:
+            if host is None:
+                host = positions.cpu()
+            new = torch.arange(prefix, prefix + length, dtype=host.dtype)
+            shift = 0
+            for start, stop, count, kept in spans:
+                lo, hi = max(start, prefix), min(stop, prefix + length - 1)
+                if lo <= hi:
+                    source = kept[lo - start : hi - start + 1].to(host.dtype)
+                    new[lo - prefix : hi - prefix + 1] = start + shift + source
+                dropped = count - (stop - start + 1)
+                new[max(stop + 1, prefix) - prefix :] += dropped
+                shift += dropped
+            host[base : base + length] = new
+            mm_inputs.position_offset = shift
+        base += length
+    if host is not None:
+        positions.copy_(host.to(positions.device, non_blocking=True))
+
+
 def prepare_mm_inputs(
     input_ids: torch.Tensor,
     forward_batch: ForwardBatch,
@@ -866,6 +958,11 @@ def prepare_mm_inputs(
                     if mm_schedule.host_offload_event is None:
                         mm_schedule.host_offload_event = torch.cuda.Event()
                     mm_schedule.host_offload_event.record(stream)
+            positions = kwargs.get("positions", forward_batch.positions)
+            if positions is not None and positions.dim() == 1:
+                apply_kept_token_positions(
+                    forward_batch, positions, forward_batch.mm_inputs
+                )
             forward_batch.mm_inputs = None
             forward_batch.mm_input_embeds = (
                 input_embeds.clone()
