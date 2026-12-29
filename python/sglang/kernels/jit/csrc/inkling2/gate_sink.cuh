@@ -3,6 +3,10 @@
 // inkling2_attn.py: y = x * sigmoid(gate) * sigmoid(lse - sink), with x and lse read
 // from padded head groups when PADDED_GROUP > GROUP.
 
+#pragma once
+
+#include <sgl_kernel/tensor.h>
+
 #include <sgl_kernel/utils.cuh>
 
 #include <tvm/ffi/container/tensor.h>
@@ -61,8 +65,45 @@ void run(
     tvm::ffi::TensorView lse,
     tvm::ffi::TensorView sink,
     tvm::ffi::TensorView y) {
+  static_assert(H % GROUP == 0 && PADDED_GROUP >= GROUP);
   static_assert(D % kVec == 0 && H * D / kVec <= 1024);
-  host::LaunchKernel(y.size(0), H * D / kVec, y.device())
+
+  constexpr int kWidth = H * D;
+  constexpr int kSourceHeads = (H / GROUP) * PADDED_GROUP;
+  constexpr int kSourceWidth = kSourceHeads * D;
+
+  auto rows = host::SymbolicSize{"rows"};
+  auto device = host::SymbolicDevice{};
+  device.set_options<kDLGPU>();
+
+  host::TensorMatcher({rows, kSourceWidth})  //
+      .with_strides({-1, 1})
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .verify(x);
+  host::TensorMatcher({rows, kWidth})  //
+      .with_strides({-1, 1})
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(8)
+      .verify(gate);
+  host::TensorMatcher({rows, kSourceHeads})  //
+      .with_strides({-1, -1})
+      .with_dtype<fp32_t>()
+      .with_device(device)
+      .verify(lse);
+  host::TensorMatcher({rows, H})  //
+      .with_strides({-1, 1})
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .verify(sink);
+  host::TensorMatcher({rows, kWidth})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(8)
+      .verify(y);
+
+  host::LaunchKernel(static_cast<uint32_t>(rows.unwrap()), H * D / kVec, device.unwrap())
       .enable_pdl(true)(
           gate_sink_kernel<H, D, GROUP, PADDED_GROUP>,
           static_cast<float const*>(x.data_ptr()),

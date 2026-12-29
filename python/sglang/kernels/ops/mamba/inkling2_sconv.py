@@ -2,10 +2,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
-from sglang.srt.utils import is_hip
-
-_is_hip = is_hip()
 
 _CUDA_TYPES = {torch.float32: "float", torch.bfloat16: "__nv_bfloat16"}
 # safe_idx, cache_mask, cu, si, track mask, track indices, src2dst
@@ -302,6 +300,8 @@ def _sconv_prefill_kernel(
 def _sconv_module(
     config, x_dtype, weight_dtype, cache_dtype, attention_dtype, out_dtype
 ):
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("inkling2_sconv requires CUDA SM90+")
     dtypes = (x_dtype, weight_dtype, cache_dtype, attention_dtype, out_dtype)
     args = ", ".join(
         [*(str(v).lower() for v in config), *(_CUDA_TYPES[t] for t in dtypes)]
@@ -342,7 +342,7 @@ def _cuda_sconv(
     """_sconv_kernel in CUDA; False when an operand layout or dtype is unsupported.
     FP32 x only in the routed epilogue, and with top-k rows only under round_bf16
     (the CUDA gather rounds the sum to bf16)."""
-    if _is_hip:
+    if not current_arch().is_sm_at_least(9):
         return False
     rows, d = (attention if attention is not None else x).shape
     ints = (
@@ -356,7 +356,9 @@ def _cuda_sconv(
     )
     tensors = (x, cache, dynamic_weights, attention, partial, out, output, window)
     if not (
-        (
+        width >= 2
+        and d > 0
+        and (
             x.dtype == torch.bfloat16
             or (
                 x.dtype == torch.float32
@@ -382,11 +384,22 @@ def _cuda_sconv(
         and x.stride(0) % 8 == 0
         and cache.stride(2) == 1
         and cache.stride(0) % 8 == cache.stride(1) % 8 == 0
-        and (window is None or window.stride(0) % 8 == window.stride(1) % 8 == 0)
+        and (
+            window is None
+            or (
+                window.stride(3) == 1
+                and window.stride(0) % 8
+                == window.stride(1) % 8
+                == window.stride(2) % 8
+                == 0
+            )
+        )
         and (
             dynamic_weights is None
             or (
-                weight.stride(1) == 1
+                head_dim > 0
+                and d % head_dim == 0
+                and weight.stride(1) == 1
                 and weight.stride(0) % 8 == 0
                 and weight.data_ptr() % 16 == 0
             )

@@ -3,9 +3,9 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
 from sglang.kernels.numerics import rsqrt_approx_f32
-from sglang.srt.utils import is_gfx95_supported, is_hip
 
 REL_WORKERS = 4
 
@@ -18,8 +18,7 @@ def _prologue_launch(verify, unsheared, gfx950):
     return REL_WORKERS, 4
 
 
-_is_hip = is_hip()
-_IS_HIP = tl.constexpr(_is_hip)
+_IS_HIP = tl.constexpr(torch.version.hip is not None)
 
 
 @triton.jit
@@ -673,6 +672,8 @@ def _prologue_module(
     weight_dtype,
     scale_dtype,
 ):
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("inkling2_prologue requires CUDA SM90+")
     flags = (heads, kv_heads, padded_group, rel_extent, width, dynamic, tau, decode)
     args = ", ".join(str(v).lower() if isinstance(v, bool) else str(v) for v in flags)
     return load_jit(
@@ -701,7 +702,7 @@ def _cuda_prologue(
     (else decode, with track = (track_mask, track_indices) or None); False when
     unsupported. With shear = (seqlens_k, window_left, left_pad), verify writes
     the rel rows sheared as FA4's ShearingBias would."""
-    if _is_hip:
+    if not current_arch().is_sm_at_least(9):
         return False
     q, k, v, rel = outputs
     decode = windows is None
@@ -712,12 +713,14 @@ def _cuda_prologue(
     tokens = q_in.shape[0]
     tensors = (q_in, k_in, v_in, r_in, k_cache, v_cache, k_window, v_window)
     if not (
-        heads * 8 <= 128
+        heads > 0
+        and heads * 8 <= 128
         and kv_heads in (1, 2)
         and heads <= kv_heads * padded_group <= 16
         and heads % kv_heads == 0
         and d_rel == 16
         and width == 4
+        and rel_proj.shape[1] > 0
         and rel_proj.shape[1] % 128 == 0
         and all(t.dtype == torch.bfloat16 for t in (*tensors, rel_proj, *outputs))
         and k_sconv.dtype in _CUDA_TYPES
@@ -765,10 +768,26 @@ def _cuda_prologue(
         )
         and (
             not dynamic
-            or (k_dynamic.dtype in (torch.float32, torch.bfloat16))
-            and k_dynamic.is_contiguous()
-            and v_dynamic.is_contiguous()
-            and k_dynamic.dtype == v_dynamic.dtype
+            or (
+                v_dynamic is not None
+                and k_dynamic.is_contiguous()
+                and v_dynamic.is_contiguous()
+                and k_dynamic.shape == v_dynamic.shape
+                and k_dynamic.dtype == v_dynamic.dtype
+                and (
+                    (
+                        k_dynamic.ndim == 2
+                        and k_dynamic.dtype == torch.bfloat16
+                        and k_dynamic.shape == (tokens, kv_heads * width)
+                    )
+                    or (
+                        k_dynamic.ndim == 3
+                        and k_dynamic.dtype == torch.float32
+                        and k_dynamic.shape[0] > 0
+                        and k_dynamic.shape[1:] == (tokens, kv_heads * width)
+                    )
+                )
+            )
         )
     ):
         return False
@@ -959,8 +978,9 @@ def attention_prologue(
     if tokens:
         k_conv = torch.empty((tokens, kv_width), device=device, dtype=dtype)
         v_conv = torch.empty_like(k_conv)
+        hip = current_arch().hip
         rel_workers, num_warps = _prologue_launch(
-            verify, shear is None, is_gfx95_supported()
+            verify, shear is None, hip is not None and "gfx95" in hip.gcn_arch
         )
         _attention_prologue[(tokens, 2 + rel_workers)](
             q_in,

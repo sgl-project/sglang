@@ -3,11 +3,10 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
-from sglang.srt.utils import is_hip
 
-_is_hip = is_hip()
-_IS_HIP = tl.constexpr(_is_hip)
+_IS_HIP = tl.constexpr(torch.version.hip is not None)
 
 # Below this many rows the Triton _gate_sink_kernel is faster.
 GATE_SINK_CUDA_MIN_ROWS = 64
@@ -287,6 +286,8 @@ def rel_bias_partials(
 
 @cache_once
 def _gate_sink_module(heads, head_dim, group, padded_group):
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("inkling2_gate_sink requires CUDA SM90+")
     args = f"{heads}, {head_dim}, {group}, {padded_group}"
     return load_jit(
         "inkling2_gate_sink",
@@ -298,23 +299,22 @@ def _gate_sink_module(heads, head_dim, group, padded_group):
 
 def _cuda_gate_sink(output, gate, lse, sinks, result, group, padded_group):
     """_gate_sink_kernel in CUDA; False when an operand layout is unsupported."""
-    if _is_hip:
+    if not current_arch().is_sm_at_least(9):
         return False
     heads = sinks.shape[-1]
+    if heads <= 0 or result.shape[1] % heads != 0:
+        return False
     head_dim = result.shape[1] // heads
     if not (
         result.shape[0] >= GATE_SINK_CUDA_MIN_ROWS
         and output.dtype == lse.dtype == torch.float32
         and gate.dtype == sinks.dtype == result.dtype == torch.bfloat16
-        and output.stride(-1) == gate.stride(-1) == result.stride(-1) == 1
-        and result.is_contiguous()
+        and output.stride(-1) == gate.stride(-1) == 1
+        and (heads == 1 or sinks.stride(-1) == 1)
         and head_dim % 4 == 0
         and heads * head_dim // 4 <= 1024
-        and output.data_ptr() % 16 == 0
-        and output.stride(0) % 4 == 0
         and gate.data_ptr() % 8 == 0
         and gate.stride(0) % 4 == 0
-        and result.data_ptr() % 8 == 0
     ):
         return False
     _gate_sink_module(heads, head_dim, group, padded_group).run(
