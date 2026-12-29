@@ -487,6 +487,7 @@ class DraftBlockProposer:
         greedy_draft: bool,
         sharded_accept: bool = False,
         dp_moe_sync: bool = False,
+        force_draft_embedding: bool = False,
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
     ) -> None:
         self.draft_model = draft_model
@@ -518,6 +519,7 @@ class DraftBlockProposer:
                 )
             )
         )
+        self._force_draft_embedding = force_draft_embedding
         # Persistent (bs, gamma) mask-token buffer: only column 0 (the bonus
         # token) changes per step, so avoid a fresh torch.full every decode.
         self._draft_block_ids_buf: Optional[torch.Tensor] = None
@@ -566,6 +568,7 @@ class DraftBlockProposer:
             self.draft_model.embed_tokens
             if (
                 not self.sample_from_anchor
+                or self._force_draft_embedding
                 or getattr(self.draft_model, "_glm_dspark_quarot_config", None)
                 is not None
             )
