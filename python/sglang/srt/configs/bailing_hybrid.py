@@ -20,6 +20,7 @@ from typing import Union
 
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_config
 from sglang.srt.configs.mamba_utils import (
     KimiLinearCacheParams,
     KimiLinearStateShape,
@@ -358,3 +359,31 @@ class BailingMoeV3VLConfig(PretrainedConfig):
             self.text_config.rope_parameters.update(value)
         else:
             PretrainedConfig.rope_scaling.fset(self, value)
+
+
+def _configure_bailing_draft(model_config) -> None:
+    model_config.hf_config.architectures[0] = "BailingMoeForCausalLMNextN"
+    if isinstance(model_config.hf_config, BailingHybridConfig):
+        # The NextN draft builds one full-attention layer; set the layout
+        # before anything sizes it.
+        model_config.hf_config.for_nextn_model = True
+
+
+def _configure_bailing_vl_draft(model_config) -> None:
+    model_config.hf_config = model_config.hf_text_config = (
+        model_config.hf_config.get_nextn_config()
+    )
+
+
+for _arch in (
+    "BailingMoeForCausalLM",
+    "BailingMoeV2ForCausalLM",
+    "BailingMoeV2_5ForCausalLM",
+    "BailingMoeV3ForCausalLM",
+    "BailingMoeForCausalLMNextN",
+):
+    register_draft_model_config(_arch, _configure_bailing_draft)
+
+register_draft_model_config(
+    "BailingMoeV3VLForConditionalGeneration", _configure_bailing_vl_draft
+)
