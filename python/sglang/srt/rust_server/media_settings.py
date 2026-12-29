@@ -48,23 +48,26 @@ def resolve_media_settings(
     mm_config = get_mm().mm_process_config or {}
     image_config = mm_config.get("image", {})
     video_config = mm_config.get("video", {})
+    model_type = hf_config.model_type
     image = video = _INEXACT
     is_qwen = name in (_QWEN_VL_PROCESSOR, _QWEN_TOKEN_SPACE_STRATEGY)
-    if is_qwen and _runs_unchanged(processor):
+    if is_qwen and _runs_unchanged(model_type=model_type, processor=processor):
         if _sets_only(image_config, "min_pixels", "max_pixels"):
             size = _loaded_size(
-                model_type=hf_config.model_type, processor=processor.image_processor
+                model_type=model_type, processor=processor.image_processor
             )
             image = _patched(modality="image", config=size | image_config, stages=[])
         # A Rust pipeline without a video spec refuses video.
         if not (isinstance(mm_spec, RustMmSpec) and mm_spec.video is None):
             video = _qwen_video(
-                model_type=hf_config.model_type,
+                model_type=model_type,
                 video_processor=processor.video_processor,
                 video_config=video_config,
                 token_space=name == _QWEN_TOKEN_SPACE_STRATEGY,
             )
-    elif name == _GLM_PROCESSOR and _runs_unchanged(processor):
+    elif name == _GLM_PROCESSOR and _runs_unchanged(
+        model_type=model_type, processor=processor
+    ):
         image = _INEXACT if image_config else api.ModalitySettings()
         video = _glm_video(
             video_processor=processor.video_processor, video_config=video_config
@@ -78,16 +81,18 @@ def resolve_media_settings(
     return json.dumps(settings.to_json_value())
 
 
-def _runs_unchanged(processor: Any) -> bool:
+def _runs_unchanged(*, model_type: str, processor: Any) -> bool:
     """Whether every HF call runs the media processors with their own options."""
-    if getattr(processor, "video_processor", None) is None:
-        # The tokenizer path can hold an image-only processor, or only a tokenizer.
+    parts = [getattr(processor, f"{m}_processor", None) for m in ("video", "image")]
+    if None in parts:
+        # The tokenizer path can hold a one-modality processor, or only a tokenizer.
         return False
     # HF merges these into only some calls. get_processor adds the size for Qwen2-VL.
     return not any(
-        key in part.valid_kwargs.__annotations__ and (key, value) != ("size", part.size)
+        key in part.valid_kwargs.__annotations__
+        and (model_type, key, value) != ("qwen2_vl", "size", part.size)
         for key, value in processor.tokenizer.init_kwargs.items()
-        for part in (processor.video_processor, processor.image_processor)
+        for part in parts
     )
 
 
