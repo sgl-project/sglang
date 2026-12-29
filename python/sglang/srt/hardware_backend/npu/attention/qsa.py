@@ -257,7 +257,9 @@ class LightningIndexerMetadata:
         )
         self.k_descale = k_descale
         # Match only the scored rows, including partial prefill batches.
-        self.q_descale = torch.ones_like(self.weights) if k_descale is not None else None
+        self.q_descale = (
+            torch.ones_like(self.weights) if k_descale is not None else None
+        )
         self.pages = torch.empty_like(pages, memory_format=torch.contiguous_format)
         self.block_counts = torch.empty_like(lengths)
         self.residual = torch.empty_like(lengths)
