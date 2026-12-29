@@ -1821,12 +1821,14 @@ class DFlashWorkerV2(BaseSpecWorker):
     def _selector_reads_draft_lm_head_cache(self) -> bool:
         """Whether the selector draft projects through a quantized lm_head copy. When
         --speculative-dflash-lm-head-dtype is set but it does not, warn and build none."""
+        from sglang.srt.models.dflash import DFlash2DraftModel
+
         if self._fused_select is not None:
             reason = "DFlash2 fused selection is enabled"
-        elif not hasattr(self.draft_model, "draft_lm_head_cache"):
-            # Only drafts that declare the field read it in compute_candidates.
+        elif not isinstance(self.draft_model, DFlash2DraftModel):
+            # Only DFlash2 drafts read the cache in compute_candidates (not DSpine).
             reason = f"{type(self.draft_model).__name__} does not read it"
-        elif getattr(self.draft_model, "hot_head_weight", None) is not None:
+        elif self.draft_model.hot_head_weight is not None:
             reason = "--speculative-token-map projects through its hot-vocab rows"
         else:
             return True

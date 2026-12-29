@@ -414,6 +414,7 @@ def test_project_dflash_draft_lm_head_dispatches_and_checks_shape():
 
 
 def test_worker_maybe_build_draft_sampler_wiring():
+    from sglang.srt.models.dflash import DFlash2DraftModel
     from sglang.srt.speculative import dflash_worker_v2 as worker_mod
 
     w = torch.randn(32, 64, dtype=torch.bfloat16)
@@ -427,6 +428,14 @@ def test_worker_maybe_build_draft_sampler_wiring():
     )
 
     adapter = object()
+
+    def dflash2_draft(hot_head_weight=None):
+        # Passes the worker's DFlash2DraftModel type check without building a model.
+        draft = mock.NonCallableMock(spec=DFlash2DraftModel)
+        draft.lm_head = None
+        draft.draft_lm_head_cache = None
+        draft.hot_head_weight = hot_head_weight
+        return draft
 
     def make_worker(*, selector=None, lilicorr=None, dtype=None, draft_model=None):
         # Bind the unbound method to a stand-in rather than skip __init__ via __new__.
@@ -449,10 +458,7 @@ def test_worker_maybe_build_draft_sampler_wiring():
             _lilicorr_lm_head_cache=None,
             _sampling_lm_head=lm_head,
             _draft_lm_head_caches=[],
-            draft_model=draft_model
-            or SimpleNamespace(
-                lm_head=None, draft_lm_head_cache=None, hot_head_weight=None
-            ),
+            draft_model=draft_model or dflash2_draft(),
             draft_model_runner=SimpleNamespace(
                 sampling_params_pool=SimpleNamespace(table=object()),
                 memory_saver_adapter=adapter,
@@ -583,12 +589,10 @@ def test_worker_maybe_build_draft_sampler_wiring():
     warn_mock.assert_called_once()
     assert "bound DFLASH runtime" in warn_mock.call_args.args[0]
 
-    # 2d. Drafts that never read the cache get none: a DSpine draft (no
-    # draft_lm_head_cache field) and a DFlash2 draft under --speculative-token-map.
+    # 2d. Drafts that never read the cache get none: a DSpine draft (not a
+    # DFlash2DraftModel) and a DFlash2 draft under --speculative-token-map.
     dspine_draft = SimpleNamespace(lm_head=None)
-    token_map_draft = SimpleNamespace(
-        lm_head=None, draft_lm_head_cache=None, hot_head_weight=torch.empty(8, 64)
-    )
+    token_map_draft = dflash2_draft(hot_head_weight=torch.empty(8, 64))
     for draft, reason in (
         (dspine_draft, "does not read it"),
         (token_map_draft, "--speculative-token-map"),
@@ -606,10 +610,10 @@ def test_worker_maybe_build_draft_sampler_wiring():
         prep_mock.assert_not_called()
         assert skip_worker._draft_lm_head_caches == []
         assert draft.lm_head is lm_head
-        assert getattr(draft, "draft_lm_head_cache", None) is None
-        assert not hasattr(dspine_draft, "draft_lm_head_cache")
         warn_mock.assert_called_once()
         assert reason in warn_mock.call_args.args[-1]
+    assert token_map_draft.draft_lm_head_cache is None
+    assert vars(dspine_draft) == {"lm_head": lm_head}
 
     # 2e. An online weight update re-quantizes every cache the worker built.
     with mock.patch.object(worker_mod, "refresh_dflash_draft_lm_head") as refresh_mock:
