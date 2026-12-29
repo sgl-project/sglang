@@ -875,13 +875,14 @@ def kbar_all_plan(
 def prefill_row2req(*, cu_seqlens_q, device, out=None, total_q=None):
     """Map prefill query rows to requests.
 
-    ``out`` provides fixed graph storage. ``repeat_interleave`` synchronizes for
-    sizing; replacing it requires a host-known live row count for padded graphs.
+    ``out`` provides fixed graph storage. ``total_q``, the number of query rows
+    when the caller knows it on the host, lets ``repeat_interleave`` size its
+    output without synchronizing; without it the sizing synchronizes.
     """
     cu = cu_seqlens_q.to(device=device, dtype=torch.int64)
     q_lens = cu[1:] - cu[:-1]
     r = torch.arange(q_lens.numel(), device=device)
-    row2req = torch.repeat_interleave(r, q_lens).to(torch.int32)
+    row2req = torch.repeat_interleave(r, q_lens, output_size=total_q).to(torch.int32)
     if out is not None:
         n = row2req.shape[0]
         assert out.shape[0] >= n

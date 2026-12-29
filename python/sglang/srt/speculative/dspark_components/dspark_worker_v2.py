@@ -45,6 +45,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
     build_draft_kv_ring,
+    draft_kv_ring_overhead_bytes,
 )
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import dspark_split_accept_group
@@ -244,6 +245,18 @@ class DSparkWorkerV2(BaseSpecWorker):
 
     def draft_model_runners(self) -> tuple[ModelRunner, ...]:
         return (self.draft_model_runner,) if self._hosts_draft else ()
+
+    def token_indexed_draft_runners(self) -> tuple[ModelRunner, ...]:
+        if not self._hosts_draft or get_spec().speculative_dflash_draft_kv_ring:
+            return ()
+        return (self.draft_model_runner,)
+
+    def fixed_kv_overhead_bytes(self, req_to_token_rows: int) -> int:
+        return draft_kv_ring_overhead_bytes(
+            self.draft_model_runner if self._hosts_draft else None,
+            draft_parallel_layout=self.draft_parallel_layout,
+            req_to_token_rows=req_to_token_rows,
+        )
 
     def refresh_weight_copies(self) -> None:
         if not self._hosts_draft:
@@ -705,6 +718,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
         self._need_mamba_verify_commit = False
+        self._commit_attention_state = None
+        self._commit_after_verify = self._commit_target_mamba_states_after_verify
 
         self._observers = DsparkStepObservers(
             planner=self._verify_planner,
@@ -913,6 +928,15 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "DSpark prefill target-hidden projection runs before "
                 "sequence-parallel gather."
             )
+        verify_backend = self.model_runner.attn_backend.resolve(
+            ForwardMode.TARGET_VERIFY
+        )
+        self._commit_attention_state = verify_backend.commit_verify_state
+        self._commit_after_verify = (
+            self._commit_target_states_after_verify
+            if self._commit_attention_state is not None
+            else self._commit_target_mamba_states_after_verify
+        )
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(
@@ -1701,7 +1725,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             else:
                 on_publish(accept.new_seq_lens)
 
-        self._commit_target_mamba_states_after_verify(
+        self._commit_after_verify(
             batch=batch,
             seq_lens_pre_verify=prefix_lens,
             seq_lens_post_verify=accept.new_seq_lens,
@@ -1897,6 +1921,27 @@ class DSparkWorkerV2(BaseSpecWorker):
                 aligns,
             )
         return ShardVerify(processor=processor, row_align=aligns[parallel.tp_rank])
+
+    def _commit_target_states_after_verify(
+        self,
+        *,
+        batch: ScheduleBatch,
+        seq_lens_pre_verify: torch.Tensor,
+        seq_lens_post_verify: torch.Tensor,
+        accept_lens: torch.Tensor,
+    ) -> None:
+        self._commit_target_mamba_states_after_verify(
+            batch=batch,
+            seq_lens_pre_verify=seq_lens_pre_verify,
+            seq_lens_post_verify=seq_lens_post_verify,
+            accept_lens=accept_lens,
+        )
+        # Keep both commits on the scheduler stream, including attention-only models.
+        self._commit_attention_state(
+            req_pool_indices=batch.req_pool_indices,
+            prefix_lens=seq_lens_pre_verify,
+            commit_lens=accept_lens,
+        )
 
     def _commit_target_mamba_states_after_verify(
         self,
