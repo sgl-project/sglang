@@ -47,11 +47,11 @@ from sglang.multimodal_gen.runtime.platforms import (
 )
 
 VDN_MODEL_ID = "OpenVDN/vdn-minimax-h3"
-requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-# admission resolves hybrid_window_attn_h3, which only the CUDA platform registers
+requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+# admission resolves hybrid_window_attn_h3, registered on CUDA and ROCm
 requires_cuda_backend = pytest.mark.skipif(
-    not current_platform.is_cuda(),
-    reason="hybrid_window_attn_h3 admission needs NVIDIA CUDA",
+    not (current_platform.is_cuda() or current_platform.is_rocm()),
+    reason="hybrid_window_attn_h3 admission needs CUDA or ROCm",
 )
 
 
@@ -244,6 +244,33 @@ def test_vdn_h3_pipeline_config_rejections() -> None:
     args = _server_args()
     config.validate_server_args(args)
     assert args.attention_backend == "hybrid_window_attn_h3"
+
+
+def test_rocm_vdn_h3_backend_path_resolves(monkeypatch) -> None:
+    """ROCm hybrid_window_attn_h3 resolution must point to the relocated h3 module."""
+    import pkgutil
+    import sys
+    import types
+
+    from sglang.multimodal_gen.runtime.layers.attention.backends.h3.hybrid_window import (
+        HybridWindowAttentionH3Backend,
+    )
+    from sglang.multimodal_gen.runtime.platforms.rocm import RocmPlatform
+
+    fake_aiter = types.ModuleType("aiter")
+    fake_aiter.flash_attn_varlen_func = object()
+    monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
+
+    backend_path = RocmPlatform.get_attn_backend_cls_str(
+        AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3,
+        head_size=128,
+        dtype=torch.bfloat16,
+    )
+    assert (
+        backend_path
+        == "sglang.multimodal_gen.runtime.layers.attention.backends.h3.hybrid_window.HybridWindowAttentionH3Backend"
+    )
+    assert pkgutil.resolve_name(backend_path) is HybridWindowAttentionH3Backend
 
 
 @requires_cuda_backend

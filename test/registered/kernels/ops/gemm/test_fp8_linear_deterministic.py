@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 import torch
 
@@ -23,11 +25,10 @@ from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
-if not (torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9)):
-    pytest.skip(
-        "FP8 linear batch-invariance tests require CUDA SM89+",
-        allow_module_level=True,
-    )
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
+    reason="FP8 linear batch-invariance tests require CUDA SM89+",
+)
 
 
 @pytest.fixture
@@ -231,3 +232,7 @@ def test_apply_fp8_linear_deterministic_cuda_graph_replay(batch_invariant_mode):
     expected = run()
     assert not torch.equal(actual, before)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

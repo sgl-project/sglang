@@ -36,6 +36,7 @@ class _TokenizerManagerStub:
         self.served_model_name = "test-glm5-next"
         self.tokenizer = object()
         self.mm_needs_remote_encoder = False
+        self._mm_shm_sender_cache = None
         self.mm_processor = SimpleNamespace(
             generates_input_ids_from_raw_prompt=True,
             prefer_tokenized_input=False,
