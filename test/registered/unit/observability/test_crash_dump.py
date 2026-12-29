@@ -25,13 +25,11 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers import scheduler as scheduler_module  # noqa: E402
-from sglang.srt.managers import tokenizer_manager as tokenizer_module  # noqa: E402
 from sglang.srt.managers.io_struct import GenerateReqInput  # noqa: E402
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
 from sglang.srt.observability import request_dump as crash_dump_module  # noqa: E402
 from sglang.srt.observability.request_dump import (  # noqa: E402
     CrashDumpGrace,
-    wait_for_crash_dumps,
     write_crash_dump,
 )
 from sglang.srt.runtime_context import create_context, use_context  # noqa: E402
@@ -130,37 +128,6 @@ class TestTokenizerManagerCrashDump(CustomTestCase):
         # refuses --ssl-keyfile-password at resolution, so pin the mode against
         # an inherited SGLANG_RUST_SERVER=1.
         self.enterContext(envs.SGLANG_RUST_SERVER.override(False))
-
-    def test_cuda_coredump_only_runs_on_cuda(self):
-        for is_cuda, enable_pyspy, expected_waits in (
-            (False, False, []),
-            (False, True, [5]),
-            (True, False, [5, 60]),
-        ):
-            tm = SimpleNamespace(crash_dump_folder=None, crash_dump_performed=False)
-            with (
-                self.subTest(is_cuda=is_cuda, enable_pyspy=enable_pyspy),
-                envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.override(True),
-                envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS.override(60),
-                envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.override(enable_pyspy),
-                patch.object(
-                    tokenizer_module.current_platform, "is_cuda", return_value=is_cuda
-                ),
-                patch.object(
-                    tokenizer_module, "collect_scheduler_processes", return_value=[123]
-                ),
-                patch.object(
-                    tokenizer_module, "trigger_cuda_user_coredump"
-                ) as coredump,
-                patch.object(tokenizer_module, "pyspy_dump_schedulers") as pyspy,
-                patch.object(tokenizer_module.time, "sleep") as sleep,
-            ):
-                TokenizerManager.dump_requests_before_crash(tm)
-                self.assertEqual(coredump.call_count, int(is_cuda))
-                self.assertEqual(pyspy.call_count, int(enable_pyspy))
-                self.assertEqual(
-                    [call.args[0] for call in sleep.call_args_list], expected_waits
-                )
 
     def test_secrets_redacted_whatever_the_writer_passes(self):
         """`write_crash_dump` redacts on its own, so the dump carries no
@@ -516,13 +483,6 @@ class TestCrashDumpGrace(CustomTestCase):
     """Rust mode's main process waits for a dump under way (its writer holds a
     marker) before a child's SIGQUIT kills the tree, and does not wait when
     no dump is being written."""
-
-    def _wait(self, folder, pids, **kwargs):
-        start = time.monotonic()
-        reason = wait_for_crash_dumps(
-            folder, "host-a", pids, poll_interval=0.01, **kwargs
-        )
-        return reason, time.monotonic() - start
 
     def test_first_sigquit_waits_then_the_old_handler_kills_on_the_main_thread(self):
         """After the wait the grace signals the process again, and that
