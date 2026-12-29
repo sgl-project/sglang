@@ -5861,6 +5861,8 @@ class Scheduler(
                 self._add_request_to_queue(req)
 
         window = self._external_prefetch_window()
+        # Reset only after grammar-ready requests have used the previous
+        # pass's NO_TOKEN flag to decide whether to defer prefetch.
         prev_no_token = window is not None and self.prefill_admission_no_token
         self.prefill_admission_no_token = False
         waiting_held_rows = self._count_waiting_held_rows()
@@ -5898,6 +5900,8 @@ class Scheduler(
             running_bs = len(running_batch.reqs)
             candidates = self.schedule_planner.admission_candidates(self.waiting_queue)
             if waiting_held_rows and not self.enable_priority_preemption:
+                # Filter before truncating the window so a request waiting for
+                # a free row cannot hide a continuation that already owns one.
                 candidates = (
                     req
                     for req in candidates
@@ -5935,6 +5939,8 @@ class Scheduler(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
         )
         if window is not None:
+            # Prefetch may have consumed KV slots. All ranks need the same
+            # remaining budget before they admit the first request.
             adder.memory_budget.peer_capacity = window.peer_capacity()
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
@@ -6020,6 +6026,8 @@ class Scheduler(
         running_bs = len(running_batch.reqs)
         window = self._external_prefetch_window()
         if window is not None:
+            # Agree on free rows before a rank can skip the pass and miss
+            # the prefetch collectives that other ranks enter.
             window.begin_pass(self.req_to_token_pool.available_size())
         # Skipped during a chunked prefill: that pass must proceed regardless.
         if (
@@ -6208,6 +6216,8 @@ class Scheduler(
                     continue
                 running_batch.batch_is_full = True
 
+            # A pending prefetch cannot start until a later pass. Preempting
+            # now would release a running request without admitting this one.
             if (
                 self.enable_unified_cache_external_linker
                 and req.external_prefetch_pending
