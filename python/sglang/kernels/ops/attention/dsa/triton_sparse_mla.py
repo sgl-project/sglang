@@ -958,8 +958,9 @@ def _sparse_mla_prefill_fp8_h64_kernel(
         slot = tl.load(idx_row + k0 + n)
         valid = slot >= 0
         kv_base = kv_ptr + tl.where(valid, slot, 0).to(tl.int64)[:, None] * DIM
-        kv = tl.load(kv_base + d[None, :])
-        kv_tail = tl.load(kv_base + D_V + dt[None, :])
+        # zero-filled: P = 0 does not hide a NaN in the row a -1 slot would read
+        kv = tl.load(kv_base + d[None, :], mask=valid[:, None], other=0.0)
+        kv_tail = tl.load(kv_base + D_V + dt[None, :], mask=valid[:, None], other=0.0)
         s = tl.dot(q, tl.trans(kv))
         s = tl.dot(q_tail, tl.trans(kv_tail), s)
         s = tl.where(valid[None, :], s * qk_scale, -float("inf"))

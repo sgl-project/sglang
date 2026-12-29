@@ -192,6 +192,31 @@ def test_constant_value_does_not_depend_on_key_order(topk, gluon):
         torch.testing.assert_close(lse, ref_lse, rtol=0, atol=1e-4)
 
 
+@pytest.mark.parametrize("gluon", [True, False], ids=["gluon", "triton"])
+def test_masked_slots_ignore_nans_in_an_unselected_row(gluon):
+    """KV row 0 is what a -1 slot used to read. Filled with NaNs and selected by no
+    query, it must not change any output: not the fully masked row 0, nor rows 1 and 2,
+    which mix -1s with keys and came out as zeros."""
+    if gluon:
+        _gluon_module()
+    q_nope, q_rope, kv, idx = _inputs(1024, torch.bfloat16, seed=3)
+    idx[idx == 0] = 1
+    kv.view(torch.uint8)[0] = 0x7F
+    assert kv[0].isnan().all()
+
+    with envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.override(gluon):
+        out, lse = triton_sparse_mla_fwd(
+            q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE, _DV, return_lse=True
+        )
+
+    assert torch.all(out[0, 0] == 0) and torch.all(torch.isneginf(lse[0]))
+    ref, ref_lse = _reference(q_nope, q_rope, kv, idx)
+    for row in (1, 2):
+        assert _snr_db(ref[row], out[0, row]) > _MIN_SNR_DB
+    assert _snr_db(ref[1:], out[0, 1:]) > _MIN_SNR_DB
+    torch.testing.assert_close(lse[1:], ref_lse[1:], rtol=0, atol=2e-2)
+
+
 def test_gluon_failure_falls_back_to_triton(gluon_state, monkeypatch):
     """A Triton whose Gluon cannot build this kernel only finds out when it compiles,
     so the first failure has to land on the Triton h64 kernel and stay there."""

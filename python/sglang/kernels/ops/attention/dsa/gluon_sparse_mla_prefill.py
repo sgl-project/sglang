@@ -103,17 +103,18 @@ def _gather(
     rope_dst,
     kv_ptr,
     ids_smem,
+    fill,
     GATHER_L: gl.constexpr,
     GATHER_ROPE_L: gl.constexpr,
 ):
-    """The tile whose key ids are ids_smem ([64] in LDS; -1 reads row 0) into kv_dst /
-    rope_dst, as one commit group."""
+    """The tile whose key ids are ids_smem ([64] in LDS) into kv_dst / rope_dst, as one
+    commit group. A -1 slot reads row fill."""
     slot = ids_smem.load(gl.SliceLayout(1, GATHER_L))
-    rp = kv_ptr + gl.maximum(slot, 0).to(gl.int64) * ROW
+    rp = kv_ptr + gl.where(slot >= 0, slot, fill).to(gl.int64) * ROW
     cols = gl.arange(0, D, layout=gl.SliceLayout(0, GATHER_L))
     gl.amd.cdna4.async_copy.global_load_to_shared(kv_dst, rp[:, None] + cols[None, :])
     slot_r = ids_smem.load(gl.SliceLayout(1, GATHER_ROPE_L))
-    rp_r = kv_ptr + gl.maximum(slot_r, 0).to(gl.int64) * ROW
+    rp_r = kv_ptr + gl.where(slot_r >= 0, slot_r, fill).to(gl.int64) * ROW
     cols_r = gl.arange(0, DR, layout=gl.SliceLayout(0, GATHER_ROPE_L))
     gl.amd.cdna4.async_copy.global_load_to_shared(
         rope_dst, rp_r[:, None] + D + cols_r[None, :]
@@ -169,6 +170,7 @@ def _step(
     kbuf,
     rbuf,
     ids,
+    fill,
     kv_ptr,
     p_cur,
     a_cur,
@@ -203,6 +205,7 @@ def _step(
             rbuf.index(nxt % STAGES),
             kv_ptr,
             ids.index(nxt),
+            fill,
             GATHER_L,
             GATHER_ROPE_L,
         )
@@ -290,9 +293,18 @@ def _sparse_mla_prefill_kernel(
     qr = gl.load(qr_ptr + t * qr_s0 + h[:, None] * qr_s1 + dr[None, :]).to(fp8)
 
     gl.amd.cdna4.async_copy.wait_group(0)
+    # A -1 slot reads a key this row selected rather than some unrelated KV row: P = 0
+    # does not hide a NaN there. Masking the gathers instead costs 25% at 8192 rows.
+    fill = gl.maximum(gl.max(ids_flat.load(IDX_CP), 0), 0)
     for s in gl.static_range(STAGES - 1):
         _gather(
-            kbuf.index(s), rbuf.index(s), kv_ptr, ids.index(s), GATHER_L, GATHER_ROPE_L
+            kbuf.index(s),
+            rbuf.index(s),
+            kv_ptr,
+            ids.index(s),
+            fill,
+            GATHER_L,
+            GATHER_ROPE_L,
         )
     gl.amd.cdna4.async_copy.wait_group(STAGES - 2)
 
@@ -314,6 +326,7 @@ def _sparse_mla_prefill_kernel(
             kbuf,
             rbuf,
             ids,
+            fill,
             kv_ptr,
             p0,
             a0,
@@ -342,6 +355,7 @@ def _sparse_mla_prefill_kernel(
             kbuf,
             rbuf,
             ids,
+            fill,
             kv_ptr,
             p1,
             a1,
@@ -370,6 +384,7 @@ def _sparse_mla_prefill_kernel(
         kbuf,
         rbuf,
         ids,
+        fill,
         kv_ptr,
         p0,
         a0,
@@ -404,7 +419,10 @@ def _sparse_mla_prefill_kernel(
     inv = gl.convert_layout(1.0 / l_safe, gl.SliceLayout(1, PV))
     # 16 B per lane stores: the MFMA layout only holds 4 adjacent columns per lane
     o_l: gl.constexpr = gl.BlockedLayout([1, 8], [1, 64], [4, 1], [1, 0])
-    o = gl.convert_layout((acc * inv[:, None]).to(gl.bfloat16), o_l)
+    # a row with no key had only row 0 to read, so select its zeros instead of scaling
+    has_v = gl.convert_layout(has, gl.SliceLayout(1, PV))
+    acc = gl.where(has_v[:, None], acc * inv[:, None], 0.0)
+    o = gl.convert_layout(acc.to(gl.bfloat16), o_l)
     ho = gl.arange(0, 64, layout=gl.SliceLayout(1, o_l))
     do = gl.arange(0, D, layout=gl.SliceLayout(0, o_l))
     gl.store(out_ptr + t * (64 * D) + ho[:, None] * D + do[None, :], o)
