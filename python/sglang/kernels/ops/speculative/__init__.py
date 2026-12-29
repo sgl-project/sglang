@@ -15,6 +15,7 @@ _TRITON_KERNELS = [
     ("cache_locs", "assign_extend_cache_locs_func"),
     ("cache_locs", "assign_extend_cache_locs_uniform_func"),
     ("cache_locs", "fill_front_out_cache_loc_func"),
+    ("cache_locs", "gather_draft_parent_kv_indices"),
     ("cache_locs", "generate_draft_decode_kv_indices"),
     ("cache_locs", "generate_draft_decode_window_kv_indices"),
     ("dflash", "compute_dflash_correct_drafts_and_bonus"),

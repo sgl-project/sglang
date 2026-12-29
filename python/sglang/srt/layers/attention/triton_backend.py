@@ -14,7 +14,10 @@ from sglang.kernels.ops.attention.metadata import get_num_kv_splits_triton
 from sglang.kernels.ops.attention.metadata_hip import (
     get_num_kv_splits_by_length_triton,
 )
-from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
+from sglang.kernels.ops.speculative.cache_locs import (
+    gather_draft_parent_kv_indices,
+    generate_draft_decode_kv_indices,
+)
 from sglang.srt.configs.attention_execution import attention_dcp_size
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_config import (
@@ -3396,6 +3399,31 @@ class TritonMultiStepDraftBackend:
                     : bs * self.sliding_window_size
                 ]
             call_fn(i, forward_batch)
+
+    def gather_draft_parents(self, step: int, parents: torch.Tensor) -> None:
+        prev = self.attn_backends[step - 1].forward_metadata
+        curr = self.attn_backends[step].forward_metadata
+
+        def gather(src, dst, history):
+            gather_draft_parent_kv_indices[(parents.numel(),)](
+                src.kv_indices,
+                src.kv_indptr,
+                dst.kv_indices,
+                dst.kv_indptr,
+                parents,
+                self.topk,
+                step,
+                history,
+                next_power_of_2(history),
+                num_warps=1,
+            )
+
+        gather(prev, curr, step)
+        if curr.windows and self.window_rail and self.sliding_window_size > 1:
+            # All window layers share the same per-step speculative read rail.
+            name = next(iter(curr.windows))
+            history = min(step, self.sliding_window_size - 1)
+            gather(prev.windows[name], curr.windows[name], history)
 
     def _step_writes(self, forward_batch, step: int):
         return draft_step_writes(

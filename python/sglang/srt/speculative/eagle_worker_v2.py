@@ -910,6 +910,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 if i == self.speculative_num_steps - 1:
                     break
 
+                if (
+                    self.topk > 1
+                    and i > 0
+                    and self.draft_attn_backend.decode_attention_backend_str == "triton"
+                ):
+                    self.draft_attn_backend.gather_draft_parents(i, parents_list[-1])
+
                 forward_batch.input_ids = input_ids
                 forward_batch.out_cache_loc = out_cache_loc[i]
                 spec_info.hidden_states = hidden_states

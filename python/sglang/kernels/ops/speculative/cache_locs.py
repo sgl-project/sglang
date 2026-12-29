@@ -431,6 +431,32 @@ def generate_draft_decode_window_kv_indices(
 
 
 @triton.jit
+def gather_draft_parent_kv_indices(
+    prev_indices,
+    prev_indptr,
+    indices,
+    indptr,
+    parents,
+    TOPK: tl.constexpr,
+    STEP: tl.constexpr,
+    HISTORY: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    # _select_top_k_tokens_later numbers nodes after TOPK roots and
+    # (STEP - 1) groups of TOPK ** 2 candidates.
+    candidate = tl.load(parents + row) - TOPK - (STEP - 1) * TOPK * TOPK
+    parent = row // TOPK * TOPK + candidate // TOPK
+    src_end = tl.load(prev_indptr + parent + 1)
+    dst_end = tl.load(indptr + row + 1) - 1
+    # Separate steps have disjoint buffers, so siblings can share a parent.
+    offsets = tl.arange(0, BLOCK)
+    mask = offsets < HISTORY
+    slots = tl.load(prev_indices + src_end - HISTORY + offsets, mask, other=0)
+    tl.store(indices + dst_end - HISTORY + offsets, slots, mask)
+
+
+@triton.jit
 def rebuild_compact_draft_req_to_token(
     draft_req_to_token,
     target_req_to_token,
