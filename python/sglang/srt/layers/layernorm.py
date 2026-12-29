@@ -162,23 +162,32 @@ if _is_cuda:
             hidden_size
         )
 
+    try:
+        import flashinfer.norm as _flashinfer_norm
+
+        if not hasattr(_flashinfer_norm, "_USE_CUDA_NORM"):
+            _flashinfer_norm = None
+    except ImportError:
+        _flashinfer_norm = None
+
     _UNSET = object()
     _fast_gemma_fused_add_rmsnorm_by_device: dict[
-        Optional[int], Optional[Tuple[Callable, Callable]]
+        Optional[int], Optional[Callable]
     ] = {}
-    _fast_gemma_rmsnorm_by_device: dict[
-        Optional[int], Optional[Tuple[Callable, Callable]]
-    ] = {}
+    _fast_gemma_rmsnorm_by_device: dict[Optional[int], Optional[Callable]] = {}
 
     def _resolve_fast_gemma_fused_add_rmsnorm(
         device: torch.device,
-    ) -> Optional[Tuple[Callable, Callable]]:
+    ) -> Optional[Callable]:
         try:
             from flashinfer.norm import _use_cuda_norm
             from flashinfer.norm.kernels.fused_add_rmsnorm import (
                 fused_add_rmsnorm_cute,
             )
             from flashinfer.utils import device_support_pdl
+
+            if _use_cuda_norm(device):
+                return None
         except (ImportError, AttributeError):
             return None
         enable_pdl = device_support_pdl(device)
@@ -188,15 +197,18 @@ if _is_cuda:
                 x, residual, weight, eps, weight_bias=1.0, enable_pdl=enable_pdl
             )
 
-        return _use_cuda_norm, launch
+        return launch
 
     def _resolve_fast_gemma_rmsnorm(
         device: torch.device,
-    ) -> Optional[Tuple[Callable, Callable]]:
+    ) -> Optional[Callable]:
         try:
             from flashinfer.norm import _use_cuda_norm
             from flashinfer.norm.kernels.rmsnorm import rmsnorm_cute
             from flashinfer.utils import device_support_pdl
+
+            if _use_cuda_norm(device):
+                return None
         except (ImportError, AttributeError):
             return None
         enable_pdl = device_support_pdl(device)
@@ -206,18 +218,21 @@ if _is_cuda:
             rmsnorm_cute(x, weight, out, eps, weight_bias=1.0, enable_pdl=enable_pdl)
             return out
 
-        return _use_cuda_norm, launch
+        return launch
 
     def _gemma_fused_add_rmsnorm(x, residual, weight, eps):
-        if x.is_cuda:
+        if (
+            _flashinfer_norm is not None
+            and not _flashinfer_norm._USE_CUDA_NORM
+            and x.is_cuda
+        ):
             index = x.device.index
-            resolved = _fast_gemma_fused_add_rmsnorm_by_device.get(index, _UNSET)
-            if resolved is _UNSET:
-                resolved = _resolve_fast_gemma_fused_add_rmsnorm(x.device)
-                _fast_gemma_fused_add_rmsnorm_by_device[index] = resolved
+            launch = _fast_gemma_fused_add_rmsnorm_by_device.get(index, _UNSET)
+            if launch is _UNSET:
+                launch = _resolve_fast_gemma_fused_add_rmsnorm(x.device)
+                _fast_gemma_fused_add_rmsnorm_by_device[index] = launch
             if (
-                resolved is not None
-                and not resolved[0](x.device)
+                launch is not None
                 and x.dtype in _JIT_RMSNORM_DTYPES
                 and residual.device == x.device
                 and weight.device == x.device
@@ -231,19 +246,22 @@ if _is_cuda:
                 and weight.is_contiguous()
                 and not torch.compiler.is_compiling()
             ):
-                return resolved[1](x, residual, weight, eps)
+                return launch(x, residual, weight, eps)
         return gemma_fused_add_rmsnorm(x, residual, weight, eps)
 
     def _gemma_rmsnorm(x, weight, eps):
-        if x.is_cuda:
+        if (
+            _flashinfer_norm is not None
+            and not _flashinfer_norm._USE_CUDA_NORM
+            and x.is_cuda
+        ):
             index = x.device.index
-            resolved = _fast_gemma_rmsnorm_by_device.get(index, _UNSET)
-            if resolved is _UNSET:
-                resolved = _resolve_fast_gemma_rmsnorm(x.device)
-                _fast_gemma_rmsnorm_by_device[index] = resolved
+            launch = _fast_gemma_rmsnorm_by_device.get(index, _UNSET)
+            if launch is _UNSET:
+                launch = _resolve_fast_gemma_rmsnorm(x.device)
+                _fast_gemma_rmsnorm_by_device[index] = launch
             if (
-                resolved is not None
-                and not resolved[0](x.device)
+                launch is not None
                 and x.dtype in _JIT_RMSNORM_DTYPES
                 and weight.device == x.device
                 and x.dim() == 2
@@ -253,10 +271,11 @@ if _is_cuda:
                 and weight.is_contiguous()
                 and not torch.compiler.is_compiling()
             ):
-                return resolved[1](x, weight, eps)
+                return launch(x, weight, eps)
         return gemma_rmsnorm(x, weight, eps)
 
 else:
+    _flashinfer_norm = None
 
     def _jit_rmsnorm_family_available(hidden_size: int) -> bool:
         return False
@@ -1446,10 +1465,17 @@ class GemmaRMSNorm(BaseFusedOp):
             ):
                 return self(x) if residual is None else self(x, residual)
             if residual is None:
+                if _flashinfer_norm is None or _flashinfer_norm._USE_CUDA_NORM:
+                    return gemma_rmsnorm(x, self.weight.data, self.variance_epsilon)
                 return _gemma_rmsnorm(x, self.weight.data, self.variance_epsilon)
-            _gemma_fused_add_rmsnorm(
-                x, residual, self.weight.data, self.variance_epsilon
-            )
+            if _flashinfer_norm is None or _flashinfer_norm._USE_CUDA_NORM:
+                gemma_fused_add_rmsnorm(
+                    x, residual, self.weight.data, self.variance_epsilon
+                )
+            else:
+                _gemma_fused_add_rmsnorm(
+                    x, residual, self.weight.data, self.variance_epsilon
+                )
             return x, residual
 
         return run
@@ -1467,11 +1493,19 @@ class GemmaRMSNorm(BaseFusedOp):
         if residual is not None:
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
-            _gemma_fused_add_rmsnorm(
-                x, residual, self.weight.data, self.variance_epsilon
-            )
+            if _flashinfer_norm is None or _flashinfer_norm._USE_CUDA_NORM:
+                gemma_fused_add_rmsnorm(
+                    x, residual, self.weight.data, self.variance_epsilon
+                )
+            else:
+                _gemma_fused_add_rmsnorm(
+                    x, residual, self.weight.data, self.variance_epsilon
+                )
             return x, residual
-        out = _gemma_rmsnorm(x, self.weight.data, self.variance_epsilon)
+        if _flashinfer_norm is None or _flashinfer_norm._USE_CUDA_NORM:
+            out = gemma_rmsnorm(x, self.weight.data, self.variance_epsilon)
+        else:
+            out = _gemma_rmsnorm(x, self.weight.data, self.variance_epsilon)
         if needs_reshape:
             out = out.reshape(original_shape)
         return out
