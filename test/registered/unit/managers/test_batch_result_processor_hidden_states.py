@@ -255,12 +255,7 @@ def _prefill_batch_and_result(
         prefill_stats=None,
         dp_cooperation_info=None,
     )
-    result = SimpleNamespace(
-        copy_done=None,
-        auxiliary_host_output=None,
-        routed_experts_output=None,
-        indexer_topk_output=None,
-        kv_weight_version_record=None,
+    result = GenerationBatchResult(
         logits_output=SimpleNamespace(
             hidden_states=hidden_states,
             customized_info=None,
@@ -268,10 +263,6 @@ def _prefill_batch_and_result(
         ),
         next_token_ids=torch.tensor(next_tokens),
         extend_input_len_per_req=[2, 3],
-        extend_logprob_start_len_per_req=None,
-        output_ids=None,
-        can_run_cuda_graph=False,
-        skipped_output_comm=False,
     )
     return batch, result
 
