@@ -2,9 +2,12 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -23,6 +26,9 @@ if _HAS_NPU:
     from sglang.kernels.ops.speculative.dspark.draft_metadata_glue import (
         DraftMetadataPlan,
         build_draft_metadata,
+    )
+    from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
+        DeepseekV4AscendAttnBackend,
     )
 
 
@@ -170,6 +176,218 @@ class TestDraftMetadataGlueNpu(CustomTestCase):
             self.assertIs(backend.forward_metadata, plan)
             _check_swa(plan, **inputs)
         self.assertEqual(glue.replays, 2)
+
+    def test_backend_parity_across_raw_bs_3_4_3(self):
+        valid_from = torch.tensor([0, 4, 65, 0, 65], dtype=torch.int32, device="npu")
+        fused_backend = _DraftGlueParityBackend(valid_from=valid_from)
+        ref_backend = _DraftGlueParityBackend(valid_from=valid_from)
+        glue = MetadataGlueGraph("npu:0", strict=True)
+
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=_BS,
+            num_padding=1,
+            seq_lens=_zeros(_BS),
+            seq_lens_cpu=None,
+            positions=_zeros(_TOKENS, dtype=torch.int64),
+            req_pool_indices=_zeros(_BS, dtype=torch.int64),
+            ragged_verify_layout=None,
+            spec_info=None,
+        )
+
+        def _load_step(*, seq_lens, req_pool, raw_bs):
+            seq = torch.tensor(seq_lens, dtype=torch.int32, device="npu")
+            pos = (
+                seq[:, None] + torch.arange(_BLOCK, dtype=torch.int64, device="npu")
+            ).flatten()
+            fb.seq_lens.copy_(seq)
+            fb.positions.copy_(pos)
+            fb.req_pool_indices.copy_(
+                torch.tensor(req_pool, dtype=torch.int64, device="npu")
+            )
+            fb.num_padding = _BS - raw_bs
+
+        def _assert_parity(raw_bs):
+            fused_fm = fused_backend.forward_metadata
+            ref_fm = ref_backend.forward_metadata
+            torch.testing.assert_close(
+                fused_fm.actual_seq_lengths_kv.cpu(),
+                ref_fm.actual_seq_lengths_kv.cpu(),
+            )
+            torch.testing.assert_close(fused_fm.swa_loc.cpu(), ref_fm.swa_loc.cpu())
+            torch.testing.assert_close(
+                fused_fm.swa_page_table[:raw_bs].cpu(),
+                ref_fm.swa_page_table[:raw_bs].cpu(),
+            )
+            torch.testing.assert_close(
+                fused_fm.ori_topk_length.cpu(), ref_fm.ori_topk_length.cpu()
+            )
+            fused_idx = fused_fm.ori_sparse_indices.cpu()
+            ref_idx = ref_fm.ori_sparse_indices.cpu()
+            lengths = fused_fm.ori_topk_length.cpu().squeeze(-1).tolist()
+            for r, length in enumerate(lengths):
+                if length > 0:
+                    torch.testing.assert_close(
+                        fused_idx[r, :, :length], ref_idx[r, :, :length]
+                    )
+                else:
+                    self.assertEqual(int(fused_idx[r, 0, 0]), 0)
+                    self.assertTrue(bool((fused_idx[r, 0, 1:] == -1).all()))
+
+        steps = (
+            (3, [10, 68, 3, 0], [1, 2, 3, 0]),
+            (4, [10, 68, 3, 20], [1, 2, 3, 4]),
+            (3, [12, 70, 5, 0], [1, 2, 3, 0]),
+        )
+        _load_step(seq_lens=steps[0][1], req_pool=steps[0][2], raw_bs=steps[0][0])
+
+        with (
+            envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.override(True),
+            mock.patch(
+                "sglang.kernels.ops.speculative.dspark.draft_metadata_glue."
+                "build_draft_metadata",
+                wraps=build_draft_metadata,
+            ) as spy,
+        ):
+            for _ in range(glue.NUM_WARMUP + 1):
+                glue.run(fused_backend, fb, key=_BS)
+            self.assertTrue(glue.is_captured(_BS))
+            self.assertFalse(fused_backend._draft_glue_failed)
+            self.assertEqual(spy.call_count, glue.NUM_WARMUP + 1)
+
+        for raw_bs, seq_lens, req_pool in steps:
+            _load_step(seq_lens=seq_lens, req_pool=req_pool, raw_bs=raw_bs)
+            with envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.override(True):
+                glue.run(fused_backend, fb, key=_BS)
+            with envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.override(False):
+                ref_backend.init_forward_metadata_out_graph(fb)
+            torch.npu.synchronize()
+            self.assertFalse(fused_backend._draft_glue_failed)
+            _assert_parity(raw_bs)
+
+    def test_warmup_fusion_error_raises_in_ci(self):
+        valid_from = torch.tensor([0, 4, 65, 0], dtype=torch.int32, device="npu")
+        backend = _DraftGlueParityBackend(valid_from=valid_from)
+        glue = MetadataGlueGraph("npu:0", strict=True)
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=_BS,
+            num_padding=1,
+            seq_lens=torch.tensor([10, 68, 3, 0], dtype=torch.int32, device="npu"),
+            seq_lens_cpu=None,
+            positions=_zeros(_TOKENS, dtype=torch.int64),
+            req_pool_indices=torch.tensor(
+                [1, 2, 3, 0], dtype=torch.int64, device="npu"
+            ),
+            ragged_verify_layout=None,
+            spec_info=None,
+        )
+        with (
+            envs.SGLANG_IS_IN_CI.override(True),
+            envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.override(True),
+            mock.patch(
+                "sglang.kernels.ops.speculative.dspark.draft_metadata_glue."
+                "build_draft_metadata",
+                side_effect=RuntimeError("fused boom"),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "fused boom"):
+                glue.run(backend, fb, key=_BS)
+        self.assertFalse(backend._draft_glue_failed)
+        self.assertFalse(glue.is_captured(_BS))
+
+
+if _HAS_NPU:
+
+    class _DraftGlueParityBackend(DeepseekV4AscendAttnBackend):
+        """Minimal real-method backend fixture for NPU draft-glue parity tests."""
+
+        def __init__(self, *, valid_from):
+            self.device = torch.device("npu")
+            self.page_size = _PAGE_SIZE
+            self._dsv4_sliding_window_size = _WINDOW
+            self._dsv4_is_v41_model = True
+            self._dsv4_has_low_ratio = False
+            self._dsv4_has_c4 = False
+            self._dsv4_has_c128 = False
+            self._dsv4_compress_ratios = ()
+            self._dsv4_unique_compress_ratios = []
+            self._dsv4_graph_tokens_per_req = _BLOCK
+            self._dsv41_device_seq_lens = True
+            self._is_dspark_algorithm = True
+            self._is_dspark_draft_worker = True
+            self._is_dsv41_a3_dspark_draft = False
+            self.is_draft_worker = True
+            self.needs_cpu_seq_lens = False
+            self.request_window = None
+            self.request_window_controller = None
+            self.is_hybrid_swa = False
+            self.full_to_swa_index_mapping = None
+            self.token_to_kv_pool = SimpleNamespace(
+                swa_req_ring_size=_RING,
+                swa_valid_from=valid_from,
+            )
+            self._graph_table_high_water = {}
+            self._draft_glue_failed = False
+            self._draft_glue_skip_logged = False
+            self.attn_backend_list = None
+            self.requires_eager_metadata = False
+
+            swa_pages = _RING // _PAGE_SIZE
+            self.graph_metadata = {
+                "block_tables": torch.zeros(
+                    (_BS, swa_pages), dtype=torch.int32, device="npu"
+                ),
+                "swa_page_table": torch.full(
+                    (_BS, swa_pages), -1, dtype=torch.int32, device="npu"
+                ),
+                "ori_sparse_indices": torch.full(
+                    (_TOKENS, 1, _SPARSE_WIDTH), -1, dtype=torch.int32, device="npu"
+                ),
+                "ori_topk_length": torch.zeros(
+                    (_TOKENS, 1), dtype=torch.int32, device="npu"
+                ),
+            }
+            fm = SimpleNamespace(
+                start_pos=_zeros(_BS),
+                seqused=_zeros(_BS),
+                actual_seq_lengths_kv=_zeros(_BS),
+                actual_seq_lengths_q_pa=torch.arange(
+                    0, _TOKENS + 1, _BLOCK, dtype=torch.int32, device="npu"
+                ),
+                swa_loc=_zeros(_TOKENS, dtype=torch.int64),
+                swa_page_table=self.graph_metadata["swa_page_table"],
+                ori_sparse_indices=self.graph_metadata["ori_sparse_indices"],
+                ori_topk_length=self.graph_metadata["ori_topk_length"],
+                dsv4_cycle_state_block_table=None,
+                dsv4_explicit_state_block_tables={},
+                seq_lens_cpu_int=None,
+                request_window_layout=None,
+            )
+            fm.draft_metadata_plan = DraftMetadataPlan(
+                start_pos=fm.start_pos,
+                seqused=fm.seqused,
+                actual_kv=fm.actual_seq_lengths_kv,
+                sparse_indices=fm.ori_sparse_indices,
+                sparse_lengths=fm.ori_topk_length,
+                swa_loc=fm.swa_loc,
+                page_table=self.graph_metadata["swa_page_table"],
+                window=_WINDOW,
+                draft_width=_BLOCK,
+                ring=_RING,
+                page_size=_PAGE_SIZE,
+            )
+            self.graph_metadata[_BS] = fm
+            self.forward_metadata = fm
+
+        def glue_draft_metadata(self) -> str:
+            return ""
+
+        def requires_eager_metadata_for(self, _mode) -> bool:
+            return False
+
+        def _refresh_graph_kernel_metadata(self, _ctx) -> None:
+            pass
 
 
 if __name__ == "__main__":

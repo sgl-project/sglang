@@ -77,6 +77,8 @@ def _draft_row_meta_kernel(
     p = p % RING
     out = tl.where(cols < length, p, -1)
     # Zero-length / padded rows keep a legal first column for sparse attention.
+    # Remaining columns stay -1 because attention does not read past length == 0
+    # (the unfused backend leaves 0..block-1 in cols 0..block-1, also unread).
     out = tl.where((length == 0) & (cols == 0), 0, out)
     tl.store(
         SparseIndices + row * SPARSE_WIDTH + cols,

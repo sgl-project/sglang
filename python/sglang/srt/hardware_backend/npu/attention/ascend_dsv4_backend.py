@@ -4369,6 +4369,8 @@ class DeepseekV4AscendAttnBackend(
                 DraftMetadataPlan,
             )
         except Exception:
+            if envs.SGLANG_IS_IN_CI.get():
+                raise
             self._draft_glue_failed = True
             logger.warning(
                 "DSV4.1 fused draft metadata glue is unavailable on this NPU; "
@@ -5307,7 +5309,7 @@ class DeepseekV4AscendAttnBackend(
                 valid_from=getattr(self.token_to_kv_pool, "swa_valid_from", None),
             )
         except Exception:
-            if _dsv41_is_capturing():
+            if _dsv41_is_capturing() or envs.SGLANG_IS_IN_CI.get():
                 raise
             self._draft_glue_failed = True
             logger.warning(
