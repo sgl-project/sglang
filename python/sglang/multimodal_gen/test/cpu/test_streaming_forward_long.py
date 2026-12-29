@@ -24,23 +24,30 @@ from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
     RequestCancelledError,
 )
 from sglang.multimodal_gen.runtime.models.dits import sana_wm
-from sglang.multimodal_gen.runtime.models.dits.sana_wm import (
-    SanaWMBlock,
-    SanaWMTransformer3DModel,
+from sglang.multimodal_gen.runtime.models.dits.sana_blocks.attention import (
+    BidirectionalGDNUCPESinglePathLiteLA,
+    _slice_rope_to_current_chunk,
 )
-from sglang.multimodal_gen.runtime.models.dits.sana_wm_components import (
+from sglang.multimodal_gen.runtime.models.dits.sana_blocks.cache import (
     _CACHE_TYPE_STATE,
     _SLOT_CAM_K,
+    _SLOT_CAM_V,
     _SLOT_FFN_TCONV,
     _SLOT_K,
     _SLOT_TYPE_FLAG,
     _SLOT_V,
-    BidirectionalGDNUCPESinglePathLiteLA,
-    WanRotaryPosEmbed,
+)
+from sglang.multimodal_gen.runtime.models.dits.sana_blocks.camera import (
     _build_ucpe_apply_fns,
-    _slice_rope_to_current_chunk,
     compute_chunk_plucker,
     process_camera_conditions_ucpe,
+)
+from sglang.multimodal_gen.runtime.models.dits.sana_blocks.layers import (
+    WanRotaryPosEmbed,
+)
+from sglang.multimodal_gen.runtime.models.dits.sana_wm import (
+    SanaWMBlock,
+    SanaWMTransformer3DModel,
 )
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
     FlowMatchEulerDiscreteScheduler,
@@ -176,7 +183,7 @@ def test_main_gdn_cached_single_chunk_reduces_to_dense():
     rope_emb = _arope()((T, H, W), torch.device("cpu"))
     dense, _, _ = attn._main_branch_gdn(x, AHW, rope_emb)
     cache = _empty_cache()
-    cached, _, _ = attn._main_branch_gdn_cached(x, AHW, rope_emb, cache, True)
+    cached, _, _ = attn._main_branch_gdn(x, AHW, rope_emb, cache, True)
     torch.testing.assert_close(cached, dense, atol=1e-9, rtol=0)
     assert cache[_SLOT_K].shape == (AB, AHEADS, ADIM, ADIM)
     assert cache[_SLOT_V].shape == (AB, AHEADS, ADIM, 1)
@@ -190,7 +197,7 @@ def test_cam_gdn_cached_single_chunk_reduces_to_dense():
     _, beta, decay = attn._main_branch_gdn(x, AHW, None)
     dense = attn._cam_branch(x, AHW, apply_q, apply_kv, apply_o, beta, decay)
     cache = _empty_cache()
-    cached = attn._cam_branch_cached(
+    cached = attn._cam_branch(
         x, AHW, apply_q, apply_kv, apply_o, beta, decay, cache, True
     )
     torch.testing.assert_close(cached, dense, atol=1e-9, rtol=0)
@@ -201,22 +208,65 @@ def test_softmax_main_cached_last_chunk_matches_whole():
     attn = _softmax_attn()
     x = _x()
     rope_full = _arope()(((0, T), H, W), torch.device("cpu"))
-    whole, _, _ = attn._main_branch_softmax_cached(
-        x, AHW, rope_full, _empty_cache(), True
+    whole = attn._softmax(
+        x, AHW, rope_full, None, kv_cache=_empty_cache(), save_kv_cache=True
     )
 
     split = 2
     rope0 = _arope()(((0, split), H, W), torch.device("cpu"))
     rope1 = _arope()(((split, T), H, W), torch.device("cpu"))
     cache = _empty_cache()
-    _o0, _, _ = attn._main_branch_softmax_cached(
-        x[:, : split * S, :], (split, H, W), rope0, cache, True
+    _o0 = attn._softmax(
+        x[:, : split * S, :],
+        (split, H, W),
+        rope0,
+        None,
+        kv_cache=cache,
+        save_kv_cache=True,
     )
-    o1, _, _ = attn._main_branch_softmax_cached(
-        x[:, split * S :, :], (T - split, H, W), rope1, cache, True
+    o1 = attn._softmax(
+        x[:, split * S :, :],
+        (T - split, H, W),
+        rope1,
+        None,
+        kv_cache=cache,
+        save_kv_cache=True,
     )
     # Last chunk's queries attend to [chunk0_K || chunk1_K] == full K.
     torch.testing.assert_close(o1, whole[:, split * S :, :], atol=1e-9, rtol=0)
+
+
+def test_softmax_camera_replay_keeps_only_the_committed_chunk():
+    attn = _softmax_attn()
+    attn.use_chunked_softmax_attention = True
+    # Match the padded SDPA scale used by the streaming path for small heads.
+    attn.softmax_attn.softmax_scale = 128**-0.5
+    with torch.no_grad():
+        attn.out_proj_cam.weight.copy_(torch.eye(AC))
+    x = _x()
+    prope, freqs = _prope()
+    split = 2
+    dense = attn(x, AHW, freqs, prope, chunk_index=[0, split, T])
+    no_camera = attn(x, AHW, freqs, chunk_index=[0, split, T])
+    assert not torch.equal(dense, no_camera)
+
+    cache = _empty_cache()
+    for start, end, save in [(0, split, True), (split, T, False), (split, T, True)]:
+        prope, freqs = _prope(start, end)
+        span = slice(start * S, end * S)
+        out, returned = attn.forward_long(
+            x[:, span],
+            (end - start, H, W),
+            freqs,
+            prope,
+            kv_cache=cache,
+            save_kv_cache=save,
+        )
+        assert returned is cache
+        torch.testing.assert_close(out, dense[:, span], atol=1e-9, rtol=0)
+        expected_tokens = (end - start if save else split) * S
+        for slot in (_SLOT_K, _SLOT_V, _SLOT_CAM_K, _SLOT_CAM_V):
+            assert cache[slot].size(1) == expected_tokens
 
 
 def test_forward_long_gdn_reduces_to_dense_no_camera():

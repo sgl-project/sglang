@@ -37,7 +37,7 @@ Supported speculative algorithms are EAGLE, EAGLE3, STANDALONE and DFLASH.
 ## Configure a native monitor
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
   --model-path "$MODEL_ID" --revision "$MODEL_REVISION" --tp 1 \
   --activation-monitors '[{"name":"probe","factory":"sglang.srt.activation_monitors.linear:create_linear_monitor","config":{"checkpoint":"/models/probe"}}]'
 ```
@@ -167,7 +167,7 @@ Use a stateless `linear` / `mlp` or stateful `mingru` / `local_attention_mingru`
 checkpoint at `/models/probe`:
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
   --model-path "$MODEL_ID" --revision "$MODEL_REVISION" --tp 1 \
   --activation-monitor-sidecar-probes '[{"name":"probe","checkpoint":"/models/probe"}]' \
   --activation-monitor-sidecar-endpoint tcp://127.0.0.1:5557
