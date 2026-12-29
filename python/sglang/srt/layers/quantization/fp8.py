@@ -3656,6 +3656,33 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             or get_moe_runner_backend().is_flashinfer_trtllm_routed()
         ) and self._owns_moe_runner:
             self._prepare_flashinfer_trtllm_activation_params(layer)
+            if layer.w13_weight.is_cuda:
+                from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                    reserve_trtllm_moe_workspace,
+                )
+
+                if self.use_mxfp8:
+                    ws_kwargs = dict(
+                        quant_mode="mxfp8",
+                        weight_scale_1=layer.w13_weight_scale_inv,
+                        weight_scale_2=layer.w2_weight_scale_inv,
+                    )
+                elif self.block_quant:
+                    ws_kwargs = dict(
+                        quant_mode="fp8_block_scale",
+                        use_shuffled_weight=False,
+                        weight_layout=0,
+                        weight_scale_1=layer.w13_weight_scale_inv,
+                        weight_scale_2=layer.w2_weight_scale_inv,
+                    )
+                else:
+                    ws_kwargs = dict(quant_mode="fp8_per_tensor")
+                reserve_trtllm_moe_workspace(
+                    layer=layer,
+                    hidden_size=layer.w2_weight.shape[1],
+                    intermediate_size=layer.w2_weight.shape[2],
+                    **ws_kwargs,
+                )
 
         if get_moe_runner_backend().is_hpc_ops():
             self._prepare_hpc_ops_weights(layer)

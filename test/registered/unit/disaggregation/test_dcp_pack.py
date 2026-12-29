@@ -22,7 +22,7 @@ from sglang.srt.disaggregation.prefill import (
     _drop_send_prefetch,
     _prefetch_last_send_indices,
 )
-from sglang.srt.disaggregation.utils import TransferBackend
+from sglang.srt.disaggregation.utils import MetadataBuffers, TransferBackend
 from sglang.srt.layers.dcp.layout import DCPLayout
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.nixl_utils import nixl_peer_layout
@@ -272,6 +272,26 @@ class TestHostTensorIndicesEvent(CustomTestCase):
         _drop_send_prefetch(req)
         self.assertIsNone(req.disagg_send_prefetch)
         sender.drop_prefetched_send_indices.assert_called_once_with()
+
+        # A metadata row on the GPU is written after the early copies: the transfer
+        # must wait for that write too, or decode waits forever for the row's room.
+        order = []
+        scheduler.device_module.Event = lambda: Mock(
+            record=lambda _: order.append("event")
+        )
+        scheduler.disagg_metadata_buffers = Mock(
+            spec=MetadataBuffers,
+            on_device=True,
+            set_buf=lambda *_: order.append("row"),
+        )
+        with patch(
+            "sglang.srt.disaggregation.prefill.get_memory",
+            return_value=SimpleNamespace(enable_unified_memory=False),
+        ):
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+        sender.send.side_effect = lambda *_, **__: order.append("send")
+        SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
+        self.assertEqual(order, ["event", "row", "event", "send"])
 
 
 class TestTryDcpPack(CustomTestCase):
