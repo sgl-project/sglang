@@ -571,7 +571,7 @@ def should_skip_vision_tower(config: Any = None) -> bool:
         return False
     if config is not None and getattr(config, "language_model_only", False):
         return True
-    # shortcut: positional NCCL remote_instance loading assumes symmetric seed/client roles (Decode->Decode and Prefill->Prefill stay aligned; heterogeneous Prefill->Decode NCCL transfer is deferred to a follow-up PR)
+    # shortcut: positional NCCL remote_instance loading requires matching seed/client parameter layouts (mismatched or pre-digest seeds fail fast via /weights_checker nccl_param_names_digest before build_group; use transfer_engine for cross-role seeding)
     return is_pure_pd_decode()
 
 
@@ -770,6 +770,8 @@ class ForwardFlags:
         "attn_inputs": None,
         # Set while PrefillCudaGraphRunner.execute replays a prefill graph.
         "prefill_graph_replay": False,
+        # Only set while capturing the paired DSpark target on Ascend.
+        "npu_dspark_graph_pair": None,
         # Sticky across forwards: every ForwardBatch construction writes it;
         # graph runners force False around capture.
         "is_extend_in_batch": False,
@@ -2224,6 +2226,28 @@ def published_quantization() -> Optional[str]:
     from sglang.srt.arg_groups.overrides import resolution_result
 
     return resolution_result(get_server_args(), "quantization")
+
+
+def is_swa_ratio_caller_supplied() -> bool:
+    """Whether ``swa_full_tokens_ratio`` was set by CLI, ServerArgs, or override."""
+    from sglang.srt.arg_groups.overrides import caller_supplied
+
+    field = "swa_full_tokens_ratio"
+    server_args = _CONTEXT._server_args
+    if server_args is None:
+        return False
+    for _source, fields in reversed(_CONTEXT._overrides_log):
+        if field in fields:
+            return fields[field] is not None
+    for source, declared in reversed(
+        getattr(server_args, "_resolved_overrides", None) or ()
+    ):
+        if source == "override_server_args" and field in declared:
+            return declared[field] is not None
+    raw = getattr(server_args, "_raw_input", None)
+    if raw is not None and field in raw:
+        return caller_supplied(server_args, field)
+    return getattr(server_args, field, None) is not None
 
 
 def reports_expert_balancedness() -> bool:

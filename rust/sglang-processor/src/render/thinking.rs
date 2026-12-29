@@ -71,71 +71,36 @@ impl ThinkingPolicy {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ThinkingTemplates {
     default: ThinkingPolicy,
-    tool_use: Option<ThinkingPolicy>,
 }
 
 impl ThinkingTemplates {
     pub(crate) fn native(default_enabled: bool, named_tool_disables: bool) -> Self {
-        let policy = ThinkingPolicy::NativeToggle {
-            default_enabled,
-            named_tool_disables,
-        };
         Self {
-            default: policy,
-            tool_use: Some(policy),
+            default: ThinkingPolicy::NativeToggle {
+                default_enabled,
+                named_tool_disables,
+            },
         }
     }
 
     pub(crate) fn always() -> Self {
         Self {
             default: ThinkingPolicy::Always,
-            tool_use: Some(ThinkingPolicy::Always),
         }
     }
 
-    /// The policy a request without tools renders under.
+    /// The policy a request renders under.
     pub(super) fn default_policy(self) -> ThinkingPolicy {
         self.default
     }
 
-    pub(super) fn for_request(self, tools_enabled: bool) -> ThinkingPolicy {
-        if tools_enabled {
-            self.tool_use.unwrap_or(self.default)
-        } else {
-            self.default
-        }
-    }
-
     pub(super) fn from_config(config: &Value) -> Self {
-        let Some(template) = config.get("chat_template") else {
+        let Some(template) = config.get("chat_template").and_then(Value::as_str) else {
             return Self::default();
         };
-        if let Some(template) = template.as_str() {
-            let policy = detect_reasoning_mode(template);
-            return Self {
-                default: policy,
-                tool_use: Some(policy),
-            };
+        Self {
+            default: detect_reasoning_mode(template),
         }
-        let mut policies = Self::default();
-        for templates in template.as_array().into_iter().flatten() {
-            let Some(templates) = templates.as_object() else {
-                continue;
-            };
-            for (name, template) in templates {
-                let Some(template) = template.as_str() else {
-                    continue;
-                };
-                match name.as_str() {
-                    "default" => policies.default = detect_reasoning_mode(template),
-                    "tool_use" => {
-                        policies.tool_use = Some(detect_reasoning_mode(template));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        policies
     }
 }
 
@@ -174,6 +139,27 @@ fn is_qwen4_template(template: &str) -> bool {
         && template.contains("preserve_thinking")
         && template.contains("<function=")
         && template.contains("<parameter=")
+}
+
+/// Templates whose effort/kwargs normalization is owned by Python-side rules
+/// that generic `JinjaTemplate` does not yet replicate; decline to fallback.
+pub(super) fn needs_unported_jinja_normalizer(template: &str) -> bool {
+    is_qwen4_template(template)
+        || (template.contains("reasoning_effort") && template.contains("[THINK]"))
+        || (template.contains("reasoning_effort")
+            && template.contains("reasoning_mode_token")
+            && template.contains("no_think"))
+        || (template.contains("low_effort") && template.contains("truncate_history_thinking"))
+}
+
+/// Model types whose Python serving path applies tokenizer or kwarg rules
+/// (`serving_chat.py`, `python_chat_template.py`, `chat_encoding.py`) that
+/// generic `JinjaTemplate` does not replicate.
+pub(super) fn model_type_needs_unported_jinja_normalizer(model_type: &str) -> bool {
+    matches!(
+        model_type.to_ascii_lowercase().as_str(),
+        "qwen4" | "qwen4_moe" | "ernie5_5_moe" | "nemotron_parse"
+    )
 }
 
 /// Evaluate `parser/template_detection.py::REASONING_MODE_RULES` in exact rule order.
