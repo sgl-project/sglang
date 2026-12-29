@@ -155,6 +155,75 @@ def draft_step_capture_mode(
     return mode
 
 
+def compute_draft_window_reaches(
+    draft_runners,
+    draft_extend_num_front_tokens: int,
+) -> dict[str, int]:
+    # Widened extend reads front rows before the committed length. The
+    # attention role "swa" may route to a different storage band per runner.
+    reaches: dict[str, int] = {}
+    for runner in draft_runners:
+        if not runner.runner_ids.is_fused_draft:
+            continue
+        router = runner.token_to_kv_pool.layer_router
+        if router.routes_to(IdSpaceKind.SLIDING_WINDOW):
+            name = router.storage_name(IdSpaceKind.SLIDING_WINDOW)
+            reach = runner.sliding_window_size + draft_extend_num_front_tokens
+            reaches[name] = max(reaches.get(name, 0), reach)
+    return reaches
+
+
+def select_multi_layer_draft_extend_graph_runner_cls(
+    draft_runners,
+    *,
+    is_npu_device: Optional[bool] = None,
+) -> type:
+    npu = _is_npu if is_npu_device is None else is_npu_device
+    # NPU updates lengths in the backend. A combined CUDA graph needs
+    # every step to refresh metadata in-graph or stage it before replay.
+    use_single_graph = not npu and all(
+        runner.attn_backend.draft_extend_metadata_captured_in_graph()
+        or runner.attn_backend.supports_draft_extend_metadata_staging
+        for runner in draft_runners
+    )
+    if use_single_graph:
+        return OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner
+    if not npu:
+        logger.warning(
+            "A draft backend cannot refresh metadata for a combined graph. "
+            "Falling back to per-step draft graphs."
+        )
+    return MultiLayerEagleMultiStepDraftExtendCudaGraphRunner
+
+
+def compute_boundary_kv_front_tokens(
+    *,
+    topk: int,
+    num_steps: int,
+    holds_state_slots: bool,
+    target_hidden_size: int,
+    draft_hidden_size: int,
+    conv_kernel_size: int,
+) -> int:
+    if not (
+        topk == 1
+        and num_steps > 1
+        # The fix stashes the mamba/sconv boundary state, so it only applies
+        # to hybrid models; non-hybrid MTP drafts (e.g. MiMoV2) must skip it.
+        and holds_state_slots
+    ):
+        return 0
+    if draft_hidden_size != target_hidden_size:
+        logger.warning(
+            "Skipping boundary KV repair: draft hidden size %d != "
+            "target hidden size %d (the stash holds verify hiddens).",
+            draft_hidden_size,
+            target_hidden_size,
+        )
+        return 0
+    return num_steps - 1 + conv_kernel_size
+
+
 class MultiLayerEagleWorkerV2(BaseSpecWorker):
     last_draft_extend_staged: bool = False
     _topk1_parents_prealloc: Optional[torch.Tensor] = None
@@ -319,18 +388,9 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
 
     @property
     def draft_window_reaches(self) -> dict[str, int]:
-        # Widened extend reads front rows before the committed length. The
-        # attention role "swa" may route to a different storage band per runner.
-        reaches = {}
-        for runner in self.draft_runner_list:
-            if not runner.runner_ids.is_fused_draft:
-                continue
-            router = runner.token_to_kv_pool.layer_router
-            if router.routes_to(IdSpaceKind.SLIDING_WINDOW):
-                name = router.storage_name(IdSpaceKind.SLIDING_WINDOW)
-                reach = runner.sliding_window_size + self.draft_extend_num_front_tokens
-                reaches[name] = max(reaches.get(name, 0), reach)
-        return reaches
+        return compute_draft_window_reaches(
+            self.draft_runner_list, self.draft_extend_num_front_tokens
+        )
 
     def _init_boundary_kv_fix_state(self):
         """Boundary-KV fix state: stash + widened draft-extend front. Chain topk=1 only."""
@@ -339,32 +399,32 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         self.boundary_kv_stash_tokens = None
         self.boundary_kv_stash_hiddens = None
         self.boundary_kv_stash_valid_lens = None
-        if not (
-            self.topk == 1
-            and self.speculative_num_steps > 1
-            # The fix stashes the mamba/sconv boundary state, so it only applies
-            # to hybrid models; non-hybrid MTP drafts (e.g. MiMoV2) must skip it.
-            and self.req_to_token_pool.holds_state_slots
-        ):
-            return
+        holds_state_slots = self.req_to_token_pool.holds_state_slots
         draft_model_runner = self.draft_runner_list[0]
         draft_hidden_size = draft_model_runner.model_config.hidden_size
         target_hidden_size = self.target_worker.model_runner.model_config.hidden_size
-        if draft_hidden_size != target_hidden_size:
-            logger.warning(
-                "Skipping boundary KV repair: draft hidden size %d != "
-                "target hidden size %d (the stash holds verify hiddens).",
-                draft_hidden_size,
-                target_hidden_size,
-            )
-            return
-        target_pool = self.target_worker.model_runner.token_to_kv_pool
-        conv_state = target_pool.layer_router.part_view(STATE_PART).mamba_cache.conv
-        self.draft_extend_num_warmup_tokens = min(conv_state[0].shape[2:])
-        self.draft_extend_num_front_tokens = (
-            self.speculative_num_steps - 1 + self.draft_extend_num_warmup_tokens
+        conv_kernel_size = 0
+        if (
+            holds_state_slots
+            and self.topk == 1
+            and self.speculative_num_steps > 1
+            and draft_hidden_size == target_hidden_size
+        ):
+            target_pool = self.target_worker.model_runner.token_to_kv_pool
+            conv_state = target_pool.layer_router.part_view(STATE_PART).mamba_cache.conv
+            conv_kernel_size = min(conv_state[0].shape[2:])
+        front = compute_boundary_kv_front_tokens(
+            topk=self.topk,
+            num_steps=self.speculative_num_steps,
+            holds_state_slots=holds_state_slots,
+            target_hidden_size=target_hidden_size,
+            draft_hidden_size=draft_hidden_size,
+            conv_kernel_size=conv_kernel_size,
         )
-        front = self.draft_extend_num_front_tokens
+        if front == 0:
+            return
+        self.draft_extend_num_warmup_tokens = conv_kernel_size
+        self.draft_extend_num_front_tokens = front
         req_pool_size = self.req_to_token_pool.req_to_token.shape[0]
         with torch.device(self.device):
             self.boundary_kv_stash_tokens = torch.zeros(
@@ -503,26 +563,10 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
             return
 
         with measure_graph_capture("draft_extend", self.device, self.gpu_id) as capture:
-            # NPU updates lengths in the backend. A combined CUDA graph needs
-            # every step to refresh metadata in-graph or stage it before replay.
-            use_single_graph = not _is_npu and all(
-                runner.attn_backend.draft_extend_metadata_captured_in_graph()
-                or runner.attn_backend.supports_draft_extend_metadata_staging
-                for runner in self.draft_runner_list
+            runner_cls = select_multi_layer_draft_extend_graph_runner_cls(
+                self.draft_runner_list
             )
-            if use_single_graph:
-                self.cuda_graph_runner_for_draft_extend = (
-                    OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
-                )
-            else:
-                if not _is_npu:
-                    logger.warning(
-                        "A draft backend cannot refresh metadata for a combined graph. "
-                        "Falling back to per-step draft graphs."
-                    )
-                self.cuda_graph_runner_for_draft_extend = (
-                    MultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
-                )
+            self.cuda_graph_runner_for_draft_extend = runner_cls(self)
         first_extend_runner = next(
             (
                 r

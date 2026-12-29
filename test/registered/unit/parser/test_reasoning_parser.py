@@ -407,6 +407,23 @@ class TestGlm45Detector(CustomTestCase):
             "<tool_call>first tool<tool_call>second tool<tool_call>final tool",
         )
 
+    def test_tool_argument_cannot_reclassify_visible_prefix(self):
+        """A literal think tag in a call must leave the preceding answer visible."""
+        call = (
+            "<tool_call>write<arg_key>text</arg_key>"
+            "<arg_value>x<think>y</think>z</arg_value></tool_call>"
+        )
+        for detector in (
+            Glm45Detector,
+            Ling3Detector,
+            Qwen3Detector,
+            Nemotron3Detector,
+        ):
+            with self.subTest(detector=detector):
+                result = detector().detect_and_parse("answer" + call)
+                self.assertEqual(result.normal_text, "answer" + call)
+                self.assertEqual(result.reasoning_text, "")
+
     def test_detect_and_parse_normal_text_only(self):
         """Test parsing text without reasoning block."""
         text = "Just the answer without any reasoning."
@@ -456,6 +473,28 @@ class TestGlm45Detector(CustomTestCase):
         result = detector.detect_and_parse(text)
         self.assertEqual(result.reasoning_text, "More reasoning")
         self.assertEqual(result.normal_text, "<tool_call>tool call")
+
+    def test_streamed_tool_keeps_literal_think_in_argument(self):
+        """A literal think tag in a tool argument must survive chunk boundaries."""
+        call = (
+            "<tool_call>write<arg_key>text</arg_key>"
+            "<arg_value>x<think>y</think>z</arg_value></tool_call>"
+        )
+        for cls in (Glm45Detector, Ling3Detector, Qwen3Detector, Nemotron3Detector):
+            for prefix in ("plan</think>", "plan", ""):
+                for chunks in (
+                    [prefix + call],
+                    [prefix, *call],
+                    [prefix + call[:3], call[3:]],
+                ):
+                    with self.subTest(cls=cls, prefix=prefix, chunks=len(chunks)):
+                        detector = cls(force_reasoning=bool(prefix))
+                        parts = [detector.parse_streaming_increment(c) for c in chunks]
+                        self.assertEqual(
+                            "".join(p.reasoning_text for p in parts),
+                            "plan" if prefix else "",
+                        )
+                        self.assertEqual("".join(p.normal_text for p in parts), call)
 
 
 def _continued_step5(previous_content):

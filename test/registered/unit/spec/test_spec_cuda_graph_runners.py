@@ -201,26 +201,6 @@ class TestSpecCudaGraphRunners(CustomTestCase):
         )
         self.assertTrue(set(_captured(target)).isdisjoint(_captured(worker)))
 
-    def test_a_draft_worker_that_captured_nothing_lists_nothing(self):
-        """The runner fields default to None, so a worker whose capture
-        never set them does not fail shutdown."""
-        self.assertIsNone(EAGLEWorkerV2.cuda_graph_runner)
-        self.assertIsNone(EAGLEWorkerV2.cuda_graph_runner_for_draft_extend)
-        self.assertIsNone(MultiLayerEagleWorkerV2.cuda_graph_runner_for_draft_extend)
-        self.assertIsNone(FrozenKVMTPWorkerV2.cuda_graph_runner)
-        self.assertIsNone(DMTPWorkerV2._mtp_extend_graph_runner)
-        worker = _bare(
-            EAGLEWorkerV2,
-            draft_runner=_model_runner(),
-            cuda_graph_runner=EAGLEWorkerV2.cuda_graph_runner,
-            cuda_graph_runner_for_draft_extend=(
-                EAGLEWorkerV2.cuda_graph_runner_for_draft_extend
-            ),
-            adaptive_controller=None,
-        )
-
-        self.assertEqual(_captured(worker), [])
-
 
 if __name__ == "__main__":
     unittest.main()

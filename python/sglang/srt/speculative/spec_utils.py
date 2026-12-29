@@ -59,7 +59,7 @@ from sglang.srt.utils import (
     is_xpu,
     next_power_of_2,
 )
-from sglang.srt.utils.async_probe import maybe_detect_oob
+from sglang.srt.utils.async_probe import maybe_assert_async, maybe_detect_oob
 from sglang.srt.utils.common import fast_topk
 from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 
@@ -348,6 +348,57 @@ def scatter_draft_probs_to_target_vocab(
     # index_copy_ accepts the 1-D vocabulary map directly.
     out.index_copy_(-1, hot_token_id, draft_probs.to(torch.float32))
     return out
+
+
+def draft_probs_need_vocab_scatter(
+    hot_token_id: Optional[torch.Tensor],
+    target_vocab_size: int,
+) -> bool:
+    if hot_token_id is None:
+        return False
+    return (
+        # An identity-prefix map still needs expansion to the target width.
+        hot_token_id.numel() != target_vocab_size
+        or not torch.equal(
+            hot_token_id,
+            torch.arange(target_vocab_size, device=hot_token_id.device),
+        )
+    )
+
+
+def build_verify_draft_probs(
+    draft_probs_list: Optional[List[torch.Tensor]],
+    draft_tokens: torch.Tensor,
+    *,
+    hot_token_id: Optional[torch.Tensor],
+    target_vocab_size: int,
+    need_vocab_scatter: bool,
+) -> Optional[torch.Tensor]:
+    """Stack per-step q and align it with chain slots for verification.
+
+    Row i holds the distribution for chain slot i + 1; the verify kernel reads
+    row ``step - 1`` for slot ``step``. None means the proposal distribution
+    was not collected: rejection sampling is off, or the batch is all-greedy.
+    """
+    if draft_probs_list is None:
+        return None
+    draft_probs = torch.stack(draft_probs_list, dim=1)
+    if not need_vocab_scatter:
+        return draft_probs
+    draft_probs = scatter_draft_probs_to_target_vocab(
+        draft_probs, hot_token_id, target_vocab_size
+    )
+    # Every proposed token must have q > 0. Zero-mass rows are graph filler:
+    # capture warms up on zeroed q, and replay zeroes padded rows.
+    if envs.SGLANG_ENABLE_ASYNC_ASSERT.get():
+        proposed_q = draft_probs.gather(-1, draft_tokens.to(torch.int64).unsqueeze(-1))
+        has_mass = draft_probs.sum(-1, keepdim=True) > 0
+        maybe_assert_async(
+            ((proposed_q > 0) | ~has_mass).all(),
+            "draft_forward: q == 0 on a proposed draft token; draft_probs rows "
+            "are misaligned with the chain slots or the d2t scatter is wrong",
+        )
+    return draft_probs
 
 
 # Simulate acceptance length for benchmarking purposes
