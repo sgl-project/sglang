@@ -10,12 +10,18 @@ at TP 1; the fused QKV and gate/up GEMMs compute each output column exactly as
 the separate projections do.
 """
 
+import logging
 from collections.abc import Iterable
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    can_use_gemma_rmsnorm_bitexact,
+    gemma_rmsnorm_bitexact,
+)
 from sglang.multimodal_gen.configs.models.encoders import BaseEncoderOutput
 from sglang.multimodal_gen.configs.models.encoders.gemma_4_unified import (
     Gemma4UnifiedConfig,
@@ -44,6 +50,10 @@ from sglang.multimodal_gen.runtime.models.encoders.base import (
 )
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
 
+logger = logging.getLogger(__name__)
+
+_GEMMA4_RMSNORM = BitExactFusionGate("Gemma4 encoder RMSNorm", per_signature=True)
+
 
 class Gemma4UnifiedRMSNorm(nn.Module):
     """RMSNorm scaled by ``weight`` (not ``1 + weight``); ``torch.pow`` as upstream."""
@@ -56,12 +66,29 @@ class Gemma4UnifiedRMSNorm(nn.Module):
             self.weight = nn.Parameter(torch.ones(dim), requires_grad=False)
             set_weight_attrs(self.weight, {"weight_loader": default_weight_loader})
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _forward_eager(self, x: torch.Tensor) -> torch.Tensor:
         h = x.float()
         h = h * torch.pow(h.pow(2).mean(-1, keepdim=True) + self.eps, -0.5)
         if self.weight is not None:
             h = h * self.weight.float()
         return h.type_as(x)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        weight = self.weight
+        if can_use_gemma_rmsnorm_bitexact(x, weight, one_plus=False):
+            return _GEMMA4_RMSNORM.run(
+                lambda: gemma_rmsnorm_bitexact(x, weight, self.eps, False),
+                lambda: self._forward_eager(x),
+                sig=(
+                    x.device,
+                    tuple(x.shape),
+                    x.dtype,
+                    None if weight is None else weight.dtype,
+                    self.eps,
+                ),
+                logger=logger,
+            )
+        return self._forward_eager(x)
 
 
 def _rope_inv_freq(rope_parameters: dict, head_dim: int) -> torch.Tensor:

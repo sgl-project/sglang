@@ -20,6 +20,11 @@ from typing import Any, Iterable
 import torch
 from torch import nn
 
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    can_use_gemma_rmsnorm_bitexact,
+    gemma_rmsnorm_bitexact,
+)
 from sglang.multimodal_gen.configs.models.encoders.base import BaseEncoderOutput
 from sglang.multimodal_gen.configs.models.encoders.gemma2 import Gemma2Config
 from sglang.multimodal_gen.runtime.distributed import get_tp_world_size
@@ -45,6 +50,8 @@ from sglang.multimodal_gen.runtime.models.encoders.base import (
 
 logger = logging.getLogger(__name__)
 
+_GEMMA2_RMSNORM = BitExactFusionGate("Gemma2 encoder RMSNorm", per_signature=True)
+
 
 class Gemma2RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):
@@ -55,10 +62,20 @@ class Gemma2RMSNorm(nn.Module):
     def _norm(self, x):
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
 
-    def forward(self, x):
+    def _forward_eager(self, x):
         output = self._norm(x.float())
         output = output * (1.0 + self.weight.float())
         return output.type_as(x)
+
+    def forward(self, x):
+        if can_use_gemma_rmsnorm_bitexact(x, self.weight, one_plus=True):
+            return _GEMMA2_RMSNORM.run(
+                lambda: gemma_rmsnorm_bitexact(x, self.weight, self.eps, True),
+                lambda: self._forward_eager(x),
+                sig=(x.device, tuple(x.shape), x.dtype, self.weight.dtype, self.eps),
+                logger=logger,
+            )
+        return self._forward_eager(x)
 
 
 class Gemma2MLP(nn.Module):
