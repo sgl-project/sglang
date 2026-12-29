@@ -15,7 +15,7 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
 )
 from sglang.test.test_utils import ADMIN_LAUNCH_ARGS_FOR_TEST, admin_post
 
-register_cuda_ci(est_time=158, stage="extra-a", runner_config="2-gpu-large")
+register_cuda_ci(est_time=210, stage="extra-a", runner_config="2-gpu-large")
 
 
 class _PrefillCompleteServer(PDDisaggregationServerBase):
@@ -30,6 +30,8 @@ class _PrefillCompleteServer(PDDisaggregationServerBase):
 
     # Parallelism flags beyond --tp, on prefill only.
     prefill_parallel_args = []
+    prefill_cache_args = []
+    decode_args = []
 
     policy = "prefill_complete"
 
@@ -53,9 +55,12 @@ class _PrefillCompleteServer(PDDisaggregationServerBase):
             *ADMIN_LAUNCH_ARGS_FOR_TEST,
         ]
         cls.extra_prefill_args = (
-            common + ["--chunked-prefill-size", "512"] + cls.prefill_parallel_args
+            common
+            + ["--chunked-prefill-size", "512"]
+            + cls.prefill_parallel_args
+            + cls.prefill_cache_args
         )
-        cls.extra_decode_args = list(common)
+        cls.extra_decode_args = common + cls.decode_args
         cls.launch_all()
 
     def generate(self, text, *, input_logprob=False):
@@ -115,7 +120,7 @@ class _PrefillCompleteServer(PDDisaggregationServerBase):
                 self.fail(f"Worker did not release the aborted request: {url}")
 
 
-class TestPrefillCompleteAllocation(_PrefillCompleteServer):
+class _AllocationChecks:
     def test_multi_chunk_input_logprobs(self):
         prompt = "The capital of France is Paris. " * 300
         first = self.generate(prompt, input_logprob=True)
@@ -152,6 +157,14 @@ class TestPrefillCompleteAllocation(_PrefillCompleteServer):
     def test_concurrent_requests_complete(self):
         self._run_concurrent_requests()
 
+
+class TestPrefillStartAllocation(_AllocationChecks, _PrefillCompleteServer):
+    policy = "prefill_start"
+    prefill_cache_args = ["--disable-radix-cache"]
+    decode_args = ["--disaggregation-decode-enable-radix-cache"]
+
+
+class TestPrefillCompleteAllocation(_AllocationChecks, _PrefillCompleteServer):
     def test_decode_abort_before_allocation_releases_prefill(self):
         self._flush_when_idle()
         rid = "prefill-complete-abort-" + uuid.uuid4().hex
@@ -367,13 +380,18 @@ class TestPrefillCompleteRetry(_PrefillCompleteServer):
 
 
 class TestPrefillCompleteTimeout(_PrefillCompleteServer):
-    extra_decode_env = {"SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "3"}
+    capture_per_side_logs = True
+    extra_decode_env = {"SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "10"}
 
     def test_readiness_timeout_releases_both_sides(self):
+        recovery_prompt = "The capital of France is"
+        self.generate(recovery_prompt)
         self._flush_when_idle()
+        rid = "prefill-complete-timeout-" + uuid.uuid4().hex
+        timeout_message = "Timed out waiting for prefill completion"
         admin_post(
             self.prefill_url + "/slow_down",
-            json={"forward_sleep_time": 1.0},
+            json={"forward_sleep_time": 2.0},
             timeout=10,
         ).raise_for_status()
         start = time.monotonic()
@@ -381,7 +399,7 @@ class TestPrefillCompleteTimeout(_PrefillCompleteServer):
             response = requests.post(
                 self.lb_url + "/generate",
                 json={
-                    "rid": "prefill-complete-timeout-" + uuid.uuid4().hex,
+                    "rid": rid,
                     "text": "Explain how a compiler works. " * 700,
                     "sampling_params": {
                         "temperature": 0,
@@ -391,8 +409,22 @@ class TestPrefillCompleteTimeout(_PrefillCompleteServer):
                 },
                 timeout=30,
             )
-            self.assertIn("Timed out waiting for prefill completion", response.text)
-            self.assertLess(time.monotonic() - start, 15)
+            self.assertGreaterEqual(response.status_code, 400, response.text)
+            self.assertLess(time.monotonic() - start, 20)
+            deadline = start + 20
+            while time.monotonic() < deadline:
+                decode_log = (
+                    self._decode_stdout_buf.getvalue()
+                    + self._decode_stderr_buf.getvalue()
+                )
+                if any(
+                    rid in line and timeout_message in line
+                    for line in decode_log.splitlines()
+                ):
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail(f"Decode did not log the readiness timeout for {rid}")
         finally:
             admin_post(
                 self.prefill_url + "/slow_down",
@@ -402,7 +434,7 @@ class TestPrefillCompleteTimeout(_PrefillCompleteServer):
         # Do not explicitly abort either side: timeout handling must release
         # the source as well as the destination before cache flush can succeed.
         self._flush_when_idle()
-        self.generate("The capital of France is")
+        self.generate(recovery_prompt)
 
 
 if __name__ == "__main__":
