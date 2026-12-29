@@ -799,6 +799,13 @@ class TestGenerateReqInputNormalization(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, f"{name} has 1 entries"):
                     req.normalize_batch_and_arguments()
 
+    def test_single_prompt_refuses_a_list_valued_sampling_flag(self):
+        for name in ("return_sampling_logprobs", "return_sampling_mask"):
+            with self.subTest(name=name):
+                req = GenerateReqInput(text="hi", **{name: [False]})
+                with self.assertRaisesRegex(ValueError, f"{name} should be a boolean"):
+                    req.normalize_batch_and_arguments()
+
     def _normalize_image_pair(self, req, *, second_size=1):
         req.normalize_batch_and_arguments()
         self.assertEqual(len(req.image_data), 2)
