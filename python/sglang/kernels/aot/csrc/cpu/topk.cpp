@@ -530,7 +530,7 @@ void topk_softmax_kernel_impl(
   });
 }
 
-template <typename scalar_t>
+template <typename scalar_t, int64_t kMaxStackE>
 void topk_sqrtsoftplus_kernel_impl(
     float* __restrict__ topk_weights,
     int32_t* __restrict__ topk_ids,
@@ -541,50 +541,54 @@ void topk_sqrtsoftplus_kernel_impl(
     int64_t row_stride,
     int64_t topk,
     bool renormalize) {
-  using elem_t = std::pair<float, int32_t>;
-  constexpr int64_t kMaxStackE = 512;
-  const bool use_correction_bias = correction_bias != nullptr;
-  const int64_t num_threads = std::max<int64_t>(1, at::get_num_threads());
-  at::Tensor ws_scores, ws_queue;
-  if (num_experts > kMaxStackE) {
-    ws_scores = at::empty({num_threads, num_experts}, at::TensorOptions().dtype(at::kFloat));
-    ws_queue = at::empty(
-        {num_threads, num_experts * static_cast<int64_t>(sizeof(elem_t))}, at::TensorOptions().dtype(at::kByte));
-  }
-
-  at::parallel_for(0, num_tokens, 0, [&](int64_t begin, int64_t end) {
-    alignas(64) float scores_stack[kMaxStackE];
-    alignas(64) elem_t queue_stack[kMaxStackE];
-    const int tid = at::get_thread_num();
-    float* scores = (num_experts > kMaxStackE) ? (ws_scores.data_ptr<float>() + tid * num_experts) : scores_stack;
-    elem_t* queue = (num_experts > kMaxStackE)
-                        ? reinterpret_cast<elem_t*>(
-                              ws_queue.data_ptr<uint8_t>() + tid * num_experts * static_cast<int64_t>(sizeof(elem_t)))
-                        : queue_stack;
+  const int64_t threshold = div_up(kTopkParallelThreshold, num_experts);
+  parallel_for(num_tokens, threshold, [&](int64_t begin, int64_t end) {
+    ScratchBuf<float, kMaxStackE> scores_buf;
+    ScratchBuf<float, kMaxStackE> biased_buf;
+    ScratchBuf<elem_t, kMaxStackE> queue_buf;
+    float* scores = scores_buf.get(num_experts);
+    float* choice = correction_bias ? biased_buf.get(num_experts) : scores;
 
     for (int64_t i = begin; i < end; ++i) {
       sqrt_softplus<scalar_t>(scores, gating_output + i * row_stride, num_experts);
+      bool has_nan = false;
       for (int64_t e = 0; e < num_experts; ++e) {
-        const float score = use_correction_bias ? scores[e] + correction_bias[e] : scores[e];
-        queue[e] = {score, static_cast<int32_t>(e)};
+        if (correction_bias) {
+          choice[e] = scores[e] + correction_bias[e];
+        }
+        has_nan |= std::isnan(choice[e]);
       }
-      // TODO: support DeepSeek-V4 (sqrtsoftplus_log1p=False) NaN-last ordering (-1e30) to match moe_fused_gate.
-      std::partial_sort(queue, queue + topk, queue + num_experts, [](const elem_t& x, const elem_t& y) -> bool {
-        const bool x_nan = std::isnan(x.first);
-        const bool y_nan = std::isnan(y.first);
-        if (x_nan != y_nan) {
-          return x_nan;
+
+      int32_t* out_ids = topk_ids + i * topk;
+      if (topk <= SmallTopK::kMaxK && !has_nan) {
+        select_topk_ids(out_ids, choice, num_experts, topk, nullptr);
+      } else {
+        elem_t* queue = queue_buf.get(num_experts);
+        // NaNs rank first in expert ID order. Keep them out of the sort comparator.
+        // TODO: support DeepSeek-V4 (sqrtsoftplus_log1p=False) NaN-last ordering (-1e30) to match moe_fused_gate.
+        int64_t num_nan = 0;
+        int64_t count = 0;
+        for (int64_t e = 0; e < num_experts; ++e) {
+          if (std::isnan(choice[e])) {
+            out_ids[num_nan++] = static_cast<int32_t>(e);
+            if (num_nan == topk) {
+              break;
+            }
+          } else {
+            queue[count++] = {choice[e], static_cast<int32_t>(e)};
+          }
         }
-        if (x_nan) {
-          return x.second < y.second;
+        std::partial_sort(queue, queue + (topk - num_nan), queue + count, [](const elem_t& x, const elem_t& y) {
+          return x.first != y.first ? (x.first > y.first) : (x.second < y.second);
+        });
+        for (int64_t j = num_nan; j < topk; ++j) {
+          out_ids[j] = queue[j - num_nan].second;
         }
-        return x.first != y.first ? (x.first > y.first) : (x.second < y.second);
-      });
+      }
+
       float sum = 0.0f;
       for (int64_t j = 0; j < topk; ++j) {
-        const int32_t expert_idx = queue[j].second;
-        const float weight = scores[expert_idx];
-        topk_ids[i * topk + j] = expert_idx;
+        const float weight = scores[out_ids[j]];
         topk_weights[i * topk + j] = weight;
         sum += weight;
       }
@@ -1276,16 +1280,18 @@ std::tuple<at::Tensor, at::Tensor> topk_sqrtsoftplus_cpu(
   }
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(at::kFloat, gating_output.scalar_type(), "topk_sqrtsoftplus_cpu", [&] {
-    topk_sqrtsoftplus_kernel_impl<scalar_t>(
-        topk_weights.data_ptr<float>(),
-        topk_ids.data_ptr<int32_t>(),
-        gating_output.const_data_ptr<scalar_t>(),
-        correction_bias_ptr,
-        num_tokens,
-        num_experts,
-        gating_output.stride(0),
-        topk,
-        renormalize);
+    DISPATCH_STACK_SIZE(num_experts, kMaxStackE, [&] {
+      topk_sqrtsoftplus_kernel_impl<scalar_t, kMaxStackE>(
+          topk_weights.data_ptr<float>(),
+          topk_ids.data_ptr<int32_t>(),
+          gating_output.const_data_ptr<scalar_t>(),
+          correction_bias_ptr,
+          num_tokens,
+          num_experts,
+          gating_output.stride(0),
+          topk,
+          renormalize);
+    });
   });
 
   return std::make_tuple(topk_weights, topk_ids);
