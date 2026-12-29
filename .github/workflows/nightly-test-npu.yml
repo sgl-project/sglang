@@ -548,11 +548,7 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        # All kimi_k3 multi-node mix suites are temporarily disabled: the prefill /
-        # decode-prefix perf suites are no longer required, and the gpqa accuracy
-        # suite is paused for now. The empty matrix skips this job; downstream
-        # needs/gates treat "skipped" as legitimate. Restore the entries below
-        # (and drop the empty list) to re-enable.
+        # The three kimi_k3 multi-node mix suites are temporarily disabled.
         test_config: []
         # test_config:
           # glm_5_3 accuracy tests
