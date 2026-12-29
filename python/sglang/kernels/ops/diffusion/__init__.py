@@ -365,7 +365,7 @@ _EXPORTS: dict[str, str] = {
     "can_use_conv_bias_epilogue": "modulate.conv_bias_epilogue_triton",
     "nearest_upsample_nhwc": "layout.nearest_upsample_nhwc_triton",
     "can_use_nearest_upsample_nhwc": "layout.nearest_upsample_nhwc_triton",
-    "try_flux2_token_cat_nvfp4": "layout.flux2_token_cat_nvfp4_jit",
+    "flux2_token_cat_nvfp4": "layout.flux2_token_cat_nvfp4_jit",
     # Fusion-site policy: quality gate, first-sight verification, mount
     "BitExactFusionGate": "sites.bitexact_gate",
     "flashinfer_rmsnorm_diagnostic_hint": "sites.bitexact_gate",
@@ -812,7 +812,7 @@ for _symbol in (
     "nearest_upsample_nhwc",
 ):
     _register(_symbol, KernelBackend.TRITON)
-_register("try_flux2_token_cat_nvfp4", KernelBackend.JIT, op="flux2_token_cat_nvfp4")
+_register("flux2_token_cat_nvfp4", KernelBackend.JIT, spec.CUDA_SM100_PLUS)
 
 
 def __getattr__(name: str) -> Any:

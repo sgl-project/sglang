@@ -55,7 +55,6 @@ from sglang.kernels.ops.diffusion import (
     can_use_wan_rmsnorm_silu,
     fused_ltx2_rms_norm_modulate,
     hunyuan_qkv_rope_pack,
-    try_flux2_token_cat_nvfp4,
     wan_rmsnorm_silu,
 )
 from sglang.kernels.ops.diffusion.common.platform import is_cuda
@@ -562,14 +561,6 @@ class TestFlux2EagerFusions(CustomTestCase):
         expected = F.silu(second[..., :384]) * second[..., 384:]
         self.assertTrue(torch.equal(actual, expected))
         self.assertEqual(len(flux2._FLUX2_SWIGLU_SIGS), 1)
-
-    def test_token_cat_nvfp4_falls_back_while_compiling(self):
-        attention = torch.empty(1, 1, 6144, device="cuda", dtype=torch.bfloat16)
-        mlp = torch.empty(1, 1, 18432, device="cuda", dtype=torch.bfloat16)
-        global_scale = torch.ones(1, device="cuda", dtype=torch.float32)
-
-        with patch("torch.compiler.is_compiling", return_value=True):
-            self.assertIsNone(try_flux2_token_cat_nvfp4(attention, mlp, global_scale))
 
 
 # -------------------------------------------------------------------------

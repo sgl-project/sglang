@@ -314,7 +314,7 @@ exported here.
 and `ltx2_ada_values9` are bit-exact data movement or same-order arithmetic.
 `fused_layernorm_modulate_fp8_quant_raw` folds FLUX.2 LayerNorm, adaLN
 modulation, and static FP8 quantization. `try_flux2_token_cat_fp8` and
-`try_flux2_token_cat_nvfp4` fuse branch concatenation directly into the
+`flux2_token_cat_nvfp4` fuse branch concatenation directly into the
 quantized representation selected by the FLUX.2 checkpoint path.
 
 `conv_bias_epilogue` exists because PyTorch's cuDNN conv path adds the bias as

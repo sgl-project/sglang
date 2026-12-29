@@ -10,7 +10,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.ops.diffusion import try_flux2_token_cat_nvfp4
+from sglang.kernels.ops.diffusion import flux2_token_cat_nvfp4
 from sglang.multimodal_gen.runtime.layers.attention.backends import sdpa as sdpa_backend
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
 from sglang.multimodal_gen.runtime.models.vaes.qwen_image21_vae_cuda_opt import (
@@ -160,10 +160,8 @@ def test_flux2_token_cat_nvfp4_matches_flashinfer():
     expected_fp4, expected_scales = flashinfer.fp4_quantize(
         torch.cat([attention, mlp], dim=-1).view(-1, 24576), global_scale
     )
-    actual = try_flux2_token_cat_nvfp4(attention, mlp, global_scale)
+    actual_fp4, actual_scales = flux2_token_cat_nvfp4(attention, mlp, global_scale)
 
-    assert actual is not None
-    actual_fp4, actual_scales = actual
     assert torch.equal(actual_fp4, expected_fp4)
     assert torch.equal(
         actual_scales.view(torch.uint8), expected_scales.view(torch.uint8)
