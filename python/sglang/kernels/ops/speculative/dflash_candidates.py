@@ -42,7 +42,9 @@ def _merge_kernel(
         v_alive = tl.where(alive, v, float("-inf"))
         m = tl.max(v_alive, axis=0)
         # Ties go to the lowest rank, then the earlier local rank.
-        hit = alive & ((v == m) | (m != m))
+        hit = alive & (v == m)
+        has_hit = tl.max(hit.to(tl.int32), axis=0) != 0
+        hit = tl.where(has_hit, hit, alive)
         pos = tl.min(tl.where(hit, c, TP_P * KP), axis=0)
         sel = c == pos
         cid = tl.sum(tl.where(sel, ids, 0.0), axis=0)
@@ -81,7 +83,9 @@ def _chunk_topk_kernel(
     for t in tl.static_range(K):
         v_alive = tl.where(alive, v, float("-inf"))
         m = tl.max(v_alive, axis=0)
-        hit = alive & ((v == m) | (m != m))
+        hit = alive & (v == m)
+        has_hit = tl.max(hit.to(tl.int32), axis=0) != 0
+        hit = tl.where(has_hit, hit, alive)
         pos = tl.min(tl.where(hit, c, n_cols), axis=0)
         tl.store(CV + out + t, m)
         tl.store(CI + out + t, pos)
@@ -113,7 +117,9 @@ def _row_topk_pack_kernel(
         v_alive = tl.where(alive, v, float("-inf"))
         m = tl.max(v_alive, axis=0)
         # The lowest id among equal values: chunks hold disjoint, increasing id ranges.
-        hit = alive & ((v == m) | (m != m))
+        hit = alive & (v == m)
+        has_hit = tl.max(hit.to(tl.int32), axis=0) != 0
+        hit = tl.where(has_hit, hit, alive)
         cid = tl.min(tl.where(hit, ids, big), axis=0)
         tl.store(P + row * (2 * K) + t, m)
         tl.store(P + row * (2 * K) + K + t, (cid.to(tl.int64) + start).to(tl.float32))
