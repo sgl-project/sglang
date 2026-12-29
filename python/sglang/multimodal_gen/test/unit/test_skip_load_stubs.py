@@ -14,7 +14,25 @@ import torch.nn as nn
 
 from sglang.multimodal_gen.configs.models.dits.base import DiTConfig
 from sglang.multimodal_gen.configs.models.vaes.base import VAEConfig
-from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs.ernie_image import (
+    ErnieImagePipelineConfig,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.flux import (
+    Flux2PipelineConfig,
+    FluxPipelineConfig,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.glm_image import (
+    GlmImagePipelineConfig,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
+    QwenImageEditPipelineConfig,
+    QwenImagePipelineConfig,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.qwen_image21 import (
+    QwenImage21PipelineConfig,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.wan import WanT2V480PConfig
+from sglang.multimodal_gen.configs.pipeline_configs.zimage import ZImagePipelineConfig
 from sglang.multimodal_gen.configs.post_training.rl_rollout import PRIMARY_STREAM
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType, get_module_role
@@ -132,6 +150,31 @@ def test_server_args_skip_load_validation():
             vae_load_mode=VAELoadMode.NONE.value,
             pipeline_config=types.SimpleNamespace(light_decoder_path="/tmp/light"),
         )._validate_light_decoder()
+
+    # Pipeline configs whose cond kwargs read a DiT-owned module (e.g. rotary_emb)
+    # fail closed under --skip-dit-load, while still allowing --vae-load-mode none.
+    for cfg_cls in (
+        ErnieImagePipelineConfig,
+        FluxPipelineConfig,
+        Flux2PipelineConfig,
+        GlmImagePipelineConfig,
+        QwenImagePipelineConfig,
+        QwenImageEditPipelineConfig,
+        ZImagePipelineConfig,
+    ):
+        cfg = cfg_cls()
+        with pytest.raises(ValueError, match="DiT-owned module"):
+            _make_server_args(skip_dit_load=True, pipeline_config=cfg)._adjust_warmup()
+        vae_only = _make_server_args(
+            vae_load_mode=VAELoadMode.NONE.value, pipeline_config=cfg
+        )
+        vae_only._adjust_warmup()
+        assert vae_only.warmup_mode == "off"
+
+    for cfg_cls in (WanT2V480PConfig, QwenImage21PipelineConfig):
+        ok_args = _make_server_args(skip_dit_load=True, pipeline_config=cfg_cls())
+        ok_args._adjust_warmup()
+        assert ok_args.warmup_mode == "off"
 
 
 def test_transformer_and_vae_loaders_return_zero_byte_stubs(tmp_path: Path):
@@ -339,23 +382,20 @@ def test_weights_updater_and_rpc_guards_reject_skipped_dit():
 
 def test_zero_step_denoising_stage_stub_matches_real_dit_bitwise():
     """Zero-step rollout through DenoisingStage + SyncExecutor with SkippedDiTStub
-    matches a real DiT bit-for-bit on initial latents, schedule, and denoising_env."""
+    and a real PipelineConfig matches a real DiT bit-for-bit on initial latents,
+    schedule, and denoising_env."""
 
     class _ToyDiT(nn.Module):
-        def forward(self, hidden_states, encoder_hidden_states):
+        def forward(
+            self,
+            hidden_states,
+            encoder_hidden_states,
+            encoder_hidden_states_image=None,
+        ):
             raise AssertionError("zero-step rollout must not execute DiT forward")
 
-    class _Cfg(PipelineConfig):
-        dit_precision: str = "fp32"
-        should_use_guidance: bool = False
-        shard_latents_for_sp = staticmethod(lambda *, batch, latents: (latents, False))
-        gather_denoising_env_static_for_sp = staticmethod(lambda batch, kwargs: kwargs)
-        get_pos_prompt_embeds = staticmethod(lambda batch: batch.prompt_embeds[0])
-
     def _run(transformer):
-        cfg = _Cfg()
-        cfg.dit_config.arch_config.hidden_size = 64
-        cfg.dit_config.arch_config.num_attention_heads = 2
+        cfg = WanT2V480PConfig(dit_precision="fp32", should_use_guidance=False)
         srv = types.SimpleNamespace(
             pipeline_config=cfg,
             disable_conditioning_cache=True,
@@ -526,6 +566,13 @@ def test_minimax_h3_pipeline_and_custom_loaders_skip_load_guards():
         skip_dit_load=True, vae_load_mode=VAELoadMode.NONE.value
     )
     opt_in_pipe._validate_skip_load_before_load()
+    opt_in_pipe.server_args = types.SimpleNamespace(
+        skip_dit_load=True,
+        vae_load_mode=VAELoadMode.FULL.value,
+        pipeline_config=Flux2PipelineConfig(),
+    )
+    with pytest.raises(ComponentCheckpointUnsupportedError, match="DiT-owned module"):
+        opt_in_pipe._validate_skip_load_before_load()
 
     pipe = object.__new__(_DummyPipeline)
     pipe._extra_config_module_map = {}

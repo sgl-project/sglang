@@ -148,6 +148,9 @@ class PipelineConfig:
     # Default task; supported_task_types is a model capability, not a user knob.
     task_type: ModelTaskType = ModelTaskType.I2I
     supported_task_types: ClassVar[tuple[ModelTaskType, ...] | None] = None
+    # Subclasses whose prepare_*_cond_kwargs read a DiT-owned module (such as
+    # ``rotary_emb``) set this True so ``--skip-dit-load`` fails closed at startup.
+    cond_kwargs_require_dit_module: ClassVar[bool] = False
     skip_input_image_preprocess: bool = False
     # False when changing component placement after a calibration request is
     # known to alter the pipeline's numerical path.

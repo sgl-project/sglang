@@ -254,11 +254,20 @@ class ComposedPipelineBase(ABC):
 
     def _validate_skip_load_before_load(self) -> None:
         """Fail closed before opening checkpoints if a custom ``load_modules``
-        override does not declare skip-load support."""
+        override or ``pipeline_config`` does not support the active skip-load flags."""
         skip_dit = self.server_args.skip_dit_load
         vae_mode = self.server_args.vae_load_mode
         if not skip_dit and vae_mode == VAELoadMode.FULL.value:
             return
+        pipeline_config = getattr(self.server_args, "pipeline_config", None)
+        if skip_dit and getattr(
+            pipeline_config, "cond_kwargs_require_dit_module", False
+        ):
+            raise ComponentCheckpointUnsupportedError(
+                f"--skip-dit-load is not supported by "
+                f"{type(pipeline_config).__name__}: conditioning kwargs "
+                "require a DiT-owned module (such as rotary_emb)"
+            )
         supports = self.supports_skip_load
         if supports is None:
             supports = type(self).load_modules is ComposedPipelineBase.load_modules
