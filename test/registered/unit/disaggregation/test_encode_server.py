@@ -876,8 +876,6 @@ class TestEncoderGlobalCacheWiring(CustomTestCase):
         from sglang.srt.mem_cache.embedding_store import EmbeddingStoreFactory
         from sglang.srt.runtime_context import get_context
 
-        self.assertNotIn("sglang.srt.disaggregation.encoder.pull_pipeline", sys.modules)
-
         created_calls = []
         fake_store = self._make_fake_store()
 
@@ -957,7 +955,8 @@ class TestEncoderGlobalCacheWiring(CustomTestCase):
         self.assertEqual(scfg["tenant_id"], "enc_cli")
         self.assertEqual(scfg["local_hostname"], "10.0.1.25")
         self.assertEqual(scfg["global_segment_size"], 0)
-        self.assertNotIn("sglang.srt.disaggregation.encoder.pull_pipeline", sys.modules)
+        self.assertIsNone(enc.pull_pipeline)
+        self.assertFalse(enc.use_pull_cache)
 
         # 2) Env-only configuration (CLI master/extra unset, fallback to disaggregation_ib_device disabled on tcp)
         created_calls.clear()
@@ -1191,12 +1190,13 @@ class TestEncoderAndDonorShutdownOrdering(CustomTestCase):
             "while True:\n"
             "    time.sleep(0.05)\n"
         )
-        popen = subprocess.Popen([sys.executable, "-u", "-c", code])
-        deadline = time.monotonic() + 5.0
+        popen = subprocess.Popen([sys.executable, "-S", "-u", "-c", code])
+        deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             if os.path.isfile(status_path + ".ready"):
                 break
             time.sleep(0.01)
+        self.assertTrue(os.path.isfile(status_path + ".ready"))
         return _SubprocWorkerAdapter(popen)
 
     def test_single_instance_http_and_grpc_shutdown_quiesces_cache_before_donor_teardown(

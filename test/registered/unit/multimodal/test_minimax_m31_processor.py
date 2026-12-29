@@ -757,6 +757,7 @@ def _build_real_m31_processor(
         MiniMaxM3VLProcessor.IMAGE_END_TOKEN: 13,
     }
     tokenizer = _TokenizerStub(tok_map)
+
     class _HFProcessorStub:
         def __init__(self, tok, img_proc, vid_proc):
             self.tokenizer = tok
@@ -1348,7 +1349,6 @@ class TestMiniMaxM31HeaderIdentityAndExifParity(CustomTestCase):
                 corrupt_header, snapshot_media(plain_jpeg).content_digest
             )
 
-
     def test_snapshot_pil_clears_stale_exif_xmp_and_failed_serialization(self):
         """In-place EXIF clearing, XMP orientation suppression, and failed EXIF
         serialization must not leave stale orientation bytes in PIL snapshots."""
@@ -1390,7 +1390,9 @@ class TestMiniMaxM31HeaderIdentityAndExifParity(CustomTestCase):
                     image_data=[opened],
                     audio_data=None,
                     input_text=list(prompt_ids),
-                    request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+                    request_obj=SimpleNamespace(
+                        mm_content_hashes=None, video_data=None
+                    ),
                 )
             )
             out_full = asyncio.run(
@@ -1398,12 +1400,16 @@ class TestMiniMaxM31HeaderIdentityAndExifParity(CustomTestCase):
                     image_data=[opened],
                     audio_data=None,
                     input_text=list(prompt_ids),
-                    request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+                    request_obj=SimpleNamespace(
+                        mm_content_hashes=None, video_data=None
+                    ),
                 )
             )
             self.assertEqual(out_meta.input_ids, out_full.input_ids)
             self.assertEqual(out_meta.padded_input_ids, out_full.padded_input_ids)
-            self.assertEqual(out_meta.mm_items[0].identity, out_full.mm_items[0].identity)
+            self.assertEqual(
+                out_meta.mm_items[0].identity, out_full.mm_items[0].identity
+            )
             self.assertEqual(out_meta.mm_items[0].hash, item_hash)
             self.assertEqual(out_full.mm_items[0].hash, item_hash)
             torch.testing.assert_close(
@@ -1541,7 +1547,9 @@ class TestMiniMaxM31HeaderIdentityAndExifParity(CustomTestCase):
         ex_in = Image.Exif()
         ex_in[ExifTags.Base.Orientation] = 6
         exif_bytes = ex_in.tobytes()
-        exif_payload = exif_bytes[6:] if exif_bytes.startswith(b"Exif\x00\x00") else exif_bytes
+        exif_payload = (
+            exif_bytes[6:] if exif_bytes.startswith(b"Exif\x00\x00") else exif_bytes
+        )
         chunk = (
             struct.pack(">I", len(exif_payload))
             + b"eXIf"
@@ -1551,7 +1559,9 @@ class TestMiniMaxM31HeaderIdentityAndExifParity(CustomTestCase):
         post_idat_png = plain_png[:-12] + chunk + plain_png[-12:]
 
         with patch.object(
-            Image.Image, "load", side_effect=AssertionError("PNG header planning must not decode pixels")
+            Image.Image,
+            "load",
+            side_effect=AssertionError("PNG header planning must not decode pixels"),
         ):
             _, plan_plain, grid_plain, _ = proc.epd_image_identity(plain_png)
             _, plan_exif, grid_exif, _ = proc.epd_image_identity(post_idat_png)
@@ -1701,7 +1711,9 @@ class TestMiniMaxM31HeaderIdentityAndExifParity(CustomTestCase):
                     image_data=[raw_png],
                     audio_data=None,
                     input_text=[101, 10, 103],
-                    request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+                    request_obj=SimpleNamespace(
+                        mm_content_hashes=None, video_data=None
+                    ),
                 )
             )
         self.assertEqual(len(budget_out.mm_items), 1)
@@ -1719,7 +1731,9 @@ class TestMiniMaxM31HeaderIdentityAndExifParity(CustomTestCase):
                     image_data=[raw_tiff],
                     audio_data=None,
                     input_text=[101, 10, 103],
-                    request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+                    request_obj=SimpleNamespace(
+                        mm_content_hashes=None, video_data=None
+                    ),
                 )
             )
         self.assertEqual(len(tiff_out.mm_items), 1)
@@ -1729,7 +1743,9 @@ class TestMiniMaxM31HeaderIdentityAndExifParity(CustomTestCase):
                     image_data=[raw_png, raw_tiff],
                     audio_data=None,
                     input_text=[101, 10, 102, 10, 103],
-                    request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+                    request_obj=SimpleNamespace(
+                        mm_content_hashes=None, video_data=None
+                    ),
                 )
             )
         self.assertEqual(len(mixed_out.mm_items), 2)
@@ -1796,12 +1812,12 @@ class TestMiniMaxM31HeaderIdentityAndExifParity(CustomTestCase):
                     image_data=None,
                     audio_data=[b"fake-audio"],
                     input_text=[101, 103],
-                    request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+                    request_obj=SimpleNamespace(
+                        mm_content_hashes=None, video_data=None
+                    ),
                 )
             )
-        bad_zero_proc = _build_real_m31_processor(
-            self, image_config={"max_pixels": 0}
-        )
+        bad_zero_proc = _build_real_m31_processor(self, image_config={"max_pixels": 0})
         with self.assertRaisesRegex(ValueError, "positive integer"):
             bad_zero_proc.epd_image_identity(raw_png)
         min_pix_proc = _build_real_m31_processor(
@@ -2681,6 +2697,168 @@ class TestDecodeMmMetadataActivationAndFallbacks(CustomTestCase):
             self.assertTrue(any("Decode batch" in line for line in cm.output))
             self.assertFalse(any("waiting-image-req" in line for line in cm.output))
 
+    def test_segmented_epd_image_output_and_get_mm_data_item_hashes_parity(self):
+        import hashlib
+        from array import array
+
+        from sglang.srt.disaggregation.encoder.effective_mode import (
+            EPD_SEG_CACHE_KEY,
+            EPD_SEG_DTYPE_KEY,
+            EPD_SEG_HIDDEN_KEY,
+            EPD_SEG_MC_CFG_KEY,
+            EPD_SEG_OWNER_KEY,
+            EPD_SEG_WEIGHT_VERSION_KEY,
+            is_epd_segmented_item,
+        )
+        from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
+        from sglang.srt.managers.req import Req
+        from sglang.srt.managers.req_types import MultimodalInputs
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        proc = _build_real_m31_processor(self)
+        img1 = _jpeg_with_exif_orientation(_asymmetric_quadrant_image(96, 48), 1)
+        img2 = _jpeg_with_exif_orientation(_asymmetric_quadrant_image(48, 96), 6)
+        d1 = f"sha256:{hashlib.sha256(img1).hexdigest()}"
+        d2 = f"sha256:{hashlib.sha256(img2).hexdigest()}"
+
+        # 1) epd_image_identity & get_mm_data(item_hashes=...) match build_epd_image_output(embeddings=...).
+        snap1, _, grid1, h1 = proc.epd_image_identity(img1)
+        snap2, _, grid2, h2 = proc.epd_image_identity(img2, content_hash=d2)
+        self.assertEqual([snap1.content_digest, snap2.content_digest], [d1, d2])
+        with self.assertRaisesRegex(ValueError, "content hash does not match"):
+            proc.epd_image_identity(img1, content_hash=d2)
+        grids_fast = [grid1, grid2]
+        hashes_fast = [h1, h2]
+        grids_tensor = torch.tensor(grids_fast, dtype=torch.long)
+
+        prompt_ids = proc._tokenizer.encode("a ]<]image[>[ b ]<]image[>[ c")
+        merge_sq = int(proc.spatial_merge_size) ** 2
+        rows1 = (grid1[0] * grid1[1] * grid1[2]) // merge_sq
+        rows2 = (grid2[0] * grid2[1] * grid2[2]) // merge_sq
+        emb1 = torch.randn(rows1, 16, dtype=torch.bfloat16)
+        emb2 = torch.randn(rows2, 16, dtype=torch.bfloat16)
+        cat_emb = torch.cat([emb1, emb2], dim=0)
+
+        via_get_mm = proc.get_mm_data(
+            prompt_ids,
+            {Modality.IMAGE: cat_emb},
+            img_grid_thw=grids_tensor,
+            item_hashes=hashes_fast,
+        )
+        via_epd_direct = proc.build_epd_image_output(
+            prompt_ids,
+            grids=grids_tensor,
+            item_hashes=hashes_fast,
+            embeddings=[emb1, emb2],
+        )
+        self.assertEqual(list(via_get_mm.input_ids), list(via_epd_direct.input_ids))
+        self.assertEqual(
+            list(via_get_mm.padded_input_ids), list(via_epd_direct.padded_input_ids)
+        )
+        for it_get, it_dir in zip(via_get_mm.mm_items, via_epd_direct.mm_items):
+            self.assertEqual(it_get.offsets, it_dir.offsets)
+            self.assertEqual(it_get.hash, it_dir.hash)
+            self.assertEqual(it_get.pad_value, it_dir.pad_value)
+            self.assertTrue(
+                torch.equal(
+                    it_get.precomputed_embeddings, it_dir.precomputed_embeddings
+                )
+            )
+        with self.assertRaisesRegex(ValueError, "do not match the image grids"):
+            proc.get_mm_data(
+                prompt_ids,
+                {Modality.IMAGE: cat_emb[:-1]},
+                img_grid_thw=grids_tensor,
+                item_hashes=hashes_fast,
+            )
+
+        mc_cfg = {
+            "master_server_address": "127.0.0.1:50051",
+            "protocol": "tcp",
+            "metadata_server": "P2PHANDSHAKE",
+            "tenant_id": "t1",
+        }
+
+        # 2) build_epd_image_output populates EPD_SEG_* metadata and reconstructs padded IDs identically.
+        full_out = proc.build_epd_image_output(
+            prompt_ids,
+            grids=grids_tensor,
+            item_hashes=hashes_fast,
+            owners=[1, 0],
+            hidden_size=4096,
+            dtype=torch.bfloat16,
+            cache_keys=["ns:k1", "ns:k2"],
+            mooncake_store_config=mc_cfg,
+            weight_version="wv-7",
+            build_padded_ids=True,
+            as_array=False,
+        )
+        deferred_out = proc.build_epd_image_output(
+            prompt_ids,
+            grids=grids_tensor,
+            item_hashes=hashes_fast,
+            owners=[1, 0],
+            hidden_size=4096,
+            dtype="bfloat16",
+            cache_keys=["ns:k1", "ns:k2"],
+            mooncake_store_config=mc_cfg,
+            weight_version="wv-7",
+            build_padded_ids=False,
+            as_array=True,
+        )
+        self.assertIsInstance(deferred_out.input_ids, array)
+        self.assertEqual(list(deferred_out.input_ids), list(full_out.input_ids))
+        self.assertIsNone(deferred_out.padded_input_ids)
+        self.assertIsNotNone(full_out.padded_input_ids)
+        self.assertEqual(len(deferred_out.mm_items), 2)
+
+        for idx, (it_def, it_full, owner, ckey) in enumerate(
+            zip(deferred_out.mm_items, full_out.mm_items, [1, 0], ["ns:k1", "ns:k2"])
+        ):
+            self.assertTrue(is_epd_segmented_item(it_def))
+            self.assertEqual(it_def.offsets, it_full.offsets)
+            self.assertEqual(it_def.pad_value, it_full.pad_value)
+            msd = it_def.model_specific_data
+            self.assertEqual(msd[EPD_SEG_OWNER_KEY], owner)
+            self.assertEqual(msd[EPD_SEG_HIDDEN_KEY], 4096)
+            self.assertEqual(msd[EPD_SEG_DTYPE_KEY], "bfloat16")
+            self.assertEqual(
+                it_full.model_specific_data[EPD_SEG_DTYPE_KEY], "torch.bfloat16"
+            )
+            self.assertEqual(msd[EPD_SEG_CACHE_KEY], ckey)
+            if idx == 0:
+                self.assertEqual(msd[EPD_SEG_MC_CFG_KEY], mc_cfg)
+                self.assertEqual(msd[EPD_SEG_WEIGHT_VERSION_KEY], "wv-7")
+            else:
+                self.assertNotIn(EPD_SEG_MC_CFG_KEY, msd)
+                self.assertNotIn(EPD_SEG_WEIGHT_VERSION_KEY, msd)
+
+        # Scheduler._try_apply_padded_mm_input_ids reconstructs identical padded origin_input_ids.
+        mm_in = MultimodalInputs.from_processor_output(deferred_out)
+        recv_req = TokenizedGenerateReqInput(
+            rid="seg-parity",
+            input_text="a ]<]image[>[ b ]<]image[>[ c",
+            input_ids=array("q", deferred_out.input_ids),
+            input_embeds=None,
+            mm_inputs=mm_in,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+        )
+        req = Req(
+            rid="seg-parity",
+            origin_input_text=recv_req.input_text,
+            origin_input_ids=array("q", deferred_out.input_ids),
+            sampling_params=recv_req.sampling_params,
+            vocab_size=200000,
+        )
+        self.assertTrue(Scheduler._try_apply_padded_mm_input_ids(recv_req, req, mm_in))
+        self.assertEqual(list(req.origin_input_ids), list(full_out.padded_input_ids))
 
     def test_language_only_rejects_local_fallback_when_vision_tower_skipped(self):
         """Non-adaptive language-only workers reject local fallback with 503 when
@@ -2688,6 +2866,7 @@ class TestDecodeMmMetadataActivationAndFallbacks(CustomTestCase):
         paths, normalize MiniMax precomputed embeddings across scheduler selection,
         and handle EmbeddingReqInput and stale wait flags safely."""
         import fastapi
+
         from sglang.srt import runtime_context as rc_mod
         from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
         from sglang.srt.managers.mm_schedule import _get_precomputed_embedding
@@ -2759,11 +2938,13 @@ class TestDecodeMmMetadataActivationAndFallbacks(CustomTestCase):
                 )
                 self.assertTrue(mgr.mm_needs_remote_encoder)
                 if backend == "zmq_to_scheduler":
-                    mgr.mm_receiver.send_encode_request.side_effect = (
-                        lambda obj, **kw: setattr(obj, "need_wait_for_mm_inputs", False)
+                    mgr.mm_receiver.send_encode_request.side_effect = lambda obj, **kw: (
+                        setattr(obj, "need_wait_for_mm_inputs", False)
                     )
                 img_req = GenerateReqInput(
-                    text="hi ]<]image[>[ bye" if "MiniMax" in arch else "hi <image> bye",
+                    text="hi ]<]image[>[ bye"
+                    if "MiniMax" in arch
+                    else "hi <image> bye",
                     image_data=[raw_jpeg],
                 )
                 with self.assertRaises(fastapi.HTTPException) as ctx:
@@ -2771,7 +2952,9 @@ class TestDecodeMmMetadataActivationAndFallbacks(CustomTestCase):
                 self.assertEqual(ctx.exception.status_code, 503)
 
                 emb_req = EmbeddingReqInput(
-                    text="hi ]<]image[>[ bye" if "MiniMax" in arch else "hi <image> bye",
+                    text="hi ]<]image[>[ bye"
+                    if "MiniMax" in arch
+                    else "hi <image> bye",
                     image_data=[raw_jpeg],
                 )
                 with rc_mod.get_context().override_server_args(**cfg):
@@ -2794,7 +2977,9 @@ class TestDecodeMmMetadataActivationAndFallbacks(CustomTestCase):
                     precomp_out = self._run_tm_request(mgr, cfg, precomp_req)
                     self.assertFalse(precomp_req.need_wait_for_mm_inputs)
                     item = precomp_out.mm_inputs.mm_items[0]
-                    self.assertEqual(item.format, MultimodalInputFormat.PRECOMPUTED_EMBEDDING)
+                    self.assertEqual(
+                        item.format, MultimodalInputFormat.PRECOMPUTED_EMBEDDING
+                    )
                     self.assertIsNone(item.feature)
                     self.assertIsNotNone(item.precomputed_embeddings)
                     selected = _get_precomputed_embedding(
@@ -2847,8 +3032,8 @@ class TestDecodeMmMetadataActivationAndFallbacks(CustomTestCase):
             encoder_urls=(),
         )
         self.assertFalse(mgr_audio.mm_needs_remote_encoder)
-        mgr_audio.mm_receiver.send_encode_request.side_effect = (
-            lambda obj, **kw: setattr(obj, "need_wait_for_mm_inputs", False)
+        mgr_audio.mm_receiver.send_encode_request.side_effect = lambda obj, **kw: (
+            setattr(obj, "need_wait_for_mm_inputs", False)
         )
         audio_out = self._run_tm_request(
             mgr_audio,
@@ -2868,8 +3053,8 @@ class TestDecodeMmMetadataActivationAndFallbacks(CustomTestCase):
             encoder_urls=(),
         )
         self.assertFalse(mgr_adapt.mm_needs_remote_encoder)
-        mgr_adapt.mm_receiver.send_encode_request.side_effect = (
-            lambda obj, **kw: setattr(obj, "need_wait_for_mm_inputs", False)
+        mgr_adapt.mm_receiver.send_encode_request.side_effect = lambda obj, **kw: (
+            setattr(obj, "need_wait_for_mm_inputs", False)
         )
         adapt_out = self._run_tm_request(
             mgr_adapt,
@@ -2902,6 +3087,7 @@ class TestDecodeMmMetadataActivationAndFallbacks(CustomTestCase):
         )
         self.assertEqual(unsupported.full_calls, 1)
         self.assertEqual(list(dec_out.input_ids), [101, 10, 10, 103])
+
 
 if __name__ == "__main__":
     unittest.main()

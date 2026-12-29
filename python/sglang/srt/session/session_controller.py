@@ -468,8 +468,8 @@ class Session:
 
         if last_req is not None:
             inherited = last_req.multimodal_inputs
+            kept = len(input_ids) - len(req.input_ids)
             if session_params.offset and inherited is not None:
-                kept = len(input_ids) - len(req.input_ids)
                 if kept == 0:
                     inherited = None
                 elif not abort and self._cuts_media(inherited, kept):
@@ -478,6 +478,28 @@ class Session:
                 else:
                     inherited = self._media_before(inherited, kept)
             new_req.multimodal_inputs = inherited
+            if session_params.offset:
+                if inherited is not None:
+                    new_req.released_mm_before_pos = inherited.released_mm_before_pos
+                elif (
+                    last_req.multimodal_inputs is None
+                    and 0 < last_req.released_mm_before_pos <= kept
+                ):
+                    new_req.released_mm_before_pos = last_req.released_mm_before_pos
+            else:
+                released_pos = max(
+                    inherited.released_mm_before_pos if inherited is not None else 0,
+                    last_req.released_mm_before_pos,
+                )
+                if self.streaming and self._released_mm_before_pos > released_pos:
+                    released_pos = self._released_mm_before_pos
+                elif (
+                    inherited is None
+                    and released_pos == 0
+                    and 0 < self._released_mm_before_pos <= kept
+                ):
+                    released_pos = self._released_mm_before_pos
+                new_req.released_mm_before_pos = released_pos
             new_req.media_prefix_enabled = last_req.media_prefix_enabled
             new_req.bind_multimodal_cache_namespace()
             # An offset can truncate inherited media.
@@ -707,7 +729,17 @@ class Session:
             return inputs
         if not items:
             return None
-        branch = replace(inputs, mm_items=items)
+        released_before = 0
+        for item in items:
+            if item.session_mm_released and item.offsets:
+                released_before = max(
+                    released_before, max(int(stop) for _, stop in item.offsets) + 1
+                )
+        branch = replace(
+            inputs,
+            mm_items=items,
+            released_mm_before_pos=released_before,
+        )
         if inputs.image_offsets:
             # LLaVA keeps one slot per image; a kept item keeps all its slots.
             count = sum(start < kept for start in inputs.image_offsets)

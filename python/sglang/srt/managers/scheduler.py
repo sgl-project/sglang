@@ -125,7 +125,10 @@ from sglang.srt.disaggregation.encoder.effective_mode import (
     is_epd_segmented_item,
     resolve_consumer_epd_effective_mode,
 )
-from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
+from sglang.srt.disaggregation.encoder.receiver import (
+    create_mm_receiver,
+    release_epd_slots,
+)
 from sglang.srt.disaggregation.mode import (
     DisaggregationMode,
     current_disaggregation_mode,
@@ -6371,11 +6374,6 @@ class Scheduler(
             self.prefill_admission_no_token = True
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
-        streaming_sessions_enabled = bool(
-            getattr(
-                getattr(self, "server_args", None), "enable_streaming_session", False
-            )
-        )
         uncovered_released_mm: Optional[List[Req]] = None
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.schedule_planner.bounded_lpm_active
@@ -6444,17 +6442,16 @@ class Scheduler(
                 continue
 
             with scan.match(req) as scope:
-                if streaming_sessions_enabled:
-                    mm_inputs = getattr(req, "multimodal_inputs", None)
-                    if (
-                        mm_inputs is not None
-                        and mm_inputs.released_mm_before_pos > 0
-                        and req.prefix_len < mm_inputs.released_mm_before_pos
-                    ):
-                        if uncovered_released_mm is None:
-                            uncovered_released_mm = []
-                        uncovered_released_mm.append(req)
-                        continue
+                mm_inputs = req.multimodal_inputs
+                released_before_pos = max(
+                    mm_inputs.released_mm_before_pos if mm_inputs is not None else 0,
+                    req.released_mm_before_pos,
+                )
+                if released_before_pos > 0 and req.prefix_len < released_before_pos:
+                    if uncovered_released_mm is None:
+                        uncovered_released_mm = []
+                    uncovered_released_mm.append(req)
+                    continue
                 if (
                     self.uocr_runtime is not None
                     and self.uocr_runtime.defer_new_document(
@@ -6522,14 +6519,31 @@ class Scheduler(
             for req in uncovered_released_mm:
                 if self.disaggregation_mode == DisaggregationMode.PREFILL:
                     self.release_prefill_sender(req, abort_sender=True)
+                if req.multimodal_inputs is not None:
+                    release_epd_slots(req.multimodal_inputs)
+                session = req.session
+                is_streaming_session = bool(session is not None and session.streaming)
+                if (
+                    session is not None
+                    and not is_streaming_session
+                    and session.turns.get(req.rid) is req
+                ):
+                    session.turns.pop(req.rid, None)
+                prefix_label = (
+                    "Streaming session" if is_streaming_session else "Session"
+                )
                 self._abort_unavailable(
                     req,
                     message=(
-                        "Streaming session cannot continue because its reusable KV "
+                        f"{prefix_label} cannot continue because its reusable KV "
                         "prefix no longer covers historical media whose features "
-                        "were released."
+                        "were released; replay the conversation with the original "
+                        "media and history in a new request or session rather than "
+                        "retrying the stale session ID."
                     ),
                 )
+                if req.owner_list is None and req in self.waiting_queue:
+                    self.waiting_queue.remove(req)
 
     def _compatible_prefill_candidate(
         self,
@@ -8078,11 +8092,11 @@ class Scheduler(
             # EPD: requests waiting for encoder embeddings are in no queue above,
             # and an aborted pull request may still have an IO thread GET or H2D
             # unpin draining on PP0's host embedding pool.
-            mm_receiver = getattr(self, "mm_receiver", None)
+            mm_receiver = self.mm_receiver
             if mm_receiver is not None:
-                idle &= len(getattr(mm_receiver, "waiting_list", ())) == 0
-                pull_mgr = getattr(mm_receiver, "_pull_cache_manager", None)
-                if pull_mgr is not None and hasattr(pull_mgr, "is_idle"):
+                idle &= len(mm_receiver.waiting_list) == 0
+                pull_mgr = mm_receiver.pull_cache_manager
+                if pull_mgr is not None:
                     idle &= bool(pull_mgr.is_idle())
 
         return idle

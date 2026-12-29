@@ -900,7 +900,7 @@ class TestLegacyConfigDeprecationAndKvIsolation(unittest.TestCase):
     def test_cli_args_hook_registration_and_removed_symbols(self):
         self.assertIn("handle_mm_global_cache", _OVERRIDABLE_HOOKS)
         self.assertFalse(hasattr(envs, "SGLANG_MM_GLOBAL_CACHE_POOL_SIZE_GB"))
-        self.assertFalse(hasattr(envs, "SGLANG_EPD_PULL_CACHE"))
+        self.assertFalse(envs.SGLANG_EPD_PULL_CACHE.get())
         for new_env in (
             "MOONCAKE_GPU_SEGMENT_SIZE",
             "MOONCAKE_GPU_MIN_HEADROOM_GB",

@@ -32,6 +32,7 @@ from sglang.srt.disaggregation.encoder.effective_mode import (
     EPD_SEG_OWNER_KEY,
     EPD_SEG_RELEASED_KEY,
     build_epd_mm_processor,
+    is_epd_segmented_item,
     resolve_consumer_epd_effective_mode,
 )
 from sglang.srt.disaggregation.encoder.pull_cache import (
@@ -2069,6 +2070,36 @@ def release_epd_slots(mm_inputs) -> None:
         if fin is not None:
             fin()
         item.precomputed_embeddings = None
+
+
+def release_session_epd_mm(req) -> None:
+    """Release pinned EPD pull-cache slots on a completed session turn and
+    record the exclusive released-media token boundary identically across all
+    participating TP and PP ranks."""
+    mm_inputs = req.multimodal_inputs
+    if mm_inputs is None:
+        return
+    release_epd_slots(mm_inputs)
+    session = req.session
+    if session is None:
+        return
+    max_end_excl = 0
+    for item in mm_inputs.mm_items or ():
+        if item is None or not is_epd_segmented_item(item):
+            continue
+        item.session_mm_released = True
+        if item.offsets:
+            max_end_excl = max(
+                max_end_excl,
+                max(int(stop) for _, stop in item.offsets) + 1,
+            )
+    if max_end_excl > 0:
+        if max_end_excl > mm_inputs.released_mm_before_pos:
+            mm_inputs.released_mm_before_pos = max_end_excl
+        if mm_inputs.released_mm_before_pos > req.released_mm_before_pos:
+            req.released_mm_before_pos = mm_inputs.released_mm_before_pos
+        if mm_inputs.released_mm_before_pos > session._released_mm_before_pos:
+            session._released_mm_before_pos = mm_inputs.released_mm_before_pos
 
 
 def mark_epd_slots_read(mm_inputs_list) -> None:

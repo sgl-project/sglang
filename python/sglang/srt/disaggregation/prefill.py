@@ -47,7 +47,10 @@ from sglang.srt.disaggregation.common.staging_buffer import (
     staging_grid_tokens,
 )
 from sglang.srt.disaggregation.decode_readiness import DecodeReadinessPacer
-from sglang.srt.disaggregation.encoder.receiver import release_epd_slots
+from sglang.srt.disaggregation.encoder.receiver import (
+    release_epd_slots,
+    release_session_epd_mm,
+)
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import (
@@ -1917,7 +1920,12 @@ class SchedulerDisaggregationPrefillMixin:
                 else:
                     self.checkpoint_disagg_prefill(req)
                 if req.multimodal_inputs is not None:
-                    release_epd_slots(req.multimodal_inputs)
+                    if req.session is not None and not isinstance(
+                        req.finished_reason, FINISH_ABORT
+                    ):
+                        release_session_epd_mm(req)
+                    else:
+                        release_epd_slots(req.multimodal_inputs)
                 move(
                     [req],
                     self.disagg_prefill_transfer_queue,

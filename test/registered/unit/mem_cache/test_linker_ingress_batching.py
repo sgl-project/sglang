@@ -259,6 +259,7 @@ class _HarnessScheduler(Scheduler):
         )
         self.pad_input_ids_func = None
         self._mm_processor = None
+        self.mm_receiver = None
         self.session_controller = MagicMock()
         self.session_controller.__contains__.return_value = False
         self.flush_wrapper = MagicMock()
@@ -285,6 +286,7 @@ class _HarnessScheduler(Scheduler):
             room_waiters=_FakeReqList(),
             add=enqueue_fn,
             pp_poll_send_window=None,
+            readiness_pacer=None,
             move_bootstrapped=lambda _waiting: None,
         )
         self.disagg_prefill_transfer_queue = _FakeReqList()
@@ -630,6 +632,9 @@ class TestLinkerIngressBatching(CustomTestCase):
         if isinstance(req, ContinueGenerationReqInput):
             self.scheduler.pause_state.resume()
             return None
+        if type(req).__name__ == "EPDPullStatusReq":
+            self.events.append(("epd_pull_status", tuple(req.ready_rids)))
+            return self.scheduler.handle_epd_pull_status(req)
         self.events.append(("control", type(req).__name__))
         return None
 
@@ -1159,6 +1164,45 @@ class TestLinkerIngressBatching(CustomTestCase):
         self.assertEqual(len(abort_items), 1)
         self.assertIsInstance(abort_items[0], AbortReq)
         self.assertEqual(abort_items[0].rid, "timed-out-rid")
+
+    def test_epd_pull_status_req_flushes_pending_linker_ingress_before_ready_update(
+        self,
+    ):
+        from sglang.srt.managers.io_struct import EPDPullStatusReq
+
+        epd_in = _incoming("epd-pending", tokens=7)
+        epd_in.epd_pull_pending = True
+        after_in = _incoming("after-epd-status", tokens=7)
+
+        # Move queued requests into waiting_queue as well so handle_epd_pull_status
+        # sees the request flushed by the barrier before updating epd_mm_ready.
+        orig_enqueue = self._enqueue
+
+        def _enqueue_and_wait(req, heads):
+            orig_enqueue(req, heads)
+            self.scheduler.waiting_queue.append(req)
+
+        self.scheduler.disagg_prefill_bootstrap_queue.add = _enqueue_and_wait
+
+        self.scheduler.process_input_requests(
+            [
+                epd_in,
+                EPDPullStatusReq(ready_rids=["epd-pending"], abort_items=[]),
+                after_in,
+            ]
+        )
+
+        # EPDPullStatusReq acts as an ingress barrier: 2 separate batched probes ran,
+        # and epd-pending was already enqueued before handle_epd_pull_status flipped
+        # its epd_mm_ready flag to True.
+        self.assertEqual(self.backend.storage._batch_exist.call_count, 2)
+        enqueue_idx = self.events.index(("enqueue", "epd-pending"))
+        status_idx = self.events.index(("epd_pull_status", ("epd-pending",)))
+        after_idx = self.events.index(("enqueue", "after-epd-status"))
+        self.assertLess(enqueue_idx, status_idx)
+        self.assertLess(status_idx, after_idx)
+        epd_req = next(r for r in self.queued if r.rid == "epd-pending")
+        self.assertTrue(epd_req.epd_mm_ready)
 
 
 if __name__ == "__main__":

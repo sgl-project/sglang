@@ -167,7 +167,8 @@ sglang serve \
 Notes:
 
 - This cache is for **multimodal encoder embeddings**, not the language model KV cache.
-- `--mm-global-cache-dram-size` specifies per-local-GPU Host DRAM donated by a managed 0-GPU node donor subprocess (`per_gpu_size × local_gpus`).
+- `--mm-global-cache-dram-size` specifies per-local-GPU Host DRAM donated by a managed 0-GPU node donor subprocess (`per_gpu_size × local_gpus`), and is required whenever GPU HBM segment mounting is disabled or unavailable (e.g. `protocol="tcp"`, `MOONCAKE_GPU_SEGMENT_SIZE=0`, or legacy push / ZMQ transfer backends with explicit `--mm-global-cache-mooncake-master`). Under RDMA with `SGLANG_EPD_PULL_CACHE=1`, the HTTP Mooncake pull-cache encoder (`--tp-size 1`, image modality) mounts 85% of free GPU HBM by default (tunable via `MOONCAKE_GPU_SEGMENT_SIZE`; minimum 16 GiB headroom tunable via `MOONCAKE_GPU_MIN_HEADROOM_GB`).
+- When opting into stateless Mooncake pull-cache (`SGLANG_EPD_PULL_CACHE=1` with `--encoder-transfer-backend mooncake`), prefill / non-decode `--language-only` servers receive Mooncake store connection metadata from encoder tickets, require `dp_attention` disabled (`--dp-size 1` / `--attn-dp-size 1`), and can optionally pass `--mm-global-cache-backend-extra-config` to pin reader `ib_device`.
 - The feature currently uses Mooncake as the shared backing store.
 - It works on NVIDIA CUDA and Ascend NPU. The host staging path resolves the device module (`torch.cuda` or `torch.npu`) for its copy streams and events, so no CUDA-specific setup is required on Ascend.
 - It can be enabled regardless of which `--encoder-transfer-backend` you use.
