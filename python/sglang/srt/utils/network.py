@@ -406,13 +406,18 @@ def get_local_ip_by_nic(interface: str = None) -> Optional[str]:
     return None
 
 
-def get_local_ip_by_remote() -> Optional[str]:
+def get_local_ip_by_remote(*, prefer_ipv6: bool = False) -> Optional[str]:
     # Google's public DNS servers, used to discover the local IP.
     # UDP connect doesn't send packets; it just selects the right source address.
     # https://developers.google.com/speed/public-dns/docs/using#addresses
-    # Try IPv4 first, then IPv6. getaddrinfo on a literal IP returns exactly
-    # one result, so we unpack directly instead of looping.
-    for dns_host, dns_port in [("8.8.8.8", 80), ("2001:4860:4860::8888", 80)]:
+    # Try IPv4 first (or IPv6 first when requested). getaddrinfo on a literal IP
+    # returns exactly one result, so we unpack directly instead of looping.
+    targets = (
+        [("2001:4860:4860::8888", 80), ("8.8.8.8", 80)]
+        if prefer_ipv6
+        else [("8.8.8.8", 80), ("2001:4860:4860::8888", 80)]
+    )
+    for dns_host, dns_port in targets:
         try:
             family, socktype, proto, _, sockaddr = socket.getaddrinfo(
                 dns_host,
@@ -424,7 +429,7 @@ def get_local_ip_by_remote() -> Optional[str]:
             )[0]
             with socket.socket(family, socktype, proto) as s:
                 s.connect(sockaddr)
-                return s.getsockname()[0]
+                return s.getsockname()[0].split("%")[0]
         except (socket.gaierror, OSError):
             continue
 
@@ -432,11 +437,15 @@ def get_local_ip_by_remote() -> Optional[str]:
     # Unreliable — many machines resolve hostname to 127.0.0.1, so we skip loopback.
     try:
         hostname = socket.gethostname()
-        ip = socket.getaddrinfo(
+        infos = socket.getaddrinfo(
             hostname, None, socket.AF_UNSPEC, 0, 0, socket.AI_ADDRCONFIG
-        )[0][4][0]
-        if ip and ip not in ("127.0.0.1", "0.0.0.0", "::1"):
-            return ip
+        )
+        preferred_family = socket.AF_INET6 if prefer_ipv6 else socket.AF_INET
+        infos.sort(key=lambda info: info[0] != preferred_family)
+        for info in infos:
+            ip = info[4][0].split("%")[0]
+            if ip and not is_unreachable_host(ip):
+                return ip
     except Exception:
         pass
 
@@ -444,7 +453,66 @@ def get_local_ip_by_remote() -> Optional[str]:
     return None
 
 
-def get_local_ip_auto(fallback: str = None) -> str:
+def parse_peer_host_port(peer_addr: str, default_port: int = 80) -> tuple[str, int]:
+    """Extract ``(host, port)`` from ``host:port``, ``[ipv6]:port``, or bare host/IPv6."""
+    raw = peer_addr.strip()
+    if not raw:
+        return "", default_port
+    unwrapped = raw[1:-1] if raw.startswith("[") and raw.endswith("]") else raw
+    if is_valid_ipv6_address(unwrapped.split("%", 1)[0]):
+        return unwrapped, default_port
+    try:
+        addr = NetworkAddress.parse(raw)
+        return addr.host, addr.port or default_port
+    except ValueError:
+        return unwrapped, default_port
+
+
+def get_local_ip_for_peer(
+    peer_addr: str, *, prefer_ipv6: bool = False
+) -> Optional[str]:
+    """Return the local source IP selected by the OS routing table to reach ``peer_addr``.
+
+    Accepts ``host:port`` (bracketed IPv6) or a bare host/IPv6. Uses a
+    non-sending UDP ``connect()`` so no packets leave the host. Returns
+    ``None`` when ``peer_addr`` is loopback/unspecified or unroutable.
+    """
+    if not peer_addr:
+        return None
+    host, port = parse_peer_host_port(peer_addr)
+    if not host or is_unreachable_host(host.split("%", 1)[0]):
+        return None
+    try:
+        infos = socket.getaddrinfo(
+            host,
+            port,
+            socket.AF_UNSPEC,
+            socket.SOCK_DGRAM,
+            0,
+            socket.AI_ADDRCONFIG,
+        )
+    except (socket.gaierror, OSError):
+        return None
+    preferred_family = socket.AF_INET6 if prefer_ipv6 else socket.AF_INET
+    infos.sort(key=lambda info: info[0] != preferred_family)
+    for family, socktype, proto, _, sockaddr in infos:
+        try:
+            with socket.socket(family, socktype, proto) as s:
+                s.connect(sockaddr)
+                ip = s.getsockname()[0].split("%")[0]
+                if ip and not is_unreachable_host(ip):
+                    return ip
+        except OSError:
+            continue
+    return None
+
+
+def get_local_ip_auto(
+    fallback: str = None,
+    *,
+    peer_addr: Optional[str] = None,
+    prefer_ipv6: bool = False,
+) -> str:
     """
     Automatically detect the local IP address using multiple fallback strategies.
 
@@ -456,6 +524,9 @@ def get_local_ip_auto(fallback: str = None) -> str:
             methods fail. For server applications, explicitly set this to
             "0.0.0.0" (IPv4) or "::" (IPv6) to bind to all available interfaces.
             Defaults to None.
+        peer_addr (str, optional): Peer ``host:port`` (e.g. ``dist_init_addr``)
+            used to probe the cluster-facing interface before public DNS.
+        prefer_ipv6 (bool): Prefer IPv6 addresses when both families are available.
 
     Returns:
         str: The detected local IP address, or the fallback value if detection fails.
@@ -467,7 +538,8 @@ def get_local_ip_auto(fallback: str = None) -> str:
         The function tries detection methods in the following order:
         1. Direct IP detection via get_ip()
         2. Network interface enumeration via get_local_ip_by_nic()
-        3. Remote connection method via get_local_ip_by_remote()
+        3. Peer routing table probe via get_local_ip_for_peer() (when peer_addr is given)
+        4. Remote connection method via get_local_ip_by_remote()
     """
     # Try environment variable
     host_ip = os.getenv("SGLANG_HOST_IP", "") or os.getenv("HOST_IP", "")
@@ -478,8 +550,10 @@ def get_local_ip_auto(fallback: str = None) -> str:
     if ip := get_local_ip_by_nic():
         return ip
     logger.debug("get_local_ip_by_nic failed")
+    if peer_addr and (ip := get_local_ip_for_peer(peer_addr, prefer_ipv6=prefer_ipv6)):
+        return ip
     # Fallback
-    if ip := get_local_ip_by_remote():
+    if ip := get_local_ip_by_remote(prefer_ipv6=prefer_ipv6):
         return ip
     logger.debug("get_local_ip_by_remote failed")
     if fallback:

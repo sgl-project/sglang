@@ -9,6 +9,9 @@ import torch
 
 from sglang.kernels.ops.speculative.topk1 import draft_topk1_argmax_only
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
+from sglang.srt.distributed.device_communicators.vocab_exchange import (
+    distributed_argmax,
+)
 from sglang.srt.environ import envs
 from sglang.srt.kv_canary.runner.canary_manager import context_tuple
 from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
@@ -755,6 +758,7 @@ def draft_extend_for_decode(
     *,
     draft_runner: ModelRunner,
     cuda_graph_runner_for_draft_extend: Optional[BaseRunner],
+    cuda_graph_runner: Optional[BaseRunner] = None,
     speculative_num_draft_tokens: int,
     topk: int,
     device: str,
@@ -873,8 +877,22 @@ def draft_extend_for_decode(
             )
         else:
             dsa_extend_topk_capture = forward_batch.spec_info.dsa_seed_topk_capture
-        # Fancy indexing returns a fresh tensor (detached from the buffer).
-        dsa_seed_topk_indices = dsa_extend_topk_capture[select_index]
+        dst_seed = (
+            cuda_graph_runner.buffers.dsa_seed_topk
+            if (
+                can_run_decode_cuda_graph
+                and cuda_graph_runner_for_draft_extend.keep_hidden_in_place
+                and cuda_graph_runner is not None
+            )
+            else None
+        )
+        if dst_seed is not None and select_index.shape[0] <= dst_seed.shape[0]:
+            dsa_seed_topk_indices = dst_seed[: select_index.shape[0]]
+            torch.index_select(
+                dsa_extend_topk_capture, 0, select_index, out=dsa_seed_topk_indices
+            )
+        else:
+            dsa_seed_topk_indices = dsa_extend_topk_capture[select_index]
 
     if not can_run_decode_cuda_graph:
         if draft_logits_output.next_token_logits is not None:
@@ -917,7 +935,13 @@ def draft_extend_for_decode(
                 positions=batch_result.new_seq_lens,
                 fused=use_fused_draft_sample,
             )
-        if topk == 1 and _is_hip:
+        if topk == 1 and draft_logits_output.next_token_logits_layout is not None:
+            ret_topk_index = distributed_argmax(
+                draft_logits_output.next_token_logits,
+                draft_logits_output.next_token_logits_layout,
+            )
+            ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
+        elif topk == 1 and _is_hip:
             ret_topk_p, ret_topk_index = draft_topk1_argmax_only(
                 draft_logits_output.next_token_logits
             )

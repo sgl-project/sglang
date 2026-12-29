@@ -5,6 +5,7 @@ from concurrent.futures import Future
 from copy import deepcopy
 from typing import List, Optional, Tuple, Union
 
+import msgspec
 import numpy as np
 import torch
 from transformers import ProcessorMixin
@@ -38,6 +39,11 @@ try:
     from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 except ImportError:
     Glm5NextForConditionalGeneration = None
+
+try:
+    from sglang.srt.models.glm_loop import GlmLoopForConditionalGeneration
+except ImportError:
+    GlmLoopForConditionalGeneration = None
 
 _is_cuda = is_cuda()
 
@@ -154,7 +160,7 @@ def _glm_processor_resize_budget(processor):
         "min_pixels": int(getattr(processor, "min_image_tokens", None) or 0)
         * pixels_per_token,
         "max_pixels": int(max_image_tokens) * pixels_per_token,
-        "resize_mode": getattr(processor, "resize_mode", None) or "resize",
+        "resize_mode": getattr(processor, "resize_mode", None) or "pad",
     }
 
 
@@ -526,6 +532,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             Glm4vForConditionalGeneration,
             Glm4vMoeForConditionalGeneration,
             Glm5NextForConditionalGeneration,
+            GlmLoopForConditionalGeneration,
             GlmOcrForConditionalGeneration,
         ]
         if m is not None
@@ -641,26 +648,53 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         if not _glm4v_uses_mrope(self.hf_config):
             return None, None
 
-        image_grid_thw = None
-        video_grid_thw = None
+        image_grids = []
+        video_grids = []
         for item in mm_items:
-            if "image_grid_thw" in item.model_specific_data:
-                image_grid_thw = item.model_specific_data["image_grid_thw"]
-            if "video_grid_thw" in item.model_specific_data:
-                video_grid_thw = item.model_specific_data["video_grid_thw"]
-
-        import torch
+            image_grid = item.model_specific_data.get("image_grid_thw")
+            video_grid = item.model_specific_data.get("video_grid_thw")
+            if image_grid is not None:
+                image_grids.append(
+                    torch.as_tensor(
+                        image_grid,
+                        device=image_grids[0].device if image_grids else None,
+                    )
+                )
+            if video_grid is not None:
+                video_grids.append(
+                    torch.as_tensor(
+                        video_grid,
+                        device=video_grids[0].device if video_grids else None,
+                    )
+                )
 
         input_ids_tensor = torch.tensor(input_ids, dtype=torch.long).unsqueeze(0)
         attention_mask = torch.ones_like(input_ids_tensor)
         mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
             input_ids=input_ids_tensor,
             hf_config=self.hf_config,
-            image_grid_thw=image_grid_thw,
-            video_grid_thw=video_grid_thw,
+            image_grid_thw=torch.cat(image_grids) if image_grids else None,
+            video_grid_thw=torch.cat(video_grids) if video_grids else None,
             attention_mask=attention_mask,
         )
         return mrope_positions.squeeze(1), mrope_position_delta
+
+    def get_mm_data(self, prompt, embeddings, **kwargs):
+        # An encoder-disaggregated request arrives as embeddings plus grids; the
+        # image tokens' T/H/W positions must be rebuilt here from those grids.
+        output = super().get_mm_data(prompt, embeddings, **kwargs)
+        mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
+            input_ids=torch.tensor(output.input_ids, dtype=torch.long).unsqueeze(0),
+            hf_config=self.hf_config,
+            image_grid_thw=kwargs.get("img_grid_thw"),
+            video_grid_thw=kwargs.get("video_grid_thw"),
+            attention_mask=None,
+        )
+        return msgspec.structs.replace(
+            output,
+            mrope_positions=mrope_positions.squeeze(1),
+            mrope_position_delta=mrope_position_delta,
+        )
 
     async def process_mm_data_async(
         self,

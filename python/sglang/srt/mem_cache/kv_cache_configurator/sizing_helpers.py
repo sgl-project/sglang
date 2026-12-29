@@ -74,7 +74,7 @@ def should_elide_dsa_index_k(
             or memory_config.enable_unified_cache_external_linker
         )
         or get_spec().speculative_algorithm is None
-    )
+    ) and not (_is_npu and memory_config.enable_unified_cache_external_linker)
 
 
 def should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
@@ -208,3 +208,26 @@ def calculate_mla_kv_cache_dim(
         return fp8_ds_mla_row_width(kv_lora_rank, qk_rope_head_dim)
 
     return kv_cache_dim
+
+
+def calculate_swa_mla_kv_cache_dim(
+    *, model_config: ModelConfig, kv_cache_dtype: torch.dtype
+) -> int:
+    """Row width of a hybrid pool's sliding-window MLA sub-pool.
+
+    A GLM LoopLM later cycle reads its window rows next to its prefix bank's
+    full rows in one softmax, so the window rows are packed whenever those are.
+    """
+    from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+    row_width = model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
+    if not is_glm_loop_config(model_config.hf_config):
+        return row_width
+    full_is_packed = calculate_mla_kv_cache_dim(
+        model_config=model_config, kv_cache_dtype=kv_cache_dtype
+    ) != (model_config.kv_lora_rank + model_config.qk_rope_head_dim)
+    if full_is_packed:
+        return fp8_ds_mla_row_width(
+            model_config.swa_kv_lora_rank, model_config.swa_qk_rope_head_dim
+        )
+    return row_width

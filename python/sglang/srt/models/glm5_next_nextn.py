@@ -14,6 +14,8 @@
 
 import logging
 
+import torch
+
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
@@ -34,7 +36,24 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
         input_embeds = self.model.embed_input_ids(
             forward_batch.input_ids, forward_batch
         )
-        return input_embeds, forward_batch.positions, {}
+        positions = (
+            forward_batch.mrope_positions
+            if self.is_mrope_enabled
+            else forward_batch.positions
+        )
+        return input_embeds, positions, {}
+
+    @torch.no_grad()
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch,
+        pp_proxy_tensors=None,
+    ):
+        if self.is_mrope_enabled:
+            positions = forward_batch.mrope_positions
+        return super().forward(input_ids, positions, forward_batch, pp_proxy_tensors)
 
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> WeightsMapper:
@@ -82,23 +101,37 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             if isinstance(raw_quant_config, dict)
             else []
         )
-        nextn_layer_pattern = f"model.layers.{config.num_hidden_layers}.*"
-        if nextn_layer_pattern in ignored:
+        layer_ids = {
+            config.num_hidden_layers,
+            getattr(config, "loop_physical_num_hidden_layers", None),
+        } - {None}
+        nextn_ignore_patterns = {
+            f"{prefix}.{idx}.*"
+            for prefix in ("model.layers", "model.language_model.layers")
+            for idx in layer_ids
+        }
+        matched = sorted(nextn_ignore_patterns & set(ignored))
+        if matched:
             logger.warning(
                 "GLM5 NextN layer %s is checkpoint-declared unquantized; "
                 "using BF16 draft modules",
-                nextn_layer_pattern,
+                matched[0],
             )
             return None
         return super()._resolve_nextn_quant_config(config, quant_config)
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+        text_config = getattr(config, "text_config", config)
         super().__init__(
-            getattr(config, "text_config", config),
+            text_config,
             quant_config=quant_config,
             prefix=prefix,
         )
         self.visual = None
+        self.is_mrope_enabled = not bool(
+            getattr(config, "language_model_only", False)
+            or getattr(text_config, "language_model_only", False)
+        ) and "mrope_section" in (self.config.rope_scaling or {})
 
     def load_weights(self, weights):
         if not hasattr(self, "fuse_qkv_a_proj"):

@@ -378,5 +378,90 @@ class TestGlm47SchemaTypes(CustomTestCase):
         )
 
 
+class TestGlm47ForcedToolChoiceGrammar(CustomTestCase):
+    def test_forced_and_named_tool_choice_ebnf_and_streaming(self):
+        from xgrammar import Grammar
+        from xgrammar.testing import _is_grammar_accept_string
+
+        from sglang.srt.entrypoints.openai.protocol import (
+            ToolChoice,
+            ToolChoiceFuncName,
+        )
+        from sglang.srt.function_call.function_call_parser import FunctionCallParser
+        from sglang.srt.function_call.glm4_moe_detector import (
+            GlmSpecialTokenConfig,
+            generate_glm_grammar,
+        )
+
+        pp = dict(
+            type="object",
+            properties={"target": {"type": "string"}},
+            required=["target"],
+        )
+        t1 = Tool(
+            type="function",
+            function=Function(name="ping_service", description="P", parameters=pp),
+        )
+        t2 = Tool(
+            type="function",
+            function=Function(
+                name="get_time",
+                description="T",
+                parameters={"type": "object", "properties": {}},
+            ),
+        )
+        tools, parser = [t1, t2], FunctionCallParser([t1, t2], "glm47")
+        call = "<tool_call>ping_service<arg_key>target</arg_key><arg_value>health</arg_value></tool_call>"
+        named = ToolChoice(
+            type="function", function=ToolChoiceFuncName(name="ping_service")
+        )
+        for ch, bad in (
+            (named, "Plan</think><tool_call>get_time</tool_call>"),
+            ("required", "Plan</think>Prose"),
+        ):
+            g = Grammar.from_ebnf(parser.get_structure_constraint(ch, False, True)[1])
+            self.assertEqual(
+                (
+                    _is_grammar_accept_string(g, "Plan</think>" + call),
+                    _is_grammar_accept_string(g, "Plan</think>Prose" + call),
+                    _is_grammar_accept_string(g, bad),
+                ),
+                (True, False, False),
+            )
+        auto_g = Grammar.from_ebnf(
+            parser.get_structure_constraint("auto", True, True)[1]
+        )
+        self.assertTrue(_is_grammar_accept_string(auto_g, "Plan</think>Prose" + call))
+        det = Glm47MoeDetector()
+        cs = [
+            c
+            for i in range(0, len(call), 3)
+            for c in det.parse_streaming_increment(call[i : i + 3], tools).calls
+        ] + det.finish(tools).calls
+        self.assertEqual(
+            json.loads("".join(c.parameters for c in cs)), {"target": "health"}
+        )
+        gkw = dict(
+            enable_thinking=True,
+            functions=[t1.function],
+            special_tokens=GlmSpecialTokenConfig(),
+            chat_template_version="glm45",
+            accommodate_chat_template=True,
+            allow_multiple_assistant_turns=False,
+            required=True,
+        )
+        g45, c45 = (
+            Grammar.from_ebnf(generate_glm_grammar(**gkw)),
+            "\n<tool_call>ping_service\n<arg_key>target</arg_key>\n<arg_value>ok</arg_value>\n</tool_call>",
+        )
+        self.assertEqual(
+            (
+                _is_grammar_accept_string(g45, "\n<think>Plan</think>" + c45),
+                _is_grammar_accept_string(g45, "\n<think>Plan</think>\nProse" + c45),
+            ),
+            (True, False),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

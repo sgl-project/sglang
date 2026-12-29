@@ -2014,6 +2014,7 @@ class HYV4FlashForConditionalGeneration(
                 text_config,
                 parse_dfly_config(text_config, get_spec().speculative_num_draft_tokens),
                 quant_config,
+                rope_store=self.model.rope_store,
             )
             self.dfly.bind_target(self.model.embed_tokens, self.lm_head)
 

@@ -106,6 +106,7 @@ from sglang.srt.speculative.eagle_utils import (
     per_step_draft_out_cache_loc,
 )
 from sglang.srt.speculative.eagle_worker_common import (
+    bind_eagle_draft_sharded_topk1,
     build_eagle_verify_input,
     build_topk1_chain_buffers,
     build_trivial_verify_input,
@@ -429,6 +430,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 self.init_attention_backend()
             # Pools and both attention backends exist; no graph is captured yet.
             self.draft_runtime = eagle_megakernel.init_eagle_draft_runtime(worker=self)
+            bind_eagle_draft_sharded_topk1(
+                self.draft_runner,
+                supports_sharded_draft_topk1=(
+                    self.topk == 1
+                    and self.hot_token_id is None
+                    and not get_spec().speculative_use_rejection_sampling
+                ),
+            )
         # Resolve once before any eager or captured post-verify path runs.
         (
             self._speculative_runtime_hooks,
@@ -879,16 +888,21 @@ class EAGLEWorkerV2(BaseSpecWorker):
             fold = None
         forward_batch.draft_step_fold = fold
         mrope = None
-        if fold is not None and self.draft_runner.model_config.model_is_mrope:
-            mrope = forward_batch.mrope_positions
+        mrope_commit = None
+        if self.draft_runner.model_config.model_is_mrope:
+            mrope_candidate = forward_batch.mrope_positions
             positions = forward_batch.positions
             if (
-                mrope.shape != (3, positions.numel())
-                or mrope.dtype != positions.dtype
-                or mrope.untyped_storage().data_ptr()
-                == positions.untyped_storage().data_ptr()
+                mrope_candidate is not None
+                and mrope_candidate.shape == (3, positions.numel())
+                and mrope_candidate.dtype == positions.dtype
+                and mrope_candidate.stride(1) == 1
+                and mrope_candidate.untyped_storage().data_ptr()
+                != positions.untyped_storage().data_ptr()
             ):
-                mrope = None  # aliased operands keep the sequential updates
+                mrope_commit = mrope_candidate
+                if fold is not None:
+                    mrope = mrope_candidate
 
         scores = None
         with IndexTopKShareState.mtp_iteration(
@@ -937,6 +951,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
+                mrope_updated = False
                 layout = logits_output.next_token_logits_layout
                 if layout is not None:
                     # vocab_shard_draft: the pair exchange runs inside this graph.
@@ -947,6 +962,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     forward_batch.positions.add_(1)
                     if draft_tokens_topk1 is not None:
                         draft_tokens_topk1[:, i + 1 : i + 2].copy_(topk_index)
+                    if mrope_commit is not None:
+                        mrope_commit.add_(1)
+                        mrope_updated = True
                 elif needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
@@ -968,6 +986,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                             i + 1,
                             mrope,
                         )
+                        mrope_updated = mrope is not None
                     elif _is_cuda or _is_hip:
                         topk_p, topk_index = draft_topk1_postprocess(
                             logits_output.next_token_logits,
@@ -989,7 +1008,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     )
                     topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
                     forward_batch.positions.add_(1)
-                if self.draft_runner.model_config.model_is_mrope and mrope is None:
+                if self.draft_runner.model_config.model_is_mrope and not mrope_updated:
                     forward_batch.mrope_positions.add_(1)
                 vocab_bound = (
                     logits_output.next_token_logits.shape[-1]
@@ -1115,6 +1134,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             batch_result,
             draft_runner=self.draft_runner,
             cuda_graph_runner_for_draft_extend=self.cuda_graph_runner_for_draft_extend,
+            cuda_graph_runner=self.cuda_graph_runner,
             speculative_num_draft_tokens=self.speculative_num_draft_tokens,
             topk=self.topk,
             device=self.device,

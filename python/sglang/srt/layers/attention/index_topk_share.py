@@ -52,26 +52,21 @@ class IndexTopKShareState:
         return self._topk_indices
 
     def update(self, topk_indices: Optional[torch.Tensor]) -> None:
-        if topk_indices is not None and self.should_publish:
-            if is_cp_active(self._forward_batch):
-                topk_indices = cp_gather_after_forward(
-                    topk_indices, self._forward_batch
-                )
-            elif getattr(self._forward_batch, "npu_indexer_topk_is_local", False):
-                shard = getattr(self._forward_batch, "npu_indexer_query_shard", None)
-                if shard is not None:
-                    topk_indices = shard.gather(topk_indices, shard.total)
-
         self._topk_indices = topk_indices
 
     def publish(self) -> None:
         if self._topk_indices is None or not self.should_publish:
             return
+        topk_indices = self._topk_indices
         if self.enabled:
-            self._forward_batch.spec_info.dsa_topk_indices = self._topk_indices
+            self._forward_batch.spec_info.dsa_topk_indices = (
+                cp_gather_after_forward(topk_indices, self._forward_batch)
+                if is_cp_active(self._forward_batch)
+                else _gather_npu_local_topk(self._forward_batch, topk_indices)
+            )
         seed_buf = self._seed_buf
         if seed_buf is not None:
-            write_mtp_seed(self._forward_batch, seed_buf, self._topk_indices)
+            write_mtp_seed(self._forward_batch, seed_buf, topk_indices)
 
     @classmethod
     @contextmanager
@@ -96,6 +91,16 @@ class IndexTopKShareState:
             forward_batch.reuse_dsa_topk_indices = False
 
 
+def _gather_npu_local_topk(
+    forward_batch: ForwardBatch, topk_indices: torch.Tensor
+) -> torch.Tensor:
+    if getattr(forward_batch, "npu_indexer_topk_is_local", False):
+        shard = getattr(forward_batch, "npu_indexer_query_shard", None)
+        if shard is not None:
+            return shard.gather(topk_indices, shard.total)
+    return topk_indices
+
+
 def write_mtp_seed(
     forward_batch: ForwardBatch, seed_buf: torch.Tensor, topk_indices: torch.Tensor
 ) -> None:
@@ -106,9 +111,18 @@ def write_mtp_seed(
     offsets) into what the next draft decode consumes.
     """
     select = forward_batch.spec_info.dsa_seed_topk_select
-    src = topk_indices[: seed_buf.shape[0]] if select is None else topk_indices[select]
     backend = get_attn_backend().resolve(forward_batch.forward_mode)
     prepare_seed = getattr(backend, "prepare_mtp_seed_indices", None)
-    if prepare_seed is not None:
+    cp_active = is_cp_active(forward_batch)
+    if cp_active:
+        # Interleave CP RAGGED offsets index this rank's local flattened page
+        # table, so translate to physical slots before gathering across ranks.
+        if prepare_seed is not None:
+            topk_indices = prepare_seed(topk_indices, forward_batch.forward_mode)
+        topk_indices = cp_gather_after_forward(topk_indices, forward_batch)
+    else:
+        topk_indices = _gather_npu_local_topk(forward_batch, topk_indices)
+    src = topk_indices[: seed_buf.shape[0]] if select is None else topk_indices[select]
+    if not cp_active and prepare_seed is not None:
         src = prepare_seed(src, forward_batch.forward_mode)
     seed_buf[: src.shape[0]].copy_(src)

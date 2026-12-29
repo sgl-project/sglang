@@ -15,6 +15,9 @@ from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.runtime_context import get_parallel
 
 TRTLLM_MAX_BATCH_ROWS = 65535
+# trtllm-gen and Prims-TS sparse MLA launch with the row count in a grid dimension
+# (at most 65535): one launch of 65536 rows fails, trtllm-gen without raising.
+SPARSE_MLA_MAX_ROWS_PER_LAUNCH = 32768
 # FlashInfer carves heads * rows * 256 float2 softmax slots out of the workspace per call;
 # the rest is kernel scratch.
 _SOFTMAX_BYTES_PER_ROW_HEAD = 256 * 8

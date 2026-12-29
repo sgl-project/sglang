@@ -33,6 +33,7 @@ from sglang.srt.multimodal.media_io import (
     load_audio,
     load_image,
     load_video,
+    smart_to_rgb,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.glm4v import (
@@ -343,12 +344,11 @@ class EncoderPreprocessor:
                             self.encoder_media_processor_config.apply_exif_orientation
                         ),
                     )
-                if (
-                    discard_alpha_channel
-                    and not isinstance(img, torch.Tensor)
-                    and img.mode != "RGB"
-                ):
-                    img = img.convert("RGB")
+                if discard_alpha_channel and not isinstance(img, torch.Tensor):
+                    if self.encoder_media_processor_config.smart_rgb_conversion:
+                        img = smart_to_rgb(img)
+                    elif img.mode != "RGB":
+                        img = img.convert("RGB")
                 if (
                     media_metadata
                     and self.encoder_media_processor_config.preserve_media_metadata

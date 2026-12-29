@@ -35,6 +35,15 @@ def filter_window_cpu_copy(window_pool, *, swa_kv_cpu, row_mask: torch.Tensor):
             filtered.append([])
             continue
 
+        # MLA pools store a single latent KV tensor per chunk rather than a
+        # [k, v, ...] list; filter and rechunk the tensor directly.
+        if isinstance(layer_chunks[0], torch.Tensor):
+            tensor = torch.cat(layer_chunks, dim=0)[row_mask]
+            filtered.append(
+                [tensor[i : i + chunk_size] for i in range(0, len(tensor), chunk_size)]
+            )
+            continue
+
         # A chunk is whatever the sub-pool produced: k/v, plus the block
         # scales for a quantized pool. Filter every tensor it carries.
         num_tensors = len(layer_chunks[0])
@@ -154,12 +163,28 @@ class SWAKVPool(BaseSWAKVPool):
         self.kv_scale_ue8m0 = False
         self.kv_cache_dim = None
         self.index_head_dim = None
+        self.index_page_size = None
         if isinstance(self.full_kv_pool, MLATokenToKVPool):
             self.dsa_kv_cache_store_fp8 = self.full_kv_pool.dsa_kv_cache_store_fp8
             self.kv_scale_ue8m0 = self.full_kv_pool.kv_scale_ue8m0
             self.kv_cache_dim = self.full_kv_pool.kv_cache_dim
+        # A full sub-pool that casts bf16 MLA rows to fp8 on write extends it to the
+        # window sub-pool of the same layout, so the backend may hand every layer's K
+        # over in bf16 (kv_cache_configurator.kv_fp8_cast_on_write).
+        self.fp8_cast_on_write = False
+        if getattr(self.full_kv_pool, "fp8_cast_on_write", False):
+            swa = self.swa_kv_pool
+            if (
+                isinstance(swa, MLATokenToKVPool)
+                and swa.dtype == self.full_kv_pool.dtype
+                and not getattr(swa, "dsa_kv_cache_store_fp8", False)
+            ):
+                swa.fp8_cast_on_write = True
+                self.fp8_cast_on_write = True
         if isinstance(self.full_kv_pool, DSATokenToKVPool):
+            # The DSA indexer reads this geometry off whichever pool it is handed.
             self.index_head_dim = self.full_kv_pool.index_head_dim
+            self.index_page_size = self.full_kv_pool.index_page_size
         # {layer_id: (index, is_swa_layer)}
         self.layers_mapping: Dict[int, Tuple[int, bool]] = {}
         for full_attn_layer_id, global_layer_id in enumerate(full_attention_layer_ids):
@@ -374,11 +399,13 @@ class SWAKVPool(BaseSWAKVPool):
         )
 
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
+        self._wait_for_layer(layer_id)
         layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]
         assert not is_swa_layer
         return self.full_kv_pool.get_index_k_with_scale_buffer(layer_id_pool)
 
     def get_index_k_scale_buffer(self, layer_id: int, *args, **kwargs):
+        self._wait_for_layer(layer_id)
         layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]
         assert not is_swa_layer
         return self.full_kv_pool.get_index_k_scale_buffer(
