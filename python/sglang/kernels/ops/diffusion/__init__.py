@@ -51,10 +51,7 @@ _EXPORTS: dict[str, str] = {
     "try_gelu_erf_lookup": "activation.gelu_erf_lookup_triton",
     "load_extension_with_recovery": "sglang.srt.utils.cpp_extension_loader",
     # Normalization: RMSNorm / LayerNorm / GroupNorm and their fused epilogues
-    "can_defer_flux2_gated_residual": "norm.flux2_gated_resnorm_jit",
-    "can_defer_qwen21_gated_residual": "norm.flux2_gated_resnorm_jit",
-    "can_use_flux2_gated_resnorm": "norm.flux2_gated_resnorm_jit",
-    "can_use_qwen21_gated_resnorm": "norm.flux2_gated_resnorm_jit",
+    "anima_gated_resnorm": "norm.flux2_gated_resnorm_jit",
     "flux2_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
     "qwen21_gated_resnorm_output_only_raw": "norm.flux2_gated_resnorm_jit",
     "qwen21_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
@@ -699,10 +696,16 @@ for _symbol in (
     "bias_residual_add",
 ):
     _register(_symbol, KernelBackend.JIT)
-_register("qwen21_gated_resnorm_raw", KernelBackend.JIT, op="qwen21_gated_resnorm")
+_register(
+    "qwen21_gated_resnorm_raw",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    op="qwen21_gated_resnorm",
+)
 _register(
     "qwen21_gated_resnorm_output_only_raw",
     KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
     op="qwen21_gated_resnorm_output_only",
 )
 _register(

@@ -1,4 +1,4 @@
-"""Blackwell coverage for the FLUX.2 gated residual normalization fast path."""
+"""Coverage for the FLUX.2 / Anima / Qwen-Image-2.1 gated residual normalization JIT kernels."""
 
 import unittest
 from unittest.mock import patch
@@ -6,10 +6,10 @@ from unittest.mock import patch
 import torch
 import torch.nn as nn
 
-import sglang.multimodal_gen.runtime.models.dits.flux_2 as flux2
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion import (
-    can_defer_qwen21_gated_residual,
-    can_use_qwen21_gated_resnorm,
+    anima_gated_resnorm,
+    flux2_gated_resnorm_raw,
     qwen21_gated_resnorm_output_only_raw,
     qwen21_gated_resnorm_raw,
     residual_gate_add,
@@ -20,13 +20,19 @@ from sglang.test.test_utils import CustomTestCase
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 
+def _is_sm80_plus() -> bool:
+    return torch.cuda.is_available() and current_arch().is_sm_at_least(8)
+
+
 def _is_blackwell() -> bool:
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
+    return torch.cuda.is_available() and current_arch().is_sm_at_least(10)
 
 
 @unittest.skipUnless(_is_blackwell(), "FLUX.2 gated residual fusion requires SM100+")
 class TestFlux2GatedResnorm(CustomTestCase):
     def test_gated_residual_norm_modulate_is_bit_exact(self):
+        import sglang.multimodal_gen.runtime.models.dits.flux_2 as flux2
+
         torch.manual_seed(0)
         hidden = 6144
         shape = (1, 64, hidden)
@@ -49,6 +55,8 @@ class TestFlux2GatedResnorm(CustomTestCase):
         self.assertTrue(torch.equal(actual, expected))
 
     def test_gated_residual_defer_rejects_unsupported_inputs(self):
+        import sglang.multimodal_gen.runtime.models.dits.flux_2 as flux2
+
         torch.manual_seed(0)
         for batch, dtype in ((1, torch.float16), (2, torch.bfloat16)):
             residual = torch.randn(batch, 17, 6144, device="cuda", dtype=dtype)
@@ -70,8 +78,29 @@ class TestFlux2GatedResnorm(CustomTestCase):
         self.assertTrue(torch.equal(actual, residual_gate_add(residual, update, gate)))
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-class TestQwen21ScaleOnlyGatedResnorm(CustomTestCase):
+@unittest.skipUnless(_is_sm80_plus(), "requires CUDA SM80+")
+class TestGatedResnormKernels(CustomTestCase):
+    def test_shift_scale_kernels_are_bit_exact(self):
+        torch.manual_seed(0)
+        for hidden, fn in (
+            (2048, anima_gated_resnorm),
+            (6144, flux2_gated_resnorm_raw),
+        ):
+            residual = torch.randn(1, 64, hidden, device="cuda", dtype=torch.bfloat16)
+            update = torch.randn_like(residual)
+            params = torch.randn(1, 1, 3 * hidden, device="cuda", dtype=torch.bfloat16)
+            gate, scale, shift = params.chunk(3, dim=-1)
+            norm = nn.LayerNorm(
+                hidden, elementwise_affine=False, eps=1e-6, device="cuda"
+            )
+
+            expected_residual = residual_gate_add(residual, update, gate)
+            expected = norm(expected_residual) * (1 + scale) + shift
+            actual, actual_residual = fn(residual, update, gate, scale, shift, norm.eps)
+
+            self.assertTrue(torch.equal(actual_residual, expected_residual))
+            self.assertTrue(torch.equal(actual, expected))
+
     def test_scale_only_gated_resnorm_is_bit_exact(self):
         torch.manual_seed(0)
         hidden = 4096
@@ -86,9 +115,6 @@ class TestQwen21ScaleOnlyGatedResnorm(CustomTestCase):
             scale, gate, _, _ = mod.chunk(4, dim=-1)
             gate = gate.tanh()
 
-            self.assertTrue(can_defer_qwen21_gated_residual(residual, update, gate))
-            self.assertTrue(can_use_qwen21_gated_resnorm(residual, update, gate, scale))
-
             expected_residual = residual_gate_add(residual, update, gate)
             expected = norm(expected_residual) * (1 + scale)
 
@@ -102,36 +128,6 @@ class TestQwen21ScaleOnlyGatedResnorm(CustomTestCase):
             self.assertTrue(torch.equal(actual_residual, expected_residual))
             self.assertTrue(torch.equal(actual, expected))
             self.assertTrue(torch.equal(actual_out_only, expected))
-
-    def test_scale_only_gated_resnorm_rejects_unsupported_inputs(self):
-        residual = torch.randn(1, 16, 4096, device="cuda", dtype=torch.bfloat16)
-        update = torch.randn_like(residual)
-        gate = torch.randn(1, 1, 4096, device="cuda", dtype=torch.bfloat16)
-        scale = torch.randn(1, 1, 4096, device="cuda", dtype=torch.bfloat16)
-
-        self.assertFalse(
-            can_use_qwen21_gated_resnorm(
-                residual.half(), update.half(), gate.half(), scale.half()
-            )
-        )
-        self.assertFalse(
-            can_use_qwen21_gated_resnorm(
-                residual[:, :, :2048].contiguous(),
-                update[:, :, :2048].contiguous(),
-                gate[:, :, :2048].contiguous(),
-                scale[:, :, :2048].contiguous(),
-            )
-        )
-        self.assertFalse(
-            can_use_qwen21_gated_resnorm(
-                residual.transpose(1, 2), update.transpose(1, 2), gate, scale
-            )
-        )
-        with patch("torch.compiler.is_compiling", return_value=True):
-            self.assertFalse(can_defer_qwen21_gated_residual(residual, update, gate))
-            self.assertFalse(
-                can_use_qwen21_gated_resnorm(residual, update, gate, scale)
-            )
 
 
 if __name__ == "__main__":

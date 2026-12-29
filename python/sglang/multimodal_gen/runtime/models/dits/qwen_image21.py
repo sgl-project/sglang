@@ -6,12 +6,11 @@ import math
 import torch
 from torch import nn
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
-    can_defer_qwen21_gated_residual,
     can_use_fused_layernorm_modulate,
     can_use_qknorm_complex_rope_cuda,
-    can_use_qwen21_gated_resnorm,
     can_use_xpu_layernorm_modulate,
     fused_complex_rope,
     fused_layernorm_modulate,
@@ -394,23 +393,32 @@ def apply_modulation(x, norm, scale):
     return norm(x) * (1 + scale)
 
 
+def _can_use_qwen21_gated_resnorm(residual: torch.Tensor) -> bool:
+    return (
+        _is_cuda
+        and not torch.compiler.is_compiling()
+        and residual.is_cuda
+        and residual.dtype == torch.bfloat16
+        and residual.ndim == 3
+        and residual.shape[-1] == 4096
+        and 0 < residual.shape[0] <= 65535
+        and current_arch().is_sm_at_least(8)
+    )
+
+
 def apply_gated_resnorm(residual, update, gate, norm, scale):
     if (
-        _is_cuda
-        and is_plain_layer_norm(norm, residual.shape[-1])
-        and can_use_qwen21_gated_resnorm(residual, update, gate, scale)
+        _can_use_qwen21_gated_resnorm(residual)
+        and is_plain_layer_norm(norm, 4096)
         and _GATED_RESNORM_FUSION.can_attempt_once()
     ):
-
-        def _reference():
-            updated = residual_gate_add(residual, update, gate)
-            return apply_modulation(updated, norm, scale), updated
-
-        return _GATED_RESNORM_FUSION.run(
-            lambda: qwen21_gated_resnorm_raw(residual, update, gate, scale, norm.eps),
-            _reference,
-            equal=tensors_equal,
-            logger=logger,
+        out = qwen21_gated_resnorm_raw(residual, update, gate, scale, norm.eps)
+        if _GATED_RESNORM_FUSION.verified:
+            return out
+        updated = residual_gate_add(residual, update, gate)
+        ref = (apply_modulation(updated, norm, scale), updated)
+        return _GATED_RESNORM_FUSION.accept_or_fallback(
+            out, ref, equal=tensors_equal, logger=logger
         )
     updated = residual_gate_add(residual, update, gate)
     return apply_modulation(updated, norm, scale), updated
@@ -418,20 +426,17 @@ def apply_gated_resnorm(residual, update, gate, norm, scale):
 
 def apply_gated_resnorm_output_only(residual, update, gate, norm, scale):
     if (
-        _is_cuda
-        and is_plain_layer_norm(norm, residual.shape[-1])
-        and can_use_qwen21_gated_resnorm(residual, update, gate, scale)
+        _can_use_qwen21_gated_resnorm(residual)
+        and is_plain_layer_norm(norm, 4096)
         and _GATED_RESNORM_OUTPUT_FUSION.can_attempt_once()
     ):
-        return _GATED_RESNORM_OUTPUT_FUSION.run(
-            lambda: qwen21_gated_resnorm_output_only_raw(
-                residual, update, gate, scale, norm.eps
-            ),
-            lambda: apply_modulation(
-                residual_gate_add(residual, update, gate), norm, scale
-            ),
-            logger=logger,
+        out = qwen21_gated_resnorm_output_only_raw(
+            residual, update, gate, scale, norm.eps
         )
+        if _GATED_RESNORM_OUTPUT_FUSION.verified:
+            return out
+        ref = apply_modulation(residual_gate_add(residual, update, gate), norm, scale)
+        return _GATED_RESNORM_OUTPUT_FUSION.accept_or_fallback(out, ref, logger=logger)
     return apply_modulation(residual_gate_add(residual, update, gate), norm, scale)
 
 
@@ -1213,7 +1218,7 @@ class QwenImage21TransformerBlock(nn.Module):
             )
             if (
                 defer_output_residual
-                and can_defer_qwen21_gated_residual(hidden_states, mlp_out, gate2)
+                and _can_use_qwen21_gated_resnorm(hidden_states)
                 and _GATED_RESNORM_FUSION.can_attempt_once()
             ):
                 hidden_states = (hidden_states, mlp_out, gate2)
@@ -1345,6 +1350,9 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
                 "Qwen-Image 2.1 requires patch_size=1, causal_condition=True and causal_block=True"
             )
         self.hidden_size = ac.hidden_size
+        self._can_gated_resnorm = (
+            ac.hidden_size == 4096 and _is_cuda and current_arch().is_sm_at_least(8)
+        )
         self.num_attention_heads = ac.num_attention_heads
         self.num_channels_latents = ac.in_channels
         self.img_in = nn.Linear(ac.in_channels, ac.hidden_size, bias=False)
@@ -1470,7 +1478,7 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
         # Same extras for every block so Cache-DiT's UnifiedBlocks wrap is valid.
         # Each block slices prefix_caches by _layer_id. Visit once per layer for
         # layerwise offload.
-        defer_boundary = self._can_defer_block_boundary(
+        defer_boundary = self._can_gated_resnorm and self._can_defer_block_boundary(
             self.transformer_blocks, self.norm_out
         )
         for block in self.transformer_blocks:

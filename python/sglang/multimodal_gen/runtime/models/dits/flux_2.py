@@ -21,12 +21,11 @@ from diffusers.models.attention import AttentionModuleMixin
 from diffusers.models.embeddings import TimestepEmbedding, Timesteps
 from diffusers.models.normalization import AdaLayerNormContinuous
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion import (
     FLUX2_NVFP4_SWIGLU_QUANT,
     BitExactFusionGate,
-    can_defer_flux2_gated_residual,
     can_defer_xpu_gated_residual,
-    can_use_flux2_gated_resnorm,
     can_use_flux2_strided_qknorm_rope,
     can_use_fused_layernorm_modulate,
     can_use_xpu_layernorm_modulate,
@@ -239,10 +238,22 @@ def _materialize_gated_residual(pending: PendingGatedResidual) -> torch.Tensor:
     return residual_gate_add(residual, update, gate)
 
 
+def _can_use_flux2_cuda_gated_resnorm(residual: torch.Tensor) -> bool:
+    return (
+        not torch.compiler.is_compiling()
+        and residual.is_cuda
+        and residual.dtype == torch.bfloat16
+        and residual.ndim == 3
+        and residual.shape[0] == 1
+        and residual.shape[-1] == 6144
+        and current_arch().is_sm_at_least(10)
+    )
+
+
 def _defer_gated_residual(
     residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor
 ) -> torch.Tensor | PendingGatedResidual:
-    if can_defer_flux2_gated_residual(residual, update, gate) or _can_defer_xpu(
+    if _can_use_flux2_cuda_gated_resnorm(residual) or _can_defer_xpu(
         residual, update, gate
     ):
         return residual, update, gate
@@ -294,9 +305,7 @@ def _flux2_gated_resnorm(
     scale: torch.Tensor,
     shift: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if is_plain_layer_norm(norm, residual.shape[-1]) and can_use_flux2_gated_resnorm(
-        residual, update, gate, scale, shift
-    ):
+    if _can_use_flux2_cuda_gated_resnorm(residual) and is_plain_layer_norm(norm, 6144):
         return flux2_gated_resnorm_raw(residual, update, gate, scale, shift, norm.eps)
     if residual.is_xpu and is_plain_layer_norm(norm, residual.shape[-1]):
         fused = _xpu_gated_resnorm(norm, residual, update, gate, scale, shift)
