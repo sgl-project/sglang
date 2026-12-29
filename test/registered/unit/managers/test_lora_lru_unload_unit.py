@@ -26,7 +26,7 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.lora.lora_registry import LoRARegistry
+from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
 from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterReqInput,
@@ -228,6 +228,60 @@ class TestSchedulerLoRAUnload(CustomTestCase):
             events,
             [("wait_stream", scheduler.forward_stream), ("unload", request)],
         )
+
+
+class TestLoRARegistryAcquireRace(CustomTestCase):
+    def test_acquire_and_unload_no_toctou_race(self):
+        async def scenario(as_list: bool):
+            ref = LoRARef(lora_id="id-1", lora_name="adapter-a", lora_path="/a")
+            registry = LoRARegistry([ref])
+            unregistered = asyncio.Event()
+            unloaded = asyncio.Event()
+
+            async def do_acquire():
+                target = ["adapter-a"] if as_list else "adapter-a"
+                lora_id = await registry.acquire(target)
+                await asyncio.sleep(0)
+                self.assertFalse(unloaded.is_set())
+                await registry.release(lora_id)
+                return lora_id
+
+            async def do_unload():
+                removed_id = await registry.unregister("adapter-a")
+                unregistered.set()
+                await registry.wait_for_unload(removed_id)
+                unloaded.set()
+                return removed_id
+
+            # Hold the counter condition so acquire() pauses at increment();
+            # unregister() must remain blocked until acquire() increments and releases writer_lock.
+            async with registry._counters["id-1"]._condition:
+                acquire_task = asyncio.create_task(do_acquire())
+                await asyncio.sleep(0)
+                unload_task = asyncio.create_task(do_unload())
+                await asyncio.sleep(0)
+                self.assertFalse(unregistered.is_set())
+
+            acquired, removed = await asyncio.wait_for(
+                asyncio.gather(acquire_task, unload_task),
+                timeout=STEP_TIMEOUT_S,
+            )
+            self.assertEqual(removed, "id-1")
+            self.assertEqual(acquired, ["id-1"] if as_list else "id-1")
+            self.assertNotIn("id-1", registry._counters)
+
+        for as_list in (False, True):
+            with self.subTest(as_list=as_list):
+                asyncio.run(scenario(as_list))
+
+    def test_wait_for_unload_asserts_unregistered_by_lora_id(self):
+        async def scenario():
+            ref = LoRARef(lora_id="id-1", lora_name="adapter-a", lora_path="/a")
+            registry = LoRARegistry([ref])
+            with self.assertRaises(AssertionError):
+                await registry.wait_for_unload("id-1")
+
+        asyncio.run(scenario())
 
 
 if __name__ == "__main__":

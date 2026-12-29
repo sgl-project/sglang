@@ -164,9 +164,7 @@ class LoRARegistry:
             "Please file an issue if you see this error."
         )
 
-        # A read-write lock to ensure adapters loading / unloading operations are exclusive.
-        # Please note that the counter increment/decrement operations are not synchronized through this
-        # lock, as they are designed to be non-blocking and can be performed concurrently.
+        # A read-write lock to serialize adapter loading / unloading with lookups and counter updates.
         self._registry_lock = RWLock()
         # An ordered dictionary to hold LoRARef objects, mapping from LoRA name to LoRARef.
         # The LoRARefs are stored in LRU order, such that LoRA adapters that have been
@@ -230,21 +228,20 @@ class LoRARegistry:
         if isinstance(lora_name, str):
             async with self._registry_lock.writer_lock:
                 lora_id = _lookup(lora_name)
-
-            await self._counters[lora_id].increment(notify_all=False)
+                await self._counters[lora_id].increment(notify_all=False)
             return lora_id
         elif isinstance(lora_name, list):
             async with self._registry_lock.writer_lock:
                 lora_ids = [_lookup(name) for name in lora_name]
-
-            # Increment the counters only after all IDs are looked up.
-            await asyncio.gather(
-                *[
-                    self._counters[id].increment(notify_all=False)
-                    for id in lora_ids
-                    if id is not None
-                ]
-            )
+                # Increment the counters while still holding the lock so a concurrent
+                # unregister() + wait_for_unload() cannot observe count == 0 and delete them.
+                await asyncio.gather(
+                    *[
+                        self._counters[id].increment(notify_all=False)
+                        for id in lora_ids
+                        if id is not None
+                    ]
+                )
             return lora_ids
         else:
             raise TypeError("lora_name must be either a string or a list of strings.")
@@ -276,7 +273,7 @@ class LoRARegistry:
         This method itself is not synchronized, which is safe because it should only be called during LoRA unloading,
         which itself is guaranteed to be sequential.
         """
-        assert lora_id not in self._registry, (
+        assert all(ref.lora_id != lora_id for ref in self._registry.values()), (
             "wait_for_unload should only be called after the LoRA adapter has been unregistered. "
         )
         counter = self._counters.get(lora_id)
