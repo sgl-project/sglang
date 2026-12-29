@@ -95,6 +95,28 @@ def replicate_experts(
     phy2log = torch.arange(num_phy, dtype=torch.int64, device=device).repeat(n, 1)
     rank = torch.zeros(n, num_phy, dtype=torch.int64, device=device)
     logcnt = torch.ones(n, num_log, dtype=torch.int64, device=device)
+    if num_redundant == 0:
+        return phy2log, rank, logcnt
+
+    if device.type == "cpu" and weight.dtype == torch.float32:
+        # Only the winner's load changes. Recompute it from the original
+        # weight in FP32 so ties still go to the first maximum.
+        loads = weight.detach().numpy()
+        scores = loads.copy()
+        layers = np.arange(n)
+        counts = logcnt.numpy()
+        physical = phy2log.numpy()
+        ranks = rank.numpy()
+        for i in range(num_log, num_phy):
+            winner = scores.argmax(axis=1)
+            physical[:, i] = winner
+            replicas = counts[layers, winner]
+            ranks[:, i] = replicas
+            replicas += 1
+            counts[layers, winner] = replicas
+            scores[layers, winner] = loads[layers, winner] / replicas.astype(np.float32)
+        return phy2log, rank, logcnt
+
     arangen = torch.arange(n, dtype=torch.int64, device=device)
     for i in range(num_log, num_phy):
         redundant_indices = (weight / logcnt).max(dim=-1).indices
