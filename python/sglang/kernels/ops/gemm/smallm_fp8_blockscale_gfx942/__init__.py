@@ -38,6 +38,8 @@ SHAPES = {
     (6144, 768): (32, 2, 6),  # shared expert down_proj
     (6144, 3072): (16, 2, 12),  # dense MLP and DSpark draft down_proj
     (2304, 6144): (32, 1, 16),  # DSpark draft qkv_proj
+    # Mistral-Large-4, one TP4 rank; its o_proj and shared expert are rows above
+    (2048, 6144): (24, 1, 16),  # q_proj; from M = 32 AITER's tuned CK row is as fast
 }
 _mod = None
 _fns = {}
