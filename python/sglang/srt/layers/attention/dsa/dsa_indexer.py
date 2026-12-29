@@ -696,10 +696,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             not self.use_dsa_indexer_fusion
             # MRoPE reaches the fused qk kernel as per-token cos/sin rows
             # (_gfx950_fused_decode), exact for any T / H / W positions.
-            and (
-                not uses_mrope
-                or hasattr(self.rotary_emb, "cos_sin_rows_and_indices")
-            )
+            and (not uses_mrope or hasattr(self.rotary_emb, "cos_sin_rows_and_indices"))
             and gfx950_shape_ok
             and gfx950_weights_ok
             and gfx950_fused_indexer_runtime_ok()

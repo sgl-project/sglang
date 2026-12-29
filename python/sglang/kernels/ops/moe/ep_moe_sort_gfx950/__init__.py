@@ -77,10 +77,14 @@ def _kernel():
     ):
         return None
     try:
-        return HipKernel(build_gfx950_module(_SRC, "sglang_ep_moe_sort_"), "ep_moe_sort")
+        return HipKernel(
+            build_gfx950_module(_SRC, "sglang_ep_moe_sort_"), "ep_moe_sort"
+        )
     except (OSError, subprocess.CalledProcessError, RuntimeError) as exc:
         detail = getattr(exc, "stderr", None) or str(exc)
-        logger.warning("EP sort build failed, keeping AITER sort: %s", detail.strip()[-400:])
+        logger.warning(
+            "EP sort build failed, keeping AITER sort: %s", detail.strip()[-400:]
+        )
         return None
 
 

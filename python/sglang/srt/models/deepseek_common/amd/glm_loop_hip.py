@@ -2,7 +2,9 @@
 
 import torch
 
-from sglang.kernels.ops.elementwise.glm_loop_region_entry_triton import glm_loop_region_entry
+from sglang.kernels.ops.elementwise.glm_loop_region_entry_triton import (
+    glm_loop_region_entry,
+)
 
 
 def try_enter_region(layer, hidden_states: torch.Tensor):

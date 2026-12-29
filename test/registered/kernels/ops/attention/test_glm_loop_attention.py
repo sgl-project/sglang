@@ -3,8 +3,8 @@
 import math
 import sys
 import unittest
-from unittest import mock
 from types import SimpleNamespace as NS
+from unittest import mock
 
 import pytest
 import torch
@@ -36,7 +36,7 @@ from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils.device import is_hip
-from sglang.test.ci.ci_register import register_cuda_ci, register_amd_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
@@ -61,7 +61,9 @@ def _prims_ts_available() -> bool:
 
 _HAS_PRIMS_TS = _prims_ts_available()
 _requires_sm100 = unittest.skipUnless(
-    not is_hip() and torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3)),
+    not is_hip()
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_capability() in ((10, 0), (10, 3)),
     "Requires SM100/SM103 GPU",
 )
 

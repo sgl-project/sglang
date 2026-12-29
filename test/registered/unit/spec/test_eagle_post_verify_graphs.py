@@ -480,7 +480,9 @@ class TestPostVerifyGraphs(CustomTestCase):
         group = SimpleNamespace(
             world_size=2, broadcast=lambda tensor, src: tensor.fill_(42 + src)
         )
-        with patch("sglang.srt.layers.dp_attention.get_dp_tp_group", return_value=group):
+        with patch(
+            "sglang.srt.layers.dp_attention.get_dp_tp_group", return_value=group
+        ):
             for packed in (False, True):
                 outputs = eagle_utils._verify_outputs(
                     rows=14, bs=2, depth=7, device="cpu", packed=packed
