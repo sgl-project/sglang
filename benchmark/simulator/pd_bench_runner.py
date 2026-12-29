@@ -240,6 +240,21 @@ def _rebase_stats_to_origin(stats: Sequence[RequestStats]) -> list[RequestStats]
     ]
 
 
+def _flush_runners_cache(runners: Sequence, timeout_s: float = 30.0) -> None:
+    for runner in runners:
+        engine = getattr(runner, "engine", None)
+        tokenizer_manager = getattr(engine, "tokenizer_manager", None)
+        loop = getattr(engine, "loop", None)
+        if tokenizer_manager is not None and loop is not None:
+            res = loop.run_until_complete(
+                tokenizer_manager.flush_cache(timeout_s=timeout_s)
+            )
+            if not getattr(res, "success", True):
+                raise RuntimeError(f"Failed to flush simulator instance cache: {res!r}")
+        else:
+            runner.flush_cache()
+
+
 def _clear_runners_hicache_storage(runners: Sequence) -> None:
     targets = [
         r
@@ -793,8 +808,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         return list(self.prefill_stats.values())
 
     def flush_cache(self):
-        for runner in self.prefill_runners + self.decode_runners:
-            runner.flush_cache()
+        _flush_runners_cache((*self.prefill_runners, *self.decode_runners))
 
     def clear_hicache_storage(self):
         _clear_runners_hicache_storage((*self.prefill_runners, *self.decode_runners))

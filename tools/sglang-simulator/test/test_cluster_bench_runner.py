@@ -76,6 +76,7 @@ def test_cluster_bench_runner_rejects_non_offline_mode(
     from benchmark.simulator.cluster_bench_runner import ClusterBenchmarkRunner
     from benchmark.simulator.pd_bench_runner import (
         _clear_runners_hicache_storage,
+        _flush_runners_cache,
         _offline_l3_clock_barrier,
         _restore_hicache_l3_keys,
         _snapshot_hicache_l3_keys,
@@ -161,6 +162,33 @@ def test_cluster_bench_runner_rejects_non_offline_mode(
         )
         _clear_runners_hicache_storage([fake_runners[0], decode_no_hicache])
         assert cleared_replicas == [0]
+
+        # Multi-stage PP flush waits with a non-zero timeout and fails loudly on timeout.
+        seen_timeouts = []
+        ok_runner = SimpleNamespace(
+            engine=SimpleNamespace(
+                loop=SimpleNamespace(run_until_complete=lambda coro: coro),
+                tokenizer_manager=SimpleNamespace(
+                    flush_cache=lambda timeout_s=None: (
+                        seen_timeouts.append(timeout_s) or SimpleNamespace(success=True)
+                    )
+                ),
+            )
+        )
+        _flush_runners_cache([ok_runner])
+        assert seen_timeouts == [30.0]
+        bad_runner = SimpleNamespace(
+            engine=SimpleNamespace(
+                loop=SimpleNamespace(run_until_complete=lambda coro: coro),
+                tokenizer_manager=SimpleNamespace(
+                    flush_cache=lambda timeout_s=None: SimpleNamespace(
+                        success=False, message="busy"
+                    )
+                ),
+            )
+        )
+        with pytest.raises(RuntimeError, match="Failed to flush"):
+            _flush_runners_cache([bad_runner])
 
         # Multi-stage PP (pp_size=2) registers per-stage frontier rows when >= 2
         # L3 instances run concurrently, and stays inactive for a single instance.
