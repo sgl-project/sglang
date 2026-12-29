@@ -57,6 +57,7 @@ class _FakeReq(FakeReq):
             holds_kv=True, holds_mamba=False, retraction_backup=None
         )
         self.to_finish = None
+        self.finished_reason = None
         self._finished = False
         self.discard_output_reason = None
         self.pp_linker_verdict_pending = False
@@ -206,6 +207,69 @@ class TestPendingChunkedAbortRace(CustomTestCase):
                 self.assertEqual(
                     abort_req.finished_reason, req.finished_reason.to_json()
                 )
+
+    def test_retracted_chunked_req_in_waiting_queue_is_not_dropped(self):
+        """REGRESSION: a pending chunked abort whose request was retracted into
+        waiting_queue (holds_kv=False, still owned by waiting_queue) must still
+        be aborted instead of silently dropped."""
+        req = _FakeReq("retracted_chunk")
+        req.kv.holds_kv = False
+        sched = _make_scheduler(req, chunked_req=None, running_reqs=[])
+        move([req], sched.waiting_queue)
+        sched._pending_chunked_abort_reason = FINISH_ABORT(
+            message=_TIMEOUT_MESSAGE, status_code=503
+        )
+
+        with (
+            patch.object(sched.request_retirer, "_detach"),
+            patch.object(retirer_mod, "release_kv_cache"),
+        ):
+            sched.process_pending_chunked_abort()
+
+        self.assertNotIn(req, sched.waiting_queue)
+        self.assertIsNone(sched._pending_chunked_abort_req)
+        self.assertIsNotNone(req.finished_reason)
+        (abort_req, _), _ = sched.ipc_channels.send_to_tokenizer.send_output.call_args
+        self.assertEqual(abort_req.finished_reason["status_code"], 503)
+        self.assertEqual(abort_req.finished_reason["message"], _TIMEOUT_MESSAGE)
+
+    def test_retract_batches_drains_pending_chunked_abort(self):
+        """REGRESSION: pause_generation(mode='retract') after a deferred abort
+        of chunked_req must abort the request instead of retracting it back
+        into waiting_queue."""
+        req = _FakeReq("paused_aborted_chunk")
+        sched = _make_scheduler(None, chunked_req=req, running_reqs=[])
+        sched.dllm_config = None
+        sched.decode_offload_manager = None
+        sched.running_batch = SimpleNamespace(
+            reqs=[], filter_batch=Mock(), batch_is_full=False
+        )
+        sched._add_request_to_queue = lambda r: move([r], sched.waiting_queue)
+
+        def _fake_retract_all(reqs, request_retirer):
+            for r in reqs:
+                r.kv.holds_kv = False
+            return []
+
+        sched.abort_request(_timeout_abort(req.rid))
+        with (
+            patch.object(sched.request_retirer, "_detach"),
+            patch.object(retirer_mod, "release_kv_cache"),
+            patch(
+                "sglang.srt.managers.scheduler.retract_all",
+                side_effect=_fake_retract_all,
+            ),
+        ):
+            sched._retract_batches([(sched.running_batch, None)])
+
+        self.assertIsNone(sched.chunked_req)
+        self.assertNotIn(req, sched.waiting_queue)
+        self.assertIsNone(sched._pending_chunked_abort_req)
+        self.assertIsNotNone(req.finished_reason)
+        self.assertEqual(req.finished_reason.status_code, 503)
+        (abort_req, _), _ = sched.ipc_channels.send_to_tokenizer.send_output.call_args
+        self.assertEqual(abort_req.finished_reason["status_code"], 503)
+        self.assertEqual(abort_req.finished_reason["message"], _TIMEOUT_MESSAGE)
 
 
 class _SendBookkeeping(CommonKVManager):

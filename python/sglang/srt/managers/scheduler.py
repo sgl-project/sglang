@@ -633,7 +633,9 @@ class Scheduler(
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
-    # The reason the abort recorded in `_pending_chunked_abort_req` came with, if any.
+    # Deferred chunked-prefill abort target and reason; class-level defaults keep
+    # `__new__`-built test schedulers safe when `_retract_batches` drains them.
+    _pending_chunked_abort_req: Optional[Req] = None
     _pending_chunked_abort_reason: Optional[FINISH_ABORT] = None
     kv_checksum_computer: Optional[KvChecksumComputer] = None
     # Unlimited-OCR collaborators; None for every other model.
@@ -5387,8 +5389,10 @@ class Scheduler(
         self._pending_chunked_abort_reason = None
         if self.chunked_req is not req:
             # Already past chunked prefill; the running-batch abort path handles
-            # it. Drop the marker once the request is actually gone.
-            if req.finished() or not req.kv.holds_kv:
+            # it. Drop the marker once the request is actually gone — a retracted
+            # request releases KV (`holds_kv=False`) while still queued in a
+            # scheduler list (`owner_list is not None`) and must still be aborted.
+            if req.finished() or (not req.kv.holds_kv and req.owner_list is None):
                 self._pending_chunked_abort_req = None
                 return
             # The request moved to another scheduler queue after abort_request
@@ -8264,6 +8268,11 @@ class Scheduler(
         holds one `(running_batch, last_batch)` pair per PP micro-batch, none in
         flight. PD prefill keeps the chunked request and a prefill already handed
         to transfer."""
+        # Complete any deferred chunked-prefill abort before retracting; otherwise
+        # retracting `chunked_req` frees its KV and re-queues it into `waiting_queue`
+        # instead of retiring the aborted request.
+        self.process_pending_chunked_abort()
+
         retract_reqs = []
         for running_batch, last_batch in batches:
             retract_reqs += [r for r in running_batch.reqs if not r.finished()]
