@@ -885,34 +885,32 @@ class _HyperConnection(nn.Module):
             )
 
         n = self.streams
-        if streams.device.type == "npu" and len(streams) > 2048:
-            logits = self.bias.new_empty((len(streams), self.bias.numel()))
-            runs = (
-                [(0, len(streams), None)]
-                if self.proj.num_modality == 1 or ids is None or ids.numel() == 1
-                else modality_runs(ids)
-            )
-            for start, count, modality in runs:
-                for rows in range(start, start + count, 2048):
-                    part = slice(rows, min(rows + 2048, start + count))
-                    values = _rms(streams[part].flatten(1))
-                    if modality is None:
-                        logits[part] = self.proj(values, ids) + self.bias
-                    else:
-                        weight = self.proj.weight.view(
-                            self.proj.num_modality,
-                            self.proj.out_features,
-                            self.proj.in_features,
-                        )[modality]
-                        logits[part] = F.linear(values, weight) + self.bias
-                    del values
-        else:
-            logits = self.proj(_rms(streams.flatten(1)), ids) + self.bias
-        pre, post, residual = logits.split((n, n, n * n), dim=-1)
-        # The checkpoint already folds in the mHC scales. Start Sinkhorn with
-        # a row softmax, unlike the preview model's global-max normalization.
-        residual = residual.view(-1, n, n)
         npu_mhc = streams.device.type == "npu" and n == 4 and len(streams) > 0
+        ops = gates = None
+        if npu_mhc and request_allows("high"):
+            from sglang.multimodal_gen.runtime.models.dits import magi2_npu
+
+            ops = magi2_npu.mhc_ops(streams)
+            if ops is not None:
+                gates = magi2_npu.try_mhc_projection(
+                    ops, streams, self.proj.weight, self.bias
+                )
+        if gates is None:
+            logits = self._project_logits(streams, ids)
+            pre, post, residual = logits.split((n, n, n * n), dim=-1)
+            read = pre.sigmoid().bfloat16()
+            post_weight = (2 * post.sigmoid()).bfloat16()
+        else:
+            read, post_weight, residual = gates
+        pre_weight = read.float().unsqueeze(1)
+        if ops is not None:
+            mix = magi2_npu.mhc_sinkhorn(ops, residual)
+            logger.info_once("[magi2] CANN mHC Sinkhorn executed")
+        else:
+            mix = residual.view(-1, n, n).softmax(-1) + 1e-12
+            for _ in range(20):
+                mix = mix / (mix.sum(-2, keepdim=True) + 1e-12)
+                mix = mix / (mix.sum(-1, keepdim=True) + 1e-12)
         triton_mix = (
             npu_mhc
             and _npu_triton_available()
@@ -920,11 +918,6 @@ class _HyperConnection(nn.Module):
             and streams.shape[-1] == 6144
             and request_allows("high")
         )
-        mix = residual.softmax(-1) + 1e-12
-        for _ in range(20):
-            mix = mix / (mix.sum(-2, keepdim=True) + 1e-12)
-            mix = mix / (mix.sum(-1, keepdim=True) + 1e-12)
-        pre_weight = pre.sigmoid().bfloat16().float().unsqueeze(1)
         if triton_mix:
             from sglang.kernels.ops.diffusion.modulate.magi2_mhc_triton import (
                 _launch_pre_mix_1d,
@@ -987,7 +980,7 @@ class _HyperConnection(nn.Module):
             result = magi2_mhc_post_mix(
                 streams,
                 y,
-                (2 * post.sigmoid()).bfloat16(),
+                post_weight,
                 mix.bfloat16(),
                 add1=add1,
                 add2=add2,
@@ -999,6 +992,20 @@ class _HyperConnection(nn.Module):
             return result
         y = branch(x, ids, *args)
         del x
+        if (
+            ops is not None
+            and not reuse_streams
+            and callable(getattr(ops, "npu_mhc_post", None))
+            and y.shape == (len(streams), 6144)
+            and y.dtype == streams.dtype
+        ):
+            # CANN consumes source-major residual weights.
+            return ops.npu_mhc_post(
+                streams,
+                mix.bfloat16().float().transpose(1, 2).contiguous(),
+                y.contiguous(),
+                post_weight.float(),
+            )
         if streams.device.type == "npu":
             result = (
                 streams
@@ -1010,17 +1017,41 @@ class _HyperConnection(nn.Module):
             for rows in range(0, len(streams), 2048):
                 part = slice(rows, rows + 2048)
                 mixed = torch.bmm(mix[part].bfloat16().float(), streams[part].float())
-                post_weight = (
-                    (2 * post[part].sigmoid()).bfloat16().float().unsqueeze(-1)
+                mixed.add_(
+                    post_weight[part].float().unsqueeze(-1)
+                    * y[part].float().unsqueeze(1)
                 )
-                mixed.add_(post_weight * y[part].float().unsqueeze(1))
                 result[part].copy_(mixed)
                 del mixed
             return result
-        spread = (2 * post.sigmoid()).bfloat16().float().unsqueeze(
-            -1
-        ) * y.float().unsqueeze(1)
+        spread = post_weight.float().unsqueeze(-1) * y.float().unsqueeze(1)
         return (torch.bmm(mix.bfloat16().float(), streams.float()) + spread).bfloat16()
+
+    def _project_logits(self, streams, ids):
+        if streams.device.type == "npu" and len(streams) > 2048:
+            logits = self.bias.new_empty((len(streams), self.bias.numel()))
+            runs = (
+                [(0, len(streams), None)]
+                if self.proj.num_modality == 1 or ids is None or ids.numel() == 1
+                else modality_runs(ids)
+            )
+            for start, count, modality in runs:
+                for rows in range(start, start + count, 2048):
+                    part = slice(rows, min(rows + 2048, start + count))
+                    values = _rms(streams[part].flatten(1))
+                    if modality is None:
+                        logits[part] = self.proj(values, ids) + self.bias
+                    else:
+                        weight = self.proj.weight.view(
+                            self.proj.num_modality,
+                            self.proj.out_features,
+                            self.proj.in_features,
+                        )[modality]
+                        logits[part] = F.linear(values, weight) + self.bias
+                    del values
+        else:
+            logits = self.proj(_rms(streams.flatten(1)), ids) + self.bias
+        return logits
 
 
 def _merge_two_lse_with_sink(
@@ -2895,24 +2926,39 @@ class _Attention(nn.Module):
                         qkv.device,
                     )
                 )
-            projected = magi2_qkv_norm_rope_perm(
-                qkv,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                rope[0],
-                rope[1],
-                num_heads=self.num_heads,
-                num_kv_heads=self.num_kv_heads,
-                head_dim=self.dim,
-                modality_ids=ids if self.q_norm.num_modality > 1 else None,
-                inv_perm=inv_perm,
-                num_modality=self.q_norm.num_modality,
-                q_eps=self.q_norm.eps,
-                k_eps=self.k_norm.eps,
-                pack_ulysses_world_size=self.size if pack_qkv else 1,
-                pack_out=send_buf,
-                cuda_order=ordered,
-            )
+            projected = None
+            # The packed Ulysses kernel writes directly into the send buffer.
+            if (
+                npu_fuse
+                and not pack_qkv
+                and inv_perm is None
+                and self.num_heads == 64
+                and self.num_kv_heads == 8
+            ):
+                from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
+                    try_norm_rope,
+                )
+
+                projected = try_norm_rope(qkv, self.q_norm, self.k_norm, rope)
+            if projected is None:
+                projected = magi2_qkv_norm_rope_perm(
+                    qkv,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    rope[0],
+                    rope[1],
+                    num_heads=self.num_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    head_dim=self.dim,
+                    modality_ids=ids if self.q_norm.num_modality > 1 else None,
+                    inv_perm=inv_perm,
+                    num_modality=self.q_norm.num_modality,
+                    q_eps=self.q_norm.eps,
+                    k_eps=self.k_norm.eps,
+                    pack_ulysses_world_size=self.size if pack_qkv else 1,
+                    pack_out=send_buf,
+                    cuda_order=ordered,
+                )
             del qkv
             if pack_qkv:
                 if packed_mx:
@@ -3560,6 +3606,8 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.sol_attn_stats = Magi2SolRuntimeStats()
         for block in self.blocks:
             block.attention._sol_stats = self.sol_attn_stats
+            if isinstance(block.mlp, _MoE):
+                block.mlp.moe_mlp.npu_shared_overlap = config.npu_shared_expert_overlap
         if envs.SGLANG_MAGI2_SM90_EP_DIRECT and self.size == 8:
             from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap
 

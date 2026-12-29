@@ -1031,7 +1031,7 @@ class Magi2BaseTextLoader(_Magi2WeightsLoader):
         if current_platform.is_npu():
             group = get_sp_group()
             rank = group.rank_in_group
-            size = group.world_size if envs.SGLANG_MAGI2_SHARD_TEXT else 1
+            size = group.world_size if server_args.pipeline_config.npu_shard_text else 1
             if size == 1 and rank:
                 return _Magi2TextEncoderStandIn()
             model_cls = (

@@ -307,15 +307,15 @@ and so does a package from a release that predates this module; check with
 
 #### MindIE-SD for diffusion
 
-Install [MindIE-SD](https://gitcode.com/Ascend/MindIE-SD) 3.4.0 if you want to use the optimized attention kernels for diffusion models. This is required
+Install [MindIE-SD](https://gitcode.com/Ascend/MindIE-SD) 3.4.1 if you want to use the optimized attention kernels for diffusion models. This is required
 if you use Laser Attention, `ascend_sparse_attn`, or quantized FlashAttention
 in SGLang Diffusion. In addition, MindIE-SD optimized kernels are used for MiniMax-H3 and MiniMax-Image.
 You can skip this step for native BF16 FlashAttention. Sparse and quantized attention require CANN >= 9.2.0.
 
-Install the [prebuilt wheel](https://pypi.org/project/mindiesd/3.4.0/#files). It provides Python 3.11 and 3.12 wheels for `aarch64` and `x86_64`:
+Install the [prebuilt wheel](https://pypi.org/project/mindiesd/3.4.1/#files). It provides Python 3.11 and 3.12 wheels for `aarch64` and `x86_64`:
 
 ```bash Command
-python3 -m pip install "mindiesd==3.4.0"
+python3 -m pip install "mindiesd==3.4.1"
 ```
 
 Verify that the attention APIs import in the environment you use to run SGLang.

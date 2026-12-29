@@ -356,7 +356,7 @@ export const config = (() => {
         const offload = layers < 40;
 
         if (ascend) {
-          if (s.profile === "mixed") env.push("SGLANG_MAGI2_EXPERT_MXFP4=gate_up_down:16");
+          if (s.profile === "mixed") flags.push("--magi2-expert-mxfp4 gate_up_down:16");
           flags.push(
             "--pipeline-class-name Magi2BasePipeline",
             "--attention-backend-config sparsity=0.8",

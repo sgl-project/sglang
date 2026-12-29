@@ -2037,6 +2037,8 @@ def _load_npu_blocks(
     quantization,
     hybrid_residency,
     num_threads,
+    *,
+    use_striped_prefetch: bool,
 ):
     t0 = time.perf_counter()
     model.pre_adapter.to_empty(device=device)
@@ -2140,7 +2142,7 @@ def _load_npu_blocks(
             and broadcast_group is not None
             and hasattr(os, "preadv")
             and envs.SGLANG_MAGI2_CPU_PARALLEL_LOAD
-            and envs.SGLANG_MAGI2_STRIPED_PREFETCH
+            and use_striped_prefetch
         )
         if stage_block and (broadcast_group is None or striped_prefetch):
             reader = ThreadPoolExecutor(max_workers=1)
@@ -2278,6 +2280,7 @@ def load_magi2_base_dit(
     tier_spec: Magi2BaseTierSpec | None = None,
     auto_gptq_offload: bool = False,
     quantization: str | None = None,
+    expert_mxfp4: str = "off",
     hybrid_residency: tuple[float, str, str] | None = None,
 ) -> Magi2BaseDiT:
     """Stream a single-stage checkpoint from its root or directly from base/.
@@ -2300,8 +2303,8 @@ def load_magi2_base_dit(
         raise ValueError(
             "MAGI-2 Base --quantization and SGLANG_MAGI2_BASE_TIER are exclusive"
         )
-    if quantization is None and envs.SGLANG_MAGI2_EXPERT_MXFP4 != "off":
-        raise ValueError("SGLANG_MAGI2_EXPERT_MXFP4 requires --quantization mxfp8")
+    if expert_mxfp4 != "off" and quantization != "mxfp8":
+        raise ValueError("--magi2-expert-mxfp4 requires --quantization mxfp8")
     quantizer = None
     if quantization is not None:
         from sglang.multimodal_gen.runtime.layers.quantization.magi2_mx import (
@@ -2310,7 +2313,9 @@ def load_magi2_base_dit(
 
         if pack_experts:
             raise ValueError("MAGI-2 NPU quantization cannot use packed CUDA experts")
-        quantizer = Magi2NpuQuantizer(quantization, "Magi2BaseDiT", device)
+        quantizer = Magi2NpuQuantizer(
+            quantization, "Magi2BaseDiT", device, policy=expert_mxfp4
+        )
     path = (
         os.path.join(component_path, "base")
         if os.path.isdir(os.path.join(component_path, "base"))
@@ -2337,9 +2342,7 @@ def load_magi2_base_dit(
         num_heads=arch.moe_num_heads,
         num_experts=arch.moe_num_experts,
     )
-    projection_prefetch = (
-        current_platform.is_npu() and envs.SGLANG_MAGI2_PROJECTION_PREFETCH
-    )
+    projection_prefetch = current_platform.is_npu() and config.npu_projection_prefetch
     if projection_prefetch and (
         quantizer is not None
         or resolved_tier is not None
@@ -2484,6 +2487,7 @@ def load_magi2_base_dit(
             quantization,
             hybrid_residency,
             num_threads,
+            use_striped_prefetch=config.npu_striped_prefetch,
         )
     if resolved_tier is not None and resolved_tier.quantizes_weights:
         # Convert a block before reading the next one, including for host offload.
@@ -3281,6 +3285,7 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             pack_experts=pack_experts,
             tier_spec=tier,
             quantization=quantization,
+            expert_mxfp4=server_args.magi2_expert_mxfp4,
         )
         if auto_gptq:
             if model.layerwise_prefer_mapped:

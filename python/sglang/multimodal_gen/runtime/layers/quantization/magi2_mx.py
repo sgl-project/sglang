@@ -19,7 +19,6 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.diffusion import npu_combine_routes
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -489,12 +488,12 @@ def _parse_block_selection(spec: str) -> int | frozenset[int] | None:
             sep and (not end.isdigit() or int(end) < int(start))
         ):
             raise ValueError(
-                f"SGLANG_MAGI2_EXPERT_MXFP4 block list must be integers or "
+                f"--magi2-expert-mxfp4 block list must be integers or "
                 f"'first-last' ranges, got {part!r}"
             )
         blocks.update(range(int(start), int(end) + 1) if end else (int(start),))
     if not blocks:
-        raise ValueError("SGLANG_MAGI2_EXPERT_MXFP4 block list is empty")
+        raise ValueError("--magi2-expert-mxfp4 block list is empty")
     return frozenset(blocks)
 
 
@@ -502,7 +501,7 @@ def parse_expert_mxfp4_policy(policy: str) -> tuple[str, int | frozenset[int] | 
     """An optional suffix selects an MoE block count or explicit indices."""
     name, sep, spec = policy.partition(":")
     if sep and (not spec or name == "off"):
-        raise ValueError(f"Invalid SGLANG_MAGI2_EXPERT_MXFP4 policy {policy!r}")
+        raise ValueError(f"Invalid --magi2-expert-mxfp4 policy {policy!r}")
     return name, _parse_block_selection(spec)
 
 
@@ -514,13 +513,20 @@ def expert_projection_schemes(policy: str) -> tuple[str, str] | None:
         return "mxfp4_npu", "mxfp8"
     if policy == "gate_up_down":
         return "mxfp4_npu", "mxfp4_npu"
-    raise ValueError("SGLANG_MAGI2_EXPERT_MXFP4 expects off, gate_up or gate_up_down")
+    raise ValueError("--magi2-expert-mxfp4 expects off, gate_up or gate_up_down")
 
 
 class Magi2NpuQuantizer:
     """Convert one block at a time, independently of its final residency."""
 
-    def __init__(self, scheme: str, model_name: str, destination: torch.device):
+    def __init__(
+        self,
+        scheme: str,
+        model_name: str,
+        destination: torch.device,
+        *,
+        policy: str = "off",
+    ):
         from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
         from sglang.multimodal_gen.runtime.platforms import current_platform
         from sglang.srt.hardware_backend.npu.utils import is_ascend_950
@@ -531,7 +537,6 @@ class Magi2NpuQuantizer:
             raise ValueError(f"MAGI-2 --quantization {scheme} requires Ascend 950")
         self.compute_device = get_local_torch_device()
         self.scheme = scheme
-        policy = envs.SGLANG_MAGI2_EXPERT_MXFP4
         self.expert_policy, self.w4a4_block_selection = parse_expert_mxfp4_policy(
             policy
         )
@@ -577,7 +582,7 @@ class Magi2NpuQuantizer:
             unknown = selection.difference(moe_layers)
             if unknown:
                 raise ValueError(
-                    "SGLANG_MAGI2_EXPERT_MXFP4 names non-MoE blocks "
+                    "--magi2-expert-mxfp4 names non-MoE blocks "
                     f"{sorted(unknown)}; MoE blocks are {moe_layers[0]}..{moe_layers[-1]}"
                 )
             self.w4a4_blocks = selection
@@ -585,7 +590,7 @@ class Magi2NpuQuantizer:
         count = selection
         if not 0 < count <= len(moe_layers):
             raise ValueError(
-                f"SGLANG_MAGI2_EXPERT_MXFP4 asks for {count} W4A4 blocks but the "
+                f"--magi2-expert-mxfp4 asks for {count} W4A4 blocks but the "
                 f"model has {len(moe_layers)} MoE blocks"
             )
         # Preserve the block order used for partial MAGI-2 quantization.

@@ -1432,7 +1432,7 @@ class Magi2MultiHeadMoE(nn.Module):
             )
 
         self.direct_ep8 = None
-        self.npu_shared_overlap = envs.SGLANG_MAGI2_SHARED_EXPERT_OVERLAP
+        self.npu_shared_overlap = False
         self.ep_group = ep_group
         self.ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
         self.ep_rank = 0 if ep_group is None else dist.get_rank(ep_group)

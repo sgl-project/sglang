@@ -420,6 +420,7 @@ class ServerArgs(DisaggServerArgsMixin):
     # Ordered "<layer-pattern>=<format>" rules routing named layers to a format
     # other than --quantization. See runtime/layers/quantization/mixed_precision.
     quantization_overrides: list[str] | None = None
+    magi2_expert_mxfp4: str = "off"
 
     # can restrict layers to adapt, e.g. ["q_proj"]
     # Will adapt only q, k, v, o by default.
@@ -3326,6 +3327,15 @@ class ServerArgs(DisaggServerArgsMixin):
                 "(fp8/mxfp4/mxfp6/a6w4/convrot_int8/nvfp4). Each pattern is matched "
                 "against the layer prefix. "
                 "Example: --quantization-ignored-layers img_mod txt_mod to_out"
+            ),
+        )
+        parser.add_argument(
+            "--magi2-expert-mxfp4",
+            default=ServerArgs.magi2_expert_mxfp4,
+            help=(
+                "MAGI-2 Base on Ascend 950 with --quantization mxfp8: "
+                "off, gate_up or gate_up_down, optionally followed by a block "
+                "count or indices (e.g. gate_up_down:16 or gate_up:10-25)."
             ),
         )
         parser.add_argument(

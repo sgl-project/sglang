@@ -45,7 +45,7 @@ export MODEL_PATH=/data/MAGI-2
 ```
 </Tab>
 <Tab title="Ascend 950">
-Set up the [Ascend NPU environment](/docs/hardware-platforms/ascend-npus/getting-started/installation) with compatible versions of PyTorch, `torch_npu`, Triton and `sgl_kernel_npu`. Install [MindIE-SD](https://gitcode.com/Ascend/MindIE-SD) with `python3 -m pip install mindiesd==3.4.0` to match the Ascend image.
+Set up the [Ascend NPU environment](/docs/hardware-platforms/ascend-npus/getting-started/installation) with compatible versions of PyTorch, `torch_npu`, Triton and `sgl_kernel_npu`. Install [MindIE-SD](https://gitcode.com/Ascend/MindIE-SD) with `python3 -m pip install mindiesd==3.4.1` to match the Ascend image.
 
 The Ascend 950 examples use the NPU optimizations in [PR #62576](https://github.com/sgl-project/sglang/pull/62576).
 
@@ -446,7 +446,7 @@ sglang serve --model-path "$MODEL_PATH" \
 </Accordion>
 
 <Accordion title="Ascend 950 (8 NPUs)">
-For 250 frames, start with streamed MXFP8. To keep the full DiT on the NPUs, try mixed precision and compare the video and audio with a same-seed BF16 reference. Clear `SGLANG_MAGI2_EXPERT_MXFP4` in your shell before choosing a command.
+For 250 frames, start with streamed MXFP8. To keep the full DiT on the NPUs, try mixed precision and compare the video and audio with a same-seed BF16 reference.
 
 <Tabs>
 <Tab title="Streamed MXFP8">
@@ -487,8 +487,8 @@ Keep all 40 DiT blocks on each NPU and quantize the routed experts in 16 blocks 
 OMP_NUM_THREADS=64 \
 HCCL_ALGO=mesh \
 PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
-SGLANG_MAGI2_EXPERT_MXFP4=gate_up_down:16 \
 sglang serve \
+  --magi2-expert-mxfp4 gate_up_down:16 \
   --pipeline-class-name Magi2BasePipeline \
   --model-path "$MODEL_PATH" \
   --num-gpus 8 \
@@ -515,6 +515,7 @@ Use this configuration for 102 frames. For 250 frames, switch to streamed MXFP8 
 OMP_NUM_THREADS=64 \
 HCCL_ALGO=mesh \
 PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
+SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1 \
 sglang serve \
   --pipeline-class-name Magi2BasePipeline \
   --model-path "$MODEL_PATH" \
@@ -525,6 +526,7 @@ sglang serve \
   --quantization mxfp8 \
   --dit-cpu-offload false \
   --component-residency text_encoder=component-offload \
+    vae=component-offload turbo_vae=component-offload audio_vae=component-offload \
   --use-fsdp-inference false \
   --pin-cpu-memory false \
   --warmup-mode off \
@@ -534,7 +536,9 @@ sglang serve \
 </Tab>
 </Tabs>
 
-The mixed profile sets `SGLANG_MAGI2_EXPERT_MXFP4=gate_up_down:16` at startup. Only the routed experts in blocks 10–25 use MXFP4. Attention, shared experts and modality projections retain MXFP8.
+The mixed profile sets `--magi2-expert-mxfp4 gate_up_down:16` at startup. Only the routed experts in blocks 10–25 use MXFP4. Attention, shared experts and modality projections retain MXFP8.
+
+The Ascend defaults shard the text encoder across ranks and leave projection prefetch, striped prefetch and shared expert overlap disabled. To change these defaults, pass a JSON file with `--pipeline-config-path`. Set `npu_shard_text` at the top level and `npu_projection_prefetch`, `npu_striped_prefetch` or `npu_shared_expert_overlap` under `dit_config`. Projection prefetch requires BF16 CPU offload on multiple NPUs.
 
 Use the [Ascend request](#ascend-request) to reproduce the [250-frame measurements](#text-to-video-with-audio).
 </Accordion>
@@ -699,15 +703,16 @@ On eight MI355Xs, Fast reduced peak allocation from 225.80 to 88.98 GiB per GPU 
 On eight Ascend 950 NPUs, mixed precision kept all 40 DiT blocks resident and used MXFP4 for routed experts in 16 blocks. Streamed MXFP8 kept 32 blocks resident. Check video and audio quality against BF16 before switching profiles.
 
 <Accordion title="Ascend 950 at 102 frames (16 steps)">
-For a four-second clip at 25 fps, set `num_frames` to `102` in the [waterfall request](#ascend-request). MAGI-2 aligns 25 fps clips to `4n + 2` frames. These runs used eight Ascend 950 NPUs at 720p with adaptive Cache-DiT.
+Use **Resident MXFP8** on eight Ascend 950 NPUs. The DiT stays resident with MXFP8 weights throughout. The text encoder and VAEs use component offload. Leave FP8 Ulysses communication disabled.
 
-| DiT configuration | Run | Denoising (s) | Pipeline total (s) | Peak reserved (GiB) |
-|---|---|---:|---:|---:|
-| Resident MXFP8 | Warm | 24.24 | 30.90 | 86.46 |
-| Streamed MXFP8 | Warm | 42.48 | 49.08 | 76.59 |
-| Resident MXFP8 + MXFP4 ×16 | Cold | 23.08 | 48.75 | 73.89 |
+Set `num_frames` to `102` in the [waterfall request](#ascend-request) and omit `max_continuous_cached_steps`. For the uncached run, set `enable_cache_dit` to `false` and omit `cache_dit_params`. Restart the server between configurations and send each request twice. The first request is cold and the second is warm.
 
-At 16 steps, keeping MXFP8 resident reduced warm pipeline time from 49.08 s to 30.90 s. The mixed-precision run was the first request after startup and included 21.14 s of text encoding.
+| Cache-DiT | Cold pipeline (s) | Warm pipeline (s) | Cold peak (GiB) | Warm peak (GiB) |
+|---|---:|---:|---:|---:|
+| Off | 71.87 | 54.03 | 83.77 | 83.78 |
+| Adaptive | 50.35 | 31.14 | 84.36 | 86.46 |
+
+The adaptive run reused cached results on 8 of 16 steps. Warm latency fell by 42.4% and peak reserved memory rose by 2.68 GiB. The number of cached steps can vary with the input.
 </Accordion>
 
 <Accordion title="Verify Ascend mixed precision in the server log">

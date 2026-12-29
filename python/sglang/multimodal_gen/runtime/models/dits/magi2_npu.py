@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """MAGI-2 Ascend helpers for MindIE-SD attention, local MoE and projection prefetch."""
 
 import logging
@@ -35,6 +36,135 @@ def _try(name, call):
         logger.info("[magi2] using %s", name)
         _used.add(name)
     return result
+
+
+# Adapted from the Apache-2.0 vLLM-Omni MAGI-2 Ascend operators.
+def _nd(x, *others):
+    import torch_npu
+
+    return all(
+        t.device == x.device
+        and t.layout == torch.strided
+        and t.is_contiguous()
+        and torch_npu.get_npu_format(t) == 2
+        for t in (x, *others)
+    )
+
+
+def _eligible(x):
+    from sglang.srt.hardware_backend.npu.utils import is_ascend_950
+
+    return (
+        x.device.type == "npu"
+        and x.dtype == torch.bfloat16
+        and not torch.compiler.is_compiling()
+        and not torch.is_grad_enabled()
+        and not torch.are_deterministic_algorithms_enabled()
+        and is_ascend_950()
+    )
+
+
+def mhc_ops(streams):
+    if not (
+        streams.shape[1:] == (4, 6144)
+        and 0 < len(streams) <= 65535
+        and _eligible(streams)
+        and _nd(streams)
+    ):
+        return None
+    import torch_npu
+
+    return torch_npu if callable(getattr(torch_npu, "npu_mhc_sinkhorn", None)) else None
+
+
+def try_mhc_projection(ops, streams, weight, bias):
+    if (
+        weight.shape != (24, 24576)
+        or bias.shape != (24,)
+        or weight.dtype != torch.float32
+        or bias.dtype != torch.float32
+        or not callable(getattr(ops, "npu_mhc_pre", None))
+        or not _nd(weight, bias)
+        or weight.device != streams.device
+    ):
+        return None
+    # The fused output mixes before BF16 gate rounding. Reuse only the gates
+    # and logits so the existing Triton readout can fuse the branch RMSNorm.
+    _, post, residual, _, _, read = ops.npu_mhc_pre(
+        streams,
+        weight,
+        bias.new_ones(3),
+        bias,
+        gamma=None,
+        norm_eps=1e-6,
+        hc_eps=0.0,
+        out_flag=1,
+    )
+    return read.reshape(-1, 4).bfloat16(), post.reshape(-1, 4).bfloat16(), residual
+
+
+def mhc_sinkhorn(ops, residual):
+    matrix = ops.npu_mhc_sinkhorn(
+        residual.reshape(-1, 4, 4).contiguous(), eps=1e-12, num_iters=20, out_flag=0
+    )
+    if isinstance(matrix, (tuple, list)):
+        matrix = matrix[0]
+    # CANN ends on a column normalization. Base ends on a row normalization.
+    return matrix / (matrix.sum(-1, keepdim=True) + 1e-12)
+
+
+@lru_cache(maxsize=1)
+def _eagle_norm_rope():
+    # Some releases expose V2 but reject FP32 gamma on the packed input.
+    try:
+        from mindiesd.fused_ops import eagle_split_norm_rope_concat_v2
+
+        qkv = torch.empty(1, 80, 128, device="meta", dtype=torch.bfloat16)
+        gamma = torch.empty(128, device="meta", dtype=torch.float32)
+        phase = torch.empty(1, 48, device="meta", dtype=torch.float32)
+        _eagle_call(eagle_split_norm_rope_concat_v2, qkv, gamma, gamma, phase, phase)
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
+        return None
+    return eagle_split_norm_rope_concat_v2
+
+
+def _eagle_call(op, qkv, wq, wk, cos, sin):
+    return op(
+        qkv,
+        wq,
+        wk,
+        cos,
+        sin,
+        split_sizes=[64, 8, 8],
+        norm_type=3,
+        rope_mode=1,
+        rotary_dim=[96],
+        epsilon=1e-6,
+        output_bnsd=False,
+        norm_out_fp32=True,
+    )
+
+
+def try_norm_rope(qkv, q_norm, k_norm, rope):
+    cos, sin = rope
+    wq, wk = q_norm.weight, k_norm.weight
+    if not (
+        qkv.shape[1:] == (80 * 128,)
+        and 0 < qkv.numel() <= torch.iinfo(torch.int32).max
+        and wq.shape == wk.shape == (128,)
+        and q_norm.eps == k_norm.eps == 1e-6
+        and cos.shape == sin.shape == (len(qkv), 48)
+        and wq.dtype == wk.dtype == cos.dtype == sin.dtype == torch.float32
+        and _eligible(qkv)
+        and _nd(qkv, wq, wk, cos, sin)
+    ):
+        return None
+    op = _eagle_norm_rope()
+    if op is None:
+        return None
+    return tuple(
+        t.unsqueeze(0) for t in _eagle_call(op, qkv.view(-1, 80, 128), wq, wk, cos, sin)
+    )
 
 
 @lru_cache(maxsize=1)
