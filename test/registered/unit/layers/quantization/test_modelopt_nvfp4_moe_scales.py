@@ -1052,9 +1052,7 @@ class TestCuteDslPerTokenFc2Scale(CustomTestCase):
                 fic,
                 "get_exec",
                 return_value=SimpleNamespace(
-                    deterministic=SimpleNamespace(
-                        enable_deterministic_inference=False
-                    )
+                    deterministic=SimpleNamespace(enable_deterministic_inference=False)
                 ),
             ),
         ):
