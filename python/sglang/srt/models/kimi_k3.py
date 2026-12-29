@@ -1336,44 +1336,58 @@ class KimiK3MoE(nn.Module):
             return False
         if get_exec().deterministic.enable_deterministic_inference:
             return False
-        try:
-            from sglang.kernels.ops.moe import moe_front
-        except Exception:
-            return False
-        return moe_front.available()
+        from sglang.kernels.ops.moe import moe_front
+
+        return moe_front.is_supported()
 
     @cached_property
     def _ep_front_eligible(self) -> bool:
         """Static eligibility for the merged EP front (gate + latent down-proj in
         one GEMM). Requires the two-module merge from _merge_front_weights and the
         same routing contract the single-kernel router needs."""
-        return (
+        if not (
             self._front_w is not None
             and self._front_is_ep_pair
             and self.use_latent_moe
             and self.routed_expert_down_proj is not None
             and self._routing_contract_ok
+        ):
+            return False
+        from sglang.kernels.ops.moe import moe_front
+
+        bias = self.gate.e_score_correction_bias
+        cfg = self.topk.topk_config
+        cast_vec = moe_front.default_epilogue_config()["cast_vec"]
+        return (
+            self._front_w.dim() == 2
+            and self._front_w.dtype == torch.bfloat16
+            and self._front_w.stride(1) == 1
+            and bias is not None
+            and bias.dtype == torch.float32
+            and bias.numel() == moe_front.NUM_EXPERTS
+            and cfg.top_k == moe_front.TOPK
+            and self._front_w.shape[0] == moe_front.NUM_EXPERTS + self.moe_hidden_size
+            and self.moe_hidden_size % cast_vec == 0
         )
 
     def _ep_front(self, hidden_states: torch.Tensor):
         """Merged front: returns ``(topk_output, routed_input)``, or None when the
-        shape is not covered and the caller should run the unmerged path."""
+        batch size selects a different front strategy."""
         if not self._ep_front_eligible:
             return None
         from sglang.kernels.ops.moe import moe_front
 
-        cfg = self.topk.topk_config
-        bias = self.gate.e_score_correction_bias
+        num_tokens = hidden_states.shape[0]
         if (
-            moe_front.get_front_strategy(hidden_states.shape[0], hidden_states.device)
+            num_tokens == 0
+            or num_tokens > moe_front.MERGED_FRONT_MAX_TOKENS
+            or moe_front.get_front_strategy(num_tokens, hidden_states.device)
             != "merged_fp32"
         ):
             return None
-        if not moe_front.fused_front_covered(
-            hidden_states, self._front_w, bias, cfg.top_k, self.moe_hidden_size
-        ):
-            return None
 
+        cfg = self.topk.topk_config
+        bias = self.gate.e_score_correction_bias
         w, i, routed = moe_front.fused_front(
             hidden_states,
             self._front_w,

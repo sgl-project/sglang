@@ -9,7 +9,7 @@ skip the epilogue rank-sort entirely.
 Dispatched automatically from moe_fused_gate for covered inputs; the production
 dispatch uses sorted=False. It is 3.1-3.5x faster than the Triton router at
 [1..8192, 896] top-16 on B200. Correctness coverage lives in
-test_kimi_k3_prerequisite_ops.py, against a pure-torch fp32 oracle rather than the
+test_route_quant_prerequisites.py, against a pure-torch fp32 oracle rather than the
 Triton router: moe_fused_gate dispatches back here for every input this kernel
 covers, so using it as the reference compares the kernel with itself.
 """
@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Tuple
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -36,6 +37,8 @@ _TOPK = 16
 
 @cache_once
 def _jit_route_radix_module() -> Module:
+    if not current_arch().is_sm_at_least(8):
+        raise RuntimeError("moe_route_radix requires CUDA SM80+")
     args = make_cpp_args(is_arch_support_pdl())
     return load_jit(
         "moe_route_radix",
@@ -49,16 +52,21 @@ def _jit_route_radix_module() -> Module:
 
 
 def covered(scores: torch.Tensor, bias: torch.Tensor, topk: int) -> bool:
-    """Specialized for K3 decode routing: [M, 896] bf16 or fp32
+    """Specialized for K3 routing on CUDA SM80+: [M, 896] bf16 or fp32
     row-contiguous scores (8B/16B-aligned rows), 16B-aligned fp32 bias, top-16."""
     return (
-        scores.dim() == 2
+        current_arch().is_sm_at_least(8)
+        and scores.is_cuda
+        and scores.device == bias.device
+        and scores.dim() == 2
         and scores.size(1) == _NUM_EXPERTS
-        and int(topk) == _TOPK
+        and bias.dim() == 1
+        and bias.size(0) == _NUM_EXPERTS
+        and topk == _TOPK
         and scores.dtype in (torch.bfloat16, torch.float32)
         and bias.dtype == torch.float32
         and scores.stride(1) == 1
-        and scores.stride(0) % 4 == 0
+        and (scores.size(0) <= 1 or scores.stride(0) % 4 == 0)
         and scores.data_ptr() % (4 * scores.element_size()) == 0
         and bias.is_contiguous()
         and bias.data_ptr() % 16 == 0
@@ -92,9 +100,9 @@ def route_radix(
         out_w,
         out_i,
         topk,
-        float(routed_scaling_factor),
-        bool(renormalize),
-        bool(apply_scale),
-        bool(sorted),
+        routed_scaling_factor,
+        renormalize,
+        apply_scale,
+        sorted,
     )
     return out_w, out_i

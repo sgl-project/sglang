@@ -10,7 +10,6 @@ from sglang.srt.layers.quantization import mxfp4
 from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
 
 # isort: on
-from sglang.kernels.ops.moe import kimi_k3_fused_routing
 from sglang.kernels.ops.moe.moe_route_radix import route_radix
 from sglang.srt.layers import zero_copy_context
 from sglang.srt.layers.moe import route_quant_handoff
@@ -145,8 +144,6 @@ class TestKimiK3PreparedRouting(CustomTestCase):
     def setUp(self):
         if torch.cuda.get_device_capability()[0] != 10:
             self.skipTest("trtllm-gen MXFP4 MoE needs SM10x")
-        if not kimi_k3_fused_routing.available():
-            self.skipTest("Kimi-K3 fused routing kernel unavailable")
 
     def _assert_same(self, out, ref, valid: int, defer: bool):
         if not defer:
