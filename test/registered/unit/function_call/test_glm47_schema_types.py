@@ -377,6 +377,28 @@ class TestGlm47SchemaTypes(CustomTestCase):
             {"value": "hello"},
         )
 
+    def test_union_schema_tuple_literal(self):
+        """Non-JSON literals (e.g. tuple) in union schemas must not raise KeyError."""
+        schema = {
+            "oneOf": [
+                {
+                    "properties": {
+                        "kind": {"const": "a"},
+                        "value": {"type": "string"},
+                        "meta": {"type": "object"},
+                    }
+                },
+                {
+                    "properties": {
+                        "kind": {"const": "b"},
+                        "value": {"type": "integer"},
+                        "meta": {"type": "object"},
+                    }
+                },
+            ]
+        }
+        self.check_arguments(schema, {"meta": "1, 2", "kind": "a"})
+
 
 if __name__ == "__main__":
     unittest.main()

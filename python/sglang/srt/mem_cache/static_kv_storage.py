@@ -1385,14 +1385,15 @@ def _static_state_entries(
                     req_row_item_lens,
                 )
 
-    if isinstance(owner_view, DSATokenToKVPool):
-        pending_fn = getattr(
-            owner_view._indexpool_ring, "qsa_pending_state_entries", None
+    if (
+        isinstance(owner_view, DSATokenToKVPool)
+        and owner_view.request_tail_cache is not None
+    ):
+        ptrs, lens, item_lens, layer_ids = (
+            owner_view.request_tail_cache.qsa_pending_state_entries()
         )
-        if pending_fn is not None:
-            ptrs, lens, item_lens, layer_ids = pending_fn()
-            if ptrs:
-                add(StateType.QSA_PENDING, ptrs, lens, item_lens, layer_ids=layer_ids)
+        if ptrs:
+            add(StateType.QSA_PENDING, ptrs, lens, item_lens, layer_ids=layer_ids)
 
     if is_npu() and _is_dsv4_npu(token_to_kv_pool):
         # Register unconditionally: under layer split a rank may own no

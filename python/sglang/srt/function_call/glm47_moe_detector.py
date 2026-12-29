@@ -49,7 +49,7 @@ class StreamState(str, Enum):
 _UNSET = object()
 
 
-def _json_type(value: Any) -> str:
+def _json_type(value: Any) -> Optional[str]:
     if isinstance(value, float) and value.is_integer():
         return "integer"
     return {
@@ -60,11 +60,12 @@ def _json_type(value: Any) -> str:
         str: "string",
         list: "array",
         dict: "object",
-    }[type(value)]
+    }.get(type(value))
 
 
 def _json_equal(left: Any, right: Any) -> bool:
-    if _json_type(left) != _json_type(right):
+    left_type = _json_type(left)
+    if left_type is None or left_type != _json_type(right):
         return False
     if isinstance(left, dict):
         return left.keys() == right.keys() and all(

@@ -1239,6 +1239,60 @@ def test_strict_grammar_enforces_the_schema(case):
     assert (len(calls), dropped) == ((1, None) if accepted else (0, MALFORMED))
 
 
+@pytest.mark.parametrize(
+    "properties,root",
+    [
+        ({}, {"$ref": "#/$defs/Args"}),
+        ({}, {"allOf": [{"$ref": "#/$defs/Args"}]}),
+        ({"note": {}}, {"allOf": [{"$ref": "#/$defs/Args"}]}),
+    ],
+)
+def test_tool_parameters_use_properties_from_root_reference(properties, root):
+    """A referenced object supplies the grammar and keeps numeric-looking strings."""
+    tools = _strict_tool(
+        properties,
+        **{
+            **root,
+            "$defs": {
+                "Args": {
+                    "type": "object",
+                    "properties": {"code": {"type": "string"}},
+                    "required": ["code"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+    )
+    wire = _call("f", code="123")
+    for result in _each_chunking(wire, tools):
+        assert result == ("", [("f", {"code": "123"})], None)
+    _, tag = FunctionCallParser(tools, "qwen4").get_structure_constraint("required")
+    assert _is_grammar_accept_string(Grammar.from_structural_tag(tag), wire)
+
+
+@pytest.mark.parametrize(
+    "referenced,extra",
+    [
+        ({"additionalProperties": True}, 456),
+        ({"additionalProperties": {"type": "string"}}, "456"),
+        ({"additionalProperties": False}, None),
+        ({}, None),
+    ],
+)
+def test_root_reference_supplies_additional_properties(referenced, extra):
+    """The grammar and the decoder treat an undeclared parameter as the referenced
+    object does; ``extra`` is its decoded value, None where it is not allowed."""
+    args = {"type": "object", "properties": {"code": {"type": "string"}}, **referenced}
+    tools = _strict_tool({}, **{"$ref": "#/$defs/Args", "$defs": {"Args": args}})
+    wire = _call("f", code="123", extra="456")
+    if extra is not None:
+        for result in _each_chunking(wire, tools):
+            assert result == ("", [("f", {"code": "123", "extra": extra})], None)
+    _, tag = FunctionCallParser(tools, "qwen4").get_structure_constraint("required")
+    accepted = _is_grammar_accept_string(Grammar.from_structural_tag(tag), wire)
+    assert accepted == (extra is not None)
+
+
 def _each_chunking(text: str, tools: list[Tool]):
     yield _non_stream(text, tools)
     for size in (1, 2, 3, 7):
