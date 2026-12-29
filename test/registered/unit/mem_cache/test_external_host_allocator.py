@@ -249,9 +249,7 @@ class TestExternalHostAllocator(CustomTestCase):
                 allocator=RecordingAllocator({}),
             )
         register.assert_not_called()
-        self.assertEqual(
-            getattr(buffer, common._CUDA_HOST_REGISTERED_RANGES_ATTR, None), []
-        )
+        self.assertEqual(buffer._sglang_cuda_host_registered_ranges, [])
 
     # Pool hooks.
 
@@ -304,44 +302,49 @@ class TestExternalHostAllocator(CustomTestCase):
 
     # KV backup when the allocator refuses.
 
-    def test_kv_backup_evicts_and_retries_when_allocator_refuses(self):
+    def test_host_alloc_evicts_and_retries_when_allocator_refuses(self):
         backups, total = 10, 2
         host = self._host_pool(host_to_device_ratio=8.0)
         self.assertGreater(host.available_size(), backups * total)
         host.allocator = ArenaAllocator(capacity_tokens=8)
         host.clear()
-
-        controller = HybridCacheController.__new__(HybridCacheController)
-        controller.mem_pool_host = HostPoolGroup(
-            [PoolEntry("kv", host, None, lambda layer: layer, True)]
-        )
-        controller.write_queue = []
-        controller.start_writing = lambda: None
-
+        group = HostPoolGroup([PoolEntry("kv", host, None, lambda layer: layer, True)])
         held = []
+        evicted = []
 
         def evict_host(num_tokens):
             freed = 0
             while held and freed < num_tokens:
                 freed += host.free(held.pop(0))
+            evicted.append(freed)
             return freed
 
-        evict_host = unittest.mock.Mock(side_effect=evict_host)
+        for _ in range(backups):
+            indices = group.alloc(total, pool="kv", reclaim=evict_host)
+            self.assertIsNotNone(indices)
+            held.append(indices)
+        # The arena holds 4 backups; each later one evicted the oldest.
+        self.assertEqual(evicted, [total] * (backups - 4))
+        self.assertEqual(host.allocator.used, 8)
+
+    def test_kv_backup_passes_eviction_for_a_reserving_allocator(self):
+        host = self._host_pool()
+        writes = []
+        controller = SimpleNamespace(
+            mem_pool_host=HostPoolGroup(
+                [PoolEntry("kv", host, None, lambda layer: layer, True)]
+            ),
+            write=lambda device_indices, node_id, extra_pools, flush=True, reclaim=None: (
+                writes.append(reclaim)
+            ),
+        )
         cache = SimpleNamespace(
             cache_controller=controller,
-            evict_host=evict_host,
+            evict_host=lambda num_tokens: 0,
             tree_core=SimpleNamespace(rotation_phase_of=lambda node_id: None),
         )
-        succeeded = 0
-        for node_id in range(backups):
-            indices = UnifiedRadixCache._execute_kv_backup(
-                cache, node_id, torch.arange(total), {}, []
-            )
-            if indices is not None:
-                succeeded += 1
-                held.append(indices)
-        self.assertEqual(succeeded, backups)
-        self.assertGreater(evict_host.call_count, 0)
+        UnifiedRadixCache._execute_kv_backup(cache, 0, torch.arange(2), {}, [])
+        self.assertEqual(writes, [cache.evict_host])
 
     def test_kv_backup_keeps_the_controller_api_for_a_plain_allocator(self):
         host = self._host_pool()
@@ -412,16 +415,11 @@ class TestExternalHostAllocator(CustomTestCase):
 
     def test_storage_backend_must_translate_for_remapping_allocator(self):
         host = self._host_pool()
-        controller = HiCacheController.__new__(HiCacheController)
-        controller.mem_pool_host = host
-        controller.storage_backend = _Backend(translates=False)
         with self.assertRaisesRegex(ValueError, "remaps host indices"):
-            controller._check_storage_translates_host_indices("file")
-        controller.storage_backend = _Backend(translates=True)
-        controller._check_storage_translates_host_indices("dynamic")
+            _check_storage(host, translates=False)
+        _check_storage(host, translates=True)
         host.allocator = ArenaAllocator(capacity_tokens=8)
-        controller.storage_backend = _Backend(translates=False)
-        controller._check_storage_translates_host_indices("file")
+        _check_storage(host, translates=False)
 
     def test_each_overridden_hook_counts_as_using_hooks(self):
         for name in (
@@ -444,23 +442,19 @@ class TestExternalHostAllocator(CustomTestCase):
             chunk_tokens=0,
         )
         wrapper = PageInterleaveHostPool(host, PageInterleavePlacement(spec))
-        controller = HiCacheController.__new__(HiCacheController)
-        controller._shares_host_tree = lambda: False
-        controller._receives_from_peers = lambda: False
         for mem_pool_host in (
             wrapper,
             HostPoolGroup([PoolEntry("kv", wrapper, None, lambda layer: layer, True)]),
         ):
-            controller.mem_pool_host = mem_pool_host
-            self.assertEqual(controller._host_pools(), [host])
+            self.assertEqual(cache_controller_module.host_pools(mem_pool_host), [host])
             with self.assertRaisesRegex(ValueError, "PageInterleaveHostPool"):
-                controller._validate_host_allocators()
+                _validate_all(mem_pool_host)
             # The storage check sees the wrapped pool's remapping allocator.
-            controller.storage_backend = _Backend(translates=False)
             with self.assertRaisesRegex(ValueError, "remaps host indices"):
-                controller._check_storage_translates_host_indices("file")
-        host.allocator = HostTensorAllocator()
-        controller._validate_host_allocators()
+                _check_storage(mem_pool_host, translates=False)
+            host.allocator, allocator = HostTensorAllocator(), host.allocator
+            _validate_all(mem_pool_host)
+            host.allocator = allocator
 
     def test_side_pool_on_anchor_indices_gets_no_reserve_or_release(self):
         kv = self._host_pool()
@@ -502,6 +496,20 @@ def _validate(host, *, shares_host_tree=False, receives_from_peers=False):
         host,
         shares_host_tree=lambda: shares_host_tree,
         receives_from_peers=lambda: receives_from_peers,
+    )
+
+
+def _validate_all(mem_pool_host):
+    cache_controller_module.validate_host_allocators(
+        mem_pool_host,
+        shares_host_tree=lambda: False,
+        receives_from_peers=lambda: False,
+    )
+
+
+def _check_storage(mem_pool_host, *, translates):
+    cache_controller_module.check_storage_translates_host_indices(
+        mem_pool_host, _Backend(translates), "file"
     )
 
 

@@ -375,6 +375,61 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
     )
 
 
+def _host_pool_entries(mem_pool_host) -> list:
+    if isinstance(mem_pool_host, HostPoolGroup):
+        return [entry.host_pool for entry in mem_pool_host.entries]
+    return [mem_pool_host]
+
+
+def host_pools(mem_pool_host) -> list:
+    """The pools that own the host buffers, unwrapped from KV sharding."""
+    return [
+        pool.host_pool if isinstance(pool, PageInterleaveHostPool) else pool
+        for pool in _host_pool_entries(mem_pool_host)
+    ]
+
+
+def validate_host_allocators(
+    mem_pool_host,
+    *,
+    shares_host_tree: Callable[[], bool],
+    receives_from_peers: Callable[[], bool],
+) -> None:
+    """Run validate_host_allocator on every host pool of a controller."""
+    for pool in _host_pool_entries(mem_pool_host):
+        slot_owner = None
+        if isinstance(pool, PageInterleaveHostPool):
+            # --enable-kv-cache-sharding: the wrapper hands out the slots.
+            slot_owner = type(pool).__name__
+            pool = pool.host_pool
+        validate_host_allocator(
+            pool,
+            shares_host_tree=shares_host_tree,
+            receives_from_peers=receives_from_peers,
+            slot_owner=slot_owner,
+        )
+
+
+def check_storage_translates_host_indices(
+    mem_pool_host, storage_backend, storage_backend_name: str
+) -> None:
+    """Page accessors used by L3 (get_data_page, set_from_flat_data_page,
+    get_page_buffer_meta) index host buffers with logical ids; only L2
+    transfers go through translate_host_indices."""
+    for pool in host_pools(mem_pool_host):
+        if (
+            isinstance(pool, HostKVCache)
+            and pool.allocator.remaps_host_indices
+            and not storage_backend.translates_host_indices()
+        ):
+            raise ValueError(
+                f"Host allocator {type(pool.allocator).__name__} remaps host "
+                f"indices, but storage backend {storage_backend_name!r} reads and "
+                "writes host pages by logical index. Use a backend that "
+                "translates host indices itself."
+            )
+
+
 class HiCacheController:
     # Default for controllers built without __init__ (unit tests read backup_skip).
     storage_backend = None
@@ -418,7 +473,11 @@ class HiCacheController:
         self.mem_pool_device = mem_pool_device
         self.mem_pool_host = mem_pool_host
         self.storage_host_pool = mem_pool_host
-        self._validate_host_allocators()
+        validate_host_allocators(
+            mem_pool_host,
+            shares_host_tree=self._shares_host_tree,
+            receives_from_peers=self._receives_from_peers,
+        )
         self.write_policy = write_policy
         self.page_size = page_size
         self.io_backend = io_backend
@@ -501,49 +560,6 @@ class HiCacheController:
                 torch.distributed.get_world_size(group=self.attn_cp_group),
             )
         return 0, 1
-
-    def _host_pool_entries(self) -> list:
-        if isinstance(self.mem_pool_host, HostPoolGroup):
-            return [entry.host_pool for entry in self.mem_pool_host.entries]
-        return [self.mem_pool_host]
-
-    def _host_pools(self) -> list:
-        """The pools that own the host buffers, unwrapped from KV sharding."""
-        return [
-            pool.host_pool if isinstance(pool, PageInterleaveHostPool) else pool
-            for pool in self._host_pool_entries()
-        ]
-
-    def _validate_host_allocators(self) -> None:
-        for pool in self._host_pool_entries():
-            slot_owner = None
-            if isinstance(pool, PageInterleaveHostPool):
-                # --enable-kv-cache-sharding: the wrapper hands out the slots.
-                slot_owner = type(pool).__name__
-                pool = pool.host_pool
-            validate_host_allocator(
-                pool,
-                shares_host_tree=self._shares_host_tree,
-                receives_from_peers=self._receives_from_peers,
-                slot_owner=slot_owner,
-            )
-
-    def _check_storage_translates_host_indices(self, storage_backend: str) -> None:
-        """Page accessors used by L3 (get_data_page, set_from_flat_data_page,
-        get_page_buffer_meta) index host buffers with logical ids; only L2
-        transfers go through translate_host_indices."""
-        for pool in self._host_pools():
-            if (
-                isinstance(pool, HostKVCache)
-                and pool.allocator.remaps_host_indices
-                and not self.storage_backend.translates_host_indices()
-            ):
-                raise ValueError(
-                    f"Host allocator {type(pool.allocator).__name__} remaps host "
-                    f"indices, but storage backend {storage_backend!r} reads and "
-                    "writes host pages by logical index. Use a backend that "
-                    "translates host indices itself."
-                )
 
     @staticmethod
     def _receives_from_peers() -> bool:
@@ -867,7 +883,9 @@ class HiCacheController:
             self.storage_backend = StorageBackendFactory.create_backend(
                 storage_backend, self.storage_config, self.storage_host_pool
             )
-            self._check_storage_translates_host_indices(storage_backend)
+            check_storage_translates_host_indices(
+                self.mem_pool_host, self.storage_backend, storage_backend
+            )
             self.storage_backend.register_mem_pool_host(self.storage_host_pool)
             if not self._registers_host_pools_after_super_attach:
                 self.storage_backend.on_host_pools_registered()
