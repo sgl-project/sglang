@@ -42,7 +42,7 @@ def _fp8_quantize_kernel(
     BLOCK_M: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     m_idx = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     m_mask = m_idx < M
     n_idx = tl.arange(0, N)
