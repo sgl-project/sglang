@@ -44,15 +44,14 @@ def is_mla_dcp_lse_base_on_e(attention_backend: Optional[str]) -> bool:
 
 
 def dcp_projects_before_merge(
-    *, w_vc_replicated: bool, o_proj_takes_bf16: bool, kv_b_lora_active: bool
+    *, w_vc_replicated: bool, o_proj_unquantized: bool, kv_b_lora_active: bool
 ) -> bool:
     """Whether the owned MLA DCP route V-projects every group head before its
-    a2a, so the wire carries v_head_dim per head instead of kv_lora_rank.
-    o_proj_takes_bf16: o_proj consumes the merged bf16 projection as is."""
+    a2a, so the wire carries v_head_dim per head instead of kv_lora_rank."""
     return (
         get_parallel().dcp_comm_backend == "a2a"
         and w_vc_replicated
-        and o_proj_takes_bf16
+        and o_proj_unquantized
         and not kv_b_lora_active
     )
 

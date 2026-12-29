@@ -1481,7 +1481,9 @@ class DeepseekMLARocmForwardMixin:
     def _dcp_project_before_merge(self: DeepseekV2AttentionMLA) -> bool:
         return dcp_projects_before_merge(
             w_vc_replicated=self.w_vc_qrep is not None,
-            o_proj_takes_bf16=isinstance(
+            # Block FP8 quantizes its own activations, so it reads the merged
+            # bf16 projection as is, the same as an unquantized o_proj.
+            o_proj_unquantized=isinstance(
                 self.o_proj.quant_method, UnquantizedLinearMethod
             )
             or is_block_fp8_linear(self.o_proj),

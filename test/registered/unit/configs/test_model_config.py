@@ -43,11 +43,6 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
-def _bare_model_config() -> ModelConfig:
-    """A ModelConfig whose fields the test sets; __init__ wants a checkpoint."""
-    return object.__new__(ModelConfig)
-
-
 class TestHybridLayerIds(CustomTestCase):
     def test_layer_type_architectures(self):
         config = SimpleNamespace(
@@ -153,7 +148,7 @@ class TestDraftModelConfig(CustomTestCase):
         ]
         for architecture, is_draft_model, hybrid, layer_types_hybrid in cases:
             with self.subTest(architecture=architecture, is_draft_model=is_draft_model):
-                config = _bare_model_config()
+                config = object.__new__(ModelConfig)
                 config.is_draft_model = is_draft_model
                 config.disable_hybrid_swa_memory = False
                 config.hf_config = SimpleNamespace(architectures=[architecture])
@@ -191,7 +186,7 @@ class TestDraftModelConfig(CustomTestCase):
     def test_native_ling_dspark_draft_drops_inherited_quantization(self):
         for arch in ("LingV3ForCausalLMDSparkMLA", "DSparkDraftModel"):
             with self.subTest(arch=arch):
-                config = _bare_model_config()
+                config = object.__new__(ModelConfig)
                 config.is_draft_model = True
                 config.speculative_algorithm = "DSPARK"
                 config.is_draft_quantization_explicit = False
