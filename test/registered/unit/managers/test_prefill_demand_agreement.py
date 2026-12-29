@@ -11,6 +11,9 @@ import torch
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
 from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillAdder,
 )
@@ -244,7 +247,7 @@ class _AdderCase(CustomTestCase):
             tree_cache=self.tree,
             token_to_kv_pool_allocator=allocator,
             running_batch=batch,
-            new_token_ratio=1.0,
+            estimator=DecodeTokenEstimator.fixed(1.0),
             rem_input_tokens=10000,
             rem_chunk_tokens=chunk,
         )
@@ -573,7 +576,7 @@ class TestHostHitChargedAlike(CustomTestCase):
                     tree_cache=tree,
                     token_to_kv_pool_allocator=allocator,
                     running_batch=SimpleNamespace(reqs=[]),
-                    new_token_ratio=1.0,
+                    estimator=DecodeTokenEstimator.fixed(1.0),
                     rem_input_tokens=10000,
                     rem_chunk_tokens=None,
                 )
