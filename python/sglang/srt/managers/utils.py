@@ -47,6 +47,7 @@ if TYPE_CHECKING:
         FpmTiming,
         ScheduledRequestMetrics,
     )
+    from sglang.srt.session.attention_eviction import EvictionRollbackSnapshot
     from sglang.srt.speculative.spec_info import SpecInput
 
 
@@ -244,6 +245,8 @@ class GenerationBatchResult:
 
     # For overlap scheduling
     copy_done: Optional[Union[torch.cuda.Event, HostCopyDone]] = None
+    # per-row GDN rollback snapshots captured at step launch for eviction turns
+    eviction_rollback_snapshots: Optional[dict[int, EvictionRollbackSnapshot]] = None
     # Side-stream work still writing this batch's KV; copy_done is recorded after it.
     side_stream_done: Optional[torch.cuda.Event] = None
     # The unified pool's record of this forward; processing the result retires

@@ -48,6 +48,7 @@ from sglang.srt.mem_cache.decode_tracking import (
     settle_decode_tracking,
     settle_mixed_decode,
 )
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.forward_batch_info import (
     get_required_capture_hidden_mode,
     get_server_return_hidden_states_mode,
@@ -62,6 +63,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.sampling_params import (
     get_request_reasoning_end_token_ids,
 )
+from sglang.srt.session.attention_eviction import PendingEvictionRollback
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.verify_progress import VerifyProgress
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
@@ -583,7 +585,14 @@ class SchedulerBatchResultProcessor:
 
             for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
                 is_middle_chunk = req is batch.chunked_req
-                should_commit_output = still_in_batch_rows[i] and not is_middle_chunk
+                has_pending_rollback = (
+                    still_in_batch_rows[i] and req.pending_eviction_rollback is not None
+                )
+                should_commit_output = (
+                    still_in_batch_rows[i]
+                    and not is_middle_chunk
+                    and not has_pending_rollback
+                )
                 # A reason here finishes the request without committing this
                 # forward's output: a failed KV load or an unusable sampling mask.
                 discard_finish_reason = (
@@ -614,7 +623,9 @@ class SchedulerBatchResultProcessor:
                         store=(should_commit_output and discard_finish_reason is None),
                     )
 
-                if not still_in_batch_rows[i]:
+                if not still_in_batch_rows[i] or has_pending_rollback:
+                    if has_pending_rollback:
+                        self._settle_pending_eviction_rollback(req, release_ops=kv_ops)
                     # Commit nothing; only move the input logprob pointer past
                     # this row.
                     if batch.return_logprob:
@@ -671,15 +682,24 @@ class SchedulerBatchResultProcessor:
                         if discard_finish_reason is None:
                             self._maybe_collect_routed_experts(req)
                             self._maybe_collect_indexer_topk(req)
-                        if batch.decoding_reqs and req in batch.decoding_reqs:
-                            kv_ops.append(partial(self._prepare_kv_cache_release, req))
-                        kv_ops.append(
-                            partial(
-                                self.request_retirer.release,
-                                req,
-                                checkpoint=discard_finish_reason is None,
+                        if not self._defer_eviction_release_if_inflight(
+                            req,
+                            result,
+                            i,
+                            checkpoint=discard_finish_reason is None,
+                            committed=discard_finish_reason is None,
+                        ):
+                            if batch.decoding_reqs and req in batch.decoding_reqs:
+                                kv_ops.append(
+                                    partial(self._prepare_kv_cache_release, req)
+                                )
+                            kv_ops.append(
+                                partial(
+                                    self.request_retirer.release,
+                                    req,
+                                    checkpoint=discard_finish_reason is None,
+                                )
                             )
-                        )
                         req.time_stats.set_completion_time()
                     elif not batch.decoding_reqs or req not in batch.decoding_reqs:
                         kv_ops.append(
@@ -814,9 +834,14 @@ class SchedulerBatchResultProcessor:
                 commits = self._build_auxiliary_commits(batch, auxiliary_output_starts)
                 run_release_ops(kv_ops)
                 auxiliary_output.consume(batch, commits)
+            stream_reqs = [
+                req
+                for req in self._reqs_still_in_batch(batch, still_in_batch_rows)
+                if req.pending_eviction_rollback is None
+            ]
             self._flush_prefill(
                 batch,
-                self._reqs_still_in_batch(batch, still_in_batch_rows),
+                stream_reqs,
                 kv_ops,
                 skip_stream_req,
             )
@@ -1245,6 +1270,7 @@ class SchedulerBatchResultProcessor:
                     req.grammar is not None
                     and still_in_batch_rows[i]
                     and req.beam_group is None
+                    and req.pending_eviction_rollback is None
                 ):
                     run, grammar_rejected_rows[i] = self._accept_grammar_tokens(
                         req, run
@@ -1255,7 +1281,11 @@ class SchedulerBatchResultProcessor:
                 if req is batch.chunked_req:
                     output_ids.append([])
                     continue
-                if req.grammar is not None and still_in_batch_rows[i]:
+                if (
+                    req.grammar is not None
+                    and still_in_batch_rows[i]
+                    and req.pending_eviction_rollback is None
+                ):
                     self._accept_grammar_tokens(req, next_token_ids[i])
                 if self.uocr_runtime is not None and self.uocr_runtime.splices_prefill(
                     req
@@ -1515,6 +1545,13 @@ class SchedulerBatchResultProcessor:
                 # freed in `release_kv_cache`.
                 continue
 
+            if req.pending_eviction_rollback is not None:
+                # an earlier overlap step finished this eviction turn; discard this
+                # extra decode step's token, roll back GDN state/KV, then release
+                self._settle_pending_eviction_rollback(req, release_ops=release_ops)
+                num_uncommitted_tokens += len(output_ids[i])
+                continue
+
             if result.output_emitted:
                 # emit_decode_output committed this row's tokens, settled its
                 # finish state and streamed it; what holds memory settles here.
@@ -1569,7 +1606,12 @@ class SchedulerBatchResultProcessor:
                     if is_spec
                     else 1
                 )
-                self._release_uncommitted_abort(req, release_ops=release_ops)
+                if not self._defer_eviction_release_if_inflight(
+                    req, result, i, checkpoint=False, committed=False
+                ):
+                    self._release_uncommitted_abort(req, release_ops=release_ops)
+                else:
+                    req.time_stats.set_completion_time()
                 continue
 
             self._handle_finish_state_updated_req(
@@ -1579,6 +1621,7 @@ class SchedulerBatchResultProcessor:
                 i,
                 logits_output,
                 new_accept_len,
+                result=result,
                 release_ops=release_ops,
             )
 
@@ -1622,11 +1665,16 @@ class SchedulerBatchResultProcessor:
                     auxiliary_output,
                     auxiliary_output_starts,
                 )
+            reqs_to_stream = [
+                req
+                for req in reqs_still_in_batch
+                if req.pending_eviction_rollback is None
+            ]
             stream_then_release(
                 stream=lambda: self.output_streamer.stream_output(
-                    reqs_still_in_batch, batch.return_logprob
+                    reqs_to_stream, batch.return_logprob
                 ),
-                reqs=reqs_still_in_batch,
+                reqs=reqs_to_stream,
                 release_ops=release_ops,
             )
         self.token_to_kv_pool_allocator.free_group_end()
@@ -1909,6 +1957,73 @@ class SchedulerBatchResultProcessor:
             release_ops.append(release)
         req.time_stats.set_completion_time()
 
+    def _defer_eviction_release_if_inflight(
+        self,
+        req: Req,
+        result: GenerationBatchResult,
+        row_idx: int,
+        *,
+        checkpoint: bool,
+        committed: bool,
+    ) -> bool:
+        """Defer release when an overlapped extra step still holds this eviction turn's slots."""
+        if req.eviction_request is None or req.inflight_steps <= 1:
+            return False
+        snapshots = result.eviction_rollback_snapshots
+        snapshot = None if snapshots is None else snapshots.get(row_idx)
+        req.pending_eviction_rollback = PendingEvictionRollback(
+            snapshot=snapshot,
+            checkpoint=checkpoint,
+            committed=committed,
+        )
+        return True
+
+    def _settle_pending_eviction_rollback(
+        self,
+        req: Req,
+        *,
+        release_ops: List[Callable[[], None]],
+    ) -> None:
+        """Restore GDN state and trim the extra overlap KV slot once the extra step finishes."""
+        pending = req.pending_eviction_rollback
+        req.pending_eviction_rollback = None
+        assert pending is not None
+        assert req.inflight_steps == 1, (
+            f"eviction rollback expected final inflight step, got {req.inflight_steps}"
+        )
+
+        # 1. restore pre-overshoot GDN state and free the extra overlap decode KV slot
+        if not isinstance(req.finished_reason, FINISH_ABORT):
+            if pending.snapshot is not None and req.kv.holds_mamba:
+                slot_pos = pending.snapshot.slot_pos
+                state = self.token_to_kv_pool_allocator.state
+                kv_storage_of(
+                    self.req_to_token_pool, self.token_to_kv_pool_allocator
+                ).copy_state(
+                    state.sub_pool,
+                    req.kv.mamba_ping_pong_track_buffer[slot_pos : slot_pos + 1],
+                    req.kv.mamba_pool_idx.unsqueeze(0),
+                )
+                self.tree_cache.session._free_tail(
+                    req.kv, pending.snapshot.committed_len
+                )
+            elif req.session is not None and req.session.eviction_state is not None:
+                # fail closed if an unexpected non-abort finish ran without a snapshot
+                req.session.eviction_state.failed = True
+
+        # 2. schedule release after stream_then_release sends the deferred final output
+        release_held_video_tail(req.rid)
+        if req.multimodal_inputs is not None and req.session is None:
+            req.multimodal_inputs.release_features()
+        release_ops.append(
+            partial(
+                self._release_finished_req,
+                req,
+                checkpoint=pending.checkpoint,
+                committed=pending.committed,
+            )
+        )
+
     def _handle_finish_state_updated_req(
         self,
         req: Req,
@@ -1918,6 +2033,7 @@ class SchedulerBatchResultProcessor:
         logits_output: LogitsProcessorOutput,
         num_new_tokens: int = 1,
         *,
+        result: Optional[GenerationBatchResult] = None,
         release_ops: Optional[List[Callable[[], None]]] = None,
         output_emitted: bool = False,
     ):
@@ -1950,21 +2066,30 @@ class SchedulerBatchResultProcessor:
                     natural_stop=isinstance(req.finished_reason, FINISH_MATCHED_TOKEN),
                 )
 
-            # delete feature to save memory
-            release_held_video_tail(req.rid)
-            if req.multimodal_inputs is not None and req.session is None:
-                req.multimodal_inputs.release_features()
             self._maybe_collect_routed_experts(req)
             self._maybe_collect_indexer_topk(req)
 
-            release = partial(self._release_finished_req, req, checkpoint=checkpoint)
-            if release_ops is None:
-                release()
+            if result is not None and self._defer_eviction_release_if_inflight(
+                req, result, i, checkpoint=checkpoint, committed=True
+            ):
+                if not output_emitted:
+                    req.time_stats.set_completion_time()
             else:
-                release_ops.append(release)
+                # delete feature to save memory
+                release_held_video_tail(req.rid)
+                if req.multimodal_inputs is not None and req.session is None:
+                    req.multimodal_inputs.release_features()
 
-            if not output_emitted:
-                req.time_stats.set_completion_time()
+                release = partial(
+                    self._release_finished_req, req, checkpoint=checkpoint
+                )
+                if release_ops is None:
+                    release()
+                else:
+                    release_ops.append(release)
+
+                if not output_emitted:
+                    req.time_stats.set_completion_time()
         elif self.decode_offload_manager is not None:
             self.decode_offload_manager.offload_incremental(req)
 

@@ -17,8 +17,10 @@ from sglang.srt.mem_cache.kv.track_slots import (
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import (
     get_exec,
+    get_schedule,
     mamba_track_grid,
 )
+from sglang.srt.session.attention_eviction import needs_eviction_rollback_snapshot
 from sglang.srt.speculative.verify_progress import max_decode_span
 
 if TYPE_CHECKING:
@@ -111,9 +113,29 @@ def prepare_decode_tracking(
     remainders = batch.seq_lens_cpu % interval
     mask = remainders == 0
     lazy = config.enable_mamba_extra_buffer_lazy
+    has_eviction_reqs = any(req.eviction_request is not None for req in batch.reqs)
+    track_positions: list[int | None] | None = None
+    if has_eviction_reqs:
+        # eviction turns skip radix tracking and instead alternate ping-pong slots
+        # by step parity so an overlapped early stop can roll back one decode step
+        launches_ahead = get_schedule().launches_before_result
+        track_positions = [req.kv.mamba_next_track_idx for req in batch.reqs]
+        for i, req in enumerate(batch.reqs):
+            if req.eviction_request is None:
+                continue
+            if launches_ahead and needs_eviction_rollback_snapshot(
+                req,
+                is_spec=False,
+                enable_decode_tracking=True,
+                lazy=lazy,
+            ):
+                mask[i] = True
+                track_positions[i] = req.decode_batch_idx & 1
+            else:
+                mask[i] = False
     if (batch.has_bidir_reqs or not lazy) and mask.any():
         for i, (req, at_boundary) in enumerate(zip(batch.reqs, mask.tolist())):
-            if not at_boundary:
+            if not at_boundary or req.eviction_request is not None:
                 continue
             if batch.has_bidir_reqs and req.bidir_prefix_len >= 0:
                 mask[i] = False
@@ -131,9 +153,17 @@ def prepare_decode_tracking(
             indices = pool.empty_track_indices[:size]
             device_mask = pool.empty_track_mask[:size]
         else:
-            slots = resolve_request_track_slots(
-                pool, batch.req_pool_indices, batch.reqs
-            )
+            if track_positions is not None:
+                slots = resolve_request_track_slots(
+                    pool,
+                    batch.req_pool_indices,
+                    batch.reqs,
+                    track_positions=track_positions,
+                )
+            else:
+                slots = resolve_request_track_slots(
+                    pool, batch.req_pool_indices, batch.reqs
+                )
             positions = tuple(slots.positions)
             indices = slots.indices
             device_mask = mask.pin_memory().to(device=batch.device, non_blocking=True)
@@ -242,7 +272,11 @@ def prepare_verify_tracking(
     positions = []
     for req in batch.reqs:
         position = req.kv.mamba_next_track_idx
-        if position is None or (batch.has_bidir_reqs and req.bidir_prefix_len >= 0):
+        if (
+            position is None
+            or req.eviction_request is not None
+            or (batch.has_bidir_reqs and req.bidir_prefix_len >= 0)
+        ):
             position = -1
         elif verify_can_cross_boundary(
             req, interval, max_span
@@ -261,7 +295,7 @@ def plan_verify_tracking(
     rows = []
     for i, req in enumerate(batch.reqs):
         assert req.kv.mamba_ping_pong_track_buffer is not None
-        if req.bidir_prefix_len >= 0:
+        if req.eviction_request is not None or req.bidir_prefix_len >= 0:
             # No slot (-1): a verify must not overwrite the state-block checkpoint.
             track_positions.append(-1)
             continue
@@ -407,6 +441,8 @@ def _settle_decode_row(
     plan: DecodeTracking,
     i: int,
 ) -> None:
+    if req.eviction_request is not None:
+        return
     boundaries = plan.boundaries
     assert boundaries is not None
     lookahead = req.decode_batch_idx - boundaries.steps[i]

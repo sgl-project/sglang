@@ -515,7 +515,8 @@ def make_verify_batch():
     mapping = torch.tensor([[10, 11], [20, 21], [30, 31]])
     return ScheduleBatch(
         reqs=[
-            SimpleNamespace(kv=ReqKvInfo(mamba_next_track_idx=p)) for p in (0, None, 1)
+            SimpleNamespace(kv=ReqKvInfo(mamba_next_track_idx=p), eviction_request=None)
+            for p in (0, None, 1)
         ],
         has_bidir_reqs=False,
         tree_cache=SimpleNamespace(page_size=1),

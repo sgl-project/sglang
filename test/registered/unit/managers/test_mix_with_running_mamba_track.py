@@ -78,6 +78,7 @@ class _Req:
         self.shares_history = False
         self.decode_batch_idx = 3
         self.bidir_prefix_len = -1
+        self.eviction_request = None
         self.kv = SimpleNamespace(
             mamba_ping_pong_track_buffer=torch.tensor(buf, dtype=torch.int64),
             mamba_ping_pong_empty=[slot == -1 for slot in buf],
@@ -261,6 +262,7 @@ class TestLazyFinishBeforeBoundary(unittest.TestCase):
             rid="r",
             decode_batch_idx=5,
             skip_radix_cache_insert=False,
+            eviction_request=None,
             multimodal_inputs=None,
             finished=lambda: True,
             time_stats=MagicMock(),

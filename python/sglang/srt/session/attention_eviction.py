@@ -7,7 +7,78 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.req_types import MultimodalInputs
+
+
+@dataclass(frozen=True, slots=True)
+class EvictionRollbackSnapshot:
+    """Ping-pong state snapshot taken at launch of an overlap step."""
+
+    slot_pos: int
+    committed_len: int
+
+
+@dataclass(frozen=True, slots=True)
+class PendingEvictionRollback:
+    """Deferred release for an eviction turn whose extra overlap step is still in flight."""
+
+    snapshot: Optional[EvictionRollbackSnapshot]
+    checkpoint: bool
+    committed: bool
+
+
+def eviction_can_stop_early(req: Req) -> bool:
+    """Whether ``req`` can finish before reaching ``max_new_tokens``."""
+    if req.to_finish is not None or req.discard_output_reason is not None:
+        return True
+    sp = req.sampling_params
+    if not sp.ignore_eos and bool(req.get_stop_token_ids()):
+        return True
+    if sp.stop_strs or sp.stop_regex_strs:
+        return True
+    return req.grammar is not None or req.return_sampling_mask
+
+
+def supports_eviction_rollback_snapshot(
+    req: Req,
+    *,
+    is_spec: bool,
+    enable_decode_tracking: bool,
+    lazy: bool,
+) -> bool:
+    """Whether two eager ping-pong slots are available to roll back an extra decode step."""
+    if is_spec or not enable_decode_tracking or lazy:
+        return False
+    kv = req.kv
+    return (
+        kv.holds_mamba
+        and kv.mamba_ping_pong_track_buffer is not None
+        and len(kv.mamba_ping_pong_track_buffer) >= 2
+        and kv.mamba_ping_pong_empty is not None
+        and not any(kv.mamba_ping_pong_empty)
+    )
+
+
+def needs_eviction_rollback_snapshot(
+    req: Req,
+    *,
+    is_spec: bool,
+    enable_decode_tracking: bool,
+    lazy: bool,
+) -> bool:
+    """Whether this step must snapshot GDN state before an overlapped decode runs."""
+    return (
+        req.eviction_request is not None
+        and supports_eviction_rollback_snapshot(
+            req,
+            is_spec=is_spec,
+            enable_decode_tracking=enable_decode_tracking,
+            lazy=lazy,
+        )
+        and eviction_can_stop_early(req)
+        and req.decode_batch_idx + 1 < req.sampling_params.max_new_tokens
+    )
 
 
 @dataclass(frozen=True)

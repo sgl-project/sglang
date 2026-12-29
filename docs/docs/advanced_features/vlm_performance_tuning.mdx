@@ -204,6 +204,27 @@ Any byte change in an earlier turn forces LLM prefill to rerun everything after 
 2. **Return assistant reasoning verbatim.** Pass `reasoning_content` (Chat Completions) or `thinking` blocks (Messages) back on subsequent turns whenever the model's prompt format preserves reasoning across tool calls; dropping reasoning truncates prefix matching at the previous prompt boundary.
 3. **Avoid mutating the prompt prefix every turn.** Dropping the screenshot in the first user message changes tokens immediately after the system prompt and invalidates the entire cached context. When bounding history length, preserve the opening user turn, replace older tool-result screenshots, and trim in coarse batches rather than sliding on every turn.
 
+### Stateful Streaming VLMs with Selective Attention KV Eviction
+
+For closed-loop embodied/robotics VLMs on hybrid linear-attention backbones (such as Amazon Ora on `Qwen3_5ForConditionalGeneration`), `open_session(..., streaming=True, attention_eviction=True)` evicts transient full-attention KV entries back to `evict_attention_to` while retaining all recurrent (Gated DeltaNet) states across long episodes.
+
+- **Keep overlap scheduling enabled with `extra_buffer`:** Launch with `--enable-streaming-session --mamba-radix-cache-strategy extra_buffer` (no `--disable-overlap-schedule` needed). Consecutive turns of the same session serialize cleanly against any pending overlap step while independent sessions overlap freely across batches.
+- **Zero extra VRAM for early-stop rollback:** Under overlap, non-speculative early-stoppable turns (stop tokens, stop strings, grammar, or aborts) reuse the session's already-allocated eager ping-pong state buffers (alternating by decode step parity inside the existing decode CUDA graph) to roll back at most one overshot decode step and trim the extra KV slot with zero KV or state leaks.
+- **DFlash2 compatibility:** Pairing `--speculative-algorithm DFLASH` with `--enable-streaming-session --mamba-radix-cache-strategy extra_buffer` is overlap-safe; in-flight speculative eviction turns drain before their next verify step while other sessions' prefills continue overlapping.
+- **`no_buffer` fallback:** `--mamba-radix-cache-strategy no_buffer` still requires `--disable-overlap-schedule` and is rejected at startup and in `SessionController.open` when overlap scheduling is active.
+
+```bash
+SGLANG_VIT_ENABLE_CUDA_GRAPH=1 \
+SGLANG_VLM_CACHE_SIZE_MB=0 \
+sglang serve \
+  --model-path Amazon-FAR/Ora-NVFP4 \
+  --enable-streaming-session \
+  --mamba-radix-cache-strategy extra_buffer \
+  --mm-preprocessing-device cuda \
+  --mm-feature-transport cuda_ipc \
+  --mm-preprocess-cache-size-mb 0
+```
+
 ### Long Video and High-Concurrency OOM Prevention
 
 Long video clips and high-concurrency multi-image bursts stress three pools simultaneously: **host RAM** (decoded frames + preprocess cache), **`/dev/shm`** (CPU-transport features in flight), and **GPU 0 VRAM** (GPU preprocessing + `cuda_ipc` + ViT activations).

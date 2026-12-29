@@ -526,5 +526,725 @@ def test_eviction_rope_bounds_backend_gate_skip_radix_retract_and_queue_tracking
     assert q.tracked_items() == set()
 
 
+def test_session_controller_open_overlap_and_mamba_strategy_gates():
+    from sglang.srt.managers.io_struct import OpenSessionReqInput
+    from sglang.srt.runtime_context import publish, reset_context
+    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.session.session_controller import SessionController
+
+    class _FakeUnifiedCache(UnifiedRadixCache):
+        def __init__(self, *, can_resume: bool = True, holds_state: bool = True):
+            self.req_to_token_pool = NS(holds_state_slots=holds_state)
+            self.token_to_kv_pool_allocator = NS(
+                state=NS(can_resume_after_decode=can_resume)
+            )
+
+    def _try_open(
+        *,
+        disable_overlap: bool,
+        mamba_strategy: str,
+        spec_algo=None,
+        disagg: str = "null",
+        streaming: bool = True,
+    ) -> bool:
+        reset_context()
+        sa = ServerArgs(
+            model_path="dummy",
+            disable_overlap_schedule=disable_overlap,
+            mamba_radix_cache_strategy=mamba_strategy,
+            speculative_algorithm=spec_algo,
+            disaggregation_mode=disagg,
+        )
+        publish(sa, role="scheduler")
+        try:
+            ctrl = SessionController(
+                _FakeUnifiedCache(), attention_eviction_supported=True
+            )
+            req = OpenSessionReqInput(
+                session_id="s-overlap",
+                capacity_of_str_len=256,
+                streaming=streaming,
+                attention_eviction=True,
+            )
+            return ctrl.open(req).success
+        finally:
+            reset_context()
+
+    # overlap ON with extra_buffer / extra_buffer_lazy works (with or without DFLASH)
+    assert _try_open(disable_overlap=False, mamba_strategy="extra_buffer") is True
+    assert _try_open(disable_overlap=False, mamba_strategy="extra_buffer_lazy") is True
+    assert (
+        _try_open(
+            disable_overlap=False,
+            mamba_strategy="extra_buffer",
+            spec_algo="DFLASH",
+        )
+        is True
+    )
+    # no_buffer remains rejected under overlap, allowed with --disable-overlap-schedule
+    assert _try_open(disable_overlap=False, mamba_strategy="no_buffer") is False
+    assert _try_open(disable_overlap=True, mamba_strategy="no_buffer") is True
+    # unsupported spec, disagg, or non-streaming remain rejected
+    assert (
+        _try_open(
+            disable_overlap=False,
+            mamba_strategy="extra_buffer",
+            spec_algo="EAGLE",
+        )
+        is False
+    )
+    assert (
+        _try_open(
+            disable_overlap=False,
+            mamba_strategy="extra_buffer",
+            disagg="prefill",
+        )
+        is False
+    )
+    assert (
+        _try_open(
+            disable_overlap=False,
+            mamba_strategy="extra_buffer",
+            streaming=False,
+        )
+        is False
+    )
+
+
+def test_eviction_decode_tracking_alternates_ping_pong_and_skips_radix():
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.mem_cache.decode_tracking import (
+        plan_verify_tracking,
+        prepare_decode_tracking,
+        prepare_verify_tracking,
+        settle_decode_tracking,
+    )
+    from sglang.srt.mem_cache.prefill_checkpoint import prepare_prefill_checkpoints
+    from sglang.srt.runtime_context import get_context, publish, reset_context
+    from sglang.srt.server_args import ServerArgs
+
+    def _mk_req(rid: str, *, eviction: bool, max_new: int, ignore_eos: bool = False):
+        sp = SP(
+            max_new_tokens=max_new,
+            ignore_eos=ignore_eos,
+            stop_token_ids=None if ignore_eos else [99],
+            stop_token_ids_only=not ignore_eos,
+        )
+        r = Req(rid, "", array("q", [1, 2, 3]), sp, vocab_size=128)
+        r.kv = ReqKvInfo(
+            req_pool_idx=0,
+            kv_allocated_len=5,
+            kv_committed_len=5,
+            mamba_pool_idx=T(10),
+            mamba_ping_pong_track_buffer=T([20, 21]),
+            mamba_ping_pong_empty=[False, False],
+            mamba_next_track_idx=0,
+            mamba_last_track_idx=1,
+        )
+        r.prefix_len = 0
+        r.extend_end = 3
+        if eviction:
+            r.eviction_request = EvictionRequest((1, 2, 3), _pos(0, 3), 0, 0, 0)
+        return r
+
+    reset_context()
+    publish(
+        ServerArgs(
+            model_path="dummy",
+            disable_overlap_schedule=False,
+            mamba_radix_cache_strategy="extra_buffer",
+        ),
+        role="scheduler",
+    )
+    try:
+        pool = NS(
+            req_index_to_mamba_ping_pong_track_buffer_mapping=T([[20, 21], [30, 31]]),
+            get_mamba_ping_pong_other_idx=lambda idx: 1 - idx,
+        )
+        alloc = NS(
+            storage=None,
+            state=NS(tracks_decode_state=True),
+        )
+        tree = NS(
+            page_size=4,
+            supports_mamba=lambda: True,
+            window_slots=lambda: (),
+            is_session_owned=lambda r: False,
+        )
+        ev_early = _mk_req("ev-early", eviction=True, max_new=5, ignore_eos=False)
+        ev_len_only = _mk_req("ev-len", eviction=True, max_new=5, ignore_eos=True)
+        ev_early.kv.req_pool_idx = 0
+        ev_len_only.kv.req_pool_idx = 1
+
+        # prefill checkpoints never reserve ping-pong radix depth for eviction reqs
+        with (
+            get_context().override_server_args(
+                mamba_radix_cache_strategy="extra_buffer",
+                disable_overlap_schedule=False,
+                mamba_track_interval=4,
+                _mamba_cache_chunk_size=4,
+            ),
+            patch.object(torch.Tensor, "pin_memory", lambda tensor: tensor),
+        ):
+            ckpts = prepare_prefill_checkpoints(
+                [ev_early, ev_len_only],
+                tree_cache=tree,
+                model_config=NS(hf_text_config=NS(mamba_chunk_size=4)),
+                pool=pool,
+                allocator=alloc,
+            )
+            assert ckpts is not None and all(row.depth is None for row in ckpts.rows)
+
+            # decode tracking alternates slots by decode_batch_idx & 1 on early-stoppable turns
+            batch = ScheduleBatch(reqs=[ev_early, ev_len_only])
+            batch.req_to_token_pool = pool
+            batch.token_to_kv_pool_allocator = alloc
+            batch.tree_cache = tree
+            batch.device = "cpu"
+            batch.req_pool_indices = T([0, 1], dtype=torch.int64)
+            batch.seq_lens_cpu = T([5, 5], dtype=torch.int64)
+
+            ev_early.decode_batch_idx = 1
+            ev_len_only.decode_batch_idx = 1
+            plan1, meta1 = prepare_decode_tracking(batch)
+            assert plan1.boundaries.mask == (True, False)
+            assert plan1.positions[0] == 1
+            assert meta1.indices[0].item() == 21
+
+            ev_early.decode_batch_idx = 2
+            plan2, meta2 = prepare_decode_tracking(batch)
+            assert plan2.boundaries.mask == (True, False)
+            assert plan2.positions[0] == 0
+            assert meta2.indices[0].item() == 20
+
+            # final length-bounded decode step skips snapshot (step k+1 will not run)
+            ev_early.decode_batch_idx = 4
+            plan4, _ = prepare_decode_tracking(batch)
+            assert plan4.boundaries.mask == (False, False)
+
+            # settling an eviction decode row never asserts interval alignment or publishes
+            batch.decode_tracking = plan1
+            ev_early.output_ids.append(12)
+            assert (
+                settle_decode_tracking(tree, ev_early, batch, 0, verify=None) is False
+            )
+            assert ev_early.kv.mamba_last_track_seqlen is None
+
+            # verify tracking always skips eviction requests (-1)
+            assert prepare_verify_tracking(batch, max_span=16).positions == (-1, -1)
+            assert plan_verify_tracking(batch, 16, 16).positions == (-1, -1)
+    finally:
+        reset_context()
+
+
+@pytest.mark.parametrize("keep_turn", [False, True])
+@pytest.mark.parametrize("early_step", ["prefill", "decode", "mixed_extra"])
+def test_eviction_overlap_early_stop_rollback_and_zero_kv_leak(keep_turn, early_step):
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.managers.scheduler_components.batch_result_processor import (
+        SchedulerBatchResultProcessor,
+    )
+    from sglang.srt.managers.scheduler_components.request_list import (
+        KeyedReqList,
+        ListKind,
+        move,
+    )
+    from sglang.srt.managers.utils import GenerationBatchResult
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.runtime_context import publish, reset_context
+    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.session.attention_eviction import EvictionRollbackSnapshot
+    from sglang.test.scheduler_test_utils import release_only_retirer
+
+    reset_context()
+    publish(
+        ServerArgs(
+            model_path="dummy",
+            disable_overlap_schedule=False,
+            mamba_radix_cache_strategy="extra_buffer",
+        ),
+        role="scheduler",
+    )
+    try:
+        copied: list[tuple[list[int], list[int]]] = []
+        pool = NS(
+            req_to_token=torch.arange(64, dtype=torch.int32).reshape(1, 64),
+            holds_state_slots=True,
+            enable_mamba_extra_buffer_lazy=False,
+            free=lambda r: None,
+        )
+        alloc = _DummyAlloc(page_size=1)
+        alloc.state = NS(
+            sub_pool="mamba",
+            pool=NS(
+                copy_from=lambda src, dst: copied.append((src.tolist(), dst.tolist()))
+            ),
+            slots=NS(free=lambda s, owned=True: None),
+            tracks_decode_state=False,
+            can_resume_after_decode=True,
+        )
+        alloc.state_ids = lambda sub_pool: NS(ids=lambda x: x)
+        alloc.storage = None
+        freed_ranges: list[tuple[int, int]] = []
+        cache = NS(
+            page_size=1,
+            logical_page_size=1,
+            req_to_token_pool=pool,
+            token_to_kv_pool_allocator=alloc,
+            fences_loads_behind_forward=True,
+            supports_mamba=lambda: True,
+            supports_swa=lambda: False,
+            supports_prefix_sharing=lambda: False,
+            window_slots=lambda: (),
+            free_kv_row=lambda kv, ranges, rotation_base=None: freed_ranges.extend(
+                ranges
+            ),
+            unlock=lambda lock: None,
+            finish=lambda h, o: None,
+            on_release=lambda r, checkpointed=False: None,
+            checkpoint=lambda r, up_to: None,
+            is_session_owned=lambda r: True,
+            streaming_session_reusable_prefix_len=lambda sid: 0,
+            lease_checkpoint_state_slots=lambda reqs: patch("builtins.id"),
+        )
+        cache.session = StreamingSession(cache)
+        cache.session._storage = lambda: NS(
+            park_row=lambda s: None,
+            unpark_row=lambda s: None,
+            advance=lambda r, tracking=None: None,
+            release_row=lambda s: None,
+            end_network_transfer=lambda r: None,
+        )
+        cache.claim_kv_row = cache.session.try_cache_finished_req
+
+        sess = Session(256, "ev-rb", streaming=True, attention_eviction=True)
+        stop_tok = 99
+        first_tok = 200 if keep_turn else 50
+        sp = SP(
+            max_new_tokens=10,
+            stop_token_ids=[stop_tok],
+            stop_token_ids_only=True,
+            ignore_eos=False,
+        )
+        sp.normalize(None)
+        ev = sess.eviction_state.prepare(
+            [10, 11, 12, 13],
+            _pos(0, 4),
+            evict_to=0,
+            keep_first_token_ids=[200],
+            prefill_only=False,
+        )
+        req = Req(
+            "r-rb", "", array("q", [10, 11, 12, 13]), sp, vocab_size=256, session=sess
+        )
+        req.eviction_request = ev
+        req.skip_radix_cache_insert = True
+        sess._inflight_req = req
+
+        committed_k = 4 if early_step == "prefill" else 5
+        slot_pos = 0 if early_step == "prefill" else 1
+        # step k+1 already launched: inflight_steps == 2 and kv allocated/committed +1
+        req.kv = ReqKvInfo(
+            req_pool_idx=0,
+            kv_allocated_len=committed_k + 1,
+            kv_committed_len=committed_k + 1,
+            mamba_pool_idx=T(10),
+            mamba_ping_pong_track_buffer=T([20, 21]),
+            mamba_ping_pong_empty=[False, False],
+        )
+        if early_step != "prefill":
+            req.output_ids.append(first_tok)
+        req.inflight_steps = 2
+        cache.session.take(req)
+
+        running_list = KeyedReqList(ListKind.DECODING)
+        move([req], running_list)
+        streamed: list[list[str]] = []
+        retirer = release_only_retirer(cache)
+        metrics = MagicMock()
+        metrics.num_generated_tokens = 0
+        metrics.forward_ct_decode = 0
+        proc = SchedulerBatchResultProcessor(
+            model_config=NS(
+                think_end_ids=None,
+                think_end_lookahead_id=None,
+                think_implicit_end_ids=None,
+                think_start_ids=None,
+                self_opened_think_start_ids=None,
+            ),
+            is_generation=True,
+            tree_cache=cache,
+            req_to_token_pool=pool,
+            token_to_kv_pool_allocator=alloc,
+            tp_worker=NS(),
+            spec_worker=None,
+            request_retirer=retirer,
+            output_streamer=NS(
+                stream_output=lambda reqs, *a, **kw: streamed.append(
+                    [r.rid for r in reqs]
+                )
+            ),
+            logprob_result_processor=MagicMock(),
+            metrics_reporter=metrics,
+            metrics_collector=None,
+            beam_coordinator=MagicMock(),
+            hisparse_coordinator=None,
+            uocr_runtime=None,
+            decode_offload_manager=None,
+            kv_weight_version_tracker=None,
+            abort_request=lambda *a, **kw: None,
+            still_in_batch=lambda r: r in running_list,
+            prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
+        )
+
+        # Step k: emits stop token while step k+1 is already in flight
+        b_k = ScheduleBatch(reqs=[req])
+        b_k.forward_mode = (
+            ForwardMode.EXTEND if early_step == "prefill" else ForwardMode.DECODE
+        )
+        b_k.spec_algorithm = NS(is_none=lambda: True)
+        b_k.return_logprob = False
+        b_k.return_hidden_states = False
+        b_k.prefill_stats = None
+        b_k.prefix_lens = [0]
+        b_k.extend_lens = [4]
+        res_k = GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(next_token_logits=T([[0.0]])),
+            next_token_ids=T([stop_tok if early_step == "prefill" else stop_tok]),
+            eviction_rollback_snapshots={
+                0: EvictionRollbackSnapshot(
+                    slot_pos=slot_pos, committed_len=committed_k
+                )
+            },
+        )
+        if early_step == "prefill":
+            proc.process_batch_result_prefill(b_k, res_k)
+        else:
+            proc.process_batch_result_decode(b_k, res_k)
+        req.inflight_steps -= 1
+
+        # deferred: not streamed, not released, eviction state not yet committed
+        assert req.finished() is True
+        assert req.pending_eviction_rollback is not None
+        assert streamed == [[]]
+        assert sess._inflight_req is req
+        assert copied == []
+        assert freed_ranges == []
+
+        # Step k+1: extra overlapped step completes -> rollback GDN + trim KV + stream + release
+        b_next = ScheduleBatch(reqs=[req])
+        b_next.forward_mode = (
+            ForwardMode.MIXED if early_step == "mixed_extra" else ForwardMode.DECODE
+        )
+        b_next.spec_algorithm = NS(is_none=lambda: True)
+        b_next.return_logprob = False
+        b_next.return_hidden_states = False
+        b_next.prefill_stats = None
+        b_next.prefix_lens = [committed_k]
+        b_next.extend_lens = [1]
+        b_next.decoding_reqs = [req] if early_step == "mixed_extra" else None
+        res_next = GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(next_token_logits=T([[0.0]])),
+            next_token_ids=T([77]),  # junk token must be discarded
+        )
+        if early_step == "mixed_extra":
+            proc.process_batch_result_prefill(b_next, res_next)
+        else:
+            proc.process_batch_result_decode(b_next, res_next)
+        req.inflight_steps -= 1
+
+        assert req.pending_eviction_rollback is None
+        assert streamed == [[], ["r-rb"]]
+        assert sess._inflight_req is None
+        assert copied == [([20 + slot_pos], [10])]
+        # junk token 77 was never appended
+        expected_out = [stop_tok] if early_step == "prefill" else [first_tok, stop_tok]
+        assert list(req.output_ids) == expected_out
+        if early_step != "mixed_extra":
+            # discarded token did not inflate num_generated_tokens
+            assert metrics.num_generated_tokens == (0 if early_step == "prefill" else 1)
+        # eviction state & KV slot accounting match non-overlap identically (zero leaks)
+        es = sess.eviction_state
+        slot = cache.session.slots["ev-rb"]
+        assert es.physical_tokens == committed_k
+        if keep_turn and early_step != "prefill":
+            assert es.committed_len == committed_k
+            assert slot.kv.kv_allocated_len == committed_k
+            assert slot.kv.kv_committed_len == committed_k
+            assert freed_ranges == [(committed_k, committed_k + 1)]
+        else:
+            assert es.committed_len == 0
+            assert slot.kv.kv_allocated_len == 0
+            assert slot.kv.kv_committed_len == 0
+            assert freed_ranges == [(committed_k, committed_k + 1), (0, committed_k)]
+    finally:
+        reset_context()
+
+
+def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
+    from sglang.srt.managers.io_struct import CloseSessionReqInput
+    from sglang.srt.managers.req_types import FINISH_ABORT
+    from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.runtime_context import publish, reset_context
+    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.session.session_controller import SessionController
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    # 1. CloseSession / maybe_reap defers while a text-only streaming turn is still in flight
+    released_sessions: list[str] = []
+    fake_cache = NS(
+        release_radix_session=lambda sid: None,
+        release_session=lambda sid: released_sessions.append(sid),
+    )
+    ctrl = SessionController(fake_cache)
+    sess = Session(256, "s-close", streaming=True, attention_eviction=True)
+    turn = Req("t0", "", array("q", [1, 2]), SP(max_new_tokens=4), session=sess)
+    turn.finished_reason = FINISH_LENGTH(length=1)
+    turn.multimodal_inputs = None
+    turn.inflight_steps = 1
+    sess.turns["t0"] = turn
+    ctrl.sessions["s-close"] = sess
+
+    ctrl.close(CloseSessionReqInput(session_id="s-close"))
+    assert sess.close_on_finish is True
+    assert "s-close" in ctrl.sessions and released_sessions == []
+
+    turn.inflight_steps = 0
+    ctrl.maybe_reap(now=10.0, interval=0.0)
+    assert "s-close" not in ctrl.sessions and released_sessions == ["s-close"]
+
+    # 2. _reqs_finishing_inflight excludes aborted eviction reqs; DFlash / no-extra-buffer sync gate
+    reset_context()
+    publish(
+        ServerArgs(
+            model_path="dummy",
+            disable_overlap_schedule=False,
+            mamba_radix_cache_strategy="extra_buffer",
+        ),
+        role="scheduler",
+    )
+    try:
+        ev_req = Req(
+            "r-ev",
+            "",
+            array("q", [1, 2]),
+            SP(
+                max_new_tokens=8,
+                stop_token_ids=[99],
+                stop_token_ids_only=True,
+                ignore_eos=False,
+            ),
+            vocab_size=128,
+        )
+        ev_req.eviction_request = EvictionRequest((1, 2), _pos(0, 2), 0, 0, 0)
+        ev_req.inflight_steps = 1
+        ev_req.kv = ReqKvInfo(
+            req_pool_idx=0,
+            mamba_pool_idx=T(1),
+            mamba_ping_pong_track_buffer=T([2, 3]),
+            mamba_ping_pong_empty=[False, False],
+        )
+
+        # non-spec with two eager ping-pong slots overlaps without draining
+        sched_nonspec = NS(
+            enable_skip_finishing_decode=True,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+        )
+        assert (
+            Scheduler._reqs_finishing_inflight(sched_nonspec, NS(reqs=[ev_req])) == []
+        )
+        assert (
+            Scheduler._eviction_req_needs_sync_before_decode(sched_nonspec, ev_req)
+            is False
+        )
+
+        # client abort immediately excludes eviction req from next decode step
+        ev_req.request_finish(FINISH_ABORT("cancelled"))
+        assert Scheduler._reqs_finishing_inflight(sched_nonspec, NS(reqs=[ev_req])) == [
+            ev_req
+        ]
+        ev_req.clear_requested_finish()
+
+        # without ping-pong slots (e.g. --disable-radix-cache), early-stoppable req syncs
+        ev_req.kv.mamba_ping_pong_track_buffer = None
+        assert (
+            Scheduler._eviction_req_needs_sync_before_decode(sched_nonspec, ev_req)
+            is True
+        )
+
+        # pure length-only eviction req overlaps even without ping-pong slots
+        ev_len = Req(
+            "r-len",
+            "",
+            array("q", [1, 2]),
+            SP(max_new_tokens=8, ignore_eos=True),
+            vocab_size=128,
+        )
+        ev_len.eviction_request = EvictionRequest((1, 2), _pos(0, 2), 0, 0, 0)
+        ev_len.inflight_steps = 1
+        assert (
+            Scheduler._eviction_req_needs_sync_before_decode(sched_nonspec, ev_len)
+            is False
+        )
+
+        # DFlash2 always syncs in-flight eviction reqs before their next verify
+        sched_dflash = NS(
+            enable_skip_finishing_decode=True,
+            spec_algorithm=SpeculativeAlgorithm.DFLASH,
+        )
+        assert (
+            Scheduler._eviction_req_needs_sync_before_decode(sched_dflash, ev_len)
+            is True
+        )
+
+        # _mix_prefill_with_running leaves in-flight DFlash2 eviction reqs unmixed so
+        # another session's prefill still overlaps with the in-flight verify step
+        sched_dflash.is_mixed_chunk = True
+        sched_dflash._reqs_finishing_inflight = lambda b: (
+            Scheduler._reqs_finishing_inflight(sched_dflash, b)
+        )
+        sched_dflash._eviction_req_needs_sync_before_decode = lambda r: (
+            Scheduler._eviction_req_needs_sync_before_decode(sched_dflash, r)
+        )
+        new_batch = NS(
+            input_embeds=None, reqs=[NS(is_prefill_only=False)], decoding_reqs="x"
+        )
+        running_batch = NS(
+            reqs=[ev_len],
+            is_empty=lambda: False,
+            filter_batch=MagicMock(side_effect=AssertionError("must not mutate")),
+        )
+        returned_running = Scheduler._mix_prefill_with_running(
+            sched_dflash, new_batch=new_batch, running_batch=running_batch
+        )
+        assert returned_running is running_batch
+        assert new_batch.decoding_reqs is None
+
+        # 3. Same-session vs multi-session serialization check:
+        # same session drains pending inflight_steps; a different session does not.
+        from sglang.srt.managers.io_struct import (
+            SessionParams,
+            TokenizedGenerateReqInput,
+        )
+        from sglang.srt.managers.scheduler_components.inflight_steps import (
+            InflightStep,
+            InflightSteps,
+        )
+
+        sess_a = Session(256, "sess-a", streaming=True, attention_eviction=True)
+        sess_b = Session(256, "sess-b", streaming=True, attention_eviction=True)
+        req_a1 = Req("a1", "", array("q", [1, 2]), SP(max_new_tokens=2), session=sess_a)
+        req_a1.eviction_request = sess_a.eviction_state.prepare(
+            [1, 2], _pos(0, 2), evict_to=0, prefill_only=False
+        )
+        req_a1.inflight_steps = 1
+        sess_a._inflight_req = req_a1
+
+        drained: list[str] = []
+        inflight = InflightSteps()
+        inflight.push(InflightStep(batch=NS(reqs=[req_a1]), result=NS()))
+
+        def _drain():
+            drained.append("drained")
+            inflight.popleft()
+            req_a1.inflight_steps = 0
+            sess_a.eviction_state.finish(
+                req_a1.eviction_request,
+                input_ids=[1, 2],
+                output_ids=[3, 4],
+                consumed_len=3,
+            )
+            req_a1.finished_reason = FINISH_LENGTH(length=2)
+            sess_a.finish_req(req_a1)
+
+        ctrl2 = SessionController(fake_cache)
+        ctrl2.sessions["sess-a"] = sess_a
+        ctrl2.sessions["sess-b"] = sess_b
+
+        def _make_recv(sid: str, rid: str):
+            return TokenizedGenerateReqInput(
+                rid=rid,
+                input_text="",
+                input_ids=array("q", [5, 6]),
+                mm_inputs=None,
+                input_embeds=None,
+                token_type_ids=None,
+                sampling_params=SP(max_new_tokens=2),
+                return_logprob=False,
+                logprob_start_len=-1,
+                top_logprobs_num=0,
+                token_ids_logprob=None,
+                stream=False,
+                session_params=SessionParams(
+                    id=sid, evict_attention_to=0, mrope_positions=_pos(0, 2)
+                ),
+            )
+
+        drain_sched = NS(
+            inflight_steps=inflight,
+            _drain_overlap_results=_drain,
+        )
+
+        # Different session B arrives while session A is in flight -> NO drain!
+        recv_b = _make_recv("sess-b", "b1")
+        assert Scheduler._drain_if_same_session_inflight(drain_sched, sess_b) is False
+        req_b1 = sess_b.create_req(recv_b, None, 128, set())
+        assert req_b1.finished_reason is None and drained == []
+
+        # Same session A turn 2 arrives while turn 1 is in flight -> drains first, then succeeds!
+        recv_a2 = _make_recv("sess-a", "a2")
+        assert Scheduler._drain_if_same_session_inflight(drain_sched, sess_a) is True
+        req_a2 = sess_a.create_req(recv_a2, None, 128, set())
+        assert drained == ["drained"]
+        assert req_a2.finished_reason is None
+        assert req_a2.eviction_request.physical_start == 3
+        assert req_a2.eviction_request.previous_committed_len == 0
+
+        # 4. _drain_for_eviction_decode_if_needed drains for DFlash2, skips for finishing reqs
+        inflight2 = InflightSteps()
+        inflight2.push(InflightStep(batch=NS(reqs=[ev_len]), result=NS()))
+        drained2: list[str] = []
+        dflash_drain_sched = NS(
+            enable_skip_finishing_decode=True,
+            spec_algorithm=SpeculativeAlgorithm.DFLASH,
+            inflight_steps=inflight2,
+            _drain_overlap_results=lambda: drained2.append("drained"),
+        )
+        dflash_drain_sched._reqs_finishing_inflight = lambda b: (
+            Scheduler._reqs_finishing_inflight(dflash_drain_sched, b)
+        )
+        dflash_drain_sched._eviction_req_needs_sync_before_decode = lambda r: (
+            Scheduler._eviction_req_needs_sync_before_decode(dflash_drain_sched, r)
+        )
+        assert (
+            Scheduler._drain_for_eviction_decode_if_needed(
+                dflash_drain_sched, NS(reqs=[ev_len])
+            )
+            is True
+        )
+        assert drained2 == ["drained"]
+
+        # prefill-only (max_new_tokens=0) eviction req is already finishing -> no drain
+        ev_pf0 = Req(
+            "r-pf0",
+            "",
+            array("q", [1, 2]),
+            SP(max_new_tokens=0, ignore_eos=True),
+            vocab_size=128,
+        )
+        ev_pf0.eviction_request = EvictionRequest((1, 2), _pos(0, 2), 0, 0, 0)
+        ev_pf0.inflight_steps = 1
+        assert (
+            Scheduler._drain_for_eviction_decode_if_needed(
+                dflash_drain_sched, NS(reqs=[ev_pf0])
+            )
+            is False
+        )
+        assert drained2 == ["drained"]
+    finally:
+        reset_context()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
