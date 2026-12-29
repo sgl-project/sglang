@@ -627,11 +627,10 @@ class ModelOptNvFp4OnlineFusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         """
 
         def stage_pending_tensor(tensor: torch.Tensor) -> torch.Tensor:
-            # Move GPU tensors to host while waiting for cross-file pairs so
-            # pending unquantized halves and stacked views do not pin VRAM.
-            if tensor.device.type != "cpu":
-                return tensor.detach().to("cpu")
-            return tensor
+            # Copy to a standalone host tensor while waiting for cross-file
+            # pairs so staged halves do not pin VRAM, stacked buffers, or RunAI
+            # host ring slots.
+            return tensor.detach().to("cpu", copy=True)
 
         pending_w13_weights = {}
         pending_w13_lock = threading.Lock()

@@ -953,11 +953,10 @@ class GptOssForCausalLM(nn.Module):
                 ):
                     yield name, weight
                 else:
-                    # Held until all experts finish streaming; move GPU tensors
-                    # to host so retained weights do not add to peak VRAM.
-                    if weight.device.type != "cpu":
-                        weight = weight.detach().to("cpu")
-                    normal_weights.append((name, weight))
+                    # Held until all experts finish streaming; copy to a
+                    # standalone host tensor so retained weights do not pin
+                    # VRAM or RunAI host ring slots.
+                    normal_weights.append((name, weight.detach().to("cpu", copy=True)))
 
         mxfp4_loaded_params = self._load_mxfp4_experts_weights(experts(weights))
         self._load_normal_weights(

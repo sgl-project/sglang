@@ -4,6 +4,7 @@
 
 import inspect
 import logging
+import threading
 from enum import Enum
 from functools import cached_property
 from typing import Dict, List, Optional, Tuple
@@ -553,6 +554,7 @@ class FusedMoE(torch.nn.Module):
         self._mega_moe_w4a4 = is_w4a4_mxfp4_megamoe_enabled()
         self._pending_fp8_shared_weights: dict[tuple[int, str], torch.Tensor] = {}
         self._pending_fp8_shared_scales: dict[tuple[int, str], torch.Tensor] = {}
+        self._pending_fp8_shared_lock = threading.Lock()
 
         assert intermediate_size % self.moe_tp_size == 0
         self.intermediate_size_per_partition = intermediate_size // self.moe_tp_size
@@ -1275,18 +1277,24 @@ class FusedMoE(torch.nn.Module):
             return False
 
         key = (expert_id, shard_id)
-        if is_weight:
-            fp8_weight = loaded_weight
-            fp8_scale = self._pending_fp8_shared_scales.pop(key, None)
-            if fp8_scale is None:
-                self._pending_fp8_shared_weights[key] = loaded_weight
-                return True
-        else:
-            fp8_weight = self._pending_fp8_shared_weights.pop(key, None)
-            fp8_scale = loaded_weight
-            if fp8_weight is None:
-                self._pending_fp8_shared_scales[key] = loaded_weight
-                return True
+        with self._pending_fp8_shared_lock:
+            if is_weight:
+                fp8_weight = loaded_weight
+                fp8_scale = self._pending_fp8_shared_scales.pop(key, None)
+                if fp8_scale is None:
+                    # Clone staged half so cross-shard waits do not pin a RunAI host slot.
+                    self._pending_fp8_shared_weights[key] = (
+                        loaded_weight.detach().clone()
+                    )
+                    return True
+            else:
+                fp8_weight = self._pending_fp8_shared_weights.pop(key, None)
+                fp8_scale = loaded_weight
+                if fp8_weight is None:
+                    self._pending_fp8_shared_scales[key] = (
+                        loaded_weight.detach().clone()
+                    )
+                    return True
 
         logging.getLogger(__name__).warning_once(
             "Loading FP8 shared expert weights into FP4 fused MoE weights. "

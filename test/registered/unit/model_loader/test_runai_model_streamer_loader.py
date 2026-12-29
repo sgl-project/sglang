@@ -1,5 +1,7 @@
+import concurrent.futures
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from types import SimpleNamespace
@@ -9,6 +11,7 @@ from unittest.mock import patch
 import torch
 
 import sglang.srt.model_loader.loader as loader_mod
+import sglang.srt.model_loader.utils as model_loader_utils
 import sglang.srt.model_loader.weight_utils as weight_utils
 from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
@@ -250,6 +253,108 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
 
             self.assertEqual(streamer.device, expected_device)
             self.assertIs(streamer.owned, True)
+
+    def test_maybe_executor_submit_bounds_outstanding_loads(self):
+        """Async weight submission must cap queued tasks and CPU tensor bytes
+        so a fast reader cannot outrun slow workers and exhaust host RAM, while
+        still admitting a single tensor larger than the byte budget."""
+        started = [threading.Event() for _ in range(3)]
+        release = [threading.Event() for _ in range(3)]
+        completed = []
+
+        def load_weight(_param, _tensor, idx):
+            started[idx].set()
+            release[idx].wait(timeout=5)
+            completed.append(idx)
+
+        param = torch.nn.Parameter(
+            torch.empty(1024, dtype=torch.uint8), requires_grad=False
+        )
+        futures: list[concurrent.futures.Future] = []
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            # Byte cap (16 B) ignores destination nn.Parameter (1024 B), admits
+            # two 8-byte CPU tensors, and blocks the third until oldest finishes.
+            for idx in (0, 1):
+                model_loader_utils.maybe_executor_submit(
+                    executor=executor,
+                    futures=futures,
+                    use_async=True,
+                    func=load_weight,
+                    func_args=(param, torch.zeros(8, dtype=torch.uint8), idx),
+                    max_outstanding=8,
+                    max_outstanding_bytes=16,
+                )
+            self.assertTrue(started[0].wait(timeout=5))
+            self.assertTrue(started[1].wait(timeout=5))
+            self.assertEqual(len(futures), 2)
+
+            third_submitted = threading.Event()
+
+            def submit_third():
+                model_loader_utils.maybe_executor_submit(
+                    executor=executor,
+                    futures=futures,
+                    use_async=True,
+                    func=load_weight,
+                    func_args=(param, torch.zeros(8, dtype=torch.uint8), 2),
+                    max_outstanding=8,
+                    max_outstanding_bytes=16,
+                )
+                third_submitted.set()
+
+            producer = threading.Thread(target=submit_third)
+            producer.start()
+            self.assertFalse(third_submitted.wait(timeout=0.05))
+
+            release[0].set()
+            producer.join(timeout=5)
+            self.assertTrue(third_submitted.is_set())
+            self.assertEqual(completed, [0])
+
+            release[1].set()
+            release[2].set()
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+
+            # A single oversized tensor (> byte budget) is admitted once drained.
+            oversized_seen = []
+            model_loader_utils.maybe_executor_submit(
+                executor=executor,
+                futures=futures,
+                use_async=True,
+                func=lambda _p, t: oversized_seen.append(t.numel()),
+                func_args=(param, torch.zeros(32, dtype=torch.uint8)),
+                max_outstanding=1,
+                max_outstanding_bytes=16,
+            )
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+            self.assertEqual(oversized_seen, [32])
+
+            # Worker exceptions surface during reaping on subsequent submissions.
+            def fail(_p, _t):
+                raise RuntimeError("boom")
+
+            model_loader_utils.maybe_executor_submit(
+                executor=executor,
+                futures=futures,
+                use_async=True,
+                func=fail,
+                func_args=(param, torch.zeros(4, dtype=torch.uint8)),
+                max_outstanding=1,
+                max_outstanding_bytes=16,
+            )
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                model_loader_utils.maybe_executor_submit(
+                    executor=executor,
+                    futures=futures,
+                    use_async=True,
+                    func=lambda _p, _t: None,
+                    func_args=(param, torch.zeros(4, dtype=torch.uint8)),
+                    max_outstanding=1,
+                    max_outstanding_bytes=16,
+                )
 
     def test_deepseek_v4_streaming_dequant_fp8_wo_a_pairs_weight_and_scale(self):
         weight = torch.eye(128, dtype=torch.float32).to(torch.float8_e4m3fn)
