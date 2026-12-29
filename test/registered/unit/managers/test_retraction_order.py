@@ -1,12 +1,15 @@
 import unittest
 from types import SimpleNamespace
 
+import torch
+
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
     decode_retraction_order,
     retract_decode,
 )
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -57,6 +60,33 @@ class TestRetractionOrder(CustomTestCase):
     def test_priority_ties_fall_back_to_length(self):
         reqs = [_req(1, priority=1), _req(5, priority=1)]
         self.assertEqual(_order(reqs, _args("priority", low_first=True)), [1, 0])
+
+    def test_decode_bound_is_only_sufficient(self):
+        """A shortfall against the bound requires exact pricing before eviction."""
+        pool = PagedTokenToKVPoolAllocator(
+            size=8,
+            page_size=4,
+            dtype=torch.float16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        reqs = [_req(1), _req(1)]
+        for req in reqs:
+            req.beam_group = None
+            req.kv = ReqKvInfo(kv_committed_len=4, kv_allocated_len=4)
+        batch = ScheduleBatch(reqs=reqs, token_to_kv_pool_allocator=pool)
+        with get_context().override_server_args(
+            page_size=4,
+            speculative_algorithm="EAGLE",
+            speculative_eagle_topk=1,
+            speculative_num_steps=3,
+            speculative_num_draft_tokens=4,
+        ):
+            # One free page per request cannot cover an eight-token lookahead.
+            self.assertFalse(batch.check_decode_mem())
+            reqs[0].kv.kv_allocated_len = 12
+            self.assertTrue(batch.check_decode_mem())
 
     def test_retraction_with_one_slot_left_in_a_page(self):
         """Removing a row that fits its current page must not reduce decode demand."""

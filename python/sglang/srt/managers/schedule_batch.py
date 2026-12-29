@@ -67,10 +67,17 @@ from sglang.srt.mem_cache.allocation import (
     alloc_for_decode,
     alloc_for_extend,
 )
-from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
-from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocation_sizing import (
+    decode_alloc_targets,
+    get_decode_ahead,
+)
+from sglang.srt.mem_cache.allocator import (
+    BaseTokenToKVPoolAllocator,
+    PagedTokenToKVPoolAllocator,
+    TokenToKVPoolAllocator,
+)
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
-from sglang.srt.mem_cache.capacity import capacity_decision
+from sglang.srt.mem_cache.capacity import capacity_decision, tokens_fit
 from sglang.srt.mem_cache.decode_tracking import (
     DecodeTracking,
     prepare_decode_tracking,
@@ -1299,6 +1306,21 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             for allocated, target in zip(allocated_lens, target_lens)
         ) + num_beam_member_rows(requests)
 
+    def _decode_fits_without_reclaim(self) -> bool:
+        allocator = self.token_to_kv_pool_allocator
+        # Subclasses can have additional reservations or collective checks.
+        if type(allocator) not in (TokenToKVPoolAllocator, PagedTokenToKVPoolAllocator):
+            return False
+        page_size = allocator.page_size
+        # On a tight pool, defer before scanning for beam members.
+        if not tokens_fit(allocator, len(self.reqs) * page_size):
+            return False
+        # Committed KV never exceeds allocated KV. Even a row exactly on a
+        # page boundary needs at most the rounded lookahead in new pages.
+        per_row = ceil_align(get_decode_ahead(), page_size)
+        upper = len(self.reqs) * per_row + num_beam_member_rows(self.reqs)
+        return tokens_fit(allocator, upper)
+
     @capacity_decision
     def check_decode_mem(self, selected_indices: Optional[List[int]] = None):
         """Whether the next decode step fits in the KV pool. The ALLOCATOR owns
@@ -1306,6 +1328,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         the retract loop converges on this same check, so allocator-side
         shortfalls retract gracefully instead of tripping fail-loud alloc
         errors."""
+        if selected_indices is None and self._decode_fits_without_reclaim():
+            return True
         num_tokens = self.new_tokens_required_next_decode(selected_indices)
         requests = (
             self.reqs
