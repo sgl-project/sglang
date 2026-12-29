@@ -34,9 +34,7 @@ from sglang.srt.arg_groups.fields.disagg import DEFERRED_DECODE_ALLOCATION_POLIC
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width, is_deepseek_dsa
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
-from sglang.srt.disaggregation.registry import (
-    get_transfer_backend_loader,
-)
+from sglang.srt.disaggregation.registry import get_transfer_backend_loader
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
@@ -440,7 +438,7 @@ def lacks_decode_peer(
     req: Union[Req, GenerateReqInput, TokenizedGenerateReqInput],
     *,
     disaggregation_mode: DisaggregationMode,
-    transfer_backend: ResolvedTransferBackend,
+    transfer_backend: str,
 ) -> bool:
     """Whether a request to a prefill server names no bootstrap host, so that
     no decode can find its KV. The caller passes its own mode and backend."""
@@ -455,7 +453,7 @@ def answered_by_prefill(
     req: Req,
     *,
     disaggregation_mode: DisaggregationMode,
-    transfer_backend: ResolvedTransferBackend,
+    transfer_backend: str,
 ) -> bool:
     """Whether the prefill server answers this admitted request by itself: it
     has no decode peer, and asks for no more than the token prefill samples.
@@ -1213,21 +1211,12 @@ class MetadataBuffers:
 #########################
 
 
-class TransferBackend(Enum):
+class TransferBackend:
     MOONCAKE = "mooncake"
     MORI = "mori"
     NIXL = "nixl"
     ASCEND = "ascend"
     FAKE = "fake"
-
-    @staticmethod
-    def resolve(name: str) -> ResolvedTransferBackend:
-        get_transfer_backend_loader(name)
-        return _BUILTIN_BACKENDS.get(name, name)
-
-
-_BUILTIN_BACKENDS = {backend.value: backend for backend in TransferBackend}
-ResolvedTransferBackend = TransferBackend | str
 
 
 class KVClassType(Enum):
@@ -1240,42 +1229,35 @@ class KVClassType(Enum):
 
 @overload
 def get_kv_class(
-    transfer_backend: ResolvedTransferBackend, class_type: Literal[KVClassType.KVARGS]
+    transfer_backend: str, class_type: Literal[KVClassType.KVARGS]
 ) -> Type[KVArgs]: ...
 @overload
 def get_kv_class(
-    transfer_backend: ResolvedTransferBackend, class_type: Literal[KVClassType.MANAGER]
+    transfer_backend: str, class_type: Literal[KVClassType.MANAGER]
 ) -> Type[CommonKVManager]: ...
 @overload
 def get_kv_class(
-    transfer_backend: ResolvedTransferBackend, class_type: Literal[KVClassType.SENDER]
+    transfer_backend: str, class_type: Literal[KVClassType.SENDER]
 ) -> Type[CommonKVSender]: ...
 @overload
 def get_kv_class(
-    transfer_backend: ResolvedTransferBackend, class_type: Literal[KVClassType.RECEIVER]
+    transfer_backend: str, class_type: Literal[KVClassType.RECEIVER]
 ) -> Type[CommonKVReceiver]: ...
 @overload
 def get_kv_class(
-    transfer_backend: ResolvedTransferBackend,
+    transfer_backend: str,
     class_type: Literal[KVClassType.BOOTSTRAP_SERVER],
 ) -> Type[BaseKVBootstrapServer]: ...
 
 
-def get_kv_class(
-    transfer_backend: ResolvedTransferBackend, class_type: KVClassType
-) -> Optional[Type]:
+def get_kv_class(transfer_backend: str, class_type: KVClassType) -> Optional[Type]:
     from sglang.srt.disaggregation.base import KVArgs
 
     # Every backend shares the same KVArgs container.
     if class_type == KVClassType.KVARGS:
         return KVArgs
 
-    name = (
-        transfer_backend.value
-        if isinstance(transfer_backend, TransferBackend)
-        else transfer_backend
-    )
-    loader = get_transfer_backend_loader(name)
+    loader = get_transfer_backend_loader(transfer_backend)
     classes = loader()
     return {
         KVClassType.MANAGER: classes.manager,
@@ -2178,7 +2160,7 @@ def setup_page_row_kv_args(
     kv_args: KVArgs,
     *,
     token_to_kv_pool,
-    transfer_backend: ResolvedTransferBackend,
+    transfer_backend: str,
     draft_token_to_kv_pool=None,
     draft_window_pages: int = 0,
 ) -> None:

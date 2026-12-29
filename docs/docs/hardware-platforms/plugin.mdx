@@ -978,7 +978,10 @@ sglang serve --model-path <model> [options]
 
 Built-in backends and general plugins use the same registry to populate
 `--disaggregation-transfer-backend`. The `mooncake_tcp` CLI alias still
-selects Mooncake.
+selects Mooncake. Backend names are strings. Existing integrations can pass
+the configured name directly and compare it with `TransferBackend.MOONCAKE`
+using `==`. Remove calls to `TransferBackend(name)` and access to `.value`.
+
 Install the package on both prefill and decode workers and select the same
 backend on both sides. Using the entry point from the quick start, define
 the following functions in `my_general_plugin/__init__.py`.
