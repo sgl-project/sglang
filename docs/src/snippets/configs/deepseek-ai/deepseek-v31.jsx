@@ -83,7 +83,7 @@ export const config = (() => {
     const modelName = modelMap[modelname];
     const isXeon = hardware === 'xeon';
 
-    let cmd = 'python3 -m sglang.launch_server \\\n';
+    let cmd = 'sglang serve \\\n';
     cmd += `  --model-path ${modelName}`;
 
     if (isXeon) {

@@ -1,4 +1,4 @@
-// DFly2.1 speed rows use a running request limit of 64 for Balanced
+// DFly2.1 speed rows use a running request limit of 128 for High-Throughput
 // and the SGLang default of 48 for Low-Latency.
 // The card shows total input + output per GPU. Notes give aggregate output.
 export const benchmarks = [
@@ -30,24 +30,28 @@ export const benchmarks = [
     notes: "187/200 correct. The B300 INT4 run used the Triton W4A16 MoE fallback. Serving sweep pending.",
   },
   {
-    match: { hw: "b300", variant: "hy4.1-flash", quant: "nvfp4", strategy: "balanced" },
+    match: { hw: "b300", variant: "hy4.1-flash", quant: "nvfp4", strategy: "high-throughput" },
     sglang_version: "lmsysorg/sglang:hy4.1-flash",
     accuracy: { gsm8k_200_pct: 95.50 },
     speed: [
       {
         workload: { dataset: "random", isl: 2048, osl: 1024, max_concurrency: 1, num_prompts: 4 },
-        ttft_ms: 210.13, tpot_ms: 2.61, tokens_per_sec_per_gpu: 1063.09 / 4,
+        ttft_ms: 213.59, tpot_ms: 2.81, tokens_per_sec_per_gpu: 965.397520790525 / 4,
       },
       {
         workload: { dataset: "random", isl: 2048, osl: 1024, max_concurrency: 32, num_prompts: 64 },
-        ttft_ms: 831.20, tpot_ms: 5.90, tokens_per_sec_per_gpu: 11525.21 / 4,
+        ttft_ms: 748.73, tpot_ms: 6.31, tokens_per_sec_per_gpu: 11813.87928288488 / 4,
       },
       {
         workload: { dataset: "random", isl: 2048, osl: 1024, max_concurrency: 64, num_prompts: 128 },
-        ttft_ms: 1360.37, tpot_ms: 7.64, tokens_per_sec_per_gpu: 18034.85 / 4,
+        ttft_ms: 1507.66, tpot_ms: 7.47, tokens_per_sec_per_gpu: 17603.217677095363 / 4,
+      },
+      {
+        workload: { dataset: "random", isl: 2048, osl: 1024, max_concurrency: 128, num_prompts: 256 },
+        ttft_ms: 2251.21, tpot_ms: 11.50, tokens_per_sec_per_gpu: 23397.763556358583 / 4,
       },
     ],
-    notes: "GSM8K 191/200. TP4 output at c=1, 32 and 64 was 354.36, 3,841.74 and 6,011.62 tok/s. The c=64 results average two trials. At 16384/512 and c=8, output was 687.88 tok/s with TTFT p50 1,437.49 ms and TPOT p50/p99 7.63 / 14.36 ms. HiCache L2 restored 7/7 passkeys and reduced 4×8K multi-turn TTFT p50 by 1.94×.",
+    notes: "GSM8K 191/200. TP4 output at c=1/32/64/96/128 was 321.80, 3,937.96, 5,867.74, 6,960.28, 7,799.25 tok/s (+8.7% over non-speculative serving at c=128). A separate 16384/512 run at c=8 with a 64-request limit reached 687.88 tok/s. HiCache L2 restored 7/7 passkeys and reduced 4×8K multi-turn TTFT p50 by 1.94×.",
   },
   {
     match: { hw: "b300", variant: "hy4.1-flash", quant: "nvfp4", strategy: "low-latency" },
@@ -63,7 +67,7 @@ export const benchmarks = [
         ttft_ms: 2981.12, tpot_ms: 9.34, tokens_per_sec_per_gpu: 13097.36 / 4,
       },
     ],
-    notes: "GSM8K 191/200. TP4 output at c=32 and 64 was 4,146.48 and 4,365.79 tok/s. Low-Latency uses the default limit of 48 running requests. For c=64, choose Balanced to set `--max-running-requests 64`.",
+    notes: "GSM8K 191/200. TP4 output at c=32 and 64 was 4,146.48 and 4,365.79 tok/s. Low-Latency uses the default limit of 48 running requests.",
   },
   // GB300
   {
@@ -93,24 +97,28 @@ export const benchmarks = [
     notes: "186/200 correct and 9/10 vision cases. One vision response reached the token limit. The Triton W4A16 serving sweep is pending.",
   },
   {
-    match: { hw: "gb300", variant: "hy4.1-flash", quant: "nvfp4", strategy: "balanced" },
+    match: { hw: "gb300", variant: "hy4.1-flash", quant: "nvfp4", strategy: "high-throughput" },
     sglang_version: "lmsysorg/sglang:hy4.1-flash",
     accuracy: { gsm8k_200_pct: 95.50 },
     speed: [
       {
         workload: { dataset: "random", isl: 2048, osl: 1024, max_concurrency: 1, num_prompts: 4 },
-        ttft_ms: 225.74, tpot_ms: 2.80, tokens_per_sec_per_gpu: 983.90 / 4,
+        ttft_ms: 228.92, tpot_ms: 2.85, tokens_per_sec_per_gpu: 967.04 / 4,
       },
       {
         workload: { dataset: "random", isl: 2048, osl: 1024, max_concurrency: 32, num_prompts: 64 },
-        ttft_ms: 687.26, tpot_ms: 6.43, tokens_per_sec_per_gpu: 11559.08 / 4,
+        ttft_ms: 746.77, tpot_ms: 5.90, tokens_per_sec_per_gpu: 12101.56 / 4,
       },
       {
         workload: { dataset: "random", isl: 2048, osl: 1024, max_concurrency: 64, num_prompts: 128 },
-        ttft_ms: 1119.36, tpot_ms: 7.98, tokens_per_sec_per_gpu: 17763.13 / 4,
+        ttft_ms: 1143.24, tpot_ms: 7.81, tokens_per_sec_per_gpu: 17870.0 / 4,
+      },
+      {
+        workload: { dataset: "random", isl: 2048, osl: 1024, max_concurrency: 128, num_prompts: 256 },
+        ttft_ms: 1977.92, tpot_ms: 11.43, tokens_per_sec_per_gpu: 23868.23 / 4,
       },
     ],
-    notes: "GSM8K 191/200 and 10/10 vision cases. TP4 output at c=1, 32 and 64 was 327.97, 3,853.03 and 5,921.04 tok/s. Single-node 1P1D TP2+TP2 at c=32 reached 3,584.18 output tok/s with TTFT p50 1,010.13 ms and TPOT p50/p99 5.98 / 8.11 ms.",
+    notes: "GSM8K 191/200 and 10/10 vision cases. TP4 output at c=1/32/64/96/128 was 322.35, 4,033.85, 5,956.67, 7,092.38, 7,956.08 tok/s (+10.9% over non-speculative serving at c=128). Single-node 1P1D TP2+TP2 at c=32 reached 3,584.18 output tok/s with TTFT p50 1,010.13 ms and TPOT p50/p99 5.98 / 8.11 ms.",
   },
   {
     match: { hw: "gb300", variant: "hy4.1-flash", quant: "nvfp4", strategy: "low-latency" },

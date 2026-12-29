@@ -18,10 +18,13 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from sglang.srt.multimodal.processors import ernie45_vl
+from sglang.srt.multimodal.processors import cosmos3_edge, ernie45_vl
+from sglang.srt.multimodal.processors.mimo_v2 import MiMoProcessor
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     preprocess_qwen3_vl_video_sync,
     preprocess_video_sync,
+    smart_nframes,
+    smart_resize,
 )
 from sglang.srt.utils import video_decoder
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
@@ -86,6 +89,28 @@ class _FakeDecordReader:
 
     def get_batch(self, indices):
         return _FakeDecordBatch(self._frames[indices].copy())
+
+
+class TestMediaGeometry(CustomTestCase):
+    def test_frame_limits(self):
+        for total, qwen, ernie in [(9, 4, 8), (120, 8, 16), (12000, 768, 180)]:
+            self.assertEqual(smart_nframes({}, total, 30), qwen)
+            self.assertEqual(ernie45_vl.smart_nframes({}, total, 30), ernie)
+        for sample in (smart_nframes, ernie45_vl.smart_nframes):
+            self.assertEqual(sample({"max_frames": 7}, 120, 30), 6)
+            self.assertEqual(sample({"nframes": 12}, 120, 30), 12)
+
+    def test_aspect_ratio_policy(self):
+        with self.assertRaisesRegex(ValueError, "aspect ratio"):
+            smart_resize(1, 201)
+        self.assertEqual(ernie45_vl.smart_resize(1, 201), (28, 5600))
+        self.assertEqual(MiMoProcessor.smart_resize(1, 201, 28, 1, 200000), (28, 5628))
+
+    def test_cosmos_budget_spans_frames(self):
+        resize = cosmos3_edge._smart_resize
+        budget = dict(factor=16, min_pixels=256, max_pixels=4096)
+        self.assertEqual(resize(64, 64, num_frames=4, **budget), (32, 32))
+        self.assertEqual(resize(16, 256, num_frames=4, **budget), (16, 128))
 
 
 class TestVideoDecoderNoPinMemory(CustomTestCase):
