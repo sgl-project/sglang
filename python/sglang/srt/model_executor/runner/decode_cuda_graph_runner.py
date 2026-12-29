@@ -345,7 +345,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self.require_mlp_sync = (
             get_parallel().attn_dp_enabled or self.require_gathered_buffer
         )
-        self.enable_two_batch_overlap = get_exec().overlap.enable_two_batch_overlap
+        # A draft runs unsplit on a plain backend while its target overlaps.
+        self.enable_two_batch_overlap = (
+            get_exec().overlap.enable_two_batch_overlap
+            and not model_runner.is_draft_worker
+        )
         self.use_ngram_embedding = model_runner.ngram_embedding_manager.enabled
         self.enable_profile_cuda_graph = get_exec().graph.enable_profile_cuda_graph
 
