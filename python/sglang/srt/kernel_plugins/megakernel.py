@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Launcher and child-process selection of out-of-tree megakernel providers."""
+"""Megakernel provider selection and preparation for graph capture."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 
 if TYPE_CHECKING:
+    from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.server_args import ServerArgs
 
 
@@ -145,3 +146,12 @@ def check_oot_megakernel_worker(server_args: ServerArgs) -> None:
             "this SGLang build can select the out-of-tree megakernel but "
             "does not yet support installing it in a model worker"
         )
+
+
+def prepare_megakernel_for_capture(model_runner: ModelRunner) -> None:
+    """Bind NPU or prepare NVIDIA resources after KV allocation, before graph capture."""
+    from sglang.srt.kernel_plugins.npu import install_npu_megakernel
+    from sglang.srt.kernel_plugins.nvidia.binding import prepare_megakernel
+
+    install_npu_megakernel(model_runner)
+    prepare_megakernel(model_runner)

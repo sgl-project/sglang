@@ -27,8 +27,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import TboCudaGraphRunnerPlugin
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.npu import install_npu_megakernel
-from sglang.srt.kernel_plugins.nvidia.binding import prepare_megakernel
+from sglang.srt.kernel_plugins.megakernel import prepare_megakernel_for_capture
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
@@ -278,32 +277,13 @@ class BaseRunner(ABC):
             return
         mr._kernel_warmed_up = True
 
-        if mr.device == "npu":
-            # Eager warmup binds the NPU MegaKernel after KV allocation,
-            # before the graph runner selects its capture backend.
-            install_npu_megakernel(mr)
-            return
+        if mr.device == "cuda":
+            self._prepare_cuda_resources()
 
+        prepare_megakernel_for_capture(mr)
         if mr.device != "cuda":
             return
 
-        # First, so that everything below tunes into the store serving reads.
-        attach_flashinfer_managed_autotune_cache(mr)
-
-        self._pre_initialize_flashinfer_allreduce_workspace()
-        self._pre_initialize_fi_a2a_workspace()
-        self._pre_initialize_dcp_push_combine()
-        self._pre_initialize_pcie_ipc_workspace()
-        self._prepare_capture_state()
-
-        # Model-owned communication resources may depend on the resolved
-        # request pool and must be compiled/allocated before graph capture.
-        prepare_model_resources = getattr(
-            mr.model, "prepare_before_cuda_graph_capture", None
-        )
-        if prepare_model_resources is not None:
-            prepare_model_resources(mr)
-        prepare_megakernel(mr)
         self._finalize_symm_workspaces()
 
         if hybrid_gdn_config(mr.model_config) is not None:
@@ -336,6 +316,25 @@ class BaseRunner(ABC):
             pp_parallel_deep_gemm_warmup(self)
 
         self._warmup_vision_encoder()
+
+    def _prepare_cuda_resources(self) -> None:
+        mr = self.model_runner
+        # First, so that everything below tunes into the store serving reads.
+        attach_flashinfer_managed_autotune_cache(mr)
+
+        self._pre_initialize_flashinfer_allreduce_workspace()
+        self._pre_initialize_fi_a2a_workspace()
+        self._pre_initialize_dcp_push_combine()
+        self._pre_initialize_pcie_ipc_workspace()
+        self._prepare_capture_state()
+
+        # Model-owned communication resources may depend on the resolved
+        # request pool and must be compiled/allocated before graph capture.
+        prepare_model_resources = getattr(
+            mr.model, "prepare_before_cuda_graph_capture", None
+        )
+        if prepare_model_resources is not None:
+            prepare_model_resources(mr)
 
     def _warmup_vision_encoder(self) -> None:
         mr = self.model_runner

@@ -1600,6 +1600,9 @@ def built_megakernel(model: Optional[torch.nn.Module]) -> Optional[BuiltMegakern
 
 def prepare_megakernel(model_runner: ModelRunner) -> None:
     """Prepare installed plugin resources after model preparation, before capture."""
+    if model_runner.device != "cuda":
+        return
+
     installed = _installed(model_runner.model)
     if installed is not None and installed.prepare is not None:
         entry = installed.tensor_entry
