@@ -135,7 +135,7 @@ class _WeightUpdateSession(msgspec.Struct, frozen=True):
 @dataclass(kw_only=True, slots=True)
 class SchedulerWeightUpdaterManager:
     tp_worker: Any
-    draft_worker: Any
+    spec_worker: Any
     memory_saver_adapter: Any
     flush_cache: Callable[..., bool]
     is_fully_idle: Callable[..., bool]
@@ -187,8 +187,8 @@ class SchedulerWeightUpdaterManager:
         """Let the draft re-copy weights it derived from the model (a DFlash2
         draft's hot lm_head rows). Runs on the stage that hosts the draft after
         any update path that may have written weights, failed ones included."""
-        if self.draft_worker is not None:
-            self.draft_worker.refresh_weight_copies()
+        if self.spec_worker is not None:
+            self.spec_worker.refresh_weight_copies()
 
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
         self.scheduler.record_weight_version_change(new_version=weight_version)
@@ -248,8 +248,8 @@ class SchedulerWeightUpdaterManager:
         runners: List[Tuple[str, Any]] = []
         if "target" in roles:
             runners += self.tp_worker.weight_update_runners()
-        if "draft" in roles and self.draft_worker is not None:
-            runners += self.draft_worker.weight_update_runners()
+        if "draft" in roles and self.spec_worker is not None:
+            runners += self.spec_worker.weight_update_runners()
         return runners
 
     def _derived_copy_write_error(
@@ -282,10 +282,10 @@ class SchedulerWeightUpdaterManager:
     def _weight_update_error(self, op: str, selector: str = "all") -> Optional[str]:
         if (
             "draft" in _parse_runner_selector(selector)
-            and self.draft_worker is not None
-            and self.draft_worker.draft_weight_update_error is not None
+            and self.spec_worker is not None
+            and self.spec_worker.draft_weight_update_error is not None
         ):
-            return self.draft_worker.draft_weight_update_error
+            return self.spec_worker.draft_weight_update_error
         # Validate every selected runner before the first restore or write.
         # Shared modules carry their dependent model's constraints as well.
         for _, runner in self._select_runners(selector):
@@ -704,8 +704,8 @@ class SchedulerWeightUpdaterManager:
         url = params["url"]
         draft_runner = None
         draft_url = None
-        if self.draft_worker is not None:
-            draft_runners = self.draft_worker.weight_update_runners()
+        if self.spec_worker is not None:
+            draft_runners = self.spec_worker.weight_update_runners()
             if len(draft_runners) > 1:
                 raise ValueError(
                     f"save_remote_model supports at most one draft runner, "

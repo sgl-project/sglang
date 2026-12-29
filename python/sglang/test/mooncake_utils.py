@@ -220,6 +220,7 @@ def engine_writes(fn):
         batch_transfer_sync=lambda session, srcs, dsts, lengths, intent=None: fn(
             session, list(zip(srcs, dsts, lengths))
         ),
+        uses_tcp_transport=lambda: False,
     )
 
 

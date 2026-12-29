@@ -300,6 +300,17 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.storage.mla_suffix = storage_suffix
         self.storage.mha_suffix = storage_suffix
+        if not rank_replicated and not kv_sharded and layout.suffixes is None:
+            # Describe all TP shards to routers while keeping I/O rank-local.
+            self.storage.direct_tp_suffixes = tuple(
+                _storage_suffix(
+                    rank_replicated=False,
+                    tp_rank=rank,
+                    attn_cp_rank=key_cp_rank,
+                    pp_rank=params.pp_rank,
+                )
+                for rank in range(tp_size)
+            )
         self.storage.pool_suffixes, self.offload_pools, tp_shared = _storage_sharing(
             self.pools,
             rank_replicated=rank_replicated,
