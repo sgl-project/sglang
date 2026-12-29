@@ -142,9 +142,9 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
 
     # max_seq_len drives the eager block-table width (graphs pin it instead).
     needs_cpu_seq_lens = True
-    # DASH has no FIA node in its decode graph; reuse the existing `use_fia`
-    # capability so the NPU runner skips the FIA host-length rebind.
-    use_fia = False
+    # DASH has no FIA node in its decode graph, so the runner's host-side
+    # actual_seq_lengths_kv rebind has no consumer.
+    npu_graph_skips_length_update = True
     # Document KV reuse whose queued edits run before each forward.
     doc_reuse: Optional[uocr_doc_reuse.DocReuse] = None
 
