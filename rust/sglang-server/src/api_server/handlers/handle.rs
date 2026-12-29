@@ -29,7 +29,8 @@ use super::frontend_state::FrontendState;
 use super::generate::{Cancellation, Generation, Generations};
 use crate::api_server::core::fanout::{ControlTarget, RankId};
 use crate::api_server::core::{
-    AbortHook, CoreError, DrainEnd, DrainState, FrontendMetrics, GenerateValidator, RequestLog,
+    AbortHook, CoreError, DrainEnd, DrainState, FrontendMetrics, GenerateValidator,
+    RequestLogControl,
 };
 
 /// How long the listeners keep open connections after a drain's requests
@@ -50,8 +51,8 @@ pub(crate) struct CoreConfig {
     pub(crate) metadata: CoreMetadata,
     /// Request metrics, when `--enable-metrics` is on.
     pub(crate) metrics: Option<Arc<FrontendMetrics>>,
-    /// Request logging and crash-dump recording, when either is on.
-    pub(crate) request_log: Option<Arc<RequestLog>>,
+    /// Request logging, crash-dump recording and request dumps.
+    pub(crate) request_log: Option<Arc<RequestLogControl>>,
     /// The targets answering for the DP ranks this process does not host,
     /// which every multi-rank control operation fans out to alongside the
     /// local scheduler (see [`fanout`]). Empty means this process answers
@@ -70,6 +71,7 @@ pub(crate) struct CoreConfig {
 /// depend on the full launch-configuration object.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CoreMetadata {
+    pub(super) mm_queue_full_shed: bool,
     pub(super) media_policy: sglang_media_fetch::MediaPolicy,
     pub(super) model_path: String,
     pub(super) served_model_name: String,
@@ -118,6 +120,7 @@ impl CoreMetadata {
 impl From<&ServerArgs> for CoreMetadata {
     fn from(args: &ServerArgs) -> Self {
         Self {
+            mm_queue_full_shed: args.mm_queue_full_shed,
             media_policy: args.media_policy.clone(),
             model_path: args.model_path.clone(),
             served_model_name: args.served_model_name.clone(),
@@ -187,7 +190,7 @@ pub(super) struct CoreInner {
     pub(super) instance_id: String,
     pub(super) generations: Generations,
     pub(super) metrics: Option<Arc<FrontendMetrics>>,
-    pub(super) request_log: Option<Arc<RequestLog>>,
+    pub(super) request_log: Option<Arc<RequestLogControl>>,
     /// The DP rank the local scheduler answers for, and the targets for the rest.
     pub(super) dp_rank: RankId,
     pub(super) peer_endpoints: Vec<Arc<dyn ControlTarget>>,
@@ -231,6 +234,7 @@ impl CoreHandle {
                 mm_processor: SetOnce::new(),
                 instance_id: uuid::Uuid::new_v4().to_string(),
                 generations: Generations::default(),
+                frontend: FrontendState::new(&metadata, config.metrics.clone()),
                 metrics: config.metrics,
                 request_log: config.request_log,
                 dp_rank,
@@ -240,7 +244,6 @@ impl CoreHandle {
                 drain: Arc::default(),
                 graceful_close_timeout: OnceLock::new(),
                 peer_abort_permits: tokio::sync::Semaphore::new(PEER_ABORT_MAX_IN_FLIGHT),
-                frontend: FrontendState::new(&metadata),
                 metadata,
                 pushed: OnceLock::new(),
             }),
@@ -341,6 +344,21 @@ impl CoreHandle {
         self.inner.metrics.as_ref()
     }
 
+    /// The DP rank the local scheduler answers for.
+    pub(crate) fn dp_rank(&self) -> RankId {
+        self.inner.dp_rank
+    }
+
+    /// The control peers that answer only for ranks in `ranks`.
+    pub(crate) fn peers_among(&self, ranks: &[RankId]) -> Vec<Arc<dyn ControlTarget>> {
+        self.inner
+            .peer_endpoints
+            .iter()
+            .filter(|peer| peer.ranks().iter().all(|rank| ranks.contains(rank)))
+            .cloned()
+            .collect()
+    }
+
     /// Record successful completion of the startup warmup. The state is
     /// shared by every transport.
     pub(crate) fn mark_ready(&self) {
@@ -393,6 +411,11 @@ impl CoreHandle {
 
     pub(crate) fn is_draining(&self) -> bool {
         self.inner.drain.is_draining()
+    }
+
+    /// Resolve once a drain has begun (see [`CoreHandle::begin_drain`]).
+    pub(crate) async fn drain_began(&self) {
+        self.inner.drain.began().await;
     }
 
     /// Whether the drain was begun forced (see [`DrainState::is_forced`]).
@@ -477,6 +500,7 @@ impl CoreHandle {
         // cancelled after the event is queued but before the await observes
         // success, dropping `call` still cancels the request.
         let mut call = RuntimeCall {
+            mm_queue_full_shed: self.inner.metadata.mm_queue_full_shed,
             rid: rid.clone(),
             response_rx,
             abort_tx: self.inner.abort_tx.clone(),
@@ -533,7 +557,7 @@ pub(super) fn translate_runtime_error(error: Error) -> CoreError {
     match error {
         Error::Validation(message) => CoreError::InvalidArgument(message),
         Error::Encode(error) => error.into(),
-        Error::QueueFull(_) => CoreError::Overloaded("to_scheduler channel full".into()),
+        Error::QueueFull(_) | Error::MmOffloadFull => CoreError::Overloaded(error.to_string()),
         error @ Error::MmFamilyShed => CoreError::Shed(error.to_string()),
         Error::Disconnected => CoreError::Cancelled("client disconnected".into()),
         error => CoreError::Internal(error.to_string()),
@@ -546,6 +570,7 @@ pub(super) fn translate_runtime_error(error: Error) -> CoreError {
 /// capabilities. It is also used directly by typed unary operations such as
 /// detokenization and internal-state lookup.
 pub(super) struct RuntimeCall {
+    pub(super) mm_queue_full_shed: bool,
     pub(super) rid: Rid,
     pub(super) response_rx: mpsc::Receiver<ResponseItem>,
     pub(super) abort_tx: flume::Sender<AbortSource>,
@@ -585,6 +610,20 @@ enum Wake {
 }
 
 impl RuntimeCall {
+    /// Translate at the response boundary so queue and permit refusals keep
+    /// their shared `mm` metric, separate from family admission.
+    pub(super) fn translate_error(&self, error: Error) -> CoreError {
+        match error {
+            Error::QueueFull(crate::utils::error::QueueStage::Mm) if self.mm_queue_full_shed => {
+                CoreError::Shed("mm queue full".into())
+            }
+            Error::MmOffloadFull if self.mm_queue_full_shed => {
+                CoreError::Shed("mm offload permits exhausted".into())
+            }
+            other => translate_runtime_error(other),
+        }
+    }
+
     pub(super) async fn recv(&mut self) -> Option<ResponseItem> {
         let mut item = loop {
             let abort_deadline = self.abort_deadline;

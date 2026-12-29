@@ -8,7 +8,7 @@ use crate::message::response::ResponseItem;
 use crate::message::types::TokenIds;
 use crate::tokenizer_manager::channel::Unpushed;
 
-use super::handle::{CoreHandle, translate_runtime_error};
+use super::handle::CoreHandle;
 use crate::api_server::core::{CoreError, InFlight};
 
 impl CoreHandle {
@@ -44,7 +44,7 @@ impl CoreHandle {
                 buffers,
                 unpushed,
             }) => Ok((input_ids, buffers, in_flight, unpushed)),
-            Some(ResponseItem::Error(error)) => Err(translate_runtime_error(error)),
+            Some(ResponseItem::Error(error)) => Err(call.translate_error(error)),
             Some(_) => Err(CoreError::InvalidResponse(
                 "unexpected output for a multimodal processing".into(),
             )),
