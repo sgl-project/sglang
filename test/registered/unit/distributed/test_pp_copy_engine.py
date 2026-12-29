@@ -339,8 +339,8 @@ class TestCopyEngineSelection(CustomTestCase):
             (dict(backend="nccl"), False),
             (dict(on_cuda=False), False),
             (dict(attn_tp_size=2), False),
-            (dict(attn_cp_size=2), False),
-            (dict(attn_cp_size=2, backend="copy_engine"), True),
+            (dict(tp_size=2), False),
+            (dict(tp_size=2, backend="copy_engine"), True),
             (dict(enable_memory_saver=True), False),
             (dict(enable_pd_role_switch=True), False),
         )
@@ -350,7 +350,7 @@ class TestCopyEngineSelection(CustomTestCase):
                 disaggregation_mode="prefill",
                 on_cuda=True,
                 attn_tp_size=1,
-                attn_cp_size=1,
+                tp_size=1,
                 enable_memory_saver=False,
                 enable_pd_role_switch=False,
             )

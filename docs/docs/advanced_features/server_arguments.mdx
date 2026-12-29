@@ -877,7 +877,7 @@ The Python frontend keeps its legacy behavior for now: `--ssl-certfile` and `--s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--pp-transport-backend`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>How a pipeline stage sends hidden states to the next stage. <code>auto</code> tries the copy engine for PD prefill on NVIDIA CUDA when attention TP and CP sizes are both 1 and all pipeline ranks can reach each other over NVLink. NCCL is the fallback. <code>copy_engine</code> also allows attention CP above 1 and warns on fallback to NCCL. The copy engine reserves space on each rank for the largest prefill chunk's stage message before KV cache sizing. <code>nccl</code> disables the copy engine.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>How a pipeline stage sends hidden states to the next stage. <code>auto</code> tries the copy engine for PD prefill on NVIDIA CUDA when each stage has one GPU and all pipeline ranks can reach each other over NVLink. NCCL is the fallback. <code>copy_engine</code> also allows several GPUs per stage with attention TP size 1 and warns on fallback to NCCL. The copy engine reserves space on each rank for the largest prefill chunk's stage message before KV cache sizing. <code>nccl</code> disables the copy engine.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code>, <code>nccl</code>, <code>copy_engine</code></td>
     </tr>

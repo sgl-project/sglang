@@ -1351,7 +1351,7 @@ class SchedulerPPMixin:
             disaggregation_mode=disaggregation_mode,
             on_cuda=is_cuda() and str(model_runner.device).startswith("cuda"),
             attn_tp_size=parallel.attn_tp_size,
-            attn_cp_size=parallel.attn_cp_size,
+            tp_size=parallel.tp_size,
             enable_memory_saver=get_exec().features.enable_memory_saver,
             enable_pd_role_switch=get_disagg().enable_pd_role_switch,
         )

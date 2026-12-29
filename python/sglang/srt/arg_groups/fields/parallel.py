@@ -80,10 +80,10 @@ class Parallel(msgspec.Struct):
         Arg(
             help="How a pipeline stage sends hidden states to the next stage. "
             "'auto' tries the copy engine for PD prefill on NVIDIA CUDA when "
-            "attention TP and CP sizes are both 1 and all pipeline ranks can "
-            "reach each other over NVLink. NCCL is the fallback. "
-            "'copy_engine' also allows attention CP above 1 and warns on fallback "
-            "to NCCL. The copy engine reserves space on each rank for the largest "
+            "each stage has one GPU and all pipeline ranks can reach each other "
+            "over NVLink. NCCL is the fallback. 'copy_engine' also allows several "
+            "GPUs per stage with attention TP size 1 and warns on fallback to "
+            "NCCL. The copy engine reserves space on each rank for the largest "
             "prefill chunk's stage message before KV cache sizing. "
             "'nccl' disables the copy engine.",
             choices=["auto", "nccl", "copy_engine"],
