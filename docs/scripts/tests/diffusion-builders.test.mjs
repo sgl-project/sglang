@@ -889,7 +889,7 @@ test("diffusion builder and bare bash blocks enforce neutral palette, frameless 
   assert.doesNotMatch(builderCss, /sgd-builder-setting-layout|sgd-builder-request-direct/);
   assert.match(builderCss, /--sgdb-brand:\s*#D45D44;/);
   assert.match(builderCss, /\.sg-dep-stepper-field\s*\{[^}]*display:\s*inline-flex;/);
-  assert.match(builderCss, /\.sg-dep-stepper\s*\{[^}]*height:\s*28px;[^}]*border-radius:\s*6px;/);
+  assert.match(builderCss, /\.sg-dep-stepper\s*\{[^}]*height:\s*26px;[^}]*border-radius:\s*var\(--sg-radius-control\);/);
   assert.match(builderCss, /\.sgd-builder-select-menu\s*\{[^}]*top:\s*calc\(100% \+ 4px\);/);
   assert.doesNotMatch(builderCss, /overflow-wrap:\s*anywhere/);
 
@@ -897,7 +897,7 @@ test("diffusion builder and bare bash blocks enforce neutral palette, frameless 
   assert.ok(bashStart >= 0);
   const bashCss = css.slice(bashStart);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]\s*\{[^}]*padding-top:\s*36px;[^}]*overflow:\s*hidden;/);
-  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]::before\s*\{[^}]*content:\s*"Command";[^}]*height:\s*36px;[^}]*box-sizing:\s*border-box;[^}]*font-size:\s*12px;[^}]*font-weight:\s*500;/);
+  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]::before\s*\{[^}]*content:\s*"Command";[^}]*height:\s*36px;[^}]*box-sizing:\s*border-box;[^}]*font-size:\s*var\(--sg-text-sm\);[^}]*font-weight:\s*500;/);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \[data-component-part="code-block-root"\]\s*\{[^}]*--code-padding-right:\s*16px;[^}]*border-top-left-radius:\s*0;[^}]*border-top-right-radius:\s*0;/);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \[data-floating-buttons="true"\]\s*\{[^}]*top:\s*5px;[^}]*right:\s*12px;[^}]*z-index:\s*2;/);
   assert.doesNotMatch(bashCss, /display:\s*none|visibility:\s*hidden/);

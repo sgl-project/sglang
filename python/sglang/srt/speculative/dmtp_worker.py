@@ -10,7 +10,6 @@ import torch
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.configs.model_execution import (
     ModelRole,
-    draft_model_scope,
     in_draft_model_scope,
     resolve_model_execution_configs,
 )
@@ -29,7 +28,6 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_model,
     get_parallel,
-    get_schedule,
     get_spec,
 )
 from sglang.srt.speculative import eagle_megakernel
@@ -61,11 +59,9 @@ from sglang.srt.speculative.eagle_draft_extend import (
     refresh_nvfp4_draft_lm_head_copy,
 )
 from sglang.srt.speculative.eagle_megakernel import EagleDraftRuntime
-from sglang.srt.speculative.eagle_worker_common import check_draft_branch_tail_copy
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
-    draft_pp_context,
-    draft_tp_context,
+    draft_scope,
     get_plan_stream,
     use_fused_draft_sample,
 )
@@ -283,7 +279,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
                 )
             )
             load_group = get_pp_stage_load_group()
-            with draft_tp_context(self._mtp_parallel_layout), draft_pp_context():
+            with draft_scope(self._mtp_parallel_layout, isolate_pp=True):
                 self._mtp_runner = build_draft_model_runner(
                     server_args=server_args,
                     gpu_id=gpu_id,
@@ -424,11 +420,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
 
     @contextmanager
     def _mtp_scope(self):
-        with (
-            self._mtp_build_scope(),
-            draft_tp_context(self._mtp_parallel_layout),
-            draft_model_scope(),
-        ):
+        with self._mtp_build_scope(), draft_scope(self._mtp_parallel_layout):
             yield
 
     @property
@@ -481,9 +473,6 @@ class DMTPWorkerV2(DFlashWorkerV2):
                 req_to_token_pool=req_to_token_pool,
                 token_to_kv_pool_allocator=token_to_kv_pool_allocator,
                 sampling_params_pool=sampling_params_pool,
-            )
-            check_draft_branch_tail_copy(
-                self._mtp_runner.token_to_kv_pool, 1, get_schedule().page_size
             )
             if not self._mtp_embed_and_head_shared:
                 self._share_mtp_embed_and_head()
@@ -542,9 +531,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
             super().init_attention_backends()
         with (
             self._mtp_build_scope(),
-            draft_pp_context(),
-            draft_tp_context(self._mtp_parallel_layout),
-            draft_model_scope(),
+            draft_scope(self._mtp_parallel_layout, isolate_pp=True),
         ):
             self._mtp_runner.init_attention_backends()
             factory = DraftBackendFactory(
@@ -574,9 +561,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
             hooks.append(self._t1_proposer.capture_hook)
         with (
             self._mtp_build_scope(),
-            draft_pp_context(),
-            draft_tp_context(self._mtp_parallel_layout),
-            draft_model_scope(),
+            draft_scope(self._mtp_parallel_layout, isolate_pp=True),
         ):
             self._mtp_runner.init_cuda_graphs(capture_decode_cuda_graph=False)
             if check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):

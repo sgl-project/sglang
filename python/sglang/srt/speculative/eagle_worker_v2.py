@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, List, Optional
 import torch
 
 from sglang.kernels.ops.speculative.topk1 import draft_topk1_postprocess
-from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.disaggregation.utils import metadata_buffer_device
 from sglang.srt.distributed.device_communicators.vocab_exchange import (
     distributed_argmax,
@@ -83,6 +82,7 @@ from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
 )
 from sglang.srt.speculative.eagle_draft_extend import (
+    DraftExtendHost,
     bind_shared_draft_embed_and_head,
     can_split_prefill_draft_extend,
     capture_draft_extend_cuda_graph,
@@ -100,36 +100,34 @@ from sglang.srt.speculative.eagle_info import (
 )
 from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
 from sglang.srt.speculative.eagle_utils import (
-    compact_verify_max_top_k,
     default_tree_mask_mode,
     get_draft_recurrent_hidden_state_spec,
     organize_draft_results,
     per_step_draft_out_cache_loc,
 )
 from sglang.srt.speculative.eagle_worker_common import (
-    bind_eagle_runtime_hooks,
     build_eagle_verify_input,
     build_topk1_chain_buffers,
+    build_trivial_verify_input,
     check_draft_branch_tail_copy,
-    init_eagle_post_verify_graphs,
+    init_eagle_verify_runtime,
     prepare_for_draft,
     qsa_index_share_requested,
-    run_eagle_verify,
+    run_eagle_worker_verify,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
-    draft_pp_context,
-    draft_tp_context,
+    build_verify_draft_probs,
+    draft_probs_need_vocab_scatter,
+    draft_scope,
     get_plan_stream,
     renorm_draft_probs,
     sample_draft_proposal,
-    scatter_draft_probs_to_target_vocab,
     select_top_k_tokens,
     spec_stage_span,
     use_fused_draft_sample,
 )
 from sglang.srt.utils.async_probe import (
-    maybe_assert_async,
     maybe_detect_inf,
     maybe_detect_nan,
     maybe_detect_oob,
@@ -158,6 +156,29 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
+
+
+def _select_draft_decode_graph_runner_cls(
+    *,
+    target_device: str,
+    speculative_algorithm: SpeculativeAlgorithm,
+    speculative_num_steps: int,
+) -> Optional[type]:
+    if speculative_num_steps <= 1:
+        return None
+    device_to_draft_runner = {
+        "xpu": EAGLEDraftCudaGraphRunner,
+        "npu": EAGLEDraftCudaGraphRunner,
+        "cuda": EAGLEDraftCudaGraphRunner,
+        "musa": EAGLEDraftCudaGraphRunner,
+        "mlu": EAGLEDraftCudaGraphRunner,
+    }
+    return select_spec_graph_runner_cls(
+        builtin_runner_cls=lambda: device_to_draft_runner[target_device],
+        oot_runner_cls=lambda: current_platform.get_speculative_graph_runner_cls(
+            algorithm=speculative_algorithm.name, phase="draft_decode"
+        ),
+    )
 
 
 class EAGLEWorkerV2(BaseSpecWorker):
@@ -194,11 +215,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
     ):
         super().__init__()
 
-        self.server_args = server_args
         self.gpu_id = gpu_id
         self._target_worker = target_worker
         self.device = get_device().device
-        self.page_size = get_schedule().page_size
         self.topk = get_spec().speculative_eagle_topk
         if get_spec().speculative_use_rejection_sampling:
             assert self.topk == 1, "Chain speculative sampling supports only topk=1"
@@ -238,14 +257,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # Only the last PP stage runs the draft; other EAGLEWorkerV2 instances
         # return proxies so scheduler dispatch remains rank-uniform.
         parallel = get_parallel()
-        self._hosts_draft = parallel.pp_size == 1 or parallel.pp_group.is_last_rank
-        if self._hosts_draft:
+        hosts_draft = parallel.pp_size == 1 or parallel.pp_group.is_last_rank
+        if hosts_draft:
             self._rebuild_topk1_chain_buffers()
             self.draft_parallel_layout = self._resolve_draft_parallel_layout()
             # Only the last target PP stage loads the draft. Capture its TP group
             # before draft_pp_context hides the target's pipeline topology.
             load_group = get_pp_stage_load_group()
-            with draft_tp_context(self.draft_parallel_layout), draft_pp_context():
+            with draft_scope(self.draft_parallel_layout, isolate_pp=True):
                 self.draft_runner = build_draft_model_runner(
                     server_args=server_args,
                     gpu_id=gpu_id,
@@ -392,16 +411,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
     def _init_draft_probs_vocab_scatter(self) -> None:
         self.target_vocab_size = self.target_worker.model_config.vocab_size
-        if self.hot_token_id is None:
-            self.draft_probs_need_vocab_scatter = False
-            return
-        self.draft_probs_need_vocab_scatter = (
-            # An identity-prefix map still needs expansion to the target width.
-            self.hot_token_id.numel() != self.target_vocab_size
-            or not torch.equal(
-                self.hot_token_id,
-                torch.arange(self.target_vocab_size, device=self.hot_token_id.device),
-            )
+        self.draft_probs_need_vocab_scatter = draft_probs_need_vocab_scatter(
+            self.hot_token_id, self.target_vocab_size
         )
 
     @property
@@ -413,38 +424,25 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
     def init_attention_backends(self):
         if self.draft_runner is not None:
-            with (
-                draft_pp_context(),
-                draft_tp_context(self.draft_parallel_layout),
-                draft_model_scope(),
-            ):
+            with draft_scope(self.draft_parallel_layout, isolate_pp=True):
                 self.draft_runner.init_attention_backends()
                 self.init_attention_backend()
             # Pools and both attention backends exist; no graph is captured yet.
             self.draft_runtime = eagle_megakernel.init_eagle_draft_runtime(worker=self)
         # Resolve once before any eager or captured post-verify path runs.
-        self._speculative_runtime_hooks = bind_eagle_runtime_hooks(
-            self.target_worker, supports_sharded_verify=self.topk == 1
+        (
+            self._speculative_runtime_hooks,
+            self._post_verify_graphs,
+            self._simulated_acc_len_rng,
+        ) = init_eagle_verify_runtime(
+            self.target_worker,
+            topk=self.topk,
+            enable_post_verify_graphs=self.draft_runner is not None,
         )
-        if (
-            self.draft_runner is not None
-            and envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get()
-        ):
-            self._post_verify_graphs, self._simulated_acc_len_rng = (
-                init_eagle_post_verify_graphs(
-                    self.target_worker,
-                    topk=self.topk,
-                    speculative_runtime_hooks=self._speculative_runtime_hooks,
-                )
-            )
 
     def init_cuda_graphs(self) -> None:
         if self.draft_runner is not None:
-            with (
-                draft_pp_context(),
-                draft_tp_context(self.draft_parallel_layout),
-                draft_model_scope(),
-            ):
+            with draft_scope(self.draft_parallel_layout, isolate_pp=True):
                 self.draft_runner.init_cuda_graphs(capture_decode_cuda_graph=False)
                 if check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
                     self.draft_runner.init_prefill_cuda_graph(
@@ -493,7 +491,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             # runners; exclude whichever target verify runner is currently
             # held by target_worker so target and draft stay disjoint.
             target_ids = {
-                id(r) for r in self._target_worker.cuda_graph_runners() if r is not None
+                id(r) for r in self.target_worker.cuda_graph_runners() if r is not None
             }
             runners += [
                 r
@@ -673,28 +671,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if get_model().model_impl == "mindspore":
             return
 
-        device_to_draft_runner = {
-            "xpu": EAGLEDraftCudaGraphRunner,
-            "npu": EAGLEDraftCudaGraphRunner,
-            "cuda": EAGLEDraftCudaGraphRunner,
-            "musa": EAGLEDraftCudaGraphRunner,
-            "mlu": EAGLEDraftCudaGraphRunner,
-        }
         decode_backend = get_exec().graph.cuda_graph_config.decode.backend
         capture_bs, _ = get_batch_sizes_to_capture(self.draft_runner)
-        draft_runner_cls = (
-            select_spec_graph_runner_cls(
-                builtin_runner_cls=lambda: device_to_draft_runner[
-                    self.target_worker.device
-                ],
-                oot_runner_cls=lambda: (
-                    current_platform.get_speculative_graph_runner_cls(
-                        algorithm=self.speculative_algorithm.name, phase="draft_decode"
-                    )
-                ),
-            )
-            if self.speculative_num_steps > 1
-            else None
+        draft_runner_cls = _select_draft_decode_graph_runner_cls(
+            target_device=self.target_worker.device,
+            speculative_algorithm=self.speculative_algorithm,
+            speculative_num_steps=self.speculative_num_steps,
         )
         if draft_runner_cls is not None:
             with measure_graph_capture(
@@ -717,7 +699,17 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
 
         self.cuda_graph_runner_for_draft_extend = capture_draft_extend_cuda_graph(
-            self,
+            DraftExtendHost(
+                draft_runner=self.draft_runner,
+                draft_extend_attn_backend=self.draft_extend_attn_backend,
+                speculative_algorithm=self.speculative_algorithm,
+                topk=self.topk,
+                hot_token_id=self.hot_token_id,
+                draft_runtime=self.draft_runtime,
+                seed_dsa_topk_from_draft_extend=self.seed_dsa_topk_from_draft_extend,
+                dsa_seed_topk_width=self.dsa_seed_topk_width,
+                vocab_shard_draft=self.vocab_shard_draft,
+            ),
             target_device=self.target_worker.device,
             device=self.device,
             gpu_id=self.gpu_id,
@@ -1036,33 +1028,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
         draft_probs_list: Optional[List[torch.Tensor]],
         draft_tokens: torch.Tensor,
     ) -> Optional[torch.Tensor]:
-        """Stack per-step q and align it with chain slots for verification.
-
-        Row i holds the distribution for chain slot i + 1; the verify kernel reads
-        row ``step - 1`` for slot ``step``. None means the proposal distribution
-        was not collected: rejection sampling is off, or the batch is all-greedy.
-        """
-        if draft_probs_list is None:
-            return None
-        draft_probs = torch.stack(draft_probs_list, dim=1)
-        if not self.draft_probs_need_vocab_scatter:
-            return draft_probs
-        draft_probs = scatter_draft_probs_to_target_vocab(
-            draft_probs, self.hot_token_id, self.target_vocab_size
+        return build_verify_draft_probs(
+            draft_probs_list,
+            draft_tokens,
+            hot_token_id=self.hot_token_id,
+            target_vocab_size=self.target_vocab_size,
+            need_vocab_scatter=self.draft_probs_need_vocab_scatter,
         )
-        # Every proposed token must have q > 0. Zero-mass rows are graph filler:
-        # capture warms up on zeroed q, and replay zeroes padded rows.
-        if envs.SGLANG_ENABLE_ASYNC_ASSERT.get():
-            proposed_q = draft_probs.gather(
-                -1, draft_tokens.to(torch.int64).unsqueeze(-1)
-            )
-            has_mass = draft_probs.sum(-1, keepdim=True) > 0
-            maybe_assert_async(
-                ((proposed_q > 0) | ~has_mass).all(),
-                "draft_forward: q == 0 on a proposed draft token; draft_probs rows "
-                "are misaligned with the chain slots or the d2t scatter is wrong",
-            )
-        return draft_probs
 
     def _draft_forward_idle(
         self, forward_batch: ForwardBatch, spec_info: EagleDraftInput
@@ -1156,6 +1128,24 @@ class EAGLEWorkerV2(BaseSpecWorker):
             iteration_ids=iteration_ids,
         )
 
+    def _create_idle_draft_input(self) -> EagleDraftInput:
+        capture_mode = (
+            CaptureHiddenMode.NULL
+            if self.speculative_algorithm.is_standalone()
+            else CaptureHiddenMode.LAST
+        )
+        hidden_size, hidden_dtype = get_draft_recurrent_hidden_state_spec(
+            self.draft_runner
+        )
+        return EagleDraftInput.create_idle_input(
+            device=self.device,
+            hidden_size=hidden_size,
+            dtype=hidden_dtype,
+            topk=self.topk,
+            capture_hidden_mode=capture_mode,
+            vocab_size=self.draft_probs_vocab_size,
+        )
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -1163,6 +1153,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
         self._wait_for_fused_hicache_load(batch)
+        if self.draft_runner is None:
+            return self._forward_prefill_batch(batch, on_publish, pp_proxy_tensors)
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             if not (
                 batch.is_extend_in_batch and self.enable_dp_spec_prefill_coordination
@@ -1188,22 +1180,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             self.activate_step_by_batch(batch.seq_lens.shape[0])
 
             if batch.spec_info is None:
-                capture_mode = (
-                    CaptureHiddenMode.NULL
-                    if self.speculative_algorithm.is_standalone()
-                    else CaptureHiddenMode.LAST
-                )
-                hidden_size, hidden_dtype = get_draft_recurrent_hidden_state_spec(
-                    self.draft_runner
-                )
-                batch.spec_info = EagleDraftInput.create_idle_input(
-                    device=self.device,
-                    hidden_size=hidden_size,
-                    dtype=hidden_dtype,
-                    topk=self.topk,
-                    capture_hidden_mode=capture_mode,
-                    vocab_size=self.draft_probs_vocab_size,
-                )
+                batch.spec_info = self._create_idle_draft_input()
             if batch.spec_info is not None and batch.spec_info.is_verify_input():
                 # PP+spec: the scheduler pre-built this round's verify input
                 # from relayed per-req chains -- it must match what earlier
@@ -1215,8 +1192,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 verify_input = self._build_trivial_verify_input(batch)
             else:
                 with (
-                    draft_tp_context(self.draft_parallel_layout),
-                    draft_model_scope(),
+                    draft_scope(self.draft_parallel_layout),
                     spec_stage_span("draft"),
                 ):
                     verify_input: EagleVerifyInput = self.draft(batch)
@@ -1233,8 +1209,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 self._stub_skipped_draft_extend(batch, batch_output)
             else:
                 with (
-                    draft_tp_context(self.draft_parallel_layout),
-                    draft_model_scope(),
+                    draft_scope(self.draft_parallel_layout),
                     spec_stage_span("draft_extend"),
                 ):
                     self._draft_extend_for_decode(
@@ -1267,8 +1242,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch.seq_lens_cpu = batch_output.new_seq_lens.to("cpu")
                 batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
                 with (
-                    draft_tp_context(self.draft_parallel_layout),
-                    draft_model_scope(),
+                    draft_scope(self.draft_parallel_layout),
                     spec_stage_span("draft"),
                 ):
                     next_verify_input, parent_list, top_scores_index = self.draft(
@@ -1324,8 +1298,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
 
         with (
-            draft_tp_context(self.draft_parallel_layout),
-            draft_model_scope(),
+            draft_scope(self.draft_parallel_layout),
             spec_stage_span("draft_extend"),
         ):
             batch_output.next_draft_input = self._draft_extend_for_prefill(
@@ -1373,20 +1346,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch.global_num_tokens_for_logprob
             )
         if draft_batch.spec_info is None:
-            hidden_size, hidden_dtype = get_draft_recurrent_hidden_state_spec(
-                self.draft_runner
-            )
-            draft_batch.spec_info = EagleDraftInput.create_idle_input(
-                device=self.device,
-                hidden_size=hidden_size,
-                dtype=hidden_dtype,
-                topk=self.topk,
-                capture_hidden_mode=CaptureHiddenMode.LAST,
-            )
+            draft_batch.spec_info = self._create_idle_draft_input()
         plan.apply(draft_batch, "draft", rank, local_only=draft_local_only)
         with (
-            draft_tp_context(self.draft_parallel_layout),
-            draft_model_scope(),
+            draft_scope(self.draft_parallel_layout),
             spec_stage_span("draft"),
         ):
             verify_input = self.draft(draft_batch)
@@ -1408,8 +1371,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             on_publish(result.new_seq_lens)
         plan.apply(batch, "draft_extend", rank, local_only=draft_local_only)
         with (
-            draft_tp_context(self.draft_parallel_layout),
-            draft_model_scope(),
+            draft_scope(self.draft_parallel_layout),
             spec_stage_span("draft_extend"),
         ):
             self._draft_extend_for_decode(batch, result)
@@ -1418,61 +1380,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
         return result
 
     def _build_trivial_verify_input(self, batch: ScheduleBatch) -> EagleVerifyInput:
-        """Build a 1-node EagleVerifyInput rooted at the previous bonus token.
-
-        Used when ``speculative_num_steps == 0`` to skip drafting while still
-        routing through the existing TARGET_VERIFY graph captured at
-        ``draft_token_num=1``: the kernel always accepts the root and samples
-        one new bonus token from target logits -- functionally a plain decode.
-        """
-        if batch.forward_mode.is_idle():
-            return EagleVerifyInput.create_idle_input(
-                topk=self.topk, spec_steps=0, num_verify_tokens=1, device=self.device
-            )
-
-        draft_input: EagleDraftInput = batch.spec_info
-        bs = batch.seq_lens.shape[0]
-        device = self.device
-
-        retrieve_index = torch.arange(bs, dtype=torch.long, device=device).unsqueeze(1)
-        retrieve_next_token = torch.full((bs, 1), -1, dtype=torch.long, device=device)
-        retrieve_next_sibling = torch.full((bs, 1), -1, dtype=torch.long, device=device)
-
-        attn_backend = self.target_worker.model_runner.attn_backend
-        verify_mask = attn_backend.verify_mask
-        # Every position in a 1-node tree is visible, so an all-True fill is
-        # correct under either layout.
-        if verify_mask is not None and verify_mask.fits(bs):
-            custom_mask = verify_mask.buffer
-            custom_mask.fill_(True)
-        else:
-            if batch.seq_lens_sum is not None:
-                seq_lens_sum = batch.seq_lens_sum
-            elif batch.seq_lens_cpu is not None:
-                seq_lens_sum = int(batch.seq_lens_cpu.sum())
-            else:
-                seq_lens_sum = (
-                    bs * self.target_worker.model_runner.req_to_token_pool.row_width
-                )
-            custom_mask = torch.ones(seq_lens_sum + bs, dtype=torch.bool, device=device)
-
-        positions = batch.seq_lens.to(torch.int64)
-
-        return EagleVerifyInput(
-            # bonus_tokens is int32; both verify kernels take int64 candidates.
-            draft_token=draft_input.bonus_tokens.to(torch.int64),
-            custom_mask=custom_mask,
-            positions=positions,
-            retrieve_index=retrieve_index,
-            retrieve_next_token=retrieve_next_token,
-            retrieve_next_sibling=retrieve_next_sibling,
-            retrieve_cum_len=None,
-            spec_steps=0,
+        model_runner = self.target_worker.model_runner
+        return build_trivial_verify_input(
+            batch,
+            attn_backend=model_runner.attn_backend,
             topk=self.topk,
-            draft_token_num=1,
-            capture_hidden_mode=CaptureHiddenMode.FULL,
-            seq_lens_sum=None,
-            seq_lens_cpu=None,
+            device=self.device,
+            req_to_token_pool=model_runner.req_to_token_pool,
         )
 
     def _stub_skipped_draft_extend(
@@ -1535,10 +1449,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             cuda_graph_bs=cuda_graph_bs,
         ):
             # Draft overrides must end before target resources are constructed.
-            with (
-                draft_tp_context(self.draft_parallel_layout),
-                draft_model_scope(),
-            ):
+            with draft_scope(self.draft_parallel_layout, isolate_pp=True):
                 self.init_attention_backend()
                 self._capture_cuda_graphs()
 
@@ -1702,23 +1613,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
     def verify(self, batch: ScheduleBatch, pp_proxy_tensors=None):
         # SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING: the compact top-k branch, when
         # every request allows it, in the post-verify graphs and the eager verify
-        max_top_k = compact_verify_max_top_k(batch)
-        return run_eagle_verify(
+        return run_eagle_worker_verify(
+            self,
             batch,
-            speculative_runtime_hooks=self._speculative_runtime_hooks,
             pp_proxy_tensors=pp_proxy_tensors,
-            target_worker=self.target_worker,
-            req_to_token_pool=self.req_to_token_pool,
-            token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-            plan_stream=self.plan_stream,
-            plan_stream_ctx=self.plan_stream_ctx,
-            topk=self.topk,
-            num_draft_tokens=self.speculative_num_draft_tokens,
-            device=self.device,
-            finalize_tree_path=True,
-            sampling_barrier=self.target_worker.sampling_barrier,
-            uno_target_max_top_k=max_top_k,
             post_verify_graphs=self._post_verify_graphs,
             simulated_acc_len_rng=self._simulated_acc_len_rng,
-            sparse_bonus_argmax=max_top_k is not None,
         )
