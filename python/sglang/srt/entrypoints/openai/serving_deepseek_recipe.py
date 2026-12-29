@@ -393,9 +393,17 @@ class DeepSeekRecipeChatEncodingAdapter:
         if not tools:
             return text, []  # as the text parsers: nothing to call
         delta = parse_output_text(
-            self.deepseek_recipe, text, parse_tool_calls=True, thinking=False
+            self.deepseek_recipe,
+            text,
+            parse_tool_calls=True,
+            thinking=False,
+            callable_names=(
+                None
+                if envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
+                else frozenset(tool.function.name for tool in tools)
+            ),
         )
-        # As in chat, a call to a tool outside `tools` is returned, at index -1.
+        # When forwarding is enabled, unknown calls use index -1.
         indices = {tool.function.name: i for i, tool in enumerate(tools)}
         calls = [
             ToolCallItem(
