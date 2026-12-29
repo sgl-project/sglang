@@ -240,19 +240,22 @@ class TestUniboostMatching(UniboostTestBase):
 
 
 class TestUniboostChunkLimit(UniboostTestBase):
-    def chunk_limit(self, planner, waiting_queue):
+    def plan_chunk(self, planner, waiting_queue):
         chunked = FakeReq("chunked", 0)
         chunked.full_untruncated_fill_ids = list(range(30000))
         chunked.prefix_len = 0
-        with patch.object(planner_module, "prefill_replay_len", return_value=0):
-            return planner.next_chunk_tokens(
-                chunked, waiting_queue, 8192, 16, processed_tokens=0
-            )
+        return planner.plan_chunked_req(
+            chunked, waiting_queue, 8192, 16, processed_tokens=0
+        )
 
     def test_reserves_budget_for_requests_ranked_ahead(self):
-        self.assertEqual(
-            self.chunk_limit(make_planner(), [FakeReq("short", 1000)]), 8192 - 1008
-        )
+        short = FakeReq("short", 1000)
+        floor_tokens, allows = self.plan_chunk(make_planner(), [short])
+        self.assertIsNotNone(allows)
+        self.assertEqual(floor_tokens, 16)
+        with patch.object(planner_module, "prefill_replay_len", return_value=0):
+            self.assertTrue(allows(short, 8192 - floor_tokens))
+            self.assertFalse(allows(short, 1000))
 
 
 class TestUniboostWithPriority(UniboostTestBase):
@@ -327,15 +330,17 @@ class TestUniboostWithPriority(UniboostTestBase):
         chunked = self.make_req("chunked", 0, priority=10)
         chunked.full_untruncated_fill_ids = list(range(30000))
         chunked.prefix_len = 0
+        low_short = self.make_req("low_short", 1000, priority=0)
+        floor_tokens, allows = self.make_policy().plan_chunked_req(
+            chunked,
+            [low_short],
+            8192,
+            16,
+            processed_tokens=0,
+        )
+        self.assertIsNotNone(allows)
         with patch.object(planner_module, "prefill_replay_len", return_value=0):
-            limit = self.make_policy().next_chunk_tokens(
-                chunked,
-                [self.make_req("low_short", 1000, priority=0)],
-                8192,
-                16,
-                processed_tokens=0,
-            )
-        self.assertEqual(limit, 8192)
+            self.assertFalse(allows(low_short, 8192 - floor_tokens))
 
     def test_decode_server_does_not_match(self):
         """A PD decode server sorts by priority only; matching would overwrite

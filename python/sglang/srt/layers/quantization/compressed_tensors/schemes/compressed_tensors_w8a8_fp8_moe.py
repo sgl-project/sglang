@@ -382,6 +382,20 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 swap_w13_to_w31(layer.w13_weight_scale.data),
                 requires_grad=False,
             )
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                reserve_trtllm_moe_workspace,
+            )
+
+            reserve_trtllm_moe_workspace(
+                layer=layer,
+                hidden_size=layer.w2_weight.shape[1],
+                intermediate_size=layer.w2_weight.shape[2],
+                quant_mode="fp8_block_scale",
+                use_shuffled_weight=False,
+                weight_layout=0,
+                weight_scale_1=layer.w13_weight_scale,
+                weight_scale_2=layer.w2_weight_scale,
+            )
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
@@ -457,6 +471,9 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             from sgl_kernel import fused_experts
 
             from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+            if x.shape[0] == 0:
+                return StandardCombineInput(hidden_states=torch.empty_like(x))
 
             topk_weights, topk_ids, _ = dispatch_output.topk_output
             topk_weights, topk_ids = route_dropped_experts_to_local(
