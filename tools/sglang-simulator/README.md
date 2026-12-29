@@ -764,11 +764,28 @@ client-visible completion.
 
 ## Workload formats
 
-The Autobench trace format uses timestamps in milliseconds:
+An Autobench trace contains one JSON object per line with timestamps in
+milliseconds. For example, this row requests up to 10 tokens and records
+a completion of 2 tokens.
 
 ```json
-{"prompt":[1,2,3],"prompt_len":3,"output_len":1,"timestamp":200}
+{"prompt":[1,2,3],"prompt_len":3,"max_tokens":10,"completion_tokens":2,"timestamp":200}
 ```
+
+The simulator's Autobench loader skips blank lines and reads requests in
+file order. With `--num-prompts N`, it takes the first `N` requests if
+`N` is positive and reads the whole trace otherwise.
+
+The loader takes the first truthy value from `fixed_output_len`
+(`--sharegpt-output-len` in the simulator benchmark adapter), `output_len`,
+`max_tokens`, `max_completion_tokens`, and `completion_tokens`, defaulting
+to 256. With no fixed length, the example selects 10. Add `"output_len": 2`
+to use the observed length instead.
+
+For extra request options, the loader merges `param_send`, then non-reserved
+top-level fields, then `extra_request_body`. Later values overwrite earlier
+ones for the same key, so an explicit `extra_request_body.temperature` takes
+precedence over a top-level `temperature`.
 
 Random and ShareGPT workloads are also supported by the runner API and serving
 benchmark paths.
