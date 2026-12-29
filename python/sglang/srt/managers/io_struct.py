@@ -1004,6 +1004,11 @@ class GenerateReqInput:
                     raise ValueError(
                         f"Cannot use list {param_name} with parallel_sample_num > 1"
                     )
+                if len(param) < num:
+                    raise ValueError(
+                        f"{param_name} has {len(param)} entries for a batch of "
+                        f"{num} prompts"
+                    )
                 return param
 
         # Normalize each logprob parameter
