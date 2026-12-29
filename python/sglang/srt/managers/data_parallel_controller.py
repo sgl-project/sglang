@@ -228,6 +228,7 @@ class DataParallelController:
             if self.load_balance_method == LoadBalanceMethod.NODE_ROUND_ROBIN
             else None
         )
+        self._active_node_order = self._node_order
         self.attn_replica_size = attn_replica_size()
         if (
             get_exec().moe.elastic_ep_backend is not None
@@ -407,10 +408,17 @@ class DataParallelController:
         ]
 
     def _refresh_active_workers(self) -> None:
-        self._active_workers = [
-            i for i, active in enumerate(self.dp_active) if active and self.status[i]
+        active = [
+            i for i, enabled in enumerate(self.dp_active) if enabled and self.status[i]
         ]
-        self._active_count_cache = len(self._active_workers)
+        # Status reports can arrive every forward. Filter only on membership
+        # changes and preserve physical rank order for control broadcasts.
+        if self._node_order is not None and active != self._active_workers:
+            self._active_node_order = [
+                i for i in self._node_order if self.dp_active[i] and self.status[i]
+            ]
+        self._active_workers = active
+        self._active_count_cache = len(active)
 
     def refresh_load_budget(self):
         # Throttle to at most once per 20ms.  When a burst of requests
@@ -980,9 +988,8 @@ class DataParallelController:
                 "No active DP workers are available for routing."
             )
 
-        # The launch order is valid only while the full roster is routable.
-        if self._node_order is not None and len(active) == self.launch_dp_size:
-            active = self._node_order
+        if self._active_node_order is not None and not self._draining_slots:
+            active = self._active_node_order
         slot = active[self.round_robin_counter % len(active)]
         self.round_robin_counter = (self.round_robin_counter + 1) % len(active)
         logger.debug(f"Choose worker {slot}")

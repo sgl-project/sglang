@@ -93,6 +93,7 @@ def _make_controller(
     ctl._draining_slots = set()
     ctl.load_balance_method = LoadBalanceMethod.ROUND_ROBIN
     ctl._node_order = None
+    ctl._active_node_order = None
     ctl.round_robin_counter = 0
     ctl.health_round_robin_counter = 0
     ctl.dp_budget = DPBudget(num_dp_ranks=num_dp_ranks)
@@ -600,6 +601,7 @@ class TestRoundRobinScheduler(CustomTestCase):
         A full cycle visits each worker once, even after a worker rejoins."""
         ctl = _make_controller(num_dp_ranks=6)
         ctl._node_order = _node_round_robin_order(6, nnodes=3)
+        ctl._active_node_order = ctl._node_order
         received = []
 
         def dispatch(count):
@@ -612,6 +614,12 @@ class TestRoundRobinScheduler(CustomTestCase):
             worker.send_pyobj.side_effect = lambda req, r=rank, **kw: received.append(r)
 
         self.assertEqual(dispatch(6), [0, 2, 4, 3, 5, 1])
+        ctl.update_active_ranks(
+            ActiveRanksOutput(status=[True, True, False, True, True, True])
+        )
+        self.assertEqual(dispatch(5), [0, 4, 3, 5, 1])
+        self.assertEqual(ctl._active_workers, [0, 1, 3, 4, 5])
+        ctl.update_active_ranks(ActiveRanksOutput(status=[True] * 6))
         ctl._draining_slots.add(2)
         self.assertEqual(dispatch(5), [0, 1, 3, 4, 5])
         ctl._draining_slots.clear()
