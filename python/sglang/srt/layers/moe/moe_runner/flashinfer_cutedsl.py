@@ -898,6 +898,7 @@ def refresh_cutedsl_standard_scales_for_weight_update(
         and layer._cutedsl_wrapper.quant_mode == "w4a4"
     ):
         used_input_scale = _make_per_token_global_scale(used_input_scale)
+        fc2_input_scale = _make_per_token_global_scale(fc2_input_scale)
 
     new_scales = (w1_alpha, fc2_input_scale, w2_alpha)
     current_scales = layer._cutedsl_scales
@@ -1084,6 +1085,7 @@ def ensure_cutedsl_wrapper(
             )
             if layer.quant_config.use_per_token_activation and quant_mode == "w4a4":
                 used_input_scale = _make_per_token_global_scale(used_input_scale)
+                fc2_input_scale = _make_per_token_global_scale(fc2_input_scale)
     layer._cutedsl_scales = (w1_alpha, fc2_input_scale, w2_alpha)
     layer._cutedsl_input_scale = used_input_scale
 
