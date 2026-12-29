@@ -23,8 +23,10 @@ expert blocks, which the routing launch adds to ``expert_load_verify`` (each ran
 is re-placed after ``min_verify_rows`` rows whether or not an SP prefill ran, jointly with the prefill rows when there
 are any; those are counted up to the first placement only and then follow their experts.
 
-gfx942 (``prefill_only``; MXFP4 experts at TP = EP, off by default): one placement from the SP prefill rows. Decode
-steps count nothing, and once the experts are placed neither does the prefill.
+gfx942 (``local_rows``; MXFP4 experts at TP = EP, off by default): the first placement is the one above. Every batch
+outside SP prefill (decode, verify, short prefill) adds its routed rows to ``expert_load_verify`` in the finalize
+kernel, each rank its own experts, and after ``MIN_VERIFY_ROWS`` of them comes the joint re-placement, whether or not
+an SP prefill ran. The prefill counts follow their experts from the first placement to the second.
 """
 
 from __future__ import annotations
@@ -222,20 +224,20 @@ def _renumber_router(moe, src: list[int]) -> None:
 class ExpertPlacement:
     """Counts SP prefill tokens across forwards and re-places the experts once, then once more from the prefill and
     verify-SP loads together after ``MIN_VERIFY_ROWS`` verify rows. ``verify_blocks``: the gfx950 form (module
-    docstring), re-placing on the counted expert blocks after ``min_verify_rows`` target-verify rows. ``prefill_only``:
-    the gfx942 form, done after the first placement."""
+    docstring), re-placing on the counted expert blocks after ``min_verify_rows`` target-verify rows. ``local_rows``: the
+    gfx942 form, counting the rows of every batch outside SP prefill."""
 
     def __init__(
         self,
         moe_layers,
         verify_blocks: bool = False,
         min_verify_rows: int = MIN_VERIFY_ROWS,
-        prefill_only: bool = False,
+        local_rows: bool = False,
     ):
         self.moes = [m for m in moe_layers if m.expert_load is not None]
         self.verify_blocks = verify_blocks
         self.min_verify_rows = min_verify_rows
-        self.prefill_only = prefill_only
+        self.local_rows = local_rows
         self.tokens = 0
         self.verify_rows = 0
         self.verify_steps = 0
@@ -295,6 +297,24 @@ class ExpertPlacement:
                         moe.expert_load = None
             self.done = self.placed and self.verified
             return
+        if self.local_rows:
+            if (
+                forward_batch.forward_mode == ForwardMode.EXTEND
+                and num_tokens >= SP_MIN_TOKENS
+            ):
+                self.tokens += num_tokens
+                if not self.placed and self.tokens >= MIN_TOKENS:
+                    self.placed = True
+                    self.rebalance()
+            else:
+                self.verify_rows += num_tokens
+                self.verify_steps += 1
+                if self.verify_rows >= MIN_VERIFY_ROWS:
+                    self.done = True
+                    self.rebalance(joint=True)
+                    for moe in self.moes:
+                        moe.expert_load = None
+            return
         if self.placed:
             if (
                 forward_batch.forward_mode.is_target_verify()
@@ -315,10 +335,6 @@ class ExpertPlacement:
         if self.tokens >= MIN_TOKENS:
             self.placed = True
             self.rebalance()
-            if self.prefill_only:
-                self.done = True
-                for moe in self.moes:
-                    moe.expert_load = None
 
     def _zero_counts(self) -> None:
         for moe, prefill in zip(self.moes, self._prefill):
@@ -381,11 +397,15 @@ class ExpertPlacement:
         loads = torch.stack(
             [torch.stack([p, v]) for p, v in zip(self._prefill, verify)]
         ).to(torch.int64)
+        if self.local_rows:
+            rows = loads[:, 1].contiguous()
+            dist.all_reduce(rows, group=group.device_group)
+            loads[:, 1] = rows
         # Rank 0 decides: every rank applies the swaps planned from its counts.
         dist.broadcast(loads, src=group.ranks[0], group=group.device_group)
         loads = loads.cpu().numpy()
         before = after = moved = 0
-        for moe, both in zip(self.moes, loads):
+        for moe, prefill, both in zip(self.moes, self._prefill, loads):
             n = moe.num_local_experts
             if joint and both[1].sum() == 0:
                 continue
@@ -404,7 +424,14 @@ class ExpertPlacement:
             if swaps:
                 _move_experts(moe, src, group)
                 _renumber_router(moe, src)
-        self._zero_counts()
+                if self.local_rows:
+                    prefill.copy_(prefill[torch.tensor(src, device=prefill.device)])
+        if self.local_rows:
+            self.verify_rows = self.verify_steps = 0
+            for moe in self.moes:
+                moe.expert_load_verify.zero_()
+        else:
+            self._zero_counts()
         torch.cuda.synchronize()
         logger.info(
             "Muse expert placement (%s): %d layers, heaviest rank %.2fx -> %.2fx the mean %s load, %d experts moved, %.0f ms",

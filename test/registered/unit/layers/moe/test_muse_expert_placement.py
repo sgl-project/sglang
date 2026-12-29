@@ -1,6 +1,5 @@
-"""The gfx942 form of Muse Spark's expert placement: one placement, from the prefill rows alone."""
+"""The gfx942 form of Muse Spark's expert placement: once from the prefill rows, once more with the other batches'."""
 
-import copy
 import socket
 import unittest
 from types import SimpleNamespace
@@ -10,6 +9,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.rocm_muse_spark import expert_placement as ep
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, fork_ranks
 
@@ -45,20 +45,24 @@ def _moe(rank: int, preshuffled: bool):
         router=SimpleNamespace(weight=router),
         expert_bias=bias,
         expert_load=torch.zeros(EXPERTS, dtype=torch.int32),
-        expert_load_verify=None,
+        expert_load_verify=torch.zeros(EXPERTS, dtype=torch.int32),
     )
 
 
-def _forward(moe, rank: int, x: torch.Tensor) -> torch.Tensor:
+def _forward(moe, rank: int, x: torch.Tensor, prefill: bool = True) -> torch.Tensor:
     ids = (x @ moe.router.weight + moe.expert_bias).topk(TOPK, dim=-1).indices
-    if moe.expert_load is not None:
-        flat = ids.reshape(-1)
-        moe.expert_load.index_add_(0, flat, torch.ones_like(flat, dtype=torch.int32))
+    n = moe.num_local_experts
+    flat = ids.reshape(-1)
+    if prefill:
+        if moe.expert_load is not None:
+            moe.expert_load += torch.bincount(flat, minlength=EXPERTS).int()
+    else:  # the finalize kernel: this rank's experts only
+        local = flat[flat // n == rank]
+        moe.expert_load_verify += torch.bincount(local, minlength=EXPERTS).int()
     weights = getattr(moe.experts, "a4w4_weights", None) or (
         moe.experts.w13_weight,
         moe.experts.w2_weight,
     )
-    n = moe.num_local_experts
     out = torch.zeros(x.shape[0], dtype=torch.int64)
     for row, routed in enumerate(ids.tolist()):
         for e in routed:
@@ -74,9 +78,7 @@ def _batch(tokens: int, mode=ForwardMode.EXTEND):
     return SimpleNamespace(input_ids=torch.zeros(tokens), forward_mode=mode)
 
 
-def _run_rank(rank: int, port: int, preshuffled: bool):
-    from sglang.srt.rocm_muse_spark import expert_placement as ep
-
+def _run_rank(rank: int, port: int, preshuffled: bool, prefill_first: bool):
     dist.init_process_group(
         "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=RANKS
     )
@@ -84,55 +86,71 @@ def _run_rank(rank: int, port: int, preshuffled: bool):
         rank_in_group=rank, ranks=list(range(RANKS)), device_group=None
     )
     parallel = SimpleNamespace(tp_group=group, attn_dp_size=1)
-    x = torch.randn(256, HIDDEN, generator=torch.Generator().manual_seed(1))
+    gen = torch.Generator().manual_seed(1)
+    prompt = torch.randn(256, HIDDEN, generator=gen)
+    # Decode rows route differently from the prompt's.
+    decode = torch.randn(256, HIDDEN, generator=gen) - 0.7
     with (
         mock.patch.object(ep, "get_parallel", lambda: parallel),
         mock.patch.object(torch.cuda, "synchronize", lambda: None),
     ):
         moe = _moe(rank, preshuffled)
-        placement = ep.ExpertPlacement([moe], prefill_only=True)
-        placement.on_forward_end(_batch(1))  # warmup: counts dropped
-        before = _forward(moe, rank, x)
         n = moe.num_local_experts
-        load = moe.expert_load.reshape(RANKS, n).sum(1)
-        weight = copy.deepcopy(moe.router.weight)
+        placement = ep.ExpertPlacement([moe], local_rows=True)
+        placement.on_forward_end(_batch(1))  # warmup: counts dropped
         address = moe.router.weight.data_ptr()
 
-        # Decode steps and short prefills never trigger it.
-        placement.on_forward_end(_batch(1 << 20, ForwardMode.DECODE))
-        placement.on_forward_end(_batch(ep.SP_MIN_TOKENS - 1))
+        def heaviest(x):
+            ids = (x @ moe.router.weight + moe.expert_bias).topk(TOPK, dim=-1).indices
+            return int(torch.bincount(ids.reshape(-1) // n, minlength=RANKS).max())
+
+        want = _forward(moe, rank, prompt), _forward(moe, rank, decode, prefill=False)
+        load = heaviest(prompt)
+        if prefill_first:
+            weight = moe.router.weight.clone()
+            placement.on_forward_end(_batch(ep.MIN_TOKENS - 1))
+            assert not placement.placed and torch.equal(moe.router.weight, weight)
+            placement.on_forward_end(_batch(1 << 13))
+            assert placement.placed and not placement.done
+            assert heaviest(prompt) < load
+            # Its counts follow the experts; the other batches' start again.
+            ids = (prompt @ moe.router.weight + moe.expert_bias).topk(TOPK).indices
+            counts = torch.bincount(ids.reshape(-1), minlength=EXPERTS)
+            assert torch.equal(moe.expert_load, counts.int())
+            assert not moe.expert_load_verify.any()
+            _forward(moe, rank, decode, prefill=False)
+        else:
+            moe.expert_load.zero_()
+
+        load = heaviest(decode)
+        weight = moe.router.weight.clone()
+        placement.on_forward_end(_batch(ep.MIN_VERIFY_ROWS - 1, ForwardMode.DECODE))
         assert not placement.done and torch.equal(moe.router.weight, weight)
-
-        placement.on_forward_end(_batch(ep.MIN_TOKENS))
+        placement.on_forward_end(_batch(1, ForwardMode.TARGET_VERIFY))
         assert placement.done and moe.expert_load is None
-        assert not torch.equal(moe.router.weight, weight)
+        assert heaviest(decode) <= load
+        if not prefill_first:
+            assert heaviest(decode) < load
+
         assert moe.router.weight.data_ptr() == address
-
-        assert torch.equal(_forward(moe, rank, x), before)
-        moe.expert_load = torch.zeros(EXPERTS, dtype=torch.int32)
-        _forward(moe, rank, x)
-        after = moe.expert_load.reshape(RANKS, n).sum(1)
-        assert after.max() < load.max(), (load, after)
-
-        # Done: a verify batch as wide as the gfx1250 form waits for changes nothing.
-        weight = copy.deepcopy(moe.router.weight)
-        placement.on_forward_end(_batch(1 << 20, ForwardMode.TARGET_VERIFY))
-        assert torch.equal(moe.router.weight, weight)
+        assert torch.equal(_forward(moe, rank, prompt), want[0])
+        assert torch.equal(_forward(moe, rank, decode, prefill=False), want[1])
     dist.destroy_process_group()
 
 
-class TestMuseExpertPlacementPrefillOnly(CustomTestCase):
-    def _run(self, preshuffled: bool):
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        fork_ranks(_run_rank, args=(port, preshuffled), nprocs=RANKS)
-
-    def test_same_output_stored_layout(self):
-        self._run(False)
-
-    def test_same_output_preshuffled_layout(self):
-        self._run(True)
+class TestMuseExpertPlacementLocalRows(CustomTestCase):
+    def test_output_is_kept(self):
+        for preshuffled in (False, True):
+            for prefill_first in (False, True):
+                with self.subTest(preshuffled=preshuffled, prefill_first=prefill_first):
+                    with socket.socket() as s:
+                        s.bind(("127.0.0.1", 0))
+                        port = s.getsockname()[1]
+                    fork_ranks(
+                        _run_rank,
+                        args=(port, preshuffled, prefill_first),
+                        nprocs=RANKS,
+                    )
 
 
 if __name__ == "__main__":

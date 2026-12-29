@@ -251,6 +251,7 @@ def _run_fused_moe(
     post_expert_norm: nn.Module | None,
     w13_scale: torch.Tensor | None = None,
     w2_scale: torch.Tensor | None = None,
+    load: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if _moe_backend() == "tlx":
         out = _run_tlx_moe(
@@ -280,6 +281,8 @@ def _run_fused_moe(
     if w13_scale is not None or w2_scale is not None:
         kwargs["w13_scale"] = w13_scale
         kwargs["w2_scale"] = w2_scale
+    if load is not None and _moe_backend() not in {"flydsl", "tlx"}:
+        kwargs["load"] = load
     return fused_moe(
         hidden_states,
         topk_scores,
@@ -455,7 +458,7 @@ _EXPERT_PLACEMENT = (
 )
 # gfx950 MXFP4 experts at TP = EP: the same re-placement, from the SP prefill rows and the compact A4 verify blocks.
 _GFX950_EXPERT_PLACEMENT = envs.SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT.get()
-# gfx942 MXFP4 experts at TP = EP: one re-placement, from the SP prefill rows.
+# gfx942 MXFP4 experts at TP = EP: the same re-placement, from the SP prefill rows and the rows of all other batches.
 _GFX942_EXPERT_PLACEMENT = (
     envs.SGLANG_ROCM_MUSE_GFX942_EXPERT_PLACEMENT.get()
     and envs.SGLANG_ROCM_MUSE_PREFILL_SP.get()
@@ -1101,6 +1104,7 @@ class MuseSpark1xMxfp4Experts(nn.Module):
         topk_ids: torch.Tensor,
         local_expert_start: int,
         post_expert_norm: nn.Module | None,
+        load: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
             return hidden_states
@@ -1118,6 +1122,7 @@ class MuseSpark1xMxfp4Experts(nn.Module):
             post_expert_norm,
             w13_scale=self.w13_weight_scale,
             w2_scale=self.w2_weight_scale,
+            load=load,
         )
 
     _forward_capturable = forward
@@ -1170,6 +1175,8 @@ class MuseSpark1xMoE(nn.Module):
         # Routed rows per expert in SP prefill / verify-SP, read by expert_placement (set in post_load_weights).
         self.register_buffer("expert_load", None, persistent=False)
         self.register_buffer("expert_load_verify", None, persistent=False)
+        # gfx942 placement: the finalize counts this rank's experts in every batch outside SP prefill.
+        self.counts_local_load = False
         # [num_experts, hidden] contiguous copy of the FP32 router weight for router_gemm_tlx, made after loading.
         self.register_buffer("router_weight_ek", None, persistent=False)
         self.pre_expert_proj = (
@@ -1395,6 +1402,9 @@ class MuseSpark1xMoE(nn.Module):
             quantized,
             routed_mx,
             push,
+            load=self.expert_load_verify
+            if sp is None and self.counts_local_load
+            else None,
         )
         if push is not None and mxfp4_moe.finalize_pushed():
             output = sp_reduce_scatter_pushed(
@@ -1552,10 +1562,12 @@ class MuseSpark1xMoE(nn.Module):
         quantized=None,
         routed_mx=None,
         push=None,
+        load=None,
     ):
         """This rank's experts over all given rows; per-token partial sums before the TP reduction. ``routed_mx``:
         the gathered packed rows (``sp_gather_routed_mx(mx=True)``) in place of ``expert_input``; ``push``: the
-        gfx1250 finalize pushes the sums to their owners (``mxfp4_moe.run_gfx1250_a8w4``)."""
+        gfx1250 finalize pushes the sums to their owners (``mxfp4_moe.run_gfx1250_a8w4``); ``load``: per expert,
+        where the gfx942 finalize adds this rank's routed rows."""
         if use_a4w4 and getattr(self.experts, "gfx1250_a8w4", None) is not None:
             norm_weight, gain, has_norm = _post_expert_norm_args(self.post_expert_norm)
             assert has_norm and norm_weight is not None
@@ -1619,6 +1631,7 @@ class MuseSpark1xMoE(nn.Module):
             topk_ids,
             self.local_expert_start,
             self.post_expert_norm,
+            **({} if load is None else {"load": load}),
         )
 
     def unpool(self, output: torch.Tensor, prefill_fp8: bool = False) -> torch.Tensor:
@@ -2741,8 +2754,10 @@ class MuseSparkTextForCausalLM(nn.Module):
                 moe.expert_load = torch.zeros(
                     moe.num_experts, dtype=torch.int32, device=moe.expert_bias.device
                 )
+                moe.expert_load_verify = torch.zeros_like(moe.expert_load)
+                moe.counts_local_load = True
             if placed:
-                self.expert_placement = ExpertPlacement(placed, prefill_only=True)
+                self.expert_placement = ExpertPlacement(placed, local_rows=True)
                 logger.info(
                     "Muse MXFP4 experts: gfx942 expert placement on (%d layers)",
                     len(placed),
