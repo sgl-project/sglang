@@ -218,7 +218,6 @@ export const CommunityNotes = () => {
     borderWidth: "1px", borderStyle: "solid", borderColor: isDark ? "#3f3f3f" : "#d4d4d4", borderRadius: "6px",
     background: isDark ? "#181818" : "#fff", color: text, fontSize: "12px", fontWeight: 500,
     lineHeight: "1", maxWidth: "100%", textAlign: "left",
-    fontVariantNumeric: "tabular-nums",
     cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "4px",
     transition: "background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1), transform 110ms cubic-bezier(0.22, 1, 0.36, 1)",
   };

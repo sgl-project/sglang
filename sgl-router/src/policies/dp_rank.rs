@@ -11,8 +11,12 @@
 
 use crate::config::{AffinityConfig, DpRankPolicy};
 use crate::state::load_monitor::engine_reported_load::RankLoad;
-use crate::workers::Worker;
+use crate::workers::{DpRankGuard, Worker};
 use sha2::{Digest, Sha256};
+use std::time::Duration;
+
+// Covers HTTP/TokenizerManager/ZMQ transit before `LoadStat` arrives without counting slow-draining streams.
+const DISPATCH_TRANSIT_GRACE: Duration = Duration::from_millis(50);
 
 /// `rank_tokens` for [`select_dp_rank`]: the KV each rank is expected to
 /// hold, its committed tokens plus every request it holds, and every stamped
@@ -53,12 +57,31 @@ pub fn expected_rank_tokens(worker: &Worker, loads: &[RankLoad]) -> Vec<(u32, u6
     loads
         .iter()
         .map(|load| {
-            let sent = worker.dp_rank_dispatched_since(load.rank, load.at) as u64;
-            let held = load.num_reqs.saturating_add(sent);
-            (
+            let (sent, mut grace) = worker.dp_rank_dispatched_charges(
                 load.rank,
-                load.num_tokens.saturating_add(held.saturating_mul(per_req)),
-            )
+                load.at,
+                DISPATCH_TRANSIT_GRACE,
+                per_req,
+            );
+            let grace_sum: u64 = grace.iter().copied().fold(0u64, u64::saturating_add);
+            let unreported = grace.len().saturating_sub(load.num_reqs as usize);
+            let unreported_grace = if unreported == 0 {
+                0
+            } else {
+                grace.sort_unstable();
+                grace[..unreported]
+                    .iter()
+                    .copied()
+                    .fold(0u64, u64::saturating_add)
+            };
+            let reported = load
+                .num_tokens
+                .saturating_add(load.num_reqs.saturating_mul(per_req));
+            let total = reported
+                .saturating_add(sent)
+                .saturating_add(unreported_grace)
+                .max(sent.saturating_add(grace_sum));
+            (load.rank, total)
         })
         .collect()
 }
@@ -147,13 +170,67 @@ pub fn select_dp_rank(
             preferred != Some(rank),
         )
     };
-    // Random start so equally loaded ranks share traffic.
-    let start = rand::random::<usize>() % candidates.len();
-    candidates[start..]
-        .iter()
-        .chain(&candidates[..start])
-        .copied()
-        .min_by_key(|&rank| key(rank))
+    // Round-robin tie-break avoids birthday collisions across simultaneous cold bursts.
+    let mut best_key = None;
+    let mut tied = Vec::with_capacity(candidates.len());
+    for &rank in &candidates {
+        let rank_key = key(rank);
+        match best_key {
+            None => {
+                best_key = Some(rank_key);
+                tied.push(rank);
+            }
+            Some(current) if rank_key < current => {
+                best_key = Some(rank_key);
+                tied.clear();
+                tied.push(rank);
+            }
+            Some(current) if rank_key == current => {
+                tied.push(rank);
+            }
+            Some(_) => {}
+        }
+    }
+    match tied.as_slice() {
+        [] => None,
+        [only] => Some(*only),
+        many => Some(many[worker.next_dp_rank_tie_turn() % many.len()]),
+    }
+}
+
+/// Scans DP-rank state and reserves [`DpRankGuard`] under `worker`'s selection
+/// lock so concurrent arrivals cannot pick the same tied rank from a stale scan.
+pub fn select_and_guard_dp_rank(
+    worker: &Worker,
+    affinity_key: Option<&str>,
+    prefix_depths: &[(u32, usize)],
+    preferred: Option<u32>,
+    rank_loads: Option<&[RankLoad]>,
+    policy: DpRankPolicy,
+    prompt_tokens: u64,
+) -> Option<(u32, DpRankGuard)> {
+    if worker.dp_ranks() <= 1 {
+        return None;
+    }
+    let _lock = worker.lock_dp_rank_selection();
+    let rank_tokens = match (policy, rank_loads) {
+        (DpRankPolicy::LeastTokens, Some(loads)) => expected_rank_tokens(worker, loads),
+        _ => Vec::new(),
+    };
+    let rank = select_dp_rank(
+        worker,
+        affinity_key,
+        prefix_depths,
+        preferred,
+        &rank_tokens,
+        policy,
+    )?;
+    let guard = if policy == DpRankPolicy::LeastTokens {
+        worker.dp_rank_timestamped_guard_with_tokens(rank, prompt_tokens)
+    } else {
+        worker.dp_rank_guard(rank)
+    };
+    Some((rank, guard))
 }
 
 #[cfg(test)]
@@ -316,6 +393,152 @@ mod tests {
         // its three queued requests count at the other rank's 1000 each.
         let loads = [reading(0, 0, 3, newer), reading(1, 5_000, 5, newer)];
         assert_eq!(expected_rank_tokens(&w, &loads), [(0, 3_000), (1, 10_000)]);
+    }
+
+    #[test]
+    fn cold_burst_spreads_evenly_across_ranks_and_preserves_prefix_affinity() {
+        let w = worker(8);
+        let mut cold: Vec<u32> = (0..8)
+            .map(|_| select_dp_rank(&w, None, &[], None, &[], LEAST).unwrap())
+            .collect();
+        cold.sort_unstable();
+        assert_eq!(cold, [0, 1, 2, 3, 4, 5, 6, 7]);
+        for _ in 0..4 {
+            assert_eq!(
+                select_dp_rank(&w, None, &[(2, 4), (5, 12)], None, &[], LEAST),
+                Some(5)
+            );
+        }
+
+        let shared = std::sync::Arc::new(worker(8));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let shared = std::sync::Arc::clone(&shared);
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    select_and_guard_dp_rank(&shared, None, &[], None, None, LEAST, 0).unwrap()
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let mut concurrent_ranks: Vec<u32> = results.iter().map(|&(r, _)| r).collect();
+        concurrent_ranks.sort_unstable();
+        assert_eq!(concurrent_ranks, [0, 1, 2, 3, 4, 5, 6, 7]);
+        drop(results);
+
+        // Dispatched prompt tokens charge an idle rank even when median per_req == 0.
+        let w_tok = worker(4);
+        let t0 = Instant::now();
+        let t_dispatch = t0 + Duration::from_millis(5);
+        let idle = [
+            RankLoad {
+                rank: 0,
+                num_tokens: 0,
+                num_reqs: 0,
+                at: t0,
+            },
+            RankLoad {
+                rank: 1,
+                num_tokens: 100,
+                num_reqs: 0,
+                at: t0,
+            },
+            RankLoad {
+                rank: 2,
+                num_tokens: 100,
+                num_reqs: 0,
+                at: t0,
+            },
+            RankLoad {
+                rank: 3,
+                num_tokens: 100,
+                num_reqs: 0,
+                at: t0,
+            },
+        ];
+        let mut guards = Vec::new();
+        let mut picked = Vec::new();
+        for _ in 0..4 {
+            let tokens = expected_rank_tokens(&w_tok, &idle);
+            let rank = select_dp_rank(&w_tok, None, &[], None, &tokens, TOKENS).unwrap();
+            guards.push(w_tok.dp_rank_timestamped_guard_at(rank, 32_768, t_dispatch));
+            picked.push(rank);
+        }
+        picked.sort_unstable();
+        assert_eq!(picked, [0, 1, 2, 3]);
+
+        let heartbeat = t_dispatch + Duration::from_millis(10);
+        let staggered = [
+            RankLoad {
+                rank: 0,
+                num_tokens: 0,
+                num_reqs: 0,
+                at: heartbeat,
+            },
+            RankLoad {
+                rank: 1,
+                num_tokens: 32_768,
+                num_reqs: 1,
+                at: heartbeat,
+            },
+        ];
+        let expected = expected_rank_tokens(&w_tok, &staggered);
+        assert_eq!(expected[0], (0, 32_768));
+        assert_eq!(expected[1], (1, 65_536));
+        drop(guards);
+
+        // LoadStat reports 1 of 2 grace-window 32K slots; the unreported slot stays charged.
+        let w2 = worker(2);
+        let _g0a = w2.dp_rank_timestamped_guard_at(0, 32_768, t_dispatch);
+        let _g0b = w2.dp_rank_timestamped_guard_at(0, 32_768, t_dispatch);
+        let partial = [
+            RankLoad {
+                rank: 0,
+                num_tokens: 32_768,
+                num_reqs: 1,
+                at: heartbeat,
+            },
+            RankLoad {
+                rank: 1,
+                num_tokens: 40_960,
+                num_reqs: 1,
+                at: heartbeat,
+            },
+        ];
+        let expected = expected_rank_tokens(&w2, &partial);
+        assert_eq!(expected, [(0, 98_304), (1, 73_728)]);
+        assert_eq!(
+            select_dp_rank(&w2, None, &[], None, &expected, TOKENS),
+            Some(1)
+        );
+        drop((_g0a, _g0b));
+
+        // When 1 of 2 mixed grace slots is reported, only the smaller excess charge is retained.
+        let w_mix = worker(2);
+        let _gm_big = w_mix.dp_rank_timestamped_guard_at(0, 32_768, t_dispatch);
+        let _gm_small = w_mix.dp_rank_timestamped_guard_at(0, 1_024, t_dispatch);
+        let mixed = [
+            RankLoad {
+                rank: 0,
+                num_tokens: 32_768,
+                num_reqs: 1,
+                at: heartbeat,
+            },
+            RankLoad {
+                rank: 1,
+                num_tokens: 24_576,
+                num_reqs: 6,
+                at: heartbeat,
+            },
+        ];
+        let expected = expected_rank_tokens(&w_mix, &mixed);
+        assert_eq!(expected, [(0, 40_960), (1, 49_152)]);
+        assert_eq!(
+            select_dp_rank(&w_mix, None, &[], None, &expected, TOKENS),
+            Some(0)
+        );
     }
     #[test]
     fn short_shared_preamble_does_not_pin_rank_while_deep_continuation_does() {
