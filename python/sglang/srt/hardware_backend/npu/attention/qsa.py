@@ -15,6 +15,7 @@ from sgl_kernel_npu.operators.indexer import (
 )
 from sgl_kernel_npu.operators.norm import can_use_qsa_rmsnorm_mrope, qsa_rmsnorm_mrope
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.qsa.metadata import compressed_decode_view
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
@@ -48,6 +49,51 @@ _GBSA_MIN_KV_LENGTH = 1
 _INDEXER_MIN_BLOCK_COUNT = 1
 _PADDING_PAGE_ID = 0
 _INVALID_BLOCK_ID = -1
+
+_QSA_PREFILL_COMPRESS_RATIO = 4
+_QSA_PREFILL_BLOCK_TOPK = 512
+_QSA_PREFILL_HEAD_DIM = 256
+
+
+def _can_use_qsa_prefill(
+    heads, profile, kv_dtype, token_slot_table, sizes, lengths_cpu
+) -> bool:
+    """Check whether the Ascend C QSA prefill operator can serve this batch."""
+    if not envs.SGLANG_NPU_QSA_PREFILL_KERNEL.get() or is_npu_arch35():
+        return False
+    # Older wheels may omit the operator or only support exact sharing.
+    op = getattr(attention, "qsa_prefill", None)
+    if not getattr(op, "supports_block_union", False):
+        return False
+    from sgl_kernel_npu.operators.attention.qsa_prefill import SUPPORTED_HEAD_LAYOUTS
+
+    q_heads, kv_heads, head_dim = heads
+    if (
+        kv_dtype != torch.bfloat16
+        or profile.compress_ratio != _QSA_PREFILL_COMPRESS_RATIO
+        or profile.block_topk != _QSA_PREFILL_BLOCK_TOPK
+        or head_dim != _QSA_PREFILL_HEAD_DIM
+        or (q_heads, kv_heads) not in SUPPORTED_HEAD_LAYOUTS
+    ):
+        return False
+    if (
+        len(sizes) != len(lengths_cpu)
+        or token_slot_table is None
+        or token_slot_table.ndim != 2
+        or token_slot_table.dtype != torch.int32
+        or token_slot_table.stride(1) != 1
+        or token_slot_table.shape[0] < len(sizes)
+    ):
+        return False
+    max_len = token_slot_table.shape[1]
+    for size, length in zip(sizes, lengths_cpu):
+        if size and (
+            size < 0
+            or length - size < _GBSA_PREFILL_MIN_PREFIX_TOKENS
+            or length > max_len
+        ):
+            return False
+    return True
 
 
 def try_fused_norm_rope(tensor, rope_positions, norm, rotary):
@@ -573,18 +619,42 @@ def select_blocks(index_q, pool, layer_id, metadata: NPUQSAIndexerMetadata):
 
 
 class NPUQSAAttentionMetadata:
-    """FIA and GBSA inputs for attending to the selected blocks."""
+    """FIA, GBSA, and Ascend C QSA prefill inputs for attending to selected blocks."""
 
     def __init__(self, page_size, visible):
         self.page_size = page_size
         self.visible = visible
         self.per_query_gbsa_metadata = None
         self.prefill = []
+        self.prefill_qsa = []
+        self.prefill_qsa_table = None
 
     def prepare_prefill(self, indexer_metadata, sizes, cu_q_cpu, pages, heads, profile):
-        """Group long cached prefixes for GBSA and keep short prefixes on FIA."""
+        """Prepare FIA or GBSA and optionally accelerate long-prefix batches."""
         lengths_cpu = indexer_metadata.prefill_sequence_lengths_cpu
-        live = (i for i, size in enumerate(sizes) if size)
+        live = [i for i, size in enumerate(sizes) if size]
+        kv_dtype = getattr(indexer_metadata.token_to_kv_pool, "dtype", None)
+        token_slot_table = indexer_metadata.token_slot_table
+        if live and _can_use_qsa_prefill(
+            heads, profile, kv_dtype, token_slot_table, sizes, lengths_cpu
+        ):
+            self.prefill_qsa_table = token_slot_table
+            req_rows = torch.arange(
+                len(sizes), device=token_slot_table.device, dtype=torch.int64
+            )
+            for i in live:
+                length = int(lengths_cpu[i])
+                base = length - int(sizes[i])
+                self.prefill_qsa.append(
+                    (
+                        slice(cu_q_cpu[i], cu_q_cpu[i + 1]),
+                        req_rows[i : i + 1],
+                        length,
+                        base,
+                    )
+                )
+
+        # Keep the normal plan for layers with strided or non-BF16 KV storage.
         # Follow vLLM: choose by the cached prefix before this prefill chunk.
         for long_prefix, req_rows_cpu in groupby(
             live, lambda i: lengths_cpu[i] - sizes[i] >= _GBSA_PREFILL_MIN_PREFIX_TOKENS
@@ -640,6 +710,29 @@ def forward_npu_qsa_block_path(
     q, k, v, blocks, scale, metadata: NPUQSAAttentionMetadata
 ):
     """Run each group's attention kernel and return results in query order."""
+    if (
+        metadata.prefill_qsa
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and k.is_contiguous()
+        and v.is_contiguous()
+    ):
+        out = torch.zeros_like(q, memory_format=torch.contiguous_format)
+        k_flat = k.view(-1, *k.shape[-2:])
+        v_flat = v.view(-1, *v.shape[-2:])
+        table = metadata.prefill_qsa_table
+        for query_rows, req_row, length, base in metadata.prefill_qsa:
+            out[query_rows] = attention.qsa_prefill(
+                q[query_rows].contiguous(),
+                k_flat,
+                v_flat,
+                blocks[query_rows].to(torch.int32).contiguous(),
+                table,
+                req_row,
+                length,
+                base,
+                scale,
+            )
+        return out
     k = k.view(-1, metadata.page_size, *k.shape[-2:])
     v = v.view(-1, metadata.page_size, *v.shape[-2:])
     if metadata.per_query_gbsa_metadata is not None:
