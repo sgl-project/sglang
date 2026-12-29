@@ -49,13 +49,11 @@ limitations under the License.
 #include <cutlass/util/packed_stride.hpp>
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
-#include <tvm/ffi/extra/cuda/device_guard.h>
 
 #include "cutlass_extensions/epilogue/epilogue_per_row_per_col_scale.h"
 #include "cutlass_extensions/gemm/gemm_universal_base_compat.h"
 #include "cutlass_extensions/gemm/gemm_with_epilogue_visitor.h"
 #include <algorithm>
-#include <climits>
 #include <cstdint>
 #include <cuda_bf16.h>
 
@@ -98,7 +96,7 @@ struct ATenGeluTanh {
   }
 };
 
-constexpr bool is_supported_group_size(int64_t group_size) {
+constexpr bool is_supported_group_size(int32_t group_size) {
   return group_size == 64 || group_size == 128 || group_size == 256 || group_size == 512;
 }
 
@@ -401,14 +399,12 @@ void launch_rotate_quantize(const RotateOperands& op, bool gelu_input) {
   }
 }
 
-void check_group_size(int64_t K, int64_t group_size) {
-  CHECK_HOST(is_supported_group_size(group_size))
-      << "convrot_int8: unsupported group_size " << group_size << " (supported: 64, 128, 256, 512)";
-  CHECK_HOST(K % group_size == 0) << "convrot_int8: K (" << K << ") must be a multiple of group_size (" << group_size
-                                  << ")";
+void check_group_size(int64_t K, int32_t group_size) {
+  CHECK_HOST(is_supported_group_size(group_size)) << group_size;
+  CHECK_HOST(K > 0 && K % group_size == 0) << K << ' ' << group_size;
 }
 
-void rotate_quantize_rowwise(const RotateOperands& op, int64_t group_size, bool gelu_input) {
+void rotate_quantize_rowwise(const RotateOperands& op, int32_t group_size, bool gelu_input) {
   switch (group_size) {
     case 64:
       launch_rotate_quantize<64>(op, gelu_input);
@@ -423,7 +419,7 @@ void rotate_quantize_rowwise(const RotateOperands& op, int64_t group_size, bool 
       launch_rotate_quantize<512>(op, gelu_input);
       break;
     default:
-      Panic("convrot_int8: unreachable group_size ", group_size);
+      SGL_PANIC << group_size;
   }
 }
 
@@ -460,8 +456,7 @@ struct GemmOperands {
 };
 
 void check_cutlass(cutlass::Status status, const char* what) {
-  CHECK_HOST(status == cutlass::Status::kSuccess)
-      << "convrot_int8: " << what << " failed: " << cutlassGetStatusString(status);
+  CHECK_HOST(status == cutlass::Status::kSuccess) << what << ": " << cutlassGetStatusString(status);
 }
 
 #if SGL_CUDA_ARCH >= 1200
@@ -816,34 +811,28 @@ void verify_weight(
     SymbolicDevice& device) {
   TensorMatcher({N, K}).with_dtype<int8_t>().with_device<kDLCUDA>(device).ensure_alignment(16).verify(weight_q);
   // Every GEMM path stores the BF16 output 8 elements at a time.
-  CHECK_HOST(N.unwrap() % 8 == 0) << "convrot_int8: N (weight rows) must be a multiple of 8, got " << N.unwrap();
+  CHECK_HOST(N.unwrap() > 0 && N.unwrap() % 8 == 0) << N.unwrap();
   if (weight_scale.dim() == 2) {
     TensorMatcher({N, 1}).with_dtype<fp32_t>().with_device<kDLCUDA>(device).verify(weight_scale);
   } else {
     TensorMatcher({N}).with_dtype<fp32_t>().with_device<kDLCUDA>(device).verify(weight_scale);
   }
+  // CC 12.x mma.sync epilogue loads weight_scale and bias with 128-bit LDG;
+  // [N, 1] has 4B row stride so weight_scale checks base pointer alignment directly.
+  CHECK_HOST((reinterpret_cast<uintptr_t>(weight_scale.data_ptr()) & 15) == 0);
   if (bias.has_value()) {
-    TensorMatcher({N}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).verify(bias.value());
+    TensorMatcher({N}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).ensure_alignment(16).verify(bias.value());
   }
 }
 
-// A contiguous [M, K] activation with K a multiple of the group size has 16-byte
-// aligned rows on its own, so the vectorized loads and the GEMM only need the
-// base pointer checked; the shape and group checks come first so a bad K is
-// reported as such.
 template <class T>
-void verify_activation(
-    TensorView view, const char* name, SymbolicSize& M, SymbolicSize& K, SymbolicDevice& device, int64_t group_size) {
-  TensorMatcher({M, K}).template with_dtype<T>().template with_device<kDLCUDA>(device).verify(view);
+void verify_activation(TensorView view, SymbolicSize& M, SymbolicSize& K, SymbolicDevice& device, int32_t group_size) {
+  TensorMatcher({M, K})  //
+      .template with_dtype<T>()
+      .template with_device<kDLCUDA>(device)
+      .ensure_alignment(16)
+      .verify(view);
   check_group_size(K.unwrap(), group_size);
-  CHECK_HOST((reinterpret_cast<uintptr_t>(view.data_ptr()) & 15) == 0)
-      << "convrot_int8: " << name << " must be 16-byte aligned";
-}
-
-// CUTLASS problem shapes and the rotate kernel index with int32.
-int32_t checked_int32(int64_t value, const char* name) {
-  CHECK_HOST(value <= INT32_MAX) << "convrot_int8: " << name << " = " << value << " exceeds int32";
-  return static_cast<int32_t>(value);
 }
 
 ElementOutput* bias_ptr_or_null(const tvm::ffi::Optional<TensorView>& bias) {
@@ -867,26 +856,23 @@ ElementOutput* bias_ptr_or_null(const tvm::ffi::Optional<TensorView>& bias) {
  * \param group_size Hadamard group width: 64, 128, 256 or 512.
  */
 void convrot_rotate_quantize_activation(
-    tvm::ffi::TensorView x_q, tvm::ffi::TensorView x_scale, tvm::ffi::TensorView x, int64_t group_size) {
+    tvm::ffi::TensorView x_q, tvm::ffi::TensorView x_scale, tvm::ffi::TensorView x, int32_t group_size) {
   using namespace convrot_int8;
   SymbolicSize M{"M"}, K{"K"};
   SymbolicDevice device;
   device.set_options<kDLCUDA>();
-  verify_activation<bf16_t>(x, "x", M, K, device, group_size);
-  verify_activation<int8_t>(x_q, "x_q", M, K, device, group_size);
+  verify_activation<bf16_t>(x, M, K, device, group_size);
+  verify_activation<int8_t>(x_q, M, K, device, group_size);
   TensorMatcher({M}).with_dtype<fp32_t>().with_device<kDLCUDA>(device).verify(x_scale);
   if (M.unwrap() == 0) return;
-  const DLDevice dev = device.unwrap();
-  // Launches and CUTLASS setup run on the tensors' device, not on whatever
-  // device the caller left current.
-  const tvm::ffi::CUDADeviceGuard guard(dev.device_id);
+  const auto dev = device.unwrap();
   rotate_quantize_rowwise(
       RotateOperands{
           .x = static_cast<const bf16_t*>(x.data_ptr()),
           .x_q = static_cast<int8_t*>(x_q.data_ptr()),
           .x_scale = static_cast<float*>(x_scale.data_ptr()),
-          .M = checked_int32(M.unwrap(), "M"),
-          .K = checked_int32(K.unwrap(), "K"),
+          .M = static_cast<int32_t>(M.unwrap()),
+          .K = static_cast<int32_t>(K.unwrap()),
           .stream = LaunchKernel::resolve_device(dev),
       },
       group_size,
@@ -917,21 +903,22 @@ void convrot_int8_fused_linear(
     tvm::ffi::TensorView weight_q,
     tvm::ffi::TensorView weight_scale,
     tvm::ffi::Optional<tvm::ffi::TensorView> bias,
-    int64_t group_size,
+    int32_t group_size,
     bool gelu_input) {
   using namespace convrot_int8;
   SymbolicSize M{"M"}, K{"K"}, N{"N"};
   SymbolicDevice device;
   device.set_options<kDLCUDA>();
-  verify_activation<bf16_t>(x, "x", M, K, device, group_size);
+  verify_activation<bf16_t>(x, M, K, device, group_size);
   verify_weight(weight_q, weight_scale, bias, N, K, device);
   TensorMatcher({M, N}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).ensure_alignment(16).verify(out);
   if (M.unwrap() == 0) return;
 
-  const DLDevice dev = device.unwrap();
-  const tvm::ffi::CUDADeviceGuard guard(dev.device_id);
-  const cudaStream_t stream = LaunchKernel::resolve_device(dev);
-  const int64_t m = M.unwrap(), n = N.unwrap(), k = K.unwrap();
+  const auto dev = device.unwrap();
+  const auto stream = LaunchKernel::resolve_device(dev);
+  const auto m = static_cast<int32_t>(M.unwrap());
+  const auto n = static_cast<int32_t>(N.unwrap());
+  const auto k = static_cast<int32_t>(K.unwrap());
   auto x_q = host::ffi::empty({m, k}, DLDataType{kDLInt, 8, 1}, dev);
   auto x_scale = host::ffi::empty({m}, DLDataType{kDLFloat, 32, 1}, dev);
   rotate_quantize_rowwise(
@@ -939,8 +926,8 @@ void convrot_int8_fused_linear(
           .x = static_cast<const bf16_t*>(x.data_ptr()),
           .x_q = static_cast<int8_t*>(x_q.data_ptr()),
           .x_scale = static_cast<float*>(x_scale.data_ptr()),
-          .M = checked_int32(m, "M"),
-          .K = checked_int32(k, "K"),
+          .M = m,
+          .K = k,
           .stream = stream,
       },
       group_size,
@@ -953,9 +940,9 @@ void convrot_int8_fused_linear(
           .x_scale = static_cast<ElementCompute*>(x_scale.data_ptr()),
           .w_scale = static_cast<ElementCompute*>(weight_scale.data_ptr()),
           .bias = bias_ptr_or_null(bias),
-          .M = checked_int32(m, "M"),
-          .N = checked_int32(n, "N"),
-          .K = checked_int32(k, "K"),
+          .M = m,
+          .N = n,
+          .K = k,
           .device = dev,
           .stream = stream,
       });
@@ -984,19 +971,18 @@ void convrot_int8_linear_prequant(
     tvm::ffi::TensorView weight_q,
     tvm::ffi::TensorView weight_scale,
     tvm::ffi::Optional<tvm::ffi::TensorView> bias,
-    int64_t group_size) {
+    int32_t group_size) {
   using namespace convrot_int8;
   SymbolicSize M{"M"}, K{"K"}, N{"N"};
   SymbolicDevice device;
   device.set_options<kDLCUDA>();
-  verify_activation<int8_t>(xq, "xq", M, K, device, group_size);
+  verify_activation<int8_t>(xq, M, K, device, group_size);
   TensorMatcher({M}).with_dtype<fp32_t>().with_device<kDLCUDA>(device).verify(xs);
   verify_weight(weight_q, weight_scale, bias, N, K, device);
   TensorMatcher({M, N}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).ensure_alignment(16).verify(out);
   if (M.unwrap() == 0) return;
 
-  const DLDevice dev = device.unwrap();
-  const tvm::ffi::CUDADeviceGuard guard(dev.device_id);
+  const auto dev = device.unwrap();
   dispatch_convrot_int8_gemm(
       GemmOperands{
           .out = static_cast<ElementOutput*>(out.data_ptr()),
@@ -1005,9 +991,9 @@ void convrot_int8_linear_prequant(
           .x_scale = static_cast<ElementCompute*>(xs.data_ptr()),
           .w_scale = static_cast<ElementCompute*>(weight_scale.data_ptr()),
           .bias = bias_ptr_or_null(bias),
-          .M = checked_int32(M.unwrap(), "M"),
-          .N = checked_int32(N.unwrap(), "N"),
-          .K = checked_int32(K.unwrap(), "K"),
+          .M = static_cast<int32_t>(M.unwrap()),
+          .N = static_cast<int32_t>(N.unwrap()),
+          .K = static_cast<int32_t>(K.unwrap()),
           .device = dev,
           .stream = LaunchKernel::resolve_device(dev),
       });
