@@ -684,24 +684,25 @@ class InklingCausalLLM(nn.Module):
         sconv0 = self.layers[0].mlp_sconv
         world = get_parallel().tp_size
         if (
-            is_cuda()
-            and envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get()
+            envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get()
             and sconv0 is not None
             and world in (4, 8)  # symm-mem multimem worlds, power-of-two
         ):
+            from sglang.kernels.arch import current_arch
             from sglang.kernels.ops.communication.inkling_ar_fused import (
                 compile_inkling_ar_sconv_norm,
             )
 
-            for do_track in (False, True):
-                compile_inkling_ar_sconv_norm(
-                    torch.bfloat16,
-                    world,
-                    sconv0.kernel_size[0],
-                    sconv0.activation in ("silu", "swish"),
-                    sconv0.use_residual,
-                    do_track,
-                )
+            if current_arch().is_sm_at_least(9):
+                for do_track in (False, True):
+                    compile_inkling_ar_sconv_norm(
+                        torch.bfloat16,
+                        world,
+                        sconv0.kernel_size[0],
+                        sconv0.activation in ("silu", "swish"),
+                        sconv0.use_residual,
+                        do_track,
+                    )
 
         # Warm the fused attention-prologue JIT module(s) so the first
         # target-verify call (which lands inside a CUDA-graph capture) doesn't

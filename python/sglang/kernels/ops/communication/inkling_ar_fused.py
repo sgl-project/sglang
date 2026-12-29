@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, empty_sentinel, load_jit, make_cpp_args
+from sglang.kernels.arch import current_arch
+from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -24,6 +25,8 @@ def _jit_ar_fused_module(
     use_residual: bool,
     do_track: bool,
 ) -> Module:
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("inkling_ar_fused requires CUDA SM90+")
     args = make_cpp_args(dtype, world_size, w, use_silu, use_residual, do_track)
     return load_jit(
         "inkling_ar_fused_decode",
@@ -107,37 +110,31 @@ def inkling_ar_sconv_norm(
         flag_ptrs_dev / state_ptr / rank / world_size: barrier resources
             (shared with the other fused AR kernels).
     """
-    if activation == "swish":
-        activation = "silu"
     use_silu = activation in ("silu", "swish")
     do_track = track_mask is not None
     w = conv_weight.shape[1]
-    if do_track:
-        tm = track_mask.reshape(-1)
-        ti = track_indices
-    else:  # dummies; DO_TRACK=false never reads them
-        tm = torch.empty(0, dtype=torch.bool, device=in_partial.device)
-        ti = torch.empty(0, dtype=torch.int64, device=in_partial.device)
+    cm = cache_mask.view(-1) if cache_mask.ndim > 1 else cache_mask
+    tm = (
+        (track_mask.view(-1) if track_mask.ndim > 1 else track_mask)
+        if do_track
+        else None
+    )
+    ti = track_indices if do_track else None
     module = _jit_ar_fused_module(
         in_partial.dtype, world_size, w, use_silu, use_residual, do_track
     )
-    if vecs_per_thread <= 0:
+    if vecs_per_thread == 0:
         vecs_per_thread = select_fused_vpt(in_partial.shape[0])
-    sh = (
-        shared
-        if shared is not None
-        else empty_sentinel(in_partial.device, in_partial.dtype)
-    )
     module.ar_sconv_norm(
         in_partial,
         residual_in,
         residual_out,
         hs_out,
         norm_weight,
-        float(eps),
+        eps,
         sconv_cache,
         cache_indices,
-        cache_mask.reshape(-1),
+        cm,
         conv_weight,
         tm,
         ti,
@@ -146,9 +143,9 @@ def inkling_ar_sconv_norm(
         flag_ptrs_dev,
         state_ptr,
         rank,
-        int(enable_pdl),
-        int(vecs_per_thread),
-        sh,
+        enable_pdl,
+        vecs_per_thread,
+        shared,
     )
 
 
@@ -189,18 +186,11 @@ def inkling_ar_sconv_norm_verify(
     ``inkling_ar_sconv_norm`` apply. ``shared``: optional LOCAL ``[T, D]``
     shared-expert partials folded into the push (torch.add numerics).
     """
-    if activation == "swish":
-        activation = "silu"
     use_silu = activation in ("silu", "swish")
     w = conv_weight.shape[1]
     # do_track slot in the module key is unused by the verify kernel.
     module = _jit_ar_fused_module(
         in_partial.dtype, world_size, w, use_silu, use_residual, False
-    )
-    sh = (
-        shared
-        if shared is not None
-        else empty_sentinel(in_partial.device, in_partial.dtype)
     )
     module.ar_sconv_norm_verify(
         in_partial,
@@ -208,23 +198,19 @@ def inkling_ar_sconv_norm_verify(
         residual_out,
         hs_out,
         norm_weight,
-        float(eps),
+        eps,
         sconv_cache,
-        cache_indices.to(torch.int32),
+        cache_indices,
         cache_mask,
         conv_weight,
         inter_out,
-        int(draft_token_num),
+        draft_token_num,
         mc_stage_ptr,
         local_stage_ptr,
         flag_ptrs_dev,
         state_ptr,
         rank,
-        int(enable_pdl),
-        sh,
-        (
-            inter_rows.to(torch.int32)
-            if inter_rows is not None
-            else empty_sentinel(in_partial.device, torch.int32)
-        ),
+        enable_pdl,
+        shared,
+        inter_rows,
     )
