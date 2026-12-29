@@ -494,7 +494,6 @@ class Step3VLImageProcessor(SGLangBaseProcessor):
         Step3p7ForConditionalGeneration,
         Step5ForConditionalGeneration,
     ]
-    # `process_mm_data_async` rejects `video_data` whatever the HF processor carries.
     video_input_support = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):

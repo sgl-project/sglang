@@ -28,7 +28,6 @@ from sglang.srt.multimodal.processors.base_processor import (
 
 class MossVLImageProcessor(SGLangBaseProcessor):
     models = [MossVLForConditionalGeneration]
-    # `mm_tokens` declares no video token; videos are normalized and passed on.
     video_input_support = True
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):

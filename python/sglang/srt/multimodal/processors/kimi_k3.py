@@ -571,7 +571,6 @@ class KimiK3ImageProcessor(
 ):
     models = [KimiK3ForConditionalGeneration, KimiK31ForConditionalGeneration]
     pixel_values_in_model_dtype = True
-    # `mm_tokens` declares images only; video runs through `_process_video_request`.
     video_input_support = True
     causal_media_prefix_models = (KimiK3ForConditionalGeneration,)
     artifact_modality = Modality.IMAGE

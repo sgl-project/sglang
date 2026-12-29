@@ -303,8 +303,8 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # them reads media its own way, so callers cannot tell which media it reads.
     mm_tokens: Optional[MultimodalSpecialTokens] = None
     # `has_video_understanding` on /model_info. None derives the answer in
-    # `supports_video_input` from `mm_tokens` and the HF processor; a processor
-    # that reads or rejects video its own way declares the answer here.
+    # `supports_video_input`; a processor that reads or rejects video its own
+    # way, invisibly to that derivation, declares the answer here.
     video_input_support: Optional[bool] = None
     # Video decode device for the loaders; None keeps the class's video placement.
     _video_decode_device: Optional[str] = None
@@ -592,8 +592,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             or tokens.video_token_regex is not None
         ):
             return True
-        # HF processors list `video_processor` as an optional attribute, so a
-        # checkpoint without one can carry it as None.
+        # A checkpoint without video can carry `video_processor` as None.
         processor = self._processor
         return (
             hasattr(processor, "video_processor")

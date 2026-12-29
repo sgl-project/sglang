@@ -179,7 +179,6 @@ class TokenSpaceSGLangProcessor:
         self._processor_fingerprint = None
 
     def supports_video_input(self) -> bool:
-        # A strategy that serves video declares fields of Modality.VIDEO.
         return Modality.VIDEO in self._strategy_class.mm_item_fields.values()
 
     def normalize_chat_messages(self, messages, template_kwargs):
