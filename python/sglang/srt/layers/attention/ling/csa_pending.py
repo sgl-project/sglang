@@ -15,41 +15,41 @@ class LingCSAPending(msgspec.Struct):
     generation: torch.Tensor
 
 
-def ling_csa_pending_bytes(config, num_req_slots: int, num_layers: int) -> int:
-    # BF16 projections, int64 anchors, counters and per-layer generation.
-    projections = config.compress_ratio * config.index_head_dim * 2
-    per_layer = projections * (2 if config.weighted_pooling else 1)
-    per_layer += (config.position_axes + 3) * 8
-    # One device mirror of the request pool generations shared across layers.
+def ling_csa_pending_bytes(
+    config, num_req_slots: int, num_layers: int, verify_window: int = 0
+) -> int:
+    projection = config.index_head_dim * 2 * (1 + config.weighted_pooling)
+    anchor = config.position_axes * 8
+    # Each layer has two counters and a generation. Verify adds a separate generation.
+    per_layer = config.compress_ratio * projection + anchor + 24
+    if verify_window:
+        per_layer += verify_window * (projection + anchor) + 8
     return num_req_slots * (num_layers * per_layer + 8)
 
 
 class LingCSAPendingCache:
     def __init__(self, config, full_attention_layer_ids, req_pool, device):
         self.config = config
-        self.generations = req_pool.req_generation.to(device, copy=True)
+        self.generations = gen = req_pool.req_generation.to(device, copy=True)
         slots = self.generations.numel()
         shape = (slots, config.compress_ratio, config.index_head_dim)
         self.pending = {}
         for layer in sorted(full_attention_layer_ids):
             keys = torch.zeros(shape, dtype=torch.bfloat16, device=device)
             self.pending[layer] = LingCSAPending(
-                raw_key=keys,
-                raw_gate=torch.zeros_like(keys) if config.weighted_pooling else None,
-                block_start_position=self.generations.new_zeros(
-                    (slots, config.position_axes)
-                ),
-                valid_count=torch.zeros_like(self.generations),
-                expected_prefix=torch.full_like(self.generations, -1),
-                generation=torch.full_like(self.generations, -1),
+                keys,
+                torch.zeros_like(keys) if config.weighted_pooling else None,
+                gen.new_zeros((slots, config.position_axes)),
+                torch.zeros_like(gen),
+                torch.full_like(gen, -1),
+                torch.full_like(gen, -1),
             )
         self.first_layer = next(iter(self.pending), None)
         self._alloc_hooks = []
         req_pool.register_on_alloc_rows(self._on_alloc_rows)
 
     def register_on_alloc_rows(self, hook):
-        # The request pool accepts a single hook. Share its device slot indices
-        # without retaining attention backends across graph rebuilds.
+        # Share the pool hook without retaining backends across graph rebuilds.
         self._alloc_hooks.append(WeakMethod(hook))
 
     def _on_alloc_rows(self, rows):
@@ -62,31 +62,25 @@ class LingCSAPendingCache:
     @property
     def nbytes(self) -> int:
         return ling_csa_pending_bytes(
-            self.config, self.generations.numel(), len(self.pending)
+            self.config, len(self.generations), len(self.pending)
         )
 
     def pending_rows(self):
         # Wire order is global layer ID then field. Generations are local.
         for layer, tail in self.pending.items():
-            yield layer, tail.raw_key
-            if tail.raw_gate is not None:
-                yield layer, tail.raw_gate
-            yield layer, tail.block_start_position
-            yield layer, tail.valid_count
-            yield layer, tail.expected_prefix
+            for buf in msgspec.structs.astuple(tail)[:-1]:
+                if buf is not None:
+                    yield layer, buf
 
     def cpu_copy(self, req_pool_index: int):
+        rows = (buf[req_pool_index] for _, buf in self.pending_rows())
         return {
-            "csa_pending": [
-                buf[req_pool_index].to("cpu", non_blocking=True, copy=True)
-                for _, buf in self.pending_rows()
-            ]
+            "csa_pending": [r.to("cpu", non_blocking=True, copy=True) for r in rows]
         }
 
     def load_cpu_copy(self, saved, req_pool_index: int):
-        for (_, buf), row in zip(
-            self.pending_rows(), saved["csa_pending"], strict=True
-        ):
+        rows = saved["csa_pending"]
+        for (_, buf), row in zip(self.pending_rows(), rows, strict=True):
             buf[req_pool_index].copy_(row, non_blocking=True)
         self.bind_received_tail(req_pool_index)
 

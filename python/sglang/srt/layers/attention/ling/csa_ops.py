@@ -1,21 +1,16 @@
-"""Ling CSA pooling, incremental raw state, and causal selection.
-
-No model weights or persistent cache are owned here. Complete blocks use the
-request-local logical grid, while RoPE uses each block's first token position.
-For ordinary text positions, that position equals the logical block start j*r.
-"""
+"""Pool completed blocks while retaining each request's uncompressed tail."""
 
 import msgspec
 import torch
 
+from sglang.kernels.ops.attention.ling import csa_verify_commit, csa_verify_prepare
+from sglang.kernels.ops.attention.ling.csa_mqa import paged_views
+
 
 def store_csa_index_keys(buffer, locations, keys, scales, active_mask):
-    """Write compressed slots, redirecting unfinished graph rows to padding page 0."""
-    from sglang.kernels.ops.attention.ling.csa_mqa import paged_views
-
-    dim = keys.shape[-1]
-    page_size = buffer.shape[1] // (dim + 4)
-    data, scale = paged_views(buffer, page_size, dim)
+    # Redirect unfinished graph rows to padding page 0.
+    page_size = buffer.shape[1] // 132
+    data, scale = paged_views(buffer, page_size, 128)
     slots = torch.where(active_mask, locations.long(), 0)
     pages, offsets = slots // page_size, slots % page_size
     data.view(torch.uint8)[pages, offsets] = keys.contiguous().view(torch.uint8)
@@ -23,9 +18,6 @@ def store_csa_index_keys(buffer, locations, keys, scales, active_mask):
 
 
 def gather_csa_index_keys(buffer, count, pages):
-    """Gather a logical prefix from packed FP8 keys and FP32 scales."""
-    from sglang.kernels.ops.attention.ling.csa_mqa import paged_views
-
     page_size = buffer.shape[1] // 132
     data, scale = paged_views(buffer, page_size, 128)
     ids = pages[: (count + page_size - 1) // page_size].long()
@@ -33,27 +25,14 @@ def gather_csa_index_keys(buffer, count, pages):
     return keys.view(torch.float8_e4m3fn), scale[ids].flatten()[:count]
 
 
-def pool_blocks(raw_key, raw_gate, position_bias, compress_ratio, members=None):
-    if raw_gate is None:
-        raw_gate = torch.zeros_like(raw_key)
-    if raw_gate.shape != raw_key.shape:
-        raise ValueError("Ling CSA raw key and pool gate shapes must agree")
-    keys = (
-        raw_key.unflatten(0, (-1, compress_ratio))
-        if members is None
-        else raw_key[members]
-    )
-    gates = (
-        raw_gate.unflatten(0, (-1, compress_ratio))
-        if members is None
-        else raw_gate[members]
-    )
-    logits = gates.float()
-    if position_bias is not None:
-        if position_bias.shape != (compress_ratio, raw_key.shape[-1]):
-            raise ValueError("Ling CSA APE must have shape [compress_ratio, head_dim]")
-        logits = logits + position_bias.float().unsqueeze(0)
-    return (torch.softmax(logits, dim=1) * keys).sum(dim=1).to(raw_key.dtype)
+def pool_blocks(keys, gates, bias, members=None):
+    if members is not None:
+        keys = keys[members]
+        gates = gates[members] if gates is not None else None
+    if gates is None:
+        return keys.float().mean(1).to(keys.dtype)
+    weights = torch.softmax(gates.float() + bias, dim=1)
+    return (weights * keys).sum(1).to(keys.dtype)
 
 
 class CompletedBlocks(msgspec.Struct):
@@ -63,433 +42,127 @@ class CompletedBlocks(msgspec.Struct):
     active_mask: torch.Tensor
 
 
-def _token_positions(positions, pending, token_count, axes=None):
-    """View rotary coordinates as [tokens, axes] without copying text inputs."""
-    if axes is None:
-        axes = pending.block_start_position.shape[1]
+def _token_positions(positions, pending, token_count):
+    axes = pending.block_start_position.shape[1]
     expected = (token_count,) if axes == 1 else (3, token_count)
-    if axes not in (1, 3) or tuple(positions.shape) != expected:
-        raise ValueError(
-            f"Ling CSA positions must have shape {expected} for {axes} position axes; "
-            f"got {tuple(positions.shape)}"
-        )
-    return positions.reshape(-1, 1) if axes == 1 else positions.transpose(0, 1)
+    if positions.shape != expected:
+        raise ValueError(f"Ling CSA positions must have shape {expected}")
+    return positions.reshape(-1, 1) if axes == 1 else positions.T
 
 
 def _block_positions(anchors):
-    if anchors.shape[1] == 1:
+    # mRoPE assumes contiguous token columns.
+    if anchors.size(1) == 1:
         return anchors[:, 0]
-    # mRoPE kernels accept an axis stride but assume contiguous token columns.
-    # A bare transpose of [blocks, 3] would leave token stride 3.
     return anchors.transpose(0, 1).contiguous()
 
 
-def _check_pending(pending, request_slots, generations, prefix_lens, active, ratio):
-    carried = prefix_lens % ratio
+def _check_pending(pending, metadata, ratio):
+    active = metadata.active_request_mask
+    slots = torch.where(active, metadata.request_slots, 0).long()
+    prefix = metadata.prefix_lens.long()
     continuous = (
-        (pending.expected_prefix[request_slots] == prefix_lens)
-        & (pending.valid_count[request_slots] == carried)
-        & (pending.generation[request_slots] == generations)
+        (pending.expected_prefix[slots] == prefix)
+        & (pending.valid_count[slots] == prefix % ratio)
+        & (pending.generation[slots] == metadata.request_generations)
     )
-    # A page-aligned restore needs no raw history. An unaligned restore
-    # must carry exactly this request generation's preceding raw members.
-    valid = (~active) | (prefix_lens % 64 == 0) | continuous
-    torch._assert_async(
-        valid.all(),
-        "Ling CSA pending history is missing or stale; restore a page-aligned prefix or the matching pending state",
-    )
-
-
-def update_verify_pending(
-    workspace,
-    pending,
-    position_bias,
-    req_to_token,
-    ratio,
-    *,
-    request_slots,
-    generations,
-    prefix_lens,
-    active,
-    commit_lens,
-):
-    """Consolidate accepted verify rows on the current stream, without host reads.
-
-    Completed blocks have a static upper bound per request; active_mask hides
-    incomplete and rejected groups, just like prepare_verify_blocks. The carried
-    raw tail is replaced only for requests accepting at least one row. Stash
-    identity and prefix checks stay on device and consume each stash once.
-    """
-    device = pending.raw_key.device
-    window = workspace.window
-    slots = torch.as_tensor(request_slots, device=device, dtype=torch.int64)
-    prefix = torch.as_tensor(prefix_lens, device=device, dtype=torch.int64)
-    commits = torch.as_tensor(commit_lens, device=device, dtype=torch.int64)
-    enabled = active.to(device=device, dtype=torch.bool)
-    generations = generations.to(device=device, dtype=torch.int64)
-    if (
-        slots.ndim != 1
-        or prefix.shape != slots.shape
-        or commits.shape != slots.shape
-        or enabled.shape != slots.shape
-        or generations.shape != slots.shape
-    ):
-        raise ValueError("Ling CSA verify commit inputs must be batch-aligned")
-
-    if device.type == "cuda":
-        from sglang.kernels.ops.attention.ling.csa_verify_commit import (
-            commit_verify_pending_cuda,
-        )
-
-        return CompletedBlocks(
-            *commit_verify_pending_cuda(
-                workspace,
-                pending,
-                position_bias,
-                req_to_token,
-                ratio,
-                slots,
-                prefix,
-                commits,
-                enabled,
-                generations,
-            )
-        )
-
-    staged = workspace.generation[slots]
-    torch._assert_async(
-        ((~enabled) | ((staged >= 0) & (staged == generations))).all(),
-        "Ling CSA verify stash is missing, stale or already committed",
-    )
-    length = torch.where(enabled, commits.clamp(0, window), 0)
-    changed = length > 0
-    carried = prefix % ratio
-    expected = pending.expected_prefix[slots]
-    continuous = (expected == prefix) & (pending.valid_count[slots] == carried)
-    page_aligned = (expected == -1) & (prefix % 64 == 0)
-    torch._assert_async(
-        ((~changed) | continuous | page_aligned).all(),
-        "Ling CSA verify commit prefix disagreement",
-    )
-
-    total = carried + length
-    completed = _verify_blocks(
-        workspace, pending, position_bias, req_to_token, ratio, slots, prefix, length
-    )
-    old_anchors = pending.block_start_position[slots]
-    tail_len = total % ratio
-    tail_first = total - tail_len
-    tail_members = tail_first[:, None] + torch.arange(ratio, device=device)[None, :]
-    tail_from_pending = tail_members < carried[:, None]
-    tail_pending = tail_members.clamp_max(ratio - 1)
-    tail_staged = (tail_members - carried[:, None]).clamp(0, window - 1)
-    tail_valid = torch.arange(ratio, device=device)[None, :] < tail_len[:, None]
-    tail_key = torch.where(
-        tail_from_pending[..., None],
-        pending.raw_key[slots[:, None], tail_pending],
-        workspace.raw_key[slots[:, None], tail_staged],
-    )
-    tail_key = torch.where(tail_valid[..., None], tail_key, 0)
-    pending.raw_key[slots] = torch.where(
-        changed[:, None, None], tail_key, pending.raw_key[slots]
-    )
-    if pending.raw_gate is not None:
-        tail_gate = torch.where(
-            tail_from_pending[..., None],
-            pending.raw_gate[slots[:, None], tail_pending],
-            workspace.raw_gate[slots[:, None], tail_staged],
-        )
-        tail_gate = torch.where(tail_valid[..., None], tail_gate, 0)
-        pending.raw_gate[slots] = torch.where(
-            changed[:, None, None], tail_gate, pending.raw_gate[slots]
-        )
-    tail_anchor = torch.where(
-        (tail_first < carried)[:, None],
-        old_anchors,
-        workspace.positions[slots, (tail_first - carried).clamp(0, window - 1)],
-    )
-    pending.block_start_position[slots] = torch.where(
-        (changed & (tail_len > 0))[:, None], tail_anchor, old_anchors
-    )
-    pending.valid_count[slots] = torch.where(
-        changed, tail_len, pending.valid_count[slots]
-    ).to(pending.valid_count.dtype)
-    pending.expected_prefix[slots] = torch.where(changed, prefix + length, expected).to(
-        pending.expected_prefix.dtype
-    )
-    pending.generation[slots] = torch.where(
-        changed, staged, pending.generation[slots]
-    ).to(pending.generation.dtype)
-    workspace.generation.index_fill_(0, slots, -1)
-    workspace.generation[0].fill_(-1)
-
-    return completed
+    valid = (~active) | (prefix % 64 == 0) | continuous
+    torch._assert_async(valid.all(), "Ling CSA pending history is missing or stale")
+    return slots, prefix
 
 
 def update_decode_pending(
-    raw_key,
-    raw_gate,
-    position_bias,
-    positions,
-    metadata,
-    pending,
-    req_to_token,
-    ratio,
+    raw_key, raw_gate, position_bias, positions, metadata, pending, req_to_token, ratio
 ):
-    """Fixed-shape device-only decode update, safe under ordinary graph replay."""
-    token_positions = _token_positions(positions, pending, raw_key.shape[0])
+    slots, prefix = _check_pending(pending, metadata, ratio)
     active = metadata.active_request_mask
-    generations = metadata.request_generations
-    slots = torch.where(active, metadata.request_slots, 0).long()
-    prefix = metadata.prefix_lens.long()
-    _check_pending(pending, slots, generations, prefix, active, ratio)
     offsets = prefix % ratio
-    safe_offsets = torch.where(active, offsets, 0)
     starts = active & (offsets == 0)
     complete = active & (offsets == ratio - 1)
     block_start = torch.where(active, prefix - offsets, 0)
-    next_count = torch.where(active, (prefix + 1) % ratio, 0)
-    next_prefix = torch.where(active, prefix + 1, 0)
-    # Inactive rows may only address reserved dummy slot 0. The cached graph
-    # reads all lengths, slots, positions, and masks from replay-updated tensors.
-    pending.raw_key[slots, safe_offsets] = raw_key.to(pending.raw_key.dtype)
+    pending.raw_key[slots, offsets] = raw_key
     if raw_gate is not None:
-        pending.raw_gate[slots, safe_offsets] = raw_gate.to(pending.raw_gate.dtype)
-    # Capture the actual position once, then carry it until the block completes.
+        pending.raw_gate[slots, offsets] = raw_gate
     anchors = torch.where(
-        starts.unsqueeze(-1),
-        token_positions,
+        starts[:, None],
+        _token_positions(positions, pending, len(raw_key)),
         pending.block_start_position[slots],
     )
     pending.block_start_position[slots] = anchors
-    grouped_key = pending.raw_key[slots].flatten(0, 1)
-    grouped_gate = (
-        pending.raw_gate[slots].flatten(0, 1) if raw_gate is not None else None
-    )
-    pooled = pool_blocks(grouped_key, grouped_gate, position_bias, ratio)
+    keys = pending.raw_key[slots]
+    gates = pending.raw_gate[slots] if raw_gate is not None else None
+    pooled = pool_blocks(keys, gates, position_bias)
     token_slots = req_to_token[slots, block_start].long()
-    pending.valid_count[slots] = next_count.to(pending.valid_count.dtype)
-    pending.expected_prefix[slots] = next_prefix.to(pending.expected_prefix.dtype)
-    pending.generation[slots] = generations.to(pending.generation.dtype)
+    pending.valid_count[slots] = (prefix + 1) % ratio
+    pending.expected_prefix[slots] = prefix + 1
+    pending.generation[slots] = metadata.request_generations
     return CompletedBlocks(pooled, _block_positions(anchors), token_slots, complete)
 
 
 def update_extend_pending(
     raw_key, raw_gate, position_bias, positions, metadata, pending, req_to_token, ratio
 ):
-    """Consume the backend's once-per-batch write plan for arbitrary chunks."""
-    token_positions = _token_positions(positions, pending, raw_key.shape[0])
-    active = metadata.active_request_mask
-    slots = torch.where(active, metadata.request_slots, 0).long()
-    _check_pending(
-        pending,
-        slots,
-        metadata.request_generations,
-        metadata.prefix_lens,
-        active,
-        ratio,
-    )
+    slots, prefix = _check_pending(pending, metadata, ratio)
     plan = metadata.write_plan
-    if plan is None:
-        raise ValueError("Ling CSA extend requires a backend compression write plan")
-    # Snapshot before updating: completed straddling blocks and a new tail may
-    # both reference the same old pending/anchor in this step.
-    old_anchors = pending.block_start_position[slots]
-    all_keys = torch.cat((pending.raw_key[slots].flatten(0, 1), raw_key), dim=0)
-    all_gates = (
-        torch.cat((pending.raw_gate[slots].flatten(0, 1), raw_gate), dim=0)
-        if raw_gate is not None
-        else None
-    )
-    pooled = pool_blocks(
-        all_keys, all_gates, position_bias, ratio, plan.completed_members
-    )
-    if raw_key.shape[0]:
-        completed_anchors = torch.where(
-            (plan.completed_anchor_rows >= 0).unsqueeze(-1),
-            token_positions[plan.completed_anchor_rows.clamp_min(0)],
-            old_anchors[plan.completed_requests],
+
+    def append(cache, values):
+        # Snapshot before replacing the carried members of straddling blocks.
+        combined = torch.cat((cache[slots].flatten(0, 1), values))
+        cache[slots] = torch.where(
+            plan.pending_member_mask[..., None], combined[plan.pending_members], 0
         )
-        tail_anchors = torch.where(
-            (plan.pending_anchor_rows >= 0).unsqueeze(-1),
-            token_positions[plan.pending_anchor_rows.clamp_min(0)],
-            old_anchors,
-        )
-    else:
-        # Empty extend has no current token to gather, including for -1 rows
-        # that select the carried anchor. Preserve the existing pending tail.
-        completed_anchors = old_anchors[plan.completed_requests]
-        tail_anchors = old_anchors
-    pending.raw_key[slots] = torch.where(
-        plan.pending_member_mask.unsqueeze(-1), all_keys[plan.pending_members], 0
-    )
-    if raw_gate is not None:
-        pending.raw_gate[slots] = torch.where(
-            plan.pending_member_mask.unsqueeze(-1), all_gates[plan.pending_members], 0
-        )
-    pending.block_start_position[slots] = tail_anchors
-    lengths = metadata.prefix_lens + metadata.extend_lens
-    pending.valid_count[slots] = torch.where(active, lengths % ratio, 0).to(
-        pending.valid_count.dtype
-    )
-    pending.expected_prefix[slots] = torch.where(active, lengths, 0).to(
-        pending.expected_prefix.dtype
-    )
-    pending.generation[slots] = metadata.request_generations.to(
-        pending.generation.dtype
-    )
-    locations = req_to_token[
-        slots[plan.completed_requests], plan.completed_offsets
-    ].long()
-    return CompletedBlocks(
-        pooled,
-        _block_positions(completed_anchors),
-        locations,
-        torch.ones(pooled.shape[0], dtype=torch.bool, device=raw_key.device),
-    )
+        return combined
+
+    keys = append(pending.raw_key, raw_key)
+    gates = append(pending.raw_gate, raw_gate) if raw_gate is not None else None
+    pooled = pool_blocks(keys, gates, position_bias, plan.completed_members)
+    old = pending.block_start_position[slots]
+    coords = _token_positions(positions, pending, len(raw_key))
+
+    def anchors(members, carried):
+        row = members[:, 0] - len(slots) * ratio
+        if not len(coords):
+            return carried
+        return torch.where(row[:, None] >= 0, coords[row.clamp_min(0)], carried)
+
+    requests = plan.completed_requests
+    completed = anchors(plan.completed_members, old[requests])
+    pending.block_start_position[slots] = anchors(plan.pending_members, old)
+    lengths = prefix + metadata.extend_lens
+    pending.valid_count[slots] = lengths % ratio
+    pending.expected_prefix[slots] = lengths
+    pending.generation[slots] = metadata.request_generations
+    locations = req_to_token[slots[requests], plan.completed_offsets].long()
+    valid = torch.ones_like(locations, dtype=torch.bool)
+    return CompletedBlocks(pooled, _block_positions(completed), locations, valid)
 
 
 def prepare_verify_blocks(
-    raw_key,
-    raw_gate,
-    position_bias,
-    positions,
-    metadata,
-    pending,
-    req_to_token,
-    ratio,
-    *,
-    workspace,
+    keys, gates, bias, positions, meta, tail, table, ratio, workspace
 ):
-    """Stage the speculative window and prepare provisional keys on the same stream."""
-    if (
-        raw_key.is_cuda
-        and torch.version.hip is None
-        and raw_key.dtype == torch.bfloat16
-        and raw_key.ndim == 2
-        and raw_key.shape[1] == 128
-        and ratio in (2, 4, 8)
-        and 1 <= metadata.verify_window <= 16
-        and workspace.window == metadata.verify_window
-        and metadata.request_slots.numel() > 0
-    ):
-        from sglang.kernels.ops.attention.ling.csa_verify_prepare import (
-            prepare_verify_members,
-        )
+    if not keys.is_cuda or torch.version.hip is not None:
+        raise RuntimeError("Ling CSA verify requires CUDA")
 
-        token_positions = _token_positions(positions, pending, raw_key.shape[0])
-        keys, logits, anchors, slots, complete = prepare_verify_members(
-            raw_key,
-            raw_gate,
-            position_bias,
-            token_positions,
-            metadata,
-            pending,
-            workspace,
-            req_to_token,
-            ratio,
-        )
-        # Keep the original CUDA softmax and sum, including FP32 reduction order.
-        pooled = (torch.softmax(logits, dim=1) * keys).sum(dim=1).to(raw_key.dtype)
-        return CompletedBlocks(pooled, anchors, slots, complete)
-
-    active = metadata.active_request_mask
-    slots = torch.where(active, metadata.request_slots, 0).long()
-    prefix = metadata.prefix_lens.long()
-    _check_pending(pending, slots, metadata.request_generations, prefix, active, ratio)
-    stash_verify_pending(raw_key, raw_gate, positions, metadata, workspace)
-    return _verify_blocks(
-        workspace,
-        pending,
-        position_bias,
-        req_to_token,
-        ratio,
-        slots,
-        prefix,
-        torch.where(active, workspace.window, 0),
+    coords = _token_positions(positions, tail, len(keys))
+    result = csa_verify_prepare.prepare_verify_members(
+        keys, gates, bias, coords, meta, tail, workspace, table, ratio
     )
+    members, logits, anchors, slots, complete = result
+    pooled = (torch.softmax(logits, dim=1) * members).sum(dim=1).to(keys.dtype)
+    return CompletedBlocks(pooled, anchors, slots, complete)
 
 
-def _verify_blocks(
-    workspace, pending, position_bias, req_to_token, ratio, slots, prefix, length
+def update_verify_pending(
+    workspace, tail, bias, table, slots, prefix, commits, active, generations
 ):
-    """Pool a provisional or accepted window without advancing the tail."""
-    device = slots.device
-    window = workspace.window
-    carried = prefix % ratio
-    total = carried + length
-    groups = (window + ratio - 1) // ratio
-    members = torch.arange(groups * ratio, device=device)[None, :]
-    from_pending = members < carried[:, None]
-    pending_members = members.clamp_max(ratio - 1)
-    staged_members = (members - carried[:, None]).clamp(0, window - 1)
-    keys = torch.where(
-        from_pending[..., None],
-        pending.raw_key[slots[:, None], pending_members],
-        workspace.raw_key[slots[:, None], staged_members],
-    )
-    gates = None
-    if pending.raw_gate is not None:
-        gates = torch.where(
-            from_pending[..., None],
-            pending.raw_gate[slots[:, None], pending_members],
-            workspace.raw_gate[slots[:, None], staged_members],
-        ).flatten(0, 1)
-    pooled = pool_blocks(keys.flatten(0, 1), gates, position_bias, ratio)
+    if not slots.is_cuda or torch.version.hip is not None:
+        raise RuntimeError("Ling CSA verify requires CUDA")
 
-    starts = torch.arange(groups, device=device)[None, :] * ratio
-    staged_starts = starts - carried[:, None]
-    old_anchors = pending.block_start_position[slots]
-    anchors = torch.where(
-        (staged_starts < 0)[..., None],
-        old_anchors[:, None, :],
-        workspace.positions[slots[:, None], staged_starts.clamp(0, window - 1)],
+    vectors = slots, prefix, commits, active, generations
+    if any(t.shape != slots.shape for t in vectors):
+        raise ValueError("Ling CSA verify commit inputs must be batch-aligned")
+    ratio = tail.raw_key.size(1)
+    result = csa_verify_commit.commit_verify_pending_cuda(
+        workspace, tail, bias, table, ratio, *vectors
     )
-    complete = (length > 0)[:, None] & (starts + ratio <= total[:, None])
-    # Mask before indexing: a rejected group can lie beyond the request's
-    # allocated token range even though it fits the static verify layout.
-    offsets = torch.where(complete, prefix[:, None] + staged_starts, 0)
-    token_slots = req_to_token[slots[:, None], offsets].long()
-
-    return CompletedBlocks(
-        pooled,
-        _block_positions(anchors.flatten(0, 1)),
-        token_slots.flatten(),
-        complete.flatten(),
-    )
-
-
-def stash_verify_pending(raw_key, raw_gate, positions, metadata, workspace):
-    """Stage a fixed-size verify window for each request on the device.
-
-    Request b occupies rows [b * window, (b + 1) * window). Inactive requests
-    use slot 0 with generation -1. The pending tail stays unchanged until
-    update_verify_pending commits the accepted rows.
-    """
-    window = workspace.window
-    batch_size = metadata.request_slots.numel()
-    if raw_key.shape[0] != batch_size * window:
-        raise ValueError(
-            "Ling CSA verify staging expects a uniform window: "
-            f"rows={raw_key.shape[0]}, requests={batch_size}, window={window}"
-        )
-    token_positions = _token_positions(
-        positions, None, raw_key.shape[0], axes=workspace.positions.shape[2]
-    )
-    active = metadata.active_request_mask
-    slots = torch.where(active, metadata.request_slots, 0).long()
-    # Each commit must clear its generation before the next window
-    # reuses the slot, or a live request's staged rows could be lost.
-    torch._assert_async(
-        (workspace.generation[slots] < 0).all(),
-        "Ling CSA verify workspace restaged before the previous window was consolidated",
-    )
-    key = raw_key.to(workspace.raw_key.dtype).reshape(batch_size, window, -1)
-    workspace.raw_key[slots] = key
-    if raw_gate is not None and workspace.raw_gate is not None:
-        gate = raw_gate.to(workspace.raw_gate.dtype).reshape(batch_size, window, -1)
-        workspace.raw_gate[slots] = gate
-    workspace.positions[slots] = token_positions.reshape(batch_size, window, -1)
-    workspace.generation[slots] = torch.where(
-        active, metadata.request_generations, -1
-    ).to(workspace.generation.dtype)
+    return CompletedBlocks(*result)
