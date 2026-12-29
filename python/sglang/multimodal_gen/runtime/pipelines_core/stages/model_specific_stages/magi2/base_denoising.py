@@ -57,6 +57,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.environ import envs as srt_envs
 
 logger = init_logger(__name__)
 
@@ -464,6 +465,7 @@ def plan_chunks(frames: int, count: int, guide: int = 1) -> list[_DenoiseChunk]:
 class Magi2BaseDenoisingStage(DenoisingStage):
     def __init__(self, transformer, pipeline=None):
         super().__init__(transformer=transformer, scheduler=None, pipeline=pipeline)
+        self._cache_dit_steps = None
 
     def component_uses(self, server_args, stage_name=None):
         if not current_platform.is_npu():
@@ -488,11 +490,19 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             return self._cache_dit_requested()
         return enable
 
+    def _adaptive_rdt_requested(self) -> bool:
+        overrides = self._cache_dit_request_overrides
+        if "enable_adaptive_rdt" in overrides:
+            return overrides["enable_adaptive_rdt"]
+        return (
+            current_platform.is_npu() and srt_envs.SGLANG_CACHE_DIT_ADAPTIVE_RDT.get()
+        )
+
     def _uses_default_16step_scm(self, primary_num_steps: int) -> bool:
         if primary_num_steps != len(_MAGI2_BASE_DEFAULT_16STEP_SCM_MASK):
             return False
         overrides = self._cache_dit_request_overrides
-        if overrides.get("enable_adaptive_rdt"):
+        if self._adaptive_rdt_requested():
             return False
         if "residual_diff_threshold" in overrides or any(
             key in overrides for key in _MAGI2_BASE_SCM_OVERRIDE_KEYS
@@ -587,7 +597,7 @@ class Magi2BaseDenoisingStage(DenoisingStage):
         *,
         secondary: bool = False,
     ):
-        adaptive = self._cache_dit_request_overrides.get("enable_adaptive_rdt", False)
+        adaptive = self._adaptive_rdt_requested()
         if type(adaptive) is not bool:
             raise ValueError("enable_adaptive_rdt must be a boolean")
         cfg = super()._build_cache_dit_config(
@@ -656,6 +666,7 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             cfg.audio_never_skip = (
                 _MAGI2_BASE_DEFAULT_AUDIO_NEVER_SKIP and not current_platform.is_npu()
             ) or cfg.modality_audio_calibrator == "never_skip"
+        cfg.enable_adaptive_rdt = adaptive
         if adaptive:
             if (
                 not cfg.enable_taylorseer
@@ -670,7 +681,6 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                     "Adaptive RDT cannot be combined with audio_never_skip"
                 )
             cfg.audio_never_skip = False
-            cfg.enable_adaptive_rdt = True
             cfg.modality_audio_calibrator = cfg.modality_text_calibrator = "same"
         return cfg
 
@@ -687,7 +697,12 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             # Minimal unit-test namespaces may omit cache_dit_params.
             sp = type(sp)(**vars(sp), cache_dit_params=None)
             batch = type(batch)(**{**vars(batch), "sampling_params": sp})
+        # Cache-DiT refresh merges non-None fields, so an old 16-step mask
+        # survives a switch to a different schedule without a mask.
+        if self._cache_dit_enabled and self._cache_dit_steps != num_inference_steps:
+            self._unmount_cache_dit()
         super()._maybe_enable_cache_dit(num_inference_steps, batch)
+        self._cache_dit_steps = num_inference_steps
 
     @staticmethod
     def _can_use_bcg(

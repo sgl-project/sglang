@@ -58,8 +58,8 @@ def _batch(*, enable_cache_dit, cache_dit_params=None):
     return SimpleNamespace(sampling_params=sampling_params, is_warmup=False)
 
 
-def _request(stage, *, cache_dit_params=None, enable_cache_dit=True):
-    """Run one 16-step request the way ``_denoise`` does and report block calls.
+def _request(stage, *, steps=16, cache_dit_params=None, enable_cache_dit=True):
+    """Run one request the way ``_denoise`` does and report block calls.
 
     Returns per-block call counts over the whole trajectory. The first two and
     last two blocks are always computed; a skipped step drops one call from
@@ -76,12 +76,12 @@ def _request(stage, *, cache_dit_params=None, enable_cache_dit=True):
     hidden = torch.randn(8, _HIDDEN)
     try:
         stage._maybe_enable_cache_dit(
-            16,
+            steps,
             _batch(
                 enable_cache_dit=enable_cache_dit, cache_dit_params=cache_dit_params
             ),
         )
-        for _ in range(16):
+        for _ in range(steps):
             model(hidden)
     finally:
         for handle in handles:
@@ -195,3 +195,24 @@ def test_magi2_cache_toggle_off_and_on_restores_the_schedule(srt_runtime):
     assert not stage._cache_dit_enabled
     assert _request(stage, cache_dit_params=preset) == [16, 16, 11, 11, 16, 16]
     assert stage._cache_dit_enabled
+
+
+def test_magi2_default_mask_expires_when_step_count_changes(srt_runtime):
+    stage = _fresh_stage()
+    assert _request(stage) == [16, 16, 11, 11, 16, 16]
+    _request(stage, steps=24)
+    contexts = stage.transformer._context_manager._cached_context_manager
+    assert contexts
+    for context in contexts.values():
+        assert context.cache_config.steps_computation_mask is None
+    assert _request(stage) == [16, 16, 11, 11, 16, 16]
+
+
+def test_magi2_request_disables_server_adaptive_rdt(srt_runtime, monkeypatch):
+    monkeypatch.setenv("SGLANG_CACHE_DIT_ADAPTIVE_RDT", "1")
+    stage = _fresh_stage()
+    _request(
+        stage,
+        cache_dit_params={"enable_adaptive_rdt": False, "residual_diff_threshold": 0.4},
+    )
+    assert not hasattr(stage.transformer, "_adaptive_rdt")

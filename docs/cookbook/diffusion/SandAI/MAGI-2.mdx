@@ -45,7 +45,7 @@ export MODEL_PATH=/data/MAGI-2
 ```
 </Tab>
 <Tab title="Ascend 950">
-Set up the [Ascend NPU environment](/docs/hardware-platforms/ascend-npus/getting-started/installation) with compatible versions of PyTorch, `torch_npu`, Triton and `sgl_kernel_npu`. Follow the [MindIE-SD installation guide](https://gitcode.com/Ascend/MindIE-SD) to install the latest version.
+Set up the [Ascend NPU environment](/docs/hardware-platforms/ascend-npus/getting-started/installation) with compatible versions of PyTorch, `torch_npu`, Triton and `sgl_kernel_npu`. Install [MindIE-SD](https://gitcode.com/Ascend/MindIE-SD) with `python3 -m pip install mindiesd==3.4.0` to match the Ascend image.
 
 Use [PR #62576](https://github.com/sgl-project/sglang/pull/62576) for Ascend. It includes MAGI-2 Base from #62561.
 
@@ -528,9 +528,11 @@ For 16-step requests with `"enable_cache_dit": true` and no threshold or schedul
 }
 ```
 
+The `magi2_*` presets require 16 steps. For other step counts, omit `scm_preset` and use a residual difference threshold. On Ascend, choose either a preset or adaptive RDT. Adaptive RDT requires TaylorSeer with DMD disabled.
+
 ### Ascend request
 
-Generate a 10-second clip at 720p and 25 fps with adaptive Cache-DiT. Use streamed MXFP8 or resident mixed precision for this request. For resident MXFP8, set `num_frames` to `102`.
+Generate a 10-second clip at 720p and 25 fps with 16 steps and adaptive Cache-DiT. Quantized Ascend weights require `"quality": "high"`. Use streamed MXFP8 or resident mixed precision for this request. For resident MXFP8, set `num_frames` to `102`.
 
 ```bash
 curl -fsS http://127.0.0.1:30000/v1/videos \
@@ -541,7 +543,7 @@ curl -fsS http://127.0.0.1:30000/v1/videos \
     "size": "1280x720",
     "num_frames": 250,
     "fps": 25,
-    "num_inference_steps": 100,
+    "num_inference_steps": 16,
     "seed": 42,
     "enable_cache_dit": true,
     "cache_dit_params": {
@@ -570,7 +572,7 @@ To compare settings on the same prompt and seed, change one option at a time.
 Each run generated 10 seconds of video with audio at 1280 × 720 and 25 fps (250 frames), using 16 Euler steps and seed 42. Compare profiles on the same hardware. The GPU and NPU runs used different prompts, timers and memory counters.
 
 - **NVIDIA and AMD** used MAGI-2 Base revision `3cd23d8b` and the airport departure board prompt. Speedup and quality metrics use BF16 on the same hardware as the reference. On NVIDIA, BF16 streams some DiT layers from host memory. D2, D3 and D4 indicate the number of initial dense steps.
-- **Ascend 950** used the [waterfall request](#ascend-request) with `num_inference_steps` set to `16`, adaptive Cache-DiT and attention sparsity 0.8. The server reported pipeline time and peak reserved memory for one warm run per profile. Dashes indicate missing BF16 comparisons.
+- **Ascend 950** used the [waterfall request](#ascend-request) with adaptive Cache-DiT and attention sparsity 0.8. The server reported pipeline time and peak reserved memory for one warm run per profile. Dashes indicate missing BF16 comparisons.
 
 <table>
   <thead><tr><th>Hardware</th><th>Profile</th><th>Time (speedup)</th><th>Peak GiB/device</th><th>PSNR ↑</th><th>LPIPS ↓</th><th>PCM cosine ↑</th></tr></thead>
@@ -614,7 +616,7 @@ At 16 steps, keeping MXFP8 resident reduced warm pipeline time from 49.08 s to 3
 </Accordion>
 
 <Accordion title="Ascend 950 at 250 frames (100 steps)">
-The [250-frame request](#ascend-request) uses a residual difference threshold (RDT) of 0.4 and allows up to two consecutive cached steps. Each row shows one warm run on eight NPUs.
+Set `num_inference_steps` to `100` in the [250-frame request](#ascend-request). It uses a residual difference threshold (RDT) of 0.4 and allows up to two consecutive cached steps. Each row shows one warm run on eight NPUs.
 
 | DiT configuration | RDT | Denoising (s) | Pipeline total (s) | Peak reserved (GiB) |
 |---|---|---:|---:|---:|
