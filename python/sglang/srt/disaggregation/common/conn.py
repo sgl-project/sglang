@@ -3029,6 +3029,8 @@ class CommonKVManager(BaseKVManager):
                     addresses = list(self.prefill_info_table.keys())
 
                 for bootstrap_addr in addresses:
+                    if self._heartbeat_shutdown.is_set():
+                        return
                     session = None
                     try:
                         with self.session_pool_lock:

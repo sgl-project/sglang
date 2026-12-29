@@ -4448,6 +4448,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 elif now >= probe.next_probe_at:
                     due.append(peer)
         for peer in due:
+            if self._stopped:
+                return
             rc = self._send_probe(peer)
             with self.session_lock:
                 if rc == 0:
