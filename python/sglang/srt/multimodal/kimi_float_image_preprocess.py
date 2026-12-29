@@ -1,12 +1,12 @@
-"""Kimi-K2.5/K3 device image preprocessing where ``mm.resize_rgb`` does not run.
+"""Kimi-K2.5/K3 device image preprocessing on ROCm.
 
-``mm.resize_rgb`` has no ROCm build, so there the processors keep the float32
-path they ran before it: antialiased bicubic ``F.interpolate`` rounded to 8-bit
-levels, a float transparent-background fill, then float32 scale and bias. It is
-close to the checkpoint processors, not bit-exact. K3 images are staged as the
-exact path stages them, and RGBA is resized premultiplied by alpha, as Pillow
-does. Remove this module once ``mm.resize_rgb`` runs on ROCm and is verified
-bit-exact there.
+The Kimi processors have not moved to ``mm.resize_rgb`` on ROCm. They keep the
+float32 path they ran before it: antialiased bicubic ``F.interpolate`` rounded
+to 8-bit levels, a float transparent-background fill, then float32 scale and
+bias. It is close to the checkpoint processors, not bit-exact. K3 images are
+staged as the exact path stages them, and RGBA is resized premultiplied by
+alpha, as Pillow does. Remove this module once the Kimi paths are verified
+bit-exact with ``mm.resize_rgb`` on ROCm.
 """
 
 import functools

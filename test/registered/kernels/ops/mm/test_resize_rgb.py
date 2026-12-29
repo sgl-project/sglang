@@ -7,6 +7,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 import torch.nn.functional as F
+from packaging.version import Version
 from PIL import Image
 
 from sglang.kernels.ops.mm.process.resize import (
@@ -15,10 +16,11 @@ from sglang.kernels.ops.mm.process.resize import (
     _TableRing,
     resize_rgb,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 _PILLOW_FILTERS = {
     "lanczos": Image.Resampling.LANCZOS,
@@ -381,6 +383,10 @@ class TestResizeRGB(CustomTestCase):
             resize_rgb(image, 50 + step, 60 + 3 * step, **options)
         self.assertEqual(_compiled_variants(), before)
 
+    @unittest.skipIf(
+        Version(torch.__version__) < Version("2.10"),
+        "before torch 2.10, nested use_mem_pool allocates from the outer pool",
+    )
     def test_cached_tables_leave_a_temporary_pool_releasable(self):
         """Processors resize inside a temporary pool and release it afterwards.
 

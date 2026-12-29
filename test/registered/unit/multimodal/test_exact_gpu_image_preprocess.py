@@ -26,10 +26,11 @@ from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     ExactGpuQwen2VLImageProcessor,
     with_exact_gpu_image_preprocess,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 _CONFIGS = {
     # Qwen3.5/3.6: patch 16, mean/std 0.5.

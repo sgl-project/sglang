@@ -20,7 +20,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-# mm.resize_rgb runs on NVIDIA CUDA only (it rejects HIP) and reproduces Pillow 12,
+# This path runs mm.resize_rgb on NVIDIA CUDA only; it reproduces Pillow 12,
 # which python/pyproject.toml pins.
 requires_pillow12_nvidia = pytest.mark.skipif(
     not torch.cuda.is_available()

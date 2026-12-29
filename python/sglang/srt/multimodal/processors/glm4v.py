@@ -26,7 +26,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
-from sglang.srt.utils import is_cuda, print_warning_once
+from sglang.srt.utils import is_cuda, is_hip, print_warning_once
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 try:
@@ -40,6 +40,7 @@ except ImportError:
     Glm5NextForConditionalGeneration = None
 
 _is_cuda = is_cuda()
+_is_hip = is_hip()
 
 GLM_VIDEO_DEFAULT_FPS = 2.0
 GLM_VIDEO_DEFAULT_MAX_FRAMES = 2048
@@ -534,7 +535,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
         if (
-            _is_cuda
+            (_is_cuda or _is_hip)
             and not self.disable_fast_image_processor
             and isinstance(_processor, ProcessorMixin)
         ):

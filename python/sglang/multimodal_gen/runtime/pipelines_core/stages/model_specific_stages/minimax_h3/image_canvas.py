@@ -181,9 +181,8 @@ def _gpu_lanczos_resize_chw(q: torch.Tensor, width: int, height: int) -> torch.T
 def _device_lanczos_resize(quantized: torch.Tensor, width: int, height: int):
     """Pillow LANCZOS resize of ``[3, H, W]`` uint8 device pixels.
 
-    NVIDIA CUDA runs ``mm.resize_rgb``. It has no HIP build, so ROCm keeps the
-    tap-matrix resize above until ``mm.resize_rgb`` supports HIP and is verified
-    byte-identical on MI3xx.
+    NVIDIA CUDA runs ``mm.resize_rgb``. ROCm keeps the tap-matrix resize above
+    until this path is verified byte-identical with that kernel on MI3xx.
     """
     if torch.version.hip is not None:
         return _gpu_lanczos_resize_chw(quantized, width, height)

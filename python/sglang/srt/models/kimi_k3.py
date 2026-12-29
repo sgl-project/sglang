@@ -5068,7 +5068,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
                                 ),
                             )
                         else:
-                            # mm.resize_rgb runs on NVIDIA CUDA only.
+                            # Kimi runs mm.resize_rgb on NVIDIA CUDA only.
                             from sglang.srt.multimodal.kimi_float_image_preprocess import (
                                 preprocess_k3_images,
                             )
