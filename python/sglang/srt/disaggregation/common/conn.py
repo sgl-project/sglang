@@ -4263,11 +4263,7 @@ class CommonKVReceiver(BaseKVReceiver):
         """Notify the prefill ranks (and arm drain-ack accounting) exactly once.
         Unlike abort(), does not overwrite the recorded root cause -- callable
         for an already-Failed room whose failure decode did not initiate."""
-        if (
-            not self.abort_notified
-            and hasattr(self, "bootstrap_infos")
-            and self.bootstrap_infos is not None
-        ):
+        if not self.abort_notified and self.bootstrap_infos is not None:
             self._send_abort_notification(force_arm=force_arm)
             self.abort_notified = True
 
