@@ -3,7 +3,7 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
 
-"""Boundary-KV fix kernels (SGLANG_ENABLE_MTP_BOUNDARY_KV_FIX) vs a pure-torch reference.
+"""Boundary-KV fix kernels vs a pure-torch reference.
 
 Covers the three pieces behind the pool-free chain-MTP boundary-KV exactness
 fix (widened draft-extend windows that rewrite draft KV rows keyed on rejected

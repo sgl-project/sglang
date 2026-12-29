@@ -13,9 +13,11 @@ from sglang.srt.layers.attention.deepseek_v4_backend_hip_radix import (
     DeepseekV4HipRadixBackend,
     DSV4Metadata,
 )
+from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.models import deepseek_v4_replay_tail as replay_tail
 from sglang.srt.models.deepseek_v4_mhc import HcPending, HcState
+from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -269,6 +271,42 @@ class TestHipPrefillGraphLiveWidth(CustomTestCase):
 
 
 class TestHipPrefillGraphTailSwitch(CustomTestCase):
+    def test_eager_tail_rebinds_and_restores_moe_counts(self):
+        backend = _backend()
+        backend.forward_metadata = object()
+        backend.tail_source_kv_layer_id = 0
+        backend.tail_forward_metadata = SimpleNamespace(
+            late_layer_tail=SimpleNamespace(
+                real_rows_count=None, cp_metadata=None, extend_seq_lens_cpu=[128]
+            )
+        )
+        batch, _ = _batches([129])
+        full_count = batch.global_num_token_non_padded
+        local_count = torch.tensor([30])
+        batch.num_token_non_padded = local_count
+
+        with (
+            get_context().override_server_args(),
+            patch.object(get_flags().moe, "a2a_backend", MoeA2ABackend.MEGAMOE),
+            get_parallel().override(
+                tp_size=4,
+                tp_rank=3,
+                attn_tp_size=4,
+                attn_tp_rank=3,
+                moe_ep_size=4,
+                moe_ep_rank=3,
+            ),
+        ):
+            saved = backend.enter_late_layer_tail(batch)
+            self.assertEqual(batch.global_num_token_non_padded_cpu, 128)
+            self.assertEqual(batch.global_num_token_non_padded.item(), 128)
+            self.assertEqual(batch.num_token_non_padded.item(), 32)
+            backend.exit_late_layer_tail(saved, batch)
+
+        self.assertEqual(batch.global_num_token_non_padded_cpu, 129)
+        self.assertIs(batch.global_num_token_non_padded, full_count)
+        self.assertIs(batch.num_token_non_padded, local_count)
+
     def test_enter_bounds_the_rows_and_exit_restores(self):
         backend = _backend()
         live, static = _batches([200, 50, 300])
@@ -421,6 +459,45 @@ class TestHipDecoderTailGraphs(CustomTestCase):
             ):
                 tail = replay_tail.DecoderReplayTail.maybe_create(model)
                 self.assertEqual(tail is not None, created)
+
+
+class TestHipLowRatioSources(CustomTestCase):
+    def test_borrowed_sources_run_on_the_hip_backend(self):
+        """The HIP backend borrows forward_low_ratio_sources from the CUDA backend
+        without inheriting its attributes, so each one it reads must exist on HIP."""
+        backend = _backend()
+        req, pos = torch.tensor([7, 9]), torch.tensor([3, 5])
+        backend.forward_metadata = SimpleNamespace(
+            low_ratio_req_indices=req, low_ratio_pos_i64=pos
+        )
+        backend._low_ratio_compress = MagicMock()
+        backend._low_ratio_index_topk = MagicMock()
+        x = torch.zeros(2, 4)
+        for mode in (ForwardMode.DECODE, ForwardMode.EXTEND):
+            with (
+                self.subTest(mode=mode),
+                patch.object(
+                    deepseek_v4_backend, "dsa_use_prefill_cp", return_value=False
+                ),
+            ):
+                backend._low_ratio_compress.reset_mock()
+                backend._low_ratio_index_topk.reset_mock()
+                backend.forward_low_ratio_sources(
+                    layer=SimpleNamespace(
+                        layer_id=21, compressor=object(), indexer=object()
+                    ),
+                    x=x,
+                    q_lora=x,
+                    positions=pos,
+                    forward_batch=SimpleNamespace(
+                        forward_mode=mode, encoder_swa_replay=False
+                    ),
+                )
+                backend._low_ratio_compress.assert_called_once()
+                backend._low_ratio_index_topk.assert_called_once()
+                args = backend._low_ratio_index_topk.call_args.args
+                self.assertTrue(torch.equal(args[3], req))
+                self.assertTrue(torch.equal(args[4], pos))
 
 
 if __name__ == "__main__":

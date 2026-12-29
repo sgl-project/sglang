@@ -7,7 +7,7 @@ from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.kits.attention_unittest import dense_cases
+from sglang.test.kits.attention_unittest import case_checks, dense_cases
 from sglang.test.kits.attention_unittest.attention_methods import dense_attention
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
     DenseAttentionCase,
@@ -68,9 +68,7 @@ class TestTritonSWAAttentionBackendCorrectness(CustomTestCase):
     )
 
     def test_projected_swa_attention_cases(self):
-        for case in self.CASES:
-            with self.subTest(case=case.name, backend=case.backend):
-                run_dense_attention_case(self, case)
+        case_checks.run_cases(self, self.CASES, run_dense_attention_case)
 
     # Every other SWA case here keeps the extend length under BLOCK_M (64 or
     # 128 on the architectures we build for), so `cur_block_m` is always 0 and
@@ -156,17 +154,14 @@ class TestTritonSWAAttentionBackendCorrectness(CustomTestCase):
     )
 
     def test_layout_robustness_cases(self):
-        for case in self.LAYOUT_ROBUSTNESS_CASES:
-            for layout in ("interleaved_pages", "non_monotonic_extend"):
-                if layout == "non_monotonic_extend" and case.forward_mode.is_decode():
-                    continue
-                with self.subTest(case=case.name, layout=layout):
-                    run_dense_attention_case(self, case, loc_layout=layout)
+        case_checks.check_layouts(
+            self, self.LAYOUT_ROBUSTNESS_CASES, run_dense_attention_case
+        )
 
     def test_runner_mode_cuda_graph_decode_cases(self):
-        for case in self.CUDA_GRAPH_CASES:
-            with self.subTest(case=case.name, backend=case.backend):
-                run_dense_cuda_graph_decode_case(self, case)
+        case_checks.run_cases(
+            self, self.CUDA_GRAPH_CASES, run_dense_cuda_graph_decode_case
+        )
 
     @unittest.skipIf(
         is_hip(),
@@ -174,45 +169,21 @@ class TestTritonSWAAttentionBackendCorrectness(CustomTestCase):
         "(TcPiecewiseForwardContext.num_tokens), which is not wired on ROCm.",
     )
     def test_runner_mode_split_op_extend_cases(self):
-        for case, static_num_tokens in self.SPLIT_OP_CASES:
-            for breakable in (False, True):
-                runner = "bcg" if breakable else "pcg"
-                with self.subTest(
-                    case=case.name,
-                    backend=case.backend,
-                    runner=runner,
-                ):
-                    run_dense_split_op_extend_case(
-                        self,
-                        case,
-                        breakable=breakable,
-                        static_num_tokens=static_num_tokens,
-                    )
+        case_checks.check_split_op(
+            self, self.SPLIT_OP_CASES, run_dense_split_op_extend_case
+        )
 
     def test_runner_mode_spec_verify_cases(self):
-        for case, topk, spec_kind in self.SPEC_VERIFY_CASES:
-            with self.subTest(
-                case=case.name,
-                backend=case.backend,
-                topk=topk,
-                spec_kind=spec_kind,
-            ):
-                run_dense_spec_verify_case(self, case, topk=topk, spec_kind=spec_kind)
+        case_checks.check_spec_verify(
+            self, self.SPEC_VERIFY_CASES, run_dense_spec_verify_case
+        )
 
     def test_runner_mode_spec_verify_cuda_graph_cases(self):
-        for case, topk, spec_kind in self.SPEC_VERIFY_CUDA_GRAPH_CASES:
-            with self.subTest(
-                case=case.name,
-                backend=case.backend,
-                topk=topk,
-                spec_kind=spec_kind,
-            ):
-                run_dense_spec_verify_cuda_graph_case(
-                    self,
-                    case,
-                    topk=topk,
-                    spec_kind=spec_kind,
-                )
+        case_checks.check_spec_verify(
+            self,
+            self.SPEC_VERIFY_CUDA_GRAPH_CASES,
+            run_dense_spec_verify_cuda_graph_case,
+        )
 
     @unittest.skipUnless(is_gfx95_supported(), "the window-only verify is gfx950-only")
     def test_all_window_dspark_draft_verify_reads_window_indices_only(self):
