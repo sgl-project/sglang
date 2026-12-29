@@ -97,6 +97,37 @@ def _resolve_local_ref(ref: Any, root_schema: Optional[dict]) -> Any:
     return target
 
 
+def _declared_parameters(schema: Optional[dict]) -> tuple[dict[str, Any], Any]:
+    """The properties a function's schema declares and its ``additionalProperties``,
+    read through ``allOf`` and local references as ``_required_keys`` does. A
+    false ``additionalProperties`` wins, then the outermost one; None when no
+    schema sets it."""
+    properties: dict[str, Any] = {}
+    additional = None
+    seen = set()
+    pending: list[Any] = [schema]
+    while pending:
+        node = pending.pop(0)
+        if not isinstance(node, dict):
+            continue
+        branches = node.get("allOf")
+        own = {key: value for key, value in node.items() if key != "allOf"}
+        for name, value in get_schema_properties(own).items():
+            if name in properties:
+                properties[name] = {"allOf": [properties[name], value]}
+            else:
+                properties[name] = value
+        if additional is None or node.get("additionalProperties") is False:
+            additional = node.get("additionalProperties")
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref not in seen:
+            seen.add(ref)
+            pending.append(_resolve_local_ref(ref, schema))
+        if isinstance(branches, list):
+            pending.extend(branches)
+    return properties, additional
+
+
 def _named_types(declared: Union[str, list]) -> Optional[frozenset[str]]:
     names = {
         str(name).lower()
@@ -328,13 +359,21 @@ def _parse_parameters(
         """Whether the lines from ``index`` on are outside a parameter."""
         while index < len(lines) and not lines[index].strip():
             index += 1
-        return index == len(lines) or _parameter_key(lines[index]) is not None
+        return (
+            index == len(lines)
+            or _parameter_key(lines[index].removesuffix("\r")) is not None
+        )
 
     values: dict[str, str] = {}
     repaired = False
     embedded: set[str] = set()
     key: Optional[str] = None
     value_lines: list[str] = []
+
+    def store_value() -> None:
+        # A CR before the closing line belongs to its delimiter. CRLFs
+        # between value lines belong to the argument.
+        values[key] = "\n".join(value_lines).removesuffix("\r")
 
     def close_unterminated() -> None:
         if not repair:
@@ -345,9 +384,10 @@ def _parse_parameters(
             raise _malformed(
                 f"a parameter ends with a closing line other than {_PARAMETER_CLOSE}"
             )
-        values[key] = "\n".join(value_lines)
+        store_value()
 
-    for index, line in enumerate(lines):
+    for index, raw_line in enumerate(lines):
+        line = raw_line.removesuffix("\r")
         if key is None:
             key = _parameter_key(line)
             if key is not None:
@@ -356,7 +396,7 @@ def _parse_parameters(
                 raise _malformed("text outside a parameter")
             continue
         if line == _PARAMETER_CLOSE:
-            values[key] = "\n".join(value_lines)
+            store_value()
             key = None
             continue
         if (
@@ -367,7 +407,7 @@ def _parse_parameters(
             # A misspelled closing line such as </parameter1>.
             if not value_lines:
                 raise _malformed("a parameter has no value")
-            values[key] = "\n".join(value_lines)
+            store_value()
             repaired = True
             key = None
             continue
@@ -384,7 +424,7 @@ def _parse_parameters(
                 key, value_lines = next_key, []
                 continue
             embedded.add(next_key)
-        value_lines.append(line)
+        value_lines.append(raw_line)
     if key is not None:
         close_unterminated()
         repaired = True
@@ -405,8 +445,7 @@ def _read_arguments(
     """
     if not body or body.isspace():
         return {}, False
-    properties = get_schema_properties(root_schema)
-    additional = (root_schema or {}).get("additionalProperties")
+    properties, additional = _declared_parameters(root_schema)
 
     def read(declared: Collection[str], **mode: bool) -> tuple[dict, _Parameters]:
         parameters = _parse_parameters(body, declared, **mode)
@@ -459,7 +498,7 @@ def _decode_block(
     function = _function(name, tools)
     parameters = function.parameters if function is not None else None
     root_schema = parameters if isinstance(parameters, dict) else None
-    arguments, repaired = _read_arguments(block.body.replace("\r\n", "\n"), root_schema)
+    arguments, repaired = _read_arguments(block.body, root_schema)
     if (
         function is not None
         and function.strict
@@ -771,8 +810,7 @@ def _parameters_format(parameters: Any, strict: bool) -> Optional[Format]:
     """
     if not strict or not isinstance(parameters, dict):
         return StarFormat(content=_additional_parameter_format(set(), AnyTextFormat()))
-    properties = dict(get_schema_properties(parameters))
-    additional = parameters.get("additionalProperties")
+    properties, additional = _declared_parameters(parameters)
     additional_allowed = additional not in (None, False)
     required_keys = _required_keys(parameters, parameters)
     for key in required_keys - set(properties):
