@@ -438,9 +438,14 @@ def _test_one_model(
             report_path.write_text(result.stdout, encoding="utf-8")
             comparator_stats = _parse_comparator_stats(result.stdout)
             if comparator_stats.get("num_layers_compared", 0) == 0:
-                # A clean returncode with nothing compared means the baseline
-                # and target tensor names never lined up — fail loudly rather
-                # than pass on an empty comparison.
+                if result.returncode != 0:
+                    error = result.stderr.strip().rsplit("\n", 1)[-1] or "no stderr"
+                    return (
+                        model,
+                        "FAILED",
+                        f"comparator exited with code {result.returncode}: "
+                        f"{error[:200]} (see {debug_file})",
+                    )
                 return (
                     model,
                     "FAILED",
