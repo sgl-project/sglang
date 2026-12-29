@@ -611,7 +611,7 @@ class TestAiterFusedDecodeArming(CustomTestCase):
         replaces each parameter and buffer object with the daemon's. An offer
         passes the layer's tensors at that step, not those of the build, and a
         shard saved from the layer restores into one built the same way."""
-        from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
+        from sglang.srt.weight_cache.legacy_ipc import LegacyIpcReader
 
         for name, is_param, index in (
             ("norm.weight", True, 0),
@@ -622,7 +622,7 @@ class TestAiterFusedDecodeArming(CustomTestCase):
                 built = (
                     layer.get_parameter(name) if is_param else layer.get_buffer(name)
                 )
-                WeightCacheModelLoader._set_module_tensor(
+                LegacyIpcReader._set_module_tensor(
                     layer, name, torch.zeros_like(built), is_param=is_param
                 )
                 installed = (
@@ -635,11 +635,11 @@ class TestAiterFusedDecodeArming(CustomTestCase):
     def test_a_loader_keeps_new_and_converted_buffers_in_the_state_dict(self):
         """Only a buffer built as non-persistent stays out: the IPC loader also
         installs buffers the model lacks and buffers that replace a parameter."""
-        from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
+        from sglang.srt.weight_cache.legacy_ipc import LegacyIpcReader
 
         layer = nn.Linear(2, 2)
         for name in ("scale", "weight"):
-            WeightCacheModelLoader._set_module_tensor(
+            LegacyIpcReader._set_module_tensor(
                 layer, name, torch.zeros(2), is_param=False
             )
         self.assertEqual(set(layer.state_dict()), {"scale", "weight", "bias"})
