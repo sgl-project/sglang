@@ -236,18 +236,84 @@ def test_gluon_failure_falls_back_to_triton(gluon_state, monkeypatch):
         second = triton_sparse_mla_fwd(q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE)
 
     assert calls == ["compile"]  # the second call does not try Gluon again
-    assert 1024 not in gluon_state["launched"]
-    assert "mfma_scaled" in gluon_state["errors"][1024]  # the reason survives
-    # a build failure at one top-k leaves the other specializations alone
-    other = _inputs(2048, torch.bfloat16, seed=2)
-    assert (
-        tsm._gluon_sparse_mla_prefill(*other[:3], other[3].unsqueeze(1), 2048)
-        is not None
-    )
+    variant = (1024, torch.bfloat16, False)
+    assert not gluon_state["launched"] and list(gluon_state["errors"]) == [variant]
+    assert "mfma_scaled" in gluon_state["errors"][variant]  # the reason survives
     ref, _ = _reference(q_nope, q_rope, kv, idx)
     keep = torch.arange(_ROWS, device=first.device) != 0
     assert _snr_db(ref[keep], first[0][keep]) > _MIN_SNR_DB
     torch.testing.assert_close(first, second, rtol=0, atol=0)
+
+
+class _UnbuildableKernel:
+    """The Gluon kernel, except that one (top-k, q dtype, return_lse) cannot compile."""
+
+    def __init__(self, kernel, broken):
+        self.kernel, self.broken, self.attempts = kernel, broken, 0
+
+    def _compile(self, args, kwargs):
+        if (kwargs["TILES"] * 64, args[0].dtype, kwargs["STORE_LSE"]) == self.broken:
+            self.attempts += 1
+            raise AttributeError("injected build failure")
+
+    def warmup(self, *args, grid, **kwargs):
+        self._compile(args, kwargs)
+        return self.kernel.warmup(*args, grid=grid, **kwargs)
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            self._compile(args, kwargs)
+            return self.kernel[grid](*args, **kwargs)
+
+        return launch
+
+
+@pytest.mark.parametrize("broken_first", [True, False])
+@pytest.mark.parametrize(
+    "broken",
+    [
+        (1024, torch.float8_e4m3fn, False),
+        (1024, torch.bfloat16, True),
+        (2048, torch.bfloat16, False),
+    ],
+    ids=["q_dtype", "return_lse", "topk"],
+)
+def test_build_failure_is_scoped_to_its_specialization(
+    broken, broken_first, gluon_state, monkeypatch
+):
+    """Each of these differs from the healthy variant in one thing the JIT specializes
+    on. Whichever is called first, the broken one goes to Triton, once and for good, and
+    the healthy one stays on Gluon."""
+    gluon_state.update(launched=set(), errors={})
+    gluon_mod = _gluon_module()
+    kernel = _UnbuildableKernel(gluon_mod._sparse_mla_prefill_kernel, broken)
+    monkeypatch.setattr(gluon_mod, "_sparse_mla_prefill_kernel", kernel)
+    triton_h64 = tsm._triton_sparse_mla_fwd_prefill_fp8_h64
+    fell_back = []
+
+    def spy_triton(*args, **kwargs):
+        fell_back.append(True)
+        return triton_h64(*args, **kwargs)
+
+    monkeypatch.setattr(tsm, "_triton_sparse_mla_fwd_prefill_fp8_h64", spy_triton)
+
+    healthy = (1024, torch.bfloat16, False)
+    order = [broken, healthy] if broken_first else [healthy, broken]
+    for topk, q_dtype, return_lse in order * 2:
+        fell_back.clear()
+        q_nope, q_rope, kv, idx = _inputs(topk, q_dtype, seed=1)
+        with envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.override(True):
+            triton_sparse_mla_fwd(
+                q_nope,
+                q_rope,
+                kv,
+                idx.unsqueeze(1),
+                _SM_SCALE,
+                return_lse=return_lse,
+            )
+        assert bool(fell_back) == ((topk, q_dtype, return_lse) == broken)
+    assert kernel.attempts == 1
+    assert list(gluon_state["errors"]) == [broken]
 
 
 @pytest.mark.parametrize("gluon", [True, False], ids=["gluon", "triton"])
