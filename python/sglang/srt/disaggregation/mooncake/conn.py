@@ -1946,6 +1946,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_rows: npt.NDArray[np.int64],
         pack_buffer,
         pack_offset_bytes: int,
+        src_ready: bool = False,
     ) -> List[_DcpEntryCopy]:
         page_bytes = index_k.page_bytes
         page_size = self.kv_args.page_size
@@ -1983,8 +1984,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     src_token_indices=src_units,
                     token_item_lens=[width] * len(index_k.src_ptrs),
                     pack_offset_bytes=pack_offset_bytes,
-                    # transfer_worker synchronized TransferKVChunk.wait_event.
-                    src_ready=True,
+                    src_ready=src_ready,
                 )
                 if packed is not None:
                     packed_ptrs, src_units = packed
@@ -2068,6 +2068,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         executor: concurrent.futures.ThreadPoolExecutor,
         pack_buffer=None,
         dsa_index_k: Optional[_DcpIndexK] = None,
+        # Set by a caller that has already ordered the gather against the
+        # writes to the source KV, as transfer_worker does by synchronizing
+        # TransferKVChunk.wait_event; any other caller keeps the gather's wait.
+        src_ready: bool = False,
     ) -> int:
         layout = peer.layout
         dcp_token_item_lens = peer.dcp_token_item_lens
@@ -2161,6 +2165,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 token_bytes=dcp_token_item_lens[:num_target],
                 src_keys=src_keys[:num_target],
                 dst_keys=dst_keys[:num_target],
+                src_ready=src_ready,
             )
         )
         if index_k_copies:
@@ -2182,6 +2187,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     + plan.draft_src_token_indices.size
                     * sum(dcp_token_item_lens[num_target:])
                 ),
+                src_ready=src_ready,
             )
         draft_slices: List[_DcpDraftSlice] = []
         if num_draft > 0 and plan.draft_src_token_indices.size:
@@ -2210,6 +2216,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     dst_keys=dst_keys,
                     pack_offset_bytes=plan.target_src_token_indices.size
                     * sum(dcp_token_item_lens[:num_target]),
+                    src_ready=src_ready,
                 )
                 if packed:
                     entry_copies += packed
@@ -2274,6 +2281,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         token_bytes: Sequence[int],
         src_keys: Sequence[MooncakeBufferKey],
         dst_keys: Sequence[MooncakeBufferKey],
+        src_ready: bool = False,
     ) -> List[_DcpEntryCopy]:
         """Copies of the target entries, read from the pack buffer when they fit."""
         src_token_indices = plan.target_src_token_indices
@@ -2288,8 +2296,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 kv_data_ptrs=src_ptrs,
                 src_token_indices=src_token_indices,
                 token_item_lens=token_bytes,
-                # transfer_worker synchronized TransferKVChunk.wait_event.
-                src_ready=True,
+                src_ready=src_ready,
             )
             if packed is not None:
                 packed_ptrs, src_token_indices = packed
@@ -2411,6 +2418,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         src_ptrs: Sequence[int],
         dst_keys: Sequence[MooncakeBufferKey],
         pack_offset_bytes: int,
+        src_ready: bool = False,
     ) -> Optional[List[_DcpEntryCopy]]:
         """Gather the draft head slices behind the packed target tokens, or None
         when they do not fit."""
@@ -2423,8 +2431,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             token_item_lens=[s.copy_bytes for s in slices],
             src_token_item_lens=[s.src_token_bytes for s in slices],
             pack_offset_bytes=pack_offset_bytes,
-            # transfer_worker synchronized TransferKVChunk.wait_event.
-            src_ready=True,
+            src_ready=src_ready,
         )
         if packed is None:
             return None
@@ -3885,6 +3892,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     executor=executor,
                                     pack_buffer=pack_buffer,
                                     dsa_index_k=self.dsa_index_k_dcp_entries(peer),
+                                    src_ready=True,
                                 )
                                 if ret != 0:
                                     break

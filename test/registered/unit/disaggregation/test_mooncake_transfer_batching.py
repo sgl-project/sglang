@@ -725,24 +725,36 @@ class TestDcpCollapsedDraftPack(CustomTestCase):
             ),
             dcp_token_item_lens=[width, width],
         )
-        with (
-            patch(
-                "sglang.srt.disaggregation.common.dcp.pack.try_pack_dcp_src",
-                side_effect=lambda **kwargs: pack(**{"pack_offset_bytes": 0, **kwargs}),
-            ),
-            concurrent.futures.ThreadPoolExecutor() as executor,
-        ):
-            result = MooncakeKVManager.send_kvcache_dcp(
-                manager,
-                peers["session"],
-                src_pages,
-                np.array([2], dtype=np.int32),
-                src_page_offset=0,
-                decode_prefix_len=0,
-                num_kv_tokens=tokens,
-                executor=executor,
-                pack_buffer=SimpleNamespace(get_ptr=lambda: 500000),
-            )
+        # Every pack this send issues, and whether it was told the source
+        # writes are already ordered against the gather.
+        src_ready_seen = []
+
+        def record(**kwargs):
+            src_ready_seen.append(kwargs["src_ready"])
+            return pack(**{"pack_offset_bytes": 0, **kwargs})
+
+        def send(**kwargs):
+            with (
+                patch(
+                    "sglang.srt.disaggregation.common.dcp.pack.try_pack_dcp_src",
+                    side_effect=record,
+                ),
+                concurrent.futures.ThreadPoolExecutor() as executor,
+            ):
+                return MooncakeKVManager.send_kvcache_dcp(
+                    manager,
+                    peers["session"],
+                    src_pages,
+                    np.array([2], dtype=np.int32),
+                    src_page_offset=0,
+                    decode_prefix_len=0,
+                    num_kv_tokens=tokens,
+                    executor=executor,
+                    pack_buffer=SimpleNamespace(get_ptr=lambda: 500000),
+                    **kwargs,
+                )
+
+        result = send()
         self.assertEqual(result, 0)
         owned = np.arange(1, tokens, dcp)
         src_rows = src_pages[owned // page_size] * page_size + owned % page_size
@@ -753,6 +765,14 @@ class TestDcpCollapsedDraftPack(CustomTestCase):
             draft.reshape(-1, width)[src_rows],
         )
         self.assertEqual(len(draft_blocks), 1)
+        # A direct caller has ordered nothing, so every pack keeps the gather's
+        # producer wait; only transfer_worker, which synchronizes
+        # TransferKVChunk.wait_event first, may hand the promise down.
+        self.assertEqual(src_ready_seen, [False] * len(src_ready_seen))
+        self.assertTrue(src_ready_seen)
+        src_ready_seen.clear()
+        send(src_ready=True)
+        self.assertEqual(src_ready_seen, [True] * len(src_ready_seen))
 
 
 class TestDcpDsaIndexKTransfer(unittest.TestCase):
