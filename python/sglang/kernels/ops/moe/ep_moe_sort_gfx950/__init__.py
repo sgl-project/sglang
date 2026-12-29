@@ -1,14 +1,4 @@
-"""gfx950 one-launch MoE sorting for expert parallelism on the aiter MoE runner (GLM-5 DEP8: 256 experts with an
-expert_mask selecting this rank's 32, top-8, hidden 6144).
-
-aiter's moe_sorting with an expert_mask is two launches (multi-phase opus sort) and its 1-stage block-FP8 kernel then
-needs a third, the per-1x128 fp8 quant of the input. `ep_moe_sort` (source `ep_moe_sort.hip`) does all of it in one
-launch: block 0 sorts, the next blocks zero moe_buf, the rest quantize. The outputs are aiter's: the sorted layout of
-aiter.moe_sorting_opus_fwd (rows of one expert in any order; the MoE kernels treat rows independently) and the
-quant of aiter's per_1x128 quant with transpose_scale=True, bit for bit. moe_sorting_small installs it on aiter.
-
-Any build or load failure falls back to aiter's sort and quant for the process.
-"""
+"""Fuse gfx950 expert-parallel sorting, MoE buffer clearing and optional FP8 quantization."""
 
 from __future__ import annotations
 
@@ -16,6 +6,7 @@ import ctypes
 import logging
 import os
 import subprocess
+from functools import cache
 
 import torch
 
@@ -33,9 +24,6 @@ NMASK_MAX = 512  # expert_mask entries
 MAX_PAIRS = 2048  # tokens * topk
 THREADS = 512  # block size, SORT_THREADS in ep_moe_sort.hip
 logger = logging.getLogger(__name__)
-
-_state: dict = {}
-_mask_local: dict = {}
 
 
 class SortArgs(ctypes.Structure):
@@ -78,40 +66,33 @@ class SortArgs(ctypes.Structure):
 assert ctypes.sizeof(SortArgs) == 136  # static_assert in ep_moe_sort.hip
 
 
+@cache
 def _kernel():
-    """The built kernel, or None (not gfx950 / ROCm < 7.2 / no hipcc / build failed / disabled)."""
-    if "k" not in _state:
-        k = None
-        hip = current_arch().hip
-        if (
-            hip is not None
-            and hip.gcn_arch == "gfx950"
-            and hip_version() >= (7, 2, 0)
-            and os.path.exists(hipcc_path())
-        ):
-            try:
-                k = HipKernel(
-                    build_gfx950_module(_SRC, "sglang_ep_moe_sort_"), "ep_moe_sort"
-                )
-            except (OSError, subprocess.CalledProcessError, RuntimeError) as e:
-                detail = getattr(e, "stderr", None) or str(e)
-                logger.warning(
-                    "ep_moe_sort: build failed, aiter keeps its sort: %s",
-                    detail.strip()[-400:],
-                )
-        _state["k"] = k
-    return _state["k"]
+    hip = current_arch().hip
+    if (
+        hip is None
+        or hip.gcn_arch != "gfx950"
+        or hip_version() < (7, 2, 0)
+        or not os.path.exists(hipcc_path())
+    ):
+        return None
+    try:
+        return HipKernel(build_gfx950_module(_SRC, "sglang_ep_moe_sort_"), "ep_moe_sort")
+    except (OSError, subprocess.CalledProcessError, RuntimeError) as exc:
+        detail = getattr(exc, "stderr", None) or str(exc)
+        logger.warning("EP sort build failed, keeping AITER sort: %s", detail.strip()[-400:])
+        return None
 
 
 def _local_count(expert_mask):
-    """Local experts in a (static, per-layer) expert_mask, cached; None under graph capture before its first eager use."""
-    key = (expert_mask.data_ptr(), expert_mask.numel())
-    n = _mask_local.get(key)
-    if n is None:
+    # The static layer mask owns the count. A reload can reuse its storage address.
+    count = getattr(expert_mask, "_sglang_ep_local_count", None)
+    if count is None:
         if torch.cuda.is_current_stream_capturing():
             return None
-        n = _mask_local[key] = int(expert_mask.sum().item())
-    return n
+        count = int(expert_mask.sum().item())
+        expert_mask._sglang_ep_local_count = count
+    return count
 
 
 def ep_moe_sort_supported(topk_ids, topk_weights, expert_mask, block_size) -> bool:

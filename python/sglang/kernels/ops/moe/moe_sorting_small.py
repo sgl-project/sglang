@@ -558,13 +558,6 @@ def _moe_sorting_small_kernel_sorted(
     )
 
 
-def _ep_sort_supported(topk_ids, topk_weights, expert_mask, block_size):
-    """gfx950 one-launch EP sort (ep_moe_sort_gfx950)."""
-    from sglang.kernels.ops.moe.ep_moe_sort_gfx950 import ep_moe_sort_supported
-
-    return ep_moe_sort_supported(topk_ids, topk_weights, expert_mask, block_size)
-
-
 def _small_sort_supported(
     topk_ids, block_size, expert_mask, num_local_tokens, num_experts, emit_mx=True
 ):
@@ -844,6 +837,11 @@ def apply_aiter_small_moe_sort_patch() -> bool:
     if not is_gfx95_supported():
         return False
 
+    from sglang.kernels.ops.moe.ep_moe_sort_gfx950 import (
+        ep_moe_sort,
+        ep_moe_sort_supported,
+    )
+
     try:
         import aiter.fused_moe as fm
         from aiter import dtypes
@@ -976,7 +974,7 @@ def apply_aiter_small_moe_sort_patch() -> bool:
         if deferred is not None and deferred[0] is topk_ids:
             _deferred_dp_pad.set(None)
             call_dp_pad = [deferred, False]
-            if not _ep_sort_supported(
+            if not ep_moe_sort_supported(
                 topk_ids, topk_weight, kwargs.get("expert_mask"), 32
             ):
                 # Mask before AITER reads the IDs when EP sort cannot do it.
@@ -1062,7 +1060,7 @@ def apply_aiter_small_moe_sort_patch() -> bool:
             and expert_mask is not None
             and num_local_tokens is None
             and zero_moe_buf
-            and _ep_sort_supported(topk_ids, topk_weights, expert_mask, block_size)
+            and ep_moe_sort_supported(topk_ids, topk_weights, expert_mask, block_size)
         )
         if not ep_sort:
             _apply_call_dp_pad()
@@ -1134,9 +1132,6 @@ def apply_aiter_small_moe_sort_patch() -> bool:
                 moe_buf if addend is None else addend,
             )
         if ep_sort:
-            # EP (expert_mask): one launch instead of aiter's two-phase sort (+ its fp8 input quant)
-            from sglang.kernels.ops.moe.ep_moe_sort_gfx950 import ep_moe_sort
-
             device = topk_ids.device
             M, topk = topk_ids.shape
             max_num_tokens_padded = int(

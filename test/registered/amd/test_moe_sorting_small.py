@@ -449,6 +449,15 @@ class TestMoeSortingEp(CustomTestCase):
             },
         )
 
+    def test_ep_sort_rechecks_a_reloaded_mask_at_the_same_address(self):
+        from sglang.kernels.ops.moe.ep_moe_sort_gfx950 import _local_count
+
+        mask = self.mask.clone()
+        self.assertEqual(_local_count(mask), 32)
+        reloaded = mask.detach()
+        reloaded.fill_(1)
+        self.assertEqual(_local_count(reloaded), self.E)
+
     def test_ep_sort_matches_aiter(self):
         for m in (1, 4, 33, 128, 256):
             for bm in (16, 32):
