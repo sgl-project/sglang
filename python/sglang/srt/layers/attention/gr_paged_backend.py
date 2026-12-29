@@ -47,7 +47,8 @@ class _DecodeMetadata(msgspec.Struct, frozen=True):
     persist_current: torch.Tensor | None = None
     beam_widths: torch.Tensor | None = None
     row_indices: torch.Tensor | None = None
-    decode_workspace: dict = msgspec.field(default_factory=dict)
+    # Graph warmup and capture must use the same static tensor layouts.
+    decode_workspace = None
 
     @property
     def batch_size(self):
@@ -314,7 +315,6 @@ class GRPagedAttentionBackend(AttentionBackend):
         if source is not None:
             self._loaded_beam_graph_inputs = (source, metadata)
         self.forward_metadata = metadata
-        self.context_page_count = metadata.decode_views[0].shape[1]
         self.context_lens = metadata.context_lens
         self.history_lens = metadata.history_lens
         self.persist_current = metadata.persist_current
@@ -347,8 +347,6 @@ class GRPagedAttentionBackend(AttentionBackend):
             if meta is None or meta.page_size != self.page_size:
                 raise ValueError("gr_paged decode requires matching GR page metadata")
             self.forward_metadata = meta
-            # Keep the split-KV schedule independent of eager page-table padding.
-            self.context_page_count = max(g.context_pages.numel() for g in meta.groups)
             lengths = async_h2d(
                 [
                     [group.context_len for group in meta.groups],
@@ -505,7 +503,6 @@ class GRPagedAttentionBackend(AttentionBackend):
             ancestor_columns=ancestor_columns,
             context_lens=self.context_lens,
             history_lens=self.history_lens,
-            context_page_count=self.context_page_count,
             page_size=meta.page_size,
             scale=scale,
             current_key=current_key,

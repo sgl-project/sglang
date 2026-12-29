@@ -353,6 +353,11 @@ class TestCuTeGRPagedAttention(CustomTestCase):
                 forward_mode=ForwardMode.DECODE, gr_paged_metadata=meta
             )
             backend.init_forward_metadata(batch)
+            for view, source in zip(
+                meta.decode_views,
+                (meta.context_pages, meta.beam_pages, meta.topk_indices),
+            ):
+                self.assertEqual(view.data_ptr(), source.data_ptr())
             actual = backend._decode_attention(q, key, value, meta, dim**-0.5)
             expected = dense_attention(
                 q[0],

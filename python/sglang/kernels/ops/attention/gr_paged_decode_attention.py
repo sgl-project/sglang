@@ -30,7 +30,6 @@ def gr_paged_decode_attention(
     history_lens,
     page_size,
     scale,
-    context_page_count=None,
     current_key=None,
     current_value=None,
     persist_current=None,
@@ -76,7 +75,7 @@ def gr_paged_decode_attention(
         and all(s % 8 == 0 for s in t.stride()[:-1])
         for t in (key_pool, value_pool, current_key, current_value)
     )
-    cache_key = (
+    kernel_config = (
         q.device,
         page_size,
         aligned_kv,
@@ -86,14 +85,13 @@ def gr_paged_decode_attention(
         bounded_current_beams,
         copy_current_vectorized,
         mapped_qo_rows,
-        tensor_specs,
     )
     # The backend owns this scratch for one forward over its static KV pool.
     capturing = torch.cuda.is_current_stream_capturing()
     if _workspace is not None and not capturing:
         workspace_key = (
-            cache_key,
-            context_page_count,
+            kernel_config,
+            tensor_specs,
             torch.cuda.current_stream(q.device).cuda_stream,
         )
         prepared = _workspace.get(workspace_key)
@@ -108,11 +106,23 @@ def gr_paged_decode_attention(
     # may need different split-KV reduction orders.
     batch, width, q_heads, dim = tensor_specs[0][1]
     num_ctas = batch * q_heads * ((width + 63) // 64)
-    if context_page_count is None:
-        context_page_count = context_pages.shape[1]
-    context_capacity = context_page_count * page_size
+    context_capacity = context_pages.shape[1] * page_size
     num_splits = min(16, max(1, 256 // num_ctas), max(1, context_capacity // 256))
-    cache_key = (cache_key, num_splits)
+    dynamic_metadata = _workspace is not None and all(
+        t.is_contiguous() for t in (context_pages, beam_pages, ancestor_columns)
+    )
+    if dynamic_metadata:
+        # Bucket only the compile key. Beam pages can reserve more steps than
+        # the current ancestry, so use the active history for both tables.
+        pages = 1 << (max(1, context_pages.shape[1]) - 1).bit_length()
+        steps = 1 << (max(4, ancestor_columns.shape[2]) - 1).bit_length()
+        metadata_specs = (
+            (context_pages.dtype, context_pages.shape[0], pages),
+            (beam_pages.dtype, beam_pages.shape[0], steps, beam_pages.shape[2]),
+            (ancestor_columns.dtype, ancestor_columns.shape[:2], steps),
+        )
+        tensor_specs = tensor_specs[:3] + metadata_specs + tensor_specs[6:]
+    cache_key = (kernel_config, tensor_specs, num_splits)
     compiled = _CAPTURED.get(cache_key)
     if compiled is None:
         compiled = _COMPILED.get(cache_key)
@@ -164,6 +174,12 @@ def gr_paged_decode_attention(
                 )
                 for i, t in enumerate(tensors)
             ]
+
+            if dynamic_metadata:
+                for i, axis in ((3, 1), (4, 1), (5, 2)):
+                    cute_tensors[i] = cute_tensors[i].mark_compact_shape_dynamic(
+                        mode=axis, stride_order=tuple(range(inputs[i].ndim))
+                    )
 
             kernel = _GRPagedDecode(
                 dim,

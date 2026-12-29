@@ -12,21 +12,6 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 
 
-def _bucket_size(size: int, minimum: int = 1) -> int:
-    return 1 << (max(size, minimum) - 1).bit_length()
-
-
-def _pad_metadata(tensor: torch.Tensor, dim: int, capacity: int) -> torch.Tensor:
-    if tensor.shape[dim] == capacity:
-        return tensor
-    shape = list(tensor.shape)
-    shape[dim] = capacity
-    # Runtime context/history lengths exclude the unused suffix.
-    padded = tensor.new_empty(shape)
-    padded.narrow(dim, 0, tensor.shape[dim]).copy_(tensor)
-    return padded
-
-
 @dataclass(frozen=True)
 class GRPagedForwardMetadata:
     """One forward's addressing snapshot, without mutable request/group objects.
@@ -62,14 +47,10 @@ class GRPagedForwardMetadata:
 
     @cached_property
     def decode_views(self):
-        # Only eager views are bucketed. The scheduler and graph packer use
-        # the exact snapshot, including the full reservation in beam_pages.
-        pages = _bucket_size(self.context_pages.numel())
-        history = _bucket_size(self.step + 1, minimum=4)
         return (
-            _pad_metadata(self.context_pages, 0, pages).unsqueeze(0),
-            _pad_metadata(self.beam_pages[:history], 0, history).unsqueeze(0),
-            _pad_metadata(self.topk_indices, 1, history).unsqueeze(0),
+            self.context_pages.unsqueeze(0),
+            self.beam_pages.unsqueeze(0),
+            self.topk_indices.unsqueeze(0),
         )
 
     def beam_locations(self) -> torch.Tensor:
@@ -132,9 +113,10 @@ class GRPagedBatchMetadata:
     def decode_views(self):
         groups = self.groups
         pages = groups[0].context_pages
-        history = _bucket_size(max(meta.step + 1 for meta in groups), minimum=4)
-        capacity = _bucket_size(max(meta.context_pages.numel() for meta in groups))
-        context_pages = pages.new_zeros((self.batch_size, capacity))
+        history = max(meta.step + 1 for meta in groups)
+        context_pages = pages.new_zeros(
+            (self.batch_size, max(meta.context_pages.numel() for meta in groups))
+        )
         beam_pages = pages.new_zeros(
             (self.batch_size, history, groups[0].beam_pages.shape[1])
         )
