@@ -288,16 +288,12 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
                     if guarded
                     else None
                 )
-                layout = object()
                 out = SimpleNamespace(
                     next_token_logits=torch.zeros((2, 4)),
-                    next_token_logits_layout=layout,
                     hidden_states=torch.zeros((2, 2)),
                 )
                 runner._replay_graph = lambda key, fb: order.append("replay") or out
-                ret = runner.execute(forward_batch, select_index)
-                # A draft whose logits stay vocab shards reads the marker off the replay.
-                self.assertIs(ret.next_token_logits_layout, layout)
+                runner.execute(forward_batch, select_index)
                 read_done = runner.model_runner.shared_read_done_event
                 if published is None:
                     self.assertIsNone(read_done)

@@ -18,7 +18,7 @@ from sglang.srt.speculative.sharded_verify import (
     keys_to_tokens,
     shard_keys,
 )
-from sglang.srt.speculative.spec_utils import draft_top1_proposal
+from sglang.srt.speculative.spec_utils import draft_vocab_argmax
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -93,12 +93,12 @@ class TestShardedDraftTop1(CustomTestCase):
             patch.multiple(sharded_verify, _ll_keys=_none, _mc_gather_keys=_none),
             patch.object(LogitsLayout, "process_group", return_value=_FakeGroup(keys)),
         ):
-            got = draft_top1_proposal(shards[0], logits_layout=layout)
+            got = draft_vocab_argmax(shards[0], layout)
         want = draft_topk1_postprocess(
             next_token_logits=full,
             positions=torch.zeros(8, dtype=torch.long).cuda(),
         )
-        self.assertTrue(all(torch.equal(g, w) for g, w in zip(got, want)))
+        self.assertTrue(torch.equal(got, want[1]))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")

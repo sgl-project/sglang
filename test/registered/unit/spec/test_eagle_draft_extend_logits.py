@@ -8,8 +8,7 @@ from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.speculative import eagle_worker_common, eagle_worker_v2
-from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+from sglang.srt.speculative import eagle_megakernel, eagle_worker_v2
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -98,67 +97,45 @@ class TestEagleDraftExtendLogitsPruning(unittest.TestCase):
 
 
 class TestShardedDraftGate(CustomTestCase):
-    def test_only_the_stock_draft_top1_forwards_keep_vocab_shards(self):
+    def test_draft_shares_the_target_key_exchange(self):
+        """Only matching TP groups and vocabularies can reuse the target's keys."""
         with published_topology():
-            lm_head = VocabParallelEmbedding(64, 2, enable_tp=False)
-
-        def keeps_shards(
-            mode=ForwardMode.DECODE,
-            target="Qwen3_5MoeForCausalLM",
-            megakernel=None,
-            rejection=False,
-            hot_token_id=None,
-            tp_group=None,
-            draft_vocab=64,
-        ):
-            target_model = type(target, (torch.nn.Module,), {})()
+            target = torch.nn.Module()
+            target.logits_processor = LogitsProcessor(SimpleNamespace(vocab_size=64))
             draft = torch.nn.Module()
-            with published_topology():
-                target_model.logits_processor = LogitsProcessor(
-                    SimpleNamespace(vocab_size=64)
-                )
-                draft.logits_processor = processor = LogitsProcessor(
-                    SimpleNamespace(vocab_size=draft_vocab)
-                )
-            # The topology fixture is single-rank. Model the TP-eligible LM head.
-            processor._sharded_verify_eligible = True
-            target_worker = SimpleNamespace(
-                model_config=SimpleNamespace(vocab_size=64),
-                model_runner=SimpleNamespace(model=target_model),
-            )
-            worker = SimpleNamespace(
-                hot_token_id=hot_token_id,
-                parallel_layout=SimpleNamespace(tp_group=tp_group),
-                draft_runner=SimpleNamespace(
-                    model=draft, model_config=processor.config
-                ),
-                target_worker=target_worker,
-            )
-            spec = SimpleNamespace(speculative_use_rejection_sampling=rejection)
-            with patch.multiple(
-                eagle_worker_v2,
-                _is_cuda=True,
-                get_spec=lambda: spec,
-                built_megakernel=lambda model: megakernel,
-            ):
-                eagle_worker_common.bind_eagle_runtime_hooks(
-                    target_worker,
-                    supports_sharded_verify=True,
-                    sharded_draft_model=EagleDraftWorker.sharded_top1_model(worker),
-                )
-            shards = processor._batch_vocab_shards(SimpleNamespace(forward_mode=mode))
-            metadata = LogitsMetadata(forward_mode=mode, verify_vocab_shards=shards)
-            return processor._verify_vocab_shard(lm_head, metadata) is not None
-
-        self.assertTrue(keeps_shards())
-        self.assertTrue(keeps_shards(mode=ForwardMode.DRAFT_EXTEND_V2))
-        self.assertFalse(keeps_shards(mode=ForwardMode.EXTEND))
-        self.assertFalse(keeps_shards(target="LlamaForCausalLM"))
-        self.assertFalse(keeps_shards(megakernel=object()))
-        self.assertFalse(keeps_shards(rejection=True))
-        self.assertFalse(keeps_shards(hot_token_id=torch.arange(4)))
-        self.assertFalse(keeps_shards(tp_group=object()))
-        self.assertFalse(keeps_shards(draft_vocab=32))
+            draft.logits_processor = LogitsProcessor(SimpleNamespace(vocab_size=64))
+        target.logits_processor.sharded_verify = True
+        draft.logits_processor._sharded_verify_eligible = True
+        worker = SimpleNamespace(
+            topk=1,
+            hot_token_id=None,
+            draft_probs_vocab_size=64,
+            target_vocab_size=64,
+            draft_runtime=eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME,
+            draft_parallel_layout=SimpleNamespace(tp_group=None),
+            target_worker=SimpleNamespace(model_runner=SimpleNamespace(model=target)),
+            draft_runner=SimpleNamespace(model=draft),
+        )
+        enable = eagle_worker_v2.EAGLEWorkerV2._enable_vocab_shard_draft
+        with (
+            published_topology(tp_size=2),
+            patch.object(eagle_worker_v2, "_is_cuda", True),
+        ):
+            target.lm_head = VocabParallelEmbedding(64, 2, padding_size=64)
+            # A draft can have a separate output head despite the same model vocabulary.
+            draft.lm_head = VocabParallelEmbedding(32, 2, padding_size=32)
+            self.assertFalse(enable(worker))
+            draft.lm_head = target.lm_head
+            with patch.object(worker, "draft_probs_vocab_size", 32):
+                self.assertFalse(enable(worker))
+            with patch.object(worker.draft_parallel_layout, "tp_group", object()):
+                self.assertFalse(enable(worker))
+            with patch.object(target.logits_processor, "sharded_verify", False):
+                self.assertFalse(enable(worker))
+            self.assertTrue(enable(worker))
+            layout = draft.logits_processor._draft_vocab_layout
+            self.assertIsNone(layout.local_rows)
+            self.assertEqual(layout.vocab.valid, 32)
 
 
 if __name__ == "__main__":

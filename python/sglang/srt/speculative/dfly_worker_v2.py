@@ -134,7 +134,6 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
         super().__init__()
         self.server_args = server_args
         self._target_worker = target_worker
-        self._draft_worker = None
         self.model_runner = target_worker.model_runner
         self._init_draft(gpu_id, nccl_port)
         self._tp_sync = SpecTpSync(get_dp_tp_group())
@@ -895,6 +894,26 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
 
     def draft_model_runners(self) -> tuple:
         return (self.draft_model_runner,)
+
+    def token_indexed_draft_runners(self) -> tuple:
+        return ()
+
+    def fixed_kv_overhead_bytes(self, req_to_token_rows: int) -> int:
+        from sglang.srt.speculative.dfly_utils import vl_dfly_buffer_bytes
+
+        nbytes = vl_dfly_buffer_bytes(
+            spec=self.spec,
+            hidden_size=self._target_model.config.hidden_size,
+            hidden_dtype=self.model_runner.model_config.dtype,
+            num_request_rows=req_to_token_rows,
+        )
+        logger.info(
+            "DFLY request state and verify buffers: %d request rows, %.2f GB "
+            "charged to the KV budget.",
+            req_to_token_rows,
+            nbytes / (1 << 30),
+        )
+        return nbytes
 
     @property
     def spec_v2_attn_backends(self) -> tuple:

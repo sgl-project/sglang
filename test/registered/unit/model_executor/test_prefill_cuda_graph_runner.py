@@ -10,6 +10,7 @@ import torch
 import sglang.srt.model_executor.model_runner_components.cuda_graph_setup as graph_setup
 import sglang.srt.model_executor.runner.prefill_cuda_graph_runner as runner_module
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.scheduler_components.dp_attn import (
@@ -293,11 +294,14 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             spec_algorithm=SimpleNamespace(is_speculative=lambda: False),
         )
         runner.raw_bs = 1
-        runner._is_full_backend = True
+        runner.raw_num_tokens = 3
         # Per request, not per padded token: the scheduler reads each of them
         # off the replayed output.
         untrimmed = LogitsProcessorOutput(
             next_token_logits=torch.zeros((4, 8)),
+            next_token_logits_layout=LogitsLayout(
+                kind="vocab", vocab=VocabSlice(start=8, valid=8, vocab_size=16)
+            ),
             input_token_logprobs=object(),
             input_top_logprobs_val=object(),
             input_top_logprobs_idx=object(),
@@ -306,7 +310,13 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             input_token_ids_logprobs_idx=object(),
             input_logprobs_copy_done=object(),
         )
-        output = runner._trim_logits_output(untrimmed)
+        for full, rows in ((False, 3), (True, 1)):
+            runner._is_full_backend = full
+            output = runner._trim_logits_output(untrimmed)
+            self.assertEqual(output.next_token_logits.shape, (rows, 8))
+            self.assertIs(
+                output.next_token_logits_layout, untrimmed.next_token_logits_layout
+            )
 
         self.assertIs(output.input_token_logprobs, untrimmed.input_token_logprobs)
         self.assertIs(output.input_top_logprobs_val, untrimmed.input_top_logprobs_val)

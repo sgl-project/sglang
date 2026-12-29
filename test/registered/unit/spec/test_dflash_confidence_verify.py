@@ -269,7 +269,7 @@ def test_forced_budget_frac_trims_a_compact_plan_without_a_table(monkeypatch):
     controller = types.SimpleNamespace(
         scheduler=types.SimpleNamespace(
             spec_algorithm=worker_mod.SpeculativeAlgorithm.DFLASH,
-            draft_worker=types.SimpleNamespace(set_dspark_forced_budget_frac=None),
+            spec_worker=types.SimpleNamespace(set_dspark_forced_budget_frac=None),
         )
     )
     controller._require_dspark_worker = types.MethodType(
