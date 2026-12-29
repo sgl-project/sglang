@@ -1786,6 +1786,71 @@ class TestInt8MambaCheckpointCompatibility(unittest.TestCase):
             ServerArgs(model_path="dummy", enable_unified_memory=True)
         )
 
+    def test_accepts_and_rejects_hicache_combinations(self):
+        for overrides in (
+            dict(
+                hicache_write_policy="write_back",
+                hicache_io_backend="direct",
+                hicache_mem_layout="page_first_direct",
+                hicache_storage_backend="file",
+                mamba_ssm_dtype="float32",
+                mamba_radix_cache_strategy="extra_buffer_lazy",
+                enable_linear_replayssm_spec=True,
+                tp_size=8,
+                ep_size=2,
+            ),
+            dict(
+                hicache_write_policy="write_through",
+                hicache_io_backend="kernel",
+                hicache_mem_layout="page_first",
+                mamba_ssm_dtype="bfloat16",
+            ),
+        ):
+            with self.subTest(**overrides):
+                handle_int8_mamba_checkpoint(
+                    ServerArgs(
+                        model_path="dummy",
+                        enable_int8_mamba_checkpoint=True,
+                        enable_hierarchical_cache=True,
+                        **overrides,
+                    )
+                )
+
+        for overrides, err in (
+            (
+                dict(enable_hierarchical_cache=True, disaggregation_mode="prefill"),
+                "PD disaggregation",
+            ),
+            (
+                dict(enable_hierarchical_cache=True, pp_size=2),
+                "pipeline parallelism",
+            ),
+            (
+                dict(enable_unified_cache_external_linker=True),
+                "--enable-unified-cache-external-linker",
+            ),
+        ):
+            with self.subTest(err=err), self.assertRaisesRegex(ValueError, err):
+                handle_int8_mamba_checkpoint(
+                    ServerArgs(
+                        model_path="dummy",
+                        enable_int8_mamba_checkpoint=True,
+                        **overrides,
+                    )
+                )
+
+        with (
+            envs.SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT.override(True),
+            self.assertRaisesRegex(ValueError, "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT"),
+        ):
+            handle_int8_mamba_checkpoint(
+                ServerArgs(
+                    model_path="dummy",
+                    enable_int8_mamba_checkpoint=True,
+                    enable_hierarchical_cache=True,
+                )
+            )
+
 
 class TestKV4Compatibility(unittest.TestCase):
     def setUp(self):

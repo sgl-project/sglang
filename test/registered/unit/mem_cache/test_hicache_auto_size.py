@@ -278,7 +278,10 @@ class TestHiCacheAutoSize(CustomTestCase):
             req_to_token_pool=SimpleNamespace(holds_state_slots=True),
             token_to_kv_pool_allocator=Mock(
                 get_kvcache=Mock(return_value=kv),
-                state=SimpleNamespace(pool=SimpleNamespace(host_capacity_bytes=10**9)),
+                state=SimpleNamespace(
+                    pool=SimpleNamespace(host_capacity_bytes=10**9),
+                    ckpt_pool=None,
+                ),
             ),
             page_size=2,
         )
@@ -344,7 +347,7 @@ class TestHiCacheAutoSize(CustomTestCase):
             req_to_token_pool=SimpleNamespace(holds_state_slots=True),
             token_to_kv_pool_allocator=Mock(
                 get_kvcache=Mock(return_value=kv_pool),
-                state=SimpleNamespace(pool=state_pool),
+                state=SimpleNamespace(pool=state_pool, ckpt_pool=None),
                 storage=None,
             ),
             page_size=2,
@@ -410,6 +413,68 @@ class TestHiCacheAutoSize(CustomTestCase):
             sizing._estimate_hicache_bytes(params, None, mamba_dtype="int8"),
             kv_bytes + mamba_bytes,
         )
+
+        # With --enable-int8-mamba-checkpoint, sizing uses ckpt_pool.mem_usage_bytes().
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+            _mamba_host_sizes,
+            _split_hicache_size,
+        )
+        from sglang.srt.mem_cache.mamba_checkpoint_pool import MambaCheckpointPool
+
+        ckpt_pool = MambaCheckpointPool(
+            num_layers=4,
+            num_slots=16,
+            num_heads=8,
+            head_v_dim=64,
+            head_k_dim=64,
+            conv_shapes=[(3, 128)],
+            conv_dtype=torch.bfloat16,
+            temporal_dtype=torch.float32,
+            device="cpu",
+        )
+        state_pool.get_device_pool_infos.return_value = (
+            DevicePoolInfo(
+                pool_name=PoolName.MAMBA,
+                layer_ids=tuple(range(4)),
+                buffer_info=info,
+                indices_from_pool=PoolName.MAMBA,
+            ),
+        )
+        params.token_to_kv_pool_allocator.state.ckpt_pool = ckpt_pool
+        ckpt_bytes = ckpt_pool.mem_usage_bytes()
+        self.assertEqual(
+            sizing._estimate_hicache_bytes(params, None),
+            kv_bytes + ckpt_bytes,
+        )
+        self.assertEqual(
+            sizing._estimate_hicache_bytes(params, None, include_state=False),
+            kv_bytes,
+        )
+        kv_pool.get_device_pool_infos.return_value = ()
+        _, mamba_share = _split_hicache_size(
+            100, (kv_pool, state_pool), mamba_ckpt_pool=ckpt_pool
+        )
+        expected_mamba_share = 100 * ckpt_bytes / (kv_bytes + ckpt_bytes)
+        self.assertAlmostEqual(mamba_share, expected_mamba_share, places=6)
+        with get_context().override_server_args(
+            enable_hierarchical_cache=True,
+            hicache_size=100,
+            hicache_mamba_size=None,
+        ):
+            kv_share, host_mamba = _mamba_host_sizes(
+                (kv_pool,), state_pool, mamba_ckpt_pool=ckpt_pool
+            )
+            self.assertAlmostEqual(kv_share, 100 - expected_mamba_share, places=6)
+            self.assertAlmostEqual(host_mamba, expected_mamba_share, places=6)
+        with get_context().override_server_args(
+            enable_hierarchical_cache=True,
+            hicache_size=100,
+            hicache_mamba_size=30,
+        ):
+            self.assertEqual(
+                _mamba_host_sizes((kv_pool,), state_pool, mamba_ckpt_pool=ckpt_pool),
+                (100.0, 30),
+            )
 
 
 if __name__ == "__main__":

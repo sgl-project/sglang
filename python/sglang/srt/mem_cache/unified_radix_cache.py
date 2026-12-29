@@ -3481,8 +3481,14 @@ class UnifiedRadixCache(BasePrefixCache):
         ancestor_lock_params: DecLockRefParams,
         host_anchor_params: DecLockRefParams,
     ) -> bool:
-        # Build the KV + per-component aux transfers.
-        kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(node_id, req=req)
+        # INT8 checkpoints restore into the node's checkpoint pool and decode
+        # into the request's active slot via deferred CoW.
+        int8_checkpoint = (
+            self.supports_mamba() and self.kv_storage().quantizes_checkpoints("mamba")
+        )
+        kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(
+            node_id, req=None if int8_checkpoint else req
+        )
         kv_tokens = len(kv_xfer.host_indices)
         sidecar_xfers = self._build_sidecar_transfers(
             CacheTransferPhase.LOAD_BACK, kv_xfer, comp_xfers

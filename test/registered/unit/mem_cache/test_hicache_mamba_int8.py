@@ -15,7 +15,10 @@ from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import _split_hicache_size
 from sglang.srt.mem_cache.kv.layout.base import HostPoolOptions
 from sglang.srt.mem_cache.kv.layout.state import StateHostLayout
-from sglang.srt.mem_cache.mamba_checkpoint_pool import Int8CheckpointStore
+from sglang.srt.mem_cache.mamba_checkpoint_pool import (
+    Int8CheckpointStore,
+    MambaCheckpointPool,
+)
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.runtime_context import get_memory, reset_context
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -416,6 +419,178 @@ class TestHiCacheMambaInt8(CustomTestCase):
                 expected_deq[lid],
                 atol=0.0,
                 rtol=0.0,
+            )
+
+    def test_checkpoint_pool_triton_round_trip_and_byte_parity(self):
+        """L1 MambaCheckpointPool <-> L2/L3 MambaPoolHost round-trip is bit-exact
+        and byte-identical to direct active-pool int8 backup across VMM strides."""
+        from sglang.srt.mem_cache.pool_host import mamba as mamba_mod
+
+        for temporal_dtype in (torch.float32, torch.bfloat16):
+            for io_backend in ("direct", "kernel"):
+                with self.subTest(temporal_dtype=temporal_dtype, io_backend=io_backend):
+                    torch.manual_seed(123)
+                    info = _make_mamba_buffers(
+                        num_layers=4,
+                        num_slots=7,
+                        H=8,
+                        d_v=64,
+                        d_k=64,
+                        temporal_dtype=temporal_dtype,
+                        device="cuda",
+                    )
+                    info.temporal.normal_(0.0, 1.5)
+                    info.conv[0].normal_(0.0, 1.0)
+                    active_pool = SimpleNamespace(
+                        mamba_cache=SimpleNamespace(
+                            temporal=info.temporal, conv=list(info.conv)
+                        ),
+                        size=6,
+                    )
+                    ckpt_pool = MambaCheckpointPool(
+                        num_layers=4,
+                        num_slots=12,
+                        num_heads=8,
+                        head_v_dim=64,
+                        head_k_dim=64,
+                        conv_shapes=[(3, 64)],
+                        conv_dtype=torch.bfloat16,
+                        temporal_dtype=temporal_dtype,
+                        device="cuda",
+                    )
+                    # Non-contiguous dim-0 stride matching post-capture VMM live_view.
+                    ckpt_pool.temporal.qdata = ckpt_pool.temporal.qdata[:, :9]
+                    ckpt_pool.temporal.scale = ckpt_pool.temporal.scale[:, :9]
+                    ckpt_pool.conv = [c[:, :9] for c in ckpt_pool.conv]
+                    ckpt_pool.num_slots = 8
+
+                    src_active = torch.tensor(
+                        [1, 3, 5], dtype=torch.int64, device="cuda"
+                    )
+                    src_ckpt = torch.tensor([2, 6, 8], dtype=torch.int64, device="cuda")
+                    dst_ckpt = torch.tensor([1, 4, 7], dtype=torch.int64, device="cuda")
+                    host_slots = torch.tensor([0, 2, 5], dtype=torch.int64)
+
+                    ckpt_pool.store_from_active(active_pool, src_active, src_ckpt)
+                    layout = (
+                        "page_first_direct" if io_backend == "direct" else "page_first"
+                    )
+                    host = MambaPoolHost(
+                        info,
+                        host_to_device_ratio=2.0,
+                        host_size=0,
+                        device_capacity=ckpt_pool.num_slots,
+                        layout=layout,
+                        temporal_quant="int8",
+                        checkpoint_pool=ckpt_pool,
+                    )
+                    self.addCleanup(host.destroy)
+                    ref_host = MambaPoolHost(
+                        info,
+                        host_to_device_ratio=2.0,
+                        host_size=0,
+                        device_capacity=ckpt_pool.num_slots,
+                        layout=layout,
+                        temporal_quant="int8",
+                    )
+                    self.addCleanup(ref_host.destroy)
+
+                    # CUDA 13+ cudaMemcpyBatchAsync requires a non-default stream.
+                    io_stream = torch.cuda.Stream()
+                    io_stream.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(io_stream):
+                        with mock.patch.object(
+                            mamba_mod, "_INT8_BACKUP_CHUNK_BYTES", 1
+                        ):
+                            host.backup_from_device_all_layer(
+                                None, host_slots, src_ckpt, io_backend=io_backend
+                            )
+                        ref_host.backup_from_device_all_layer(
+                            None, host_slots, src_active, io_backend=io_backend
+                        )
+                    io_stream.synchronize()
+
+                    for h in host_slots.tolist():
+                        self.assertTrue(
+                            torch.equal(
+                                host.get_data_page(h, flat=True),
+                                ref_host.get_data_page(h, flat=True),
+                            )
+                        )
+
+                    # Round-trip one slot through L3 flat page serialization.
+                    l3_bytes = host.get_data_page(2, flat=True).clone()
+                    host.set_from_flat_data_page(6, l3_bytes)
+                    self.assertTrue(
+                        torch.equal(host.get_data_page(6, flat=True), l3_bytes)
+                    )
+
+                    orig_q = ckpt_pool.temporal.qdata[:, src_ckpt].clone()
+                    orig_s = ckpt_pool.temporal.scale[:, src_ckpt].clone()
+                    orig_c = ckpt_pool.conv[0][:, src_ckpt].clone()
+                    ckpt_pool.temporal.qdata[:, dst_ckpt].zero_()
+                    ckpt_pool.temporal.scale[:, dst_ckpt].zero_()
+                    ckpt_pool.conv[0][:, dst_ckpt].zero_()
+
+                    io_stream.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(io_stream):
+                        for layer_id in range(host.num_mamba_layers):
+                            host.load_to_device_per_layer(
+                                None,
+                                host_slots,
+                                dst_ckpt,
+                                layer_id,
+                                io_backend=io_backend,
+                            )
+                    io_stream.synchronize()
+
+                    self.assertTrue(
+                        torch.equal(ckpt_pool.temporal.qdata[:, dst_ckpt], orig_q)
+                    )
+                    self.assertTrue(
+                        torch.equal(ckpt_pool.temporal.scale[:, dst_ckpt], orig_s)
+                    )
+                    self.assertTrue(torch.equal(ckpt_pool.conv[0][:, dst_ckpt], orig_c))
+
+    def test_checkpoint_pool_rejects_mtp_draft_and_side_states(self):
+        info = _make_mamba_buffers(num_layers=2, num_slots=4, device="cuda")
+        ckpt_pool = MambaCheckpointPool(
+            num_layers=2,
+            num_slots=4,
+            num_heads=8,
+            head_v_dim=32,
+            head_k_dim=32,
+            conv_shapes=[(3, 64)],
+            conv_dtype=torch.bfloat16,
+            temporal_dtype=torch.float32,
+            device="cuda",
+        )
+        with self.assertRaisesRegex(ValueError, "MTP draft"):
+            MambaPoolHost(
+                info,
+                host_to_device_ratio=2.0,
+                host_size=0,
+                device_capacity=ckpt_pool.num_slots,
+                layout="page_first",
+                temporal_quant="int8",
+                mtp_draft_buffer_infos=(info,),
+                checkpoint_pool=ckpt_pool,
+            )
+        side_buf = torch.zeros((4, 8), dtype=torch.bfloat16, device="cuda")
+        side_info = MambaStateBufferInfo(
+            conv=info.conv,
+            temporal=info.temporal,
+            extra_checkpoint_buffers=(side_buf,),
+        )
+        with self.assertRaisesRegex(ValueError, "side states"):
+            MambaPoolHost(
+                side_info,
+                host_to_device_ratio=2.0,
+                host_size=0,
+                device_capacity=ckpt_pool.num_slots,
+                layout="page_first",
+                temporal_quant="int8",
+                checkpoint_pool=ckpt_pool,
             )
 
 
