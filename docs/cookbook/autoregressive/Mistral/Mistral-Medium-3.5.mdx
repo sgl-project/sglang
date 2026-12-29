@@ -73,7 +73,7 @@ Refer to the [official SGLang installation guide](../../../docs/get-started/inst
 Mistral ships an EAGLE draft head, [`mistralai/Mistral-Medium-3.5-128B-EAGLE`](https://huggingface.co/mistralai/Mistral-Medium-3.5-128B-EAGLE), that lets you run speculative decoding on top of the dense 128B target. The draft is a 2-layer GQA body sharing the target's vocab/head, FP8-quantized like the target (~4 GB), and is meant for low-concurrency latency-bound serving.
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path mistralai/Mistral-Medium-3.5-128B \
   --tp 4 \
   --dtype bfloat16 \

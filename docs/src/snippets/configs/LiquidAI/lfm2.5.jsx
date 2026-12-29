@@ -137,9 +137,9 @@ sgl-eval run aime25 \\
   // LFM2.5 support (model classes + the `lfm2` tool-call parser) ships in the
   // SGLang dev image; not yet in a tagged release.
   dockerImages: {
-    h100: "lmsysorg/sglang:dev-cu13",
-    h200: "lmsysorg/sglang:dev-cu13",
-    b200: "lmsysorg/sglang:dev-cu13",
+    h100: "lmsysorg/sglang-nightly:dev",
+    h200: "lmsysorg/sglang-nightly:dev",
+    b200: "lmsysorg/sglang-nightly:dev",
   },
 
   // Pre-selects the issue template's `model` dropdown on "Submit verified cell".

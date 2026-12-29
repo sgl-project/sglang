@@ -250,102 +250,47 @@ const run = async () => {
       const page = await ctx.newPage();
       for (const dark of [false, true]) {
         const mode = dark ? "dark" : "light";
-        await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3", dark, ".sgd-builder-output");
+        await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3", dark, ".sgd-ar-builder");
         await checkNoPageOverflow(page, `Diffusion MiniMax-H3 ${mode} 1440`);
 
-        const outputs = page.locator(".sgd-builder-output");
-        const count = await outputs.count();
-        record(`Diffusion MiniMax-H3 ${mode}: renders Serve and Request outputs`, count >= 2, `count=${count}`);
-
-        for (let i = 0; i < Math.min(2, count); i += 1) {
-          const header = outputs.nth(i).locator(":scope > header");
-          await header.scrollIntoViewIfNeeded();
-          await page.waitForTimeout(80);
-          const pngBuf = await header.screenshot();
-          if (SCREENSHOT_DIR) writeFileSync(join(SCREENSHOT_DIR, `diffusion-header-${i + 1}-${mode}.png`), pngBuf);
-          const png = decodePng(pngBuf);
-
-          // Measure each element's rendered-ink center against header vertical center using its DOM X slice.
-          const slices = await header.evaluate((el) => {
-            const hr = el.getBoundingClientRect();
-            const pick = (sel) => {
-              const node = el.querySelector(sel);
-              if (!node) return null;
-              const r = node.getBoundingClientRect();
-              return { x0: r.left - hr.left, x1: r.right - hr.left, y0: r.top - hr.top, y1: r.bottom - hr.top };
-            };
-            return {
-              h: hr.height,
-              badge: pick(".sgd-builder-output-index"),
-              title: pick(".sgd-builder-output-title strong"),
-              sub: pick(".sgd-builder-output-title span"),
-              status: pick(".sgd-builder-status"),
-              copy: pick(".sgd-builder-copy"),
-            };
-          });
-          // Check badge internal ink centering
-          const badgeBuf = await header.locator(".sgd-builder-output-index").screenshot();
-          const badgeInk = measureInkBounds(decodePng(badgeBuf), { insetX: 6, insetY: 6 });
-          const badgeDeltaCss = badgeInk ? Math.abs(badgeInk.deltaPx) / 2 : 99;
-          record(
-            `Diffusion output #${i + 1} ${mode}: badge digit 2x Retina ink centered`,
-            badgeDeltaCss <= 1.0,
-            `delta=${badgeDeltaCss.toFixed(2)}px CSS (retina=${badgeInk ? badgeInk.deltaPx.toFixed(1) : "none"}px)`,
-          );
-
-          // Check all header regions sit within <= 1.25px CSS of header midline
-          const headerMidRetina = (png.height - 1) / 2;
-          for (const [partName, rect] of Object.entries(slices)) {
-            if (partName === "h" || !rect || rect.x1 <= rect.x0 + 2) continue;
-            const ink = measureInkBounds(png, {
-              insetX: 2,
-              insetY: 6,
-              xStart: Math.max(0, rect.x0 * 2 + 2),
-              xEnd: Math.min(png.width, rect.x1 * 2 - 2),
-            });
-            const deltaCss = ink ? Math.abs(ink.inkCenterY - headerMidRetina) / 2 : 99;
-            record(
-              `Diffusion output #${i + 1} ${mode}: header ${partName} 2x Retina midline`,
-              deltaCss <= 1.25,
-              `delta=${deltaCss.toFixed(2)}px CSS (headerH=${slices.h.toFixed(1)})`,
-            );
-          }
-        }
-
-        // Verify Request <pre> shows 9 full lines cleanly without clipping line 9 or slicing line 10
-        const preMetrics = await outputs.nth(1).locator(".sgd-builder-code > pre").evaluate((el) => {
-          const cs = getComputedStyle(el);
-          const lh = parseFloat(cs.lineHeight);
-          const pt = parseFloat(cs.paddingTop);
-          const inner = el.clientHeight - pt;
-          return { clientHeight: el.clientHeight, lineHeight: lh, inner, visibleLines: inner / lh };
-        });
+        const vendorRows = await page.locator('.sgd-ar-builder [aria-label="Hardware Platform"] .sg-dep-row-label').allTextContents();
         record(
-          `Diffusion Request ${mode}: pre height fits 9 whole lines cleanly (no clipped line 9 or sliced line 10)`,
-          preMetrics.visibleLines >= 8.95 && preMetrics.visibleLines <= 9.2,
-          `visibleLines=${preMetrics.visibleLines.toFixed(2)} (clientH=${preMetrics.clientHeight} lh=${preMetrics.lineHeight.toFixed(2)})`,
+          `Diffusion MiniMax-H3 ${mode}: renders vendor-grouped Hardware Platform rows`,
+          vendorRows.length >= 6 && vendorRows[0] === "BLACKWELL",
+          `vendors=${vendorRows.join(",")}`,
         );
 
-        // Verify Serve tab underline sits flush with tabs bottom border (within <= 1px)
-        const tabFlush = await page.evaluate(() => {
-          const tabs = document.querySelector(".sgd-builder-output-tabs");
-          const active = tabs && tabs.querySelector('button[aria-pressed="true"], button[data-selected="true"]');
-          if (!tabs || !active) return null;
-          const tr = tabs.getBoundingClientRect();
-          const ar = active.getBoundingClientRect();
-          return { gap: Math.abs(tr.bottom - ar.bottom), tabsBottom: tr.bottom, activeBottom: ar.bottom };
+        const cmdHead = page.locator(".sgd-ar-builder .sg-cmd-head").first();
+        await cmdHead.scrollIntoViewIfNeeded();
+        await page.waitForTimeout(80);
+        const cmdHeadBox = await cmdHead.boundingBox();
+        record(
+          `Diffusion MiniMax-H3 ${mode}: renders unified AR Command header with Copy, cURL, Env`,
+          Boolean(cmdHeadBox && cmdHeadBox.height >= 30 && await page.locator(".sgd-ar-builder .sg-cmd-head-actions button").count() === 3),
+          `headH=${cmdHeadBox ? cmdHeadBox.height.toFixed(1) : "none"}`,
+        );
+
+        // Verify cURL modal does not clip the generated request (P0-1)
+        await page.locator(".sgd-ar-builder .sg-cmd-head-actions button", { hasText: "cURL" }).click();
+        await page.waitForSelector(".sgd-ar-builder .sg-modal-box .sg-cmd-pre");
+        await page.waitForTimeout(80);
+        const curlClip = await page.evaluate(() => {
+          const pre = document.querySelector(".sgd-ar-builder .sg-modal-box .sg-cmd-pre");
+          const wrap = pre && pre.parentElement;
+          if (!pre || !wrap) return null;
+          return { hiddenPx: Math.max(0, Math.round(pre.scrollHeight - pre.clientHeight)), wrapH: Math.round(wrap.getBoundingClientRect().height) };
         });
-        if (tabFlush) {
-          record(
-            `Diffusion Serve tabs ${mode}: active underline flush with tab bar bottom`,
-            tabFlush.gap <= 1.0,
-            `gap=${tabFlush.gap.toFixed(2)}px`,
-          );
-        }
-        await saveShot(page.locator(".sgd-command-builder").first(), `diffusion-builder-${mode}.png`);
+        record(
+          `Diffusion MiniMax-H3 ${mode}: cURL modal renders full request without clipping`,
+          Boolean(curlClip && curlClip.hiddenPx <= 1 && curlClip.wrapH >= 150),
+          JSON.stringify(curlClip),
+        );
+        await page.locator(".sgd-ar-builder .sg-modal-close-btn").click();
+        await page.waitForTimeout(200);
+        await saveShot(page.locator(".sgd-ar-builder").first(), `diffusion-builder-${mode}.png`);
       }
 
-      // Live resize check on Diffusion code overflow fade
+      // Live resize check on Diffusion layout
       await page.setViewportSize({ width: 390, height: 844 });
       await page.waitForTimeout(250);
       await checkNoPageOverflow(page, "Diffusion MiniMax-H3 dark live-resize 390");
@@ -405,7 +350,7 @@ const run = async () => {
           inViewport: boxR.top >= 0 && boxR.bottom <= window.innerHeight + 1,
           headVisible: Boolean(headR && headR.bottom <= window.innerHeight),
           footVisible: Boolean(footR && footR.bottom <= window.innerHeight + 1),
-          bodyScrollable: Boolean(body && getComputedStyle(body).overflowY === "auto"),
+          bodyScrollable: Boolean(body && /auto|scroll/.test(getComputedStyle(body).overflowY)),
           helperOpacity: opacity,
         };
       });
@@ -816,6 +761,76 @@ const run = async () => {
     }
 
     // =========================================================================
+    // 5b. COMMAND ACTIONS + WARNING ICONS + AGENTX TABS AND DEPLOYMENT OPTIONS
+    // =========================================================================
+    {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+      const page = await ctx.newPage();
+      for (const [route, scopes] of [
+        ["/cookbook/autoregressive/GLM/GLM-5.3", ["#deployment-configurator", "[data-sg-playground]"]],
+        ["/cookbook/diffusion/MiniMax/MiniMax-H3", [".sgd-ar-builder"]],
+      ]) {
+        for (const width of [1440, 1024, 390]) {
+          await page.setViewportSize({ width, height: 900 });
+          await gotoPage(page, route, false, `${scopes[scopes.length - 1]} .sg-cmd-head-actions button`);
+          for (const scope of scopes) {
+            const boxes = await page.locator(`${scope} .sg-cmd-head-actions`).first().locator("button").evaluateAll(
+              (els) => els.map((el) => { const b = el.getBoundingClientRect(); return { top: b.top, width: b.width }; }),
+            );
+            record(
+              `Command actions ${scope} at ${width}: Copy, cURL, and Env share one row and one width`,
+              boxes.length === 3 && boxes.every((b) => Math.abs(b.top - boxes[0].top) <= 0.5 && Math.abs(b.width - boxes[0].width) <= 0.5),
+              JSON.stringify(boxes),
+            );
+          }
+        }
+      }
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      for (const dark of [false, true]) {
+        await gotoPage(page, "/cookbook/autoregressive/GLM/GLM-5.3", dark, '[data-callout-type="warning"]');
+        const icon = await page.evaluate(() => {
+          const host = document.querySelector('[data-callout-type="warning"] [data-component-part="callout-icon"]');
+          const mark = host && getComputedStyle(host, "::before");
+          const svg = host && host.querySelector("svg");
+          return host && {
+            mask: String(mark.maskImage || mark.webkitMaskImage).includes("data:image/svg"),
+            tinted: mark.backgroundColor === getComputedStyle(host).color,
+            original: svg ? getComputedStyle(svg).display : "none",
+          };
+        });
+        record(
+          `Warning callout ${dark ? "dark" : "light"}: shared triangle replaces the default icon`,
+          Boolean(icon && icon.mask && icon.tinted && icon.original === "none"),
+          JSON.stringify(icon),
+        );
+      }
+
+      for (const width of [1440, 1024, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        await gotoPage(page, "/cookbook/autoregressive/GLM/GLM-5.3", false, ".sg-agentx-tabs");
+        const tabs = await page.evaluate(() => {
+          const bar = document.querySelector(".sg-agentx-tabs");
+          const box = bar.getBoundingClientRect();
+          const items = [...bar.querySelectorAll('[role="tab"]')].map((el) => el.getBoundingClientRect());
+          const grid = document.querySelector(".sg-agentx-deploy-grid");
+          return {
+            scrolls: bar.scrollWidth > bar.clientWidth + 1,
+            left: items[0].left - box.left,
+            right: box.right - items[items.length - 1].right,
+            gridOverflow: grid ? grid.scrollWidth - grid.clientWidth : 0,
+          };
+        });
+        record(
+          `AgentX tabs at ${width}: equal side insets, or a scrolling row when the tabs overflow`,
+          (tabs.scrolls || Math.abs(tabs.left - tabs.right) <= 1.5) && tabs.gridOverflow <= 1,
+          JSON.stringify(tabs),
+        );
+      }
+      await ctx.close();
+    }
+
+    // =========================================================================
     // 6. MODEL DIRECTORY + POPULAR MODELS + DARK-MODE LOGOS + LEGACY MDX TABLES
     // =========================================================================
     {
@@ -864,19 +879,114 @@ const run = async () => {
         JSON.stringify(mobSel),
       );
 
-      // Autoregressive Intro Dark Mode: Cookbook <Card> logo backing
+      // Section overviews: every provider mark loads, matches its theme, and has no backing slab
       await page.setViewportSize({ width: 1440, height: 900 });
-      await gotoPage(page, "/cookbook/autoregressive/intro", true, '.card > img[src*="cards/logos/"]');
-      const logoBg = await page.evaluate(() => {
-        const logoImg = document.querySelector('.card > img[src*="cards/logos/"]');
-        return logoImg ? getComputedStyle(logoImg).backgroundColor : null;
-      });
+      for (const section of ["autoregressive", "diffusion"]) {
+        for (const isDark of [false, true]) {
+          await gotoPage(page, `/cookbook/${section}/intro`, isDark, ".sgc-provider .sgc-mark");
+          const otherTheme = isDark ? "-light." : "-dark.";
+          await page.waitForFunction(
+            (part) => !document.querySelector(`.sgc-provider .sgc-mark img[src*="${part}"]`), otherTheme, { timeout: 5000 },
+          ).catch(() => {});
+          const marks = await page.evaluate(async (part) => {
+            const shown = [...document.querySelectorAll(".sgc-provider .sgc-mark img")];
+            shown.forEach((img) => { img.loading = "eager"; });
+            await Promise.all(shown.map((img) => img.decode().catch(() => {})));
+            const isBare = (el) => ["rgba(0, 0, 0, 0)", "transparent"].includes(getComputedStyle(el).backgroundColor);
+            return {
+              tiles: document.querySelectorAll(".sgc-provider").length,
+              withMark: shown.length + document.querySelectorAll(".sgc-provider .sgc-mark-initial").length,
+              broken: shown.filter((img) => !img.naturalWidth).map((img) => img.src),
+              wrongTheme: shown.filter((img) => img.src.includes(part)).map((img) => img.src),
+              backed: shown.filter((img) => !isBare(img) || !isBare(img.parentElement)).map((img) => img.src),
+              oversized: shown
+                .filter((img) => img.getBoundingClientRect().height > 32.5 || img.getBoundingClientRect().width > 80.5)
+                .map((img) => img.src),
+            };
+          }, otherTheme);
+          record(
+            `${section} overview ${isDark ? "Dark" : "Light"}: one themed, transparent mark per provider`,
+            marks.tiles > 0 && marks.withMark === marks.tiles
+              && !marks.broken.length && !marks.wrongTheme.length && !marks.backed.length && !marks.oversized.length,
+            JSON.stringify(marks),
+          );
+          if (section === "autoregressive" && isDark) {
+            await saveShot(page.locator("#content-area").first(), "intro-dark-logos.png");
+          }
+        }
+      }
+
+      // Provider view: opens in place, and Back returns to the shelf
+      await gotoPage(page, "/cookbook/autoregressive/intro", false, ".sgc-provider");
+      await page.locator(".sgc-provider", { hasText: "Google" }).click();
+      const providerView = await page.evaluate(() => ({
+        search: location.search,
+        heading: document.activeElement?.textContent,
+        vendors: [...new Set([...document.querySelectorAll(".sgc-model-card-vendor")].map((el) => el.textContent.trim()))],
+        headImages: document.querySelectorAll(".sgc-provider-head img").length,
+      }));
+      await page.goBack();
+      await page.waitForSelector(".sgc-provider-shelf", { timeout: 10000 }).catch(() => {});
+      const shelfBack = await page.locator(".sgc-provider-shelf").count();
       record(
-        "Autoregressive Intro Dark: Cookbook card logos have crisp #ffffff tile backing",
-        logoBg === "rgb(255, 255, 255)",
-        `bg=${logoBg}`,
+        "Provider view: filters by vendor, focuses its heading, and Back restores the shelf",
+        providerView.search === "?provider=Google" && providerView.heading === "Google"
+          && providerView.vendors.join() === "Google" && providerView.headImages === 0 && shelfBack === 1,
+        JSON.stringify({ ...providerView, shelfBack }),
       );
-      await saveShot(page.locator("#content-area").first(), "intro-dark-logos.png");
+
+      await page.locator(".sgc-provider", { hasText: "Google" }).click();
+      await page.locator(".sgc-dir-back").press("Enter");
+      await page.waitForFunction(() => document.activeElement?.classList.contains("sgc-provider"), null, { timeout: 5000 }).catch(() => {});
+      const backFocus = await page.evaluate(() => ({ search: location.search, focused: document.activeElement?.textContent }));
+      record(
+        "Provider view: the All providers button clears the filter and focuses the provider tile",
+        backFocus.search === "" && String(backFocus.focused).startsWith("Google"),
+        JSON.stringify(backFocus),
+      );
+
+      // Provider order: every option lists the same providers, and Name is alphabetical
+      const shelfNames = () => page.$$eval(".sgc-provider-name", (els) => els.map((el) => el.textContent.trim()));
+      const orders = [];
+      for (const option of ["Recently Updated", "Name", "Most Recipes"]) {
+        await page.locator(".sgc-dir-sort button").first().click();
+        await page.locator(".sgc-dir-sort-option", { hasText: new RegExp(`^${option}$`) }).click();
+        orders.push(await shelfNames());
+      }
+      const byName = [...orders[1]].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+      record(
+        "Provider order: three orders over one provider set, with Name alphabetical",
+        orders[1].length > 1 && orders[1].join() === byName.join()
+          && orders.every((names) => [...names].sort().join() === [...orders[1]].sort().join())
+          && orders[0].join() !== orders[1].join() && orders[2].join() !== orders[1].join(),
+        JSON.stringify(orders.map((names) => names.slice(0, 4))),
+      );
+
+      // Long lists: every step shows more cards until all are visible, then Show fewer restores the first step
+      const cardCount = () => page.locator(".sgc-model-card").count();
+      const firstCount = await cardCount();
+      const steps = [firstCount];
+      for (let guard = 0; guard < 20; guard += 1) {
+        const more = page.locator(".sgc-dir-expand button", { hasText: / more|remaining / }).first();
+        if (!(await more.count())) break;
+        await more.click();
+        steps.push(await cardCount());
+      }
+      await page.locator(".sgc-dir-expand button", { hasText: "Show fewer" }).first().click();
+      const collapsed = await cardCount();
+      record(
+        "Model Directory: Show more steps through the list and Show fewer returns to the first step",
+        steps.length > 2 && steps.every((count, i) => i === 0 || count > steps[i - 1]) && collapsed === firstCount,
+        JSON.stringify({ steps, collapsed }),
+      );
+
+      // Tag rows: one line per card, and the last chip ends inside the row
+      const tagRows = await page.evaluate(() => [...document.querySelectorAll(".sgc-model-card-tags")].filter((row) => {
+        const kids = [...row.children].map((el) => el.getBoundingClientRect());
+        return kids.length && (kids[kids.length - 1].right > row.getBoundingClientRect().right + 0.6
+          || kids.some((box) => Math.abs(box.top - kids[0].top) > 1));
+      }).length);
+      record("Model Directory: tag rows stay on one line inside the card", tagRows === 0, `overflowing=${tagRows}`);
 
       // Cookbook Overview (/cookbook/intro): PopularModels SVG chevrons + 320px & 24px font-scale zero overflow
       await gotoPage(page, "/cookbook/intro", true, 'button[aria-label="Previous model"]');
@@ -1006,55 +1116,53 @@ const run = async () => {
         JSON.stringify(zoomModal),
       );
 
-      // Diffusion HunyuanVideo-1.5 mobile choice zero text bleed + MiniMax-H3-Image Seed alignment + Dark strong contrast
+      // Diffusion HunyuanVideo-1.5 mobile choice zero text bleed + MiniMax-H3-Image Seed numeric input + Dark contrast
       await page.setViewportSize({ width: 390, height: 844 });
-      await gotoPage(page, "/cookbook/diffusion/Tencent/HunyuanVideo-1.5", false, ".sgd-command-builder");
-      const srvTab = page.locator(".sgd-builder-scope-tabs button", { hasText: "Server" }).first();
-      if ((await srvTab.count()) > 0) await srvTab.click();
-      await page.waitForTimeout(150);
+      await gotoPage(page, "/cookbook/diffusion/Tencent/HunyuanVideo-1.5", false, ".sgd-ar-builder");
       const choiceBleed = await page.evaluate(() => {
         let maxOverflow = 0;
-        for (const btn of document.querySelectorAll(".sgd-builder-choice")) {
+        for (const btn of document.querySelectorAll(".sgd-ar-builder .sg-command-visualizer-choice")) {
           const ov = btn.scrollWidth - btn.clientWidth;
           if (ov > maxOverflow) maxOverflow = ov;
         }
         return { maxOverflow };
       });
       record(
-        "Diffusion HunyuanVideo-1.5 Mobile 390: subtitle-less choices wrap with zero border bleed",
+        "Diffusion HunyuanVideo-1.5 Mobile 390: choices wrap with zero border bleed",
         choiceBleed.maxOverflow <= 1,
         JSON.stringify(choiceBleed),
       );
 
       await page.setViewportSize({ width: 1440, height: 900 });
-      await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3-Image", true, ".sgd-command-builder");
-      const hwStrongColor = await page.evaluate(() => {
-        const el = document.querySelector('.sgd-builder-hardware[data-selected="true"] strong');
+      await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3-Image", true, ".sgd-ar-builder");
+      const hwSelectedColor = await page.evaluate(() => {
+        const el = document.querySelector('.sgd-ar-builder [aria-label="Hardware Platform"] [aria-checked="true"]');
         return el ? getComputedStyle(el).color : null;
       });
       record(
-        "Diffusion Dark: selected hardware <strong> uses crisp #ffffff (>= 4.5:1 contrast)",
-        hwStrongColor === "rgb(255, 255, 255)",
-        `color=${hwStrongColor}`,
+        "Diffusion Dark: selected hardware pill uses crisp #ffffff (>= 4.5:1 contrast)",
+        hwSelectedColor === "rgb(255, 255, 255)",
+        `color=${hwSelectedColor}`,
       );
-      const reqTab = page.locator(".sgd-builder-scope-tabs button", { hasText: "Request" }).first();
-      if ((await reqTab.count()) > 0) await reqTab.click();
-      await page.waitForTimeout(150);
+      await page.locator('.sgd-ar-builder .sg-cmd-head-actions button', { hasText: "cURL" }).click();
+      await page.waitForSelector(".sgd-ar-builder .sg-dep-wide-num-input");
       const seedAlign = await page.evaluate(() => {
-        const field = document.querySelector('.sgd-builder-stepper-field--inline[data-has-unit="false"]');
-        const sec = field && field.closest(".sgd-builder-row-section");
-        const heading = sec && sec.querySelector(".sgd-builder-section-heading");
-        if (!field || !heading) return null;
+        const inp = document.querySelector(".sgd-ar-builder .sg-dep-wide-num-input");
+        const row = inp && inp.closest(".sg-dep-row");
+        const label = row && row.querySelector(".sg-dep-row-label");
+        if (!inp || !label) return null;
         return {
-          headingPadTop: parseFloat(getComputedStyle(heading).paddingTop),
-          deltaY: Math.abs((heading.getBoundingClientRect().top + heading.getBoundingClientRect().height / 2) - (field.getBoundingClientRect().top + field.getBoundingClientRect().height / 2)),
+          width: Math.round(inp.getBoundingClientRect().width),
+          deltaY: +Math.abs((label.getBoundingClientRect().top + label.getBoundingClientRect().height / 2) - (inp.getBoundingClientRect().top + inp.getBoundingClientRect().height / 2)).toFixed(2),
         };
       });
       record(
-        "Diffusion MiniMax-H3-Image: unitless Seed heading aligns cleanly with inline stepper",
-        Boolean(seedAlign && seedAlign.headingPadTop <= 6.5 && seedAlign.deltaY <= 3.0),
+        "Diffusion MiniMax-H3-Image: Seed uses wide numeric input aligned with row label inside cURL modal",
+        Boolean(seedAlign && seedAlign.width >= 116 && seedAlign.deltaY <= 3.0),
         JSON.stringify(seedAlign),
       );
+      await page.locator(".sgd-ar-builder .sg-modal-close-btn").click();
+      await page.waitForTimeout(180);
 
       // Directory mobile select upward flip clears sticky #navbar at 390x600
       await page.setViewportSize({ width: 390, height: 600 });
@@ -1172,14 +1280,18 @@ const run = async () => {
         const tabs = h && h.querySelector('[role="tablist"]');
         const btn = h && h.querySelector(".sg-command-action-btn");
         const hs = [badge, tabs, btn].filter(Boolean).map((el) => el.getBoundingClientRect().height);
+        const mids = [badge, tabs, btn].filter(Boolean).map((el) => {
+          const q = el.getBoundingClientRect();
+          return q.top + q.height / 2;
+        });
         return {
           heights: hs.map((v) => +v.toFixed(1)),
-          spread: hs.length === 3 ? +(Math.max(...hs) - Math.min(...hs)).toFixed(2) : 99,
+          midSpread: hs.length === 3 ? +(Math.max(...mids) - Math.min(...mids)).toFixed(2) : 99,
         };
       });
       record(
-        "Deployment cmd-head (Round-3): Verified badge, tabs, and action buttons share uniform 22px height",
-        depR3.spread <= 0.5,
+        "Deployment cmd-head (Round-3): 22px Verified badge and 26px tabs and action buttons share one midline",
+        depR3.heights.join() === "22,26,26" && depR3.midSpread <= 0.5,
         JSON.stringify(depR3),
       );
 
@@ -1220,31 +1332,28 @@ const run = async () => {
         JSON.stringify(glmStackedRail),
       );
 
-      // Diffusion MiniMax-H3: Status dot/text parity, Expand/Collapse zero width jump, overlay fade right=0
-      await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3", false, ".sgd-command-builder");
+      // Diffusion MiniMax-H3: AR-unified Copy stability, aligned Resources label, and clean Server Options disclosure
+      await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3", false, ".sgd-ar-builder");
       const diffR3 = await page.evaluate(() => {
-        const st = document.querySelector(".sgd-builder-status");
-        const dot = st && st.querySelector("span:first-child");
-        const txt = st && st.querySelector("span:last-child");
-        const dr = dot && dot.getBoundingClientRect();
-        const tr = txt && txt.getBoundingClientRect();
-        const req = document.querySelector('.sgd-builder-output[data-output="request"] .sgd-builder-code');
-        const afterRight = req ? getComputedStyle(req, "::after").right : null;
+        const resRow = document.querySelector(".sgd-ar-builder .sg-dep-resources-body")?.closest(".sg-dep-row");
+        const resLbl = resRow && resRow.querySelector(".sg-dep-row-label");
+        const stepper = resRow && resRow.querySelector(".sg-dep-stepper");
+        const lr = resLbl && resLbl.getBoundingClientRect();
+        const sr = stepper && stepper.getBoundingClientRect();
         return {
-          statusDelta: dr && tr ? +Math.abs(((dr.top + dr.bottom) / 2) - ((tr.top + tr.bottom) / 2)).toFixed(2) : 99,
-          hasVbar: req ? req.dataset.hasVbar : null,
-          afterRight,
+          resDelta: lr && sr ? +Math.abs(((lr.top + lr.bottom) / 2) - ((sr.top + sr.bottom) / 2)).toFixed(2) : 99,
+          discH: Math.round(document.querySelector(".sgd-ar-builder .sg-dep-disclosure-btn")?.getBoundingClientRect().height || 0),
         };
       });
-      const diffExpBtn = page.locator(".sgd-builder-output footer button.sgd-builder-text-action").first();
-      const expW0 = (await diffExpBtn.boundingBox()).width;
-      await diffExpBtn.click();
+      const copyBtn = page.locator(".sgd-ar-builder .sg-cmd-head-actions button").first();
+      const copyW0 = (await copyBtn.boundingBox()).width;
+      await copyBtn.click();
       await page.waitForTimeout(80);
-      const expW1 = (await diffExpBtn.boundingBox()).width;
+      const copyW1 = (await copyBtn.boundingBox()).width;
       record(
-        "Diffusion Builder (Round-3): Status dot/text aligned, Expand/Collapse zero jump, overlay right=0",
-        diffR3.statusDelta <= 0.75 && Math.abs(expW1 - expW0) <= 0.5 && (diffR3.hasVbar === "true" || diffR3.afterRight === "0px"),
-        JSON.stringify({ ...diffR3, expandDW: +(expW1 - expW0).toFixed(2) }),
+        "Diffusion Builder (Round-3): Resources label aligned, 26px disclosure, Copy zero width jump",
+        diffR3.resDelta <= 1.5 && diffR3.discH === 26 && Math.abs(copyW1 - copyW0) <= 0.5,
+        JSON.stringify({ ...diffR3, copyDW: +(copyW1 - copyW0).toFixed(2) }),
       );
 
       // SpecBundle: universal .sg-checkbox-row and clipboard-failure warning state
@@ -1386,12 +1495,13 @@ const run = async () => {
         const katexErrs = document.querySelectorAll(".katex-error").length;
         const sb = document.querySelector(".code-block .base-ui-disable-scrollbar");
         const wkDisp = sb ? getComputedStyle(sb, "::-webkit-scrollbar").display : null;
+        const sbWidth = sb ? getComputedStyle(sb).scrollbarWidth : null;
         const emFlags = [...document.querySelectorAll(".prose table td code")].filter((c) => /—[a-z]/.test(c.textContent || "")).length;
-        return { katexErrs, wkDisp, emFlags };
+        return { katexErrs, wkDisp, sbWidth, emFlags };
       });
       record(
-        "Advanced Features (Round-4): zero KaTeX errors, Base-UI scrollbar display:block, zero Smartypants --flag corruption",
-        specDecR4.katexErrs === 0 && specDecR4.wkDisp === "block" && specDecR4.emFlags === 0,
+        "Advanced Features (Round-4): zero KaTeX errors, single Base-UI code scrollbar (native hidden), zero Smartypants --flag corruption",
+        specDecR4.katexErrs === 0 && specDecR4.wkDisp === "none" && specDecR4.sbWidth === "none" && specDecR4.emFlags === 0,
         JSON.stringify(specDecR4),
       );
 
@@ -1553,7 +1663,7 @@ const run = async () => {
         JSON.stringify(attnZoomR5),
       );
 
-      await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3", false, ".sgd-command-builder");
+      await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3", false, ".sgd-ar-builder");
       await page.evaluate(() => {
         document.documentElement.style.zoom = "1.5";
       });
@@ -1563,17 +1673,15 @@ const run = async () => {
         const ca = document.querySelector("#content-area");
         const tocHidden = !side || getComputedStyle(side).display === "none";
         const caW = ca ? Math.round(ca.getBoundingClientRect().width) : 0;
-        const heading = document.querySelector(".sgd-builder-section-heading");
+        const heading = document.querySelector(".sgd-ar-builder .sg-dep-row-label");
         const overflow = heading ? heading.scrollWidth - heading.clientWidth : 99;
         const navTablists = document.querySelectorAll('nav[role="tablist"]').length;
-        const activeOutTab = document.querySelector('.sgd-builder-output-tabs button[data-selected="true"]');
-        const tabRadius = activeOutTab ? getComputedStyle(activeOutTab).borderBottomLeftRadius : null;
         document.documentElement.style.zoom = "";
-        return { tocHidden, caW, overflow, navTablists, tabRadius };
+        return { tocHidden, caW, overflow, navTablists };
       });
       record(
-        "Diffusion Builder zoom 1.5 (Round-5): right TOC hides, wide main content, flat tab underline, zero heading clip and zero <nav role=tablist>",
-        diffZoomR5.tocHidden && diffZoomR5.caW >= 600 && diffZoomR5.overflow <= 1 && diffZoomR5.navTablists === 0 && diffZoomR5.tabRadius === "0px",
+        "Diffusion Builder zoom 1.5 (Round-5): right TOC hides, wide main content, zero label clip and zero <nav role=tablist>",
+        diffZoomR5.tocHidden && diffZoomR5.caW >= 600 && diffZoomR5.overflow <= 1 && diffZoomR5.navTablists === 0,
         JSON.stringify(diffZoomR5),
       );
 
@@ -1688,6 +1796,178 @@ const run = async () => {
 
       await ctx.close();
     }
+    // =========================================================================
+    // TOUCH LAYOUT: compact model carousel, builder controls, dialogs, assistant
+    // =========================================================================
+    {
+      const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true });
+      const page = await ctx.newPage();
+      // Pixels around the center of a control that resolve to the control.
+      await page.addInitScript(() => {
+        window.__hit = (el) => {
+          const q = el.getBoundingClientRect();
+          const cx = q.left + q.width / 2;
+          const cy = q.top + q.height / 2;
+          const own = (x, y) => {
+            const at = document.elementFromPoint(x, y);
+            return Boolean(at) && (at === el || el.contains(at));
+          };
+          const reach = (dx, dy) => {
+            let n = 0;
+            while (n < 40 && own(cx + dx * (n + 1), cy + dy * (n + 1))) n += 1;
+            return n;
+          };
+          return { w: reach(-1, 0) + reach(1, 0) + 1, h: reach(0, -1) + reach(0, 1) + 1 };
+        };
+      });
+      for (const route of ["/", "/cookbook/intro"]) {
+        const isHero = route === "/";
+        const cases = isHero
+          ? [[390, 844, 210], [320, 568, 210], [844, 390, 165], [780, 844, 165], [820, 1180, 165], [1024, 1366, 165]]
+          : [[390, 844, 175], [320, 568, 175], [844, 390, 110], [780, 844, 110], [820, 1180, 110]];
+        for (const [width, height, maxHeight] of cases) {
+          await page.setViewportSize({ width, height });
+          await gotoPage(page, route, false, ".sg-popular-models");
+          const m = await page.evaluate(async () => {
+            const root = document.querySelector(".sg-popular-models");
+            root.scrollIntoView({ block: "center", behavior: "instant" });
+            const box = root.getBoundingClientRect();
+            const prev = root.querySelector('[aria-label="Previous model"]');
+            const next = root.querySelector('[aria-label="Next model"]');
+            const dots = [...root.querySelectorAll('[aria-label^="Show "]')];
+            const heights = new Set();
+            let wrapped = 0;
+            let rows = 0;
+            for (const dot of dots) {
+              dot.click();
+              await new Promise((done) => setTimeout(done, 30));
+              heights.add(Math.round(root.getBoundingClientRect().height));
+            }
+            for (const slide of root.querySelectorAll(".sg-pop-compact")) {
+              const tags = [...slide.querySelectorAll(".sg-pop-tag")];
+              rows = Math.max(rows, new Set(tags.map((t) => Math.round(t.getBoundingClientRect().top))).size);
+              for (const el of [...tags, slide.querySelector(".sg-pop-title")]) {
+                const lines = new Set();
+                const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                while (walker.nextNode()) {
+                  const range = document.createRange();
+                  range.selectNodeContents(walker.currentNode);
+                  for (const q of range.getClientRects()) lines.add(Math.round(q.top));
+                }
+                if (lines.size > 1) wrapped += 1;
+              }
+            }
+            const a = prev.getBoundingClientRect();
+            const z = next.getBoundingClientRect();
+            const first = dots[0].getBoundingClientRect();
+            const last = dots[dots.length - 1].getBoundingClientRect();
+            return {
+              height: +box.height.toFixed(1),
+              heights: heights.size,
+              rows,
+              wrapped,
+              insetDelta: +Math.abs((a.left - box.left) - (box.right - z.right)).toFixed(2),
+              dotGapDelta: +Math.abs((first.left - a.right) - (z.left - last.right)).toFixed(2),
+              prevHit: window.__hit(prev),
+              nextHit: window.__hit(next),
+              dotHit: window.__hit(dots[4]),
+              overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            };
+          });
+          const minArrowW = width < 360 ? 36 : 40;
+          record(
+            `Model carousel ${route} ${width}x${height}: compact, equal slides, symmetric controls, touch targets`,
+            m.height <= maxHeight && m.heights === 1 && m.rows <= 2 && m.wrapped === 0 && (width >= 1024 || m.insetDelta <= 1) && m.dotGapDelta <= 1 &&
+              m.prevHit.h >= 43 && m.nextHit.h >= 43 && m.prevHit.w >= minArrowW && m.nextHit.w >= minArrowW && m.dotHit.h >= 43 && m.dotHit.w >= (width < 360 ? 19 : 23) && m.overflow <= 0,
+            JSON.stringify(m),
+          );
+        }
+      }
+
+      await page.setViewportSize({ width: 390, height: 844 });
+      await gotoPage(page, "/", false, ".card");
+      const cards = await page.evaluate(() => [...document.querySelectorAll("#content-area .card")].map((card) => {
+        card.scrollIntoView({ block: "center", behavior: "instant" });
+        const q = card.getBoundingClientRect();
+        const hit = document.elementFromPoint(q.left + q.width / 2, q.top + q.height / 2);
+        const link = hit && hit.closest("a[href]");
+        return { href: link && link.getAttribute("href"), links: card.closest("a") ? 1 : card.querySelectorAll("a").length };
+      }));
+      record("Home cards: a tap on the card body opens its one link", cards.length >= 4 && cards.every((c) => c.href && c.links === 1), JSON.stringify(cards));
+
+      await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3", false, ".sg-dep-stepper");
+      const builder = await page.evaluate(() => {
+        const at = (el) => (el.scrollIntoView({ block: "center", behavior: "instant" }), window.__hit(el));
+        const field = document.querySelector(".sg-dep-stepper-field");
+        const stepper = field.querySelector(".sg-dep-stepper");
+        const minus = stepper.querySelector("button:first-of-type");
+        const input = stepper.querySelector("input");
+        const plus = stepper.querySelector("button:last-of-type");
+        const mid = (el) => {
+          const q = el.getBoundingClientRect();
+          return q.top + q.height / 2;
+        };
+        const face = (el) => getComputedStyle(el).fontFamily.split(",")[0];
+        return {
+          fieldBorder: getComputedStyle(field).borderTopWidth,
+          inputSize: parseFloat(getComputedStyle(input).fontSize),
+          midDelta: +Math.max(...[minus.querySelector("svg"), plus.querySelector("svg"), field.querySelector(".sg-dep-stepper-label")].map((el) => Math.abs(mid(el) - mid(input)))).toFixed(2),
+          minusHit: at(minus),
+          discHit: at(document.querySelector(".sg-dep-disclosure-btn")),
+          copyHit: at(document.querySelector(".sgd-ar-builder .sg-cmd-head-actions button")),
+          sameFace: face(document.querySelector(".sgd-ar-builder .sg-cmd-pre")) === face(document.querySelector(".code-block pre code")),
+        };
+      });
+      record(
+        "Diffusion builder on touch: frameless stepper field, 16px input, centered glyphs, 44px targets, shared code face",
+        builder.fieldBorder === "0px" && builder.inputSize >= 16 && builder.midDelta <= 1.5 &&
+          builder.minusHit.h >= 44 && builder.discHit.h >= 44 && builder.copyHit.h >= 43 && builder.sameFace,
+        JSON.stringify(builder),
+      );
+
+      // The hosted sheet is absent from the preview, so this stub repeats its box: 85vh of a taller
+      // viewport plus a 48px bleed inside a fixed wrapper.
+      await page.setViewportSize({ width: 390, height: 640 });
+      const sheet = await page.evaluate(() => {
+        const host = document.createElement("div");
+        Object.assign(host.style, {
+          position: "fixed",
+          inset: "0",
+          display: "flex",
+          alignItems: "flex-end",
+          zIndex: "40",
+        });
+        const el = document.createElement("div");
+        el.id = "chat-assistant-sheet";
+        el.setAttribute("aria-hidden", "true");
+        el.style.setProperty("--bleed", "3rem");
+        Object.assign(el.style, {
+          boxSizing: "border-box",
+          width: "100%",
+          height: "calc(717px + var(--bleed))",
+          marginBottom: "calc(-1 * var(--bleed))",
+        });
+        host.appendChild(el);
+        document.body.appendChild(host);
+        const top = el.getBoundingClientRect().top;
+        document.documentElement.style.setProperty("--sg-vv-bottom", "300px");
+        const typing = el.getBoundingClientRect();
+        document.documentElement.style.removeProperty("--sg-vv-bottom");
+        host.remove();
+        return { top, typingTop: typing.top, typingBottom: typing.bottom - 48 };
+      });
+      record(
+        "Assistant sheet: header stays in the visible area with and without the keyboard inset",
+        sheet.top === 12 && sheet.typingTop === 12 && sheet.typingBottom === 340,
+        JSON.stringify(sheet),
+      );
+      await ctx.close();
+    }
+    // Printing: a crash closes the page, so this check stays last
+    const printPage = await browser.newPage();
+    await gotoPage(printPage, "/docs/advanced_features/hicache_design", false, "#pagination");
+    const printed = await printPage.pdf().then((pdf) => pdf.length, (err) => String(err).slice(0, 120));
+    record("Guide page prints", typeof printed === "number", `result=${printed}`);
   } finally {
     await browser.close();
   }

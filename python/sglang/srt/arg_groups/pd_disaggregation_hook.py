@@ -5,6 +5,7 @@ import os
 from typing import TYPE_CHECKING, Any
 
 from sglang.srt.arg_groups.arg_utils import record_fields
+from sglang.srt.arg_groups.fields.disagg import DEFERRED_DECODE_ALLOCATION_POLICIES
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
@@ -51,8 +52,11 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "cross-check the prompt length, so the decode KV would be wrong."
         )
 
-    if cfg.disaggregation_decode_allocation_policy == "prefill_complete":
-        _validate_prefill_complete(server_args)
+    if (
+        cfg.disaggregation_decode_allocation_policy
+        in DEFERRED_DECODE_ALLOCATION_POLICIES
+    ):
+        _validate_deferred_decode_allocation(server_args)
         if (
             cfg.disaggregation_mode == "prefill"
             and cfg.optimistic_prefill_attempts == 0
@@ -119,6 +123,8 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "--disaggregation-mode decode and "
             "--disaggregation-decode-enable-radix-cache"
         )
+
+    _validate_decode_admission_cap(server_args)
 
     if cfg.disaggregation_mode == "decode":
         if cfg.disaggregation_decode_enable_radix_cache:
@@ -230,8 +236,50 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 )
 
 
-def _validate_prefill_complete(server_args: ServerArgs) -> None:
+def _validate_decode_admission_cap(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
+    cap = cfg.disaggregation_decode_admission_cap
+    max_wait_ms = cfg.disaggregation_decode_admission_max_wait_ms
+    if cap < 0:
+        raise ValueError(
+            f"--disaggregation-decode-admission-cap must be >= 0, got {cap}"
+        )
+    if max_wait_ms is not None:
+        if cap == 0:
+            raise ValueError(
+                "--disaggregation-decode-admission-max-wait-ms requires "
+                "--disaggregation-decode-admission-cap > 0"
+            )
+        if max_wait_ms < 0:
+            raise ValueError(
+                "--disaggregation-decode-admission-max-wait-ms must be >= 0, "
+                f"got {max_wait_ms}"
+            )
+    if cap == 0:
+        return
+    if cfg.disaggregation_mode != "decode" and not (
+        cfg.disaggregation_mode == "prefill" and cfg.enable_pd_role_switch
+    ):
+        raise ValueError(
+            "--disaggregation-decode-admission-cap requires --disaggregation-mode "
+            "decode (or prefill with --enable-pd-role-switch)"
+        )
+    if cfg.pp_size > 1:
+        raise ValueError(
+            "--disaggregation-decode-admission-cap does not support pipeline "
+            f"parallelism (--pp-size {cfg.pp_size})"
+        )
+    if cfg.disaggregation_decode_host_receive_threshold < 1:
+        raise ValueError(
+            "--disaggregation-decode-admission-cap does not support decode host "
+            "receive (--disaggregation-decode-host-receive-threshold "
+            f"{cfg.disaggregation_decode_host_receive_threshold})"
+        )
+
+
+def _validate_deferred_decode_allocation(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    policy = cfg.disaggregation_decode_allocation_policy
     unsupported = []
     if cfg.disaggregation_mode not in ("prefill", "decode"):
         unsupported.append("aggregated serving")
@@ -253,10 +301,8 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("HiSparse")
     if cfg.disaggregation_decode_host_receive_threshold < 1:
         unsupported.append("decode host KV buffering")
-    if cfg.disaggregation_mode == "decode" and (
-        cfg.disaggregation_decode_enable_radix_cache or cfg.enable_hierarchical_cache
-    ):
-        unsupported.append("decode radix cache or decode HiCache")
+    if cfg.disaggregation_mode == "decode" and cfg.enable_hierarchical_cache:
+        unsupported.append("decode HiCache")
     if (
         cfg.disaggregation_mode == "prefill"
         and cfg.enable_hierarchical_cache
@@ -272,7 +318,7 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("the Rust bootstrap registry")
     if unsupported:
         raise ValueError(
-            "--disaggregation-decode-allocation-policy prefill_complete does not "
+            f"--disaggregation-decode-allocation-policy {policy} does not "
             "yet support " + ", ".join(unsupported)
         )
 
