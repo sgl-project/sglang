@@ -485,10 +485,47 @@ def test_minimax_h3_pipeline_and_custom_loaders_skip_load_guards():
     )
     assert isinstance(stub, SkippedVAEStub) and mem == 0.0
 
-    # ComposedPipelineBase._validate_skip_load_modules fails closed when load_modules bypasses ComponentLoader.
+    # ComposedPipelineBase fails closed before load_modules for custom overrides
+    # without skip-load support (e.g. Hunyuan3D), and also validates loaded modules.
     class _DummyPipeline(ComposedPipelineBase):
         def create_pipeline_stages(self, server_args):
             del server_args
+
+    class _CustomLoadPipeline(_DummyPipeline):
+        def load_modules(self, server_args, loaded_modules=None):
+            raise AssertionError("custom load_modules must not open checkpoints")
+
+    custom_pipe = object.__new__(_CustomLoadPipeline)
+    custom_pipe.server_args = types.SimpleNamespace(
+        skip_dit_load=False, vae_load_mode=VAELoadMode.FULL.value
+    )
+    custom_pipe._validate_skip_load_before_load()
+    for bad_srv, match in (
+        (
+            types.SimpleNamespace(
+                skip_dit_load=True, vae_load_mode=VAELoadMode.FULL.value
+            ),
+            "--skip-dit-load is not supported by _CustomLoadPipeline",
+        ),
+        (
+            types.SimpleNamespace(
+                skip_dit_load=False, vae_load_mode=VAELoadMode.NONE.value
+            ),
+            "--vae-load-mode none is not supported by _CustomLoadPipeline",
+        ),
+    ):
+        custom_pipe.server_args = bad_srv
+        with pytest.raises(ComponentCheckpointUnsupportedError, match=match):
+            custom_pipe._validate_skip_load_before_load()
+
+    class _OptInCustomLoadPipeline(_CustomLoadPipeline):
+        supports_skip_load = True
+
+    opt_in_pipe = object.__new__(_OptInCustomLoadPipeline)
+    opt_in_pipe.server_args = types.SimpleNamespace(
+        skip_dit_load=True, vae_load_mode=VAELoadMode.NONE.value
+    )
+    opt_in_pipe._validate_skip_load_before_load()
 
     pipe = object.__new__(_DummyPipeline)
     pipe._extra_config_module_map = {}

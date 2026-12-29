@@ -29,6 +29,7 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 class Kandinsky6SRPipeline(ComposedPipelineBase):
     pipeline_name = "Kandinsky6SRPipeline"
     is_video_pipeline = True
+    supports_skip_load = True
     pipeline_config_cls = Kandinsky6SRPipelineConfig
     sampling_params_cls = Kandinsky6SRSamplingParams
 
