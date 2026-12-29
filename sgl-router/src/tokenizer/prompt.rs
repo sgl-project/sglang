@@ -105,10 +105,10 @@ fn tokenize_text(
 /// Extracts raw prompt text from a parsed non-chat request body.
 ///
 /// Supported shapes (in priority order):
-///   1. `"prompt": "..."` — `/v1/completions`-style.
-///   2. `"prompt": ["...", "..."]` — `/v1/completions` array form;
+///   1. `"prompt": "..."` -- `/v1/completions`-style.
+///   2. `"prompt": ["...", "..."]` -- `/v1/completions` array form;
 ///      concatenated with `"\n"`.
-///   3. `"text": "..."` — SGLang `/generate` native form.
+///   3. `"text": "..."` -- SGLang `/generate` native form.
 pub(crate) fn extract_prompt_text_from_value(v: &serde_json::Value) -> Option<String> {
     if let Some(s) = v.get("prompt").and_then(|p| p.as_str()) {
         return Some(s.to_string());

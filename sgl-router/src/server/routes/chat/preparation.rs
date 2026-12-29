@@ -1632,9 +1632,10 @@ fn request_has_role_rewrites(value: &Value) -> bool {
         .iter()
         .skip(1)
         .any(|m| role_eq_ascii_ignore_case(m, "system"))
-        || messages
-            .windows(2)
-            .any(|pair| pair[0]["role"] == "user" && pair[1]["role"] == "user")
+        || messages.windows(2).any(|pair| {
+            role_eq_ascii_ignore_case(&pair[0], "user")
+                && role_eq_ascii_ignore_case(&pair[1], "user")
+        })
 }
 
 /// Detect non-string or missing content, which guarded generic Jinja templates
@@ -2660,6 +2661,7 @@ mod tests {
             json!({"messages": [{"role": "user", "content": "hi"}], "continue_final_message": 1}),
             json!({"messages": [{"role": "user", "content": "hi"}, {"role": "Assistant", "content": "ok"}]}),
             json!({"messages": [{"role": "user", "content": "hi"}, {"role": "System", "content": "late"}]}),
+            json!({"messages": [{"role": "User", "content": "a"}, {"role": "user", "content": "b"}]}),
             json!({"messages": [{"role": "Tool", "content": "res"}]}),
         ] {
             assert!(!can_forward_chat_tokens(&blocked), "{blocked}");

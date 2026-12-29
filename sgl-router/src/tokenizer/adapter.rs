@@ -599,12 +599,12 @@ impl ModelFiles {
         path.is_file().then_some(path)
     }
 
-    /// Materialize the template assets before the shared, offline selector reads
-    /// the same snapshot as the tokenizer. Local tokenizers already have them.
     pub(super) fn tokenizer_source(&self) -> &str {
         &self.source
     }
 
+    /// Materialize the template assets before the shared, offline selector reads
+    /// the same snapshot as the tokenizer. Local tokenizers already have them.
     pub(super) fn processor_source(&self) -> Result<Option<String>> {
         resolve_processor_source_with(
             self.local_dir.as_deref(),

@@ -82,8 +82,8 @@ jobs:
     with:
       runs_on: ubuntu-22.04
 
-  # The HF_TOKEN download in a job of its own, so the jobs below that run PR code hold
-  # no secret.
+  # Keep tokenizer downloads in a separate job; HF_TOKEN is omitted on pull_request_target
+  # so approved PR scripts run without secrets.
   sgl-router-tokenizers:
     name: fetch tokenizers
     needs: sgl-router-gate

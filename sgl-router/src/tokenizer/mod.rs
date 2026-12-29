@@ -62,8 +62,8 @@ impl ChatFormatterEntry {
 
     /// Log a per-request render/tokenize failure where routing tokens are omitted.
     /// "Enabled but failing every request" must be distinguishable from "healthy"
-    /// at the default (info) log level — otherwise cache-aware overlap silently
-    /// degrades to 0 with no signal — so the first failure for a model logs at
+    /// at the default (info) log level -- otherwise cache-aware overlap silently
+    /// degrades to 0 with no signal -- so the first failure for a model logs at
     /// warn; subsequent ones at debug to avoid a per-request log flood.
     fn log_fallback(&self, model_id: &str, cause: &str) {
         if !self.fallback_warned.swap(true, Ordering::Relaxed) {
