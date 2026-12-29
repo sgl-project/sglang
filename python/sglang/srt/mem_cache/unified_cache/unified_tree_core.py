@@ -22,7 +22,15 @@ import sys
 from array import array
 from collections import defaultdict
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterator,
+    NamedTuple,
+    Optional,
+    Sequence,
+)
 
 import msgspec
 import torch
@@ -232,6 +240,7 @@ class JointLRU:
 
     def __init__(self):
         self.swa_access_time: dict[NodeId, float] = {}
+        self.window_times_ordered = True
 
     def stamp_swa(self, node: UnifiedTreeNode) -> None:
         self.swa_access_time[node.id] = get_and_increase_time_counter()
@@ -240,9 +249,13 @@ class JointLRU:
         """Stamp one window refresh in walk order: its first (deepest) node is
         the newest, matching the refreshed SWA LRU order."""
         time = get_and_increase_time_counter()
+        previous_tick = time - 1.0
 
         def stamp(node: UnifiedTreeNode) -> None:
             nonlocal time
+            # An unusually deep refresh can cross the previous clock tick.
+            if time < previous_tick:
+                self.window_times_ordered = False
             self.swa_access_time[node.id] = time
             time -= 0.00001
 
@@ -257,13 +270,14 @@ class JointLRU:
 
 
 class _JointEvictionWalk:
-    """One joint eviction walk: a heap of (time, component, rank, node) entries
-    over eligible Full leaves and SWA entries, oldest first."""
+    """Merge the Full leaf heap with the unlocked window LRU, oldest first."""
 
-    __slots__ = ("heap", "last_full_parent")
+    __slots__ = ("heap", "windows", "window", "last_full_parent")
 
-    def __init__(self, heap: list):
+    def __init__(self, heap: list, windows: Iterator[UnifiedTreeNode]):
         self.heap = heap
+        self.windows = windows
+        self.window = next(windows, None)
         # A selected Full leaf's parent, re-admitted once it becomes a leaf.
         self.last_full_parent: Optional[UnifiedTreeNode] = None
 
@@ -275,6 +289,7 @@ class UnifiedLRUList:
         tree_components: tuple[ComponentType, ...],
         use_host_ptr: bool = False,
         is_referenced: Optional[Callable[[UnifiedTreeNode], bool]] = None,
+        joint_window: bool = False,
     ):
         self.component_type = component_type
         # Pointer slot: host LRU uses offset slots so device/host pointers
@@ -292,12 +307,14 @@ class UnifiedLRUList:
         self.cursor: Optional[UnifiedTreeNode] = None
         if is_referenced is not None:
             self.mid = UnifiedTreeNode(tree_components)
-            self.cursor = UnifiedTreeNode(tree_components)
-            for ct in tree_components:
-                for node in (self.mid, self.cursor):
-                    node.component_data[ct].lock_ref = 1
-                    node.component_data[ct].host_lock_ref = 1
             self._add_node_after(self.head, self.mid)
+        if is_referenced is not None or joint_window:
+            self.cursor = UnifiedTreeNode(tree_components)
+            for node in (self.mid, self.cursor):
+                if node is not None:
+                    for ct in tree_components:
+                        node.component_data[ct].lock_ref = 1
+                        node.component_data[ct].host_lock_ref = 1
 
     def _add_node_after(self, prev_node: UnifiedTreeNode, new_node: UnifiedTreeNode):
         pt = self._pt
@@ -602,7 +619,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         self.lru_lists = {
             ct: UnifiedLRUList(
-                ct, self.component_types, is_referenced=self._session_lru_predicate(ct)
+                ct,
+                self.component_types,
+                is_referenced=self._session_lru_predicate(ct),
+                joint_window=ct == self.joint_window_type,
             )
             for ct in self.component_types
         }
@@ -1872,8 +1892,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 lru_op(lru, node)
 
     def start_joint_eviction(self) -> None:
-        """Begin a joint eviction walk over one heap of eligible token leaves
-        and window entries, ordered by their access times."""
+        """Order eligible token leaves and window entries by access time."""
         assert self._joint_walk is None, "joint eviction already in progress"
         assert self.joint_lru is not None, "joint eviction needs a joint_lru tree"
         window = self.joint_window_type
@@ -1883,27 +1902,19 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             2**63 - 1, collapse_leaves=False
         )
         heap = [
-            self._joint_eviction_entry(node, BASE_COMPONENT_TYPE, node.id)
+            (node.last_access_time, node.id, node)
             for node in self.evictable_device_leaves
         ]
-        # Equal window times (a split's fragments) keep the window LRU order.
-        lru = self.lru_lists[window]
-        node, rank = lru.get_lru_no_lock(), 0
-        while node is not None:
-            heap.append(self._joint_eviction_entry(node, window, rank))
-            node, rank = lru.get_prev_no_lock(node), rank + 1
         heapq.heapify(heap)
-        self._joint_walk = _JointEvictionWalk(heap)
-
-    def _joint_eviction_entry(
-        self, node: UnifiedTreeNode, component_type: ComponentType, rank: int
-    ) -> tuple:
-        time = (
-            node.last_access_time
-            if component_type == BASE_COMPONENT_TYPE
-            else self.joint_lru.swa_access_time[node.id]
-        )
-        return time, int(component_type), rank, node
+        # SWA timestamps follow the LRU, including split fragments tied in
+        # access time. A linked cursor survives removals by Full cascades.
+        lru = self.lru_lists[window]
+        lru.cursor_begin()
+        windows = iter(lru.cursor_next, None)
+        if not self.joint_lru.window_times_ordered:
+            times = self.joint_lru.swa_access_time
+            windows = iter(sorted(windows, key=lambda n: times[n.id]))
+        self._joint_walk = _JointEvictionWalk(heap, windows)
 
     def next_joint_eviction_victim(self) -> Optional[tuple[ComponentType, NodeId]]:
         """Pop the oldest still-eligible entry. An SWA victim becomes the SWA
@@ -1912,28 +1923,35 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         assert walk is not None, "joint eviction not started"
         parent = walk.last_full_parent
         if parent is not None and parent in self.evictable_device_leaves:
-            heapq.heappush(
-                walk.heap,
-                self._joint_eviction_entry(parent, BASE_COMPONENT_TYPE, parent.id),
-            )
+            heapq.heappush(walk.heap, (parent.last_access_time, parent.id, parent))
         walk.last_full_parent = None
-        lru = self.lru_lists[self.joint_window_type]
-        while walk.heap:
-            _, component_type, _, node = heapq.heappop(walk.heap)
-            if component_type == BASE_COMPONENT_TYPE:
-                if node in self.evictable_device_leaves:
-                    walk.last_full_parent = node.parent
-                    return BASE_COMPONENT_TYPE, node.id
-            # A cascade or an earlier step may have removed this SWA entry.
-            elif (
-                lru.in_list(node) and node.component_data[component_type].lock_ref == 0
-            ):
-                self.components_by_type[component_type]._evict_device_cursor = node
-                return component_type, node.id
+        while walk.heap and walk.heap[0][2] not in self.evictable_device_leaves:
+            heapq.heappop(walk.heap)
+
+        window = self.joint_window_type
+        lru = self.lru_lists[window]
+        node = walk.window
+        while node is not None and (
+            not lru.in_list(node) or node.component_data[window].lock_ref
+        ):
+            node = walk.window = next(walk.windows, None)
+
+        # Full wins a tie, as in the (time, component, rank) order.
+        if node is not None and (
+            not walk.heap or self.joint_lru.swa_access_time[node.id] < walk.heap[0][0]
+        ):
+            walk.window = next(walk.windows, None)
+            self.components_by_type[window]._evict_device_cursor = node
+            return window, node.id
+        if walk.heap:
+            _, _, node = heapq.heappop(walk.heap)
+            walk.last_full_parent = node.parent
+            return BASE_COMPONENT_TYPE, node.id
         return None
 
     def end_joint_eviction(self) -> None:
         assert self._joint_walk is not None, "joint eviction not started"
+        self.lru_lists[self.joint_window_type].cursor_end()
         self.evict_device_end(self.joint_window_type)
         self._joint_walk = None
 
