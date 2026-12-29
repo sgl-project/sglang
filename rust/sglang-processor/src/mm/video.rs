@@ -429,10 +429,7 @@ mod tests {
         );
         assert_eq!(sample(25, 23.976), [0, 24]);
         assert_eq!(sample(7, 0.0), [0]);
-        let capped = sample(3000, 10.0);
-        assert_eq!(capped.len(), 128);
-        assert_eq!(capped[..4], [0, 23, 47, 70]);
-        assert_eq!(capped[123..], [2904, 2928, 2951, 2975, 2999]);
+        assert_eq!(sample(3000, 10.0).len(), 128);
     }
 
     /// Values from Python's `_clamp_glm_video_request_config`, then

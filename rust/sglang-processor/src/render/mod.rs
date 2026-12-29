@@ -978,22 +978,28 @@ impl ChatFormatter {
         request: Value,
         default_kwargs: &HashMap<String, Value>,
     ) -> Option<Result<EncodedPrompt, TemplateError>> {
+        self.encode_multimodal_request_with(&request, default_kwargs, ChatPrepareOptions::default())
+    }
+
+    /// [`Self::encode_multimodal_request`] with [`ChatPrepareOptions`].
+    pub fn encode_multimodal_request_with(
+        &self,
+        request: &Value,
+        default_kwargs: &HashMap<String, Value>,
+        options: ChatPrepareOptions,
+    ) -> Option<Result<EncodedPrompt, TemplateError>> {
         let (v41, tokenizer) = match self {
             ChatFormatter::DeepSeekV4(tokenizer) => (false, tokenizer.as_ref()?),
             ChatFormatter::DeepSeekV41(tokenizer) => (true, tokenizer.as_ref()?),
             _ => return None,
         };
-        if let Err(error) = reject_input_ids_for_render(&request) {
+        if let Err(error) = reject_input_ids_for_render(request) {
             return Some(Err(error));
         }
-        let messages = match Self::validate_chat_fields(&request, Some(default_kwargs)) {
-            Ok(messages) => messages,
-            Err(error) => return Some(Err(error)),
-        };
-        if let Err(error) = self::models::validate_tools_only(&request, messages, false) {
-            return Some(Err(TemplateError::from(error)));
+        if let Err(error) = Self::validate_chat_request(request, Some(default_kwargs), options) {
+            return Some(Err(error));
         }
-        let encoded = render_deepseek_v4(v41, ChatInput::Chat, &request, default_kwargs).and_then(
+        let encoded = render_deepseek_v4(v41, ChatInput::Chat, request, default_kwargs).and_then(
             |(prompt, images)| {
                 Ok(EncodedPrompt {
                     ids: tokenizer.encode(&prompt)?,

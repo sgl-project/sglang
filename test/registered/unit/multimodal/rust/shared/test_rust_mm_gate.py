@@ -69,13 +69,6 @@ def _host(*, hf_config, processor, tokenizer_path="dummy", **server_args):
     )
 
 
-# preprocessor_config.json holds the video size that Nemotron's config.json lacks.
-NEMOTRON_IMAGE_PROCESSOR = SimpleNamespace(
-    to_dict=lambda: {
-        "video_target_num_patches": 1024,
-        "video_maintain_aspect_ratio": True,
-    }
-)
 NEMOTRON_IDS = {"<image>": 18, "<img>": 19, "</img>": 20}
 MUSE_SPARK_IDS = {
     "[UNK]": 0,
@@ -111,7 +104,13 @@ MODEL_DIR_FAMILIES = {
         ),
         Mock(
             spec=ProcessorMixin,
-            image_processor=NEMOTRON_IMAGE_PROCESSOR,
+            # preprocessor_config.json holds the video size that config.json lacks.
+            image_processor=SimpleNamespace(
+                to_dict=lambda: {
+                    "video_target_num_patches": 1024,
+                    "video_maintain_aspect_ratio": True,
+                }
+            ),
             tokenizer=SimpleNamespace(convert_tokens_to_ids=NEMOTRON_IDS.__getitem__),
         ),
     ),
@@ -316,10 +315,9 @@ class TestRustMmGate(CustomTestCase):
             (None, 8192, {"desired_fps": 1, "max_frames": 64}, 1, 64),
         )
         for context_length, max_model_len, sampling, desired_fps, max_frames in cases:
-            host = model_dir_host(
+            spec = model_dir_host(
                 "nemotron_vl", config=sampling, context_length=context_length
-            )
-            spec = host.resolve_spec()
+            ).resolve_spec()
             self.assertEqual(
                 spec,
                 RustMmModelDirSpec(

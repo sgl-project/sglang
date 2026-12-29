@@ -402,9 +402,8 @@ mod tests {
         assert_eq!(counter.value(&series("thread_death")), deaths_before);
     }
 
-    /// One id per text (its length), after a BOS (id 0) when specials are
-    /// added — like an HF tokenizer whose post-processor prepends one — and
-    /// another for a leading `<s>`.
+    /// One id per text (its length), after a BOS (id 0) when specials are added, like an HF
+    /// tokenizer whose post-processor prepends one, and after another for a leading `<s>`.
     struct MarkedTokenizer;
     impl TextTokenizer for MarkedTokenizer {
         fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<i32>, ProcessorError> {
@@ -421,9 +420,8 @@ mod tests {
         }
     }
 
-    /// Plain text keeps the tokenizer's specials, except a second BOS on a media prompt; a
-    /// rendered chat encodes without them (Python's `add_special_tokens=False`), and its
-    /// continuation loses its BOS.
+    /// Plain text keeps the tokenizer's specials, less a second BOS on a media prompt; a
+    /// rendered chat encodes without them, and its continuation loses its BOS.
     #[test]
     fn rendered_prompts_encode_without_specials() {
         let run = |text: &str, mm: Option<Box<MmData>>, chat_prompt: Option<Box<RenderedChat>>| {

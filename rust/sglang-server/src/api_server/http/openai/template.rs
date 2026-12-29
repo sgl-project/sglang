@@ -68,7 +68,9 @@ pub(super) fn render_multimodal_chat(
     prefer_compat: bool,
 ) -> Result<(RenderedChat, Option<Vec<String>>), TemplateError> {
     let defaults = &server_args.default_chat_template_kwargs;
-    if let Some(encoded) = formatter.encode_multimodal_request(chat.body().clone(), defaults) {
+    if let Some(encoded) =
+        formatter.encode_multimodal_request_with(chat.body(), defaults, STANDALONE_PREPARE_OPTIONS)
+    {
         let encoded = encoded?;
         let mut rendered = RenderedChat::new(RenderedPrompt::text(encoded.text), String::new());
         rendered.ids = Some(encoded.ids);
@@ -143,6 +145,31 @@ pub(super) fn render_or_compat<E>(
 mod tests {
     use super::super::test_utils::checkpoint_formatter;
     use super::*;
+
+    /// A tool schema with a regex, which the server accepts, does not fail an image chat.
+    #[test]
+    fn deepseek_image_chat_takes_a_regex_tool_schema() {
+        let tokenizer = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../sglang-processor/tests/fixtures/tiny-chat/tokenizer.json"
+        ));
+        let formatter = ChatFormatter::deepseek_v4(true, Some(tokenizer)).unwrap();
+        let id = serde_json::json!({"type": "string", "pattern": "^[a-z]+$"});
+        let body = serde_json::json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}},
+            ]}],
+            "tools": [{"type": "function", "function": {
+                "name": "find", "parameters": {"type": "object", "properties": {"id": id}},
+            }}],
+        });
+        let args = ServerArgs::default();
+        let defaults = &args.default_chat_template_kwargs;
+        let (chat, _) =
+            ValidatedChat::with_tools(body, defaults, STANDALONE_PREPARE_OPTIONS).unwrap();
+        let (_, images) = render_multimodal_chat(&formatter, &chat, &args, false).unwrap();
+        assert_eq!(images.unwrap(), ["data:image/png;base64,QQ=="]);
+    }
 
     /// Negative-zero tool history takes the GLM fallback with real messages.
     #[test]

@@ -813,7 +813,7 @@ class RustMmProcessor:
     ) -> Optional[RustMmModelDirSpec]:
         # Rust reads the processor settings from the checkpoint, so a server
         # override of them would not reach it.
-        overrides = msgspec.json.decode(get_model().json_model_override_args or "{}")
+        overrides = msgspec.json.decode(get_model().json_model_override_args)
         mm_process_config = get_mm().mm_process_config or {}
         refused = None
         # Python loads its processor from --tokenizer-path; Rust reads --model-path.

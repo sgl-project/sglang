@@ -119,6 +119,7 @@ ChatFormatter::deepseek_v4(v41, tokenizer_json) -> Result<ChatFormatter, String>
 ChatFormatter::kimi_k3_for(model_type, model_source) -> ChatFormatter  // selects `ChatFormatter::KimiK3` or `ChatFormatter::KimiK31`
 ChatFormatter::encode_request(serde_json::Value, &default_kwargs) -> Option<Result<Vec<u32>, TemplateError>>  // DeepSeek-V4, V4.1
 ChatFormatter::encode_multimodal_request(serde_json::Value, &default_kwargs) -> Option<Result<EncodedPrompt, TemplateError>>  // DeepSeek-V4, V4.1
+ChatFormatter::encode_multimodal_request_with(&Value, &default_kwargs, ChatPrepareOptions) -> Option<Result<EncodedPrompt, TemplateError>>
 ChatFormatter::adds_special_tokens_on_encode() -> bool
 ChatFormatter::resolve_thinking(&mut kwargs, tools_enabled, named_tool_choice) -> Option<bool>
 ChatFormatter::stop_strs() -> Option<OneOrMany<String>>

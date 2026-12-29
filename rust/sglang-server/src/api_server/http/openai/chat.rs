@@ -3303,9 +3303,8 @@ mod tests {
         let prompt = "<｜begin▁of▁sentence｜><｜User｜>look\n\n<｜deepseek_image｜>\n\nand\n\n\
             <｜deepseek_image｜><｜Assistant｜></think>";
         assert_eq!(chat.prompt.as_str(), prompt);
-        let ids = chat.ids.as_ref().unwrap();
-        assert_eq!(*ids, tokenizer.encode(prompt).unwrap().token_ids());
-        assert_eq!(ids.iter().filter(|&&id| id == 129264).count(), 2);
+        let ids = tokenizer.encode(prompt).unwrap();
+        assert_eq!(chat.ids.as_deref(), Some(ids.token_ids()));
     }
 
     /// An Inkling image chat renders as Python's `render_inkling_messages`, with the -101
