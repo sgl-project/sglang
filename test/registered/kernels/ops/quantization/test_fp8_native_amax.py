@@ -19,7 +19,8 @@ with (
     mock.patch("sglang.srt.utils.is_hip", return_value=True),
     mock.patch(
         "torch.cuda.get_device_properties",
-        return_value=SimpleNamespace(gcnArchName="gfx942"),
+        # aiter also reads the processor count when it is imported.
+        return_value=SimpleNamespace(gcnArchName="gfx942", multi_processor_count=304),
     ),
 ):
     kernels = importlib.import_module("sglang.kernels.ops.quantization.fp8_kernel")
