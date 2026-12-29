@@ -224,6 +224,28 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             np.asarray(sender.send.call_args.args[0]), [13, 14]
         )
 
+        # A staged send in two segments: each takes its own pages of the one copy.
+        scheduler.enable_staging = True
+        req.start_send_idx = req.disagg_decode_prefix_len = 0
+        sender.send.reset_mock()
+        with (
+            patch(
+                "sglang.srt.disaggregation.prefill.get_memory",
+                return_value=SimpleNamespace(enable_unified_memory=False),
+            ),
+            patch(
+                "sglang.srt.disaggregation.prefill.get_schedule",
+                return_value=SimpleNamespace(chunked_prefill_size=2 * page_size),
+            ),
+        ):
+            _prefetch_last_send_indices(scheduler, [req], rows_final=True)
+            SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
+        segments = sender.send.call_args_list
+        self.assertEqual([call.args[0].tolist() for call in segments], [[12, 13], [14]])
+        self.assertTrue(
+            all(call.kwargs["indices_event"] is events[-1] for call in segments)
+        )
+
         # A metadata row on the GPU is written after the early copies: the transfer
         # must wait for that write too, or decode waits forever for the row's room.
         order = []
@@ -238,6 +260,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
         )
         scheduler.kv_checksum_computer = Mock(compute=Mock(return_value=1))
         scheduler.disagg_prefill_bootstrap_queue.kv_checksum_signature = 0
+        scheduler.enable_staging = False
         req.start_send_idx = page_size
         with patch(
             "sglang.srt.disaggregation.prefill.get_memory",

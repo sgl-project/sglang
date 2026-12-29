@@ -244,8 +244,6 @@ class SchedulerPPMixin:
     ] = ()
     # SGLANG_ENABLE_PP_PD_LOCAL_RESULT, once every PD prefill stage voted for it.
     _pp_pd_local_result_on: bool = False
-    # A last send copies its page indices only once its result is processed.
-    _pp_pd_sends_copy_indices_late: bool = False
     # The KV-sharing sources the model splits its PP stages along; set by the PD
     # prefill loop.
     _pp_kv_source_layers: Optional[List[int]] = None
@@ -538,7 +536,7 @@ class SchedulerPPMixin:
         if not reqs:
             return
         with self.copy_stream_ctx:
-            _prefetch_last_send_indices(self, reqs)
+            _prefetch_last_send_indices(self, reqs, rows_final=True)
         # Processing the result may rewrite the rows these copies read.
         self.schedule_stream.wait_stream(self.copy_stream)
 
@@ -627,10 +625,7 @@ class SchedulerPPMixin:
         ready_event, local_outputs = self._pp_local_outputs.pop(mb_id)
         with self.copy_stream_ctx:
             # Not the schedule stream: a last stage that sends before it receives has
-            # already made it wait for the forward just launched. Where sends copy their
-            # indices late, an earlier result can delay those copies under load.
-            if self._pp_pd_sends_copy_indices_late:
-                self.copy_stream.wait_stream(self.schedule_stream)
+            # already made it wait for the forward just launched.
             self.copy_stream.wait_event(ready_event)
             batch_result = self._pp_prep_batch_result(batch, mb_metadata, local_outputs)
             copy_pp_prefill_result_to_host(
@@ -688,9 +683,6 @@ class SchedulerPPMixin:
         if all(vote[1] for vote in votes):
             self._pp_pd_local_result_on = True
             kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
-            self._pp_pd_sends_copy_indices_late = (
-                self.enable_staging or kv_mgr.enable_all_cp_ranks_for_transfer
-            )
             kv_mgr.pp_local_result_last_stage_layers = get_last_pp_stage_layers(
                 self.model_config.num_hidden_layers,
                 get_parallel().pp_size,

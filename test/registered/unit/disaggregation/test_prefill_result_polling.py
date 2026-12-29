@@ -1231,12 +1231,12 @@ class TestPPPrefillEarlySend(CustomTestCase):
         copied = []
         with patch(
             "sglang.srt.managers.scheduler_pp_mixin._prefetch_last_send_indices",
-            lambda _, reqs: copied.append(
-                ([req.rid for req in reqs], stage.current_stream)
+            lambda _, reqs, rows_final: copied.append(
+                ([req.rid for req in reqs], stage.current_stream, rows_final)
             ),
         ):
             stage._pp_pd_prefetch_result_sends(_launched(reqs, chunked_req=more))
-            self.assertEqual(copied, [([ready.rid], "copy")])
+            self.assertEqual(copied, [([ready.rid], "copy", True)])
             self.assertEqual(stage.stream_ops, [("wait for", "copy")])
             stage._pp_pd_prefetch_result_sends(_launched([sent]))
         self.assertEqual(len(copied), 1)

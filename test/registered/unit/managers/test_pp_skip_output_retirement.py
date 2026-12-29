@@ -214,6 +214,7 @@ def _local_batch(reqs=None, **overrides):
     fields = dict(
         forward_mode=ForwardMode.EXTEND,
         reqs=[_local_req()] if reqs is None else reqs,
+        chunked_req=None,
         pp_linker_load=False,
         return_logprob=False,
         spec_info=object(),
@@ -278,9 +279,7 @@ class _LoopStage(mock.Mock):
     _pp_prefill_draft_async_d2h = SchedulerPPMixin._pp_prefill_draft_async_d2h
 
 
-def _run_loop(
-    is_last_rank, kv_writes, hf_config=None, *, enable_staging=False, all_cp_ranks=False
-):
+def _run_loop(is_last_rank, kv_writes, hf_config=None):
     """One micro-batch off the output ring through a PP2 stage's loop: launched in
     slot 0, processed an iteration later. Its forward queues ``kv_writes`` on the
     stream it runs on. Returns the stage, that stream, and what the host did, in
@@ -301,9 +300,7 @@ def _run_loop(
     stage.running_mbs, stage.last_mbs = [mock.Mock(), mock.Mock()], [None, None]
     stage.last_rank_comm_queue, stage._pp_local_outputs = deque(), {}
     stage.pp_outputs = stage._pp_skip_output_stream = None
-    stage.enable_staging = enable_staging
-    kv_manager = stage.disagg_prefill_bootstrap_queue.kv_manager
-    kv_manager.enable_all_cp_ranks_for_transfer = all_cp_ranks
+    stage.enable_staging = False
     # A receive no send matches, or a send no stage receives, hangs the ring.
     stage._pp_recv_dict_from_prev_stage.side_effect = AssertionError
     stage._pp_send_dict_to_next_stage.side_effect = AssertionError
@@ -415,19 +412,6 @@ class TestLocalResult(CustomTestCase):
         # schedule stream, which may already wait for the forward launched last.
         self.assertIs(completion.stream, stage.copy_stream)
         self.assertEqual(completion.after, [ready, forward_done])
-
-    def test_kept_outputs_wait_for_the_schedule_stream_where_sends_copy_late(self):
-        """A send that copies its page indices after its result queues them behind the
-        forwards launched meanwhile, so an earlier result makes the KV leave later."""
-        for staging, all_cp_ranks in ((False, False), (True, False), (False, True)):
-            with self.subTest(staging=staging, all_cp_ranks=all_cp_ranks):
-                stage, _, _ = _run_loop(
-                    True, [], enable_staging=staging, all_cp_ranks=all_cp_ranks
-                )
-                self.assertEqual(
-                    stage.schedule_stream in stage.copy_stream.waited,
-                    staging or all_cp_ranks,
-                )
 
     def test_next_proxy_receive_waits_for_the_forward_like_the_ring(self):
         """The output send made the comm stream wait for the micro-batch's forward,
@@ -565,9 +549,7 @@ class TestLocalResult(CustomTestCase):
                     stage.model_config.hf_config = SimpleNamespace()
                     kv_manager = SimpleNamespace(
                         pp_local_result_last_stage_layers=None,
-                        enable_all_cp_ranks_for_transfer=False,
                     )
-                    stage.enable_staging = False
                     stage.disagg_prefill_bootstrap_queue.kv_manager = kv_manager
                     stage.pp_group = SimpleNamespace(
                         is_last_rank=bool(pp_rank), cpu_group=object()
