@@ -608,7 +608,10 @@ def _get_topk_npu(
             kpool_query=True,
             quant_mode=pool_quant_mode,
         )
-        if quant_mode == 2:
+        if quant_mode == 0:
+            # PoolKeyIndexer expects one FP8 Q descale per token and head [T, H].
+            query_descale = query_descale.squeeze(-1)
+        elif quant_mode == 2:
             # PI requires positive descales, including padding rows.
             query_descale = torch.where(
                 query_descale > 0, query_descale, torch.ones_like(query_descale)
