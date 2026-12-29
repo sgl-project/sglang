@@ -71,6 +71,8 @@ Select **Ascend 950** in the picker or use the [Ascend launch examples](#launch-
 </Tab>
 </Tabs>
 
+For **two RTX PRO 6000s or four RTX 5090s**, see the [5-second RTX comparison and commands](#multi-gpu-rtx-recipes).
+
 **Single-GPU memory** is shown as **peak VRAM / peak host RAM** in GiB (NVML / process RSS, including mapped files). See [offline single-GPU commands](#single-gpu-options) for one-shot `sglang generate` examples.
 
 <table>
@@ -112,8 +114,8 @@ For prequantized weights, replace the BF16 Base download with [GPTQ INT4](#gptq-
   <thead><tr><th>Checkpoint</th><th>Hugging Face repo &amp; pinned revision</th><th>Supported hardware</th><th><code>SGLANG_MAGI2_BASE_TIER</code></th><th>Base disk / 1-GPU host RAM</th><th>Setup</th></tr></thead>
   <tbody>
     <tr><td>Official BF16</td><td><a href="https://huggingface.co/sand-ai/MAGI-2"><code>sand-ai/MAGI-2</code></a> (<code>43a3c128</code>)</td><td>4/8× B300/B200, 1/4/8× H200, 4/8× MI355X/MI350X, 8× Ascend 950</td><td>unset (BF16), <code>{"fp8_*"}</code>, <code>{"nvfp4_*"}</code> (4× B300/B200), <code>mxfp4_fast</code> (AMD)</td><td>~960 GiB / ~740–1000 GiB</td><td><a href="#prepare-the-checkpoint">Official BF16</a></td></tr>
-    <tr><td>GPTQ INT4 (V1)</td><td><a href="https://huggingface.co/RadixArk/MAGI-2-INT4"><code>RadixArk/MAGI-2-INT4</code></a> (<code>f40a2bb8</code>, <code>v1/MAGI-2-int4</code>)</td><td>1/2/4/8× H200, 1× RTX PRO 6000, 1/2/4× RTX 5090</td><td><code>gptq_int4</code></td><td>271 GiB / ~285–323 GiB</td><td><a href="#gptq-int4-experts">GPTQ INT4</a></td></tr>
-    <tr><td>Pre-quantized NVFP4</td><td><a href="https://huggingface.co/mesmertech/MAGI-2-NVFP4"><code>mesmertech/MAGI-2-NVFP4</code></a> (<code>95c0f349</code>)</td><td>1× RTX PRO 6000, 1× RTX 5090, 4× B300/B200</td><td><code>nvfp4_cost</code> (recommended), <code>nvfp4_w4a4</code>, <code>nvfp4_w4a16</code></td><td>~243 GiB / ~300–337 GiB</td><td><a href="#nvfp4-experts-on-blackwell">NVFP4</a></td></tr>
+    <tr><td>GPTQ INT4 (V1)</td><td><a href="https://huggingface.co/RadixArk/MAGI-2-INT4"><code>RadixArk/MAGI-2-INT4</code></a> (<code>f40a2bb8</code>, <code>v1/MAGI-2-int4</code>)</td><td>1/2/4/8× H200, 1/2× RTX PRO 6000, 1/2/4× RTX 5090</td><td><code>gptq_int4</code></td><td>271 GiB / ~285–323 GiB</td><td><a href="#gptq-int4-experts">GPTQ INT4</a></td></tr>
+    <tr><td>Pre-quantized NVFP4</td><td><a href="https://huggingface.co/mesmertech/MAGI-2-NVFP4"><code>mesmertech/MAGI-2-NVFP4</code></a> (<code>95c0f349</code>)</td><td>1/2× RTX PRO 6000, 1× RTX 5090, 4× B300/B200</td><td><code>nvfp4_cost</code> (recommended), <code>nvfp4_w4a4</code>, <code>nvfp4_w4a16</code></td><td>~243 GiB / ~300–337 GiB</td><td><a href="#nvfp4-experts-on-blackwell">NVFP4</a></td></tr>
   </tbody>
 </table>
 
@@ -250,6 +252,8 @@ Use TP 1, `quality="high"` and FlashInfer with CuTe DSL. RTX Blackwell also requ
 - With `sand-ai/MAGI-2`, SGLang quantizes routed experts at load time. Dense projections keep their original precision.
 - With [mesmertech/MAGI-2-NVFP4](https://huggingface.co/mesmertech/MAGI-2-NVFP4), SGLang reads packed experts directly. Some dense projections also retain quantization error. Replace the Base download with `hf download mesmertech/MAGI-2-NVFP4 --revision 95c0f349df0df9356a58e0f1babaa47ace4782fa --local-dir "$MODEL_PATH/base"`.
 
+On two RTX PRO 6000s, use prequantized mixed or W4A4 experts with resident dense layers. W4A16 as a standalone tier is unavailable on this topology.
+
 All three tiers share weights. Change `SGLANG_MAGI2_BASE_TIER` and restart the server to switch.
 
 - `nvfp4_cost` keeps BF16 activations for the first two steps and all audio and text tokens. Later video tokens use FP4.
@@ -285,7 +289,7 @@ sglang generate --model-path "$MODEL_PATH" \
 ```
 
 - **H200** defaults to automatic placement. Four GPUs keep sharded experts resident. One or two GPUs stream them from host memory.
-- **RTX** users can follow the [single-GPU commands](#single-gpu-options). For multiple 5090s, add the same three layerwise offload flags to the command above.
+- **RTX** users can follow the [single-GPU commands](#single-gpu-options). For multiple 5090s, use automatic placement as in the [multi-GPU RTX recipes](#multi-gpu-rtx-recipes).
 
 ### Three starting configurations
 
@@ -352,6 +356,100 @@ In the picker, select **FP8 + Sol**, **10s · 720p** and **W8-S5**. Alternativel
 ```
 
 Set `"quality":"high"` and `"enable_cache_dit":true` on the request. Check for `MAGI-2 Sol attention active` in the worker log on a fresh server. Short inputs (under 65,536 valid tokens), video references and missing mask or LSE support can trigger dense fallback. A 10-second text-to-video clip at 540p and 12.5 fps is below that limit, so use Balanced for it. A two-second smoke test alone cannot confirm sparse execution.
+
+### Multi-GPU RTX recipes
+
+For a 5-second text-to-video comparison, use **2× RTX PRO 6000 Blackwell** or **4× RTX 5090** on one host. Use local NVMe and leave room for the OS and file cache above the measured process memory. On a multi-socket host, check `nvidia-smi topo -m` and prefer GPUs on one NUMA node. Use the [GPTQ INT4](#gptq-int4-experts) or [community NVFP4](#nvfp4-experts-on-blackwell) checkpoint with its [companion components](#prepare-the-checkpoint). Install [Sol with LSE support](#try-sol-on-nvidia-gpus) in the same shell.
+
+<Warning>
+Expert prefetch is experimental and off by default. It stages the next layer’s weights while the GPU processes the current layer. If uploads stall, restart with `SGLANG_MAGI2_EXPERT_PREFETCH=0`. Leave prefetch off for eight GPUs. A four-GPU group on a second NUMA node also stalled during testing.
+</Warning>
+
+For the HTTP server, select your checkpoint and GPU count in the picker. Choose **Sol + expert prefetch**, **5s** and **Text**. Leave Cache-DiT off on the PRO 6000. On four 5090s, choose **S6 joint** to skip audio and video together. It trades some speech fidelity for speed and came within 1 GiB of the VRAM limit. Start without caching if other processes use the GPU.
+
+For offline measurements, set `MODEL_PATH` to the assembled checkpoint. Define this function once in Bash. It saves a separate video and timing report for each run.
+
+```bash Common 720p request
+run_magi2_rtx() {
+  local name="$1" n="$2" tier="$3" prefetch="$4"
+  shift 4
+  PYTORCH_ALLOC_CONF=expandable_segments:True \
+  SGLANG_MAGI2_BASE_TIER="$tier" SGLANG_MAGI2_EXPERT_PREFETCH="$prefetch" \
+  sglang generate --model-path "$MODEL_PATH" \
+    --num-gpus "$n" --ulysses-degree "$n" --tp-size 1 \
+    --use-fsdp-inference false --warmup-mode off --quality high \
+    --width 1280 --height 720 --num-frames 126 --fps 25 \
+    --num-inference-steps 16 --guidance-scale 1 --seed 17 \
+    --prompt 'A close medium shot of an adult clockmaker with curly dark hair, round silver glasses and a burgundy vest. She holds up a brass watch and says "It runs again." A steady tick is audible.' \
+    --save-output --output-file-path "$name.mp4" --perf-dump-path "$name.json" "$@"
+}
+```
+
+<Tabs>
+<Tab title="2× PRO 6000 · INT4">
+Keep the dense DiT resident. Compare on-demand expert transfers and dense attention against prefetch and Sol after four dense steps.
+
+```bash GPTQ INT4, EP2
+export CUDA_VISIBLE_DEVICES=0,1
+placement=(--component-residency all=component-offload text_encoder=layerwise-offload dit=resident)
+run_magi2_rtx pro-int4-fa 2 gptq_int4 0 "${placement[@]}" \
+  --attention-backend fa --enable-cache-dit false
+run_magi2_rtx pro-int4-sol 2 gptq_int4 1 "${placement[@]}" \
+  --attention-backend sol_attn --attention-backend-config '{"tau":1.0,"dense_steps":4,"kv_splits":1}' \
+  --enable-cache-dit false
+```
+</Tab>
+<Tab title="4× 5090 · INT4">
+Use automatic GPTQ placement and enable prefetch for **both** runs. The candidate protects four dense steps and uses first-order TaylorSeer on steps 6, 8, 10, 11, 13 and 14 (zero-based).
+
+```bash GPTQ INT4, EP4
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+run_magi2_rtx rtx-int4-fa 4 gptq_int4 1 --disable-conditioning-cache \
+  --attention-backend fa --enable-cache-dit false
+run_magi2_rtx rtx-int4-sol 4 gptq_int4 1 --disable-conditioning-cache \
+  --attention-backend sol_attn --attention-backend-config '{"tau":1.0,"dense_steps":4,"kv_splits":1}' \
+  --enable-cache-dit true \
+  --cache-dit-params '{"scm_preset":"magi2_s6","audio_never_skip":false,"taylorseer_order":1}'
+```
+</Tab>
+<Tab title="2× PRO 6000 · NVFP4">
+Keep `MODEL_PATH` on the community NVFP4 checkpoint. The mixed recipe restores 304 BF16 projections from the INT4 package and keeps the NVFP4 routed experts. If you already have INT4 V1, use its `base/` directory. Otherwise download only the index and five dense shards. Keep them separate from the NVFP4 directory.
+
+```bash Optional BF16 projection files
+export INT4_DIR=/data/magi2-gptq
+hf download RadixArk/MAGI-2-INT4 --revision f40a2bb8c427bf91c435bab9a0bdda5f8ce08f21 \
+  --include 'v1/MAGI-2-int4/base/dense-*.safetensors' 'v1/MAGI-2-int4/base/model.safetensors.index.json' \
+  --local-dir "$INT4_DIR"
+```
+
+```bash Community NVFP4, EP2
+export CUDA_VISIBLE_DEVICES=0,1
+placement=(--component-residency all=component-offload text_encoder=layerwise-offload dit=resident)
+unset SGLANG_MAGI2_NVFP4_DENSE_DIR
+run_magi2_rtx pro-fp4-fa 2 nvfp4_w4a4 0 "${placement[@]}" \
+  --attention-backend fa --enable-cache-dit false
+export SGLANG_MAGI2_NVFP4_DENSE_DIR="$INT4_DIR/v1/MAGI-2-int4/base"
+run_magi2_rtx pro-fp4-sol 2 nvfp4_cost 1 "${placement[@]}" \
+  --attention-backend sol_attn --attention-backend-config '{"tau":1.0,"dense_steps":2,"kv_splits":1}' \
+  --enable-cache-dit false
+```
+</Tab>
+</Tabs>
+
+Check for `enabled expert prefetch` and `MAGI-2 Sol attention active` on the optimized run. Use `jq '.total_duration_ms / 1000'` on each JSON report. Compare warm requests with the same seed, model and placement. Exclude model loading and MP4 packaging. If first use triggers compilation or disk reads, repeat both commands with warm caches.
+
+#### RTX reference measurements
+
+<table>
+  <thead><tr><th>Hardware</th><th>Configuration</th><th>FA → optimized</th><th>Speedup</th><th>VRAM / host PSS (GiB)</th><th>PSNR / LPIPS / PCM</th></tr></thead>
+  <tbody>
+    <tr><td>2× PRO 6000</td><td>INT4, Sol D4</td><td>1052.59 → 480.64 s</td><td>2.19×</td><td>59.71 / 290.13</td><td>20.98 / 0.2503 / 0.969</td></tr>
+    <tr><td>4× 5090</td><td>INT4, Sol D4 + joint S6</td><td>517.91 → 252.73 s</td><td>2.05×</td><td>31.64 / 353.52</td><td>22.18 / 0.2204 / 0.964</td></tr>
+    <tr><td>2× PRO 6000</td><td>NVFP4 mixed, BF16 projections, Sol D2</td><td>1109.32 → 409.39 s</td><td>2.71×</td><td>62.27 / 297.39</td><td>19.48 / 0.3288 / 0.885</td></tr>
+  </tbody>
+</table>
+
+These are single-prompt offline measurements from development builds, timed through audio and video decoding. D2 and D4 protect the first two and four steps respectively. Each ratio covers all changes in the paired commands, including the precision change for NVFP4. The 5090 run without joint S6 took 323.65 s. Memory and quality columns describe the optimized run. VRAM is the largest per-GPU NVML peak and PSS is summed across processes at request end. Quality compares all 126 raw RGB frames and stereo PCM against a 4× B300 BF16 run. Check speech, motion and memory on your own inputs before using longer clips.
 
 <a id="sol-mi355x" />
 
