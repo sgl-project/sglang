@@ -682,8 +682,7 @@ class SchedulerPPMixin:
         early_send = all(vote[0] for vote in votes)
         if all(vote[1] for vote in votes):
             self._pp_pd_local_result_on = True
-            kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
-            kv_mgr.pp_local_result_last_stage_layers = get_last_pp_stage_layers(
+            self.disagg_prefill_bootstrap_queue.kv_manager.pp_local_result_last_stage_layers = get_last_pp_stage_layers(
                 self.model_config.num_hidden_layers,
                 get_parallel().pp_size,
                 self._pp_kv_source_layers,
