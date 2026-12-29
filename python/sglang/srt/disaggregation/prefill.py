@@ -137,6 +137,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.watermarking.runtime import pd_watermark_policy
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.device import async_d2h
+from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.rank_consensus_checker import rank_consensus
 
 if TYPE_CHECKING:
@@ -927,10 +928,16 @@ class PrefillBootstrapQueue:
             else self.transfer_backend
         )
         kv_sender_class = get_kv_class(backend, KVClassType.SENDER)
+        # A request without a host has a fake sender, which ignores the address.
+        bootstrap_addr = (
+            NetworkAddress(req.bootstrap_host, self.bootstrap_port).to_host_port_str()
+            if req.bootstrap_host is not None
+            else ""
+        )
 
         req.disagg_kv_sender = kv_sender_class(
             mgr=self.kv_manager,
-            bootstrap_addr=f"{req.bootstrap_host}:{self.bootstrap_port}",
+            bootstrap_addr=bootstrap_addr,
             bootstrap_room=req.bootstrap_room,
             req_has_disagg_prefill_dp_rank=req.disagg_prefill_dp_rank is not None,
         )

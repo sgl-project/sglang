@@ -1,12 +1,16 @@
 """The prefill bootstrap queue counts requests decode has reserved KV for that
-are still waiting for a metadata buffer, and reports them in /v1/loads."""
+are still waiting for a metadata buffer, and reports them in /v1/loads. It also
+gives each request a sender with a bootstrap address that fits into a URL."""
 
 import unittest
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.fake.conn import FakeKVSender
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
+from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -14,6 +18,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -140,6 +145,43 @@ class TestPrefillBootstrapReservedReqs(unittest.TestCase):
         queue.queue = IndexedReqList(ListKind.PD_BOOTSTRAP)
         self.assertEqual(run(queue, []), [])
         self.assertEqual(queue.num_reserved_reqs, 0)
+
+
+def create_sender(bootstrap_host):
+    """The sender that a prefill server on a real transfer backend gives a
+    request with this bootstrap host."""
+    queue = SimpleNamespace(
+        scheduler=SimpleNamespace(disaggregation_mode=DisaggregationMode.PREFILL),
+        transfer_backend=TransferBackend.MOONCAKE,
+        bootstrap_port=8998,
+        kv_manager=SimpleNamespace(
+            sender_trace_module=None,
+            deferred_bootstrap=None,
+            is_dummy_cp_rank=True,  # contacts no bootstrap server
+            update_status=lambda room, status: None,
+        ),
+    )
+    req = FakeReq(
+        bootstrap_host=bootstrap_host,
+        bootstrap_room=7,
+        disagg_prefill_dp_rank=None,
+        sampling_params=SimpleNamespace(max_new_tokens=1),
+    )
+    PrefillBootstrapQueue.create_sender(queue, req, num_kv_heads=1)
+    return req.disagg_kv_sender
+
+
+class TestPrefillSenderAddress(CustomTestCase):
+    def test_ipv6_host_gets_brackets(self):
+        """The sender builds http:// URLs from the address, so an IPv6 host needs
+        brackets to be told apart from the port."""
+        sender = create_sender("2001:db8::1")
+        self.assertEqual(sender.bootstrap_server_url, "[2001:db8::1]:8998")
+
+    def test_request_without_a_host_gets_a_fake_sender(self):
+        """The prefill server answers such a request itself; having no address to
+        format must not raise in the scheduler."""
+        self.assertIsInstance(create_sender(None), FakeKVSender)
 
 
 if __name__ == "__main__":
