@@ -84,7 +84,12 @@ register_cuda_fused_op(
     "sglang.kernels.ops.layernorm.muse_spark_norm_gate:FusedRMSNormGate",
     KernelBackend.JIT,
     KernelBackend.HELION,
+)
+register_op(
+    "layernorm.muse_spark_norm_gate",
     KernelBackend.TRITON,
+    capabilities=spec.CUDA_OR_HIP,
+    target="sglang.kernels.ops.layernorm.muse_spark_norm_gate:FusedRMSNormGate.forward_triton",
 )
 register_cuda_fused_op(
     "layernorm.muse_spark_norm_residual",
@@ -92,10 +97,16 @@ register_cuda_fused_op(
     KernelBackend.JIT,
     KernelBackend.TRITON,
 )
-register_cuda_fused_op(
+register_op(
     "layernorm.muse_spark_rmsnorm_nvfp4_quant",
-    "sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant:_FUSED_NORM_FP4_QUANT",
+    KernelBackend.TORCH,
+    target="sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant:_FUSED_NORM_FP4_QUANT.forward_native",
+)
+register_op(
+    "layernorm.muse_spark_rmsnorm_nvfp4_quant",
     KernelBackend.JIT,
+    capabilities=spec.CUDA_SM100_PLUS,
+    target="sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant:_FUSED_NORM_FP4_QUANT.forward_jit",
 )
 register_cuda_fused_op(
     "layernorm.beam_sandwich_residual_rmsnorm",

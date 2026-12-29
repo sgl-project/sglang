@@ -1,3 +1,5 @@
+#pragma once
+
 /**
  * Fused per-head RMS norm + sigmoid gate for the MuseSpark v1.2 attention output.
  *
@@ -308,14 +310,15 @@ struct NormGateKernel {
       const tvm::ffi::Optional<tvm::ffi::TensorView> gate,    // [num_tokens, num_groups, group_width]
       const tvm::ffi::Optional<tvm::ffi::TensorView> weight,  // [head_dim]
       const tvm::ffi::TensorView y,                           // [num_tokens * num_heads, head_dim]
-      double eps,
+      float eps,
       bool gate_ready) {
     using namespace host;
 
+    auto R = SymbolicSize{"num_rows"};
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
 
-    TensorMatcher({-1, kHeadDim})  //
+    TensorMatcher({R, kHeadDim})  //
         .with_dtype<T>()
         .with_device(device)
         .verify(x)
@@ -327,9 +330,9 @@ struct NormGateKernel {
           .with_device(device)
           .verify(weight.value());
     }
-    const auto num_rows = static_cast<uint64_t>(x.size(0));
-    CHECK_HOST(num_rows % kNumHeads == 0);
-    const auto num_tokens = static_cast<uint32_t>(num_rows / kNumHeads);
+    const auto num_rows = R.unwrap();
+    CHECK_HOST(num_rows % kNumHeads == 0) << num_rows;
+    const auto num_tokens = num_rows / kNumHeads;
 
     auto params = NormGateParams{
         .x = x.data_ptr(),
@@ -338,10 +341,10 @@ struct NormGateKernel {
         .y = y.data_ptr(),
         .gate_stride_token = 0,
         .gate_stride_group = 0,
-        .num_tokens = num_tokens,
+        .num_tokens = static_cast<uint32_t>(num_tokens),
         .num_heads = kNumHeads,
         .heads_per_group = kNumHeads,
-        .eps = static_cast<float>(eps),
+        .eps = eps,
     };
 
     // Every address the kernel vectorizes over, OR-ed: its lowest set bit is the alignment.
@@ -363,8 +366,9 @@ struct NormGateKernel {
       params.gate_stride_token = g.stride(0);
       params.gate_stride_group = g.stride(1);
       params.heads_per_group = static_cast<uint32_t>(group_width / kHeadDim);
-      address_bits |= reinterpret_cast<uintptr_t>(params.gate) | params.gate_stride_token * sizeof(T) |
-                      params.gate_stride_group * sizeof(T);
+      address_bits |= reinterpret_cast<uintptr_t>(params.gate);
+      if (num_tokens > 1) address_bits |= params.gate_stride_token * sizeof(T);
+      if (!kSingleGroup && num_groups > 1) address_bits |= params.gate_stride_group * sizeof(T);
     }
 
     if (num_tokens == 0) return;
@@ -373,12 +377,11 @@ struct NormGateKernel {
     // 8B up to num_sm * 256 threads, 16B up to num_sm * 2048, then 32B.
     const auto dl_device = device.unwrap();
     const uint64_t num_sm = runtime::get_sm_count(dl_device.device_id);
-    const uint64_t num_bytes = uint64_t{num_tokens} * kNumHeads * kHeadDim * sizeof(T);
+    const uint64_t num_bytes = static_cast<uint64_t>(num_tokens) * kNumHeads * kHeadDim * sizeof(T);
     const int desired = num_bytes / 8 <= num_sm * 256 ? 0 : num_bytes / 16 <= num_sm * 2048 ? 1 : 2;
     const bool vec32_ok = address_bits % kWideBytes == 0;
     // The narrow choices load at most 16B; check that they are aligned to their width.
-    CHECK_HOST(address_bits % kChoices[desired][vec32_ok].vec_bytes == 0)
-        << "norm_gate: inputs are not aligned to " << kChoices[desired][vec32_ok].vec_bytes << " bytes";
+    CHECK_HOST(address_bits % kChoices[desired][vec32_ok].vec_bytes == 0) << kChoices[desired][vec32_ok].vec_bytes;
     if (desired == 0) return dispatch_alignment<0>(params, dl_device, vec32_ok, gate_ready);
     if (desired == 1) return dispatch_alignment<1>(params, dl_device, vec32_ok, gate_ready);
     dispatch_alignment<2>(params, dl_device, vec32_ok, gate_ready);
