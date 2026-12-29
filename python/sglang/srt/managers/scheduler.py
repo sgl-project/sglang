@@ -403,7 +403,6 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
-from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
 from sglang.srt.mem_cache.decode_tracking import decode_tracking_needs_sync
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -4850,14 +4849,33 @@ class Scheduler(
             )
         )
 
-    def _external_prefetch_hbm_room(self) -> Optional[int]:
-        if self.token_to_kv_pool_allocator is None or shares_memory(
-            self.token_to_kv_pool_allocator
-        ):
-            return None
-        return int(self.token_to_kv_pool_allocator.available_size()) + int(
-            self.tree_cache.evictable_size()
+    def _external_prefetch_gate(
+        self, spans: list[int], no_token: bool
+    ) -> tuple[int, bool]:
+        # One MIN picks the shortest queue prefix that fits every rank and
+        # propagates NO_TOKEN even when different pools are tight on each rank.
+        limit = self.tree_cache.linker.prefetch_capacity_limit(spans)
+        gate = torch.tensor([limit, not no_token], dtype=torch.int64)
+        self.tree_cache._all_reduce_attn_groups(gate, torch.distributed.ReduceOp.MIN)
+        limit, can_admit = gate.tolist()
+        return limit, not can_admit
+
+    def _rearm_rejected_prefetch(self, req: Req) -> bool:
+        rejected = self.tree_cache.pop_prefetch_rejected_tokens(
+            req.cache_request_handle
         )
+        if not (
+            0 < rejected < self.max_total_num_tokens
+            and self.tree_cache.linker.load_mode == "prefetch"
+            and self._external_prefetch_lookahead() > 0
+            and req.storage_prefetch_retry_attempts < 4
+        ):
+            return False
+        req.storage_prefetch_retry_attempts += 1
+        req.external_prefetch_pending = True
+        req.external_prefetch_min_hbm_tokens = rejected
+        self.prefill_admission_no_token = True
+        return True
 
     def _trigger_deferred_external_prefetches(
         self,
@@ -4916,22 +4934,15 @@ class Scheduler(
             if active >= base_limit:
                 # Nothing to fire: skip the gate all-reduce entirely.
                 return
-        # Taken prefetch slots (including discarded ones) have already been
-        # deducted from available_size(); do not subtract prefetch_kv_tokens()
-        # a second time.
-        hbm_room = self._external_prefetch_hbm_room()
-        # Peer-pinned slots and in-flight prefetches drain asynchronously per
-        # TP rank, so the local net room differs slightly across ranks. Without
-        # a MIN-reduced gate some ranks fire a prefetch others skip, and the
-        # ranks part ways at the next collective.
-        gate = torch.tensor(
-            [hbm_room if hbm_room is not None else -1, 0 if no_token else 1],
-            dtype=torch.int64,
-        )
-        self.tree_cache._all_reduce_attn_groups(gate, torch.distributed.ReduceOp.MIN)
-        reduced_room = int(gate[0].item())
-        hbm_room = reduced_room if reduced_room >= 0 else None
-        no_token = gate[1].item() == 0
+        # Retries know the rejected span. New lookups only have a prompt estimate.
+        spans = [
+            (req.external_prefetch_min_hbm_tokens or len(req.origin_input_ids))
+            if req.external_prefetch_pending
+            and req.cache_request_handle not in linker.prefetches
+            else 0
+            for req in islice(candidates, base_limit)
+        ]
+        capacity_limit, no_token = self._external_prefetch_gate(spans, no_token)
         if no_token and linker.prefetch_lookahead == 0:
             # Admission is already out of tokens; only the head request gets a
             # (re-armed) prefetch slot so the queue does not pile into HBM.
@@ -4945,53 +4956,32 @@ class Scheduler(
         effective_running_bs = (
             len(self.running_batch.reqs) if running_bs is None else running_bs
         )
-        reserved = 0
-        # Scan only the lookahead head: during NO_TOKEN stalls finished
-        # prefetches leave linker.prefetches empty, and an unbounded scan
-        # would eagerly prefetch the whole queue into HBM again.
         for idx, req in enumerate(islice(candidates, limit)):
             if active >= limit:
                 break
             if not req.external_prefetch_pending:
                 continue
-            needed = req.external_prefetch_min_hbm_tokens
-            if hbm_room is not None:
-                if needed > 0 and hbm_room - reserved < needed:
-                    if idx == 0 and effective_running_bs == 0 and active == 0:
-                        # Deadlock guard: nothing running will ever free HBM,
-                        # so let the request admit without its prefetch.
-                        req.external_prefetch_pending = False
-                        req.external_prefetch_min_hbm_tokens = 0
-                        break
-                    if idx == 0 and active > 0:
-                        _advance_blocked_prefetches(limit)
-                    # Keep it pending until decode frees the room it needs.
-                    break
-                elif idx > 0:
-                    est = len(req.origin_input_ids)
-                    if est > 0 and reserved + est > hbm_room:
-                        # Speculative lookahead prefetch would not fit behind
-                        # the in-flight and re-armed loads; leave it pending.
-                        break
             if req.cache_request_handle in linker.prefetches:
-                # An earlier discarded LOAD for this request is still draining;
-                # keep it pending so admission waits instead of skipping prefetch.
+                # A discarded write still owns this handle until it drains.
                 continue
+            # Always allow the first lookup at the head to discover the actual hit.
+            first_lookup = idx == 0 and not req.external_prefetch_min_hbm_tokens
+            if idx >= capacity_limit and not first_lookup:
+                if idx == 0 and active:
+                    _advance_blocked_prefetches(limit)
+                elif idx == 0 and not effective_running_bs and self.chunked_req is None:
+                    # No work can free more memory. Let ordinary admission proceed.
+                    req.external_prefetch_pending = False
+                    req.external_prefetch_min_hbm_tokens = 0
+                break
             req.external_prefetch_pending = False
             req.external_prefetch_min_hbm_tokens = 0
             self._prefetch_kvcache(req)
             state = linker.prefetches.get(req.cache_request_handle)
             if state is not None and not state.discard:
                 active += 1
-                reserved += max(needed, len(req.origin_input_ids))
-            elif (
-                req.cache_request_handle
-                in self.tree_cache.prefetch_rejected_tokens_by_reqid
-            ):
-                # A sync-lookup linker rejected this request immediately for
-                # HBM shortage and already dropped it from the live prefetches.
-                # Stop the scan so later queued requests do not prefetch ahead
-                # of it and steal the HBM it is about to re-arm for.
+            elif self._rearm_rejected_prefetch(req):
+                # A synchronous rejection must stop later requests stealing its room.
                 break
 
     def _sync_prefill_admission_no_token(
@@ -6196,28 +6186,11 @@ class Scheduler(
                 if (
                     self.enable_unified_cache_external_linker
                     and self.tree_cache.linker is not None
+                    and self._rearm_rejected_prefetch(req)
                 ):
-                    rejected_tokens = self.tree_cache.pop_prefetch_rejected_tokens(
-                        req.cache_request_handle
-                    )
-                    if (
-                        rejected_tokens > 0
-                        and self.tree_cache.linker.load_mode == "prefetch"
-                        and self._external_prefetch_lookahead() > 0
-                        and req.storage_prefetch_retry_attempts < 4
-                        and rejected_tokens < self.max_total_num_tokens
-                    ):
-                        # The last prefetch was rejected because HBM could not fit
-                        # it even after eviction. Re-arm it behind the lookahead
-                        # gate, which waits for the room instead of evicting the
-                        # running batch's resident KV out from under it.
-                        req.storage_prefetch_retry_attempts += 1
-                        req.external_prefetch_pending = True
-                        req.external_prefetch_min_hbm_tokens = rejected_tokens
-                        self.prefill_admission_no_token = True
-                        if bounded_active:
-                            self.schedule_planner.mark_admission_skipped(req)
-                        break
+                    if bounded_active:
+                        self.schedule_planner.mark_admission_skipped(req)
+                    break
 
             with scan.match(req) as scope:
                 if streaming_sessions_enabled:
@@ -6244,6 +6217,9 @@ class Scheduler(
                     # Queue-time eviction shrank the device match below what the
                     # prefetch covered; re-prefetch the exposed span once more.
                     req.storage_prefetch_retry_attempts += 1
+                    req.external_prefetch_min_hbm_tokens = (
+                        req.storage_prefetch_last_match_len - req.prefix_len
+                    )
                     req.storage_prefetch_last_match_len = None
                     retry_external_prefetches.append(req)
                     if bounded_active:
@@ -6374,6 +6350,26 @@ class Scheduler(
             req.host_hit_is_storage = False
         return True
 
+    def _dispatch_external_prefetch_retries(self, retries: List[Req]) -> None:
+        if not retries:
+            return
+        limit = self._external_prefetch_lookahead()
+        if limit < 0:
+            limit = len(retries)
+        elif self.prefill_admission_no_token:
+            # Already synchronized at the end of the admission scan.
+            limit = 0
+        else:
+            room = max(0, limit - self.tree_cache.linker.active_prefetch_count())
+            spans = [req.external_prefetch_min_hbm_tokens for req in retries[:room]]
+            limit, _ = self._external_prefetch_gate(spans, no_token=False)
+        for index, req in enumerate(retries):
+            if index >= limit:
+                req.external_prefetch_pending = True
+            else:
+                req.external_prefetch_min_hbm_tokens = 0
+                self._prefetch_kvcache(req)
+
     def _finish_prefill_batch(
         self,
         adder: PrefillAdder,
@@ -6393,14 +6389,7 @@ class Scheduler(
             self._maybe_log_schedule_decision(
                 can_run_list=can_run_list, running_batch=running_batch, adder=adder
             )
-            for retry_req in retry_external_prefetches:
-                if (
-                    self.prefill_admission_no_token
-                    and self._external_prefetch_lookahead() > 0
-                ):
-                    retry_req.external_prefetch_pending = True
-                else:
-                    self._prefetch_kvcache(retry_req)
+            self._dispatch_external_prefetch_retries(retry_external_prefetches)
             return None, running_batch
 
         can_run_set = set(can_run_list)
@@ -6458,16 +6447,7 @@ class Scheduler(
             ):
                 req.external_prefetch_pending = False
                 self._prefetch_kvcache(req)
-        for retry_req in retry_external_prefetches:
-            if (
-                self.prefill_admission_no_token
-                and self._external_prefetch_lookahead() > 0
-            ):
-                # ...unless admission already hit the NO_TOKEN wall: re-arm
-                # behind the HBM gate rather than evicting what was just admitted.
-                retry_req.external_prefetch_pending = True
-            else:
-                self._prefetch_kvcache(retry_req)
+        self._dispatch_external_prefetch_retries(retry_external_prefetches)
         running_batch = self._mix_prefill_with_running(
             new_batch=new_batch,
             running_batch=running_batch,

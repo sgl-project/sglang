@@ -1196,6 +1196,64 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 self._assert_balanced(cache, allocator)
                 cache.sanity_check()
 
+    def test_prefetch_retry_waits_for_each_pool(self):
+        """Full KV credit cannot pay for a missing checkpoint or window."""
+        cache, _, _, allocator = self._fixture(swa=True, mamba=True)
+        linker = cache.linker
+        window = allocator.swa_attn_allocator
+        slots = allocator.state_slots
+        held_states = slots.alloc(slots.available_size())
+        held_window = window.alloc(window.available_size())
+        assert linker.prefetch_capacity_limit([6]) == 0
+        slots.free(held_states[:1])
+        assert linker.prefetch_capacity_limit([6]) == 0
+        window.free(held_window[:2])
+        # Only the last two of six tokens need SWA, plus one checkpoint.
+        assert linker.prefetch_capacity_limit([6, 6]) == 1
+        window.free(held_window[2:])
+        assert linker.prefetch_capacity_limit([6, 6]) == 1
+        slots.free(held_states[1:])
+        assert linker.prefetch_capacity_limit([6, 6]) == 2
+        self._assert_balanced(cache, allocator)
+
+    def test_prefetch_retry_cannot_reclaim_peer_pinned_slots(self):
+        cache, backend, req, allocator = self._fixture(mamba=True)
+        backend.offload = lambda transfers, session_id=None: False
+        slots = allocator.state_slots
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", [11])),
+                value=allocator.alloc(1),
+                mamba_value=slots.alloc(1),
+            )
+        )
+        held_kv = allocator.alloc(26)
+        held_states = slots.alloc(slots.available_size())
+        for pinned_pool in (PoolName.KV, PoolName.MAMBA):
+            backend.pinned_slots = lambda pool: int(pool == pinned_pool)
+            assert cache.linker.prefetch_capacity_limit([6]) == 0
+        backend.pinned_slots = lambda pool: 0
+        assert cache.linker.prefetch_capacity_limit([6]) == 1
+        # With KV available, the checkpoint alone must drive eviction.
+        allocator.free(held_kv)
+        self._enqueue(cache, req)
+        assert len(backend.prefetch_futures) == 1
+        assert cache.mamba_evictable_size() == 0
+        slots.free(held_states)
+        self._assert_balanced(cache, allocator)
+
+    def test_retry_counts_pending_lookup_but_skips_unstored_swa(self):
+        cache, backend, req, allocator = self._fixture(swa=True)
+        backend.pools.pop(PoolName.SWA)
+        linker = UnifiedCacheLinkerWrapper(cache, backend)
+        window = allocator.swa_attn_allocator
+        held = window.alloc(window.available_size())
+        assert linker.prefetch_capacity_limit([30]) == 1
+        window.free(held)
+        self._enqueue(cache, req, complete_lookup=False)
+        assert cache.linker.prefetch_capacity_limit([6]) == 1
+        assert cache.linker.prefetch_capacity_limit([30]) == 0
+
     def test_published_prefetch_is_covered_by_its_session_while_queued(self):
         cache, backend, req, allocator = self._fixture(session=True)
         req.session_id = "s"
@@ -2846,40 +2904,6 @@ def test_check_prefetch_progress_does_not_promote_unrelated_async_lookups():
 
     wrapper.check_prefetch_events()
     assert promoted == [req_b]
-
-
-def test_prefetch_pre_evict_consensus_covers_mamba_state_slots():
-    from sglang.srt.mem_cache.unified_cache.components import MambaComponent
-
-    state_avail = [0]
-    evict_calls = []
-
-    def fake_evict(params):
-        evict_calls.append(params)
-        if params.mamba_num > 0:
-            state_avail[0] += params.mamba_num
-
-    allocator = SimpleNamespace(
-        pools_share_memory=False,
-        state_slots=SimpleNamespace(available_size=lambda: state_avail[0]),
-    )
-    cache = _cache_for_wrapper(
-        page_size=1,
-        token_to_kv_pool_allocator=allocator,
-        mamba_evictable_size=lambda include_pinned=True: (
-            1 if state_avail[0] == 0 else 0
-        ),
-        evict=fake_evict,
-        _all_reduce_attn_groups=lambda _t, _op: None,
-    )
-    wrapper = UnifiedCacheLinkerWrapper(cache=cache, cache_linker=_FakeLinker())
-    mamba_stub = object.__new__(MambaComponent)
-    wrapper._components = [mamba_stub]
-
-    all_can_load, all_can_fit = wrapper._prefetch_pre_evict_consensus(True, 1)
-    assert (all_can_load, all_can_fit) == (True, True)
-    assert len(evict_calls) == 1
-    assert evict_calls[0].mamba_num == 1
 
 
 if __name__ == "__main__":

@@ -40,6 +40,9 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.mem_cache.prefill_match import PrefillScan, PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+    UnifiedCacheLinkerWrapper,
+)
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -300,8 +303,8 @@ def _prefetch_retry_req(rid, last_match_len=None, prefix_len=0):
 class _OneShotAdder(PrefillAdder):
     """Admits requests whose rid starts with 'admit', blocks 'blocked', skips others."""
 
-    def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
-        self.running_batch = batch
+    def __init__(self, *, running_batch, prefill_delayer_single_pass):
+        self.running_batch = running_batch
         self.memory_budget = SimpleNamespace(has_state_slots=False)
         self.can_run_list = []
         self.preempt_list = []
@@ -337,6 +340,7 @@ def _prefill_retry_scheduler(s):
     s.get_num_allocatable_reqs = lambda *args, **kwargs: 100
     s.schedule_planner = Mock(
         bounded_lpm_active=False,
+        needs_consensus_clock=False,
         calc_priority=lambda waiting, *args, **kwargs: list(waiting),
         admission_candidates=lambda waiting: iter(waiting),
         prefill_token_budget=lambda **kwargs: None,
@@ -355,14 +359,15 @@ def _prefill_retry_scheduler(s):
     s.hisparse_coordinator = None
     s.enable_priority_scheduling = False
     s.enable_hierarchical_cache = False
-    s.get_prefill_adder_class = lambda: _OneShotAdder
+    s._create_prefill_adder = _OneShotAdder
     s.request_retirer = None
     s.page_size = 1
     linker = SimpleNamespace(
         load_mode="prefetch",
         prefetches={},
         prefetch_lookahead=0,
-        prefetch_kv_tokens=lambda: 0,
+        _windows=(),
+        cache_linker=SimpleNamespace(pinned_slots=lambda pool: 0),
     )
     linker.active_prefetch_count = lambda: sum(
         1 for st in linker.prefetches.values() if not st.discard
@@ -372,12 +377,13 @@ def _prefill_retry_scheduler(s):
     s.tree_cache = SimpleNamespace(
         buffer_pipeline=None,
         linker=linker,
+        page_size=1,
+        components={},
         prefetch_stop_policy="best_effort",
         storage_prefetch_retries=None,
         check_prefetch_progress=lambda handle: True,
         pop_prefetch_loaded_span=lambda handle: (0, 0),
         pop_prefetch_rejected_tokens=lambda handle: 0,
-        prefetch_rejected_tokens_by_reqid={},
         evictable_size=lambda: 0,
         _all_reduce_attn_groups=lambda tensor, op: None,
         ready_to_load_host_cache=lambda: -1,
@@ -392,7 +398,15 @@ def _prefill_retry_scheduler(s):
         )
     )
     s.token_to_kv_pool_allocator = SimpleNamespace(
-        state_slots=None, pools_share_memory=False, available_size=lambda: 1 << 20
+        state_slots=None,
+        pools_share_memory=False,
+        available_size=lambda: 1 << 20,
+        owner_available_size=lambda: 1 << 20,
+    )
+    s.tree_cache.token_to_kv_pool_allocator = s.token_to_kv_pool_allocator
+    linker.cache = s.tree_cache
+    linker.prefetch_capacity_limit = partial(
+        UnifiedCacheLinkerWrapper.prefetch_capacity_limit, linker
     )
     s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
     s.max_prefill_tokens = 1 << 20
@@ -484,7 +498,9 @@ class TestExternalPrefetchRetryOrdering(CustomTestCase):
         move([held, borrower, stale], s.waiting_queue)
         s.schedule_planner.calc_priority = Mock(return_value=[stale, borrower, held])
         linker = s.tree_cache.linker
-        linker.prefetches[stale.cache_request_handle] = SimpleNamespace(discard=False)
+        linker.prefetches[stale.cache_request_handle] = SimpleNamespace(
+            discard=False, lookup_future=None
+        )
         linker.stop_displaced_active_prefetches = Mock(
             side_effect=lambda keep: linker.prefetches.clear()
         )
@@ -519,6 +535,8 @@ class TestExternalPrefetchRetryOrdering(CustomTestCase):
 
         s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
 
+        self.assertEqual(invalid.storage_prefetch_retry_attempts, 0)
+        self.assertEqual(retry.storage_prefetch_retry_attempts, 1)
         s._abort_unavailable.assert_called_once()
         self.assertIs(s._abort_unavailable.call_args.args[0], invalid)
         s._prefetch_kvcache.assert_called_once_with(retry)
@@ -613,7 +631,22 @@ class TestExternalPrefetchRetryOrdering(CustomTestCase):
         # of prefetching into a full HBM.
         self.assertTrue(s.prefill_admission_no_token)
         self.assertTrue(retry.external_prefetch_pending)
+        self.assertEqual(retry.external_prefetch_min_hbm_tokens, 50)
         s._prefetch_kvcache.assert_not_called()
+
+    def test_evicted_prefix_waits_for_the_exposed_span(self):
+        scheduler = _prefill_retry_scheduler(_scheduler())
+        req = _prefetch_retry_req("retry", last_match_len=100, prefix_len=50)
+        move([req], scheduler.waiting_queue)
+        scheduler.token_to_kv_pool_allocator.owner_available_size = lambda: 49
+        scheduler._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+        self.assertTrue(req.external_prefetch_pending)
+        self.assertEqual(req.external_prefetch_min_hbm_tokens, 50)
+        scheduler.token_to_kv_pool_allocator.owner_available_size = lambda: 50
+        scheduler._trigger_deferred_external_prefetches(2, running_bs=1)
+        self.assertFalse(req.external_prefetch_pending)
+        self.assertEqual(req.storage_prefetch_retry_attempts, 1)
+        scheduler._prefetch_kvcache.assert_called_once_with(req)
 
     def test_disabled_lookahead_does_not_rearm_rejected_prefetch(self):
         s = _prefill_retry_scheduler(_scheduler())
@@ -643,59 +676,28 @@ class TestExternalPrefetchRetryOrdering(CustomTestCase):
 
 
 def _trigger_fake(waiting, room=None, evictable=0, running=1, reduce=None):
-    import types as _types
-
-    class Fake:
-        pass
-
-    fake = Fake()
-    fake.enable_unified_cache_external_linker = True
-    linker = SimpleNamespace(
-        load_mode="prefetch",
-        prefetches={},
-        prefetch_lookahead=0,
-        prefetch_kv_tokens=lambda: 0,
+    scheduler = _prefill_retry_scheduler(_scheduler())
+    scheduler.waiting_queue = waiting
+    scheduler.running_batch = SimpleNamespace(reqs=[None] * running)
+    cache = scheduler.tree_cache
+    cache.evictable_size = lambda: evictable
+    cache._all_reduce_attn_groups = reduce or (lambda tensor, op: None)
+    cache.token_to_kv_pool_allocator.owner_available_size = lambda: (
+        room if room is not None else 1 << 20
     )
-    linker.active_prefetch_count = lambda: sum(
-        1 for st in linker.prefetches.values() if not st.discard
-    )
-    linker.advance_active_prefetch_timeouts = lambda: None
-    linker.stop_displaced_active_prefetches = lambda keep: None
-    tree_cache = SimpleNamespace(
-        linker=linker,
-        prefetch_stop_policy="best_effort",
-        evictable_size=lambda: evictable,
-        prefetch_rejected_tokens_by_reqid={},
-        _all_reduce_attn_groups=reduce or (lambda tensor, op: None),
-    )
-    fake.tree_cache = tree_cache
-    fake.waiting_queue = waiting
-    fake.running_batch = SimpleNamespace(reqs=[None] * running)
-    fake.token_to_kv_pool_allocator = (
-        SimpleNamespace(available_size=lambda: room, pools_share_memory=False)
-        if room is not None
-        else None
-    )
-    fake._external_prefetch_lookahead = _types.MethodType(
-        Scheduler._external_prefetch_lookahead, fake
-    )
-    fake._external_prefetch_hbm_room = _types.MethodType(
-        Scheduler._external_prefetch_hbm_room, fake
-    )
-    fake._linker = linker
-    return fake, linker
+    return scheduler, cache.linker
 
 
 class TestTriggerDeferredGateConsensus(CustomTestCase):
     """The HBM gate is rank-consensus, and a sync rejection stops the scan."""
 
-    def test_gate_min_reduces_hbm_room_across_ranks(self):
+    def test_remote_capacity_veto_keeps_retry_pending(self):
         calls = []
 
         def reduce(tensor, op):
             calls.append((tensor.clone(), op))
-            # A peer-pinned rank reads less free HBM than the local 100.
-            tensor[0] = 50
+            # A peer cannot fit the first candidate.
+            tensor[0] = 0
 
         rearmed = SimpleNamespace(
             external_prefetch_pending=True,
@@ -703,8 +705,7 @@ class TestTriggerDeferredGateConsensus(CustomTestCase):
             cache_request_handle="h0",
             origin_input_ids=list(range(80)),
         )
-        fake, linker = _trigger_fake([rearmed], room=100, reduce=reduce)
-        linker.prefetch_kv_tokens = lambda: 0
+        fake, _ = _trigger_fake([rearmed], room=100, reduce=reduce)
         fired = []
         fake._prefetch_kvcache = lambda req: fired.append(req)
 
@@ -712,75 +713,48 @@ class TestTriggerDeferredGateConsensus(CustomTestCase):
 
         self.assertEqual(len(calls), 1)
         tensor, op = calls[0]
-        # Local room 100 and no NO_TOKEN flag go into the MIN reduction.
-        self.assertEqual(tensor.tolist(), [100, 1])
+        self.assertEqual(tensor.tolist(), [1, 1])
         self.assertEqual(op, torch.distributed.ReduceOp.MIN)
-        # The reduced 50 < needed 80: no rank fires the prefetch.
         self.assertEqual(fired, [])
         self.assertTrue(rearmed.external_prefetch_pending)
 
     def test_sync_rejection_breaks_lookahead_scan(self):
-        req0 = SimpleNamespace(
-            external_prefetch_pending=True,
-            external_prefetch_min_hbm_tokens=0,
-            cache_request_handle="h0",
-            origin_input_ids=list(range(10)),
+        first, second = _prefetch_retry_req("first"), _prefetch_retry_req("second")
+        first.external_prefetch_pending = second.external_prefetch_pending = True
+        fake, _ = _trigger_fake([first, second])
+        rejected = {}
+        fake.tree_cache.pop_prefetch_rejected_tokens = lambda handle: rejected.pop(
+            handle, 0
         )
-        req1 = SimpleNamespace(
-            external_prefetch_pending=True,
-            external_prefetch_min_hbm_tokens=0,
-            cache_request_handle="h1",
-            origin_input_ids=list(range(10)),
-        )
-        fake, linker = _trigger_fake([req0, req1])
-        linker.prefetch_kv_tokens = lambda: 0
-        fake.tree_cache.prefetch_rejected_tokens_by_reqid = {}
         fired = []
 
         def prefetch(req):
-            fired.append(req.cache_request_handle)
-            if req is req0:
-                # Sync-lookup linker rejects immediately: no live prefetch,
-                # just the rejected-token record on the radix cache.
-                fake.tree_cache.prefetch_rejected_tokens_by_reqid[
-                    req.cache_request_handle
-                ] = 10
+            fired.append(req.rid)
+            rejected[req.cache_request_handle] = 10
 
         fake._prefetch_kvcache = prefetch
-
         Scheduler._trigger_deferred_external_prefetches(fake, 2)
+        self.assertEqual(fired, ["first"])
+        self.assertTrue(first.external_prefetch_pending)
+        self.assertEqual(first.external_prefetch_min_hbm_tokens, 10)
+        self.assertEqual(first.storage_prefetch_retry_attempts, 1)
+        self.assertFalse(rejected)
 
-        # The scan stops at the rejected head instead of letting req1 steal HBM.
-        self.assertEqual(fired, ["h0"])
-
-    def test_gate_min_reduces_room_without_double_deducting_in_flight(self):
-        calls = []
-
-        def reduce(tensor, op):
-            calls.append((tensor.clone(), op))
-            tensor[0] = min(int(tensor[0].item()), 60)
-
-        rearmed = SimpleNamespace(
-            external_prefetch_pending=True,
-            external_prefetch_min_hbm_tokens=80,
-            cache_request_handle="h0",
-            origin_input_ids=list(range(80)),
-        )
-        fake, linker = _trigger_fake([rearmed], room=100, reduce=reduce)
-        linker.prefetch_kv_tokens = lambda: 30
+    def test_retry_waits_for_capacity_then_resumes(self):
+        first, second = _prefetch_retry_req("first"), _prefetch_retry_req("second")
+        for req in (first, second):
+            req.external_prefetch_pending = True
+            req.external_prefetch_min_hbm_tokens = 60
+        fake, linker = _trigger_fake([first, second], room=100)
+        # These LOAD slots are already deducted from the 100 free tokens.
+        linker.prefetches["other"] = SimpleNamespace(discard=False, lookup_future=None)
         fired = []
-        fake._prefetch_kvcache = lambda req: fired.append(req)
-
-        Scheduler._trigger_deferred_external_prefetches(fake, 2, no_token=False)
-
-        self.assertEqual(len(calls), 1)
-        tensor, op = calls[0]
-        # available_size() already deducts taken prefetch slots, so room=100
-        # enters MIN reduction without subtracting prefetch_kv_tokens() twice.
-        self.assertEqual(tensor.tolist(), [100, 1])
-        self.assertEqual(op, torch.distributed.ReduceOp.MIN)
-        self.assertEqual(fired, [])
-        self.assertTrue(rearmed.external_prefetch_pending)
+        fake._prefetch_kvcache = lambda req: fired.append(req.rid)
+        Scheduler._trigger_deferred_external_prefetches(fake, 2)
+        self.assertEqual(fired, ["first"])
+        self.assertTrue(second.external_prefetch_pending)
+        Scheduler._trigger_deferred_external_prefetches(fake, 2)
+        self.assertEqual(fired, ["first", "second"])
 
     def test_discarded_prefetch_does_not_block_lookahead_window(self):
         waiting_req = SimpleNamespace(
@@ -800,10 +774,19 @@ class TestTriggerDeferredGateConsensus(CustomTestCase):
         self.assertEqual(fired, ["h1"])
         self.assertFalse(waiting_req.external_prefetch_pending)
 
-    def test_shared_memory_allocator_disables_scalar_hbm_room_gate(self):
-        fake, _ = _trigger_fake([], room=100)
-        fake.token_to_kv_pool_allocator.pools_share_memory = True
-        self.assertIsNone(fake._external_prefetch_hbm_room())
+    def test_idle_retry_falls_back_only_after_discarded_write_drains(self):
+        head = _prefetch_retry_req("head")
+        head.external_prefetch_pending = True
+        head.external_prefetch_min_hbm_tokens = 80
+        fake, linker = _trigger_fake([head], room=10, running=0)
+        linker.prefetches[head.cache_request_handle] = SimpleNamespace(discard=True)
+        Scheduler._trigger_deferred_external_prefetches(fake, 1)
+        self.assertTrue(head.external_prefetch_pending)
+        linker.prefetches.clear()
+        Scheduler._trigger_deferred_external_prefetches(fake, 1)
+        self.assertFalse(head.external_prefetch_pending)
+        self.assertEqual(head.external_prefetch_min_hbm_tokens, 0)
+        fake._prefetch_kvcache.assert_not_called()
 
     def test_sync_prefill_admission_no_token_max_reduces_across_ranks(self):
         seen = []
@@ -844,7 +827,7 @@ class TestTriggerDeferredGateConsensus(CustomTestCase):
             0  # auto mode: base_limit >= 2, shrinks to 1 on no_token
         )
         fake.tree_cache.prefetch_stop_policy = "timeout"
-        active_state = SimpleNamespace(discard=False)
+        active_state = SimpleNamespace(discard=False, lookup_future=None)
         linker.prefetches["a"] = active_state
         timeout_calls = [0]
 
@@ -900,7 +883,7 @@ class TestTriggerDeferredGateConsensus(CustomTestCase):
         self.assertEqual(pending_b.external_prefetch_min_hbm_tokens, 200)
 
         # Now with an active prefetch behind head B, timeout polling still runs on HBM shortage.
-        linker.prefetches["a"] = SimpleNamespace(discard=False)
+        linker.prefetches["a"] = SimpleNamespace(discard=False, lookup_future=None)
         timeout_calls = [0]
         linker.advance_active_prefetch_timeouts = lambda: timeout_calls.__setitem__(
             0, timeout_calls[0] + 1
@@ -920,7 +903,7 @@ class TestTriggerDeferredGateConsensus(CustomTestCase):
         fake, linker = _trigger_fake([pending_head], room=100)
         linker.prefetch_lookahead = 1
         fake.tree_cache.prefetch_stop_policy = "timeout"
-        active_state = SimpleNamespace(discard=False)
+        active_state = SimpleNamespace(discard=False, lookup_future=None)
         linker.prefetches["a"] = active_state
 
         def expire_active():
