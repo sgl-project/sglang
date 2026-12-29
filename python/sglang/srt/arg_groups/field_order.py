@@ -645,5 +645,7 @@ POSITIONAL_FIELD_ORDER = (
     "disaggregation_decode_admission_cap",
     "disaggregation_decode_admission_max_wait_ms",
     "hicache_mamba_dtype",
+    "paged_experts_replacement_policy",
+    "paged_experts_decay_half_life",
 )
 # fmt: on

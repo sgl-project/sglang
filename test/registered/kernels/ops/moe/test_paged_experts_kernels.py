@@ -1510,6 +1510,137 @@ class TestFusedHostCopyTriton(CustomTestCase):
             )
             self.assertTrue(torch.equal(out, want))
 
+    def test_decayed_lfu_fused_equals_copy_then_compute_bitwise(self):
+        """Decayed-LFU decide + Triton fused host copy matches copy-then-compute bitwise
+        across all routing patterns and CUDA graph replays, leaving every slot filled."""
+        from sglang.kernels.ops.moe.paged_experts import (
+            paged_experts_decide_decayed_lfu,
+        )
+        from sglang.srt.layers.moe.paged_experts.residency import DeviceResidency
+
+        half_life = 8.0
+
+        def decide(state, topk, weights, *, host_ids):
+            run_ids = torch.empty_like(topk)
+            run_w = torch.empty_like(weights)
+            paged_experts_decide_decayed_lfu(
+                topk,
+                weights,
+                state.step,
+                state.slot_expert,
+                state.expert_slot,
+                state.slot_lastuse,
+                state.slot_priority,
+                state.priority_base,
+                half_life,
+                state.src,
+                state.dst,
+                state.count,
+                run_ids,
+                run_w,
+                host_ids=host_ids,
+            )
+            return run_ids, run_w
+
+        for name, routing in ROUTINGS.items():
+            with self.subTest(routing=name):
+                topk = torch.tensor(routing, dtype=torch.int32, device="cuda")
+                weights = torch.rand(topk.shape, device="cuda")
+
+                copy_state = DeviceResidency(
+                    num_experts=E,
+                    num_slots=K,
+                    device="cuda",
+                    replacement_policy="decayed_lfu",
+                    decay_half_life=half_life,
+                )
+                ids_s, w_s = decide(
+                    copy_state, topk.flatten(), weights.flatten(), host_ids=False
+                )
+                self.layer.reset()
+                self.layer.gather(copy_state)
+                want = self._run(
+                    self.x,
+                    self.layer.slots["w13"],
+                    self.layer.slots["w2"],
+                    ids_s.view(topk.shape),
+                    w_s.view(topk.shape),
+                    {},
+                )
+
+                fused_state = DeviceResidency(
+                    num_experts=E,
+                    num_slots=K,
+                    device="cuda",
+                    replacement_policy="decayed_lfu",
+                    decay_half_life=half_life,
+                )
+                ids_f, w_f = decide(
+                    fused_state, topk.flatten(), weights.flatten(), host_ids=True
+                )
+                self.layer.reset()
+                got = self._run(
+                    self.x,
+                    self.layer.slots["w13"],
+                    self.layer.slots["w2"],
+                    ids_f.view(topk.shape),
+                    w_f.view(topk.shape),
+                    self._paged_expert_info(fused_state),
+                )
+                self.assertTrue(torch.equal(got, want))
+                self.assertTrue(
+                    torch.equal(copy_state.slot_priority, fused_state.slot_priority)
+                )
+                self.layer.assert_slots_hold(self, fused_state)
+
+        # Captured CUDA graph replays under decayed-LFU + fused host copy.
+        self.layer.reset()
+        state = DeviceResidency(
+            num_experts=E,
+            num_slots=K,
+            device="cuda",
+            replacement_policy="decayed_lfu",
+            decay_half_life=half_life,
+        )
+        paged_expert_info = self._paged_expert_info(state)
+        topk = torch.zeros(4, 2, dtype=torch.int32, device="cuda")
+        weights = torch.ones(4, 2, device="cuda")
+
+        def step():
+            ids, w = decide(state, topk.flatten(), weights.flatten(), host_ids=True)
+            return self._run(
+                self.x,
+                self.layer.slots["w13"],
+                self.layer.slots["w2"],
+                ids.view(4, 2),
+                w.view(4, 2),
+                paged_expert_info,
+            )
+
+        step()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = step()
+        generator = torch.Generator().manual_seed(2)
+        for _ in range(6):
+            routing = torch.stack(
+                [torch.randperm(E, generator=generator)[:2] for _ in range(4)]
+            )
+            topk.copy_(routing.to(torch.int32))
+            weights.copy_(torch.rand(4, 2, generator=generator))
+            graph.replay()
+            self.layer.assert_slots_hold(self, state)
+            slot_ids = state.expert_slot[topk.long()]
+            want = self._run(
+                self.x,
+                self.layer.slots["w13"],
+                self.layer.slots["w2"],
+                slot_ids,
+                weights,
+                {},
+            )
+            self.assertTrue(torch.equal(out, want))
+
 
 def _torch_moe(x, w1, w2, ids, weights):
     """The MoE layer in PyTorch on dequantized weights (w1 [E, 2I, H] gate then up, w2
