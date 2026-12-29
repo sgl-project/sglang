@@ -1,3 +1,4 @@
+from collections import OrderedDict
 from math import gcd
 
 import cuda.bindings.driver as cuda
@@ -11,7 +12,10 @@ from cutlass.memory import SmemAllocator
 from quack import layout_utils
 
 _LOG2_E = 1.4426950408889634
-_COMPILED = {}
+_MAX_EAGER_KERNELS = 128
+_COMPILED = OrderedDict()
+# Graph replay needs the compiled module even after eager LRU eviction.
+_CAPTURED = {}
 
 
 def gr_paged_decode_attention(
@@ -26,6 +30,7 @@ def gr_paged_decode_attention(
     history_lens,
     page_size,
     scale,
+    context_page_count=None,
     current_key=None,
     current_value=None,
     persist_current=None,
@@ -84,9 +89,11 @@ def gr_paged_decode_attention(
         tensor_specs,
     )
     # The backend owns this scratch for one forward over its static KV pool.
-    if _workspace is not None and not torch.cuda.is_current_stream_capturing():
+    capturing = torch.cuda.is_current_stream_capturing()
+    if _workspace is not None and not capturing:
         workspace_key = (
             cache_key,
+            context_page_count,
             torch.cuda.current_stream(q.device).cuda_stream,
         )
         prepared = _workspace.get(workspace_key)
@@ -97,15 +104,21 @@ def gr_paged_decode_attention(
             return out
     else:
         _workspace = None
-    compiled, num_splits = _COMPILED.get(cache_key, (None, 0))
+    # Target 256 CTAs on Hopper. Different unpadded lengths in one bucket
+    # may need different split-KV reduction orders.
     batch, width, q_heads, dim = tensor_specs[0][1]
+    num_ctas = batch * q_heads * ((width + 63) // 64)
+    if context_page_count is None:
+        context_page_count = context_pages.shape[1]
+    context_capacity = context_page_count * page_size
+    num_splits = min(16, max(1, 256 // num_ctas), max(1, context_capacity // 256))
+    cache_key = (cache_key, num_splits)
+    compiled = _CAPTURED.get(cache_key)
+    if compiled is None:
+        compiled = _COMPILED.get(cache_key)
 
     if compiled is None:
         kv_heads = key_pool.shape[1]
-        # Target 256 CTAs on Hopper; limit splits using the context capacity.
-        num_ctas = batch * q_heads * ((width + 63) // 64)
-        context_capacity = context_pages.shape[1] * page_size
-        num_splits = min(16, max(1, 256 // num_ctas), max(1, context_capacity // 256))
         async_kv = aligned_kv and all(
             t.stride(-1) == 1
             and all(s * t.element_size() % 16 == 0 for s in t.stride()[:-1])
@@ -178,7 +191,14 @@ def gr_paged_decode_attention(
                 cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                 options="--enable-tvm-ffi",
             )
-        _COMPILED[cache_key] = compiled, num_splits
+    if capturing:
+        compiled = _CAPTURED.setdefault(cache_key, compiled)
+        _COMPILED.pop(cache_key, None)
+    elif cache_key not in _CAPTURED:
+        _COMPILED[cache_key] = compiled
+        _COMPILED.move_to_end(cache_key)
+        if len(_COMPILED) > _MAX_EAGER_KERNELS:
+            _COMPILED.popitem(last=False)
 
     if _workspace is not None:
         _workspace[workspace_key] = (

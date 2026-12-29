@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import torch
+
 from sglang.kernels.ops.attention.flash_attention_v4 import (
     flash_attn_with_kvcache,
     is_flash_attention_v4_available,
@@ -311,6 +312,64 @@ class TestFA4GRPagedPrefillAttention(CustomTestCase):
 class TestCuTeGRPagedAttention(CustomTestCase):
     def setUp(self):
         torch.manual_seed(17)
+
+    @torch.inference_mode()
+    def test_eager_reuses_kernel_across_lengths_with_same_split_count(self):
+        page_size, dim = 128, 64
+        backend = make_backend(page_size)
+        q = torch.randn(1, 1, 2, dim, device="cuda").bfloat16()
+        k = torch.randn(769 + 5, 1, dim, device="cuda").bfloat16()
+        v = torch.randn_like(k)
+        key, value, full = layout(
+            k[:769],
+            v[:769],
+            k[769:, None],
+            v[769:, None],
+            page_size,
+            torch.zeros(1, 5, dtype=torch.long, device="cuda"),
+        )
+        # Six and seven pages use three splits. Five pages fit the same
+        # bucket but must keep the original two-split reduction order.
+        kernels = []
+        for length, steps, splits in (
+            (641, 1, 3),
+            (769, 2, 3),
+            (769, 4, 3),
+            (513, 4, 2),
+            (769, 5, 3),
+        ):
+            meta = replace(
+                full,
+                context_len=length,
+                context_locs=full.context_locs[:length],
+                context_pages=full.context_pages[
+                    : (length + page_size - 1) // page_size
+                ],
+                step=steps - 1,
+                topk_indices=full.topk_indices.new_zeros((1, steps)),
+                out_cache_loc=full.beam_pages[steps - 1] * page_size,
+            )
+            batch = SimpleNamespace(
+                forward_mode=ForwardMode.DECODE, gr_paged_metadata=meta
+            )
+            backend.init_forward_metadata(batch)
+            actual = backend._decode_attention(q, key, value, meta, dim**-0.5)
+            expected = dense_attention(
+                q[0],
+                torch.cat((k[:length], k[769 : 769 + steps])),
+                torch.cat((v[:length], v[769 : 769 + steps])),
+                dim**-0.5,
+            )
+            torch.testing.assert_close(
+                actual[0].cpu(), expected, atol=0.002, rtol=0.008
+            )
+            compiled, num_splits, _ = next(iter(meta.decode_workspace.values()))
+            kernels.append(compiled)
+            self.assertEqual(num_splits, splits)
+        self.assertIs(kernels[0], kernels[1])
+        self.assertIs(kernels[0], kernels[2])
+        self.assertIsNot(kernels[0], kernels[3])
+        self.assertIsNot(kernels[0], kernels[4])
 
     @torch.inference_mode()
     def test_current_kv_direct_read_separate_store_and_graph_runtime_persistence(self):
@@ -660,7 +719,11 @@ class TestCuTeGRPagedAttention(CustomTestCase):
 
     def test_context_checkpoint_waits_for_current_decode_reader(self):
         from sglang.srt.mem_cache.common import checkpoint_kv_cache
+        from sglang.srt.runtime_context import get_context
 
+        self.enterContext(
+            get_context().override_server_args(page_size=16, enable_gr=True)
+        )
         schedule, forward = torch.cuda.Stream(), torch.cuda.Stream()
         with torch.cuda.stream(schedule):
             state = GRPagedKVState(64, 4, 1, 16)
