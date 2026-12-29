@@ -24,6 +24,8 @@ from sglang.srt.eplb.eplb_manager import EPLBManager
 from sglang.srt.eplb.expert_distribution import (
     ExpertDistributionRecorder,
     _CircularBuffer,
+    should_advance_eplb_counter,
+    should_record_forward_pass,
 )
 from sglang.srt.eplb.expert_location import (
     ExpertLocationMetadata,
@@ -31,6 +33,8 @@ from sglang.srt.eplb.expert_location import (
 )
 from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
 from sglang.srt.layers.moe import MoeA2ABackend
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_context,
     get_device,
@@ -75,10 +79,23 @@ def _config(**overrides):
     return get_context().override_server_args(**(fields | overrides))
 
 
+_batch = partial(
+    ForwardBatch,
+    input_ids=None,
+    req_pool_indices=None,
+    seq_lens=None,
+    out_cache_loc=None,
+    seq_lens_sum=0,
+)
+
+
 def _run_rank(rank, url, window, old, expected):
     dist.init_process_group("gloo", init_method=url, rank=rank, world_size=2)
     try:
-        with _config(), get_parallel().override(tp_rank=rank):
+        with (
+            _config(attn_dp_size=2),
+            get_parallel().override(tp_rank=rank, attn_dp_rank=rank),
+        ):
             for layers in (len(old), 1, 0):
                 actual = _solve(window[:, :layers], old[:layers])
                 assert torch.equal(actual, expected[:layers])
@@ -244,18 +261,29 @@ def _run_cutovers(rank, config, meta, recorder):
         get_weight_updater=lambda: SimpleNamespace(update_weights_from_disk=None),
     )
     cached, _ = meta.mega_gate_maps("static")
+    normal = _batch(ForwardMode.DECODE, 8, original_global_num_tokens_cpu=[8, 8])
     history = torch.zeros(8, 3, 4, dtype=torch.int32)
     for step in range(6):
         history[step, [0, 2], 2 * (step % 2) : 2 * (step % 2) + 2] = step + 1
         physical = history[step].gather(1, meta.physical_to_logical_map)
-        with recorder.with_forward_pass(step, None):
+        with recorder.with_forward_pass(step, normal):
             for layer in range(3):
                 with recorder.with_current_layer(layer):
                     row = recorder.get_current_pass_local_count_buffer(
                         num_experts=4, ep_rank=rank, ep_size=2
                     )
-                    row.copy_(physical[layer, slots])
-        manager.on_forward_pass_end()
+                    row.add_(physical[layer, slots])
+        if should_advance_eplb_counter(normal):
+            manager.on_forward_pass_end()
+        if step == 1:
+            # A replay can still write the captured row while a cutover is pending.
+            mode = ForwardMode.DECODE if rank == 0 else ForwardMode.IDLE
+            drain = _batch(mode, 1 - rank, original_global_num_tokens_cpu=[1, 0])
+            with recorder.with_forward_pass(-1, drain):
+                row.add_(1)
+            if should_advance_eplb_counter(drain):
+                manager.on_forward_pass_end()
+            assert meta.physical_to_logical_map[0].tolist() == [0, 1, 2, 3]
         assert torch.equal(recorder.snapshot_logical_count(), history)
         if step == 2:
             assert meta.physical_to_logical_map.tolist() == [
@@ -279,6 +307,56 @@ def _run_cutovers(rank, config, meta, recorder):
 
 
 class TestCovarianceEPLB(CustomTestCase):
+    def _check_pass(self, batch, active):
+        self.assertIs(should_record_forward_pass(batch), active)
+        self.assertIs(should_advance_eplb_counter(batch), active)
+
+    def test_dp_decode_drain(self):
+        """Active and idle ranks must agree before and after MAX_LEN padding."""
+        with _config(tp_size=8, ep_size=8, attn_dp_size=4):
+            for counts, active in (
+                ([25, 0, 0, 0], False),
+                ([32, 31, 0, 0], False),
+                ([32, 32, 0, 0], True),
+                ([64, 64, 0, 0], True),
+            ):
+                for size in counts:
+                    mode = ForwardMode.DECODE if size else ForwardMode.IDLE
+                    batch = _batch(mode, size, original_global_num_tokens_cpu=counts)
+                    batch.global_num_tokens_cpu = counts
+                    self._check_pass(batch, active)
+                    batch.global_num_tokens_cpu = [max(counts)] * 4
+                    self._check_pass(batch, active)
+
+    def test_dp_local_counts_and_prefill(self):
+        with _config(attn_dp_size=2):
+            for mode, size in ((ForwardMode.DECODE, 1), (ForwardMode.IDLE, 0)):
+                batch = _batch(mode, size)
+                self._check_pass(batch, True)
+                batch.original_global_num_tokens_cpu = [size]
+                self._check_pass(batch, True)
+                batch.original_global_num_tokens_cpu = [1, 0]
+                batch.is_extend_in_batch = True
+                self._check_pass(batch, True)
+
+    def test_tp_decode_drain(self):
+        with _config():
+            self._check_pass(None, True)
+            for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+                self._check_pass(_batch(mode, 1), False)
+                self._check_pass(_batch(mode, 16), True)
+                self._check_pass(_batch(mode, 16, _original_batch_size=1), False)
+            for mode in (
+                ForwardMode.EXTEND,
+                ForwardMode.MIXED,
+                ForwardMode.DLLM_EXTEND,
+            ):
+                self._check_pass(_batch(mode, 1), True)
+            self._check_pass(_batch(ForwardMode.IDLE, 16), False)
+            self._check_pass(_batch(ForwardMode.DECODE, None), True)
+        with _config(eplb_algorithm="deepseek"):
+            self._check_pass(_batch(ForwardMode.DECODE, 1), True)
+
     def test_tile_cost_and_partial_window(self):
         ring = _CircularBuffer((2, 3), 256, torch.int32, "cpu")
         for _ in range(32):

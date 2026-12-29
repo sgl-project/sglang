@@ -41,6 +41,7 @@ import torch.distributed
 from sglang.kernels.ops.moe.eplb_map_record import record_physical_counts
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_location import get_eplb_group
+from sglang.srt.layers.dp_attention import dp_gather_width
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.metrics_collector import (
@@ -48,9 +49,13 @@ from sglang.srt.observability.metrics_collector import (
     ExpertDispatchCollector,
     resolve_collector_class,
 )
+from sglang.srt.runtime_context import (
+    get_context,
+)
 from sglang.srt.runtime_context import get_device as get_device_namespace
 from sglang.srt.runtime_context import (
     get_exec,
+    get_parallel,
     get_platform,
     get_schedule,
     logs_expert_balancedness_to_server_log,
@@ -62,6 +67,9 @@ if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location import ExpertLocationMetadata
 
 logger = logging.getLogger(__name__)
+
+# Keep 64-request waves on EP8 while excluding their fast decode tails.
+_MIN_COVARIANCE_DECODE_REQS_PER_EP_RANK = 8
 
 
 # AMD specific function
@@ -81,8 +89,49 @@ def megamoe_prefill_only_recorder_enabled() -> bool:
     )
 
 
-# non-hip platform always return True
-def should_record_forward_pass(forward_batch: ForwardBatch) -> bool:
+def _uses_covariance_eplb() -> bool:
+    return (
+        get_context().is_config_namespace_published("exec")
+        and get_exec().moe.eplb_algorithm == "covariance"
+    )
+
+
+def _should_count_covariance_pass(forward_batch: ForwardBatch) -> bool:
+    dp_width = dp_gather_width()
+    mode = forward_batch.forward_mode
+    is_extend = forward_batch.is_extend_in_batch or (
+        dp_width <= 1 and mode is not None and mode.is_extend_without_speculative()
+    )
+    if megamoe_prefill_only_recorder_enabled():
+        return is_extend and not _is_model_capture_mode()
+
+    ep_size = get_parallel().ep_size
+    if is_extend or ep_size <= 1:
+        return True
+
+    if dp_width > 1:
+        # Only a full scheduler gather agrees across ranks and survives eager padding.
+        counts = forward_batch.original_global_num_tokens_cpu
+        if counts is None or len(counts) < dp_width:
+            return True
+        global_reqs = sum(counts)
+    else:
+        global_reqs = forward_batch._original_batch_size
+        if global_reqs is None:
+            global_reqs = forward_batch.batch_size
+        if global_reqs is None:
+            return True
+        if mode == ForwardMode.IDLE:
+            return False
+
+    return global_reqs >= _MIN_COVARIANCE_DECODE_REQS_PER_EP_RANK * ep_size
+
+
+def should_record_forward_pass(forward_batch: ForwardBatch | None) -> bool:
+    if forward_batch is None:
+        return True
+    if _uses_covariance_eplb():
+        return _should_count_covariance_pass(forward_batch)
     if not megamoe_prefill_only_recorder_enabled():
         return True
     if _is_model_capture_mode():
@@ -92,16 +141,15 @@ def should_record_forward_pass(forward_batch: ForwardBatch) -> bool:
     return int(forward_batch.extend_num_tokens or 0) > 0
 
 
-# non-hip platform always return True
-def should_advance_eplb_counter(forward_batch: ForwardBatch) -> bool:
-    """Whether a finished pass counts towards the EPLB rebalance interval.
-
-    Unlike `should_record_forward_pass`, which is local to this rank, the
-    counter has to advance in lockstep across ranks, so it keys off the globally
-    synchronized `is_extend_in_batch` rather than this rank's forward mode.
-    """
+def should_advance_eplb_counter(forward_batch: ForwardBatch | None) -> bool:
+    """Whether a finished pass counts towards the EPLB rebalance interval."""
+    if forward_batch is None:
+        return True
+    if _uses_covariance_eplb():
+        return _should_count_covariance_pass(forward_batch)
     if not megamoe_prefill_only_recorder_enabled():
         return True
+    # Rank-local prefill recording still needs a synchronized counter.
     return forward_batch.is_extend_in_batch
 
 
