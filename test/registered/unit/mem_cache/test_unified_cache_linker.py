@@ -37,6 +37,7 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
+from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
@@ -521,6 +522,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         metrics=None,
         load_mode="prefetch",
         async_lookup=True,
+        lookahead=0,
     ):
         cfg = CacheConfig(
             page_size=1 if mamba else 2,
@@ -542,6 +544,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             backend.pools[PoolName.SWA] = object()
         backend.load_mode = load_mode
         backend.prefetch_policy = policy
+        backend.prefetch_lookahead = lookahead
         if async_lookup:
             backend.prefetch_async_lookup = True
         backend.lookup_futures = []
@@ -630,6 +633,76 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         if complete_lookup and len(backend.lookup_futures) > submitted:
             backend.lookup_futures[-1].set_result(list(backend.restorable))
             cache.linker.check_prefetch_events()
+
+    def test_admission_does_not_promote_an_unrelated_ready_lookup(self):
+        cache, backend, req, allocator = self._fixture(policy="best_effort")
+        self._enqueue(cache, req)
+        self._enqueue(cache, self._request("other", start=11), complete_lookup=False)
+        backend.lookup_futures[-1].set_result(backend.restorable)
+        assert cache.check_prefetch_progress(req.cache_request_handle)
+        assert allocator.available_size() == 26
+        assert len(backend.prefetch_futures) == 1
+        cache.linker.check_prefetch_events()
+        assert len(backend.prefetch_futures) == 2
+        self._assert_balanced(cache, allocator)
+
+    def test_blocked_window_respects_stop_policy(self):
+        for policy in ("best_effort", "timeout", "wait_complete"):
+            with self.subTest(policy=policy):
+                cache, backend, old, allocator = self._fixture(policy=policy)
+                self._enqueue(cache, old)
+                write = backend.prefetch_futures[0]
+                assert write.set_running_or_notify_cancel()
+                head = self._request("head", start=11)
+                head.external_prefetch_pending = True
+                window = cache.linker.prefetch_window
+                window.begin_pass(1)
+                window.dispatch([head, old], allocatable=1, no_token=True, running=1)
+                if policy == "timeout":
+                    assert head.external_prefetch_pending
+                    state = cache.linker.prefetches[old.cache_request_handle]
+                    state.wait_started -= state.timeout_s + 1
+                    window.begin_pass(1)
+                    window.dispatch(
+                        [head, old], allocatable=1, no_token=True, running=1
+                    )
+                assert head.external_prefetch_pending == (policy == "wait_complete")
+                assert allocator.available_size() == 26
+                write.set_result(True)
+                cache.linker.check_prefetch_events()
+                assert self._match(cache, old).device_prefix_len == (
+                    6 if policy == "wait_complete" else 0
+                )
+                self._assert_balanced(cache, allocator)
+
+    def test_fixed_window_counts_draining_writes_only_against_memory(self):
+        cache, backend, old, allocator = self._fixture(lookahead=1)
+        self._enqueue(cache, old)
+        assert backend.prefetch_futures[0].set_running_or_notify_cancel()
+        cache.linker.release_request(old.cache_request_handle)
+        head = self._request("head", start=11)
+        head.external_prefetch_pending = old.external_prefetch_pending = True
+        window = cache.linker.prefetch_window
+        window.begin_pass(2)
+        window.dispatch([old, head], allocatable=2, no_token=False, running=1)
+        assert old.external_prefetch_pending and head.external_prefetch_pending
+        window.dispatch([head, old], allocatable=2, no_token=False, running=1)
+        assert not head.external_prefetch_pending
+        assert allocator.available_size() == 26
+
+    def test_synchronous_capacity_rejection_stops_lookahead(self):
+        cache, backend, head, allocator = self._fixture(async_lookup=False, mamba=True)
+        slots = allocator.state_slots
+        held = slots.alloc(slots.available_size())
+        tail = self._request("tail", start=11)
+        head.external_prefetch_pending = tail.external_prefetch_pending = True
+        window = cache.linker.prefetch_window
+        window.begin_pass(2)
+        window.dispatch([head, tail], allocatable=2, no_token=False, running=1)
+        assert cache.pop_prefetch_rejected_tokens(head.cache_request_handle) == 6
+        assert tail.external_prefetch_pending
+        slots.free(held)
+        self._assert_balanced(cache, allocator)
 
     def test_prefetch_respects_window_reprefill_tail(self):
         cache, backend, req, allocator = self._fixture(swa=True)
@@ -1271,6 +1344,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             try:
                 self._check_layer_wise_rollback(rank)
                 self._check_prefetch_capacity(rank)
+                self._check_prefetch_window(rank)
                 self._check_partial_rejection(rank)
             finally:
                 self.doCleanups()
@@ -1292,6 +1366,33 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert not cache.linker.inflight_load_rids
         slots.free(held_states)
         self._assert_balanced(cache, allocator)
+
+    def _check_prefetch_window(self, rank):
+        cache, backend, head, allocator = self._fixture(mamba=True)
+        backend.publishes_inserted_kv = True
+        cache.attn_tp_group = torch.distributed.group.WORLD
+        window = cache.linker.prefetch_window
+        held = allocator.alloc(28 if rank else 0)
+        head.external_prefetch_pending = True
+        head.external_prefetch_min_hbm_tokens = 6
+        window.begin_pass(1 + rank)
+        assert 1 + rank - window.extra_rows == 1
+        slots = allocator.state_slots
+        held_states = slots.alloc(slots.available_size() if rank else 0)
+        budget = PrefillBudget(allocator, cache)
+        budget.peer_capacity = window.peer_capacity()
+        assert budget.remaining_total == 4
+        assert not budget.state_slots_fit(1)
+        slots.free(held_states)
+        window.dispatch([head], allocatable=1, no_token=False, running=1)
+        assert head.external_prefetch_pending
+        assert not backend.lookup_futures
+        assert window.sync_admission(rank == 0, rank == 1) == (True, True)
+        allocator.free(held)
+        window.begin_pass(2)
+        window.dispatch([head], allocatable=2, no_token=False, running=1)
+        assert not head.external_prefetch_pending
+        assert len(backend.lookup_futures) == 1
 
     def _check_prefetch_capacity(self, rank):
         cache, backend, req, allocator = self._fixture(swa=True)
