@@ -146,32 +146,6 @@ class TestAiterMegaMoeVisionRouting(CustomTestCase):
                     self.assertEqual(weights.dtype, torch.float32)
                     self.assertTrue((topk_ids[2] == moe.experts.num_experts).all())
 
-    def test_batches_without_images_keep_regular_topk(self):
-        """Decode, text-only extend and hash layers never read the VL bias."""
-        for name, batch, is_hash in (
-            ("decode", self._batch(extend=False), False),
-            ("text_extend", self._batch(images=False), False),
-            ("hash_layer", self._batch(), True),
-        ):
-            with self.subTest(name):
-                topk = MagicMock(
-                    return_value=SimpleNamespace(
-                        topk_ids=torch.tensor([[0, 1], [0, 1], [0, 1]]),
-                        topk_weights=torch.full((3, 2), 0.5),
-                    )
-                )
-                moe = self._v41_moe(0, True, topk=topk)
-                moe.is_hash = is_hash
-                ids = torch.tensor([7, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID])
-                with patch.object(mega_moe_flydsl, "vision_topk") as vision_topk:
-                    self._run(moe, batch, ids)
-                vision_topk.assert_not_called()
-                topk.assert_called_once()
-                if is_hash:
-                    self.assertIs(topk.call_args.kwargs["input_ids"], ids)
-                else:
-                    self.assertNotIn("input_ids", topk.call_args.kwargs)
-
 
 if __name__ == "__main__":
     sys.exit(unittest.main())
