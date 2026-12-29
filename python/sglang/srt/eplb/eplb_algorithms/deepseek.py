@@ -45,32 +45,35 @@ def _greedy_packing(
 
     Per layer, items are taken in ``order`` (heaviest first) and each goes to
     the lightest pack that still has room, lowest pack index on ties. Pack
-    weights accumulate in float64 in the same order as the per-layer Python
-    loop this replaces, so the result is identical; stepping all layers
-    together keeps the Python loop at ``num_groups`` iterations instead of
-    ``num_layers * num_groups * num_packs``.
+    weights accumulate in the input dtype: float64 for balanced_packing's
+    Python sums and float32 for the hierarchical prefill group loads.
 
     Parameters:
         order: [X, n], item ids of each layer sorted by descending weight
-        weight: [X, n], float64 weight of each item
+        weight: [X, n], weight of each item
     """
     num_layers, num_groups = order.shape
+    # Fold the layer into each index once instead of indexing by (layer, id)
+    # for every gather and scatter in the greedy loop.
     layers = np.arange(num_layers)
-    pack_weights = np.zeros((num_layers, num_packs), dtype=np.float64)
-    pack_items = np.zeros((num_layers, num_packs), dtype=np.int64)
-    pack_index = np.full((num_layers, num_groups), -1, dtype=np.int64)
-    rank_in_pack = np.full((num_layers, num_groups), -1, dtype=np.int64)
-    for k in range(num_groups):
-        group = order[:, k]
-        has_room = pack_items < groups_per_pack
+    group_ids = order + (layers * num_groups)[:, None]
+    pack_offsets = layers * num_packs
+    weights = weight.ravel()
+    pack_weights = np.zeros(num_layers * num_packs, dtype=weight.dtype)
+    pack_items = np.zeros(num_layers * num_packs, dtype=np.int64)
+    pack_index = np.empty(num_layers * num_groups, dtype=np.int64)
+    rank_in_pack = np.empty_like(pack_index)
+    for group in group_ids.T:
         # argmin returns the first minimum, matching min() over ascending ids.
-        pack = np.where(has_room, pack_weights, np.inf).argmin(axis=1)
-        assert has_room[layers, pack].all()
-        pack_index[layers, group] = pack
-        rank_in_pack[layers, group] = pack_items[layers, pack]
-        pack_weights[layers, pack] += weight[layers, group]
-        pack_items[layers, pack] += 1
-    return pack_index, rank_in_pack
+        loads = np.where(pack_items < groups_per_pack, pack_weights, np.inf)
+        pack = loads.reshape(num_layers, num_packs).argmin(axis=1)
+        dest = pack_offsets + pack
+        pack_index[group] = pack
+        rank_in_pack[group] = pack_items[dest]
+        pack_weights[dest] += weights[group]
+        pack_items[dest] += 1
+    assert (pack_items == groups_per_pack).all()
+    return pack_index.reshape(order.shape), rank_in_pack.reshape(order.shape)
 
 
 def replicate_experts(
