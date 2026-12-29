@@ -4,9 +4,14 @@
 // scales are given, rounded to bfloat16; written into a routed exchange slot,
 // or into a dense output whose other rows are zero.
 
+#pragma once
+
+#include <sgl_kernel/tensor.h>
+
 #include <sgl_kernel/utils.cuh>
 
 #include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/optional.h>
 
 #include <cstdint>
 #include <cuda_bf16.h>
@@ -105,30 +110,99 @@ __global__ void __launch_bounds__(H / In<T>::kVec / kChunks) routed_rows_kernel(
 template <int H, typename T, bool SCALED, bool OWNED>
 void run(
     tvm::ffi::TensorView x,
-    int64_t x_amax,
-    int64_t w_amax,
-    int64_t w_denominator,
+    tvm::ffi::Optional<tvm::ffi::TensorView> x_amax,
+    tvm::ffi::Optional<tvm::ffi::TensorView> w_amax,
+    tvm::ffi::Optional<tvm::ffi::TensorView> w_denominator,
     tvm::ffi::TensorView offsets,
-    int64_t out,
-    int64_t calls,
+    tvm::ffi::TensorView out,
+    tvm::ffi::Optional<tvm::ffi::TensorView> calls,
     int64_t slot_size,
-    int64_t blocks) {
-  int const experts = offsets.size(0) - 1;
-  host::RuntimeCheck(x.size(1) == H && experts <= kMaxExperts, "Unsupported routed rows shape");
-  static_assert(H % (In<T>::kVec * kChunks) == 0);
-  host::LaunchKernel(blocks * kChunks, H / In<T>::kVec / kChunks, x.device())
+    int32_t blocks) {
+  static_assert(H % (In<T>::kVec * kChunks) == 0 && H / In<T>::kVec / kChunks <= 1024);
+
+  auto rows = host::SymbolicSize{"rows"};
+  auto device = host::SymbolicDevice{};
+  device.set_options<kDLGPU>();
+
+  host::TensorMatcher({-1})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(offsets);
+  const auto experts = offsets.size(0) - 1;
+  CHECK_HOST(experts > 0 && experts <= kMaxExperts) << experts;
+
+  host::TensorMatcher({rows, H})  //
+      .with_dtype<T>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(x);
+  const auto num_rows = rows.unwrap();
+
+  float const* x_amax_ptr = nullptr;
+  float const* w_amax_ptr = nullptr;
+  float const* w_denom_ptr = nullptr;
+  if constexpr (SCALED) {
+    CHECK_HOST(x_amax.has_value() && w_amax.has_value() && w_denominator.has_value());
+    host::TensorMatcher({rows})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .verify(x_amax.value());
+    host::TensorMatcher({experts})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .verify(w_amax.value());
+    host::TensorMatcher({1})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .verify(w_denominator.value());
+    x_amax_ptr = static_cast<float const*>(x_amax.value().data_ptr());
+    w_amax_ptr = static_cast<float const*>(w_amax.value().data_ptr());
+    w_denom_ptr = static_cast<float const*>(w_denominator.value().data_ptr());
+  } else {
+    CHECK_HOST(!x_amax.has_value() && !w_amax.has_value() && !w_denominator.has_value());
+  }
+
+  int64_t const* calls_ptr = nullptr;
+  const auto min_elems = num_rows * H;
+  if constexpr (OWNED) {
+    CHECK_HOST(calls.has_value());
+    host::TensorMatcher({-1})  //
+        .with_dtype<int64_t>()
+        .with_device(device)
+        .verify(calls.value());
+    CHECK_HOST(calls.value().size(0) >= 1) << calls.value().size(0);
+    CHECK_HOST(slot_size >= min_elems && slot_size % In<T>::kVec == 0) << slot_size << ' ' << min_elems;
+    host::TensorMatcher({-1})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(out);
+    CHECK_HOST(out.size(0) >= slot_size + min_elems) << out.size(0) << ' ' << (slot_size + min_elems);
+    calls_ptr = static_cast<int64_t const*>(calls.value().data_ptr());
+  } else {
+    CHECK_HOST(!calls.has_value());
+    host::TensorMatcher({rows, H})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(out);
+  }
+
+  CHECK_HOST(blocks > 0) << blocks;
+
+  host::LaunchKernel(static_cast<uint32_t>(blocks) * kChunks, H / In<T>::kVec / kChunks, device.unwrap())
       .enable_pdl(true)(
           routed_rows_kernel<H, T, SCALED, OWNED>,
           static_cast<T const*>(x.data_ptr()),
-          reinterpret_cast<float const*>(x_amax),
-          reinterpret_cast<float const*>(w_amax),
-          reinterpret_cast<float const*>(w_denominator),
+          x_amax_ptr,
+          w_amax_ptr,
+          w_denom_ptr,
           static_cast<int const*>(offsets.data_ptr()),
-          experts,
-          reinterpret_cast<__nv_bfloat16*>(out),
-          reinterpret_cast<int64_t const*>(calls),
+          static_cast<int>(experts),
+          static_cast<bf16_t*>(out.data_ptr()),
+          calls_ptr,
           slot_size,
-          int(x.size(0)));
+          static_cast<int>(num_rows));
 }
 
 }  // namespace sglang::inkling2_routed_rows

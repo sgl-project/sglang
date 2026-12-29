@@ -46,6 +46,7 @@ from sglang.srt.models.inkling_common.attn import (
 from sglang.srt.models.inkling_common.inkling2_sconv import ShortConvolution
 from sglang.srt.models.inkling_common.sconv import SconvType
 from sglang.srt.runtime_context import (
+    cutedsl_moe_max_num_tokens,
     get_disagg,
     get_exec,
     get_forward,
@@ -822,7 +823,11 @@ class Inkling2Attention(nn.Module):
             return parallel.attn_tp_group.all_reduce(output)
         buffer = (
             oneshot_all_reduce_input(
-                parallel.attn_tp_group, tokens, self.hidden_size, output.dtype
+                parallel.attn_tp_group,
+                tokens,
+                self.hidden_size,
+                output.dtype,
+                max_inplace_tokens=cutedsl_moe_max_num_tokens,
             )
             if multicast
             else None

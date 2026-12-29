@@ -2,6 +2,11 @@
 // RoutedExchange combine: grid barrier with every peer, then each token's
 // top-k rows summed in top-k order (FP32), each row read from its owner rank.
 
+#pragma once
+
+#include <sgl_kernel/tensor.h>
+
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
 #include <tvm/ffi/container/tensor.h>
@@ -85,16 +90,59 @@ void combine(
     tvm::ffi::TensorView sorted_ids,
     tvm::ffi::TensorView out,
     tvm::ffi::TensorView calls,
-    int64_t blocks,
+    int32_t blocks,
     int64_t slot_size,
-    int64_t rank,
-    int64_t num_local) {
+    int32_t rank,
+    int32_t num_local) {
   static_assert(H % 16 == 0 && H / 16 <= 1024);
-  int tokens = out.size(0);
-  host::RuntimeCheck(out.size(1) == H && src2dst.size(0) == tokens * TOPK, "Unsupported routed exchange shape");
-  host::LaunchKernel(blocks, threads(H), out.device())
+  static_assert(TOPK <= threads(H) && WORLD <= threads(H));
+
+  auto tokens = host::SymbolicSize{"tokens"};
+  auto device = host::SymbolicDevice{};
+  device.set_options<kDLGPU>();
+
+  host::TensorMatcher({tokens, H})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(out);
+  const auto num_tokens = tokens.unwrap();
+  const auto total_rows = num_tokens * TOPK;
+  host::TensorMatcher({WORLD})  //
+      .with_dtype<int64_t, uint64_t>()
+      .with_device(device)
+      .verify(buffer_ptrs)
+      .verify(flag_ptrs);
+  host::TensorMatcher({-1})  //
+      .with_dtype<uint32_t>()
+      .with_device(device)
+      .verify(state);
+  host::TensorMatcher({total_rows})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(src2dst)
+      .verify(sorted_ids);
+  host::TensorMatcher({-1})  //
+      .with_dtype<int64_t>()
+      .with_device(device)
+      .verify(calls);
+
+  CHECK_HOST(state.size(0) >= inkling_ar::kLeaderStateWords) << state.size(0);
+  CHECK_HOST(calls.size(0) >= 2) << calls.size(0);
+  CHECK_HOST(rank >= 0 && rank < WORLD) << rank;
+  CHECK_HOST(num_local > 0) << num_local;
+  const auto min_slot_elems = total_rows * H;
+  CHECK_HOST(slot_size >= min_slot_elems && slot_size % 8 == 0) << slot_size << ' ' << min_slot_elems;
+
+  constexpr auto kernel = combine_kernel<H, TOPK, WORLD, USE_PDL>;
+  const auto dev = device.unwrap();
+  static const auto blocks_per_sm = host::runtime::get_blocks_per_sm(kernel, threads(H));
+  const auto max_resident = host::runtime::get_sm_count(dev.device_id) * blocks_per_sm;
+  CHECK_HOST(blocks > 0 && static_cast<uint32_t>(blocks) <= max_resident) << blocks << ' ' << max_resident;
+
+  host::LaunchKernel(static_cast<uint32_t>(blocks), threads(H), dev)
       .enable_pdl(USE_PDL)(
-          combine_kernel<H, TOPK, WORLD, USE_PDL>,
+          kernel,
           static_cast<int64_t const*>(buffer_ptrs.data_ptr()),
           static_cast<int64_t const*>(flag_ptrs.data_ptr()),
           static_cast<uint32_t*>(state.data_ptr()),
@@ -102,10 +150,10 @@ void combine(
           static_cast<int const*>(sorted_ids.data_ptr()),
           static_cast<__nv_bfloat16*>(out.data_ptr()),
           static_cast<int64_t*>(calls.data_ptr()),
-          tokens,
+          static_cast<int>(num_tokens),
           slot_size,
-          int(rank),
-          int(num_local));
+          rank,
+          num_local);
 }
 
 }  // namespace sglang::inkling2_exchange

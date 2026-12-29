@@ -3,18 +3,20 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
-from sglang.srt.utils import is_hip
 
-PDL = is_arch_support_pdl()
-_is_hip = is_hip()
-_IS_HIP = tl.constexpr(_is_hip)
+_IS_HIP = tl.constexpr(torch.version.hip is not None)
 # Below this many rows the Triton _mxfp8_quantize is as fast.
 MXFP8_CUDA_MIN_ROWS = 64
+# routed_quant_module compiles NVFP4 kernels too, which require split(width) > 1 (width <= 8192).
+_ROUTED_QUANT_MAX_WIDTH = 8192
 
 
 @cache_once
 def routed_quant_module(width: int):
+    if not current_arch().is_sm_at_least(10):
+        raise RuntimeError("inkling2_routed_quant requires CUDA SM100+")
     return load_jit(
         "inkling2_routed_quant",
         str(width),
@@ -88,9 +90,14 @@ def _mxfp8_quantize(X, Y, S, N: tl.constexpr, BLOCK: tl.constexpr):
 
 
 def mxfp8_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    if x.ndim not in (2, 3) or not x.is_contiguous() or x.shape[-1] % 32:
+    if (
+        x.ndim not in (2, 3)
+        or not x.is_contiguous()
+        or x.shape[-1] == 0
+        or x.shape[-1] % 32
+    ):
         raise ValueError("MXFP8 tensors must be contiguous with width divisible by 32")
-    if not x.is_cuda or torch.cuda.get_device_capability(x.device)[0] < 10:
+    if not x.is_cuda or not current_arch().is_sm_at_least(10):
         raise ValueError("Native MXFP8 expert computation requires a Blackwell GPU")
     values = torch.empty_like(x, dtype=torch.float8_e4m3fn)
     scales = torch.empty(
@@ -100,13 +107,20 @@ def mxfp8_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x.numel() >= MXFP8_CUDA_MIN_ROWS * x.shape[-1]
         and x.dtype == torch.bfloat16
         and x.shape[-1] % (32 * 3 * 16) == 0
+        and x.shape[-1] <= _ROUTED_QUANT_MAX_WIDTH
     ):
         routed_quant_module(x.shape[-1]).mxfp8_quantize(
             x, values.view(torch.uint8), scales, _sm_count(x.device)
         )
     elif x.numel():
         _mxfp8_quantize[(x.numel() // x.shape[-1], triton.cdiv(x.shape[-1], 256))](
-            x, values, scales, x.shape[-1], 256, enable_fp_fusion=False, launch_pdl=PDL
+            x,
+            values,
+            scales,
+            x.shape[-1],
+            256,
+            enable_fp_fusion=False,
+            launch_pdl=is_arch_support_pdl(),
         )
     return values, scales
 
@@ -228,6 +242,8 @@ def _routed_rows(
 
 @cache_once
 def _routed_rows_module(hidden, dtype, scaled, owned):
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("inkling2_routed_rows requires CUDA SM90+")
     cuda_type = "float" if dtype == torch.float32 else "__nv_bfloat16"
     flags = f"{str(scaled).lower()}, {str(owned).lower()}"
     return load_jit(
@@ -247,25 +263,26 @@ def _cuda_routed_rows(x, offsets, out, nvfp4_scales, exchange):
     """_routed_rows (not the prefill push) in CUDA; False when unsupported."""
     experts = offsets.numel() - 1
     if not (
-        out.dtype == torch.bfloat16
+        current_arch().is_sm_at_least(9)
+        and out.dtype == torch.bfloat16
         and x.dtype == (torch.float32 if nvfp4_scales is not None else torch.bfloat16)
         and x.is_contiguous()
-        and x.shape[1] % 8 == 0
-        and x.shape[1] // 8 <= 1024
-        and experts <= 256
+        and x.shape[1] > 0
+        and x.shape[1] % 32 == 0
+        and x.shape[1] // 32 <= 1024
+        and 0 < experts <= 256
     ):
         return False
     owned_only = exchange is not None
     x_amax, w_amax, w_denominator = nvfp4_scales or (None, None, None)
-    ptr = lambda t: 0 if t is None else t.data_ptr()  # noqa: E731
     _routed_rows_module(x.shape[1], x.dtype, nvfp4_scales is not None, owned_only).run(
         x,
-        ptr(x_amax),
-        ptr(w_amax),
-        ptr(w_denominator),
+        x_amax,
+        w_amax,
+        w_denominator,
         offsets,
-        out.data_ptr(),
-        ptr(getattr(exchange, "calls", None)),
+        exchange.buffer if owned_only else out,
+        exchange.calls if owned_only else None,
         exchange.max_rows * exchange.hidden if owned_only else 0,
         min(x.shape[0], 2 * _sm_count(x.device)),
     )
@@ -314,7 +331,7 @@ def routed_rows(
             nvfp4_scales is not None,
             1024,
             experts.bit_length(),
-            None if push else getattr(exchange, "calls", None),
+            exchange.calls if owned_only and not push else None,
             exchange.max_rows * exchange.hidden if owned_only else 0,
             owned_only,
             push,
@@ -322,11 +339,12 @@ def routed_rows(
             exchange.top_k if push else 1,
             exchange.per_rank(x.shape[0] // exchange.top_k) if push else 1,
             enable_fp_fusion=False,
-            launch_pdl=PDL,
+            launch_pdl=is_arch_support_pdl(),
         )
     return None if owned_only else out
 
 
+@cache_once
 def _sm_count(device):
     return torch.cuda.get_device_properties(device).multi_processor_count
 
@@ -406,7 +424,7 @@ def routed_partial(x, offsets, src2dst, top_k, *, nvfp4_scales=None):
             nvfp4_scales is not None,
             1024,
             experts.bit_length(),
-            launch_pdl=PDL,
+            launch_pdl=is_arch_support_pdl(),
         )
     return out
 
@@ -418,6 +436,6 @@ def unweighted_post_reorder(x, src2dst, top_k):
     )
     if out.numel():
         _unweighted_post_reorder[(out.shape[0], triton.cdiv(out.shape[1], 1024))](
-            x, out, src2dst, top_k, out.shape[1], 1024, launch_pdl=PDL
+            x, out, src2dst, top_k, out.shape[1], 1024, launch_pdl=is_arch_support_pdl()
         )
     return out

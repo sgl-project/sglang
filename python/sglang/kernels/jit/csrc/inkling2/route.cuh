@@ -2,10 +2,16 @@
 // Stable sort of routed expert ids by expert, and the grouped GEMM metadata of
 // one rank's experts, in one CTA. Equal to the Triton _route_metadata in inkling2_route.py.
 
+#pragma once
+
+#include <sgl_kernel/tensor.h>
+
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace sglang::inkling2_route {
@@ -208,21 +214,42 @@ void route_metadata(
     tvm::ffi::TensorView offsets,
     tvm::ffi::TensorView block_offsets,
     tvm::ffi::TensorView schedule,
-    int64_t start,
-    int64_t num_experts,
-    int64_t block_m) {
-  int n = ids.numel(), num_local = counts.numel();
-  host::RuntimeCheck(n <= kMaxIds && start + num_local <= num_experts, "Unsupported route metadata shape");
-  host::RuntimeCheck(num_local < kThreads && num_experts < 1023, "Unsupported route metadata shape");
-  size_t const smem = Layout(n, int(num_experts), num_local).bytes;
-  auto kernel = route_metadata_kernel;
-  if (smem > 48 * 1024)
-    host::RuntimeCheck(
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)) == cudaSuccess,
-        "Cannot set route metadata shared memory");
-  host::LaunchKernel(1, kThreads, ids.device(), smem)
+    int32_t start,
+    int32_t num_experts,
+    int32_t block_m) {
+  auto n = host::SymbolicSize{"n"};
+  auto num_local = host::SymbolicSize{"num_local"};
+  auto device = host::SymbolicDevice{};
+  device.set_options<kDLGPU>();
+
+  host::TensorMatcher({n}).with_dtype<int32_t>().with_device(device).verify(ids).verify(sorted_ids);
+  host::TensorMatcher({n}).with_dtype<int32_t>().with_device(device).verify(src2dst).verify(dst2src);
+  host::TensorMatcher({n}).with_dtype<fp32_t>().with_device(device).verify(weights).verify(gammas);
+  host::TensorMatcher({num_local}).with_dtype<int32_t>().with_device(device).verify(counts);
+  const auto local_val = num_local.unwrap();
+  host::TensorMatcher({local_val + 1}).with_dtype<int32_t>().with_device(device).verify(offsets).verify(block_offsets);
+  host::TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).verify(schedule);
+
+  const auto n_val = n.unwrap();
+  CHECK_HOST(n_val <= kMaxIds) << n_val;
+  CHECK_HOST(local_val > 0 && local_val < kThreads) << local_val;
+  CHECK_HOST(num_experts > 0 && num_experts < 1023) << num_experts;
+  CHECK_HOST(start >= 0 && start + local_val <= num_experts) << start << ' ' << local_val << ' ' << num_experts;
+  CHECK_HOST(block_m > 0) << block_m;
+
+  const auto dev = device.unwrap();
+  const auto smem = Layout(static_cast<int>(n_val), num_experts, static_cast<int>(local_val)).bytes;
+  const auto max_optin = host::runtime::get_max_smem_per_block(dev.device_id, /*opt_in=*/true);
+  CHECK_HOST(smem <= max_optin) << smem << ' ' << max_optin;
+  host::runtime::init_per_device(dev, [max_optin] {
+    cudaFuncAttributes attrs{};
+    CHECK_CUDA(cudaFuncGetAttributes(&attrs, route_metadata_kernel));
+    const auto max_dyn_smem = max_optin > attrs.sharedSizeBytes ? max_optin - attrs.sharedSizeBytes : size_t{0};
+    host::runtime::set_max_dynamic_smem(route_metadata_kernel, max_dyn_smem);
+  });
+  host::LaunchKernel(1, kThreads, dev, smem)
       .enable_pdl(true)(
-          kernel,
+          route_metadata_kernel,
           static_cast<int const*>(ids.data_ptr()),
           static_cast<float const*>(weights.data_ptr()),
           static_cast<int*>(sorted_ids.data_ptr()),
@@ -233,12 +260,12 @@ void route_metadata(
           static_cast<int*>(offsets.data_ptr()),
           static_cast<int*>(block_offsets.data_ptr()),
           static_cast<int*>(schedule.data_ptr()),
-          n,
-          int(start),
-          num_local,
-          int(num_experts),
-          int(schedule.numel()),
-          int(block_m));
+          static_cast<int>(n_val),
+          start,
+          static_cast<int>(local_val),
+          num_experts,
+          static_cast<int>(schedule.size(0)),
+          block_m);
 }
 
 }  // namespace sglang::inkling2_route
