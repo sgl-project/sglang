@@ -46,6 +46,29 @@ mark_step_done() {
 # Functions
 # ---------------------------------------------------------------------------
 
+bootstrap_uv() {
+    # A stale uv only knows the managed Python builds released before it.
+    python3 -m pip install --upgrade pip uv
+    # Put that uv ahead of any older copy on PATH (runner image, standalone installer).
+    UV_BIN_DIR="$(dirname "$(python3 -c 'import uv; print(uv.find_uv_bin())')")"
+    export PATH="${UV_BIN_DIR}:${PATH}"
+    if [ -n "${GITHUB_PATH:-}" ]; then
+        mkdir -p "$(dirname "$GITHUB_PATH")" 2>/dev/null || true
+        echo "$UV_BIN_DIR" >> "$GITHUB_PATH" || true
+    fi
+    uv --version
+
+    # Managed builds ship Python.h, which Triton's runtime launcher compiles against.
+    # The download comes from github.com, which some pools reach slowly enough to time
+    # out this step, so keep the installed build unless it predates os.memfd_create
+    # (python-build-standalone before 20260718). --upgrade repoints uv's minor-version
+    # link at the latest patch; a kept venv follows it.
+    CI_PYTHON_BIN="$(uv python find "$CI_PYTHON_VER" --system --python-preference only-managed 2>/dev/null || true)"
+    if [ -z "$CI_PYTHON_BIN" ] || ! "$CI_PYTHON_BIN" -c 'import os; os.memfd_create' 2>/dev/null; then
+        uv python install --upgrade "$CI_PYTHON_VER" --python-preference only-managed
+    fi
+}
+
 configure_environment() {
     # CU_VERSION controls PyTorch index URL, FlashInfer JIT cache index, and
     # the sglang wheel index. Only CUDA 13 lanes exist; PyTorch 2.15 publishes
@@ -71,32 +94,17 @@ configure_environment() {
     USE_VENV="${USE_VENV:-0}"
     echo "USE_VENV=${USE_VENV}"
 
-    # A stale uv only knows the managed Python builds released before it.
-    python3 -m pip install --upgrade pip uv
-    # Put that uv ahead of any older copy on PATH (runner image, standalone installer).
-    UV_BIN_DIR="$(dirname "$(python3 -c 'import uv; print(uv.find_uv_bin())')")"
-    export PATH="${UV_BIN_DIR}:${PATH}"
-    if [ -n "${GITHUB_PATH:-}" ]; then
-        mkdir -p "$(dirname "$GITHUB_PATH")" 2>/dev/null || true
-        echo "$UV_BIN_DIR" >> "$GITHUB_PATH" || true
-    fi
-    uv --version
-
     # Every job installs into a uv-managed venv, whatever Python the runner image ships.
     # Keep in sync with the python-version matrix in _pr-test-rust-ext-build.yml.
     CI_PYTHON_VER="3.12"
 
-    # Managed builds ship Python.h, which Triton's runtime launcher compiles against.
-    # The download comes from github.com, which some pools reach slowly enough to time
-    # out this step, so keep the installed build unless it predates os.memfd_create
-    # (python-build-standalone before 20260718). --upgrade repoints uv's minor-version
-    # link at the latest patch; a kept venv follows it.
-    CI_PYTHON_BIN="$(uv python find "$CI_PYTHON_VER" --system --python-preference only-managed 2>/dev/null || true)"
-    if [ -z "$CI_PYTHON_BIN" ] || ! "$CI_PYTHON_BIN" -c 'import os; os.memfd_create' 2>/dev/null; then
-        uv python install --upgrade "$CI_PYTHON_VER" --python-preference only-managed
+    REUSE_IMAGE=0
+    if [ "${SGLANG_CI_EPHEMERAL:-0}" = 1 ] && ephemeral_image_matches; then
+        REUSE_IMAGE=1
+    else
+        bootstrap_uv
     fi
 
-    IMAGE_FINGERPRINT=""
     UV_VENV_COMPLETE_MARKER=""
     if [ "$USE_VENV" = "1" ]; then
         UV_VENV="/tmp/sglang-ci-${GITHUB_RUN_ID:-norun}-${GITHUB_JOB:-nojob}-$$"
@@ -114,11 +122,6 @@ configure_environment() {
             fi
             rm -rf "$UV_VENV"
             uv venv "$UV_VENV" --python "$CI_PYTHON_VER" --python-preference only-managed --seed
-        fi
-        # Only the image build writes a nonempty marker. Consume it even on
-        # a mismatch so a later job cannot reuse a modified environment.
-        if [ -s "$UV_VENV_COMPLETE_MARKER" ]; then
-            IMAGE_FINGERPRINT=$(cat "$UV_VENV_COMPLETE_MARKER")
         fi
         rm -f "$UV_VENV_COMPLETE_MARKER"
     fi
@@ -507,20 +510,20 @@ release_cargo_cache_lock() {
     fi
 }
 
-setup_pip_toolchain() {
-    # The bootstrap upgrade hit system pip; this upgrades the venv's own.
-    python3 -m pip install --upgrade pip
-
+configure_uv_pip() {
     export UV_LINK_MODE=copy
     PIP_CMD="uv pip"
     PIP_INSTALL_SUFFIX="--index-strategy unsafe-best-match"
     PIP_UNINSTALL_CMD="uv pip uninstall"
     PIP_UNINSTALL_SUFFIX=""
-
-    mark_step_done "${FUNCNAME[0]}"
 }
 
-remove_conflicting_packages() {
+setup_pip_toolchain() {
+    # The bootstrap upgrade hit system pip; this upgrades the venv's own.
+    python3 -m pip install --upgrade pip
+
+    configure_uv_pip
+
     # Remove both the legacy source distribution and the SGLang wheel before
     # resolving the pyproject pin. They own the same deep_ep module files, so
     # leaving either installed can make pip preserve a mixed installation.
@@ -672,7 +675,7 @@ require_prebuilt_rust_exts() {
         return
     fi
     # Stages whose download succeeded set this to none. Runs before
-    # remove_conflicting_packages uninstalls sglang, so clearing it here still reaches
+    # setup_pip_toolchain uninstalls sglang, so clearing it here still reaches
     # install_sglang below - setup.py reads it from the environment at build time.
     if [ "${SGLANG_BUILD_RUST_EXTS:-}" != "none" ]; then
         if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
@@ -1127,7 +1130,7 @@ set_diffusion_cache_root() {
 }
 
 verify_imports() {
-    $PIP_CMD list || return 1
+    $PIP_CMD list
 
     # One process; torch/cutlass do not import sglang, so the find_spec check
     # still runs ahead of any sglang import.
@@ -1191,7 +1194,7 @@ if os.environ["SGLANG_CI_OPTIONAL_DEPS"] != "diffusion":
         except Exception as exc:
             raise SystemExit(f"{name} is present but does not load: {exc!r}")
         print(f"{name} loads")
-' || return 1
+'
 
     mark_step_done "${FUNCNAME[0]}"
 }
@@ -1200,47 +1203,33 @@ if os.environ["SGLANG_CI_OPTIONAL_DEPS"] != "diffusion":
 # Main
 # ---------------------------------------------------------------------------
 
-# Include the installed inventory so a changed or missing distribution
-# invalidates the image even if the checkout still specifies the same pins.
-image_fingerprint() {
-    python3 -I - "$CU_VERSION" "$IS_BLACKWELL" "$ARCH" "$OPTIONAL_DEPS" <<'PYTHON'
-import hashlib
-import importlib.metadata
-from pathlib import Path
-import sys
-
-digest = hashlib.sha256()
-for path in (
-    "python/pyproject.toml",
-    "python/setup.py",
-    "python/sglang/kernels/aot/pyproject.toml",
-    "scripts/ci/cuda/ci_install_dependency.sh",
-    "scripts/ci/cuda/ci_download_flashinfer_jit_cache.sh",
-    "scripts/ci/cuda/ci_check_flashinfer_jit_cache.sh",
-):
-    digest.update(hashlib.sha256(Path(path).read_bytes()).digest())
-for line in Path("docker/Dockerfile").read_bytes().splitlines():
-    if line.startswith(b"ARG MSA_COMMIT="):
-        digest.update(line)
-packages = sorted((d.name, d.version) for d in importlib.metadata.distributions())
-digest.update(repr((sys.argv[1:], sys.version, packages)).encode())
-print(digest.hexdigest())
-PYTHON
-}
-
-image_matches() {
-    [ -n "$IMAGE_FINGERPRINT" ] || return 1
-    [ "${SGLANG_CI_IMAGE_BUILD:-0}" != 1 ] || return 1
-    [ "${CUSTOM_BUILD_SGL_KERNEL:-}" != true ] || return 1
-    [ "${SGLANG_BUILD_RUST_EXTS:-}" = none ] || return 1
-    local current
-    current=$(image_fingerprint) || return 1
-    [ "$IMAGE_FINGERPRINT" = "$current" ] || return 1
-    bash "${SCRIPT_DIR}/ci_check_flashinfer_jit_cache.sh"
-}
-
-install_full_stack() {
-    remove_conflicting_packages
+main() {
+    if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
+        python3 "${SCRIPT_DIR}/rootless_runtime_contract.py" environment
+    fi
+    if [ "${SGLANG_CI_EPHEMERAL:-0}" = 1 ] || [ "${SGLANG_CI_IMAGE_BUILD:-0}" = 1 ]; then
+        source "${SCRIPT_DIR}/ci_install_ephemeral.sh"
+    fi
+    detect_host
+    configure_environment "$@"
+    if [ "$REUSE_IMAGE" = 1 ]; then
+        require_prebuilt_rust_exts
+        if [ "${SGLANG_BUILD_RUST_EXTS:-}" = none ]; then
+            install_ephemeral_checkout
+            touch "$UV_VENV_COMPLETE_MARKER"
+            return
+        fi
+    fi
+    if [ "${SGLANG_CI_ROOTLESS:-0}" != "1" ]; then
+        kill_existing_processes
+        cleanup_stale_shm
+        repair_stale_nvidia_dkms
+    fi
+    install_apt_packages
+    install_gdrcopy
+    clean_site_packages
+    require_prebuilt_rust_exts
+    setup_pip_toolchain
     remove_stale_cuda12_nvidia_wheels
     uninstall_stale_flashinfer
     install_pytorch_stack
@@ -1254,51 +1243,18 @@ install_full_stack() {
     install_extra_deps
     install_msa
     install_nccl
-}
-
-main() {
-    if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
-        python3 "${SCRIPT_DIR}/rootless_runtime_contract.py" environment
-    fi
-    configure_environment "$@"
-    detect_host
-    if [ "${SGLANG_CI_ROOTLESS:-0}" != "1" ]; then
-        kill_existing_processes
-        cleanup_stale_shm
-        repair_stale_nvidia_dkms
-    fi
-    install_apt_packages
-    install_gdrcopy
-    clean_site_packages
-    require_prebuilt_rust_exts
-    setup_pip_toolchain
-    local reused=0
-    if image_matches && install_checkout --no-deps --reinstall-package sglang; then
-        echo "Reusing CUDA image dependencies for this checkout"
-        install_sglang_kernel
-        reused=1
-    else
-        install_full_stack
-    fi
     prepare_runner
     setup_ld_library_path
     set_diffusion_cache_root
-    if [ "$reused" = 1 ]; then
-        if ! verify_imports; then
-            echo "::warning::Image validation failed, retrying with the full install"
-            install_full_stack
-            setup_ld_library_path
-            verify_imports
-        fi
-    else
-        verify_imports
-    fi
+    verify_imports
     if [ -n "$UV_VENV_COMPLETE_MARKER" ]; then
         if [ "${SGLANG_CI_IMAGE_BUILD:-0}" = 1 ]; then
-            image_fingerprint > "$UV_VENV_COMPLETE_MARKER"
-        else
-            touch "$UV_VENV_COMPLETE_MARKER"
+            image_fingerprint > "$UV_VENV/.image-dependencies"
+        elif [ -f "$UV_VENV/.image-dependencies" ]; then
+            # A full install may have changed the environment.
+            rm -f "$UV_VENV/.image-dependencies"
         fi
+        touch "$UV_VENV_COMPLETE_MARKER"
     fi
 }
 
