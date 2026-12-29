@@ -1136,6 +1136,11 @@ def test_bidirectional_window_verify_graph_variants(monkeypatch):
     no_host_lens = _graph_batch([3, 3], ForwardMode.TARGET_VERIFY, None, 8)
     no_host_lens.seq_lens_cpu = None
     assert variants.select(no_host_lens) == VERIFY_PER_POSITION_WINDOW
+    # A DSpark draft batch carries only the scheduler's bound on its KV lengths.
+    no_host_lens.max_seq_len_host = 248
+    assert variants.select(no_host_lens) == VERIFY_SHARED_WINDOW
+    no_host_lens.max_seq_len_host = 249
+    assert variants.select(no_host_lens) == VERIFY_PER_POSITION_WINDOW
 
     assert backend.get_decode_graph_variants(ForwardMode.DECODE, 1) is None
     assert backend.get_decode_graph_variants(ForwardMode.TARGET_VERIFY, 1) is None

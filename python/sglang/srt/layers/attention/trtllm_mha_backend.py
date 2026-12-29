@@ -1094,7 +1094,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         One shared window reads what the per-position windows read while the KV
         is at most ``window_left + 1`` keys. The host lengths may leave out the
-        verify block, so the limit leaves room for it.
+        verify block, so the limit leaves room for it. A DSpark draft batch has
+        no host lengths, only the scheduler's bound on its allocated KV lengths,
+        which no prefix exceeds.
         """
         window = self._per_position_verify_window
         if window is None or block <= 1 or window + 1 <= block:
@@ -1102,6 +1104,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         return SeqLenBucketGraphVariants(
             graph_limits=((VERIFY_SHARED_WINDOW, window + 1 - block),),
             fallback_label=VERIFY_PER_POSITION_WINDOW,
+            uses_max_seq_len_host=True,
         )
 
     def _decode_bidirectional_window_verify(

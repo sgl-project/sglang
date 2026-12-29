@@ -55,6 +55,9 @@ class SeqLenBucketGraphVariants(msgspec.Struct, frozen=True):
     # (label, max_seq_len it serves), ascending.
     graph_limits: tuple[tuple[str, int], ...]
     fallback_label: str
+    # A batch without host lengths is keyed by ForwardBatch.max_seq_len_host. Set
+    # only where that bound is at least every length the limits are compared to.
+    uses_max_seq_len_host: bool = False
 
     @property
     def capture_labels(self) -> tuple[str, ...]:
@@ -63,8 +66,12 @@ class SeqLenBucketGraphVariants(msgspec.Struct, frozen=True):
     def select(self, forward_batch: ForwardBatch) -> str:
         # Only the host mirror is read: a device max would sync every replay.
         lengths = forward_batch.seq_lens_cpu
+        max_seq_len = None
         if lengths is not None and lengths.device.type == "cpu" and lengths.numel() > 0:
             max_seq_len = int(lengths.max())
+        elif self.uses_max_seq_len_host:
+            max_seq_len = getattr(forward_batch, "max_seq_len_host", None)
+        if max_seq_len is not None:
             for label, limit in self.graph_limits:
                 if max_seq_len <= limit:
                     return label
