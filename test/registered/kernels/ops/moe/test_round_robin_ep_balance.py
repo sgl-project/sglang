@@ -36,12 +36,19 @@ def _reference(
     """Plain-torch statement of the dealing: slot ``t*k + j`` of shard ``r``
     goes to rank ``d % P`` and expert ``(d // P) % (E // P)`` in that rank,
     with ``d`` offset by the layer, a rank rotation of ``r`` (spread evenly
-    when there are fewer shards than ranks) and an expert rotation of ``r``."""
+    when there are fewer shards than ranks) and an expert rotation of ``r``
+    (spread evenly when there are fewer shards than local experts)."""
     experts_per_rank = num_experts // num_ranks
     rank_rotation = (
         token_shard_rank * max(num_ranks, num_token_shards) // num_token_shards
     )
-    offset = layer_id + rank_rotation + token_shard_rank * num_ranks
+    unit_span = num_token_shards * num_ranks + max(num_ranks, num_token_shards)
+    if num_experts > unit_span:
+        target = (token_shard_rank * num_experts) // num_token_shards
+        expert_rotation = ((target - rank_rotation) // num_ranks) * num_ranks
+    else:
+        expert_rotation = token_shard_rank * num_ranks
+    offset = layer_id + rank_rotation + expert_rotation
     tokens = torch.arange(num_tokens, device="cuda").unsqueeze(1)
     slots = torch.arange(topk, device="cuda").unsqueeze(0)
     deal = tokens * topk + slots + offset
@@ -201,6 +208,48 @@ def test_small_batches_spread_over_experts_within_each_rank():
     for rank in range(EP_SIZE):
         on_rank = ids[ids // experts_per_rank == rank]  # 8 slots from 8 shards
         assert on_rank.unique().numel() >= on_rank.numel() * 3 // 4, (rank, on_rank)
+
+
+@pytest.mark.parametrize(
+    "num_experts, num_ranks, num_shards, tokens_per_shard, topk",
+    [
+        (384, 8, 8, 32, 6),
+        (384, 8, 8, 16, 6),
+        (416, 8, 8, 32, 6),
+        (256, 8, 8, 16, 8),
+        (256, 16, 4, 16, 8),
+        (360, 8, 8, 32, 6),
+        (128, 8, 8, 16, 3),
+        (12, 2, 4, 1, 3),
+        (48, 2, 16, 1, 3),
+    ],
+)
+def test_fewer_shards_than_local_experts_covers_all_experts(
+    num_experts, num_ranks, num_shards, tokens_per_shard, topk
+):
+    ids = torch.cat(
+        [
+            _route(
+                tokens_per_shard,
+                num_ranks=num_ranks,
+                token_shard_rank=shard,
+                num_token_shards=num_shards,
+                topk=topk,
+                num_experts=num_experts,
+            )[0]
+            for shard in range(num_shards)
+        ]
+    )
+    expert_loads = torch.bincount(ids.flatten().long(), minlength=num_experts)
+    assert int(expert_loads.min()) >= 1, (
+        int((expert_loads == 0).sum()),
+        int(expert_loads.min()),
+        int(expert_loads.max()),
+    )
+    assert int(expert_loads.max() - expert_loads.min()) <= 2, (
+        int(expert_loads.min()),
+        int(expert_loads.max()),
+    )
 
 
 def _fixed_router(hidden_states, gating_output, topk, renormalize):
