@@ -757,8 +757,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         w13_weight_scale.quant_method = "group"
 
         create_bias = (
-            with_bias or not _is_hip
-        ) and not self.use_deepgemm_mxfp4_w4a16_mma
+            (with_bias or not _is_hip)
+            and not self.use_deepgemm_mxfp4_w4a16_mma
+            and not self.use_native_humming
+        )
         if create_bias:
             w13_weight_bias = torch.nn.Parameter(
                 torch.zeros(
@@ -806,9 +808,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w2_weight_scale, extra_weight_attrs)
         w2_weight_scale.quant_method = "group"
 
-        create_bias = (
-            with_bias or not _is_hip
-        ) and not self.use_deepgemm_mxfp4_w4a16_mma
         if create_bias:
             w2_weight_bias = torch.nn.Parameter(
                 torch.zeros(layer.num_local_experts, hidden_size, dtype=torch.bfloat16),
@@ -839,6 +838,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer._derived_weight_cache_error = PRIMS_TS_ONLINE_UPDATE_ERROR
         elif self.use_cutedsl:
             layer._derived_weight_cache_error = _CUTEDSL_MXFP4_ONLINE_UPDATE_ERROR
+        elif self.use_native_humming:
+            layer._derived_weight_cache_error = (
+                "Online weight updates are not supported for native MXFP4 Humming "
+                "experts because repacking replaces the checkpoint parameters. "
+                "Restart the server to load new weights."
+            )
 
     def _stages_deepgemm_scales(self) -> bool:
         return bool(self.use_deep_gemm_w4a8 and not self.use_mega_moe)

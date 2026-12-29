@@ -737,6 +737,17 @@ class KimiK3MoE(nn.Module):
         # The layer's resolved runner: under --moe-runner-backend auto the global
         # flag stays "auto" while NVFP4 layers resolve to flashinfer_trtllm.
         runner_backend = self.experts.runner_backend
+        scale = self.routed_scaling_factor
+        if self.moe_a2a_backend.is_deepep() and scale not in (None, 1.0):
+            from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+            method = self.experts.quant_method
+            if isinstance(method, Mxfp4MoEMethod) and method.use_native_humming:
+                raise ValueError(
+                    "Kimi MXFP4 Humming with DeepEP does not apply "
+                    f"routed_scaling_factor={scale}. "
+                    "Use --moe-a2a-backend none to preserve the model's scaling."
+                )
         self.topk = TopK(
             top_k=config.num_experts_per_token,
             layer_id=self.layer_idx,
