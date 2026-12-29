@@ -94,7 +94,7 @@ class EngineBreakdownClock:
         settled = dict.fromkeys(BREAKDOWN_CATEGORIES, 0)
         if horizon_ns <= self._settled_ns:
             return settled
-        # Lists index in constant time; the deque objects are trimmed below.
+        # Lists index in constant time; the queues are trimmed below.
         segments, forwards = list(self._segments), list(self._forwards)
         first_forward = 0
         last_index = 0
