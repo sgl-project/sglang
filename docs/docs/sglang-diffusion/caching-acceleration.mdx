@@ -63,7 +63,7 @@ The common text stage also keeps group-local stage deduplication: equivalent req
 - `SGLANG_MAGI2_QWEN_PREFIX_POLICY` (default `aligned`): selects `aligned` (single-pass 64-token aligned per-slot boundaries with suffix extension on partial hits) or `canonical` (2-segment deterministic prompt-only split).
 - `SGLANG_MAGI2_QWEN_PREFIX_CACHE_MAX_MB` (default unset / auto up to `4096` MiB, pageable host memory): explicit host RAM cap for Qwen3.5 prefix states (`0` disables).
 - `SGLANG_MAGI2_QWEN_FLA_GDN` (default `true`): uses SGLang's FLA Triton chunked GatedDeltaNet kernel inside Qwen3.5 fast and prefix-cache paths when available on GPU.
-- `--encoder-parallel fold`: shards the MAGI-2 Base Qwen3.5-27B text encoder across 2, 4, or 8 GPUs (with KV-head replication on 8 GPUs). `auto` never folds this encoder. Preserves per-image/per-video ViT feature caching, multi-rank DP ViT, Stage 1/2 media prefetch, and full conditioning-cache reuse (bypasses rank-0-only prefix-state cache while active).
+- `--encoder-parallel fold`: shards the MAGI-2 Base Qwen3.5-27B text encoder across 2, 4, or 8 GPUs. By default, text encoding runs on one GPU. ViT feature caching, multi-GPU ViT encoding, media prefetch, and the conditioning cache still work with `fold`, but the prefix-state cache is not used.
 
 ## Overview
 
