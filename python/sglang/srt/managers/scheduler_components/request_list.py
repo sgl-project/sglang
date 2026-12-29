@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import enum
 from abc import ABC, abstractmethod
+from math import isqrt
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -161,6 +162,7 @@ class IndexedReqList(ReqList):
         self._tracked: set[Req] = set()
         self._wait_entry_floor = 0.0
         self._wait_pending = 0
+        self._wait_head = 0
         self._abort_width = 0
         self._abort_index: Optional[Dict[str, List[Req]]] = None
         # May still hold items whose request left: a leave only clears the
@@ -214,7 +216,7 @@ class IndexedReqList(ReqList):
             id(self._req_of(item)) for item in items
         } != {id(self._req_of(item)) for item in self._items}:
             raise RuntimeError(f"A reorder of {self.kind.name} changed its requests")
-        if self._wait_pending:
+        if self._wait_pending or self._wait_head:
             self._wait_entry_floor = 0.0
         self._items = items
 
@@ -236,25 +238,33 @@ class IndexedReqList(ReqList):
 
     def waiting_before(self, deadline: float) -> List[Req]:
         """Return timed-out requests in queue order, even after priority changes."""
-        if deadline <= self._wait_entry_floor:
-            if not self._wait_pending:
-                return []
-            # New entries can be stamped after joining. Departures can only
-            # shorten the unexamined suffix, so a longer suffix remains safe.
-            self._compact()
-            waiting = map(self._req_of, self._items[-self._wait_pending :])
-            earliest = self._wait_entry_floor
-        else:
+        full_scan = deadline > self._wait_entry_floor
+        if full_scan:
             waiting = iter(self)
             earliest = float("inf")
+            self._wait_head = 0
+        else:
+            if not self._wait_head and not self._wait_pending:
+                return []
+            self._compact()
+            # Departures can shrink either unchecked end. Clip overlapping
+            # ranges so a waiter is never reported twice.
+            start = max(self._wait_head, len(self) - self._wait_pending)
+            ends = self._items[: self._wait_head] + self._items[start:]
+            waiting = map(self._req_of, ends)
+            earliest = self._wait_entry_floor
         self._wait_pending = 0
         expired = []
-        for req in waiting:
+        for i, req in enumerate(waiting):
             entry = req.time_stats.wait_queue_entry_time
-            if entry < earliest:
-                earliest = entry
             if 0 < entry < deadline:
                 expired.append(req)
+                # With one FIFO expiry per poll, balance the prefix scan
+                # against the cost of periodically rescanning the queue.
+                if full_scan and i == 0:
+                    self._wait_head = isqrt(len(self))
+            if entry < earliest and i >= self._wait_head:
+                earliest = entry
         self._wait_entry_floor = earliest
         return expired
 
