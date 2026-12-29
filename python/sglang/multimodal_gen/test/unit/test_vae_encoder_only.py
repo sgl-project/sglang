@@ -11,13 +11,19 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn as nn
+from safetensors.torch import save_file
 
 from sglang.multimodal_gen.configs.models.vaes.base import VAEConfig
 from sglang.multimodal_gen.configs.models.vaes.minimax_h3_audio import (
     MiniMaxH3AudioVAEConfig,
 )
 from sglang.multimodal_gen.configs.models.vaes.minimax_h3_video import (
+    VIDEO_VIT_DECODER_KWARGS,
     MiniMaxH3VideoVAEConfig,
+)
+from sglang.multimodal_gen.configs.models.vaes.wanvae import (
+    WanVAEArchConfig,
+    WanVAEConfig,
 )
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
@@ -35,6 +41,7 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader import (
 from sglang.multimodal_gen.runtime.loader.skipped_component import (
     SKIP_VAE_DECODER_LOAD_UNSUPPORTED_REQUEST_ERROR,
     SkippedVAEStub,
+    is_encoder_only_vae,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.gpu_worker import (
@@ -49,6 +56,10 @@ from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import (
 from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_cuda_opt import (
     maybe_optimize_minimax_h3_vae,
 )
+from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae import (
+    AutoencoderKLLegacy,
+)
+from sglang.multimodal_gen.runtime.models.vaes.wanvae import AutoencoderKLWan
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
@@ -344,3 +355,157 @@ def test_minimax_h3_vae_partial_loading_matches_full_bitwise():
     )
     with pytest.raises(RuntimeError, match="load_decoder=False"):
         img_enc.decode_image_raw(v_latent)
+
+
+@pytest.mark.parametrize("direct_gpu", [False, True])
+def test_vae_loader_minimax_h3_encoder_only_round_trip(
+    tmp_path: Path, direct_gpu: bool
+):
+    """VAELoader loads a tiny MiniMaxH3VideoVAE under encoder_only on both the
+    non-streamed and streamed (direct-GPU) paths, forcing load_encoder/load_decoder
+    and filtering decoder weights out of the safetensors checkpoint."""
+
+    class _TinyMiniMaxH3VideoVAE(MiniMaxH3VideoVAE):
+        def __init__(self, config: MiniMaxH3VideoVAEConfig) -> None:
+            AutoencoderKLLegacy.__init__(
+                self,
+                in_channels=3,
+                out_ch=3,
+                ch=32,
+                embed_dim=4,
+                z_channels=4,
+                use_3d_conv=True,
+                num_res_blocks=1,
+                ch_mult=[1],
+                space_down=[1],
+                space_up=[1],
+                time_down=[1],
+                causal_decoder=False,
+                use_vit_decoder=True,
+                vit_decoder_kwargs={
+                    **VIDEO_VIT_DECODER_KWARGS,
+                    "num_layers": 1,
+                    "heads": 1,
+                    "dim_head": 32,
+                },
+                load_encoder=config.load_encoder,
+                load_decoder=config.load_decoder,
+            )
+            self.sglang_config = config
+
+    torch.manual_seed(0)
+    full_vae = _TinyMiniMaxH3VideoVAE(
+        MiniMaxH3VideoVAEConfig(load_encoder=True, load_decoder=True)
+    ).eval()
+    assert any(k.startswith("decoder.") for k in full_vae.state_dict())
+
+    comp_dir = tmp_path / "video_vae"
+    comp_dir.mkdir()
+    (comp_dir / "config.json").write_text(
+        json.dumps({"_class_name": "MiniMaxH3VideoVAE"})
+    )
+    save_file(
+        {k: v.detach().cpu().contiguous() for k, v in full_vae.state_dict().items()},
+        str(comp_dir / "diffusion_pytorch_model.safetensors"),
+    )
+
+    # Start with inverted flags to verify VAELoader forces encoder-only mode.
+    vae_config = MiniMaxH3VideoVAEConfig(load_encoder=False, load_decoder=True)
+    server_args = types.SimpleNamespace(
+        skip_dit_load=False,
+        vae_load_mode=VAELoadMode.ENCODER_ONLY.value,
+        **{
+            k: {}
+            for k in (
+                "model_paths",
+                "component_precisions",
+                "component_weights_paths",
+                "component_quantizations",
+                "component_paths",
+                "component_direct_gpu_weight_loading",
+            )
+        },
+        revision=None,
+        trust_remote_code=False,
+        enable_vae_conv3d_winograd=False,
+        performance_mode="auto",
+        num_gpus=1,
+        disable_autocast=True,
+        pipeline_config=types.SimpleNamespace(
+            vae_config=vae_config,
+            vae_precision="fp32",
+            native_only_components=(),
+            select_vae_weight_files=lambda **kw: kw["safetensors_list"],
+        ),
+        should_direct_gpu_weight_load_component=lambda _: direct_gpu,
+        should_start_component_on_cpu=lambda _: True,
+        should_use_fsdp_for_component=lambda _: False,
+        resolve_component_attention_backend=lambda _: (None, None),
+        resolve_component_backend_by_role=lambda *_: None,
+        requested_component_attention_backend=lambda _: None,
+    )
+
+    loader = VAELoader()
+    with (
+        patch(
+            "sglang.multimodal_gen.runtime.loader.component_loaders."
+            "component_loader.current_platform.get_available_gpu_memory",
+            return_value=10.0,
+        ),
+        patch(
+            "sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader."
+            "current_platform.optimize_vae",
+            side_effect=lambda m: m,
+        ),
+        patch(
+            "sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader."
+            "ModelRegistry.resolve_model_cls",
+            return_value=(_TinyMiniMaxH3VideoVAE, "MiniMaxH3VideoVAE"),
+        ),
+    ):
+        loaded, _ = loader.load(str(comp_dir), server_args, "video_vae", "diffusers")
+
+    loaded = loaded.eval()
+    assert vae_config.load_encoder is True and vae_config.load_decoder is False
+    assert is_encoder_only_vae(loaded)
+    assert loaded.decoder is None and loaded.post_quant_conv is None
+    video = torch.randn(1, 3, 1, 8, 8)
+    with torch.no_grad():
+        assert torch.equal(full_vae.encode(video), loaded.encode(video))
+    with pytest.raises(RuntimeError, match="load_decoder=False"):
+        loaded.decode(torch.randn(1, 4, 1, 8, 8))
+
+
+def test_autoencoder_kl_wan_accepted_as_encoder_only_vae():
+    """Pin that AutoencoderKLWan passes the encoder_only contract alongside H3 VAEs."""
+    arch = WanVAEArchConfig(
+        base_dim=8, dim_mult=(1,), num_res_blocks=1, temperal_downsample=()
+    )
+    wan_enc = AutoencoderKLWan(
+        WanVAEConfig(arch_config=arch, load_encoder=True, load_decoder=False)
+    )
+    assert is_encoder_only_vae(wan_enc)
+    assert getattr(wan_enc, "decoder", None) is None
+    assert wan_enc.checkpoint_key_filter("encoder.conv_in.weight")
+    assert not wan_enc.checkpoint_key_filter("decoder.conv_out.weight")
+
+    wan_full = AutoencoderKLWan(
+        WanVAEConfig(arch_config=arch, load_encoder=True, load_decoder=True)
+    )
+    assert not is_encoder_only_vae(wan_full)
+
+    class _DummyPipeline(ComposedPipelineBase):
+        def create_pipeline_stages(self, server_args):
+            del server_args
+
+    pipe = object.__new__(_DummyPipeline)
+    pipe._extra_config_module_map = {}
+    pipe.server_args = types.SimpleNamespace(
+        skip_dit_load=False, vae_load_mode=VAELoadMode.ENCODER_ONLY.value
+    )
+    pipe.modules = {"vae": wan_enc}
+    pipe._validate_skip_load_modules()
+
+    pipe.modules = {"vae": wan_full}
+    with pytest.raises(ComponentCheckpointUnsupportedError, match="encoder_only"):
+        pipe._validate_skip_load_modules()
