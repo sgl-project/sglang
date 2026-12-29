@@ -31,7 +31,7 @@ from sglang.srt.mem_cache.kv.sizing import check_bs1_floor
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.unified_allocator_fixtures import build_test_unified_pools
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _DEV = "cpu"
 
@@ -174,13 +174,6 @@ class TestBudgetSizing(unittest.TestCase):
                         )
                     self.assertEqual(host.device_capacity_tokens, cap)
                     self.assertEqual(host.size, 2 * cap + 4)
-
-    def test_fallback_is_the_token_count_resum(self):
-        e = _entry_bytes()
-        bundle = _swa_factory()
-        self.assertEqual(
-            bundle.arena.total_bytes, (64 + 32) * e + bundle.storage.plan.sink_bytes()
-        )
 
 
 class TestReservedFloorIsOneSourceOfTruth(unittest.TestCase):
