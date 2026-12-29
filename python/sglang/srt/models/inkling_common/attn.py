@@ -414,7 +414,7 @@ class InklingAttention(nn.Module):
     def _project_qkvr(
         self,
         hidden_states: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         num_tokens = hidden_states.size(0)
         qkvr, _ = self.qkvr(hidden_states)
         qkvr = qkvr.view(num_tokens, -1)
@@ -425,9 +425,11 @@ class InklingAttention(nn.Module):
             self.d_rel * self.num_tp_heads,
         ]
         q, k, v, r = qkvr.split(split_sizes, dim=-1)
-        return q, k, v, r
+        return qkvr, q, k, v, r
 
-    def _fused_attn_prologue_verify(self, q, k, v, forward_batch, log_scaling_tau=None):
+    def _fused_attn_prologue_verify(
+        self, qkvr, q, k, forward_batch, log_scaling_tau=None
+    ):
         """Fused target-verify {k/v sconv + save_windows + qk-norm (+ KV store)}
         (kernels/ops/attention/inkling_attn_prologue.py); returns
         ``(q, k, v, did_store)``.
@@ -487,9 +489,10 @@ class InklingAttention(nn.Module):
             loc = metadata.swa_out_cache_loc
         else:
             loc = forward_batch.out_cache_loc
-        es = q.element_size()
+        dq = q.shape[1]
+        dkv = k.shape[1]
         q, k, v, q_descale = inkling_attn_prologue_verify(
-            q,
+            qkvr,
             k_cache,
             v_cache,
             ci,
@@ -505,10 +508,10 @@ class InklingAttention(nn.Module):
             k_buf,
             v_buf,
             0,
-            (k.data_ptr() - q.data_ptr()) // es,
-            (v.data_ptr() - q.data_ptr()) // es,
-            q.shape[1],
-            k.shape[1],
+            dq,
+            dq + dkv,
+            dq,
+            dkv,
             forward_batch.spec_info.draft_token_num,
             activation=self.k_sconv.activation,
             use_residual=self.k_sconv.use_residual,
@@ -522,7 +525,9 @@ class InklingAttention(nn.Module):
         )
         return q, k, v, do_store, q_descale
 
-    def _fused_attn_prologue_extend(self, q, k, v, forward_batch, log_scaling_tau=None):
+    def _fused_attn_prologue_extend(
+        self, qkvr, q, k, v, forward_batch, log_scaling_tau=None
+    ):
         """Extend analog of _fused_attn_prologue_verify: {k/v varlen sconv +
         qk-norm (+ KV store)} in the main kernel plus a tiny trailing k/v
         conv-cache update (+ prefix-cache track) kernel -- replacing
@@ -597,9 +602,10 @@ class InklingAttention(nn.Module):
             tmask = torch.empty((0,), dtype=torch.bool, device=dev)
             tdst = torch.empty((0,), dtype=torch.int64, device=dev)
         k_pre, v_pre = k, v
-        es = q.element_size()
+        dq = q.shape[1]
+        dkv = k.shape[1]
         q, k, v, q_descale = inkling_attn_prologue_extend(
-            q,
+            qkvr,
             k_cache,
             v_cache,
             ci,
@@ -619,10 +625,10 @@ class InklingAttention(nn.Module):
             k_buf,
             v_buf,
             0,
-            (k.data_ptr() - q.data_ptr()) // es,
-            (v.data_ptr() - q.data_ptr()) // es,
-            q.shape[1],
-            k.shape[1],
+            dq,
+            dq + dkv,
+            dq,
+            dkv,
             activation=self.k_sconv.activation,
             use_residual=self.k_sconv.use_residual,
             do_store=do_store,
@@ -642,7 +648,9 @@ class InklingAttention(nn.Module):
             )
         return q, k, v, do_store, q_descale
 
-    def _fused_attn_prologue_decode(self, q, k, v, forward_batch, log_scaling_tau=None):
+    def _fused_attn_prologue_decode(
+        self, qkvr, q, k, forward_batch, log_scaling_tau=None
+    ):
         """Decode analog of _fused_attn_prologue_verify: {k/v decode-conv +
         conv-cache shift-update (+ prefix track) + qk-norm (+ KV store)} in one
         kernel. Decode is one token/seq so the conv taps come from the working
@@ -690,9 +698,10 @@ class InklingAttention(nn.Module):
             loc = metadata.swa_out_cache_loc
         else:
             loc = forward_batch.out_cache_loc
-        es = q.element_size()
+        dq = q.shape[1]
+        dkv = k.shape[1]
         q, k, v, q_descale = inkling_attn_prologue_decode(
-            q,
+            qkvr,
             k_cache,
             v_cache,
             ci,
@@ -706,10 +715,10 @@ class InklingAttention(nn.Module):
             k_buf,
             v_buf,
             0,
-            (k.data_ptr() - q.data_ptr()) // es,
-            (v.data_ptr() - q.data_ptr()) // es,
-            q.shape[1],
-            k.shape[1],
+            dq,
+            dq + dkv,
+            dq,
+            dkv,
             activation=self.k_sconv.activation,
             use_residual=self.k_sconv.use_residual,
             track_mask=forward_batch.mamba_track_mask,
@@ -738,7 +747,7 @@ class InklingAttention(nn.Module):
         the fused decode {AR -> attn_sconv -> mlp_norm} kernel."""
         assert hidden_states.ndim == 2
         num_tokens = hidden_states.size(0)
-        q, k, v, r = self._project_qkvr(hidden_states)
+        qkvr, q, k, v, r = self._project_qkvr(hidden_states)
         r = r.view(num_tokens, -1, self.d_rel)
 
         apply_log_scaling = log_scaling_tau is not None and not self.is_local
@@ -796,7 +805,7 @@ class InklingAttention(nn.Module):
                     prologue_did_store,
                     prologue_q_descale,
                 ) = self._fused_attn_prologue_verify(
-                    q, k, v, forward_batch, log_scaling_tau=_tau_arg
+                    qkvr, q, k, forward_batch, log_scaling_tau=_tau_arg
                 )
             elif _prologue_decode:
                 (
@@ -806,7 +815,7 @@ class InklingAttention(nn.Module):
                     prologue_did_store,
                     prologue_q_descale,
                 ) = self._fused_attn_prologue_decode(
-                    q, k, v, forward_batch, log_scaling_tau=_tau_arg
+                    qkvr, q, k, forward_batch, log_scaling_tau=_tau_arg
                 )
             else:
                 (
@@ -816,7 +825,7 @@ class InklingAttention(nn.Module):
                     prologue_did_store,
                     prologue_q_descale,
                 ) = self._fused_attn_prologue_extend(
-                    q, k, v, forward_batch, log_scaling_tau=_tau_arg
+                    qkvr, q, k, v, forward_batch, log_scaling_tau=_tau_arg
                 )
             with torch.cuda.stream(self.alt_stream):
                 rel_logits = self.rel_logits_proj(
