@@ -126,27 +126,30 @@ class TestLocalityPacking(CustomTestCase):
         )
         self.assertEqual(layout.tolist(), [[0, 2, 1, 0]])
 
-    def test_equal_total_pairs_can_stay_on_their_nodes(self):
-        # Flat packing sends (8, 1) and (5, 4) in opposite directions.
-        # Both ranks are at the peak of nine, so no single swap fits.
-        previous = torch.arange(4).view(1, 4)
-        layout, _, _ = rebalance_experts(
-            torch.tensor([[[5, 4, 8, 1]]]),
-            num_physical_experts=4,
-            num_local_physical_experts=2,
-            num_groups=None,
-            num_nodes=2,
-            algorithm=EplbAlgorithm.deepseek_locality,
-            previous_layout=previous,
-        )
-        self.assertTrue(torch.equal(layout, previous))
+    def test_two_node_exchanges_use_available_headroom(self):
+        # Equal totals (8 + 1 vs 5 + 4) fit at the peak. The second case
+        # needs both single and paired swaps with unequal totals.
+        for weights in ([5, 4, 8, 1], [8, 10, 21, 19, 29, 13, 7, 1]):
+            with self.subTest(weights=weights):
+                n = len(weights)
+                previous = torch.arange(n).view(1, n)
+                layout, _, _ = rebalance_experts(
+                    torch.tensor([[weights]]),
+                    num_physical_experts=n,
+                    num_local_physical_experts=2,
+                    num_groups=None,
+                    num_nodes=2,
+                    algorithm=EplbAlgorithm.deepseek_locality,
+                    previous_layout=previous,
+                )
+                self.assertTrue(torch.equal(layout // (n // 2), previous // (n // 2)))
 
-    def test_node_exchanges_preserve_rank_loads(self):
+    def test_node_exchanges_respect_flat_peak(self):
         gen = torch.Generator().manual_seed(42)
         counts = torch.randint(0, 8, (1, 8, 64), generator=gen)
         previous = torch.arange(72).remainder(64).repeat(8, 1)
 
-        def plan(nodes):
+        def plan(nodes, previous_layout=previous):
             layout, _, copies = rebalance_experts(
                 counts,
                 num_physical_experts=72,
@@ -154,7 +157,7 @@ class TestLocalityPacking(CustomTestCase):
                 num_groups=None,
                 num_nodes=nodes,
                 algorithm=EplbAlgorithm.deepseek_locality,
-                previous_layout=previous,
+                previous_layout=previous_layout,
             )
             loads = (counts[0].double() / copies).gather(1, layout)
             old = previous.view(8, 2, 36)
@@ -163,7 +166,9 @@ class TestLocalityPacking(CustomTestCase):
 
         before, flat_cross = plan(1)
         after, node_cross = plan(2)
-        torch.testing.assert_close(after.sum(-1), before.sum(-1), rtol=0, atol=1e-10)
+        flat, _ = plan(2, previous_layout=None)
+        peak = flat.sum(-1).amax(-1)
+        self.assertTrue(torch.all(after.sum(-1) <= peak[:, None] + 1e-10))
         # The multi-node pass trades only identical loads, not pairs.
         four_nodes, _ = plan(4)
         self.assertTrue(torch.equal(four_nodes, before))

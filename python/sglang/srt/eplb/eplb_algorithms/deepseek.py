@@ -222,18 +222,18 @@ def _match_remaining_nodes(
     source[remote] = src[pairs]
 
 
-def _swap_equal_load_pairs(
+def _swap_remote_experts(
     layout: np.ndarray,
     remote: np.ndarray,
     weight: np.ndarray,
     capacity: int,
     width: int,
+    headroom: list[float],
 ) -> None:
-    """On two nodes, exchange disjoint pairs of incoming singletons."""
-    # Every remote expert comes from the opposite node. Two slots on
-    # the same rank can trade for two on the other side with the same
-    # total load, e.g. (8, 1) for (5, 4).
-    i, j = np.triu_indices(capacity, k=1)
+    """Trade singles or same-rank pairs across two nodes within the load cap."""
+    # Every eligible expert comes from the opposite node. Diagonal entries
+    # represent a single slot, off-diagonal entries two distinct slots.
+    i, j = np.triu_indices(capacity)
     incoming = remote.reshape(-1, capacity)
     ranks, pairs = np.nonzero(incoming[:, i] & incoming[:, j])
     if not ranks.size:
@@ -241,32 +241,40 @@ def _swap_equal_load_pairs(
     a = ranks * capacity + i[pairs]
     b = ranks * capacity + j[pairs]
     loads = weight.ravel()[layout].astype(np.float64)
-    total = loads[a] + loads[b]
+    single = a == b
+    total = loads[a] + np.where(single, 0.0, loads[b])
 
-    # In each (layer, total) group, the boundary between nodes gives
-    # one candidate swap. Different totals may compete for a slot.
-    node = a // (width // 2)
-    order = np.lexsort((total, a // width))
+    # Only compare neighbors within a layer and group size. The rank
+    # receiving the heavier group needs enough remaining headroom.
+    group = (a // width) * 2 + single
+    second_node = a % width >= width // 2
+    order = np.lexsort((total, group))
     left, right = order[:-1], order[1:]
-    match = (
-        (node[left] % 2 == 0)
-        & (node[right] == node[left] + 1)
-        & (total[left] == total[right])
-    )
+    match = (group[left] == group[right]) & (second_node[left] != second_node[right])
     left, right = left[match], right[match]
+    difference = total[right] - total[left]
+    priority = np.argsort(difference, kind="stable")
+    left, right = left[priority], right[priority]
     used = bytearray(layout.size)
-    for x, y, u, v in zip(
+    for x, y, u, v, diff in zip(
         a[left].tolist(),
         b[left].tolist(),
         a[right].tolist(),
         b[right].tolist(),
+        difference[priority].tolist(),
         strict=True,
     ):
         if used[x] or used[y] or used[u] or used[v]:
             continue
+        first, second = x // capacity, u // capacity
+        if diff > headroom[first]:
+            continue
+        headroom[first] -= diff
+        headroom[second] += diff
         used[x] = used[y] = used[u] = used[v] = 1
         layout[x], layout[u] = layout[u], layout[x]
-        layout[y], layout[v] = layout[v], layout[y]
+        if x != y:
+            layout[y], layout[v] = layout[v], layout[y]
 
 
 def _reduce_migrations(
@@ -369,7 +377,7 @@ def _reduce_migrations(
         result[dst] = old[src]
         if num_nodes == 2 and capacity > 1:
             cross[dst] = src // per_node != dst // per_node
-            _swap_equal_load_pairs(result, cross, weight, capacity, width)
+            _swap_remote_experts(result, cross, weight, capacity, width, headroom)
 
     # Reuse the chosen old slot if the new occupant is also movable.
     # Each restored slot removes one source and one destination on that rank.
