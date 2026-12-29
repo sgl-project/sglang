@@ -9,14 +9,20 @@ the denoising stage converts the predicted clean image into a flow velocity, and
 decoding is a pure unpatchify.
 """
 
+from dataclasses import replace
+
 import torch
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.pipeline_configs.hidream_o1_image import (
     HIDREAM_O1_COND_KEY,
     HIDREAM_O1_NEG_COND_KEY,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
+from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
+    maybe_nvtx_range,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     get_or_create_request_scheduler,
 )
@@ -33,7 +39,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import maybe_nvtx_range
 from sglang.multimodal_gen.runtime.utils.precision import resolve_precision
 
 logger = init_logger(__name__)
@@ -46,6 +51,8 @@ HIDREAM_O1_TMS_TOKEN = "<|tms_token|>"
 HIDREAM_O1_NOISE_SCALE = 8.0
 # Sigma floor so the clean-image -> velocity conversion never divides by zero.
 HIDREAM_O1_T_EPS = 0.001
+# Keep the reference attention for the noise-dominated part of the trajectory.
+HIDREAM_O1_MIXED_ATTENTION_MAX_SIGMA = 0.5
 # Image mrope positions start at a fixed offset instead of continuing the text
 # positions, so the grid does not shift when the prompt length changes.
 HIDREAM_O1_MROPE_FIX_POINT = 4096
@@ -335,6 +342,24 @@ class HiDreamO1ImageBeforeDenoisingStage(PipelineStage):
         return result
 
 
+def _attention_schedule(
+    policy: CFGPolicy, sigmas: list[float]
+) -> tuple[CFGPolicy, ...]:
+    # Reuse both policies for the lifetime of this request. IDs and positions
+    # remain live inputs for every conditional and unconditional forward.
+    compact = replace(
+        policy,
+        branches=[
+            replace(branch, kwargs={**branch.kwargs, "attention_mask": None})
+            for branch in policy.branches
+        ],
+    )
+    return tuple(
+        compact if sigma <= HIDREAM_O1_MIXED_ATTENTION_MAX_SIGMA else policy
+        for sigma in sigmas
+    )
+
+
 class HiDreamO1ImageDenoisingStage(DenoisingStage):
     """Denoising loop for a model that predicts the clean image, not the noise.
 
@@ -346,6 +371,25 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
     non-linear CFG post-processing knobs stay off, which the before-denoising
     stage enforces.
     """
+
+    def _prepare_denoising_loop(
+        self, batch: Req, server_args: ServerArgs
+    ) -> DenoisingContext:
+        ctx = super()._prepare_denoising_loop(batch, server_args)
+        params = batch.sampling_params
+        if (
+            params.quality == "high"
+            and params.attention_backend_override is None
+            and params.skip_softmax_params is None
+            and ctx.target_dtype == torch.bfloat16
+            and ctx.latents.device.type == "cuda"
+            and torch.cuda.get_device_capability(ctx.latents.device) == (10, 0)
+        ):
+            # The final scheduler sigma is the terminal value, without a DiT call.
+            ctx.extra["attention_schedule"] = _attention_schedule(
+                ctx.cfg_policy, batch.sigmas[: len(ctx.timesteps)]
+            )
+        return ctx
 
     def _bcg_run(self, runner, call_kwargs: dict, current_model):
         batch = get_forward_context().forward_batch
@@ -445,6 +489,8 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
         # opposite to the scheduler's timestep (1000 -> 0).
         flow_position = (1.0 - sigma).reshape(-1).expand(ctx.latents.shape[0])
 
+        schedule = ctx.extra.get("attention_schedule")
+        cfg_policy = ctx.cfg_policy if schedule is None else schedule[step.step_index]
         with maybe_nvtx_range("predict_noise", use_nvtx):
             x_pred = self._predict_noise_with_cfg(
                 current_model=step.current_model,
@@ -455,7 +501,7 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
                 attn_metadata=step.attn_metadata,
                 target_dtype=ctx.target_dtype,
                 current_guidance_scale=step.current_guidance_scale,
-                cfg_policy=ctx.cfg_policy,
+                cfg_policy=cfg_policy,
                 cfg_gate_state=ctx.extra.get("cfg_gate_state"),
                 server_args=server_args,
                 guidance=ctx.guidance,

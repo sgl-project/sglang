@@ -1,6 +1,6 @@
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=174, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=175, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=195, suite="extra-a-test-1-gpu-small-amd")
 
 import gc
@@ -226,7 +226,7 @@ class TestServerUpdateWeightsFromTensorNonBlocking(CustomTestCase):
         return response.json()
 
     def get_model_info(self):
-        response = requests.get(self.base_url + "/get_model_info")
+        response = requests.get(self.base_url + "/model_info")
         model_path = response.json()["model_path"]
         print(json.dumps(response.json()))
         return model_path

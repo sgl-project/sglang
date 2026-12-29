@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from sglang.multimodal_gen.runtime import launch_server as launcher
+from sglang.multimodal_gen.runtime.entrypoints import launch_server as launcher
 
 
 class TestMonolithicGpuIds(unittest.TestCase):
@@ -17,6 +17,7 @@ class TestMonolithicGpuIds(unittest.TestCase):
             gpu_ids=gpu_ids,
             stage_role=None,
             ulysses_degree=1,
+            numa_node=None,
         )
         workers = [Mock() for _ in range(num_gpus // nnodes)]
         with (

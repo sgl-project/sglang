@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci, register_xpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cpu_ci(est_time=8, suite="extra-test-cpu-intel")
 register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
 
@@ -26,6 +26,7 @@ from sglang.srt.sampling.sampling_params import (
     MAX_STOP_REGEX_LEN,
     REQUEST_REASONING_END_TOKEN_IDS_KEY,
     TOP_K_ALL,
+    UNCOMMITTED_OUTPUT_IDS_KEY,
     SamplingParams,
     get_max_seq_length,
 )
@@ -61,6 +62,14 @@ class TestSamplingParamsInit(CustomTestCase):
         """Test that top_k=-1 is converted to TOP_K_ALL (whole vocabulary)."""
         sp = SamplingParams(top_k=-1)
         self.assertEqual(sp.top_k, TOP_K_ALL)
+
+    def test_top_k_above_top_k_all_is_capped(self):
+        """top_k past int32 (e.g. 2**31, #17646) means the whole vocabulary and
+        must not reach the int32 sampling table."""
+        for top_k in (TOP_K_ALL + 1, 2**31, 2**63):
+            sp = SamplingParams(top_k=top_k)
+            self.assertEqual(sp.top_k, TOP_K_ALL)
+            sp.verify(32000)
 
     def test_positive_top_k_preserved(self):
         """Test that explicit positive top_k is kept as-is."""
@@ -163,6 +172,7 @@ class TestSamplingParamsVerify(CustomTestCase):
         valid_values = [
             {},
             {"thinking_budget": 512},
+            {"ids": [-(2**63), 2**64 - 1]},
             {"token_ids": [1, 2]},
             {REQUEST_REASONING_END_TOKEN_IDS_KEY: [17, 18]},
             {"simulation": {"created_time_ms": 1.0, "total_request": 3}},
@@ -192,6 +202,13 @@ class TestSamplingParamsVerify(CustomTestCase):
                 self.assertRaisesRegex(ValueError, "custom_params must be an object"),
             ):
                 self._make(custom_params=value).verify(self.VOCAB_SIZE)
+
+        for value in (2**64, [-(2**63) - 1], {"id": 2**64}):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, "MessagePack"),
+            ):
+                self._make(custom_params={"doc": value}).verify(self.VOCAB_SIZE)
 
     def test_negative_temperature_raises(self):
         """Test that verify() rejects negative temperature (must be >= 0)."""
@@ -264,6 +281,16 @@ class TestSamplingParamsVerify(CustomTestCase):
         sp.top_k = 0  # bypass __init__ conversion
         with self.assertRaises(ValueError):
             sp.verify(self.VOCAB_SIZE)
+
+    def test_reserved_uncommitted_output_ids_param_raises(self):
+        """__uncommitted_output_ids__ is set by the engine on speculative verify
+        and overlap decode rows; a client value (e.g. an int) crashed the
+        scheduler."""
+        for value in (1, [1, 2], None):
+            sp = self._make(custom_params={UNCOMMITTED_OUTPUT_IDS_KEY: value})
+            with self.assertRaisesRegex(ValueError, "reserved"):
+                sp.verify(self.VOCAB_SIZE)
+        self._make(custom_params={"page_token_id": 1}).verify(self.VOCAB_SIZE)
 
     def test_top_k_negative_raises(self):
         """Test that top_k=-2 is rejected (__init__ only converts -1)."""
