@@ -124,13 +124,15 @@ def _select_checkpoint(
     ):
         # An earlier hit may shift every chunk off the absolute grid. Use
         # only a real interior snapshot, never relabel the final state.
-        target = depth // RECENT_STRIDE * RECENT_STRIDE
-        if (
-            prefix < target < depth
-            and (target - prefix) % grid == 0
-            and selective_checkpoint(target, len(req.origin_input_ids))
-        ):
-            depth = target
+        for stride in (RECENT_STRIDE, HISTORY_STRIDE):
+            target = depth // stride * stride
+            if (
+                prefix < target
+                and (target - prefix) % grid == 0
+                and selective_checkpoint(target, len(req.origin_input_ids))
+            ):
+                depth = target
+                break
 
     assert (depth - prefix) % chunk == 0, (depth, prefix, chunk)
     return PrefillCheckpoint(position, depth, origin)
