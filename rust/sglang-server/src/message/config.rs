@@ -1420,7 +1420,7 @@ pub struct MmSpec {
     pub pipeline: sglang_processor::dynamo_multimodal::registry::ProcessorSpec,
     /// SGLang's video sampling; `None` refuses video.
     pub video: Option<sglang_processor::VideoPolicy>,
-    /// Resolved WAV decode budget; `None` refuses audio.
+    /// Qwen3-ASR's WAV decode budget; `None` for every other family.
     pub audio: Option<sglang_processor::dynamo_multimodal::audio::decode::DecodeLimits>,
 }
 

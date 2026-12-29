@@ -34,7 +34,13 @@ const MAX_DECODED_BYTES: usize = 1280 << 20;
 pub struct MmProcessor {
     family: Box<dyn MmFamilyProcessor>,
     limits: DecodeLimits,
-    binding: spec::Binding,
+    /// One SGLang item per feature run, as Python's Llama 4 items.
+    split_runs: bool,
+    /// One SGLang item for all of a request's videos, as Python's Nemotron item.
+    merge_videos: bool,
+    /// `apply_exif_orientation`: decode as `exif_transpose(...).convert("RGB")`, where
+    /// GLM, Inkling and Llama 4 decode as their own processors do.
+    exif_transpose: bool,
     /// SGLang's frame sampling; `None` refuses video.
     video: Option<VideoPolicy>,
     presize_filter: Resample,
@@ -89,7 +95,14 @@ impl MmProcessor {
             ..DecodeLimits::default()
         };
         Ok(Self {
-            binding: spec::binding(&spec),
+            split_runs: matches!(spec, ProcessorSpec::Llama4(_)),
+            merge_videos: matches!(spec, ProcessorSpec::NemotronVl(_)),
+            exif_transpose: !matches!(
+                spec,
+                ProcessorSpec::Glm5NextImage(_)
+                    | ProcessorSpec::Inkling(_)
+                    | ProcessorSpec::Llama4(_)
+            ),
             family: build_processor(spec).map_err(mm_error)?,
             limits,
             presize_filter: video::host_presize_filter(),
@@ -162,7 +175,8 @@ impl MmProcessor {
         let decoded = (images.iter().map(|bytes| self.decode_image(bytes)))
             .chain(videos.iter().map(|video| self.decode_video(video)))
             .chain(audios.iter().map(|bytes| decode_audio(bytes)));
-        self.expand(input_ids, decoded, text)
+        let rewritten = self.rewrite_prompt(input_ids, videos.len(), text)?;
+        self.expand(rewritten.as_deref().unwrap_or(input_ids), decoded, text)
     }
 
     /// Expand a prompt for media decoded elsewhere. The n-th placeholder of a
@@ -230,13 +244,11 @@ impl MmProcessor {
             .zip(&order)
         {
             let mut aux = item.aux;
-            for (name, _) in &mut aux {
-                // SGLang names K2.5's grid like every other family's.
-                if name == "grid_thws" {
-                    *name = "image_grid_thw".into();
-                }
+            // SGLang names K2.5's grid like every other family's.
+            if let Some((name, _)) = aux.iter_mut().find(|(name, _)| name == "grid_thws") {
+                *name = "image_grid_thw".into();
             }
-            if self.binding.merge_videos
+            if self.merge_videos
                 && let Some(Geometry::FrameGroups { tokens, .. }) = &item.geometry
             {
                 let count = |n: usize| Tensor {
@@ -254,18 +266,13 @@ impl MmProcessor {
                 hash,
             });
         }
-        let mut items = Vec::with_capacity(outputs.len());
-        for item in outputs
-            .into_iter()
+        let mut items: Vec<MmOutputItem> = (outputs.into_iter())
             .map(|item| item.expect("every slot filled"))
-        {
-            if self.binding.split_runs {
-                items.extend(split_runs(item).map_err(mm_error)?);
-            } else {
-                items.push(item);
-            }
+            .collect();
+        if self.split_runs {
+            items = items.into_iter().flat_map(split_runs).collect();
         }
-        if self.binding.merge_videos && modalities[0] == Modality::Video {
+        if self.merge_videos && modalities[0] == Modality::Video {
             items = merge_videos(items).into_iter().collect();
         }
         Ok(MmOutput {
@@ -275,10 +282,8 @@ impl MmProcessor {
         })
     }
 
-    /// SGLang's loader: the EXIF orientation where [`spec::Binding`] sets it, then
-    /// `convert("RGB")`; else the family's own decode, such as GLM's `smart_rgb_conversion`.
     fn decode_image(&self, bytes: &[u8]) -> Result<MmDecoded, ProcessorError> {
-        let media = if self.binding.exif_transpose {
+        let media = if self.exif_transpose {
             let (rgb, height, width) =
                 decode_rgb_exif_transposed(bytes, &self.limits).map_err(mm_error)?;
             DecodedMedia::Image { rgb, height, width }
@@ -295,23 +300,22 @@ impl MmProcessor {
 
     /// The frames SGLang's processor for the family picks from one video.
     fn decode_video(&self, video: &MmVideo<'_>) -> Result<MmDecoded, ProcessorError> {
-        let sampling = match &self.video {
-            Some(VideoPolicy::Qwen(sampling)) => sampling,
-            Some(VideoPolicy::AtSource(frames)) => {
-                let mut limits = video_limits();
+        let policy = (self.video.as_ref()).ok_or("this model takes no video input")?;
+        let mut limits = VideoDecodeLimits::default();
+        // Python bounds an encoded video only by the request's `MAX_REQUEST_BYTES`.
+        limits.max_input_bytes = MAX_REQUEST_BYTES;
+        let source = Video::open(&video.bytes, &limits).map_err(mm_error)?;
+        let info = source.info();
+        let sampling = match policy {
+            VideoPolicy::Qwen(sampling) => sampling,
+            VideoPolicy::AtSource(frames) => {
                 limits.max_output_bytes = MAX_DECODED_BYTES;
-                let source = Video::open(&video.bytes, &limits).map_err(mm_error)?;
-                let info = source.info();
                 let indices = (frames.select(&video.hints, info.frame_count, info.average_fps))
                     .map_err(mm_error)?;
                 return decode_frames(source, video.bytes, indices, None, &limits);
             }
-            None => return Err("this model takes no video input".into()),
         };
         let config = sampling.config.with_hints(&video.hints).map_err(mm_error)?;
-        let mut limits = video_limits();
-        let source = Video::open(&video.bytes, &limits).map_err(mm_error)?;
-        let info = source.info();
         // torchcodec's `len()` and `average_fps`, which Python samples from.
         let plan = |config: &VideoConfig| -> Result<(Vec<u64>, usize, usize), MmError> {
             let num_frames = sampling.num_frames(config, info.frame_count, info.average_fps)?;
@@ -455,32 +459,15 @@ fn decode_audio(bytes: &[u8]) -> Result<MmDecoded, ProcessorError> {
     })
 }
 
-/// Python bounds an encoded video only by the request's `MAX_REQUEST_BYTES`.
-fn video_limits() -> VideoDecodeLimits {
-    let mut limits = VideoDecodeLimits::default();
-    limits.max_input_bytes = MAX_REQUEST_BYTES;
-    limits
-}
-
 /// One item per feature run, each with its row of the feature, as
 /// `get_new_expanded_mm_items` splits it; a run's hash derives from the item's.
-fn split_runs(item: MmOutputItem) -> Result<Vec<MmOutputItem>, MmError> {
-    let runs = item.offsets.len();
-    let mut shape = item.feature.shape;
-    let values = match &item.feature.data {
-        TensorData::Bf16(values)
-            if runs > 0 && shape.first() == Some(&runs) && item.aux.is_empty() =>
-        {
-            values
-        }
-        _ => {
-            return Err(MmError::internal(format!(
-                "cannot split a feature of shape {shape:?} into {runs} runs"
-            )));
-        }
+fn split_runs(item: MmOutputItem) -> Vec<MmOutputItem> {
+    let TensorData::Bf16(values) = &item.feature.data else {
+        unreachable!("Llama 4's features are bfloat16");
     };
+    let mut shape = item.feature.shape;
     shape[0] = 1;
-    Ok((values.chunks_exact(values.len() / runs))
+    (values.chunks_exact(values.len() / item.offsets.len()))
         .zip(&item.offsets)
         .zip(0u64..)
         .map(|((row, &offset), run)| MmOutputItem {
@@ -493,7 +480,7 @@ fn split_runs(item: MmOutputItem) -> Result<Vec<MmOutputItem>, MmError> {
             offsets: vec![offset],
             hash: content_hash_bytes(&[item.hash.to_le_bytes(), run.to_le_bytes()].concat()),
         })
-        .collect())
+        .collect()
 }
 
 /// A request's videos as one item, as Python's Nemotron item holds them: the features

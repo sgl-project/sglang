@@ -125,7 +125,6 @@ pub fn media_item(item: api::MediaItem) -> Result<MmItem, Error> {
                     unread: (unread.into_iter())
                         .filter_map(|(name, set)| set.then_some(name))
                         .collect(),
-                    preprocess: false,
                 },
             })
         }

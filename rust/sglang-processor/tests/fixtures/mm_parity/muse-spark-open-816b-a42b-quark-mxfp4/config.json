@@ -1,7 +1,1 @@
-{
-  "model_type": "muse_spark",
-  "vision_config": {
-    "patch_size": 14,
-    "merge_size": 2
-  }
-}
+{"model_type": "muse_spark"}

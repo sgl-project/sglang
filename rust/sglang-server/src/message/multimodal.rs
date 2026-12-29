@@ -39,9 +39,6 @@ pub struct MediaHints {
     /// `MediaRef` fields the request set that no field above carries. The
     /// video pipeline refuses them rather than sample differently than asked.
     pub unread: Vec<&'static str>,
-    /// The hints came from a chat `video_url`: Python hands them to the processor as
-    /// `preprocess_kwargs`, which only GLM's processor reads.
-    pub preprocess: bool,
 }
 
 impl MmItem {

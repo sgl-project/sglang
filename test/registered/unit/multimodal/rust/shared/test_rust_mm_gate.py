@@ -242,9 +242,9 @@ class TestRustMmGate(CustomTestCase):
         cases = (
             ("glm5_next", "mm_process_config", {"video": {"fps": 1}}, True),
             ("glm5_next", "tokenizer_path", "other", True),
+            ("glm5_next", "decrypted_config_file", "config.json", True),
             ("glm5_next", override, '{"image_token_id": 5}', True),
             ("glm5_next", override, '{"model_type": "glm4v"}', True),
-            ("glm5_next", override, '{"rope_theta": 1.0}', False),
             ("nemotron_vl", override, '{"patch_size": 14}', True),
             # Rust takes the EVS pruning rate from Python.
             ("nemotron_vl", override, '{"video_pruning_rate": 0.0}', False),

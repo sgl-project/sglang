@@ -717,9 +717,9 @@ mod tests {
         else {
             panic!("the warmup message must render");
         };
-        let mut runs =
-            (chat.prompt.as_str().split_inclusive("<|content_image|>")).map(|run| run.len() as i32);
-        let [image, text] = [(); 2].map(|()| runs.next().unwrap());
-        assert_eq!(chat.encode(&Lengths).unwrap(), [image, -101, text]);
+        let runs: Vec<i32> = (chat.prompt.as_str().split_inclusive("<|content_image|>"))
+            .map(|run| run.len() as i32)
+            .collect();
+        assert_eq!(chat.encode(&Lengths).unwrap(), [runs[0], -101, runs[1]]);
     }
 }

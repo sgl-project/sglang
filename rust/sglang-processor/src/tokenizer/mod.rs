@@ -108,16 +108,14 @@ impl crate::PreparedChat {
         }
         if let Some(placeholder) = self.image_placeholder {
             let mut ids = Vec::new();
-            for (index, run) in segments
-                .split_inclusive(|segment| {
-                    segment.allow_special && segment.text == "<|content_image|>"
-                })
-                .enumerate()
-            {
-                if index > 0 {
+            let is_image = |segment: &dynamo_tokenizers::EncodeSegment| {
+                segment.allow_special && segment.text == "<|content_image|>"
+            };
+            for run in segments.split_inclusive(is_image) {
+                ids.extend(tokenizer.encode_segments(run, false)?);
+                if run.last().is_some_and(is_image) {
                     ids.push(placeholder);
                 }
-                ids.extend(tokenizer.encode_segments(run, false)?);
             }
             append_continuation(tokenizer, &mut ids, &self.continuation)?;
             return Ok(ids);

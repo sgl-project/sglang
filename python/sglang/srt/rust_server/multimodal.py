@@ -366,16 +366,17 @@ def _resolve_muse_spark_fields(*, processor: Any, hf_config: Any) -> Dict[str, A
 
     tokenizer = get_tokenizer_from_processor(processor)
     token_id = tokenizer.convert_tokens_to_ids
-    token_ids = dict(
-        im_token_id=token_id("<|patch|>"),
-        im_start_id=token_id("<|image_start|>"),
-        im_end_id=token_id("<|image_end|>"),
-        video_token_id=token_id("<|video|>"),
-        audio_token_id=token_id("<|audio|>"),
-        audio_start_id=_optional_token_id(tokenizer, "<|soft_audio_start|>"),
-        audio_end_id=_optional_token_id(tokenizer, "<|soft_audio_end|>"),
+    return dict(
+        token_ids=dict(
+            im_token_id=token_id("<|patch|>"),
+            im_start_id=token_id("<|image_start|>"),
+            im_end_id=token_id("<|image_end|>"),
+            video_token_id=token_id("<|video|>"),
+            audio_token_id=token_id("<|audio|>"),
+            audio_start_id=_optional_token_id(tokenizer, "<|soft_audio_start|>"),
+            audio_end_id=_optional_token_id(tokenizer, "<|soft_audio_end|>"),
+        )
     )
-    return dict(token_ids=token_ids)
 
 
 RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
@@ -827,6 +828,8 @@ class RustMmProcessor:
             refused = "--tokenizer-path other than --model-path"
         elif keys := {"model_type", *family.config_keys} & set(overrides):
             refused = f"--json-model-override-args {sorted(keys)}"
+        elif get_model().decrypted_config_file:
+            refused = "--decrypted-config-file"
         elif mm_process_config.get("image") or mm_process_config.get("video"):
             refused = "--mm-process-config image or video keys"
         if refused is not None:
@@ -934,12 +937,9 @@ class RustMmProcessor:
                 for index, item in enumerate(meta["items"])
             ]
             if isinstance(spec, RustMmModelDirSpec) and spec.nemotron is not None:
-                for index, item in enumerate(items):
+                for item in items:
                     item.model_specific_data = _nemotron_model_kwargs(
-                        spec=spec.nemotron,
-                        item=item,
-                        feature_shape=buffers[f"mm.feature.{index}"].shape,
-                        input_ids=buffers["input_ids"],
+                        spec=spec.nemotron, item=item, input_ids=buffers["input_ids"]
                     )
             if envs.SGLANG_MM_PRECOMPUTE_HASH.get():
                 for item in items:
@@ -1033,11 +1033,7 @@ class RustMmProcessor:
 
 
 def _nemotron_model_kwargs(
-    *,
-    spec: RustMmNemotronSpec,
-    item: MultimodalDataItem,
-    feature_shape: Tuple[int, ...],
-    input_ids,
+    *, spec: RustMmNemotronSpec, item: MultimodalDataItem, input_ids
 ) -> Dict[str, Any]:
     """The ``model_specific_data`` of ``nano_nemotron_vl.py::_create_visual_items``
     and ``EVSProcessor.static_size_data_items`` for one item of one request."""
@@ -1048,7 +1044,7 @@ def _nemotron_model_kwargs(
     aux = item.model_specific_data
     kwargs = {"frames_per_video": aux["frames_per_video"]}
     if spec.video_pruning_rate > 0:
-        _, _, height, width = feature_shape
+        _, _, height, width = item.feature.shape
         side = spec.token_side_pixels
         kwargs["thw_grids"] = [
             (groups, height // side, width // side) for groups in aux["frame_groups"]

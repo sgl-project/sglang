@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use dynamo_multimodal::models::muse_spark::MuseSparkOmniSpec;
 use dynamo_multimodal::models::qwen_vl::Resampler;
 use dynamo_multimodal::registry::{self, ProcessorSpec, build_processor};
 use serde_json::json;
@@ -68,35 +69,15 @@ pub fn spec_from_model_dir(
                 max_frames: values.max_frames,
             })
         }
-        ProcessorSpec::MuseSparkOmni(spec) => spec.video.clone().map(SourceFrames::Muse),
+        ProcessorSpec::MuseSparkOmni(MuseSparkOmniSpec {
+            video: Some(video),
+            audio: Some(_),
+            ..
+        }) => Some(SourceFrames::Muse(video.clone())),
+        ProcessorSpec::MuseSparkOmni(_) | ProcessorSpec::MuseSpark(_) => {
+            return Err("SGLang's Muse Spark takes video and audio".into());
+        }
         _ => None,
     };
     Ok((spec, frames.map(VideoPolicy::AtSource)))
-}
-
-/// How SGLang's items take one family's tensors.
-pub(super) struct Binding {
-    /// One SGLang item per feature run, as Python's Llama 4 items.
-    pub split_runs: bool,
-    /// One SGLang item for all of a request's videos, as Python's Nemotron item.
-    pub merge_videos: bool,
-    /// `apply_exif_orientation`: decode as `exif_transpose(...).convert("RGB")`, where
-    /// every other family decodes as its own processor does.
-    pub exif_transpose: bool,
-}
-
-pub(super) fn binding(spec: &ProcessorSpec) -> Binding {
-    Binding {
-        split_runs: matches!(spec, ProcessorSpec::Llama4(_)),
-        merge_videos: matches!(spec, ProcessorSpec::NemotronVl(_)),
-        exif_transpose: matches!(
-            spec,
-            ProcessorSpec::QwenVl(_)
-                | ProcessorSpec::DeepseekV41(_)
-                | ProcessorSpec::KimiK25(_)
-                | ProcessorSpec::NemotronVl(_)
-                | ProcessorSpec::MuseSpark(_)
-                | ProcessorSpec::MuseSparkOmni(_)
-        ),
-    }
 }

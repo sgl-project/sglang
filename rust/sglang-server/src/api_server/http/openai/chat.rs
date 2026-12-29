@@ -530,7 +530,7 @@ async fn chat_completions(
         return openai_error(StatusCode::BAD_REQUEST, message, false);
     }
     let multimodal = state.server_args.model_config.is_multimodal;
-    let (mut images, videos) = match if input_ids.is_some() {
+    let (mut images, mut videos) = match if input_ids.is_some() {
         if !multimodal && contains_media(messages) {
             Err("image, audio, video, and file message content is not supported".into())
         } else {
@@ -543,6 +543,14 @@ async fn chat_completions(
         Ok(media) => media,
         Err(message) => return openai_error(StatusCode::BAD_REQUEST, message, false),
     };
+    // Python hands a chat video's hints to the processor, and only GLM's reads them.
+    if state.server_args.model_config.model_type.as_deref() != Some("glm5_next") {
+        for video in &mut videos {
+            if let MmItem::Ref { url, .. } = video {
+                *video = MmItem::Source(std::mem::take(url));
+            }
+        }
+    }
     let batch_cap = max_batch_reqs_per_http_req();
     let batch_n = u64::from(request.n.unwrap_or(1));
     if let Some(message) = batch_n_error(batch_n, batch_cap) {
@@ -944,18 +952,18 @@ fn chat_video(video_url: &Value) -> Result<MmItem, String> {
         .ok_or("video content part has no video_url url")?
         .to_owned();
     let int = |key| pydantic_int(&video_url[key]);
-    let mut hints = MediaHints {
+    let hints = MediaHints {
         fps: pydantic_float(&video_url["fps"]),
         max_frames: int("max_frames"),
         max_tokens_per_frame: int("max_tokens_per_frame"),
         max_image_tokens: int("max_image_tokens"),
         ..Default::default()
     };
-    if hints == MediaHints::default() {
-        return Ok(MmItem::Source(url));
-    }
-    hints.preprocess = true;
-    Ok(MmItem::Ref { url, hints })
+    Ok(if hints == MediaHints::default() {
+        MmItem::Source(url)
+    } else {
+        MmItem::Ref { url, hints }
+    })
 }
 
 /// Merge the template's stops into `request` and render its prompt from the
@@ -1765,6 +1773,7 @@ mod tests {
         chat_media, chat_sampling_params, merge_template_stops, unary_chat,
     };
     use crate::message::config::{DefaultSamplingParams, ServerArgs};
+    use crate::message::multimodal::{MediaHints, MmItem};
     use crate::message::request::{Request, RequestKind};
     use crate::message::response::{ChunkEvent, ChunkExtras, ResponseItem};
     use axum::http::StatusCode;
@@ -3255,11 +3264,7 @@ mod tests {
         formatter: ChatFormatter,
         model_type: Option<&str>,
         content: serde_json::Value,
-    ) -> (
-        Vec<crate::message::multimodal::MmItem>,
-        Vec<crate::message::multimodal::MmItem>,
-        RenderedChat,
-    ) {
+    ) -> (Vec<MmItem>, Vec<MmItem>, RenderedChat) {
         let mut args = ServerArgs {
             served_model_name: "model".into(),
             ..Default::default()
@@ -3293,9 +3298,9 @@ mod tests {
             .expect("the request reached the MM worker")
     }
 
-    fn sources(urls: &[&str]) -> Vec<crate::message::multimodal::MmItem> {
+    fn sources(urls: &[&str]) -> Vec<MmItem> {
         (urls.iter())
-            .map(|url| crate::message::multimodal::MmItem::Source(url.to_string()))
+            .map(|url| MmItem::Source(url.to_string()))
             .collect()
     }
 
@@ -3341,7 +3346,8 @@ mod tests {
     }
 
     /// Python copies a `video_url`'s `GLM_MEDIA_CONFIG_KEYS`, as its request model coerced
-    /// them, into `preprocess_kwargs`, and drops its other keys, a `file` key among them.
+    /// them, into `preprocess_kwargs`, and drops its other keys, a `file` key among them. Only
+    /// GLM's processor reads them.
     #[tokio::test]
     async fn chat_video_carries_glm_keys_as_preprocess_hints() {
         const V: &str = "data:video/mp4;base64,QQ==";
@@ -3349,21 +3355,21 @@ mod tests {
             "url": V, "fps": "1", "max_frames": 4.0, "max_image_tokens": 64, "num_frames": 3,
             "file": {},
         }}]);
-        let formatter = checkpoint_formatter(&serde_json::json!({}), "{{ messages[0].content }}");
-        let (_, videos, _) = media_chat(formatter, None, content).await;
-        let hints = crate::MediaHints {
+        let hints = MediaHints {
             fps: Some(1.0),
             max_frames: Some(4),
             max_image_tokens: Some(64),
-            preprocess: true,
             ..Default::default()
         };
-        assert_eq!(
-            videos,
-            [crate::MmItem::Ref {
-                url: V.into(),
-                hints
-            }]
-        );
+        let url = V.to_owned();
+        for (model_type, want) in [
+            ("glm5_next", MmItem::Ref { url, hints }),
+            ("muse_spark", MmItem::Source(V.into())),
+        ] {
+            let formatter =
+                checkpoint_formatter(&serde_json::json!({}), "{{ messages[0].content }}");
+            let (_, videos, _) = media_chat(formatter, Some(model_type), content.clone()).await;
+            assert_eq!(videos, [want], "{model_type}");
+        }
     }
 }

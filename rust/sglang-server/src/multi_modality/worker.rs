@@ -311,17 +311,6 @@ struct BuiltinMmProcessor {
     text: Option<ExpansionText>,
 }
 
-impl BuiltinMmProcessor {
-    fn takes_glm_hints(&self) -> bool {
-        (self.pipeline.video_policy()).is_some_and(sglang_processor::VideoPolicy::takes_glm_hints)
-    }
-
-    /// A video's hints, unless they are a chat video's and the family ignores those.
-    fn read_hints<'a>(&self, hints: &'a MediaHints) -> Option<&'a MediaHints> {
-        (!hints.preprocess || self.takes_glm_hints()).then_some(hints)
-    }
-}
-
 /// Admission data for a single audio item with a start/pad/end placeholder.
 struct AudioInput {
     limits: AudioDecodeLimits,
@@ -392,11 +381,10 @@ impl MmProcessor for BuiltinMmProcessor {
             return Err("unsupported audio input type: an audio object".into());
         }
         let video_policy = self.pipeline.video_policy();
+        let takes_budgets =
+            video_policy.is_some_and(sglang_processor::VideoPolicy::takes_glm_hints);
         for item in &mm.video_data {
             let MmItem::Ref { hints, .. } = item else {
-                continue;
-            };
-            let Some(hints) = self.read_hints(hints) else {
                 continue;
             };
             if video_policy.is_some_and(sglang_processor::VideoPolicy::refuses_objects) {
@@ -411,7 +399,7 @@ impl MmProcessor for BuiltinMmProcessor {
                 ("max_image_tokens", hints.max_image_tokens),
             ] {
                 match budget {
-                    Some(_) if !self.takes_glm_hints() => return refused(field),
+                    Some(_) if !takes_budgets => return refused(field),
                     Some(budget) if budget < 1 => {
                         return Err(format!("video {field} must be at least 1"));
                     }
@@ -459,26 +447,17 @@ impl MmProcessor for BuiltinMmProcessor {
                 .map_err(media_error)?;
             return encode_output(output).map_err(MediaError::Server);
         }
-        let input_ids = match &self.text {
-            Some(text) if !media.videos.is_empty() => (self.pipeline)
-                .rewrite_prompt(&input_ids, media.videos.len(), text)
-                .map_err(media_error)?
-                .unwrap_or(input_ids),
-            _ => input_ids,
-        };
         let images: Vec<&[u8]> = media.images.iter().map(|image| image.as_ref()).collect();
         let videos: Vec<sglang_processor::MmVideo> = (media.videos.iter())
             .zip(&media.video_hints)
             .map(|(bytes, hints)| sglang_processor::MmVideo {
                 bytes,
-                hints: (self.read_hints(hints)).map_or_else(Default::default, |hints| {
-                    sglang_processor::VideoHints {
-                        fps: hints.fps,
-                        num_frames: hints.num_frames,
-                        min_frames: hints.min_frames,
-                        max_frames: hints.max_frames,
-                    }
-                }),
+                hints: sglang_processor::VideoHints {
+                    fps: hints.fps,
+                    num_frames: hints.num_frames,
+                    min_frames: hints.min_frames,
+                    max_frames: hints.max_frames,
+                },
             })
             .collect();
         let audios: Vec<&[u8]> = media.audios.iter().map(|audio| audio.as_ref()).collect();
@@ -1689,7 +1668,6 @@ mod tests {
                 max_tokens_per_frame: per_frame,
                 max_image_tokens: total,
                 unread,
-                preprocess: true,
                 ..Default::default()
             }))
         };
@@ -1712,8 +1690,7 @@ mod tests {
         }
     }
 
-    /// Python's `load_video` refuses a `/generate` video object, while a chat video reaches
-    /// it as `VideoData` and Muse ignores its hints.
+    /// Python's `load_video` refuses a `/generate` video object.
     #[test]
     fn muse_spark_refuses_native_video_objects() {
         let muse = muse_spark();
@@ -1721,12 +1698,6 @@ mod tests {
             muse.processor.check_media(&video(MediaHints::default())),
             Err("unsupported video input type: a video object".into())
         );
-        let chat = MediaHints {
-            fps: Some(1.0),
-            preprocess: true,
-            ..Default::default()
-        };
-        assert_eq!(muse.processor.check_media(&video(chat)), Ok(()));
         let source = MmData {
             video_data: vec![MmItem::Source("v".into())],
             ..Default::default()

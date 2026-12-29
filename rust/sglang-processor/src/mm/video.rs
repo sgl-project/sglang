@@ -311,10 +311,10 @@ fn floor_by_factor(number: f64, factor: f64) -> f64 {
 /// `preprocess_video`'s bilinear kernel under ATen's `compute_cpu_capability`: AVX2 and
 /// AVX-512 sum alike and round unlike DEFAULT, which `ATEN_CPU_CAPABILITY=default` forces.
 fn presize_filter(aten_cpu_capability: Option<&str>, avx2_fma: bool) -> Resample {
-    match aten_cpu_capability {
-        Some("default") => Resample::AtenF32Bilinear,
-        _ if avx2_fma => Resample::AtenF32BilinearAvx2,
-        _ => Resample::AtenF32Bilinear,
+    if avx2_fma && aten_cpu_capability != Some("default") {
+        Resample::AtenF32BilinearAvx2
+    } else {
+        Resample::AtenF32Bilinear
     }
 }
 
@@ -466,17 +466,17 @@ mod tests {
     /// `glm_sample_frame_indices`, for a 300-frame clip at 30 fps.
     #[test]
     fn hints_only_lower_the_sampling_as_in_python() {
-        let pick = |fps, hint, max_frames| {
-            let hints = VideoHints {
-                fps,
-                max_frames: hint,
-                ..Default::default()
-            };
-            SourceFrames::Glm {
+        let pick = |hints, max_frames| {
+            let glm = SourceFrames::Glm {
                 fps: 2.0,
                 max_frames,
-            }
-            .select(&hints, 300, 30.0)
+            };
+            glm.select(&hints, 300, 30.0)
+        };
+        let lower = |fps, max_frames| VideoHints {
+            fps,
+            max_frames,
+            ..Default::default()
         };
         let every = |step| (0..300).step_by(step).collect::<Vec<u64>>();
         for (fps, hint, max_frames, want) in [
@@ -487,13 +487,13 @@ mod tests {
             (None, Some(16), 8, vec![0, 42, 85, 128, 170, 213, 256, 299]),
         ] {
             assert_eq!(
-                pick(fps, hint, max_frames).unwrap(),
+                pick(lower(fps, hint), max_frames).unwrap(),
                 want,
                 "{fps:?} {hint:?}"
             );
         }
         for (fps, hint) in [(Some(0.0), None), (Some(f64::NAN), None), (None, Some(0))] {
-            assert!(pick(fps, hint, 2048).is_err(), "{fps:?} {hint:?}");
+            assert!(pick(lower(fps, hint), 2048).is_err(), "{fps:?} {hint:?}");
         }
         for (name, num_frames, min_frames) in
             [("num_frames", Some(6), None), ("min_frames", None, Some(2))]
@@ -503,12 +503,8 @@ mod tests {
                 min_frames,
                 ..Default::default()
             };
-            let glm = SourceFrames::Glm {
-                fps: 2.0,
-                max_frames: 8,
-            };
             assert_eq!(
-                glm.select(&hints, 300, 30.0).unwrap_err().to_string(),
+                pick(hints, 8).unwrap_err().to_string(),
                 format!("video input does not take the `{name}` hint")
             );
         }

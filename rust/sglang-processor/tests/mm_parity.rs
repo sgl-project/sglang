@@ -390,8 +390,10 @@ impl TextEncoder for Texts {
     }
 }
 
-fn glm(dir: &Path) -> MmProcessor {
-    let (spec, video) = spec_from_model_dir(dir, Resampler::AtenU8, None).unwrap();
+fn glm(patch: Value) -> MmProcessor {
+    let dir = fixtures().join("glm-5.3-flash");
+    let (spec, video) = spec_from_model_dir(&dir, Resampler::AtenU8, None).unwrap();
+    let spec = spec.merge_patch(patch.as_object().unwrap()).unwrap();
     MmProcessor::from_spec(spec, video).unwrap()
 }
 
@@ -399,17 +401,7 @@ fn glm(dir: &Path) -> MmProcessor {
 /// call: under a 32-token budget Python gives these grids, and per-video calls do not.
 #[test]
 fn glm_videos_share_the_request_budget() {
-    let source = fixtures().join("glm-5.3-flash");
-    let dir = std::env::temp_dir().join(format!("sglang-mm-glm-budget-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::copy(source.join("config.json"), dir.join("config.json")).unwrap();
-    let mut processor: Value =
-        serde_json::from_slice(&std::fs::read(source.join("processor_config.json")).unwrap())
-            .unwrap();
-    processor["video_processor"]["max_image_tokens"] = json!(32);
-    std::fs::write(dir.join("processor_config.json"), processor.to_string()).unwrap();
-    let processor = glm(&dir);
-    std::fs::remove_dir_all(&dir).unwrap();
+    let processor = glm(json!({"video": {"max_image_tokens": 32}}));
     let clips = fixture_bytes(
         "videos",
         &json!(["vp9_64x48_300f.webm", "vp9_64x48_30f.webm"]),
@@ -434,7 +426,7 @@ fn glm_videos_share_the_request_budget() {
 /// of Python's features.
 #[test]
 fn glm_video_takes_an_fps_hint() {
-    let processor = glm(&fixtures().join("glm-5.3-flash"));
+    let processor = glm(json!({}));
     let clip = fixture_bytes("videos", &json!(["vp9_64x48_300f.webm"])).remove(0);
     let ids = [154822, 154824, 154827, 154832, 154855, 154833, 74198, 13];
     let hints = VideoHints {
@@ -581,8 +573,8 @@ fn nemotron_rewrites_one_video_placeholder_per_video() {
     assert_eq!(rewrite(0), None);
 }
 
-/// The server's values replace the checkpoint's (16384 tokens, a 1024-patch frame target,
-/// pruning rate 0.7), and a value the family refuses fails the spec.
+/// The server's values replace the checkpoint's 1024-patch frame target, and a value the
+/// family refuses fails the spec.
 #[test]
 fn nemotron_server_values_replace_the_checkpoint_values() {
     let dir = fixtures().join("nemotron-3.5-super-vl");
@@ -610,22 +602,14 @@ fn nemotron_server_values_replace_the_checkpoint_values() {
         (
             spec.max_model_len,
             video.target_num_patches,
-            video.maintain_aspect_ratio,
-            video.pruning_rate
+            video.maintain_aspect_ratio
         ),
-        (8192, 0, false, 0.0)
+        (8192, 0, false)
     );
     assert_eq!(
         resolve(1.0).unwrap_err().to_string(),
         "nemotron_vl: pruning_rate must be in [0, 1)"
     );
-}
-
-/// Muse Spark Omni from its checkpoint files.
-fn muse_spark() -> MmProcessor {
-    let dir = fixtures().join("muse-spark-open-816b-a42b-quark-mxfp4");
-    let (spec, video) = spec_from_model_dir(&dir, Resampler::Pil, None).unwrap();
-    MmProcessor::from_spec(spec, video).unwrap()
 }
 
 /// A PCM16 WAV whose header declares `frames` frames over one real frame.
@@ -646,7 +630,9 @@ fn wav_declaring(channels: u32, rate: u32, frames: u32) -> Vec<u8> {
 fn python_only_inputs_are_client_errors() {
     let (spec, video) = nemotron(0);
     let nemotron = MmProcessor::from_spec(spec, video).unwrap();
-    let muse = muse_spark();
+    let dir = fixtures().join("muse-spark-open-816b-a42b-quark-mxfp4");
+    let (spec, video) = spec_from_model_dir(&dir, Resampler::Pil, None).unwrap();
+    let muse = MmProcessor::from_spec(spec, video).unwrap();
     let empty = Timestamps(HashMap::new());
     let image = fixture_bytes("images", &json!(["rgb_333x251.jpg"])).remove(0);
     let webm = fixture_bytes("videos", &json!(["vp9_64x48_30f.webm"])).remove(0);

@@ -104,7 +104,6 @@ fn image_parts(messages: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
         .filter(|part| matches!(part["type"].as_str(), Some("image_url" | "input_image")))
 }
-
 /// `image_url` is an object with `url`, or (the flat form) the URL itself.
 fn image_url(part: &Value) -> Option<&str> {
     match &part["image_url"] {
