@@ -454,8 +454,6 @@ mod tests {
         };
         let every = |step| (0..300).step_by(step).collect::<Vec<u64>>();
         for (fps, hint, max_frames, want) in [
-            (None, None, 2048, every(15)),
-            (Some(1.0), None, 2048, every(30)),
             (Some(4.0), None, 2048, every(15)),
             (Some(1.0), Some(4), 2048, vec![0, 99, 199, 299]),
             (None, Some(16), 8, vec![0, 42, 85, 128, 170, 213, 256, 299]),

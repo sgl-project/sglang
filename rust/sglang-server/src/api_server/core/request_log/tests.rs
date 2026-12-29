@@ -780,6 +780,7 @@ fn built_request_keeps_its_media() {
                     min_frames: Some(4),
                     max_frames: Some(16),
                     max_tokens_per_frame: Some(64),
+                    max_image_tokens: Some(128),
                     ..Default::default()
                 },
             }],
@@ -813,7 +814,7 @@ fn built_request_keeps_its_media() {
         body["video_data"],
         serde_json::json!([{
             "url": "file:///v.mp4", "fps": 2.0, "num_frames": 8, "min_frames": 4,
-            "max_frames": 16, "max_tokens_per_frame": 64,
+            "max_frames": 16, "max_tokens_per_frame": 64, "max_image_tokens": 128,
         }])
     );
     assert_eq!(body["audio_data"], Value::Null);

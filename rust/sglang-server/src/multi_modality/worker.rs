@@ -473,10 +473,8 @@ impl MmProcessor for BuiltinMmProcessor {
             })
             .collect();
         let audios: Vec<&[u8]> = media.audios.iter().map(|audio| audio.as_ref()).collect();
-        let text: &dyn dynamo::TextEncoder = match &self.text {
-            Some(text) => text,
-            None => &sglang_processor::NoText,
-        };
+        let no_text: &dyn dynamo::TextEncoder = &sglang_processor::NoText;
+        let text = self.text.as_ref().map_or(no_text, |text| text);
         let output = (self.pipeline)
             .process_media(&input_ids, &images, &videos, &audios, text)
             .map_err(media_error)?;
@@ -1586,14 +1584,6 @@ mod tests {
             ..Default::default()
         };
         assert!(ctx.processor.check_media(&images).is_ok());
-        let audio = MmData {
-            audio_data: vec![MmItem::Source("a".into())],
-            ..Default::default()
-        };
-        assert_eq!(
-            ctx.processor.check_media(&audio),
-            Err("unsupported modality: audio input".into())
-        );
     }
 
     fn tokenizer() -> Arc<sglang_processor::DynamoTokenizer> {
@@ -1694,6 +1684,11 @@ mod tests {
                 "unsupported video input type: a video object",
             ),
             (&muse, with_image(source()), ""),
+            (
+                &glm,
+                with_image(source()),
+                "unsupported modality: audio input",
+            ),
             (
                 &muse,
                 with_image(object().video_data),

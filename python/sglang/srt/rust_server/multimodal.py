@@ -213,7 +213,7 @@ class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
     model_dir_resolver: Optional[_ModelDirResolver] = None
     # ``hf_config`` keys the family's Python processor reads and Rust re-reads
     # from config.json, so --json-model-override-args must not change them.
-    config_keys: FrozenSet[str] = frozenset()
+    config_keys: Tuple[str, ...] = ()
 
     def serves(self, mm_processor_cls: Any, model_type: Optional[str]) -> bool:
         if model_type not in self.model_types:
@@ -419,16 +419,14 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
                 video_token_id=hf_config.image_token_id,
             )
         ),
-        config_keys=frozenset(
-            (
-                "image_token_id",
-                "video_token_id",
-                "image_start_token_id",
-                "image_end_token_id",
-                "video_start_token_id",
-                "video_end_token_id",
-                "vision_config",
-            )
+        config_keys=(
+            "image_token_id",
+            "video_token_id",
+            "image_start_token_id",
+            "image_end_token_id",
+            "video_start_token_id",
+            "video_end_token_id",
+            "vision_config",
         ),
     ),
     RustMmFamily(
@@ -438,22 +436,20 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         model_dir_resolver=_resolve_nemotron_vl_fields,
         # Rust takes the video frame size and sampling and the EVS pruning rate
         # from Python (RustMmNemotronSpec), not from this list.
-        config_keys=frozenset(
-            (
-                "image_size",
-                "patch_size",
-                "downsample_ratio",
-                "norm_mean",
-                "norm_std",
-                "min_num_patches",
-                "max_num_patches",
-                "dynamic_resolution",
-                "video_temporal_patch_size",
-                "img_context_token",
-                "img_start_token",
-                "img_end_token",
-                "video_context_token",
-            )
+        config_keys=(
+            "image_size",
+            "patch_size",
+            "downsample_ratio",
+            "norm_mean",
+            "norm_std",
+            "min_num_patches",
+            "max_num_patches",
+            "dynamic_resolution",
+            "video_temporal_patch_size",
+            "img_context_token",
+            "img_start_token",
+            "img_end_token",
+            "video_context_token",
         ),
     ),
     RustMmFamily(
@@ -463,18 +459,16 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         model_dir_resolver=lambda *, processor, hf_config: dict(
             token_ids=dict(im_token_id=hf_config.image_token_id)
         ),
-        config_keys=frozenset(
-            (
-                # Its config loader lifts these fields out of a nested override.
-                "text_config",
-                "image_token_id",
-                "vision_config",
-                "vision_patch_size",
-                "vision_downsample_ratio",
-                "vision_min_pixels",
-                "vision_max_n_token",
-                "vision_max_wh_ratio",
-            )
+        config_keys=(
+            # Its config loader lifts these fields out of a nested override.
+            "text_config",
+            "image_token_id",
+            "vision_config",
+            "vision_patch_size",
+            "vision_downsample_ratio",
+            "vision_min_pixels",
+            "vision_max_n_token",
+            "vision_max_wh_ratio",
         ),
     ),
     RustMmFamily(
@@ -482,14 +476,14 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         mm_processor="sglang.srt.multimodal.processors.inkling:InklingMultimodalProcessor",
         model_types=frozenset(("inkling_mm_model",)),
         model_dir_resolver=_resolve_inkling_fields,
-        config_keys=frozenset(("image_token_id", "vision_config")),
+        config_keys=("image_token_id", "vision_config"),
     ),
     RustMmFamily(
         name="muse_spark",
         mm_processor="sglang.srt.multimodal.processors.muse_spark_omni:MuseSpark1xOmniMultimodalProcessor",
         model_types=frozenset(("muse_spark",)),
         model_dir_resolver=_resolve_muse_spark_fields,
-        config_keys=frozenset(("vision_config", "audio_config")),
+        config_keys=("vision_config", "audio_config"),
     ),
     RustMmFamily(
         name="kimi_k25",
@@ -500,7 +494,7 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         model_dir_resolver=lambda *, processor, hf_config: dict(
             token_ids=dict(im_token_id=hf_config.media_placeholder_token_id)
         ),
-        config_keys=frozenset(("media_placeholder_token_id",)),
+        config_keys=("media_placeholder_token_id",),
     ),
     RustMmFamily(
         name="llama4",
@@ -515,7 +509,7 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
             )
         ),
         # Both names set the one id; Rust reads it from config.json.
-        config_keys=frozenset(("image_token_index", "image_token_id")),
+        config_keys=("image_token_index", "image_token_id"),
     ),
 )
 

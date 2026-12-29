@@ -129,13 +129,14 @@ impl MmProcessor {
         videos: usize,
         text: &dyn TextEncoder,
     ) -> Result<Option<Vec<i32>>, ProcessorError> {
-        // The family keeps a spare `<video>` as text, where `load_mm_data` refuses it.
+        // The family keeps a spare `<video>` as text and gives a video a spare `<image>`;
+        // `load_mm_data` refuses both.
         if let Some(video) = self.nemotron.as_ref().and_then(|spec| spec.video.as_ref())
             && videos > 0
         {
             let prompt = text.decode(input_ids).map_err(mm_error)?;
             let placeholders = prompt.matches(&video.placeholder).count();
-            if placeholders > videos {
+            if placeholders != videos {
                 return Err(format!(
                     "Prompt has {placeholders} video placeholders but {videos} video inputs \
                      were provided"
@@ -196,10 +197,8 @@ impl MmProcessor {
         self.expand(rewritten.as_deref().unwrap_or(input_ids), decoded, text)
     }
 
-    /// Expand a prompt for media decoded elsewhere. The n-th placeholder of a
-    /// modality takes that modality's n-th item. Video frames are used as given:
-    /// SGLang's prompt rewrite, frame sampling and pre-resize run only in
-    /// [`Self::process_media`].
+    /// [`Self::process_media`] for decoded media, without its prompt rewrite, frame sampling
+    /// and pre-resize. The n-th placeholder of a modality takes that modality's n-th item.
     pub fn process_decoded(
         &self,
         input_ids: &[i32],

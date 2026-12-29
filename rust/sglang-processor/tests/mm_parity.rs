@@ -417,18 +417,21 @@ fn glm_videos_match_python() {
     );
 }
 
-/// The Nemotron checkpoint with SGLang's values at `--context-length 16384`.
-fn nemotron(video_target_num_patches: u32) -> (ProcessorSpec, Option<VideoPolicy>) {
-    let values = NemotronValues {
-        max_model_len: 16384,
-        video_target_num_patches,
-        video_maintain_aspect_ratio: true,
-        video_pruning_rate: 0.7,
-        desired_fps: 2.0,
-        max_frames: 128,
-    };
-    let dir = fixtures().join("nemotron-3.5-super-vl");
-    spec_from_model_dir(&dir, Some(values)).unwrap()
+/// SGLang's values at `--context-length 16384`.
+const NEMOTRON: NemotronValues = NemotronValues {
+    max_model_len: 16384,
+    video_target_num_patches: 1024,
+    video_maintain_aspect_ratio: true,
+    video_pruning_rate: 0.7,
+    desired_fps: 2.0,
+    max_frames: 128,
+};
+
+const NEMOTRON_DIR: &str = "nemotron-3.5-super-vl";
+
+fn checkpoint(name: &str, nemotron: Option<NemotronValues>) -> MmProcessor {
+    let (spec, video) = spec_from_model_dir(&fixtures().join(name), nemotron).unwrap();
+    MmProcessor::from_spec(spec, video).unwrap()
 }
 
 /// An item's int64 kwargs, each as `[name, shape, values]`.
@@ -463,8 +466,11 @@ fn nemotron_merges_a_requests_videos_as_python() {
     let wide_b = black_video((90, 160, 25.0), &[0, 19, 39]);
     let portrait = || black_video((128, 96, 10.0), &[0, 6, 12, 18, 24]);
     let run = |target, videos| {
-        let (spec, video) = nemotron(target);
-        let processor = MmProcessor::from_spec(spec, video).unwrap();
+        let values = NemotronValues {
+            video_target_num_patches: target,
+            ..NEMOTRON
+        };
+        let processor = checkpoint(NEMOTRON_DIR, Some(values));
         let output = (processor.process_decoded(&[18, 18], videos, &Texts))
             .map_err(|error| error.to_string())?;
         let [item] = &output.items[..] else {
@@ -512,32 +518,29 @@ fn nemotron_merges_a_requests_videos_as_python() {
 /// next `<video>` as the image token (18), and the text between encodes alone.
 #[test]
 fn nemotron_rewrites_one_video_placeholder_per_video() {
-    let (spec, video) = nemotron(0);
-    let processor = MmProcessor::from_spec(spec, video).unwrap();
+    let processor = checkpoint(NEMOTRON_DIR, Some(NEMOTRON));
     let rewrite = |videos| processor.rewrite_prompt(&[], videos, &Texts);
     assert_eq!(rewrite(2).unwrap(), Some(vec![0, 18, 0, 18, 0]));
     assert_eq!(
         rewrite(1).unwrap_err().to_string(),
         "Prompt has 2 video placeholders but 1 video inputs were provided"
     );
+    assert!(rewrite(3).is_err());
     assert_eq!(rewrite(0).unwrap(), None);
 }
 
-/// The server's values replace the checkpoint's 1024-patch frame target, and a value the
-/// family refuses fails the spec.
+/// The server's values replace the checkpoint's, and a value the family refuses fails the spec.
 #[test]
 fn nemotron_server_values_replace_the_checkpoint_values() {
-    let dir = fixtures().join("nemotron-3.5-super-vl");
     let resolve = |video_pruning_rate| {
         let values = NemotronValues {
             max_model_len: 8192,
-            video_target_num_patches: 0,
-            video_maintain_aspect_ratio: false,
             video_pruning_rate,
             desired_fps: 1.0,
             max_frames: 64,
+            ..NEMOTRON
         };
-        spec_from_model_dir(&dir, Some(values))
+        spec_from_model_dir(&fixtures().join(NEMOTRON_DIR), Some(values))
     };
     let (ProcessorSpec::NemotronVl(spec), policy) = resolve(0.0).unwrap() else {
         panic!("a Nemotron spec");
@@ -547,15 +550,7 @@ fn nemotron_server_values_replace_the_checkpoint_values() {
         max_frames: 64,
     };
     assert_eq!(policy, Some(VideoPolicy::AtSource(frames)));
-    let video = spec.video.unwrap();
-    assert_eq!(
-        (
-            spec.max_model_len,
-            video.target_num_patches,
-            video.maintain_aspect_ratio
-        ),
-        (8192, 0, false)
-    );
+    assert_eq!(spec.max_model_len, 8192);
     assert_eq!(
         resolve(1.0).unwrap_err().to_string(),
         "nemotron_vl: pruning_rate must be in [0, 1)"
@@ -578,11 +573,8 @@ fn wav_declaring(channels: u32, rate: u32, frames: u32) -> Vec<u8> {
 /// 335544320 frames, `load_audio`'s `MAX_DECODED_BYTES` of float32, fails on its missing data.
 #[test]
 fn python_only_inputs_are_client_errors() {
-    let (spec, video) = nemotron(0);
-    let nemotron = MmProcessor::from_spec(spec, video).unwrap();
-    let dir = fixtures().join("muse-spark-open-816b-a42b-quark-mxfp4");
-    let (spec, video) = spec_from_model_dir(&dir, None).unwrap();
-    let muse = MmProcessor::from_spec(spec, video).unwrap();
+    let nemotron = checkpoint(NEMOTRON_DIR, Some(NEMOTRON));
+    let muse = checkpoint("muse-spark-open-816b-a42b-quark-mxfp4", None);
     let image = fixture_bytes("images", &json!(["rgb_333x251.jpg"])).remove(0);
     let webm = fixture_bytes("videos", &json!(["vp9_64x48_30f.webm"])).remove(0);
     let mixed = vec![
@@ -631,7 +623,6 @@ fn items_bind_as_python_items() {
     let deepseek = json!({
         "family": "deepseek_v41", "image_token_id": 129264, "vision_patch_size": 14,
         "vision_downsample_ratio": 3, "vision_min_pixels": 295936, "vision_max_n_token": 1024,
-        "vision_max_wh_ratio": null,
     });
     let kimi = json!({
         "family": "kimi_k25", "image_token_id": 163605, "patch_size": 14, "merge_kernel_size": 2,

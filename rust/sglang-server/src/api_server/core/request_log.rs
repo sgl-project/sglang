@@ -955,6 +955,9 @@ fn media_item(item: &MmItem) -> Value {
             if let Some(max_tokens_per_frame) = hints.max_tokens_per_frame {
                 item.insert("max_tokens_per_frame".into(), max_tokens_per_frame.into());
             }
+            if let Some(max_image_tokens) = hints.max_image_tokens {
+                item.insert("max_image_tokens".into(), max_image_tokens.into());
+            }
             Value::Object(item)
         }
     }

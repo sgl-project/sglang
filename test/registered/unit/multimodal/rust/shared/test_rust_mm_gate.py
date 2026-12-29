@@ -304,7 +304,10 @@ class TestRustMmGate(CustomTestCase):
         is opt-in."""
         no_vision = dict(vision_config=SimpleNamespace(decoder_dmodel=None))
         for family, config in (("inkling", no_vision), ("muse_spark", {})):
-            with self.subTest(family=family):
+            with (
+                self.subTest(family=family),
+                envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.override(False),
+            ):
                 self.assertIsNone(model_dir_host(family, config=config).resolve_spec())
 
     def test_nemotron_spec_takes_the_python_processor_values(self):
