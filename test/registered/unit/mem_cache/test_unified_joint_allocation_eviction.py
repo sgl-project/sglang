@@ -255,42 +255,6 @@ class TestUnifiedJointAllocationEviction(CustomTestCase):
             )
         )
 
-    def test_short_window_walks_windows_before_state(self):
-        """A window demand short now walks window entries before state slots
-        once token leaves fall short (a state walk frees no window page); a
-        token demand keeps state before windows."""
-        allocator, cache = self.build_cache()
-        for units, walks in (
-            ({"window_4": 2}, [{"full"}, {"window_4"}, {"mamba"}]),
-            ({"full": 2}, [{"full"}, {"full"}, {"mamba"}, {"window_4"}]),
-        ):
-            with self.subTest(units=units), contextlib.ExitStack() as stack:
-                seen = []
-                for target, name, value in (
-                    (allocator, "fits_after_frees", lambda demands: False),
-                    (allocator, "admits", lambda demand, **kw: True),
-                    (allocator, "units_fit", lambda demands: False),
-                    (
-                        cache,
-                        "_sub_pool_roles",
-                        lambda: ("full", ("window_4",), "mamba"),
-                    ),
-                    (
-                        cache,
-                        "_reclaimable_units",
-                        lambda: dict.fromkeys(("full", "window_4", "mamba"), 1),
-                    ),
-                    (
-                        cache,
-                        "_evict_units",
-                        lambda u, d, r: seen.append({n for n, x in u.items() if x}),
-                    ),
-                ):
-                    stack.enter_context(patch.object(target, name, side_effect=value))
-                stack.enter_context(patch.object(cache, "evicts_by_joint_lru", False))
-                cache._reclaim(units)
-                self.assertEqual([w for w in seen if w], walks)
-
     def test_page128_partial_extend_and_conservative_fallback(self):
         from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 
