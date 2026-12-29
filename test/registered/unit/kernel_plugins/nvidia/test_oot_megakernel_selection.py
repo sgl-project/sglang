@@ -112,6 +112,16 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not yet support installing"):
             megakernel.check_oot_megakernel_worker(child_args)
 
+    def test_a_worker_never_falls_back_from_a_named_forward(self):
+        self.register_provider()
+        with patch.object(self.platform, "is_rocm", return_value=True):
+            args = self.select(enabled=False, model_forward_backend="mono")
+            child = pickle.loads(pickle.dumps(args))
+            megakernel.check_oot_megakernel_worker(child)
+            with patch.dict(registry._REGISTRY, clear=True):
+                with self.assertRaisesRegex(ValueError, "registration"):
+                    megakernel.check_oot_megakernel_worker(child)
+
     def test_disabled_flag_skips_selection_even_with_an_exact_registration(self):
         self.register_provider()
         with patch.object(self.platform, "get_megakernel_target") as get_target:

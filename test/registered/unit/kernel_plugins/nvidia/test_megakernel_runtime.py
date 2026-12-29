@@ -11,6 +11,7 @@ import torch
 from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.srt.kernel_plugins import model_forward
 from sglang.srt.kernel_plugins.nvidia import (
     binding,
     dspark_runtime_binding,
@@ -573,6 +574,42 @@ class _DSparkWorker:
 
     def __getattr__(self, name):
         return f"target worker's {name}"
+
+
+class TestModelForwardInstall(CustomTestCase):
+    """--model-forward-backend must not leave part of the model on SGLang's forward."""
+
+    def _install(self, *, prefill_backend=None, gathered=lambda error: [error]):
+        graphs = _fakes.default_cuda_graph_config()
+        if prefill_backend is not None:
+            graphs.prefill.backend = prefill_backend
+        args = server_args(model_forward_backend="mono", cuda_graph_config=graphs)
+        publish(args, role="test")
+        self.addCleanup(reset_context)
+        spec = replace(SPEC, build=lambda *_: _fakes.FakeBuilt([4]))
+        gpu = SimpleNamespace(multi_processor_count=160)
+        with (
+            patch.object(
+                model_forward, "load_selected_oot_megakernel", return_value=spec
+            ),
+            patch.object(model_forward, "_gather_tp", side_effect=gathered),
+            patch.object(torch.cuda, "get_device_properties", return_value=gpu),
+        ):
+            binding.install_megakernel(
+                model=Lm(),
+                hf_config=SimpleNamespace(architectures=[ARCH]),
+                capture_tail_hooks=[],
+                is_draft=False,
+                server_args=args,
+            )
+
+    def test_prefill_graphs_cannot_capture_sglangs_layers(self):
+        with self.assertRaisesRegex(ValueError, "require a prefill body"):
+            self._install(prefill_backend="breakable")
+
+    def test_a_failure_on_one_rank_refuses_every_rank(self):
+        with self.assertRaisesRegex(ValueError, "rank 1"):
+            self._install(gathered=lambda error: [error, "ValueError: rank 1"])
 
 
 class TestDSparkBinding(CustomTestCase):

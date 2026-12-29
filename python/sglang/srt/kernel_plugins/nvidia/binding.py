@@ -55,6 +55,11 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import msa_serves
+from sglang.srt.kernel_plugins.megakernel import (
+    get_oot_megakernel_selection,
+    load_selected_oot_megakernel,
+    model_forward_enabled,
+)
 from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
 from sglang.srt.kernel_plugins.nvidia.settings import (
     ENTRY_POINT,
@@ -1328,6 +1333,12 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
 def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
     """Register the served spec's hooks on SGLang's code and apply them; runs in each
     model process before its workers and model are built, and only with the flag."""
+    if model_forward_enabled():
+        spec = load_selected_oot_megakernel(server_args)
+        if spec.register_hooks is not None:
+            path = get_oot_megakernel_selection(server_args).path
+            _apply_hooks(spec, HookSource(plugin_name=path, dist_name=None))
+        return
     if not megakernel_enabled():
         return
     archs = model_config_of(server_args).hf_config.architectures
@@ -1336,8 +1347,12 @@ def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
     spec, _ = find_spec(architectures=archs, isa=_device_target_before_cuda(gpu_id))
     if spec is None or spec.register_hooks is None:
         return
+    _apply_hooks(spec, _plugin_source())
+
+
+def _apply_hooks(spec: MegakernelSpec, source: HookSource) -> None:
     before = HookRegistry.hook_counts()
-    with HookRegistry.registering_as(_plugin_source()):
+    with HookRegistry.registering_as(source):
         spec.register_hooks()
     targets = sorted(
         target
@@ -1363,7 +1378,7 @@ def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
         ]
     )
     logger.info(
-        "NVIDIA megakernel: %s hooks %d targets before the model is built",
+        "Megakernel: %s hooks %d targets before the model is built",
         spec.name,
         len(targets),
     )
@@ -1445,9 +1460,21 @@ def install_megakernel(
     hf_config: PretrainedConfig,
     capture_tail_hooks: list[Callable[..., None]],
     is_draft: bool,
-    launch_provider: tuple[str, str, int] | None = None,
+    server_args: Any = None,
 ) -> None:
     """Build the model's spec and install its forward; runs before KV cache sizing."""
+    if model_forward_enabled():
+        from sglang.srt.kernel_plugins.model_forward import install_model_forward
+
+        install_model_forward(
+            model=model,
+            hf_config=hf_config,
+            is_draft=is_draft,
+            server_args=server_args,
+        )
+        return
+
+    launch_provider = getattr(server_args, "_nvidia_megakernel_provider", None)
     if not megakernel_enabled() or msa_serves(hf_config.architectures):
         return
     spec = _find_spec_on_every_rank(
@@ -2021,7 +2048,7 @@ def _install_prefill_body(
     layer_model = _resolve_transformer_layer_model(model)
     layer_model.forward = dispatch.wrapped_body(layer_model.forward)
     set_external_prefill_body(model, dispatch.built)
-    logger.info("NVIDIA megakernel: %s plans the prefill body", spec.name)
+    logger.info("Megakernel: %s plans the prefill body", spec.name)
 
 
 class _CaptureCheck:

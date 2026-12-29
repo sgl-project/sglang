@@ -24,6 +24,7 @@ import msgspec
 import torch
 
 from sglang.kernels.plugin_kernels.megakernel.spec import SupportsDSparkRuntime
+from sglang.srt.kernel_plugins.megakernel import model_forward_enabled
 from sglang.srt.kernel_plugins.nvidia.binding import (
     built_megakernel,
     megakernel_agree,
@@ -137,7 +138,8 @@ def bind_dspark_runtime(
     """The runtime the target's build names, bound to ``worker``, or None for SGLang's
     round (flag off, no build, a build naming none, or attention DP, whose ranks hold
     different batches). Collective."""
-    if not megakernel_enabled():
+    model_forward = model_forward_enabled()
+    if not model_forward and not megakernel_enabled():
         return None
     built = built_megakernel(target_model)
     offers = isinstance(built, SupportsDSparkRuntime)
@@ -147,7 +149,7 @@ def bind_dspark_runtime(
     if built is not None and not offers and get_parallel().tp_rank == 0:
         logger.info(
             "%s: the megakernel offers no DSpark runtime; DSpark phases run stock",
-            FLAG,
+            "--model-forward-backend" if model_forward else FLAG,
         )
     if path and attn_dp and get_parallel().tp_rank == 0:
         logger.info(
