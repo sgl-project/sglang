@@ -1001,6 +1001,7 @@ test("diffusion benchmark & quality card stays config-driven and validates MAGI-
   assert.match(diffBenchSrc, /diffStartingPlayRef/);
   assert.match(diffBenchSrc, /diffTargetTimeRef/);
   assert.match(diffBenchSrc, /onSyncFrameReady/);
+  assert.match(diffBenchSrc, /syncDiffVideoEl/);
   assert.match(diffBenchSrc, /onSeeked=\{onSyncFrameReady\}/);
   assert.match(diffBenchSrc, /onLoadedData=\{onSyncFrameReady\}/);
   assert.match(diffBenchSrc, /topology_mode\s*=\s*"auto"/);
