@@ -155,6 +155,31 @@ sglang serve \
   --mm-preprocess-cache-size-mb 0
 ```
 
+### Fixed-Resolution Multi-Camera Streaming (0%-Hit Embodied & VLA Streams)
+
+High-frequency robotics and embodied VLM loops (such as 6–30 Hz multi-camera control with fixed camera resolutions and unique frames on every step) get zero hits from Layer 1–3 visual caches, so per-step host/GPU preprocessing sits directly on the control-loop critical path.
+
+For Qwen-VL (`Qwen2/2.5/3/3.5/3.6-VL`) and GLM-V (`GLM-4.1V/4.5V/4.6V/5-Next`) models under `--mm-preprocessing-device cuda`, SGLang automatically applies a bit-exact fixed-resolution multi-camera fast path with no extra flags:
+
+- **Metadata-only geometry and M-RoPE template caches:** Bounded LRU caches (`256` per-image and `64` batch geometry plans `< 100 KiB`, plus `32` short image-only M-RoPE templates `<= 3 MiB` CPU int64) store zero pixel data and skip repeated `smart_resize`, grid planning, and M-RoPE position construction on recurring camera layouts.
+- **Batched same-shape CUDA resize with direct model-dtype LUT output:** Consecutive cameras sharing `(H, W)` (for example, stereo wrists or `3× 450×600` simulator views) execute in a single batched `mm.resize_rgb` launch writing `bfloat16`/`float16` directly via a bounded per-device GPU LUT cache (`<= 64` entries, `<= 192 KiB` VRAM).
+- **Double-buffered pinned H2D staging:** Contiguous host RGB inputs (`PIL.Image`, NumPy `uint8`, CPU `uint8` tensors) pack into an event-synchronized thread-local pinned staging slot (`2 × 8 MiB` cap per processor worker) for a single async H2D DMA, while dynamic resolutions, non-RGB formats, exotic kwargs, and `--mm-preprocessing-device cpu` fall back cleanly with zero regression.
+
+Recommended flags for 0%-hit multi-camera serving (for example, Amazon Ora FP8 on H200):
+
+```bash
+SGLANG_VIT_ENABLE_CUDA_GRAPH=1 \
+SGLANG_VLM_CACHE_SIZE_MB=0 \
+sglang serve \
+  --model-path Amazon-FAR/Ora-FP8 \
+  --attention-backend fa3 \
+  --mm-attention-backend fa3 \
+  --mm-preprocessing-device cuda \
+  --mm-feature-transport cuda_ipc \
+  --mm-preprocess-cache-size-mb 0 \
+  --disable-radix-cache
+```
+
 ### Multi-Turn Chat & Agentic VLMs
 
 For multi-turn visual assistants and coding/research agents that append images while resending conversation history:
@@ -262,6 +287,22 @@ Measured on 5-step sliding-window CUA replay (32 concurrent sessions, 3 alternat
   - On `1× RTX PRO 6000 Blackwell 96 GB` with `Qwen3.6-35B-A3B` FP8 (unique 1080p screenshots, `c1`): same-transport `cpu` + `16 GiB` `reuse` cache stays at `160.6 ms` TTFT p50 (`4.10 req/s`) versus `162.6 ms` (`4.06 req/s`) on `cpu` cache-off. As a combined transport + cache configuration, `cuda_ipc` + `16 GiB` `reuse` delivers **`137.2 ms`** TTFT p50 (`4.64 req/s`, `0 MiB` `/dev/shm` delta, zero cache retention); at `c64`, tokenizer RSS stays at `1.99 GiB` (versus `9.61 GiB` with `all` admission).
 - **8-turn history resend at high concurrency (`Qwen3.6-35B-A3B` FP8, `1× RTX PRO 6000 Blackwell 96 GB`, 96 sessions, 1–8 1080p screenshots/req):**
   - Enabling `--mm-preprocess-cache-size-mb 16384` (`reuse`) with `--mm-feature-transport cuda_ipc` (evaluated with asynchronous SHM dispatch) increased throughput from `5.98` to **`6.80 req/s`** (+14%), cut TTFT p50 from `10.27 s` to **`5.95 s`** (−42%), and reduced mean tokenizer CPU from `10.50` to **`0.73` cores** (−93%) with event-loop `/v1/models` probe p99 latency dropping from `1,418 ms` to **`85 ms`** (−94%).
+
+### Fixed-Resolution 3-Camera Streaming: Preprocess Fast Path (`1× H200`, `Amazon-FAR/Ora-FP8`)
+
+Matched A/B on `1× NVIDIA H200` (`--mm-preprocessing-device cuda --mm-feature-transport cuda_ipc --mm-preprocess-cache-size-mb 0`, `SGLANG_VLM_CACHE_SIZE_MB=0`, `disable_radix_cache=True`, bit-exact output parity verified):
+
+| Camera Preset & Input | Baseline p50 / p99 (ms) | Fast Path p50 / p99 (ms) | p50 Speedup |
+|---|---:|---:|---:|
+| `real` (`540×960` + `2× 360×640`), PIL RGB | 3.41 / 4.18 | **2.21 / 2.65** | **1.54× (−35.3%)** |
+| `real`, CUDA `uint8` CHW | 1.51 / 1.81 | **1.13 / 1.27** | **1.34× (−25.4%)** |
+| `real`, JPEG bytes / base64 JPEG | 2.26 / 2.61 · 1.86 / 2.58 | **2.05 / 2.35 · 1.42 / 1.49** | **1.10× / 1.31×** |
+| `abc-sim` (`3× 450×600`), PIL RGB | 3.24 / 8.58 | **1.81 / 1.98** | **1.79× (−44.3%)** |
+| `abc-sim`, CUDA `uint8` CHW | 1.82 / 2.07 | **1.05 / 1.20** | **1.73× (−42.2%)** |
+| `abc-sim`, JPEG bytes / base64 JPEG | 2.27 / 2.36 · 1.87 / 2.21 | **1.84 / 1.91 · 1.29 / 1.42** | **1.24× / 1.46×** |
+| Dynamic resolutions (0% geometry hit), PIL RGB | 5.95 / 7.83 | **3.67 / 5.50** | **1.62× (−38.3%)** |
+
+End-to-end 5-token action steps (`SGLANG_VIT_ENABLE_CUDA_GRAPH=1`, FA3 + FlashInfer GDN) improved from `48.65 → 47.56 ms` (`real` PIL, `20.50 → 20.99 steps/s`) and `49.36 → 48.04 ms` (`abc-sim` PIL, `20.21 → 20.81 steps/s`) with 100% greedy token parity and `+0 MiB` GPU VRAM / `/dev/shm` growth across a 1,000-step continuous 3-camera soak.
 
 ## Related Documentation
 
