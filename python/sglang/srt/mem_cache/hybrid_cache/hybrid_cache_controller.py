@@ -492,6 +492,17 @@ class HybridCacheController(BaseHiCacheController):
         self._register_thread_trace_info("Prefetch")
         super().prefetch_io_aux_func()
 
+    def _init_prefetch_executors(self, io_threads: int) -> None:
+        # The layout lease is reentrant only on the IO thread. During compaction
+        # a worker acquiring its own lease would wait on the thread joining it.
+        if io_threads > 1 and any(
+            uses_shared_host_layout(entry.host_pool)
+            for entry in self.mem_pool_host.entries
+        ):
+            logger.warning("Shared HiCache host layout requires prefetch_io_threads=1.")
+            return
+        super()._init_prefetch_executors(io_threads)
+
     def _init_prefetch_io_worker(self) -> None:
         self._register_thread_trace_info("Prefetch")
 
@@ -614,6 +625,8 @@ class HybridCacheController(BaseHiCacheController):
             # attach-time DCP check.
             check_dcp_l3_extra_pool(entry, self.storage_host_pool)
         self.mem_pool_host.add_entry(entry)
+        if self.prefetch_io_threads > 1 and uses_shared_host_layout(entry.host_pool):
+            self._shutdown_prefetch_executors()
         if not entry.is_primary_index_anchor:
             self.extra_host_mem_release_queues.setdefault(entry.name, Queue())
         if storage_attached:
