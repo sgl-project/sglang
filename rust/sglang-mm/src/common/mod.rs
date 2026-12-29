@@ -141,14 +141,8 @@ mod python {
             .to_vec();
         let out = py
             .detach(move || {
-                let plan = resize::PreparedRgbResize::try_new(
-                    h,
-                    w,
-                    out_h,
-                    out_w,
-                    resample,
-                    usize::MAX,
-                )?;
+                let plan =
+                    resize::PreparedRgbResize::try_new(h, w, out_h, out_w, resample, usize::MAX)?;
                 plan.try_resize_frame_par(&data)
             })
             .map_err(PyValueError::new_err)?;

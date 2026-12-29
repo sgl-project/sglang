@@ -631,11 +631,16 @@ mod tests {
         assert_eq!(noop.resize_frame_par(&src), src);
 
         let mut buf = vec![0usize; 32];
-        par::for_chunks_mut_init(&mut buf, 4, || 10usize, |state, idx, chunk| {
-            for (j, slot) in chunk.iter_mut().enumerate() {
-                *slot = *state + idx * 4 + j;
-            }
-        });
+        par::for_chunks_mut_init(
+            &mut buf,
+            4,
+            || 10usize,
+            |state, idx, chunk| {
+                for (j, slot) in chunk.iter_mut().enumerate() {
+                    *slot = *state + idx * 4 + j;
+                }
+            },
+        );
         assert_eq!(buf, (10..42).collect::<Vec<_>>());
 
         let mut try_buf = vec![0usize; 32];
@@ -711,8 +716,14 @@ mod tests {
         }
 
         // Preserve base resize_rgb zero-dimension non-panicking behavior while try_new rejects 0 dims.
-        assert_eq!(resize_rgb(&[], 0, 8, 0, 4, Resample::AtenU8), Vec::<u8>::new());
-        assert_eq!(resize_rgb(&[], 0, 8, 4, 8, Resample::AtenU8), vec![0u8; 4 * 8 * 3]);
+        assert_eq!(
+            resize_rgb(&[], 0, 8, 0, 4, Resample::AtenU8),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            resize_rgb(&[], 0, 8, 4, 8, Resample::AtenU8),
+            vec![0u8; 4 * 8 * 3]
+        );
         assert!(PreparedRgbResize::try_new(0, 8, 4, 8, Resample::AtenU8, 1024 * 1024).is_err());
     }
 
@@ -779,7 +790,8 @@ mod tests {
             PreparedRgbResize::try_new(h, w, 1, 28, Resample::AtenU8, 64 * 1024 * 1024).unwrap();
         let mut scratch = Vec::new();
         let mut dst = Vec::new();
-        plan.try_resize_frame_into(&src, &mut scratch, &mut dst).unwrap();
+        plan.try_resize_frame_into(&src, &mut scratch, &mut dst)
+            .unwrap();
         assert_eq!(dst, out);
         assert_eq!(plan.try_resize_frame_par(&src).unwrap(), out);
     }

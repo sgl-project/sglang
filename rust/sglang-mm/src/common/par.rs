@@ -83,12 +83,8 @@ pub fn for_chunks_mut<T: Send>(
 /// parallel task (via `ParallelIterator::for_each_init`, not strictly once per
 /// OS thread) when `parallel` is enabled, or once inline when disabled.
 #[cfg(feature = "parallel")]
-pub fn for_chunks_mut_init<T, S, Init, F>(
-    buf: &mut [T],
-    chunk_size: usize,
-    init: Init,
-    f: F,
-) where
+pub fn for_chunks_mut_init<T, S, Init, F>(buf: &mut [T], chunk_size: usize, init: Init, f: F)
+where
     T: Send,
     Init: Fn() -> S + Send + Sync,
     F: Fn(&mut S, usize, &mut [T]) + Send + Sync,
@@ -101,12 +97,8 @@ pub fn for_chunks_mut_init<T, S, Init, F>(
 }
 
 #[cfg(not(feature = "parallel"))]
-pub fn for_chunks_mut_init<T, S, Init, F>(
-    buf: &mut [T],
-    chunk_size: usize,
-    init: Init,
-    f: F,
-) where
+pub fn for_chunks_mut_init<T, S, Init, F>(buf: &mut [T], chunk_size: usize, init: Init, f: F)
+where
     T: Send,
     Init: Fn() -> S + Send + Sync,
     F: Fn(&mut S, usize, &mut [T]) + Send + Sync,
