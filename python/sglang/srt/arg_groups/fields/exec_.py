@@ -466,8 +466,8 @@ class ExecKernel(msgspec.Struct):
     dsa_paged_mqa_logits_backend: A[
         str,
         Arg(
-            help="DSA indexer paged MQA logits kernel backend. Options: 'auto' (default; DeepGEMM on CUDA, aiter on ROCm), 'deepgemm', 'cutedsl' (CuTe DSL kernel, SM 100 (Blackwell) only; wins at low batch size and long context), 'aiter' (ROCm only).",
-            choices=["auto", "deepgemm", "cutedsl", "aiter"],
+            help="DSA indexer paged MQA logits kernel backend. Options: 'auto' (default; DeepGEMM on CUDA, aiter on ROCm), 'deepgemm', 'flashinfer' (FlashInfer CuTe DSL kernel, SM 100 (Blackwell) only), 'aiter' (ROCm only).",
+            choices=["auto", "deepgemm", "flashinfer", "aiter"],
         ),
     ] = "auto"
     dsa_topk_backend: A[
@@ -1205,12 +1205,16 @@ class ExecMoe(msgspec.Struct):
         "finishes. 'external' parks it instead, so an orchestrator can terminate it "
         "after /is_scaling_elastic_ep reports the survivors committed.",
     ] = "self_exit"
+    elastic_ep_live_scale: A[
+        bool, "Keep serving on existing ranks during elastic EP scale-up preparation."
+    ] = False
     elastic_ep_reuse_cuda_graph: A[
         bool,
         "Keep the decode CUDA graphs across an elastic EP scale-down instead of "
         "recapturing them. NIXL and elastic Mooncake a2a only. The dispatch keeps "
         "the width it was captured at, and the transport masks the retired ranks. "
-        "A scale-up still recaptures.",
+        "A synchronous scale-up still recaptures; --elastic-ep-live-scale growth "
+        "with NIXL reuses them.",
     ] = False
     disable_flashinfer_cutlass_moe_fp4_allgather: A[
         bool, "Disables quantize before all-gather for flashinfer cutlass moe."
