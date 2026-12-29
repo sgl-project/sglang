@@ -1435,7 +1435,7 @@ async def send_weights_to_remote_instance(
 
 
 @app.get("/remote_instance_snapshot")
-async def remote_instance_snapshot(tag: str, version: str | None = None):
+async def remote_instance_snapshot(tag: str | None = None, version: str | None = None):
     registry = (
         _global_state.port_args.peer_registry if _global_state.port_args else None
     )

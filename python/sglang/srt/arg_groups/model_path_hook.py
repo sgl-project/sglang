@@ -236,25 +236,34 @@ def handle_load_format(server_args: Any):
     if cfg.custom_weight_loader is None:
         declare_resolution(server_args, "_handle_load_format", custom_weight_loader=[])
 
-    if cfg.remote_instance_weight_loader_backend == "peer":
-        if cfg.weight_cache_mode != "off" or cfg.startup_weight_load_mode == "overlap":
-            raise ValueError("Peer snapshots cannot use local IPC or startup overlap")
-        if not validate_transfer_engine(server_args):
-            raise ValueError(
-                "Peer snapshots require Mooncake with memory saver disabled"
-            )
+    backend = cfg.remote_instance_weight_loader_backend
+    if cfg.remote_instance_weight_loader_start_seed or backend == "nixl":
         if cfg.remote_instance_weight_loader_start_seed_via_transfer_engine:
+            raise ValueError(
+                "Choose either a snapshot seed or a legacy TransferEngine seed"
+            )
+        if cfg.weight_cache_mode != "off" or cfg.startup_weight_load_mode == "overlap":
+            raise ValueError("Remote snapshots cannot use local IPC or startup overlap")
+        if cfg.enable_memory_saver:
+            raise ValueError("Remote snapshots require memory saver disabled")
+        if cfg.remote_instance_weight_loader_start_seed:
             if cfg.load_format != "auto" or cfg.nnodes != 1:
                 raise ValueError(
-                    "A peer snapshot seed requires --load-format auto on one node"
+                    "A snapshot seed requires --load-format auto on one node"
                 )
+            if backend not in ("transfer_engine", "nixl"):
+                raise ValueError("Select transfer_engine or nixl for the snapshot seed")
+            if backend == "transfer_engine" and not validate_transfer_engine(
+                server_args
+            ):
+                raise ValueError("The transfer_engine backend requires Mooncake")
         elif (
             cfg.load_format != "remote_instance"
             or not cfg.remote_instance_weight_loader_seed_instance_ip
             or not cfg.remote_instance_weight_loader_seed_instance_service_port
         ):
             raise ValueError(
-                "A peer reader requires remote_instance and the seed IP and service port"
+                "A NIXL reader requires remote_instance and the seed IP and service port"
             )
     elif cfg.load_format == "remote_instance":
         if cfg.remote_instance_weight_loader_backend != "modelexpress" and (
@@ -295,10 +304,7 @@ def handle_load_format(server_args: Any):
             )
 
     # Check whether TransferEngine can be used when users want to start seed service that supports TransferEngine backend.
-    if (
-        cfg.remote_instance_weight_loader_start_seed_via_transfer_engine
-        and cfg.remote_instance_weight_loader_backend != "peer"
-    ):
+    if cfg.remote_instance_weight_loader_start_seed_via_transfer_engine:
         declare_resolution(
             server_args,
             "_handle_load_format",

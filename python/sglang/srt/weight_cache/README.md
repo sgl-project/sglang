@@ -23,7 +23,7 @@ WeightSnapshotLoader
 ├── WeightTransport
 │   ├── VmmTransport
 │   ├── MooncakeTransport
-│   └── NixlTransport        (future)
+│   └── NixlTransport
 └── Checkpoint loader fallback
 ```
 
@@ -358,8 +358,13 @@ case that changes the new input under rule 2 and expects a different spec.
 
 ## Qwen3 peer loading
 
-Use the Python HTTP server and the `peer` R-Fork backend on both instances.
-Install Mooncake Transfer Engine on both hosts and use a trusted network.
+Use `--load-format remote_instance` to read from a seed through
+[`PeerSource`](sources/peer.py). The seed and reader share
+[`WeightSnapshotLoader`](snapshot_loader.py). Select the same transport on
+both instances with `--remote-instance-weight-loader-backend`. Choose
+`transfer_engine` for [Mooncake](mooncake_transport.py) or `nixl` for
+[NIXL with UCX](nixl_transport.py). Install the selected library on both
+hosts and use a trusted network.
 The seed runs on one node and loads the checkpoint with `auto`. Both sides
 require dense unquantized CUDA BF16 `Qwen3ForCausalLM`, matching TP sizes
 and compatible load specs. For a local checkpoint, the reader also needs
@@ -367,18 +372,19 @@ the same canonical directory and weight file names and sizes for the
 fingerprint. A shared model ID with a pinned revision avoids that dependency.
 
 For a two-GPU smoke test, start the seed, wait for HTTP readiness, then
-start the reader in another shell. Set `MC_FORCE_TCP=1` and
+start the reader in another shell. For NIXL, substitute `nixl` for
+`transfer_engine` in both commands. For Mooncake, set `MC_FORCE_TCP=1` and
 `MOONCAKE_PROTOCOL=tcp` on both sides for a TCP-only test.
 
 ```sh
 CUDA_VISIBLE_DEVICES=0 python -m sglang.launch_server \
     --model-path Qwen/Qwen3-0.6B --dtype bfloat16 --port 30000 \
-    --remote-instance-weight-loader-backend peer \
-    --remote-instance-weight-loader-start-seed-via-transfer-engine
+    --remote-instance-weight-loader-backend transfer_engine \
+    --remote-instance-weight-loader-start-seed
 
 CUDA_VISIBLE_DEVICES=1 python -m sglang.launch_server \
     --model-path Qwen/Qwen3-0.6B --dtype bfloat16 --port 30001 \
-    --load-format remote_instance --remote-instance-weight-loader-backend peer \
+    --load-format remote_instance --remote-instance-weight-loader-backend transfer_engine \
     --remote-instance-weight-loader-seed-instance-ip 127.0.0.1 \
     --remote-instance-weight-loader-seed-instance-service-port 30000
 ```
@@ -391,14 +397,20 @@ when all TP shards share the committed version. The metadata endpoint
 R-Fork. Configure matching keys on both servers. With a key, remote hosts
 require HTTPS and a trusted seed certificate.
 
-The reader checks the version again after skeleton preflight, then
-[Mooncake](mooncake_transport.py) copies the full storages. Each reader owns
+The reader checks the advertised transport and version before lookup.
+After skeleton preflight it rechecks the version and copies full storages
+through the configured transport. Each reader owns
 its weights and can continue after the seed exits. Check for the same version
 in `Published peer snapshot` and `Loaded model from peer snapshot` on all
-ranks. The CLI requires a hit and stops on a miss or failure. A programmatic
-`PeerSource(load_config)` permits the next source on a clean miss. Both
-instances reject live weight updates. Existing `transfer_engine`, `nccl`
-and `modelexpress` backends keep their original loading paths.
+ranks. A snapshot mismatch or transfer failure stops startup. Both
+instances reject live weight updates.
+
+Only a 404 on initial discovery allows a TransferEngine reader to use the
+older named-parameter protocol served by
+`--remote-instance-weight-loader-start-seed-via-transfer-engine`. NIXL
+requires a snapshot. NCCL and ModelExpress keep their original paths.
+A programmatic `PeerSource(load_config)` permits the next source on a
+clean miss.
 
 ## Local daemon loading
 

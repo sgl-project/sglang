@@ -127,7 +127,7 @@ def _weight_files(model_config: ModelConfig) -> str:
     load_format = model.load_format
     if (
         load_format == "remote_instance"
-        and model.remote_instance_weight_loader_backend == "peer"
+        and model.remote_instance_weight_loader_backend in ("transfer_engine", "nixl")
     ):
         # The reader replaces the seed's auto checkpoint load.
         load_format = "auto"
@@ -416,6 +416,8 @@ def snapshot_support(spec: LoadSpec) -> Optional[str]:
     for _, active, raw_reason in _raw_only_settings():
         if active:
             return raw_reason
+    if get_model().remote_instance_weight_loader_start_seed:
+        return _qwen3_layout_error(spec)
     return None
 
 
@@ -425,6 +427,10 @@ def vmm_snapshot_support(spec: LoadSpec) -> Optional[str]:
 
 
 def qwen3_snapshot_support(spec: LoadSpec) -> Optional[str]:
+    return _qwen3_layout_error(spec) or snapshot_support(spec)
+
+
+def _qwen3_layout_error(spec: LoadSpec) -> Optional[str]:
     if not (
         spec.model_class == _QWEN3
         and current_platform.is_cuda()
@@ -437,7 +443,7 @@ def qwen3_snapshot_support(spec: LoadSpec) -> Optional[str]:
         == 1
     ):
         return "Snapshots require dense CUDA BF16 Qwen3 with TP only"
-    return snapshot_support(spec)
+    return None
 
 
 def supports_vmm_snapshot(spec: LoadSpec, load_format: str) -> bool:

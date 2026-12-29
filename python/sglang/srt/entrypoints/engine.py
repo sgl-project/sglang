@@ -1316,7 +1316,6 @@ class Engine(EngineScoreMixin, EngineBase):
             engine_info_bootstrap_server = None
             if (
                 get_model().remote_instance_weight_loader_start_seed_via_transfer_engine
-                and get_model().remote_instance_weight_loader_backend != "peer"
                 and get_parallel().node_rank == 0
             ):
                 bootstrap_port = get_model().engine_info_bootstrap_port

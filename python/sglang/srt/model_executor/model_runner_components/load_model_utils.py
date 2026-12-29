@@ -156,6 +156,7 @@ def sync_before_load(*, model_config: ModelConfig, load_config: LoadConfig) -> N
             load_format_identity(load_config.load_format),
             load_format_identity(load_config.fallback_load_format),
             load_config.remote_instance_weight_loader_backend,
+            get_model().remote_instance_weight_loader_start_seed,
             load_config.weight_cache_mode,
             get_model().is_startup_weight_load_overlap,
             draft,
@@ -476,17 +477,13 @@ def load_model_with_memory_saver(
         enable_cpu_backup=enable_cpu_backup,
     ):
         device_config = DeviceConfig(device, gpu_id)
-        peer_seed = (
-            load_config.remote_instance_weight_loader_backend == "peer"
-            and get_model().remote_instance_weight_loader_start_seed_via_transfer_engine
-        )
+        peer_seed = get_model().remote_instance_weight_loader_start_seed
         if peer_seed:
-            from sglang.srt.weight_cache.sources.peer import create_peer_seed_loader
+            from sglang.srt.weight_cache.snapshot_loader import WeightSnapshotLoader
+            from sglang.srt.weight_cache.sources.peer import PeerPublisher
 
-            loader = create_peer_seed_loader(
-                load_config=load_config,
-                model_config=model_config,
-                device_config=device_config,
+            loader = WeightSnapshotLoader(
+                load_config, publisher=PeerPublisher(load_config)
             )
         else:
             loader = get_model_loader(

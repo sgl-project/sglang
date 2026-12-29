@@ -2425,10 +2425,7 @@ class Scheduler(
             "startup_time": self.startup_time,
         }
 
-        if (
-            get_model().remote_instance_weight_loader_backend == "peer"
-            and get_model().remote_instance_weight_loader_start_seed_via_transfer_engine
-        ):
+        if get_model().remote_instance_weight_loader_start_seed:
             result_dict["peer_shard"] = (
                 self.tp_worker.model_runner.loader.publisher.startup_shard()
             )

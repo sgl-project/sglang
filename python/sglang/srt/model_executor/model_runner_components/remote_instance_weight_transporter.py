@@ -14,7 +14,6 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
 from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
-    remote_instance_transfer_engine_enabled,
 )
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
@@ -51,24 +50,22 @@ class RemoteInstanceWeightTransporter:
             envs.MOONCAKE_PROTOCOL.get(),
             envs.MOONCAKE_DEVICE.get(),
         )
-        if (
-            status != 0
-            and get_model().remote_instance_weight_loader_backend
-            == RemoteInstanceWeightLoaderBackend.PEER
-        ):
-            raise RuntimeError(f"Mooncake peer initialization failed ({status})")
+        if status != 0:
+            raise RuntimeError(f"Mooncake initialization failed ({status})")
         self.session_id = NetworkAddress(
             local_ip, self.engine.get_rpc_port()
         ).to_host_port_str()
 
     def maybe_register_and_publish_weight_info(self) -> None:
         if (
-            remote_instance_transfer_engine_enabled()
-            # Both backends manage their own memory registrations.
+            get_model().remote_instance_weight_loader_start_seed_via_transfer_engine
+            # Snapshot and ModelExpress transports own their registrations.
             and get_model().remote_instance_weight_loader_backend
-            not in (
-                RemoteInstanceWeightLoaderBackend.MODELEXPRESS,
-                RemoteInstanceWeightLoaderBackend.PEER,
+            != RemoteInstanceWeightLoaderBackend.MODELEXPRESS
+            and not (
+                get_model().load_format == "remote_instance"
+                and get_model().remote_instance_weight_loader_backend
+                == RemoteInstanceWeightLoaderBackend.TRANSFER_ENGINE
             )
             and self.engine is not None
             and self.weight_info is None
