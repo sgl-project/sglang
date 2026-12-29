@@ -340,14 +340,14 @@ export const config = (() => {
         title: "Cache-DiT",
         scope: "request",
         default: "off",
-        description: "Asymmetric video-skip / audio-compute caching (updates audio every step when KV memory permits). Preset overrides work per request.",
+        description: "Select a 16-step schedule per request. On Ascend, cached steps also skip the separate audio update by default.",
         learnMore: "#6-check-speed-and-quality",
         options: [
           { id: "off", label: "Off" },
           {
             id: "s5",
             label: "W8-S5 (five skips)",
-            description: "Skips video on steps 8, 10, 11, 13, 14. Audio runs every step if the KV cache fits.",
+            description: "Skips video on steps 8, 10, 11, 13 and 14. On NVIDIA and AMD, audio runs every step if the video KV cache fits.",
             disabled: (s) => s.quality === "exact",
             disableReason: "Cache-DiT is disabled for exact native parity requests.",
           },
@@ -514,7 +514,7 @@ export const config = (() => {
         const offload = !autoGptq && layers < 40;
 
         if (ascend) {
-          if (s.profile === "mixed") flags.push("--magi2-expert-mxfp4 gate_up_down:16");
+          if (s.profile === "mixed") env.push("SGLANG_MAGI2_EXPERT_MXFP4=gate_up_down:16");
           flags.push(
             "--pipeline-class-name Magi2BasePipeline",
             "--attention-backend-config sparsity=0.8",
