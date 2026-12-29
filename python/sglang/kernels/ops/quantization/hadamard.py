@@ -43,14 +43,9 @@ def _hadamard_transform_impl(
     multiple: int,
     pad_multiple: int,
 ) -> torch.Tensor:
-    if not x.is_cuda:
-        raise RuntimeError("hadamard_transform only supports CUDA tensors")
-
     shapes_og = x.size()
     dim_og = x.size(-1)
-    x = x.reshape(-1, dim_og)
-    if x.stride(-1) != 1:
-        x = x.contiguous()
+    x = x.view(-1, dim_og)
 
     needs_pad = dim_og % pad_multiple != 0
     if needs_pad:
@@ -62,7 +57,7 @@ def _hadamard_transform_impl(
 
     if needs_pad:
         out = out[:, :dim_og]
-    return out.reshape(shapes_og)
+    return out.view(shapes_og)
 
 
 def _hadamard_transform_fake_impl(

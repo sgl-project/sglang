@@ -444,5 +444,35 @@ def test_hadamard_transform_40n(dim, dtype):
     _check_transform(dim, dtype, hadamard_transform_40n, multiple=40)
 
 
+def test_hadamard_transform_strided_alignment():
+    torch.manual_seed(0)
+    # Pow2 bf16 requires 16B pointer and outer-stride alignment (uint4).
+    x_aligned = torch.randn(8, 264, device="cuda", dtype=torch.bfloat16)[:, :256]
+    scale = 1.0 / math.sqrt(256)
+    torch.testing.assert_close(
+        hadamard_transform(x_aligned, scale=scale).float(),
+        hadamard_transform_ref(x_aligned.float(), scale=scale),
+        rtol=1e-2,
+        atol=5e-2,
+    )
+
+    # MN bf16 requires 8B alignment (uint64_t), while MN fp32 requires 16B (uint4).
+    x_mn_bf16 = torch.randn(4, 3076, device="cuda", dtype=torch.bfloat16)[:, :3072]
+    scale_mn = 1.0 / math.sqrt(3072)
+    torch.testing.assert_close(
+        hadamard_transform_12n(x_mn_bf16, scale=scale_mn).float(),
+        hadamard_transform_mn_ref(x_mn_bf16.float(), 12, scale=scale_mn),
+        rtol=1e-2,
+        atol=5e-2,
+    )
+    x_mn_fp32 = torch.randn(4, 52, device="cuda", dtype=torch.float32)[:, :48]
+    torch.testing.assert_close(
+        hadamard_transform_12n(x_mn_fp32, scale=1.0 / math.sqrt(48)).float(),
+        hadamard_transform_mn_ref(x_mn_fp32.float(), 12, scale=1.0 / math.sqrt(48)),
+        rtol=3e-4,
+        atol=3e-3,
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

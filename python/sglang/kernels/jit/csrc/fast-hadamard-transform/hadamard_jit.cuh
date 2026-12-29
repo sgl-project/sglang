@@ -16,7 +16,6 @@
 #include "fast_hadamard_transform.h"
 #include "fast_hadamard_transform_common.h"
 #include "fast_hadamard_transform_special.h"
-#include <algorithm>
 #include <cstdint>
 #include <tuple>
 #include <type_traits>
@@ -197,6 +196,9 @@ constexpr auto find_mn_config(int multiple) -> std::tuple<int, int, int> {
 // a row of dim elements is transformed as kMultiple x 2^kLogN, dim <= kMultiple << kLogN.
 template <int kMultiple, int kLogN, typename DType>
 struct HadamardKernel {
+  static_assert(
+      std::is_same_v<DType, fp32_t> || std::is_same_v<DType, fp16_t> || std::is_same_v<DType, bf16_t>,
+      "hadamard: DType must be float, half, or bfloat16");
   static constexpr bool kPow2 = kMultiple == 1;
   static constexpr auto kMN = find_mn_config(kMultiple);
   static_assert(kPow2 || std::get<0>(kMN) == kMultiple, "hadamard: unsupported multiple");
@@ -212,6 +214,8 @@ struct HadamardKernel {
   static constexpr auto kernel = fast_hadamard_transform_kernel<Ktraits>;
   // Row granularity; the Python side pads to it (pad_multiple in hadamard.py).
   static constexpr int64_t kDimAlign = kPow2 ? 8 : 4 * kMultiple;
+  // Exact global load/store vector width: 16B for pow2 & fp32 MN, 8B for fp16/bf16 MN.
+  static constexpr int64_t kVecAlignBytes = alignof(typename Ktraits::vec_t);
 
   static void run(const tvm::ffi::TensorView x, const tvm::ffi::TensorView out, float scale) {
     using namespace host;
@@ -225,17 +229,18 @@ struct HadamardKernel {
         .with_strides({-1, 1})
         .with_dtype<DType>()
         .with_device(device)
+        .ensure_alignment(kVecAlignBytes)
         .verify(x);
     TensorMatcher({N, D})  //
         .with_strides({-1, 1})
         .with_dtype<DType>()
         .with_device(device)
+        .ensure_alignment(kVecAlignBytes)
         .verify(out);
 
     const auto batch = N.unwrap();
     const auto dim = D.unwrap();
-    CHECK_HOST(dim % kDimAlign == 0 && log2_ceil(static_cast<uint64_t>(dim / kMultiple)) == kLogN)
-        << "hadamard: dim " << dim << " does not fit the " << kMultiple << " x 2^" << kLogN << " module";
+    CHECK_HOST(dim % kDimAlign == 0 && log2_ceil(static_cast<uint64_t>(dim / kMultiple)) == kLogN) << dim;
 
     if constexpr (Ktraits::kSmemSize >= 48 * 1024) {
       runtime::set_max_dynamic_smem_per_device<kernel>(device.unwrap(), Ktraits::kSmemSize);
