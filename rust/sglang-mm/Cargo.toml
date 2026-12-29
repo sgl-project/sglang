@@ -31,7 +31,7 @@ crate-type = ["cdylib"]
 # features` above.
 default = []
 # Every PyO3 binding.
-python = ["dep:pyo3", "dep:numpy"]
+python = ["dep:base64", "dep:numpy", "dep:pyo3", "dep:sglang-media-fetch"]
 # Fan work out onto crate-owned rayon pools (see `common::par`). Orthogonal
 # to `python` so both shapes stay testable.
 parallel = ["dep:rayon"]
@@ -40,7 +40,7 @@ parallel = ["dep:rayon"]
 pyo3 = { workspace = true, optional = true }
 numpy = { version = "0.29", optional = true }
 
-base64 = "0.22"
+base64 = { version = "0.22", optional = true }
 blake3 = "1"
 half = "2.4"
 # The formats the Python (PIL) path commonly accepts; all pure-Rust decoders.
@@ -52,4 +52,4 @@ image = { version = "0.25", default-features = false, features = [
     "bmp",
 ] }
 rayon = { version = "1.10", optional = true }
-sglang-media-fetch = { path = "../sglang-media-fetch" }
+sglang-media-fetch = { path = "../sglang-media-fetch", optional = true }

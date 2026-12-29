@@ -1,4 +1,4 @@
-//! Resolve one media source to raw bytes, for `sglang-server` and `sglang-mm`.
+//! Resolve one media source to raw bytes.
 //!
 //! Mirrors the Python `get_image_bytes` source handling (and its precedence):
 //! raw bytes, `http(s)://` (bounded direct download), local files, `data:` URL, else bare
@@ -63,8 +63,7 @@ pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 1280 << 20;
 
 /// The per-request media byte bound: [`DEFAULT_MAX_REQUEST_BYTES`] unless
 /// `SGLANG_MM_RS_MAX_REQUEST_MB` sets it in MiB, read once per process; `0`
-/// removes it, as the Python frontend bounds each payload but not a request's
-/// total. A value that is not a whole number of MiB is an error, never the
+/// removes it. A value that is not a whole number of MiB is an error, never the
 /// default: `sglang-server` stops at startup on it (`ServerArgs::validate`).
 pub fn max_request_bytes() -> Result<u64, String> {
     static BYTES: std::sync::OnceLock<Result<u64, String>> = std::sync::OnceLock::new();
@@ -470,8 +469,7 @@ mod tests {
         assert!(err.contains("request media byte budget"), "{err}");
     }
 
-    /// Values Python's `int()` accepts but that are not a MiB count are
-    /// errors, not a silent fallback to the default.
+    /// A malformed value is an error, not a silent fallback to the default.
     #[test]
     fn request_bound_env_rejects_values_that_are_not_mib() {
         for value in ["-1", "1_280", "1.5", "lots"] {

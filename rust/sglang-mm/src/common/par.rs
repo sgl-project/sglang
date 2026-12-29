@@ -7,8 +7,8 @@
 //! * **feature on** (the PyO3 extension): work is fanned out on the crate's
 //!   rayon pool. A Python processor calls in from one or two worker threads
 //!   with the GIL released, so intra-call parallelism is the whole point.
-//! * **feature off** (the default build, for `cargo test` without rayon):
-//!   everything runs inline on the calling thread.
+//! * **feature off** (the default): everything runs inline on the calling
+//!   thread.
 //!
 //! Note that "sequential" here means *inline on the caller*, not a one-thread
 //! pool: `ThreadPool::install` injects work into the pool and blocks the

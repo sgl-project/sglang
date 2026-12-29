@@ -1,6 +1,6 @@
 //! sglang-mm: Rust-accelerated image preprocessing for SGLang's Python
 //! processors, as the PyO3 extension `sglang.srt.rust_extensions._multimodal`
-//! (feature `python`). The default build has no pyo3, for the native tests.
+//! (feature `python`).
 
 pub mod common;
 pub mod dsv41;

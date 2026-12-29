@@ -33,8 +33,8 @@ def load_core():
         return None
 
 
-def make_image(width, height, seed=0):
-    rng = np.random.default_rng(seed)
+def make_image(width, height):
+    rng = np.random.default_rng(0)
     y, x = np.mgrid[0:height, 0:width]
     base = np.stack(
         (x * 255 / max(width - 1, 1), y * 255 / max(height - 1, 1), (x + y) % 256),
@@ -45,7 +45,7 @@ def make_image(width, height, seed=0):
     )
 
 
-def image_bytes(width, height, seed=0):
+def image_bytes(width, height):
     buffer = io.BytesIO()
-    make_image(width, height, seed).save(buffer, format="PNG")
+    make_image(width, height).save(buffer, format="PNG")
     return buffer.getvalue()

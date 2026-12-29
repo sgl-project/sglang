@@ -6,8 +6,7 @@ GIL-released.
 
 The PyO3 extension `sglang.srt.rust_extensions._multimodal` (features
 `python,parallel`, requested by the wheel build) is built via setuptools-rust
-when installing sglang. The default build enables neither feature, so
-`cargo test` runs the pure-Rust core without pyo3 or rayon.
+when installing sglang.
 
 ## Architecture
 
@@ -21,9 +20,6 @@ src/
 └── <model>/
     └── mod.rs                # model-specific processor (inkling, dsv41)
 ```
-
-Media fetch lives in the `sglang-media-fetch` crate, shared with
-`sglang-server`.
 
 ## Python API
 
@@ -92,7 +88,7 @@ maturin develop --release --features python
 
 ```bash
 cd rust/sglang-mm
-cargo test -p sglang-mm -p sglang-media-fetch  # pure-Rust unit tests (CI: pr-test-rust-exts)
+cargo test --no-default-features  # pure-Rust unit tests (CI: pr-test-rust-exts)
 python tests/generate_golden.py   # regenerate fixtures
 pytest tests/test_golden.py       # regression tests
 python bench/bench_parity.py      # parity + benchmark

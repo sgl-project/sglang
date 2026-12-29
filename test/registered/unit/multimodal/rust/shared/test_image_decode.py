@@ -1,8 +1,9 @@
-"""Model-independent image decode parity for Rust MM.
+"""Model-independent image decode and resize parity for Rust MM.
 
 Covers ``decode_rgb`` in ``rust/sglang-mm/src/common/mod.rs`` (via the
 ``_core.common.image_decode_rgb`` binding), against PIL's
-``Image.open(...).convert("RGB")``.
+``Image.open(...).convert("RGB")``, and ``_core.common.resize_rgb`` against
+``Image.resize``.
 """
 
 import io
@@ -17,7 +18,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _mm_rust_utils import load_core  # noqa: E402
+from _mm_rust_utils import load_core, make_image  # noqa: E402
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -82,6 +83,21 @@ class TestRustImageDecode(CustomTestCase):
         for name, data in cases.items():
             with self.subTest(fmt=name):
                 self.assert_matches_pil(data)
+
+    def test_resize_matches_pil_exactly(self):
+        image = make_image(97, 61)
+        for name in ("bicubic", "lanczos"):
+            for size in ((40, 29), (150, 131)):
+                with self.subTest(resample=name, size=size):
+                    expected = np.asarray(
+                        image.resize(size, Image.Resampling[name.upper()])
+                    )
+                    actual = CORE.common.resize_rgb(
+                        np.asarray(image), *size, f"pil_{name}"
+                    )
+                    np.testing.assert_array_equal(
+                        np.asarray(actual).reshape(expected.shape), expected
+                    )
 
     def test_unsupported_inputs_fail(self):
         gray16 = Image.fromarray(np.zeros((9, 9), dtype=np.uint16))

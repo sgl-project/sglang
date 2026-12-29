@@ -76,7 +76,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rmpv = { version = "1", features = ["with-serde"] }
 # Already in the tree; `/weights_checker`'s `per_engine_checksum`.
 sha2 = "0.10"
-# Media source resolution and its address policy, shared with sglang-mm.
 sglang-media-fetch = { path = "../sglang-media-fetch" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
 tonic = { workspace = true }

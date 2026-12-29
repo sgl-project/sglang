@@ -185,7 +185,7 @@ mod python {
         let budget = ByteBudget::new(DEFAULT_MAX_REQUEST_BYTES);
         let data = py
             .detach(move || fetch_with_policy(&source, &budget, &policy))
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            .map_err(PyValueError::new_err)?;
         Ok(PyBytes::new(py, &data))
     }
 
