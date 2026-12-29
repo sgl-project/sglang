@@ -226,6 +226,32 @@ class TestHandlerRequestSemantics(CustomTestCase):
             (None, " world"),
         )
 
+    def test_disabled_tools_do_not_leak_dsml(self):
+        """A generated call under tool_choice=none never becomes assistant text."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(self, self.tokenizer)
+        tools = [{"type": "function", "function": {"name": "get_weather"}}]
+        text = "Checking." + _dsml_call("get_weather", city="Paris")
+        _, content, calls = self._parse(chat, text, tools=tools, tool_choice="none")
+        self.assertIsNone(calls)
+        self.assertEqual(content, "Checking.")
+
+        request = ChatCompletionRequest(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=tools,
+            tool_choice="none",
+        )
+        parser = chat._encoding_output()._new_output_parser(request)
+        streamed = ""
+        for token in self.tokenizer.encode(text, add_special_tokens=False):
+            delta = parser.feed([token])
+            self.assertFalse(delta.tool_calls)
+            streamed += delta.content
+        delta = parser.finish([], {"type": "stop"})
+        self.assertFalse(delta.tool_calls)
+        self.assertEqual(streamed + delta.content, "Checking.")
+
     def test_assistant_message_prefix_continues_the_prompt(self):
         """DeepSeek's message-level prefix must render as an open assistant turn."""
         from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
@@ -939,11 +965,20 @@ class TestNativeToolLoading(CustomTestCase):
         both = _dsml_calls(unloaded, _invoke("get_weather", city="Paris"))
         called = [("function_call", '{"city": "Paris"}')]
         json_answer = {"type": "json_schema", "name": "out", "schema": schema}
+        disabled = {"tools": [WEATHER_TOOL], "input": "hi", "tool_choice": "none"}
         for output, chunk_tokens, fields, expected in (
             (both, None, loaded, called),
             (both, 1, loaded, called),
             (unclosed, 1, {**searched, "tool_choice": "none"}, answer),
             (unclosed, None, {"tools": [DEFERRED_WEATHER], "input": "hi"}, answer),
+            (unclosed, None, disabled, answer),
+            (unclosed, 1, disabled, answer),
+            (
+                spelled,
+                1,
+                {**disabled, "text": {"format": json_answer}},
+                [("message", spelled)],
+            ),
             (
                 spelled,
                 1,
