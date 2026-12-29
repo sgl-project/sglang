@@ -188,6 +188,9 @@ from sglang.srt.model_executor.model_runner_components.attention_backend_setup i
     get_attention_backend,
     resolve_attention_backend_strs,
 )
+from sglang.srt.model_executor.model_runner_components.block_cost_setup import (
+    maybe_init_block_cost_table,
+)
 from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
     capture_cuda_graphs,
     capture_decode_graph,
@@ -896,8 +899,17 @@ class ModelRunner:
         self.maybe_init_elastic_ep()
         self.init_token_oracle()
         self.sampler = create_sampler()
+        self.maybe_init_pp_block_cost_table()
         self.load_model()
         self._prepare_loaded_model()
+
+    def maybe_init_pp_block_cost_table(self):
+        """Generate calibrated decoder costs before loading model weights."""
+        self.pp_block_cost_table = maybe_init_block_cost_table(
+            model_config=self.model_config,
+            gpu_id=self.gpu_id,
+            is_draft_worker=self.is_draft_worker,
+        )
 
     @_in_model_scope
     def _prepare_loaded_model(self):

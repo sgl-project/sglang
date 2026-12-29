@@ -843,6 +843,9 @@ class Envs:
     # forward; typically KV-cache transfers that use DMA instead of a 2-block SM
     # copy kernel, so as not to disturb persistent kernels.
     SGLANG_ENABLE_MLP_SYNC_METADATA_FILL = EnvBool(False)
+    # Offline calibration profile; empty disables CPU block cost generation.
+    SGLANG_PP_BLOCK_COST_PROFILE = EnvStr("")
+    SGLANG_PP_BLOCK_COST_OUTPUT = EnvStr("")
     # PP: skip output send/recv when the entire batch consists of non-final chunked prefill requests,
     # since process_batch_result_prefill discards next_token_ids for those anyway.
     SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM = EnvBool(False)

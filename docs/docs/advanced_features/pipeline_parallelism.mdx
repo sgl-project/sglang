@@ -85,6 +85,29 @@ or expert padding. They do not estimate block wall time, KV/state memory, stage
 endpoint overhead, communication, or PP throughput. The estimator exports costs
 for a splitter to consume; it does not select a partition.
 
+### Generate costs during model initialization
+
+For balanced PP experiments, set `SGLANG_PP_BLOCK_COST_PROFILE` to the offline
+calibration profile described above. `ModelRunner.initialize()` generates the
+full decoder cost table before `load_model()`, using only CPU arithmetic.
+The table is available as `model_runner.pp_block_cost_table`.
+Optionally set `SGLANG_PP_BLOCK_COST_OUTPUT` to write the table from world rank 0.
+Leave the profile unset to disable generation; draft runners skip this hook.
+
+```bash
+export SGLANG_PP_BLOCK_COST_PROFILE=/absolute/path/to/calibration.json
+export SGLANG_PP_BLOCK_COST_OUTPUT=/absolute/path/to/block-costs.json
+```
+
+Use the same environment values on every worker. World rank 0 reads the profile,
+and each worker estimates costs using its actual model configuration and resolved
+runtime. The world's CPU process group coordinates profile, estimation, and
+output errors and verifies that every rank produces the same table.
+Initialization currently requires attention DP/CP and MoE DP to be 1.
+Runtime names in the profile must match resolved backend names.
+This hook exports costs for a splitter to consume; it does not change layer
+ownership or select a partition.
+
 ### Why Dynamic Chunking
 Chunked prefill with a fixed size can cause bubbles in the pipeline, especially when the pp size is large. The main reason behind this phenomenon is that the model has a non-uniform running time, even though each chunk size is identical (brought by the Transformer structure). The larger the prefix sequence length, the longer the running time of the chunk. And these bubbles will be propagated to the next stage, and will significantly degrade the scale efficiency of larger pp ranks.
 
