@@ -214,7 +214,9 @@ class TestSamplingMaskCapture(CustomTestCase):
                         min_p=min_p,
                     )
                     output = self.sampler._build_sampling_mask_output(
-                        sampled, capture, support_capture_indices=None
+                        sampled,
+                        capture,
+                        support_capture_indices=torch.arange(2, device="cuda"),
                     )
                     self.assertEqual(
                         output.statuses.tolist(), [SamplingMaskStatus.OK] * 2
@@ -660,7 +662,6 @@ class TestSamplingMask(SamplingMaskTestMixin, CustomTestCase):
                 "top_p": 0.8,
                 "max_new_tokens": 1,
             },
-            return_logprob=True,
             top_logprobs_num=3,
         )
         self.assertEqual(response.status_code, 200, response.text)
