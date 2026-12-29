@@ -1339,7 +1339,23 @@ class TestDsparkHybridDraftKvBudget(CustomTestCase):
             get_swa_num_kv_heads=lambda tp: max(1, swa_heads // tp),
         )
 
-    def _target_runner(self, *, draft=None, draft_cell_size=None, tp=1, **runner):
+    def _draft_runner(self, target, draft, *, dtype, spec_algorithm=None):
+        """The live draft ModelRunner the target's budget reads."""
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        runner = _make_draft_runner(
+            target,
+            num_layers=self.NUM_LAYERS,
+            swa_num_layers=len(draft.swa_attention_layer_ids),
+            model_config=draft,
+            kv_cache_dtype=dtype,
+            spec_algorithm=spec_algorithm or SpeculativeAlgorithm.DSPARK,
+        )
+        runner.layer_info.full_attention_layer_ids = draft.full_attention_layer_ids
+        runner.layer_info.swa_attention_layer_ids = draft.swa_attention_layer_ids
+        return runner
+
+    def _target_runner(self, *, draft=None, dtype=None, tp=1, **runner):
         """An Inkling-like target, 8 full and 40 window layers of 8 KV heads, with
         the DSPARK draft when one is given."""
         heads = max(1, 8 // tp)
@@ -1363,10 +1379,8 @@ class TestDsparkHybridDraftKvBudget(CustomTestCase):
             mr.spec_algorithm.is_dspark.return_value = True
             mr.spec_algorithm.is_dflash_family.return_value = True
             mr.spec_algorithm.is_none.return_value = False
-            mr.dflash_draft_cell_size_per_token = draft_cell_size
             mr.draft_attn_tp_size = tp
-            mr.spec_aux_config.dflash_draft_num_layers = self.NUM_LAYERS
-            mr.spec_aux_config.draft_model_config = draft
+            mr.draft_runners = (self._draft_runner(mr, draft, dtype=dtype),)
         return mr
 
     @contextlib.contextmanager
@@ -1385,22 +1399,10 @@ class TestDsparkHybridDraftKvBudget(CustomTestCase):
 
     def _configurator(self, draft, *, dtype, tp=1, **runner):
         """The target's pool configurator, with the draft's budget when one is given."""
-        from sglang.srt.speculative.dflash_utils import (
-            dflash_draft_cell_size_per_token,
-        )
-
         dtype, kv_size = dtype
         with self._budget_env(kv_size=kv_size, tp=tp) as pool:
-            draft_cell_size = draft and dflash_draft_cell_size_per_token(
-                draft_model_config=draft,
-                draft_num_layers=self.NUM_LAYERS,
-                draft_kv_cache_dtype=dtype,
-                tp_size=tp,
-            )
             return pool.create_memory_pool_configurator(
-                self._target_runner(
-                    draft=draft, draft_cell_size=draft_cell_size, tp=tp, **runner
-                )
+                self._target_runner(draft=draft, dtype=dtype, tp=tp, **runner)
             )
 
     def _budgeted(self, draft, *, dtype, tp=1, unified=False):
@@ -1409,7 +1411,7 @@ class TestDsparkHybridDraftKvBudget(CustomTestCase):
             draft, dtype=dtype, tp=tp, enable_unified_memory=unified
         )
         if unified:
-            self.assertEqual(with_draft._draft_swa_cell_size, 0)
+            self.assertEqual(with_draft._draft_swa_cell_bytes, 0)
             return with_draft._draft_pool_bytes_per_token()
         without = self._configurator(None, dtype=dtype, tp=tp)
         return with_draft._cell_size - without._cell_size
@@ -1421,9 +1423,6 @@ class TestDsparkHybridDraftKvBudget(CustomTestCase):
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
         from sglang.srt.model_executor.model_runner_components.layer_setup import (
             ModelLayerInfo,
-        )
-        from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
-            SpecAuxHiddenStateConfig,
         )
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -1448,7 +1447,6 @@ class TestDsparkHybridDraftKvBudget(CustomTestCase):
             spec_algorithm=SpeculativeAlgorithm.DSPARK,
             is_draft_worker=True,
             post_capture_kv_active=False,
-            spec_aux_config=SpecAuxHiddenStateConfig(),
             draft_parallel_layout=None,
             is_hybrid_swa=True,
             is_hybrid_swa_compress=draft.is_hybrid_swa_compress,
@@ -1688,25 +1686,28 @@ class TestDsparkHybridDraftKvBudget(CustomTestCase):
         from sglang.srt.environ import envs
         from sglang.srt.mem_cache.kv_cache_configurator import pool_sizing as pool
         from sglang.srt.mem_cache.kv_cache_configurator import sizing_helpers
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         cell_size = self.NUM_LAYERS * 8 * (128 + 128) * 2
+        target = self._target_runner()
 
-        def sizes(*, draft=None, dspark=True, loc_scale=1, hip=True, knob=True):
-            draft = draft or self._stand_in_draft()
-            kvc = SimpleNamespace(
-                spec_algorithm=SimpleNamespace(is_dspark=lambda: dspark),
-                spec_aux_config=SimpleNamespace(
-                    draft_model_config=draft, dflash_draft_num_layers=self.NUM_LAYERS
-                ),
-                dflash_draft_loc_space_scale=loc_scale,
-                draft_attn_tp_size=1,
+        def sizes(*, draft=None, spec=None, dcp_size=1, hip=True, knob=True):
+            draft_runner = self._draft_runner(
+                target,
+                draft or self._stand_in_draft(),
+                dtype=torch.bfloat16,
+                spec_algorithm=spec,
             )
             with (
                 patch.object(sizing_helpers, "_is_hip", hip),
                 envs.SGLANG_ROCM_ENABLE_DSPARK_HYBRID_DRAFT_KV_BUDGET.override(knob),
             ):
                 return pool._dspark_hybrid_draft_cell_sizes(
-                    kvc, cell_size, unified_virtual_ids=False
+                    draft_runner,
+                    cell_size,
+                    draft_tp=1,
+                    dcp_size=dcp_size,
+                    unified_virtual_ids=False,
                 )
 
         # One full and four window layers of the same geometry.
@@ -1723,8 +1724,8 @@ class TestDsparkHybridDraftKvBudget(CustomTestCase):
         for name, got in {
             "flag off": sizes(knob=False),
             "not ROCm": sizes(hip=False),
-            "not DSPARK": sizes(dspark=False),
-            "widened ids": sizes(loc_scale=2),
+            "not DSPARK": sizes(spec=SpeculativeAlgorithm.DFLASH),
+            "widened ids": sizes(dcp_size=2),
             "MLA draft": sizes(draft=mla),
             "no window layers": sizes(draft=no_window),
             "layer missing from the partition": sizes(draft=gap),
