@@ -55,7 +55,7 @@ from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
 from sglang.srt.utils.device_timer import device_timer_ctx
 
 if TYPE_CHECKING:
-    from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+    from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
 
 _GREEDY_VARIANT = "greedy"
 
@@ -75,7 +75,7 @@ class EagleDraftInputBuffers(ForwardInputBuffers):
     topk_p: torch.Tensor
     topk_index: torch.Tensor
     draft_probs: Optional[torch.Tensor]
-    sampling_seed: Optional[torch.Tensor]
+    sampling_seeds: Optional[torch.Tensor]
     hidden_states: Optional[torch.Tensor]
     global_num_tokens_gpu: Optional[torch.Tensor]
     global_num_tokens_for_logprob_gpu: Optional[torch.Tensor]
@@ -118,18 +118,14 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
 
     def __init__(
         self,
-        eagle_worker: EagleDraftWorker,
+        eagle_worker: EAGLEWorkerV2,
         *,
         draft_attn_backend=None,
         speculative_num_steps: Optional[int] = None,
     ):
         # Parse args
         self.eagle_worker = eagle_worker
-        if not hasattr(eagle_worker, "model_runner"):
-            # V2: EagleDraftWorker
-            self.model_runner = model_runner = eagle_worker.draft_runner
-        else:
-            self.model_runner = model_runner = eagle_worker.model_runner
+        self.model_runner = model_runner = eagle_worker.draft_runner
 
         # Fields the parent's capture() reads:
         self.device = model_runner.device
@@ -230,7 +226,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 if get_spec().speculative_use_rejection_sampling
                 else None
             )
-            sampling_seed = (
+            sampling_seeds = (
                 torch.zeros((self.max_bs,), dtype=torch.int64)
                 if get_exec().deterministic.enable_deterministic_inference
                 and get_spec().speculative_use_rejection_sampling
@@ -248,14 +244,12 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 else None
             )
 
+            # Written in the graph by `_read_sampling_params`.
             self.temperatures = torch.ones((self.max_bs, 1), dtype=torch.float)
             # Real per-request top_k, for the same reason temperatures are
             # carried: the draft proposal cannot tell a greedy request from a
             # T=1 one by temperature alone, because SamplingParams rewrites
             # temperature 0 to temperature=1.0 with top_k=1.
-            # TOP_K_ALL, not -1: -1 is not a top_k this pipeline ever carries
-            # (SamplingParams rewrites it), and it would read as top_k <= 1, i.e.
-            # greedy, for the padded rows and for a run that never copies in.
             self.top_ks = torch.full((self.max_bs,), TOP_K_ALL, dtype=torch.int32)
 
             if self.require_gathered_buffer:
@@ -304,7 +298,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             topk_p=topk_p,
             topk_index=topk_index,
             draft_probs=draft_probs,
-            sampling_seed=sampling_seed,
+            sampling_seeds=sampling_seeds,
             hidden_states=hidden_states,
             global_num_tokens_gpu=global_num_tokens_gpu,
             global_num_tokens_for_logprob_gpu=global_num_tokens_for_logprob_gpu,
@@ -315,13 +309,14 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         # Resolve the always-present graph dispatch before capture. Specialized
         # batch sizes are used only to select compatible graph variants.
         self.draft_runtime = eagle_worker.draft_runtime
-        self.specialized_batches = self.draft_runtime.bind_draft_graphs(self)
-        self.attention_graph_variants = self.draft_runtime.graph_variants(
-            model_runner.model,
-            "draft_loop",
-            batch_sizes=self.specialized_batches,
+        self.attention_graph_variants, self.attention_variant_sizes = (
+            self.draft_runtime.graph_variants(
+                model_runner.model,
+                "draft_loop",
+                batch_sizes=self.draft_runtime.bind_draft_graphs(self),
+                attn_backend=self.attn_backend,
+            )
         )
-        self.attention_variant_sizes = self.specialized_batches
         self.make_draft_step_fold = megakernel_entry(
             model_runner.model, "draft_step_fold"
         )
@@ -368,7 +363,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         if (
             get_spec().speculative_use_rejection_sampling
             and forward_batch.sampling_info is not None
-            and forward_batch.sampling_info.is_all_greedy
+            and forward_batch.sampling_info.facts.all_greedy
         ):
             return _GREEDY_VARIANT
         return None
@@ -439,6 +434,16 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         with forward_context(ForwardContext(attn_backend=backends[0])):
             for capture_hook in hooks:
                 capture_hook(self, out, forward_batch, num_tokens)
+
+    def _read_sampling_params(self, slots: torch.Tensor) -> None:
+        """Rejection sampling's params, read in the graph from the batch's slots of
+        the sampling table, so a replay stages none of them."""
+        table = self.model_runner.sampling_params_pool.table
+        num_seqs = slots.shape[0]
+        self.temperatures[:num_seqs, 0].copy_(table.temperatures(slots))
+        self.top_ks[:num_seqs].copy_(table.top_ks(slots))
+        if self.buffers.sampling_seeds is not None:
+            self.buffers.sampling_seeds[:num_seqs].copy_(table.seeds(slots))
 
     def capture_one_shape(
         self,
@@ -520,15 +525,10 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             top_ps=torch.ones((num_seqs,), dtype=torch.float),
             top_ks=self.top_ks[:num_seqs],
             min_ps=torch.zeros((num_seqs,), dtype=torch.float),
-            is_all_greedy=False,
-            is_any_greedy=False,
-            need_top_p_sampling=False,
-            need_top_k_sampling=False,
-            need_min_p_sampling=False,
             vocab_size=self.model_runner.model_config.vocab_size,
-            sampling_seed=(
-                self.buffers.sampling_seed[:num_seqs]
-                if self.buffers.sampling_seed is not None
+            sampling_seeds=(
+                self.buffers.sampling_seeds[:num_seqs]
+                if self.buffers.sampling_seeds is not None
                 else None
             ),
         )
@@ -596,6 +596,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 global_num_tokens_cpu,
             )
             set_is_extend_in_batch(False)
+            if get_spec().speculative_use_rejection_sampling:
+                self._read_sampling_params(req_pool_indices)
             return self.draft_runtime.run_draft_loop(
                 runner=self,
                 forward_batch=forward_batch,
@@ -771,21 +773,6 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 buffers.dsa_seed_topk[:raw_bs].copy_(seed)
             else:
                 buffers.dsa_seed_topk[:raw_bs].zero_()
-        # Only rejection sampling reads temperatures (renorm_draft_probs); skip
-        # the copy otherwise to keep the non-RS path free of extra work.
-        if (
-            get_spec().speculative_use_rejection_sampling
-            and forward_batch.sampling_info is not None
-        ):
-            self.temperatures[:raw_bs].copy_(
-                forward_batch.sampling_info.temperatures[:raw_bs]
-            )
-            if self.buffers.sampling_seed is not None:
-                self.buffers.sampling_seed[:raw_bs].copy_(
-                    forward_batch.sampling_info.sampling_seed[:raw_bs]
-                )
-            self.top_ks[:raw_bs].copy_(forward_batch.sampling_info.top_ks[:raw_bs])
-
         # TODO(ch-wan): support num_token_non_padded
         if self.require_gathered_buffer:
             buffers.global_num_tokens_gpu.fill_(bs * self.captured_req_width)

@@ -3,6 +3,7 @@
 
 mod forward;
 mod openai;
+mod pd_metadata;
 mod preparation;
 mod reorg;
 
@@ -21,9 +22,9 @@ use crate::policies::{Policy, PrefixLookupResult};
 use crate::proxy::grpc::{GrpcResponse, RoutingView};
 use crate::server::app_context::{AppContext, ChatRouting};
 use crate::server::error::ApiError;
-use crate::server::metrics::{PolicySelectionFailureReason, RequestLogContext};
+use crate::server::metrics::{MediaCounts, PolicySelectionFailureReason, RequestLogContext};
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadSnapshot;
-use crate::workers::Worker;
+use crate::workers::{ModalitySupport, Worker};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, Response};
@@ -38,6 +39,8 @@ use sglang_processor::openai::OpenAiSettings;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
+
+pub(super) const MESSAGES_STREAM_HEADER: &str = "x-sgl-messages-stream";
 
 const X_SGL_TTFT_SLO_MS: HeaderName = HeaderName::from_static("x-sgl-ttft-slo-ms");
 const X_SGL_TPS_SLO: HeaderName = HeaderName::from_static("x-sgl-tps-slo");
@@ -131,9 +134,10 @@ pub enum Endpoint {
 /// Validate, select workers, and forward a chat-completions request.
 pub async fn chat_completions(
     State(ctx): State<Arc<AppContext>>,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response<Body>, ApiError> {
+    headers.remove(MESSAGES_STREAM_HEADER);
     serve_http(ctx, Endpoint::Chat, headers, body).await
 }
 
@@ -183,15 +187,68 @@ pub async fn rerank(
     serve_http(ctx, Endpoint::Rerank, headers, body).await
 }
 
-async fn serve_http(
+pub(super) async fn serve_http(
     ctx: Arc<AppContext>,
     endpoint: Endpoint,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response<Body>, ApiError> {
     let start = Instant::now();
-    let (request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
+    let (mut request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
+    reject_unsupported_media(&ctx, &request.model, &request.media)?;
+    request.prefetch_media(&ctx).await?;
     routing.dispatch(&ctx, request, headers, start).await
+}
+
+/// Reject media the served model cannot read, instead of letting the request
+/// fail deep inside the engine's multimodal processor. A modality is
+/// unsupported only when every media-reading worker of the model reports its
+/// `has_*_understanding` as `false` on `/model_info` (sglang#62720); a worker
+/// with no verdict (an older engine, or an unanswered introspection) keeps
+/// the router forwarding. Only video gates today; see `unsupported_modality`.
+fn reject_unsupported_media(
+    ctx: &AppContext,
+    model: &ModelId,
+    media: &MediaCounts,
+) -> Result<(), ApiError> {
+    if *media == MediaCounts::default() {
+        return Ok(());
+    }
+    let workers = ctx.registry.workers_for(model);
+    if let Some(modality) = unsupported_modality(&workers, media) {
+        return Err(ApiError::BadRequest(format!(
+            "the served model does not support {modality} input"
+        )));
+    }
+    Ok(())
+}
+
+/// The first modality of `media` that every media-reading worker in `workers`
+/// reports it cannot read; `None` when no such worker exists. Decode workers
+/// do not vote: they never run multimodal preprocessing and commonly serve
+/// with `--language-model-only`, whose all-`false` verdicts describe that
+/// process, not the model — and a transiently prefill-less fleet must answer
+/// "no prefill available", not 400.
+///
+/// Only the video verdict gates: `has_video_understanding` is derived from
+/// the model's multimodal processor (sglang#62720) and absent on engines
+/// that predate the audit. `has_image_understanding` / `has_audio_understanding`
+/// are config-shape heuristics with live false negatives — Qwen3-Omni reports
+/// image `false` while serving images, because only
+/// `thinker_config.vision_config` exists — so gating on them would 400 valid
+/// traffic; they ride on `ModalitySupport` for the engine-side audit to unlock.
+fn unsupported_modality(workers: &[Arc<Worker>], media: &MediaCounts) -> Option<&'static str> {
+    let cannot_read = |pick: fn(&ModalitySupport) -> Option<bool>| {
+        let mut readers = workers
+            .iter()
+            .filter(|w| w.mode() != WorkerMode::Decode)
+            .peekable();
+        readers.peek().is_some() && readers.all(|w| pick(&w.modality_support()) == Some(false))
+    };
+    if media.videos > 0 && cannot_read(|m| m.video) {
+        return Some("video");
+    }
+    None
 }
 
 /// Route one native Generate request without converting it through JSON.
@@ -205,6 +262,7 @@ pub async fn route_generate(
         let model = ModelId(ctx.config.model.id.clone());
         let routing = ModelRouting::lookup(ctx, &model)?;
         let view = RoutingView::try_from(&request)?;
+        reject_unsupported_media(ctx, &model, &view.media)?;
         let prepared = ctx.preprocessor.typed(model, &view)?;
         if view.text.is_some()
             && !ctx.config.model.disable_input_ids_forwarding
@@ -282,14 +340,19 @@ fn prepare_now<'a>(
             } else {
                 COMPLETIONS_PATH
             };
+            let workers = ctx.registry.workers_for(&model);
             ctx.preprocessor.openai(
-                model_openai_settings(ctx, &model).as_deref(),
+                model_openai_settings(&workers, &model)
+                    .as_ref()
+                    .map(|s| s.as_deref())
+                    .map_err(|_| ()),
                 path,
                 model,
                 fields,
                 headers,
                 body,
                 needs_tokens,
+                ctx.config.server.strict_openai_lowering,
             )?
         }
         Endpoint::Generate => ctx.preprocessor.generate(model, body)?,
@@ -343,6 +406,19 @@ fn require_plain_workers(ctx: &AppContext, model: &ModelId, path: &str) -> Resul
     Ok(())
 }
 
+/// Whether a selection could still land on workers the request has not tried:
+/// a plain worker, or in PD mode a prefill and a decode. A retry with nowhere
+/// to go returns the last failure at once, without a backoff.
+fn has_untried_worker(ctx: &AppContext, model: &ModelId, excluded: &[WorkerId]) -> bool {
+    let workers = ctx.registry.workers_for(model);
+    let untried = |mode| {
+        workers
+            .iter()
+            .any(|w| w.mode() == mode && !excluded.contains(&w.id))
+    };
+    untried(WorkerMode::Plain) || (untried(WorkerMode::Prefill) && untried(WorkerMode::Decode))
+}
+
 /// A model's routing state, resolved before the request is prepared.
 enum ModelRouting<'a> {
     Legacy(Arc<dyn Policy>),
@@ -359,11 +435,13 @@ impl<'a> ModelRouting<'a> {
     }
 
     fn needs_request_tokens(&self, ctx: &AppContext) -> bool {
+        // `--dp-aware` places the prompt on the rank holding its prefix under either path.
+        let dp_aware = ctx.config.model.dp_aware;
         match self {
-            Self::Legacy(policy) => policy.needs_request_tokens() || ctx.config.model.dp_aware,
-            // The same predicate gates `--no-tokenizer` at startup,
-            // so a load-only bucket skips the body parse.
-            Self::Reorg(resolver) => resolver.needs_request_tokens(),
+            Self::Legacy(policy) => policy.needs_request_tokens() || dp_aware,
+            // The resolver's predicate also gates `--no-tokenizer` at startup,
+            // so a load-only bucket without `--dp-aware` skips the body parse.
+            Self::Reorg(resolver) => resolver.needs_request_tokens() || dp_aware,
         }
     }
 
@@ -382,6 +460,9 @@ impl<'a> ModelRouting<'a> {
         let mut duration = None;
         for attempt in 0..ctx.config.proxy.max_attempts.get() {
             if attempt > 0 {
+                if !has_untried_worker(ctx, &request.model, &excluded) {
+                    break;
+                }
                 // A retry never starts past the request's stale deadline, so the
                 // backoff is capped by what remains of it. Backing off before
                 // selecting lets the pick see fresh breaker and load state.
@@ -481,6 +562,8 @@ async fn select_workers(
     let decode = pick_decode_worker(ctx, request, &prefill, resolver, &routing_context, true)?;
     record_prefill_route(ctx, routing_context.prefix_matches.as_ref(), &prefill.url);
     Ok(SelectedWorkers {
+        cold_prefill_dp_rank: None,
+        cold_reservation: None,
         prefill,
         decode,
         track_dispatch_timestamps: policy.needs_dispatch_timestamps(),
@@ -802,17 +885,21 @@ fn parse_optional_positive_f64_header(
     Ok(Some(parsed))
 }
 
-/// The OpenAI settings every worker of `model` reports; `None` if any is unread or they differ.
-fn model_openai_settings(ctx: &AppContext, model: &ModelId) -> Option<Arc<OpenAiSettings>> {
-    let workers = ctx.registry.workers_for(model);
-    let first = Arc::clone(workers.first()?.openai_settings()?);
-    let agree = workers.iter().all(|w| w.openai_settings() == Some(&first));
-    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !agree && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        tracing::warn!(model = %model.0, "workers report different OpenAI server args; \
-            serving OpenAI requests through the engines' own routes");
+/// OpenAI settings shared by every worker of `model`: `Ok(Some(settings))` when all
+/// agree, `Ok(None)` when none report them, and `Err(())` when workers disagree.
+fn model_openai_settings(
+    workers: &[Arc<Worker>],
+    model: &ModelId,
+) -> Result<Option<Arc<OpenAiSettings>>, ()> {
+    let first = workers.first().and_then(|w| w.openai_settings());
+    if workers.iter().all(|w| w.openai_settings() == first) {
+        return Ok(first.cloned());
     }
-    agree.then_some(first)
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(model = %model.0, "workers report different OpenAI server args; serving OpenAI requests through the engines' own routes");
+    }
+    Err(())
 }
 
 #[cfg(test)]
@@ -821,6 +908,141 @@ mod tests {
     use crate::off_worker::test_support::{slow_chat_body, slow_template_dir, time_beside_a_timer};
     use crate::tokenizer::TokenizerRegistry;
     use std::time::Duration;
+
+    fn media_worker(image: Option<bool>, video: Option<bool>) -> Arc<Worker> {
+        pd_media_worker(WorkerMode::Plain, image, video)
+    }
+
+    fn pd_media_worker(mode: WorkerMode, image: Option<bool>, video: Option<bool>) -> Arc<Worker> {
+        let spec = crate::discovery::WorkerSpec {
+            id: WorkerId("http://w".into()),
+            url: "http://w".into(),
+            mode,
+            model_ids: vec![ModelId("m".into())],
+            bootstrap_port: None,
+            version_group: None,
+            services: Default::default(),
+        };
+        let profile = crate::workers::EngineProfile {
+            modality_support: ModalitySupport {
+                image,
+                audio: None,
+                video,
+            },
+            ..crate::workers::WireProtocol::Http1.into()
+        };
+        Arc::new(Worker::with_cb_config(spec, None, profile))
+    }
+
+    #[test]
+    fn media_gate_rejects_only_on_unanimous_false() {
+        let video_request = MediaCounts {
+            images: 1,
+            videos: 2,
+            audios: 0,
+        };
+        let image = Some(true);
+        // No workers, no verdict, or a disagreeing fleet: keep forwarding.
+        assert_eq!(unsupported_modality(&[], &video_request), None);
+        assert_eq!(
+            unsupported_modality(&[media_worker(image, None)], &video_request),
+            None
+        );
+        assert_eq!(
+            unsupported_modality(
+                &[
+                    media_worker(image, Some(false)),
+                    media_worker(image, Some(true))
+                ],
+                &video_request
+            ),
+            None
+        );
+        assert_eq!(
+            unsupported_modality(
+                &[media_worker(image, Some(false)), media_worker(image, None)],
+                &video_request
+            ),
+            None
+        );
+        // Every worker reports no video: the video request is named, an
+        // image-only or text-only one still passes.
+        let no_video = [
+            media_worker(image, Some(false)),
+            media_worker(image, Some(false)),
+        ];
+        assert_eq!(
+            unsupported_modality(&no_video, &video_request),
+            Some("video")
+        );
+        assert_eq!(
+            unsupported_modality(
+                &no_video,
+                &MediaCounts {
+                    images: 1,
+                    ..Default::default()
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            unsupported_modality(&no_video, &MediaCounts::default()),
+            None
+        );
+        // Only the audited video verdict gates: a unanimous image `false`
+        // (Qwen3-Omni misreports it while serving images) never rejects, and
+        // a text-only model still gates the video it carries.
+        let text_only = [media_worker(Some(false), Some(false))];
+        assert_eq!(
+            unsupported_modality(&text_only, &video_request),
+            Some("video")
+        );
+        assert_eq!(
+            unsupported_modality(
+                &text_only,
+                &MediaCounts {
+                    images: 1,
+                    ..Default::default()
+                }
+            ),
+            None
+        );
+    }
+
+    /// Decode workers never read media (`--language-model-only` reports every
+    /// modality `false` for the process, not the model), so only prefills vote.
+    #[test]
+    fn media_gate_ignores_decode_worker_verdicts() {
+        let video_request = MediaCounts {
+            images: 0,
+            videos: 1,
+            audios: 0,
+        };
+        // Healthy VLM PD pair: the prefill's verdict decides, whatever the
+        // decode reports — unanimous prefill `false` still gates...
+        let lm_only_decode = || pd_media_worker(WorkerMode::Decode, Some(false), Some(false));
+        let pd_image_only = [
+            pd_media_worker(WorkerMode::Prefill, Some(true), Some(false)),
+            lm_only_decode(),
+        ];
+        assert_eq!(
+            unsupported_modality(&pd_image_only, &video_request),
+            Some("video")
+        );
+        // ...a decode `false` never vetoes a capable prefill...
+        let pd_video_capable = [
+            pd_media_worker(WorkerMode::Prefill, Some(true), Some(true)),
+            lm_only_decode(),
+        ];
+        assert_eq!(
+            unsupported_modality(&pd_video_capable, &video_request),
+            None
+        );
+        // ...and a transiently prefill-less fleet forwards, so the dispatch
+        // layer answers "no prefill available" instead of a spurious 400.
+        let decode_only = [lm_only_decode()];
+        assert_eq!(unsupported_modality(&decode_only, &video_request), None);
+    }
 
     #[test]
     fn max_body_bytes_resolves_from_the_env_value() {
@@ -958,6 +1180,21 @@ mod tests {
             Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap()),
             Arc::clone(&ctx.metrics),
         );
+        ctx.registry
+            .add_with_cb(
+                crate::discovery::WorkerSpec {
+                    id: WorkerId("slow".into()),
+                    url: "http://127.0.0.1:1".into(),
+                    model_ids: vec![ModelId("stub-model".into())],
+                    ..Default::default()
+                },
+                None,
+                crate::workers::EngineProfile {
+                    openai: Some(Arc::default()),
+                    ..crate::workers::WireProtocol::default().into()
+                },
+            )
+            .unwrap();
         ctx.policies.insert(
             ModelId("stub-model".into()),
             Arc::new(crate::policies::round_robin::RoundRobinPolicy::new()),

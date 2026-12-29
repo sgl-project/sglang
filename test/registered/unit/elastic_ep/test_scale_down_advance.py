@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from sglang.srt.elastic_ep.scale_down_driver import ScaleDownDriver, advance_scale_down
+from sglang.srt.elastic_ep.scale_down_driver import advance_scale_down
 from sglang.srt.elastic_ep.scale_down_state import (
     ScaleDownState,
     ScaleDownStateMachine,
@@ -129,35 +129,6 @@ class TestAdvanceScaleDown(CustomTestCase):
                 self.assertIsNone(advance(None, driver, failures, timed_out=timed_out))
                 self.assertEqual(len(failures), 1)
                 self.assertIn(error, failures[0])
-
-
-class TestScaleDownDriverNeedsNoRunner(CustomTestCase):
-    def test_the_two_runner_tails_are_plain_callables(self):
-        calls = []
-        driver = ScaleDownDriver(
-            lambda **kw: calls.append(("finalize", kw)),
-            lambda: calls.append(("retire", {})),
-        )
-        sm = advance(None, RecordingDriver())
-        driver.on_reconfig(sm)
-        driver.on_exit(sm)
-        self.assertEqual([name for name, _ in calls], ["finalize", "retire"])
-        self.assertEqual(
-            calls[0][1],
-            {
-                "ranks_to_retire": [RETIREE_RANK],
-                "target_size": PENDING_SIZE,
-                "effective_size": EFFECTIVE_SIZE,
-            },
-        )
-
-    def test_an_unwired_idle_predicate_reads_as_idle(self):
-        # A runner driving the FSM from forward() has no scheduler to ask, and a
-        # retiree that reported busy forever would hold the whole cohort.
-        unwired = ScaleDownDriver(lambda **kw: None, lambda: None)
-        self.assertTrue(unwired.local_idle(sm=None))
-        busy = ScaleDownDriver(lambda **kw: None, lambda: None, lambda: False)
-        self.assertFalse(busy.local_idle(sm=None))
 
 
 if __name__ == "__main__":

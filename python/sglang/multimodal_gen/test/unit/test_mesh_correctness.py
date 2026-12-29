@@ -71,7 +71,7 @@ class TestMeshCorrectness(CustomTestCase):
 
     def test_missing_performance_baseline_does_not_hide_mesh_result(self):
         """A missing perf reference used to abort before validating real geometry."""
-        from sglang.multimodal_gen.runtime.utils.perf_logger import RequestPerfRecord
+        from sglang.multimodal_gen.runtime.observability.perf_logger import RequestPerfRecord
         from sglang.multimodal_gen.test.runner.pytest_runner import (
             _is_retryable_failure,
         )
