@@ -46,11 +46,8 @@ def _encode_context(
     # kept path are referred to there; fresh mutable containers and rebuilt
     # NamedTuples are registered at their first actual encoding so shadowed
     # alias paths cannot hide a loaded value.
-    paths: Dict[int, tuple] = {}
-    for path, desc in after.values.items():
-        if desc[0] == "o":
-            paths.setdefault(desc[2], path)
-    for path, desc in reversed(list(after.values.items())):
+    paths = after.first_paths.copy()
+    for path, desc in reversed(after.values.items()):
         if (
             desc[0] == "c"
             and (desc[1] in MUTABLE_CONTAINERS or is_named_tuple(desc[1]))
@@ -60,7 +57,7 @@ def _encode_context(
     return EncodeContext(
         tensor_ids=tensor_ids,
         first_paths=paths,
-        module_names={id(m): name for name, m in reversed(after.modules)},
+        module_names=after.module_names,
         device=device,
         keep=keep,
         addresses=sorted(
@@ -149,7 +146,6 @@ def _diff(
     baseline: Baseline,
     after: Walk,
     ctx: EncodeContext,
-    modules_now: Dict[str, int],
     problems: List[str],
 ) -> List[list]:
     """The operations that turn a model as built into ``after``: set a value
@@ -238,7 +234,7 @@ def _diff(
             continue
         parent = path[:-1]
         if len(parent) == 1:
-            same_parent = parent[0] in modules_now and (
+            same_parent = parent[0] in after.modules and (
                 (parent[0], path[-1][1]) not in registered
             )
         else:
