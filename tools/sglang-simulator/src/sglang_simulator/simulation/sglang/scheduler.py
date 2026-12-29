@@ -47,7 +47,7 @@ def simulation_mode_log_message(mode: SimulationMode) -> str:
 def _notify_offline_l3_clock(
     scheduler, *, starting: bool = False, finished: bool = False
 ) -> None:
-    if not is_pp_rank_zero() or not getattr(scheduler, "enable_hicache_storage", False):
+    if not getattr(scheduler, "enable_hicache_storage", False):
         return
     controller = getattr(
         getattr(scheduler, "tree_cache", None), "cache_controller", None
@@ -436,7 +436,27 @@ class C_SchedulerHook(BaseHook):
                     "chunked_prefill_size": self.chunked_prefill_size,
                 }
 
+        def _flush_buffer_mode_writes(scheduler) -> None:
+            buf_pipe = getattr(
+                getattr(scheduler, "tree_cache", None), "buffer_pipeline", None
+            )
+            if buf_pipe is not None:
+                buf_pipe.flush_pending_writes()
+
+        def _can_drain_hicache_locally(scheduler) -> bool:
+            if not hasattr(scheduler, "_process_hicache_events"):
+                return False
+            if getattr(getattr(scheduler, "pp_group", None), "world_size", 1) == 1:
+                return True
+            tree_cache = getattr(scheduler, "tree_cache", None)
+            return getattr(
+                tree_cache, "host_memory_mode", None
+            ) == "buffer_only" and not getattr(tree_cache, "ongoing_prefetch", None)
+
         def process_timed_result(self, batch, result, *args, **kwargs):
+            has_reqs = batch is not None and bool(getattr(batch, "reqs", None))
+            if has_reqs:
+                self._sim_profile_ran_batch = True
             if (
                 self.sim_draft_distribution.enabled
                 and batch is not None
@@ -457,9 +477,12 @@ class C_SchedulerHook(BaseHook):
                         )
             timing = _extract_simulation_timing(result)
             if timing is None:
-                return original_process_batch_result(
+                ret = original_process_batch_result(
                     self, batch, result, *args, **kwargs
                 )
+                if has_reqs:
+                    _flush_buffer_mode_writes(self)
+                return ret
             if is_pp_rank_zero():
                 StateManager.set_current_inference_dur(timing.duration)
             if (
@@ -479,9 +502,12 @@ class C_SchedulerHook(BaseHook):
             timing.native_event = result.copy_done
             result.copy_done = timing
             try:
-                return original_process_batch_result(
+                ret = original_process_batch_result(
                     self, batch, result, *args, **kwargs
                 )
+                if has_reqs:
+                    _flush_buffer_mode_writes(self)
+                return ret
             finally:
                 result.copy_done = timing.native_event
 
@@ -785,14 +811,9 @@ class C_SchedulerHook(BaseHook):
                     next_created_time = (
                         C_SchedulerHook.REQ_DISPATCHER.next_req_from_future_ts()
                     )
-                    if (
-                        getattr(scheduler, "enable_hicache_storage", False)
-                        and hasattr(scheduler, "_process_hicache_events")
-                        and getattr(
-                            getattr(scheduler, "pp_group", None), "world_size", 1
-                        )
-                        == 1
-                    ):
+                    if getattr(
+                        scheduler, "enable_hicache_storage", False
+                    ) and _can_drain_hicache_locally(scheduler):
                         for _ in range(2):
                             scheduler._process_hicache_events(
                                 should_retry_storage_prefetch=False
@@ -816,6 +837,10 @@ class C_SchedulerHook(BaseHook):
                 time.perf_counter() - start
             )
             if not is_pp_rank_zero():
+                if not self.running_batch.reqs and not any(
+                    mb is not None for mb in getattr(self, "mbs", ())
+                ):
+                    _notify_offline_l3_clock(self)
                 return result
 
             # Accept both a plan wrapper and a direct batch return value.
@@ -1032,20 +1057,30 @@ class C_SchedulerHook(BaseHook):
             # SGLangBenchmarkRunner invokes start_profile() to both start and
             # flush a pass, whereas HTTP serving pairs START_PROFILE/STOP_PROFILE.
             # Keep START_PROFILE idempotent until at least one request is dispatched.
-            is_starting = req.req_type.name == "START_PROFILE" and not (
-                C_SchedulerHook.REQ_DISPATCHER.profile_active and dispatched_stats
+            has_activity = bool(dispatched_stats) or getattr(
+                self, "_sim_profile_ran_batch", False
             )
-            if (
-                not is_starting
-                and hasattr(self, "_process_hicache_events")
-                and getattr(getattr(self, "pp_group", None), "world_size", 1) == 1
-            ):
-                # ingest_requests() runs before get_next_batch_to_run(); drain
-                # final-batch D2H -> L3 writes and ACKs (up to 3 ticks for
-                # buffer_only mode) in lockstep across TP/CP ranks before reset.
-                for _ in range(3):
-                    self._process_hicache_events(should_retry_storage_prefetch=False)
+            is_starting = req.req_type.name == "START_PROFILE" and not (
+                C_SchedulerHook.REQ_DISPATCHER.profile_active and has_activity
+            )
             if not is_starting:
+                if _can_drain_hicache_locally(self):
+                    # ingest_requests() runs before get_next_batch_to_run(); drain
+                    # final-batch D2H -> L3 writes and ACKs (up to 3 ticks for
+                    # buffer_only mode) in lockstep across TP/CP ranks before reset.
+                    for _ in range(3):
+                        self._process_hicache_events(
+                            should_retry_storage_prefetch=False
+                        )
+                else:
+                    tree_cache = getattr(self, "tree_cache", None)
+                    writing_check = getattr(tree_cache, "writing_check", None)
+                    if writing_check is not None:
+                        writing_check(write_back=True)
+                    controller = getattr(tree_cache, "cache_controller", None)
+                    drain_backup = getattr(controller, "handle_backup_operation", None)
+                    if drain_backup is not None:
+                        drain_backup()
                 _notify_offline_l3_clock(self, finished=True)
             stats: list[RequestStats] = dispatched_stats if is_pp_rank_zero() else []
             output_dir = Envs.output_dir()
@@ -1102,6 +1137,7 @@ class C_SchedulerHook(BaseHook):
                         error = str(exc)
 
             result = {"total_request": len(stats), "output_directory": output_dir}
+            self._sim_profile_ran_batch = False
             runner.simulation_ready_at = 0.0
             StateManager.reset()
             StateManager.set_last_flush_time_ts(time.time())

@@ -736,9 +736,31 @@ def test_profile_metrics_use_visible_l2_load_latency(
         assert exported[0]["created_time"] == pytest.approx(0.0)
 
         backup_stage[0] = 0
+        pp_local_flushes = []
         sched.pp_group = SimpleNamespace(world_size=2)
-        assert handler(ProfileReq()).success
+        sched.tree_cache = SimpleNamespace(
+            host_memory_mode="cache",
+            buffer_pipeline=SimpleNamespace(
+                flush_pending_writes=lambda: pp_local_flushes.append("buf_flush")
+            ),
+            writing_check=lambda write_back=False: pp_local_flushes.append(
+                f"writing_check:{write_back}"
+            ),
+            cache_controller=SimpleNamespace(
+                handle_backup_operation=lambda: pp_local_flushes.append("drain_backup")
+            ),
+        )
+        # Non-zero PP stages have no dispatched_stats; running a batch still marks
+        # the active profile pass so a closing START_PROFILE flushes local backups.
+        assert handler(start_req).success
+        assert C_SchedulerHook.REQ_DISPATCHER.profile_active is True
+        sched.process_batch_result(batch, result)
+        assert "buf_flush" in pp_local_flushes
+        pp_local_flushes.clear()
+        assert handler(start_req).success
+        assert C_SchedulerHook.REQ_DISPATCHER.profile_active is False
         assert backup_stage[0] == 0
+        assert pp_local_flushes == ["writing_check:True", "drain_backup"]
 
 
 @pytest.mark.parametrize(
