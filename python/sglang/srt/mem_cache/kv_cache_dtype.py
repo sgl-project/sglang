@@ -3,7 +3,13 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+
+def _get_fp8_dtype() -> torch.dtype:
+    from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+
+    return fp8_dtype
+
+
 from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
 )
@@ -154,7 +160,7 @@ def configure_kv_cache_dtype(
             isinstance(kv_cache_quant_algo, str)
             and kv_cache_quant_algo.upper() == "FP8"
         ):
-            kv_cache_dtype = fp8_dtype if _is_hip else torch.float8_e4m3fn
+            kv_cache_dtype = _get_fp8_dtype() if _is_hip else torch.float8_e4m3fn
             kv_cache_dtype_str = TORCH_DTYPE_TO_KV_CACHE_STR[kv_cache_dtype]
         else:
             kv_cache_dtype = model_dtype
@@ -162,12 +168,12 @@ def configure_kv_cache_dtype(
         if current_platform.is_cpu():
             raise ValueError("--kv-cache-dtype fp8_e5m2 is not supported on CPU.")
         if _is_hip:  # Using natively supported format
-            kv_cache_dtype = fp8_dtype
+            kv_cache_dtype = _get_fp8_dtype()
         else:
             kv_cache_dtype = torch.float8_e5m2
     elif server_args_kv_cache_dtype == "fp8_e4m3":
         if _is_hip:  # Using natively supported format
-            kv_cache_dtype = fp8_dtype
+            kv_cache_dtype = _get_fp8_dtype()
         else:
             kv_cache_dtype = torch.float8_e4m3fn
     elif server_args_kv_cache_dtype == "mxfp8":

@@ -9,6 +9,7 @@ register defaults at the bottom of this file.
 from __future__ import annotations
 
 import copy
+import importlib
 import logging
 from typing import Any, Callable
 
@@ -160,6 +161,48 @@ def _configure_mistral_large_4_dspark_draft(model_config: Any) -> None:
         model_config.quantization = None
 
 
+_LAZY_DRAFT_ARCH_MODULES: dict[str, str] = {
+    "BailingMoeForCausalLM": "sglang.srt.configs.bailing_hybrid",
+    "BailingMoeV2ForCausalLM": "sglang.srt.configs.bailing_hybrid",
+    "BailingMoeV2_5ForCausalLM": "sglang.srt.configs.bailing_hybrid",
+    "BailingMoeV3ForCausalLM": "sglang.srt.configs.bailing_hybrid",
+    "BailingMoeForCausalLMNextN": "sglang.srt.configs.bailing_hybrid",
+    "BailingMoeV3VLForConditionalGeneration": "sglang.srt.configs.bailing_hybrid",
+    "Ernie5_5_MoeForCausalLM": "sglang.srt.configs.ernie55",
+    "ExaoneMoEForCausalLM": "sglang.srt.configs.exaone",
+    "ExaoneMoeForCausalLM": "sglang.srt.configs.exaone",
+    "GigaChat35ForCausalLM": "sglang.srt.configs.gigachat35",
+    "GigaChat4ForCausalLM": "sglang.srt.configs.gigachat4",
+    "Glm5NextForConditionalGeneration": "sglang.srt.configs.glm5_next",
+    "HYV4ForCausalLM": "sglang.srt.configs.hy_v4",
+    "HYV4VLForConditionalGeneration": "sglang.srt.configs.hy_v4",
+    "InklingForConditionalGeneration": "sglang.srt.configs.inkling",
+    "Inkling2ForConditionalGeneration": "sglang.srt.configs.inkling2",
+    "Inkling2LoopForConditionalGeneration": "sglang.srt.configs.inkling2",
+    "InternS2MobiusForConditionalGeneration": "sglang.srt.configs.interns2_mobius",
+    "InternS2PreviewForConditionalGeneration": "sglang.srt.configs.interns2preview",
+    "JinaOCRForCausalLM": "sglang.srt.configs.jina_ocr",
+    "LongcatFlashForCausalLM": "sglang.srt.configs.longcat_flash",
+    "DSparkMiniMaxDraftModel": "sglang.srt.configs.minimax_vl",
+    "MistralLarge5ForConditionalGeneration": "sglang.srt.configs.mistral_large_5",
+    "NemotronH_Omni_Reasoning_V3": "sglang.srt.configs.nano_nemotron_vl",
+    "NemotronHForCausalLM": "sglang.srt.configs.nemotron_h",
+    "NemotronHPuzzleForCausalLM": "sglang.srt.configs.nemotron_h",
+    "Nemotron4ForConditionalGeneration": "sglang.srt.configs.nemotron_shortcut",
+    "Qwen3_5ForConditionalGeneration": "sglang.srt.configs.qwen3_5",
+    "Qwen3_5MoeForConditionalGeneration": "sglang.srt.configs.qwen3_5",
+    "Qwen3_5ForCausalLM": "sglang.srt.configs.qwen3_5",
+    "Qwen3_5MoeForCausalLM": "sglang.srt.configs.qwen3_5",
+    "Qwen3NextForCausalLM": "sglang.srt.configs.qwen3_next",
+    "Qwen4ExpForConditionalGeneration": "sglang.srt.configs.qwen4_exp",
+    "Step3p5ForCausalLM": "sglang.srt.configs.step3p5",
+    "Step3p7ForConditionalGeneration": "sglang.srt.configs.step3p7",
+    "Step5ForCausalLM": "sglang.srt.configs.step5",
+    "Step5ForConditionalGeneration": "sglang.srt.configs.step5",
+    "Xing4_0ForCausalLM": "sglang.srt.configs.xing4_0",
+}
+
+
 def configure_draft_model(model_config: Any) -> None:
     """Apply registered draft-model rewrites to ``model_config``."""
     speculative_algorithm = model_config.speculative_algorithm
@@ -180,6 +223,11 @@ def configure_draft_model(model_config: Any) -> None:
 
     arch = model_config.hf_config.architectures[0]
     by_algo = _DRAFT_ARCH_HANDLERS.get(arch)
+    if by_algo is None:
+        lazy_mod = _LAZY_DRAFT_ARCH_MODULES.get(arch)
+        if lazy_mod is not None:
+            importlib.import_module(lazy_mod)
+            by_algo = _DRAFT_ARCH_HANDLERS.get(arch)
     if by_algo is not None:
         entry = _lookup_entry(by_algo, speculative_algorithm)
         if entry is not None:

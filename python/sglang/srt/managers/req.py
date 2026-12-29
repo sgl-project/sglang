@@ -31,7 +31,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Tuple
 import numpy as np
 import torch
 
-from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.disaggregation.base import BaseKVSender
 from sglang.srt.disaggregation.kv_events import (
     _encode_bidir_extra_key,
@@ -98,6 +97,7 @@ from sglang.srt.utils.weight_versions import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
     from sglang.srt.dllm.config import DllmConfig
     from sglang.srt.managers.scheduler_components.request_list import ReqList
     from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan
@@ -1225,9 +1225,11 @@ class Req(ReqDllmMixin):
             self.full_untruncated_fill_ids = self.origin_input_ids + self.output_ids
 
     def _save_grammar_for_retry(self) -> None:
-        if self._initial_grammar is not None or not isinstance(
-            self.grammar, BaseGrammarObject
-        ):
+        if self._initial_grammar is not None or self.grammar is None:
+            return
+        from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
+
+        if not isinstance(self.grammar, BaseGrammarObject):
             return
         if self.pending_bootstrap or (
             self.input_embeds is not None
@@ -1818,6 +1820,8 @@ class Req(ReqDllmMixin):
         if saved is None:
             return True
         live = self.grammar
+        from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
+
         assert isinstance(live, BaseGrammarObject)
         if live is saved or not live.copy_is_independent:
             # Only the live wrapper knows which tokens reached the inner matcher.

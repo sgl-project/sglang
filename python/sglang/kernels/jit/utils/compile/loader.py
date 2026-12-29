@@ -12,7 +12,6 @@ import uuid
 from typing import TYPE_CHECKING, List, Tuple
 
 import msgspec
-import torch
 
 from sglang.kernels.jit.utils.arch import (
     CudaArchPolicy,
@@ -39,8 +38,7 @@ if TYPE_CHECKING:
 
     _DISABLE_TORCH_COMPILE = lambda f: f
 else:
-    # NOTE: this is not friendly to type checking
-    _DISABLE_TORCH_COMPILE = torch.compiler.disable
+    from sglang.srt.utils.device import lazy_dynamo_disable as _DISABLE_TORCH_COMPILE
 
 
 logger = logging.getLogger(__name__)

@@ -28,6 +28,7 @@ import psutil
 import setproctitle
 import zmq
 
+from sglang.srt.configs.model_constants import SCHEDULER_PIDS_ARG as SCHEDULER_PIDS_ARG
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_rank_to_dp_rank,
@@ -94,8 +95,6 @@ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.watchdog import Watchdog
 
 logger = logging.getLogger(__name__)
-
-SCHEDULER_PIDS_ARG = "scheduler_pids"
 
 
 class DPRoutingUnavailable(RuntimeError):

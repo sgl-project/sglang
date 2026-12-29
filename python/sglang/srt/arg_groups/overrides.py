@@ -58,7 +58,7 @@ from sglang.srt.arg_groups.prefill_buffer_ceiling import prefill_buffer_ceiling_
 from sglang.srt.utils.aiter import use_aiter
 
 logger = logging.getLogger(__name__)
-from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+from sglang.srt.configs.model_constants import INKLING2_ARCHS
 from sglang.srt.configs.quant_utils import (
     LOADER_RESOLVED_QUANT_METHODS,
     get_quantization_config,
@@ -1263,7 +1263,6 @@ def _deepseek_v4_kv_cache_dtype(view: Any) -> dict:
 
 @register_post_process
 def _sparse_head_overlap_disable(view: Any) -> dict:
-
     if envs.SGLANG_EMBEDDINGS_SPARSE_HEAD.is_set():
         logger.warning(
             "Overlap scheduler is disabled when using sparse head for embedding model."
@@ -2391,7 +2390,6 @@ _A2A_EP_SPANNING_BACKENDS = frozenset(
 
 @register_post_process
 def _a2a_backend_overrides(view: Any) -> dict:
-
     moe_a2a_backend = view.moe_a2a_backend
     if view.enable_waterfill and moe_a2a_backend not in ("deepep", "megamoe"):
         logger.warning(

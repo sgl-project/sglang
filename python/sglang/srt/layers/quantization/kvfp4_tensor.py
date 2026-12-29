@@ -14,9 +14,9 @@
 
 import torch
 
+from sglang.srt.configs.model_constants import E2M1_MAX as E2M1_MAX
 from sglang.srt.runtime_context import get_platform
 
-E2M1_MAX = 6.0
 # E2M1 format: 1 sign bit + 2 exponent bits + 1 mantissa bit = 4 bits
 # 16 possible values: 0x0-0xF
 # Negative values: 0x8-0xF (sign bit = 1)
@@ -74,6 +74,9 @@ def _nvfp4_quantize_torch(
     return codes[..., 0] | (codes[..., 1] << 4), scale.view(torch.uint8)
 
 
+from sglang.srt.utils.device import lazy_torch_compile as _lazy_torch_compile
+
+
 class FP4MXBlock16KVQuantizeUtil:
     """Block-wise FP4 (E2M1) quantization for KV cache.
 
@@ -82,7 +85,7 @@ class FP4MXBlock16KVQuantizeUtil:
     """
 
     @staticmethod
-    @torch.compile
+    @_lazy_torch_compile
     def batched_quantize(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
 
@@ -125,7 +128,7 @@ class FP4MXBlock16KVQuantizeUtil:
         return packed, scale_factors
 
     @staticmethod
-    @torch.compile
+    @_lazy_torch_compile
     def batched_dequantize(
         quant_tensor: torch.Tensor,
         scale_factors: torch.Tensor,

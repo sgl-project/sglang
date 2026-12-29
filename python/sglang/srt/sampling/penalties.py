@@ -31,6 +31,7 @@ from sglang.srt.utils.device import (
     get_device_sm,
     is_cuda,
     is_npu,
+    lazy_torch_compile,
     rows_where,
 )
 
@@ -48,7 +49,7 @@ _REPETITION = 4
 _MIN_NEW_TOKENS = 8
 
 
-@torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
+@lazy_torch_compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
 def apply_scaling_penalties(logits, scaling_penalties):
     logits[:] = torch.where(
         logits < 0,

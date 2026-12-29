@@ -9,7 +9,6 @@ from sglang.srt.arg_groups.model_override_base import model_config_of, resolving
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.connector import ConnectorType, parse_connector_type
 from sglang.srt.environ import envs
-from sglang.srt.hf_transformers import get_config
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -29,6 +28,12 @@ MUSE_SPARK_ENV_DEFAULTS = (
 # Hopper (SM90) serving path, applied with SGLANG_MUSE_SPARK_HOPPER_KERNELS on;
 # see "H200 configuration" in docs/cookbook/autoregressive/Meta/MuseSparkOpen.mdx.
 MUSE_SPARK_SM90_ENV_DEFAULTS = ((envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH, True),)
+
+
+def get_config(*args: Any, **kwargs: Any) -> Any:
+    from sglang.srt.hf_transformers import get_config as _get_config
+
+    return _get_config(*args, **kwargs)
 
 
 def _muse_spark_arch_of(hf_config: Any) -> str | None:

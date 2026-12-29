@@ -1,4 +1,3 @@
-from sglang.srt.layers.moe.moe_runner import MoeRunner, MoeRunnerConfig
 from sglang.srt.layers.moe.utils import (
     AscendOpsConfig,
     DeepEPMode,
@@ -64,3 +63,17 @@ __all__ = [
     "get_deepep_config",
     "get_moe_ascend_ops_config",
 ]
+
+
+from sglang._lazy_import import lazy_exports
+
+_LAZY_MOE_EXPORTS = {
+    "MoeRunner": ("sglang.srt.layers.moe.moe_runner", "MoeRunner"),
+    "MoeRunnerConfig": ("sglang.srt.layers.moe.moe_runner", "MoeRunnerConfig"),
+}
+
+__getattr__ = lazy_exports(__name__, _LAZY_MOE_EXPORTS, globals())
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

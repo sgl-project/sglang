@@ -27,6 +27,9 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Union
 import torch
 import torch.distributed as dist
 
+if TYPE_CHECKING:
+    from sglang.srt.lora.lora_manager import LoRAManager
+
 from sglang.srt.beam_search.trie_output_head import configure_model_trie_output_heads
 from sglang.srt.configs.load_config import (
     _DEFAULT_LOAD_GROUP,
@@ -145,7 +148,6 @@ from sglang.srt.layers.offloader import (
     set_offloader,
 )
 from sglang.srt.layers.sampler import create_sampler
-from sglang.srt.lora.lora_manager import LoRAManager, init_lora_cuda_graph_moe_buffers
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.req_types import sanity_check_mm_pad_shift_value
 from sglang.srt.mem_cache import kv_cache_dtype
@@ -1888,6 +1890,11 @@ class ModelRunner:
         manager.setup(self.model)
 
     def init_lora_manager(self):
+        from sglang.srt.lora.lora_manager import (
+            LoRAManager,
+            init_lora_cuda_graph_moe_buffers,
+        )
+
         self.lora_manager = LoRAManager(
             base_model=self.model,
             base_hf_config=self.model_config.hf_config,
