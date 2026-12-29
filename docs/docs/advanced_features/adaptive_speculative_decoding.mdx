@@ -76,11 +76,11 @@ The adaptive update happens in two places:
 title: "EAGLEWorker.forward_batch_generation() — decode path"
 ---
 flowchart TD
-  Z["⓪ activate_step_by_batch(batch_size)<br/>query optimal step for current BS range, activate if different"]
-  A["① draft(batch)<br/>draft model multi-step generation with current tier"]
-  B["② verify(batch, spec_info)<br/>target model tree verification → produces num_correct_drafts_per_req"]
-  C["③ forward_draft_extend_after_decode(batch)<br/>draft model KV-cache catch-up"]
-  D["④ adaptive_controller.on_verify_complete(num_correct_drafts_per_req, batch_size)<br/>update EMA for matching BS slot, apply warmup / interval / hysteresis gates<br/>if tier changed, select a pre-built state from pool"]
+  Z["0. activate_step_by_batch(batch_size)<br/>query optimal step for current BS range, activate if different"]
+  A["1. draft(batch)<br/>draft model multi-step generation with current tier"]
+  B["2. verify(batch, spec_info)<br/>target model tree verification → produces num_correct_drafts_per_req"]
+  C["3. forward_draft_extend_after_decode(batch)<br/>draft model KV-cache catch-up"]
+  D["4. adaptive_controller.on_verify_complete(num_correct_drafts_per_req, batch_size)<br/>update EMA for matching BS slot, apply warmup / interval / hysteresis gates<br/>if tier changed, select a pre-built state from pool"]
   E["worker.apply_runtime_state(state)"]
   Z --> A --> B --> C --> D --> E
 ```
@@ -111,7 +111,7 @@ So if recent requests consistently accept more drafted tokens, the policy tends 
 `--speculative-adaptive-config` is optional, but the speculative setup still needs to be valid for adaptive mode.
 
 ```bash
-python3 -m sglang.launch_server \
+sglang serve \
     --model meta-llama/Llama-2-7b-chat-hf \
     --speculative-algorithm EAGLE \
     --speculative-draft-model-path lmsys/sglang-EAGLE-llama2-chat-7B \

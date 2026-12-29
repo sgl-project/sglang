@@ -62,7 +62,7 @@ def test_checkpoint_spec_splits_fused_gate_up_and_int8_scales() -> None:
 
 
 def test_int8_marker_of_fused_gate_up_covers_both_halves(monkeypatch) -> None:
-    from sglang.multimodal_gen.runtime.utils import quantization_utils
+    from sglang.multimodal_gen.runtime.loader import quantization as quantization_utils
 
     marker = {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}
     monkeypatch.setattr(

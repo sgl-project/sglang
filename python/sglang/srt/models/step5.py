@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+from array import array
 from collections.abc import Iterable
 from functools import partial
 from typing import Any
@@ -56,6 +57,12 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from sglang.srt.managers.mm_utils import (
+    pad_mm_tokens,
+    prepare_mm_inputs,
+    require_vision_tower,
+)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -64,7 +71,17 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.models.step3_vl import embed_step3_image_items
+from sglang.srt.models.step3p7 import (
+    build_step_vision_modules,
+    step3p7_vision_weight_name,
+)
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.runtime_context import (
+    get_parallel,
+    get_spec,
+    should_skip_vision_tower,
+)
 
 
 class Step5RMSNorm(GemmaRMSNorm):
@@ -233,6 +250,7 @@ class Step5Indexer(nn.Module):
             compression_logits_ring=state.compression_logits_ring,
             ring_positions=state.index_positions,
             compressed_index_keys=state.compressed_index_keys,
+            region_size=self.region_size,
         )
         workspace = metadata.selection_workspace
         step5_dsa_select_blocks(
@@ -371,6 +389,7 @@ class Step5Attention(nn.Module):
         *,
         config: Step5Config,
         layer_id: int,
+        attn_layer_id: int,
         prefix: str,
     ) -> None:
         super().__init__()
@@ -445,7 +464,7 @@ class Step5Attention(nn.Module):
             head_dim=profile.head_dim,
             scaling=profile.head_dim**-0.5,
             num_kv_heads=self.num_kv_heads,
-            layer_id=layer_id,
+            layer_id=attn_layer_id,
             quant_config=None,
             prefix=add_prefix("attn", prefix),
             sliding_window_size=-1 if self.is_dsa else config.sliding_window - 1,
@@ -587,6 +606,32 @@ class Step5Attention(nn.Module):
         output[num_tokens:].zero_()
 
 
+def final_norm_with_pre_norm(
+    hidden_states: torch.Tensor,
+    forward_batch: ForwardBatch,
+    norm: Step5RMSNorm,
+    *,
+    keep_pre_norm: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    mode = forward_batch.capture_hidden_mode
+    if not keep_pre_norm or mode is None or not mode.need_capture():
+        return (
+            residual_batch.final_norm(
+                hidden_states, forward_batch, norm, backend=KernelBackend.TORCH
+            ),
+            None,
+        )
+    captured = []
+    hidden_states = residual_batch.final_norm(
+        hidden_states,
+        forward_batch,
+        norm,
+        capture=lambda residual: captured.append(residual.clone()),
+        backend=KernelBackend.TORCH,
+    )
+    return hidden_states, captured[0]
+
+
 def _step5_stage_facts(config: Step5Config, layer_id: int):
     return (
         declare_attn(),
@@ -605,11 +650,15 @@ class Step5DecoderLayer(nn.Module):
         layer_id: int,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        attn_layer_id: int | None = None,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
         self.self_attn = Step5Attention(
-            config=config, layer_id=layer_id, prefix=add_prefix("self_attn", prefix)
+            config=config,
+            layer_id=layer_id,
+            attn_layer_id=layer_id if attn_layer_id is None else attn_layer_id,
+            prefix=add_prefix("self_attn", prefix),
         )
         self.use_moe = layer_id in config.moe_layer_list
         limit_shared = config.swiglu_limits_shared[layer_id]
@@ -696,6 +745,7 @@ class Step5Model(nn.Module):
         self.norm = Step5RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, weight_dtype=torch.float32
         )
+        self.feeds_mtp_draft = get_spec().speculative_algorithm is not None
 
     def get_input_embeddings(self) -> VocabParallelEmbedding:
         return self.embed_tokens
@@ -706,15 +756,18 @@ class Step5Model(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         hidden_states = (
             self.embed_tokens(input_ids) if input_embeds is None else input_embeds
         )
         residual_batch.start(forward_batch)
         for layer in self.layers[self.start_layer : self.end_layer]:
             hidden_states = layer(positions, hidden_states, forward_batch)
-        return residual_batch.final_norm(
-            hidden_states, forward_batch, self.norm, backend=KernelBackend.TORCH
+        return final_norm_with_pre_norm(
+            hidden_states,
+            forward_batch,
+            self.norm,
+            keep_pre_norm=self.feeds_mtp_draft,
         )
 
 
@@ -800,9 +853,15 @@ class Step5ForCausalLM(nn.Module):
         forward_batch: ForwardBatch,
         input_embeds: torch.Tensor | None = None,
     ):
-        hidden_states = self.model(input_ids, positions, forward_batch, input_embeds)
+        hidden_states, hidden_states_before_norm = self.model(
+            input_ids, positions, forward_batch, input_embeds
+        )
         return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
+            input_ids,
+            hidden_states,
+            self.lm_head,
+            forward_batch,
+            hidden_states_before_norm=hidden_states_before_norm,
         )
 
     def _target_name(self, name: str) -> tuple[str, str | int | None]:
@@ -882,12 +941,14 @@ class Step5ForCausalLM(nn.Module):
         self._checkpoint_loaded = True
 
 
-class Step5ForConditionalGeneration(Step5ForCausalLM):
+class Step5ForConditionalGeneration(nn.Module):
+    vision_weight_prefixes = ("vision_model.", "vit_large_projector.")
+
     @classmethod
     def get_model_config_for_expert_location(
         cls, config: Step5VLConfig
     ) -> ModelConfigForExpertLocation:
-        return super().get_model_config_for_expert_location(config.text_config)
+        return Step5ForCausalLM.get_model_config_for_expert_location(config.text_config)
 
     def __init__(
         self,
@@ -895,9 +956,124 @@ class Step5ForConditionalGeneration(Step5ForCausalLM):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
-        if not config.language_model_only:
-            raise ValueError("Step5 does not support image inputs yet")
-        super().__init__(config.text_config, quant_config=quant_config, prefix=prefix)
+        super().__init__()
+        self.config = config
+        self.quant_config = quant_config
+        self.language_model = Step5ForCausalLM(
+            config.text_config, quant_config=quant_config, prefix=prefix
+        )
+        self.vision_model = None
+        self.vit_large_projector = None
+        if not should_skip_vision_tower(config):
+            self.vision_model, self.vit_large_projector = build_step_vision_modules(
+                config, prefix=prefix
+            )
+
+    @property
+    def start_layer(self) -> int:
+        return self.language_model.start_layer
+
+    @property
+    def end_layer(self) -> int:
+        return self.language_model.end_layer
+
+    def get_input_embeddings(self) -> VocabParallelEmbedding:
+        return self.language_model.get_input_embeddings()
+
+    def get_embed_and_head(self) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.language_model.get_embed_and_head()
+
+    def get_image_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
+        vision_model = require_vision_tower(self.vision_model, type(self).__name__)
+
+        def encode(pixels: torch.Tensor) -> torch.Tensor:
+            features, _ = self.vit_large_projector(vision_model(pixels))
+            return features
+
+        return embed_step3_image_items(
+            items,
+            dtype=vision_model.dtype,
+            device=self.vit_large_projector.weight.device,
+            encode=encode,
+        )
+
+    def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
+        return pad_mm_tokens(input_ids, mm_inputs)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: torch.Tensor | None = None,
+    ):
+        if self.vision_model is not None and forward_batch.contains_mm_inputs():
+            mm_embeds = prepare_mm_inputs(
+                input_ids,
+                forward_batch,
+                self.language_model,
+                {"positions": positions},
+                None,
+                {Modality.IMAGE: self.get_image_feature},
+            )
+            if mm_embeds is not None:
+                if (
+                    forward_batch.replace_embeds is not None
+                    and forward_batch.replace_positions is not None
+                ):
+                    mm_embeds[forward_batch.replace_positions] = (
+                        forward_batch.replace_embeds.to(mm_embeds.dtype)
+                    )
+                    if (
+                        forward_batch.mm_input_embeds is not None
+                        and forward_batch.mm_input_embeds is not mm_embeds
+                    ):
+                        forward_batch.mm_input_embeds[
+                            forward_batch.replace_positions
+                        ] = forward_batch.replace_embeds.to(
+                            forward_batch.mm_input_embeds.dtype
+                        )
+                input_embeds = mm_embeds
+        return self.language_model(input_ids, positions, forward_batch, input_embeds)
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        vision_params = (
+            {
+                name: param
+                for name, param in self.named_parameters()
+                if not name.startswith("language_model.")
+            }
+            if self.vision_model is not None
+            else {}
+        )
+        loaded = set()
+        cold_load = not self.language_model._checkpoint_loaded
+
+        def iter_language_weights():
+            for name, weight in weights:
+                if not name.removeprefix("model.").startswith(
+                    self.vision_weight_prefixes
+                ):
+                    yield name, weight
+                    continue
+                if self.vision_model is None:
+                    continue
+                target = step3p7_vision_weight_name(name)
+                if target not in vision_params:
+                    raise ValueError(f"Unknown Step5 vision weight: {name}")
+                param = vision_params[target]
+                getattr(param, "weight_loader", default_weight_loader)(param, weight)
+                loaded.add(target)
+
+        loaded_language = self.language_model.load_weights(iter_language_weights())
+        if self.vision_model is not None and cold_load:
+            missing = sorted(set(vision_params) - loaded)
+            if missing:
+                raise ValueError(f"Step5 vision weights not loaded: {missing[:16]}")
+        return loaded | {f"language_model.{name}" for name in loaded_language}
+
+    def post_load_weights(self) -> None:
+        self.language_model.post_load_weights()
 
 
 EntryClass = [Step5ForCausalLM, Step5ForConditionalGeneration]

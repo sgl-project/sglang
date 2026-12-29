@@ -221,7 +221,8 @@ class ExecFeatures(msgspec.Struct):
         Optional[bool],
         Arg(
             help="Enable DeepSeek-V4.1 decoder SWA bounded replay. Defaults on "
-            "for supported configurations. Not numerically equivalent to full "
+            "for supported configurations. On Ascend A2, opt in on the eager "
+            "prefill server with CANN 9.2. Not numerically equivalent to full "
             "prefill; requests for prompt logprobs compute every prompt row. Use "
             "--no-enable-decoder-swa-bounded-replay to retain full prefill, e.g. "
             "for RL rollouts whose logprobs must match the trainer.",
@@ -238,7 +239,8 @@ class ExecFeatures(msgspec.Struct):
         "The maximum number of token IDs in a returned sampling mask. Requests "
         "are aborted if their realized sampling support exceeds this limit. "
         "Use the same value on disaggregated prefill and decode nodes; clients "
-        "should set top_k below the limit to leave headroom for cutoff ties.",
+        "should set top_k below the limit to leave headroom for cutoff ties, or "
+        "lower top_p for top-p-only requests.",
     ] = 4096
     enable_mis: A[
         bool,
@@ -274,15 +276,21 @@ class ExecKernel(msgspec.Struct):
     ] = None
     enable_lean_attention: A[
         Optional[bool],
-        "Enable Lean (Work-Centric) Attention decode kernel for long-context serving. When None (default), uses auto-gate that activates Lean for long contexts and falls back to standard kernel for short contexts. Set to True to force enable, False to force disable.",
+        "Use Lean Attention for supported Triton decode batches. By default, "
+        "select the kernel by workload. Pass --no-enable-lean-attention to "
+        "always use standard Triton decode.",
     ] = None
-    enable_nvidia_megakernel: A[
+    enable_megakernel: A[
         bool,
-        "Enable the NVIDIA megakernel from the sgl-nvidia-mega package, or for MiniMax-M3.1 from the SGLang plugin of the MSA package. Supported decode and verify steps use its fused kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
+        "Enable the megakernel provider for the model and platform. NVIDIA uses sgl-nvidia-mega or the MSA plugin for MiniMax-M3.1. Out-of-tree platforms require a provider registered for the model architecture and device target. Unsupported configurations fail at startup. Experimental feature.",
     ] = False
     enable_amd_monokernel: A[
         bool,
         "Enable the AMD monokernels from the sgl-amd-mono package. Supported decode and verify steps use persistent kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
+    ] = False
+    enable_xpu_monokernel: A[
+        bool,
+        "Enable the Intel XPU monokernels from the sgl-kernel-xpu package. Supported decode and verify steps use persistent kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
     ] = False
     prefill_attention_backend: A[
         Optional[str],
@@ -533,11 +541,13 @@ class ExecKernel(msgspec.Struct):
     enable_dsa_fused_indexer: A[
         Optional[bool],
         Arg(
-            help="Use the four-kernel fused DSA indexer decode path in place of "
-            "the 12-launch aiter/torch chain. By default this is enabled "
-            "wherever it is supported -- gfx950 (MI355X) with aiter preshuffle "
-            "and an fp8 e4m3fn index cache -- and the runtime declines with a "
-            "logged reason wherever any of that is missing. Pass "
+            help="Use a fused DSA indexer: on gfx950 (MI355X) with aiter "
+            "preshuffle and an fp8 e4m3fn index cache, the four-kernel decode "
+            "path in place of the 12-launch aiter/torch chain; on SM12x, "
+            "FlashInfer's SM120 indexer, which scores and selects the top-k in "
+            "one pass, for decode and extend. By default this is enabled "
+            "wherever it is supported, and the runtime declines with a logged "
+            "reason wherever any of that is missing. Pass "
             "--no-enable-dsa-fused-indexer to force the standard path.",
             action=argparse.BooleanOptionalAction,
             resolvable=True,
@@ -588,8 +598,7 @@ class ExecMamba(msgspec.Struct):
     )
     mamba_path_state_cap = Derived(
         fn="sglang.srt.arg_groups.overrides.mamba_path_state_cap_of",
-        doc="Mamba states kept per root-to-tail path (-1 is unlimited): an "
-        "explicit --mamba-max-states-per-path, else 1 below checkpoint level 3.",
+        doc="Soft cap on Mamba states per path (-1 for unlimited).",
     )
     mamba_backend: A[
         str,
@@ -621,15 +630,22 @@ class ExecMamba(msgspec.Struct):
     hybrid_cache_checkpoints_level: A[
         int,
         Arg(
-            help="Where a hybrid model's prefix cache checkpoints recurrent "
-            "state. 2: branching points and request ends only (a PD prefill worker's "
-            "end is its complete prompt), with a soft cap of one state per path. "
-            "Host and storage tiers receive published states; models that also have "
-            "sliding-window layers still checkpoint every chunk. 3: every "
-            "prefill chunk and decode tracking boundary.",
+            help="Level 2 keeps branch points and the checkpoints selected by "
+            "--hybrid-cache-checkpoint-policy. Level 3 keeps every prefill chunk "
+            "and decode boundary. Sliding-window models always keep every chunk.",
             choices=[2, 3],
         ),
     ] = 2
+    hybrid_cache_checkpoint_policy: A[
+        str,
+        Arg(
+            help="At level 2, keep the last prompt checkpoint (prefill), the last "
+            "decode checkpoint (decode, falling back to the prompt), or both "
+            "(default). The soft cap is two per path for both, one otherwise. "
+            "Disaggregated prefill always checkpoints the prompt.",
+            choices=["both", "prefill", "decode"],
+        ),
+    ] = "both"
     enable_mamba_cache_stochastic_rounding: A[
         bool,
         "Enable stochastic rounding when writing FP16 Mamba SSM cache states. Requires --mamba-ssm-dtype float16 and CUDA. With --mamba-backend triton, requires SM100.",
@@ -701,7 +717,7 @@ class ExecMamba(msgspec.Struct):
     linear_attn_verify_backend: A[
         Optional[str],
         Arg(
-            help="Override the kernel backend for linear attention speculative target-verify. If not set, follows the decode backend (flashinfer decode -> flashinfer verify, otherwise triton). KDA supports triton, nv_cutedsl, and flashinfer verify backends. aiter (ROCm, GDN only) runs linear-chain verify on aiter's FlyDSL kernels.",
+            help="Override the kernel backend for linear attention speculative target-verify. If not set, follows the decode backend (flashinfer decode -> flashinfer verify, except KDA with --enable-linear-replayssm-spec which falls back to triton; otherwise triton). KDA supports triton, nv_cutedsl, and flashinfer verify backends (flashinfer verify is unsupported with --enable-linear-replayssm-spec). aiter (ROCm, GDN only) runs linear-chain verify on aiter's FlyDSL kernels.",
             choices=LINEAR_ATTN_KERNEL_BACKEND_CHOICES + ["nv_cutedsl", "aiter"],
         ),
     ] = None
@@ -818,7 +834,7 @@ class ExecGraph(msgspec.Struct):
     cuda_graph_persistence: A[
         Optional[Literal["save", "load"]],
         Arg(
-            help="Persist the CUDA graphs across restarts with Foundry (optional dependency sglang[foundry]). 'save' captures as usual and writes the graphs and the memory layout they reference to an archive; 'load' rebuilds the graphs from that archive instead of capturing. SAVE and LOAD must use the same model, flags and GPUs. Decode graphs use the full backend; prefill graphs are 'full' or 'disabled' (default disabled).",
+            help="Persist the CUDA graphs across restarts with Foundry (optional dependency sglang[foundry]). 'save' captures as usual and writes the graphs and the memory layout they reference to an archive; 'load' rebuilds the graphs from that archive instead of capturing. SAVE and LOAD must use the same model, flags and GPUs. Decode graphs use the full backend; prefill graphs are 'full', 'breakable' or 'disabled' (default disabled).",
             choices=["save", "load"],
         ),
     ] = None
@@ -1010,6 +1026,8 @@ class ExecMoe(msgspec.Struct):
             "ascend_ops",
             "pplx",
             "flashinfer_megamoe",
+            "mscclpp",
+            "mlu",
         ]
         | None,
         Arg(
@@ -1029,6 +1047,8 @@ class ExecMoe(msgspec.Struct):
                 "pplx",
                 "ascend_ops",
                 "flashinfer_megamoe",
+                "mscclpp",
+                "mlu",
             ],
             resolvable=True,
             fallback="none",
@@ -1036,9 +1056,10 @@ class ExecMoe(msgspec.Struct):
     ] = None
     enable_w4a4_mxfp4_megamoe: A[
         bool,
-        "Enable the W4A4 MXFP4 MegaMoE path with DeepGEMM's "
-        "mxf4xmxf4 MMA type. Use with "
-        "--moe-a2a-backend megamoe.",
+        "Enable the W4A4 MXFP4 MegaMoE path: DeepGEMM's mxf4xmxf4 MMA type "
+        "with --moe-a2a-backend megamoe, or FlashInfer's SM107 MXFP4 x MXFP4 "
+        "MegaMoE for FP4-expert checkpoints with --moe-a2a-backend "
+        "flashinfer_megamoe.",
     ] = False
     deepep_v2_mode: A[
         Literal["direct", "hybrid"],
@@ -1072,6 +1093,18 @@ class ExecMoe(msgspec.Struct):
         Literal["auto", "normal", "low_latency"],
         "Select the mode when enable DeepEP or MoriEP MoE, could be `normal`, `low_latency` or `auto`. Default is `auto`, which means `low_latency` for decode batch and `normal` for prefill batch.",
     ] = "auto"
+    mscclpp_mode: A[
+        Literal["latency", "throughput"],
+        "Select the transport mode for the `mscclpp` MoE A2A backend. "
+        "The current SGLang integration requires `--ep-size` to equal "
+        "`--tp-size`. "
+        "`throughput` is reserved for future support.",
+    ] = "latency"
+    mscclpp_ep_layout: A[
+        Literal["rank_major", "expert_major", "token_major"],
+        "Select the MSCCL++ EP dispatch layout. "
+        "`token_major` is reserved for future throughput support.",
+    ] = "expert_major"
     fuseep_mode: A[
         Literal[1, 2],
         "Select the mode when enable Ascend FuseEP MoE, 1 -> dispatch_gmm_combine_decode is executed；2 -> dispatch_ffn_combine is executed (support hybrid deployment when 2).",
@@ -1105,6 +1138,11 @@ class ExecMoe(msgspec.Struct):
         float,
         "Minimum threshold for GPU average utilization to trigger EPLB rebalancing. Must be in the range [0.0, 1.0].",
     ] = 1.0
+    disable_flash_rebalance: A[
+        bool,
+        "Disable FlashRebalance (fused, peer-grouped, pipelined expert weight "
+        "transfers during online EPLB rebalancing) and use the standard updater.",
+    ] = False
     expert_distribution_recorder_mode: A[
         Optional[Literal["stat", "stat_approx", "per_pass", "per_token"]],
         "Mode of expert distribution recorder.",
@@ -1167,12 +1205,16 @@ class ExecMoe(msgspec.Struct):
         "finishes. 'external' parks it instead, so an orchestrator can terminate it "
         "after /is_scaling_elastic_ep reports the survivors committed.",
     ] = "self_exit"
+    elastic_ep_live_scale: A[
+        bool, "Keep serving on existing ranks during elastic EP scale-up preparation."
+    ] = False
     elastic_ep_reuse_cuda_graph: A[
         bool,
         "Keep the decode CUDA graphs across an elastic EP scale-down instead of "
-        "recapturing them. NIXL a2a only. The dispatch keeps the width it was "
-        "captured at, and the transport masks the retired ranks. A scale-up "
-        "still recaptures.",
+        "recapturing them. NIXL and elastic Mooncake a2a only. The dispatch keeps "
+        "the width it was captured at, and the transport masks the retired ranks. "
+        "A synchronous scale-up still recaptures; --elastic-ep-live-scale growth "
+        "with NIXL reuses them.",
     ] = False
     disable_flashinfer_cutlass_moe_fp4_allgather: A[
         bool, "Disables quantize before all-gather for flashinfer cutlass moe."
@@ -1342,7 +1384,7 @@ class ExecOffload(msgspec.Struct):
             "'placement' gpu|cpu (device memory or host memory; on NPU, "
             "cpu uses the MemFabric host pool by default), 'replication' "
             "none|per_node|group_shards, 'lookup' "
-            "auto|all_reduce|reduce_scatter|all_to_all|peer_read; an omitted key "
+            "auto|all_reduce|reduce_scatter|all_to_all|peer_read|all_gather; an omitted key "
             "takes the first value. 'group_shards' also takes 'group_size' and "
             "'group_store'. NPU host offload also accepts 'pool' with "
             "'store_url', 'world_size', 'contribute' (boolean), and optional "

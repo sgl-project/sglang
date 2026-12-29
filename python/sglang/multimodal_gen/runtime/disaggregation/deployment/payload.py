@@ -6,8 +6,10 @@ import copy
 import io
 import json
 import pickle
+from functools import lru_cache
 
 import torch
+from diffusers.configuration_utils import FrozenDict
 from torch.utils._pytree import (
     tree_flatten,
     tree_unflatten,
@@ -15,10 +17,51 @@ from torch.utils._pytree import (
     treespec_loads,
 )
 
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.transport.codec import (
     dtype_to_str,
     str_to_dtype,
 )
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    RequestUnpickler,
+    request_pickle_globals,
+)
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
+    MemorySnapshot,
+    RequestMetrics,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
+
+_REPLY_GLOBALS = {
+    (cls.__module__, cls.__qualname__): cls
+    for cls in (OutputBatch, RequestMetrics, MemorySnapshot)
+}
+
+
+def load_reply(data: bytes):
+    """Replies carry results and metrics, never sampling classes or schedulers."""
+    return RequestUnpickler(data, _REPLY_GLOBALS).load()
+
+
+@lru_cache
+def _context_globals(sampling_params_cls):
+    # These runtime objects are only part of automatic context transfer.
+    from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
+        FlowMatchEulerDiscreteScheduler,
+    )
+    from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import (
+        FlowUniPCMultistepScheduler,
+    )
+
+    allowed = request_pickle_globals(sampling_params_cls)
+    for cls in (
+        OutputBatch,
+        FrozenDict,
+        FlowMatchEulerDiscreteScheduler,
+        FlowUniPCMultistepScheduler,
+    ):
+        allowed[cls.__module__, cls.__qualname__] = cls
+    return allowed
 
 
 def read_field(req, path):
@@ -105,19 +148,22 @@ class _ContextPickler(pickle.Pickler):
         return None
 
 
-class _ContextUnpickler(pickle.Unpickler):
-    """restore original CPU semantics and remap CUDA state to the receiving worker"""
+class _ContextUnpickler(RequestUnpickler):
+    """restore original CPU semantics and remap accelerator state to the receiving worker"""
 
-    def __init__(self, stream, tensors, device):
-        super().__init__(stream)
+    def __init__(self, data, tensors, device, sampling_params_cls):
+        super().__init__(data, _context_globals(sampling_params_cls))
         self.tensors = tensors
         self.device = device
+        self.device_type = torch.device(device).type
         self.generators = {}
 
     def persistent_load(self, reference):
         kind, *fields = reference
         if kind == "device":
-            return torch.device(self.device if fields[0] == "cuda" else fields[0])
+            return torch.device(
+                self.device if fields[0] == self.device_type else fields[0]
+            )
         key, device_type = fields
         tensor = self.tensors[key]
         if kind == "tensor":
@@ -126,7 +172,7 @@ class _ContextUnpickler(pickle.Unpickler):
             return tensor
         if kind == "generator":
             if key not in self.generators:
-                device = self.device if device_type == "cuda" else device_type
+                device = self.device if device_type == self.device_type else device_type
                 self.generators[key] = torch.Generator(device=device).set_state(
                     tensor.cpu()
                 )
@@ -169,10 +215,18 @@ def capture_request(req):
     }
 
 
-def restore_request(req, context, device):
-    # this RPC is restricted to trusted workers running the same source version
-    stream = io.BytesIO(base64.b64decode(context["structure"]))
-    state = _ContextUnpickler(stream, context["tensors"], device).load()
+def restore_request(req, context, device, sampling_params_cls=SamplingParams):
+    # The nested structure has its own pickle stream and tensor references.
+    data = base64.b64decode(context["structure"], validate=True)
+    state = _ContextUnpickler(
+        data, context["tensors"], device, sampling_params_cls
+    ).load()
+    if not isinstance(state, dict) or state.keys() & {
+        "modules",
+        "trace_ctx",
+        "metrics",
+    }:
+        raise ValueError("Invalid stage request context")
     vars(req).update(state)
 
 

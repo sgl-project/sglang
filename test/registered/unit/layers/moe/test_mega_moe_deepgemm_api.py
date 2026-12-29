@@ -75,51 +75,59 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             side_effect=RuntimeError("allocation failed")
         )
 
-        with self.assertRaisesRegex(RuntimeError, "allocation failed"):
+        with (
+            patch.object(mega_moe, "_device_sm", 100),
+            self.assertRaisesRegex(RuntimeError, "allocation failed"),
+        ):
             self._get_test_buffer(object())
 
         self.assertEqual(deep_gemm.get_num_sms(), 132)
         self.assertEqual(deep_gemm.set_num_sms.call_args_list, [call(130), call(132)])
         self.assertEqual(mega_moe._MEGA_MOE_SYMM_BUFFER, {})
 
-    def test_minimax_m3_reserves_shared_sms_on_idle_ranks_in_decode_graphs(self):
-        """Every EP rank must pass the same SM budget to the collective MegaMoE
-        kernel, an idle rank included; breakable prefill graphs reserve none."""
-        from sglang.srt.models import minimax_m3
-
-        moe = SimpleNamespace(
-            alt_stream=object(),
-            shared_experts=object(),
-            experts=SimpleNamespace(_minimax_activation="silu"),
-            config=SimpleNamespace(
-                hidden_size=4,
-                intermediate_size=8,
-                num_experts_per_tok=2,
-                swiglu_limit=None,
-            ),
-            trtllm_decode_with_mega_moe=False,
-            _add_shared=lambda output, shared, fork_shared: output,
-        )
-        for capture, breakable, reserved in (
-            (True, False, minimax_m3._SHARED_OVERLAP_RESERVED_SMS),
-            (True, True, 0),
-            (False, False, 0),
-        ):
-            run_experts = MagicMock(return_value=torch.empty((0, 4)))
-            with (
-                patch.object(mega_moe, "is_mega_moe_experts_ready", return_value=True),
-                patch.object(mega_moe, "run_mega_routed_experts", run_experts),
-                patch.object(minimax_m3, "get_is_capture_mode", return_value=capture),
-                patch.object(
-                    minimax_m3, "is_in_breakable_cuda_graph", return_value=breakable
-                ),
-            ):
-                minimax_m3.MiniMaxM3MoE.forward_mega_moe(
-                    moe, torch.empty((0, 4)), SimpleNamespace()
-                )
-            self.assertEqual(
-                run_experts.call_args.kwargs["min_reserved_num_sms"], reserved
+    def test_hopper_mxfp4_uses_matching_buffer_and_relocatable_scales(self):
+        with get_context().override_server_args(model_path="dummy"):
+            experts = self._build_fused_moe()
+        experts.w13_weight.data = torch.empty(2, 256, 256, dtype=torch.uint8)
+        for name in ("w13_weight_scale_inv", "w2_weight", "w2_weight_scale_inv"):
+            setattr(
+                experts, name, torch.nn.Parameter(torch.empty(0), requires_grad=False)
             )
+
+        # Each packed expert carries a per-block scale and a secondary scale.
+        def weights():
+            return (
+                torch.zeros(2, 1, 1, 8, dtype=torch.uint8),
+                torch.zeros(2, 1, 1, dtype=torch.uint8),
+                torch.ones(2),
+            )
+
+        dg = self.deep_gemm
+        dg.get_symm_buffer_for_sm90_mega_moe = MagicMock()
+        with (
+            patch.object(mega_moe, "_device_sm", 90),
+            patch.dict(sys.modules, {"deep_gemm": dg}),
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "sgl-deep-gemm"):
+                mega_moe.build_mega_moe_experts_weights(experts)
+            dg.transform_weights_for_fp8_mxfp4_mega_moe_sm90 = MagicMock(
+                return_value=(weights(), weights())
+            )
+            mega_moe.build_mega_moe_experts_weights(experts)
+            self.assertTrue(mega_moe.is_mega_moe_experts_ready(experts))
+            self._get_test_buffer(object())
+            self.assertTrue(
+                dg.get_symm_buffer_for_sm90_mega_moe.call_args.kwargs["use_fp8_fp4"]
+            )
+
+        # The views used by the kernel must follow in-place EPLB updates.
+        with torch.no_grad():
+            for param in experts.parameters():
+                param[1].fill_(2)
+        for layer in (experts.mega_l1_weights, experts.mega_l2_weights):
+            for tensor in layer:
+                self.assertTrue((tensor[1] == 2).all())
 
     def test_configure_num_sms_honors_min_reserved_num_sms(self):
         deep_gemm = self.deep_gemm
