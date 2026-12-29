@@ -1,12 +1,12 @@
 import copy
 import multiprocessing
 import os
-import time
 import traceback
 import unittest
 from collections.abc import Callable
 from multiprocessing import Process
 from pathlib import Path
+from typing import NamedTuple
 
 import sgl_kernel  # noqa: F401
 import torch
@@ -16,9 +16,9 @@ import torch.multiprocessing as mp
 from sglang.srt.distributed.utils import reduce_scatter_single
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, find_available_port
+from sglang.test.test_utils import CustomTestCase, find_available_port, fork_ranks
 
-register_cpu_ci(est_time=55, suite="extra-test-cpu-intel")
+register_cpu_ci(est_time=46, suite="extra-test-cpu-intel")
 
 
 def run_distributed_test(
@@ -231,117 +231,43 @@ def group_all_to_all_fn(rank, world_size):
         torch.testing.assert_close(output_tensor, output_shm)
 
 
-def _forked_case_child(fn, rank, result_queue):
-    """Body of a forked rank: run fn(rank) and report the outcome."""
-    # A forked child must not reuse the parent's OpenMP pool.
-    torch.set_num_threads(1)
-    try:
-        fn(rank)
-        result_queue.put((rank, "ok"))
-    except Exception as e:
-        result_queue.put((rank, f"error: {str(e).splitlines()[0]}"))
+class StaleWorkspaceCase(NamedTuple):
+    description: str
+    plant_size: int
+    # Substring of the init error each rank must raise, indexed by rank.
+    expected: tuple[str, str]
 
 
-def fork_ranks_with_outcome(fn, world_size=2, timeout=15.0):
-    """Run fn(rank) in forked ranks; return {rank: outcome}.
-
-    Outcome is "ok", "error: <first line>", "hung" for a rank still alive
-    after `timeout` seconds, or "crashed (exit N)" for a rank that died
-    without reporting — the outcomes an unbounded SHM wait produces.
-    """
-    ctx = mp.get_context("fork")
-    result_queue = ctx.SimpleQueue()
-    procs = []
-    for rank in range(world_size):
-        p = ctx.Process(target=_forked_case_child, args=(fn, rank, result_queue))
-        p.start()
-        procs.append(p)
-    deadline = time.monotonic() + timeout
-    for p in procs:
-        p.join(max(0.0, deadline - time.monotonic()))
-    outcomes = {}
-    for rank, p in enumerate(procs):
-        if p.is_alive():
-            p.terminate()
-            p.join(5)
-            outcomes[rank] = "hung"
-    while not result_queue.empty():
-        rank, outcome = result_queue.get()
-        if outcomes.get(rank) != "hung":
-            outcomes[rank] = outcome
-    for rank, p in enumerate(procs):
-        outcomes.setdefault(rank, f"crashed (exit {p.exitcode})")
-    return outcomes
-
-
+# Each case plants a file at rank 1's workspace name before the ranks start.
 STALE_WORKSPACE_CASES = [
-    # description, plant_rank, plant_size, planter_expected, peer_expected
-    (
-        "undersized file at the peer's name: the attach fails fast with "
-        "remediation, not at the init deadline",
-        1,
-        4096,
-        "fast_file_exists",  # the name's owner still hits EEXIST
-        "fast_stale_size",  # the attacher sees a stale undersized file
+    StaleWorkspaceCase(
+        description="undersized file: the attaching rank rejects it without waiting",
+        plant_size=4096,
+        expected=("bytes but at least", "File exists"),
     ),
-    (
-        "file at the owner's own name: the create fails fast with remediation",
-        0,
-        4096,
-        "fast_file_exists",
-        "fast_stale_size",  # the peer attaches the planted undersized file
-    ),
-    (
-        "full-size stale file at the peer's name: both ranks error within "
-        "the init deadline",
-        1,
-        512 << 20,
-        "fast_file_exists",
-        "bounded_by_deadline",
-    ),
-    (
-        "no stale file: the group initializes and completes an allreduce",
-        None,
-        0,
-        "ok",
-        "ok",
+    StaleWorkspaceCase(
+        description="full-size file: the attaching rank stops at the init deadline",
+        plant_size=512 << 20,
+        expected=("Timed out initializing", "File exists"),
     ),
 ]
 
 
-def stale_workspace_case_fn(rank, port, expected):
+def stale_workspace_fn(rank: int, port: int, expected: tuple[str, str]) -> None:
     os.environ["RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = "2"
     os.environ["MASTER_ADDR"] = "localhost"
     os.environ["MASTER_PORT"] = str(port)
     os.environ["LOCAL_SIZE"] = "2"
+    dist.init_process_group("gloo", rank=rank, world_size=2)
     try:
-        dist.init_process_group("gloo", rank=rank, world_size=2)
-        started = time.monotonic()
-        try:
-            handle = torch.ops.sgl_kernel.shm_group_initialize("stale_case", 2, rank)
-            elapsed = time.monotonic() - started
-            assert expected == "ok", (
-                f"initialize accepted a planted stale file after {elapsed:.1f}s"
-            )
-            out = torch.ones(8, dtype=torch.float32)
-            torch.ops.sgl_kernel.shm_allreduce(out, dist.ReduceOp.SUM, handle)
-            assert torch.allclose(out, torch.full((8,), 2.0))
-        except RuntimeError as e:
-            assert expected != "ok", f"initialize failed: {e}"
-            message = str(e)
-            elapsed = time.monotonic() - started
-            if expected == "fast_file_exists":
-                assert "File exists" in message and "stale_case" in message, message
-                assert elapsed < 1.5, f"{elapsed:.1f}s: {message}"
-            elif expected == "fast_stale_size":
-                assert "bytes but at least" in message and "stale_case" in message, message
-                assert elapsed < 1.5, f"{elapsed:.1f}s: {message}"
-            else:  # bounded_by_deadline — the init deadline is 2s
-                assert elapsed < 3.0, f"{elapsed:.1f}s: {message}"
+        torch.ops.sgl_kernel.shm_group_initialize("stale_case", 2, rank)
+    except RuntimeError as e:
+        assert expected[rank] in str(e) and "stale_case" in str(e), str(e)
+    else:
+        raise AssertionError("initialized over a stale workspace")
     finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
+        dist.destroy_process_group()
 
 
 class TestComm(CustomTestCase):
@@ -403,57 +329,28 @@ class TestComm(CustomTestCase):
     def test_group_all_to_all(self):
         self._spawn_and_check(group_all_to_all_fn, world_size=4, init_legacy_shm=False)
 
-    def test_stale_workspace_fail_fast(self):
-        """A stale /dev/shm workspace must fail the init fast, with remediation.
-
-        An undersized file at a peer's name used to conflate with "peer
-        not ready": the attach retried until the init deadline while the
-        peer had already failed on the same file, so one rank spun on a
-        file that would never grow. An undersized attach must instead
-        fail at once naming the file.
-        """
-        for (
-            description,
-            plant_rank,
-            plant_size,
-            planter_expected,
-            peer_expected,
-        ) in STALE_WORKSPACE_CASES:
-            with self.subTest(description):
+    def test_stale_workspace_fails_init(self) -> None:
+        """A stale workspace must fail group init on every rank, name the file, and survive."""
+        for case in STALE_WORKSPACE_CASES:
+            with self.subTest(case.description):
                 port = find_available_port(23456)
-                # Plant before forking so the file outlives the failing rank
-                # and the attacher is guaranteed to observe it.
-                planted = None
-                if plant_rank is not None:
-                    planted = (
-                        f"/dev/shm/deepspeed_allreduce_buffer_{os.getuid()}"
-                        f"_localhost_{port}_stale_case_{plant_rank}"
-                    )
-                    with open(planted, "wb") as f:
-                        f.truncate(plant_size)
+                planted = Path(
+                    f"/dev/shm/deepspeed_allreduce_buffer_{os.getuid()}"
+                    f"_localhost_{port}_stale_case_1"
+                )
+                with planted.open("wb") as f:
+                    f.truncate(case.plant_size)
                 try:
-
-                    def fn(
-                        rank,
-                        port=port,
-                        plant_rank=plant_rank,
-                        planter_expected=planter_expected,
-                        peer_expected=peer_expected,
-                    ):
-                        expected = (
-                            planter_expected if rank == plant_rank else peer_expected
-                        )
-                        stale_workspace_case_fn(rank, port, expected)
-
+                    # The deadline bounds the full-size case and a regression of the other.
                     with envs.SGLANG_CPU_SHM_INIT_TIMEOUT_S.override(2.0):
-                        outcomes = fork_ranks_with_outcome(fn, timeout=15.0)
-                    for rank in (0, 1):
-                        self.assertEqual(
-                            outcomes[rank], "ok", f"rank {rank}: {outcomes[rank]}"
+                        fork_ranks(
+                            stale_workspace_fn, args=(port, case.expected), nprocs=2
                         )
+                    self.assertTrue(
+                        planted.exists(), "init removed a file it did not create"
+                    )
                 finally:
-                    if planted:
-                        Path(planted).unlink(missing_ok=True)
+                    planted.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

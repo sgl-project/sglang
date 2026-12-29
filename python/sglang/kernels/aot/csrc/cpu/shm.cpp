@@ -128,10 +128,8 @@ static allreduce_workspace* map_workspace(const char* name, bool create) {
   return static_cast<allreduce_workspace*>(bytes);
 }
 
-// Publish a fully initialized workspace under its final name. link(2) is
-// atomic and fails with EEXIST, so peers either see a complete file or no
-// file at all — never a partially created one — and a concurrent initializer
-// of the same name still loses loudly.
+// link(2) is atomic and fails with EEXIST, so peers see a complete workspace or none.
+// It needs paths, which assume shm_open keeps its objects in /dev/shm (glibc and musl do).
 static void publish_workspace(const char* tmp_name, const char* final_name) {
   char tmp_path[NAME_BUF_SIZE + 16];
   char final_path[NAME_BUF_SIZE + 16];
@@ -149,8 +147,7 @@ static void publish_workspace(const char* tmp_name, const char* final_name) {
         final_path,
         " failed: ",
         std::strerror(error),
-        error == EEXIST ? ". Remove this file only after confirming no active job uses it."
-                        : "");
+        error == EEXIST ? ". Remove this file only after confirming no active job uses it." : "");
   }
   shm_unlink(tmp_name);
 }
