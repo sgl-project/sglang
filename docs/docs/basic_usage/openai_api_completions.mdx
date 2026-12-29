@@ -423,12 +423,10 @@ idx = np.frombuffer(
 
 Chat completions require `stream: false`. The native `/generate` API takes the same two flags.
 
-The fields are returned only for a request that filters sampling with top-k, top-p or min-p; greedy sampling counts as `top_k: 1`. Without a filter each token is sampled from `softmax(logits / temperature)` and the fields are omitted. An unfiltered `return_sampling_logprobs: true` request requires `logprobs: true` (`return_logprob: true` on `/generate`), and the caller reads `output_token_sampling_logprobs` when present and the output token logprob otherwise.
+The fields are returned only for a request that filters sampling with top-k, top-p or min-p; greedy sampling counts as `top_k: 1`. Without a filter each token is sampled from `softmax(logits / temperature)` and the fields are omitted. An unfiltered `return_sampling_logprobs: true` request requires `logprobs: true` (`return_logprob: true` on `/generate`), and the caller reads `output_token_sampling_logprobs` when present and the output token logprob otherwise. Read one entry per output token: with PD disaggregation, a `max_new_tokens: 0` request has no output token but still returns one logprob entry.
 
-That fallback is not the logprob of the draw when the server reports something other than what it samples from. Cases include:
+An unfiltered `return_sampling_logprobs: true` request is refused when the server sets `SGLANG_RETURN_ORIGINAL_LOGPROB=1` or the request is watermarked, because the output token logprob is then taken before temperature or before the watermark. Two cases are not refused, although the fallback may not be the logprob of the draw:
 
-- `SGLANG_RETURN_ORIGINAL_LOGPROB=1` reports the logprob before temperature.
-- Watermarking reports the logprob before the watermark.
 - `--rl-on-policy-target` reports a BF16 log-softmax, and a batch that holds a filtered request is not drawn from it.
 - With tensor parallelism, synchronizing token ids across ranks (grammar-constrained requests, or `SGLANG_SYNC_TOKEN_IDS_ACROSS_TP`) can replace the token after its logprob was computed.
 

@@ -1,7 +1,9 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
@@ -474,6 +476,43 @@ class TestSamplingMaskValidation(CustomTestCase):
                     self.manager._create_tokenized_object(req, "", req.input_ids)
                 else:
                     with self.assertRaisesRegex(ValueError, "requires return_logprob"):
+                        self.manager._create_tokenized_object(req, "", req.input_ids)
+
+    def test_unfiltered_sampling_logprobs_needs_a_logprob_of_the_draw(self):
+        self.manager.model_config.vocab_size = 32
+        self.manager.model_config.token_id_vocab_size = 32
+        self.manager.sampling_params_class = SamplingParams
+        self.manager.tokenizer = None
+        self.manager.fake_bootstrap_room_counter = 0
+        self.manager.preferred_sampling_params = None
+        for original, watermarked, params, accepted in (
+            (True, False, {}, False),
+            (False, True, {}, False),
+            (True, True, {"top_p": 0.9}, True),
+            (False, False, {}, True),
+        ):
+            with (
+                self.subTest(original=original, watermarked=watermarked, params=params),
+                envs.SGLANG_RETURN_ORIGINAL_LOGPROB.override(original),
+                patch(
+                    "sglang.srt.managers.tokenizer_manager.watermark_request_enabled",
+                    return_value=watermarked,
+                ),
+            ):
+                req = GenerateReqInput(
+                    input_ids=[1, 2, 3],
+                    sampling_params=params,
+                    return_logprob=True,
+                    return_sampling_logprobs=True,
+                )
+                req.normalize_batch_and_arguments()
+                self.manager.rid_to_state = {
+                    req.rid: SimpleNamespace(time_stats=APIServerReqTimeStats())
+                }
+                if accepted:
+                    self.manager._create_tokenized_object(req, "", req.input_ids)
+                else:
+                    with self.assertRaisesRegex(ValueError, "was sampled from"):
                         self.manager._create_tokenized_object(req, "", req.input_ids)
 
     def test_flat_raw_sampling_mask_requires_sampling_mask(self):

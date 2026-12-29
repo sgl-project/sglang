@@ -2814,17 +2814,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Build return object
         if isinstance(obj, GenerateReqInput):
-            if (
-                obj.return_sampling_logprobs
-                and not sampling_params.filters_sampling()
-                and not obj.return_logprob
-            ):
-                raise ValueError(
-                    "return_sampling_logprobs without top-k/top-p/min-p sampling "
-                    "requires return_logprob=true, because unfiltered requests omit "
-                    "output_token_sampling_logprobs and fall back to "
-                    "output_token_logprobs."
-                )
+            if obj.return_sampling_logprobs and not sampling_params.filters_sampling():
+                if not obj.return_logprob:
+                    raise ValueError(
+                        "return_sampling_logprobs without top-k/top-p/min-p sampling "
+                        "requires return_logprob=true, because unfiltered requests omit "
+                        "output_token_sampling_logprobs and fall back to "
+                        "output_token_logprobs."
+                    )
+                if (
+                    envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get()
+                    or watermark_request_enabled(sampling_params)
+                ):
+                    raise ValueError(
+                        "return_sampling_logprobs without top-k/top-p/min-p sampling "
+                        "is not supported with watermarking or "
+                        "SGLANG_RETURN_ORIGINAL_LOGPROB=1, because output_token_logprobs "
+                        "then does not describe the distribution the token was sampled "
+                        "from."
+                    )
             session_params = (
                 SessionParams(**obj.session_params) if obj.session_params else None
             )
