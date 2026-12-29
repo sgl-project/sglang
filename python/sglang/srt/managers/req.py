@@ -847,6 +847,9 @@ class Req(ReqDllmMixin):
         # Its last KV send is with the KV manager, queued when decode's transfer
         # info arrives.
         self.kv_sent_on_transfer_info = False
+        # Its cached-prefix KV send is held by the KV manager while bootstrap is
+        # pending and queued once decode's transfer info arrives.
+        self.cached_prefix_sent_on_transfer_info: bool = False
         # Number of optimistic prefill forward passes started. preserved across retracts.
         self.prefill_attempt_count = 0
 

@@ -47,12 +47,18 @@ from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVSender,
 )
 from sglang.srt.disaggregation.mooncake.peer_info import TransferInfo
+from sglang.srt.disaggregation.mooncake.peer_info import (
+    TransferInfo as MooncakeTransferInfo,
+)
+from sglang.srt.disaggregation.nixl.conn import NixlKVManager, NixlKVSender
+from sglang.srt.disaggregation.nixl.peer_info import TransferInfo as NixlTransferInfo
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     SchedulerDisaggregationPrefillMixin,
 )
 from sglang.srt.disaggregation.utils import (
+    ReqToMetadataIdxAllocator,
     TransferBackend,
     poll_and_all_reduce_prefill_pp_sections,
 )
@@ -60,6 +66,7 @@ from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import NextBatchPlan
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
@@ -73,6 +80,7 @@ from sglang.srt.managers.scheduler_components.request_retirer import (
     RequestRetirer,
 )
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestOutcome,
 )
@@ -88,6 +96,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
+from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.scheduler_test_utils import (
     FakeReq,
     decode_queue,
@@ -2538,6 +2547,970 @@ class TestDecodeReadinessWiring(CustomTestCase):
         scheduler.finish_bootstrap_after_send(req)
         pacer.on_bootstrap_done.assert_called_once_with(req)
         self.assertFalse(req.pending_bootstrap)
+
+
+class _StreamEvent:
+    def __init__(self):
+        self.recorded_on = None
+        self.synchronized = 0
+
+    def record(self, stream=None):
+        self.recorded_on = stream
+
+    def synchronize(self):
+        self.synchronized += 1
+
+
+class _TestBootstrapQueue(PrefillBootstrapQueue):
+    def __init__(self, scheduler, kv_manager, allocator):
+        self.scheduler = scheduler
+        self.kv_manager = kv_manager
+        self.req_to_metadata_buffer_idx_allocator = allocator
+        self.queue = IndexedReqList(ListKind.PD_BOOTSTRAP)
+
+
+class _TestMooncakeKVManager(MooncakeKVManager):
+    def __init__(
+        self,
+        *,
+        wire,
+        assert_unlocked,
+        policy="early",
+        page_size=4,
+        kv_shard_size=1,
+        kv_shard_rank=0,
+        attn_cp_size=1,
+        attn_cp_rank=0,
+        all_cp_ranks=False,
+        is_dummy_cp_rank=False,
+    ):
+        self.server_args = SimpleNamespace(enable_pd_role_switch=False)
+        self.customized_info_enabled = False
+        self.exchange_aux_item_lens = False
+        self.local_ip = "prefill"
+        self.rank_port = 1 + attn_cp_rank + kv_shard_rank
+        self.kv_args = SimpleNamespace(
+            aux_data_ptrs=[],
+            aux_item_lens=[],
+            page_size=page_size,
+            state_types=[StateType.MAMBA],
+            state_sub_pools=[None],
+            state_item_lens=[[16]],
+        )
+        self.kv_item_lens_sum = 32
+        self.reports_transfer_latency = True
+        self._success_times = {}
+        self.request_status = {}
+        self._status_lock = threading.Lock()
+        self._closed_rooms = {}
+        self.failure_lock = threading.Lock()
+        self.failure_records = {}
+        self.waiting_timeout = 5
+        self.bootstrap_timeout = 3
+        self.req_to_decode_prefix_len = {}
+        self.transfer_infos = {}
+        self._deferred_ack_targets = {}
+        self._deferred_ack_poisoned_rooms = set()
+        self.defer_decode_allocation = policy != "early"
+        self.deferred_bootstrap = DeferredBootstrap(8) if policy != "early" else None
+        self.enable_trace = False
+        self.enable_staging = False
+        self.enable_room_queue_sharding = False
+        self.is_mla_backend = False
+        self._kv_replica_factor = 1
+        self.kv_shard_size = kv_shard_size
+        self.kv_shard_rank = kv_shard_rank
+        self.kv_shard_state_peer_only = False
+        self.attn_cp_size = attn_cp_size
+        self.attn_cp_rank = attn_cp_rank
+        self.enable_all_cp_ranks_for_transfer = all_cp_ranks
+        self.is_dummy_cp_rank = is_dummy_cp_rank
+        self._staging_outstanding = defaultdict(int)
+        self._staging_lock = threading.Lock()
+        self._prefill_unique_rank = Mock(return_value=0)
+        self.get_session_id = Mock(return_value="prefill-session")
+
+        def send_locked(endpoint, msg, **kw):
+            assert_unlocked(self._status_lock.locked())
+            wire.append((endpoint, msg))
+
+        self._send_multipart_locked = send_locked
+        attach_mooncake_transport(self, Mock(), sessions=("decode:5", "decode:6"))
+
+
+class _TestNixlKVManager(NixlKVManager):
+    def __init__(self, *, page_size=4):
+        self.server_args = SimpleNamespace(enable_pd_role_switch=False)
+        self.request_status = {}
+        self.transfer_infos = {}
+        self.req_to_decode_prefix_len = {}
+        self._status_lock = threading.Lock()
+        self._closed_rooms = {}
+        self._staging_lock = threading.Lock()
+        self._staging_outstanding = defaultdict(int)
+        self._deferred_ack_targets = {}
+        self._deferred_ack_poisoned_rooms = set()
+        self.deferred_bootstrap = None
+        self.defer_decode_allocation = False
+        self.failure_lock = threading.Lock()
+        self.failure_records = {}
+        self.is_mla_backend = False
+        self.is_dummy_cp_rank = False
+        self.enable_staging = False
+        self.enable_unified_memory = False
+        self.kv_buffer_tensors = None
+        self.kv_shard_size = 1
+        self.kv_shard_rank = 0
+        self.enable_all_cp_ranks_for_transfer = False
+        self.sender_trace_module = None
+        self.bootstrap_timeout = 5
+        self.kv_args = SimpleNamespace(
+            page_size=page_size,
+            state_types=[],
+            state_sub_pools=[],
+            state_item_lens=[],
+        )
+        attach_nixl_transport(
+            self,
+            SimpleNamespace(add_remote_agent=lambda metadata: metadata.decode("ascii")),
+            peers=("peer-0",),
+        )
+
+
+class TestEarlyCachedPrefixOnTransferInfo(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy", page_size=4), role="tokenizer")
+        self.wire = deque()
+
+    def _mooncake_manager(self, **kwargs):
+        return _TestMooncakeKVManager(
+            wire=self.wire,
+            assert_unlocked=lambda locked: self.assertFalse(
+                locked,
+                "send_kv_status_message called while holding _status_lock",
+            ),
+            **kwargs,
+        )
+
+    def _puts(self, mgr):
+        puts = []
+        mgr.disaggregation_mode = DisaggregationMode.PREFILL
+        mgr.transfer_queues = [
+            SimpleNamespace(
+                put=lambda chunk: puts.append((chunk, threading.current_thread()))
+            )
+        ]
+        return puts
+
+    def _receive_on_bootstrap_thread(self, mgr, msg):
+        def recv_multipart():
+            mgr._stopped = True
+            return msg
+
+        mgr.server_socket = SimpleNamespace(recv_multipart=recv_multipart)
+        mgr._stopped = False
+        mgr._worker_threads = []
+        mgr.start_prefill_thread()
+        mgr._worker_threads[0].join(5)
+        self.assertFalse(mgr._worker_threads[0].is_alive())
+
+    def _scheduler_and_req(
+        self,
+        mgr,
+        *,
+        room=1,
+        total_tokens=16,
+        prefix_len=8,
+        host_hit_length=0,
+        protected_len=None,
+        page_size=4,
+        sender_cls=MooncakeKVSender,
+        backend=TransferBackend.MOONCAKE,
+    ):
+        sender = sender_cls(mgr, "prefill:8998", room)
+        req = Req(
+            f"req-{room}",
+            "",
+            list(range(total_tokens)),
+            SamplingParams(max_new_tokens=4),
+            bootstrap_host="10.0.0.1",
+            bootstrap_room=room,
+        )
+        req.disagg_kv_sender = sender
+        req.pending_bootstrap = True
+        req.prefill_attempt_count = 1
+        req.prefix_len = prefix_len
+        req.host_hit_length = host_hit_length
+        req.extend_end = total_tokens
+        req.metadata_buffer_index = 0
+        req.kv.req_pool_idx = 0
+        req.kv.kv_allocated_len = total_tokens
+        req.kv.protect_prefix(prefix_len if protected_len is None else protected_len)
+
+        scheduler = SchedulerDisaggregationPrefillMixin()
+        scheduler._pp_pd_local_result_on = False
+        scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+        scheduler.transfer_backend = backend
+        scheduler.enable_staging = False
+        scheduler.kv_checksum_computer = None
+        scheduler.scheduler_stage_metrics = None
+        scheduler.forward_stream = "forward_stream"
+        scheduler.device_module = SimpleNamespace(
+            Event=_StreamEvent,
+            current_stream=lambda: "schedule_stream",
+        )
+        # Token t maps to physical token 40 + t (pages [10, 11, 12, 13, ...]).
+        row = torch.arange(40, 40 + total_tokens, dtype=torch.int32).view(1, -1)
+        scheduler.req_to_token_pool = SimpleNamespace(
+            req_to_token=row,
+            state_sub_pool="mamba",
+            req_index_to_mamba_index_mapping=torch.tensor([3], dtype=torch.int32),
+            available_size=lambda: 1,
+        )
+        scheduler.token_to_kv_pool_allocator = SimpleNamespace(
+            page_size=page_size,
+            storage=None,
+            translate_kv_indices_for_transfer=lambda x: x,
+            state_ids=lambda sub_pool: SimpleNamespace(ids=lambda slots: slots),
+        )
+        scheduler.tree_cache = SimpleNamespace(
+            supports_prefix_sharing=lambda: True,
+            supports_mamba=lambda: False,
+            finish=Mock(),
+        )
+        scheduler.disagg_metadata_buffers = SimpleNamespace(set_buf=Mock())
+        scheduler.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
+        scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+        scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        scheduler.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
+        scheduler.attn_cp_cpu_group = None
+        scheduler.attn_tp_cpu_group = None
+        scheduler.output_streamer = Mock()
+        scheduler.metrics_reporter = SimpleNamespace(
+            enable_metrics=False,
+            report_prefill_stats=Mock(),
+            kv_transfer_latency_ms=0.0,
+            kv_transfer_speed_gb_s=0.0,
+        )
+        scheduler.maybe_send_health_check_signal = Mock()
+        scheduler.spec_algorithm = SimpleNamespace(is_eagle=lambda: False)
+        scheduler.batch_result_processor = SimpleNamespace(
+            snapshot_auxiliary_output_starts=Mock(return_value=[]),
+            move_logprobs_to_cpu=Mock(),
+            consume_auxiliary_output=Mock(),
+            _maybe_collect_customized_info=Mock(),
+        )
+        scheduler.req_to_metadata_buffer_idx_allocator = ReqToMetadataIdxAllocator(4)
+        scheduler.req_to_metadata_buffer_idx_allocator.free_slots.remove(0)
+        scheduler.request_retirer = release_only_retirer(scheduler.tree_cache)
+        scheduler._release_mm_inputs = Mock()
+        scheduler.chunked_req = None
+        scheduler.disagg_prefill_bootstrap_queue = _TestBootstrapQueue(
+            scheduler, mgr, scheduler.req_to_metadata_buffer_idx_allocator
+        )
+        return scheduler, req, sender
+
+    @staticmethod
+    def _transfer_msg(room=1, decode_prefix_len=0, dst_pages=(100, 101, 102, 103)):
+        dst_bytes = np.asarray(dst_pages, dtype=np.int32).tobytes()
+        return [
+            str(room).encode("ascii"),
+            b"decode",
+            b"2",
+            b"decode:5",
+            dst_bytes,
+            b"0",
+            b"",
+            b"1",
+            str(decode_prefix_len).encode("ascii"),
+        ]
+
+    @staticmethod
+    def _chunk_pages(chunk):
+        pages = chunk.prefill_kv_indices
+        if isinstance(pages, torch.Tensor):
+            return pages.cpu().numpy().tolist()
+        return np.asarray(pages).tolist()
+
+    def test_bootstrap_thread_queues_held_prefix_during_inflight_forward(self):
+        for policy, with_aux_output in (
+            ("early", False),
+            ("prefill_start", False),
+            ("prefill_start", True),
+        ):
+            with (
+                self.subTest(policy=policy, with_aux_output=with_aux_output),
+                get_context().override_server_args(
+                    disaggregation_decode_allocation_policy=policy,
+                    disable_overlap_schedule=False,
+                ),
+                envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+                patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"),
+                patch(
+                    "sglang.srt.disaggregation.utils._all_reduce_polls",
+                    side_effect=lambda polls, group: polls,
+                ),
+            ):
+                mgr = self._mooncake_manager(policy=policy)
+                puts = self._puts(mgr)
+                scheduler, req, sender = self._scheduler_and_req(mgr)
+                move([req], scheduler.prefill_launched_reqs)
+                batch = SimpleNamespace(
+                    reqs=[req],
+                    chunked_req=None,
+                    spec_info=None,
+                    prefill_stats=None,
+                    dp_cooperation_info=None,
+                    is_prefill_only=False,
+                )
+                scheduler.signal_prefill_start_decode_readiness(batch)
+
+                # Pre-forward staging holds [0, 8) (pages [10, 11]) in SendRecord.held.
+                scheduler.maybe_send_cached_prefix(req, allow_send=True)
+                self.assertTrue(req.cached_prefix_sent_on_transfer_info)
+                self.assertEqual(req.early_send_prefix_end, 8)
+                self.assertEqual(puts, [])
+                self.assertEqual(mgr.send_counts(1), (1, 0))
+
+                # Real bootstrap thread receives TRANSFER_INFO while forward is in flight.
+                self._receive_on_bootstrap_thread(
+                    mgr, self._transfer_msg(room=1, decode_prefix_len=0)
+                )
+                self.assertEqual(len(puts), 1)
+                prefix_chunk, enqueue_thread = puts[0]
+                self.assertIsNot(enqueue_thread, threading.current_thread())
+                self.assertFalse(prefix_chunk.is_last_chunk)
+                self.assertIsNone(prefix_chunk.prefill_aux_index)
+                self.assertIsNone(prefix_chunk.state_indices)
+                self.assertEqual(self._chunk_pages(prefix_chunk), [10, 11])
+                self.assertEqual(prefix_chunk.index_slice, slice(0, 2))
+                self.assertEqual(prefix_chunk.num_kv_tokens, 8)
+                self.assertIsNotNone(prefix_chunk.wait_event)
+                self.assertEqual(prefix_chunk.wait_event.recorded_on, "forward_stream")
+                self.assertIsNotNone(prefix_chunk.indices_event)
+                self.assertEqual(
+                    prefix_chunk.indices_event.recorded_on, "schedule_stream"
+                )
+
+                # Forward result processing must not invoke full-request send_kv_on_transfer_info.
+                scheduler.send_kv_on_transfer_info = Mock(
+                    side_effect=AssertionError(
+                        "unexpected full-request send_kv_on_transfer_info"
+                    )
+                )
+                result = GenerationBatchResult(
+                    next_token_ids=torch.tensor([42]),
+                    auxiliary_host_output=object() if with_aux_output else None,
+                )
+                scheduler.process_batch_result_disagg_prefill(batch, result)
+                self.assertEqual(len(puts), 1)
+                self.assertTrue(req.pending_bootstrap)
+
+                # Transfer queue poll finalizes bootstrap and sends only suffix [8, 16).
+                self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+                self.assertFalse(req.pending_bootstrap)
+                self.assertEqual(len(puts), 2)
+                suffix_chunk, suffix_thread = puts[1]
+                self.assertIs(suffix_thread, threading.current_thread())
+                self.assertTrue(suffix_chunk.is_last_chunk)
+                self.assertEqual(suffix_chunk.prefill_aux_index, 0)
+                self.assertEqual(self._chunk_pages(suffix_chunk), [12, 13])
+                self.assertEqual(suffix_chunk.index_slice, slice(2, 4))
+                self.assertEqual(suffix_chunk.num_kv_tokens, 8)
+                self.assertEqual(
+                    [np.asarray(s).tolist() for s in suffix_chunk.state_indices], [[3]]
+                )
+
+                # Conclude transfer and verify transfer metrics include both prefix and suffix.
+                mgr.conclude_transfer(
+                    bootstrap_room=1, status=KVPoll.Success, targets=[DECODE]
+                )
+                with patch(
+                    "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache"
+                ):
+                    done = scheduler.process_disagg_prefill_transfer_queue()
+                self.assertEqual(done, [req])
+                metric = sender.get_transfer_metric()
+                # 4 KV pages * 32 bytes + 1 Mamba row * 16 bytes = 144 bytes.
+                self.assertEqual(metric.transfer_total_bytes, 4 * 32 + 16)
+                self.assertIsNotNone(metric.transfer_latency_s)
+                self.assertGreaterEqual(metric.transfer_latency_s, 0.0)
+
+    def test_decode_prefix_len_slicing_dropping_and_race_with_ready_room(self):
+        # (decode_prefix_len, transfer_info_before_stage, expected_prefix, expected_suffix, total_kv_pages)
+        cases = (
+            (0, False, ([10, 11], slice(0, 2), 8), ([12, 13], slice(2, 4), 8), 4),
+            (4, False, ([11], slice(0, 1), 4), ([12, 13], slice(1, 3), 8), 3),
+            (8, False, None, ([12, 13], slice(0, 2), 8), 2),
+            (12, False, None, ([13], slice(0, 1), 4), 1),
+            (16, False, None, ([], slice(0, 0), 0), 0),
+            # Race where TransferInfo arrived between resolve_waiting_queue_bootstrap and run_batch.
+            (4, True, ([11], slice(0, 1), 4), ([12, 13], slice(1, 3), 8), 3),
+            (8, True, None, ([12, 13], slice(0, 2), 8), 2),
+        )
+        for room, (
+            decode_prefix_len,
+            ti_first,
+            expected_prefix,
+            expected_suffix,
+            expected_kv_pages,
+        ) in enumerate(cases, start=1):
+            with (
+                self.subTest(
+                    decode_prefix_len=decode_prefix_len, transfer_info_first=ti_first
+                ),
+                get_context().override_server_args(
+                    disaggregation_decode_allocation_policy="early",
+                    disable_overlap_schedule=True,
+                ),
+                envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+                patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"),
+                patch(
+                    "sglang.srt.disaggregation.utils._all_reduce_polls",
+                    side_effect=lambda polls, group: polls,
+                ),
+            ):
+                mgr = self._mooncake_manager(policy="early")
+                puts = self._puts(mgr)
+                scheduler, req, sender = self._scheduler_and_req(mgr, room=room)
+                ti = self._transfer_msg(room=room, decode_prefix_len=decode_prefix_len)
+                if ti_first:
+                    self._receive_on_bootstrap_thread(mgr, ti)
+                    scheduler.maybe_send_cached_prefix(req, allow_send=True)
+                else:
+                    scheduler.maybe_send_cached_prefix(req, allow_send=True)
+                    self._receive_on_bootstrap_thread(mgr, ti)
+
+                if expected_prefix is None:
+                    self.assertEqual(puts, [])
+                    self.assertEqual(mgr.send_counts(room), (0, 0))
+                else:
+                    self.assertEqual(len(puts), 1)
+                    p_chunk, _ = puts[0]
+                    self.assertFalse(p_chunk.is_last_chunk)
+                    self.assertEqual(
+                        (
+                            self._chunk_pages(p_chunk),
+                            p_chunk.index_slice,
+                            p_chunk.num_kv_tokens,
+                        ),
+                        expected_prefix,
+                    )
+                    self.assertEqual(mgr.send_counts(room), (1, 0))
+
+                move([req], scheduler.disagg_prefill_transfer_queue)
+                scheduler.process_disagg_prefill_transfer_queue()
+                self.assertFalse(req.pending_bootstrap)
+                self.assertEqual(len(puts), 1 if expected_prefix is None else 2)
+                s_chunk, _ = puts[-1]
+                self.assertTrue(s_chunk.is_last_chunk)
+                self.assertEqual(
+                    (
+                        self._chunk_pages(s_chunk),
+                        s_chunk.index_slice,
+                        s_chunk.num_kv_tokens,
+                    ),
+                    expected_suffix,
+                )
+                self.assertEqual(
+                    sender.get_transfer_metric().transfer_total_bytes,
+                    expected_kv_pages * 32 + 16,
+                )
+
+    def test_invalid_decode_prefix_len_fails_room_and_notifies_outside_status_lock(
+        self,
+    ):
+        for label, setup_fn in (
+            (
+                "unaligned",
+                lambda mgr, room: self._receive_on_bootstrap_thread(
+                    mgr, self._transfer_msg(room=room, decode_prefix_len=6)
+                ),
+            ),
+            (
+                "out_of_range",
+                lambda mgr, room: self._receive_on_bootstrap_thread(
+                    mgr, self._transfer_msg(room=room, decode_prefix_len=20)
+                ),
+            ),
+            (
+                "peer_mismatch",
+                lambda mgr, room: (
+                    mgr._on_transfer(
+                        MooncakeTransferInfo(
+                            room=room,
+                            endpoint="decode",
+                            dst_port=2,
+                            mooncake_session_id="decode:5",
+                            dst_kv_indices=np.array([1, 2], dtype=np.int32),
+                            dst_aux_index=0,
+                            dst_state_indices=[],
+                            required_dst_info_num=2,
+                            is_dummy=False,
+                            decode_prefix_len=0,
+                        )
+                    ),
+                    mgr._on_transfer(
+                        MooncakeTransferInfo(
+                            room=room,
+                            endpoint="decode",
+                            dst_port=3,
+                            mooncake_session_id="decode:6",
+                            dst_kv_indices=np.array([1, 2], dtype=np.int32),
+                            dst_aux_index=0,
+                            dst_state_indices=[],
+                            required_dst_info_num=2,
+                            is_dummy=False,
+                            decode_prefix_len=4,
+                        )
+                    ),
+                ),
+            ),
+        ):
+            with (
+                self.subTest(case=label),
+                get_context().override_server_args(
+                    disaggregation_decode_allocation_policy="early",
+                    disable_overlap_schedule=True,
+                ),
+                get_parallel().override(tp_rank=0),
+                envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+                patch(
+                    "sglang.srt.disaggregation.utils._all_reduce_polls",
+                    side_effect=lambda polls, group: polls,
+                ),
+            ):
+                self.wire.clear()
+                mgr = self._mooncake_manager(policy="early")
+                puts = self._puts(mgr)
+                scheduler, req, _ = self._scheduler_and_req(mgr, room=7)
+                scheduler.maybe_send_cached_prefix(req, allow_send=True)
+                self.assertEqual(mgr.send_counts(7), (1, 0))
+
+                setup_fn(mgr, 7)
+
+                self.assertEqual(puts, [])
+                self.assertEqual(mgr.send_counts(7), (0, 0))
+                self.assertEqual(mgr.request_status.get(7), KVPoll.Failed)
+                self.assertTrue(len(self.wire) >= 1)
+                for _, frames in self.wire:
+                    status = mgr.parse_legacy_kv_status(frames)
+                    self.assertEqual(status.status, int(KVPoll.Failed))
+
+                move([req], scheduler.disagg_prefill_transfer_queue)
+                with patch(
+                    "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache"
+                ):
+                    scheduler.process_disagg_prefill_transfer_queue()
+                self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+                self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [])
+
+    def test_cp_all_ranks_dummy_cp_rank_and_kv_sharding(self):
+        # 1. CP all-rank filtering (attn_cp_size=2): total=16 (4 pages), cached_end=8 (2 pages).
+        for cp_rank, decode_prefix_len, exp_prefix, exp_suffix, exp_kv_pages in (
+            # decode_prefix_len=0 -> total_pages=4: rank 0 owns [0,2), rank 1 owns [2,4).
+            (0, 0, ([10, 11], slice(0, 2)), ([], slice(2, 2)), 2),
+            (1, 0, None, ([12, 13], slice(2, 4)), 2),
+            # decode_prefix_len=4 -> total_pages=3: rank 0 owns [0,2), rank 1 owns [2,3).
+            (0, 4, ([11], slice(0, 1)), ([12], slice(1, 2)), 2),
+            (1, 4, None, ([13], slice(2, 3)), 1),
+        ):
+            with (
+                self.subTest(
+                    mode="cp_all_ranks",
+                    cp_rank=cp_rank,
+                    decode_prefix_len=decode_prefix_len,
+                ),
+                get_context().override_server_args(
+                    disaggregation_decode_allocation_policy="early",
+                    disable_overlap_schedule=True,
+                ),
+                envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+                patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"),
+                patch(
+                    "sglang.srt.disaggregation.utils._all_reduce_polls",
+                    side_effect=lambda polls, group: polls,
+                ),
+            ):
+                mgr = self._mooncake_manager(
+                    attn_cp_size=2, attn_cp_rank=cp_rank, all_cp_ranks=True
+                )
+                puts = self._puts(mgr)
+                scheduler, req, sender = self._scheduler_and_req(mgr, room=11)
+                scheduler.maybe_send_cached_prefix(req, allow_send=True)
+                self._receive_on_bootstrap_thread(
+                    mgr,
+                    self._transfer_msg(room=11, decode_prefix_len=decode_prefix_len),
+                )
+                if exp_prefix is None:
+                    self.assertEqual(puts, [])
+                    self.assertEqual(mgr.send_counts(11), (0, 0))
+                else:
+                    self.assertEqual(len(puts), 1)
+                    self.assertEqual(
+                        (self._chunk_pages(puts[0][0]), puts[0][0].index_slice),
+                        exp_prefix,
+                    )
+                move([req], scheduler.disagg_prefill_transfer_queue)
+                scheduler.process_disagg_prefill_transfer_queue()
+                self.assertEqual(len(puts), 1 if exp_prefix is None else 2)
+                last_chunk = puts[-1][0]
+                self.assertTrue(last_chunk.is_last_chunk)
+                self.assertEqual(
+                    (self._chunk_pages(last_chunk), last_chunk.index_slice),
+                    exp_suffix,
+                )
+                self.assertEqual(
+                    sender.get_transfer_metric().transfer_total_bytes,
+                    exp_kv_pages * 32 + 16,
+                )
+
+        # 2. Dummy CP rank: staged prefix updates Req state without holding chunks,
+        # and suffix send reaches is_last_chunk=True -> KVPoll.Success.
+        with (
+            self.subTest(mode="dummy_cp_rank"),
+            get_context().override_server_args(
+                disaggregation_decode_allocation_policy="early",
+                disable_overlap_schedule=True,
+            ),
+            envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+            patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"),
+            patch(
+                "sglang.srt.disaggregation.utils._all_reduce_polls",
+                side_effect=lambda polls, group: polls,
+            ),
+        ):
+            mgr = self._mooncake_manager(
+                attn_cp_size=2, attn_cp_rank=1, is_dummy_cp_rank=True
+            )
+            puts = self._puts(mgr)
+            scheduler, req, sender = self._scheduler_and_req(mgr, room=12)
+            scheduler.maybe_send_cached_prefix(req, allow_send=True)
+            self.assertTrue(req.cached_prefix_sent_on_transfer_info)
+            self.assertEqual(req.early_send_prefix_end, 8)
+            self.assertEqual(puts, [])
+            self.assertEqual(mgr.send_counts(12), (0, 0))
+            move([req], scheduler.disagg_prefill_transfer_queue)
+            scheduler.process_disagg_prefill_transfer_queue()
+            self.assertFalse(req.pending_bootstrap)
+            self.assertEqual(puts, [])
+            self.assertEqual(mgr.request_status[12], KVPoll.Success)
+
+        # 3. KV cache sharding (kv_shard_size=2): pages [10, 11, 12, 13] -> local id = p // 2 on rank p % 2.
+        # With prefix_len=4 (only page 10), shard rank 0 sends local page 5 at pos 0; shard rank 1 drops empty prefix.
+        for shard_rank, prefix_len, exp_prefix, exp_suffix in (
+            (0, 8, ([5], [0]), ([6], [2])),
+            (1, 8, ([5], [1]), ([6], [3])),
+            (0, 4, ([5], [0]), ([6], [2])),
+            (1, 4, None, ([5, 6], [1, 3])),
+        ):
+            with (
+                self.subTest(
+                    mode="kv_shard", shard_rank=shard_rank, prefix_len=prefix_len
+                ),
+                get_context().override_server_args(
+                    disaggregation_decode_allocation_policy="early",
+                    disable_overlap_schedule=True,
+                ),
+                envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+                patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"),
+                patch(
+                    "sglang.srt.disaggregation.utils._all_reduce_polls",
+                    side_effect=lambda polls, group: polls,
+                ),
+            ):
+                mgr = self._mooncake_manager(kv_shard_size=2, kv_shard_rank=shard_rank)
+                puts = self._puts(mgr)
+                scheduler, req, _ = self._scheduler_and_req(
+                    mgr, room=13, prefix_len=prefix_len
+                )
+                scheduler.maybe_send_cached_prefix(req, allow_send=True)
+                self._receive_on_bootstrap_thread(
+                    mgr, self._transfer_msg(room=13, decode_prefix_len=0)
+                )
+                if exp_prefix is None:
+                    self.assertEqual(puts, [])
+                    self.assertEqual(mgr.send_counts(13), (0, 0))
+                else:
+                    self.assertEqual(len(puts), 1)
+                    self.assertEqual(
+                        (
+                            self._chunk_pages(puts[0][0]),
+                            np.asarray(puts[0][0].index_slice).tolist(),
+                        ),
+                        exp_prefix,
+                    )
+                move([req], scheduler.disagg_prefill_transfer_queue)
+                scheduler.process_disagg_prefill_transfer_queue()
+                last_chunk = puts[-1][0]
+                self.assertTrue(last_chunk.is_last_chunk)
+                self.assertEqual(
+                    (
+                        self._chunk_pages(last_chunk),
+                        np.asarray(last_chunk.index_slice).tolist(),
+                    ),
+                    exp_suffix,
+                )
+
+    def test_nixl_transferring_poll_accepted_only_with_early_cached_prefix(self):
+        with (
+            get_context().override_server_args(
+                disaggregation_decode_allocation_policy="early",
+                disable_overlap_schedule=True,
+            ),
+            envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+            patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"),
+            patch(
+                "sglang.srt.disaggregation.utils._all_reduce_polls",
+                side_effect=lambda polls, group: polls,
+            ),
+        ):
+            mgr = _TestNixlKVManager(page_size=4)
+            puts = self._puts(mgr)
+            scheduler, req, _ = self._scheduler_and_req(
+                mgr,
+                room=21,
+                sender_cls=NixlKVSender,
+                backend=TransferBackend.NIXL,
+            )
+            scheduler.maybe_send_cached_prefix(req, allow_send=True)
+            mgr._on_transfer(
+                NixlTransferInfo(
+                    room=21,
+                    endpoint="127.0.0.1",
+                    dst_port=9000,
+                    agent_name="peer-0",
+                    dst_kv_indices=np.array([100, 101, 102, 103], dtype=np.int32),
+                    dst_aux_index=0,
+                    dst_state_indices=[],
+                    required_dst_info_num=1,
+                    is_dummy=False,
+                    decode_prefix_len=0,
+                )
+            )
+            self.assertEqual(len(puts), 1)
+            # NIXL worker transitions the room to Transferring on the prefix chunk.
+            mgr.update_status(21, KVPoll.Transferring)
+
+            move([req], scheduler.disagg_prefill_transfer_queue)
+            scheduler.process_disagg_prefill_transfer_queue()
+            self.assertFalse(req.pending_bootstrap)
+            self.assertEqual(len(puts), 2)
+            self.assertTrue(puts[1][0].is_last_chunk)
+            self.assertEqual(self._chunk_pages(puts[1][0]), [12, 13])
+
+            # Without cached_prefix_sent_on_transfer_info, Transferring while pending still fails.
+            stale_scheduler, stale_req, _ = self._scheduler_and_req(
+                mgr,
+                room=22,
+                sender_cls=NixlKVSender,
+                backend=TransferBackend.NIXL,
+            )
+            mgr.update_status(22, KVPoll.Transferring)
+            stale_scheduler.handle_bootstrap_failure = Mock()
+            self.assertFalse(
+                stale_scheduler.handle_pending_bootstrap(stale_req, KVPoll.Transferring)
+            )
+            stale_scheduler.handle_bootstrap_failure.assert_called_once_with(stale_req)
+
+    def test_optimistic_yield_withdraws_held_prefix_or_declines_on_peer_race(self):
+        # 1. All ranks still Bootstrapping: yield withdraws held chunk and resets Req state.
+        for site in ("chunked", "parked"):
+            with (
+                self.subTest(case="all_withdrawn", site=site),
+                get_context().override_server_args(
+                    disaggregation_decode_allocation_policy="early",
+                    optimistic_prefill_attempts=3,
+                    disable_overlap_schedule=True,
+                ),
+                envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+                patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"),
+                patch(
+                    "sglang.srt.disaggregation.prefill.release_kv_cache",
+                    side_effect=lambda r, *a, **kw: setattr(r.kv, "req_pool_idx", None),
+                ),
+                patch(
+                    "sglang.srt.disaggregation.utils._all_reduce_polls",
+                    side_effect=lambda polls, group: polls,
+                ),
+            ):
+                mgr = self._mooncake_manager(policy="early")
+                puts = self._puts(mgr)
+                scheduler, req, _ = self._scheduler_and_req(mgr, room=31)
+                scheduler.processed_tokens_counter = 0
+                scheduler.maybe_send_cached_prefix(req, allow_send=True)
+                self.assertEqual(mgr.send_counts(31), (1, 0))
+
+                bootstrapped_waiter = FakeReq(
+                    rid="waiter", pending_bootstrap=False, finished_reason=None
+                )
+                move([bootstrapped_waiter], scheduler.waiting_queue)
+                if site == "chunked":
+                    req.extend_end = 12
+                    scheduler.chunked_req = req
+                    move([req], scheduler.chunked_reqs)
+                    scheduler.process_prefill_chunk(
+                        None, SimpleNamespace(batch_is_full=True)
+                    )
+                else:
+                    scheduler.req_to_token_pool.available_size = lambda: 0
+                    scheduler.prefill_admission_no_token = False
+                    move([req], scheduler.disagg_prefill_transfer_queue)
+                    scheduler.process_disagg_prefill_transfer_queue()
+
+                self.assertFalse(req.cached_prefix_sent_on_transfer_info)
+                self.assertIsNone(req.early_send_prefix_end)
+                self.assertEqual(mgr.send_counts(31), (0, 0))
+                self.assertEqual(puts, [])
+                self.assertIn(req, list(scheduler.waiting_queue))
+
+                # Arrival of TransferInfo after withdrawal queues no stale chunk.
+                self._receive_on_bootstrap_thread(
+                    mgr, self._transfer_msg(room=31, decode_prefix_len=0)
+                )
+                self.assertEqual(puts, [])
+
+        # 2. Peer-already-queued race: peer rank received TransferInfo (vote 0), local rank
+        # is still Bootstrapping (or receives TransferInfo during the all-reduce).
+        for arrival_during_reduce in (False, True):
+            with (
+                self.subTest(
+                    case="peer_queued_declines_yield",
+                    arrival_during_reduce=arrival_during_reduce,
+                ),
+                get_context().override_server_args(
+                    disaggregation_decode_allocation_policy="early",
+                    optimistic_prefill_attempts=3,
+                    disable_overlap_schedule=True,
+                ),
+                envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+                patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"),
+            ):
+                mgr = self._mooncake_manager(policy="early")
+                puts = self._puts(mgr)
+                scheduler, req, _ = self._scheduler_and_req(mgr, room=32)
+                scheduler.attn_tp_cpu_group = "tp"
+                scheduler.attn_cp_cpu_group = "cp"
+                scheduler.maybe_send_cached_prefix(req, allow_send=True)
+
+                def fake_yield_reduce(flags, cp_group, tp_group):
+                    self.assertEqual(cp_group, "cp")
+                    self.assertEqual(tp_group, "tp")
+                    self.assertEqual(flags, [1])
+                    if arrival_during_reduce:
+                        self._receive_on_bootstrap_thread(
+                            mgr, self._transfer_msg(room=32, decode_prefix_len=4)
+                        )
+                    return [0]
+
+                bootstrapped_waiter = FakeReq(
+                    rid="waiter", pending_bootstrap=False, finished_reason=None
+                )
+                move([bootstrapped_waiter], scheduler.waiting_queue)
+                scheduler.req_to_token_pool.available_size = lambda: 0
+                scheduler.prefill_admission_no_token = False
+                move([req], scheduler.disagg_prefill_transfer_queue)
+
+                with (
+                    patch(
+                        "sglang.srt.disaggregation.utils._all_reduce_polls",
+                        side_effect=lambda polls, group: polls,
+                    ),
+                    patch(
+                        "sglang.srt.disaggregation.common.conn.all_reduce_attn_tp_cp",
+                        side_effect=fake_yield_reduce,
+                    ),
+                ):
+                    scheduler.process_disagg_prefill_transfer_queue()
+
+                # Yield was declined: req remains parked with its staged prefix state intact.
+                self.assertIn(req, list(scheduler.disagg_prefill_transfer_queue))
+                self.assertTrue(req.cached_prefix_sent_on_transfer_info)
+                self.assertEqual(req.early_send_prefix_end, 8)
+                if not arrival_during_reduce:
+                    self.assertEqual(puts, [])
+                    self._receive_on_bootstrap_thread(
+                        mgr, self._transfer_msg(room=32, decode_prefix_len=4)
+                    )
+                self.assertEqual(len(puts), 1)
+                self.assertEqual(self._chunk_pages(puts[0][0]), [11])
+
+                with patch(
+                    "sglang.srt.disaggregation.utils._all_reduce_polls",
+                    side_effect=lambda polls, group: polls,
+                ):
+                    scheduler.process_disagg_prefill_transfer_queue()
+                self.assertFalse(req.pending_bootstrap)
+                self.assertEqual(len(puts), 2)
+                self.assertEqual(self._chunk_pages(puts[1][0]), [12, 13])
+
+    def test_abort_clears_held_prefix_and_waits_for_dequeued_chunk_drain(self):
+        with (
+            get_context().override_server_args(
+                disaggregation_decode_allocation_policy="early",
+                disable_overlap_schedule=True,
+            ),
+            envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+        ):
+            # 1. Abort before TransferInfo retires SendRecord.held under _status_lock.
+            mgr = self._mooncake_manager(policy="early")
+            puts = self._puts(mgr)
+            scheduler, req, _ = self._scheduler_and_req(mgr, room=41)
+            scheduler.disagg_prefill_early_sent_rids = set()
+            scheduler.metrics_reporter.enable_metrics = False
+            scheduler.feed_watchdog = Mock()
+            scheduler.maybe_send_cached_prefix(req, allow_send=True)
+            self.assertIn(41, mgr._send_records)
+            req.to_finish = FINISH_ABORT("client abort")
+            with patch(
+                "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache"
+            ):
+                self.assertTrue(scheduler._retire_aborted_prefill_result(req))
+            self.assertNotIn(41, mgr._send_records or {})
+            self.assertFalse(req.cached_prefix_sent_on_transfer_info)
+            self._receive_on_bootstrap_thread(
+                mgr, self._transfer_msg(room=41, decode_prefix_len=0)
+            )
+            self.assertEqual(puts, [])
+
+            # 2. Abort after worker dequeued the early prefix chunk waits for drain
+            # before request_retirer.release unlocks KV.
+            mgr2 = self._mooncake_manager(policy="early")
+            puts2 = self._puts(mgr2)
+            scheduler2, req2, _ = self._scheduler_and_req(mgr2, room=42)
+            scheduler2.disagg_prefill_early_sent_rids = set()
+            scheduler2.metrics_reporter.enable_metrics = False
+            scheduler2.feed_watchdog = Mock()
+            scheduler2.maybe_send_cached_prefix(req2, allow_send=True)
+            self._receive_on_bootstrap_thread(
+                mgr2, self._transfer_msg(room=42, decode_prefix_len=0)
+            )
+            self.assertEqual(len(puts2), 1)
+            # Simulate transfer_worker having dequeued the prefix chunk.
+            mgr2._add_staging_outstanding(42, 1)
+            req2.to_finish = FINISH_ABORT("client abort")
+            events = []
+
+            def worker_finishes():
+                time.sleep(0.03)
+                events.append("worker_drained")
+                mgr2._add_staging_outstanding(42, -1, if_counted=True)
+                mgr2._pop_staging_outstanding(42)
+
+            worker_thread = threading.Thread(target=worker_finishes)
+            worker_thread.start()
+            try:
+                with patch(
+                    "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
+                    side_effect=lambda *args, **kwargs: events.append("kv_released"),
+                ):
+                    self.assertTrue(scheduler2._retire_aborted_prefill_result(req2))
+            finally:
+                worker_thread.join(5)
+            self.assertEqual(events, ["worker_drained", "kv_released"])
 
 
 if __name__ == "__main__":
