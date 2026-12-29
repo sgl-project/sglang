@@ -85,7 +85,11 @@ def _coerce(raw: str, types: tuple[str, ...]) -> Any:
                         number = Decimal(raw.strip())
                     except InvalidOperation:
                         continue
-                    if not number.is_finite() or number != number.to_integral_value():
+                    if (
+                        not number.is_finite()
+                        or number.adjusted() > 1000
+                        or number != number.to_integral_value()
+                    ):
                         continue
                     return int(number)
             if type_name == "number":
