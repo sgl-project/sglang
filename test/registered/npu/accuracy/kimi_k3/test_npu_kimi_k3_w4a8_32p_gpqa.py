@@ -13,7 +13,7 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
     KIMI_K3_DSPARK_MODEL_PATH,
     KIMI_K3_W4A8_MODEL_PATH,
     assert_metrics,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 from sglang.test.ascend.test_ascend_utils import (
     append_ld_library_path,
@@ -32,7 +32,6 @@ register_npu_ci(
 KIMI_K3_W4A8_32P_ENVS = {
     "SGLANG_SET_CPU_AFFINITY": "1",
     "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS": "1",
-    "SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE": "1",
     "TRITON_CACHE_DIR": "/tmp/triton_cache",
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_RAGGED_VERIFY_MODE": "static",
@@ -93,7 +92,8 @@ KIMI_K3_W4A8_32P_OTHER_ARGS = [
     "--attn-dp-size",
     4,
     "--enable-dp-lm-head",
-    "--enable-shared-experts-attn-tp",
+    "--shared-experts-tp-size",
+    16,
     "--enable-dense-mlp-attn-tp",
     "--mem-fraction-static",
     0.72,
@@ -223,7 +223,7 @@ class TestNPUKimiK3_W4A8_32P_GPQA(TestNpuAccuracyMultiNodePdMixTestCaseBase):
         # host pool cannot hold the 230k-token four-prefix set together with the
         # questions in flight, so evictions reach the L3 store, while 32 prompts
         # per group give each prefix several repeats (reuse).
-        metrics = run_bench_serving(
+        metrics = run_bench_server_traffic(
             host=self.host,
             port=self.port,
             model_path=self.model_config.get("model_path"),

@@ -23,8 +23,9 @@ filter, gather plan, scratch translation, P/D send filter), which makes any
 class choice correct; balance is pure policy:
 
 - ``class(position-page P of a chain) = (b + P) % N`` where ``b`` is the
-  chain's rotation base — a new chain draws ``b`` from the least-full class,
-  an extension continues from the phase recorded on ``req.last_node``
+  chain's rotation base — a new chain draws ``b`` from the least-full class
+  or a registered rule (``set_new_chain_rotation_base``), an extension
+  continues from the phase recorded on ``req.last_node``
   (``TreeNode.rotation_base``). Within one cached prefix the owners are
   exactly cyclic, so per-rank page counts differ by <= 1 and the prefix
   gather stays a regular padded allgather.
@@ -44,7 +45,7 @@ aggregate within the bounded skew.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -54,6 +55,22 @@ from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import KVCache
+
+# A new chain's rotation base from its first-page tokens, registered by a storage
+# backend whose ranks keep the pages they own; None draws the least-full class.
+_new_chain_rotation_base: Optional[Callable[[Sequence[int]], int]] = None
+
+
+def set_new_chain_rotation_base(
+    rule: Optional[Callable[[Sequence[int]], int]],
+) -> None:
+    global _new_chain_rotation_base
+    _new_chain_rotation_base = rule
+
+
+def new_chain_rotation_base(token_ids: Sequence[int]) -> Optional[int]:
+    rule = _new_chain_rotation_base
+    return None if rule is None else rule(token_ids)
 
 
 class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
