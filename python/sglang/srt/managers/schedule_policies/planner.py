@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import random
+from collections import defaultdict
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
 
 from sglang.srt.environ import envs
@@ -433,35 +434,32 @@ class SchedulePlanner:
         leader_key: Optional[Callable[[Req], float | tuple[int, float]]] = None,
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
-
-        # In-batch prefix caching: of the requests with almost nothing cached that
-        # share a prefix, only one runs, so the shared prefix is computed once.
-        candidates = []
+        force_miss = envs.SGLANG_RADIX_FORCE_MISS.get()
+        groups: dict[tuple, list[Req]] = defaultdict(list)
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
             self._match_for_ranking(r, prefix_ids)
-            if r.num_matched_prefix_tokens <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
-                threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
-                if is_mm_page_proof_namespace(r.cache_salt):
-                    # Require an entire cache page before counting a media match.
-                    threshold = ceil_align(threshold, self.tree_cache.page_size)
-                candidates.append((r, prefix_ids[:threshold], threshold))
-
-        if leader_key is not None:
-            # The first of a shared-prefix group runs.
-            candidates.sort(key=lambda c: leader_key(c[0]))
-
-        force_miss = envs.SGLANG_RADIX_FORCE_MISS.get()
-        seen_in_batch_prefixes: Set[tuple] = set()
-        for r, key_ids, threshold in candidates:
+            if r.num_matched_prefix_tokens > IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+                continue
+            threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+            if is_mm_page_proof_namespace(r.cache_salt):
+                # Require an entire cache page before counting a media match.
+                threshold = ceil_align(threshold, self.tree_cache.page_size)
             if threshold <= 0:
                 temporary_deprioritized.add(r.rid)
-            elif not force_miss and len(key_ids) >= threshold:
-                in_batch_key = RadixKey.prefix_hash_key_from_req(r, key_ids)
-                if in_batch_key in seen_in_batch_prefixes:
+            elif not force_miss and len(prefix_ids) >= threshold:
+                key = RadixKey.prefix_hash_key_from_req(r, prefix_ids[:threshold])
+                groups[key].append(r)
+
+        # Only requests sharing a cold prefix compete. min keeps the first
+        # request in queue order on ties.
+        for group in groups.values():
+            if len(group) < 2:
+                continue
+            leader = min(group, key=leader_key) if leader_key is not None else group[0]
+            for r in group:
+                if r is not leader:
                     temporary_deprioritized.add(r.rid)
-                else:
-                    seen_in_batch_prefixes.add(in_batch_key)
         return temporary_deprioritized
 
     def _match_for_ranking(self, r: Req, token_ids=None) -> None:
