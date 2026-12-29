@@ -23,6 +23,7 @@ from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.graph_memory_usage import summarize_graph_memory_usage
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
     capture_prefill_graph,
@@ -358,13 +359,13 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
                 graph_setup, "resolve_language_model", return_value=SimpleNamespace()
             ),
         ):
-            capture = capture_prefill_graph(
+            runner = capture_prefill_graph(
                 model_runner=model_runner,
                 eager_runner=eager_runner,
             )
 
-        self.assertIs(capture.runner, eager_runner)
-        self.assertEqual(capture.memory_usage, {"prefill": 0})
+        self.assertIs(runner, eager_runner)
+        self.assertEqual(summarize_graph_memory_usage([runner])["prefill"], 0)
 
     def test_prefill_capture_respects_backend_token_limit_after_alignment(self):
         """Check that the backend limit applies to padded capture buckets."""
