@@ -1,10 +1,11 @@
-"""Muse Spark's small-row kernels on AMD GPUs: an eager prefill of a new row count compiles nothing, and gives the
+"""Muse Spark's small-row kernels on AMD GPUs: an eager prefill of a new row count does not rebuild them, and gives the
 outputs of the launch a captured graph replays, which has the row count compiled in.
 
 One GPU: python3 -m pytest -q test/registered/kernels/ops/gemm/test_muse_spark_eager_rows.py
 """
 
 import sys
+from collections import defaultdict
 
 import pytest
 import torch
@@ -56,50 +57,64 @@ def _unpool(m):
     )
 
 
+# (launch, row counts, how many of _kernels() it runs)
 CASES = [
-    (_joint_finish, (1, 3, 9, 16, 17, 31, 85, 128)),
-    (_router_pooler, (1, 3, 8, 9, 15, 16)),
-    (_unpool, (1, 3, 9, 16, 17, 31, 48, 64)),
+    (_joint_finish, (1, 3, 9, 16, 17, 31, 85, 128), 1),
+    (_router_pooler, (1, 3, 8, 9, 15, 16), 2),
+    (_router_pooler, (17, 25, 32, 48, 64), 1),  # the pooler GEMM is another kernel
+    (_unpool, (1, 3, 9, 16, 17, 31, 48, 64), 2),
 ]
 
 
-def _variants():
+def _kernels():
     from sglang.kernels.ops.gemm import bf16_splitk_gemm, unpool_gemm_norm_residual
     from sglang.kernels.ops.moe import router_pooler_topk
 
-    kernels = (
+    return (
         bf16_splitk_gemm._dense_partial,
         unpool_gemm_norm_residual._unpool_reduce_boundary,
         router_pooler_topk._joint_epilogue,
         router_pooler_topk._route_preproject_epilogue,
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_built_kernels(monkeypatch):
+    for kernel in _kernels():
+        monkeypatch.setattr(kernel, "device_caches", defaultdict(kernel.create_binder))
+
+
+def _num_built():
+    # device_caches[device][0] holds the kernels Triton built for that device
     device = torch.cuda.current_device()
-    return [len(kernel.device_caches[device][0]) for kernel in kernels]
+    return sum(len(kernel.device_caches[device][0]) for kernel in _kernels())
 
 
-@pytest.mark.parametrize("case,rows", CASES)
-def test_a_new_eager_row_count_does_not_compile_a_kernel(case, rows):
+@pytest.mark.parametrize("case,rows,num_kernels", CASES)
+def test_a_new_eager_row_count_does_not_compile_a_kernel(case, rows, num_kernels):
     case(rows[1])()
-    built = _variants()
+    assert _num_built() == num_kernels
     for m in rows:
         case(m)()
-    assert _variants() == built
+    assert _num_built() == num_kernels
 
 
-@pytest.mark.parametrize("case,rows", CASES)
-def test_eager_and_captured_launches_give_the_same_bits(case, rows):
+@pytest.mark.parametrize("case,rows,num_kernels", CASES)
+def test_eager_and_captured_launches_give_the_same_bits(case, rows, num_kernels):
     for m in rows:
         run = case(m)
         eager = run()
-        before = _variants()
+        before = _num_built()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             captured = run()
-        assert _variants() != before  # the row count was compiled in
+        # each kernel was built with the row count compiled in
+        assert _num_built() == before + num_kernels
         graph.replay()
         torch.cuda.synchronize()
-        for name, a, b in zip(("first", "second", "third"), eager, captured):
-            assert torch.equal(a, b), f"{name} output differs at {m} rows"
+        for i, (a, b) in enumerate(zip(eager, captured, strict=True)):
+            same = torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+            assert same, f"output {i} differs at {m} rows"
 
 
 if __name__ == "__main__":
