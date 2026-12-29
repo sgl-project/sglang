@@ -2604,13 +2604,13 @@ class OpenAIServingChat(OpenAIServingBase):
             ):
                 template_kwargs.pop("reasoning_effort", None)
 
-        if self.is_gpt_oss and reasoning_effort == "none":
-            raise ValueError(
-                f"Harmony does not support reasoning effort {reasoning_effort}"
-            )
-
         if reasoning_effort is not None:
             request.reasoning_effort = reasoning_effort
+
+        if self.is_gpt_oss and request.reasoning_effort == "none":
+            raise ValueError(
+                f"Harmony does not support reasoning effort {request.reasoning_effort}"
+            )
 
     def _convert_to_internal_request(
         self,
