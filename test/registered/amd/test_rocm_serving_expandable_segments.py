@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.distributed import bootstrap_rocm
 from sglang.srt.distributed.bootstrap_rocm import enable_serving_expandable_segments
 from sglang.srt.environ import envs
 from sglang.srt.managers import scheduler as scheduler_module
@@ -91,6 +92,39 @@ class TestRocmServingExpandableSegments(CustomTestCase):
         self._run_event_loop_until_dispatch(is_hip_platform=False)
 
         self.assertFalse(_expandable_segments_on())
+
+    def test_preserves_other_user_alloc_conf_options(self):
+        os.environ["PYTORCH_HIP_ALLOC_CONF"] = (
+            "garbage_collection_threshold:0.8,max_split_size_mb:512"
+        )
+
+        enable_serving_expandable_segments()
+
+        settings = torch._C._accelerator_getAllocatorSettings()
+        self.assertIn("expandable_segments:True", settings)
+        self.assertIn("garbage_collection_threshold:0.8", settings)
+        self.assertIn("max_split_size_mb:512", settings)
+
+    def test_falls_back_and_skips_without_accelerator_api(self):
+        fallback = MagicMock()
+        fake_c = MagicMock(spec=[])
+        fake_cuda = MagicMock()
+        fake_cuda.memory._set_allocator_settings = fallback
+        with (
+            patch.object(bootstrap_rocm.torch, "_C", fake_c),
+            patch.object(bootstrap_rocm.torch, "cuda", fake_cuda),
+        ):
+            enable_serving_expandable_segments()
+        fallback.assert_called_once_with("expandable_segments:True")
+
+        fake_cuda_none = MagicMock()
+        fake_cuda_none.memory = MagicMock(spec=[])
+        with (
+            patch.object(bootstrap_rocm.torch, "_C", fake_c),
+            patch.object(bootstrap_rocm.torch, "cuda", fake_cuda_none),
+            self.assertLogs(bootstrap_rocm.logger, level="WARNING"),
+        ):
+            enable_serving_expandable_segments()
 
 
 if __name__ == "__main__":

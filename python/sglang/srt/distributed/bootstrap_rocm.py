@@ -30,6 +30,15 @@ def reserve_runtime_memory(*, device: str, gpu_id: int) -> None:
     )
 
 
+def _get_set_allocator_settings():
+    if hasattr(torch._C, "_accelerator_setAllocatorSettings"):
+        return torch._C._accelerator_setAllocatorSettings
+    cuda_mem = getattr(torch.cuda, "memory", None)
+    if cuda_mem is not None and hasattr(cuda_mem, "_set_allocator_settings"):
+        return cuda_mem._set_allocator_settings
+    return None
+
+
 def enable_serving_expandable_segments() -> None:
     # Memory allocated during engine init keeps ordinary segments; a graph captured after
     # serving starts (PD role switch, recapture_cuda_graph) gets expandable segments for new pool memory.
@@ -40,5 +49,24 @@ def enable_serving_expandable_segments() -> None:
         for name in _TORCH_ALLOC_CONF_ENVS
     ):
         return
-    torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
+    setter = _get_set_allocator_settings()
+    if setter is None:
+        logger.warning(
+            "PyTorch allocator settings API is unavailable; keeping ordinary segments."
+        )
+        return
+    existing = next(
+        (
+            os.environ[name].strip(",")
+            for name in _TORCH_ALLOC_CONF_ENVS
+            if os.environ.get(name, "").strip(",")
+        ),
+        "",
+    )
+    settings = (
+        f"{existing},expandable_segments:True"
+        if existing
+        else "expandable_segments:True"
+    )
+    setter(settings)
     logger.info("Serve-time torch allocations now use expandable segments.")
