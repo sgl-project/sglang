@@ -757,6 +757,23 @@ class TestLpmWithPriority(_ServerArgsTestCase):
 
 
 class TestInBatchPrefixCaching(_ServerArgsTestCase):
+    def test_cached_prefix_only_defers_requests_sharing_more_work(self):
+        """A resident system prompt alone must not push another document behind a miss."""
+        planner = _make_planner("lpm")
+        system = list(range(32))
+        planner.tree_cache.insert(InsertParams(key=RadixKey(array("q", system))))
+        queue = [
+            _make_req("first", "", system + [40] * 32 + [1]),
+            _make_req("same_doc", "", system + [40] * 32 + [2]),
+            _make_req("other_doc", "", system + [50] * 32 + [3]),
+            _make_req("miss", "", [60] * 65),
+        ]
+
+        order = planner.calc_priority(queue)
+        self.assertEqual(
+            [r.rid for r in order], ["first", "other_doc", "miss", "same_doc"]
+        )
+
     def test_host_hits_do_not_deprioritize_cold_requests(self):
         """A host-only hit must not take the cold group's first slot."""
         planner = _make_planner("lpm")
