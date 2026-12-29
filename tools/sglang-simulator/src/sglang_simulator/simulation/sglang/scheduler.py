@@ -840,6 +840,7 @@ class C_SchedulerHook(BaseHook):
                 if not self.running_batch.reqs and not any(
                     mb is not None for mb in getattr(self, "mbs", ())
                 ):
+                    StateManager.set_global_clock(0.0)
                     _notify_offline_l3_clock(self)
                 return result
 
@@ -951,6 +952,11 @@ class C_SchedulerHook(BaseHook):
             process_batch_result_end = time.perf_counter()
 
             if not is_pp_rank_zero():
+                if timing is not None and batch is not None and len(batch.reqs) > 0:
+                    StateManager.set_global_clock(
+                        max(StateManager.get_global_clock(), timing.ready_at)
+                    )
+                    _notify_offline_l3_clock(self)
                 return ret
 
             if batch is not None:
