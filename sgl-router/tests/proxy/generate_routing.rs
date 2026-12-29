@@ -267,6 +267,64 @@ async fn pd_openai_merges_prefill_routed_experts() {
     }
 }
 
+/// With `return_meta_info` the engine copies the raw `meta_info` into each chat
+/// choice and leaves `sglext` without the tensor; `/v1/completions` ignores the flag.
+#[tokio::test]
+async fn pd_chat_merges_prefill_routed_experts_into_the_choice_meta_info() {
+    let p = json!({"choices": [{"meta_info": {"routed_experts": routes(&[4, 0])}}],
+                   "sglext": {"routed_experts": routes(&[4, 0])},
+                   "usage": {"prompt_tokens": 2, "completion_tokens": 1}});
+    let d = json!({"choices": [{"text": "a", "meta_info": {"prompt_tokens": 2, "completion_tokens": 2,
+                                                           "routed_experts": routes(&[99, 0, 9])}}],
+                   "sglext": {"routed_experts": routes(&[99, 0, 9])},
+                   "usage": {"prompt_tokens": 2, "completion_tokens": 2}});
+    let prefill = MockWorker::start_returning_error(StatusCode::OK, p).await;
+    let decode = MockWorker::start_returning_error(StatusCode::OK, d.clone()).await;
+    let app = radix_router(
+        &[
+            (&prefill, WorkerMode::Prefill),
+            (&decode, WorkerMode::Decode),
+        ],
+        HashTree::new(),
+    );
+    let chat = json!({"messages": [{"role": "user", "content": "hi"}]});
+    for (path, input, n, choice_routes, sglext_routes) in [
+        (
+            "/v1/chat/completions",
+            chat.clone(),
+            1,
+            routes(&[4, 0, 9]),
+            routes(&[99, 0, 9]),
+        ),
+        (
+            "/v1/chat/completions",
+            chat,
+            2,
+            routes(&[99, 0, 9]),
+            routes(&[99, 0, 9]),
+        ),
+        (
+            "/v1/completions",
+            json!({"prompt": "hi"}),
+            1,
+            routes(&[99, 0, 9]),
+            routes(&[4, 0, 9]),
+        ),
+    ] {
+        let mut body = json!({"model": MODEL, "return_routed_experts": true, "return_meta_info": true, "n": n});
+        body.as_object_mut()
+            .unwrap()
+            .extend(input.as_object().unwrap().clone());
+        let res = send_to(&app, "POST", path, &body).await;
+        assert_eq!(res.status(), StatusCode::OK, "{path} n={n}");
+        let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
+        let mut want = d.clone();
+        want["choices"][0]["meta_info"]["routed_experts"] = json!(choice_routes);
+        want["sglext"]["routed_experts"] = json!(sglext_routes);
+        assert_eq!(response, want, "{path} n={n}");
+    }
+}
+
 /// The engine may coerce a flag or start value serde cannot read, so the request
 /// is forwarded and decode's response returned as is instead of a 400.
 #[tokio::test]

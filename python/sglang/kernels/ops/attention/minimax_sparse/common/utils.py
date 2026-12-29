@@ -114,6 +114,14 @@ def grid_batch_size(batch_size: int) -> int:
     return batch_size
 
 
+def batch_invariant_prefill() -> bool:
+    """Whether the sparse prefill must not depend on its batch (deterministic inference).
+
+    Its split count and the gfx950 pair kernel both follow the forward's token count.
+    """
+    return _is_deterministic_inference()
+
+
 try:
     make_tensor_descriptor = tl.make_tensor_descriptor
 except Exception:

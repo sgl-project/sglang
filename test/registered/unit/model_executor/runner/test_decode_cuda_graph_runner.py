@@ -39,7 +39,7 @@ from sglang.srt.model_executor.runner_backend import capture_profile as profile_
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _CAPTURE_TRACE = "SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE"
 _BATCH_CAPTURE = "SGLANG_GRAPH_BATCH_CAPTURE"
@@ -398,6 +398,30 @@ class TestSkipPrefilledInputs(CustomTestCase):
         r._prefilled_inputs = (other.input_ids, other.positions)
         r._copy_replay_inputs(self._batch())
         self.assertEqual(self._copied(r), ([10, 11, 12], [100, 101, 102]))
+
+
+class TestInstalledRunnerClass(CustomTestCase):
+    def test_an_installed_runner_class_wins(self):
+        from sglang.srt.model_executor.model_runner import ModelRunner
+
+        class Installed(DecodeCudaGraphRunner):
+            pass
+
+        runner = SimpleNamespace(
+            decode_graph_runner_cls=None,
+            spec_algorithm=SimpleNamespace(is_uno=lambda: False),
+        )
+        with mock.patch(
+            "sglang.srt.beam_search.beam_decode_cuda_graph_runner."
+            "BeamDecodeCudaGraphRunner.enabled",
+            return_value=False,
+        ):
+            self.assertIs(
+                ModelRunner._decode_cuda_graph_runner_cls(runner),
+                DecodeCudaGraphRunner,
+            )
+        runner.decode_graph_runner_cls = Installed
+        self.assertIs(ModelRunner._decode_cuda_graph_runner_cls(runner), Installed)
 
 
 if __name__ == "__main__":

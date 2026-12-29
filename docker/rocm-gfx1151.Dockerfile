@@ -67,13 +67,6 @@ ARG MAX_JOBS=12
 
 WORKDIR /sgl-workspace
 
-# setup.py runs cargo metadata to discover the Rust extensions during the pip
-# install below.
-ENV PATH="/root/.cargo/bin:${PATH}"
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
-    && rustc --version
-ENV CARGO_BUILD_JOBS=8
-
 COPY . /sgl-workspace/sglang
 
 # pyproject.toml pins the CUDA stack (torch, flashinfer[cu13], cuda-python,

@@ -1,8 +1,7 @@
-//! Stage 1 of the server MM pipeline: resolve one media source to raw bytes.
+//! Resolve one media source to raw bytes.
 //!
-//! Mirrors the Python `get_image_bytes` source handling (and its precedence):
-//! raw bytes, `http(s)://` (bounded direct download), local files, `data:` URL, else bare
-//! base64.
+//! Checks the source forms in the order of the Python `get_image_bytes`:
+//! `http(s)://` (bounded direct download), local files, `data:` URL, else bare base64.
 
 use base64::Engine;
 use std::io::Read;
@@ -53,12 +52,34 @@ fn public_address(ip: IpAddr) -> bool {
 /// Default byte limit for one remote or local media file.
 pub const MAX_FETCH_BYTES: u64 = 64 << 20;
 
-/// Per-request media byte bound. Every source consumes this aggregate budget;
-/// [`MediaPolicy::max_file_bytes`] additionally caps each file or stream. There
-/// is deliberately no item-count bound: like the Python frontend, a request
-/// may carry any number of items within the byte budget (per-modality counts
-/// are the server's `--limit-mm-data-per-request`).
-pub const MAX_REQUEST_BYTES: u64 = 1280 << 20;
+/// Per-request media byte bound when `SGLANG_MM_RS_MAX_REQUEST_MB` is unset.
+pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 1280 << 20;
+
+/// The per-request media byte bound: [`DEFAULT_MAX_REQUEST_BYTES`] unless
+/// `SGLANG_MM_RS_MAX_REQUEST_MB` sets it in MiB, read once per process; `0`
+/// removes it, and a value that is not a whole number is an error.
+pub fn max_request_bytes() -> Result<u64, String> {
+    static BYTES: std::sync::OnceLock<Result<u64, String>> = std::sync::OnceLock::new();
+    BYTES
+        .get_or_init(|| max_request_bytes_from(std::env::var(MAX_REQUEST_MB_ENV).ok().as_deref()))
+        .clone()
+}
+
+const MAX_REQUEST_MB_ENV: &str = "SGLANG_MM_RS_MAX_REQUEST_MB";
+
+fn max_request_bytes_from(value: Option<&str>) -> Result<u64, String> {
+    // Empty reads as unset, as for every `EnvInt` on the Python side.
+    let Some(mb) = value.map(str::trim).filter(|mb| !mb.is_empty()) else {
+        return Ok(DEFAULT_MAX_REQUEST_BYTES);
+    };
+    match mb.parse::<u64>() {
+        Ok(0) => Ok(u64::MAX),
+        Ok(mb) => Ok(mb.saturating_mul(1 << 20)),
+        Err(_) => Err(format!(
+            "{MAX_REQUEST_MB_ENV}={mb:?} is not a whole number of MiB (0 removes the total)"
+        )),
+    }
+}
 
 /// A byte allowance shared by every source of one request, charged *as they
 /// stream*, so concurrent fetches stop at their combined size rather than each
@@ -95,13 +116,6 @@ impl ByteBudget {
     fn release(&self, n: u64) {
         self.0.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
     }
-}
-
-/// Resolve one string-typed image source into raw encoded-image bytes.
-/// An `Err` rejects the request, matching the Python per-request
-/// exception → 400.
-pub fn fetch_bytes(src: &str) -> Result<Vec<u8>, String> {
-    fetch_bytes_budgeted(src, &ByteBudget::new(MAX_FETCH_BYTES))
 }
 
 fn fetch_local_with_policy(
@@ -155,8 +169,8 @@ fn fetch_local_with_policy(
     Ok(buf)
 }
 
-/// [`fetch_bytes`] against a caller-owned allowance, for resolving several
-/// sources under one whole-request bound. [`MAX_FETCH_BYTES`] still caps I/O
+/// Resolve one media source against a caller-owned allowance, so several
+/// sources share one whole-request bound. [`MAX_FETCH_BYTES`] still caps I/O
 /// streams; already-resident base64 is bounded by `budget`.
 pub fn fetch_bytes_budgeted(src: &str, budget: &ByteBudget) -> Result<Vec<u8>, String> {
     fetch_with_policy(src, budget, &MediaPolicy::default())
@@ -377,6 +391,10 @@ fn http_get(source: &str, budget: &ByteBudget, policy: &MediaPolicy) -> Result<V
 mod tests {
     use super::*;
 
+    fn fetch_bytes(src: &str) -> Result<Vec<u8>, String> {
+        fetch_bytes_budgeted(src, &ByteBudget::new(MAX_FETCH_BYTES))
+    }
+
     #[test]
     fn data_url_and_bare_base64_decode() {
         let b64 = base64::engine::general_purpose::STANDARD.encode(b"hello");
@@ -406,8 +424,7 @@ mod tests {
         assert!(err.contains("not a regular file"), "{err}");
     }
 
-    /// The convenience API keeps its 64 MiB budget, while a server request may
-    /// supply a larger bounded allowance for already-resident inline media.
+    /// A request budget over the 64 MiB fetch cap admits already-resident inline media.
     #[test]
     fn inline_base64_uses_the_supplied_request_budget() {
         let encoded = "A".repeat((MAX_FETCH_BYTES / 3 * 4 + 8) as usize);
@@ -441,6 +458,14 @@ mod tests {
         assert!(err.contains("request media byte budget"), "{err}");
     }
 
+    #[test]
+    fn request_bound_env_rejects_values_that_are_not_mib() {
+        for value in ["-1", "1_280", "1.5", "lots"] {
+            let error = max_request_bytes_from(Some(value)).unwrap_err();
+            assert!(error.contains("SGLANG_MM_RS_MAX_REQUEST_MB"), "{error}");
+        }
+    }
+
     /// Small local files consume exactly their size.
     #[test]
     fn exact_local_sizes_share_the_budget() {
@@ -459,31 +484,23 @@ mod tests {
         let path = std::env::temp_dir().join(format!("sglang-policy-{}", std::process::id()));
         std::fs::write(&path, [b'x'; 1024]).unwrap();
         let uri = Url::from_file_path(&path).unwrap().to_string();
-        let budget = || ByteBudget::new(MAX_REQUEST_BYTES);
-        let off = MediaPolicy {
-            allow_local: false,
-            ..MediaPolicy::default()
+        let fetch = |allow_local, max_file_bytes| {
+            let policy = MediaPolicy {
+                allow_local,
+                max_file_bytes,
+                ..MediaPolicy::default()
+            };
+            fetch_with_policy(&uri, &ByteBudget::new(MAX_FETCH_BYTES), &policy)
         };
         assert_eq!(
-            fetch_with_policy(&uri, &budget(), &off).unwrap_err(),
+            fetch(false, 1024).unwrap_err(),
             "Local media files are not allowed"
         );
-        let fits = MediaPolicy {
-            max_file_bytes: 1024,
-            ..MediaPolicy::default()
-        };
         assert_eq!(
-            fetch_with_policy(&uri, &budget(), &fits).unwrap(),
-            [b'x'; 1024]
-        );
-        let tight = MediaPolicy {
-            max_file_bytes: 1023,
-            ..MediaPolicy::default()
-        };
-        assert_eq!(
-            fetch_with_policy(&uri, &budget(), &tight).unwrap_err(),
+            fetch(true, 1023).unwrap_err(),
             "Local media exceeds the file size limit"
         );
+        assert_eq!(fetch(true, 1024).unwrap(), [b'x'; 1024]);
         std::fs::remove_file(&path).unwrap();
     }
 

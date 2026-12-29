@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 import errno
 import tempfile
@@ -89,7 +89,7 @@ class TestResolveMediaItemIsClientError(CustomTestCase):
 
 
 class TestEncodeImageBytesIsClientError(CustomTestCase):
-    """_encode_image_bytes() (image_processing.py) -- the PIL image decode path."""
+    """_encode_image_bytes() (image_processing.py) -- plain-Python image decode path."""
 
     def _encode(self, image_bytes: bytes):
         return _encode_image_bytes(
