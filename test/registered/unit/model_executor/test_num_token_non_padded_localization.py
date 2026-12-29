@@ -81,6 +81,8 @@ class TestNumTokenNonPaddedLayoutTable(CustomTestCase):
         # dp0/dp2 get 10 tokens, dp1/dp3 get 20; all padded to 32.
         ("DP4.EP4", 1, False, 32, [10, 20, 10, 20], [[10], [20], [10], [20]]),
         ("TP2.DP2.SP2.EP2", 2, True, 32, [10, 20], [[10, 0], [16, 4]]),
+        # An uneven eager tail: tensor_split gives the first ranks a row more.
+        ("TP4.SP4.uneven", 4, True, 10, [9], [[3, 3, 2, 1]]),
     ]
 
     def test_layouts_match_expected_per_rank(self):
@@ -445,6 +447,41 @@ class TestRowBucketMoeBound(CustomTestCase):
                 self.assertNotEqual(addresses[8], addresses[16])
 
 
+@contextmanager
+def _prefill_tail_context(backend, batch):
+    with (
+        patch.object(replay_tail, "get_attn_backend", return_value=backend),
+        patch.object(
+            replay_tail,
+            "get_tc_piecewise_forward_context",
+            return_value=SimpleNamespace(forward_batch=batch),
+        ),
+        patch.object(
+            replay_tail,
+            "_enter_eager_tail_in_prefill_graph",
+            return_value=(None, batch),
+        ),
+    ):
+        yield
+
+
+def _run_prefill_tail(tail_layers, batch):
+    replay_tail._tail_layers_in_prefill_graph(
+        tail_layers,
+        lambda tensors: tensors,
+        False,
+        4,
+        None,
+        False,
+        (False, False),
+        None,
+        [torch.zeros(4, 1)],
+        torch.arange(4),
+        batch.input_ids,
+        batch.input_ids,
+    )
+
+
 class TestDecoderReplayTailMoeBound(CustomTestCase):
     # GLOBAL is opted in only for the gathered, attention-TP-sharded layout.
     _CASES = (
@@ -533,33 +570,10 @@ class TestDecoderReplayTailMoeBound(CustomTestCase):
                     exit_late_layer_tail=Mock(),
                 )
                 with (
-                    patch.object(replay_tail, "get_attn_backend", return_value=backend),
-                    patch.object(
-                        replay_tail,
-                        "get_tc_piecewise_forward_context",
-                        return_value=SimpleNamespace(forward_batch=batch),
-                    ),
-                    patch.object(
-                        replay_tail,
-                        "_enter_eager_tail_in_prefill_graph",
-                        return_value=(None, batch),
-                    ),
+                    _prefill_tail_context(backend, batch),
                     get_flags().dp.override(capturing_prefill_graph=False),
                 ):
-                    replay_tail._tail_layers_in_prefill_graph(
-                        tail_layers,
-                        lambda tensors: tensors,
-                        False,
-                        4,
-                        None,
-                        False,
-                        (False, False),
-                        None,
-                        [torch.zeros(4, 1)],
-                        torch.arange(4),
-                        batch.input_ids,
-                        batch.input_ids,
-                    )
+                    _run_prefill_tail(tail_layers, batch)
                 outputs = tail_layers._write_bridge.call_args.kwargs["outputs"]
                 self.assertIs(outputs[0], output)
                 self.assertEqual(tail_layers.run.call_count, expected)
@@ -621,17 +635,7 @@ class TestTailBreakCaptureGate(CustomTestCase):
                     exit_late_layer_tail=Mock(),
                 )
                 with (
-                    patch.object(replay_tail, "get_attn_backend", return_value=backend),
-                    patch.object(
-                        replay_tail,
-                        "get_tc_piecewise_forward_context",
-                        return_value=SimpleNamespace(forward_batch=batch),
-                    ),
-                    patch.object(
-                        replay_tail,
-                        "_enter_eager_tail_in_prefill_graph",
-                        return_value=(None, batch),
-                    ),
+                    _prefill_tail_context(backend, batch),
                     patch.object(runner, "_capture", return_value=recorded) as capture,
                     patch(
                         "sglang.srt.model_executor.runner.row_bucket_graph_runner"
@@ -639,20 +643,7 @@ class TestTailBreakCaptureGate(CustomTestCase):
                         nullcontext,
                     ),
                 ):
-                    replay_tail._tail_layers_in_prefill_graph(
-                        tail_layers,
-                        lambda tensors: tensors,
-                        False,
-                        4,
-                        None,
-                        False,
-                        (False, False),
-                        None,
-                        [torch.zeros(4, 1)],
-                        torch.arange(4),
-                        batch.input_ids,
-                        batch.input_ids,
-                    )
+                    _run_prefill_tail(tail_layers, batch)
                 outputs = tail_layers._write_bridge.call_args.kwargs["outputs"]
                 if every_rank:
                     # Largest bucket first, down to this step's.

@@ -70,6 +70,13 @@ class PrefillOnlyAttnBackend(AttentionBackend):
         raise NotImplementedError("a prefill-only forward has no decode step")
 
 
+def eager_graphs():
+    """Scope a model's build or forward to no graph runner, whatever the
+    process configured for serving (srt layers read the config while built)."""
+    no_graphs = CudaGraphConfig(decode=PhaseConfig(), prefill=PhaseConfig())
+    return get_exec().graph.override(cuda_graph_config=no_graphs)
+
+
 @contextmanager
 def prefill_only(
     seq_lens: Sequence[int],
@@ -84,29 +91,34 @@ def prefill_only(
     seq_lens = [int(n) for n in seq_lens]
     num_tokens = sum(seq_lens)
     device = positions.device
-    lens = torch.tensor(seq_lens, dtype=torch.int64)
+    lens = torch.tensor(seq_lens, dtype=torch.int64, device="cpu")
+    # The single-row text encoder captures this forward. A copy from
+    # pageable host memory cannot be captured in a CUDA graph.
+    device_lens = (
+        torch.full_like(lens, num_tokens, device=device)
+        if len(seq_lens) == 1
+        else lens.to(device)
+    )
     forward_batch = ForwardBatch(
         forward_mode=ForwardMode.EXTEND,
         batch_size=len(seq_lens),
         input_ids=torch.zeros(num_tokens, dtype=torch.int64, device=device),
         req_pool_indices=torch.arange(len(seq_lens), device=device),
-        seq_lens=lens.to(device),
+        seq_lens=device_lens,
         out_cache_loc=torch.empty(0, dtype=torch.int64, device=device),
         seq_lens_sum=num_tokens,
         seq_lens_cpu=lens,
         positions=positions,
         extend_num_tokens=num_tokens,
-        extend_seq_lens=lens.to(device),
+        extend_seq_lens=device_lens,
         extend_prefix_lens=torch.zeros_like(lens, device=device),
         extend_seq_lens_cpu=seq_lens,
         extend_prefix_lens_cpu=[0] * len(seq_lens),
         is_prefill_only=True,
     )
     backend = PrefillOnlyAttnBackend(attention or sdpa_causal_attention)
-    # Eager: no graph runner, whatever the process configured for serving.
-    no_graphs = CudaGraphConfig(decode=PhaseConfig(), prefill=PhaseConfig())
     with (
-        get_exec().graph.override(cuda_graph_config=no_graphs),
+        eager_graphs(),
         forward_context(ForwardContext(backend)),
         set_forward_batch(forward_batch),
     ):

@@ -394,6 +394,54 @@ class TestFusedMarlinMoe(CustomTestCase):
                     marlin_output, torch_output, atol=5e-2, rtol=0
                 )
 
+    def test_marlin_runner_soft_clamped_relu2(self):
+        """Non-gated ReLU2 must honor the runner clamp and preserve the unclamped path."""
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+        from sglang.srt.layers.moe.moe_runner.marlin import (
+            MarlinMoeQuantInfo,
+            fused_experts_none_to_marlin,
+        )
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardDispatchOutput,
+        )
+        from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+        x = torch.linspace(-8, 8, 512, device="cuda", dtype=torch.bfloat16).view(2, 256)
+        # A negative unit diagonal gives uint4b8 an exact BF16 scale of 1/8,
+        # avoiding the extra rounding from a positive diagonal's 1/7 scale.
+        projection = -torch.eye(256, device=x.device, dtype=x.dtype)
+        ref, packed, scales, *_ = marlin_quantize(
+            projection, scalar_types.uint4b8, -1, False
+        )
+        info = MarlinMoeQuantInfo(
+            w13_qweight=packed[None],
+            w2_qweight=packed[None],
+            w13_scales=scales[None],
+            w2_scales=scales[None],
+            w13_g_idx_sort_indices=None,
+            w2_g_idx_sort_indices=None,
+            weight_bits=4,
+        )
+        route = StandardTopKOutput(
+            topk_weights=torch.ones(2, 1, device=x.device),
+            topk_ids=torch.zeros(2, 1, dtype=torch.int32, device=x.device),
+            router_logits=x.new_zeros(2, 1),
+        )
+        dispatch = StandardDispatchOutput(x, None, route)
+        for limit in (None, 2.0):
+            with self.subTest(limit=limit):
+                config = MoeRunnerConfig(
+                    activation="relu2", is_gated=False, gemm1_clamp_limit=limit
+                )
+                y = x @ ref
+                if limit is not None:
+                    y = (limit * torch.tanh(y.float() / limit)).to(x.dtype)
+                expected = torch.relu(y).square() @ ref
+                actual = fused_experts_none_to_marlin(dispatch, info, config)
+                torch.testing.assert_close(
+                    actual.hidden_states, expected, atol=1e-3, rtol=0.02
+                )
+
     def test_fused_marlin_moe_gpt_oss_activation(self):
         """With gemm1_alpha and clamp_limit, the first GEMM's [gate | up] halves go
         through gate * sigmoid(alpha * gate) * (up + 1), gate clamped above and up
@@ -465,7 +513,7 @@ class TestFusedMarlinMoe(CustomTestCase):
                     marlin_output, torch_output, atol=5e-2, rtol=0
                 )
 
-    def test_fused_marlin_moe_expert_parallelism(self):
+    def _run_expert_parallelism_test(self, *, remote_routes: bool = False):
         m_list = [1, 16, 128]
         e_list = [8, 16]
 
@@ -495,7 +543,10 @@ class TestFusedMarlinMoe(CustomTestCase):
                     w2_full = torch.randn((e, k, n), device="cuda", dtype=dtype) / 20
 
                     score = torch.randn((m, e), device="cuda", dtype=dtype)
-                    score[:, e_ids] += 10.0
+                    if remote_routes:
+                        score[0, e_ids] = -100.0
+                    else:
+                        score[:, e_ids] += 10.0
 
                     w1 = w1_full[e_ids]
                     w2 = w2_full[e_ids]
@@ -541,6 +592,12 @@ class TestFusedMarlinMoe(CustomTestCase):
                     topk_weights, topk_ids = fused_topk_torch_native(
                         a, score, topk, False
                     )
+                    if remote_routes:
+                        marlin_topk_ids = e_map[topk_ids].to(torch.int32)
+                        self.assertTrue((marlin_topk_ids == -1).any())
+                        self.assertTrue((marlin_topk_ids[0] == -1).all())
+                    else:
+                        marlin_topk_ids = topk_ids
 
                     w_ref1_full = w1_full.clone()
                     w_ref2_full = w2_full.clone()
@@ -565,7 +622,7 @@ class TestFusedMarlinMoe(CustomTestCase):
                         scales2,
                         score,
                         topk_weights,
-                        topk_ids,
+                        marlin_topk_ids,
                         global_num_experts=e,
                         expert_map=e_map,
                         num_bits=4,
@@ -575,6 +632,19 @@ class TestFusedMarlinMoe(CustomTestCase):
                     torch.testing.assert_close(
                         marlin_output, torch_output, atol=5e-2, rtol=0
                     )
+                    if remote_routes:
+                        torch.testing.assert_close(
+                            marlin_output[0],
+                            torch.zeros_like(marlin_output[0]),
+                            atol=0,
+                            rtol=0,
+                        )
+
+    def test_fused_marlin_moe_expert_parallelism(self):
+        self._run_expert_parallelism_test(remote_routes=False)
+
+    def test_fused_marlin_moe_expert_parallelism_remote_routes(self):
+        self._run_expert_parallelism_test(remote_routes=True)
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ from sglang.test.test_utils import (
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST_QWEN,
     CustomTestCase,
     is_in_ci,
-    run_bench_one_batch,
+    run_bench_model_batch,
 )
 
 register_xpu_ci(est_time=600, suite="extra-test-1-gpu-xpu")
@@ -39,7 +39,7 @@ def intel_xpu_benchmark(
             full_args = common_args + ci_args + (extra_args or [])
 
             model = test_func(self)
-            prefill_latency, decode_throughput, decode_latency = run_bench_one_batch(
+            prefill_latency, decode_throughput, decode_latency = run_bench_model_batch(
                 model, full_args
             )
 

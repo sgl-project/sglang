@@ -86,6 +86,8 @@ class ShortConvMetadata(NamedTuple):
 class ShortConvAttnBackend(MambaAttnBackendBase):
     """Owns the short-conv per-request state plumbing (see module docstring)."""
 
+    supports_request_scratch: bool = True
+
     # State IO is index-driven; no host seq-lens plumbing required from the
     # runner. (The extend path reads ``extend_*_cpu`` off the batch, which is
     # always populated for extend regardless of this flag.)
@@ -98,8 +100,9 @@ class ShortConvAttnBackend(MambaAttnBackendBase):
     # models with a host extend loop (ZAYA1 v1) ask for them.
     needs_extend_host_mirrors: bool = True
 
-    def __init__(self, model_runner: ModelRunner):
+    def __init__(self, model_runner: ModelRunner, *, torch_indexing: bool = False):
         super().__init__(model_runner)
+        self._torch_indexing = torch_indexing
         mamba_cache = self.state_pool.mamba_cache
         # conv[0] == conv_state: [n_layers, n_slots, conv_dim, conv_kernel - 1]
         self.conv_states_shape = mamba_cache.conv[0].shape
@@ -184,6 +187,11 @@ class ShortConvAttnBackend(MambaAttnBackendBase):
         super().init_forward_metadata_out_graph(forward_batch, in_capture)
         self._reset_step_state()
         self._refresh_cache_indices()
+        if self._torch_indexing and forward_batch.forward_mode.is_decode_or_idle():
+            # Torch index_select/index_copy cannot skip PAD_SLOT_ID (-1).
+            # Map padding to the reserved sink once per replay, on the private
+            # index buffer only. Verify still needs the original validity mask.
+            self._cache_indices.clamp_min_(0)
 
     def init_forward_metadata_capture_cpu_graph(self, *args, **kwargs):
         # Decode CPU-graph capture path. The base fills forward_metadata but not
