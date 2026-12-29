@@ -48,8 +48,8 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
-    allocate_distinct_stream,
     copy_pp_prefill_result_to_host,
+    create_pp_comm_stream,
     get_logprob_dict_from_result,
     get_logprob_from_pp_outputs,
     pp_output_rows_to_host,
@@ -1193,21 +1193,21 @@ class SchedulerPPMixin:
         self.launch_event = None
         self.pp_proxy_recv_event = None
         self.pp_send_done_event = None
-        # Dedicated PP communication lets eager sends overlap the next forward.
-        if (
-            self.pp_comm_stream is None
-            and envs.SGLANG_PP_COMM_OVERLAP.get()
-            and torch.cuda.is_available()
-            and str(self.device).startswith("cuda")
-        ):
-            self.pp_comm_stream = allocate_distinct_stream(
-                self.device_module,
-                (self.schedule_stream, self.forward_stream, self.copy_stream),
+        # With SGLANG_PP_COMM_OVERLAP, PP tensor sends/recvs run on a dedicated
+        # stream so async sends do not fence the next forward through the
+        # scheduler stream. Otherwise they stay on the current stream.
+        if self.pp_comm_stream is None and envs.SGLANG_PP_COMM_OVERLAP.get():
+            self.pp_comm_stream = create_pp_comm_stream(
+                device=self.device,
+                device_module=self.device_module,
+                avoid_streams=(
+                    self.schedule_stream,
+                    self.forward_stream,
+                    self.copy_stream,
+                ),
             )
-            self.pp_comm_stream_ctx = self.device_module.stream(self.pp_comm_stream)
-            logger.info(
-                "PP tensor communication overlap enabled on a dedicated CUDA stream"
-            )
+            if self.pp_comm_stream is not None:
+                self.pp_comm_stream_ctx = self.device_module.stream(self.pp_comm_stream)
 
         # Multi-GPU stages keep PP traffic ordered against the forward's TP collectives.
         self._pp_single_gpu_cuda = (
