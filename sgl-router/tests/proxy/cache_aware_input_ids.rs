@@ -156,26 +156,25 @@ async fn policy_and_worker_use_python_prompt_ids() {
     // that declines via `NeedsRenderFallback` records `outcome="ineligible"` with
     // 0 `ingress_tokenize_errors_total` alerts (mutating Fallback -> Failed flips
     // it to `tokenize_failed` and increments the error counter).
-    let m3_dir = std::env::temp_dir().join(format!("m3-fallback-{}", std::process::id()));
-    std::fs::create_dir_all(&m3_dir).unwrap();
+    let m3_dir = tempfile::tempdir().unwrap();
     std::fs::copy(
         std::path::Path::new(TINY).join("tokenizer.json"),
-        m3_dir.join("tokenizer.json"),
+        m3_dir.path().join("tokenizer.json"),
     )
     .unwrap();
     std::fs::write(
-        m3_dir.join("config.json"),
+        m3_dir.path().join("config.json"),
         json!({"model_type": "minimax_m3_vl"}).to_string(),
     )
     .unwrap();
     std::fs::write(
-        m3_dir.join("tokenizer_config.json"),
+        m3_dir.path().join("tokenizer_config.json"),
         json!({"chat_template": "{% if thinking_mode %}<mm:think>{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}"}).to_string(),
     )
     .unwrap();
     let mut m3_cfg = config();
     m3_cfg.model.id = "m3".into();
-    m3_cfg.model.tokenizer_path = Some(m3_dir.join("tokenizer.json").display().to_string());
+    m3_cfg.model.tokenizer_path = Some(m3_dir.path().join("tokenizer.json").display().to_string());
     let m3_ctx = context(
         worker.url.clone(),
         m3_cfg,
@@ -184,7 +183,7 @@ async fn policy_and_worker_use_python_prompt_ids() {
             ..Default::default()
         }),
     );
-    let _ = std::fs::remove_dir_all(&m3_dir);
+    drop(m3_dir);
     let mut declined = reference::case(&fixture, "schema_pattern_declines")["request"].clone();
     declined["model"] = "m3".into();
     assert_eq!(send(m3_ctx.clone(), declined).await, StatusCode::OK);

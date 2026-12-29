@@ -349,6 +349,8 @@ fn processor_fixture_parity() {
             // render with images is the processor's to check.
             if case.get("chat_template").is_some()
                 || case.get("reasoning_parser").is_some()
+                || case.get("model_type").is_some()
+                || case.get("tool_call_parser").is_some()
                 || case.get("tokenize").is_some()
                 || case["with_images"] == true
                 || case["request"].get("input_ids").is_some()
@@ -361,7 +363,12 @@ fn processor_fixture_parity() {
                     .as_object()
                     .map(|d| d.clone().into_iter().collect())
                     .unwrap_or_default();
-                registry_with_defaults(model, tokenizer_path.clone(), defaults)
+                let reg = registry_with_defaults(model, tokenizer_path.clone(), defaults);
+                assert!(
+                    reg.has_chat_formatter(model),
+                    "{model}: chat formatter failed to load"
+                );
+                reg
             });
             let name = format!("{model} {}", case["name"]);
             let ids = reg.encode_chat(model, &case["request"]);

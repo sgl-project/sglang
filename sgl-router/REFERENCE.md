@@ -601,11 +601,11 @@ rendering fallback omit generated routing tokens (while still honoring caller
 Some chats additionally forward the rendered tokens to the engine as
 `input_ids`, retaining the original messages, so the engine skips
 re-tokenizing. How many depends on the model's renderer and worker settings.
-DeepSeek-V4's, V4.1's and Kimi-K3's native encoders and GLM-5.3's, MiniMax-M3's,
+DeepSeek-V4's, V4.1's, and Kimi-K3's/K3.1's native encoders and GLM-5.3's, MiniMax-M3's,
 Qwen3.8's and StepFun's templates are fixture-verified against SGLang's request
 normalization, so they forward every chat except multimodal ones, caller-provided
-`input_ids`, assistant `reasoning` alias fields, and `thinking`/`reasoning`
-content parts. Generic HF Jinja templates forward only guarded plain-text chat
+`input_ids`, `web_search_options`, assistant `reasoning` alias fields, and
+`thinking`/`reasoning` content parts. Generic HF Jinja templates forward only guarded plain-text chat
 shapes (string `content`, no tools, no template kwargs or reasoning controls or
 historical `reasoning_content`/`reasoning`, no assistant continuation, no
 consecutive users or non-leading system turns) and check template content
