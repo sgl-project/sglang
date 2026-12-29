@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
+import time
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
@@ -16,6 +17,7 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.attention.mqa_logits_utils import mqa_logits_static_budget_bytes
 from sglang.srt.mem_cache.kv_cache_configurator import (
     KVCacheConfigurator,
+    build_kv_cache_configurator,
     mm_runtime_reservation_gb,
 )
 from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
@@ -33,8 +35,9 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils.device import get_available_gpu_memory, get_device_memory_capacity
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.tp_worker import BaseTpWorker
+    from sglang.srt.mem_cache.kv_cache_configurator import MemoryPoolConfig
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 
 logger = logging.getLogger(__name__)
 
@@ -378,3 +381,41 @@ def compute_post_capture_kv_resize(
         unified_memory_pool_bytes=config.unified_memory_pool_bytes,
         capped_max_running_requests=capped_max_running_requests,
     )
+
+
+def finalize_post_capture_kv(
+    *,
+    tp_worker: BaseTpWorker,
+    spec_worker=None,
+) -> float:
+    model_runner = tp_worker.model_runner
+    if not model_runner.token_to_kv_pool.post_capture_active:
+        return 0.0
+    tic = time.perf_counter()
+    # Charge only draft pools that resize with the target after capture; eager
+    # draft pools and fixed per-request pools are already deducted from free_gb.
+    resized_draft_runners = (
+        tuple(
+            r
+            for r in spec_worker.token_indexed_draft_runners()
+            if r.token_to_kv_pool is not None and r.token_to_kv_pool.post_capture_active
+        )
+        if spec_worker is not None
+        else ()
+    )
+    configurator = build_kv_cache_configurator(
+        model_runner,
+        draft_parallel_layout=(
+            spec_worker.draft_parallel_layout if spec_worker is not None else None
+        ),
+        draft_runners=resized_draft_runners,
+    )
+    resize = compute_post_capture_kv_resize(
+        model_runner,
+        kv_cache_configurator=configurator,
+        draft_runners=(
+            spec_worker.draft_model_runners() if spec_worker is not None else ()
+        ),
+    )
+    model_runner.apply_post_capture_kv_resize(resize)
+    return time.perf_counter() - tic
