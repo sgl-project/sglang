@@ -30,6 +30,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.k
     extract_all_tiles,
     latent_tile_grid_from_pixel_grid,
     stitch_tiles_hanning,
+    tile_hann_window,
 )
 
 LatentUpscaleFn = Callable[[torch.Tensor], torch.Tensor]
@@ -258,18 +259,36 @@ def stitch_tiles(tiles: Sequence[torch.Tensor], plan: TilePlan) -> torch.Tensor:
     """Hann-blend [C, T, H, W] tiles in frame chunks to bound memory."""
     height, width = plan.frame_hw
     scale = plan.tiling_scale
-    channels, frames = tiles[0].shape[:2]
+    first = tiles[0]
+    channels, frames = first.shape[:2]
     out = torch.empty(
         (channels, frames, height * scale, width * scale), dtype=torch.uint8
     )
+    full_tile = (
+        len(tiles) == 1
+        and plan.pixel_grid.tops == plan.pixel_grid.lefts == (0,)
+        and first.device.type == "cpu"
+        and first.dtype == torch.uint8
+        and first.shape[-2:] == out.shape[-2:]
+    )
+    if full_tile:
+        # Preserve the FP32 multiply and divide: rounding before the uint8 cast
+        # can make the blended pixel one less than the original value.
+        weight = tile_hann_window(*first.shape[-2:], first.device)
+        divisor = weight.masked_fill(weight == 0, 1)
+
     for start in range(0, frames, STITCH_FRAME_CHUNK):
         stop = min(start + STITCH_FRAME_CHUNK, frames)
-        blended = stitch_tiles_hanning(
-            [tile[:, start:stop].float() for tile in tiles],
-            plan.pixel_grid,
-            height,
-            width,
-            scale=scale,
-        )
-        out[:, start:stop] = blended.clamp(0, 255).to(torch.uint8)
+        if full_tile:
+            blended = first[:, start:stop].to(weight.dtype).mul_(weight).div_(divisor)
+            out[:, start:stop].copy_(blended.clamp_(0, 255))
+        else:
+            blended = stitch_tiles_hanning(
+                [tile[:, start:stop].float() for tile in tiles],
+                plan.pixel_grid,
+                height,
+                width,
+                scale=scale,
+            )
+            out[:, start:stop] = blended.clamp(0, 255).to(torch.uint8)
     return out

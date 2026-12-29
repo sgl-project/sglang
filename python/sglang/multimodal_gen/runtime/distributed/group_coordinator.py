@@ -3,15 +3,7 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
 import os
-
-# Copyright 2024 xDiT team.
-# Adapted from
-# https://github.com/vllm-project/vllm/blob/main/vllm/distributed/parallel_state.py
-# Copyright 2023 The vLLM team.
-# Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
-import pickle
 import weakref
-from collections import namedtuple
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pkgutil import resolve_name
@@ -24,18 +16,27 @@ from torch.distributed import Backend, ProcessGroup
 from sglang.multimodal_gen.runtime.distributed.device_communicators.base_device_communicator import (
     DeviceCommunicatorBase,
 )
+from sglang.multimodal_gen.runtime.distributed.rank_wire import (
+    TensorMetadata,
+    broadcast_values,
+)
 from sglang.multimodal_gen.runtime.distributed.utils import all_gather_single
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
     init_logger,
     suppress_stdout,
 )
-from sglang.srt.utils import is_shm_available
+from sglang.srt.utils import is_gfx1250_supported, is_shm_available
 from sglang.srt.utils.custom_op import register_custom_op
 
-logger = init_logger(__name__)
+# Copyright 2024 xDiT team.
+# Adapted from
+# https://github.com/vllm-project/vllm/blob/main/vllm/distributed/parallel_state.py
+# Copyright 2023 The vLLM team.
+# Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
+from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 
-TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
+logger = init_logger(__name__)
 
 # Diffusion image tokens make the output of a TP row-parallel projection much
 # larger than the token batches typically seen by the SRT custom all-reduce.
@@ -43,6 +44,13 @@ TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 # the tuned CUDA kernel instead of falling back to NCCL at the default 16 MiB
 # workspace limit.
 _DIFFUSION_CUSTOM_AR_MAX_SIZE = 32 * 1024 * 1024
+
+
+def _requires_custom_all_reduce_v2() -> bool:
+    # The legacy ROCm custom all-reduce returns wrong sums on gfx1250 (MI450),
+    # which corrupts TP text-encoder outputs. v2 is the one tuned and validated
+    # there, so gfx1250 takes it without the ROCm opt-in.
+    return current_platform.is_rocm() and is_gfx1250_supported()
 
 
 _group_name_counter: dict[str, int] = {}
@@ -203,12 +211,16 @@ class GroupCoordinator:
         self.device_group = None
         self.cpu_group = None
 
+        global_world_size = torch.distributed.get_world_size()
         for ranks in group_ranks:
             device_group = new_device_group(ranks, torch_distributed_backend)
-            # a group with `gloo` backend, to allow direct coordination between
-            # processes through the CPU.
-            with suppress_stdout():
-                cpu_group = torch.distributed.new_group(ranks, backend="gloo")
+            # In a one-rank world the device group already uses Gloo and has no
+            # concurrent peer traffic to isolate from CPU collectives.
+            if global_world_size == 1:
+                cpu_group = device_group
+            else:
+                with suppress_stdout():
+                    cpu_group = torch.distributed.new_group(ranks, backend="gloo")
             if self.rank in ranks:
                 self.ranks = ranks
                 self.world_size = len(ranks)
@@ -221,7 +233,6 @@ class GroupCoordinator:
 
         self.device = get_local_torch_device()
         self.shm_handle = None
-        global_world_size = torch.distributed.get_world_size()
         local_size = int(os.environ.get("LOCAL_SIZE", "0"))
         self.is_single_node = local_size > 0 and global_world_size == local_size
         if (
@@ -282,6 +293,25 @@ class GroupCoordinator:
             )
             if custom_allreduce_cls is CustomAllReduceV2:
                 custom_allreduce_kwargs["max_size"] = _DIFFUSION_CUSTOM_AR_MAX_SIZE
+        elif _requires_custom_all_reduce_v2():
+            from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+                CustomAllReduceV2,
+                can_use_custom_all_reduce_v2,
+            )
+
+            if not can_use_custom_all_reduce_v2(
+                group=self.cpu_group, device=self.device
+            ):
+                # Never the legacy class here: the group reduces over RCCL.
+                logger.warning(
+                    "%s: CustomAllReduceV2 is unavailable on this gfx1250 group; "
+                    "reducing over RCCL",
+                    self.unique_name,
+                )
+                return
+            # No max_size: the gfx1250 table sizes its own workspaces and
+            # covers the large diffusion tensors with ring_simple.
+            custom_allreduce_cls = CustomAllReduceV2
         else:
             # Preserve the existing ROCm and MUSA implementation selection.
             from sglang.srt.distributed.device_communicators.custom_all_reduce import (
@@ -291,6 +321,11 @@ class GroupCoordinator:
             custom_allreduce_cls = CustomAllreduce
 
         self.srt_custom_allreduce = custom_allreduce_cls(**custom_allreduce_kwargs)
+        logger.info(
+            "%s: custom all-reduce %s",
+            self.unique_name,
+            type(self.srt_custom_allreduce).__name__,
+        )
 
     @property
     def first_rank(self):
@@ -342,16 +377,19 @@ class GroupCoordinator:
 
     @contextmanager
     def graph_capture(self, graph_capture_context: GraphCaptureContext | None = None):
-        if current_platform.is_cuda_alike():
+        if current_platform.is_cuda_alike() or current_platform.is_npu():
+            device_module = (
+                torch.cuda if current_platform.is_cuda_alike() else torch.npu
+            )
             if graph_capture_context is None:
-                stream = torch.cuda.Stream()
+                stream = device_module.Stream()
                 graph_capture_context = GraphCaptureContext(stream)
             else:
                 stream = graph_capture_context.stream
 
             # ensure all initialization operations complete before attempting to
             # capture the graph on another stream
-            curr_stream = torch.cuda.current_stream()
+            curr_stream = device_module.current_stream()
             if curr_stream != stream:
                 stream.wait_stream(curr_stream)
 
@@ -364,7 +402,7 @@ class GroupCoordinator:
                 nullcontext() if custom_ar is None else custom_ar.capture()
             )
 
-            with torch.cuda.stream(stream), maybe_ca_context:
+            with device_module.stream(stream), maybe_ca_context:
                 yield graph_capture_context
         else:
             # For non-CUDA platforms (MPS, CPU), just yield the context without stream management
@@ -580,15 +618,11 @@ class GroupCoordinator:
             assert src == 0, "Shared memory broadcaster only supports src=0"
             return self.mq_broadcaster.broadcast_object(obj)
         if self.rank_in_group == src:
-            torch.distributed.broadcast_object_list(
-                [obj], src=self.ranks[src], group=self.cpu_group
-            )
+            broadcast_values([obj], src=self.ranks[src], group=self.cpu_group)
             return obj
         else:
             recv = [None]
-            torch.distributed.broadcast_object_list(
-                recv, src=self.ranks[src], group=self.cpu_group
-            )
+            broadcast_values(recv, src=self.ranks[src], group=self.cpu_group)
             return recv[0]
 
     def broadcast_object_list(
@@ -606,9 +640,7 @@ class GroupCoordinator:
         if self.world_size == 1:
             return obj_list
         # Broadcast.
-        torch.distributed.broadcast_object_list(
-            obj_list, src=self.ranks[src], group=self.device_group
-        )
+        broadcast_values(obj_list, src=self.ranks[src], group=self.device_group)
         return obj_list
 
     def send_object(self, obj: Any, dst: int) -> None:
@@ -623,7 +655,9 @@ class GroupCoordinator:
         )
 
         # Serialize object to tensor and get the size as well
-        object_tensor = torch.frombuffer(pickle.dumps(obj), dtype=torch.uint8)
+        object_tensor = torch.frombuffer(
+            bytearray(encode_media(obj)), dtype=torch.uint8
+        )
 
         size_tensor = torch.tensor(
             [object_tensor.numel()], dtype=torch.long, device="cpu"
@@ -670,7 +704,7 @@ class GroupCoordinator:
             "Received object sender rank does not match the size sender rank."
         )
 
-        obj = pickle.loads(object_tensor.numpy().tobytes())
+        obj = MediaDecoder((TensorMetadata,)).decode(object_tensor.numpy())
 
         return obj
 
@@ -849,7 +883,8 @@ class GroupCoordinator:
         secretly created GPU tensors. It is easy to mess up the current
         device. Use the CPU group instead.
         """
-        torch.distributed.barrier(group=self.cpu_group)
+        if self.world_size > 1:
+            torch.distributed.barrier(group=self.cpu_group)
 
     def send(self, tensor: torch.Tensor, dst: Optional[int] = None) -> None:
         """Send a tensor to the destination rank."""
@@ -882,10 +917,9 @@ class GroupCoordinator:
     def destroy(self) -> None:
         if self.device_group is not None:
             torch.distributed.destroy_process_group(self.device_group)
-            self.device_group = None
-        if self.cpu_group is not None:
+        if self.cpu_group is not None and self.cpu_group is not self.device_group:
             torch.distributed.destroy_process_group(self.cpu_group)
-            self.cpu_group = None
+        self.device_group = self.cpu_group = None
         if self.device_communicator is not None:
             self.device_communicator.destroy()
         if self.srt_custom_allreduce is not None:

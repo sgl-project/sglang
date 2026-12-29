@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.srt.sampling.verify_accept import VerifyAccept
+    from sglang.srt.sampling.verify_rows import VerifyRows
 
 
 class WatermarkRows(Protocol):
@@ -75,18 +76,11 @@ class VerifyWatermark(Protocol):
         *,
         sampling_info: SamplingBatchInfo,
         req_pool_indices: Tensor,
-        draft_tokens: Tensor,
-        positions: Tensor,
-        draft_token_num: int,
-        custom_mask: Optional[Tensor],
+        verify_rows: VerifyRows,
         keep_logits: bool,
     ) -> Tensor:
         """The logits to verify against: ``logits`` watermarked in place, or a
-        watermarked copy when ``keep_logits``.
-
-        ``custom_mask`` None means a block draft: ``draft_tokens`` and
-        ``positions`` are [batch, draft_token_num].
-        """
+        watermarked copy when ``keep_logits``."""
         ...
 
     def commit(self, accept: VerifyAccept) -> None:
@@ -107,13 +101,19 @@ class WatermarkPrefill(Protocol):
 class WatermarkEngine(Protocol):
     """Per-server device state, owned by the target ModelRunner (``model_runner.watermark``)."""
 
+    def handoff_settings(self, features: ExecFeatures) -> dict[str, object]:
+        """Effective marking settings compared when two PD peers connect."""
+        ...
+
+    def seed_disagg_decode(self, reqs: Sequence[Req], features: ExecFeatures) -> None:
+        """Seed active decode slots from host-committed tokens before their first forward."""
+        ...
+
     def bind_sample(self, forward_batch: ForwardBatch) -> Optional[SampleWatermark]:
         """The batch's sampling watermark, or None when it has no watermark rows."""
         ...
 
-    def bind_verify(
-        self, rows: Optional[WatermarkRows], *, full_mask: bool
-    ) -> Optional[VerifyWatermark]:
+    def bind_verify(self, rows: Optional[WatermarkRows]) -> Optional[VerifyWatermark]:
         """The verify's watermark, or None when the batch has no watermark rows."""
         ...
 
