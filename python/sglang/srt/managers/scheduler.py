@@ -6610,7 +6610,7 @@ class Scheduler(
             forward_steps.forward_processed(getattr(result, "forward_launch", None))
 
     def _reqs_finishing_inflight(self, batch: ScheduleBatch) -> List[Req]:
-        """Requests whose step in flight commits their last output by length."""
+        """Requests whose in-flight result will finish them without another decode."""
         if not self.enable_skip_finishing_decode:
             return []
         return [
@@ -6618,7 +6618,7 @@ class Scheduler(
             for req in batch.reqs
             if req.inflight_steps > 0
             and req.beam_group is None
-            and req.next_output_finishes_by_length()
+            and (req.to_finish is not None or req.next_output_finishes_by_length())
         ]
 
     def update_running_batch(self, batch: ScheduleBatch) -> Optional[ScheduleBatch]:
@@ -8179,7 +8179,7 @@ class Scheduler(
         for req in self.collect_inflight_reqs():
             if not req.finished() and recv_req.matches(req.rid):
                 # A running request is finished through `request_finish` and
-                # still runs one decode forward pass.
+                # needs a result to commit the abort.
                 # Then we reuse all existing code to clean up the KV cache allocation.
                 logger.debug(f"Abort running request. {req.rid=}")
                 if recv_req.abort_message:
