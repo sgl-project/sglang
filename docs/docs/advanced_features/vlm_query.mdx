@@ -48,7 +48,11 @@ that collisions are impossible.
   supplied scalar hash equals SGLang's internal KV-cache key.
 - `mm_content_hashes` describes source content. Keep
   `--trust-mm-content-hashes` disabled for untrusted clients; enabling it allows
-  preprocessing-cache lookup before verifying the supplied media.
+  preprocessing-cache lookup before verifying the supplied media. In
+  multi-tenant deployments, inject a distinct per-tenant `cache_salt` at a
+  trusted gateway or proxy so preprocess cache entries, paired `/dev/shm`
+  segments, ViT embeddings, in-batch ViT deduplication, and RadixTree KV
+  prefixes remain isolated per tenant.
 - Embedding caching and batch deduplication retain the full identity. In the KV
   cache key, each media span is padded with a repeating cycle of four 62-bit
   sentinels derived from the item's identity, so the radix cache shares earlier

@@ -91,12 +91,18 @@ def make_feature_cache_key(
     dtype: torch.dtype,
     *,
     elem_index: int = -1,
+    cache_salt: Optional[str] = None,
 ) -> bytes:
-    """injective key binding item identity, field, element slot, shape, and dtype"""
+    """injective key binding item identity, field, element slot, shape, dtype, and optional cache_salt"""
     dims = tuple(int(d) for d in shape)
     hdr = struct.pack(">Bii", field_tag, elem_index, len(dims))
     dim_bytes = b"".join(struct.pack(">q", d) for d in dims)
-    return b"".join((identity, hdr, dim_bytes, str(dtype).encode("ascii")))
+    base = b"".join((identity, hdr, dim_bytes, str(dtype).encode("ascii")))
+    cache_salt = cache_salt or None
+    if cache_salt is None:
+        return base
+    salt_bytes = cache_salt.encode("utf-8")
+    return b"".join((base, b"\x00", struct.pack(">Q", len(salt_bytes)), salt_bytes))
 
 
 def _parse_shm_name(name: str) -> tuple[Optional[int], bool]:

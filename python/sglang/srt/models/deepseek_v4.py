@@ -5513,6 +5513,7 @@ class DeepseekV4ForCausalLM(
             input_embedding=self.get_input_embeddings(),
             multimodal_model=self,
             owner_rids=forward_batch.rids,
+            cache_salts=forward_batch.cache_salts,
         )
         forward_batch.mm_input_embeds = input_embeds
         return input_embeds

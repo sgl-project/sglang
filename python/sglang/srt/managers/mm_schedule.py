@@ -49,6 +49,14 @@ def clear_mm_embedding_cache() -> None:
     drop_held_video_tails()
 
 
+def _scoped_mm_cache_key(item_key: bytes, cache_salt: Optional[str]) -> Hashable:
+    """scope an item identity by caller cache_salt; unsalted stays raw bytes"""
+    cache_salt = cache_salt or None
+    if cache_salt is None:
+        return item_key
+    return (cache_salt, item_key)
+
+
 def get_embedding_chunk(
     embedding: torch.Tensor,
     extend_prefix_len: int,
@@ -247,7 +255,7 @@ def _embedding_token_count(embedding: torch.Tensor) -> int:
 
 
 def _discard_mismatched_cached_embedding(
-    cache_key: Optional[int],
+    cache_key: Hashable,
     expected_token_count: int,
     cached_token_count: int,
 ) -> None:
@@ -431,11 +439,15 @@ def _item_rows_key(
     chunk_start: int,
     chunk_end: int,
     prefetched: Optional[PrefetchedEmbeddingFunc],
+    *,
+    cache_salt: Optional[str] = None,
 ) -> Optional[tuple]:
     if item.offsets[0][0] >= chunk_start and item.offsets[-1][1] < chunk_end:
         return None
     # Another request's prefetched page can disappear between chunks.
-    if prefetched is not None and prefetched.holds_for(owner, item.cache_key):
+    if prefetched is not None and prefetched.holds_for(
+        owner, _scoped_mm_cache_key(item.cache_key, cache_salt)
+    ):
         return None
     return _rows_key(owner=owner, kind="item", items=[item], offsets=item.offsets)
 
@@ -447,6 +459,8 @@ def _item_prefill_chunk(
     emb: Optional[torch.Tensor],
     chunk_start: int,
     chunk_len: int,
+    *,
+    cache_salt: Optional[str] = None,
 ) -> torch.Tensor:
     chunk_end = chunk_start + chunk_len
     last_token = item.offsets[-1][1]
@@ -471,7 +485,7 @@ def _item_prefill_chunk(
         end_row=end_row,
         chunk_end=chunk_end,
         last_token=last_token,
-        cache_hash=item.cache_key,
+        cache_hash=_scoped_mm_cache_key(item.cache_key, cache_salt),
     )
     return chunk
 
@@ -486,12 +500,16 @@ def _get_chunked_embedding_full(
     device: torch.device,
     *,
     owner: Optional[str] = None,
+    cache_salt: Optional[str] = None,
 ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
     """
     Fallback: encode all items at once, cache combined result, extract chunk.
     Used for non-bundled items or EVS results.
     """
-    item_hashes = [item.cache_key for item in embedding_items_per_req]
+    item_hashes = [
+        _scoped_mm_cache_key(item.cache_key, cache_salt)
+        for item in embedding_items_per_req
+    ]
     embedding_items_hash = MultiModalStaticCache.combine_hashes(item_hashes)
     rows_key = _rows_key(
         owner=owner, kind="full", items=embedding_items_per_req, offsets=items_offset
@@ -583,6 +601,7 @@ class PerImageRequestInfo:
     extend_prefix_len: int
     extend_seq_len: int
     owner: Optional[str] = None
+    cache_salt: Optional[str] = None
     overlapping: List[
         Tuple[MultimodalDataItem, int, Optional[tuple], Optional[_PrefillRows]]
     ] = field(default_factory=list)
@@ -862,19 +881,19 @@ def _batch_encode_per_image_misses(
     data_embedding_func: DataEmbeddingFunc,
     per_image_requests: List[PerImageRequestInfo],
     device: torch.device,
-) -> Dict[Tuple[bytes, int], torch.Tensor]:
+) -> Dict[Tuple[Hashable, int], torch.Tensor]:
     """
-    Collect cache misses across ALL per-image requests, deduplicate by hash and
-    expected token count, encode in patch-bounded ViT calls, and populate the cache.
+    Collect cache misses across ALL per-image requests, deduplicate by scoped
+    hash and expected token count, encode in patch-bounded ViT calls, and
+    populate the cache.
 
     Returns:
-        hash_to_embedding: mapping from (item.cache_key, token_count) to its full
-            embedding tensor.  Including the token count prevents two
-            colliding hashes with different placeholder spans from being
-            deduplicated within the same batch.
+        hash_to_embedding: mapping from (scoped_key, token_count) to its full
+            embedding tensor.  Including cache_salt isolates distinct tenants
+            in the same prefill batch; unsalted requests use raw item.cache_key.
     """
-    unique_misses: Dict[Tuple[bytes, int], Tuple[MultimodalDataItem, int]] = {}
-    hash_to_embedding: Dict[Tuple[bytes, int], torch.Tensor] = {}
+    unique_misses: Dict[Tuple[Hashable, int], Tuple[MultimodalDataItem, int]] = {}
+    hash_to_embedding: Dict[Tuple[Hashable, int], torch.Tensor] = {}
 
     prefetched = _prefetched_source(data_embedding_func)
     # Phase 1a: find overlapping items per request and collect cache misses
@@ -892,6 +911,7 @@ def _batch_encode_per_image_misses(
                         chunk_start=chunk_start,
                         chunk_end=chunk_end,
                         prefetched=prefetched,
+                        cache_salt=req_info.cache_salt,
                     )
                     kept = _find_prefill_rows(key=key, chunk_start=chunk_start)
                     overlapping.append((item, token_count, key, kept))
@@ -900,15 +920,16 @@ def _batch_encode_per_image_misses(
         for item, expected_token_count, _key, kept in overlapping:
             if kept is not None:
                 continue
-            cache_key = (item.cache_key, expected_token_count)
+            scoped_key = _scoped_mm_cache_key(item.cache_key, req_info.cache_salt)
+            cache_key = (scoped_key, expected_token_count)
             if cache_key in hash_to_embedding:
                 continue
             if prefetched is not None:
-                early = prefetched.prefetched(item.cache_key, expected_token_count)
+                early = prefetched.prefetched(scoped_key, expected_token_count)
                 if early is not None:
                     hash_to_embedding[cache_key] = early
                     continue
-            cached = embedding_cache.get_single(item.cache_key)
+            cached = embedding_cache.get_single(scoped_key)
             if cached is not None:
                 cached_embedding = cached.embedding
                 cached_token_count = _embedding_token_count(cached_embedding)
@@ -916,7 +937,7 @@ def _batch_encode_per_image_misses(
                     hash_to_embedding[cache_key] = cached_embedding
                 else:
                     _discard_mismatched_cached_embedding(
-                        item.cache_key, expected_token_count, cached_token_count
+                        scoped_key, expected_token_count, cached_token_count
                     )
                     unique_misses[cache_key] = (item, expected_token_count)
             elif cache_key not in unique_misses:
@@ -957,6 +978,7 @@ def _get_chunked_embedding_by_item(
     *,
     owner: Optional[str] = None,
     cache_fresh_rows: bool = True,
+    cache_salt: Optional[str] = None,
 ) -> List[torch.Tensor]:
     """
     Return ordered item slices for one request's chunk.
@@ -979,6 +1001,7 @@ def _get_chunked_embedding_by_item(
                 chunk_start=chunk_start,
                 chunk_end=chunk_end,
                 prefetched=prefetched,
+                cache_salt=cache_salt,
             )
             kept = _find_prefill_rows(key=key, chunk_start=chunk_start)
             overlapping.append((idx, item, token_count, key, kept))
@@ -991,15 +1014,16 @@ def _get_chunked_embedding_by_item(
     for idx, item, expected_token_count, _key, kept in overlapping:
         if kept is not None:
             continue
+        scoped_key = _scoped_mm_cache_key(item.cache_key, cache_salt)
         if prefetched is not None:
-            early = prefetched.prefetched(item.cache_key, expected_token_count)
+            early = prefetched.prefetched(scoped_key, expected_token_count)
             if early is not None:
                 cached_embeddings[idx] = early
                 continue
         if not cache_fresh_rows and not embedding_cache.current_size:
             miss_items.append((idx, item, expected_token_count))
             continue
-        cached = embedding_cache.get_single(item.cache_key)
+        cached = embedding_cache.get_single(scoped_key)
         if cached is not None:
             cached_embedding = cached.embedding
             cached_token_count = _embedding_token_count(cached_embedding)
@@ -1007,7 +1031,7 @@ def _get_chunked_embedding_by_item(
                 cached_embeddings[idx] = cached_embedding
             else:
                 _discard_mismatched_cached_embedding(
-                    item.cache_key, expected_token_count, cached_token_count
+                    scoped_key, expected_token_count, cached_token_count
                 )
                 miss_items.append((idx, item, expected_token_count))
         else:
@@ -1021,10 +1045,11 @@ def _get_chunked_embedding_by_item(
         )
 
         for (idx, item, expected_token_count), emb in zip(miss_items, split_embeddings):
+            scoped_key = _scoped_mm_cache_key(item.cache_key, cache_salt)
             if cache_fresh_rows and embedding_cache.set(
-                item.cache_key, EmbeddingResult(embedding=emb)
+                scoped_key, EmbeddingResult(embedding=emb)
             ):
-                cached = embedding_cache.get_single(item.cache_key)
+                cached = embedding_cache.get_single(scoped_key)
                 if _embedding_token_count(cached.embedding) == expected_token_count:
                     emb = cached.embedding
             cached_embeddings[idx] = emb
@@ -1037,6 +1062,7 @@ def _get_chunked_embedding_by_item(
             emb=cached_embeddings.get(idx),
             chunk_start=chunk_start,
             chunk_len=extend_seq_len,
+            cache_salt=cache_salt,
         )
         for idx, item, _, key, kept in overlapping
     ]
@@ -1044,7 +1070,7 @@ def _get_chunked_embedding_by_item(
 
 def _assemble_per_image_chunk(
     req_info: PerImageRequestInfo,
-    hash_to_embedding: Dict[Tuple[bytes, int], torch.Tensor],
+    hash_to_embedding: Dict[Tuple[Hashable, int], torch.Tensor],
 ) -> List[torch.Tensor]:
     """Assemble slices in request order from kept rows and batched embeddings."""
     return [
@@ -1052,9 +1078,15 @@ def _assemble_per_image_chunk(
             item=item,
             key=key,
             kept=kept,
-            emb=hash_to_embedding.get((item.cache_key, token_count)),
+            emb=hash_to_embedding.get(
+                (
+                    _scoped_mm_cache_key(item.cache_key, req_info.cache_salt),
+                    token_count,
+                )
+            ),
             chunk_start=req_info.extend_prefix_len,
             chunk_len=req_info.extend_seq_len,
+            cache_salt=req_info.cache_salt,
         )
         for item, token_count, key, kept in req_info.overlapping
     ]
@@ -1205,6 +1237,7 @@ class _FrameGroupRequest(msgspec.Struct, frozen=True, kw_only=True):
     temporal_patches_per_group: int
     chunk_start: int
     chunk_end: int
+    cache_salt: Optional[str] = None
 
 
 def _plan_frame_groups(
@@ -1298,6 +1331,7 @@ def _plan_frame_groups(
         temporal_patches_per_group=temporal_patches,
         chunk_start=chunk_start,
         chunk_end=chunk_end,
+        cache_salt=req_info.cache_salt,
     )
 
 
@@ -1417,8 +1451,12 @@ def _encode_frame_groups(
     return encoded
 
 
-def _cached_single_patch(item: MultimodalDataItem) -> Optional[torch.Tensor]:
-    cached = embedding_cache.get_single(item.cache_key)
+def _cached_single_patch(
+    item: MultimodalDataItem, *, cache_salt: Optional[str] = None
+) -> Optional[torch.Tensor]:
+    cached = embedding_cache.get_single(
+        _scoped_mm_cache_key(item.cache_key, cache_salt)
+    )
     lo, hi = item.offsets[0]
     if cached is not None and _embedding_token_count(cached.embedding) == hi - lo + 1:
         return cached.embedding.reshape(-1, cached.embedding.shape[-1])
@@ -1440,7 +1478,7 @@ def _video_chunk_by_frame_group(
     if first_span == t or spans[first_span][0] >= chunk_end:
         return []
     if t == 1 and embedding_cache.current_size:
-        rows = _cached_single_patch(item)
+        rows = _cached_single_patch(item, cache_salt=request.cache_salt)
         if rows is not None:
             return [
                 _slice_item_chunk(
@@ -1513,6 +1551,7 @@ def _encode_frame_group_request(
             chunk_len,
             device,
             cache_fresh_rows=False,
+            cache_salt=request.cache_salt,
         )
     )
     slices = []
@@ -1535,7 +1574,7 @@ def _encode_frame_group_request(
             hits = {}
             for k, clip in enumerate(clips):
                 if len(clip.offsets) == 1:
-                    rows = _cached_single_patch(clip)
+                    rows = _cached_single_patch(clip, cache_salt=request.cache_salt)
                     if rows is not None:
                         hits[k] = rows
             if not hits:
@@ -1577,6 +1616,7 @@ def _get_chunked_prefill_embedding(
     items_offset_list: List[List[Tuple[int, int]]],
     input_ids: torch.Tensor,
     owner_rids: Optional[List[str]] = None,
+    cache_salts: Optional[List[Optional[str]]] = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor]:
     """
     Chunked prefill embedding: encode items across all requests and extract
@@ -1613,6 +1653,7 @@ def _get_chunked_prefill_embedding(
         ):
             continue
 
+        req_cache_salt = None if cache_salts is None else cache_salts[i]
         req_info = PerImageRequestInfo(
             req_idx=i,
             items=embedding_items_per_req,
@@ -1620,6 +1661,7 @@ def _get_chunked_prefill_embedding(
             extend_prefix_len=extend_prefix_len,
             extend_seq_len=extend_seq_len,
             owner=None if owner_rids is None else owner_rids[i],
+            cache_salt=req_cache_salt,
         )
 
         # Audio items may span several runs (interleaved with transcript text).
@@ -1638,6 +1680,7 @@ def _get_chunked_prefill_embedding(
                     extend_seq_len,
                     device,
                     owner=req_info.owner,
+                    cache_salt=req_info.cache_salt,
                 )
                 all_chunks.extend((i, chunk) for chunk in chunk_slices)
             else:
@@ -1654,7 +1697,7 @@ def _get_chunked_prefill_embedding(
                 frame_group_requests.append(frame_group_request)
 
     # Phase 1: batch encode all per-image cache misses in ONE ViT call
-    hash_to_embedding: Dict[Tuple[bytes, int], torch.Tensor] = {}
+    hash_to_embedding: Dict[Tuple[Hashable, int], torch.Tensor] = {}
     if per_image_requests:
         hash_to_embedding = _batch_encode_per_image_misses(
             data_embedding_func, per_image_requests, device
@@ -1677,6 +1720,7 @@ def _get_chunked_prefill_embedding(
             input_ids,
             device,
             owner=req_info.owner,
+            cache_salt=req_info.cache_salt,
         )
         if chunk_embedding is not None:
             all_chunks.append((req_info.req_idx, chunk_embedding))
@@ -1774,6 +1818,7 @@ def get_embedding_and_mask(
     extend_length: List[int],
     items_offset_list: List[List[Tuple[int, int]]],
     owner_rids: Optional[List[str]] = None,
+    cache_salts: Optional[List[Optional[str]]] = None,
 ) -> Tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
     """
     Generate multimodal embeddings and create a mask for identifying their positions in the input sequence.
@@ -1787,7 +1832,8 @@ def get_embedding_and_mask(
         prefix_length: Prefix lengths for each request
         extend_length: Sequence lengths for each request
         items_offset_list: List of offset ranges for multimodal items in each request
-        owner_rids: Request IDs in batch order. Required to retain rows across chunks.
+        owner_rids: Request ids aligned with items_size, required to retain rows across chunks
+        cache_salts: Caller cache_salt values aligned with items_size for tenant cache isolation
 
     Returns:
         A tuple containing:
@@ -1816,6 +1862,7 @@ def get_embedding_and_mask(
             items_offset_list,
             input_ids,
             owner_rids=owner_rids,
+            cache_salts=cache_salts,
         )
         if embedding is None:
             return None, None, input_ids

@@ -1153,7 +1153,9 @@ class KimiK3ImageProcessor(
         # 2. resolve per-image artifacts before composing the current prompt
         artifacts = await self.prepare_media_artifacts(
             image_data,
-            content_hashes=request_obj.mm_content_hashes,
+            **self._artifact_request_kwargs(
+                request_obj, content_hashes=request_obj.mm_content_hashes
+            ),
         )
         return self.compose_request(input_text, artifacts)
 

@@ -791,7 +791,7 @@ class MuseSpark1xOmniMultimodalProcessor(
         self.validate_mm_data(image_data=image_data)
         artifacts = await self.prepare_media_artifacts(
             image_data,
-            content_hashes=getattr(request_obj, "mm_content_hashes", None),
+            **self._artifact_request_kwargs(request_obj),
         )
         images = [(artifact.feature, artifact.token_count) for artifact in artifacts]
         input_ids = getattr(request_obj, "input_ids", None)

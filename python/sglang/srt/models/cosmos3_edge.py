@@ -417,6 +417,15 @@ class Cosmos3EdgeForConditionalGeneration(ArceeForCausalLM):
                         if forward_batch.mm_inputs[i] is not None
                     ]
                 )
+                cache_salts = (
+                    None
+                    if forward_batch.cache_salts is None
+                    else [
+                        salt
+                        for i, salt in enumerate(forward_batch.cache_salts)
+                        if forward_batch.mm_inputs[i] is not None
+                    ]
+                )
                 input_embeds, _ = embed_mm_inputs(
                     mm_inputs_list=mm_inputs_list,
                     extend_prefix_lens=extend_prefix_lens,
@@ -425,6 +434,7 @@ class Cosmos3EdgeForConditionalGeneration(ArceeForCausalLM):
                     input_embedding=self.get_input_embeddings(),
                     multimodal_model=self,
                     owner_rids=owner_rids,
+                    cache_salts=cache_salts,
                 )
 
                 for mm_input in mm_inputs_list:

@@ -2246,6 +2246,11 @@ class MMReceiverBase(ABC):
                 f"modalities={modalities}, num_items={len(mm_data)}"
             )
             send_time = time.monotonic()
+            cache_salt = (
+                request_obj.cache_salt
+                if isinstance(request_obj, GenerateReqInput)
+                else None
+            )
             encode_task = asyncio.create_task(
                 self.encode(
                     req_id,
@@ -2253,6 +2258,7 @@ class MMReceiverBase(ABC):
                     embedding_port,
                     "encode",
                     encode_urls=encode_urls,
+                    cache_salt=cache_salt,
                 )
             )
             # Parts stream onto the socket while other parts are still
@@ -2370,6 +2376,7 @@ class MMReceiverBase(ABC):
             obj.encoder_urls = encode_urls
             scheduler_dispatch_ready = threading.Event()
 
+            cache_salt = obj.cache_salt if isinstance(obj, GenerateReqInput) else None
             encode_thread = threading.Thread(
                 target=self._run_encode_in_thread,
                 args=(
@@ -2381,6 +2388,7 @@ class MMReceiverBase(ABC):
                     time_stats_json,
                     scheduler_dispatch_ready,
                     on_dispatch_error,
+                    cache_salt,
                 ),
                 daemon=True,
             )
@@ -2648,6 +2656,7 @@ class MMReceiverBase(ABC):
         time_stats_json=None,
         scheduler_dispatch_ready=None,
         on_dispatch_error=None,
+        cache_salt=None,
     ):
         # ``embedding_port`` is always None on this path: zmq_to_scheduler /
         # mooncake ranks register their receive ports with the encoder later
@@ -2662,6 +2671,7 @@ class MMReceiverBase(ABC):
                     num_items_assigned=num_items_assigned,
                     encode_urls=encode_urls,
                     time_stats_json=time_stats_json,
+                    cache_salt=cache_salt,
                 )
             )
         except Exception as e:
@@ -2864,6 +2874,7 @@ class MMReceiverHTTP(MMReceiverBase):
         num_items_assigned=None,
         encode_urls=None,
         time_stats_json=None,
+        cache_salt=None,
     ):
         if len(mm_data) == 0:
             return
@@ -2900,25 +2911,26 @@ class MMReceiverHTTP(MMReceiverBase):
                     continue
                 part_idx = part_idx_offset + cum_idx
                 part_req_id = create_part_req_id(req_id, part_idx)
-                encode_requests.append(
-                    {
-                        "encoder_idx": idx,
-                        "encoder_url": effective_urls[idx],
-                        "mm_items": [
-                            _encoder_media_item(mm_item)
-                            for mm_item in mm_data_modality[
-                                cum_num_items : cum_num_items + assigned_num
-                            ]
-                        ],
-                        "num_parts": total_num_parts,
-                        "part_idx": part_idx,
-                        "req_id": part_req_id,  # use part_req_id to avoid key collision
-                        "modality": modality.name,  # convert enum to string for json serialization
-                        "prefill_host": self.host,
-                        "embedding_port": embedding_port,
-                        "time_stats_json": time_stats_json,
-                    }
-                )
+                payload = {
+                    "encoder_idx": idx,
+                    "encoder_url": effective_urls[idx],
+                    "mm_items": [
+                        _encoder_media_item(mm_item)
+                        for mm_item in mm_data_modality[
+                            cum_num_items : cum_num_items + assigned_num
+                        ]
+                    ],
+                    "num_parts": total_num_parts,
+                    "part_idx": part_idx,
+                    "req_id": part_req_id,  # use part_req_id to avoid key collision
+                    "modality": modality.name,  # convert enum to string for json serialization
+                    "prefill_host": self.host,
+                    "embedding_port": embedding_port,
+                    "time_stats_json": time_stats_json,
+                }
+                if cache_salt:
+                    payload["cache_salt"] = cache_salt
+                encode_requests.append(payload)
                 cum_idx += 1
                 cum_num_items += assigned_num
             part_idx_offset += num_parts
@@ -2994,6 +3006,7 @@ class MMReceiverGrpc(MMReceiverBase):
         num_items_assigned=None,
         encode_urls=None,
         time_stats_json=None,
+        cache_salt=None,
     ):
         # time_stats_json is not sent: the gRPC EncodeRequest has no field for it.
         if not mm_data:

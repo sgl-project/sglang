@@ -12,6 +12,7 @@ from transformers import (
     ProcessorMixin,
 )
 
+from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.cache import (
     MultimodalPreprocessCache,
@@ -258,6 +259,9 @@ class TokenSpaceSGLangProcessor:
         # As legacy: a video request preprocesses all its media on the video device.
         if video_data and self._video_preprocessing_device is not None:
             image_device = video_device = self._video_preprocessing_device
+        process_kwargs = {}
+        if isinstance(request_obj, GenerateReqInput) and request_obj.cache_salt:
+            process_kwargs["cache_salt"] = request_obj.cache_salt
         return await self._core.process(
             image_data,
             video_data,
@@ -269,6 +273,7 @@ class TokenSpaceSGLangProcessor:
             gpu_image_decode=self._gpu_image_decode,
             compute_mrope_positions=True,
             package_output=self._package_output,
+            **process_kwargs,
         )
 
     def _package_output(self, output: BatchFeature) -> MultimodalProcessorOutput:

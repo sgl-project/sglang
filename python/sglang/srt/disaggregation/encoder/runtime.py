@@ -122,6 +122,9 @@ def validate_encode_request(request: dict) -> Optional[str]:
     hashes = request.get("hashes")
     if hashes is not None and not isinstance(hashes, (list, tuple)):
         return f"hashes must be a list, got {type(hashes).__name__}"
+    cache_salt = request.get("cache_salt")
+    if cache_salt is not None and not isinstance(cache_salt, str):
+        return f"cache_salt must be a string, got {type(cache_salt).__name__}"
     return None
 
 

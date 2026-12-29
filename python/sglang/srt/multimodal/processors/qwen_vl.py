@@ -1643,7 +1643,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         try:
             artifacts = await prepare_artifacts(
                 image_data,
-                content_hashes=getattr(request_obj, "mm_content_hashes", None),
+                **self._artifact_request_kwargs(request_obj),
             )
         except BaseException:
             # A failed or cancelled request must not keep its tokenization queued.

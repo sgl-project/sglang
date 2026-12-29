@@ -13,7 +13,7 @@ whole remaining budget and is capped here by what window ``i`` actually used.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Callable, Dict, Hashable, List, Optional, Set
 
 import torch
 
@@ -21,6 +21,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.mm_schedule import (
     PrefetchedEmbeddingFunc,
     _move_items_to_device,
+    _scoped_mm_cache_key,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -88,8 +89,8 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
 
     def __init__(self, *, encode: Callable[[List[MultimodalDataItem]], torch.Tensor]):
         self._encode = encode
-        self._by_key: Dict[bytes, torch.Tensor] = {}
-        self._owned: Dict[str, Set[bytes]] = {}
+        self._by_key: Dict[Hashable, torch.Tensor] = {}
+        self._owned: Dict[str, Set[Hashable]] = {}
         self._bytes = 0
         self._stream: Optional[torch.cuda.Stream] = None
 
@@ -100,14 +101,14 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
         return bool(self._by_key)
 
     def prefetched(
-        self, item_key: Optional[bytes], token_count: int
+        self, item_key: Optional[Hashable], token_count: int
     ) -> Optional[torch.Tensor]:
         emb = self._by_key.get(item_key) if item_key is not None else None
         if emb is None or emb.shape[0] != token_count:
             return None
         return emb
 
-    def holds_for(self, rid: Optional[str], item_key: Optional[bytes]) -> bool:
+    def holds_for(self, rid: Optional[str], item_key: Optional[Hashable]) -> bool:
         return item_key in self._owned.get(rid, ())
 
     def encode_ahead(
@@ -118,6 +119,7 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
         device: torch.device,
         forward_stream: torch.cuda.Stream,
         max_bytes: int,
+        cache_salt: Optional[str] = None,
     ) -> None:
         """Encode a parked window's images on a side stream, under the current decode.
 
@@ -127,7 +129,8 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
         items = [
             it
             for it in items
-            if it.hash is not None and it.cache_key not in self._by_key
+            if it.hash is not None
+            and _scoped_mm_cache_key(it.cache_key, cache_salt) not in self._by_key
         ]
         if not items or any(it.feature is None or not it.offsets for it in items):
             return
@@ -162,9 +165,10 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
             if emb.shape[0] != _token_count(it):
                 continue
             emb.record_stream(forward_stream)
-            self._by_key[it.cache_key] = emb
+            scoped_key = _scoped_mm_cache_key(it.cache_key, cache_salt)
+            self._by_key[scoped_key] = emb
             self._bytes += emb.numel() * emb.element_size()
-            owned.add(it.cache_key)
+            owned.add(scoped_key)
         self._owned[rid] = owned
 
     def release(self, rid: str) -> None:
@@ -235,6 +239,7 @@ class DocPrefetch:
                 device=self._device,
                 forward_stream=self._forward_stream,
                 max_bytes=envs.SGLANG_UOCR_DOC_PREFETCH_MAX_MB.get() * 1024 * 1024,
+                cache_salt=req._user_cache_salt,
             )
         return True
 

@@ -37,6 +37,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.multimodal.cache import (
     CacheLookup,
     CacheMiss,
@@ -234,14 +235,33 @@ class MediaArtifactCacheMixin:
             raise RuntimeError("A modality is required for artifact caching")
         return modality
 
+    @staticmethod
+    def _artifact_request_kwargs(
+        request_obj: Any,
+        *,
+        content_hashes: Optional[Sequence[Optional[str]]] = None,
+    ) -> dict[str, Any]:
+        """extract request-scoped preprocess cache kwargs from GenerateReqInput"""
+        kwargs: dict[str, Any] = {
+            "content_hashes": (
+                request_obj.mm_content_hashes
+                if content_hashes is None and isinstance(request_obj, GenerateReqInput)
+                else content_hashes
+            )
+        }
+        if isinstance(request_obj, GenerateReqInput) and request_obj.cache_salt:
+            kwargs["cache_salt"] = request_obj.cache_salt
+        return kwargs
+
     def _artifact_key(
         self,
         content_digest: str,
         source: Any,
         *,
         modality: Optional[Modality] = None,
+        cache_salt: Optional[str] = None,
     ) -> str:
-        """Identify one artifact by media content and all preprocess choices."""
+        """Identify one artifact by media content, preprocess choices, and cache_salt."""
         if self.processor_fingerprint is None:
             raise RuntimeError("Artifact caching requires a processor fingerprint")
         modality = self._resolve_artifact_modality(modality)
@@ -250,6 +270,7 @@ class MediaArtifactCacheMixin:
             modality=modality.name.lower(),
             processor_fingerprint=self.processor_fingerprint,
             preprocess_kwargs=self.artifact_preprocess_kwargs(source, modality),
+            cache_salt=cache_salt,
         )
 
     def decode_media_snapshot(self, snapshot: MediaSnapshot, modality: Modality) -> Any:
@@ -480,6 +501,7 @@ class MediaArtifactCacheMixin:
         content_hashes: Optional[Sequence[Optional[str]]] = None,
         featureless_hit_mask: Optional[Sequence[bool]] = None,
         modality: Optional[Modality] = None,
+        cache_salt: Optional[str] = None,
     ) -> list[MediaArtifact]:
         """Try resolving one preprocess-cache artifact for each processor input.
 
@@ -495,6 +517,7 @@ class MediaArtifactCacheMixin:
         returned artifacts to compose those request-specific values afterward.
         """
         modality = self._resolve_artifact_modality(modality)
+        cache_salt = cache_salt or None
         media_count = len(media_data)
         content_hashes = self._parse_content_hashes(
             content_hashes, media_count, modality
@@ -519,7 +542,9 @@ class MediaArtifactCacheMixin:
             zip(media_data, content_hashes, featureless_hit_mask)
         ):
             if self.trust_mm_content_hashes and caller_hash is not None:
-                key = self._artifact_key(caller_hash, source, modality=modality)
+                key = self._artifact_key(
+                    caller_hash, source, modality=modality, cache_salt=cache_salt
+                )
                 artifact = self._get_cached_artifact(
                     key,
                     caller_hash,
@@ -538,6 +563,7 @@ class MediaArtifactCacheMixin:
             content_hashes=content_hashes,
             featureless_hit_mask=featureless_hit_mask,
             modality=modality,
+            cache_salt=cache_salt,
         )
 
         # 3. compute the misses this request claimed, retaining what is admitted
@@ -592,6 +618,7 @@ class MediaArtifactCacheMixin:
         content_hashes: Sequence[Optional[str]],
         featureless_hit_mask: Sequence[bool],
         modality: Modality,
+        cache_salt: Optional[str] = None,
     ) -> dict[int, _MediaProbe]:
         """Probe inputs in io workers; on a failure, report it without waiting.
 
@@ -611,6 +638,7 @@ class MediaArtifactCacheMixin:
                     caller_hash=content_hashes[index],
                     allow_featureless=featureless_hit_mask[index],
                     claims=claims,
+                    cache_salt=cache_salt,
                 )
                 futures[index] = future
                 group.append(future)
@@ -637,6 +665,7 @@ class MediaArtifactCacheMixin:
         caller_hash: Optional[str],
         allow_featureless: bool,
         claims: _RequestClaims,
+        cache_salt: Optional[str] = None,
     ) -> _MediaProbe:
         """Snapshot one input, look it up, and claim and decode it on a miss.
 
@@ -647,7 +676,9 @@ class MediaArtifactCacheMixin:
         snapshot = self._snapshot_checked(
             index=index, source=source, modality=modality, caller_hash=caller_hash
         )
-        key = self._artifact_key(snapshot.content_digest, source, modality=modality)
+        key = self._artifact_key(
+            snapshot.content_digest, source, modality=modality, cache_salt=cache_salt
+        )
 
         def _matches_identity(value: Any) -> bool:
             return (
@@ -999,9 +1030,11 @@ class MediaArtifactCacheMixin:
         *,
         content_hashes: Optional[Sequence[Optional[str]]] = None,
         modality: Optional[Modality] = None,
+        cache_salt: Optional[str] = None,
     ) -> list[MediaArtifact]:
         """Build request-local artifacts without cache lookup or retention."""
         modality = self._resolve_artifact_modality(modality)
+        cache_salt = cache_salt or None
         content_hashes = self._parse_content_hashes(
             content_hashes, len(media_data), modality
         )
@@ -1102,7 +1135,9 @@ class MediaArtifactCacheMixin:
                 artifact_key = (
                     self._uncached_image_artifact_key(source, modality)
                     if can_skip_snapshot
-                    else self._artifact_key(content_digest, source, modality=modality)
+                    else self._artifact_key(
+                        content_digest, source, modality=modality, cache_salt=cache_salt
+                    )
                 )
                 uncached_identity = (
                     fast_uncached_media_identity(

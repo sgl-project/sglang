@@ -221,7 +221,12 @@ class Mm(msgspec.Struct):
         bool,
         "Trust caller-provided multimodal SHA-256 content hashes. This can "
         "skip reading media on a hot metadata-cache hit; only enable it when "
-        "the caller guarantees that hashes identify immutable media bytes.",
+        "the caller guarantees that hashes identify immutable media bytes. "
+        "In multi-tenant deployments, set a distinct per-tenant `cache_salt` "
+        "on every request (via a trusted gateway or proxy) so preprocess "
+        "cache hits, single-flight claims, paired `/dev/shm` segments, ViT "
+        "embedding cache entries, in-batch ViT deduplication, and RadixTree "
+        "KV prefixes stay isolated across tenants.",
     ] = False
     limit_mm_data_per_request: A[
         Optional[Union[str, Dict[str, int]]],

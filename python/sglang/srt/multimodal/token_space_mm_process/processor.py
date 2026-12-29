@@ -171,6 +171,7 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         gpu_image_decode=None,
         compute_mrope_positions=False,
         package_output=None,
+        cache_salt=None,
     ):
         """Process media and expand the caller's IDs, like processor(text, media).
 
@@ -209,6 +210,7 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
                 video_device,
                 gpu_image_decode,
                 prompt,
+                cache_salt=cache_salt,
             )
             if prompt is not None:
                 input_ids = await worker_result(prompt)
@@ -247,6 +249,8 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         video_device,
         gpu_image_decode,
         prompt=None,
+        *,
+        cache_salt=None,
     ):
         image_data, video_data, audio_data = sources
         # shortcut: defer only images until lookup, pending video/audio snapshot policies.
@@ -268,7 +272,11 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
                 loaded = (image_data, loaded[1], loaded[2])
             media_items = self._list_media_items(sources, loaded, video_metadata)
             return media_items, await self._process_items(
-                media_items, request_options, gpu_image_decode, len(image_data or ())
+                media_items,
+                request_options,
+                gpu_image_decode,
+                len(image_data or ()),
+                cache_salt=cache_salt,
             )
         finally:
             for video in loaded[1]:
@@ -309,14 +317,24 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         return media_items
 
     async def _process_items(
-        self, media_items, request_options, gpu_image_decode, image_count
+        self,
+        media_items,
+        request_options,
+        gpu_image_decode,
+        image_count,
+        *,
+        cache_salt=None,
     ):
         """Run one worker task per item and wait for all workers before cleanup."""
         cache_images = self._item_feature_cache is not None and bool(image_count)
         tasks = (
             self._item_feature_cache.background(
                 self._process_cached_image(
-                    item, request_options, gpu_image_decode, image_count
+                    item,
+                    request_options,
+                    gpu_image_decode,
+                    image_count,
+                    cache_salt=cache_salt,
                 )
             )
             if cache_images and modality == Modality.IMAGE
@@ -378,7 +396,9 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             error, cause = media_load_error(RuntimeError, Modality.IMAGE, source, exc)
         raise error from cause
 
-    def _image_key(self, snapshot, options, request_options, gpu_image_decode):
+    def _image_key(
+        self, snapshot, options, request_options, gpu_image_decode, cache_salt=None
+    ):
         from sglang.srt.multimodal.cache import build_artifact_key
 
         return build_artifact_key(
@@ -399,10 +419,11 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
                     "smart_rgb": self.smart_rgb_conversion,
                 }
             ),
+            cache_salt=cache_salt,
         )
 
     async def _process_cached_image(
-        self, source, request_options, gpu_image_decode, image_count
+        self, source, request_options, gpu_image_decode, image_count, *, cache_salt=None
     ):
         from sglang.srt.multimodal.cache import media_preprocess_kwargs
 
@@ -417,7 +438,9 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         def load():
             nonlocal flight, owner, stored
             snapshot = self._snapshot_image(source)
-            key = self._image_key(snapshot, options, request_options, gpu_image_decode)
+            key = self._image_key(
+                snapshot, options, request_options, gpu_image_decode, cache_salt
+            )
             flight, owner, stored = cache.lookup(key)
             if owner:
                 read = cache.read_external(flight)

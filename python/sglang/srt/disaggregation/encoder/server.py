@@ -46,6 +46,7 @@ from sglang.srt.layers.dp_attention import (
     initialize_dp_attention_flags,
 )
 from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
+from sglang.srt.managers.mm_schedule import _scoped_mm_cache_key
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
@@ -312,6 +313,7 @@ class EncodeContext(msgspec.Struct):
     str_mm_hashes: Optional[List[str]]
     use_global_cache: bool
     is_health_check: bool
+    cache_salt: Optional[str] = None
 
 
 def _preprocess_layout_digest(ctx: EncodeContext) -> tuple[int, int]:
@@ -1196,8 +1198,22 @@ class MMEncoder:
                 mm_hashes = self._calculate_hashes_from_features(
                     mm_feature, preprocess_result, modality
                 )
-                # Embedding stores use string cache keys.
-                str_mm_hashes = [h.hex() for h in mm_hashes]
+                # Embedding stores use string cache keys; scope by caller cache_salt when set.
+                per_item_salts = [
+                    req.get("cache_salt") or None
+                    for req, count in zip(requests, items_per_req)
+                    for _ in range(count)
+                ]
+                str_mm_hashes = [
+                    (
+                        h.hex()
+                        if salt is None
+                        else structured_digest(
+                            ("mm-global-cache-salt-v1", salt, h)
+                        ).hex()
+                    )
+                    for h, salt in zip(mm_hashes, per_item_salts)
+                ]
 
         return EncodeContext(
             req_id=requests[0]["req_id"],
@@ -1211,6 +1227,9 @@ class MMEncoder:
             str_mm_hashes=str_mm_hashes,
             use_global_cache=use_global_cache,
             is_health_check=is_health_check,
+            cache_salt=(
+                requests[0].get("cache_salt") or None if len(requests) == 1 else None
+            ),
         )
 
     async def _prepare_encode_context_on_all_ranks(
@@ -1740,7 +1759,10 @@ class MMEncoder:
             if use_mm_cache:
                 for mm_item in mm_items:
                     mm_item.set_pad_value()
-                mm_hashes = [mm_item.cache_key for mm_item in mm_items]
+                mm_hashes = [
+                    _scoped_mm_cache_key(mm_item.cache_key, ctx.cache_salt)
+                    for mm_item in mm_items
+                ]
                 mm_hash = MultiModalStaticCache.combine_hashes(mm_hashes)
                 async with self.mm_cache_lock:
                     mm_cache = self.mm_cache.get(mm_hashes, combined_hash=mm_hash)
@@ -2250,21 +2272,26 @@ class MMEncoder:
                 await self._release_encode_ref(state)
 
     async def encode(
-        self, mm_items, modality: Modality, req_id, num_parts, part_idx, hashes=None
+        self,
+        mm_items,
+        modality: Modality,
+        req_id,
+        num_parts,
+        part_idx,
+        hashes=None,
+        cache_salt=None,
     ):
         """Encode one request: the batch-of-1 case of batch_encode."""
-        results = await self.batch_encode(
-            [
-                {
-                    "req_id": req_id,
-                    "num_parts": num_parts,
-                    "part_idx": part_idx,
-                    "mm_items": mm_items,
-                    "hashes": hashes,
-                }
-            ],
-            modality,
-        )
+        req = {
+            "req_id": req_id,
+            "num_parts": num_parts,
+            "part_idx": part_idx,
+            "mm_items": mm_items,
+            "hashes": hashes,
+        }
+        if cache_salt:
+            req["cache_salt"] = cache_salt
+        results = await self.batch_encode([req], modality)
         return results[0]
 
     async def encode_request(self, req: dict, modality: Modality):
@@ -2276,6 +2303,7 @@ class MMEncoder:
             num_parts=req["num_parts"],
             part_idx=req["part_idx"],
             hashes=req.get("hashes"),
+            cache_salt=req.get("cache_salt"),
         )
 
     # For zmq_to_tokenizer zmq_to_scheduler and mooncake

@@ -1739,6 +1739,7 @@ class CPUGraphRunner:
         dynamic_forward_batch.spec_algorithm = forward_batch.spec_algorithm
         dynamic_forward_batch.spec_info = forward_batch.spec_info
         dynamic_forward_batch.rids = copy.copy(forward_batch.rids)
+        dynamic_forward_batch.cache_salts = copy.copy(forward_batch.cache_salts)
         dynamic_forward_batch.lora_ids = copy.copy(forward_batch.lora_ids)
         dynamic_forward_batch.encoder_lens_cpu = copy.copy(
             forward_batch.encoder_lens_cpu
@@ -1790,6 +1791,7 @@ class CPUGraphRunner:
         dynamic_forward_batch.sampling_info = None
         dynamic_forward_batch.spec_info = None
         dynamic_forward_batch.rids = None
+        dynamic_forward_batch.cache_salts = None
         dynamic_forward_batch.lora_ids = None
         dynamic_forward_batch.token_indices_to_pool = None
         dynamic_forward_batch.multi_item_delimiter_indices = None

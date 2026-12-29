@@ -461,6 +461,7 @@ def embed_mm_inputs(
     use_deepstack: Dict[Modality, bool] = {},
     owner_rids: Optional[List[str]] = None,
     per_req_items: Optional[List[List[MultimodalDataItem]]] = None,
+    cache_salts: Optional[List[Optional[str]]] = None,
 ) -> Optional[torch.Tensor]:
     """
     Embed multimodal inputs and integrate them with text token embeddings.
@@ -542,6 +543,7 @@ def embed_mm_inputs(
                 extend_length=extend_seq_lens,
                 items_offset_list=items_offsets,
                 owner_rids=owner_rids,
+                cache_salts=cache_salts,
             )
 
             if use_deepstack.get(modality, None) and embedding is not None:
@@ -615,6 +617,7 @@ def _embed_mm_inputs_with_split(
     placeholder_tokens: dict[Modality, List[int]] = None,
     use_deepstack: Dict[Modality, bool] = {},
     owner_rids: Optional[List[str]] = None,
+    cache_salts: Optional[List[Optional[str]]] = None,
 ):
     """Split batch into precomputed vs non-precomputed, embed each group, merge back."""
     precomputed_req_indices = []
@@ -647,6 +650,7 @@ def _embed_mm_inputs_with_split(
             input_ids=input_ids,
             owner_rids=owner_rids,
             per_req_items=active_items_per_req,
+            cache_salts=cache_salts,
             **embed_kwargs,
         )
 
@@ -695,6 +699,11 @@ def _embed_mm_inputs_with_split(
                 None
                 if owner_rids is None
                 else [owner_rids[i] for i in group_req_indices]
+            ),
+            cache_salts=(
+                None
+                if cache_salts is None
+                else [cache_salts[i] for i in group_req_indices]
             ),
             per_req_items=[active_items_per_req[i] for i in group_req_indices],
             **embed_kwargs,
@@ -887,6 +896,15 @@ def prepare_mm_inputs(
                     if forward_batch.mm_inputs[i] is not None
                 ]
             )
+            cache_salts = (
+                None
+                if forward_batch.cache_salts is None
+                else [
+                    salt
+                    for i, salt in enumerate(forward_batch.cache_salts)
+                    if forward_batch.mm_inputs[i] is not None
+                ]
+            )
             server_args = get_server_args()
             # Makes VLM profiles directly attributable: this range includes
             # encoder/ViT execution and multimodal feature placement, while
@@ -908,6 +926,7 @@ def prepare_mm_inputs(
                             placeholder_tokens=placeholder_tokens,
                             use_deepstack=use_deepstack,
                             owner_rids=owner_rids,
+                            cache_salts=cache_salts,
                         )
                     else:
                         input_embeds, other_info = embed_mm_inputs(
@@ -921,6 +940,7 @@ def prepare_mm_inputs(
                             placeholder_tokens=placeholder_tokens,
                             use_deepstack=use_deepstack,
                             owner_rids=owner_rids,
+                            cache_salts=cache_salts,
                         )
             finally:
                 # Fence even on partial-batch errors where earlier async reads were queued.
@@ -1935,6 +1955,7 @@ def _iter_shm_feature_candidates(
         return []
     out: list[tuple[Optional[bytes], int]] = []
     wrap_md = include_model_data and _wraps_model_specific_data(obj.mm_inputs)
+    cache_salt = obj.cache_salt if isinstance(obj, TokenizedGenerateReqInput) else None
     for item in _unique_mm_items(obj.mm_inputs):
         ident = item.identity
         for tag, val in (
@@ -1943,7 +1964,14 @@ def _iter_shm_feature_candidates(
         ):
             for idx, t in _iter_cpu_field_tensors(val):
                 key = (
-                    make_feature_cache_key(ident, tag, t.shape, t.dtype, elem_index=idx)
+                    make_feature_cache_key(
+                        ident,
+                        tag,
+                        t.shape,
+                        t.dtype,
+                        elem_index=idx,
+                        cache_salt=cache_salt,
+                    )
                     if ident is not None
                     else None
                 )
@@ -2004,10 +2032,14 @@ def wrap_cached_shm_features(
             expected_generation=shm_cache_generation,
         )
 
+    cache_salt = obj.cache_salt if isinstance(obj, TokenizedGenerateReqInput) else None
+
     def try_one(
         ident: bytes, tag: int, t: torch.Tensor, h: Optional[int], idx: int = -1
     ):
-        key = make_feature_cache_key(ident, tag, t.shape, t.dtype, elem_index=idx)
+        key = make_feature_cache_key(
+            ident, tag, t.shape, t.dtype, elem_index=idx, cache_salt=cache_salt
+        )
         ref = shm_cache_sender.try_wrap_tensor(
             cache_key=key,
             tensor=t,
