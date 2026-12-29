@@ -1,5 +1,5 @@
 {
- "source": "test/manual/mem_cache/gen_unified_layout_golden.py at 16cc51af11",
+ "source": "test/manual/mem_cache/gen_unified_layout_golden.py at 4a2dd7dff5",
  "layouts": {
   "swa_p1": {
    "chain": [["window_32", "up"], ["full", "down"]],
@@ -1836,9 +1836,9 @@
   },
   "gdn_spec_p16": {
    "chain": [["mamba", "up"], ["request", "float"], ["full", "down"]],
-   "total_bytes": 225280,
-   "reserved_floor": 12288,
-   "active_allocation_bytes": 225280,
+   "total_bytes": 237568,
+   "reserved_floor": 24576,
+   "active_allocation_bytes": 237568,
    "sub_pools": {
     "mamba": {
      "kind": "MambaSubPoolSpec",
@@ -1846,12 +1846,12 @@
      "entry_bytes": 12288,
      "host_entry_bytes": 12288,
      "draft_offset": null,
-     "max_slots": 18,
-     "min_slot_index": 1,
+     "max_slots": 19,
+     "min_slot_index": 2,
      "state": [[[3, 48]], "torch.bfloat16", [2, 8, 8], "torch.float32", 0],
      "views": {
-      "conv": [[0, [2, 18, 3, 48], [144, 6144, 48, 1], "torch.bfloat16"]],
-      "temporal": [4096, [2, 18, 2, 8, 8], [1024, 3072, 64, 8, 1], "torch.float32"]
+      "conv": [[0, [2, 19, 3, 48], [144, 6144, 48, 1], "torch.bfloat16"]],
+      "temporal": [4096, [2, 19, 2, 8, 8], [1024, 3072, 64, 8, 1], "torch.float32"]
      }
     },
     "request": {
@@ -1860,8 +1860,8 @@
      "entry_bytes": 12288,
      "host_entry_bytes": null,
      "draft_offset": null,
-     "max_slots": 18,
-     "min_slot_index": 1,
+     "max_slots": 19,
+     "min_slot_index": 2,
      "alignment": {
       "base": 64,
       "offset": 4096,
@@ -1871,9 +1871,9 @@
      },
      "parts": [["mamba.intermediate_ssm", 0, 4096, 2, [3, 2, 8, 8], "torch.float32"], ["mamba.intermediate_conv_window.0", 8192, 864, 2, [3, 3, 48], "torch.bfloat16"], ["mamba.accept_count", 9920, 4, 0, [], "torch.int32"]],
      "views": {
-      "mamba.intermediate_ssm": [[0, [18, 3, 2, 8, 8], [3072, 128, 64, 8, 1], "torch.float32"], [4096, [18, 3, 2, 8, 8], [3072, 128, 64, 8, 1], "torch.float32"]],
-      "mamba.intermediate_conv_window.0": [[8192, [18, 3, 3, 48], [6144, 144, 48, 1], "torch.bfloat16"], [9056, [18, 3, 3, 48], [6144, 144, 48, 1], "torch.bfloat16"]],
-      "mamba.accept_count": [9920, [18], [3072], "torch.int32"]
+      "mamba.intermediate_ssm": [[0, [19, 3, 2, 8, 8], [3072, 128, 64, 8, 1], "torch.float32"], [4096, [19, 3, 2, 8, 8], [3072, 128, 64, 8, 1], "torch.float32"]],
+      "mamba.intermediate_conv_window.0": [[8192, [19, 3, 3, 48], [6144, 144, 48, 1], "torch.bfloat16"], [9056, [19, 3, 3, 48], [6144, 144, 48, 1], "torch.bfloat16"]],
+      "mamba.accept_count": [9920, [19], [3072], "torch.int32"]
      }
     },
     "full": {
@@ -1882,29 +1882,29 @@
      "entry_bytes": 64,
      "host_entry_bytes": 64,
      "draft_offset": null,
-     "max_slots": 3520,
-     "min_slot_index": 192,
+     "max_slots": 3712,
+     "min_slot_index": 384,
      "parts": [["k", 0, 32, 2, [1, 8], "torch.float16"], ["v", 16, 32, 2, [1, 8], "torch.float16"]],
      "views": {
-      "k": [[0, [3520, 1, 8], [32, 8, 1], "torch.float16"], [32, [3520, 1, 8], [32, 8, 1], "torch.float16"]],
-      "v": [[16, [3520, 1, 8], [32, 8, 1], "torch.float16"], [48, [3520, 1, 8], [32, 8, 1], "torch.float16"]]
+      "k": [[0, [3712, 1, 8], [32, 8, 1], "torch.float16"], [32, [3712, 1, 8], [32, 8, 1], "torch.float16"]],
+      "v": [[16, [3712, 1, 8], [32, 8, 1], "torch.float16"], [48, [3712, 1, 8], [32, 8, 1], "torch.float16"]]
      }
     }
    },
    "members": {
-    "mamba": ["up", 18, 1, 18, 12288],
-    "request": ["float", 18, 1, 3, 12288],
-    "full": ["down", 220, 12, 220, 1024]
+    "mamba": ["up", 19, 2, 19, 12288],
+    "request": ["float", 19, 2, 3, 12288],
+    "full": ["down", 232, 24, 232, 1024]
    },
    "pools": {
     "full": {
-     "buf_infos": [[0, 225280, 1024]],
+     "buf_infos": [[0, 237568, 1024]],
      "host_capacity": [1024, 65536],
-     "page_envelope": [220, 1024]
+     "page_envelope": [232, 1024]
     },
     "mamba": {
-     "buf_infos": [[0, 225280, 12288]],
-     "host_capacity": [17, 208896]
+     "buf_infos": [[0, 237568, 12288]],
+     "host_capacity": [18, 221184]
     }
    },
    "layer_maps": {
@@ -1913,16 +1913,16 @@
    },
    "capacity": {
     "available": 3328,
-    "size_full": 3519,
-    "draft_virtual_id_space": 3519,
-    "state_slots": 17
+    "size_full": 3711,
+    "draft_virtual_id_space": 3711,
+    "state_slots": 18
    }
   },
   "kda_spec_p16": {
    "chain": [["mamba", "up"], ["request", "float"], ["full", "down"]],
-   "total_bytes": 225280,
-   "reserved_floor": 12288,
-   "active_allocation_bytes": 225280,
+   "total_bytes": 237568,
+   "reserved_floor": 24576,
+   "active_allocation_bytes": 237568,
    "sub_pools": {
     "mamba": {
      "kind": "MambaSubPoolSpec",
@@ -1930,12 +1930,12 @@
      "entry_bytes": 12288,
      "host_entry_bytes": 12288,
      "draft_offset": null,
-     "max_slots": 18,
-     "min_slot_index": 1,
+     "max_slots": 19,
+     "min_slot_index": 2,
      "state": [[[3, 16], [3, 16], [3, 16]], "torch.bfloat16", [2, 8, 8], "torch.bfloat16", 0],
      "views": {
-      "conv": [[0, [2, 18, 3, 16], [48, 6144, 16, 1], "torch.bfloat16"], [192, [2, 18, 3, 16], [48, 6144, 16, 1], "torch.bfloat16"], [384, [2, 18, 3, 16], [48, 6144, 16, 1], "torch.bfloat16"]],
-      "temporal": [4096, [2, 18, 2, 8, 8], [2048, 6144, 64, 8, 1], "torch.bfloat16"]
+      "conv": [[0, [2, 19, 3, 16], [48, 6144, 16, 1], "torch.bfloat16"], [192, [2, 19, 3, 16], [48, 6144, 16, 1], "torch.bfloat16"], [384, [2, 19, 3, 16], [48, 6144, 16, 1], "torch.bfloat16"]],
+      "temporal": [4096, [2, 19, 2, 8, 8], [2048, 6144, 64, 8, 1], "torch.bfloat16"]
      }
     },
     "request": {
@@ -1944,8 +1944,8 @@
      "entry_bytes": 12288,
      "host_entry_bytes": null,
      "draft_offset": null,
-     "max_slots": 18,
-     "min_slot_index": 1,
+     "max_slots": 19,
+     "min_slot_index": 2,
      "alignment": {
       "base": 32,
       "offset": 4096,
@@ -1955,11 +1955,11 @@
      },
      "parts": [["mamba.intermediate_ssm", 0, 4096, 2, [4, 2, 8, 8], "torch.bfloat16"], ["mamba.intermediate_conv_window.0", 8192, 384, 2, [4, 3, 16], "torch.bfloat16"], ["mamba.intermediate_conv_window.1", 8960, 384, 2, [4, 3, 16], "torch.bfloat16"], ["mamba.intermediate_conv_window.2", 9728, 384, 2, [4, 3, 16], "torch.bfloat16"], ["mamba.accept_count", 10496, 4, 0, [], "torch.int32"]],
      "views": {
-      "mamba.intermediate_ssm": [[0, [18, 4, 2, 8, 8], [6144, 128, 64, 8, 1], "torch.bfloat16"], [4096, [18, 4, 2, 8, 8], [6144, 128, 64, 8, 1], "torch.bfloat16"]],
-      "mamba.intermediate_conv_window.0": [[8192, [18, 4, 3, 16], [6144, 48, 16, 1], "torch.bfloat16"], [8576, [18, 4, 3, 16], [6144, 48, 16, 1], "torch.bfloat16"]],
-      "mamba.intermediate_conv_window.1": [[8960, [18, 4, 3, 16], [6144, 48, 16, 1], "torch.bfloat16"], [9344, [18, 4, 3, 16], [6144, 48, 16, 1], "torch.bfloat16"]],
-      "mamba.intermediate_conv_window.2": [[9728, [18, 4, 3, 16], [6144, 48, 16, 1], "torch.bfloat16"], [10112, [18, 4, 3, 16], [6144, 48, 16, 1], "torch.bfloat16"]],
-      "mamba.accept_count": [10496, [18], [3072], "torch.int32"]
+      "mamba.intermediate_ssm": [[0, [19, 4, 2, 8, 8], [6144, 128, 64, 8, 1], "torch.bfloat16"], [4096, [19, 4, 2, 8, 8], [6144, 128, 64, 8, 1], "torch.bfloat16"]],
+      "mamba.intermediate_conv_window.0": [[8192, [19, 4, 3, 16], [6144, 48, 16, 1], "torch.bfloat16"], [8576, [19, 4, 3, 16], [6144, 48, 16, 1], "torch.bfloat16"]],
+      "mamba.intermediate_conv_window.1": [[8960, [19, 4, 3, 16], [6144, 48, 16, 1], "torch.bfloat16"], [9344, [19, 4, 3, 16], [6144, 48, 16, 1], "torch.bfloat16"]],
+      "mamba.intermediate_conv_window.2": [[9728, [19, 4, 3, 16], [6144, 48, 16, 1], "torch.bfloat16"], [10112, [19, 4, 3, 16], [6144, 48, 16, 1], "torch.bfloat16"]],
+      "mamba.accept_count": [10496, [19], [3072], "torch.int32"]
      }
     },
     "full": {
@@ -1968,29 +1968,29 @@
      "entry_bytes": 64,
      "host_entry_bytes": 64,
      "draft_offset": null,
-     "max_slots": 3520,
-     "min_slot_index": 192,
+     "max_slots": 3712,
+     "min_slot_index": 384,
      "parts": [["k", 0, 32, 2, [1, 8], "torch.float16"], ["v", 16, 32, 2, [1, 8], "torch.float16"]],
      "views": {
-      "k": [[0, [3520, 1, 8], [32, 8, 1], "torch.float16"], [32, [3520, 1, 8], [32, 8, 1], "torch.float16"]],
-      "v": [[16, [3520, 1, 8], [32, 8, 1], "torch.float16"], [48, [3520, 1, 8], [32, 8, 1], "torch.float16"]]
+      "k": [[0, [3712, 1, 8], [32, 8, 1], "torch.float16"], [32, [3712, 1, 8], [32, 8, 1], "torch.float16"]],
+      "v": [[16, [3712, 1, 8], [32, 8, 1], "torch.float16"], [48, [3712, 1, 8], [32, 8, 1], "torch.float16"]]
      }
     }
    },
    "members": {
-    "mamba": ["up", 18, 1, 18, 12288],
-    "request": ["float", 18, 1, 3, 12288],
-    "full": ["down", 220, 12, 220, 1024]
+    "mamba": ["up", 19, 2, 19, 12288],
+    "request": ["float", 19, 2, 3, 12288],
+    "full": ["down", 232, 24, 232, 1024]
    },
    "pools": {
     "full": {
-     "buf_infos": [[0, 225280, 1024]],
+     "buf_infos": [[0, 237568, 1024]],
      "host_capacity": [1024, 65536],
-     "page_envelope": [220, 1024]
+     "page_envelope": [232, 1024]
     },
     "mamba": {
-     "buf_infos": [[0, 225280, 12288]],
-     "host_capacity": [17, 208896]
+     "buf_infos": [[0, 237568, 12288]],
+     "host_capacity": [18, 221184]
     }
    },
    "layer_maps": {
@@ -1999,16 +1999,16 @@
    },
    "capacity": {
     "available": 3328,
-    "size_full": 3519,
-    "draft_virtual_id_space": 3519,
-    "state_slots": 17
+    "size_full": 3711,
+    "draft_virtual_id_space": 3711,
+    "state_slots": 18
    }
   },
   "mamba2_spec_p16": {
    "chain": [["mamba", "up"], ["request", "float"], ["full", "down"]],
-   "total_bytes": 225280,
-   "reserved_floor": 12288,
-   "active_allocation_bytes": 225280,
+   "total_bytes": 237568,
+   "reserved_floor": 24576,
+   "active_allocation_bytes": 237568,
    "sub_pools": {
     "mamba": {
      "kind": "MambaSubPoolSpec",
@@ -2016,12 +2016,12 @@
      "entry_bytes": 12288,
      "host_entry_bytes": 12288,
      "draft_offset": null,
-     "max_slots": 18,
-     "min_slot_index": 1,
+     "max_slots": 19,
+     "min_slot_index": 2,
      "state": [[[3, 24]], "torch.bfloat16", [2, 4, 8], "torch.float32", 0],
      "views": {
-      "conv": [[0, [2, 18, 3, 24], [72, 6144, 24, 1], "torch.bfloat16"]],
-      "temporal": [4096, [2, 18, 2, 4, 8], [1024, 3072, 32, 8, 1], "torch.float32"]
+      "conv": [[0, [2, 19, 3, 24], [72, 6144, 24, 1], "torch.bfloat16"]],
+      "temporal": [4096, [2, 19, 2, 4, 8], [1024, 3072, 32, 8, 1], "torch.float32"]
      }
     },
     "request": {
@@ -2030,8 +2030,8 @@
      "entry_bytes": 12288,
      "host_entry_bytes": null,
      "draft_offset": null,
-     "max_slots": 18,
-     "min_slot_index": 1,
+     "max_slots": 19,
+     "min_slot_index": 2,
      "alignment": {
       "base": 64,
       "offset": 4096,
@@ -2041,9 +2041,9 @@
      },
      "parts": [["mamba.intermediate_ssm", 0, 4096, 2, [2, 2, 4, 8], "torch.float32"], ["mamba.intermediate_conv_window.0", 8192, 288, 2, [2, 3, 24], "torch.bfloat16"], ["mamba.accept_count", 8768, 4, 0, [], "torch.int32"]],
      "views": {
-      "mamba.intermediate_ssm": [[0, [18, 2, 2, 4, 8], [3072, 64, 32, 8, 1], "torch.float32"], [4096, [18, 2, 2, 4, 8], [3072, 64, 32, 8, 1], "torch.float32"]],
-      "mamba.intermediate_conv_window.0": [[8192, [18, 2, 3, 24], [6144, 72, 24, 1], "torch.bfloat16"], [8480, [18, 2, 3, 24], [6144, 72, 24, 1], "torch.bfloat16"]],
-      "mamba.accept_count": [8768, [18], [3072], "torch.int32"]
+      "mamba.intermediate_ssm": [[0, [19, 2, 2, 4, 8], [3072, 64, 32, 8, 1], "torch.float32"], [4096, [19, 2, 2, 4, 8], [3072, 64, 32, 8, 1], "torch.float32"]],
+      "mamba.intermediate_conv_window.0": [[8192, [19, 2, 3, 24], [6144, 72, 24, 1], "torch.bfloat16"], [8480, [19, 2, 3, 24], [6144, 72, 24, 1], "torch.bfloat16"]],
+      "mamba.accept_count": [8768, [19], [3072], "torch.int32"]
      }
     },
     "full": {
@@ -2052,29 +2052,29 @@
      "entry_bytes": 64,
      "host_entry_bytes": 64,
      "draft_offset": null,
-     "max_slots": 3520,
-     "min_slot_index": 192,
+     "max_slots": 3712,
+     "min_slot_index": 384,
      "parts": [["k", 0, 32, 2, [1, 8], "torch.float16"], ["v", 16, 32, 2, [1, 8], "torch.float16"]],
      "views": {
-      "k": [[0, [3520, 1, 8], [32, 8, 1], "torch.float16"], [32, [3520, 1, 8], [32, 8, 1], "torch.float16"]],
-      "v": [[16, [3520, 1, 8], [32, 8, 1], "torch.float16"], [48, [3520, 1, 8], [32, 8, 1], "torch.float16"]]
+      "k": [[0, [3712, 1, 8], [32, 8, 1], "torch.float16"], [32, [3712, 1, 8], [32, 8, 1], "torch.float16"]],
+      "v": [[16, [3712, 1, 8], [32, 8, 1], "torch.float16"], [48, [3712, 1, 8], [32, 8, 1], "torch.float16"]]
      }
     }
    },
    "members": {
-    "mamba": ["up", 18, 1, 18, 12288],
-    "request": ["float", 18, 1, 3, 12288],
-    "full": ["down", 220, 12, 220, 1024]
+    "mamba": ["up", 19, 2, 19, 12288],
+    "request": ["float", 19, 2, 3, 12288],
+    "full": ["down", 232, 24, 232, 1024]
    },
    "pools": {
     "full": {
-     "buf_infos": [[0, 225280, 1024]],
+     "buf_infos": [[0, 237568, 1024]],
      "host_capacity": [1024, 65536],
-     "page_envelope": [220, 1024]
+     "page_envelope": [232, 1024]
     },
     "mamba": {
-     "buf_infos": [[0, 225280, 12288]],
-     "host_capacity": [17, 208896]
+     "buf_infos": [[0, 237568, 12288]],
+     "host_capacity": [18, 221184]
     }
    },
    "layer_maps": {
@@ -2083,16 +2083,16 @@
    },
    "capacity": {
     "available": 3328,
-    "size_full": 3519,
-    "draft_virtual_id_space": 3519,
-    "state_slots": 17
+    "size_full": 3711,
+    "draft_virtual_id_space": 3711,
+    "state_slots": 18
    }
   },
   "pitch_spec_p16": {
    "chain": [["mamba", "up"], ["request", "float"], ["full", "down"]],
-   "total_bytes": 192512,
-   "reserved_floor": 12288,
-   "active_allocation_bytes": 192512,
+   "total_bytes": 204800,
+   "reserved_floor": 24576,
+   "active_allocation_bytes": 204800,
    "sub_pools": {
     "mamba": {
      "kind": "MambaSubPoolSpec",
@@ -2100,12 +2100,12 @@
      "entry_bytes": 8192,
      "host_entry_bytes": 8192,
      "draft_offset": null,
-     "max_slots": 23,
-     "min_slot_index": 2,
+     "max_slots": 25,
+     "min_slot_index": 3,
      "state": [[[3, 8]], "torch.bfloat16", [1, 3, 8], "torch.float32", 0],
      "views": {
-      "conv": [[0, [1, 23, 3, 8], [24, 4096, 8, 1], "torch.bfloat16"]],
-      "temporal": [4096, [1, 23, 1, 3, 8], [1024, 2048, 24, 8, 1], "torch.float32"]
+      "conv": [[0, [1, 25, 3, 8], [24, 4096, 8, 1], "torch.bfloat16"]],
+      "temporal": [4096, [1, 25, 1, 3, 8], [1024, 2048, 24, 8, 1], "torch.float32"]
      }
     },
     "request": {
@@ -2114,8 +2114,8 @@
      "entry_bytes": 12288,
      "host_entry_bytes": null,
      "draft_offset": null,
-     "max_slots": 15,
-     "min_slot_index": 1,
+     "max_slots": 16,
+     "min_slot_index": 2,
      "alignment": {
       "base": 64,
       "offset": 4096,
@@ -2125,9 +2125,9 @@
      },
      "parts": [["mamba.intermediate_ssm", 0, 4096, 1, [3, 1, 3, 8], "torch.float32"], ["mamba.intermediate_conv_window.0", 4096, 144, 1, [3, 3, 8], "torch.bfloat16"], ["mamba.accept_count", 4240, 4, 0, [], "torch.int32"]],
      "views": {
-      "mamba.intermediate_ssm": [[0, [15, 3, 1, 3, 8], [3072, 24, 24, 8, 1], "torch.float32"], [0, [15, 3, 1, 3, 8], [3072, 24, 24, 8, 1], "torch.float32"]],
-      "mamba.intermediate_conv_window.0": [[4096, [15, 3, 3, 8], [6144, 24, 8, 1], "torch.bfloat16"], [4096, [15, 3, 3, 8], [6144, 24, 8, 1], "torch.bfloat16"]],
-      "mamba.accept_count": [4240, [15], [3072], "torch.int32"]
+      "mamba.intermediate_ssm": [[0, [16, 3, 1, 3, 8], [3072, 24, 24, 8, 1], "torch.float32"], [0, [16, 3, 1, 3, 8], [3072, 24, 24, 8, 1], "torch.float32"]],
+      "mamba.intermediate_conv_window.0": [[4096, [16, 3, 3, 8], [6144, 24, 8, 1], "torch.bfloat16"], [4096, [16, 3, 3, 8], [6144, 24, 8, 1], "torch.bfloat16"]],
+      "mamba.accept_count": [4240, [16], [3072], "torch.int32"]
      }
     },
     "full": {
@@ -2136,29 +2136,29 @@
      "entry_bytes": 64,
      "host_entry_bytes": 64,
      "draft_offset": null,
-     "max_slots": 3008,
-     "min_slot_index": 192,
+     "max_slots": 3200,
+     "min_slot_index": 384,
      "parts": [["k", 0, 32, 2, [1, 8], "torch.float16"], ["v", 16, 32, 2, [1, 8], "torch.float16"]],
      "views": {
-      "k": [[0, [3008, 1, 8], [32, 8, 1], "torch.float16"], [32, [3008, 1, 8], [32, 8, 1], "torch.float16"]],
-      "v": [[16, [3008, 1, 8], [32, 8, 1], "torch.float16"], [48, [3008, 1, 8], [32, 8, 1], "torch.float16"]]
+      "k": [[0, [3200, 1, 8], [32, 8, 1], "torch.float16"], [32, [3200, 1, 8], [32, 8, 1], "torch.float16"]],
+      "v": [[16, [3200, 1, 8], [32, 8, 1], "torch.float16"], [48, [3200, 1, 8], [32, 8, 1], "torch.float16"]]
      }
     }
    },
    "members": {
-    "mamba": ["up", 23, 2, 23, 8192],
-    "request": ["float", 15, 1, 3, 12288],
-    "full": ["down", 188, 12, 188, 1024]
+    "mamba": ["up", 25, 3, 25, 8192],
+    "request": ["float", 16, 2, 3, 12288],
+    "full": ["down", 200, 24, 200, 1024]
    },
    "pools": {
     "full": {
-     "buf_infos": [[0, 192512, 1024]],
+     "buf_infos": [[0, 204800, 1024]],
      "host_capacity": [1024, 65536],
-     "page_envelope": [188, 1024]
+     "page_envelope": [200, 1024]
     },
     "mamba": {
-     "buf_infos": [[0, 192512, 8192]],
-     "host_capacity": [22, 180224]
+     "buf_infos": [[0, 204800, 8192]],
+     "host_capacity": [24, 196608]
     }
    },
    "layer_maps": {
@@ -2166,17 +2166,17 @@
     "state": [[2, 0]]
    },
    "capacity": {
-    "available": 2752,
-    "size_full": 3007,
-    "draft_virtual_id_space": 3007,
-    "state_slots": 22
+    "available": 2816,
+    "size_full": 3199,
+    "draft_virtual_id_space": 3199,
+    "state_slots": 24
    }
   },
   "tri_spec_p16_draft_state": {
    "chain": [["mamba", "up"], ["window_32", "float"], ["request", "float"], ["full", "down"]],
-   "total_bytes": 364544,
-   "reserved_floor": 20480,
-   "active_allocation_bytes": 364544,
+   "total_bytes": 380928,
+   "reserved_floor": 36864,
+   "active_allocation_bytes": 380928,
    "sub_pools": {
     "mamba": {
      "kind": "MambaSubPoolSpec",
@@ -2184,14 +2184,14 @@
      "entry_bytes": 20480,
      "host_entry_bytes": 12288,
      "draft_offset": 12288,
-     "max_slots": 17,
-     "min_slot_index": 1,
+     "max_slots": 18,
+     "min_slot_index": 2,
      "state": [[[3, 8]], "torch.bfloat16", [1, 4, 8], "torch.float32", 0],
      "views": {
-      "conv": [[0, [2, 17, 3, 8], [24, 10240, 8, 1], "torch.bfloat16"]],
-      "temporal": [4096, [2, 17, 1, 4, 8], [1024, 5120, 32, 8, 1], "torch.float32"],
-      "draft_conv": [[12288, [1, 17, 3, 8], [24, 10240, 8, 1], "torch.bfloat16"]],
-      "draft_temporal": [16384, [1, 17, 1, 4, 8], [1024, 5120, 32, 8, 1], "torch.float32"]
+      "conv": [[0, [2, 18, 3, 8], [24, 10240, 8, 1], "torch.bfloat16"]],
+      "temporal": [4096, [2, 18, 1, 4, 8], [1024, 5120, 32, 8, 1], "torch.float32"],
+      "draft_conv": [[12288, [1, 18, 3, 8], [24, 10240, 8, 1], "torch.bfloat16"]],
+      "draft_temporal": [16384, [1, 18, 1, 4, 8], [1024, 5120, 32, 8, 1], "torch.float32"]
      }
     },
     "window_32": {
@@ -2200,12 +2200,12 @@
      "entry_bytes": 64,
      "host_entry_bytes": 64,
      "draft_offset": null,
-     "max_slots": 5696,
-     "min_slot_index": 320,
+     "max_slots": 5952,
+     "min_slot_index": 576,
      "parts": [["k", 0, 32, 2, [1, 8], "torch.float16"], ["v", 16, 32, 2, [1, 8], "torch.float16"]],
      "views": {
-      "k": [[0, [5696, 1, 8], [32, 8, 1], "torch.float16"], [32, [5696, 1, 8], [32, 8, 1], "torch.float16"]],
-      "v": [[16, [5696, 1, 8], [32, 8, 1], "torch.float16"], [48, [5696, 1, 8], [32, 8, 1], "torch.float16"]]
+      "k": [[0, [5952, 1, 8], [32, 8, 1], "torch.float16"], [32, [5952, 1, 8], [32, 8, 1], "torch.float16"]],
+      "v": [[16, [5952, 1, 8], [32, 8, 1], "torch.float16"], [48, [5952, 1, 8], [32, 8, 1], "torch.float16"]]
      }
     },
     "request": {
@@ -2214,8 +2214,8 @@
      "entry_bytes": 12288,
      "host_entry_bytes": null,
      "draft_offset": null,
-     "max_slots": 29,
-     "min_slot_index": 2,
+     "max_slots": 31,
+     "min_slot_index": 3,
      "alignment": {
       "base": 64,
       "offset": 4096,
@@ -2225,9 +2225,9 @@
      },
      "parts": [["mamba.intermediate_ssm", 0, 4096, 2, [3, 1, 4, 8], "torch.float32"], ["mamba.intermediate_conv_window.0", 8192, 144, 2, [3, 3, 8], "torch.bfloat16"], ["mamba.accept_count", 8480, 4, 0, [], "torch.int32"]],
      "views": {
-      "mamba.intermediate_ssm": [[0, [29, 3, 1, 4, 8], [3072, 32, 32, 8, 1], "torch.float32"], [4096, [29, 3, 1, 4, 8], [3072, 32, 32, 8, 1], "torch.float32"]],
-      "mamba.intermediate_conv_window.0": [[8192, [29, 3, 3, 8], [6144, 24, 8, 1], "torch.bfloat16"], [8336, [29, 3, 3, 8], [6144, 24, 8, 1], "torch.bfloat16"]],
-      "mamba.accept_count": [8480, [29], [3072], "torch.int32"]
+      "mamba.intermediate_ssm": [[0, [31, 3, 1, 4, 8], [3072, 32, 32, 8, 1], "torch.float32"], [4096, [31, 3, 1, 4, 8], [3072, 32, 32, 8, 1], "torch.float32"]],
+      "mamba.intermediate_conv_window.0": [[8192, [31, 3, 3, 8], [6144, 24, 8, 1], "torch.bfloat16"], [8336, [31, 3, 3, 8], [6144, 24, 8, 1], "torch.bfloat16"]],
+      "mamba.accept_count": [8480, [31], [3072], "torch.int32"]
      }
     },
     "full": {
@@ -2236,35 +2236,35 @@
      "entry_bytes": 64,
      "host_entry_bytes": 64,
      "draft_offset": null,
-     "max_slots": 5696,
-     "min_slot_index": 320,
+     "max_slots": 5952,
+     "min_slot_index": 576,
      "parts": [["k", 0, 32, 2, [1, 8], "torch.float16"], ["v", 16, 32, 2, [1, 8], "torch.float16"]],
      "views": {
-      "k": [[0, [5696, 1, 8], [32, 8, 1], "torch.float16"], [32, [5696, 1, 8], [32, 8, 1], "torch.float16"]],
-      "v": [[16, [5696, 1, 8], [32, 8, 1], "torch.float16"], [48, [5696, 1, 8], [32, 8, 1], "torch.float16"]]
+      "k": [[0, [5952, 1, 8], [32, 8, 1], "torch.float16"], [32, [5952, 1, 8], [32, 8, 1], "torch.float16"]],
+      "v": [[16, [5952, 1, 8], [32, 8, 1], "torch.float16"], [48, [5952, 1, 8], [32, 8, 1], "torch.float16"]]
      }
     }
    },
    "members": {
-    "mamba": ["up", 17, 1, 17, 20480],
-    "window_32": ["float", 356, 20, 356, 1024],
-    "request": ["float", 29, 2, 3, 12288],
-    "full": ["down", 356, 20, 356, 1024]
+    "mamba": ["up", 18, 2, 18, 20480],
+    "window_32": ["float", 372, 36, 372, 1024],
+    "request": ["float", 31, 3, 3, 12288],
+    "full": ["down", 372, 36, 372, 1024]
    },
    "pools": {
     "full": {
-     "buf_infos": [[0, 364544, 1024]],
+     "buf_infos": [[0, 380928, 1024]],
      "host_capacity": [1024, 65536],
-     "page_envelope": [356, 1024]
+     "page_envelope": [372, 1024]
     },
     "window_32": {
-     "buf_infos": [[0, 364544, 1024]],
+     "buf_infos": [[0, 380928, 1024]],
      "host_capacity": [1024, 65536],
-     "page_envelope": [356, 1024]
+     "page_envelope": [372, 1024]
     },
     "mamba": {
-     "buf_infos": [[0, 364544, 20480]],
-     "host_capacity": [16, 327680]
+     "buf_infos": [[0, 380928, 20480]],
+     "host_capacity": [17, 348160]
     }
    },
    "layer_maps": {
@@ -2272,11 +2272,11 @@
     "state": [[0, 0], [2, 1]]
    },
    "capacity": {
-    "available": 2688,
+    "available": 2656,
     "size_full": 1024,
-    "draft_virtual_id_space": 5695,
+    "draft_virtual_id_space": 5951,
     "size_swa": 1024,
-    "state_slots": 16
+    "state_slots": 17
    }
   },
   "tri_pp_stage": {

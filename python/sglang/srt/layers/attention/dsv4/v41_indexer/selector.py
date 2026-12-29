@@ -5,8 +5,7 @@ for torch-scored rows) under SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC and
 SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK. FlashInfer breaks ties by score column, so every
 caller lays its columns out in logical order: positions, block ids, or ascending
 candidate blocks. sgl-kernel keeps DeepSelect, top-k v2 and the bf16 sparse kernel.
-torch has no V4.1 top-k of its own and runs them too, as on main, with
-``use_topk_v2`` off, so its fp32 paged decode takes top-k v1."""
+torch shares the V4.1 sgl-kernel selections and their CUDA routing plans."""
 
 from __future__ import annotations
 
@@ -20,7 +19,7 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
 from sglang.kernels.ops.attention.dsv4.topk import (
-    topk_transform_paged,
+    topk_transform_paged_aot,
     topk_transform_paged_v2,
     topk_transform_ragged_v2,
     topk_transform_sparse,
@@ -46,8 +45,6 @@ class TopKSelector:
         device: Optional[Union[torch.device, str]] = None,
     ) -> None:
         if backend.is_sgl_kernel() or backend.is_torch():
-            # V4.1 has no torch top-k: torch runs sgl-kernel's selections, as on main,
-            # where its PagedIndexerMetadata.use_topk_v2 stays off.
             self.backend = DSATopKBackend.SGL_KERNEL
         elif backend.is_flashinfer():
             self.backend = DSATopKBackend.FLASHINFER
@@ -186,16 +183,14 @@ class TopKSelector:
             if logits.dtype == torch.bfloat16:
                 topk_transform_paged_bf16(logits, seq_lens, page_table, out, page_size)
             elif metadata.use_topk_v2:
+                if rows is None:
+                    plan = metadata.topk_metadata
+                assert plan is not None, "missing top-k v2 plan for paged rows"
                 topk_transform_paged_v2(
-                    logits,
-                    seq_lens,
-                    page_table,
-                    out,
-                    page_size,
-                    metadata.topk_metadata if plan is None else plan,
+                    logits, seq_lens, page_table, out, page_size, plan
                 )
             else:
-                topk_transform_paged(logits, seq_lens, page_table, out, page_size)
+                topk_transform_paged_aot(logits, seq_lens, page_table, out, page_size)
             return
         self._paged(logits, seq_lens, page_table, out, page_size)
 

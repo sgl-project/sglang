@@ -14,6 +14,7 @@ import logging
 import math
 import re
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from typing import Dict, List, Optional, Union
 
 import numpy as np
@@ -570,6 +571,7 @@ class KimiK3ImageProcessor(
 ):
     models = [KimiK3ForConditionalGeneration, KimiK31ForConditionalGeneration]
     pixel_values_in_model_dtype = True
+    video_input_support = True
     causal_media_prefix_models = (KimiK3ForConditionalGeneration,)
     artifact_modality = Modality.IMAGE
     # Preserve alpha for checkpoint-configured compositing after resize.
@@ -773,9 +775,10 @@ class KimiK3ImageProcessor(
         """
         processor = processor or self._processor
         artifacts, eager = self._stage_deferred_artifacts(entries)
-        features = processor.prepare_image_features(
-            [entries[index].media for index in eager]
-        )
+        with self._on_base_gpu() if eager else nullcontext():
+            features = processor.prepare_image_features(
+                [entries[index].media for index in eager]
+            )
         return self._complete_artifacts(artifacts, entries, eager, features)
 
     def _stage_deferred_artifacts(self, entries):
@@ -1074,9 +1077,12 @@ class KimiK3ImageProcessor(
         self, images, *, processor=None, allow_gpu=True, retry_on_cpu=True, cast=True
     ):
         processor = processor or self._processor
-        features, *rest = processor.prepare_image_features(
-            unwrap_kimi_images(images), allow_gpu=allow_gpu, retry_on_cpu=retry_on_cpu
-        )
+        with self._on_base_gpu() if allow_gpu and images else nullcontext():
+            features, *rest = processor.prepare_image_features(
+                unwrap_kimi_images(images),
+                allow_gpu=allow_gpu,
+                retry_on_cpu=retry_on_cpu,
+            )
         if cast:
             features = [self._cast_pixel_values(feature) for feature in features]
         return features, *rest

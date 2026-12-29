@@ -57,7 +57,7 @@ export const config = {
       ],
     },
     {
-      id: "speculative", title: "Speculative Decoding (MTP)", default: "disabled",
+      id: "speculative", title: "Speculative (MTP)", default: "disabled",
       options: [
         { id: "disabled", label: "Disabled" },
         {

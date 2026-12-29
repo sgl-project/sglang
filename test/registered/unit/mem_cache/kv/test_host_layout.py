@@ -87,6 +87,7 @@ class TestHostLayouts(CustomTestCase):
                                     hicache_size=0,
                                     hicache_io_backend="kernel",
                                     hicache_mem_layout=layout,
+                                    hicache_mamba_dtype="auto",
                                 ),
                             ),
                             patch.object(

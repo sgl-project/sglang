@@ -285,16 +285,18 @@ class C_SchedulerRequestReceiver(BaseHook):
 
     # Set by the owning scheduler after the native worker establishes its context.
     output_length_policy = None
+    context_len = None
 
     @classmethod
     def hook(cls, target):
         pull_raw = target._pull_raw_reqs
 
         def pull_and_sample(self):
-            requests = pull_raw(self)
+            raw = pull_raw(self)
+            requests = raw[0] if isinstance(raw, tuple) else raw
             policy = cls.output_length_policy
             if not requests or policy is None:
-                return requests
+                return raw
             from sglang.srt.managers.io_struct import (
                 BatchTokenizedGenerateReqInput,
                 TokenizedGenerateReqInput,
@@ -314,10 +316,10 @@ class C_SchedulerRequestReceiver(BaseHook):
                     ):
                         params = copy(req.sampling_params)
                         params.max_new_tokens = policy.sample(
-                            max_length=self.model_config.context_len
+                            max_length=cls.context_len
                         )
                         req.sampling_params = params
-            return requests
+            return raw
 
         target._pull_raw_reqs = pull_and_sample
         if Envs.simulation_mode() == "BLOCKING":
@@ -388,6 +390,7 @@ class C_SchedulerHook(BaseHook):
 
             parallel = get_parallel()
             self.sim_shared_length = parallel.pp_size > 1 or parallel.attn_tp_size > 1
+            C_SchedulerRequestReceiver.context_len = self.model_config.context_len
             C_SchedulerRequestReceiver.output_length_policy = (
                 self.sim_output_length
                 if self.sim_shared_length
@@ -905,10 +908,12 @@ class C_SchedulerHook(BaseHook):
 
                 if timing is None:
                     hicache_l2_load_dur = StateManager.pop_hicache_l2_load_dur()
+                    hicache_l2_visible_load_dur = hicache_l2_load_dur
                     hicache_l2_load_stats = StateManager.pop_hicache_l2_load_stats()
                     preprocess = C_SchedulerHook.GET_NEW_BATCH_PREFILL_TIME_COST
                 else:
                     hicache_l2_load_dur = timing.load_duration
+                    hicache_l2_visible_load_dur = timing.visible_load
                     hicache_l2_load_stats = result.simulation_l2_stats
                     preprocess = result.simulation_preprocess
                 hicache_l2_backup_dur = StateManager.pop_hicache_l2_backup_dur()
@@ -951,6 +956,7 @@ class C_SchedulerHook(BaseHook):
                     "requests": timing.batch.request_info() if timing else [],
                     "forward_latency": current_inference_dur,
                     "l2_load_latency": hicache_l2_load_dur,
+                    "l2_visible_load_latency": hicache_l2_visible_load_dur,
                     "l2_blocking_wall_latency": timing.blocked_load_wall
                     if timing
                     else 0.0,

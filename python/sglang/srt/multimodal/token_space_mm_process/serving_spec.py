@@ -30,6 +30,10 @@ class TokenSpaceServingSpec:
     def __init__(self, hf_config):
         self.hf_config = hf_config
 
+    def normalize_chat_messages(self, processor, messages, template_kwargs):
+        """Return native prompt order for media extraction, or defer to the template."""
+        return None
+
     def build_mm_tokens(self, processor):
         """The prompt's media markers that request validation reads, or None.
 

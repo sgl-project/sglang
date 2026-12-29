@@ -2,11 +2,14 @@
 
 use std::time::Duration;
 
+use crate::message::config::DisaggregationMode;
 use crate::message::ids::Rid;
 use crate::message::multimodal::MmItem;
 use crate::message::request::{GenerateRequest, MmData, RenderedChat};
 use crate::message::sampling::SamplingParams;
+use crate::utils::environ;
 
+use super::frontend_state::InferenceBlocker;
 use super::handle::CoreHandle;
 use crate::api_server::core::{CoreError, CoreEvent, HealthStatus, ReceivedAs};
 
@@ -29,7 +32,80 @@ pub(crate) enum VlmWarmupPrompt {
     Rendered(Box<RenderedChat>),
 }
 
+/// The deep probe's heartbeat window, `SGLANG_HEALTH_CHECK_TIMEOUT` (default 20 s).
+pub(crate) fn health_check_timeout() -> Duration {
+    Duration::from_secs(environ::env_i64("SGLANG_HEALTH_CHECK_TIMEOUT", 20).max(0) as u64)
+}
+
+/// One rank's health as the node's `grpc.health.v1` services read it; peers
+/// send it to each other msgpack-encoded (`HealthCheckReq`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum RankHealth {
+    Probed(HealthStatus),
+    /// Not probed: inference is blocked on purpose.
+    Blocked(InferenceBlocker),
+}
+
+impl RankHealth {
+    /// Whether the rank can serve new inference requests.
+    pub(crate) fn is_ready(self) -> bool {
+        self == Self::Probed(HealthStatus::Healthy)
+    }
+
+    /// Whether the rank can go on without a restart: only a dead thread or
+    /// a scheduler that stopped while nothing blocks it needs one.
+    pub(crate) fn is_live(self) -> bool {
+        !matches!(
+            self,
+            Self::Probed(HealthStatus::ThreadPanicked | HealthStatus::Stalled)
+        )
+    }
+}
+
+/// The probe as Python's `health_generate` builds it. A client cannot submit
+/// one: `into_requests` refuses its rid prefix, so only this path mints it.
+pub(crate) fn health_probe_request(rid: Rid, is_disaggregation: bool) -> GenerateRequest {
+    GenerateRequest {
+        rid,
+        input_ids: Some(vec![0]),
+        sampling_params: SamplingParams {
+            max_new_tokens: Some(1),
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stream: false,
+        // Python's `GenerateReqInput` default; a body without the field gets it too.
+        logprob_start_len: -1,
+        bootstrap_host: is_disaggregation.then(|| FAKE_BOOTSTRAP_HOST.into()),
+        bootstrap_room: is_disaggregation.then_some(0),
+        ..Default::default()
+    }
+}
+
 impl CoreHandle {
+    /// This rank's [`RankHealth`]. Draining, a dead thread and warmup are
+    /// reported first, so a fatal failure stays visible while paused; then a
+    /// blocker, without the probe its scheduler would leave unanswered or that
+    /// would run on released memory; otherwise [`CoreHandle::probe_health`].
+    pub(crate) async fn probe_rank(&self, timeout: Duration) -> Result<RankHealth, CoreError> {
+        if self.is_draining() || self.thread_panicked() || !self.is_serving() {
+            return self.probe_health(timeout).await.map(RankHealth::Probed);
+        }
+        let probe = match self.inner.frontend.begin_probe() {
+            Ok(probe) => probe,
+            Err(blocker) => return Ok(RankHealth::Blocked(blocker)),
+        };
+        let status = self.probe_health(timeout).await?;
+        drop(probe);
+        // A pause or operation that began mid-probe explains a stall.
+        if status == HealthStatus::Stalled
+            && let Some(blocker) = self.inner.frontend.inference_blocker()
+        {
+            return Ok(RankHealth::Blocked(blocker));
+        }
+        Ok(RankHealth::Probed(status))
+    }
+
     /// Confirm that scheduler output is moving. The response heartbeat is the
     /// signal rather than this probe's own result, matching Python's
     /// `last_receive_tstamp` behavior on a busy server.
@@ -57,6 +133,10 @@ impl CoreHandle {
     async fn run_health_probe(&self, timeout: Duration) -> Result<HealthStatus, CoreError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let baseline = self.response_activity();
+        let is_disaggregation = match tokio::time::timeout_at(deadline, self.model_facts()).await {
+            Ok(facts) => facts.disaggregation_mode != DisaggregationMode::Null,
+            Err(_) => self.inner.frontend.cached().disaggregation_mode != DisaggregationMode::Null,
+        };
         let rid = Rid::new_health_check();
         // Python's probe (`health_generate`), as its request log shows it.
         let mut body = serde_json::json!({
@@ -65,7 +145,7 @@ impl CoreHandle {
             "sampling_params": {"max_new_tokens": 1, "temperature": 0.0},
             "log_metrics": false,
         });
-        if self.inner.is_disaggregation {
+        if is_disaggregation {
             body["bootstrap_host"] = FAKE_BOOTSTRAP_HOST.into();
             body["bootstrap_room"] = 0.into();
         }
@@ -73,22 +153,7 @@ impl CoreHandle {
             snapshot: self.snapshot_body(&body, None, &http::HeaderMap::new()),
             started_at: None,
         };
-        let probe = GenerateRequest {
-            rid,
-            input_ids: Some(vec![0]),
-            sampling_params: SamplingParams {
-                max_new_tokens: Some(1),
-                temperature: 0.0,
-                ..Default::default()
-            },
-            stream: false,
-            bootstrap_host: self
-                .inner
-                .is_disaggregation
-                .then(|| FAKE_BOOTSTRAP_HOST.into()),
-            bootstrap_room: self.inner.is_disaggregation.then_some(0),
-            ..Default::default()
-        };
+        let probe = health_probe_request(rid, is_disaggregation);
         // The probe's own result is not awaited. Its call stays alive while
         // the heartbeat is observed, then aborts on drop to clean up a probe
         // that a busy scheduler skipped without producing a terminal frame.
