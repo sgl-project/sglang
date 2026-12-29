@@ -427,7 +427,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     target=run_on_device,
                     args=(
                         self.kv_args.gpu_id,
-                        self.transfer_worker,
+                        self._run_transfer_worker,
                         queue,
                         executor,
                         (
@@ -524,24 +524,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     "Failed to signal mooncake transfer worker on teardown"
                 )
 
-        # Shutdown thread pool executors (PREFILL role).
-        for executor in getattr(self, "executors", []):
-            try:
-                executor.shutdown(wait=False, cancel_futures=True)
-            except TypeError:
-                # Python < 3.9 does not support cancel_futures
-                executor.shutdown(wait=False)
-            except Exception:
-                logger.exception("Failed to shutdown executor on teardown")
-        self.executors = []
-
-        # Join workers before touching their sockets: ZMQ sockets aren't
-        # thread-safe, so don't close server_socket while a worker may poll it.
-        workers_alive = False
+        # A live worker may still poll ZMQ or write registered KV. Fail the
+        # switch before the scheduler can reuse the pool for the new role.
         for t in self._worker_threads:
             t.join(timeout=3.0)
-            workers_alive |= t.is_alive()
+        if any(t.is_alive() for t in self._worker_threads):
+            self._tp_up_scratch.abandon()
+            raise RuntimeError("Mooncake workers did not stop during PD role switch")
         self._worker_threads = []
+        self.executors = []
 
         # Drop the queues so their buffered tasks/senders are released too.
         self.transfer_queues = []
@@ -574,10 +565,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             logger.exception("Failed to destroy mooncake zmq context during teardown")
 
         try:
-            if workers_alive:
-                self._tp_up_scratch.abandon()
-            else:
-                self._tp_up_scratch.close()
+            self._tp_up_scratch.close()
         except Exception:
             logger.exception("Failed to release TP-up gather scratch on teardown")
         # Deregister memory from the transfer engine, staging buffers included.
@@ -3611,6 +3599,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         falls back to its release timeout instead."""
         if self.enable_deferred_decode_kv_release:
             self.poison_deferred_ack_room(room)
+
+    def _run_transfer_worker(self, queue, executor, staging_buffer, worker_index):
+        # A failed layer can return from _await_transfer_futures while other
+        # writes are running. Include their drain in the worker's bounded join.
+        with executor:
+            self.transfer_worker(queue, executor, staging_buffer, worker_index)
 
     def transfer_worker(
         self,

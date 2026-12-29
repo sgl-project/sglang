@@ -314,7 +314,7 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         m = self._manager()
         for i, (q, ex) in enumerate(zip(m.transfer_queues, m.executors)):
             t = threading.Thread(
-                target=m.transfer_worker, args=(q, ex, None, i), daemon=True
+                target=m._run_transfer_worker, args=(q, ex, None, i), daemon=True
             )
             t.start()
             m._worker_threads.append(t)
@@ -335,8 +335,8 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         m._tp_up_scratch.close.assert_called_once_with()
 
     def test_teardown_pins_the_gather_scratch_of_a_worker_that_outlives_the_join(self):
-        """A worker still running after the join may read its gather scratch, so it
-        stays registered and allocated after the manager is discarded."""
+        """A live worker must prevent role reuse and retain its registered
+        scratch, transport and sockets until it stops."""
         from sglang.srt.disaggregation.mooncake import tp_up_gather
 
         class _ShortJoinThread(threading.Thread):
@@ -387,8 +387,13 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
                 t.start()
                 self.assertTrue(holding.wait(10))
                 m._worker_threads = [t]
-                MooncakeKVManager.teardown(m)
+                with self.assertRaisesRegex(RuntimeError, "Mooncake workers"):
+                    MooncakeKVManager.teardown(m)
                 self.assertTrue(t.is_alive())
+                m.transport.close.assert_not_called()
+                m.server_socket.close.assert_not_called()
+                m._zmq_ctx.destroy.assert_not_called()
+                m.request_status.close.assert_not_called()
                 release.set()
                 threading.Thread.join(t, timeout=10)
                 self.assertFalse(t.is_alive())
