@@ -463,8 +463,10 @@ class _PostVerifyGraphs:
         state = self._states.get(key)
         if state is None:
             if len(self._states) >= self._max_states:
+                shrunk = self._max_states < _MAX_POST_VERIFY_STATES
                 print_warning_once(
                     f"{len(self._states)} post-verify graph keys: new ones run eagerly"
+                    + (" (the graph pool outgrew its reserve)" if shrunk else "")
                 )
                 return None
             state = self._states[key] = SimpleNamespace(
@@ -621,7 +623,7 @@ class _PostVerifyGraphs:
                         del scratch
                     reserved = _large_pool_reserved()
                     _copy_outputs(slot.outputs, self._body(slot))
-                    grew = _large_pool_reserved() > reserved
+                    growth = _large_pool_reserved() - reserved
             # Captured after the main graph in the same pool and replayed after it.
             commit_graph = torch.cuda.CUDAGraph()
             self._side_stream.wait_stream(torch.cuda.current_stream())
@@ -638,13 +640,32 @@ class _PostVerifyGraphs:
                 gc.enable()
         # e.g. no presize, a larger adaptive draft, or a padded sharded body's gather
         if self._max_states > _MAX_UNPRESIZED_POST_VERIFY_STATES and _on_any_tp_rank(
-            grew
+            growth > 0
         ):
             self._max_states = _MAX_UNPRESIZED_POST_VERIFY_STATES
+            if growth > 0:
+                self._warn_outgrown(slot, growth)
         slot.graph, slot.commit_graph = graph, commit_graph
         logger.info(
             "Captured the EAGLE post-verify graphs for batch size %d",
             slot.num_requests,
+        )
+
+    def _warn_outgrown(self, slot: SimpleNamespace, growth: int) -> None:
+        logger.warning(
+            "The post-verify graph pool outgrew its %d MiB reserve: the capture of %d "
+            "rows (%d requests x %d tokens), vocab %d, took %d MiB. At most %d graph "
+            "keys are kept now, not %d: batch sizes past them run without CUDA graphs, "
+            "which is slower. Fewer requests per rank or draft tokens take less memory.",
+            self._reserved >> 20,
+            slot.num_requests * slot.tokens_per_request,
+            slot.num_requests,
+            slot.tokens_per_request,
+            # 0: sampled on the shards
+            slot.sampled_vocab or slot.logits.shape[-1],
+            (self._reserved + growth) >> 20,
+            _MAX_UNPRESIZED_POST_VERIFY_STATES,
+            _MAX_POST_VERIFY_STATES,
         )
 
 

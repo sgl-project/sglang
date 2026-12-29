@@ -850,6 +850,51 @@ class TestPresizedPoolHoldsLaterKeys(CustomTestCase):
         self.assertLess(presized[-1] - presized[0], 8 << 20, presized)
         self.assertEqual(bound, _MAX_POST_VERIFY_STATES)
 
+    def test_only_the_capture_that_outgrows_the_reserve_warns(self):
+        """The capture that lowers the key bound says how far it outgrew the reserve and
+        for which shape, and a key refused later points back to it; captures inside the
+        reserve, or after the bound fell, say nothing."""
+
+        def body(slot):
+            scratch = slot.scratch_mib << 20
+            return (torch.empty(scratch, dtype=torch.uint8, device="cuda")[:1] + 1,)
+
+        graphs = eagle_post_verify_graphs._PostVerifyGraphs(
+            body=body, commit=lambda slot, outputs: None, sim_rng=None
+        )
+        graphs.presize = lambda slot, reserved: 0 if reserved else 32 << 20
+        with (
+            torch.cuda.stream(torch.cuda.Stream()),
+            patch(
+                "sglang.srt.distributed.parallel_state.graph_capture", _graph_capture
+            ),
+            self.assertLogs(eagle_post_verify_graphs.logger, "WARNING") as logs,
+        ):
+            for requests, scratch_mib in ((1, 16), (8, 48), (16, 96)):
+                graphs._capture(
+                    SimpleNamespace(
+                        num_requests=requests,
+                        tokens_per_request=TOKENS,
+                        sampled_vocab=VOCAB,
+                        scratch_mib=scratch_mib,
+                        device="cuda",
+                        outputs=(torch.zeros(1, dtype=torch.uint8, device="cuda"),),
+                    )
+                )
+        self.assertEqual(len(logs.output), 1, logs.output)
+        for part in (
+            "outgrew its 32 MiB reserve",
+            "56 rows (8 requests x 7 tokens), vocab 257, took 80 MiB",
+            "At most 64 graph keys",
+        ):
+            self.assertIn(part, logs.output[0])
+
+        graphs._states = dict.fromkeys(range(_MAX_UNPRESIZED_POST_VERIFY_STATES))
+        with self.assertLogs("sglang.srt.utils.log_utils", "WARNING") as logs:
+            refused = graphs.run(key="new", inputs={}, make_slot=None, sim_max_len=1)
+        self.assertIsNone(refused)
+        self.assertIn("the graph pool outgrew its reserve", logs.output[0])
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
