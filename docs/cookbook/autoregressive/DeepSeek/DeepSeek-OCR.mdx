@@ -39,9 +39,10 @@ This section provides deployment configurations optimized for different hardware
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, quantization method, and deployment strategy.
 
-import { DeepSeekOCRDeployment } from "/src/snippets/autoregressive/deepseek-ocr-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/deepseek-ai/deepseek-ocr.jsx";
 
-<DeepSeekOCRDeployment />
+<Deployment config={config} />
 
 ## 4. Model Invocation
 
@@ -114,7 +115,7 @@ We use SGLang's built-in benchmarking tool to conduct performance evaluation on 
 - Model Deployment Command:
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-OCR \
   --tp 1 \
   --dtype float16 \
@@ -183,7 +184,7 @@ Max ITL (ms):                            8.28
 - Model Deployment Command:
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-OCR \
   --tp 1 \
   --ep 1 \

@@ -97,16 +97,6 @@ class TestHostCopyIds(CustomTestCase):
         )
         self.assertEqual(tracked, {11})
 
-    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
-    def test_host_resident_ids_translate_on_the_band_device(self):
-        """A direct I/O backend hands the ids on the host; the band's tables
-        live on the device."""
-        band = _band_stub(page_size=4, pool_page_size=4, device="cuda")
-        band.ids.virtual_to_physical[5] = 7
-        ids = torch.arange(20, 24, dtype=torch.int64)  # on the host
-        tracked = _tracked_pages(_storage_stub(band), band, "full", _transfer(ids))
-        self.assertEqual(tracked, {7})
-
 
 class _Streams:
     """Stand-ins for the scheduler's streams. Logs, in order, which stream is

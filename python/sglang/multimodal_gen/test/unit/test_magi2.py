@@ -26,7 +26,7 @@ from sglang.multimodal_gen.configs.sample.magi2 import (
 )
 from sglang.multimodal_gen.runtime import server_args as server_args_module
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import SpShard
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import SpShard
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     VideoGenerationsRequest,
 )
@@ -43,6 +43,7 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import 
 )
 from sglang.multimodal_gen.runtime.models.dits import magi2_preview
 from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
+    MAGI2_COORD_COLUMNS,
     MAGI2_MODALITY_AUDIO,
     MAGI2_MODALITY_TEXT,
     MAGI2_MODALITY_VIDEO,
@@ -51,6 +52,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     Magi2ModalityRMSNorm,
     Magi2PostAdapter,
     Magi2PreAdapter,
+    Magi2SegmentLayout,
     apply_partial_rope,
     local_row_range,
     modality_runs,
@@ -77,7 +79,10 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_refiner import (
     build_mask_mod,
     cached_block_mask,
 )
-from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import pad_time_replicate
+from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import (
+    pad_time_replicate,
+    rms_norm_channels,
+)
 from sglang.multimodal_gen.runtime.pipelines.magi2 import Magi2Pipeline
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
@@ -103,7 +108,21 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     build_timesteps,
 )
 from sglang.multimodal_gen.runtime.server_args import set_global_server_args
-from sglang.multimodal_gen.runtime.warmup_request_builder import lighten_warmup_req
+from sglang.multimodal_gen.runtime.warmup.request_builder import lighten_warmup_req
+
+
+class TestTurboVAEChannelNorm(unittest.TestCase):
+    @torch.no_grad()
+    def test_matches_fp32_product_without_mutating_input(self):
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            x = torch.randn(1, 5, 8, 3, 4, dtype=dtype).transpose(1, 2)
+            original = x.clone()
+            variance = x.float().pow(2).mean(dim=1, keepdim=True)
+            expected = (x * torch.rsqrt(variance + 1e-8)).to(dtype)
+            actual = rms_norm_channels(x, eps=1e-8)
+            self.assertEqual(actual.dtype, dtype)
+            self.assertTrue(torch.equal(actual, expected))
+            self.assertTrue(torch.equal(x, original))
 
 
 class TestTurboVAEPadTimeReplicate(unittest.TestCase):
@@ -331,6 +350,50 @@ class TestMagi2FourierRope(unittest.TestCase):
         rope = Magi2FourierRope(NUM_BANDS)
         embedding = rope(magi2_coords.video_coords(latent_shape=(1, 1, 1)))
         self.assertTrue(torch.isfinite(embedding).all())
+
+    def test_the_adapter_reuses_the_projection_across_steps(self):
+        """Slicing the coords in the caller makes a fresh view per step, which no
+        object-keyed cache can hit; the adapter passes the range instead."""
+        from types import SimpleNamespace
+
+        config = SimpleNamespace(
+            residual_stream_dim=8,
+            time_channel_dim=0,
+            video_in_channels=4,
+            audio_in_channels=2,
+            text_in_channels=3,
+            rope_bands=NUM_BANDS,
+        )
+        adapter = Magi2PreAdapter(config)
+        layout = Magi2SegmentLayout(
+            total_tokens=4,
+            video_index=torch.tensor([0, 1]),
+            audio_index=torch.tensor([2]),
+            text_index=torch.tensor([3]),
+            modality_ids=torch.tensor([0, 0, 1, 2]),
+            cu_seqlens=torch.tensor([0, 4], dtype=torch.int32),
+            max_seqlen=4,
+            video_latent_thw=(1, 2, 1),
+        )
+        inputs = dict(
+            video=torch.randn(2, 4),
+            audio=torch.randn(1, 2),
+            text=torch.randn(1, 3),
+            layout=layout,
+            coords=torch.randn(4, MAGI2_COORD_COLUMNS),
+            timestep=torch.zeros(1),
+        )
+        with torch.no_grad():
+            _, first = adapter(**inputs)
+            _, second = adapter(**inputs)
+        self.assertIs(second, first)
+
+    def test_a_parameter_built_under_inference_mode_still_caches(self):
+        """An inference tensor has no version counter; reading one unguarded raises."""
+        with torch.inference_mode():
+            rope = Magi2FourierRope(NUM_BANDS)
+            coords = magi2_coords.text_coords(num_tokens=3)
+            self.assertIs(rope(coords), rope(coords))
 
 
 class TestApplyPartialRope(unittest.TestCase):
@@ -770,6 +833,23 @@ class TestBlockMaskWidth(unittest.TestCase):
         mask = cached_block_mask(grid=grid, device=torch.device("cpu"))
         self.assertEqual(mask.kv_indices.shape[-1], grid.num_tiles)
 
+    def test_pure_padding_tiles_are_pruned(self):
+        device = torch.device("cpu")
+        # 256 video tokens, five tail tokens, then a mixed tile and two pure pad tiles.
+        grid = _grid(5, 379)
+        keep = cached_block_mask(grid=grid, device=device).to_dense()[0, 0].bool()
+        self.assertEqual(tuple(keep.shape), (5, 5))
+        self.assertFalse(keep[:, 3:].any())
+        self.assertTrue(keep[3:, 0].all())
+        self.assertFalse(keep[3:, 1:].any())
+
+        positions = torch.arange(grid.num_valid_tokens)
+        required = build_mask_mod(grid=grid, device=device)(
+            None, None, positions[:, None], positions[None, :]
+        )
+        kept = keep[positions[:, None] // 128, positions[None, :] // 128]
+        self.assertTrue(kept[required].all())
+
 
 class TestCompileRegions(unittest.TestCase):
     def test_preview_compiles_whole_blocks_only(self):
@@ -907,6 +987,105 @@ def _unbiased_scores(router, tokens):
         router.num_heads, router.num_experts, router.head_dim
     )
     return torch.einsum("thd,hed->the", tokens.float(), gate.float()).sigmoid()
+
+
+class TestMagi2PipelineGroups(unittest.TestCase):
+    def test_explicit_counts_reduce_to_a_divisor(self):
+        from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
+            resolve_pipeline_groups,
+        )
+
+        for requested, local_heads, want in (
+            (0, 6, 1),
+            (1, 6, 1),
+            (2, 6, 2),
+            (5, 6, 3),
+            (6, 6, 6),
+            (4, 3, 3),
+            (2, 1, 1),
+        ):
+            with mock.patch.dict(
+                os.environ,
+                {"SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS": str(requested)},
+            ):
+                self.assertEqual(
+                    resolve_pipeline_groups(
+                        local_heads=local_heads, preferred=4, group=None
+                    ),
+                    want,
+                    f"requested={requested} local_heads={local_heads}",
+                )
+
+    def test_a_group_spanning_hosts_is_not_one_nvlink_domain(self):
+        """Two ranks on each of two hosts report distinct ids, but NVML here sees
+        neither peer: uniqueness alone must not pass the group off as one host's."""
+        from sglang.multimodal_gen.runtime.models.dits.magi2_moe import _peer_devices
+
+        def peers(rows):
+            # Each row is (physical device id, host tag).
+            return [torch.tensor(row, dtype=torch.int64) for row in rows]
+
+        self.assertEqual(_peer_devices(peers([[0, 7], [1, 7]])), [0, 1])
+        self.assertEqual(_peer_devices(peers([[0, 7], [1, 7], [2, 9], [3, 9]])), [])
+        self.assertEqual(_peer_devices(peers([[0, 7], [2, 7], [0, 7]])), [])
+
+    def test_no_devices_reads_as_not_nvlink(self):
+        """An empty handle list has no pair to check, so the probe would say yes."""
+        from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
+            _peers_are_nvlink,
+        )
+
+        asked = []
+
+        def always_full(devices):
+            asked.append(devices)
+            return True
+
+        peers = [torch.tensor(row, dtype=torch.int64) for row in ([0, 7], [1, 9])]
+        self.assertFalse(_peers_are_nvlink(peers, always_full))
+        self.assertEqual(asked, [])
+
+
+class TestMagi2WeightDerivedCaches(unittest.TestCase):
+    def test_the_update_hook_clears_a_sink_attention_at_its_real_nesting(self):
+        """The block owns ``attention.attn``, so a hook that guesses another path
+        leaves every sink cache serving the previous checkpoint."""
+        from sglang.multimodal_gen.runtime.models.dits.magi2_preview import (
+            Magi2PreviewDiT,
+        )
+
+        class Attention(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.attn = Magi2SinkAttention(
+                    num_heads=2, head_dim=8, sink_token_num=1
+                )
+                self.rope = Magi2FourierRope(NUM_BANDS)
+
+        class Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.attention = Attention()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.blocks = nn.ModuleList([Block()])
+                self.pre_adapter = nn.Module()
+                self.pre_adapter.rope = Magi2FourierRope(NUM_BANDS)
+
+        model = Model()
+        attention = model.blocks[0].attention.attn
+        attention._impl = object()
+        attention._group_impls = ((), [])
+        coords = magi2_coords.text_coords(num_tokens=3)
+        model.pre_adapter.rope._cache[coords] = ("fingerprint", coords)
+
+        Magi2PreviewDiT.refresh_weight_derived_caches(model, weights_path=None)
+
+        self.assertIsNone(attention._impl)
+        self.assertIsNone(attention._group_impls)
+        self.assertEqual(len(model.pre_adapter.rope._cache), 0)
 
 
 class TestMagi2MoERouterSelection(unittest.TestCase):
@@ -1343,6 +1522,84 @@ class TestTextEncoderSourceRank(unittest.TestCase):
 
 
 class TestLoaderPrecision(unittest.TestCase):
+    def test_training_checkpoint_does_not_retry_unsafe_load(self):
+        with mock.patch.object(
+            torch, "load", side_effect=AttributeError("optimizer")
+        ) as load:
+            with self.assertRaises(ValueError) as ctx:
+                magi2_loader._torch_load("checkpoint.ckpt")
+        self.assertIn("model.safetensors", str(ctx.exception))
+        self.assertIsInstance(ctx.exception.__cause__, AttributeError)
+        load.assert_called_once_with(
+            "checkpoint.ckpt", map_location="cpu", weights_only=True
+        )
+
+    def test_turbo_vae_loads_shipped_ckpt_shape_and_prefers_safetensors(self):
+        import tempfile
+        from collections import OrderedDict
+        from pathlib import Path
+
+        from safetensors.torch import save_file
+
+        from sglang.multimodal_gen.configs.models.vaes.magi2 import (
+            Magi2TurboVAEArchConfig,
+            Magi2TurboVAEConfig,
+        )
+        from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import (
+            Magi2TurboVAE,
+        )
+
+        # Tiny turbo VAE config so the test runs in milliseconds on CPU.
+        tiny_config = Magi2TurboVAEConfig(
+            arch_config=Magi2TurboVAEArchConfig(
+                latent_channels=4,
+                decoder_block_out_channels=(4, 8),
+                decoder_layers_per_block=(1, 1, 1),
+                decoder_spatio_temporal_scaling=(False, False),
+                decoder_spatio_only=(False, False),
+                decoder_is_dw_conv=(False, False, False),
+            )
+        )
+        ref = Magi2TurboVAE(tiny_config)
+        ema_state = OrderedDict(
+            (f"module.{k}", v.detach().clone()) for k, v in ref.state_dict().items()
+        )
+        ckpt_payload = {
+            "epoch": 4,
+            "current_step": 340000,
+            "optimizer_state": {
+                "gen_optimizer": {"state": {0: {"step": torch.tensor(1)}}},
+            },
+            "state_dict": {"gen_model": {}},
+            "ema_state_dict": ema_state,
+            "scaler_state": {"scale": 1.0},
+            "sampler_state": {"epoch": 4, "seed": 0},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_path = Path(tmp) / "checkpoint.ckpt"
+            torch.save(ckpt_payload, ckpt_path)
+            loaded = magi2_loader.load_magi2_turbo_vae(
+                component_path=tmp,
+                config=tiny_config,
+                device=torch.device("cpu"),
+                param_dtype=torch.float32,
+            )
+            for k, v in ref.state_dict().items():
+                torch.testing.assert_close(loaded.state_dict()[k], v)
+
+            # When model.safetensors exists, load_magi2_turbo_vae prefers it over checkpoint.ckpt.
+            scaled = {k: (v + 1.0).contiguous() for k, v in ref.state_dict().items()}
+            save_file(scaled, str(Path(tmp) / "model.safetensors"))
+            ckpt_path.write_bytes(b"corrupt-should-not-be-read")
+            loaded_st = magi2_loader.load_magi2_turbo_vae(
+                component_path=tmp,
+                config=tiny_config,
+                device=torch.device("cpu"),
+                param_dtype=torch.float32,
+            )
+            for k, v in scaled.items():
+                torch.testing.assert_close(loaded_st.state_dict()[k], v)
+
     _LOADER_CLASSES = {
         "transformer": Magi2PreviewDiTLoader,
         "transformer_2": Magi2RefinerDiTLoader,

@@ -13,11 +13,11 @@ use sglang_api_types::api::v1::{
     token_ids_or_list,
 };
 
-use super::kimi_k3_tag::auto_tool_call_tag;
 use super::request::{
     OneOrList, ResponseFormat, StreamOptions, custom_labels, default_model, format_json_schema,
     lora_path, one, usage_flags, yes,
 };
+use super::tag::kimi_k3::auto_tool_call_tag;
 use super::wire::{
     Reply, StreamState, abort_event, client_abort_reply, finish_fields, logprob_slice,
     logprobs_length, now, unary_reply,
@@ -29,7 +29,7 @@ use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetecto
 use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
 mod tools;
 
-use tools::RequestTools;
+use tools::{Parsers, RequestTools, ToolConstraint};
 
 #[cfg(feature = "render")]
 mod deepseek;
@@ -137,7 +137,7 @@ impl ChatModel {
                 .map(|tokenizer| DeepSeekOutput::new(v41, tokenizer))
         };
         let (chat_encoding_spec, deepseek) = match formatter {
-            ChatFormatter::KimiK3 => (Some("kimi_k3"), None),
+            ChatFormatter::KimiK3 | ChatFormatter::KimiK31 => (Some("kimi_k3"), None),
             ChatFormatter::DeepSeekV4(tokenizer) => (Some("dsv4"), deepseek(false, tokenizer)),
             ChatFormatter::DeepSeekV41(tokenizer) => (Some("dsv41"), deepseek(true, tokenizer)),
             _ => (None, None),
@@ -168,10 +168,11 @@ impl ChatModel {
             Some("dsv41") => ("deepseek-v41", "deepseekv41"),
             _ => return Ok(false),
         };
-        if reasoning_parser != Some(reasoning) && tool_call_parser != Some(tool) {
+        let is_reasoning = |name: &str| name.eq_ignore_ascii_case(reasoning);
+        if !reasoning_parser.is_some_and(is_reasoning) && tool_call_parser != Some(tool) {
             return Ok(false);
         }
-        match reasoning_parser.is_none_or(|name| name == reasoning)
+        match reasoning_parser.is_none_or(is_reasoning)
             && tool_call_parser.is_none_or(|name| name == tool)
         {
             true => Ok(true),
@@ -205,11 +206,16 @@ impl ChatModel {
     /// tokens: `_process_messages` keeps them for gpt-oss (its harmony channel
     /// markers) and Gemma 4.
     pub fn keeps_special_tokens(&self, reasoning_parser: Option<&str>) -> bool {
-        matches!(
-            self.model_type.as_deref(),
-            Some("gpt_oss" | "gemma4" | "gemma4_unified")
-        ) || self.is_kimi_k3()
-            || matches!(reasoning_parser, Some("kimi_k3" | "beam"))
+        self.model_type.as_deref().is_some_and(|model_type| {
+            ["gpt_oss", "gemma4", "gemma4_text", "gemma4_unified"]
+                .iter()
+                .any(|name| model_type.eq_ignore_ascii_case(name))
+        }) || self.is_kimi_k3()
+            || reasoning_parser.is_some_and(|name| {
+                ["kimi_k3", "beam", "qwen4", "muse"]
+                    .iter()
+                    .any(|parser| name.eq_ignore_ascii_case(parser))
+            })
     }
 
     /// `_reported_prompt_tokens`: the prompt tokens left out of `usage`.
@@ -349,6 +355,8 @@ struct ChatRequest {
     #[serde(default)]
     no_stop_trim: bool,
     #[serde(default)]
+    ignore_stop_in_reasoning: bool,
+    #[serde(default)]
     ignore_eos: bool,
     #[serde(default)]
     continue_final_message: bool,
@@ -384,9 +392,9 @@ impl ChatRequest {
     }
 }
 
-/// Fields that change behavior this module does not reproduce yet.
+/// Boolean flags whose default `false` needs no extra handling, but any other
+/// value changes behavior this module does not reproduce yet.
 const UNSUPPORTED_FIELDS: &[&str] = &[
-    "input_ids",
     "return_hidden_states",
     "return_routed_experts",
     "return_cached_tokens_details",
@@ -399,11 +407,18 @@ const UNSUPPORTED_FIELDS: &[&str] = &[
     "return_sampling_mask",
     "return_flat_raw_output_top_logprobs",
     "return_flat_raw_sampling_mask",
+    "use_audio_in_video",
+];
+
+/// Non-boolean fields whose presence (any non-null value, including `false`)
+/// must decline to the full chat handler.
+const UNSUPPORTED_NON_BOOL_FIELDS: &[&str] = &[
+    "input_ids",
     "sampling_logprobs_mode",
     "video_config",
     "max_dynamic_patch",
     "min_dynamic_patch",
-    "use_audio_in_video",
+    "web_search_options",
 ];
 
 const TASKS: &[&str] = &[
@@ -413,19 +428,6 @@ const TASKS: &[&str] = &[
     "domain",
     "title",
     "read_url",
-];
-
-const EFFORT_TIERS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-
-/// `ChatCompletionMessageGenericParam` roles, matched case-insensitively.
-const GENERIC_ROLES: &[&str] = &[
-    "system",
-    "assistant",
-    "tool",
-    "function",
-    "developer",
-    "latest_reminder",
-    "root",
 ];
 
 /// Lower a chat body into a `/generate` body, as
@@ -441,12 +443,27 @@ pub fn lower_chat(
 ) -> Result<(GenerateRequest, ChatResponder), Unsupported> {
     let original: Value =
         serde_json::from_slice(body).map_err(|_| Unsupported("unparsed_request"))?;
-    let Value::Object(mut raw) = original.clone() else {
+    lower_chat_value(&original, headers, settings, model, render, tokenizer)
+}
+
+/// Lower an already parsed request so a host can reuse it on decline.
+pub fn lower_chat_value(
+    original: &Value,
+    headers: &OpenAiHeaders<'_>,
+    settings: &OpenAiSettings,
+    model: &ChatModel,
+    render: impl FnOnce(&Value) -> Option<Vec<u32>>,
+    tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
+) -> Result<(GenerateRequest, ChatResponder), Unsupported> {
+    let Value::Object(raw) = original else {
         return Err(Unsupported("unparsed_request"));
     };
     if UNSUPPORTED_FIELDS
         .iter()
         .any(|field| raw.get(*field).is_some_and(|v| v != false))
+        || UNSUPPORTED_NON_BOOL_FIELDS
+            .iter()
+            .any(|field| raw.get(*field).is_some_and(|v| !v.is_null()))
         || raw
             .get("messages")
             .and_then(Value::as_array)
@@ -463,15 +480,17 @@ pub fn lower_chat(
     }
     let reasoning_parser = settings.reasoning_parser.as_deref();
     let tool_call_parser = settings.tool_call_parser.as_deref();
-    let tools = RequestTools::parse(&raw)?;
-    if let Some(tools) = &tools
-        && (tools.choice.forces_call() || tools.strict())
-        && (tool_call_parser.is_some() || model.chat_encoding_spec.is_some())
-    {
-        return Err(Unsupported("tool_choice"));
+    let tools = RequestTools::parse(raw)?;
+    let parsers = Parsers {
+        tool_call: tool_call_parser,
+        reasoning: reasoning_parser,
+        chat_encoding_spec: model.chat_encoding_spec.as_deref(),
+    };
+    if let Some(tools) = &tools {
+        tools.check_parsers(&parsers)?;
     }
     // recipe parses DeepSeek output from its token ids in place of both parsers.
-    let deepseek = deepseek::parsing(model, settings, &original, tools.is_some())?;
+    let deepseek = deepseek::parsing(model, settings, original, tools.is_some())?;
     let parser = match reasoning_parser {
         Some(name) if deepseek.is_none() => {
             Some(think_config(name).ok_or(Unsupported("reasoning_parser"))?)
@@ -507,20 +526,24 @@ pub fn lower_chat(
     {
         return Err(Unsupported("invalid_request"));
     }
-    let thinking_kwarg = normalize_reasoning_inputs(&mut raw)?;
-    if raw
-        .get("reasoning_effort")
-        .is_some_and(|e| !valid_effort(e))
+    let thinking_kwarg = normalize_reasoning_inputs(original)?;
+    let mut request =
+        ChatRequest::deserialize(original).map_err(|_| Unsupported("unparsed_request"))?;
+    // `map_deepseek_prefix_completion`: a final assistant message carrying
+    // `prefix: true` spells `continue_final_message`, which `render` and the
+    // engine both read, so the typed flag must agree.
+    if !request.continue_final_message
+        && let Some(last) = request.messages.last()
     {
-        return Err(Unsupported("invalid_request"));
+        request.continue_final_message = last["prefix"] == Value::Bool(true)
+            && last["role"]
+                .as_str()
+                .is_some_and(|role| role.eq_ignore_ascii_case("assistant"));
     }
-    let mut request: ChatRequest =
-        serde_json::from_value(Value::Object(raw)).map_err(|_| Unsupported("unparsed_request"))?;
     validate(&request, settings, model)?;
     if request.logprobs && tokenizer.is_none() {
         return Err(Unsupported("no_tokenizer"));
     }
-    let prompt_ids = render(&original).ok_or(Unsupported("render"))?;
 
     let kwargs = template_kwargs(
         request.chat_template_kwargs.take().unwrap_or_default(),
@@ -555,14 +578,27 @@ pub fn lower_chat(
             if last["content"].is_null() && parser.is_some() && request.separate_reasoning {
                 return Err(Unsupported("invalid_request"));
             }
+            if last["content"].is_array() && parser.is_some() {
+                return Err(Unsupported("continue_final_message"));
+            }
             Some(last["content"].as_str().unwrap_or_default().to_owned())
         }
         _ => None,
     };
 
-    let mut lowered = generate_body(
-        &request, &kwargs, model, prompt_ids, thinking, headers, settings,
-    )?;
+    let mut lowered = generate_body(&request, &kwargs, model, thinking, headers, settings)?;
+    if request.ignore_stop_in_reasoning
+        && let (Some(config), Some(prev)) = (parser, previous_content.as_deref())
+    {
+        lowered.initial_reasoning_state = Some(
+            if config.continuation_in_reasoning(prev, thinking) {
+                "open"
+            } else {
+                "closed"
+            }
+            .to_owned(),
+        );
+    }
     lowered.custom_labels = labels;
     let Some(sampling_params_or_list::Value::One(sampling)) = lowered
         .sampling_params
@@ -571,7 +607,7 @@ pub fn lower_chat(
     else {
         unreachable!("one sampling configuration")
     };
-    if reasoning_parser == Some("beam") {
+    if reasoning_parser.is_some_and(|name| name.eq_ignore_ascii_case("beam")) {
         if request.continue_final_message {
             return Err(Unsupported("continue_final_message"));
         }
@@ -584,6 +620,25 @@ pub fn lower_chat(
             return Err(Unsupported("response_format"));
         }
         sampling.spaces_between_special_tokens = Some(false);
+    }
+    // Python composes `OrFormat(json_schema, tool_calls)` for `tool_choice="auto"`
+    // (and Kimi-K3's response-wrapped answer tag for `tool_choice="none"` with
+    // tools) when a JSON `response_format` and tool-call parser are active. This
+    // intentionally falls back conservatively for any parser/backend so the
+    // processor never drops tools or diverges from Python's structural_tag path.
+    let kimi_k3_none_tools = model.is_kimi_k3()
+        && tool_call_parser == Some("kimi_k3")
+        && reasoning_parser.is_some_and(|name| name.eq_ignore_ascii_case("kimi_k3"))
+        && tools.is_none()
+        && tool_definitions.as_ref().is_some_and(|t| !t.is_empty());
+    if tool_call_parser.is_some()
+        && (tools.as_ref().is_some_and(RequestTools::is_auto) || kimi_k3_none_tools)
+        && sampling
+            .json_schema
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+    {
+        return Err(Unsupported("tools_with_json_schema"));
     }
     // `get_structure_constraint`: K3's tool parser constrains `auto` calls by
     // its structural tag, unless the request is already constrained; Python
@@ -603,9 +658,7 @@ pub fn lower_chat(
             sampling.structural_tag = Some(python_json(&tag, true));
         }
     }
-    if let Some(tools) = &tools
-        && let Some(schema) = tools.json_schema_constraint(parallel_tool_calls)?
-    {
+    if let Some(tools) = &tools {
         let constrained = [
             &sampling.regex,
             &sampling.ebnf,
@@ -614,11 +667,15 @@ pub fn lower_chat(
         ]
         .iter()
         .any(|value| value.as_deref().is_some_and(|value| !value.is_empty()));
-        // `to_sampling_params` refuses a forced call next to another constraint.
-        if constrained {
-            return Err(Unsupported("invalid_request"));
+        match tools.constraint(&parsers, parallel_tool_calls, constrained)? {
+            Some(ToolConstraint::JsonSchema(schema)) => {
+                sampling.json_schema = Some(python_json(&schema, true));
+            }
+            Some(ToolConstraint::StructuralTag(tag)) => {
+                sampling.structural_tag = Some(python_json(&tag, true));
+            }
+            None => {}
         }
-        sampling.json_schema = Some(python_json(&schema, true));
     }
     if let Some(stop) = tool_call_stop {
         let mut stops = match sampling.stop.take().and_then(|s| s.value) {
@@ -631,6 +688,13 @@ pub fn lower_chat(
         }
         sampling.stop = Some(OneOrList::List(stops).into());
     }
+    // Finish fallible protocol checks before doing any prompt work.
+    let ids = render(original).ok_or(Unsupported("render"))?;
+    lowered.input_ids = Some(TokenIdsOrList {
+        value: Some(token_ids_or_list::Value::One(TokenIds {
+            ids: ids.into_iter().map(i64::from).collect(),
+        })),
+    });
     let (include_usage, continuous_usage_stats) =
         usage_flags(request.stream_options.as_ref(), settings);
     let reasoning = parser
@@ -758,10 +822,9 @@ fn truthy(value: &Value) -> bool {
 
 fn has_tools_or_media(message: &Value) -> bool {
     let media = |part: &Value| {
-        matches!(
-            part["type"].as_str(),
-            Some("image_url" | "video_url" | "audio_url" | "input_audio")
-        )
+        part["type"]
+            .as_str()
+            .is_some_and(|kind| kind != "file" && crate::chat_protocol::is_media_part_type(kind))
     };
     message.get("tools").is_some_and(truthy)
         || message["content"]
@@ -780,78 +843,12 @@ pub fn has_reasoning_alias(message: &Value) -> bool {
         && message["reasoning_content"].is_null()
 }
 
-fn valid_effort(effort: &Value) -> bool {
-    match effort {
-        Value::String(tier) => EFFORT_TIERS.contains(&tier.as_str()),
-        Value::Number(n) => n.as_f64().is_some_and(|f| (0.0..=0.99).contains(&f)),
-        _ => false,
-    }
-}
-
-fn apply_effort_field(raw: &mut Map<String, Value>, effort: &Value) -> Result<(), Unsupported> {
-    match effort {
-        Value::String(tier) if EFFORT_TIERS.contains(&tier.as_str()) => {
-            raw.insert("reasoning_effort".into(), effort.clone());
-        }
-        Value::Number(n) => {
-            raw.insert("reasoning_effort".into(), json!(n.as_f64()));
-        }
-        Value::Null => {}
-        _ => return Err(Unsupported("invalid_request")),
-    }
-    Ok(())
-}
-
-fn normalize_reasoning_object(
-    raw: &mut Map<String, Value>,
-    reasoning: &Map<String, Value>,
-) -> Result<Option<Value>, Unsupported> {
-    let effort = reasoning
-        .get("effort")
-        .filter(|e| !e.is_null())
-        .or_else(|| reasoning.get("reasoning_effort"))
-        .unwrap_or(&Value::Null);
-    apply_effort_field(raw, effort)?;
-    let enabled = reasoning
-        .get("enabled")
-        .filter(|e| !e.is_null())
-        .or_else(|| reasoning.get("enable"));
-    let enabled = match enabled {
-        Some(Value::String(s)) => {
-            ["1", "true", "yes", "y", "on"].contains(&s.trim().to_lowercase().as_str())
-        }
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Null) | None => false,
-        Some(_) => return Err(Unsupported("invalid_request")),
-    };
-    Ok(enabled.then_some(Value::Bool(true)))
-}
-
-/// `ChatCompletionRequest.normalize_reasoning_inputs`.
-fn normalize_reasoning_inputs(raw: &mut Map<String, Value>) -> Result<Option<Value>, Unsupported> {
-    let mut thinking = match raw.get("reasoning").cloned() {
-        Some(Value::Object(reasoning)) => normalize_reasoning_object(raw, &reasoning)?,
-        _ => None,
-    };
-    let mut thinking_type = None;
-    if let Some(Value::Object(thinking_cfg)) = raw.get("thinking").cloned() {
-        if let Some(effort) = thinking_cfg.get("effort").filter(|e| !e.is_null()) {
-            apply_effort_field(raw, effort)?;
-        }
-        thinking_type = thinking_cfg.get("type").filter(|t| !t.is_null()).cloned();
-    }
-    if let Some(effort) = raw.get("reasoning_effort").filter(|e| !e.is_null()) {
-        if effort.is_boolean() {
-            return Err(Unsupported("invalid_request"));
-        }
-        thinking = Some(Value::Bool(effort != "none"));
-    }
-    if let Some(kind) = thinking_type {
-        thinking = Some(Value::Bool(kind != "disabled"));
-    } else if raw.get("thinking").is_some_and(Value::is_object) && thinking.is_none() {
-        thinking = Some(Value::Bool(true));
-    }
-    Ok(thinking)
+/// `ChatCompletionRequest.normalize_reasoning_inputs`: validates the request's
+/// effort and derives the thinking toggle from `thinking`, effort, or the
+/// untyped `reasoning` dict (`enabled`/`enable` truthiness).
+fn normalize_reasoning_inputs(raw: &Value) -> Result<Option<Value>, Unsupported> {
+    crate::reasoning::normalized_request_effort(raw).map_err(|_| Unsupported("invalid_request"))?;
+    Ok(crate::reasoning::requested_thinking(raw).map(Value::Bool))
 }
 
 /// `OpenAIServingChat._validate_request`, for the checks requests here can fail.
@@ -873,7 +870,12 @@ fn validate(
     if limits.into_iter().flatten().any(|limit| limit < 0) {
         return invalid;
     }
-    if !request.messages.iter().all(valid_message) {
+    if !request.messages.iter().all(|message| {
+        crate::chat_protocol::valid_message(
+            message,
+            crate::chat_protocol::text_or_assistant_thinking_part,
+        )
+    }) {
         return invalid;
     }
     if request
@@ -896,82 +898,10 @@ fn validate(
     Ok(())
 }
 
-/// Whether Pydantic accepts `message` as a `ChatCompletionMessageParam` with
-/// text-only content. The renderer drops content parts it does not know, so
-/// any other message goes to the engine, which validates it as Python does.
-fn valid_message(message: &Value) -> bool {
-    let Some(message) = message.as_object() else {
-        return false;
-    };
-    let role = message.get("role").and_then(Value::as_str);
-    let text_content = |content: &Value| match content {
-        Value::String(_) => true,
-        Value::Array(parts) => parts.iter().all(text_part),
-        _ => false,
-    };
-    match role {
-        // `ChatCompletionMessageUserParam`: the role is case-sensitive and content is required.
-        Some("user") => message.get("content").is_some_and(text_content),
-        Some(role) if GENERIC_ROLES.contains(&role.to_lowercase().as_str()) => {
-            optional(message, "content", text_content)
-                && optional(message, "name", Value::is_string)
-                && optional(message, "tool_call_id", Value::is_string)
-                && optional(message, "reasoning_content", Value::is_string)
-                && optional(message, "phase", |p| {
-                    p == "commentary" || p == "final_answer"
-                })
-                && optional(message, "tool_calls", |calls| {
-                    calls
-                        .as_array()
-                        .is_some_and(|calls| calls.iter().all(valid_tool_call))
-                })
-                // Non-empty tools never get here.
-                && optional(message, "tools", |tools| {
-                    tools.as_array().is_some_and(Vec::is_empty)
-                })
-        }
-        _ => false,
-    }
-}
-
-/// A text or `tool_reference` content part.
-fn text_part(part: &Value) -> bool {
-    match part["type"].as_str() {
-        Some("text") => part["text"].is_string(),
-        Some("tool_reference") => part["name"].is_string(),
-        _ => false,
-    }
-}
-
-/// `ToolCall`: `type` defaults to `"function"` but is not nullable.
-fn valid_tool_call(call: &Value) -> bool {
-    let Some(call) = call.as_object() else {
-        return false;
-    };
-    optional(call, "id", Value::is_string)
-        && optional(call, "index", |i| i.is_i64() || i.is_u64())
-        && call.get("type").is_none_or(|t| t == "function")
-        && call
-            .get("function")
-            .and_then(Value::as_object)
-            .is_some_and(|function| {
-                optional(function, "name", Value::is_string)
-                    && optional(function, "arguments", |a| a.is_string() || a.is_object())
-            })
-}
-
-/// An `Optional[...]` field: absent, null, or `valid`.
-fn optional(object: &Map<String, Value>, key: &str, valid: impl Fn(&Value) -> bool) -> bool {
-    object
-        .get(key)
-        .is_none_or(|value| value.is_null() || valid(value))
-}
-
 fn generate_body(
     request: &ChatRequest,
     kwargs: &Map<String, Value>,
     model: &ChatModel,
-    prompt_ids: Vec<u32>,
     thinking: bool,
     headers: &OpenAiHeaders<'_>,
     settings: &OpenAiSettings,
@@ -1027,6 +957,7 @@ fn generate_body(
         ebnf: request.ebnf.clone(),
         n: Some(request.n),
         no_stop_trim: Some(request.no_stop_trim),
+        ignore_stop_in_reasoning: request.ignore_stop_in_reasoning.then_some(true),
         ignore_eos: Some(request.ignore_eos),
         skip_special_tokens: Some(request.skip_special_tokens),
         logit_bias: request.logit_bias.clone().unwrap_or_default(),
@@ -1071,11 +1002,6 @@ fn generate_body(
         routing_key: headers.routing_key.map(str::to_owned),
         custom_logit_processor: request.custom_logit_processor.clone().map(Into::into),
         images_config: request.images_config.clone(),
-        input_ids: Some(TokenIdsOrList {
-            value: Some(token_ids_or_list::Value::One(TokenIds {
-                ids: prompt_ids.into_iter().map(i64::from).collect(),
-            })),
-        }),
         require_reasoning: Some(thinking),
         ..Default::default()
     })
@@ -1691,7 +1617,6 @@ mod tests {
             json!([{"role": "USER", "content": "hi"}]),
             json!([{"role": "bot", "content": "hi"}]),
             json!([{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}]),
-            json!([{"role": "assistant", "content": [{"type": "thinking", "thinking": "t"}]}]),
             json!([{"role": "user", "content": [{"type": "tool_reference"}]}]),
             json!([{"role": "user", "content": [{"type": "text"}]}]),
             json!([{"role": "user", "content": 1}]),
@@ -1702,6 +1627,28 @@ mod tests {
             json!([{"role": "assistant", "content": null, "tool_calls": [{"function": null}]}]),
             json!([{"role": "assistant", "content": null, "tool_calls": [{"type": null, "function": {}}]}]),
             json!([{"role": "assistant", "content": null, "tool_calls": [{"function": {"arguments": 1}}]}]),
+        ] {
+            assert_eq!(
+                unsupported(messages.clone()),
+                Some("invalid_request"),
+                "{messages}"
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_thinking_parts_are_validated_by_role_and_payload() {
+        assert_eq!(
+            unsupported(json!([{"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "t"},
+                {"type": "reasoning", "text": "r", "thinking": null},
+                {"type": "text", "text": "a"},
+            ]}])),
+            None
+        );
+        for messages in [
+            json!([{"role": "user", "content": [{"type": "thinking", "thinking": "t"}]}]),
+            json!([{"role": "assistant", "content": [{"type": "thinking", "thinking": "t", "text": "both"}]}]),
         ] {
             assert_eq!(
                 unsupported(messages.clone()),
@@ -1786,6 +1733,52 @@ mod tests {
         {
             Some(sampling_params_or_list::Value::One(sampling)) => sampling.max_new_tokens,
             _ => unreachable!("one sampling configuration"),
+        }
+    }
+
+    /// The DeepSeek `prefix: true` spelling reaches the typed
+    /// `continue_final_message`, so beam's continuation refusal catches both
+    /// spellings and the reasoning parser sees the continued content.
+    #[test]
+    fn prefix_spells_continue_final_message() {
+        let messages = |prefix: bool| {
+            let mut last = json!({"role": "assistant", "content": "Hel"});
+            if prefix {
+                last["prefix"] = json!(true);
+            }
+            json!([{"role": "user", "content": "hi"}, last])
+        };
+        for parser in ["beam", "BEAM"] {
+            let settings = OpenAiSettings {
+                reasoning_parser: Some(parser.into()),
+                ..OpenAiSettings::default()
+            };
+            for body in [
+                json!({"messages": messages(true)}),
+                json!({"messages": messages(false), "continue_final_message": true}),
+            ] {
+                assert_eq!(
+                    lower(body.clone(), &settings).err(),
+                    Some("continue_final_message"),
+                    "{parser}: {body}"
+                );
+            }
+            assert_eq!(
+                lower(
+                    json!({"response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}}}),
+                    &settings
+                )
+                .err(),
+                Some("response_format"),
+                "{parser}"
+            );
+            assert_eq!(
+                lower(json!({"messages": messages(false)}), &settings)
+                    .unwrap()
+                    .require_reasoning,
+                Some(true),
+                "{parser}"
+            );
         }
     }
 
@@ -1909,6 +1902,109 @@ mod tests {
         assert!(created.iter().all(|c| *c == json!(1)), "{created:?}");
     }
 
+    #[test]
+    fn auto_tools_with_json_response_format_falls_back_to_python() {
+        let body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "list /tmp"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "list_files",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+                }
+            }],
+            "tool_choice": "auto",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "files",
+                    "schema": {"type": "object", "properties": {"count": {"type": "integer"}}}
+                }
+            }
+        });
+        let settings = OpenAiSettings {
+            tool_call_parser: Some("kimi_k3".into()),
+            ..OpenAiSettings::default()
+        };
+        let model = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let err = lower_chat(
+            &serde_json::to_vec(&body).unwrap(),
+            &OpenAiHeaders::default(),
+            &settings,
+            &model,
+            |_: &Value| Some(vec![1]),
+            None,
+        )
+        .err()
+        .expect("expected fallback to Python for auto tools + json_schema");
+        assert_eq!(err.0, "tools_with_json_schema");
+    }
+
+    #[test]
+    fn kimi_k3_none_tools_with_json_response_format_falls_back_to_python() {
+        let body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "list /tmp"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "list_files",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+                }
+            }],
+            "tool_choice": "none",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "files",
+                    "schema": {"type": "object", "properties": {"count": {"type": "integer"}}}
+                }
+            }
+        });
+        let model = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        for parser in ["kimi_k3", "KIMI_K3"] {
+            let settings = OpenAiSettings {
+                tool_call_parser: Some("kimi_k3".into()),
+                reasoning_parser: Some(parser.into()),
+                ..OpenAiSettings::default()
+            };
+            let err = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &settings,
+                &model,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .err()
+            .expect("expected fallback to Python for kimi_k3 none tools + json_schema");
+            assert_eq!(err.0, "tools_with_json_schema", "{parser}");
+        }
+        // Without --reasoning-parser kimi_k3, Python keeps bare json_schema too.
+        let no_rp = OpenAiSettings {
+            tool_call_parser: Some("kimi_k3".into()),
+            ..OpenAiSettings::default()
+        };
+        assert!(
+            lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &no_rp,
+                &model,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .is_ok()
+        );
+    }
+
     /// A K3 cache hit reaching the generation stub left out of `prompt_tokens`
     /// is capped at `prompt_tokens`; one ending before the stub, and other
     /// models, keep the engine's count. Unary, final-usage and continuous-usage
@@ -1997,5 +2093,94 @@ mod tests {
             .filter_map(|event| serde_json::from_str::<Value>(event.strip_prefix("data: ")?).ok())
             .find_map(|chunk| chunk.get("usage").filter(|u| !u.is_null()).cloned())
             .expect("usage chunk")
+    }
+
+    #[test]
+    fn continuation_keeps_grammar_gate_separate_from_initial_reasoning_state() {
+        let settings = OpenAiSettings {
+            reasoning_parser: Some("qwen3".into()),
+            ..Default::default()
+        };
+        let model = ChatModel::default();
+        // enable_thinking=false + literal <think> in continued prefix must NOT flip
+        // require_reasoning (grammar gate) to true, whether or not ignore_stop_in_reasoning is set.
+        for ignore_stop in [false, true] {
+            let body = json!({
+                "model": "m",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "literal <think>"}
+                ],
+                "continue_final_message": true,
+                "chat_template_kwargs": {"enable_thinking": false},
+                "regex": "[0-9]+",
+                "ignore_stop_in_reasoning": ignore_stop,
+            });
+            let (lowered, _) = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &settings,
+                &model,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(lowered.require_reasoning, Some(false));
+            assert_eq!(
+                lowered.initial_reasoning_state.as_deref(),
+                ignore_stop.then_some("open")
+            );
+        }
+        // enable_thinking=true + closed continuation keeps require_reasoning=true (grammar gate)
+        // and sets initial_reasoning_state="closed" when ignore_stop_in_reasoning=true.
+        let closed_body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "<think>done</think>Answer:"}
+            ],
+            "continue_final_message": true,
+            "chat_template_kwargs": {"enable_thinking": true},
+            "ignore_stop_in_reasoning": true,
+        });
+        let (lowered, _) = lower_chat(
+            &serde_json::to_vec(&closed_body).unwrap(),
+            &OpenAiHeaders::default(),
+            &settings,
+            &model,
+            |_: &Value| Some(vec![1]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(lowered.require_reasoning, Some(true));
+        assert_eq!(lowered.initial_reasoning_state.as_deref(), Some("closed"));
+    }
+
+    #[test]
+    fn lower_chat_value_defers_render_until_protocol_checks_pass() {
+        let beam_settings = OpenAiSettings {
+            reasoning_parser: Some("beam".into()),
+            ..Default::default()
+        };
+        let beam_cont = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "Hel"},
+            ],
+            "continue_final_message": true,
+        });
+        assert_eq!(
+            lower_chat_value(
+                &beam_cont,
+                &OpenAiHeaders::default(),
+                &beam_settings,
+                &ChatModel::default(),
+                |_: &Value| panic!("render must not run when lowering declines early"),
+                None,
+            )
+            .err(),
+            Some(Unsupported("continue_final_message"))
+        );
     }
 }
