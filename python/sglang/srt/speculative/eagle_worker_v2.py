@@ -208,6 +208,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
     # Whether the last build wrote into that buffer, so the caller copies out only
     # a result the next draft would overwrite, not one that owns its memory.
     _draft_probs_aliased: bool = False
+    # Rows that buffer needs, resolved with the chain buffers; 0 means every draft
+    # stacks into its own tensor.
+    _draft_probs_max_bs: int = 0
     # Set before graph capture: the draft graphs keep their logits on vocab shards
     # and take the top-1 with distributed_argmax.
     vocab_shard_draft: bool = False
@@ -515,6 +518,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 device=self.device,
             )
         )
+        self._draft_probs_max_bs = self._resolve_draft_probs_max_bs()
 
     def _init_dsa_index_share_state(self) -> None:
         # Populate DSA index-share fields from the draft runner's hf_config.
@@ -1064,14 +1068,16 @@ class EAGLEWorkerV2(BaseSpecWorker):
         eager draft would outlive the rule above, since with a PP>1 tail draft
         another micro-batch drafts before this one verifies.
         """
+        max_bs = self._draft_probs_max_bs
+        if max_bs == 0:
+            return torch.stack(draft_probs_list, dim=1)
         first = draft_probs_list[0]
         bs = first.shape[0]
         shape = (len(draft_probs_list), first.shape[-1])
         out = self._draft_probs_out
         if out is None or out.shape[1:] != shape or out.dtype != first.dtype:
-            max_bs = self._draft_probs_max_bs()
             # Allocating inside a capture would place the buffer in that graph's pool.
-            if max_bs == 0 or torch.cuda.is_current_stream_capturing():
+            if torch.cuda.is_current_stream_capturing():
                 return torch.stack(draft_probs_list, dim=1)
             out = torch.empty((max_bs, *shape), dtype=first.dtype, device=first.device)
             self._draft_probs_out = out
@@ -1080,16 +1086,16 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self._draft_probs_aliased = True
         return torch.stack(draft_probs_list, dim=1, out=out[:bs])
 
-    def _draft_probs_max_bs(self) -> int:
+    def _resolve_draft_probs_max_bs(self) -> int:
         """Rows the shared draft-probs buffer needs, or 0 when nothing writes there.
 
         Only a captured decode graph takes it, so the decode graph's largest batch
         bounds it -- not max_running_requests, which it used to inherit from the
-        topk=1 preallocs. Reads nothing before those exist, so a worker built
-        without them stays off this path.
+        topk=1 preallocs. Resolved alongside those buffers, so a sampled eager round
+        reads one int instead of the graph config, a worker built without them keeps
+        the class default of 0, and an adaptive-spec capture override is picked up on
+        the rebuild it already does.
         """
-        if self._topk1_parents_prealloc is None:
-            return 0
         # Shared with the graph page tables, and validated on the same hardware;
         # zero rows here means every draft stacks into its own tensor.
         if not _is_hip:
