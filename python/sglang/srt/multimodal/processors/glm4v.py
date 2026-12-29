@@ -1,14 +1,19 @@
 import asyncio
+import functools
 import json
 import math
+import re
+import threading
 from concurrent.futures import Future
 from copy import deepcopy
-from typing import List, Optional, Tuple, Union
+from typing import Any, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
 from transformers import ProcessorMixin
+from transformers.image_processing_utils import BatchFeature
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration
@@ -47,6 +52,600 @@ GLM_VIDEO_PATCH_SIZE = 14
 GLM_VIDEO_MERGE_SIZE = 2
 GLM_VIDEO_PATCH_EXPAND_FACTOR = 4
 GLM_VIDEO_FRAME_PIXELS_PER_TOKEN = (GLM_VIDEO_PATCH_SIZE * GLM_VIDEO_MERGE_SIZE) ** 2
+
+_RUST_GLM5_NEXT_UNSET = object()
+_RUST_GLM5_NEXT_MOD: Any = _RUST_GLM5_NEXT_UNSET
+_RUST_GLM5_NEXT_LOCK = threading.Lock()
+_RUST_GLM5_NEXT_ALLOWED_VIDEO_KEYS = frozenset(
+    {
+        "patch_size",
+        "merge_size",
+        "temporal_patch_size",
+        "patch_expand_factor",
+        "min_image_tokens",
+        "max_image_tokens",
+        "do_resize",
+        "do_rescale",
+        "rescale_factor",
+        "do_normalize",
+        "image_mean",
+        "image_std",
+        "resample",
+        "return_metadata",
+        "device",
+    }
+)
+_RUST_GLM5_NEXT_ALLOWED_TOP_LEVEL_VIDEO_CALL_KEYS = frozenset(
+    {
+        "videos",
+        "video_metadata",
+        "videos_kwargs",
+        "do_sample_frames",
+        "add_special_tokens",
+        "device",
+    }
+)
+_RUST_GLM5_NEXT_ALLOWED_TOP_LEVEL_MIXED_CALL_KEYS = (
+    _RUST_GLM5_NEXT_ALLOWED_TOP_LEVEL_VIDEO_CALL_KEYS
+    | frozenset({"images", "images_kwargs"})
+)
+
+
+class _PrecomputedRustVideo:
+    """Video tensor already post-processed inside `io_executor`."""
+
+    __slots__ = ("pixel_values", "video_grid_thw")
+
+    def __init__(self, pixel_values: torch.Tensor, video_grid_thw: torch.Tensor):
+        self.pixel_values = pixel_values
+        self.video_grid_thw = video_grid_thw
+
+
+def _get_rust_glm5_next():
+    """Return the compiled `sglang-mm` `glm5_next` submodule when opted in, else None."""
+    if not envs.SGLANG_GLM_RUST_MM_POSTPROCESS.get():
+        return None
+    global _RUST_GLM5_NEXT_MOD
+    if _RUST_GLM5_NEXT_MOD is not _RUST_GLM5_NEXT_UNSET:
+        return _RUST_GLM5_NEXT_MOD
+    with _RUST_GLM5_NEXT_LOCK:
+        if _RUST_GLM5_NEXT_MOD is not _RUST_GLM5_NEXT_UNSET:
+            return _RUST_GLM5_NEXT_MOD
+        try:
+            try:
+                from sglang.srt.rust_extensions.loader import load_rust_extension
+
+                _multimodal = load_rust_extension(
+                    "sglang.srt.rust_extensions._multimodal", mode="never"
+                )
+            except Exception:
+                from sglang.srt.rust_extensions import _multimodal
+
+            mod = getattr(_multimodal, "glm5_next", None)
+            if mod is None:
+                print_warning_once(
+                    "SGLANG_GLM_RUST_MM_POSTPROCESS=1 is set, but "
+                    "sglang.srt.rust_extensions._multimodal.glm5_next is not compiled; "
+                    "falling back to Python preprocessing."
+                )
+            _RUST_GLM5_NEXT_MOD = mod
+        except Exception as exc:
+            print_warning_once(
+                f"SGLANG_GLM_RUST_MM_POSTPROCESS=1 failed to load Rust extension ({exc}); "
+                "falling back to Python preprocessing."
+            )
+            _RUST_GLM5_NEXT_MOD = None
+    return _RUST_GLM5_NEXT_MOD
+
+
+def _is_bicubic_resample(resample: Any) -> bool:
+    if resample is None:
+        return True
+    if isinstance(resample, int) and int(resample) == 3:
+        return True
+    val = getattr(resample, "value", None)
+    if isinstance(val, int) and val == 3:
+        return True
+    name = getattr(resample, "name", None)
+    return isinstance(name, str) and name.upper() == "BICUBIC"
+
+
+def _parse_rgb_triplet(value: Any, default: tuple[float, float, float]):
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        v = float(value)
+        return (v, v, v) if math.isfinite(v) else None
+    try:
+        seq = list(value)
+    except TypeError:
+        return None
+    if len(seq) != 3:
+        return None
+    try:
+        triplet = (float(seq[0]), float(seq[1]), float(seq[2]))
+    except (TypeError, ValueError):
+        return None
+    return triplet if all(math.isfinite(x) for x in triplet) else None
+
+
+def _extract_rust_glm5_next_video_params(
+    video_processor: Any, proc_video_cfg: Optional[dict[str, Any]]
+) -> Optional[dict[str, Any]]:
+    if (
+        video_processor is None
+        or type(video_processor).__name__ != "Glm5NextVideoProcessor"
+        or torch.get_default_dtype() != torch.float32
+    ):
+        return None
+    overrides = dict(proc_video_cfg or {})
+    if any(
+        key not in _RUST_GLM5_NEXT_ALLOWED_VIDEO_KEYS or value is None
+        for key, value in overrides.items()
+    ):
+        return None
+    if "return_metadata" in overrides and overrides["return_metadata"] is False:
+        return None
+    if not getattr(video_processor, "max_image_tokens", None):
+        return None
+    if bool(getattr(video_processor, "do_center_crop", False)):
+        return None
+    input_data_format = getattr(video_processor, "input_data_format", None)
+    if input_data_format is not None:
+        fmt_val = getattr(input_data_format, "value", input_data_format)
+        if fmt_val != "channels_last":
+            return None
+    if (
+        hasattr(video_processor, "size")
+        and getattr(video_processor, "size", None) is None
+    ):
+        return None
+    for req_attr in (
+        "do_resize",
+        "do_rescale",
+        "do_normalize",
+        "rescale_factor",
+        "image_mean",
+        "image_std",
+        "resample",
+        "patch_size",
+        "merge_size",
+        "temporal_patch_size",
+        "patch_expand_factor",
+    ):
+        if (
+            req_attr not in overrides
+            and getattr(video_processor, req_attr, None) is None
+        ):
+            return None
+
+    def _get(name: str, default: Any):
+        if name in overrides and overrides[name] is not None:
+            return overrides[name]
+        val = getattr(video_processor, name, None)
+        return default if val is None else val
+
+    if not _is_bicubic_resample(_get("resample", None)):
+        return None
+    resize_mode = str(_get("resize_mode", "pad"))
+    if resize_mode != "pad":
+        return None
+    if not bool(_get("do_resize", True)):
+        return None
+
+    try:
+        proc_patch_size = int(
+            getattr(video_processor, "patch_size", None) or GLM_VIDEO_PATCH_SIZE
+        )
+        patch_size = int(_get("patch_size", proc_patch_size))
+        if patch_size != proc_patch_size:
+            return None
+        proc_merge_size = int(
+            getattr(video_processor, "merge_size", None) or GLM_VIDEO_MERGE_SIZE
+        )
+        merge_size = int(_get("merge_size", proc_merge_size))
+        if merge_size != proc_merge_size:
+            return None
+        proc_tps = int(getattr(video_processor, "temporal_patch_size", None) or 2)
+        temporal_patch_size = int(_get("temporal_patch_size", proc_tps))
+        if temporal_patch_size != proc_tps or temporal_patch_size != 2:
+            return None
+        proc_expand_factor = int(
+            getattr(video_processor, "patch_expand_factor", None) or 1
+        )
+        patch_expand_factor = int(_get("patch_expand_factor", proc_expand_factor))
+        if proc_expand_factor != 1 or patch_expand_factor != 1:
+            return None
+        proc_min_tokens_raw = getattr(video_processor, "min_image_tokens", None)
+        if proc_min_tokens_raw is None:
+            return None
+        proc_min_tokens = int(proc_min_tokens_raw)
+        min_image_tokens = int(_get("min_image_tokens", proc_min_tokens))
+        if min_image_tokens != proc_min_tokens:
+            return None
+        max_image_tokens_raw = _get("max_image_tokens", None)
+        if max_image_tokens_raw is None:
+            return None
+        max_image_tokens = int(max_image_tokens_raw)
+        raw_rescale_factor = _get("rescale_factor", 1.0 / 255.0)
+        rescale_factor = float(raw_rescale_factor)
+    except (TypeError, ValueError):
+        return None
+
+    if (
+        patch_size <= 0
+        or merge_size <= 0
+        or temporal_patch_size <= 0
+        or min_image_tokens < 0
+        or max_image_tokens <= 0
+        or not math.isfinite(rescale_factor)
+    ):
+        return None
+
+    do_rescale = bool(_get("do_rescale", True))
+    do_normalize = bool(_get("do_normalize", True))
+    # HF Glm5NextVideoProcessor returns uint8 when both rescale and normalize are off,
+    # or when rescale_factor is an integer/bool with do_normalize=False.
+    if not do_rescale and not do_normalize:
+        return None
+    if do_rescale and not do_normalize and isinstance(raw_rescale_factor, int):
+        return None
+    raw_mean = _get("image_mean", None)
+    raw_std = _get("image_std", None)
+    image_mean = _parse_rgb_triplet(raw_mean, (0.48145466, 0.4578275, 0.40821073))
+    image_std = _parse_rgb_triplet(raw_std, (0.26862954, 0.26130258, 0.27577711))
+    if image_mean is None or image_std is None or any(s == 0.0 for s in image_std):
+        return None
+
+    # Catch @lru_cache-warmed HF processors whose cached fused mean/std tensors
+    # were created under a non-float32 default dtype (e.g. bfloat16), probing
+    # both raw (preserving scalar mean/std cache keys) and 3-tuple forms.
+    fuse_fn = getattr(video_processor, "_fuse_mean_std_and_rescale_factor", None)
+    if callable(fuse_fn) and do_rescale and do_normalize:
+        probe_mean = tuple(raw_mean) if isinstance(raw_mean, list) else raw_mean
+        probe_std = tuple(raw_std) if isinstance(raw_std, list) else raw_std
+        mean_std_pairs = [(probe_mean, probe_std)]
+        if (image_mean, image_std) != (probe_mean, probe_std):
+            mean_std_pairs.append((image_mean, image_std))
+        for p_mean, p_std in mean_std_pairs:
+            for probe_device in (torch.device("cpu"), None):
+                try:
+                    fused = fuse_fn(
+                        do_normalize=do_normalize,
+                        image_mean=p_mean,
+                        image_std=p_std,
+                        do_rescale=do_rescale,
+                        rescale_factor=rescale_factor,
+                        device=probe_device,
+                    )
+                    if isinstance(fused, tuple) and any(
+                        isinstance(x, torch.Tensor) and x.dtype != torch.float32
+                        for x in fused
+                    ):
+                        return None
+                except Exception:
+                    pass
+
+    return {
+        "patch_size": patch_size,
+        "merge_size": merge_size,
+        "temporal_patch_size": temporal_patch_size,
+        "patch_expand_factor": patch_expand_factor,
+        "min_image_tokens": min_image_tokens,
+        "max_image_tokens": max_image_tokens,
+        "resize_mode": resize_mode,
+        "do_resize": True,
+        "do_rescale": do_rescale,
+        "rescale_factor": rescale_factor,
+        "do_normalize": do_normalize,
+        "image_mean": image_mean,
+        "image_std": image_std,
+    }
+
+
+def _as_contiguous_nhwc_u8(frames: Any) -> Optional[np.ndarray]:
+    if isinstance(frames, torch.Tensor):
+        if frames.device.type != "cpu" or frames.dtype != torch.uint8:
+            return None
+        arr = frames.numpy()
+    elif isinstance(frames, np.ndarray):
+        if frames.dtype != np.uint8:
+            return None
+        arr = frames
+    else:
+        return None
+    if arr.ndim != 4 or arr.shape[0] == 0 or arr.shape[3] != 3:
+        return None
+    if arr.shape[1] in (1, 3):
+        return None
+    return np.ascontiguousarray(arr)
+
+
+def _is_rust_glm5_next_resize_idempotent(
+    rust_mod: Any,
+    num_frames: int,
+    height: int,
+    width: int,
+    rust_params: dict[str, Any],
+) -> bool:
+    """Ensure single-pass Rust `smart_resize` matches the presize -> HF double pass."""
+    factor = (
+        int(rust_params["patch_size"])
+        * int(rust_params["merge_size"])
+        * int(rust_params["patch_expand_factor"])
+    )
+    tps = int(rust_params["temporal_patch_size"])
+    min_tok = int(rust_params["min_image_tokens"])
+    max_tok = int(rust_params["max_image_tokens"])
+    mode = str(rust_params["resize_mode"])
+    ch1, cw1, _, _ = rust_mod.smart_resize_py(
+        num_frames, height, width, tps, factor, min_tok, max_tok, mode
+    )
+    ch2, cw2, _, _ = rust_mod.smart_resize_py(
+        num_frames, int(ch1), int(cw1), tps, factor, min_tok, max_tok, mode
+    )
+    return (int(ch2), int(cw2)) == (int(ch1), int(cw1))
+
+
+def _run_rust_glm5_next_video(
+    rust_mod: Any,
+    frames: Any,
+    rust_params: dict[str, Any],
+    *,
+    want_bf16: bool,
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    try:
+        frames_np = _as_contiguous_nhwc_u8(frames)
+        if frames_np is None:
+            return None
+        if not _is_rust_glm5_next_resize_idempotent(
+            rust_mod,
+            int(frames_np.shape[0]),
+            int(frames_np.shape[1]),
+            int(frames_np.shape[2]),
+            rust_params,
+        ):
+            return None
+        patch_dim = (
+            3
+            * int(rust_params["temporal_patch_size"])
+            * int(rust_params["patch_size"])
+            * int(rust_params["patch_size"])
+        )
+        if want_bf16:
+            bits, (gt, gh, gw) = rust_mod.preprocess_video_frames_bf16(
+                frames_np, **rust_params
+            )
+            pixel_values = (
+                torch.from_numpy(bits)
+                .view(torch.bfloat16)
+                .reshape(gt * gh * gw, patch_dim)
+            )
+        else:
+            vals, (gt, gh, gw) = rust_mod.preprocess_video_frames_f32(
+                frames_np, **rust_params
+            )
+            pixel_values = torch.from_numpy(vals).reshape(gt * gh * gw, patch_dim)
+        video_grid_thw = torch.tensor([[gt, gh, gw]], dtype=torch.long)
+        return pixel_values, video_grid_thw
+    except Exception as exc:
+        print_warning_once(
+            f"GLM-5-Next Rust video postprocess failed ({exc}); falling back to Python."
+        )
+        return None
+
+
+_RUST_GLM5_NEXT_UNSUPPORTED_INIT_KWARGS_KEYS = (
+    _RUST_GLM5_NEXT_ALLOWED_VIDEO_KEYS
+    | frozenset(
+        {
+            "resize_mode",
+            "size",
+            "do_convert_rgb",
+            "do_center_crop",
+            "crop_size",
+            "data_format",
+            "input_data_format",
+            "return_tensors",
+            "do_sample_frames",
+            "fps",
+            "num_frames",
+            "pad_to_multiple_of",
+            "max_length",
+            "text_pair",
+            "truncation",
+            "padding",
+            "return_overflowing_tokens",
+        }
+    )
+)
+
+
+def _has_unsupported_rust_processor_defaults(processor: Any) -> bool:
+    """Decline Rust when tokenizer/processor init_kwargs alter HF merge defaults."""
+    tokenizer = getattr(processor, "tokenizer", None)
+    init_kwargs = getattr(tokenizer, "init_kwargs", None)
+    if not isinstance(init_kwargs, dict) or not init_kwargs:
+        return False
+
+    merge_fn = getattr(processor, "_merge_kwargs", None)
+    valid_kwargs = getattr(processor, "valid_processor_kwargs", None) or getattr(
+        processor, "valid_kwargs", None
+    )
+    if callable(merge_fn) and valid_kwargs is not None:
+        try:
+            merged_with = merge_fn(valid_kwargs, tokenizer_init_kwargs=init_kwargs)
+            merged_empty = merge_fn(valid_kwargs, tokenizer_init_kwargs={})
+            all_buckets = set(merged_with) | set(merged_empty)
+            missing = object()
+            for bucket in all_buckets:
+                if bucket == "audio_kwargs":
+                    continue
+                with_val = merged_with.get(bucket, missing)
+                empty_val = merged_empty.get(bucket, missing)
+                if isinstance(with_val, dict) and isinstance(empty_val, dict):
+                    with_b = dict(with_val)
+                    empty_b = dict(empty_val)
+                    if bucket == "text_kwargs":
+                        if (
+                            with_b.get("padding") is False
+                            and empty_b.get("padding", False) is False
+                        ):
+                            with_b.pop("padding", None)
+                            empty_b.pop("padding", None)
+                        if not with_b.get("padding") and not empty_b.get("padding"):
+                            # Benign `padding_side` in tokenizer_config.json does not alter
+                            # single-prompt unpadded tokenization when `padding` is inactive.
+                            with_b.pop("padding_side", None)
+                            empty_b.pop("padding_side", None)
+                    if with_b != empty_b:
+                        return True
+                elif with_val != empty_val:
+                    return True
+            return False
+        except Exception:
+            return True
+
+    # Fallback static key-presence check for lightweight test doubles without _merge_kwargs.
+    return any(
+        key in _RUST_GLM5_NEXT_UNSUPPORTED_INIT_KWARGS_KEYS for key in init_kwargs
+    )
+
+
+def _is_valid_rust_video_metadata(meta: Any) -> bool:
+    if isinstance(meta, dict):
+        raw_fps = meta.get("fps")
+        fps = 24.0 if raw_fps is None else float(raw_fps)
+        frames_indices = meta.get("frames_indices")
+        return frames_indices is not None and math.isfinite(fps) and fps > 0.0
+    return False
+
+
+def _decode_and_run_rust_video_sync(
+    decoder: Any,
+    video_config: dict[str, Any],
+    video_processor: Any,
+    rust_params: dict[str, Any],
+    *,
+    want_bf16: bool,
+    pixel_values_dtype: Optional[torch.dtype],
+):
+    """Decode and Rust-postprocess one video inside `io_executor` (off the event loop).
+
+    Frees raw decoded frames immediately when Rust succeeds; on decline or error,
+    restores presizing right inside the worker thread before returning to HF.
+    """
+    frames, meta = glm_sample_and_decode_sync(
+        decoder,
+        video_config,
+        video_processor,
+        skip_presize=True,
+    )
+    frame_count = (
+        len(meta["frames_indices"])
+        if isinstance(meta, dict) and meta.get("frames_indices") is not None
+        else (frames.shape[0] if hasattr(frames, "shape") else len(frames))
+    )
+    effective_decode_cfg = _glm_video_config_for_decode(video_config, frame_count)
+    rust_mod = _get_rust_glm5_next()
+    if (
+        rust_mod is not None
+        and effective_decode_cfg.get("max_tokens_per_frame") is None
+        and _is_valid_rust_video_metadata(meta)
+    ):
+        rust_out = _run_rust_glm5_next_video(
+            rust_mod, frames, rust_params, want_bf16=want_bf16
+        )
+        if rust_out is not None:
+            pixel_values, video_grid_thw = rust_out
+            if not want_bf16 and pixel_values_dtype is not None:
+                pixel_values = pixel_values.to(dtype=pixel_values_dtype).contiguous()
+            del frames
+            return _PrecomputedRustVideo(pixel_values, video_grid_thw), meta
+
+    if (
+        effective_decode_cfg.get("max_tokens_per_frame") is None
+        and (budget := effective_decode_cfg.get("_presize_budget")) is not None
+    ):
+        # Keep Flag-ON fallback aligned with HF Glm5NextVideoProcessor padding
+        # and torchvision v2 bicubic semantics so partial fallback within a
+        # multi-video request matches Rust-processed sibling videos and direct HF.
+        use_v2_resize = False
+        if type(video_processor).__name__ == "Glm5NextVideoProcessor" and getattr(
+            video_processor, "resize_mode", None
+        ) in (None, "pad"):
+            budget = {**budget, "resize_mode": "pad"}
+            use_v2_resize = True
+        frames = _pre_resize_frames_for_processor(
+            frames, **budget, use_v2_resize=use_v2_resize
+        )
+    return frames, meta
+
+
+def _build_glm5_next_video_compact_spec(
+    resolved_processor: Any,
+    video_grid_thw: torch.Tensor,
+    meta: Any,
+    *,
+    merge_size: int,
+) -> Optional[tuple[str, int, int]]:
+    """Build compact 1-placeholder-per-frame video text matching HF `Glm5NextProcessor`."""
+    replace_frame_token_id = getattr(resolved_processor, "replace_frame_token_id", None)
+    if not callable(replace_frame_token_id):
+        return None
+    grid_row = video_grid_thw[0] if video_grid_thw.ndim == 2 else video_grid_thw
+    grid_t = int(grid_row[0].item())
+    grid_h = int(grid_row[1].item())
+    grid_w = int(grid_row[2].item())
+    merge_length = int(merge_size) ** 2
+    if (
+        grid_t <= 0
+        or grid_h <= 0
+        or grid_w <= 0
+        or merge_length <= 0
+        or (grid_h * grid_w) % merge_length != 0
+    ):
+        return None
+    num_image_tokens = (grid_h * grid_w) // merge_length
+    if num_image_tokens <= 0:
+        return None
+
+    if isinstance(meta, dict):
+        raw_fps = meta.get("fps")
+        fps = 24.0 if raw_fps is None else float(raw_fps)
+        frames_indices = meta.get("frames_indices")
+        if frames_indices is None or not math.isfinite(fps) or fps <= 0.0:
+            return None
+        timestamps = [int(idx) / fps for idx in frames_indices][::2]
+    else:
+        raw_fps = getattr(meta, "fps", None)
+        fps = 24.0 if raw_fps is None else float(raw_fps)
+        if not math.isfinite(fps) or fps <= 0.0:
+            return None
+        if raw_fps is None:
+            frames_indices = getattr(meta, "frames_indices", None)
+            if frames_indices is None:
+                return None
+            timestamps = [int(idx) / fps for idx in frames_indices][::2]
+        else:
+            try:
+                timestamps = list(meta.timestamps)[::2]
+            except Exception:
+                return None
+
+    if any(not math.isfinite(float(ts)) for ts in timestamps):
+        return None
+
+    selected_timestamps = list(timestamps[:grid_t])
+    while len(selected_timestamps) < grid_t:
+        selected_timestamps.append(
+            selected_timestamps[-1] if selected_timestamps else 0
+        )
+
+    compact_text = "".join(
+        replace_frame_token_id(ts, num_image_tokens=1) for ts in selected_timestamps
+    )
+    return compact_text, grid_t, num_image_tokens
 
 
 def _glm_video_metadata(total_num_frames, fps, duration, frames_indices):
@@ -422,9 +1021,13 @@ def _pre_resize_frames_for_processor(
     min_pixels,
     max_pixels,
     resize_mode,
+    use_v2_resize=False,
 ):
     """Pre-resize in chunks to avoid HF's native-resolution float32 intermediate while preserving its output grid."""
-    import torchvision.transforms.functional as TF
+    if use_v2_resize:
+        import torchvision.transforms.v2.functional as TF
+    else:
+        import torchvision.transforms.functional as TF
 
     if not isinstance(frames, torch.Tensor):
         frames = torch.from_numpy(np.asarray(frames))
@@ -466,7 +1069,9 @@ def _pre_resize_frames_for_processor(
     return nchw.permute(0, 2, 3, 1).contiguous()
 
 
-def glm_decode_frames_at(vr, indices, video_config=None, budget_frame_count=None):
+def glm_decode_frames_at(
+    vr, indices, video_config=None, budget_frame_count=None, *, skip_presize=False
+):
     """Decode ``indices`` and resize under the shared token budget."""
     indices = list(indices)
     if not indices:
@@ -481,12 +1086,14 @@ def glm_decode_frames_at(vr, indices, video_config=None, budget_frame_count=None
     max_tokens_per_frame = video_config.get("max_tokens_per_frame")
     if max_tokens_per_frame is not None:
         frames = _resize_frames_to_max_tokens(frames, max_tokens_per_frame)
-    elif budget := video_config.get("_presize_budget"):
+    elif not skip_presize and (budget := video_config.get("_presize_budget")):
         frames = _pre_resize_frames_for_processor(frames, **budget)
     return frames
 
 
-def glm_sample_and_decode_sync(vr, video_config=None, video_processor=None):
+def glm_sample_and_decode_sync(
+    vr, video_config=None, video_processor=None, *, skip_presize=False
+):
     video_config = video_config or {}
     fps = vr.avg_fps
     if not fps or fps <= 0:
@@ -505,7 +1112,7 @@ def glm_sample_and_decode_sync(vr, video_config=None, video_processor=None):
         )
     if not indices:
         raise ValueError("Video frame sampling produced no frames")
-    frames = glm_decode_frames_at(vr, indices, video_config)
+    frames = glm_decode_frames_at(vr, indices, video_config, skip_presize=skip_presize)
     return frames, _glm_video_metadata(len(vr), fps, duration, indices)
 
 
@@ -604,9 +1211,284 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             ),
         )
 
+    def preprocess_fingerprint_payload(self) -> dict[str, Any]:
+        payload = dict(super().preprocess_fingerprint_payload())
+        if envs.SGLANG_GLM_RUST_MM_POSTPROCESS.get():
+            payload["rust_glm5_next_postprocess"] = True
+        return payload
+
+    def _call_processor_rust_glm5_next_videos(
+        self, processor, input_text, kwargs, *, processor_device=None
+    ) -> Optional[BatchFeature]:
+        try:
+            rust_mod = _get_rust_glm5_next()
+            videos = kwargs.get("videos")
+            has_precomputed = bool(
+                videos and any(isinstance(v, _PrecomputedRustVideo) for v in videos)
+            )
+            if (rust_mod is None and not has_precomputed) or not isinstance(
+                input_text, str
+            ):
+                return None
+            images = kwargs.get("images")
+            allowed_keys = (
+                _RUST_GLM5_NEXT_ALLOWED_TOP_LEVEL_MIXED_CALL_KEYS
+                if (images and has_precomputed)
+                else _RUST_GLM5_NEXT_ALLOWED_TOP_LEVEL_VIDEO_CALL_KEYS
+            )
+            if any(key not in allowed_keys for key in kwargs):
+                return None
+            video_metadata = kwargs.get("video_metadata")
+            if (
+                not videos
+                or not video_metadata
+                or len(videos) != len(video_metadata)
+                or kwargs.get("do_sample_frames") is not False
+            ):
+                return None
+            videos_kwargs = dict(kwargs.get("videos_kwargs", {}))
+            if "device" in kwargs and "device" in videos_kwargs:
+                return None
+            if (
+                images
+                and "device" in kwargs
+                and "device" in kwargs.get("images_kwargs", {})
+            ):
+                return None
+            if _has_unsupported_rust_processor_defaults(processor):
+                return None
+            video_processor = getattr(processor, "video_processor", None)
+            rust_params = _extract_rust_glm5_next_video_params(
+                video_processor, videos_kwargs
+            )
+            if rust_params is None:
+                return None
+            tokenizer = getattr(processor, "tokenizer", None)
+            video_token = getattr(self, "VIDEO_TOKEN", None)
+            if (
+                tokenizer is None
+                or not isinstance(video_token, str)
+                or not video_token
+                or input_text.count(video_token) != len(videos)
+            ):
+                return None
+            target_id = int(self.IM_TOKEN_ID)
+            im_token_str = getattr(self, "IMAGE_TOKEN", None) or (
+                tokenizer.convert_ids_to_tokens(target_id)
+                if hasattr(tokenizer, "convert_ids_to_tokens")
+                else None
+            )
+            if not images:
+                if (
+                    isinstance(im_token_str, str)
+                    and im_token_str
+                    and im_token_str in input_text
+                ):
+                    return None
+            else:
+                if (
+                    not isinstance(im_token_str, str)
+                    or not im_token_str
+                    or input_text.count(im_token_str) != len(images)
+                ):
+                    return None
+
+            want_bf16 = getattr(self, "_pixel_values_dtype", None) == torch.bfloat16
+            all_pixels: list[torch.Tensor] = []
+            all_grids: list[torch.Tensor] = []
+            compact_specs: list[tuple[str, int, int]] = []
+            merge_size = int(rust_params["merge_size"])
+
+            for frames, meta in zip(videos, video_metadata, strict=True):
+                if isinstance(frames, _PrecomputedRustVideo):
+                    pixel_values = frames.pixel_values
+                    grid_1x3 = frames.video_grid_thw
+                elif has_precomputed:
+                    # This video already ran fallback presize inside `io_executor`;
+                    # do not re-enter Rust on the event loop; delegate only this video to HF.
+                    vid_kwargs = dict(videos_kwargs)
+                    if "device" in kwargs:
+                        vid_kwargs.setdefault("device", kwargs["device"])
+                    with self._temporary_fast_processor_cuda_pool(processor_device):
+                        hf_vid = processor.video_processor(
+                            videos=[frames],
+                            video_metadata=[meta],
+                            do_sample_frames=False,
+                            return_tensors="pt",
+                            **vid_kwargs,
+                        )
+                    raw_px = hf_vid.get("pixel_values_videos")
+                    if raw_px is None:
+                        raw_px = hf_vid["pixel_values"]
+                    pixel_values = (
+                        self._cast_pixel_values(raw_px).to("cpu").contiguous()
+                    )
+                    grid_1x3 = torch.as_tensor(hf_vid["video_grid_thw"]).to("cpu")
+                    if grid_1x3.ndim == 1:
+                        grid_1x3 = grid_1x3.unsqueeze(0)
+                else:
+                    rust_out = (
+                        _run_rust_glm5_next_video(
+                            rust_mod, frames, rust_params, want_bf16=want_bf16
+                        )
+                        if rust_mod is not None
+                        else None
+                    )
+                    if rust_out is None:
+                        return None
+                    pixel_values, grid_1x3 = rust_out
+                spec = _build_glm5_next_video_compact_spec(
+                    processor,
+                    grid_1x3,
+                    meta,
+                    merge_size=merge_size,
+                )
+                if spec is None:
+                    return None
+                all_pixels.append(pixel_values)
+                all_grids.append(grid_1x3)
+                compact_specs.append(spec)
+
+            # Delegate images in mixed requests directly to `processor.image_processor`
+            # (preserving ExactGpuGlm5NextImageProcessor on CUDA and HF CPU path on CPU).
+            image_out = None
+            image_token_counts: list[int] = []
+            if images:
+                image_kwargs = dict(kwargs.get("images_kwargs", {}))
+                if "device" in kwargs:
+                    image_kwargs["device"] = kwargs["device"]
+                with self._temporary_fast_processor_cuda_pool(processor_device):
+                    image_out = processor.image_processor(
+                        images=images, return_tensors="pt", **image_kwargs
+                    )
+                    self._move_processor_output_to_cpu(image_out)
+                img_merge_area = int(processor.image_processor.merge_size) ** 2
+                image_token_counts = [
+                    int(x)
+                    for x in (
+                        image_out["image_grid_thw"].prod(-1) // img_merge_area
+                    ).tolist()
+                ]
+                if len(image_token_counts) != len(images):
+                    return None
+
+            # Splice compact (1-placeholder-per-frame) replacements into the full
+            # prompt in exact left-to-right order before tokenizing so non-special
+            # BPE boundaries (e.g. `<|video|>and`) match HF bit-for-bit.
+            slot_expansions: list[int] = []
+            if not images:
+                parts = input_text.split(video_token)
+                if len(parts) != len(compact_specs) + 1:
+                    return None
+                compact_prompt_chunks: list[str] = [parts[0]]
+                for (compact_text, grid_t, num_image_tokens), trailing in zip(
+                    compact_specs, parts[1:], strict=True
+                ):
+                    compact_prompt_chunks.append(compact_text)
+                    compact_prompt_chunks.append(trailing)
+                    slot_expansions.extend([num_image_tokens] * grid_t)
+                compact_prompt = "".join(compact_prompt_chunks)
+            else:
+                pattern = re.compile(
+                    f"{re.escape(im_token_str)}|{re.escape(video_token)}"
+                )
+                compact_prompt_chunks = []
+                last_end = 0
+                img_i = 0
+                vid_i = 0
+                for match in pattern.finditer(input_text):
+                    compact_prompt_chunks.append(input_text[last_end : match.start()])
+                    tok_str = match.group(0)
+                    if tok_str == im_token_str:
+                        compact_prompt_chunks.append(im_token_str)
+                        slot_expansions.append(image_token_counts[img_i])
+                        img_i += 1
+                    else:
+                        compact_text, grid_t, num_image_tokens = compact_specs[vid_i]
+                        compact_prompt_chunks.append(compact_text)
+                        slot_expansions.extend([num_image_tokens] * grid_t)
+                        vid_i += 1
+                    last_end = match.end()
+                compact_prompt_chunks.append(input_text[last_end:])
+                if img_i != len(image_token_counts) or vid_i != len(compact_specs):
+                    return None
+                compact_prompt = "".join(compact_prompt_chunks)
+
+            add_special_tokens = kwargs.get("add_special_tokens", True)
+            compact_ids = tokenizer.encode(
+                compact_prompt, add_special_tokens=bool(add_special_tokens)
+            )
+            if compact_ids.count(target_id) != len(slot_expansions):
+                return None
+
+            out_ids: list[int] = []
+            slot_idx = 0
+            for tok in compact_ids:
+                tok_int = int(tok)
+                if tok_int == target_id:
+                    out_ids.extend([target_id] * slot_expansions[slot_idx])
+                    slot_idx += 1
+                else:
+                    out_ids.append(tok_int)
+
+            expected_total_tokens = sum(slot_expansions)
+            if (
+                slot_idx != len(slot_expansions)
+                or out_ids.count(target_id) != expected_total_tokens
+            ):
+                return None
+
+            pixel_values_videos = (
+                all_pixels[0] if len(all_pixels) == 1 else torch.cat(all_pixels, dim=0)
+            )
+            video_grid_thw = torch.cat(all_grids, dim=0)
+            input_ids_tensor = torch.tensor([out_ids], dtype=torch.long)
+            # Emit image keys before video keys to match HF Glm5NextProcessor ordering.
+            data: dict[str, Any] = {}
+            if image_out is not None:
+                data["pixel_values"] = image_out["pixel_values"]
+                data["image_grid_thw"] = image_out["image_grid_thw"]
+            data["pixel_values_videos"] = pixel_values_videos
+            data["video_grid_thw"] = video_grid_thw
+            data["input_ids"] = input_ids_tensor
+            data["attention_mask"] = torch.ones_like(input_ids_tensor)
+            result = BatchFeature(data=data, tensor_type=None)
+            self._move_processor_output_to_cpu(result)
+            return result
+        except Exception as exc:
+            if has_precomputed:
+                raise
+            print_warning_once(
+                f"GLM-5-Next Rust video processor failed ({exc}); falling back to Python."
+            )
+            return None
+
     def _call_processor(self, processor, input_text, processor_device, kwargs) -> dict:
         kwargs = dict(kwargs)
         prompt_ids_future: Optional[Future] = kwargs.pop("prompt_ids_future", None)
+        bypass_rust = bool(kwargs.pop("_bypass_rust_glm5_next", False))
+        videos_arg = kwargs.get("videos")
+        has_precomputed_rust_videos = isinstance(videos_arg, (list, tuple)) and any(
+            isinstance(v, _PrecomputedRustVideo) for v in videos_arg
+        )
+        if has_precomputed_rust_videos or (
+            not bypass_rust
+            and _get_rust_glm5_next() is not None
+            and isinstance(videos_arg, (list, tuple))
+            and "images" not in kwargs
+            and "audios" not in kwargs
+            and kwargs.get("do_sample_frames") is False
+        ):
+            rust_video_result = self._call_processor_rust_glm5_next_videos(
+                processor, input_text, kwargs, processor_device=processor_device
+            )
+            if rust_video_result is not None:
+                return rust_video_result
+            if has_precomputed_rust_videos:
+                raise RuntimeError(
+                    "GLM-5-Next precomputed Rust video result could not be assembled into prompt tokens"
+                )
+
         if prompt_ids_future is None or "images" not in kwargs or "videos" in kwargs:
             return super()._call_processor(
                 processor, input_text, processor_device, kwargs
@@ -712,6 +1594,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
 
         video_metadata = None
         videos_kwargs = None
+        worker_attempted_rust_videos = False
         if base_output.videos and not isinstance(base_output.videos[0], dict):
             videos_kwargs = glm_budget_kwargs(
                 video_processor,
@@ -721,6 +1604,55 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             )
             effective_max_image_tokens = (videos_kwargs or {}).get("max_image_tokens")
             loop = asyncio.get_running_loop()
+            rust_params_uncached = None
+            if _get_rust_glm5_next() is not None:
+                preview_proc_video_cfg = {
+                    key: value
+                    for key, value in self.video_config.items()
+                    if key not in {"fps", "max_frames", "max_tokens_per_frame"}
+                }
+                if videos_kwargs is not None:
+                    preview_proc_video_cfg.update(videos_kwargs)
+                uncached_text = getattr(base_output, "input_text", None)
+                if (
+                    not getattr(request_obj, "audio_data", None)
+                    and not getattr(base_output, "audios", None)
+                    and "device" not in preview_proc_video_cfg
+                    and not (
+                        base_output.images and "device" in (self.image_config or {})
+                    )
+                    and not _has_unsupported_rust_processor_defaults(self._processor)
+                    and all(
+                        isinstance(v, VideoDecoderWrapper) for v in base_output.videos
+                    )
+                    and all(
+                        not isinstance(img, dict) for img in (base_output.images or ())
+                    )
+                    and getattr(self._processor, "tokenizer", None) is not None
+                    and callable(
+                        getattr(self._processor, "replace_frame_token_id", None)
+                    )
+                    and isinstance(uncached_text, str)
+                    and uncached_text.count(self.VIDEO_TOKEN) == len(base_output.videos)
+                    and (
+                        (
+                            not base_output.images
+                            and self.IMAGE_TOKEN not in uncached_text
+                        )
+                        or (
+                            bool(base_output.images)
+                            and uncached_text.count(self.IMAGE_TOKEN)
+                            == len(base_output.images)
+                        )
+                    )
+                ):
+                    rust_params_uncached = _extract_rust_glm5_next_video_params(
+                        video_processor, preview_proc_video_cfg
+                    )
+            worker_attempted_rust_videos = rust_params_uncached is not None
+            pixel_values_dtype = getattr(self, "_pixel_values_dtype", None)
+            want_bf16 = pixel_values_dtype == torch.bfloat16
+
             decode_tasks = []
             for index, video in enumerate(base_output.videos):
                 video_config = _glm_effective_presize_budget(
@@ -728,10 +1660,19 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
                     effective_max_image_tokens,
                 )
                 if isinstance(video, VideoDecoderWrapper):
+                    if rust_params_uncached is not None:
+                        decode_fn = functools.partial(
+                            _decode_and_run_rust_video_sync,
+                            rust_params=rust_params_uncached,
+                            want_bf16=want_bf16,
+                            pixel_values_dtype=pixel_values_dtype,
+                        )
+                    else:
+                        decode_fn = glm_sample_and_decode_sync
                     decode_tasks.append(
                         loop.run_in_executor(
                             self.io_executor,
-                            glm_sample_and_decode_sync,
+                            decode_fn,
                             video,
                             video_config,
                             video_processor,
@@ -780,6 +1721,17 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             if videos_kwargs is not None:
                 processor_video_config.update(videos_kwargs)
             combine_kwargs["processor_video_config"] = processor_video_config
+            if (
+                base_output.videos
+                and (worker_attempted_rust_videos or _get_rust_glm5_next() is not None)
+                and not any(
+                    isinstance(v, _PrecomputedRustVideo) for v in base_output.videos
+                )
+            ):
+                # Do not run Rust synchronously on the event loop when videos
+                # either all fell back in `io_executor` or were not eligible for
+                # worker-thread Rust preprocessing.
+                combine_kwargs["_bypass_rust_glm5_next"] = True
         if prompt_ids_future is not None:
             combine_kwargs["prompt_ids_future"] = prompt_ids_future
 

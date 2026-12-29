@@ -2197,6 +2197,10 @@ class Envs:
     # Read by rust/sglang-mm: one request's total media bytes, in MiB.
     # None = unset = 1280; 0 = no total, only the per-source caps.
     SGLANG_MM_RS_MAX_REQUEST_MB = EnvInt(None)
+    # Opt-in Rust PyO3/Rayon video post-processing for GLM-5-Next
+    # (`smart_resize` + bicubic + pad + bf16 patchify). Falls back to the
+    # Python path when False or when `_multimodal.glm5_next` is unavailable.
+    SGLANG_GLM_RUST_MM_POSTPROCESS = EnvBool(False)
     SGLANG_VIT_ENABLE_CUDA_GRAPH = EnvBool(False)
     SGLANG_MM_SKIP_COMPUTE_HASH = EnvBool(False)
     # Name every media identity of a request in its KV namespace, even those its
