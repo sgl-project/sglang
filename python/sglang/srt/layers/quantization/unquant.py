@@ -112,6 +112,7 @@ def aiter_unquantized_moe_preshuffle_enabled(runner_backend=None) -> bool:
 # Only the row-major small-M GEMM has a gfx1250 tuning table.
 _rowmajor_ok = _is_gfx95 or _is_gfx1250
 # gfx942 has row-major launches of its own up to this many rows; the wider ones are gfx950's.
+# It stays out of _rowmajor_ok, which also routes GEMMs to aiter's Triton kernel.
 _is_gfx942 = _is_hip and is_gfx942_supported()
 _GFX942_ROWMAJOR_MAX_M = 32
 
@@ -163,8 +164,9 @@ _A16W16_TRITON_NARROW_K_MAX_M = 512
 # draft's MLP; see register_gfx950_unquantized_gemm_shapes):
 # * weight shapes (N, K) whose 17..64-row GEMMs run from a tile-contiguous copy
 #   made in process_weights_after_loading;
-# * weight shapes (N, K) whose tuned 17..128-row GEMMs read the stored weight
-#   through the same split-K kernel (row-major, no copy);
+# * weight shapes (N, K) whose tuned GEMMs of up to 128 rows read the stored weight
+#   through the same split-K kernel (row-major, no copy); these also apply on gfx1250,
+#   and on gfx942 up to 32 rows;
 # * weight shapes (N, K) that also keep a per-channel FP8 copy for the FP8 small-M
 #   GEMM a model calls itself with pre-quantized activations (SGLANG_ROCM_MUSE_DENSE_FP8);
 # * exact (M, N, K) GEMMs routed to the aiter Triton a16w16 kernel (wide K, where
@@ -180,7 +182,8 @@ def register_gfx950_unquantized_gemm_shapes(
 ) -> None:
     """Opt (N, K) weight shapes into the tiled or row-major small-M GEMM and exact
     (M, N, K) shapes into the aiter Triton a16w16 GEMM for every unquantized linear
-    layer loaded afterwards in this process. No effect off gfx950."""
+    layer loaded afterwards in this process. Off gfx950, the row-major shapes also
+    apply on gfx1250 and gfx942, the a16w16 ones on gfx1250, and the others nowhere."""
     _gfx950_tiled_weight_shapes.update(tuple(s) for s in tiled_weights)
     _gfx950_rowmajor_weight_shapes.update(tuple(s) for s in rowmajor_weights)
     _gfx950_fp8w_weight_shapes.update(tuple(s) for s in fp8_weights)

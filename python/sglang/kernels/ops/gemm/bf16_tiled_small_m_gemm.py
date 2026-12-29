@@ -1,4 +1,4 @@
-"""BF16 GEMMs at 17..128 rows (row-major: from 1 row where tuned) on gfx950, split-K over programs that each
+"""BF16 GEMMs at 17..128 rows (row-major: from 1 row where tuned) on ROCm, split-K over programs that each
 stream BN weight rows.
 
 Tiled: ``W [N, K]`` is copied once at load into ``[N/BN, K/BK, BN, BK]`` so each program streams one contiguous
@@ -19,6 +19,8 @@ the MoE unpooler [8192, 4096] (16.6 vs 19.7 at 64, 20.7 vs 26.3 at 96), the TP4 
 import torch
 import triton
 import triton.language as tl
+
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 MIN_M = 17
 MAX_M = 64
@@ -112,16 +114,17 @@ ROW_MAJOR_ROT = {
 }
 
 
-# gfx942: row-major launches tuned on MI325X at the Muse TP4 decode shapes (HBM-resident weights, us with the sum,
-# vs hipBLASLt at 1 / 8 / 16 / 32 rows). Two stages: three do not fit its 64 KiB LDS at most tiles.
+# gfx942: row-major launches tuned on MI325X at the Muse decode shapes (HBM-resident weights, us with the sum, vs
+# hipBLASLt at 1 / 8 / 32 rows). Two stages keep the largest tile within its 64 KiB of LDS. The joint pooler + split
+# router and the unpooler have these shapes at every TP size, QKV, the O projection and the draft's GEMMs at TP4.
 _GFX942_ROW_MAJOR = {
-    # QKV, and the joint pooler + split router (20.1 / 21.6 / 22.5 / 24.1 vs 23.9 / 24.8 / 24.2 / 25.7)
+    # QKV (20.1 / 21.6 / 24.1 vs 23.9 / 24.8 / 25.7), and the joint pooler + split router except at 8, 16 and 24 rows
     (4608, 8192, 16): (64, 64, 8, 4, 2),
     (4608, 8192, 32): (128, 128, 8, 8, 2),
-    # attention O projection (10.9 / 12.0 / 12.3 / 13.3 vs 13.6 / 13.7 / 13.7 / 14.1)
+    # attention O projection (10.9 / 12.0 / 13.3 vs 13.6 / 13.7 / 14.1)
     (8192, 2048, 16): (64, 128, 4, 4, 2),
     (8192, 2048, 32): (64, 256, 2, 8, 2),
-    # MoE unpooler at 17..32 rows (21.8 vs 24.9)
+    # MoE unpooler at 17..32 rows (21.8 vs 24.9 at 32)
     (8192, 4096, 32): (64, 128, 4, 8, 2),
     # DFlash2 draft: MLP down (28.1 / 29.0 / 30.9 vs 32.4 / 32.7 / 33.8 at 8 / 16 / 32 rows)
     (8192, 7168, 16): (64, 128, 4, 4, 2),
@@ -141,12 +144,15 @@ _GFX942_ROW_MAJOR = {
     (2560, 8192, 128): (64, 128, 4, 4, 2),
 }
 _GFX942_DRAFT_SHAPES = ((8192, 7168), (14336, 8192), (2048, 8192), (2560, 8192))
+# The 0 keeps a gfx950 rotation of the same key off a launch tuned without one.
 _GFX942_ROW_MAJOR_ROT = {
     (4608, 8192, 16): 3,
+    (8192, 4096, 32): 0,
     (14336, 8192, 16): 7,
     (14336, 8192, 32): 3,
     (2560, 8192, 128): 3,
 }
+_ON_GFX942 = False
 # gfx1250 (wave32): row-major launches tuned at the Muse TP8 decode / verify shapes (M 8 / 32 / 64 / 128).
 _GFX1250_ROW_MAJOR = {
     (8192, 4096, 16): (64, 256, 1, 4, 3),
@@ -232,25 +238,27 @@ _GFX1250_FLYDSL = {
         ),
     ),
 }
-try:
-    _arch = (
-        torch.cuda.get_device_properties(0).gcnArchName
-        if torch.cuda.is_available()
-        else ""
-    )
-    if "gfx1250" in _arch:
+
+
+def _install_arch_launches() -> None:
+    global _ON_GFX942
+    if torch.version.hip is None or not torch.cuda.is_available():
+        return
+    arch = torch.cuda.get_device_properties(0).gcnArchName
+    if "gfx1250" in arch:
         ROW_MAJOR.update(_GFX1250_ROW_MAJOR)
         FLYDSL.update(_GFX1250_FLYDSL)
-    elif "gfx942" in _arch:
-        # The DFlash2 draft's shapes run only the launches above: gfx950's use three stages, which can exceed
-        # gfx942's 64 KiB LDS.
-        for _key in [key for key in ROW_MAJOR if key[:2] in _GFX942_DRAFT_SHAPES]:
-            del ROW_MAJOR[_key]
-            ROW_MAJOR_ROT.pop(_key, None)
+    elif "gfx942" in arch:
+        _ON_GFX942 = True
+        # The DFlash2 draft's shapes run only gfx942's launches: gfx950's use three stages, which can exceed the LDS.
+        for key in [key for key in ROW_MAJOR if key[:2] in _GFX942_DRAFT_SHAPES]:
+            del ROW_MAJOR[key]
+            ROW_MAJOR_ROT.pop(key, None)
         ROW_MAJOR.update(_GFX942_ROW_MAJOR)
         ROW_MAJOR_ROT.update(_GFX942_ROW_MAJOR_ROT)
-except Exception:
-    pass
+
+
+_install_arch_launches()
 
 
 @triton.jit
@@ -420,6 +428,14 @@ def tiled_gemm(x: torch.Tensor, tiled: torch.Tensor, n: int, k: int) -> torch.Te
 
 def rowmajor_gemm_applies(x: torch.Tensor, weight: torch.Tensor) -> bool:
     """Whether ``rowmajor_gemm(x, weight)`` covers these operands (tuned launch for this shape and row count)."""
+    # gfx942's launches sum K in an order that depends on the row count.
+    if (
+        _ON_GFX942
+        and is_batch_invariant_mode_enabled()
+        and x.shape[0] > 0
+        and (*weight.shape, _bm(x.shape[0])) in _GFX942_ROW_MAJOR
+    ):
+        return False
     return (
         x.dim() == 2
         and x.is_contiguous()
