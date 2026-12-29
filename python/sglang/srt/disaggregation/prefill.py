@@ -1163,6 +1163,8 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_sent_rids: frozenset = frozenset()
     # Whether every PP stage runs early send; the PP prefill loop sets it.
     disagg_prefill_early_send_on: bool = False
+    # True while result-wait transfer polling runs with an unfinished forward.
+    _prefill_result_wait_active: bool = False
     # Counters are created only when the PP prefill loop enables early send.
     disagg_prefill_early_send_stats: Optional[dict[str, int]] = None
     # Set when --disaggregation-enable-kv-checksum is on.
@@ -1566,6 +1568,8 @@ class SchedulerDisaggregationPrefillMixin:
 
         while True:
             if self.gracefully_exit:
+                if war_barrier_pending:
+                    self._apply_war_barrier()
                 break
             self.increment_scheduler_iterations()
 
@@ -1633,7 +1637,20 @@ class SchedulerDisaggregationPrefillMixin:
                         self.maybe_prefetch_staging_for_batch(batch)
                     _prefetch_last_send_indices(self, batch)
                     batch_result = self.run_batch(batch)
-                    if self._war_barrier_is_coarse():
+                    if (
+                        self.enable_hierarchical_cache
+                        and batch.hicache_consumer_index >= 0
+                    ):
+                        # A prior result may rebind to slots still loading.
+                        # Wait for the forward's layer-wise loads before sending.
+                        coarse = self._war_barrier_is_coarse()
+                        self._apply_war_barrier()
+                        if not coarse:
+                            self.wait_for_launched_forward()
+                    elif (
+                        self._war_barrier_is_coarse()
+                        and not get_memory().enable_unified_memory
+                    ):
                         # Defer a whole-forward barrier past result processing: it and
                         # the transfer queue mutate no request in this forward (a
                         # continuing chunked one is only read).
@@ -1670,8 +1687,15 @@ class SchedulerDisaggregationPrefillMixin:
                     ):
                         waiting_for_batch_result = True
                         if poll_transfers_while_waiting:
-                            self.process_disagg_prefill_transfer_queue()
-                        if war_barrier_pending:
+                            self._prefill_result_wait_active = True
+                            try:
+                                self.process_disagg_prefill_transfer_queue()
+                            finally:
+                                self._prefill_result_wait_active = False
+                        # Keep transfer-only polling ahead of the coarse WAR barrier.
+                        if war_barrier_pending and (
+                            self.enable_continuous_input_polling or pump_hicache
+                        ):
                             self._apply_war_barrier()
                             war_barrier_pending = False
                         if pump_hicache:
@@ -2144,7 +2168,23 @@ class SchedulerDisaggregationPrefillMixin:
                     self.finish_bootstrap_after_send(req)
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
+                protected_len = (
+                    req.kv.cache_protected_len
+                    if self._prefill_result_wait_active
+                    else 0
+                )
                 if self.handle_pending_bootstrap(req, poll):
+                    if (
+                        self._prefill_result_wait_active
+                        and req.kv.cache_protected_len > protected_len
+                        and req.kv.row_rebound is not False
+                    ):
+                        # Wait for in-flight chunk writes before sending rebound slots.
+                        ev = self.device_module.Event()
+                        ev.record(self.forward_stream)
+                        if self.kv_checksum_computer is not None:
+                            self.schedule_stream.wait_event(ev)
+                        req.disagg_kv_sender._next_send_wait_event = ev
                     self.send_kv(req)
                 elif (
                     poll == KVPoll.Bootstrapping
