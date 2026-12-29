@@ -32,6 +32,9 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import ScheduleBatch, retract_all
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.inflight_steps import (
     InflightSteps,
 )
@@ -322,7 +325,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.token_to_kv_pool_allocator.pools_share_memory = False
         scheduler.token_to_kv_pool_allocator.check_decode_capacity.return_value = False
         scheduler.tree_cache.req_to_token_pool.mamba_allocator = None
-        scheduler.new_token_ratio_tracker = SimpleNamespace(current=1.0)
+        scheduler.decode_token_estimator = DecodeTokenEstimator.fixed(1.0)
         scheduler.ipc_channels = MagicMock()
         scheduler.rust_server = None
         scheduler.output_streamer = MagicMock()
@@ -653,7 +656,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.forward_ct = 2
         scheduler.token_to_kv_pool_allocator.state = None
         scheduler.tree_cache.token_to_kv_pool_allocator.state_slots = None
-        scheduler.new_token_ratio_tracker = MagicMock(current=0.5)
+        scheduler.decode_token_estimator = DecodeTokenEstimator.fixed(0.5)
         scheduler.get_new_prebuilt_batch = MagicMock(return_value=None)
         scheduler.dp_attn_adapter = MagicMock()
         scheduler.dp_attn_adapter.maybe_prepare_mlp_sync_batch.side_effect = lambda b: b

@@ -715,6 +715,21 @@ async def validation_exception_handler(request: Request, exc: HTTPException):
     return ORJSONResponse(content=error.model_dump(), status_code=exc.status_code)
 
 
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """Starlette's default 500, plus ``Connection: close``.
+
+    Starlette re-raises after sending this and uvicorn then closes the socket. A
+    pooling proxy that is not told can reuse it and fail another client's request.
+    """
+    return Response(
+        "Internal Server Error",
+        status_code=500,
+        media_type="text/plain",
+        headers={"Connection": "close"},
+    )
+
+
 # Custom exception handlers to change validation error status codes
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
