@@ -23,7 +23,7 @@ from safetensors import safe_open
 from torch import nn
 from transformers import Qwen3_5TextConfig
 
-from sglang.kernels.ops.diffusion.common.platform import is_cuda_sm
+from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap, is_cuda_sm
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2BaseConfig,
@@ -2439,6 +2439,23 @@ def load_magi2_base_dit(
             if gptq:
                 reader.stream_heads = stream_heads
             reader.load(model, resolved_tier, _base_checkpoint_key)
+            if (
+                gptq
+                and envs.SGLANG_MAGI2_EXPERT_PREFETCH
+                and reader.stream_heads
+                and shard.ep_size in (2, 4)
+                and is_cuda_cap(12, 0, reader.compute)
+            ):
+                from sglang.multimodal_gen.runtime.models.dits.magi2_prefetch import (
+                    ExpertPrefetch,
+                )
+
+                model._expert_prefetch = ExpertPrefetch(
+                    [
+                        model.blocks[i].mlp.moe_mlp.experts._gptq_int4
+                        for i in sorted(model.config.moe_layers)
+                    ]
+                )
         except BaseException as exc:
             error = exc
         agree_on_read_success(

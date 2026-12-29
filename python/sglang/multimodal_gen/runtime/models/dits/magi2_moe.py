@@ -1027,6 +1027,13 @@ class Magi2MultiHeadExperts(nn.Module):
         host_counts = (
             counts.tolist() if is_sm10 and head_major and exact_small else None
         )
+        packed = release = None
+        if self._gptq_int4 is not None:
+            from sglang.multimodal_gen.runtime.models.dits.magi2_prefetch import (
+                acquire_experts,
+            )
+
+            packed, release = acquire_experts(self._gptq_int4)
         for head in range(heads):
             first = head * experts
             out_head = out[head::heads]
@@ -1045,7 +1052,7 @@ class Magi2MultiHeadExperts(nn.Module):
                 counts[head] if head_major else None,
                 topk_weights[head] if head_major else topk_weights[head::heads],
                 *(
-                    self._gptq_int4(head, tokens.device)
+                    self._gptq_int4(head, tokens.device, packed=packed)
                     if self._gptq_int4 is not None
                     else self.head_weights(head, workspace=workspace)
                 ),
@@ -1058,12 +1065,15 @@ class Magi2MultiHeadExperts(nn.Module):
                 host_counts=host_counts[head] if host_counts is not None else None,
                 exact_small=exact_small,
                 id_offset=0 if (head_major or not is_rocm) else first,
+                gptq_heads=heads if self._gptq_int4 is not None else 0,
             )
             if (
                 head_out.data_ptr() != out_head.data_ptr()
                 or head_out.stride() != out_head.stride()
             ):
                 out_head.copy_(head_out)
+        if release is not None:
+            release(packed)
         return out
 
     def _ranked_backend(self) -> str:

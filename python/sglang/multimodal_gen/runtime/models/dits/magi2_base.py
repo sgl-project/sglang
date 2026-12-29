@@ -67,6 +67,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
     SWIGLU7_ALPHA,
     SWIGLU7_LIMIT,
     Magi2MultiHeadMoE,
+    _is_graph_mode,
 )
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
@@ -3440,6 +3441,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.bands = freq_bands(self.config.rope_bands).to(self.bands.device)
 
     projection_pipeline = None
+    _expert_prefetch = None
 
     def configure_projection_prefetch(self):
         from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
@@ -4355,24 +4357,33 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 rope_fn=_rope,
             )
         try:
-            for block in self.blocks:
-                hidden = block(
-                    hidden,
-                    sorted_ids,
-                    rope,
-                    valid,
-                    perm,
-                    inv_perm,
-                    reuse=reuse_streams,
-                    video_prefix_len=layout.video_prefix_len,
-                    sol_modality_valid=sol_modality_valid,
-                    sol_force_mask_cache=sol_force_mask_cache,
-                    global_unsorted=layout.global_unsorted,
-                    force_dense_video_ranges=sol_anchor_ranges,
-                    has_nonvideo=layout.has_nonvideo,
-                    attn_nonvideo_span=layout.attn_nonvideo_span,
-                    moe_nonvideo_spans=layout.moe_nonvideo_spans,
-                )
+            prefetch = self._expert_prefetch
+            with (
+                prefetch.run(x.device)
+                if prefetch is not None
+                and x.is_cuda
+                and not torch.compiler.is_compiling()
+                and not _is_graph_mode()
+                else nullcontext()
+            ):
+                for block in self.blocks:
+                    hidden = block(
+                        hidden,
+                        sorted_ids,
+                        rope,
+                        valid,
+                        perm,
+                        inv_perm,
+                        reuse=reuse_streams,
+                        video_prefix_len=layout.video_prefix_len,
+                        sol_modality_valid=sol_modality_valid,
+                        sol_force_mask_cache=sol_force_mask_cache,
+                        global_unsorted=layout.global_unsorted,
+                        force_dense_video_ranges=sol_anchor_ranges,
+                        has_nonvideo=layout.has_nonvideo,
+                        attn_nonvideo_span=layout.attn_nonvideo_span,
+                        moe_nonvideo_spans=layout.moe_nonvideo_spans,
+                    )
         finally:
             if asym_ctrl is not None:
                 asym_ctrl.end_forward()
