@@ -5153,20 +5153,10 @@ class Scheduler(
             return False
 
         if self.enable_priority_scheduling:
-            # With priority scheduling, consider aboritng an existing request based on the priority.
-            # direction = 1  => smaller number = higher priority; -1 => larger number = higher priority.
-            # max(...) + (direction * priority, queue_time_start) picks the least-preferred request.
-            # Tie: later queue_time_start (newer) is evicted first. Preempt only if strictly better.
-            direction = 1 if self.schedule_low_priority_values_first else -1
-            key_fn = lambda req: (
-                direction * req.priority,
-                req.time_stats.wait_queue_entry_time,
+            candidate_req = self.waiting_queue.priority_victim(
+                recv_req.priority, low_first=self.schedule_low_priority_values_first
             )
-            candidate_req = max(self.waiting_queue, key=key_fn)
-            abort_existing_req = (
-                direction * recv_req.priority < direction * candidate_req.priority
-            )
-            if abort_existing_req:
+            if candidate_req is not None:
                 self._abort_unavailable(
                     candidate_req,
                     message="The request is aborted by a higher priority request.",

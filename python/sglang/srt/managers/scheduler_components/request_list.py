@@ -164,10 +164,36 @@ class IndexedReqList(ReqList):
         # pass.
         self._items: List[Any] = []
         self._num_left = 0
+        self._priority_bound: Optional[tuple[int, int]] = None
 
     def tracked_items(self) -> Optional[set[Req]]:
         """Requests matching ``track_predicate``, or None if untracked."""
         return self._tracked if self._track_predicate is not None else None
+
+    def priority_victim(self, priority: int, *, low_first: bool) -> Optional[Req]:
+        """Return the least preferred request only for a strict priority win."""
+        # Larger scores are worse. Priorities are fixed while queued, so a
+        # removal or reorder cannot raise the maximum. A join clears the bound.
+        direction = 1 if low_first else -1
+        score = direction * priority
+        bound = self._priority_bound
+        if bound is not None and bound[0] == direction and score >= bound[1]:
+            return None
+
+        # Re-evaluate ties in current queue order, newest arrival first.
+        victim = max(
+            self,
+            key=lambda req: (
+                direction * req.priority,
+                req.time_stats.wait_queue_entry_time,
+            ),
+            default=None,
+        )
+        if victim is None:
+            return None
+        worst = direction * victim.priority
+        self._priority_bound = (direction, worst)
+        return victim if score < worst else None
 
     def set_on_leave(self, callback: Optional[Callable[[List[Req]], None]]) -> None:
         self._on_leave = callback
@@ -186,6 +212,7 @@ class IndexedReqList(ReqList):
         self._compact()
         adopted = [self._req_of(item) for item in items]
         self._adopt(adopted)
+        self._priority_bound = None
         if self._track_predicate is not None:
             for req in adopted:
                 if self._track_predicate(req):
