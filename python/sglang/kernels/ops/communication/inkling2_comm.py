@@ -3,6 +3,7 @@ import torch.distributed._symmetric_memory as symm_mem
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -70,10 +71,11 @@ def all_reduce(x: torch.Tensor, group, *, multicast: bool = False) -> torch.Tens
         raise ValueError("Inkling2 collectives require BF16 or FP32 CUDA tensors")
     if x.nbytes % 4:
         raise ValueError("Inkling2 collective payloads must be 4-byte aligned")
-    x = x.contiguous()
+    if not x.is_contiguous():
+        raise ValueError("Inkling2 collective payloads must be contiguous")
     if (
         not multicast
-        and torch.cuda.get_device_capability(x.device)[0] == 10
+        and current_arch().is_sm(10)
         and x.nbytes < _RANK_ORDER_MAX_BYTES[world]
         and x.nbytes % 16 == 0
     ):
@@ -198,12 +200,15 @@ class _OneShotAllReduce:
 _ONESHOT: dict = {}
 
 
-def oneshot_all_reduce_input(group, rows, cols, dtype, tag=""):
+def oneshot_all_reduce_input(group, rows, cols, dtype, tag="", max_inplace_tokens=None):
     """A view of the next one-shot all-reduce input region for a producer to write
     into, or None when the one-shot path does not apply (including when NVLink
-    multicast is unavailable). FP32 inputs take only the full one-shot sizes."""
+    multicast is unavailable). FP32 inputs take only the full one-shot sizes.
+    ``max_inplace_tokens`` may be an int or a zero-arg callable resolved once
+    on BF16 reducer creation."""
     if (
-        group.world_size not in (4, 8)
+        not current_arch().is_sm_at_least(9)
+        or group.world_size not in (4, 8)
         or dtype not in (torch.bfloat16, torch.float32)
         or rows <= 0
         or (rows * cols) % 8
@@ -214,16 +219,18 @@ def oneshot_all_reduce_input(group, rows, cols, dtype, tag=""):
     if key not in _ONESHOT:
         if torch.cuda.is_current_stream_capturing():
             return None
-        from sglang.srt.runtime_context import cutedsl_moe_max_num_tokens
-
-        inplace_tokens = (
-            FP32_ONESHOT_MAX_TOKENS
-            if dtype == torch.float32
-            else min(
-                max(INPLACE_MAX_TOKENS, cutedsl_moe_max_num_tokens()),
+        if dtype == torch.float32:
+            inplace_tokens = FP32_ONESHOT_MAX_TOKENS
+        else:
+            requested = (
+                max_inplace_tokens()
+                if callable(max_inplace_tokens)
+                else max_inplace_tokens
+            )
+            inplace_tokens = min(
+                max(INPLACE_MAX_TOKENS, requested or 0),
                 PREFILL_INPLACE_MAX_TOKENS,
             )
-        )
         reducer = _OneShotAllReduce(group, cols, dtype, _device(), inplace_tokens)
         _ONESHOT[key] = reducer if reducer.handle.multicast_ptr else None
     reducer = _ONESHOT[key]
@@ -242,6 +249,8 @@ def oneshot_all_reduce(x, group, acc_f32=False, tag=""):
 
 @cache_once
 def _exchange_module(hidden, top_k, world):
+    if not current_arch().is_sm_at_least(8):
+        raise RuntimeError("inkling2_exchange requires CUDA SM80+")
     args = make_cpp_args(hidden, top_k, world, is_arch_support_pdl())
     return load_jit(
         "inkling2_exchange",
@@ -411,7 +420,7 @@ class PrefillExchange:
             self.rank,
             self.world,
             num_warps=1,
-            launch_pdl=True,
+            launch_pdl=is_arch_support_pdl(),
         )
 
     def per_rank(self, tokens):
@@ -436,7 +445,7 @@ class PrefillExchange:
             512,
             128,
             num_warps=4,
-            launch_pdl=True,
+            launch_pdl=is_arch_support_pdl(),
         )
         self.barrier()
         return self.out[: tokens * self.hidden].view(tokens, self.hidden)
