@@ -261,9 +261,13 @@ class ManifoldAttnBackend(AttentionBackend):
         )
         qk_norm = getattr(layer, "_mkv_qk_norm", None)
         if qk_norm is not None:
-            kw, qw, rotary_dim = qk_norm
+            is_neox = bool(getattr(layer, "_mkv_qk_norm_neox", True))
+            if len(qk_norm) >= 4:
+                kw, qw, rotary_dim, is_neox = qk_norm[:4]
+            else:
+                kw, qw, rotary_dim = qk_norm
             d_q, d_k_inv = compute_postrope_cs_precond(
-                kw.to(device), qw.to(device), rotary_dim
+                kw.to(device), qw.to(device), rotary_dim, is_neox_style=bool(is_neox)
             )
             layer._mkv_R_k = (d_k_inv.unsqueeze(1) * R).contiguous()
             layer._mkv_R_q = (d_q.unsqueeze(1) * R).contiguous()

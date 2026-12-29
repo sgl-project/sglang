@@ -484,6 +484,72 @@ class TestManifoldKVBackend(unittest.TestCase):
             if old_env is not None:
                 os.environ["SGLANG_MANIFOLD_VALUE_SCALE"] = old_env
 
+    def test_qk_norm_zero_centered_and_interleaved_rope(self):
+        from sglang.srt.layers.attention.manifold.format import (
+            attach_manifold_qk_norm_weights,
+        )
+
+        D = 64
+
+        class _ZeroCenteredRMSNorm(torch.nn.Module):
+            def __init__(self, dim: int, eps: float = 1e-6) -> None:
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.zeros(dim))
+                self.variance_epsilon = eps
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                rms = torch.rsqrt(
+                    x.float().pow(2).mean(dim=-1, keepdim=True) + self.variance_epsilon
+                )
+                return (x.float() * rms * (1.0 + self.weight.float())).to(x.dtype)
+
+        class _DummyAttn(torch.nn.Module):
+            head_size = D
+
+        class _GemmaBlock(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.attn = _DummyAttn()
+                self.k_norm = _ZeroCenteredRMSNorm(D)
+                self.q_norm = _ZeroCenteredRMSNorm(D)
+                with torch.no_grad():
+                    self.k_norm.weight.zero_()
+                    self.k_norm.weight[0] = -0.75
+                    self.k_norm.weight[1] = -1.0
+                    self.k_norm.weight[33] = -1.0
+                    self.q_norm.weight.fill_(1.0)
+                self.rotary_emb = SimpleNamespace(rotary_dim=D, is_neox_style=True)
+
+        class _GemmaModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.block = _GemmaBlock()
+
+        m = _GemmaModel()
+        self.assertEqual(attach_manifold_qk_norm_weights(m), 1)
+        kw, qw, rot_dim = m.block.attn._mkv_qk_norm
+        self.assertEqual(rot_dim, D)
+        self.assertTrue(getattr(m.block.attn, "_mkv_qk_norm_neox", True))
+        self.assertTrue(torch.allclose(kw, 1.0 + m.block.k_norm.weight.detach(), atol=1e-5))
+        self.assertTrue(torch.allclose(qw, 1.0 + m.block.q_norm.weight.detach(), atol=1e-5))
+
+        d_q, d_k_inv = compute_postrope_cs_precond(kw, qw, rot_dim, is_neox_style=True)
+        self.assertTrue(bool((d_k_inv[2:32] > 0.5).all().item()))
+        self.assertTrue(bool((d_k_inv[34:] > 0.5).all().item()))
+        self.assertEqual(d_k_inv[1].item(), 0.0)
+        self.assertEqual(d_k_inv[33].item(), 0.0)
+
+        # Interleaved RoPE pairs adjacent channels (2i, 2i+1)
+        gk = torch.ones(D)
+        gk[0] = 4.0
+        gk[1] = 4.0
+        gq = torch.ones(D)
+        dq_i, dkinv_i = compute_postrope_cs_precond(gk, gq, 32, is_neox_style=False)
+        self.assertAlmostEqual(dq_i[0].item(), 2.0, places=5)
+        self.assertAlmostEqual(dq_i[1].item(), 2.0, places=5)
+        self.assertAlmostEqual(dq_i[16].item(), 1.0, places=5)
+        self.assertTrue(torch.allclose(dq_i * dkinv_i, torch.ones(D), atol=1e-5))
+
 
 if __name__ == "__main__":
     unittest.main()

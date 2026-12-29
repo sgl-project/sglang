@@ -317,15 +317,27 @@ def build_rht_matrix(
     return Q.to(device=torch.device(device), dtype=torch.float32).contiguous()
 
 
-def _rope_pair_rms(g: torch.Tensor, rotary_dim: int) -> torch.Tensor:
-    out = g.detach().float().abs().clone()
-    if rotary_dim > 0:
-        half = rotary_dim // 2
-        g0 = g.detach().float()[:half]
-        g1 = g.detach().float()[half:rotary_dim]
-        bar = torch.sqrt(0.5 * (g0 * g0 + g1 * g1))
-        out[:half] = bar
-        out[half:rotary_dim] = bar
+def _rope_pair_rms(
+    g: torch.Tensor, rotary_dim: int, is_neox_style: bool = True
+) -> torch.Tensor:
+    gf = g.detach().float()
+    out = gf.abs().clone()
+    rdim = min(max(int(rotary_dim), 0), gf.numel())
+    rdim -= rdim & 1
+    if rdim > 0:
+        if is_neox_style:
+            half = rdim // 2
+            g0 = gf[:half]
+            g1 = gf[half:rdim]
+            bar = torch.sqrt(0.5 * (g0 * g0 + g1 * g1))
+            out[:half] = bar
+            out[half:rdim] = bar
+        else:
+            even = gf[0:rdim:2]
+            odd = gf[1:rdim:2]
+            bar = torch.sqrt(0.5 * (even * even + odd * odd))
+            out[0:rdim:2] = bar
+            out[1:rdim:2] = bar
     return out
 
 
@@ -333,15 +345,102 @@ def compute_postrope_cs_precond(
     k_norm_w: torch.Tensor,
     q_norm_w: torch.Tensor,
     rotary_dim: int,
+    is_neox_style: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute exact 0-byte post-RoPE Cauchy-Schwarz diagonal preconditioner
     `d_q = sqrt(bar{g}_k / bar{g}_q)` and `d_k_inv = 1 / d_q` so
     `<(d_q * q) R, (d_k_inv * k) R> = <q, k>` identically for every RoPE angle."""
-    bar_gk = _rope_pair_rms(k_norm_w, rotary_dim)
-    bar_gq = _rope_pair_rms(q_norm_w, rotary_dim)
+    bar_gk = _rope_pair_rms(k_norm_w, rotary_dim, is_neox_style=is_neox_style)
+    bar_gq = _rope_pair_rms(q_norm_w, rotary_dim, is_neox_style=is_neox_style)
     d_q = torch.sqrt(bar_gk.clamp_min(1e-6) / bar_gq.clamp_min(1e-6)).clamp(0.25, 4.0)
     d_k_inv = torch.where(bar_gk > 1e-8, 1.0 / d_q, torch.zeros_like(d_q))
     return d_q, d_k_inv
+
+
+def _is_unit_offset_norm(norm_mod: object, w: torch.Tensor | None) -> bool:
+    if getattr(norm_mod, "add_unit_offset", False):
+        return True
+    if w is not None and getattr(w, "dummy_weight_value", None) == 0.0:
+        return True
+    cls_name = type(norm_mod).__name__.lower()
+    return any(tok in cls_name for tok in ("gemma", "qwen3_5", "qwen3next"))
+
+
+def _effective_qk_norm_weight(norm_mod: object, D: int) -> torch.Tensor | None:
+    """Return effective per-channel affine gain `g` of a Q/K norm module.
+
+    Handles standard RMSNorm/LayerNorm (`g = weight`), zero-centered
+    Gemma/Qwen3-Next/Qwen3.5 RMSNorm (`g = 1.0 + weight`), and weightless
+    norms (`has_weight=False` -> `g = 1.0`).
+    """
+    w = getattr(norm_mod, "weight", None)
+    if w is not None and w.numel() != D:
+        return None
+    if w is None and not callable(norm_mod):
+        return None
+
+    eps = float(
+        getattr(norm_mod, "variance_epsilon", getattr(norm_mod, "eps", 0.0)) or 0.0
+    )
+    unit_hint = _is_unit_offset_norm(norm_mod, w)
+
+    if (
+        callable(norm_mod)
+        and D >= 2
+        and (D % 2 == 0)
+        and (w is None or w.device.type != "meta")
+    ):
+        dev = w.device if w is not None else torch.device("cpu")
+        dt = w.dtype if (w is not None and w.is_floating_point()) else torch.float32
+        try:
+            with torch.no_grad():
+                v = torch.empty((1, D), device=dev, dtype=dt)
+                v[0, 0::2] = 1.0
+                v[0, 1::2] = -1.0
+                y_pos = norm_mod(v)
+                if isinstance(y_pos, tuple):
+                    y_pos = y_pos[0]
+                y_neg = norm_mod(-v)
+                if isinstance(y_neg, tuple):
+                    y_neg = y_neg[0]
+                if y_pos.numel() == D and y_neg.numel() == D:
+                    g_probe = (
+                        0.5
+                        * (y_pos.float() - y_neg.float()).reshape(D)
+                        * v.float().reshape(D)
+                        * ((1.0 + eps) ** 0.5)
+                    )
+                    if torch.isfinite(g_probe).all():
+                        if w is None:
+                            return g_probe.detach()
+                        wf = w.detach().float().reshape(D)
+                        err_direct = (
+                            ((g_probe - wf).abs() / wf.abs().clamp_min(1.0))
+                            .median()
+                            .item()
+                        )
+                        err_unit = (
+                            (
+                                (g_probe - (wf + 1.0)).abs()
+                                / (wf + 1.0).abs().clamp_min(1.0)
+                            )
+                            .median()
+                            .item()
+                        )
+                        if abs(err_unit - err_direct) < 1e-4:
+                            return wf + 1.0 if unit_hint else wf
+                        if err_unit < 0.05 and err_unit < err_direct:
+                            return wf + 1.0
+                        if err_direct < 0.05:
+                            return wf
+                        return g_probe.detach()
+        except Exception:
+            pass
+
+    if w is None:
+        return None
+    wf = w.detach().float().reshape(D)
+    return wf + 1.0 if unit_hint else wf
 
 
 _ATTN_LAYER_TYPES = frozenset(
@@ -366,10 +465,12 @@ def _detect_hybrid_attention_model(model: torch.nn.Module) -> bool:
 
 
 def attach_manifold_qk_norm_weights(model: torch.nn.Module) -> int:
-    """Attach `(k_norm.weight, q_norm.weight, rotary_dim)` to every Attention layer
-    whose parent module defines QK-norm, and tag layers with `_mkv_is_hybrid` on
-    mixed-mixer hybrid models for automatic Value scaling selection."""
+    """Attach effective `(k_norm_gain, q_norm_gain, rotary_dim)` to every Attention
+    layer whose parent module defines QK-norm, and tag layers with `_mkv_is_hybrid`
+    on mixed-mixer hybrid models for automatic Value scaling selection."""
     is_hybrid = _detect_hybrid_attention_model(model)
+    cfg = getattr(model, "config", None)
+    p_rot = getattr(cfg, "partial_rotary_factor", None) if cfg is not None else None
     attached = 0
     for mod in model.modules():
         attn = getattr(mod, "attn", None)
@@ -379,18 +480,29 @@ def attach_manifold_qk_norm_weights(model: torch.nn.Module) -> int:
         q_norm = getattr(mod, "q_norm", None)
         if attn is None or k_norm is None or q_norm is None:
             continue
-        kw = getattr(k_norm, "weight", None)
-        qw = getattr(q_norm, "weight", None)
+        kw_raw = getattr(k_norm, "weight", None)
+        D = getattr(attn, "head_size", kw_raw.numel() if kw_raw is not None else 0)
+        if not isinstance(D, int) or D <= 0:
+            continue
+        kw = _effective_qk_norm_weight(k_norm, D)
+        qw = _effective_qk_norm_weight(q_norm, D)
         if kw is None or qw is None:
             continue
-        D = getattr(attn, "head_size", kw.numel())
-        if kw.numel() != D or qw.numel() != D:
-            continue
         rotary_emb = getattr(mod, "rotary_emb", None)
-        rotary_dim = (
-            getattr(rotary_emb, "rotary_dim", D) if rotary_emb is not None else D
-        )
+        if rotary_emb is not None:
+            rotary_dim = getattr(rotary_emb, "rotary_dim", D)
+            is_neox = bool(getattr(rotary_emb, "is_neox_style", True))
+        else:
+            rot_dim_attr = getattr(mod, "rotary_dim", None)
+            if isinstance(rot_dim_attr, int) and rot_dim_attr > 0:
+                rotary_dim = rot_dim_attr
+            elif isinstance(p_rot, (int, float)) and 0.0 < float(p_rot) < 1.0:
+                rotary_dim = int(round(D * float(p_rot)))
+            else:
+                rotary_dim = D
+            is_neox = bool(getattr(mod, "is_neox_style", True))
         attn._mkv_qk_norm = (kw.detach(), qw.detach(), int(rotary_dim))
+        attn._mkv_qk_norm_neox = is_neox
         attached += 1
     return attached
 
