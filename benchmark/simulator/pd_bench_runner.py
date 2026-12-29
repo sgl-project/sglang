@@ -240,6 +240,17 @@ def _rebase_stats_to_origin(stats: Sequence[RequestStats]) -> list[RequestStats]
     ]
 
 
+def _clear_runners_hicache_storage(runners: Sequence) -> None:
+    targets = [
+        r
+        for r in runners
+        if r.server_args.enable_hierarchical_cache
+        or getattr(r.server_args, "enable_lmcache", False)
+    ]
+    for runner in targets or runners:
+        runner.clear_hicache_storage()
+
+
 def _shutdown_runners(runners: Sequence) -> None:
     errors = []
     for runner in reversed(runners):
@@ -786,8 +797,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             runner.flush_cache()
 
     def clear_hicache_storage(self):
-        for runner in self.prefill_runners + self.decode_runners:
-            runner.clear_hicache_storage()
+        _clear_runners_hicache_storage((*self.prefill_runners, *self.decode_runners))
 
     def shutdown(self):
         if self._shutdown:

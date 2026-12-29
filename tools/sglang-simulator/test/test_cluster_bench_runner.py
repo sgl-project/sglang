@@ -75,6 +75,7 @@ def test_cluster_bench_runner_rejects_non_offline_mode(
     import benchmark.simulator.cluster_bench_runner as cluster_mod
     from benchmark.simulator.cluster_bench_runner import ClusterBenchmarkRunner
     from benchmark.simulator.pd_bench_runner import (
+        _clear_runners_hicache_storage,
         _offline_l3_clock_barrier,
         _restore_hicache_l3_keys,
         _snapshot_hicache_l3_keys,
@@ -149,6 +150,17 @@ def test_cluster_bench_runner_rejects_non_offline_mode(
         ]
         assert cleared_replicas == [0, 1]
         assert remaining == ["prewarmed_k0"]
+
+        # Mixed Prefill/Decode pools only clear HiCache-enabled runners.
+        cleared_replicas.clear()
+        decode_no_hicache = SimpleNamespace(
+            server_args=SimpleNamespace(
+                enable_hierarchical_cache=False, enable_lmcache=False
+            ),
+            clear_hicache_storage=lambda: cleared_replicas.append(99),
+        )
+        _clear_runners_hicache_storage([fake_runners[0], decode_no_hicache])
+        assert cleared_replicas == [0]
 
         # Multi-stage PP (pp_size=2) registers per-stage frontier rows when >= 2
         # L3 instances run concurrently, and stays inactive for a single instance.

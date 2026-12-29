@@ -20,6 +20,7 @@ from benchmark.simulator.bench_runner import (
 )
 from benchmark.simulator.pd_bench_runner import (
     PDRouter,
+    _clear_runners_hicache_storage,
     _populate_synthetic_arrivals,
     _prepare_workload_requests,
     _rebase_stats_to_origin,
@@ -265,8 +266,7 @@ class ClusterBenchmarkRunner(BaseBenchmarkRunner):
             runner.flush_cache()
 
     def clear_hicache_storage(self):
-        for runner in self.runners:
-            runner.clear_hicache_storage()
+        _clear_runners_hicache_storage(self.runners)
 
     def shutdown(self):
         if self._shutdown:
