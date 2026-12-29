@@ -17,25 +17,29 @@ from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 logger = logging.getLogger(__name__)
 
 
+def _has_exact_nvml_device_mapping() -> bool:
+    """Return True when CUDA and NVML device ordinals are guaranteed to agree.
+
+    With ``CUDA_DEVICE_ORDER=PCI_BUS_ID`` both CUDA and NVML use PCI bus order.
+    With UUID-based ``CUDA_VISIBLE_DEVICES`` (``GPU-...`` / ``MIG-...``),
+    ``torch.cuda._get_nvml_device_index`` maps directly by UUID.
+    """
+    if os.environ.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID":
+        return True
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    return visible.startswith(("GPU-", "MIG-"))
+
+
 def _query_nvml_device(device_id: int, query_fn, label: str):
     # Read CUDA device properties via NVML while torch.cuda stays uninitialized;
-    # returns None when NVML cannot answer so callers fall back to torch.cuda.
+    # returns None when NVML cannot answer unambiguously so callers fall back to torch.cuda.
     try:
         import pynvml
     except ImportError:
         logger.debug("%s: pynvml is not installed, using torch.cuda", label)
         return None
-    # Private torch API, read defensively: maps torch ordinal to NVML index
-    # under CUDA_VISIBLE_DEVICES / MIG; absent or failing -> fall back.
-    getter = getattr(torch.cuda, "_get_nvml_device_index", None)
-    if getter is None:
-        logger.debug(
-            "%s: torch.cuda._get_nvml_device_index is missing, using torch.cuda",
-            label,
-        )
-        return None
     try:
-        idx = getter(device_id)
+        idx = torch.cuda._get_nvml_device_index(device_id)
     except Exception:
         logger.debug(
             "%s: torch.cuda._get_nvml_device_index(%s) failed, using torch.cuda",
@@ -48,7 +52,24 @@ def _query_nvml_device(device_id: int, query_fn, label: str):
         pynvml.nvmlInit()
         try:
             handle = pynvml.nvmlDeviceGetHandleByIndex(idx)
-            return query_fn(pynvml, handle)
+            result = query_fn(pynvml, handle)
+            if not _has_exact_nvml_device_mapping():
+                count = pynvml.nvmlDeviceGetCount()
+                if count > 1:
+                    # Without UUID mapping or PCI_BUS_ID order, CUDA (FASTEST_FIRST)
+                    # and NVML ordinals can differ on mixed-GPU hosts. Only trust the
+                    # NVML result when all visible host GPUs agree; otherwise fall back.
+                    for other_idx in range(count):
+                        if other_idx == idx:
+                            continue
+                        other_handle = pynvml.nvmlDeviceGetHandleByIndex(other_idx)
+                        if query_fn(pynvml, other_handle) != result:
+                            logger.debug(
+                                "%s: heterogeneous GPUs without UUID/PCI_BUS_ID mapping, using torch.cuda",
+                                label,
+                            )
+                            return None
+            return result
         finally:
             pynvml.nvmlShutdown()
     except Exception:

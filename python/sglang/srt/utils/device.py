@@ -244,13 +244,9 @@ def is_mps() -> bool:
 
 @lru_cache(maxsize=1)
 def is_sail() -> bool:
-    if torch.version.hip is not None or not torch.cuda.is_available():
-        return False
-    if not torch.cuda.is_initialized():
-        name = get_cuda_device_name_via_nvml(0)
-        if name is not None:
-            return "ZW" in name
-    return "ZW" in torch.cuda.get_device_name()
+    from sglang.srt.platforms.sail import is_sail_available
+
+    return is_sail_available()
 
 
 def tensor_from_pointer(

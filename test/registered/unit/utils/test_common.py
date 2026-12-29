@@ -222,9 +222,10 @@ class _FakePynvml:
     """Records the NVML index it was asked for, so a test can tell which
     physical GPU the helper would have reported."""
 
-    def __init__(self, capability=(9, 0), name=b"NVIDIA H200"):
-        self.capability = capability
-        self.name = name
+    def __init__(self, capability=(9, 0), name=b"NVIDIA H200", devices=None):
+        if devices is None:
+            devices = [(capability, name)]
+        self.devices = list(devices)
         self.requested_index = None
         self.initialized = False
 
@@ -234,15 +235,19 @@ class _FakePynvml:
     def nvmlShutdown(self):
         pass
 
+    def nvmlDeviceGetCount(self):
+        return len(self.devices)
+
     def nvmlDeviceGetHandleByIndex(self, index):
-        self.requested_index = index
-        return f"handle-{index}"
+        if self.requested_index is None:
+            self.requested_index = index
+        return index
 
     def nvmlDeviceGetCudaComputeCapability(self, handle):
-        return self.capability
+        return self.devices[handle % len(self.devices)][0]
 
     def nvmlDeviceGetName(self, handle):
-        return self.name
+        return self.devices[handle % len(self.devices)][1]
 
 
 class TestGetDeviceSmViaNvml(CustomTestCase):
@@ -259,6 +264,71 @@ class TestGetDeviceSmViaNvml(CustomTestCase):
         ):
             self.assertEqual(_get_device_sm_via_nvml(), 90)
         self.assertEqual(fake.requested_index, 3)
+
+    def test_mixed_gpu_host_falls_back_without_uuid_or_pci_bus_order(self):
+        fake = _FakePynvml(
+            devices=[
+                ((8, 9), b"NVIDIA L40S"),
+                ((9, 0), b"NVIDIA H100"),
+            ]
+        )
+        with (
+            mock.patch.dict(sys.modules, {"pynvml": fake}),
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch.object(
+                torch.cuda, "_get_nvml_device_index", lambda index: index, create=True
+            ),
+        ):
+            os.environ.pop("CUDA_DEVICE_ORDER", None)
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            self.assertIsNone(_get_device_sm_via_nvml())
+            self.assertIsNone(get_cuda_device_name_via_nvml(0))
+
+        with (
+            mock.patch.dict(sys.modules, {"pynvml": fake}),
+            mock.patch.dict(
+                os.environ, {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}, clear=False
+            ),
+            mock.patch.object(
+                torch.cuda, "_get_nvml_device_index", lambda index: 1, create=True
+            ),
+        ):
+            self.assertEqual(_get_device_sm_via_nvml(), 90)
+            self.assertEqual(get_cuda_device_name_via_nvml(0), "NVIDIA H100")
+
+        with (
+            mock.patch.dict(sys.modules, {"pynvml": fake}),
+            mock.patch.dict(
+                os.environ,
+                {"CUDA_VISIBLE_DEVICES": "GPU-11111111-2222-3333-4444-555555555555"},
+                clear=False,
+            ),
+            mock.patch.object(
+                torch.cuda, "_get_nvml_device_index", lambda index: 1, create=True
+            ),
+        ):
+            os.environ.pop("CUDA_DEVICE_ORDER", None)
+            self.assertEqual(_get_device_sm_via_nvml(), 90)
+            self.assertEqual(get_cuda_device_name_via_nvml(0), "NVIDIA H100")
+
+    def test_homogeneous_multi_gpu_host_uses_nvml_without_pci_order(self):
+        fake = _FakePynvml(
+            devices=[
+                ((10, 0), b"NVIDIA B200"),
+                ((10, 0), b"NVIDIA B200"),
+            ]
+        )
+        with (
+            mock.patch.dict(sys.modules, {"pynvml": fake}),
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch.object(
+                torch.cuda, "_get_nvml_device_index", lambda index: index, create=True
+            ),
+        ):
+            os.environ.pop("CUDA_DEVICE_ORDER", None)
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            self.assertEqual(_get_device_sm_via_nvml(), 100)
+            self.assertEqual(get_cuda_device_name_via_nvml(0), "NVIDIA B200")
 
     def test_returns_none_when_the_mapping_api_is_absent(self):
         fake = _FakePynvml()
@@ -305,6 +375,7 @@ class TestNoEagerCudaInitViaNvml(CustomTestCase):
         mixin = CudaDeviceMixin()
         with (
             mock.patch.dict(sys.modules, {"pynvml": fake}),
+            mock.patch.object(torch.version, "cuda", "12.8"),
             mock.patch.object(torch.version, "hip", None),
             mock.patch.object(torch.cuda, "is_available", return_value=True),
             mock.patch.object(torch.cuda, "is_initialized", return_value=False),
@@ -357,7 +428,7 @@ class TestNoEagerCudaInitViaNvml(CustomTestCase):
         ):
             self.assertTrue(is_sail_available())
             self.assertTrue(is_sail())
-            self.assertEqual(fallback_name.call_count, 2)
+            self.assertEqual(fallback_name.call_count, 1)
 
 
 class TestHipProbes(CustomTestCase):
