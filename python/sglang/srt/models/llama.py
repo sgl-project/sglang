@@ -44,6 +44,7 @@ from sglang.srt.layers.linear import (
     LinearParallelGroup,
     MergedColumnParallelLinear,
     QKVParallelLinear,
+    ReplicatedParallelGroup,
     RowParallelLinear,
     resolve_linear_parallel_group,
 )
@@ -191,36 +192,26 @@ class LlamaAttention(nn.Module):
         prefix: str = "",
         bias: bool = False,
         reduce_results: bool = True,
+        is_draft: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
         self.start_layer = start_layer
-        tp_size = get_parallel().tp_size
         self.total_num_heads = num_heads
-        assert self.total_num_heads % tp_size == 0
-        self.num_heads = self.total_num_heads // tp_size
         self.total_num_kv_heads = num_kv_heads
-        if self.total_num_kv_heads >= tp_size:
-            # Number of KV heads is greater than TP size, so we partition
-            # the KV heads across multiple tensor parallel GPUs.
-            assert self.total_num_kv_heads % tp_size == 0
-        else:
-            # Number of KV heads is less than TP size, so we replicate
-            # the KV heads across multiple tensor parallel GPUs.
-            assert tp_size % self.total_num_kv_heads == 0
-        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
         # MistralConfig has an optional head_dim introduced by Mistral-Nemo
         self.head_dim = getattr(
             config, "head_dim", self.hidden_size // self.total_num_heads
         )
         partial_rotary_factor = getattr(config, "partial_rotary_factor", 1)
         self.rotary_dim = int(partial_rotary_factor * self.head_dim)
-        self.q_size = self.num_heads * self.head_dim
-        self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
         self.rope_theta = rope_theta
         self.max_position_embeddings = max_position_embeddings
 
+        # DCP stripes tokens across ranks sharing KV heads. Drafts keep TP-only KV.
+        parallel_group = None if is_draft else "attn_tp"
+        dcp_size = 1 if is_draft else get_parallel().attn_dcp_size
         self.qkv_proj = QKVParallelLinear(
             hidden_size,
             self.head_dim,
@@ -228,13 +219,22 @@ class LlamaAttention(nn.Module):
             self.total_num_kv_heads,
             bias=bias,
             quant_config=quant_config,
+            parallel_group=parallel_group,
+            kv_parallel_group=(
+                ReplicatedParallelGroup("attn_tp", dcp_size) if dcp_size > 1 else None
+            ),
             prefix=add_prefix("qkv_proj", prefix),
         )
+        self.num_heads = self.qkv_proj.num_heads
+        self.num_kv_heads = self.qkv_proj.num_kv_heads
+        self.q_size = self.qkv_proj.q_proj_shard_size
+        self.kv_size = self.qkv_proj.kv_proj_shard_size
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             hidden_size,
             bias=bias,
             quant_config=quant_config,
+            parallel_group=parallel_group,
             reduce_results=reduce_results,
             prefix=add_prefix("o_proj", prefix),
         )
@@ -332,6 +332,7 @@ class LlamaDecoderLayer(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
         stage_boundaries: bool = True,
+        is_draft: bool = False,
     ) -> None:
         """``stage_boundaries=False`` is for a subclass that drives its own
         residual in its own forward(): the attention and the MLP then complete
@@ -373,6 +374,7 @@ class LlamaDecoderLayer(nn.Module):
             prefix=add_prefix("self_attn", prefix),
             bias=attention_bias,
             reduce_results=not stage_boundaries,
+            is_draft=is_draft,
         )
         self.mlp = LlamaMLP(
             hidden_size=self.hidden_size,
