@@ -189,6 +189,39 @@ def rebalance_experts_hierarchical(
     return pphy2log, pphyrank, logcnt
 
 
+def _match_remaining_nodes(
+    source: np.ndarray,
+    target: np.ndarray,
+    load: np.ndarray,
+    per_node: int,
+    num_nodes: int,
+) -> None:
+    """Maximize same-node matches within each sorted (layer, load) tie."""
+    # With two nodes the sorted match already exhausts one side of each
+    # node. With more, a middle node can have unmatched slots on both sides.
+    remote = np.flatnonzero(source // per_node != target // per_node)
+    if remote.size < 2:
+        return
+    weights = load[remote]
+    # Slot numbers already separate layers. Reserve a fresh range of node
+    # IDs for each new load so both arrays remain sorted across ties.
+    offset = np.zeros_like(remote)
+    offset[1:] = np.cumsum(weights[1:] != weights[:-1]) * num_nodes
+    src = source[remote]
+    owners = offset + src // per_node
+    nodes = offset + target[remote] // per_node
+
+    # Match the nth target of a node to its nth source. This removes as
+    # many sources as targets per tie, so the leftovers still line up.
+    ordinal = np.arange(len(nodes)) - np.searchsorted(nodes, nodes)
+    pairs = np.searchsorted(owners, nodes) + ordinal
+    matched = pairs < np.searchsorted(owners, nodes, side="right")
+    unused = np.ones_like(matched)
+    unused[pairs[matched]] = False
+    pairs[~matched] = np.flatnonzero(unused)
+    source[remote] = src[pairs]
+
+
 def _reduce_migrations(
     previous: np.ndarray,
     proposed: np.ndarray,
@@ -280,7 +313,13 @@ def _reduce_migrations(
         keys = (weight.ravel()[ids], dst // width)
         # Within each (layer, load) tie, pair destinations in rank order
         # with experts in old rank order. No rank changes its load.
-        result[dst[np.lexsort(keys)]] = ids[np.lexsort((old_slot[ids], *keys))]
+        dst = dst[np.lexsort(keys)]
+        src = old_slot[ids[np.lexsort((old_slot[ids], *keys))]]
+        if num_nodes > 2:
+            _match_remaining_nodes(
+                src, dst, weight.ravel()[old[src]], per_node, num_nodes
+            )
+        result[dst] = old[src]
 
     # Reuse the chosen old slot if the new occupant is also movable.
     # Each restored slot removes one source and one destination on that rank.

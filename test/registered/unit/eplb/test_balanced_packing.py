@@ -152,6 +152,30 @@ class TestLocalityPacking(CustomTestCase):
         self.assertTrue(torch.all(node_cross <= flat_cross))
         self.assertLess(node_cross.sum(), flat_cross.sum())
 
+    def test_node_moves_reach_the_per_load_lower_bound(self):
+        """Each node needs to import only the deficit at each load for singletons."""
+        counts = torch.randint(
+            0, 8, (1, 8, 64), generator=torch.Generator().manual_seed(42)
+        )
+        previous = torch.arange(64).repeat(8, 1)
+        layout, _, _ = rebalance_experts(
+            counts,
+            num_physical_experts=64,
+            num_local_physical_experts=8,
+            num_groups=None,
+            num_nodes=4,
+            algorithm=EplbAlgorithm.deepseek_locality,
+            previous_layout=previous,
+        )
+
+        def histogram(mapping):
+            loads = counts[0].gather(1, mapping).view(8, 4, 16)
+            return torch.nn.functional.one_hot(loads, num_classes=8).sum(dim=2)
+
+        deficit = (histogram(layout) - histogram(previous)).clamp_min(0).sum(-1)
+        imported = (layout // 16 != previous // 16).view(8, 4, 16).sum(-1)
+        self.assertTrue(torch.equal(imported, deficit))
+
     def test_migration_savings_preserve_peak_and_replica_indices(self):
         """The inverse must cover every slot exactly once after rank and slot swaps."""
         gen = torch.Generator().manual_seed(17)
