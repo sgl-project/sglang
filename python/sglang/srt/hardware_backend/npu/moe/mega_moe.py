@@ -430,8 +430,12 @@ def _uses_batched_dispatch(
     topk: int,
     ep_size: int,
 ) -> bool:
-    # Mirrors the provider's batched-dispatch shape whitelist at
-    # ops-transformer e833181ce; arch22 x and output y are bf16.
+    """Mirror the MegaMoE operator's batched-dispatch shape whitelist.
+
+    The provider at ops-transformer e833181ce selects its optimized batched
+    dispatch only for these (hidden, gate-up, experts, topk, ep) shapes with
+    bf16 output; all other shapes take the legacy dispatch.
+    """
     gate_up = 2 * intermediate
     return (
         (
