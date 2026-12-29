@@ -7,6 +7,7 @@ import torch.nn as nn
 
 from sglang.kernels.ops.gemm import fp8_scaled_mm_cpu
 from sglang.kernels.ops.quantization import fp8_linear_prepack_cpu
+from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.utils import requantize_with_max_scale
 from sglang.srt.model_executor.cpu_graph_runner import register_fake_ops
@@ -92,6 +93,37 @@ class TestGemm(CustomTestCase):
         mat2 = torch.randn(36, 64, dtype=torch.bfloat16)
         with self.assertRaises(RuntimeError):
             torch.ops.sgl_kernel.small_oc_linear_cpu(mat1, mat2)
+
+    def test_small_oc_linear_dispatch_input_layout(self):
+        """Small-output linear preserves empty and strided input behavior."""
+        layer = ReplicatedLinear(96, 36, bias=False, params_dtype=torch.bfloat16)
+        torch.nn.init.normal_(layer.weight)
+        layer.quant_method.process_weights_after_loading(layer)
+        self.assertTrue(layer.cpu_small_oc_linear)
+
+        inputs = (
+            torch.randn(3, 96, dtype=torch.bfloat16),
+            torch.randn(4, 192, dtype=torch.bfloat16)[:, :96],
+            torch.randn(0, 96, dtype=torch.bfloat16),
+            torch.randn(2, 192, dtype=torch.bfloat16)[:, ::2],
+            torch.randn(5, 96, dtype=torch.bfloat16),
+        )
+        register_fake_ops(tp_size=1)
+        compiled_layer = torch.compile(layer, backend="eager", fullgraph=True)
+        for mat1 in inputs:
+            with self.subTest(shape=mat1.shape, stride=mat1.stride()):
+                ref = torch.nn.functional.linear(mat1, layer.weight)
+                out, _ = layer(mat1)
+                compiled_out, _ = compiled_layer(mat1)
+                atol = rtol = precision[ref.dtype]
+                torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
+                torch.testing.assert_close(ref, compiled_out, atol=atol, rtol=rtol)
+
+        mat1 = torch.randn(2, 96, dtype=torch.float32)
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            ref = torch.nn.functional.linear(mat1, layer.weight)
+            out, _ = layer(mat1)
+            torch.testing.assert_close(ref, out)
 
     @parametrize(
         M=[1, 8, 32, 1024],

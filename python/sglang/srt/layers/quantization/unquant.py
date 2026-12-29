@@ -1221,7 +1221,9 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
             layer.cpu_small_oc_linear
             and bias is None
             and x.dim() == 2
-            and x.shape[0] <= _CPU_SMALL_OC_MAX_M
+            and 1 <= x.shape[0] <= _CPU_SMALL_OC_MAX_M
+            and x.dtype == torch.bfloat16
+            and x.stride(-1) == 1
         ):
             return torch.ops.sgl_kernel.small_oc_linear_cpu(x, layer.weight)
         if use_intel_amx_backend(layer):
