@@ -644,6 +644,7 @@ POSITIONAL_FIELD_ORDER = (
     "pp_transport_backend",
     "disaggregation_decode_admission_cap",
     "disaggregation_decode_admission_max_wait_ms",
+    "hicache_mamba_dtype",
     "speculative_dflash_lm_head_dtype",
 )
 # fmt: on
