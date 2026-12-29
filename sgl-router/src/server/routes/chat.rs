@@ -205,7 +205,7 @@ pub(super) async fn serve_http(
 /// unsupported only when every media-reading worker of the model reports its
 /// `has_*_understanding` as `false` on `/model_info` (sglang#62720); a worker
 /// with no verdict (an older engine, or an unanswered introspection) keeps
-/// the router forwarding.
+/// the router forwarding. Only video gates today; see `unsupported_modality`.
 fn reject_unsupported_media(
     ctx: &AppContext,
     model: &ModelId,
@@ -229,6 +229,14 @@ fn reject_unsupported_media(
 /// with `--language-model-only`, whose all-`false` verdicts describe that
 /// process, not the model — and a transiently prefill-less fleet must answer
 /// "no prefill available", not 400.
+///
+/// Only the video verdict gates: `has_video_understanding` is derived from
+/// the model's multimodal processor (sglang#62720) and absent on engines
+/// that predate the audit. `has_image_understanding` / `has_audio_understanding`
+/// are config-shape heuristics with live false negatives — Qwen3-Omni reports
+/// image `false` while serving images, because only
+/// `thinker_config.vision_config` exists — so gating on them would 400 valid
+/// traffic; they ride on `ModalitySupport` for the engine-side audit to unlock.
 fn unsupported_modality(workers: &[Arc<Worker>], media: &MediaCounts) -> Option<&'static str> {
     let cannot_read = |pick: fn(&ModalitySupport) -> Option<bool>| {
         let mut readers = workers
@@ -237,14 +245,8 @@ fn unsupported_modality(workers: &[Arc<Worker>], media: &MediaCounts) -> Option<
             .peekable();
         readers.peek().is_some() && readers.all(|w| pick(&w.modality_support()) == Some(false))
     };
-    if media.images > 0 && cannot_read(|m| m.image) {
-        return Some("image");
-    }
     if media.videos > 0 && cannot_read(|m| m.video) {
         return Some("video");
-    }
-    if media.audios > 0 && cannot_read(|m| m.audio) {
-        return Some("audio");
     }
     None
 }
@@ -980,11 +982,23 @@ mod tests {
             unsupported_modality(&no_video, &MediaCounts::default()),
             None
         );
-        // A text-only model names the first carried modality.
+        // Only the audited video verdict gates: a unanimous image `false`
+        // (Qwen3-Omni misreports it while serving images) never rejects, and
+        // a text-only model still gates the video it carries.
         let text_only = [media_worker(Some(false), Some(false))];
         assert_eq!(
             unsupported_modality(&text_only, &video_request),
-            Some("image")
+            Some("video")
+        );
+        assert_eq!(
+            unsupported_modality(
+                &text_only,
+                &MediaCounts {
+                    images: 1,
+                    ..Default::default()
+                }
+            ),
+            None
         );
     }
 

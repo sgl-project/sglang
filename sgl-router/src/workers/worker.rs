@@ -71,6 +71,8 @@ pub struct MediaUrlPolicy {
 /// `has_image_understanding` / `has_audio_understanding` /
 /// `has_video_understanding`. `None` is "no claim" (an engine that predates
 /// a field, or whose `/model_info` did not answer) and never gates a request.
+/// Only `video` gates today; `image`/`audio` wait on an engine-side flag
+/// audit (see `unsupported_modality` in `server/routes/chat.rs`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModalitySupport {
     pub image: Option<bool>,
