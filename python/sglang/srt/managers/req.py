@@ -757,6 +757,9 @@ class Req(ReqDllmMixin):
 
         # Per-request count of accepted draft tokens (excludes the bonus token).
         self.spec_num_correct_drafts = 0
+        # Drafts proposed over its DSPARK verify rounds (adaptive DSPARK changes the width per round);
+        # 0 elsewhere: the server's speculative_num_draft_tokens - 1 per round.
+        self.spec_num_proposed_drafts = 0
 
         self.spec_num_block_accept_tokens = 0
 

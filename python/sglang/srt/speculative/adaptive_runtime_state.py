@@ -136,6 +136,11 @@ class AdaptiveController:
         if target != self.worker.speculative_num_steps:
             self._activate(target)
 
+    def activate_steps(self, speculative_num_steps: int) -> None:
+        """Switch to a registered state without consulting the policy."""
+        if speculative_num_steps != self.worker.speculative_num_steps:
+            self._activate(speculative_num_steps)
+
     def on_verify_complete(
         self, num_correct_drafts_per_req: list[int], batch_size: int
     ) -> None:

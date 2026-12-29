@@ -63,6 +63,7 @@ from sglang.srt.sampling.sampling_params import (
     get_request_reasoning_end_token_ids,
 )
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.verify_progress import VerifyProgress
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
@@ -125,6 +126,19 @@ def _get_speculative_output_stride(result: GenerationBatchResult) -> int:
     return stride
 
 
+def _num_drafts_per_round(
+    result: GenerationBatchResult, batch: ScheduleBatch
+) -> Optional[int]:
+    """Drafts each request proposed in a DSPARK result, whose width adaptive DSPARK changes per step;
+    None elsewhere (the server's speculative_num_draft_tokens - 1)."""
+    if (
+        batch.spec_algorithm != SpeculativeAlgorithm.DSPARK
+        or result.speculative_num_draft_tokens is None
+    ):
+        return None
+    return result.speculative_num_draft_tokens - 1
+
+
 def materialize_typed_customized_info(
     logits_output: Optional[LogitsProcessorOutput],
 ) -> None:
@@ -163,6 +177,7 @@ def _record_spec_verify(
     block_accept_len: Optional[int],
     cap_len: Optional[int],
     *,
+    num_proposed_drafts: Optional[int],
     has_draft_proposals: bool = True,
 ) -> None:
     """Record a completed decode round in its own proposal population."""
@@ -171,6 +186,8 @@ def _record_spec_verify(
         req.spec_target_only_ct += 1
         return
     req.spec_num_correct_drafts += num_correct_drafts
+    if num_proposed_drafts is not None:
+        req.spec_num_proposed_drafts += num_proposed_drafts
     req.update_spec_correct_drafts_histogram(num_correct_drafts)
     if block_accept_len is not None:
         req.spec_num_block_accept_tokens += block_accept_len
@@ -1159,6 +1176,7 @@ class SchedulerBatchResultProcessor:
                 result.num_correct_drafts_per_req_cpu, batch_size=len(batch.reqs)
             )
 
+        num_proposed_drafts = _num_drafts_per_round(result, batch)
         for i, req in enumerate(batch.reqs):
             if not still_in_batch_rows[i]:
                 # Nothing to settle: no worker pre-claims the bonus, so
@@ -1173,6 +1191,7 @@ class SchedulerBatchResultProcessor:
                     result.num_correct_drafts_per_req_cpu[i],
                     None if block_accept_lens is None else block_accept_lens[i],
                     None if cap_lens is None else cap_lens[i],
+                    num_proposed_drafts=num_proposed_drafts,
                     has_draft_proposals=result.has_draft_proposals,
                 )
 
@@ -1354,6 +1373,7 @@ class SchedulerBatchResultProcessor:
         num_non_draft = result.num_non_draft_tokens_per_req
 
         emitted_accept_tokens = [None] * len(batch.reqs)
+        num_proposed_drafts = _num_drafts_per_round(result, batch)
         for i, req in enumerate(batch.reqs):
             if not still_in_batch_rows[i]:
                 continue
@@ -1364,6 +1384,7 @@ class SchedulerBatchResultProcessor:
                 accept_lens[i] - num_non_draft,
                 None if block_accept_lens is None else block_accept_lens[i],
                 None if cap_lens is None else cap_lens[i],
+                num_proposed_drafts=num_proposed_drafts,
                 has_draft_proposals=result.has_draft_proposals,
             )
             req.time_stats.set_last_decode_finish_time()
@@ -1482,6 +1503,7 @@ class SchedulerBatchResultProcessor:
             self.metrics_reporter.update_spec_metrics(
                 batch_size,
                 result.num_correct_drafts,
+                num_drafts_per_round=_num_drafts_per_round(result, batch),
                 num_accept_tokens=num_generated_tokens,
                 num_block_accept_tokens=result.num_block_accept_tokens,
                 num_cap_tokens=result.num_cap_tokens,

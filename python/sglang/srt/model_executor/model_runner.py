@@ -1116,7 +1116,8 @@ class ModelRunner:
         # lives in the bags while the startup record keeps the CLI input.
         spec = get_spec()
         draft_token_counts: list[Optional[int]] = [max_speculative_num_draft_tokens()]
-        if spec.speculative_adaptive:
+        # DSPARK's adaptive blocks are no longer than its launch block.
+        if spec.speculative_adaptive and not self.spec_algorithm.is_dspark():
             draft_token_counts.extend(
                 steps + 1
                 for steps in resolve_candidate_steps_from_config(

@@ -1,11 +1,30 @@
 import json
+import os
+import random
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
+from transformers import PretrainedConfig
+
+from sglang.srt.arg_groups import speculative_hook
+from sglang.srt.arg_groups.model_override_base import resolved_view
+from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+from sglang.srt.platforms.cuda import CudaSRTPlatform
+from sglang.srt.runtime_context import get_context
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.adaptive_spec_params import (
     AdaptiveSpeculativeParams,
     AdaptiveStepSlot,
+    adaptive_unsupported_reason,
     resolve_candidate_steps_from_config,
+)
+from sglang.srt.speculative.dspark_components.dspark_block_tiers import (
+    DSparkBlockPolicy,
+    DSparkBlockTiers,
+    dspark_adaptive_graph_bs,
+    dspark_default_adaptive_config,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -291,6 +310,245 @@ class TestResolveCandidateSteps(CustomTestCase):
             f.flush()
             steps = resolve_candidate_steps_from_config(cfg_path=f.name)
         self.assertEqual(steps, [1, 3, 5, 7])
+
+
+# Decode graph sizes of a V4.1 decode server (bs 1..8, then a coarser ladder).
+_DSPARK_GRAPH_BS = [*range(1, 9), *range(10, 41, 2), *range(44, 65, 4), 72, 80, 88, 96]
+
+
+def _dspark_tiers(cfg=None, *, launch=5):
+    return DSparkBlockTiers.from_config(
+        cfg or dspark_default_adaptive_config(launch), launch_block=launch
+    )
+
+
+class TestDSparkBlockTiers(CustomTestCase):
+    """DSPARK reads the config as block lengths by the busiest attention-DP rank's requests."""
+
+    def test_default_table_keeps_the_block_between_tiers(self):
+        """The launch block up to 43 requests, block 3 from 48, no switch from 44 to 47."""
+        policy = DSparkBlockPolicy(tiers=_dspark_tiers(), launch_block=5)
+        for busiest, block in ((1, 5), (43, 5), (44, 5), (47, 5), (48, 3), (47, 3), (44, 3), (43, 5), (96, 3), (0, 5)):  # fmt: skip
+            self.assertEqual(policy.get_steps_for_batch(busiest), block, busiest)
+        self.assertEqual(policy.switch_ct, 4)
+        # A launch block no longer than the short one runs fixed.
+        self.assertEqual(_dspark_tiers(launch=2).candidate_blocks, [2])
+
+    _WALK = (1, 43, 44, 48, 64, 65, 80, 100, 65, 64, 48, 44, 43, 1)
+
+    def _walk(self, policy):
+        return [policy.get_steps_for_batch(n) for n in self._WALK]
+
+    def test_default_table_unchanged_when_the_graphs_cover_every_request(self):
+        """With graphs up to the per-rank running limit (256 running over 4 ranks, graphs to 64) no step runs
+        eagerly, so the table stays 1 / 44 / 48."""
+        policy = DSparkBlockPolicy(tiers=_dspark_tiers(), launch_block=5)
+        policy.keep_launch_block_past_graphs(largest_graph=64, max_requests=64)
+        reference = DSparkBlockPolicy(tiers=_dspark_tiers(), launch_block=5)
+        self.assertEqual(self._walk(policy), self._walk(reference))
+
+    def test_default_table_keeps_the_launch_block_past_the_largest_graph(self):
+        """Above the largest verify graph a step runs eagerly, where block 3 saves no step time: the launch
+        block runs there, and block 3 again once the busiest rank is back within the graphs."""
+        policy = DSparkBlockPolicy(tiers=_dspark_tiers(), launch_block=5)
+        policy.keep_launch_block_past_graphs(largest_graph=64, max_requests=128)
+        self.assertEqual(self._walk(policy), [5, 5, 5, 3, 3, 5, 5, 5, 5, 3, 3, 3, 5, 5])
+        # The graphs are built for the unchanged table: block 3 keeps its sizes up to 64.
+        policy.set_cuda_graph_bs(self._V41_H200_GRAPH_BS)
+        self.assertEqual(policy.cuda_graph_bs_for_step(3), [44, 48, 52, 56, 60, 64])
+
+    def test_bad_tables_raise(self):
+        for cfg in (
+            {},
+            {"1": {"candidate_steps": [5]}, "ema_alpha": 0.2},
+            {"1": {"candidate_steps": [5], "up_hysteresis": 0.0}},
+            {"1": {"candidate_steps": []}},
+            {"1": {"candidate_steps": [5, 0]}},
+            # KV pools are sized for the launch block: no candidate may be longer.
+            {"1": {"candidate_steps": [5]}, "8": {"candidate_steps": [7]}},
+            {"1": {"candidate_steps": [3]}},
+        ):
+            with self.assertRaises(ValueError, msg=cfg):
+                DSparkBlockTiers.from_config(cfg, launch_block=5)
+
+    def test_every_step_pads_to_a_graph_of_its_block(self):
+        """A shorter block captures only the graph sizes its tiers reach; no step may miss one."""
+        bucket = lambda n: min(b for b in _DSPARK_GRAPH_BS if b >= n)
+        rng = random.Random(0)
+        for cfg in (
+            None,
+            {"1": {"candidate_steps": [5]}, "13": {"candidate_steps": [3]}},
+            {
+                "1": {"candidate_steps": [5]},
+                "4": {"candidate_steps": [4, 5]},
+                "17": {"candidate_steps": [3, 4]},
+                "40": {"candidate_steps": [3]},
+            },
+        ):
+            tiers = _dspark_tiers(cfg)
+            graphs = {
+                b: tiers.graph_bs(_DSPARK_GRAPH_BS, block=b)
+                for b in tiers.candidate_blocks
+            }
+            policy, seen = DSparkBlockPolicy(tiers=tiers, launch_block=5), set()
+            for _ in range(40000):
+                n = rng.randint(1, 96)
+                block = policy.get_steps_for_batch(n)
+                self.assertIn(bucket(n), graphs[block], (cfg, n))
+                seen.add((block, bucket(n)))
+            # A shorter block captures no graph that no step reaches; the launch block keeps every size.
+            self.assertEqual(
+                {(b, g) for b, g in seen if b != 5},
+                {(b, g) for b, gs in graphs.items() if b != 5 for g in gs},
+                cfg,
+            )
+            self.assertEqual(graphs[5], _DSPARK_GRAPH_BS, cfg)
+
+    # The block-5 decode graph sizes of a V4.1 decode server on H200, 1P1D (TP4 / attention DP4) and TP8.
+    _V41_H200_GRAPH_BS = [*range(1, 9), *range(10, 33, 2), *range(40, 65, 4)]
+
+    def test_start_up_runs_every_shape_of_a_fixed_block_server(self):
+        """Kernels that specialize on the row count (MoE tiles) are built in the start-up's graph captures:
+        the adaptive server must capture every (graph size, width) a fixed launch-block server captures,
+        for the target verify (block + 1 rows per request) and the draft (block rows per request)."""
+        for cfg in (
+            None,
+            {"1": {"candidate_steps": [5]}, "13": {"candidate_steps": [3]}},
+            {"1": {"candidate_steps": [5]}, "40": {"candidate_steps": [3]}},
+        ):
+            tiers = _dspark_tiers(cfg)
+            for ladder in (_DSPARK_GRAPH_BS, self._V41_H200_GRAPH_BS):
+                for per_req in (6, 5):  # target verify, draft
+                    fixed = {bs * per_req for bs in ladder}
+                    adaptive = {
+                        bs * (block + per_req - 5)
+                        for block in tiers.candidate_blocks
+                        for bs in tiers.graph_bs(ladder, block=block)
+                    }
+                    self.assertLessEqual(fixed, adaptive, (cfg, ladder, per_req))
+
+    def _resolve(self, *, attn_dp, running=None, graph_max=64, table=None, decode=None):
+        """handle_speculative_decoding in launch order, with a stand-in draft checkpoint."""
+        draft = SimpleNamespace(
+            architectures=["DSparkDraftModel"],
+            layer_types=["sliding_attention"] * 5,
+            sliding_window=2048,
+            num_hidden_layers=5,
+            dflash_config={"mask_token_id": 1, "target_layer_ids": [1, 2, 3, 4, 5]},
+        )
+        ladder = [s for s in self._V41_H200_GRAPH_BS if s < graph_max] + [graph_max]
+        with tempfile.TemporaryDirectory() as draft_path:
+            args = ServerArgs(
+                model_path="dummy",
+                device="cuda",
+                tp_size=attn_dp,
+                attn_dp_size=attn_dp,
+                enable_dp_lm_head=True,
+                moe_a2a_backend="megamoe",
+                max_running_requests=running,
+                speculative_algorithm="DSPARK",
+                speculative_draft_model_path=draft_path,
+                speculative_num_draft_tokens=6,
+                speculative_adaptive=True,
+                speculative_adaptive_config=table,
+                cuda_graph_config=CudaGraphConfig.from_dict(
+                    {"decode": decode or {"bs": ladder}}
+                ),
+            )
+            arch = SimpleNamespace(
+                hf_config=PretrainedConfig(architectures=["DeepseekV4ForCausalLM"])
+            )
+            with (
+                mock.patch.object(
+                    speculative_hook, "current_platform", CudaSRTPlatform()
+                ),
+                mock.patch.object(
+                    speculative_hook, "_load_draft_hf_config", lambda cfg: draft
+                ),
+                mock.patch.object(
+                    speculative_hook, "model_config_of", lambda args: arch
+                ),
+                mock.patch(
+                    "sglang.srt.speculative.dspark_components.dspark_config.load_dspark_hf_config",
+                    lambda *args, **kwargs: draft,
+                ),
+            ):
+                speculative_hook.handle_speculative_decoding(args)
+        return resolved_view(args).speculative_adaptive
+
+    def test_default_table_runs_fixed_when_no_rank_reaches_the_short_block(self):
+        """A rank that never reaches 44 requests in a decode graph never runs block 3: the built-in table then
+        runs the launch block fixed (adaptive off at resolution) instead of failing on block 3's empty graph
+        list. DSPARK's default running limit (48 to 128 over the attention-DP ranks) is such a case."""
+        for attn_dp, running, graph_max, adaptive in (
+            (4, None, 64, False),
+            (8, None, 64, False),
+            (4, 256, 64, True),
+            (8, 256, 64, False),
+            (4, 256, 32, False),
+            (4, 256, 44, True),
+        ):
+            self.assertEqual(
+                self._resolve(attn_dp=attn_dp, running=running, graph_max=graph_max),
+                adaptive,
+                (attn_dp, running, graph_max),
+            )
+        # Decode graphs off: every step runs eagerly.
+        self.assertFalse(
+            self._resolve(attn_dp=4, running=256, decode={"backend": "disabled"})
+        )
+        # A table given by the user is used as written.
+        table = self._write_table(
+            {"1": {"candidate_steps": [5]}, "44": {"candidate_steps": [3]}}
+        )
+        self.assertTrue(self._resolve(attn_dp=4, table=table))
+
+    def _write_table(self, cfg):
+        f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        self.addCleanup(os.unlink, f.name)
+        json.dump(cfg, f)
+        f.close()
+        return f.name
+
+    def test_runner_prunes_by_its_own_width(self):
+        override = get_context().override_server_args(
+            tp_size=4,
+            dp_size=1,
+            attn_dp_size=4,
+            speculative_algorithm="DSPARK",
+            speculative_num_draft_tokens=6,
+            speculative_adaptive=True,
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        self.assertEqual(
+            dspark_adaptive_graph_bs(_DSPARK_GRAPH_BS, num_draft_tokens=6),
+            _DSPARK_GRAPH_BS,
+        )
+        self.assertEqual(
+            dspark_adaptive_graph_bs(_DSPARK_GRAPH_BS, num_draft_tokens=4),
+            [s for s in _DSPARK_GRAPH_BS if s >= 44],
+        )
+
+    def test_arguments_that_rule_out_adaptive(self):
+        base = dict(
+            model_path="dummy",
+            speculative_algorithm="DSPARK",
+            speculative_adaptive=True,
+            tp_size=4,
+            attn_dp_size=4,
+        )
+        self.assertIsNone(adaptive_unsupported_reason(ServerArgs(**base)))
+        for change in (
+            dict(attn_dp_size=1),
+            dict(attn_dp_size=2),
+            dict(pp_size=2),
+            dict(disaggregation_mode="prefill"),
+            dict(enable_two_batch_overlap=True),
+            dict(forward_hooks=[{"target_modules": ["model"], "hook_factory": "x"}]),
+        ):
+            reason = adaptive_unsupported_reason(ServerArgs(**{**base, **change}))
+            self.assertIsNotNone(reason, change)
 
 
 if __name__ == "__main__":

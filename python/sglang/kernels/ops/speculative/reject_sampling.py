@@ -1124,6 +1124,62 @@ def _chain_speculative_sampling_block_split(
     )
 
 
+def _launch_config(vocab_size: int, block_verification: bool) -> tuple[int, int, int]:
+    # Keep CDF tiles small, and cap multi-tile reductions to avoid register spills.
+    block_reduce = min(triton.next_power_of_2(vocab_size), 32768)
+    num_warps = 8 if block_verification and block_reduce > 4096 else 4
+    return block_reduce, 4096, num_warps
+
+
+def speculative_sampling_classic(
+    *,
+    predicts,
+    accept_index,
+    accept_token_num,
+    candidates,
+    retrive_index,
+    uniform_samples,
+    uniform_samples_for_final_sampling,
+    target_probs,
+    draft_probs,
+    block_verification: bool,
+):
+    """One program per request, the path chain_speculative_sampling_triton takes from 128 requests
+    under block verification and from one request per multiprocessor without."""
+    block_reduce, block_v, num_warps = _launch_config(
+        target_probs.shape[-1], block_verification
+    )
+    speculative_sampling_classic_kernel[(candidates.shape[0],)](
+        predicts,
+        accept_index,
+        accept_token_num,
+        candidates,
+        retrive_index,
+        uniform_samples,
+        uniform_samples_for_final_sampling,
+        target_probs,
+        draft_probs,
+        candidates.stride(0),
+        candidates.stride(1),
+        retrive_index.stride(0),
+        retrive_index.stride(1),
+        uniform_samples.stride(0),
+        uniform_samples.stride(1),
+        target_probs.stride(0),
+        target_probs.stride(1),
+        target_probs.stride(2),
+        draft_probs.stride(0),
+        draft_probs.stride(1),
+        draft_probs.stride(2),
+        NUM_SLOTS=candidates.shape[1],
+        VOCAB_SIZE=target_probs.shape[-1],
+        BLOCK_V=block_v,
+        BLOCK_VERIFICATION=block_verification,
+        BLOCK_REDUCE=block_reduce,
+        num_warps=num_warps,
+    )
+
+
 def chain_speculative_sampling_triton(
     predicts,
     accept_index,
@@ -1144,10 +1200,7 @@ def chain_speculative_sampling_triton(
 ):
     batch_size, num_slots = candidates.shape
     vocab_size = target_probs.shape[-1]
-    # Keep CDF tiles small, and cap multi-tile reductions to avoid register spills.
-    block_reduce = min(triton.next_power_of_2(vocab_size), 32768)
-    num_warps = 8 if block_verification and block_reduce > 4096 else 4
-    block_v = 4096
+    block_reduce, block_v, num_warps = _launch_config(vocab_size, block_verification)
 
     # The split path keeps partial sums in fp32 scratch, which is the classic kernel's
     # accumulation type, and so its result bit for bit, only for fp32 p and q.
@@ -1198,33 +1251,15 @@ def chain_speculative_sampling_triton(
         ):
             return
 
-    grid = (batch_size,)
-    speculative_sampling_classic_kernel[grid](
-        predicts,
-        accept_index,
-        accept_token_num,
-        candidates,
-        retrive_index,
-        uniform_samples,
-        uniform_samples_for_final_sampling,
-        target_probs,
-        draft_probs,
-        candidates.stride(0),
-        candidates.stride(1),
-        retrive_index.stride(0),
-        retrive_index.stride(1),
-        uniform_samples.stride(0),
-        uniform_samples.stride(1),
-        target_probs.stride(0),
-        target_probs.stride(1),
-        target_probs.stride(2),
-        draft_probs.stride(0),
-        draft_probs.stride(1),
-        draft_probs.stride(2),
-        NUM_SLOTS=num_slots,
-        VOCAB_SIZE=vocab_size,
-        BLOCK_V=block_v,
-        BLOCK_VERIFICATION=block_verification,
-        BLOCK_REDUCE=block_reduce,
-        num_warps=num_warps,
+    speculative_sampling_classic(
+        predicts=predicts,
+        accept_index=accept_index,
+        accept_token_num=accept_token_num,
+        candidates=candidates,
+        retrive_index=retrive_index,
+        uniform_samples=uniform_samples,
+        uniform_samples_for_final_sampling=uniform_samples_for_final_sampling,
+        target_probs=target_probs,
+        draft_probs=draft_probs,
+        block_verification=block_verification,
     )

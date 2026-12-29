@@ -306,8 +306,17 @@ def _dspark_fixed_block_alignment(
             prefill_mask = batch.dp_spec_prefill_coordination_prefills
             if prefill_mask is None or len(prefill_mask) != sync_group_size:
                 return None
-    decode_width_fn = getattr(model_runner, "decode_num_tokens_per_req", None)
-    width = decode_width_fn() if callable(decode_width_fn) else None
+    # The forward's own width: adaptive DSPARK runs blocks shorter than the launch
+    # block, and all ranks run the same block in a decode step.
+    width = (
+        batch.spec_info.num_tokens_per_req
+        if batch.spec_info is not None
+        and not batch.dp_spec_prefill_coordination_applied
+        else -1
+    )
+    if width <= 1:
+        decode_width_fn = getattr(model_runner, "decode_num_tokens_per_req", None)
+        width = decode_width_fn() if callable(decode_width_fn) else None
     if isinstance(width, bool) or not isinstance(width, int) or width <= 1:
         return None
     return lcm(attn_tp_size, width)

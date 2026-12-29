@@ -33,6 +33,7 @@ def populate_spec_info(
     correct_drafts_histogram: Optional[List[int]],
     cap_lens_histogram: Optional[List[int]],
     target_only_ct: int = 0,
+    num_proposed_drafts: Optional[int] = None,
 ) -> None:
     """Add a finished request's acceptance rate and length metrics, from its
     counters (None for a counter the scheduler did not send) and the
@@ -42,7 +43,8 @@ def populate_spec_info(
     if verify_ct <= 0:
         return
     draft_verify_ct = verify_ct - target_only_ct
-    num_proposed_drafts = draft_verify_ct * (num_draft_tokens - 1)
+    if not num_proposed_drafts:
+        num_proposed_drafts = draft_verify_ct * (num_draft_tokens - 1)
     if num_proposed_drafts > 0:
         meta_info["spec_accept_rate"] = num_correct_drafts / num_proposed_drafts
     if num_proposed_drafts > 0 or target_only_ct:

@@ -74,7 +74,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 if TYPE_CHECKING:
@@ -195,7 +195,18 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
-        if error := self._weight_update_error("update_weights_from_disk"):
+        error = self._weight_update_error("update_weights_from_disk")
+        if (
+            error is None
+            and recv_req.recapture_cuda_graph
+            and get_spec().speculative_adaptive
+            and get_spec().speculative_algorithm == "DSPARK"
+        ):
+            error = (
+                "recapture_cuda_graph is not supported with --speculative-adaptive "
+                "DSPARK: only the active block's graphs would be recaptured"
+            )
+        if error:
             return UpdateWeightFromDiskReqOutput(
                 success=False, message=error, num_paused_requests=0
             )

@@ -14,6 +14,9 @@ from typing import TYPE_CHECKING
 
 from sglang.srt.arg_groups.model_override_base import resolved_view, resolving_view
 from sglang.srt.runtime_context import attn_dp_enabled_of
+from sglang.srt.speculative.dspark_components.dspark_block_tiers import (
+    dspark_adaptive_unsupported_reason,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import log_info_on_rank0
 
@@ -55,10 +58,10 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
 
     cfg = resolving_view(server_args)
 
-    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DSPARK"):
         return (
             f"speculative_algorithm={cfg.speculative_algorithm} "
-            "(only EAGLE/EAGLE3 are supported)"
+            "(only EAGLE/EAGLE3/DSPARK are supported)"
         )
     platform_worker_cls = SpeculativeAlgorithm.from_string(
         cfg.speculative_algorithm
@@ -69,6 +72,13 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
             f"{platform_worker_cls.__name__} (only the built-in worker "
             "implements adaptive)"
         )
+    if cfg.enable_two_batch_overlap:
+        return (
+            "enable_two_batch_overlap=True is not supported "
+            "(adaptive state swap would discard the TboAttnBackend wrapper)"
+        )
+    if cfg.speculative_algorithm == "DSPARK":
+        return dspark_adaptive_unsupported_reason(server_args)
     if cfg.speculative_eagle_topk is not None and cfg.speculative_eagle_topk != 1:
         return (
             f"speculative_eagle_topk={cfg.speculative_eagle_topk} "
@@ -83,11 +93,6 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
         return (
             "enable_multi_layer_eagle=True is not supported "
             "(MultiLayerEagleWorkerV2 does not implement adaptive)"
-        )
-    if cfg.enable_two_batch_overlap:
-        return (
-            "enable_two_batch_overlap=True is not supported "
-            "(adaptive state swap would discard the TboAttnBackend wrapper)"
         )
     return None
 

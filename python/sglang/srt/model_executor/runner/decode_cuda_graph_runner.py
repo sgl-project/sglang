@@ -139,6 +139,9 @@ from sglang.srt.runtime_context import (
     get_platform,
     get_spec,
 )
+from sglang.srt.speculative.dspark_components.dspark_block_tiers import (
+    dspark_adaptive_graph_bs,
+)
 from sglang.srt.utils import empty_context, get_available_gpu_memory
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
@@ -443,6 +446,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             model_runner,
             self.captured_req_width,
             gathered_buffer_required=self.require_gathered_buffer,
+        )
+        self.capture_bs = dspark_adaptive_graph_bs(
+            self.capture_bs, num_draft_tokens=self.speculative_num_draft_tokens
         )
         self.max_bs = max(self.capture_bs)
         if KTRANSFORMERS_AVAILABLE:

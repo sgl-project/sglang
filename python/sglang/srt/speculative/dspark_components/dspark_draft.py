@@ -488,6 +488,7 @@ class DraftBlockProposer:
         sharded_accept: bool = False,
         dp_moe_sync: bool = False,
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
+        noise: Optional[DraftNoise] = None,
     ) -> None:
         self.draft_model = draft_model
         self.draft_model_runner = draft_model_runner
@@ -500,11 +501,17 @@ class DraftBlockProposer:
         self._tp_sync = tp_sync
         self._greedy_draft = greedy_draft
         self._sharded_accept = sharded_accept
-        self._noise = DraftNoise(
-            key=draft_noise_key(random_seed),
-            offset=torch.zeros(
-                1, dtype=torch.int64, device=self.draft_model_runner.device
-            ),
+        # A proposer of another block length passes its noise: a counter of its own
+        # would replay the draws the other one already used.
+        self._noise = (
+            noise
+            if noise is not None
+            else DraftNoise(
+                key=draft_noise_key(random_seed),
+                offset=torch.zeros(
+                    1, dtype=torch.int64, device=self.draft_model_runner.device
+                ),
+            )
         )
         self._draft_sampler = None
         self._dp_moe_sync = dp_moe_sync

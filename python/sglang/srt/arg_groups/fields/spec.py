@@ -311,11 +311,17 @@ class Spec(msgspec.Struct):
     ] = False
     speculative_adaptive: A[
         bool,
-        "Enable adaptive speculative decoding that dynamically adjusts num_steps based on acceptance rate.",
+        "Enable adaptive speculative decoding that dynamically adjusts num_steps based on acceptance rate. "
+        "DSPARK instead switches its draft block length by the request count of the busiest attention-DP rank "
+        "(decode servers with attention DP over every GPU); the launch block is the longest.",
     ] = False
     speculative_adaptive_config: A[
         Optional[str],
-        "Path to a JSON config file for adaptive speculative decoding tuning knobs.",
+        "Path to a JSON config file for adaptive speculative decoding tuning knobs. For DSPARK, each "
+        "integer key is the smallest busiest-rank request count of a tier and its candidate_steps are the "
+        "block lengths the tier allows; a tier that allows the current block keeps it. Default: the launch "
+        "block up to 43 requests, block 3 from 48, no switch in between, and the launch block again past "
+        "the largest decode graph.",
     ] = None
     spec_trace_dir: A[
         Optional[str], "Directory to write decoupled speculative decoding trace files."

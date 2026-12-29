@@ -771,6 +771,7 @@ class TestOutputStreamerRustRequestStats(unittest.TestCase):
             )
             req.spec_verify_ct = 3
             req.spec_num_correct_drafts = 4
+            req.spec_num_proposed_drafts = 0
             req.spec_num_cap_tokens = 5
             req.spec_num_block_accept_tokens = 6
             req.spec_correct_drafts_histogram = [1, 1, 1]

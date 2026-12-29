@@ -12,6 +12,7 @@ Pure dataclass logic — CPU only.
 import contextlib
 import unittest
 from types import MethodType, SimpleNamespace
+from typing import Optional
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -27,13 +28,14 @@ from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+from sglang.srt.speculative.draft_worker_common import make_draft_block_spec_info
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
 )
 from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
     EAGLEDraftExtendCudaGraphRunner,
 )
-from sglang.srt.speculative.spec_info import SpecInputType
+from sglang.srt.speculative.spec_info import SpecInputType, SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -665,10 +667,13 @@ class TestLazyMlpSyncGpuTransfers(CustomTestCase):
         *,
         kernel_writes: bool = False,
         skip_dp_pad_rows: bool = False,
+        is_draft_worker: bool = False,
+        launch_width: Optional[int] = None,
     ) -> list[tuple[tuple[torch.Tensor, ...], tuple[list[int], ...]]]:
         runner = _mock_model_runner()
         runner.attn_backend.get_cpu_graph_seq_len_fill_value.return_value = 1
-        runner.is_draft_worker = False
+        runner.is_draft_worker = is_draft_worker
+        runner.decode_num_tokens_per_req.return_value = launch_width
         runner.attn_tp_sequence_sharded.return_value = False
         tp_group = SimpleNamespace(world_size=1, rank_in_group=0)
         recorded: list[tuple[tuple[torch.Tensor, ...], tuple[list[int], ...]]] = []
@@ -759,6 +764,33 @@ class TestLazyMlpSyncGpuTransfers(CustomTestCase):
         # Only global_num_tokens_gpu needs updating when logprob tensor exists.
         self.assertEqual(len(writes), 1)
         self.assertEqual(writes[0][0], (existing_gnt,))
+
+    def test_dspark_pads_whole_blocks_of_the_forwards_own_width(self):
+        """Adaptive DSPARK runs a block shorter than the launch block: the busiest rank's
+        rows stay whole blocks of the forward's width, so no row belongs to no request."""
+        reqs = [67, 10, 0, 5]
+        # (draft worker, launch width, forward width): verify 6 -> 4, draft 5 -> 3
+        for is_draft, launch, width in ((False, 6, 4), (True, 5, 3), (False, 6, 6)):
+            with self.subTest(is_draft=is_draft, width=width):
+                rows = reqs[0] * width
+                fb = self._make_fb(
+                    num_tokens=rows,
+                    forward_mode=ForwardMode.TARGET_VERIFY,
+                    spec_info=make_draft_block_spec_info(
+                        draft_token_num=width, device=torch.device("cpu")
+                    ),
+                )
+                fb.batch_size = reqs[0]
+                fb.req_pool_indices = fb.req_pool_indices[: reqs[0]]
+                fb.seq_lens = fb.seq_lens[: reqs[0]]
+                fb.seq_lens_cpu = fb.seq_lens_cpu[: reqs[0]]
+                fb.spec_algorithm = SpeculativeAlgorithm.DSPARK
+                fb.init_mlp_sync_metadata(self._make_batch(reqs), torch.device("cpu"))
+                self._run_prepare(fb, is_draft_worker=is_draft, launch_width=launch)
+
+                self.assertEqual(fb.input_ids.shape[0], rows)
+                self.assertEqual(fb.batch_size, reqs[0])
+                self.assertEqual(max(fb.global_num_tokens_cpu), rows)
 
     def test_set_dp_real_rows_handles_none_cpu_gpu_and_mismatch(self):
         # dp_real_rows=None is a zero-allocation no-op.

@@ -126,12 +126,13 @@ CASES = {
         lambda: {
             "_hosts_draft": True,
             "draft_model_runner": _model_runner(decode="draft decode"),
+            "adaptive_controller": None,
         },
         ["draft decode"],
     ),
     "dspark_non_last_pp_stage": (
         DSparkWorkerV2,
-        lambda: {"_hosts_draft": False},
+        lambda: {"_hosts_draft": False, "adaptive_controller": None},
         [],
     ),
     "dfly": (DFlyWorkerV2, lambda: {}, []),

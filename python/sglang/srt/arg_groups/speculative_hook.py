@@ -534,7 +534,8 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
 
     if cfg.speculative_adaptive:
         _maybe_disable_adaptive(server_args)
-        if cfg.speculative_adaptive:
+        # DSPARK's tiers are checked once _handle_dspark has resolved the launch block.
+        if cfg.speculative_adaptive and cfg.speculative_algorithm != "DSPARK":
             _init_adaptive_speculative_params(server_args)
 
     if not algo.is_none():
@@ -1327,6 +1328,29 @@ def _handle_dspark(server_args: ServerArgs) -> None:
 
     if not cfg.speculative_dflash_draft_kv_ring:
         _resolve_dspark_draft_kv_ring(server_args)
+
+    if cfg.speculative_adaptive:
+        from sglang.srt.speculative.dspark_components.dspark_block_tiers import (
+            dspark_default_table_fixed_reason,
+            load_dspark_block_tiers,
+        )
+
+        # After the running limit above: with the built-in table it can rule out every switch.
+        reason = dspark_default_table_fixed_reason(cfg)
+        if reason is not None:
+            logger.warning(
+                f"speculative_adaptive disabled: {reason}. "
+                "Falling back to static speculative params."
+            )
+            declare_resolution(
+                server_args, "_handle_dspark_adaptive", speculative_adaptive=False
+            )
+            return
+        # Raises on a tier table that does not fit the launch block.
+        load_dspark_block_tiers(
+            cfg_path=cfg.speculative_adaptive_config,
+            launch_block=int(cfg.speculative_num_draft_tokens) - 1,
+        )
 
 
 def _load_draft_hf_config(cfg):
