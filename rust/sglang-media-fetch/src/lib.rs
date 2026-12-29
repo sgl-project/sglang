@@ -1,6 +1,6 @@
 //! Resolve one media source to raw bytes.
 //!
-//! Mirrors the Python `get_image_bytes` source handling (and its precedence):
+//! Checks the source forms in the order of the Python `get_image_bytes`:
 //! `http(s)://` (bounded direct download), local files, `data:` URL, else bare base64.
 
 use base64::Engine;
@@ -57,7 +57,7 @@ pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 1280 << 20;
 
 /// The per-request media byte bound: [`DEFAULT_MAX_REQUEST_BYTES`] unless
 /// `SGLANG_MM_RS_MAX_REQUEST_MB` sets it in MiB, read once per process; `0`
-/// removes it.
+/// removes it, and a value that is not a whole number is an error.
 pub fn max_request_bytes() -> Result<u64, String> {
     static BYTES: std::sync::OnceLock<Result<u64, String>> = std::sync::OnceLock::new();
     BYTES
