@@ -154,6 +154,35 @@ def test_image_edits_rejects_a_mask():
     assert "mask" in response.json()["detail"]
 
 
+def test_image_edits_rejects_unknown_fields_and_extra_containers(monkeypatch):
+    """Image edits must reject undeclared form fields and unsupported extra containers."""
+    monkeypatch.setattr(
+        image_api,
+        "get_global_server_args",
+        lambda: SimpleNamespace(input_save_path=None, output_path=None),
+    )
+    monkeypatch.setattr(
+        image_api, "resolve_sampling_params_cls", lambda _: SamplingParams
+    )
+    app = FastAPI()
+    app.include_router(image_api.router)
+    image = BytesIO()
+    Image.new("RGB", (16, 16)).save(image, format="PNG")
+    with TestClient(app) as client:
+        for extra_field, value in (
+            ("num_outputs", "2"),
+            ("extra_body", '{"num_outputs": 2}'),
+            ("extra_params", '{"num_outputs": 2}'),
+        ):
+            response = client.post(
+                "/v1/images/edits",
+                data={"prompt": "p", extra_field: value},
+                files={"image": ("reference.png", image.getvalue(), "image/png")},
+            )
+            assert response.status_code == 400, response.text
+            assert extra_field in response.json()["detail"]
+
+
 def test_image_requests_accept_request_level_profiling():
     request = ImageGenerationsRequest(
         prompt="p", profile=True, num_profiled_timesteps=4, profile_all_stages=True
