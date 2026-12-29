@@ -555,6 +555,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     can_run_dp_draft_cuda_graph: bool = False
     can_run_dp_prefill_cuda_graph: bool = False
     dp_prefill_cuda_graph_max_prefix_len: int = 0
+    # True once the schedule-time MLP-sync vote verified this chunk has no
+    # overlapping multimodal spans for CP BCG replay.
+    cp_bcg_mm_replay_verified: bool = False
     tbo_split_seq_index: Optional[int] = None
     # Rank-consistent forward mode for the recv skipper, derived from the MLP
     # sync all-gather (the TBO-only `global_forward_mode` is None without TBO).
@@ -1244,6 +1247,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         """
         bs = self.batch_size()
         self.forward_mode = ForwardMode.EXTEND
+        self.cp_bcg_mm_replay_verified = False
         # Stale residue from this object's life as a prefill batch; the
         # extend-merge path would exclude (silently drop) that req otherwise.
         self.chunked_req = None
@@ -1319,6 +1323,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def prepare_for_idle(self):
         self.forward_mode = ForwardMode.IDLE
+        self.cp_bcg_mm_replay_verified = False
         self.input_ids = torch.empty(0, dtype=torch.int64, device=self.device)
         self.seq_lens = torch.empty(0, dtype=torch.int64, device=self.device)
         self.seq_lens_cpu = torch.empty(0, dtype=torch.int64)
@@ -1338,6 +1343,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def prepare_for_decode(self):
         self.forward_mode = ForwardMode.DECODE
+        self.cp_bcg_mm_replay_verified = False
         self._clear_tracking()
         # Decode embeds the last output token via embed_tokens; clear the stale
         # prefill-time tensors so they don't leak into ForwardBatch.
@@ -1418,6 +1424,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Filter out all requests. Stale tensors are left as-is: is_empty()
             # keys off reqs, so callers drop the batch before a forward reads them.
             self.reqs = []
+            self.cp_bcg_mm_replay_verified = False
             self._clear_tracking()
             self.has_bidir_reqs = False
             # Release the requests the decode rows hold.
@@ -1439,6 +1446,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.encoder_lens_cpu = [self.encoder_lens_cpu[i] for i in keep_indices]
 
         self.reqs = [self.reqs[i] for i in keep_indices]
+        self.cp_bcg_mm_replay_verified = False
         if self.multimodal_inputs is not None:
             self.multimodal_inputs = [self.multimodal_inputs[i] for i in keep_indices]
         self.req_pool_indices = self.req_pool_indices[keep_indices_device]
@@ -1497,6 +1505,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def _merge_rows(self, other: ScheduleBatch) -> None:
         """Merge membership after the caller has prepared or dropped tracking."""
+        self.cp_bcg_mm_replay_verified = False
         strip_beam_tail(self)
         strip_beam_tail(other)
 

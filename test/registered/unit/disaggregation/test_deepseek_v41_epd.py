@@ -701,14 +701,23 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
             )
 
         def _forward_batch(
-            prefixes, extends, mm_inputs, *, mode=ForwardMode.EXTEND, num_tokens=None
+            prefixes,
+            extends,
+            mm_inputs,
+            *,
+            mode=ForwardMode.EXTEND,
+            num_tokens=None,
+            cp_bcg_mm_replay_verified: bool = False,
+            global_num_tokens_cpu=None,
+            can_run_dp_prefill_cuda_graph: bool = False,
         ):
             total = sum(extends) if num_tokens is None else num_tokens
             has_mm = any(
                 m is not None and m.contains_mm_input() for m in (mm_inputs or ())
             )
             return SimpleNamespace(
-                global_num_tokens_cpu=None,
+                global_num_tokens_cpu=global_num_tokens_cpu,
+                can_run_dp_prefill_cuda_graph=can_run_dp_prefill_cuda_graph,
                 batch_size=len(prefixes) if prefixes is not None else 1,
                 input_ids=torch.arange(total, dtype=torch.long),
                 input_embeds=None,
@@ -719,6 +728,7 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
                 capture_hidden_mode=CaptureHiddenMode.NULL,
                 return_logprob=False,
                 mm_inputs=mm_inputs,
+                cp_bcg_mm_replay_verified=cp_bcg_mm_replay_verified,
                 bidir_blocks=None,
                 contains_mm_inputs=lambda: has_mm,
             )
@@ -829,21 +839,20 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
                 self.assertEqual(vote, expected)
                 self.assertEqual(runner.can_run_graph(fb), vote)
 
-            # Non-overlapping vote -> can_run_graph reuses the span scan once per chunk;
-            # a later chunk or mutated mm_items invalidates the cached result.
+            # Vote carries cp_bcg_mm_replay_verified onto the batch so can_run_graph
+            # skips allows_mm_replay on voted chunks and scans locally when unvoted.
             scan_count = 0
-            orig_scan = dsv4_bcg._chunk_overlaps_mm_span
+            orig_allows_mm = cp_input.allows_mm_replay
 
-            def _counting_scan(*args, **kwargs):
+            def _counting_allows_mm(*args, **kwargs):
                 nonlocal scan_count
                 scan_count += 1
-                return orig_scan(*args, **kwargs)
+                return orig_allows_mm(*args, **kwargs)
 
             with patch.object(
-                dsv4_bcg, "_chunk_overlaps_mm_span", side_effect=_counting_scan
+                cp_input, "allows_mm_replay", side_effect=_counting_allows_mm
             ):
                 sb = _schedule_batch([16], [8], [img])
-                fb = _forward_batch([16], [8], [img])
                 self.assertTrue(
                     _local_prefill_cuda_graph_vote(
                         local_batch=sb,
@@ -855,23 +864,50 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
                         model_config=None,
                     )
                 )
+                self.assertTrue(sb.cp_bcg_mm_replay_verified)
+                fb = _forward_batch(
+                    [16],
+                    [8],
+                    [img],
+                    cp_bcg_mm_replay_verified=sb.cp_bcg_mm_replay_verified,
+                    global_num_tokens_cpu=[8],
+                    can_run_dp_prefill_cuda_graph=True,
+                )
                 self.assertTrue(runner.can_run_graph(fb))
                 self.assertEqual(scan_count, 1)
-                # Next chunk misses and scans once more.
-                self.assertTrue(runner.can_run_graph(_forward_batch([24], [8], [img])))
-                self.assertEqual(scan_count, 2)
-                # Mutated mm_items invalidates a cached vote instead of giving a stale hit.
-                mut_img = _mm([(10, 15)])
-                self.assertTrue(cp_input.allows_mm_replay([16], [8], [mut_img]))
-                self.assertEqual(scan_count, 3)
-                mut_img.mm_items = list(mut_img.mm_items) + [
-                    MultimodalDataItem(
-                        modality=Modality.IMAGE,
-                        offsets=[(18, 20)],
-                        precomputed_embeddings=torch.zeros((2, 4)),
+
+                # Overlapping vote clears the flag; DP verdict short-circuits can_run_graph.
+                sb.prefix_lens = [12]
+                self.assertFalse(
+                    _local_prefill_cuda_graph_vote(
+                        local_batch=sb,
+                        num_tokens=8,
+                        prefill_graph_runner=runner,
+                        coordinated_prefill=True,
+                        breakable_prefill=True,
+                        spec_algorithm=SpeculativeAlgorithm.NONE,
+                        model_config=None,
                     )
-                ]
-                self.assertFalse(cp_input.allows_mm_replay([16], [8], [mut_img]))
+                )
+                self.assertFalse(sb.cp_bcg_mm_replay_verified)
+                self.assertFalse(
+                    runner.can_run_graph(
+                        _forward_batch(
+                            [12],
+                            [8],
+                            [img],
+                            cp_bcg_mm_replay_verified=sb.cp_bcg_mm_replay_verified,
+                            global_num_tokens_cpu=[8],
+                            can_run_dp_prefill_cuda_graph=False,
+                        )
+                    )
+                )
+                self.assertEqual(scan_count, 2)
+
+                # Without an applicable vote, can_run_graph scans locally once per chunk.
+                self.assertTrue(runner.can_run_graph(_forward_batch([24], [8], [img])))
+                self.assertEqual(scan_count, 3)
+                self.assertFalse(runner.can_run_graph(_forward_batch([12], [8], [img])))
                 self.assertEqual(scan_count, 4)
 
             # Log-once check: non-overlapping and oversized batches emit 0 logs;

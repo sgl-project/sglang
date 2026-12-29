@@ -635,6 +635,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     can_run_dp_draft_cuda_graph: bool = False
     can_run_dp_prefill_cuda_graph: bool = False
     dp_prefill_cuda_graph_max_prefix_len: int = 0
+    cp_bcg_mm_replay_verified: bool = False
     global_forward_mode: Optional[ForwardMode] = None
 
     # Current layer-stack invocation; each TBO child owns a separate stream.
@@ -1208,6 +1209,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             can_run_dp_draft_cuda_graph=batch.can_run_dp_draft_cuda_graph,
             can_run_dp_prefill_cuda_graph=batch.can_run_dp_prefill_cuda_graph,
             dp_prefill_cuda_graph_max_prefix_len=batch.dp_prefill_cuda_graph_max_prefix_len,
+            cp_bcg_mm_replay_verified=batch.cp_bcg_mm_replay_verified,
             global_forward_mode=batch.global_forward_mode,
             is_prefill_only=batch.is_prefill_only,
             beam=beam,

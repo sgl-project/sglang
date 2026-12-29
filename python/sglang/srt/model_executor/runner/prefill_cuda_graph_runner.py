@@ -1655,6 +1655,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         has_bidir_blocks: bool = False,
         extend_seq_lens=None,
         mm_inputs=None,
+        cp_bcg_mm_replay_verified: bool = False,
     ) -> bool:
         """Rank-local replay eligibility: the single source of truth for
         ``can_run_graph`` (ForwardBatch, forward time) and the dp mlp-sync
@@ -1746,6 +1747,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if (
             contains_mm_inputs
             and getattr(self, "enable_cp_bcg_capture", False)
+            and not cp_bcg_mm_replay_verified
             and not self.prefill_cp_bcg_input.allows_mm_replay(
                 prefix_lens, extend_seq_lens, mm_inputs
             )
@@ -1833,6 +1835,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return_logprob=forward_batch.return_logprob,
             contains_mm_inputs=forward_batch.contains_mm_inputs(),
             mm_inputs=getattr(forward_batch, "mm_inputs", None),
+            cp_bcg_mm_replay_verified=getattr(
+                forward_batch, "cp_bcg_mm_replay_verified", False
+            ),
             lora_ineligible=self.enable_lora
             and not (
                 self._capture_lora

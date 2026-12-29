@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import logging
-import weakref
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -45,52 +44,14 @@ def _as_host_ints(values):
     return None
 
 
-def _mm_chunk_refs(mm_inputs):
-    refs = []
-    for mm_input in mm_inputs:
-        if mm_input is None:
-            refs.append(None)
-            continue
-        try:
-            ref = weakref.ref(mm_input)
-        except TypeError:
-            return None
-        items = mm_input.mm_items
-        refs.append((ref, id(items), len(items)))
-    return tuple(refs)
-
-
-def _matches_cached_mm_chunk(cached, mm_inputs, prefixes, extends) -> bool:
-    cached_refs, cached_prefixes, cached_extends = cached
-    if (
-        len(cached_refs) != len(mm_inputs)
-        or cached_prefixes != prefixes
-        or cached_extends != extends
-    ):
-        return False
-    for entry, mm_input in zip(cached_refs, mm_inputs):
-        if entry is None:
-            if mm_input is not None:
-                return False
-            continue
-        if mm_input is None:
-            return False
-        ref, items_id, items_len = entry
-        if (
-            ref() is not mm_input
-            or id(mm_input.mm_items) != items_id
-            or len(mm_input.mm_items) != items_len
-        ):
-            return False
-    return True
-
-
-def _chunk_overlaps_mm_span(
-    mm_inputs, prefixes: tuple[int, ...], extends: tuple[int, ...]
-) -> bool:
+def _chunk_overlaps_mm_span(mm_inputs, prefixes, extends) -> bool:
     for mm_input, chunk_start, chunk_len in zip(mm_inputs, prefixes, extends):
-        if mm_input is None or chunk_len <= 0:
+        if mm_input is None:
             continue
+        chunk_len = int(chunk_len)
+        if chunk_len <= 0:
+            continue
+        chunk_start = int(chunk_start)
         chunk_end = chunk_start + chunk_len
         for item in mm_input.mm_items:
             if not item.is_valid():
@@ -109,9 +70,6 @@ class DSV4CPBCGInput(PrefillCPBCGInput):
     input_ids: Optional[torch.Tensor] = None
     global_input_ids: Optional[torch.Tensor] = None
     num_token_non_padded: Optional[torch.Tensor] = None
-    _cached_non_overlapping_mm_chunk: Optional[tuple] = field(
-        default=None, init=False, repr=False
-    )
     supports_max_context_size = True
 
     @staticmethod
@@ -125,7 +83,6 @@ class DSV4CPBCGInput(PrefillCPBCGInput):
         return True
 
     def _reject_overlapping_mm(self) -> bool:
-        self._cached_non_overlapping_mm_chunk = None
         logger.info_once(
             "DSV4 CP breakable CUDA graph falling back to eager CP prefill "
             "for chunks overlapping multimodal spans."
@@ -148,25 +105,10 @@ class DSV4CPBCGInput(PrefillCPBCGInput):
                 for mm_input in mm_inputs
             ):
                 return self._reject_overlapping_mm()
-            self._cached_non_overlapping_mm_chunk = None
             return True
 
-        prefix_key = tuple(int(v) for v in prefixes)
-        extend_key = tuple(int(v) for v in extends)
-        cached = self._cached_non_overlapping_mm_chunk
-        if cached is not None and _matches_cached_mm_chunk(
-            cached, mm_inputs, prefix_key, extend_key
-        ):
-            self._cached_non_overlapping_mm_chunk = None
-            return True
-
-        if _chunk_overlaps_mm_span(mm_inputs, prefix_key, extend_key):
+        if _chunk_overlaps_mm_span(mm_inputs, prefixes, extends):
             return self._reject_overlapping_mm()
-
-        refs = _mm_chunk_refs(mm_inputs)
-        self._cached_non_overlapping_mm_chunk = (
-            (refs, prefix_key, extend_key) if refs is not None else None
-        )
         return True
 
     def _max_local_tokens(self, extend_seq_lens):
