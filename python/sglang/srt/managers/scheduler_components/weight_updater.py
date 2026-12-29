@@ -75,6 +75,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_hip
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 if TYPE_CHECKING:
@@ -146,10 +147,33 @@ class SchedulerWeightUpdaterManager:
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
+    # role -> why some PP stage's group32 FP8 layers reject updates on gfx942
+    _gfx942_fp8_rejections: Dict[str, str] = field(default_factory=dict)
     tp_cpu_group: Any = field(init=False)
 
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
+
+    def share_gfx942_fp8_rejections(self) -> None:
+        """Share the gfx942 group32 FP8 rejection of each role across PP stages.
+
+        A stage may own no such layer, or no draft at all, and would accept an
+        update another stage rejects. Collective over PP: every stage calls it once
+        at startup, never on an update, which stage 0 handles before forwarding it.
+        """
+        pp_group = get_parallel().pp_group
+        # is_hip() is the same on every stage; the GPU type might not be.
+        if pp_group.world_size == 1 or not is_hip():
+            return
+        local = {
+            role: module._derived_weight_cache_error
+            for role in ("target", "draft")
+            for _, runner in self._select_runners(role)
+            for module in runner.model.modules()
+            if getattr(module, "_gfx942_group32_fp8_rejects_updates", False)
+        }
+        for rejections in pp_group.all_gather_object(local):
+            self._gfx942_fp8_rejections.update(rejections)
 
     @contextmanager
     def _observe_weight_load(self, source: str) -> Iterator[None]:
@@ -286,6 +310,9 @@ class SchedulerWeightUpdaterManager:
             and self.spec_worker.draft_weight_update_error is not None
         ):
             return self.spec_worker.draft_weight_update_error
+        for role in _parse_runner_selector(selector):
+            if role in self._gfx942_fp8_rejections:
+                return self._gfx942_fp8_rejections[role]
         # Validate every selected runner before the first restore or write.
         # Shared modules carry their dependent model's constraints as well.
         for _, runner in self._select_runners(selector):
@@ -498,10 +525,10 @@ class SchedulerWeightUpdaterManager:
         runners = self._select_runners(recv_req.selector)
         # The load-side guards, before the transport runs: they are startup-determined and
         # rank-uniform, and a transport that writes parameters itself never reaches a load.
-        for _, runner in runners:
-            rejection = runner.weight_updater.load_rejection("plugin_weight_update")
-            if rejection is not None:
-                return PluginWeightUpdateReqOutput(success=False, message=rejection)
+        if error := self._weight_update_error(
+            "plugin_weight_update", recv_req.selector
+        ):
+            return PluginWeightUpdateReqOutput(success=False, message=error)
         context = PluginWeightUpdateContext(
             runners=runners,
             tp_rank=get_parallel().tp_rank,

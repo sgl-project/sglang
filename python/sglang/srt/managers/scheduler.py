@@ -3269,6 +3269,7 @@ class Scheduler(
             scheduler=self,
             metrics_collector=self.metrics_collector,
         )
+        self.weight_updater.share_gfx942_fp8_rejections()
 
     def init_checkpoint_manager(self) -> None:
         self.checkpoint_manager = SchedulerCheckpointManager(

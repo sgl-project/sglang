@@ -1,32 +1,129 @@
-"""Real 2-rank PP agreement of the gfx942 group32 FP8 online-update rejection.
+"""PP agreement of the gfx942 group32 FP8 online-update rejection.
 
-Only PP stages that instantiate a group32 FP8 linear set the rejection locally.
-Rank 0 builds one through the production weight-loading path and rank 1 holds a
-plain Linear; after the startup collective both must reject. Without it, rank 1
-would accept an update that rank 0 rejects and the stages would serve different
-weights.
+Only PP stages that own a group32 FP8 linear set the rejection locally, and only the
+last stage may own a draft. After the startup collective every stage must reject, or
+the stages would serve different weights.
 """
 
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
 from sglang.srt.layers.quantization.fp8 import Fp8Config
-from sglang.srt.model_executor.model_runner_components import weight_updater
-from sglang.srt.model_executor.model_runner_components.weight_updater import (
-    WeightUpdater,
-)
+from sglang.srt.managers import scheduler as scheduler_module
+from sglang.srt.managers.scheduler_components import weight_updater
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_gfx942_supported
 from sglang.srt.utils.network import get_free_port_below_ephemeral
-from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
 from sglang.test.layer_ut_utils import (
     load_linear_weights,
     make_tp1_column_parallel_linear,
 )
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 register_amd_ci(est_time=30, stage="base-b", runner_config="2-gpu-large-amd")
+
+
+def _model(rejects=False):
+    layer = torch.nn.Linear(4, 4)
+    if rejects:
+        layer._derived_weight_cache_error = "gfx942 group32 FP8"
+        layer._gfx942_group32_fp8_rejects_updates = True
+    return torch.nn.Sequential(layer)
+
+
+def _manager(target, draft=None):
+    """The manager with runners that never reject by themselves."""
+
+    def runners(role, model):
+        updater = SimpleNamespace(load_rejection=lambda op: None)
+        runner = SimpleNamespace(model=model, weight_updater=updater)
+        return SimpleNamespace(
+            weight_update_runners=lambda: [(role, runner)],
+            draft_weight_update_error=None,
+        )
+
+    return weight_updater.SchedulerWeightUpdaterManager(
+        tp_worker=runners("target", target),
+        spec_worker=None if draft is None else runners("draft", draft),
+        memory_saver_adapter=None,
+        flush_cache=mock.Mock(),
+        is_fully_idle=mock.Mock(),
+    )
+
+
+def _rejecting_selectors(manager):
+    return {
+        selector
+        for selector in ("target", "draft", "all")
+        if manager._weight_update_error("begin_weight_update", selector)
+    }
+
+
+def _gloo_stage_worker(rank, port):
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"tcp://127.0.0.1:{port}", world_size=2, rank=rank
+    )
+
+    def gather(obj):
+        out = [None, None]
+        torch.distributed.all_gather_object(out, obj)
+        return out
+
+    pp_group = SimpleNamespace(world_size=2, all_gather_object=gather)
+    # (the first stage's target rejects, the last stage's draft rejects) -> selectors
+    cases = (
+        (False, False, set()),
+        (True, False, {"target", "all"}),
+        (False, True, {"draft", "all"}),
+    )
+    for target_rejects, draft_rejects, expected in cases:
+        target = _model(target_rejects and rank == 0)
+        # PP + spec: the first stage has no spec worker at all.
+        draft = _model(draft_rejects) if rank == 1 else None
+        with (
+            mock.patch.object(weight_updater, "is_hip", return_value=True),
+            get_parallel().override(
+                pp_group=pp_group, tp_group=SimpleNamespace(cpu_group=None)
+            ),
+        ):
+            manager = _manager(target, draft)
+            manager.share_gfx942_fp8_rejections()
+        # Outside the PP override: an update must not need the group.
+        rejecting = _rejecting_selectors(manager)
+        assert rejecting == expected, (rank, target_rejects, draft_rejects, rejecting)
+    torch.distributed.destroy_process_group()
+
+
+class TestGfx942Group32Fp8PpAgreement(CustomTestCase):
+    def test_every_stage_rejects_the_same_selectors(self):
+        fork_ranks(
+            _gloo_stage_worker, args=(get_free_port_below_ephemeral(),), nprocs=2
+        )
+
+    def test_no_collective_without_pp_or_off_rocm(self):
+        for world_size, hip in ((1, True), (2, False)):
+            pp_group = mock.Mock(world_size=world_size)
+            with (
+                self.subTest(world_size=world_size, hip=hip),
+                mock.patch.object(weight_updater, "is_hip", return_value=hip),
+                get_parallel().override(
+                    pp_group=pp_group, tp_group=SimpleNamespace(cpu_group=None)
+                ),
+            ):
+                _manager(_model(True)).share_gfx942_fp8_rejections()
+                pp_group.all_gather_object.assert_not_called()
+
+    def test_scheduler_startup_shares_the_rejection(self):
+        with mock.patch.object(
+            scheduler_module, "SchedulerWeightUpdaterManager"
+        ) as manager:
+            scheduler_module.Scheduler.init_weight_updater(mock.Mock())
+        manager.return_value.share_gfx942_fp8_rejections.assert_called_once_with()
 
 
 @unittest.skipUnless(
@@ -53,7 +150,6 @@ def _pp_agreement_worker(local_rank: int, world_size: int, master_port: int):
         init_distributed_environment,
         initialize_model_parallel,
     )
-    from sglang.srt.runtime_context import get_parallel
     from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
     from sglang.test.test_utils import publish_build_topology
 
@@ -88,32 +184,16 @@ def _pp_agreement_worker(local_rank: int, world_size: int, master_port: int):
             f"got {pp_group.world_size}"
         )
 
+        # Rank 0 loads its layer through the production path; rank 1 has none.
         if local_rank == 0:
             layer = _build_group32_fp8_layer()
         else:
             layer = torch.nn.Linear(4, 4)
-        model = torch.nn.Sequential(layer)
-        local_reason = weight_updater._gfx942_group32_fp8_local_reason(model)
-        assert (local_reason is not None) == (local_rank == 0), (
-            f"rank {local_rank}: unexpected local reason {local_reason!r}"
-        )
-
-        updater = WeightUpdater(
-            tp_rank=0,
-            device="cuda",
-            gpu_id=local_rank,
-            model_config=mock.Mock(),
-            custom_weight_loaders={},
-            get_model=lambda: model,
-            update_model_fields=mock.Mock(),
-            recapture_cuda_graph=mock.Mock(),
-            get_model_runner=mock.Mock(),
-        )
-        updater.agree_gfx942_group32_fp8_rejection()
-        reason = updater._derived_cache_rejection()
-        assert reason is not None and "gfx942" in reason, (
-            f"rank {local_rank}: expected the shared gfx942 rejection, got {reason!r}"
-        )
+        manager = _manager(torch.nn.Sequential(layer))
+        assert _rejecting_selectors(manager) == set()
+        manager.share_gfx942_fp8_rejections()
+        assert _rejecting_selectors(manager) == {"target", "all"}, local_rank
+        assert "gfx942" in manager._weight_update_error("begin_weight_update")
     finally:
         destroy_model_parallel()
         destroy_distributed_environment()
