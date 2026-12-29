@@ -181,17 +181,21 @@ def _select_draft_decode_graph_runner_cls(
     )
 
 
-def _resolve_draft_probs_max_bs() -> int:
+def _resolve_draft_probs_max_bs(speculative_num_steps: int) -> int:
     """Rows the shared draft-probs buffer needs, or 0 when nothing writes there.
 
-    Only a captured decode graph takes it, so the decode graph's largest batch
-    bounds it -- not max_running_requests, which it used to inherit from the
-    topk=1 preallocs. A module function, since the shared EAGLE test harness
+    Only a captured draft decode graph takes it, so the decode graph's largest
+    batch bounds it -- not max_running_requests, which it used to inherit from
+    the topk=1 preallocs. A module function, since the shared EAGLE test harness
     borrows the rebuild below unbound.
     """
     # Shared with the graph page tables, and validated on the same hardware;
     # zero rows here means every draft stacks into its own tensor.
     if not _is_hip:
+        return 0
+    # A single-step draft has no decode graph to capture, whatever the target
+    # keeps; see _select_draft_decode_graph_runner_cls.
+    if speculative_num_steps <= 1:
         return 0
     from sglang.srt.model_executor.cuda_graph_config import Backend
 
@@ -538,7 +542,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 device=self.device,
             )
         )
-        self._draft_probs_max_bs = _resolve_draft_probs_max_bs()
+        self._draft_probs_max_bs = _resolve_draft_probs_max_bs(
+            self.speculative_num_steps
+        )
 
     def _init_dsa_index_share_state(self) -> None:
         # Populate DSA index-share fields from the draft runner's hf_config.
@@ -1093,16 +1099,17 @@ class EAGLEWorkerV2(BaseSpecWorker):
             return torch.stack(draft_probs_list, dim=1)
         first = draft_probs_list[0]
         bs = first.shape[0]
+        if bs > max_bs:
+            return torch.stack(draft_probs_list, dim=1)
         shape = (len(draft_probs_list), first.shape[-1])
         out = self._draft_probs_out
-        if out is None or out.shape[1:] != shape or out.dtype != first.dtype:
+        # Keyed on the rows too: an adaptive-spec capture can raise max_bs.
+        if out is None or out.shape != (max_bs, *shape) or out.dtype != first.dtype:
             # Allocating inside a capture would place the buffer in that graph's pool.
             if torch.cuda.is_current_stream_capturing():
                 return torch.stack(draft_probs_list, dim=1)
             out = torch.empty((max_bs, *shape), dtype=first.dtype, device=first.device)
             self._draft_probs_out = out
-        if bs > out.shape[0]:
-            return torch.stack(draft_probs_list, dim=1)
         self._draft_probs_aliased = True
         return torch.stack(draft_probs_list, dim=1, out=out[:bs])
 
