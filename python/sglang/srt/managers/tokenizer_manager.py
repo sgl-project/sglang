@@ -1217,8 +1217,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.last_receive_tstamp = real_time()
 
         # Session
-        self.session_futures = {}  # session_id -> asyncio event
-        self.close_session_futures = {}  # rid -> asyncio future
+        self.session_futures = {}  # session_id -> asyncio future
+        # close_rid -> (future, expected_replies, collected_replies)
+        self.close_session_futures = {}
         self.session_owners = SessionOwnerTable()
 
         # Subprocess liveness watchdog — set by Engine or http_server after construction
@@ -6332,7 +6333,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
 
     session_owners: Optional[SessionOwnerTable] = None
-    close_session_futures: Optional[Dict[str, asyncio.Future]] = None
 
     def _use_local_session_owner_cache(self) -> bool:
         # local owner cache is exact only when all opens/closes pass through one worker;
@@ -6386,17 +6386,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             future.set_result(recv_obj)
 
     def _handle_close_session_req_output(self, recv_obj: CloseSessionReqOutput):
-        if self.close_session_futures is None:
-            return
-        future = self.close_session_futures.get(recv_obj.rid)
-        if future is None:
+        entry = self.close_session_futures.get(recv_obj.rid)
+        if entry is None:
             logger.warning(
                 "Close session response arrived after waiter cleanup: %s",
                 recv_obj.session_id,
             )
             return
-        if not future.done():
-            future.set_result(recv_obj)
+        future, expected, replies = entry
+        if future.done():
+            return
+        replies.append(recv_obj)
+        if len(replies) >= expected:
+            future.set_result(replies)
 
     def _handle_update_weights_from_disk_req_output(self, recv_obj):
         if self.model_update_expected_workers == 1:

@@ -8738,12 +8738,7 @@ class Scheduler(
             )
         if output.success and self.enable_session_radix_cache:
             self.tree_cache.release_radix_session(recv_req.session_id)
-        if (
-            self.rust_server is None
-            and get_parallel().pp_rank == 0
-            and get_parallel().tp_rank == 0
-            and get_parallel().attn_cp_rank == 0
-        ):
+        if self.rust_server is None and is_scheduler_io_rank():
             return output
         return None
 

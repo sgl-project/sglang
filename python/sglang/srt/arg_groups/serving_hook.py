@@ -16,7 +16,7 @@ from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.multimodal.media_io import configure_media_url_security
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import get_platform, num_dp_ranks_of
 from sglang.srt.sampling.watermarking.config import load_watermark_config
 from sglang.srt.session.governance import validate_timeout
 from sglang.srt.utils.device import (
@@ -240,7 +240,7 @@ def handle_streaming_session_validation(server_args: Any):
             f"--max-streaming-sessions must be positive "
             f"(got {cfg.max_streaming_sessions})."
         )
-    if cfg.dp_size > 1 and (
+    if num_dp_ranks_of(cfg) > 1 and (
         default_timeout is not None
         or max_timeout is not None
         or cfg.max_streaming_sessions is not None
@@ -248,7 +248,8 @@ def handle_streaming_session_validation(server_args: Any):
         raise ValueError(
             "Streaming session governance flags "
             "(--streaming-session-default-timeout, --streaming-session-max-timeout, "
-            "--max-streaming-sessions) are not supported with --dp-size > 1."
+            "--max-streaming-sessions) are not supported when num_dp_ranks > 1 "
+            "(--dp-size or --attn-dp-size > 1)."
         )
 
 

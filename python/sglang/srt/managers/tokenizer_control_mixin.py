@@ -1290,26 +1290,33 @@ class TokenizerControlMixin:
         if use_local_cache:
             self.session_owners.verify(obj.session_id, obj.owner_digest)
 
-        if not obj.rid:
-            obj.rid = uuid.uuid4().hex
-        if self.close_session_futures is None:
-            self.close_session_futures = {}
-        future: asyncio.Future[CloseSessionReqOutput] = asyncio.Future()
-        self.close_session_futures[obj.rid] = future
-        self._dispatch_to_scheduler(obj)
+        # always mint a fresh internal close RPC id so concurrent callers sharing
+        # the same client rid cannot overwrite each other's waiter entry
+        close_rid = f"close-{uuid.uuid4().hex}"
+        dispatch_req = CloseSessionReqInput(
+            rid=close_rid,
+            session_id=obj.session_id,
+            owner_digest=obj.owner_digest,
+        )
+        expected = max(1, self.elastic_worker_count)
+        future: asyncio.Future[list[CloseSessionReqOutput]] = asyncio.Future()
+        self.close_session_futures[close_rid] = (future, expected, [])
+        self._dispatch_to_scheduler(dispatch_req)
         try:
-            result = await future
+            replies = await future
         finally:
-            self.close_session_futures.pop(obj.rid, None)
+            self.close_session_futures.pop(close_rid, None)
 
-        if not result.success:
-            if result.error_code == "session_unauthorized":
-                raise SessionUnauthorizedError(
-                    result.error_message or "Unauthorized access to session."
+        # reject if any DP replica refused ownership even if an expired replica answered ok first
+        for result in replies:
+            if not result.success:
+                if result.error_code == "session_unauthorized":
+                    raise SessionUnauthorizedError(
+                        result.error_message or "Unauthorized access to session."
+                    )
+                raise ValueError(
+                    result.error_message or f"Failed to close session {obj.session_id}."
                 )
-            raise ValueError(
-                result.error_message or f"Failed to close session {obj.session_id}."
-            )
         if use_local_cache:
             self.session_owners.remove(obj.session_id)
 

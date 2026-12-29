@@ -57,6 +57,7 @@ WS_MAX_FRAME_BYTES = 8 * 1024 * 1024
 WS_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 WS_MAX_FRAMES_PER_TURN = 32
 WS_MAX_PENDING_EVENTS = 8
+_OVERFLOW_REQ_ID_SNIFF_BYTES = 4096
 
 _HEADER_LEN_STRUCT = struct.Struct(">I")
 _MODALITY_TO_FIELD = {
@@ -89,9 +90,19 @@ _GENERATE_PASSTHROUGH_KEYS = tuple(
     "image_data video_data audio_data mm_hashes mm_content_hashes "
     "mm_routing_labels no_logs".split()
 )
+# single-turn shape enforcement: rejects batch-only list shapes before scheduler IPC
+_STRICT_STR_KEYS = frozenset(
+    "text rid lora_path custom_logit_processor extra_key cache_salt".split()
+)
+_STRICT_BOOL_KEYS = frozenset(
+    "return_logprob return_prompt_token_ids return_routed_experts no_logs".split()
+)
 _STRICT_INT_KEYS = frozenset(
     "priority logprob_start_len top_logprobs_num routed_experts_start_len".split()
 )
+_STRICT_1D_INT_LIST_KEYS = frozenset("input_ids token_ids_logprob".split())
+_STRICT_1D_STR_LIST_KEYS = frozenset("modalities mm_hashes mm_routing_labels".split())
+_MEDIA_FIELD_KEYS = frozenset("image_data video_data audio_data".split())
 _GENERATE_REQ_ADAPTER = TypeAdapter(GenerateReqInput)
 
 
@@ -135,12 +146,79 @@ def _req_bool(value: Any, name: str) -> bool:
     return value
 
 
+def _validate_single_turn_field(key: str, val: Any) -> None:
+    """Reject batch-only list shapes and non-native scalar types on single WS turns."""
+    if key in _STRICT_STR_KEYS:
+        if not isinstance(val, str):
+            raise SessionProtocolError(f"{key} must be a string on /ws/session.")
+    elif key in _STRICT_BOOL_KEYS:
+        if type(val) is not bool:
+            raise SessionProtocolError(f"{key} must be a boolean on /ws/session.")
+    elif key in _STRICT_INT_KEYS:
+        if type(val) is not int:
+            raise SessionProtocolError(f"{key} must be an integer on /ws/session.")
+    elif key in _STRICT_1D_INT_LIST_KEYS:
+        if not isinstance(val, list) or any(type(x) is not int for x in val):
+            raise SessionProtocolError(
+                f"{key} must be a 1D list of integers on /ws/session."
+            )
+    elif key in _STRICT_1D_STR_LIST_KEYS:
+        if not isinstance(val, list) or any(not isinstance(x, str) for x in val):
+            raise SessionProtocolError(
+                f"{key} must be a 1D list of strings on /ws/session."
+            )
+    elif key == "mm_content_hashes":
+        if not isinstance(val, list) or any(
+            x is not None and not isinstance(x, str) for x in val
+        ):
+            raise SessionProtocolError(
+                "mm_content_hashes must be a 1D list of optional strings on /ws/session."
+            )
+    elif key == "return_hidden_states":
+        if isinstance(val, list):
+            raise SessionProtocolError(
+                "return_hidden_states does not accept batch lists on /ws/session."
+            )
+    elif key == "sampling_params":
+        if not isinstance(val, dict):
+            raise SessionProtocolError("sampling_params must be a JSON object.")
+    elif key in _MEDIA_FIELD_KEYS:
+        if isinstance(val, list) and any(isinstance(x, list) for x in val):
+            raise SessionProtocolError(
+                f"{key} does not accept nested batch lists on /ws/session."
+            )
+
+
 def _event_payload_size(ev: dict[str, Any]) -> int:
     raw_bytes = ev.get("bytes")
     if raw_bytes is not None:
         return len(raw_bytes)
     raw_text = ev.get("text")
     return len(raw_text.encode("utf-8")) if raw_text is not None else 0
+
+
+def _sniff_request_id(ev: dict[str, Any]) -> Optional[str]:
+    """Best-effort request_id extraction for an overflowed frame without retaining it."""
+    raw_text = ev.get("text")
+    if raw_text is not None and len(raw_text) <= _OVERFLOW_REQ_ID_SNIFF_BYTES:
+        try:
+            parsed = loads_json(raw_text.encode("utf-8"))
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, dict) and isinstance(parsed.get("request_id"), str):
+            return parsed["request_id"]
+        return None
+    raw_bytes = ev.get("bytes")
+    if raw_bytes is not None and len(raw_bytes) >= 4:
+        hlen = _HEADER_LEN_STRUCT.unpack_from(raw_bytes, 0)[0]
+        if 0 < hlen <= _OVERFLOW_REQ_ID_SNIFF_BYTES and 4 + hlen <= len(raw_bytes):
+            try:
+                parsed = loads_json(memoryview(raw_bytes)[4 : 4 + hlen])
+            except json.JSONDecodeError:
+                return None
+            if isinstance(parsed, dict) and isinstance(parsed.get("request_id"), str):
+                return parsed["request_id"]
+    return None
 
 
 def _http_status_to_error_code(status_code: int) -> str:
@@ -300,20 +378,36 @@ class SessionWebSocketConnection:
         self._pending_bytes: int = 0
         self._watcher: Optional[asyncio.Task] = None
 
-    def _buffer_pending_event(self, ev: dict[str, Any]) -> None:
+    async def _handle_watched_event(
+        self, ev: dict[str, Any], *, raise_on_disconnect: bool
+    ) -> None:
+        """Buffer a watched frame or immediately reject overflow without canceling the active turn."""
         if ev["type"] == "websocket.disconnect":
+            if raise_on_disconnect:
+                raise WebSocketDisconnect(code=ev.get("code", 1000))
             self._pending_events.append(ev)
             return
         size = _event_payload_size(ev)
         if (
-            len(self._pending_events) >= WS_MAX_PENDING_EVENTS
-            or self._pending_bytes + size > self._limits["max_message_bytes"]
+            len(self._pending_events) < WS_MAX_PENDING_EVENTS
+            and self._pending_bytes + size <= self._limits["max_message_bytes"]
         ):
-            raise SessionFrameTooLargeError(
-                "Too many pipelined messages buffered during active turn."
+            self._pending_events.append(ev)
+            self._pending_bytes += size
+            return
+        # reject only the overflowing incoming frame with its own request_id and drop its payload
+        overflow_req_id = _sniff_request_id(ev)
+        ev = None
+        try:
+            await self._send_error(
+                "payload_too_large",
+                "Too many pipelined messages buffered during active turn.",
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                request_id=overflow_req_id,
             )
-        self._pending_events.append(ev)
-        self._pending_bytes += size
+        except (WebSocketDisconnect, RuntimeError):
+            if raise_on_disconnect:
+                raise
 
     def _pop_pending_event(self) -> Optional[dict[str, Any]]:
         if not self._pending_events:
@@ -346,9 +440,10 @@ class SessionWebSocketConnection:
         await self._send_json(body, request_id=request_id)
 
     def _require_single_dp(self) -> None:
-        if get_parallel().dp_size > 1:
+        if get_parallel().num_dp_ranks > 1:
             raise SessionProtocolError(
-                "WebSocket /ws/session is not supported with --dp-size > 1.",
+                "WebSocket /ws/session is not supported when num_dp_ranks > 1 "
+                "(--dp-size or --attn-dp-size > 1).",
                 code="unsupported_configuration",
                 status_code=HTTPStatus.NOT_IMPLEMENTED,
             )
@@ -464,11 +559,8 @@ class SessionWebSocketConnection:
             val = msg.get(key)
             if val is None:
                 continue
-            if key in _STRICT_INT_KEYS and type(val) is not int:
-                raise SessionProtocolError(f"{key} must be an integer.")
+            _validate_single_turn_field(key, val)
             kw[key] = val
-        if "sampling_params" in kw and not isinstance(kw["sampling_params"], dict):
-            raise SessionProtocolError("sampling_params must be a JSON object.")
         for mod in media:
             field_name = _MODALITY_TO_FIELD[mod]
             if field_name in kw:
@@ -505,9 +597,8 @@ class SessionWebSocketConnection:
                 if watcher in done:
                     self._watcher = None
                     ev = watcher.result()
-                    if ev["type"] == "websocket.disconnect":
-                        raise WebSocketDisconnect(code=ev.get("code", 1000))
-                    self._buffer_pending_event(ev)
+                    watcher = None
+                    await self._handle_watched_event(ev, raise_on_disconnect=True)
                     ev = None
                     if step in done:
                         return step.result()
@@ -528,10 +619,10 @@ class SessionWebSocketConnection:
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
         elif not watcher.cancelled() and watcher.exception() is None:
-            try:
-                self._buffer_pending_event(watcher.result())
-            except SessionProtocolError:
-                pass
+            ev = watcher.result()
+            watcher = None
+            await self._handle_watched_event(ev, raise_on_disconnect=False)
+            ev = None
 
     async def _handle_generate(
         self,
@@ -656,22 +747,22 @@ class SessionWebSocketConnection:
         return msg
 
     async def run(self) -> None:
-        """Main receive-dispatch loop with guaranteed disconnect cleanup."""
+        """Main receive-dispatch loop with guaranteed per-event buffer and disconnect cleanup."""
         try:
             while True:
                 ev = self._pop_pending_event()
                 if ev is None:
                     ev = await self.websocket.receive()
-                ev_type = ev["type"]
-                if ev_type == "websocket.disconnect":
-                    return
-                if ev_type != "websocket.receive":
-                    ev = None
-                    continue
-                raw_bytes, raw_text = ev.get("bytes"), ev.get("text")
-                # drop event dict before decoding/dispatch so idle sockets never retain payloads
-                ev = None
+                raw_bytes = raw_text = None
+                media: dict[str, list[bytes]] = {}
                 try:
+                    ev_type = ev["type"]
+                    if ev_type == "websocket.disconnect":
+                        return
+                    if ev_type != "websocket.receive":
+                        continue
+                    raw_bytes, raw_text = ev.get("bytes"), ev.get("text")
+                    ev = None
                     if raw_bytes is not None:
                         msg, media = decode_ws_binary_frame(raw_bytes, **self._limits)
                         raw_bytes = None
@@ -679,9 +770,13 @@ class SessionWebSocketConnection:
                     elif raw_text is not None:
                         msg = self._decode_text(raw_text)
                         raw_text = None
-                        await self._dispatch_message(msg, {}, is_binary=False)
+                        await self._dispatch_message(msg, media, is_binary=False)
                 except SessionProtocolError as exc:
                     await self._send_error(exc.code, str(exc), exc.status_code)
+                finally:
+                    # release every event, raw buffer, and decoded slice before next receive()
+                    ev = raw_bytes = raw_text = None
+                    media.clear()
         except WebSocketDisconnect:
             logger.debug("[session_ws] client disconnected")
         finally:

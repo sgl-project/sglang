@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
+import json
 import math
 import struct
 import time
+import weakref
 from array import array
 from contextlib import contextmanager
 from http import HTTPStatus
@@ -23,6 +26,7 @@ from starlette.websockets import WebSocketDisconnect
 from sglang.srt.arg_groups.serving_hook import handle_streaming_session_validation
 from sglang.srt.entrypoints import http_server
 from sglang.srt.entrypoints.session_ws import (
+    WS_MAX_PENDING_EVENTS,
     SessionFrameTooLargeError,
     SessionProtocolError,
     SessionWebSocketConnection,
@@ -32,6 +36,7 @@ from sglang.srt.entrypoints.session_ws import (
 )
 from sglang.srt.managers.io_struct import (
     CloseSessionReqInput,
+    CloseSessionReqOutput,
     GenerateReqInput,
     OpenSessionReqInput,
     SessionParams,
@@ -152,10 +157,17 @@ class _IntegratedSessionBridge(TokenizerControlMixin):
     _handle_open_session_req_output = TokenizerManager._handle_open_session_req_output
     _handle_close_session_req_output = TokenizerManager._handle_close_session_req_output
 
-    def __init__(self, controller: SessionController, *, stream_delay: float = 0.0):
+    def __init__(
+        self,
+        controller: SessionController,
+        *,
+        stream_delay: float = 0.0,
+        elastic_worker_count: int = 1,
+    ):
         self.controller, self.stream_delay = controller, stream_delay
+        self.elastic_worker_count = elastic_worker_count
         self.session_futures: dict[str, asyncio.Future] = {}
-        self.close_session_futures: dict[str, asyncio.Future] = {}
+        self.close_session_futures: dict[str, tuple] = {}
         self.session_owners = SessionOwnerTable()
         self.rid_to_state: dict[str, NS] = {}
         self.aborted_rids: list[str] = []
@@ -266,9 +278,13 @@ def _wired_client(
     api_key: str | None = None,
     tokenizer_worker_num: int = 1,
     dp_size: int = 1,
+    attn_dp_size: int = 1,
     **ws_limits,
 ):
-    bridge = _IntegratedSessionBridge(controller, stream_delay=stream_delay)
+    num_dp = dp_size * attn_dp_size
+    bridge = _IntegratedSessionBridge(
+        controller, stream_delay=stream_delay, elastic_worker_count=num_dp
+    )
     test_app = FastAPI()
 
     @test_app.post("/open_session")
@@ -299,8 +315,13 @@ def _wired_client(
         tokenizer_worker_num=tokenizer_worker_num,
         dllm=NS(dllm_algorithm=None),
     )
+    par_kw = dict(
+        tp_rank=0, dp_size=dp_size, attn_dp_size=attn_dp_size, num_dp_ranks=num_dp
+    )
+    if attn_dp_size > 1:
+        par_kw["tp_size"] = attn_dp_size
     with (
-        get_parallel().override(tp_rank=0, dp_size=dp_size),
+        get_parallel().override(**par_kw),
         patch.object(http_server, "_global_state", NS(tokenizer_manager=bridge)),
         patch(
             "sglang.srt.managers.tokenizer_control_mixin.get_serving", return_value=ctx
@@ -389,18 +410,21 @@ def test_timeout_resolution_and_server_args_validation():
         with pytest.raises(ValueError):
             validate_timeout(bad)
 
-    def _cfg(d, m, c, dp=1):
+    def _cfg(d, m, c, dp=1, attn_dp=1):
         return NS(
             streaming_session_default_timeout=d,
             streaming_session_max_timeout=m,
             max_streaming_sessions=c,
             dp_size=dp,
+            attn_dp_size=attn_dp,
         )
 
     hook = "sglang.srt.arg_groups.serving_hook.resolving_view"
-    with patch(hook, return_value=_cfg(30.0, 60.0, 8, dp=1)):
+    with patch(hook, return_value=_cfg(30.0, 60.0, 8, dp=1, attn_dp=1)):
         handle_streaming_session_validation(NS())
     with patch(hook, return_value=_cfg(None, None, None, dp=2)):
+        handle_streaming_session_validation(NS())
+    with patch(hook, return_value=_cfg(None, None, None, dp=1, attn_dp=2)):
         handle_streaming_session_validation(NS())
     for bad_cfg in (
         _cfg(0.0, None, None),
@@ -410,6 +434,8 @@ def test_timeout_resolution_and_server_args_validation():
         _cfg(30.0, None, None, dp=2),
         _cfg(None, 60.0, None, dp=2),
         _cfg(None, None, 2, dp=2),
+        _cfg(30.0, None, None, dp=1, attn_dp=2),
+        _cfg(None, None, 2, dp=1, attn_dp=2),
     ):
         with patch(hook, return_value=bad_cfg), pytest.raises(ValueError):
             handle_streaming_session_validation(NS())
@@ -519,7 +545,7 @@ def test_session_controller_owner_isolation_and_scheduler_close_order():
         enable_session_radix_cache=True,
         rust_server=None,
     )
-    with get_parallel().override(pp_rank=0, tp_rank=0, attn_cp_rank=0):
+    with get_parallel().override(pp_rank=0, tp_rank=0, attn_tp_rank=0, attn_cp_rank=0):
         unauth = Scheduler.close_session(
             fake_sched,
             CloseSessionReqInput(rid="c-bad", session_id="owned-1", owner_digest=bob),
@@ -627,11 +653,20 @@ def test_ws_session_binary_multiframe_validation_and_dp_rejection():
             sid = opened["session_id"]
             assert _ws_open(ws)["code"] == "session_already_open"
 
-            # invalid native field types (priority float/bool) and input_embeds rejected
+            # invalid native field types, batch-only list shapes, and input_embeds rejected
             for bad_turn in (
                 {"type": "generate", "input_ids": [1], "priority": 1.5},
                 {"type": "generate", "input_ids": [1], "priority": True},
                 {"type": "generate", "input_ids": [1], "logprob_start_len": "bad"},
+                {"type": "generate", "input_ids": [1], "return_logprob": [True]},
+                {"type": "generate", "input_ids": [1], "top_logprobs_num": [1]},
+                {"type": "generate", "input_ids": [1], "token_ids_logprob": [[1]]},
+                {"type": "generate", "input_ids": [1], "return_hidden_states": [True]},
+                {"type": "generate", "input_ids": [[1, 2]]},
+                {"type": "generate", "text": ["a", "b"]},
+                {"type": "generate", "input_ids": [1], "lora_path": ["a"]},
+                {"type": "generate", "input_ids": [1], "mm_hashes": [["h1"]]},
+                {"type": "generate", "input_ids": [1], "image_data": [["a"]]},
                 {"type": "generate", "input_embeds": [[0.1, 0.2]]},
             ):
                 assert _ws_rpc(ws, bad_turn)["code"] == "invalid_frame"
@@ -674,14 +709,15 @@ def test_ws_session_binary_multiframe_validation_and_dp_rejection():
 
         assert ctrl.active_streaming_session_count() == 0 and len(ctrl.sessions) == 0
 
-    # dp_size > 1 cleanly rejected on /ws/session
-    with _wired_client(SessionController(_fake_cache()), dp_size=2) as (client_dp, _):
-        with client_dp.websocket_connect("/ws/session") as ws_dp:
-            err = _ws_open(ws_dp)
-            assert (err["code"], err["status_code"]) == (
-                "unsupported_configuration",
-                HTTPStatus.NOT_IMPLEMENTED,
-            )
+    # dp_size > 1 AND attn_dp_size > 1 (num_dp_ranks > 1) cleanly rejected on /ws/session
+    for dp_kw in ({"dp_size": 2}, {"dp_size": 1, "attn_dp_size": 2}):
+        with _wired_client(SessionController(_fake_cache()), **dp_kw) as (client_dp, _):
+            with client_dp.websocket_connect("/ws/session") as ws_dp:
+                err = _ws_open(ws_dp)
+                assert (err["code"], err["status_code"]) == (
+                    "unsupported_configuration",
+                    HTTPStatus.NOT_IMPLEMENTED,
+                )
 
 
 def test_ws_session_isolation_http_exc_multiworker_and_api_key():
@@ -916,7 +952,7 @@ def test_ws_disconnect_after_ping_and_identity_checked_cleanup():
 
     async def _run_failed_send():
         with (
-            get_parallel().override(tp_rank=0, dp_size=1),
+            get_parallel().override(tp_rank=0, dp_size=1, num_dp_ranks=1),
             patch(
                 "sglang.srt.managers.tokenizer_manager.get_serving",
                 return_value=NS(tokenizer_worker_num=1),
@@ -937,6 +973,303 @@ def test_ws_disconnect_after_ping_and_identity_checked_cleanup():
     asyncio.run(_run_failed_send())
     assert bridge2.aborted_rids == []
     assert bridge2.rid_to_state.get("reused-rid") is newer_state
+
+
+def test_close_session_concurrent_same_rid_and_dp_replica_aggregation():
+    # 1. Concurrent close_session calls sharing the same client rid must not collide
+    alice = hash_owner_token(format_session_token("alice"))
+    bob = hash_owner_token(format_session_token("bob"))
+    ctrl = SessionController(_fake_cache())
+    assert ctrl.open(_open_req("s-a", owner_digest=alice)).success
+    assert ctrl.open(_open_req("s-b", owner_digest=alice)).success
+
+    dispatched: list[CloseSessionReqInput] = []
+
+    class _DeferredCloseBridge(_IntegratedSessionBridge):
+        def _dispatch_to_scheduler(self, obj) -> None:
+            if isinstance(obj, CloseSessionReqInput):
+                dispatched.append(obj)
+
+    bridge = _DeferredCloseBridge(ctrl)
+
+    async def _run_concurrent_same_rid():
+        with patch(
+            "sglang.srt.managers.tokenizer_manager.get_serving",
+            return_value=NS(tokenizer_worker_num=2),
+        ):
+            t1 = asyncio.create_task(
+                bridge.close_session(
+                    CloseSessionReqInput(
+                        rid="dup-rid", session_id="s-a", owner_digest=alice
+                    )
+                )
+            )
+            t2 = asyncio.create_task(
+                bridge.close_session(
+                    CloseSessionReqInput(
+                        rid="dup-rid", session_id="s-b", owner_digest=bob
+                    )
+                )
+            )
+            await asyncio.sleep(0)
+            assert len(dispatched) == 2
+            assert dispatched[0].rid != dispatched[1].rid
+            assert len(bridge.close_session_futures) == 2
+            for req in reversed(dispatched):
+                bridge._handle_close_session_req_output(ctrl.close(req))
+            await t1
+            with pytest.raises(SessionUnauthorizedError):
+                await t2
+
+    asyncio.run(_run_concurrent_same_rid())
+    assert "s-a" not in ctrl and "s-b" in ctrl
+
+    # 2. DP=2 replicas: expired replica returning 200 first must NOT mask live replica 403
+    dp_dispatched: list[CloseSessionReqInput] = []
+
+    class _DpCloseBridge(_IntegratedSessionBridge):
+        def _dispatch_to_scheduler(self, obj) -> None:
+            if isinstance(obj, CloseSessionReqInput):
+                dp_dispatched.append(obj)
+
+    dp_bridge = _DpCloseBridge(SessionController(_fake_cache()), elastic_worker_count=2)
+
+    async def _run_dp_close():
+        with patch(
+            "sglang.srt.managers.tokenizer_manager.get_serving",
+            return_value=NS(tokenizer_worker_num=2),
+        ):
+            task = asyncio.create_task(
+                dp_bridge.close_session(
+                    CloseSessionReqInput(session_id="dp-s", owner_digest=bob)
+                )
+            )
+            await asyncio.sleep(0)
+            close_rid = dp_dispatched[0].rid
+            # expired replica 0 answers success first
+            dp_bridge._handle_close_session_req_output(
+                CloseSessionReqOutput(rid=close_rid, session_id="dp-s", success=True)
+            )
+            await asyncio.sleep(0)
+            assert not task.done()
+            # live replica 1 answers 403 second -> overall close must reject with 403
+            dp_bridge._handle_close_session_req_output(
+                CloseSessionReqOutput(
+                    rid=close_rid,
+                    session_id="dp-s",
+                    success=False,
+                    error_code="session_unauthorized",
+                    error_message="Unauthorized access to session.",
+                )
+            )
+            with pytest.raises(SessionUnauthorizedError):
+                await task
+
+    asyncio.run(_run_dp_close())
+
+
+def test_ws_pipelined_overflow_unified_and_error_buffer_release():
+    # 1. Pipelined 9th frame during generation must NOT cancel generation or misattribute req_id;
+    #    pipelined 9th frame arriving during final send must ALSO return 413 (never dropped).
+    ctrl = SessionController(_fake_cache())
+    assert ctrl.open(_open_req("s-ovf")).success
+    bridge = _IntegratedSessionBridge(ctrl, stream_delay=0.05)
+
+    class _OverflowWS:
+        headers: dict[str, str] = {}
+
+        def __init__(
+            self, events: list[dict], *, inject_on_response: dict | None = None
+        ):
+            self._q: asyncio.Queue[dict] = asyncio.Queue()
+            for ev in events:
+                self._q.put_nowait(ev)
+            self._inject_on_response = inject_on_response
+            self.sent: list[dict] = []
+
+        async def receive(self):
+            return await self._q.get()
+
+        async def send_text(self, text: str):
+            parsed = json.loads(text)
+            self.sent.append(parsed)
+            if (
+                parsed.get("type") == "response"
+                and self._inject_on_response is not None
+            ):
+                ev, self._inject_on_response = self._inject_on_response, None
+                self._q.put_nowait(ev)
+                await asyncio.sleep(0)
+
+    pings_during = [
+        {
+            "type": "websocket.receive",
+            "text": json.dumps({"type": "ping", "request_id": f"p-{i}"}),
+        }
+        for i in range(WS_MAX_PENDING_EVENTS + 1)
+    ]
+    ws_gen = _OverflowWS(pings_during)
+    conn_gen = SessionWebSocketConnection(ws_gen, bridge)
+    conn_gen._bound_session_id = "s-ovf"
+
+    async def _run_overflow_during_gen():
+        with (
+            get_parallel().override(tp_rank=0, dp_size=1, num_dp_ranks=1),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_serving",
+                return_value=NS(tokenizer_worker_num=1),
+            ),
+        ):
+            await conn_gen._handle_generate(
+                {
+                    "type": "generate",
+                    "rid": "active-gen",
+                    "input_ids": [1, 2],
+                    "stream": False,
+                },
+                {},
+                "gen-req",
+            )
+
+    asyncio.run(_run_overflow_during_gen())
+    assert bridge.aborted_rids == []
+    err_frames = [m for m in ws_gen.sent if m["type"] == "error"]
+    resp_frames = [m for m in ws_gen.sent if m["type"] == "response"]
+    assert len(resp_frames) == 1 and resp_frames[0]["request_id"] == "gen-req"
+    assert len(err_frames) == 1
+    assert (
+        err_frames[0]["code"],
+        err_frames[0]["status_code"],
+        err_frames[0]["request_id"],
+    ) == (
+        "payload_too_large",
+        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+        f"p-{WS_MAX_PENDING_EVENTS}",
+    )
+
+    # Overflow arriving during final send is handled by _cleanup_watcher identically (not dropped)
+    assert ctrl.open(_open_req("s-ovf2")).success
+    bridge_fast = _IntegratedSessionBridge(ctrl, stream_delay=0.0)
+    extra_ev = {
+        "type": "websocket.receive",
+        "text": json.dumps({"type": "ping", "request_id": "p-final"}),
+    }
+    ws_fin = _OverflowWS([], inject_on_response=extra_ev)
+    conn_fin = SessionWebSocketConnection(ws_fin, bridge_fast)
+    conn_fin._bound_session_id = "s-ovf2"
+    for i in range(WS_MAX_PENDING_EVENTS):
+        conn_fin._pending_events.append(
+            {
+                "type": "websocket.receive",
+                "text": json.dumps({"type": "ping", "request_id": f"q-{i}"}),
+            }
+        )
+
+    async def _run_overflow_during_send():
+        with (
+            get_parallel().override(tp_rank=0, dp_size=1, num_dp_ranks=1),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_serving",
+                return_value=NS(tokenizer_worker_num=1),
+            ),
+        ):
+            await conn_fin._handle_generate(
+                {
+                    "type": "generate",
+                    "rid": "fin-gen",
+                    "input_ids": [1, 2],
+                    "stream": False,
+                },
+                {},
+                "fin-req",
+            )
+
+    asyncio.run(_run_overflow_during_send())
+    fin_errs = [m for m in ws_fin.sent if m["type"] == "error"]
+    assert len(fin_errs) == 1
+    assert (fin_errs[0]["code"], fin_errs[0]["request_id"]) == (
+        "payload_too_large",
+        "p-final",
+    )
+
+    # 2. Per-event finally releases ev, raw_bytes, and media slices on BOTH decode and validation errors
+    class _TrackedEvent(dict):
+        pass
+
+    ctrl_rel = SessionController(_fake_cache())
+    assert ctrl_rel.open(_open_req("s-rel")).success
+    bridge_rel = _IntegratedSessionBridge(ctrl_rel)
+    cam = _jpeg(64, 36, (10, 20, 30))
+    bad_prio_payload = encode_ws_binary_frame(
+        {
+            "type": "generate",
+            "request_id": "bad-prio",
+            "input_ids": [1, 2],
+            "priority": 1.5,
+        },
+        [cam],
+    )
+    bad_decode_payload = b"\x00\x00\x00\x05{bad!"
+    ev_prio = _TrackedEvent({"type": "websocket.receive", "bytes": bad_prio_payload})
+    ev_decode = _TrackedEvent(
+        {"type": "websocket.receive", "bytes": bad_decode_payload}
+    )
+    ref_prio, ref_decode = weakref.ref(ev_prio), weakref.ref(ev_decode)
+    captured_media: list[dict] = []
+    real_decode = decode_ws_binary_frame
+
+    def _spy_decode(*a, **kw):
+        hdr, media = real_decode(*a, **kw)
+        captured_media.append(media)
+        return hdr, media
+
+    class _ReleaseCheckWS:
+        headers: dict[str, str] = {}
+
+        def __init__(self, seq: list[dict]):
+            self._seq = seq
+            self.sent: list[dict] = []
+            self.alive_on_next_receive: list[tuple[bool, bool, list[int]]] = []
+
+        async def receive(self):
+            if self._seq:
+                item = self._seq.pop(0)
+                return item
+            gc.collect()
+            self.alive_on_next_receive.append(
+                (
+                    ref_prio() is not None,
+                    ref_decode() is not None,
+                    [len(m) for m in captured_media],
+                )
+            )
+            return {"type": "websocket.disconnect", "code": 1000}
+
+        async def send_text(self, text: str):
+            self.sent.append(json.loads(text))
+
+    ws_rel = _ReleaseCheckWS([ev_prio, ev_decode])
+    del ev_prio, ev_decode
+    conn_rel = SessionWebSocketConnection(ws_rel, bridge_rel)
+    conn_rel._bound_session_id = "s-rel"
+
+    async def _run_release():
+        with (
+            get_parallel().override(tp_rank=0, dp_size=1, num_dp_ranks=1),
+            patch(
+                "sglang.srt.entrypoints.session_ws.decode_ws_binary_frame",
+                side_effect=_spy_decode,
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_serving",
+                return_value=NS(tokenizer_worker_num=1),
+            ),
+        ):
+            await conn_rel.run()
+
+    asyncio.run(_run_release())
+    assert [m["code"] for m in ws_rel.sent] == ["invalid_frame", "invalid_frame"]
+    assert ws_rel.alive_on_next_receive == [(False, False, [0])]
 
 
 if __name__ == "__main__":
