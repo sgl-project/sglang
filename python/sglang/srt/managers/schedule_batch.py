@@ -63,9 +63,6 @@ from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, TokenIdRows
-from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
-    NewTokenRatioTracker,
-)
 from sglang.srt.mem_cache.allocation import (
     alloc_for_decode,
     alloc_for_extend,
@@ -304,7 +301,7 @@ def decode_retraction_order(reqs: List[Req]) -> List[int]:
 @capacity_decision
 def retract_decode(
     *, batch: ScheduleBatch, request_retirer: RequestRetirer
-) -> Tuple[List[Req], float, List[Req]]:
+) -> Tuple[List[Req], List[Req]]:
     """Retract the decoding requests when there is not enough memory."""
     sorted_indices = decode_retraction_order(batch.reqs)
     sorted_indices = beam_retraction_order(sorted_indices, batch.reqs)
@@ -352,12 +349,7 @@ def retract_decode(
 
     batch.filter_batch(keep_indices=sorted_indices)
 
-    # Reqs in batch are filtered
-    new_estimate_ratio = NewTokenRatioTracker.estimate_new_token_ratio_after_retract(
-        batch.reqs
-    )
-
-    return retracted_reqs, new_estimate_ratio, reqs_to_abort
+    return retracted_reqs, reqs_to_abort
 
 
 def token_id_rows_for_extend(
