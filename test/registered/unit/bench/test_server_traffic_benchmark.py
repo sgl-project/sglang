@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import io
 import itertools
 import json
 import os
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -22,10 +24,15 @@ from sglang.benchmark.datasets.generated_shared_prefix import (
     sample_generated_shared_prefix_requests,
 )
 from sglang.benchmark.datasets.speed_bench import SpeedBenchDataset
+from sglang.benchmark.goodput import calculate_goodput, print_goodput
 from sglang.benchmark.options import LoraArgs
 from sglang.benchmark.server_traffic import benchmark, get_request
 from sglang.benchmark.traffic_args import TrafficArgs
-from sglang.benchmark.traffic_requests import server_accept_length, set_global_args
+from sglang.benchmark.traffic_requests import (
+    RequestFuncOutput,
+    server_accept_length,
+    set_global_args,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -343,6 +350,78 @@ class TestServerTrafficDeprecatedGlobalArgs(_BenchmarkRunTestCase):
             result = self._benchmark([row], args=None)
         self.assertEqual(result["completed"], 1)
         self.assertTrue(os.path.exists(output_file))
+
+
+class TestGoodput(CustomTestCase):
+    def test_violation_combinations_partition_requests_and_ignore_slo_order(self):
+        """Each request lands in exactly one bucket: met all SLOs, one canonical
+        violated-SLO combination, or failed."""
+        good = RequestFuncOutput(success=True, ttft=0.05, latency=0.17, output_len=5)
+        miss_ttft_tpot = RequestFuncOutput(
+            success=True, ttft=0.12, latency=0.24, output_len=3
+        )
+        miss_e2el = RequestFuncOutput(
+            success=True, ttft=0.05, latency=0.35, output_len=11
+        )
+        miss_tpot = RequestFuncOutput(
+            success=True, ttft=0.05, latency=0.23, output_len=4
+        )
+        miss_ttft_e2el = RequestFuncOutput(
+            success=True, ttft=0.12, latency=0.36, output_len=9
+        )
+        failed = RequestFuncOutput(success=False)
+
+        slos = {"ttft": 100.0, "tpot": 50.0, "e2el": 300.0}
+        reordered = {"e2el": 300.0, "tpot": 50.0, "ttft": 100.0}
+
+        res_a = calculate_goodput([good, miss_ttft_tpot, miss_e2el], slos, dur_s=1.0)
+        res_b = calculate_goodput(
+            [good, miss_tpot, miss_ttft_e2el], reordered, dur_s=1.0
+        )
+
+        self.assertAlmostEqual(res_a.slo_attainment, res_b.slo_attainment)
+        self.assertEqual(
+            res_a.slo_attainment_by_metric,
+            {k: res_b.slo_attainment_by_metric[k] for k in slos},
+        )
+        self.assertEqual(res_a.slo_violation_counts, {"e2el": 1, "ttft+tpot": 1})
+        self.assertEqual(res_b.slo_violation_counts, {"tpot": 1, "ttft+e2el": 1})
+        self.assertEqual(res_a.failed_requests, 0)
+
+        mixed = [good, miss_tpot, miss_tpot, miss_ttft_e2el, failed]
+        res_mixed = calculate_goodput(mixed, reordered, dur_s=1.0)
+        self.assertEqual(
+            list(res_mixed.slo_violation_counts.items()),
+            [("tpot", 2), ("ttft+e2el", 1)],
+        )
+        self.assertEqual(res_mixed.failed_requests, 1)
+        self.assertEqual(
+            round(res_mixed.slo_attainment * len(mixed))
+            + sum(res_mixed.slo_violation_counts.values())
+            + res_mixed.failed_requests,
+            len(mixed),
+        )
+
+    def test_print_goodput_reports_observed_misses_and_failures_only(self):
+        good = RequestFuncOutput(success=True, ttft=0.05, latency=0.17, output_len=5)
+        miss_tpot = RequestFuncOutput(
+            success=True, ttft=0.05, latency=0.23, output_len=4
+        )
+        failed = RequestFuncOutput(success=False)
+        slos = {"ttft": 100.0, "tpot": 50.0, "e2el": 300.0}
+
+        clean_buf = io.StringIO()
+        with redirect_stdout(clean_buf):
+            print_goodput(calculate_goodput([good], slos, dur_s=1.0))
+        self.assertNotIn("Missed", clean_buf.getvalue())
+        self.assertNotIn("Failed requests", clean_buf.getvalue())
+
+        miss_buf = io.StringIO()
+        with redirect_stdout(miss_buf):
+            print_goodput(calculate_goodput([good, miss_tpot, failed], slos, dur_s=1.0))
+        output = miss_buf.getvalue()
+        self.assertIn("Missed TPOT (reqs):", output)
+        self.assertIn("Failed requests (reqs):", output)
 
 
 if __name__ == "__main__":
