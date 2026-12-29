@@ -17,7 +17,7 @@ import torch
 
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
@@ -1548,24 +1548,54 @@ def test_item_vision_patches_supports_grid_keys_and_fallback(
     )
 
 
-def test_image_patch_budget_with_scalar_grid():
-    """Admission and chunking must agree at the exact raw patch limit."""
+def test_scalar_grid_chunking_respects_per_rank_patch_limit():
+    """Portrait and landscape images cost the same despite different span lengths."""
     items = [
         MultimodalDataItem(
             modality=Modality.IMAGE,
             model_specific_data={"n_vit_h": h, "n_vit_w": w},
         )
-        for h, w in [(48, 72), (72, 48)]
+        for h, w in [(48, 72), (72, 48), (36, 96)]
     ]
     # A 3x3 merge leaves one newline per row and two image delimiters.
-    tokens = [16 * (24 + 1) + 2, 24 * (16 + 1) + 2]
-    budget = 2 * 48 * 72
-    assert mm_schedule._partition_image_miss_chunks(items, tokens, budget) == [(0, 2)]
-    assert mm_schedule._partition_image_miss_chunks(items, tokens, budget - 1) == [
-        (0, 1),
-        (1, 2),
-    ]
-    assert MultimodalInputs(mm_items=items).vit_patch_tokens() == budget
+    tokens = [16 * (24 + 1) + 2, 24 * (16 + 1) + 2, 12 * (32 + 1) + 2]
+    patches = 48 * 72
+    partition = mm_schedule._partition_image_miss_chunks
+    assert partition(items[:2], tokens[:2], 2 * patches) == [(0, 2)]
+    assert partition(items[:2], tokens[:2], 2 * patches - 1) == [(0, 1), (1, 2)]
+    # Each rank can take one image. A third image needs a second call.
+    assert partition(items, tokens, patches, dp_shards=2) == [(0, 2), (2, 3)]
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"n_vit_h": 48},
+        {"n_vit_h": True, "n_vit_w": 72},
+        {"n_vit_h": 48, "n_vit_w": 0},
+        {"n_vit_h": -48, "n_vit_w": -72},
+    ],
+)
+def test_invalid_scalar_grid_only_allows_estimation(metadata):
+    """Planning can estimate missing dimensions, but admission needs a valid grid."""
+    item = MultimodalDataItem(modality=Modality.IMAGE, model_specific_data=metadata)
+    assert mm_schedule._item_vision_patches(item, expected_token_count=402) == 402 * 4
+    with pytest.raises(ValueError, match="requires a patch grid"):
+        item.raw_vit_patch_count()
+
+
+def test_image_grid_takes_precedence_over_scalar_dimensions():
+    """An explicit grid wins in both admission and chunk planning."""
+    item = MultimodalDataItem(
+        modality=Modality.IMAGE,
+        model_specific_data={
+            "image_grid_thw": [[1, 8, 8]],
+            "n_vit_h": 48,
+            "n_vit_w": 72,
+        },
+    )
+    assert item.raw_vit_patch_count() == 64
+    assert mm_schedule._item_vision_patches(item, expected_token_count=402) == 64
 
 
 def test_numpy_image_grid_hws_chunks_without_error():

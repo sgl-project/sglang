@@ -298,6 +298,21 @@ class TestPrefillAdder(CustomTestCase):
             "requires a patch grid", self._patch_budget_error(unknown, request=64)
         )
 
+    def test_scalar_image_grid_admission_limits(self):
+        """Both limits must admit an exact fit and reject one patch over budget."""
+        image = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            model_specific_data={"n_vit_h": 48, "n_vit_w": 72},
+        )
+        mm = MultimodalInputs(mm_items=[image])
+        self.assertIsNone(self._patch_budget_error(mm, request=3456, batch=3456))
+        self.assertIn(
+            "per-request limit of 3455", self._patch_budget_error(mm, request=3455)
+        )
+        self.assertIn(
+            "prefill batch limit of 3455", self._patch_budget_error(mm, batch=3455)
+        )
+
     def test_video_and_precomputed_embedding_patch_cost(self):
         mm = MultimodalInputs(
             mm_items=[

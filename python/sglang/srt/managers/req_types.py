@@ -271,10 +271,10 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
         return self.modality == Modality.IMAGE
 
     def image_patch_count_from_hw(self) -> Optional[int]:
-        # DeepSeek-V4.1 stores the pre-merge grid as two Python ints.
-        # Reject bools and avoid reading tensor values during chunk planning.
-        h = self.model_specific_data.get("n_vit_h")
-        w = self.model_specific_data.get("n_vit_w")
+        """Read the pre-merge ViT grid stored by DeepSeek-V4.1 on the host."""
+        data = self.model_specific_data
+        h, w = data.get("n_vit_h"), data.get("n_vit_w")
+        # Exact types exclude bools and avoid synchronizing on tensor values.
         if type(h) is int and type(w) is int and h > 0 and w > 0:
             return h * w
         return None
