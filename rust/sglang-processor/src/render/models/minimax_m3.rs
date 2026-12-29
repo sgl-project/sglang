@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::ModelReasoningHooks;
 use super::pydantic_dump::{
-    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+    continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
 };
 use super::template_context::{
     decline_unrepresentable_numbers, prepare_model_jinja_args, render_model_jinja, template_tools,
@@ -18,6 +18,7 @@ use crate::py::python_json_compact;
 use crate::reasoning::normalized_request_effort;
 use crate::render::RenderError;
 use crate::render::media::MediaRef;
+use crate::render::template::ChatInput;
 
 /// `serving_chat._M3_THINKING_TYPES`.
 const THINKING_TYPES: &[&str] = &["adaptive", "enabled", "disabled"];
@@ -41,7 +42,9 @@ pub(crate) fn render(
     request: &Value,
     defaults: &HashMap<String, Value>,
     mut media: Option<&mut Vec<MediaRef>>,
+    input: ChatInput,
 ) -> Result<(String, String), RenderError> {
+    let format = input.format();
     let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
@@ -53,13 +56,14 @@ pub(crate) fn render(
     let args = prepare_model_jinja_args(
         request,
         defaults,
+        input,
         ModelReasoningHooks {
             minimax_m3: true,
             ..Default::default()
         },
         false,
     )?;
-    let tools = template_tools(request)?;
+    let tools = template_tools(request, input)?;
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }
@@ -70,7 +74,7 @@ pub(crate) fn render(
         .collect::<Result<Vec<_>, _>>()?;
     let rendered_images = media.as_deref().map_or(0, Vec::len);
     let continuing = continues_final_message(request)?;
-    let prefix = split_continuation(&mut messages, continuing);
+    let prefix = split_jinja_continuation(&mut messages, continuing, format);
     if rendered_images > 0 && !prefix.is_empty() {
         return Err(RenderError::Declined(
             "images with continue_final_message".into(),
@@ -107,7 +111,14 @@ pub(crate) fn render(
             "text that spells the image placeholder".into(),
         ));
     }
-    let prompt = render_model_jinja(formatter, Some(message_context), messages, tools, args)?;
+    let prompt = render_model_jinja(
+        formatter,
+        Some(message_context),
+        messages,
+        tools,
+        args,
+        format,
+    )?;
     if media.is_some() && prompt.matches(IMAGE_PLACEHOLDER).count() != rendered_images {
         return Err(RenderError::Declined(
             "image placeholders that do not match the images".into(),
@@ -604,14 +615,6 @@ mod tests {
                 "MiniMax-M3 media",
             ),
             (
-                user(json!([{"type": "input_image", "image_url": "a"}])),
-                "MiniMax-M3 media",
-            ),
-            (
-                user(json!([{"type": "image_url", "image_url": {}}])),
-                "an image part with no url",
-            ),
-            (
                 user(json!([image("a"), text("]<]image[>[")])),
                 "text that spells the image placeholder",
             ),
@@ -652,6 +655,19 @@ mod tests {
                     Err(TemplateError::NeedsRenderFallback { ref message }) if message == expected
                 ),
                 "{request}: expected decline `{expected}`"
+            );
+        }
+        for invalid in [
+            user(json!([{"type": "input_image", "image_url": "a"}])),
+            user(json!([{"type": "image_url", "image_url": {}}])),
+        ] {
+            assert!(
+                matches!(
+                    render_images(&formatter, invalid.clone()),
+                    Err(TemplateError::Renderer { ref message })
+                        if message.contains("invalid chat message at index 0")
+                ),
+                "{invalid}: expected Renderer error"
             );
         }
         let string_format = checkpoint("{% for m in messages %}{{ m.content }}|{% endfor %}");
