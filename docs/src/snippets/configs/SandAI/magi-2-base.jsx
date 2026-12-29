@@ -10,7 +10,7 @@ export const config = (() => {
   };
 
   const residentLayersOf = (hw, n, profile) => {
-    if (hw === "ascend950") return profile === "mxfp8" ? 32 : 40;
+    if (hw === "ascend950") return profile === "mxfp8" ? 30 : 40;
     if (profile === "dense") {
       if (hw === "b300") return n === 8 ? 40 : 30;
       if (hw === "b200") return n === 8 ? 32 : 18;
@@ -121,7 +121,7 @@ export const config = (() => {
             id: "mxfp8",
             showWhen: (s) => s.hw === "ascend950",
             label: "MXFP8 streamed",
-            description: "Keep 32 of 40 DiT blocks resident and stream eight from host memory.",
+            description: "Keep 30 of 40 DiT blocks resident and stream ten from host memory.",
           },
           {
             id: "mixed",
@@ -326,7 +326,7 @@ export const config = (() => {
           errors.push('Quantized profiles require quality="high" (or Auto).');
         }
         const env = ascend
-          ? ["OMP_NUM_THREADS=64", "HCCL_ALGO=mesh", "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True"]
+          ? ["OMP_NUM_THREADS=64", "HCCL_ALGO=mesh", "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True", "SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1"]
           : amd
             ? ["SGLANG_USE_AITER=1"]
             : ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"];

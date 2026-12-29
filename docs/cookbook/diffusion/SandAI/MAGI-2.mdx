@@ -151,7 +151,7 @@ Start with one Ulysses rank per device on a single node. The picker uses this la
     <tr><td>8 × H200</td><td>fa</td><td>24/40</td><td><code>fp8_experts_sm90</code></td><td>40/40</td></tr>
     <tr><td>8 × MI355X</td><td>aiter</td><td>40/40</td><td><code>fp8_mxfp8attn</code></td><td>40/40</td></tr>
     <tr><td>4 × MI350X</td><td>aiter</td><td>30/40</td><td><code>fp8_mxfp8attn</code></td><td>40/40</td></tr>
-    <tr><td><a href="#launch-examples">8 × Ascend 950</a></td><td>ascend_sparse_attn</td><td>—</td><td><code>{"--quantization mxfp8"}</code></td><td>32/40</td></tr>
+    <tr><td><a href="#launch-examples">8 × Ascend 950</a></td><td>ascend_sparse_attn</td><td>—</td><td><code>{"--quantization mxfp8"}</code></td><td>30/40</td></tr>
   </tbody>
 </table>
 
@@ -450,12 +450,13 @@ For 250 frames, start with streamed MXFP8. To keep the full DiT on the NPUs, try
 
 <Tabs>
 <Tab title="Streamed MXFP8">
-Keep 32 of the 40 DiT blocks on each NPU and stream the remaining eight from host memory.
+Keep 30 of the 40 DiT blocks on each NPU and stream the remaining ten from host memory.
 
 ```bash
 OMP_NUM_THREADS=64 \
 HCCL_ALGO=mesh \
 PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
+SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1 \
 sglang serve \
   --pipeline-class-name Magi2BasePipeline \
   --model-path "$MODEL_PATH" \
@@ -465,7 +466,7 @@ sglang serve \
   --attention-backend-config sparsity=0.8 \
   --quantization mxfp8 \
   --dit-layerwise-offload true \
-  --dit-layerwise-resident-layers 32 \
+  --dit-layerwise-resident-layers 30 \
   --dit-layerwise-residency-lifetime permanent \
   --dit-layerwise-residency-policy strided \
   --dit-offload-prefetch-size 1 \
@@ -487,6 +488,7 @@ Keep all 40 DiT blocks on each NPU and quantize the routed experts in 16 blocks 
 OMP_NUM_THREADS=64 \
 HCCL_ALGO=mesh \
 PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
+SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1 \
 sglang serve \
   --magi2-expert-mxfp4 gate_up_down:16 \
   --pipeline-class-name Magi2BasePipeline \
@@ -654,7 +656,6 @@ curl -fsS http://127.0.0.1:30000/v1/videos \
       "Fn_compute_blocks": 2,
       "Bn_compute_blocks": 1,
       "max_warmup_steps": 4,
-      "max_continuous_cached_steps": 2,
       "enable_taylorseer": true,
       "taylorseer_order": 2
     }
@@ -691,8 +692,8 @@ Each run generated 10 seconds of video with audio at 1280 × 720 and 25 fps (250
     <tr><td>8 × MI355X</td><td>BF16</td><td>132.99 s (1.00×)</td><td>154.38</td><td>Reference</td><td>0</td><td>1</td></tr>
     <tr><td>8 × MI355X</td><td>FP8 + MXFP8 attention</td><td>68.50 s (1.94×)</td><td>225.80</td><td>19.74 dB</td><td>0.2670</td><td>0.9832</td></tr>
     <tr><td>8 × MI355X</td><td>A8W4 + AITER</td><td>56.58 s (2.35×)</td><td>88.98</td><td>18.62 dB</td><td>0.2977</td><td>0.4133</td></tr>
-    <tr><td>8 × Ascend 950</td><td>Streamed MXFP8</td><td>114.65 s</td><td>87.95</td><td>—</td><td>—</td><td>—</td></tr>
-    <tr><td>8 × Ascend 950</td><td>Resident MXFP8 + MXFP4 ×16</td><td>106.63 s</td><td>88.33</td><td>—</td><td>—</td><td>—</td></tr>
+    <tr><td>8 × Ascend 950</td><td>Streamed MXFP8</td><td>111.82 s</td><td>85.60</td><td>—</td><td>—</td><td>—</td></tr>
+    <tr><td>8 × Ascend 950</td><td>Resident MXFP8 + MXFP4 ×16</td><td>88.39 s</td><td>88.33</td><td>—</td><td>—</td><td>—</td></tr>
   </tbody>
 </table>
 
@@ -700,20 +701,29 @@ On four B300s, D2 finished in 119.36 s with PCM cosine 0.8255. D3 retained more 
 
 On eight MI355Xs, Fast reduced peak allocation from 225.80 to 88.98 GiB per GPU and saved 11.92 s over Balanced. PCM cosine fell from 0.9832 to 0.4133 on this prompt. Listen to both clips to assess speech quality. Balanced exceeded BF16 peak memory because it retained a BF16 copy of the experts for non-video tokens.
 
-On eight Ascend 950 NPUs, mixed precision kept all 40 DiT blocks resident and used MXFP4 for routed experts in 16 blocks. Streamed MXFP8 kept 32 blocks resident. Check video and audio quality against BF16 before switching profiles.
+### Ascend 950 with and without Cache-DiT
 
-### Ascend 950 at 102 frames with and without Cache-DiT
+The [waterfall request](#ascend-request) uses 16 steps. Each profile ran on eight Ascend 950 NPUs with FP8 Ulysses disabled. The text encoder and VAEs used component offload. Streamed MXFP8 kept 30 of 40 DiT blocks resident. The mixed profiles kept all 40 blocks resident and used MXFP4 for routed experts in the indicated number of blocks.
 
-These 16-step runs used eight Ascend 950 NPUs with **Resident MXFP8**, sparse attention at 0.8 and FP8 Ulysses communication disabled. Only the text encoder and VAEs used component offload. The measurements predate the CANN mHC and Eagle V2 integration.
+| Frames | DiT | Cache-DiT | Cold (s) | Warm (s) | Cold peak (GiB) | Warm peak (GiB) |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 102 | Resident MXFP8 | Off | 70.97 | 50.91 | 83.77 | 83.78 |
+| 102 | Resident MXFP8 | Adaptive | 50.30 | 29.93 | 84.29 | 84.30 |
+| 102 | Streamed MXFP8 | Off | 100.81 | 92.76 | 68.95 | 68.96 |
+| 102 | Streamed MXFP8 | Adaptive | 72.62 | 57.16 | 68.95 | 70.56 |
+| 102 | Resident MXFP4 ×16 | Off | 63.74 | 50.35 | 71.68 | 71.72 |
+| 102 | Resident MXFP4 ×16 | Adaptive | 44.91 | 30.86 | 72.77 | 72.78 |
+| 250 | Streamed MXFP8 | Off | 208.26 | 195.03 | 69.77 | 69.78 |
+| 250 | Streamed MXFP8 | Adaptive | 128.04 | 111.82 | 85.59 | 85.60 |
+| 250 | Resident MXFP4 ×16 | Off | 166.39 | 153.31 | 72.50 | 72.51 |
+| 250 | Resident MXFP4 ×16 | Adaptive | 101.47 | 88.39 | 88.32 | 88.33 |
+| 250 | Resident MXFP4 ×12 | Fast | 91.33 | 78.13 | 88.48 | 86.65 |
 
-Set `num_frames` to `102` in the [waterfall request](#ascend-request) and omit `max_continuous_cached_steps`. For the uncached run, set `enable_cache_dit` to `false` and omit `cache_dit_params`. Restart the server between configurations and send each request twice. The first request is cold and the second is warm.
+For the short clip, set `num_frames` to `102`. For each configuration, start the server with warmup disabled and send the same request twice. The first measurement is cold and the second is warm.
 
-| Request | Cache-DiT off (s) | Adaptive Cache-DiT (s) | Speedup | Peak off (GiB) | Peak adaptive (GiB) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Cold | 71.87 | 50.35 | 1.43× | 83.77 | 84.36 |
-| Warm | 54.03 | 31.14 | 1.74× | 83.78 | 86.46 |
+**Cache-DiT skipped full computation on 8 of 16 steps** in the cached runs. Reuse varies with the prompt. The adaptive profile uses the request above. For Fast Cache-DiT, change the launch option to `--magi2-expert-mxfp4 gate_up_down:12` and set `Fn_compute_blocks` to `1`, `Bn_compute_blocks` to `0`, `max_warmup_steps` to `1` and `residual_diff_threshold` to `0.23`. Both profiles use second-order TaylorSeer.
 
-Adaptive Cache-DiT reused cached results on 8 of 16 steps. Pipeline time fell by **29.9%** on the first request and **42.4%** on the second. Peak reserved memory increased by 0.59 GiB and 2.68 GiB, respectively. Each row compares one request per configuration. Cache reuse can vary with the input.
+At 250 frames, adaptive caching cut warm time from 153.31 s to 88.39 s with 16 mixed-precision blocks. The 78.13 s result changes both precision and caching. Check video and audio quality against a same-seed BF16 reference.
 
 <Accordion title="Verify Ascend mixed precision in the server log">
 
