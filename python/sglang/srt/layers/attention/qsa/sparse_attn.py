@@ -703,7 +703,11 @@ def sparse_gqa_decode_splitk_triton(
     block_n = 64
     num_tiles = triton.cdiv(topk, block_n)
     if num_splits is None:
-        num_splits = triton.cdiv(_DECODE_SPLIT_TARGET_PROGRAMS, rows * num_kv_heads)
+        num_splits = (
+            1
+            if is_batch_invariant_mode_enabled()
+            else triton.cdiv(_DECODE_SPLIT_TARGET_PROGRAMS, rows * num_kv_heads)
+        )
     num_splits = max(1, min(num_splits, num_tiles))
     tiles_per_split = triton.cdiv(num_tiles, num_splits)
     num_splits = triton.cdiv(num_tiles, tiles_per_split)

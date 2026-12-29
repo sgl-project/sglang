@@ -72,6 +72,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
     is_npu,
+    is_sm80_supported,
     is_sm90_supported,
     is_sm100_supported,
     is_sm120,
@@ -470,7 +471,8 @@ class QSAPoolView(msgspec.Struct, frozen=True):
 
 class QwenSparseAttnBackend(AttentionBackend):
     """QSA backend using trtllm-gen decode (SM100/SM120), FA3 paged decode over the
-    pool (SM90, bf16 KV), and a packed FA2/FA4 fallback."""
+    pool (SM90, bf16 KV), Triton split-K paged decode (SM8x/HIP), and a packed
+    FA2/FA4 fallback."""
 
     # Every seq_lens_cpu read here has a device fallback (one readback);
     # the graphed decode path never reads it, so opting out is safe.
@@ -2907,6 +2909,30 @@ class QwenSparseAttnBackend(AttentionBackend):
                 metadata,
                 topk_indices,
             )
+
+        if (
+            is_sm80_supported()
+            and kv_scales is None
+            and q.dtype in (torch.bfloat16, torch.float16)
+            and k_buffer.dim() == 3
+            and k_buffer.stride(-1) == 1
+            and v_buffer.stride(-1) == 1
+            and q.shape[0] == topk_indices.shape[0]
+        ):
+            logger.info_once(
+                "QSA sparse decode runs on Triton split-K paged decode over the KV pool"
+            )
+            output = sparse_gqa_decode_splitk_triton(
+                q.contiguous(),
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                row_req_pool_indices,
+                topk_indices,
+                metadata.sequence_lengths,
+                layer.scaling,
+            )
+            return output.reshape(q.shape[0], -1)
 
         logger.info_once("QSA sparse decode runs on the packed K/V fallback")
         batch, topk = topk_indices.shape
