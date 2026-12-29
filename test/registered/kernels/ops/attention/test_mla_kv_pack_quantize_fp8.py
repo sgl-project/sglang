@@ -68,6 +68,31 @@ def test_correctness(dtype, shape, num_heads, batch_size):
     torch.testing.assert_close(v_fp8.float(), v_ref.float(), rtol=1e-2, atol=0.5)
 
 
+@pytest.mark.parametrize("s", [5, 17])  # Partial row tiles in v0 and v1_flat.
+def test_non_power_of_two_head_dims(s):
+    h = 4
+    dtype = torch.bfloat16
+    fp8 = torch.float8_e4m3fn
+    k_nope = torch.randn((s, h, 192), dtype=dtype, device=DEVICE)
+    k_pe = torch.randn((s, 1, 48), dtype=dtype, device=DEVICE)
+    v = torch.randn((s, h, 96), dtype=dtype, device=DEVICE)
+
+    # Leave padding after each head to check that only logical columns are written.
+    k_buf = torch.zeros((s, h, 256), dtype=fp8, device=DEVICE)
+    v_buf = torch.zeros((s, h, 128), dtype=fp8, device=DEVICE)
+    mla_kv_pack_quantize_fp8(
+        k_nope, k_pe, v, k_out=k_buf[..., :240], v_out=v_buf[..., :96]
+    )
+
+    k_ref, v_ref = _ref(k_nope, k_pe, v, 1.0, 1.0, fp8)
+    torch.testing.assert_close(
+        k_buf.float(), torch.nn.functional.pad(k_ref.float(), (0, 16))
+    )
+    torch.testing.assert_close(
+        v_buf.float(), torch.nn.functional.pad(v_ref.float(), (0, 32))
+    )
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_strided_inputs(dtype):
     s, h = 16, 32

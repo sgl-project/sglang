@@ -255,9 +255,16 @@ class HiCacheFastFile(HiCacheFile):
             )
         rank_sharded = host_pool_name == PoolName.MAMBA
         if not rank_sharded:
+            from sglang.srt.mem_cache.pool_host.base import HostKVCache
             from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+            from sglang.srt.mem_cache.pool_host.page_interleave import (
+                PageInterleaveHostPool,
+            )
 
-            rank_sharded = isinstance(host_pool, MHATokenToKVPoolHost)
+            rank_sharded = isinstance(host_pool, MHATokenToKVPoolHost) or (
+                isinstance(host_pool, (HostKVCache, PageInterleaveHostPool))
+                and host_pool.storage_rank_sharded
+            )
         # MLA ranks share one namespace without a TP rank in the key suffix, so
         # rank-sharded sidecars from different ranks would overwrite each other.
         if self._is_rank_replicated and self._tp_size > 1 and rank_sharded:

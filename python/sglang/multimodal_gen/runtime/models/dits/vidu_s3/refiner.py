@@ -32,7 +32,7 @@ from sglang.multimodal_gen.runtime.loader.checkpoints.vidu_s3 import (
     load_weights,
     resolve_checkpoint,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (

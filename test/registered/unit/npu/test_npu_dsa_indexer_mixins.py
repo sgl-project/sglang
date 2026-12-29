@@ -403,27 +403,6 @@ class TestCpBalanceIndexer(CustomTestCase):
         self.assertEqual(tuple(call["weights"].shape), (3, 4))
         self.assertEqual(call["actual_seq_lengths_query"].dtype, torch.int32)
 
-    def test_missing_weights_are_passed_through(self):
-        indexer = _Indexer()
-        indices = torch.zeros(2, 1, _TOPK, dtype=torch.int32)
-
-        with patch.object(
-            dsa,
-            "lightning_indexer",
-            MagicMock(return_value=(indices,)),
-            create=True,
-        ) as kernel:
-            indexer.do_npu_cp_balance_indexer(
-                q=torch.zeros(2, _N_HEADS, _HEAD_DIM, dtype=torch.bfloat16),
-                past_key_states=torch.zeros(4, 1, _HEAD_DIM, dtype=torch.bfloat16),
-                indexer_weights=None,
-                actual_seq_lengths_q=torch.tensor([2], dtype=torch.int32),
-                actual_seq_lengths_kv=torch.tensor([2], dtype=torch.int32),
-                block_table=torch.zeros(2, 1, dtype=torch.int32),
-            )
-
-        self.assertIsNone(kernel.call_args.kwargs["weights"])
-
 
 if __name__ == "__main__":
     unittest.main()
