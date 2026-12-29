@@ -360,7 +360,7 @@ Settings that matter on this deployment:
 
 ### MI355X prefill/decode disaggregation with the SGLang router
 
-MXFP4 checkpoint with EAGLE MTP on MI355X as prefill/decode disaggregation behind SGLang's own router, benchmarked in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) as `glm5.2-fp4-mi355x-sglang-agentic-disagg-sglrouter` ([InferenceX #5403](https://github.com/SemiAnalysisAI/InferenceX/pull/5403), [validation run](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/47764613630)). The workers are started with `python3 -m sglang.launch_server` and the router is given their addresses on its command line; no service discovery is involved.
+MXFP4 checkpoint with EAGLE MTP on MI355X as prefill/decode disaggregation behind SGLang's own router, benchmarked in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) as `glm5.2-fp4-mi355x-sglang-agentic-disagg-sglrouter` ([InferenceX #5403](https://github.com/SemiAnalysisAI/InferenceX/pull/5403), [validation run](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/47764613630)). The workers are started with `sglang serve` and the router is given their addresses on its command line; no service discovery is involved.
 
 | Shape | Prefill | Decode | GPUs | Concurrency | Decode `--load-balance-method` |
 |---|---|---|---|---|---|
@@ -387,7 +387,7 @@ export MC_GID_INDEX=1 MC_ENABLE_DEST_DEVICE_AFFINITY=1 RDMAV_FORK_SAFE=1
 ROCR_VISIBLE_DEVICES=0,1,2,3 \
 SGLANG_PP_LAYER_PARTITION=20,20,20,18 \
 SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB=512 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path amd/GLM-5.2-MXFP4 --served-model-name amd/GLM-5.2-MXFP4 --trust-remote-code \
   --host 0.0.0.0 --port 30000 \
   --disaggregation-mode prefill --disaggregation-bootstrap-port 8998 \
@@ -407,7 +407,7 @@ python3 -m sglang.launch_server \
 ```
 
 ```bash Decode, TP8 + DP attention (1P1D)
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path amd/GLM-5.2-MXFP4 --served-model-name amd/GLM-5.2-MXFP4 --trust-remote-code \
   --host 0.0.0.0 --port 30000 \
   --disaggregation-mode decode \
@@ -427,7 +427,7 @@ python3 -m sglang.launch_server \
 
 ```bash Decode, TP4 + DP attention (1P + 4-GPU decode)
 ROCR_VISIBLE_DEVICES=0,1,2,3 \
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path amd/GLM-5.2-MXFP4 --served-model-name amd/GLM-5.2-MXFP4 --trust-remote-code \
   --host 0.0.0.0 --port 30000 \
   --disaggregation-mode decode \
