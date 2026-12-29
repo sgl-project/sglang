@@ -69,25 +69,32 @@ Start with a 2-second 720p clip and Cache-DiT off. The CUDA installation above i
   <tbody>
     <tr><td>4 × B300 or B200</td><td>Use BF16 for a reference, FP8 + FlashAttention for speed or <a href="#nvfp4-experts-on-blackwell">mixed NVFP4</a> to reduce GPU memory. The <a href="#nvfp4-on-blackwell">measurements</a> cover B300.</td></tr>
     <tr><td>4 or 8 × H200</td><td>Start with BF16 or FP8 in the picker. For four H200s with packed weights, see <a href="#gptq-int4-experts">GPTQ INT4</a>.</td></tr>
-    <tr><td>2 × H200</td><td>Use <a href="#gptq-int4-experts">GPTQ INT4</a> if you already have a compatible checkpoint.</td></tr>
+    <tr><td>2 × H200</td><td>Use <a href="#gptq-int4-experts">GPTQ INT4</a> with automatic placement.</td></tr>
     <tr><td>AMD MI350X / MI355X or Ascend 950</td><td>Choose the platform in the picker and check the <a href="#launch-examples">launch examples</a>.</td></tr>
   </tbody>
 </table>
 
+<a id="single-gpu-memory-use" />
+
 **Single-GPU memory use**
 
-Each row covers a complete 720p clip with FlashAttention, 16 steps and Cache-DiT off. The RTX runs used the community NVFP4 checkpoint. The H200 run used the official BF16 checkpoint.
+Choose [RadixArk/MAGI-2-INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) for GPTQ INT4 or [mesmertech/MAGI-2-NVFP4](https://huggingface.co/mesmertech/MAGI-2-NVFP4) for the RTX W4A4 recipe. BF16 uses the official checkpoint.
 
 <table>
-  <thead><tr><th>GPU</th><th>Recipe</th><th>Clip</th><th>Peak VRAM</th><th>Peak host RSS</th></tr></thead>
+  <thead><tr><th>GPU</th><th>Recipe</th><th>Peak VRAM</th><th>Peak host RSS</th></tr></thead>
   <tbody>
-    <tr><td>RTX PRO 6000 Blackwell (96 GiB)</td><td><a href="#nvfp4-experts-on-blackwell">NVFP4 W4A4</a>, dense layers on GPU</td><td>5 s</td><td>60.68 GiB</td><td>300.27 GiB</td></tr>
-    <tr><td>RTX 5090 (32 GiB)</td><td><a href="#nvfp4-experts-on-blackwell">NVFP4 W4A4</a>, layerwise offload</td><td>5 s</td><td>28.80 GiB</td><td>336.85 GiB</td></tr>
-    <tr><td>H200</td><td><a href="#single-gpu-options">BF16</a>, layerwise offload</td><td>2 s</td><td>54.47 GiB</td><td>739.73 GiB</td></tr>
+    <tr><td>RTX PRO 6000 Blackwell (96 GiB)</td><td><a href="#gptq-int4-experts">GPTQ INT4</a> *</td><td>44.77 GiB</td><td>285.00 GiB</td></tr>
+    <tr><td>RTX PRO 6000 Blackwell (96 GiB)</td><td><a href="#nvfp4-experts-on-blackwell">NVFP4 W4A4</a></td><td>60.68 GiB</td><td>300.27 GiB</td></tr>
+    <tr><td>RTX 5090 (32 GiB)</td><td><a href="#gptq-int4-experts">GPTQ INT4</a> *</td><td>27.64 GiB</td><td>322.55 GiB</td></tr>
+    <tr><td>RTX 5090 (32 GiB)</td><td><a href="#nvfp4-experts-on-blackwell">NVFP4 W4A4</a></td><td>28.80 GiB</td><td>336.85 GiB</td></tr>
+    <tr><td>H200</td><td><a href="#gptq-int4-experts">GPTQ INT4</a></td><td>65.37 GiB</td><td>285.88 GiB</td></tr>
+    <tr><td>H200</td><td><a href="#single-gpu-options">BF16</a></td><td>54.47 GiB</td><td>739.73 GiB</td></tr>
   </tbody>
 </table>
 
-VRAM is the NVML peak during generation. Process RSS includes mapped files. Loading BF16 on the H200 peaked at **764.58 GiB** of host RSS. Allow extra RAM for the OS and other processes.
+\* [Short memory checks](#gptq-int4-on-hopper-and-rtx-blackwell). Full runs may peak higher. The other rows cover complete 720p clips of 5 seconds for INT4 and NVFP4 and 2 seconds for BF16.
+
+VRAM uses NVML samples. Process RSS includes mapped files. Loading BF16 on the H200 peaked at **764.58 GiB** of host RSS. Allow extra RAM for the OS and other processes.
 
 Use the picker for 4 or 8 devices. For one GPU, follow the [single-GPU instructions](#single-gpu-options).
 
@@ -121,10 +128,15 @@ Choose MAGI-2 for direct 720p/25 fps or 540p/12.5 fps generation with multimodal
 
 Point `MODEL_PATH` at the directory containing `base/` (recognized via `base/model.safetensors.index.json` regardless of directory name). Budget about 1 TB of disk for the assembled weights plus download cache. The Base model and Turbo VAE decoder require separate downloads. Check that you have access to both. Record the Base and decoder revisions separately. The tables below identify the weights used for each run.
 
+For **GPTQ INT4**, use the [RadixArk V1 download](#gptq-int4-experts) instead of the BF16 Base download. For a prequantized **NVFP4** checkpoint, follow the [Blackwell instructions](#nvfp4-experts-on-blackwell). Keep each checkpoint in a separate directory.
+
 <Accordion title="Assemble the model, text encoder and codecs">
-```bash Download into a dedicated directory
+```bash Official BF16 Base only
 export MODEL_PATH=/data/MAGI-2
 hf download sand-ai/MAGI-2 --local-dir "$MODEL_PATH/base"
+```
+
+```bash Companion components for all checkpoints
 hf download sand-ai/MAGI-2-TurboVAED --local-dir "$MODEL_PATH/turbo_vae"
 hf download Qwen/Qwen3.5-27B --local-dir "$MODEL_PATH/text_encoder"
 hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir "$MODEL_PATH/vae"
@@ -189,9 +201,9 @@ Keep SP4 for 10-second clips on four H200s. In one 720p text-to-video run with a
 
 ### Single-GPU options
 
-For **RTX PRO 6000 Blackwell** and **RTX 5090**, start with the [NVFP4 W4A4 example](#nvfp4-experts-on-blackwell). Both cards stream experts from host memory. Keep dense layers on the PRO 6000 and offload them layer by layer on the 5090.
+For **RTX PRO 6000 Blackwell** and **RTX 5090**, choose [GPTQ INT4](#gptq-int4-experts) or [NVFP4 W4A4](#nvfp4-experts-on-blackwell). Both cards stream experts from host memory. Keep dense layers on the PRO 6000 and offload them layer by layer on the 5090.
 
-For **H200**, use the official BF16 checkpoint if you have about 1 TiB of host RAM. If you already have a compatible packed checkpoint, [GPTQ INT4](#gptq-int4-experts) uses less host memory.
+For **H200**, start with [GPTQ INT4](#gptq-int4-experts) to reduce host memory use. For a BF16 reference, allow about 1 TiB of host RAM.
 
 <Accordion title="Run BF16 on one H200 with FlashAttention and layerwise offload">
 
@@ -260,11 +272,20 @@ On a 96 GiB RTX PRO 6000 Blackwell, use `dit=resident` and omit both DiT offload
 
 ### GPTQ INT4 experts
 
-This recipe requires an existing MAGI-2 Base GPTQ checkpoint. The checkpoint used for the measurements below is private. If you only have the official BF16 weights, use [BF16 on H200](#single-gpu-options) or, on supported Blackwell GPUs, [NVFP4](#nvfp4-experts-on-blackwell).
+Download [RadixArk/MAGI-2-INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) V1 to local NVMe. The 41 Base shards and index occupy about 271 GiB. V1 packs expert weights into asymmetric INT4 groups of 64. The loader cannot convert BF16 to GPTQ at startup.
 
-Set `SGLANG_MAGI2_BASE_TIER=gptq_int4` and `--quality high`. Use a separate model directory with the packed shards and index under `base/`. This tier requires asymmetric 4-bit expert weights with group size 64. It cannot quantize a BF16 checkpoint at startup.
+```bash Download and verify the GPTQ INT4 checkpoint
+export INT4_DIR=/data/MAGI-2-GPTQ
+export MODEL_PATH="$INT4_DIR/v1/MAGI-2-int4"
+hf download RadixArk/MAGI-2-INT4 --revision f40a2bb8c427bf91c435bab9a0bdda5f8ce08f21 \
+  --include 'v1/MAGI-2-int4/base/*' LICENSE NOTICE --local-dir "$INT4_DIR"
+(cd "$MODEL_PATH/base" && sha256sum -c SHA256SUMS)
+hf download sand-ai/MAGI-2 audio_latent_stats.safetensors --local-dir "$MODEL_PATH/base"
+```
 
-Point `MODEL_PATH` at the GPTQ checkpoint on local NVMe. The loader checks the weight index, so the directory name does not need a `-gptq` suffix. Keep TP at 1 and use one Ulysses rank per GPU.
+Keep this `MODEL_PATH` and run only the four [companion downloads](#prepare-the-checkpoint) for `turbo_vae/`, `text_encoder/`, `vae/` and `ear_vae/`. Downloading the full BF16 Base into this directory would overwrite the GPTQ index.
+
+Set `SGLANG_MAGI2_BASE_TIER=gptq_int4` and `--quality high`. Keep TP at 1 and use one Ulysses rank per GPU.
 
 ```bash Two H200s, 5-second clip with automatic placement
 N=2
@@ -790,7 +811,7 @@ For this 5-second text-to-video example with audio, [mixed NVFP4](#nvfp4-experts
 
 ### GPTQ INT4 on Hopper and RTX Blackwell
 
-The tables below cover a **5-second clip with audio** at 1280 × 720, 126 frames and 25 fps. All runs used the same [GPTQ INT4 checkpoint](#gptq-int4-experts), text prompt, seed 17 and FlashAttention with Cache-DiT disabled. Times include decoding and exclude model loading and MP4 encoding.
+The tables below target a **5-second clip with audio** at 1280 × 720, 126 frames and 25 fps. All runs used [RadixArk/MAGI-2-INT4 V1](https://huggingface.co/RadixArk/MAGI-2-INT4), text prompt, seed 17 and FlashAttention with Cache-DiT disabled. Times include decoding and exclude model loading and MP4 encoding.
 
 **H200 · measured over 16 steps**
 
@@ -814,11 +835,15 @@ The tables below cover a **5-second clip with audio** at 1280 × 720, 126 frames
   </tbody>
 </table>
 
-Estimates add 14 times the mean denoising step time to each two-step request, counting fixed overhead once. On two H200s, the request took 93.78 s including steps of 44.49 s and 46.82 s. The single RTX 5090 steps took 146 s and 214 s, so its estimate is especially uncertain. Memory peaks in this table cover only the short runs and may rise during a full run.
+For per-process memory on a single GPU, see [Single-GPU memory use](#single-gpu-memory-use). Short checks can underestimate peak memory during a full run.
 
-Peak process RSS including file mappings reached **286 GiB** on one H200 and **323 GiB** on one RTX 5090. Leave additional host memory for the OS and other processes. Each row represents one run. Only the dual-H200 timing used automatic placement. The other timings come from earlier builds.
+<Accordion title="How we estimated latency and measured RTX memory">
 
-**RTX PRO 6000 Blackwell (1 GPU, 896 × 512, 13 frames at 12.5 fps)** — One DiT step took **36.08 s** (median of three warm runs with cached text). Peak NVML was **44.77 GiB** and peak process RSS was **285 GiB** including file mappings.
+Estimates add 14 times the mean denoising step time to each two-step request, counting fixed overhead once. On two H200s, the request took 93.78 s including steps of 44.49 s and 46.82 s. The single RTX 5090 steps took 146 s and 214 s, so its estimate is especially uncertain. Only the dual-H200 timing used automatic placement. The other timings come from earlier builds.
+
+On one RTX PRO 6000 Blackwell, we measured a single DiT step at 896 × 512 with 13 frames at 12.5 fps. The median of three warm runs with cached text was **36.08 s**. Peak NVML was **44.77 GiB** and peak process RSS was **285 GiB** including file mappings.
+
+</Accordion>
 
 <a id="sol-mi355x-results" />
 
