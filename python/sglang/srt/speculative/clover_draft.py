@@ -19,6 +19,9 @@ from sglang.srt.speculative.clover_info import CloverPreviewInput
 
 
 class CloverPreviewFlashInferBackend(FlashInferAttnBackend):
+    # Forces paged prefill, so the ragged merge_state path is never reached.
+    uses_cascade_merge_state = False
+
     def __init__(self, runner, block_size):
         super().__init__(runner)
         # A private preview backend config, never published to ServerArgs.
