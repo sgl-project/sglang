@@ -34,7 +34,7 @@ from sglang.srt.runtime_context import (
     get_resources,
     should_use_elastic_mooncake_ep,
 )
-from sglang.srt.utils import get_int_env_var
+from sglang.srt.utils import is_xpu
 from sglang.srt.utils.device import is_device_stream_capturing
 
 logger = logging.getLogger(__name__)
@@ -42,6 +42,44 @@ logger = logging.getLogger(__name__)
 _FAULT_POLL_INTERVAL_S = 1.0  # Wall clock: captured graph replays run no python.
 _FAULT_POLL_SETTLE_S = 30.0  # A width must hold this long before its marks are read.
 _FAULT_HEARTBEAT_STALE_S = 10.0  # An unchanged peer tick counts as stopped.
+
+# Calls between refills of the XPU all-ranks-active rows; arbitrary.
+_ACTIVE_RANKS_RING_ROWS = 128
+
+
+class _ActiveRanksRing:
+    """All-ranks-active tensors that outlive the receive hooks reading them."""
+
+    def __init__(
+        self, *, num_ranks: int, device: str, num_rows: int = _ACTIVE_RANKS_RING_ROWS
+    ):
+        self._ring = torch.ones((num_rows, num_ranks), dtype=torch.int32, device=device)
+        self._rows = self._ring.unbind(0)
+        self._next = 0
+
+    def take(self) -> torch.Tensor:
+        row = self._rows[self._next]
+        self._next = (self._next + 1) % len(self._rows)
+        if self._next == 0:
+            # The kernels zero a timed-out rank's entry; every row has had its call,
+            # and the in-order queue runs this refill after all their readers.
+            self._ring.fill_(1)
+        return row
+
+
+def _require_xpu_mooncake_build(built_for: str) -> None:
+    """The published wheels are built for CUDA, and Mooncake before v0.3.14 had no
+    XPU EP at all; either one otherwise fails deeper in with a torch.cuda call or an
+    unexpected keyword argument. `mooncake.ep.DEVICE_TYPE` is absent before v0.3.14."""
+    if built_for == "xpu":
+        return
+    raise RuntimeError(
+        f"This Mooncake build has no Intel XPU support (mooncake.ep.DEVICE_TYPE="
+        f"{built_for!r}). The published wheels are CUDA-only, so build Mooncake "
+        "v0.3.14 or newer from source with -DUSE_XPU=ON -DWITH_EP=ON; see "
+        "https://docs.sglang.io/docs/hardware-platforms/xpu"
+        "#expert-parallelism-with-mooncake-ep"
+    )
 
 
 class MooncakeDispatchOutput(NamedTuple):
@@ -450,6 +488,10 @@ class _MooncakeEPDispatcherImpl:
                 "https://github.com/kvcache-ai/Mooncake/blob/main/doc/en/build.md "
                 "with EP support to run SGLang with Mooncake EP."
             )
+        if is_xpu():
+            from mooncake import ep as mooncake_ep
+
+            _require_xpu_mooncake_build(getattr(mooncake_ep, "DEVICE_TYPE", "cuda"))
         self._elastic_ep = EPBuffer.is_elastic_ep_enabled()
         self.group = group
         self.router_topk = router_topk
@@ -462,8 +504,8 @@ class _MooncakeEPDispatcherImpl:
         self.deepep_mode = deepep_mode
 
         self.params_bytes = 2
-        self.num_max_dispatch_tokens_per_rank = get_int_env_var(
-            "SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK", 128
+        self.num_max_dispatch_tokens_per_rank = (
+            envs.SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
         )
         # Mooncake EP dispatch uses FINISHED_SUM_TAG=1024
         # and the logic requires num-tokens-sent-from-one-rank-to-another-rank less than it
@@ -471,6 +513,17 @@ class _MooncakeEPDispatcherImpl:
 
         self.first_execution = True
         self.timeout_us = 10000000
+        # The XPU receive hook reads the all-ranks-active tensor after dispatch returns,
+        # and the kernels zero the entry of a rank that times out.
+        self._uses_active_ranks_ring = is_xpu()
+        # Built on the first dispatch: the memory saver pauses tensors made while
+        # the model loads, and nothing restores this one on resume.
+        self._active_ranks_ring: Optional[_ActiveRanksRing] = None
+        # The Intel XPU expert path is a BF16 GEMM (no FP8 masked GEMM).
+        self.dispatch_use_fp8 = not is_xpu()
+        # On XPU, given the top-k weights at dispatch, the combine sums each
+        # token's rows on the expert side, halving its transfers.
+        self.dispatch_with_topk_weights = is_xpu()
 
         self.handle = None
 
@@ -497,7 +550,14 @@ class _MooncakeEPDispatcherImpl:
         hidden_states, masked_m, event, hook = self._dispatch_core(
             hidden_states,
             topk_ids,
-            use_fp8=not envs.SGLANG_MOONCAKE_EP_BF16_DISPATCH.get(),
+            use_fp8=self.dispatch_use_fp8
+            and not envs.SGLANG_MOONCAKE_EP_BF16_DISPATCH.get(),
+            # Combine is called with these same weights.
+            topk_weights=(
+                topk_weights.float().contiguous()
+                if self.dispatch_with_topk_weights
+                else None
+            ),
         )
         return (
             hidden_states,
@@ -544,6 +604,7 @@ class _MooncakeEPDispatcherImpl:
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
         use_fp8: bool = False,
+        topk_weights: Optional[torch.Tensor] = None,
     ):
         buffer = self._get_buffer()
         if self._elastic_ep:
@@ -571,6 +632,7 @@ class _MooncakeEPDispatcherImpl:
                 use_fp8=use_fp8,
                 async_finish=not self.return_recv_hook,
                 return_recv_hook=self.return_recv_hook,
+                **({} if topk_weights is None else {"topk_weights": topk_weights}),
             )
         packed_recv_hidden, packed_recv_count, self.handle, event, hook = result
         return packed_recv_hidden, packed_recv_count, event, hook
@@ -628,6 +690,12 @@ class _MooncakeEPDispatcherImpl:
         elastic_state = ElasticEPStateManager.instance()
         if elastic_state is not None:
             return elastic_state.active_ranks
+        if self._uses_active_ranks_ring:
+            if self._active_ranks_ring is None:
+                self._active_ranks_ring = _ActiveRanksRing(
+                    num_ranks=self.group.size(), device="xpu"
+                )
+            return self._active_ranks_ring.take()
         return torch.ones(self.group.size(), dtype=torch.int32, device="cuda")
 
     def _get_buffer(self):
