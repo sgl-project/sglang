@@ -2452,6 +2452,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             )
 
+        rebind_end = result.prefix_len
         if is_finished and page_aligned_len < req.bidir_prefix_len <= len(token_ids):
             # A bidir request reuses a state block only when all of it matched,
             # so keep the state KV past the component checkpoint.
@@ -2463,6 +2464,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 page_aligned_len=page_aligned_len,
                 last_node=last_node,
             )
+            # The second insert can deduplicate more of the state block.
+            rebind_end = page_aligned_len
 
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
@@ -2490,21 +2493,23 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             )
 
-        # With PD decode radix caching, SWA matching can stop short of the inserted path.
-        # Repoint from that path to protect all tree-owned KV.
-        new_last_node = last_node
-        new_indices = self.path_device_indices(new_last_node)
-        new_prefix_len = result.prefix_len
-        assert req.kv.cache_protected_len <= len(new_indices) + self.page_size - 1, (
-            f"{req.kv.cache_protected_len=}, {len(new_indices)=}, {page_aligned_len=}"
+        # The tree adopts the request's new tail in place. Only the overlap
+        # beyond the protected prefix can have different canonical KV slots.
+        protected = req.kv.cache_protected_len
+        assert protected <= page_aligned_len + self.page_size - 1, (
+            f"{protected=}, {page_aligned_len=}"
         )
-        assert (
-            new_prefix_len <= len(new_indices) and len(new_indices) == page_aligned_len
-        ), f"{new_prefix_len=}, {len(new_indices)=}, {page_aligned_len=}"
-        self.req_to_token_pool.write(
-            (req.kv.req_pool_idx, slice(req.kv.cache_protected_len, len(new_indices))),
-            new_indices[req.kv.cache_protected_len :],
-        )
+        assert rebind_end <= page_aligned_len, f"{rebind_end=}, {page_aligned_len=}"
+        if rebind_end > protected:
+            # Follow the inserted path: an SWA match can stop short of it.
+            indices = self.path_device_indices(last_node)
+            assert len(indices) == page_aligned_len, (
+                f"{len(indices)=}, {page_aligned_len=}"
+            )
+            self.req_to_token_pool.write(
+                (req.kv.req_pool_idx, slice(protected, rebind_end)),
+                indices[protected:rebind_end],
+            )
 
         self.unlock(req.lock)
         # Opt-in: leave the matched-prefix mamba evictable during decode (it is
@@ -2514,7 +2519,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # the next alloc) -- not this evictable node. A scheduler that matched a
         # whole batch before locking would break that. Off = original full lock.
         req.lock = self.lock(
-            new_last_node,
+            last_node,
             skip_lock_components=(
                 (self.slot_id(TREE_STATE),)
                 if envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get()
@@ -2524,8 +2529,8 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
         # Update req fields
-        req.kv.protect_prefix(len(new_indices))
-        req.last_node = new_last_node
+        req.kv.protect_prefix(page_aligned_len)
+        req.last_node = last_node
 
         # cleanup
         for comp in self._components_tuple:
