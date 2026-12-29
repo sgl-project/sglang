@@ -130,6 +130,10 @@ jobs:
             hf download --repo-type dataset allenai/olmOCR-bench \
               --local-dir /sglang-checkout/olmOCR-bench'
 
+      - name: Install Accelerate for the ModelOpt loader test
+        continue-on-error: true
+        run: docker exec ci_sglang_${{ matrix.name }} uv pip install --python /opt/.venv/bin/python accelerate
+
       - name: Install nightly visualization test dependency
         continue-on-error: true
         run: docker exec ci_sglang_${{ matrix.name }} uv pip install --python /opt/.venv/bin/python matplotlib
