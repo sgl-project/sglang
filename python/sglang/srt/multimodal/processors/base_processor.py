@@ -41,6 +41,7 @@ from sglang.srt.multimodal.cache.prefix_identity import (
 from sglang.srt.multimodal.media_artifacts.base import (
     ImagePreprocessArtifact,
     MediaArtifactInput,
+    _copy_metadata_containers,
     _MediaArtifactCacheCore,
     active_mm_content_hashes,
     build_image_artifact,
@@ -1744,6 +1745,49 @@ class BaseMultimodalProcessor(_MediaArtifactCacheCore, MultimodalProcessorMixin,
             )
         )
 
+    _SAFE_SPLICE_TEXT_KWARGS = frozenset(
+        "return_tensors padding add_special_tokens truncation max_length "
+        "return_attention_mask return_token_type_ids".split()
+    )
+
+    @staticmethod
+    def _freeze_key(v: Any) -> Any:
+        if v is None or isinstance(v, (bool, int, float, str, bytes)):
+            return (type(v), v)
+        if isinstance(v, (tuple, list)):
+            return (type(v), tuple(BaseMultimodalProcessor._freeze_key(x) for x in v))
+        if isinstance(v, Mapping):
+            f = BaseMultimodalProcessor._freeze_key
+            return (dict, tuple(sorted((str(k), f(x)) for k, x in v.items())))
+        raise TypeError("unhashable")
+
+    @staticmethod
+    def _is_splice_safe_token(decoder: Mapping[int, Any], tid: int) -> bool:
+        a = decoder.get(tid)
+        return (
+            a is not None
+            and bool(getattr(a, "special", False))
+            and not any(
+                getattr(a, f, False)
+                for f in ("lstrip", "rstrip", "single_word", "normalized")
+            )
+        )
+
+    @staticmethod
+    def _find_token_spans(
+        ids: Sequence[int], target: int
+    ) -> tuple[tuple[int, int], ...]:
+        spans, start = [], -1
+        for i, tid in enumerate(ids):
+            if tid == target:
+                start = i if start < 0 else start
+            elif start >= 0:
+                spans.append((start, i - 1))
+                start = -1
+        if start >= 0:
+            spans.append((start, len(ids) - 1))
+        return tuple(spans)
+
     def _merge_hf_processor_kwargs(
         self,
         processor: ProcessorMixin,
@@ -1751,30 +1795,90 @@ class BaseMultimodalProcessor(_MediaArtifactCacheCore, MultimodalProcessorMixin,
         *,
         call_kwargs: Mapping[str, Any],
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        tokenizer_init_kwargs = (
+        init_kw = (
             tokenizer.init_kwargs
             if isinstance(tokenizer, PreTrainedTokenizerBase)
             else {}
         )
+        key = None
+        if processor is self._processor and tokenizer is self._tokenizer:
+            try:
+                key = (self._freeze_key(call_kwargs), self._freeze_key(init_kw))
+            except TypeError:
+                pass
+        cache = self.__dict__.get("_hf_merged_kwargs_cache")
+        if key is not None and cache is not None and key in cache:
+            return tuple(_copy_metadata_containers(d) for d in cache[key])
+
         merged = processor._merge_kwargs(
             processor.valid_processor_kwargs,
-            tokenizer_init_kwargs=tokenizer_init_kwargs,
+            tokenizer_init_kwargs=init_kw,
             **call_kwargs,
         )
-        images_kwargs = dict(merged["images_kwargs"])
-        text_kwargs = dict(merged["text_kwargs"])
+        img_kw, txt_kw = dict(merged["images_kwargs"]), dict(merged["text_kwargs"])
         # Lfm2VlProcessor.__call__ moves use_image_special_tokens to images_kwargs
-        if "use_image_special_tokens" in text_kwargs:
-            images_kwargs["use_image_special_tokens"] = text_kwargs.pop(
-                "use_image_special_tokens"
-            )
+        if "use_image_special_tokens" in txt_kw:
+            img_kw["use_image_special_tokens"] = txt_kw.pop("use_image_special_tokens")
         elif "use_image_special_tokens" in merged:
-            images_kwargs["use_image_special_tokens"] = merged[
-                "use_image_special_tokens"
-            ]
-        text_kwargs.pop("return_mm_token_type_ids", None)
-        text_kwargs.pop("return_text_replacement_offsets", None)
-        return images_kwargs, text_kwargs
+            img_kw["use_image_special_tokens"] = merged["use_image_special_tokens"]
+        txt_kw.pop("return_mm_token_type_ids", None)
+        txt_kw.pop("return_text_replacement_offsets", None)
+        if key is not None:
+            cache = self.__dict__.setdefault("_hf_merged_kwargs_cache", {})
+            if len(cache) >= 64:
+                cache.clear()
+            cache[key] = (
+                _copy_metadata_containers(img_kw),
+                _copy_metadata_containers(txt_kw),
+            )
+        return img_kw, txt_kw
+
+    def _analyze_generic_replacement(self, replacement: str, tokenizer: Any):
+        """Analyze and memoize one HF image replacement string's token structure."""
+        img_tid = self.mm_tokens.image_token_id
+        key = (img_tid, replacement) if tokenizer is self._tokenizer else None
+        cache = self.__dict__.get("_generic_replacement_cache")
+        if key is not None and cache is not None and key in cache:
+            return cache[key]
+
+        rep_ids = tokenizer.encode(replacement, add_special_tokens=False)
+        if (
+            type(self).get_mm_item_offsets
+            is BaseMultimodalProcessor.get_mm_item_offsets
+            and img_tid is not None
+        ):
+            offsets = self._find_token_spans(rep_ids, img_tid)
+        else:
+            # pad with sentinels so torch.roll detects spans filling all of rep_ids
+            raw = self.get_mm_item_offsets(
+                torch.tensor([-1, *rep_ids, -1], dtype=torch.long),
+                self.mm_tokens,
+                Modality.IMAGE,
+            )
+            offsets = tuple((s - 1, e - 1) for s, e in raw)
+
+        runs = len(offsets)
+        # only record num_image_tokens when one run spans the entire replacement
+        num_tokens = (
+            len(rep_ids) if runs == 1 and offsets[0] == (0, len(rep_ids) - 1) else None
+        )
+        dec = getattr(tokenizer, "added_tokens_decoder", None)
+        splice_ids = (
+            tuple(rep_ids)
+            if rep_ids
+            and getattr(tokenizer, "is_fast", False)
+            and isinstance(dec, Mapping)
+            and all(self._is_splice_safe_token(dec, t) for t in rep_ids)
+            and "".join(dec[t].content for t in rep_ids) == replacement
+            else None
+        )
+        res = (runs, num_tokens, splice_ids, offsets)
+        if key is not None:
+            cache = self.__dict__.setdefault("_generic_replacement_cache", {})
+            if len(cache) >= 512:
+                cache.clear()
+            cache[key] = res
+        return res
 
     def _run_with_gpu_oom_cpu_fallback(
         self,
@@ -1900,26 +2004,14 @@ class BaseMultimodalProcessor(_MediaArtifactCacheCore, MultimodalProcessorMixin,
     ) -> list[ImagePreprocessArtifact]:
         runs_per_image: list[int] = []
         token_counts: list[Optional[int]] = []
+        splice_token_ids: list[Optional[tuple[int, ...]]] = []
         for replacement in replacements:
-            rep_ids = tokenizer.encode(replacement, add_special_tokens=False)
-            # pad with non-token sentinels so get_mm_items_offset's torch.roll
-            # detects a span even when every token in replacement is the image token
-            padded_ids = torch.tensor([-1, *rep_ids, -1], dtype=torch.long)
-            local_offsets = self.get_mm_item_offsets(
-                padded_ids,
-                self.mm_tokens,
-                Modality.IMAGE,
+            runs, token_count, splice_ids, _ = self._analyze_generic_replacement(
+                replacement, tokenizer
             )
-            runs_per_image.append(len(local_offsets))
-            # only record num_image_tokens when the placeholder run spans the
-            # entire replacement; framed replacements carry mandatory delimiter
-            # tokens that _expand_input_ids would strip on pre-tokenized prompts
-            if len(local_offsets) == 1 and (
-                local_offsets[0][1] - local_offsets[0][0] + 1
-            ) == len(rep_ids):
-                token_counts.append(len(rep_ids))
-            else:
-                token_counts.append(None)
+            runs_per_image.append(runs)
+            token_counts.append(token_count)
+            splice_token_ids.append(splice_ids)
 
         synthetic_offsets = [(idx, idx) for idx in range(sum(runs_per_image))]
         collected = self.collect_mm_items_from_processor_output(dict(processed_images))
@@ -1964,12 +2056,97 @@ class BaseMultimodalProcessor(_MediaArtifactCacheCore, MultimodalProcessorMixin,
                 max_cache_size_bytes=max_cache_bytes,
                 replacement_text=replacement,
                 num_image_tokens=token_count,
+                replacement_token_ids=rep_ids,
                 cacheable=cacheable,
             )
-            for entry, entry_items, replacement, token_count in zip(
-                entries, grouped, replacements, token_counts
+            for entry, entry_items, replacement, token_count, rep_ids in zip(
+                entries, grouped, replacements, token_counts, splice_token_ids
             )
         ]
+
+    def _try_splice_generic_input_ids(
+        self,
+        *,
+        processor: ProcessorMixin,
+        tokenizer: Any,
+        base_output: BaseMultiModalProcessorOutput,
+        mm_tokens: MultimodalSpecialTokens,
+        artifacts: Sequence[ImagePreprocessArtifact],
+        text_kwargs: Mapping[str, Any],
+    ) -> Optional[tuple[torch.Tensor, list[tuple[int, int]]]]:
+        """Splice cached special-token replacement IDs without retokenizing placeholders."""
+        img_tid = mm_tokens.image_token_id
+        dec = getattr(tokenizer, "added_tokens_decoder", None)
+        hf_tok = _hf_processor_image_token(processor)
+        if (
+            img_tid is None
+            or img_tid != self.mm_tokens.image_token_id
+            or hf_tok is None
+            or not getattr(tokenizer, "is_fast", False)
+            or not isinstance(dec, Mapping)
+            or type(processor).get_text_with_replacements
+            is not ProcessorMixin.get_text_with_replacements
+            or type(self).get_mm_item_offsets
+            is not BaseMultimodalProcessor.get_mm_item_offsets
+            or not (set(text_kwargs) <= self._SAFE_SPLICE_TEXT_KWARGS)
+            or text_kwargs.get("truncation")
+            or text_kwargs.get("max_length") is not None
+            or text_kwargs.get("padding") == "max_length"
+            or not all(a.replacement_token_ids is not None for a in artifacts)
+        ):
+            return None
+        ph_id = tokenizer.convert_tokens_to_ids(hf_tok)
+        if (
+            not isinstance(ph_id, int)
+            or not self._is_splice_safe_token(dec, ph_id)
+            or dec[ph_id].content != hf_tok
+        ):
+            return None
+
+        use_ids = (
+            ph_id == img_tid
+            and envs.SGLANG_MM_AVOID_RETOKENIZE.get()
+            and not self.preserve_processor_input_ids
+            and isinstance(base_output.input_ids, list)
+            and all(a.num_image_tokens is not None for a in artifacts)
+        )
+        base_ids = (
+            base_output.input_ids
+            if use_ids
+            else tokenizer.encode(
+                base_output.input_text,
+                add_special_tokens=bool(text_kwargs.get("add_special_tokens", True)),
+            )
+        )
+        if (
+            not isinstance(base_ids, list)
+            or base_ids.count(ph_id) != len(artifacts)
+            or (ph_id != img_tid and img_tid in base_ids)
+        ):
+            return None
+
+        spliced: list[int] = []
+        offsets: list[tuple[int, int]] = []
+        adjacent_merge = False
+        art_it = iter(artifacts)
+        for tid in base_ids:
+            if tid != ph_id:
+                spliced.append(tid)
+                continue
+            art = next(art_it)
+            base = len(spliced)
+            spliced.extend(art.replacement_token_ids)
+            for s, e in self._analyze_generic_replacement(
+                art.replacement_text, tokenizer
+            )[3]:
+                if offsets and offsets[-1][1] + 1 >= base + s:
+                    adjacent_merge = True
+                offsets.append((base + s, base + e))
+
+        input_ids = torch.tensor(spliced, dtype=torch.long)
+        if adjacent_merge:
+            offsets = self.get_mm_item_offsets(input_ids, mm_tokens, Modality.IMAGE)
+        return input_ids, offsets
 
     def _compose_generic_image_artifacts(
         self,
@@ -1997,6 +2174,22 @@ class BaseMultimodalProcessor(_MediaArtifactCacheCore, MultimodalProcessorMixin,
         _, text_kwargs = self._merge_hf_processor_kwargs(
             processor, tokenizer, call_kwargs=call_kwargs
         )
+        spliced = self._try_splice_generic_input_ids(
+            processor=processor,
+            tokenizer=tokenizer,
+            base_output=base_output,
+            mm_tokens=mm_tokens,
+            artifacts=artifacts,
+            text_kwargs=text_kwargs,
+        )
+        if spliced is not None:
+            input_ids, all_offsets = spliced
+            return (
+                self._finalize_cached_image_items(artifacts, all_offsets),
+                input_ids,
+                {},
+            )
+
         expanded_texts, _ = processor.get_text_with_replacements(
             [base_output.input_text], replacements
         )

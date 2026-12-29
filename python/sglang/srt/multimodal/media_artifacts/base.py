@@ -860,12 +860,32 @@ class _MediaArtifactCacheCore:
             await self._compute_shared_misses(claimed, resolved_by_key, modality)
         return await self._wait_for_claims(joined, resolved_by_key)
 
+    def _can_compute_misses_inline(self, claimed: Sequence[_ClaimedMiss]) -> bool:
+        """Whether claimed misses have no await points and can finish atomically inline."""
+        cls = type(self)
+        return (
+            self.mm_processor_executor is None
+            and all(claim.media is not None for claim in claimed)
+            and all(
+                getattr(cls, name) is getattr(_MediaArtifactCacheCore, name)
+                and name not in self.__dict__
+                for name in (
+                    "_compute_cache_misses",
+                    "_run_preprocess_and_build_artifact_batch",
+                    "_own_feature_storage",
+                )
+            )
+        )
+
     async def _compute_shared_misses(
         self,
         claimed: list[_ClaimedMiss],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
     ) -> None:
+        if self._can_compute_misses_inline(claimed):
+            self._compute_cache_misses_inline(claimed, resolved_by_key, modality)
+            return
         task = self.mm_preprocess_cache.create_background_task(
             self._compute_cache_misses(claimed, resolved_by_key, modality)
         )
@@ -1200,6 +1220,68 @@ class _MediaArtifactCacheCore:
             and is_jpeg_with_cuda(snapshot.data, self._effective_gpu_image_decode())
             and not (isinstance(media, torch.Tensor) and media.device.type != "cpu")
         )
+
+    def _compute_cache_misses_inline(
+        self,
+        claimed: list[_ClaimedMiss],
+        resolved_by_key: dict[str, MediaArtifact],
+        modality: Modality,
+    ) -> None:
+        """Complete already-decoded misses synchronously without event-loop yields."""
+        failing_key: Optional[str] = claimed[0].miss.key if len(claimed) == 1 else None
+        try:
+            entries = []
+            for idx, claim in enumerate(claimed):
+                media = claim.media
+                entries.append(
+                    MediaArtifactInput(
+                        claim.snapshot.content_digest,
+                        claim.miss.key,
+                        modality,
+                        media,
+                        retain=claim.retain,
+                        preprocess_kwargs=claim.preprocess_kwargs,
+                        decode_fallback=self._decoded_on_fallback_backend(
+                            claim.snapshot, media, modality
+                        ),
+                    )
+                )
+                claimed[idx] = msgspec.structs.replace(claim, media=None)
+            with self._inline_base_gpu_context():
+                artifacts = self._prepare_artifacts(entries)
+            entries = [dataclasses.replace(e, media=None) for e in entries]
+            for claim, entry, artifact in zip(claimed, entries, artifacts):
+                failing_key = claim.miss.key
+                self.validate_artifact(artifact, entry)
+                cv = artifact.cache_value() if claim.retain else None
+                if cv is not None:
+                    if (
+                        claim.previous is not None
+                        and claim.previous.feature_hash != artifact.feature_hash
+                    ):
+                        raise RuntimeError(
+                            "Cached media artifact feature hash changed for "
+                            f"identical identity {claim.miss.key}"
+                        )
+                    self.validate_artifact(cv, entry)
+                    if self._shares_larger_storage(cv.feature):
+                        owned = _with_feature(cv, cv.feature.clone())
+                        artifact = owned if cv is artifact else artifact
+                        cv = owned
+                self.mm_preprocess_cache.complete_miss(
+                    claim.miss, artifact, cache_value=cv, retain=cv is not None
+                )
+                resolved_by_key[claim.miss.key] = artifact
+        except BaseException as error:
+            for claim in claimed:
+                if not claim.miss.future.done():
+                    if claim.miss.key == failing_key or not isinstance(
+                        error, Exception
+                    ):
+                        self.mm_preprocess_cache.fail_miss(claim.miss, error)
+                    else:
+                        self.mm_preprocess_cache.abandon_miss(claim.miss)
+            raise
 
     async def _compute_cache_misses(
         self,
