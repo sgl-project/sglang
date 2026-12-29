@@ -38,6 +38,7 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLAMultiStepDraftBackend,
 )
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
+from sglang.srt.layers.rotary_embedding.mrope import is_mrope_rotary_emb
 from sglang.srt.mem_cache.layout.paged_view import paged_row_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.runtime_context import get_parallel
@@ -406,14 +407,27 @@ class CuteDslMLAPrefillBackend(TRTLLMMLABackend):
         q_nope = q[..., : layer.qk_nope_head_dim]
 
         rotary_emb = layer.rotary_emb
+        if rotary_emb is None:
+            cos_sin_cache = None
+            is_neox = True
+        elif positions.ndim > 1 or is_mrope_rotary_emb(rotary_emb):
+            # mla_rope_quantize_fp8 only accepts 1-D linear pos_ids; rotate
+            # M-RoPE eagerly and keep the packed FP8 quantize path.
+            if q_pe.shape[0] > 0:
+                q_pe, k_pe = rotary_emb(positions, q_pe, k_pe)
+            cos_sin_cache = None
+            is_neox = True
+        else:
+            cos_sin_cache = rotary_emb.cos_sin_cache
+            is_neox = rotary_emb.is_neox_style
         q_fp8, k_fp8 = self._fused_rope_fp8_quantize(
             q_nope=q_nope,
             q_pe=q_pe,
             k_nope=k_nope,
             k_pe=k_pe,
-            cos_sin_cache=None if rotary_emb is None else rotary_emb.cos_sin_cache,
+            cos_sin_cache=cos_sin_cache,
             positions=positions,
-            is_neox=True if rotary_emb is None else rotary_emb.is_neox_style,
+            is_neox=is_neox,
             qk_nope_head_dim=layer.qk_nope_head_dim,
             qk_rope_head_dim=layer.qk_rope_head_dim,
         )

@@ -8,7 +8,12 @@ from typing import TYPE_CHECKING, Callable, Dict, Iterable, Optional, Sequence, 
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.managers.scheduler_components.pool_stats_observer import (
+    kv_private_window_tokens,
+)
 from sglang.srt.mem_cache.allocation import ensure_mamba_capacity
+from sglang.srt.mem_cache.allocation_sizing import get_spec_decode_headroom
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
 from sglang.srt.mem_cache.capacity import (
@@ -24,6 +29,9 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
     KVDemand,
     StateSlots,
+    decode_window_cap,
+    decode_window_peak_tokens,
+    window_retirement,
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -54,6 +62,23 @@ def binds_window_tails(pool, allocator) -> bool:
         pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None
         or isinstance(pool, DeepSeekV4TokenToKVPool)
     ) and supports_paged_window_tail(allocator)
+
+
+_DEFAULT_CLIP_MAX_NEW_TOKEN = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+
+
+class _WindowDecodeBounds(msgspec.Struct, frozen=True):
+    """Pool-wide window retirement terms shared across a decode admission pass."""
+
+    retained: Dict[str, int]
+    page_size: int
+    eviction_interval: int
+    checkpoint_interval: int
+    decode_retire_lag: int
+    headroom: int
+    shares_prefixes: bool
+    reprefill_tail_tokens: int
+    retire_by_forward: bool
 
 
 class _SeparatePoolPreallocBudget(msgspec.Struct, frozen=True):
@@ -171,6 +196,140 @@ class DecodePreallocator:
         )
         return {name: tails.get(name, max(seq_len, 0)) for name in names}
 
+    def _keep_insert_boundary(self) -> bool:
+        return bool(get_disagg().disaggregation_decode_enable_radix_cache)
+
+    def _window_reprefill_tail_tokens(self, req: Optional[Req] = None) -> int:
+        if not hasattr(self.tree_cache, "window_reprefill_tail_tokens"):
+            return 0
+        raw = self.tree_cache.window_reprefill_tail_tokens(req)
+        return max(0, raw) if isinstance(raw, int) and not isinstance(raw, bool) else 0
+
+    def _window_decode_bounds(self) -> _WindowDecodeBounds:
+        page_size = self.allocator.page_size
+        shares_prefixes = self._keep_insert_boundary()
+        retirement = window_retirement(shares_prefixes=shares_prefixes)
+        raw_checkpoint = (
+            self.tree_cache.window_checkpoint_interval()
+            if hasattr(self.tree_cache, "window_checkpoint_interval")
+            else 0
+        )
+        checkpoint_interval = (
+            raw_checkpoint
+            if isinstance(raw_checkpoint, int) and not isinstance(raw_checkpoint, bool)
+            else 0
+        )
+        return _WindowDecodeBounds(
+            retained=self.storage().retained_window_lengths(),
+            page_size=page_size,
+            eviction_interval=retirement.eviction_interval,
+            checkpoint_interval=checkpoint_interval,
+            decode_retire_lag=retirement.decode_retire_lag,
+            headroom=get_spec_decode_headroom(page_size),
+            shares_prefixes=shares_prefixes,
+            reprefill_tail_tokens=self._window_reprefill_tail_tokens(None),
+            retire_by_forward=retirement.retire_by_forward,
+        )
+
+    def _window_per_req_peak_tokens(
+        self, name: str, *, bounds: _WindowDecodeBounds
+    ) -> int:
+        allocator = self.allocator
+        if is_swa_req_ring(allocator):
+            return allocator._swa_ring_cost
+        window = bounds.retained.get(name)
+        if window is None or window <= 0:
+            return 0
+        return decode_window_cap(
+            window,
+            bounds.page_size,
+            eviction_interval=bounds.eviction_interval,
+            checkpoint_interval=bounds.checkpoint_interval,
+            decode_retire_lag=bounds.decode_retire_lag,
+            headroom=bounds.headroom,
+            shares_prefixes=bounds.shares_prefixes,
+            reprefill_tail_tokens=bounds.reprefill_tail_tokens,
+            retire_by_forward=bounds.retire_by_forward,
+        )
+
+    def _window_decode_peak_tokens(
+        self,
+        name: str,
+        tail: int,
+        remaining_new_tokens: int,
+        *,
+        bounds: _WindowDecodeBounds,
+        reprefill_tail_tokens: Optional[int] = None,
+        clip: int = _DEFAULT_CLIP_MAX_NEW_TOKEN,
+    ) -> int:
+        allocator = self.allocator
+        if is_swa_req_ring(allocator):
+            return allocator._swa_ring_cost
+        window = bounds.retained.get(name)
+        # Finite sliding windows are already bounded by `decode_window_cap`; do
+        # not truncate remaining decode tokens to the full-KV clip heuristic,
+        # which can underprice windows near or above that clip.
+        max_new_tokens = (
+            max(0, remaining_new_tokens)
+            if window is not None and window > 0
+            else min(max(0, remaining_new_tokens), clip)
+        )
+        return decode_window_peak_tokens(
+            tail,
+            max_new_tokens,
+            window=window,
+            page_size=bounds.page_size,
+            eviction_interval=bounds.eviction_interval,
+            checkpoint_interval=bounds.checkpoint_interval,
+            decode_retire_lag=bounds.decode_retire_lag,
+            headroom=bounds.headroom,
+            shares_prefixes=bounds.shares_prefixes,
+            reprefill_tail_tokens=(
+                bounds.reprefill_tail_tokens
+                if reprefill_tail_tokens is None
+                else reprefill_tail_tokens
+            ),
+            retire_by_forward=bounds.retire_by_forward,
+        )
+
+    def _window_admission_tokens(
+        self,
+        req: Req,
+        retractable_window_tokens: Optional[Dict[str, int]],
+        *,
+        clip: int = _DEFAULT_CLIP_MAX_NEW_TOKEN,
+    ) -> Dict[str, int]:
+        """Per-window admission demand for ``req``: bounded decode peak over
+        each finite sliding window, independent of the full-KV decode
+        reservation heuristic."""
+        _, window_required = self.required(req)
+        window_lens = self.window_tails(pre_alloc_fill_len(req))
+        remaining_new_tokens = max(
+            0, req.sampling_params.max_new_tokens - len(req.output_ids)
+        )
+        bounds = self._window_decode_bounds()
+        req_reprefill = self._window_reprefill_tail_tokens(req)
+        retractable = retractable_window_tokens or {}
+        is_ring = is_swa_req_ring(self.allocator)
+        admission = {}
+        for name, required in window_required.items():
+            tail = window_lens.get(name, required)
+            peak = self._window_decode_peak_tokens(
+                name,
+                tail,
+                remaining_new_tokens,
+                bounds=bounds,
+                reprefill_tail_tokens=req_reprefill,
+                clip=clip,
+            )
+            window = bounds.retained.get(name)
+            if is_ring or (window is not None and window > 0):
+                floor = peak
+            else:
+                floor = required
+            admission[name] = max(floor, peak - retractable.get(name, 0))
+        return admission
+
     def demand(
         self,
         req: Req,
@@ -223,11 +382,14 @@ class DecodePreallocator:
 
     def ceiling_error(self, req: Req, *, capacity: int) -> Optional[str]:
         full, windows = self.required(req)
+        if self.bind_window_tails:
+            windows = self._window_admission_tokens(req, None)
         demand = self.demand(
             req,
             full,
             reserved=True,
             state_slots=self._state_slots(req, DemandPurpose.CEILING),
+            window_tokens=windows if self.bind_window_tails else None,
         )
         fits = self.allocator.prealloc_ceiling_fits(demand)
         if fits is False:
@@ -256,7 +418,11 @@ class DecodePreallocator:
 
     @property
     def prices_windows(self) -> bool:
-        return self.bind_window_tails or windows_share_owner_memory(self.allocator)
+        return (
+            self.bind_window_tails
+            or bool(self.allocator.window_pool_names())
+            or windows_share_owner_memory(self.allocator)
+        )
 
     @property
     def price_after_lock(self) -> bool:
@@ -321,32 +487,65 @@ class DecodePreallocator:
 
     def _window_decode_reservations(
         self,
-        window_size: int,
+        per_req_peak: int,
         used: int,
         n_active: int,
         reserved_tokens: int,
         prebuilt_n: int,
     ) -> Tuple[int, int]:
-        # A request stops growing its window once it reaches the retained length.
-        reserved = min(reserved_tokens, max(0, n_active * window_size - used))
-        prebuilt_reserved = min(
-            self.reserve * prebuilt_n,
-            max(0, prebuilt_n * window_size - used),
+        # A request stops growing its window once it reaches its
+        # retirement-bounded decode peak (`decode_window_cap`). A finite window
+        # reserves that growth outright, independently of the full-KV
+        # `self.reserve` heuristic, so `reserved_tokens=0` still protects
+        # admitted transfers, waiting and prebuilt requests.
+        growth = max(0, n_active * per_req_peak - used)
+        reserved = growth if per_req_peak > 0 else min(reserved_tokens, growth)
+        if not prebuilt_n:
+            return reserved, 0
+        total_growth = max(0, (n_active + prebuilt_n) * per_req_peak - used)
+        prebuilt_growth = max(0, total_growth - growth)
+        prebuilt_reserved = (
+            prebuilt_growth
+            if per_req_peak > 0
+            else min(self.reserve * prebuilt_n, prebuilt_growth)
         )
         return reserved, prebuilt_reserved
 
-    def _window_retractable_lens(self, req: Req) -> Dict[str, int]:
+    def _window_retractable_lens(
+        self, req: Req, *, bounds: Optional[_WindowDecodeBounds] = None
+    ) -> Dict[str, int]:
         """What retracting ``req`` frees in each window sub-pool, by name."""
+        allocator = self.allocator
+        names = allocator.window_pool_names()
+        if is_swa_req_ring(allocator):
+            return dict.fromkeys(names, allocator._swa_ring_cost)
+        page_size = allocator.page_size
+        if req.kv.kv_allocated_len > 0:
+            # Count only live, request-owned window rows; rows already retired
+            # by sliding-window eviction or owned by the prefix tree are not
+            # freed again if `req` is retracted.
+            return {
+                name: max(0, kv_private_window_tokens(req.kv, page_size, name))
+                for name in names
+            }
         if not self.bind_window_tails:
             held = len(req.origin_input_ids) + len(req.output_ids)
-            return dict.fromkeys(self.allocator.window_pool_names(), held)
+            return dict.fromkeys(names, held)
+        decode_bounds = bounds if bounds is not None else self._window_decode_bounds()
+        req_reprefill = self._window_reprefill_tail_tokens(req)
         return {
-            name: tail + len(req.output_ids)
+            name: self._window_decode_peak_tokens(
+                name,
+                tail,
+                len(req.output_ids),
+                bounds=decode_bounds,
+                reprefill_tail_tokens=req_reprefill,
+            )
             for name, tail in self.window_tails(len(req.origin_input_ids)).items()
         }
 
     def _retracted_token_counts(
-        self, retracted: Iterable[Req]
+        self, retracted: Iterable[Req], *, clip: int = _DEFAULT_CLIP_MAX_NEW_TOKEN
     ) -> Tuple[int, Dict[str, int]]:
         """What the retracted requests' preallocations need: the owner's
         tokens, and each window sub-pool's by name."""
@@ -355,6 +554,8 @@ class DecodePreallocator:
         for req in retracted:
             full_required, window_required = self.required(req)
             full_tokens += full_required
+            if self.bind_window_tails:
+                window_required = self._window_admission_tokens(req, None, clip=clip)
             for name, tokens in window_required.items():
                 window_tokens[name] = window_tokens.get(name, 0) + tokens
         return full_tokens, window_tokens
@@ -364,8 +565,18 @@ class DecodePreallocator:
         windows = None
         if self.prices_windows:
             windows = dict.fromkeys(self.allocator.window_pool_names(), 0)
+            bounds: Optional[_WindowDecodeBounds] = None
             for req in running:
-                for name, tokens in self._window_retractable_lens(req).items():
+                if (
+                    req.kv.kv_allocated_len <= 0
+                    and self.bind_window_tails
+                    and not is_swa_req_ring(self.allocator)
+                    and bounds is None
+                ):
+                    bounds = self._window_decode_bounds()
+                for name, tokens in self._window_retractable_lens(
+                    req, bounds=bounds
+                ).items():
                     windows[name] += tokens
         return RunningCredit(full, windows)
 
@@ -381,14 +592,30 @@ class DecodePreallocator:
         )
 
     def _single_windows(self, load: DecodeLoad, clip: int) -> Dict[str, int]:
-        names = self.allocator.window_pool_names()
+        allocator = self.allocator
+        names = allocator.window_pool_names()
         if load.credit is None or load.credit.windows is None or not load.running:
             return dict.fromkeys(names, load.single)
+        bounds = self._window_decode_bounds()
         largest = {}
         for r in load.running:
-            growth = min(r.sampling_params.max_new_tokens, clip)
-            for name, tail in self.window_tails(len(r.origin_input_ids)).items():
-                largest[name] = max(largest.get(name, tail + growth), tail + growth)
+            remaining_new = max(0, r.sampling_params.max_new_tokens - len(r.output_ids))
+            req_reprefill = self._window_reprefill_tail_tokens(r)
+            live_lens = (
+                self._window_retractable_lens(r, bounds=bounds)
+                if r.kv.kv_allocated_len > 0 or is_swa_req_ring(allocator)
+                else self.window_tails(len(r.origin_input_ids))
+            )
+            for name, live in live_lens.items():
+                peak = self._window_decode_peak_tokens(
+                    name,
+                    live,
+                    remaining_new,
+                    bounds=bounds,
+                    reprefill_tail_tokens=req_reprefill,
+                    clip=clip,
+                )
+                largest[name] = max(largest.get(name, peak), peak)
         return {name: largest[name] - load.credit.windows[name] for name in names}
 
     def _pending_reservations(
@@ -402,7 +629,7 @@ class DecodePreallocator:
         if load.single is None:
             load.single = self._single(load, clip)
         if load.backlog is None:
-            load.backlog = self._retracted_token_counts(load.retracted)
+            load.backlog = self._retracted_token_counts(load.retracted, clip=clip)
         retracted, retracted_windows = load.backlog
         # Transfers cannot retract. Leave room for one running request to finish.
         pending = (
@@ -415,10 +642,14 @@ class DecodePreallocator:
         if used_windows:
             if load.single_windows is None:
                 load.single_windows = self._single_windows(load, clip)
-            retained = self.storage().retained_window_lengths()
+            bounds = self._window_decode_bounds()
             for name, used in used_windows.items():
                 reserved, prebuilt = self._window_decode_reservations(
-                    retained.get(name) or 0, used, n_active, active, prebuilt_n
+                    self._window_per_req_peak_tokens(name, bounds=bounds),
+                    used,
+                    n_active,
+                    active,
+                    prebuilt_n,
                 )
                 pending_windows[name] = (
                     max(reserved, load.single_windows[name])
@@ -532,17 +763,11 @@ class DecodePreallocator:
         clip: int,
     ) -> ReceiveStatus | ReclaimShortfall:
         full = self._admission_tokens(req, allocated, resident, credit.full, clip)
-        windows = None
-        if self.bind_window_tails:
-            _, required = self.required(req)
-            tails = self.window_tails(pre_alloc_fill_len(req))
-            growth = min(req.sampling_params.max_new_tokens, clip)
-            windows = {
-                name: max(
-                    tokens, tails[name] + growth - (credit.windows or {}).get(name, 0)
-                )
-                for name, tokens in required.items()
-            }
+        windows = (
+            self._window_admission_tokens(req, credit.windows, clip=clip)
+            if self.bind_window_tails
+            else None
+        )
         slots = self.pending_state_slots(req)
         admission = self.demand(
             req, full, reserved=True, state_slots=slots, window_tokens=windows
@@ -564,21 +789,50 @@ class DecodePreallocator:
                 return ReclaimShortfall(error)
         return ReceiveStatus.READY
 
-    def admit_resume(self, req: Req, budget: PreallocBudget) -> bool:
+    def admit_resume(
+        self,
+        req: Req,
+        budget: PreallocBudget,
+        *,
+        clip: int = _DEFAULT_CLIP_MAX_NEW_TOKEN,
+    ) -> bool:
         if not self.prepare_state(req):
             return False
         full, _ = self.required(req)
-        return self._admit_restore(req, full, budget)
+        windows = (
+            self._window_admission_tokens(req, None, clip=clip)
+            if self.prices_windows and self.bind_window_tails
+            else None
+        )
+        return self._admit_restore(req, full, budget, window_tokens=windows)
 
     def admit_host_restore(self, req: Req, load: DecodeLoad, *, clip: int) -> bool:
         allocated = self.alloc_tokens(fill_len=len(req.origin_input_ids), prefix_len=0)
         full = self._admission_tokens(req, allocated, 0, load.credit.full, clip)
-        return self._admit_restore(req, full, self.budget(load, clip=clip))
+        windows = (
+            self._window_admission_tokens(req, load.credit.windows, clip=clip)
+            if self.bind_window_tails
+            else None
+        )
+        return self._admit_restore(
+            req, full, self.budget(load, clip=clip), window_tokens=windows
+        )
 
     @capacity_decision
-    def _admit_restore(self, req: Req, full: int, budget: PreallocBudget) -> bool:
+    def _admit_restore(
+        self,
+        req: Req,
+        full: int,
+        budget: PreallocBudget,
+        *,
+        window_tokens: Optional[Dict[str, int]] = None,
+    ) -> bool:
         slots = self.pending_state_slots(req)
-        if not budget.admits(self.demand(req, full, reserved=True, state_slots=slots)):
+        if not budget.admits(
+            self.demand(
+                req, full, reserved=True, state_slots=slots, window_tokens=window_tokens
+            )
+        ):
             return False
         # State and request rows are acquired before the token pages.
         take = self.demand(
