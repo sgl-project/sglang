@@ -690,7 +690,7 @@ void marlin_mm(
     }
 
     int blocks = sms * exec_cfg.blocks_per_sm;
-#if SGL_CUDA_ARCH == 860
+#if SGL_CUDA_ARCH == 800 || SGL_CUDA_ARCH == 860 || SGL_CUDA_ARCH == 890
     if constexpr (std::is_same<scalar_t, nv_bfloat16>::value) {
       const bool splitk_nvfp4 = q_type == host::kFE2M1f && group_size == 16 && prob_k >= 2048 && prob_k % 128 == 0 &&
                                 use_fp32_reduce && !use_atomic_add && !has_act_order && !has_zp;
@@ -701,10 +701,11 @@ void marlin_mm(
         thread_tfg = thread_config_t{128, 64, 128};
         blocks = min(blocks, 16);
       } else if (
-          splitk_nvfp4 && prob_m <= 8 && thread_tfg.thread_n == 128 && prob_n / 128 < blocks &&
+          SGL_CUDA_ARCH == 860 && splitk_nvfp4 && prob_m <= 8 && thread_tfg.thread_n == 128 && prob_n / 128 < blocks &&
           prob_n / 128 * 4 >= blocks * 3) {
         // The output tiles nearly fill the GPU. One block per tile needs no
-        // split-K reduction, which costs more here than the idle SMs.
+        // split-K reduction, which costs more here than the idle SMs. The
+        // limits were timed on SM86 only.
         blocks = prob_n / 128;
       }
     }
