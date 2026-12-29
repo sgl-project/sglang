@@ -10,9 +10,8 @@ One rank's ``out[token] = sum over its top-k experts of weight * W2[e] @ swiglu(
 Coverage. gfx942 only; one shape, the one it was measured on: up to 128 experts,
 hidden 6144, 768 intermediate columns a rank (MiniMax-M3.1 at TP4, Mistral-Large-4 at
 TP8), top-4, clamped SwiGLU-OAI or plain SwiGLU, an expert's gate rows before its up
-rows in ``w13``. ``prepare`` returns
-None for anything else and the caller keeps the triton_kernels path, which also
-serves every batch of more than ``MAX_ROWS`` rows.
+rows in ``w13``. ``prepare`` returns None for anything else and the caller keeps the
+triton_kernels path, which also serves every batch of more than ``MAX_ROWS`` rows.
 
 Numerics against the triton_kernels path. The two matrix products add the same exact
 products in another order, so they differ by f32 reassociation only: an output is the
@@ -64,7 +63,7 @@ class W4a16Experts(msgspec.Struct, frozen=True):
     w2: int
     s2: int
     # The f32 table gate_up reads: _sigmoid_table or _silu_table.
-    table: torch.Tensor
+    act_table: torch.Tensor
     kernels: _Kernels
     # The tensors that own the bytes behind the addresses.
     owners: tuple
@@ -86,18 +85,21 @@ def _sigmoid_table(device) -> torch.Tensor:
     return _sigmoid[device]
 
 
-# silu_and_mul's SiLU of every BF16 bit pattern: that kernel fills it (with up = 1),
-# so it is the BF16-rounded SiLU the triton_kernels path multiplies by the up half.
+# BF16-rounded SiLU of every BF16 bit pattern, as f32. The silu_and_mul that the
+# triton_kernels path calls fills it (with up = 1), so the two paths share its bits.
 def _silu_table(device) -> torch.Tensor:
     if device not in _silu:
-        from sglang.kernels.ops.activation import silu_and_mul
+        from sgl_kernel import silu_and_mul
 
         bits = torch.arange(1 << 16, dtype=torch.int32, device=device)
         gates = bits.to(torch.int16).view(torch.bfloat16)
         gate_up = torch.cat([gates, torch.ones_like(gates)]).view(1, -1)
         out = torch.empty_like(gates).view(1, -1)
         silu_and_mul(gate_up, out)
-        _silu[device] = out.view(-1).float().contiguous()
+        table = out.view(-1).float().contiguous()
+        # Kernels on other streams read the table without waiting for this one.
+        torch.cuda.current_stream(device).synchronize()
+        _silu[device] = table
     return _silu[device]
 
 
@@ -232,8 +234,8 @@ def prepare(
     triton_kernels weights and scales (``.storage.data``): ``[E, K / 2, N]`` and
     ``[E, K / 32, N]`` views of row-major memory. ``w13_rows`` names the order of an
     expert's rows in ``w13``; only ``GATE_ROWS_FIRST`` is covered. ``alpha`` and ``limit``
-    are SwiGLU-OAI's; both None is plain SwiGLU. Returns None, and
-    logs why, when the layer is not covered or the kernels cannot be built here."""
+    are SwiGLU-OAI's; both None is plain SwiGLU. Returns None, and logs why, when the
+    layer is not covered or the kernels cannot be built here."""
     reason = _rejection(
         w13=w13,
         s13=s13,
@@ -263,7 +265,7 @@ def prepare(
         s13=s13.untyped_storage().data_ptr(),
         w2=w2.untyped_storage().data_ptr(),
         s2=s2.untyped_storage().data_ptr(),
-        table=(_silu_table if limit is None else _sigmoid_table)(w13.device),
+        act_table=(_silu_table if limit is None else _sigmoid_table)(w13.device),
         kernels=kernels,
         owners=owners,
     )
@@ -309,7 +311,7 @@ def w4a16_experts_gfx942(
     )  # fmt: skip
     k.gate_up(
         layer.w13, layer.s13, xp.data_ptr(), tab.data_ptr(),
-        layer.table.data_ptr(), act.data_ptr(), stream,
+        layer.act_table.data_ptr(), act.data_ptr(), stream,
     )  # fmt: skip
     k.down(
         layer.w2, layer.s2, act.data_ptr(), tab.data_ptr(), ids.data_ptr(),

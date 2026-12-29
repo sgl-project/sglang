@@ -181,7 +181,8 @@ def _clamped_swiglu_oai(gate_up: torch.Tensor) -> torch.Tensor:
 def _plain_swiglu(gate_up: torch.Tensor) -> torch.Tensor:
     from sgl_kernel import silu_and_mul
 
-    out = torch.empty((len(gate_up), INTER), dtype=torch.bfloat16, device="cuda")
+    shape = len(gate_up), gate_up.shape[1] // 2
+    out = torch.empty(shape, dtype=torch.bfloat16, device="cuda")
     silu_and_mul(gate_up.contiguous(), out)
     return out
 
@@ -207,7 +208,7 @@ def _gate_up(*, layer, x, ids, weights) -> torch.Tensor:
         rows, stream,
     )  # fmt: skip
     k.gate_up(
-        layer.w13, layer.s13, xp.data_ptr(), tab.data_ptr(), layer.table.data_ptr(),
+        layer.w13, layer.s13, xp.data_ptr(), tab.data_ptr(), layer.act_table.data_ptr(),
         act.data_ptr(), stream,
     )  # fmt: skip
     torch.cuda.synchronize()
@@ -373,7 +374,7 @@ def _block_over_nan_buffers(*, layer, x, ids, weights) -> torch.Tensor:
         rows, stream,
     )  # fmt: skip
     k.gate_up(
-        layer.w13, layer.s13, xp.data_ptr(), tab.data_ptr(), layer.table.data_ptr(),
+        layer.w13, layer.s13, xp.data_ptr(), tab.data_ptr(), layer.act_table.data_ptr(),
         act.data_ptr(), stream,
     )  # fmt: skip
     k.down(
@@ -473,6 +474,7 @@ def test_cuda_graph_replays_are_bit_identical_to_eager(experts, rows):
         assert torch.equal(out.view(torch.int16), eager.view(torch.int16)), step
 
 
+@pytest.mark.parametrize("swiglu", ["oai"], indirect=True)  # prepares its own
 @pytest.mark.parametrize(
     "change",
     [
@@ -491,6 +493,7 @@ def test_cuda_graph_replays_are_bit_identical_to_eager(experts, rows):
         "s2 scale 255",
         "limit",
         "limit without alpha",
+        "alpha without limit",
     ],
 )
 def test_prepare_rejects_what_the_kernel_does_not_cover(experts, change):
@@ -520,11 +523,14 @@ def test_prepare_rejects_what_the_kernel_does_not_cover(experts, change):
         changes[which] = scales.transpose(1, 2)
     elif change == "limit":  # torch would clamp at the BF16 of 7.3, the kernel at 7.3
         changes["limit"] = 7.3
-    elif change == "limit without alpha":  # GLM-5.3-Flash's clamped SiLU
+    elif change == "limit without alpha":  # a clamped SiLU, not SwiGLU-OAI
         changes["alpha"] = None
+    elif change == "alpha without limit":
+        changes["limit"] = None
     assert _prepare(packed, **changes) is None
 
 
+@pytest.mark.parametrize("swiglu", ["oai"], indirect=True)  # prepares its own
 def test_a_build_that_fails_is_warned_about_once_and_not_retried(
     experts, monkeypatch, caplog
 ):
@@ -548,6 +554,7 @@ def test_a_build_that_fails_is_warned_about_once_and_not_retried(
     assert caplog.records[0].exc_info is not None
 
 
+@pytest.mark.parametrize("swiglu", ["oai"], indirect=True)  # prepares its own
 def test_a_missing_flydsl_or_aiter_is_a_reason_not_a_failure(
     experts, monkeypatch, caplog
 ):
@@ -564,6 +571,7 @@ def test_a_missing_flydsl_or_aiter_is_a_reason_not_a_failure(
     assert "missing or too old" in caplog.records[0].getMessage()
 
 
+@pytest.mark.parametrize("swiglu", ["oai"], indirect=True)  # prepares its own
 def test_an_error_in_the_coverage_checks_is_not_swallowed(experts, monkeypatch):
     # A bug in the checks must fail the load, not turn into a quiet fallback.
     import sglang.kernels.ops.moe.w4a16_experts_gfx942 as package

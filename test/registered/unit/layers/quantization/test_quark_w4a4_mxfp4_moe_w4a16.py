@@ -239,7 +239,8 @@ class TestQuarkMxfp4MoeW4A16ExpertParallel(unittest.TestCase):
 
 
 class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
-    # The one shape moe.w4a16_experts_gfx942 covers: MiniMax-M3.1 at TP4.
+    # The one shape moe.w4a16_experts_gfx942 covers: MiniMax-M3.1 at TP4,
+    # Mistral-Large-4 at TP8.
     COVERED_HIDDEN, COVERED_INTERMEDIATE, COVERED_TOP_K = 6144, 768, 4
 
     @classmethod
@@ -337,8 +338,9 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
         # The kernel reads w13 in place, as the loader leaves it: gate rows first;
         # a loader that reorders the rows must fail here, in both forms of gate/up.
         plain = dict(gemm1_alpha=None, gemm1_clamp_limit=None)  # Mistral-Large-4
+        alpha_only = dict(gemm1_clamp_limit=None)  # plain too: alpha alone is ignored
         # num_tokens: every slot one pair; slots of up to 16 pairs
-        for config, num_tokens in itertools.product(({}, plain), (1, 33)):
+        for config, num_tokens in itertools.product(({}, plain, alpha_only), (1, 33)):
             scheme, layer = self._covered(**config)
             batch = self._batch(num_tokens)
             with self.subTest(config=config, num_tokens=num_tokens):

@@ -1532,8 +1532,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
     def _prepare_w4a16_experts_gfx942(self, layer: torch.nn.Module, *, w13_rows: str):
         cfg = self.moe_runner_config
-        # The kernel takes top_k routed columns alone;
-        # its sums follow the batch's routing, so deterministic inference skips it.
+        # The kernel takes top_k routed columns alone, and its sums follow the batch's
+        # routing, so deterministic inference skips it.
         if (
             _arch != "gfx942"
             or cfg.num_fused_shared_experts

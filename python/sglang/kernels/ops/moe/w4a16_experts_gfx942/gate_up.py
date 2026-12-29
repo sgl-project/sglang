@@ -146,7 +146,7 @@ def _diagonal_sum(acc, lane):
 # The f32 table entry of a gate that holds a BF16 value.
 def _lookup(a, g):
     word = (g.bitcast(fx.Int32) >> 16) & (TABLE_ENTRIES - 1)
-    return ld_i32(a["table"], word).bitcast(fx.Float32)
+    return ld_i32(a["act_table"], word).bitcast(fx.Float32)
 
 
 # _clamped_swiglu_oai, or without a limit silu_and_mul, on a (gate, up) pair of f32
@@ -281,12 +281,22 @@ def _run(a, bid, tid):
             _row_task(a, slot, j, lane)
 
 
-# launch(w13, s13, xp, tab, table, out, stream) takes addresses; table is f32, indexed
-# by BF16 bits: the sigmoid, or SiLU when alpha and limit are None. out: BF16 [4 S, 768].
+# launch(w13, s13, xp, tab, act_table, out, stream) takes addresses. act_table is f32,
+# indexed by BF16 bits: the sigmoid, or SiLU when alpha and limit are None.
+# out: BF16 [4 S, 768].
 def build_gate_up(alpha: Optional[float], limit: Optional[float]):
     @flyc.kernel(name="w4a16_experts_gfx942_gate_up", known_block_size=[THREADS, 1, 1])
-    def kernel(w13: Int64, s13: Int64, xp: Int64, tab: Int64, table: Int64, out: Int64):
-        a = {"w13": w13, "s13": s13, "xp": xp, "tab": tab, "table": table, "out": out}
+    def kernel(
+        w13: Int64, s13: Int64, xp: Int64, tab: Int64, act_table: Int64, out: Int64
+    ):
+        a = {
+            "w13": w13,
+            "s13": s13,
+            "xp": xp,
+            "tab": tab,
+            "act_table": act_table,
+            "out": out,
+        }
         a["alpha"], a["limit"] = alpha, limit
         a["slds"] = _scale_lds()
         a["wave"] = uniform(fx.thread_idx.x // 64)
@@ -298,11 +308,11 @@ def build_gate_up(alpha: Optional[float], limit: Optional[float]):
         s13: Int64,
         xp: Int64,
         tab: Int64,
-        table: Int64,
+        act_table: Int64,
         out: Int64,
         stream: fx.Stream = _STREAM,
     ):
-        kernel(w13, s13, xp, tab, table, out).launch(
+        kernel(w13, s13, xp, tab, act_table, out).launch(
             grid=(BLOCKS,), block=(THREADS,), stream=stream
         )
 
