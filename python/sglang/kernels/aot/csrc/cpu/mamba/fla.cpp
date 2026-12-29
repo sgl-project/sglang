@@ -9,11 +9,13 @@
 // [NOTE] GDN / KDA Prefill & Decode Optimizations on AMX CPU
 //   * Wave-tiling & fusion (GDN & KDA prefill):
 //     - Fully fused intra+inter in per-thread L1d/L2 stack buffers (0 MB global temp) when [num_seqs * Hv]
-//       achieves high thread utilization; otherwise wave-tiled via cpu::Workspace (2 MB hugepages, L3-resident)
-//       with Dv-split inter when num_seqs * Hv < num_threads.
+//       achieves high thread utilization (GDN uses adaptive CHUNK_SIZE=32 for Dv-split NV=2/4 to fit state+intra
+//       in L1d and halve duplicated intra work, CHUNK_SIZE=64 for NV=1); otherwise wave-tiled via cpu::Workspace
+//       (2 MB hugepages, L3-resident) with Dv-split inter when num_seqs * Hv < num_threads.
+//     - Optional in-place `out` reuse on both chunk_gated_delta_rule_cpu and chunk_kda_cpu to avoid cold page faults.
 //   * Intra-chunk:
 //     - GDN: fuse chunk-local cumsum, l2norm(q, k), factored exp(g[i] - g[j]) = exp(g[i] - g_ref) / exp(g[j] - g_ref)
-//       decay+mask (zero d_buf, 4 vector exps vs 136 when span <= 152), solve_tril, and recompute_w_u.
+//       decay+mask (zero d_buf, 4 vector exps vs 136 when span <= 152), solve_tril (C=32/64), and recompute_w_u.
 //     - KDA: midpoint-referenced BC=64 (1 BRGEMM) / BC=32 (2 BRGEMMs) intra-chunk Aqk/Akk when block gate
 //       span <= 152 (BC=16/exact fallback for extreme gates); FP32 forward-substitution solve_tril;
 //       fuse qg/k_beta_g/v_beta directly into VNNI2 layout; reuse d_sub in Step 6 & kg_T.
@@ -23,7 +25,7 @@
 //     - Update FP32 state in-place with AMX BF16 BRGEMM: C(FP32) += A(BF16) * B(BF16).
 //   * Recurrent decode (GDN & KDA):
 //     - Two-pass sequential row-major AVX-512 state update (all BV columns in ZMM registers) eliminating strided
-//       passes, single-pass dpbf16 L2-norm, zero host dtype-cast allocations, and Dv-splitting for small bs * Hv.
+//       passes, single-pass dpbf16 L2-norm, zero host dtype-cast/contiguous copies, and Dv-splitting for small bs * Hv.
 
 #if defined(CPU_CAPABILITY_AVX512)
 
@@ -303,6 +305,42 @@ struct gdn_apply_decay_mask_kernel<at::BFloat16, CHUNK_SIZE> {
 // and writes BF16 A (unit diagonal) to attn2. Shared by GDN and KDA.
 template <typename scalar_t, int CHUNK_SIZE>
 struct solve_tril_fp32_kernel;
+
+template <>
+struct solve_tril_fp32_kernel<at::BFloat16, 32> {
+  static inline void apply(at::BFloat16* __restrict__ attn2, float* __restrict__ L_f32, int size) {
+    constexpr int CHUNK_SIZE = 32;
+    const __m512i vzero = _mm512_setzero_si512();
+    _mm512_storeu_si512(attn2, vzero);
+    attn2[0] = static_cast<at::BFloat16>(1.0f);
+
+    for (int i = 1; i < size; ++i) {
+      float* __restrict__ row_i = L_f32 + i * CHUNK_SIZE;
+      __m512 s0 = _mm512_loadu_ps(row_i + 0);
+      __m512 s1 = _mm512_loadu_ps(row_i + 16);
+
+      const int k1 = std::min(i, 16);
+      for (int k = 1; k < k1; ++k) {
+        const __m512 va = _mm512_set1_ps(row_i[k]);
+        const float* __restrict__ rk = L_f32 + k * CHUNK_SIZE;
+        s0 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 0), s0);
+      }
+      for (int k = 16; k < i; ++k) {
+        const __m512 va = _mm512_set1_ps(row_i[k]);
+        const float* __restrict__ rk = L_f32 + k * CHUNK_SIZE;
+        s0 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 0), s0);
+        s1 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 16), s1);
+      }
+
+      _mm512_storeu_ps(row_i + 0, s0);
+      _mm512_storeu_ps(row_i + 16, s1);
+
+      at::BFloat16* __restrict__ a_dst = attn2 + i * CHUNK_SIZE;
+      _mm512_storeu_si512(a_dst, (__m512i)_mm512_cvtne2ps_pbh(s1, s0));
+      a_dst[i] = static_cast<at::BFloat16>(1.0f);
+    }
+  }
+};
 
 template <>
 struct solve_tril_fp32_kernel<at::BFloat16, 64> {
@@ -604,9 +642,12 @@ struct gdn_intra_buf {
   alignas(64) scalar_t qk_chunk[2 * CHUNK_SIZE * D];
   alignas(64) scalar_t tmp[CHUNK_SIZE * D];
   alignas(64) float attn_qk_kk[2 * CHUNK_SIZE * CHUNK_SIZE];
-  alignas(64) float attn_tril[CHUNK_SIZE * CHUNK_SIZE];
   alignas(64) scalar_t attn2[CHUNK_SIZE * CHUNK_SIZE];
-  alignas(64) float tmp3[CHUNK_SIZE * D];
+  // attn_tril (solve_tril) and tmp3 (w/u BRGEMM) have disjoint lifetimes
+  union {
+    alignas(64) float attn_tril[CHUNK_SIZE * CHUNK_SIZE];
+    alignas(64) float tmp3[CHUNK_SIZE * D];
+  };
   alignas(64) float g_buf[CHUNK_SIZE];
   alignas(64) float exp_g[CHUNK_SIZE];
   alignas(64) float exp_gl[CHUNK_SIZE];
@@ -615,7 +656,6 @@ struct gdn_intra_buf {
     fill_stub<scalar_t, 2 * CHUNK_SIZE * D>(qk_chunk, 0.f);
     fill_stub<scalar_t, CHUNK_SIZE * D>(tmp, 0.f);
     fill_stub<float, 2 * CHUNK_SIZE * CHUNK_SIZE>(attn_qk_kk, 0.f);
-    fill_stub<float, CHUNK_SIZE * CHUNK_SIZE>(attn_tril, 0.f);
     fill_stub<scalar_t, CHUNK_SIZE * CHUNK_SIZE>(attn2, 0.f);
     fill_stub<float, CHUNK_SIZE * D>(tmp3, 0.f);
   }
@@ -1181,7 +1221,7 @@ void chunk_gated_delta_rule_fwd_fused_kernel_impl(
   });
 }
 
-template <typename scalar_t, int D, int CHUNK_SIZE>
+template <typename scalar_t, int D>
 void dispatch_chunk_gated_delta_rule_fwd_fused(
     scalar_t* __restrict__ out,
     float* __restrict__ state,
@@ -1206,41 +1246,44 @@ void dispatch_chunk_gated_delta_rule_fwd_fused(
     int64_t v_strideH,
     int64_t o_strideT,
     int64_t o_strideH) {
-#define LAUNCH_GDN_FUSED_KERNEL(BV)                                          \
-  chunk_gated_delta_rule_fwd_fused_kernel_impl<scalar_t, D, BV, CHUNK_SIZE>( \
-      out,                                                                   \
-      state,                                                                 \
-      state_slot_stride,                                                     \
-      indices,                                                               \
-      q,                                                                     \
-      k,                                                                     \
-      v,                                                                     \
-      g,                                                                     \
-      beta,                                                                  \
-      cu_seqlens,                                                            \
-      use_qk_l2norm,                                                         \
-      eps,                                                                   \
-      H,                                                                     \
-      Hv,                                                                    \
-      num_seqs,                                                              \
-      q_strideT,                                                             \
-      q_strideH,                                                             \
-      k_strideT,                                                             \
-      k_strideH,                                                             \
-      v_strideT,                                                             \
-      v_strideH,                                                             \
-      o_strideT,                                                             \
+#define LAUNCH_GDN_FUSED_KERNEL(BV, CS)                              \
+  chunk_gated_delta_rule_fwd_fused_kernel_impl<scalar_t, D, BV, CS>( \
+      out,                                                           \
+      state,                                                         \
+      state_slot_stride,                                             \
+      indices,                                                       \
+      q,                                                             \
+      k,                                                             \
+      v,                                                             \
+      g,                                                             \
+      beta,                                                          \
+      cu_seqlens,                                                    \
+      use_qk_l2norm,                                                 \
+      eps,                                                           \
+      H,                                                             \
+      Hv,                                                            \
+      num_seqs,                                                      \
+      q_strideT,                                                     \
+      q_strideH,                                                     \
+      k_strideT,                                                     \
+      k_strideH,                                                     \
+      v_strideT,                                                     \
+      v_strideH,                                                     \
+      o_strideT,                                                     \
       o_strideH)
 
   const int64_t num_tasks = num_seqs * Hv;
   const int64_t num_threads = at::get_num_threads();
-  // Split Dv in fused mode only when every thread still gets at most 1 slice (zero wave-imbalance penalty)
+  // Split Dv in fused mode only when every thread still gets at most 1 slice (zero wave-imbalance penalty).
+  // When Dv is split (NV=2/4), state slice S is <= 32 KB (L1d-resident) while intra is duplicated across NV threads,
+  // so CHUNK_SIZE=32 halves duplicated O(C^2) intra work and cuts solve_tril 4x; NV=1 keeps CHUNK_SIZE=64 to
+  // amortize the full 64 KB state pack_vnni2.
   if (num_tasks * 4 <= num_threads) {
-    LAUNCH_GDN_FUSED_KERNEL(D / 4);
+    LAUNCH_GDN_FUSED_KERNEL(D / 4, 32);
   } else if (num_tasks * 2 <= num_threads) {
-    LAUNCH_GDN_FUSED_KERNEL(D / 2);
+    LAUNCH_GDN_FUSED_KERNEL(D / 2, 32);
   } else {
-    LAUNCH_GDN_FUSED_KERNEL(D);
+    LAUNCH_GDN_FUSED_KERNEL(D, 64);
   }
 #undef LAUNCH_GDN_FUSED_KERNEL
 }
@@ -2837,7 +2880,7 @@ at::Tensor chunk_gated_delta_rule_cpu(
   const int64_t fused_tasks = num_tasks * fused_nv;
   const bool use_fused = (fused_tasks * 10 >= fused_max_per_thread * num_threads * 3) || (max_chunks < 4);
   if (use_fused) {
-    dispatch_chunk_gated_delta_rule_fwd_fused<scalar_t, kHeadDim, kChunkSize>(
+    dispatch_chunk_gated_delta_rule_fwd_fused<scalar_t, kHeadDim>(
         o.data_ptr<scalar_t>(),
         initial_state.data_ptr<float>(),
         initial_state.stride(0),
