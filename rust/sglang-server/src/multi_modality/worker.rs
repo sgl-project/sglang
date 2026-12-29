@@ -307,23 +307,18 @@ struct BuiltinMmProcessor {
     pipeline: sglang_processor::MmProcessor,
     audio: Option<AudioInput>,
     /// Encodes the text an expansion inserts, such as a video's timestamps; `None`
-    /// without a tokenizer, as under `skip_tokenizer_init`.
+    /// (no tokenizer, as under `skip_tokenizer_init`) refuses video.
     text: Option<ExpansionText>,
-    /// A video spec and a tokenizer; without both, video is refused.
-    takes_video: bool,
-    /// The family reads a chat video's `preprocess_kwargs` hints.
-    preprocess_hints: bool,
-    /// The family refuses a `/generate` video object.
-    refuses_video_objects: bool,
-    /// The video hints the family takes and ignores.
-    dropped_hints: &'static [&'static str],
 }
 
 impl BuiltinMmProcessor {
-    /// A video's hints as the family reads them; Python's processor ignores a chat
-    /// video's `preprocess_kwargs` unless it is GLM's.
+    fn takes_glm_hints(&self) -> bool {
+        (self.pipeline.video_policy()).is_some_and(sglang_processor::VideoPolicy::takes_glm_hints)
+    }
+
+    /// A video's hints, unless they are a chat video's and the family ignores those.
     fn read_hints<'a>(&self, hints: &'a MediaHints) -> Option<&'a MediaHints> {
-        (!hints.preprocess || self.preprocess_hints).then_some(hints)
+        (!hints.preprocess || self.takes_glm_hints()).then_some(hints)
     }
 }
 
@@ -396,42 +391,38 @@ impl MmProcessor for BuiltinMmProcessor {
         if (mm.audio_data.iter()).any(|item| matches!(item, MmItem::Ref { .. })) {
             return Err("unsupported audio input type: an audio object".into());
         }
+        let video_policy = self.pipeline.video_policy();
         for item in &mm.video_data {
-            let Some(hints) = (match item {
-                MmItem::Ref { hints, .. } => self.read_hints(hints),
-                MmItem::Source(_) => None,
-            }) else {
+            let MmItem::Ref { hints, .. } = item else {
                 continue;
             };
-            if self.refuses_video_objects {
+            let Some(hints) = self.read_hints(hints) else {
+                continue;
+            };
+            if video_policy.is_some_and(sglang_processor::VideoPolicy::refuses_objects) {
                 return Err("unsupported video input type: a video object".into());
             }
-            let budgets = [
+            let refused = |field| Err(format!("video input does not take the `{field}` hint"));
+            if hints.detail.is_some() {
+                return refused("detail");
+            }
+            for (field, budget) in [
                 ("max_tokens_per_frame", hints.max_tokens_per_frame),
                 ("max_image_tokens", hints.max_image_tokens),
-            ];
-            let ignored = (hints.detail.is_some().then_some("detail").into_iter())
-                .chain(
-                    budgets
-                        .iter()
-                        .filter_map(|(field, budget)| budget.map(|_| *field)),
-                )
-                .chain(hints.unread.iter().copied())
-                .find(|hint| !self.dropped_hints.contains(hint));
-            if let Some(field) = ignored {
-                return Err(format!("video input does not take the `{field}` hint"));
+            ] {
+                match budget {
+                    Some(_) if !self.takes_glm_hints() => return refused(field),
+                    Some(budget) if budget < 1 => {
+                        return Err(format!("video {field} must be at least 1"));
+                    }
+                    _ => {}
+                }
             }
-            // `glm4v.py` refuses a budget below 1.
-            if let Some((field, _)) = budgets
-                .iter()
-                .find(|(_, budget)| budget.is_some_and(|b| b < 1))
-            {
-                return Err(format!(
-                    "GLM video {field} must be a positive finite number"
-                ));
+            if let Some(field) = hints.unread.first() {
+                return refused(field);
             }
         }
-        if !mm.video_data.is_empty() && !self.takes_video {
+        if !mm.video_data.is_empty() && (self.text.is_none() || video_policy.is_none()) {
             return Err("unsupported modality: this server takes no video input".into());
         }
         Ok(())
@@ -512,8 +503,8 @@ fn media_error(error: sglang_processor::ProcessorError) -> MediaError {
 
 /// Map the pipeline's output straight onto the common encoded result: each
 /// feature tensor is moved with its own shape and dtype, the per-item span
-/// and hash ride along. A scalar integer kwarg rides in the item's metadata;
-/// every other aux tensor keeps its shape.
+/// and hash ride along. Audio aux tensors keep their shape. The image path
+/// still packs grid metadata in its existing form.
 fn encode_output(output: MmOutput) -> Result<MmProcessOutput, String> {
     let MmOutput {
         input_ids,
@@ -526,16 +517,12 @@ fn encode_output(output: MmOutput) -> Result<MmProcessOutput, String> {
             let mut model_specific_data = BTreeMap::new();
             let mut auxiliary_tensors = BTreeMap::new();
             for (name, aux) in item.aux {
-                match tensor(aux)? {
-                    Tensor {
-                        shape,
-                        data: TensorData::I64(values),
-                    } if shape.is_empty() => {
-                        model_specific_data.insert(name, MmMetaValue::Int(values[0]));
-                    }
-                    aux => {
-                        auxiliary_tensors.insert(name, aux);
-                    }
+                let aux = tensor(aux)?;
+                if item.modality == dynamo::Modality::Audio {
+                    auxiliary_tensors.insert(name, aux);
+                } else {
+                    let meta = aux_meta(&name, aux)?;
+                    model_specific_data.insert(name, meta);
                 }
             }
             Ok(MmEncodedItem {
@@ -584,6 +571,19 @@ fn tensor(tensor: dynamo::Tensor) -> Result<Tensor, String> {
     })
 }
 
+/// An auxiliary tensor as sidecar metadata. Only integer tensors have a
+/// metadata form (a grid, a count); anything else is a processor bug, not
+/// something to approximate.
+fn aux_meta(name: &str, tensor: Tensor) -> Result<MmMetaValue, String> {
+    match tensor.data {
+        TensorData::I64(values) if values.len() == 1 && tensor.shape.is_empty() => {
+            Ok(MmMetaValue::Int(values[0]))
+        }
+        TensorData::I64(values) => Ok(MmMetaValue::Ints(values)),
+        _ => Err(format!("mm: aux tensor {name:?} has no metadata form")),
+    }
+}
+
 /// Shared state of the multimodal path, built once at worker startup.
 pub struct MmContext {
     pub processor: Arc<dyn MmProcessor>,
@@ -619,13 +619,6 @@ impl MmContext {
             }),
             (Some(_), _) => return Err("audio limits require an audio processor".into()),
         };
-        let takes_video = spec.video.is_some() && tokenizer.is_some();
-        let preprocess_hints = (spec.video.as_ref())
-            .is_some_and(sglang_processor::VideoPolicy::reads_preprocess_kwargs);
-        let refuses_video_objects =
-            (spec.video.as_ref()).is_some_and(sglang_processor::VideoPolicy::refuses_video_objects);
-        let dropped_hints =
-            (spec.video.as_ref()).map_or(&[][..], sglang_processor::VideoPolicy::dropped_hints);
         let pipeline = sglang_processor::MmProcessor::from_spec(spec.pipeline, spec.video)
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -633,10 +626,6 @@ impl MmContext {
                 pipeline,
                 audio,
                 text: tokenizer.map(ExpansionText),
-                takes_video,
-                preprocess_hints,
-                refuses_video_objects,
-                dropped_hints,
             }),
             feature_shm: spec.feature_shm,
             limits: None,
@@ -813,12 +802,6 @@ impl Processed {
             .map_err(Error::Internal)?;
         Ok((self.input_ids, buffers))
     }
-
-    fn feature_spans(&self) -> Vec<(u32, u32)> {
-        (self.result.items.iter())
-            .flat_map(|item| item.offsets.iter().copied())
-            .collect()
-    }
 }
 
 /// Run the processor for one request, up to its buffers
@@ -929,9 +912,10 @@ fn complete(
     req: &mut Request,
     processed: Result<Processed, Error>,
 ) {
-    let spans = processed
-        .as_ref()
-        .map_or_else(|_| Vec::new(), Processed::feature_spans);
+    let spans = (processed.iter())
+        .flat_map(|processed| &processed.result.items)
+        .flat_map(|item| item.offsets.iter().copied())
+        .collect();
     let outcome =
         processed.and_then(|processed| guarded(panics, pool, || processed.into_buffers(ctx)));
     let event = match (outcome, req.kind.generate_mut()) {
@@ -1446,8 +1430,8 @@ mod tests {
 
     /// The pipeline's output maps onto the encoded result without any
     /// reconstruction: feature tensors keep their shape and dtype, spans and
-    /// hashes ride per item, scalar integer aux becomes metadata while other aux
-    /// tensors keep their shape, and M-RoPE carries over; 1-D positions leave `mrope` empty.
+    /// hashes ride per item, integer aux tensors become metadata, and M-RoPE
+    /// carries over; 1-D positions leave `mrope` empty.
     #[test]
     fn pipeline_output_maps_directly() {
         let item = |shape: Vec<usize>, hash, offsets| MmOutputItem {
@@ -1456,7 +1440,7 @@ mod tests {
             aux: vec![
                 (
                     "image_grid_thw".into(),
-                    dynamo_tensor(vec![1, 3], dynamo::TensorData::I64(vec![1, 2, 3])),
+                    dynamo_tensor(vec![3], dynamo::TensorData::I64(vec![1, 2, 3])),
                 ),
                 (
                     "clip_index".into(),
@@ -1485,9 +1469,10 @@ mod tests {
         assert_eq!((items[0].hash, items[1].hash), (11, 22));
         assert_eq!(items[0].offsets, [(1, 2)]);
         assert_eq!(items[1].offsets, [(3, 3)]);
-        let grid = &items[0].auxiliary_tensors["image_grid_thw"];
-        assert_eq!(grid.shape, [1, 3]);
-        assert!(matches!(&grid.data, TensorData::I64(v) if v == &[1, 2, 3]));
+        assert_eq!(
+            items[0].model_specific_data["image_grid_thw"],
+            MmMetaValue::Ints(vec![1, 2, 3])
+        );
         assert_eq!(
             items[0].model_specific_data["clip_index"],
             MmMetaValue::Int(7)
@@ -1501,6 +1486,25 @@ mod tests {
             positions: PositionOutput::Rope1D,
         };
         assert!(encode_output(plain).unwrap().result.mrope.is_none());
+
+        let bad = MmOutput {
+            input_ids: vec![1],
+            items: vec![MmOutputItem {
+                modality: dynamo::Modality::Image,
+                feature: dynamo_tensor(vec![1], dynamo::TensorData::F32(vec![1.0])),
+                aux: vec![(
+                    "scale".into(),
+                    dynamo_tensor(vec![1], dynamo::TensorData::F32(vec![1.0])),
+                )],
+                offsets: vec![(0, 0)],
+                hash: 1,
+            }],
+            positions: PositionOutput::Rope1D,
+        };
+        let Err(err) = encode_output(bad) else {
+            panic!("an f32 aux tensor must be rejected");
+        };
+        assert!(err.contains("no metadata form"), "{err}");
     }
 
     /// A video item keeps its modality and one span per temporal patch.
@@ -1693,7 +1697,7 @@ mod tests {
         });
         assert_eq!(
             glm.processor.check_media(&zero_per_frame),
-            Err("GLM video max_tokens_per_frame must be a positive finite number".into())
+            Err("video max_tokens_per_frame must be at least 1".into())
         );
         let zero_total = video(MediaHints {
             max_image_tokens: Some(0),
@@ -1701,7 +1705,7 @@ mod tests {
         });
         assert_eq!(
             glm.processor.check_media(&zero_total),
-            Err("GLM video max_image_tokens must be a positive finite number".into())
+            Err("video max_image_tokens must be at least 1".into())
         );
     }
 
@@ -1846,7 +1850,7 @@ mod tests {
         assert_eq!(item.offsets, [(2, 4)]);
     }
 
-    /// Two Qwen-shaped items with grid tensors, spans and M-RoPE.
+    /// The built-in Qwen shape: two items with grids, spans and M-RoPE.
     fn qwen_entry() -> MmEncodedEntry {
         let item = |rows: usize, feature: Vec<f32>, grid: [i64; 3], hash, span| MmEncodedItem {
             modality: MmModality::Image,
@@ -1858,14 +1862,11 @@ mod tests {
             identity: None,
             descriptor_identity: None,
             offsets: vec![span],
-            model_specific_data: BTreeMap::new(),
-            auxiliary_tensors: BTreeMap::from([(
+            model_specific_data: BTreeMap::from([(
                 "image_grid_thw".to_owned(),
-                Tensor {
-                    shape: vec![1, 3],
-                    data: TensorData::I64(grid.to_vec()),
-                },
+                MmMetaValue::Ints(grid.to_vec()),
             )]),
+            auxiliary_tensors: BTreeMap::new(),
         };
         MmEncodedEntry {
             items: vec![
@@ -1955,14 +1956,7 @@ mod tests {
         let names: Vec<&str> = buffers.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(
             names,
-            [
-                "mm.feature.0",
-                "mm.feature.1",
-                "mm.aux.0.0",
-                "mm.aux.1.0",
-                "mm.mrope",
-                "mm.meta"
-            ]
+            ["mm.feature.0", "mm.feature.1", "mm.mrope", "mm.meta"]
         );
         let shapes: Vec<&[usize]> = buffers[..2].iter().map(|b| b.shape.as_slice()).collect();
         assert_eq!(shapes, [&[2, 2][..], &[1, 2][..]]);
@@ -1992,14 +1986,7 @@ mod tests {
         let names: Vec<&str> = buffers.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(
             names,
-            [
-                "mm.feature.0",
-                "mm.feature.1",
-                "mm.aux.0.0",
-                "mm.aux.1.0",
-                "mm.mrope",
-                "mm.meta"
-            ]
+            ["mm.feature.0", "mm.feature.1", "mm.mrope", "mm.meta"]
         );
         let BufferStore::Shm { segment, .. } = &buffers[0].store else {
             panic!("under feature_shm the unpublished feature parks in shm");
@@ -2048,14 +2035,7 @@ mod tests {
         let names: Vec<&str> = buffers.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(
             names,
-            [
-                "mm.feature.0",
-                "mm.feature.1",
-                "mm.aux.0.0",
-                "mm.aux.1.0",
-                "mm.mrope",
-                "mm.meta"
-            ]
+            ["mm.feature.0", "mm.feature.1", "mm.mrope", "mm.meta"]
         );
         let feature1 = find(&buffers, "mm.feature.1").unwrap();
         assert_eq!(feature1.shape, [1, 2]);
@@ -2083,12 +2063,9 @@ mod tests {
             rmpv::Value::Array(vec![rmpv::Value::Array(vec![3.into(), 3.into()])])
         );
         assert_eq!(
-            get(&items[0], "auxiliary_tensor_names"),
-            rmpv::Value::Array(vec!["image_grid_thw".into()])
+            get(&get(&items[0], "model_specific_data"), "image_grid_thw"),
+            rmpv::Value::Array(vec![1.into(), 2.into(), 1.into()])
         );
-        let grid = find(&buffers, "mm.aux.0.0").unwrap();
-        assert_eq!(grid.shape, [1, 3]);
-        assert!(matches!(&grid.store, BufferStore::Inline(BufferData::I64(v)) if v == &[1, 2, 1]));
         assert_eq!(get(&meta, "mrope_delta").as_i64(), Some(-1));
         assert!(get(&meta, "token_ids").is_nil());
     }
@@ -2099,7 +2076,7 @@ mod tests {
         entry.items.truncate(1);
         let item = &mut entry.items[0];
         item.modality = MmModality::Audio;
-        item.auxiliary_tensors.clear();
+        item.model_specific_data.clear();
         let without_mask = item.hash_identity().unwrap();
         item.auxiliary_tensors.insert(
             "feature_attention_mask".into(),

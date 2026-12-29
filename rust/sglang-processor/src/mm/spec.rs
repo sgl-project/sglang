@@ -10,36 +10,27 @@ use serde_json::{Value, json};
 use super::{SourceFrames, VideoPolicy, mm_error};
 use crate::ProcessorError;
 
-/// A family whose spec comes from the checkpoint directory.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A family whose spec comes from the checkpoint directory, by its `RustMmFamily.name`.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MmDirFamily {
-    /// GLM-5.3-Flash (`glm5_next`), which `Glm4vImageProcessor` serves.
+    /// GLM-5.3-Flash.
     Glm5Next,
-    /// Inkling and Inkling-Small (`inkling_mm_model`), which `InklingMultimodalProcessor`
-    /// serves with PIL Lanczos whatever image processor SGLang loaded.
+    DeepseekV41,
     Inkling,
-    /// Nemotron 3.5 Super VL (`nemotron_h_omni`), which
-    /// `NanoNemotronVLImageProcessor` serves with these server and config values.
+    /// Nemotron 3.5 Super VL, with the server and `hf_config` values of `RustMmNemotronSpec`.
     NemotronVl {
-        /// `--context-length`, or 8192 when unset.
         max_model_len: u32,
-        /// `hf_config.video_target_num_patches` and `video_maintain_aspect_ratio`,
-        /// which SGLang reads from `vision_config` and the resolver does not.
         video_target_num_patches: u32,
         video_maintain_aspect_ratio: bool,
-        /// `hf_config.video_pruning_rate`, which `--json-model-override-args` can set.
         video_pruning_rate: f64,
-        /// `hf_config.desired_fps` and `max_frames`, or `DESIRED_FPS` and `MAX_FRAMES`.
         desired_fps: f64,
-        max_frames: i64,
+        max_frames: u32,
     },
-    /// Muse Spark Omni (`muse_spark`), which `MuseSpark1xOmniMultimodalProcessor`
-    /// serves: images, and video and audio when the tokenizer names their tokens.
+    /// Muse Spark Omni: images, and video and audio when the tokenizer names their tokens.
     MuseSpark,
-    /// Kimi-K2.5 (`kimi_k25`) images, which `KimiK2_5VLImageProcessor` serves on
-    /// its CPU path with the checkpoint's `KimiK25Processor`.
+    /// Kimi-K2.5 images.
     KimiK25,
-    /// Llama 4 (`llama4`) images, which `Mllama4ImageProcessor` serves.
     Llama4,
 }
 
@@ -73,7 +64,8 @@ pub fn spec_from_model_dir(
         }),
         // Python resizes these with one kernel under every `--image-processor-backend`,
         // so `resample` does not apply.
-        MmDirFamily::Inkling
+        MmDirFamily::DeepseekV41
+        | MmDirFamily::Inkling
         | MmDirFamily::MuseSpark
         | MmDirFamily::KimiK25
         | MmDirFamily::Llama4 => json!({}),
@@ -121,7 +113,8 @@ pub fn spec_from_model_dir(
         (MmDirFamily::MuseSpark, ProcessorSpec::MuseSparkOmni(spec)) => {
             (spec.video.clone()).map(|muse| VideoPolicy::AtSource(SourceFrames::Muse(muse)))
         }
-        (MmDirFamily::Inkling, ProcessorSpec::Inkling(_))
+        (MmDirFamily::DeepseekV41, ProcessorSpec::DeepseekV41(_))
+        | (MmDirFamily::Inkling, ProcessorSpec::Inkling(_))
         | (MmDirFamily::MuseSpark, ProcessorSpec::MuseSpark(_))
         | (MmDirFamily::KimiK25, ProcessorSpec::KimiK25(_))
         | (MmDirFamily::Llama4, ProcessorSpec::Llama4(_)) => None,
@@ -132,8 +125,6 @@ pub fn spec_from_model_dir(
 
 /// How SGLang's items take one family's tensors.
 pub(super) struct Binding {
-    /// Each grid's `(aux name, SGLang's name)`; SGLang's items hold a grid as a batch of one.
-    pub grids: &'static [(&'static str, &'static str)],
     /// One SGLang item per feature run, as Python's Llama 4 items.
     pub split_runs: bool,
     /// One SGLang item for all of a request's videos, as Python's Nemotron item.
@@ -143,19 +134,8 @@ pub(super) struct Binding {
     pub exif_transpose: bool,
 }
 
-/// SGLang's binding for `spec`: the feature as the family makes it, and the aux
-/// tensors as model kwargs.
 pub(super) fn binding(spec: &ProcessorSpec) -> Binding {
-    const GRIDS: &[(&str, &str)] = &[
-        ("image_grid_thw", "image_grid_thw"),
-        ("video_grid_thw", "video_grid_thw"),
-    ];
     Binding {
-        grids: match spec {
-            ProcessorSpec::QwenVl(_) | ProcessorSpec::Glm5NextImage(_) => GRIDS,
-            ProcessorSpec::KimiK25(_) => &[("grid_thws", "image_grid_thw")],
-            _ => &[],
-        },
         split_runs: matches!(spec, ProcessorSpec::Llama4(_)),
         merge_videos: matches!(spec, ProcessorSpec::NemotronVl(_)),
         exif_transpose: matches!(

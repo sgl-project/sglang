@@ -33,6 +33,23 @@ pub struct VideoHints {
     pub max_frames: Option<i64>,
 }
 
+impl VideoHints {
+    fn validate(&self) -> Result<(), MmError> {
+        if self.fps.is_some_and(|fps| !(fps.is_finite() && fps > 0.0)) {
+            return Err(MmError::invalid_input(
+                "video fps must be a positive finite number",
+            ));
+        }
+        let counts = [self.num_frames, self.min_frames, self.max_frames];
+        if counts.iter().flatten().any(|&n| n < 1) {
+            return Err(MmError::invalid_input(
+                "video num_frames, min_frames and max_frames must be at least 1",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The server's [`VideoConfig`] and `qwen_vl_media_processing.py`'s module constants, as
 /// `RustMmProcessor.resolve_spec` reads them at launch (`VIDEO_TOTAL_PIXELS`
 /// comes from the environment).
@@ -68,32 +85,21 @@ pub enum SourceFrames {
     Glm { fps: f64, max_frames: u32 },
     /// `nano_nemotron_vl.py::parse_video` at the processor's `desired_fps` and
     /// `max_frames`. A request's hints lower them.
-    Nemotron { fps: f64, max_frames: i64 },
+    Nemotron { fps: f64, max_frames: u32 },
     /// `muse_spark_omni.py::_video_frames`, from the checkpoint's `video_processor` values.
     Muse(MuseSparkVideoSpec),
 }
 
 impl VideoPolicy {
-    /// Python's chat path hands a video's hints to every processor as `preprocess_kwargs`,
-    /// and only `glm4v.py` reads them.
-    pub fn reads_preprocess_kwargs(&self) -> bool {
+    /// Only `glm4v.py` reads a chat video's hints (`preprocess_kwargs`) and takes token
+    /// budgets, which this pipeline ignores: dynamo-multimodal has no per-request budget.
+    pub fn takes_glm_hints(&self) -> bool {
         matches!(self, Self::AtSource(SourceFrames::Glm { .. }))
     }
 
     /// `muse_spark_omni.py` hands a `/generate` video object to `load_video`, which refuses it.
-    pub fn refuses_video_objects(&self) -> bool {
+    pub fn refuses_objects(&self) -> bool {
         matches!(self, Self::AtSource(SourceFrames::Muse(_)))
-    }
-
-    /// The token-budget hints Python honors and this pipeline takes but ignores.
-    pub fn dropped_hints(&self) -> &'static [&'static str] {
-        match self {
-            // dynamo-multimodal takes GLM's budgets only from the checkpoint (glm5_next.rs:48).
-            Self::AtSource(SourceFrames::Glm { .. }) => {
-                &["max_tokens_per_frame", "max_image_tokens"]
-            }
-            _ => &[],
-        }
     }
 }
 
@@ -105,11 +111,11 @@ impl SourceFrames {
             // `glm4v.py::glm_sample_and_decode_sync` always sets `max_frames`, so
             // `glm_sample_frame_indices` runs, never HF's `sample_frames`.
             Self::Glm { fps, max_frames } => {
-                let (fps, max_frames) = clamp_hints("GLM", hints, fps, max_frames)?;
+                let (fps, max_frames) = clamp_hints(hints, fps, max_frames)?;
                 glm_frames(total, average_fps, fps, max_frames)
             }
             Self::Nemotron { fps, max_frames } => {
-                let (fps, max_frames) = clamp_hints("Nemotron", hints, fps, max_frames)?;
+                let (fps, max_frames) = clamp_hints(hints, fps, max_frames)?;
                 sample_video_frames(total, average_fps, fps, max_frames)
             }
             // `muse_spark_omni.py` reads no request hints.
@@ -126,22 +132,15 @@ impl VideoConfig {
     /// replaces the fps mode and the fps-mode keys replace `nframes`, so the
     /// result never holds both, which `smart_nframes` asserts.
     pub fn with_hints(&self, hints: &VideoHints) -> Result<Self, MmError> {
-        let invalid = |message: &str| Err(MmError::invalid_input(message.to_owned()));
-        if hints.fps.is_some_and(|fps| !(fps.is_finite() && fps > 0.0)) {
-            return invalid("video fps must be a positive finite number");
-        }
-        let counts = [hints.num_frames, hints.min_frames, hints.max_frames];
-        if counts.iter().flatten().any(|&n| n < 1) {
-            return invalid("video num_frames, min_frames and max_frames must be at least 1");
-        }
+        hints.validate()?;
         let fps_mode =
             hints.fps.is_some() || hints.min_frames.is_some() || hints.max_frames.is_some();
         let mut config = self.clone();
         match hints.num_frames {
             Some(_) if fps_mode => {
-                return invalid(
+                return Err(MmError::invalid_input(
                     "video num_frames cannot be combined with fps, min_frames or max_frames",
-                );
+                ));
             }
             Some(n) => {
                 config.nframes = Some(n as f64);
@@ -233,37 +232,18 @@ pub fn frame_indices(total_frames: u64, num_frames: u64) -> Vec<u64> {
 
 /// The server's `fps` and `max_frames` with a request's hints over them, as
 /// `glm4v.py::_clamp_glm_video_request_config` merges them: a hint only lowers a value.
-fn clamp_hints<T: Copy + Ord + TryFrom<i64>>(
-    family: &str,
-    hints: &VideoHints,
-    fps: f64,
-    max_frames: T,
-) -> Result<(f64, T), MmError> {
-    let unread = [
-        ("num_frames", hints.num_frames.is_some()),
-        ("min_frames", hints.min_frames.is_some()),
-    ];
-    if let Some((hint, _)) = unread.iter().find(|(_, set)| *set) {
+fn clamp_hints(hints: &VideoHints, fps: f64, max_frames: u32) -> Result<(f64, u32), MmError> {
+    hints.validate()?;
+    let unread =
+        (hints.num_frames.map(|_| "num_frames")).or(hints.min_frames.map(|_| "min_frames"));
+    if let Some(hint) = unread {
         return Err(MmError::invalid_input(format!(
             "video input does not take the `{hint}` hint"
         )));
     }
-    let invalid = |key: &str| {
-        MmError::invalid_input(format!(
-            "{family} video {key} must be a positive finite number"
-        ))
-    };
-    let fps = match hints.fps {
-        Some(hint) if !(hint.is_finite() && hint > 0.0) => return Err(invalid("fps")),
-        Some(hint) => hint.min(fps),
-        None => fps,
-    };
-    let max_frames = match hints.max_frames {
-        Some(hint) if hint < 1 => return Err(invalid("max_frames")),
-        Some(hint) => T::try_from(hint).map_or(max_frames, |hint| hint.min(max_frames)),
-        None => max_frames,
-    };
-    Ok((fps, max_frames))
+    let max_frames = (hints.max_frames.and_then(|hint| u32::try_from(hint).ok()))
+        .map_or(max_frames, |hint| hint.min(max_frames));
+    Ok((hints.fps.map_or(fps, |hint| hint.min(fps)), max_frames))
 }
 
 /// `glm4v.py::glm_sample_frame_indices` over a clip of `total_frames` at `source_fps`;
@@ -294,7 +274,7 @@ fn sample_video_frames(
     total_frames: u64,
     average_fps: f64,
     desired_fps: f64,
-    max_frames: i64,
+    max_frames: u32,
 ) -> Result<Vec<u64>, MmError> {
     if total_frames == 0 {
         return Err(MmError::invalid_input("Video must have at least one frame"));
@@ -304,15 +284,8 @@ fn sample_video_frames(
     } else {
         0.0
     };
-    // `math.floor` fails on a non-finite frame count.
-    let num_frames = duration * desired_fps.min(average_fps);
-    if !num_frames.is_finite() {
-        return Err(MmError::invalid_input(format!(
-            "cannot sample video at {desired_fps} fps"
-        )));
-    }
-    let num_frames = (num_frames.floor() as u64)
-        .min(u64::try_from(max_frames).unwrap_or(0))
+    let num_frames = ((duration * desired_fps.min(average_fps)).floor() as u64)
+        .min(u64::from(max_frames))
         .min(total_frames)
         .max(1);
     Ok(frame_indices(total_frames, num_frames))
@@ -496,8 +469,7 @@ mod tests {
         assert!(frame_indices(0, 2).is_empty());
     }
 
-    /// Values from Python's `media_io.sample_video_frames(video, desired_fps=2, max_frames=128)`,
-    /// and from `max_frames=-1`.
+    /// Values from Python's `media_io.sample_video_frames(video, desired_fps=2, max_frames=128)`.
     #[test]
     fn sample_video_frames_matches_python() {
         let sample = |total, fps| sample_video_frames(total, fps, 2.0, 128).unwrap();
@@ -518,17 +490,6 @@ mod tests {
         assert_eq!(capped[..4], [0, 23, 47, 70]);
         assert_eq!(capped[123..], [2904, 2928, 2951, 2975, 2999]);
         assert!(sample_video_frames(0, 30.0, 2.0, 128).is_err());
-        assert_eq!(sample_video_frames(180, 30.0, 2.0, -1).unwrap(), [0]);
-    }
-
-    /// Python's `math.floor` fails where `duration * fps` is not finite: a 10 s clip at
-    /// -inf or -1e308 fps, and a clip without a rate at -inf; a 1/3 s clip at -1e308 keeps one.
-    #[test]
-    fn sample_video_frames_refuses_a_non_finite_frame_count() {
-        assert!(sample_video_frames(300, 30.0, f64::NEG_INFINITY, 128).is_err());
-        assert!(sample_video_frames(300, 30.0, -1e308, 128).is_err());
-        assert!(sample_video_frames(10, 0.0, f64::NEG_INFINITY, 128).is_err());
-        assert_eq!(sample_video_frames(10, 30.0, -1e308, 128).unwrap(), [0]);
     }
 
     fn hints(fps: Option<f64>, max_frames: Option<i64>) -> VideoHints {
@@ -544,7 +505,7 @@ mod tests {
     #[test]
     fn glm_hints_match_python() {
         let pick = |hints: VideoHints, max_frames| {
-            let (fps, max_frames) = clamp_hints("GLM", &hints, 2.0, max_frames)?;
+            let (fps, max_frames) = clamp_hints(&hints, 2.0, max_frames)?;
             glm_frames(300, 30.0, fps, max_frames)
         };
         let every_half_second: Vec<u64> = (0..20).map(|i| i * 15).collect();
@@ -587,13 +548,13 @@ mod tests {
         for fps in [0.0, -1.0, f64::INFINITY, f64::NAN] {
             assert_eq!(
                 error(hints(Some(fps), None)),
-                "GLM video fps must be a positive finite number"
+                "video fps must be a positive finite number"
             );
         }
         for max_frames in [0, -3] {
             assert_eq!(
                 error(hints(None, Some(max_frames))),
-                "GLM video max_frames must be a positive finite number"
+                "video num_frames, min_frames and max_frames must be at least 1"
             );
         }
     }
@@ -603,7 +564,7 @@ mod tests {
     #[test]
     fn nemotron_hints_match_python() {
         let pick = |total, video_fps, hints: VideoHints| {
-            let (fps, max_frames) = clamp_hints("Nemotron", &hints, 2.0, 128)?;
+            let (fps, max_frames) = clamp_hints(&hints, 2.0, 128)?;
             sample_video_frames(total, video_fps, fps, max_frames)
         };
         let default = [0, 16, 32, 48, 65, 81, 97, 113, 130, 146, 162, 179];

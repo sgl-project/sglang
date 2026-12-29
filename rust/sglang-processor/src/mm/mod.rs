@@ -9,12 +9,12 @@ use dynamo_multimodal::audio::decode::{
 use dynamo_multimodal::image::decode::{DecodeLimits, decode_rgb_exif_transposed};
 use dynamo_multimodal::image::resize::Resample;
 use dynamo_multimodal::processor::{
-    DecodedMedia, Geometry, MmFamilyProcessor, Modality, NamedTensors, PositionOutput,
-    ProcessedItem, Tensor, TensorData, TextEncoder,
+    DecodedMedia, Geometry, MmFamilyProcessor, Modality, NamedTensors, PositionOutput, Tensor,
+    TensorData, TextEncoder,
 };
 use dynamo_multimodal::registry::{ProcessorSpec, build_processor};
 use dynamo_multimodal::video_decode::{
-    FrameResize, RgbConversion, Video, VideoDecodeLimits, VideoInfo,
+    Fit, FrameResize, RgbConversion, Video, VideoDecodeLimits, VideoInfo,
 };
 use dynamo_multimodal::{MmError, content_hash_bytes, token_layout};
 
@@ -130,6 +130,10 @@ impl MmProcessor {
         self.process_media(input_ids, images, &[], &[], &NoText)
     }
 
+    pub fn video_policy(&self) -> Option<&VideoPolicy> {
+        self.video.as_ref()
+    }
+
     /// Whether the family takes audio items in [`Self::process_media`].
     pub fn takes_audio(&self) -> bool {
         self.family.capabilities().supports(Modality::Audio)
@@ -239,10 +243,16 @@ impl MmProcessor {
             if merges && modality == Modality::Video {
                 geometries[slot] = item.geometry.clone();
             }
-            let (feature, aux) = self.model_inputs(item);
+            let mut aux = item.aux;
+            for (name, _) in &mut aux {
+                // SGLang names K2.5's grid like every other family's.
+                if name == "grid_thws" {
+                    *name = "image_grid_thw".into();
+                }
+            }
             outputs[slot] = Some(MmOutputItem {
                 modality,
-                feature,
+                feature: item.feature,
                 aux,
                 offsets: ranges.iter().map(|r| (r.start, r.end - 1)).collect(),
                 hash,
@@ -269,22 +279,6 @@ impl MmProcessor {
         })
     }
 
-    /// One item's feature and model kwargs as SGLang passes them.
-    fn model_inputs(&self, item: ProcessedItem) -> (Tensor, NamedTensors) {
-        let kwargs = (item.aux.into_iter())
-            .map(|(name, mut value)| {
-                match self.binding.grids.iter().find(|(own, _)| *own == name) {
-                    Some((_, sglang)) => {
-                        value.shape.insert(0, 1);
-                        (sglang.to_string(), value)
-                    }
-                    None => (name, value),
-                }
-            })
-            .collect();
-        (item.feature, kwargs)
-    }
-
     /// SGLang's loader: the EXIF orientation where [`spec::Binding`] sets it, then
     /// `convert("RGB")`; else the family's own decode, such as GLM's `smart_rgb_conversion`.
     fn decode_image(&self, bytes: &[u8]) -> Result<MmDecoded, ProcessorError> {
@@ -308,7 +302,11 @@ impl MmProcessor {
         let sampling = match &self.video {
             Some(VideoPolicy::Qwen(sampling)) => sampling,
             Some(VideoPolicy::AtSource(frames)) => {
-                return self.decode_at_source(video, |info| frames.select(&video.hints, info));
+                let mut limits = video_limits();
+                limits.max_output_bytes = MAX_DECODED_BYTES;
+                let source = Video::open(&video.bytes, &limits).map_err(mm_error)?;
+                let indices = (frames.select(&video.hints, &source.info())).map_err(mm_error)?;
+                return decode_frames(source, video.bytes, indices, None, &limits);
             }
             None => return Err("this model takes no video input".into()),
         };
@@ -343,48 +341,7 @@ impl MmProcessor {
             limits.max_output_bytes =
                 (frames.len().saturating_mul(height * width * 3)).max(limits.max_output_bytes);
         }
-        let frames = source
-            .decode_with(&indices, Some(&presize), &limits, rgb_conversion(&info))
-            .map_err(mm_error)?;
-        let (height, width) = (frames.height(), frames.width());
-        Ok(MmDecoded {
-            media: DecodedMedia::Video {
-                rgb: frames.into_rgb(),
-                height,
-                width,
-                frame_indices: indices,
-                fps: info.average_fps,
-            },
-            hash: content_hash_bytes(video.bytes),
-        })
-    }
-
-    /// The frames `sample` picks from the video's torchcodec `len()` and
-    /// `average_fps`, decoded at the source size.
-    fn decode_at_source(
-        &self,
-        video: &MmVideo<'_>,
-        sample: impl FnOnce(&VideoInfo) -> Result<Vec<u64>, MmError>,
-    ) -> Result<MmDecoded, ProcessorError> {
-        let mut limits = video_limits();
-        limits.max_output_bytes = MAX_DECODED_BYTES;
-        let source = Video::open(&video.bytes, &limits).map_err(mm_error)?;
-        let info = source.info();
-        let indices = sample(&info).map_err(mm_error)?;
-        let frames = source
-            .decode_with(&indices, None, &limits, rgb_conversion(&info))
-            .map_err(mm_error)?;
-        let (height, width) = (frames.height(), frames.width());
-        Ok(MmDecoded {
-            media: DecodedMedia::Video {
-                rgb: frames.into_rgb(),
-                height,
-                width,
-                frame_indices: indices,
-                fps: info.average_fps,
-            },
-            hash: content_hash_bytes(video.bytes),
-        })
+        decode_frames(source, video.bytes, indices, Some(&presize), &limits)
     }
 
     /// Indices into the request's items (`modalities`, in the caller's order) in
@@ -423,6 +380,31 @@ impl MmProcessor {
             .into()),
         }
     }
+}
+
+/// The frames at `indices`, each resized to `presize` when set.
+fn decode_frames(
+    source: Video,
+    bytes: &[u8],
+    indices: Vec<u64>,
+    presize: Option<&dyn Fit>,
+    limits: &VideoDecodeLimits,
+) -> Result<MmDecoded, ProcessorError> {
+    let info = source.info();
+    let frames = source
+        .decode_with(&indices, presize, limits, rgb_conversion(&info))
+        .map_err(mm_error)?;
+    let (height, width) = (frames.height(), frames.width());
+    Ok(MmDecoded {
+        media: DecodedMedia::Video {
+            rgb: frames.into_rgb(),
+            height,
+            width,
+            frame_indices: indices,
+            fps: info.average_fps,
+        },
+        hash: content_hash_bytes(bytes),
+    })
 }
 
 /// The waveform SGLang's `load_audio` hands the processor: torchcodec decodes the
@@ -489,39 +471,32 @@ fn rgb_conversion(info: &VideoInfo) -> RgbConversion {
 /// `get_new_expanded_mm_items` splits it; a run's hash derives from the item's.
 fn split_runs(item: MmOutputItem) -> Result<Vec<MmOutputItem>, MmError> {
     let runs = item.offsets.len();
-    if runs == 0 || item.feature.shape.first() != Some(&runs) || !item.aux.is_empty() {
-        return Err(MmError::internal(format!(
-            "cannot split a feature of shape {:?} into {runs} runs",
-            item.feature.shape
-        )));
-    }
-    let run_hash = |run: usize| {
-        content_hash_bytes(&[item.hash.to_le_bytes(), (run as u64).to_le_bytes()].concat())
+    let mut shape = item.feature.shape;
+    let values = match &item.feature.data {
+        TensorData::Bf16(values)
+            if runs > 0 && shape.first() == Some(&runs) && item.aux.is_empty() =>
+        {
+            values
+        }
+        _ => {
+            return Err(MmError::internal(format!(
+                "cannot split a feature of shape {shape:?} into {runs} runs"
+            )));
+        }
     };
-    if runs == 1 {
-        return Ok(vec![MmOutputItem {
-            hash: run_hash(0),
-            ..item
-        }]);
-    }
-    let rows = match &item.feature.data {
-        TensorData::F32(values) => split_rows(values, runs, TensorData::F32),
-        TensorData::I64(values) => split_rows(values, runs, TensorData::I64),
-        TensorData::Bf16(values) => split_rows(values, runs, TensorData::Bf16),
-        _ => return Err(MmError::internal("a feature of an unknown dtype")),
-    };
-    let mut shape = item.feature.shape.clone();
     shape[0] = 1;
-    Ok((rows.into_iter().zip(&item.offsets).enumerate())
-        .map(|(run, (data, &offset))| MmOutputItem {
+    Ok((values.chunks_exact(values.len() / runs))
+        .zip(&item.offsets)
+        .zip(0u64..)
+        .map(|((row, &offset), run)| MmOutputItem {
+            modality: item.modality,
             feature: Tensor {
                 shape: shape.clone(),
-                data,
+                data: TensorData::Bf16(row.to_vec()),
             },
             aux: NamedTensors::new(),
             offsets: vec![offset],
-            hash: run_hash(run),
-            ..item
+            hash: content_hash_bytes(&[item.hash.to_le_bytes(), run.to_le_bytes()].concat()),
         })
         .collect())
 }
@@ -583,16 +558,6 @@ fn merge_videos(
     };
     merged.insert(first, item);
     Ok(merged)
-}
-
-fn split_rows<T: Clone>(
-    values: &[T],
-    rows: usize,
-    data: fn(Vec<T>) -> TensorData,
-) -> Vec<TensorData> {
-    (values.chunks_exact(values.len() / rows))
-        .map(|row| data(row.to_vec()))
-        .collect()
 }
 
 /// Counts per modality, as `1 image, 2 video`.

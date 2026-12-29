@@ -69,7 +69,6 @@ from sglang.srt.rust_server.multimodal import (
     MM_TRANSPORT_STATS,
     PythonMmFallback,
     RustMmAudioSpec,
-    RustMmDeepseekV41Spec,
     RustMmModelDirSpec,
     RustMmModelSpec,
     RustMmProcessor,
@@ -1640,40 +1639,17 @@ class RustServer:
                 max_bytes=spec.max_bytes,
                 max_frames=spec.max_frames,
             )
-        if isinstance(spec, RustMmDeepseekV41Spec):
-            return ext.MmSpec.deepseek_v41(
-                feature_shm=spec.feature_shm,
-                image_token_id=spec.image_token_id,
-                vision_patch_size=spec.vision_patch_size,
-                vision_downsample_ratio=spec.vision_downsample_ratio,
-                vision_min_pixels=spec.vision_min_pixels,
-                vision_max_n_token=spec.vision_max_n_token,
-                vision_max_wh_ratio=spec.vision_max_wh_ratio,
-            )
         resample = {"aten_u8": ext.MmResample.AtenU8, "pil": ext.MmResample.Pil}[
             spec.resample
         ]
         if isinstance(spec, RustMmModelDirSpec):
-            nemotron = spec.nemotron
-            family_args = (
-                {}
-                if nemotron is None
-                else dict(
-                    max_model_len=nemotron.max_model_len,
-                    video_target_num_patches=nemotron.video_target_num_patches,
-                    video_maintain_aspect_ratio=nemotron.video_maintain_aspect_ratio,
-                    video_pruning_rate=nemotron.video_pruning_rate,
-                    desired_fps=nemotron.desired_fps,
-                    max_frames=nemotron.max_frames,
-                )
-            )
+            family = {spec.family: spec.nemotron} if spec.nemotron else spec.family
             return ext.MmSpec.from_model_dir(
-                family=spec.family,
+                family=msgspec.json.encode(family).decode(),
                 model_path=spec.model_path,
                 revision=spec.revision,
                 resample=resample,
                 feature_shm=spec.feature_shm,
-                **family_args,
             )
         return ext.MmSpec(
             family={"qwen_vl": ext.MmFamily.QwenVl}[spec.family],

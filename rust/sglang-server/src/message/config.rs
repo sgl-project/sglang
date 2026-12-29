@@ -1606,69 +1606,19 @@ impl MmSpec {
         }
     }
 
-    /// The spec of `family` (`RustMmFamily.name`) from the checkpoint at `model_path`;
-    /// `nemotron_vl` also takes the server and `hf_config` values of `RustMmNemotronSpec`.
+    /// The spec of `family` (an [`sglang_processor::MmDirFamily`] as JSON) from the
+    /// checkpoint at `model_path`.
     #[staticmethod]
-    #[pyo3(signature = (*,
-        family,
-        model_path,
-        revision,
-        resample,
-        feature_shm,
-        max_model_len=None,
-        video_target_num_patches=None,
-        video_maintain_aspect_ratio=None,
-        video_pruning_rate=None,
-        desired_fps=None,
-        max_frames=None,
-    ))]
-    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (*, family, model_path, revision, resample, feature_shm))]
     fn from_model_dir(
         family: &str,
         model_path: &str,
         revision: Option<&str>,
         resample: MmResample,
         feature_shm: bool,
-        max_model_len: Option<u32>,
-        video_target_num_patches: Option<u32>,
-        video_maintain_aspect_ratio: Option<bool>,
-        video_pruning_rate: Option<f64>,
-        desired_fps: Option<f64>,
-        max_frames: Option<i64>,
     ) -> pyo3::PyResult<Self> {
         let invalid = |e: String| pyo3::exceptions::PyValueError::new_err(e);
-        let missing = |name: &str| invalid(format!("nemotron_vl takes {name}"));
-        let nemotron_args = max_model_len.is_some()
-            || video_target_num_patches.is_some()
-            || video_maintain_aspect_ratio.is_some()
-            || video_pruning_rate.is_some()
-            || desired_fps.is_some()
-            || max_frames.is_some();
-        if nemotron_args && family != "nemotron_vl" {
-            return Err(invalid(format!(
-                "{family} takes no max_model_len, video_target_num_patches, \
-                 video_maintain_aspect_ratio, video_pruning_rate, desired_fps or max_frames"
-            )));
-        }
-        let family = match family {
-            "glm5_next" => sglang_processor::MmDirFamily::Glm5Next,
-            "inkling" => sglang_processor::MmDirFamily::Inkling,
-            "muse_spark" => sglang_processor::MmDirFamily::MuseSpark,
-            "kimi_k25" => sglang_processor::MmDirFamily::KimiK25,
-            "llama4" => sglang_processor::MmDirFamily::Llama4,
-            "nemotron_vl" => sglang_processor::MmDirFamily::NemotronVl {
-                max_model_len: max_model_len.ok_or_else(|| missing("max_model_len"))?,
-                video_target_num_patches: video_target_num_patches
-                    .ok_or_else(|| missing("video_target_num_patches"))?,
-                video_maintain_aspect_ratio: video_maintain_aspect_ratio
-                    .ok_or_else(|| missing("video_maintain_aspect_ratio"))?,
-                video_pruning_rate: video_pruning_rate
-                    .ok_or_else(|| missing("video_pruning_rate"))?,
-                desired_fps: desired_fps.ok_or_else(|| missing("desired_fps"))?,
-                max_frames: max_frames.ok_or_else(|| missing("max_frames"))?,
-            },
-            other => return Err(invalid(format!("no model-dir spec for family {other:?}"))),
-        };
+        let family = serde_json::from_str(family).map_err(|e| invalid(e.to_string()))?;
         let config = sglang_processor::resolve_model_file(model_path, revision, "config.json")
             .ok_or_else(|| invalid(format!("no config.json for {model_path}")))?;
         let dir = std::path::Path::new(&config)
@@ -1682,48 +1632,6 @@ impl MmSpec {
             video,
             audio: None,
         })
-    }
-
-    /// DeepSeek-V4.1, from the `hf_config` values `DeepseekV41ImageProcessor`
-    /// reads (`RustMmDeepseekV41Spec`): the checkpoint ships no processor file.
-    #[staticmethod]
-    #[pyo3(signature = (*,
-        feature_shm,
-        image_token_id,
-        vision_patch_size,
-        vision_downsample_ratio,
-        vision_min_pixels,
-        vision_max_n_token,
-        vision_max_wh_ratio,
-    ))]
-    fn deepseek_v41(
-        feature_shm: bool,
-        image_token_id: i32,
-        vision_patch_size: u32,
-        vision_downsample_ratio: u32,
-        vision_min_pixels: u32,
-        vision_max_n_token: u32,
-        vision_max_wh_ratio: Option<f64>,
-    ) -> Self {
-        use sglang_processor::dynamo_multimodal::models::deepseek_v41::{
-            DeepseekV41GeometrySpec, DeepseekV41Spec,
-        };
-        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
-        Self {
-            feature_shm,
-            pipeline: ProcessorSpec::DeepseekV41(DeepseekV41Spec {
-                image_token_id,
-                geometry: DeepseekV41GeometrySpec {
-                    vision_patch_size,
-                    vision_downsample_ratio,
-                    vision_min_pixels,
-                    vision_max_n_token,
-                    vision_max_wh_ratio,
-                },
-            }),
-            video: None,
-            audio: None,
-        }
     }
 
     /// The input kinds the built-in worker serves.
@@ -2004,8 +1912,6 @@ mod tests {
             audio: None,
         };
         assert_eq!(muse.modalities(), ["image", "video", "audio"]);
-        let deepseek = MmSpec::deepseek_v41(false, 129264, 14, 3, 295936, 1024, None);
-        assert_eq!(deepseek.modalities(), ["image"]);
     }
 
     #[test]

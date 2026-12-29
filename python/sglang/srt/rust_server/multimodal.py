@@ -5,11 +5,9 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
-import math
 import struct
-import sys
 import threading
-from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Optional, Protocol, Tuple
 
 import msgspec
 
@@ -24,6 +22,7 @@ from sglang.srt.runtime_context import (
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.managers.req_types import MultimodalDataItem
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
@@ -168,29 +167,6 @@ class RustMmModelDirSpec(msgspec.Struct, frozen=True, kw_only=True):
         return msgspec.json.encode(self).decode()
 
 
-class RustMmDeepseekV41Spec(msgspec.Struct, frozen=True, kw_only=True):
-    """The ``hf_config`` values ``DeepseekV41ImageProcessor`` reads; the checkpoint
-    ships no processor file, and ``--json-model-override-args`` can change them."""
-
-    family: str = "deepseek_v41"
-    feature_shm: bool
-    image_token_id: int
-    vision_patch_size: int
-    vision_downsample_ratio: int
-    vision_min_pixels: int
-    vision_max_n_token: int
-    vision_max_wh_ratio: Optional[float]
-
-    # The Python processor hands the scheduler only the image token.
-    vision_start_token_id = None
-    vision_end_token_id = None
-    video_token_id = None
-
-    def rust_json(self) -> str:
-        """``dynamo_multimodal``'s ``DeepseekV41Spec``."""
-        return msgspec.json.encode(self).decode()
-
-
 class RustMmAudioSpec(msgspec.Struct, frozen=True, kw_only=True):
     max_frames: int
     max_bytes: int
@@ -209,9 +185,7 @@ class RustMmAudioSpec(msgspec.Struct, frozen=True, kw_only=True):
         ).decode()
 
 
-RustMmModelSpec = (
-    RustMmSpec | RustMmModelDirSpec | RustMmDeepseekV41Spec | RustMmAudioSpec
-)
+RustMmModelSpec = RustMmSpec | RustMmModelDirSpec | RustMmAudioSpec
 
 
 class _AudioResolver(Protocol):
@@ -241,12 +215,10 @@ class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
     model_types: FrozenSet[str]
     # HF image processors the Rust resize reproduces bit-exactly, each mapped
     # to the `resample` the Rust pipeline must use (see `RustMmSpec.resample`).
+    # Empty: the family's Python processor resizes images itself.
     image_processors: Dict[str, str] = msgspec.field(default_factory=dict)
     # Returns the native audio spec or None. A refused opt-in logs its reason.
     audio_resolver: Optional[_AudioResolver] = None
-    # True: the family's Python processor resizes images itself, whatever HF
-    # image processor SGLang loaded (if any); the launch skips the class lookup.
-    own_resize: bool = False
     # Set for a family ``dynamo_multimodal`` resolves from the checkpoint directory:
     # returns the family's RustMmModelDirSpec fields, or None after it logs a refusal.
     model_dir_resolver: Optional[_ModelDirResolver] = None
@@ -331,27 +303,6 @@ def _resolve_qwen3_asr_spec(
     )
 
 
-def _nemotron_sampling(desired_fps: Any, max_frames: Any) -> Tuple[float, int]:
-    """``sample_video_frames``' fps and frame cap as the f64 and i64 Rust samples with;
-    ``ValueError`` for a frame cap the sampler fails on each time it takes effect."""
-    if not isinstance(max_frames, (int, float)):
-        raise ValueError(f"samples no {max_frames!r} frames")
-    # Rust refuses a non-finite frame count ``duration * fps``, as Python fails there;
-    # its min drops a NaN, so each fps Python cannot sample with goes as -inf.
-    try:
-        fps = float(desired_fps) if isinstance(desired_fps, (int, float)) else math.nan
-    except OverflowError:
-        fps = math.inf if desired_fps > 0 else -math.inf
-    if not fps > -math.inf:
-        fps = -math.inf
-    if isinstance(max_frames, float):
-        # numpy's linspace refuses a float frame count; a cap of 1 or less takes one frame.
-        if math.inf > max_frames > 1:
-            raise ValueError(f"samples no {max_frames!r} frames")
-        max_frames = 2**63 - 1 if max_frames == math.inf else 1
-    return min(fps, sys.float_info.max), int(min(max(max_frames, -(2**63)), 2**63 - 1))
-
-
 def _resolve_nemotron_vl_fields(
     *, processor: Any, hf_config: Any
 ) -> Optional[Dict[str, Any]]:
@@ -372,13 +323,7 @@ def _resolve_nemotron_vl_fields(
     video_target_num_patches, video_maintain_aspect_ratio = _resolve_video_sizing(
         hf_config=hf_config, hf_processor=processor
     )
-    try:
-        desired_fps, max_frames = _nemotron_sampling(
-            *_resolve_video_sampling(hf_config=hf_config)
-        )
-    except ValueError as error:
-        logger.warning("rust server: nemotron_vl %s", error)
-        return None
+    desired_fps, max_frames = _resolve_video_sampling(hf_config=hf_config)
     return dict(
         image_token_id=image_token_id,
         video_token_id=image_token_id,
@@ -519,16 +464,25 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         name="deepseek_v41",
         mm_processor="sglang.srt.multimodal.processors.deepseek_v41:DeepseekV41ImageProcessor",
         model_types=frozenset(("deepseek_v41",)),
-        # The Python processor resizes with PIL itself and loads no image processor.
-        own_resize=True,
+        model_dir_resolver=lambda *, processor, hf_config: dict(
+            image_token_id=hf_config.image_token_id
+        ),
+        config_keys=frozenset(
+            (
+                "image_token_id",
+                "vision_config",
+                "vision_patch_size",
+                "vision_downsample_ratio",
+                "vision_min_pixels",
+                "vision_max_n_token",
+                "vision_max_wh_ratio",
+            )
+        ),
     ),
     RustMmFamily(
         name="inkling",
         mm_processor="sglang.srt.multimodal.processors.inkling:InklingMultimodalProcessor",
         model_types=frozenset(("inkling_mm_model",)),
-        # The Python processor builds its own image processor, which resizes
-        # with PIL Lanczos; the HF one goes unused.
-        own_resize=True,
         model_dir_resolver=_resolve_inkling_fields,
         config_keys=frozenset(("image_token_id", "vision_config")),
     ),
@@ -536,8 +490,6 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         name="muse_spark",
         mm_processor="sglang.srt.multimodal.processors.muse_spark_omni:MuseSpark1xOmniMultimodalProcessor",
         model_types=frozenset(("muse_spark",)),
-        # The Python processor resizes with Pillow's Lanczos itself.
-        own_resize=True,
         model_dir_resolver=_resolve_muse_spark_fields,
         config_keys=frozenset(("vision_config", "audio_config")),
     ),
@@ -813,14 +765,11 @@ class RustMmProcessor:
         if family.audio_resolver is not None:
             return family.audio_resolver(processor=self._processor, hf_config=hf_config)
         image_processor = getattr(self._processor, "image_processor", None)
-        if family.own_resize:
-            resample = "pil"  # Unused: Rust resizes as the Python processor does.
-        else:
+        resample = "pil"  # Rust ignores it for a family without `image_processors`.
+        if family.image_processors:
             resample = family.image_processors.get(type(image_processor).__name__)
             if resample is None:
                 return None
-        if family.name == "deepseek_v41":
-            return self._resolve_deepseek_v41_spec(hf_config)
         if family.model_dir_resolver is not None:
             return self._resolve_model_dir_spec(family, hf_config, resample)
         # The Rust pipeline always resizes, rescales by 1/255 and normalizes;
@@ -909,18 +858,6 @@ class RustMmProcessor:
             **fields,
         )
 
-    def _resolve_deepseek_v41_spec(self, hf_config) -> RustMmDeepseekV41Spec:
-        """Rust serves ``DeepseekV41ImageProcessor``'s PIL path, the CPU reference."""
-        return RustMmDeepseekV41Spec(
-            feature_shm=self._use_feature_shm(),
-            image_token_id=hf_config.image_token_id,
-            vision_patch_size=hf_config.vision_patch_size,
-            vision_downsample_ratio=hf_config.vision_downsample_ratio,
-            vision_min_pixels=hf_config.vision_min_pixels,
-            vision_max_n_token=hf_config.vision_max_n_token,
-            vision_max_wh_ratio=hf_config.vision_max_wh_ratio,
-        )
-
     def _resolve_video_spec(self, hf_config) -> Optional[RustMmVideoSpec]:
         """The video half of the spec, or ``None`` when Rust cannot mirror
         this model's or this server's video processing; images still run."""
@@ -1003,27 +940,20 @@ class RustMmProcessor:
             # Decoded straight from the numpy buffer (a memoryview over the
             # Rust-owned bytes), not from a `.tobytes()` copy of it.
             meta = msgspec.msgpack.decode(memoryview(buffers["mm.meta"]))
-            nemotron = spec.nemotron if isinstance(spec, RustMmModelDirSpec) else None
-            items = []
-            for index, item_meta in enumerate(meta["items"]):
-                item = RustMmProcessor._wrap_item(
-                    index=index, item=item_meta, buffers=buffers, stubs=stubs
+            items = [
+                RustMmProcessor._wrap_item(
+                    index=index, item=item, buffers=buffers, stubs=stubs
                 )
-                counts = item_meta["model_specific_data"]
-                if nemotron is not None:
+                for index, item in enumerate(meta["items"])
+            ]
+            if isinstance(spec, RustMmModelDirSpec) and spec.nemotron is not None:
+                for index, item in enumerate(items):
                     item.model_specific_data = _nemotron_model_kwargs(
-                        spec=nemotron,
-                        video=item_meta["modality"] == "video",
-                        aux=item.model_specific_data,
-                        offsets=item.offsets,
-                        feature_shape=tuple(buffers[f"mm.feature.{index}"].shape),
+                        spec=spec.nemotron,
+                        item=item,
+                        feature_shape=buffers[f"mm.feature.{index}"].shape,
                         input_ids=buffers["input_ids"],
                     )
-                if isinstance(spec, RustMmDeepseekV41Spec):
-                    item.model_specific_data.update(
-                        n_vit_h=counts["n_vit_h"], n_vit_w=counts["n_vit_w"]
-                    )
-                items.append(item)
             if envs.SGLANG_MM_PRECOMPUTE_HASH.get():
                 for item in items:
                     item.set_pad_value()
@@ -1041,7 +971,7 @@ class RustMmProcessor:
                     audio_start_id=spec.audio_start_id,
                     audio_end_id=spec.audio_end_id,
                 )
-            elif isinstance(spec, (RustMmSpec, RustMmDeepseekV41Spec)):
+            elif isinstance(spec, RustMmSpec):
                 output = MultimodalProcessorOutput(
                     mm_items=items,
                     im_token_id=spec.image_token_id,
@@ -1103,7 +1033,14 @@ class RustMmProcessor:
             )
             stubs.append(stub)
             feature = stub
-        model_data = {}
+        model_data = {
+            name: (
+                torch.tensor([value], dtype=torch.long)
+                if name.endswith("_grid_thw")
+                else value
+            )
+            for name, value in item["model_specific_data"].items()
+        }
         for ordinal, name in enumerate(item.get("auxiliary_tensor_names", ())):
             array = buffers[f"mm.aux.{index}.{ordinal}"]
             model_data[name] = torch.from_numpy(array)
@@ -1120,25 +1057,23 @@ class RustMmProcessor:
 def _nemotron_model_kwargs(
     *,
     spec: RustMmNemotronSpec,
-    video: bool,
-    aux: Dict[str, Any],
-    offsets: List[Tuple[int, int]],
+    item: MultimodalDataItem,
     feature_shape: Tuple[int, ...],
     input_ids,
 ) -> Dict[str, Any]:
     """The ``model_specific_data`` of ``nano_nemotron_vl.py::_create_visual_items``
     and ``EVSProcessor.static_size_data_items`` for one item of one request."""
-    if not video:
+    if not item.is_video():
         # The Rust family refuses SGLang's tile path, so every image is dynamic.
-        num_tokens = sum(end - start + 1 for start, end in offsets)
+        num_tokens = sum(end - start + 1 for start, end in item.offsets)
         return {"num_tokens": num_tokens, "is_dynamic": True}
-    _, _, height, width = feature_shape
-    kwargs: Dict[str, Any] = {"frames_per_video": aux["frames_per_video"].tolist()}
+    aux = item.model_specific_data
+    kwargs = {"frames_per_video": aux["frames_per_video"]}
     if spec.video_pruning_rate > 0:
+        _, _, height, width = feature_shape
         side = spec.token_side_pixels
         kwargs["thw_grids"] = [
-            (groups, height // side, width // side)
-            for groups in aux["frame_groups"].tolist()
+            (groups, height // side, width // side) for groups in aux["frame_groups"]
         ]
         # ``pad_input_ids`` replaces it with the padded ids.
         kwargs["pre_chunked_input_ids"] = input_ids.tolist()

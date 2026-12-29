@@ -531,7 +531,7 @@ fn nemotron_video_takes_the_max_frames_hint() {
     assert_eq!(run(Some(1)).unwrap(), [1, 3, 224, 224]);
     assert_eq!(
         run(Some(0)),
-        Err("Nemotron video max_frames must be a positive finite number".to_owned())
+        Err("video num_frames, min_frames and max_frames must be at least 1".to_owned())
     );
 }
 
@@ -683,7 +683,7 @@ fn nemotron_server_values_replace_the_checkpoint_values() {
             video_maintain_aspect_ratio: aspect,
             video_pruning_rate: pruning,
             desired_fps: 1.0,
-            max_frames: -1,
+            max_frames: 64,
         };
         let (spec, video) = spec_from_model_dir(family, &dir, Resampler::Pil).unwrap();
         let ProcessorSpec::NemotronVl(spec) = spec else {
@@ -691,7 +691,7 @@ fn nemotron_server_values_replace_the_checkpoint_values() {
         };
         let frames = SourceFrames::Nemotron {
             fps: 1.0,
-            max_frames: -1,
+            max_frames: 64,
         };
         assert_eq!(video, want.map(|_| VideoPolicy::AtSource(frames)));
         let actual = (spec.video).map(|video| {
@@ -817,8 +817,8 @@ fn muse_spark_refuses_raw_marker_text() {
 }
 
 /// SGLang's items for one image of each binding, with Python's spans, feature shapes
-/// and kwargs: Qwen's grid and the EXIF-transposed K2.5 grid with a batch axis, DeepSeek's
-/// ViT grid as two scalars, and one Llama 4 item per feature run.
+/// and kwargs: Qwen's grid, K2.5's EXIF-transposed grid under the same name, DeepSeek's ViT
+/// grid as two scalars, and one Llama 4 item per feature run.
 #[test]
 fn items_bind_as_python_items() {
     let qwen: Value = serde_json::from_slice(
@@ -865,7 +865,7 @@ fn items_bind_as_python_items() {
         [json!([
             [[1, 9]],
             [36, 1176],
-            [["image_grid_thw", [1, 3], [1, 6, 6]]]
+            [["image_grid_thw", [3], [1, 6, 6]]]
         ])]
     );
     let kimi_ids = [
@@ -876,7 +876,7 @@ fn items_bind_as_python_items() {
         [json!([
             [[6, 11]],
             [24, 3, 14, 14],
-            [["image_grid_thw", [1, 3], [1, 6, 4]]]
+            [["image_grid_thw", [3], [1, 6, 4]]]
         ])]
     );
     assert_eq!(
