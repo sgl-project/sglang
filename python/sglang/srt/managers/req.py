@@ -26,7 +26,20 @@ from concurrent.futures import Future
 from enum import Enum, auto
 from functools import cached_property
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Protocol,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+    runtime_checkable,
+)
 
 import numpy as np
 import torch
@@ -90,7 +103,6 @@ from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, ge
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.tokenizer.ergo_tokenizer import ErgoControlProtocol, ErgoTokenizer
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 from sglang.srt.utils.weight_versions import (
@@ -112,6 +124,23 @@ logger = logging.getLogger(__name__)
 # Consecutive refused host load-backs, with no device state to fall back on,
 # before a queued request matches from root and recomputes its prefix.
 LOAD_BACK_REFUSAL_LIMIT = 3
+
+
+class _ReasoningPrefix(Protocol):
+    def stop_start(
+        self,
+        *,
+        output_ids: Sequence[int],
+        start: int,
+        new_accept_len: int,
+        accept_tokens: Optional[List[int]],
+        stop_ids: frozenset[int],
+    ) -> Optional[int]: ...
+
+
+@runtime_checkable
+class _SupportsReasoningPrefix(Protocol):
+    def new_reasoning_prefix(self) -> Optional[_ReasoningPrefix]: ...
 
 
 class RetractionAction(Enum):
@@ -575,8 +604,7 @@ class Req(ReqDllmMixin):
         self.routing_key = routing_key
 
         # Check finish
-        self._tokenizer = None
-        self._ergo_stop_protocol: Optional[ErgoControlProtocol] = None
+        self.tokenizer = None
         self._cached_stop_token_ids: Optional[frozenset[int]] = None
         self._stop_ids_tokenizer = None
         self._stop_ids_sampling_params = None
@@ -1367,72 +1395,33 @@ class Req(ReqDllmMixin):
             self.sampling_params.stop_regex_max_len + 1,
         )
 
-    @property
-    def tokenizer(self):
-        return self._tokenizer
-
-    @tokenizer.setter
-    def tokenizer(self, tokenizer):
-        self._tokenizer = tokenizer
-        self._ergo_stop_protocol = (
-            tokenizer.control_protocol if isinstance(tokenizer, ErgoTokenizer) else None
-        )
-        self._ergo_stop_cursor = None
-
-    def _extend_ergo_stop_prefix(
-        self, start: int, new_accepted_len: int, accepted_tokens: Optional[List[int]]
-    ) -> Optional[int]:
-        """Skip adjacent Ergo reasoning blocks only until the first answer token."""
-        protocol = self._ergo_stop_protocol
-        if protocol is None:
-            return start
-
-        # Output is append-only within a generation. Preview may inspect a draft
-        # suffix but must never advance the committed cursor past a rejected token.
-        pos, thinking = self._ergo_stop_cursor or (start, False)
-        committed = len(self.output_ids)
-        suffix = accepted_tokens or ()
-
-        def token_at(index):
-            if index < committed:
-                return self.output_ids[index]
-            return suffix[index - committed]
-
-        if token_at(start - 1) != protocol.reasoning_close_id:
-            return start
-        while pos < committed + len(suffix):
-            token = token_at(pos)
-            if thinking:
-                thinking = token != protocol.reasoning_close_id
-            elif token == protocol.reasoning_open_id:
-                thinking = True
-            else:
-                break
-            pos += 1
-        if accepted_tokens is None:
-            self._ergo_stop_cursor = pos, thinking
-        if thinking:
-            return None
-        if pos > start and not self.sampling_params.ignore_eos:
-            # Do not let a later answer string mask a mandatory token stop
-            # within the leading blocks accepted in this speculative step.
-            begin = committed + len(suffix) - new_accepted_len
-            stops = self.get_stop_token_ids()
-            if any(token_at(i) in stops for i in range(max(0, begin), pos)):
-                return None
-        return pos
-
     def _stop_window_tail_len(
         self,
         total_len: int,
         new_accepted_len: int,
         start_idx: Optional[int],
-        accepted_tokens: Optional[List[int]] = None,
+        accept_tokens: Optional[List[int]] = None,
     ) -> int:
         if start_idx and start_idx < total_len:
-            start_idx = self._extend_ergo_stop_prefix(
-                start_idx, new_accepted_len, accepted_tokens
-            )
+            if self._prefix_tokenizer is not self.tokenizer:
+                self._reasoning_prefix = (
+                    self.tokenizer.new_reasoning_prefix()
+                    if isinstance(self.tokenizer, _SupportsReasoningPrefix)
+                    else None
+                )
+                self._prefix_tokenizer = self.tokenizer
+            if self._reasoning_prefix is not None:
+                start_idx = self._reasoning_prefix.stop_start(
+                    output_ids=self.output_ids,
+                    start=start_idx,
+                    new_accept_len=new_accepted_len,
+                    accept_tokens=accept_tokens,
+                    stop_ids=(
+                        frozenset()
+                        if self.sampling_params.ignore_eos
+                        else self.get_stop_token_ids()
+                    ),
+                )
         if start_idx is None:
             return 0
         avail = total_len - start_idx
@@ -1846,7 +1835,8 @@ class Req(ReqDllmMixin):
             self.initial_reasoning_state == InitialReasoningState.CLOSED
         )
         self._reasoning_end_idx: Optional[int] = 0 if self._is_reasoning_over else None
-        self._ergo_stop_cursor: Optional[Tuple[int, bool]] = None
+        self._prefix_tokenizer = None
+        self._reasoning_prefix: Optional[_ReasoningPrefix] = None
         self.reasoning_tokens = 0
         self._think_end_matcher: Optional[TokenSequenceMatcher] = None
         self._think_end_match_len = 0

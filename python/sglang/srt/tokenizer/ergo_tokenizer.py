@@ -33,6 +33,51 @@ class ErgoControlProtocol(msgspec.Struct, frozen=True, kw_only=True):
         return cls(**ids)
 
 
+class _ErgoReasoningPrefix(msgspec.Struct):
+    protocol: ErgoControlProtocol
+    cursor: tuple[int, bool] | None = None
+
+    def stop_start(
+        self,
+        *,
+        output_ids: Sequence[int],
+        start: int,
+        new_accept_len: int,
+        accept_tokens: Sequence[int] | None,
+        stop_ids: frozenset[int],
+    ) -> int | None:
+        """Skip adjacent leading reasoning blocks. None excludes the whole window."""
+        pos, thinking = self.cursor or (start, False)
+        committed = len(output_ids)
+        suffix = accept_tokens or ()
+
+        def token_at(index):
+            return output_ids[index] if index < committed else suffix[index - committed]
+
+        if token_at(start - 1) != self.protocol.reasoning_close_id:
+            return start
+        while pos < committed + len(suffix):
+            token = token_at(pos)
+            if thinking:
+                thinking = token != self.protocol.reasoning_close_id
+            elif token == self.protocol.reasoning_open_id:
+                thinking = True
+            else:
+                break
+            pos += 1
+        # A speculative preview can include tokens that will later be rejected.
+        if accept_tokens is None:
+            self.cursor = pos, thinking
+        if thinking:
+            return None
+        if pos > start and stop_ids:
+            # A mandatory token stop precedes a later string in the same step.
+            begin = committed + len(suffix) - new_accept_len
+            if any(token_at(i) in stop_ids for i in range(max(0, begin), pos)):
+                return None
+        return pos
+
+
 class ErgoTokenizer:
     is_fast, chat_template = False, None
 
@@ -83,6 +128,11 @@ class ErgoTokenizer:
     def batch_decode(self, batch, skip_special_tokens: bool = False, **_) -> list[str]:
         items = [[t] for t in batch] if batch and isinstance(batch[0], int) else batch
         return [self.decode(t, skip_special_tokens=skip_special_tokens) for t in items]
+
+    def new_reasoning_prefix(self) -> _ErgoReasoningPrefix | None:
+        if self.control_protocol is None:
+            return None
+        return _ErgoReasoningPrefix(self.control_protocol)
 
     def init_xgrammar(self):
         if self.control_protocol is None:
