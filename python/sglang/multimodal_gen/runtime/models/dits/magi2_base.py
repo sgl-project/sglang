@@ -1084,6 +1084,13 @@ def _get_sol_force_mask(
     return _cache_get_or_build(cache, key, build)
 
 
+def _is_exact_quality_request() -> bool:
+    fc = get_forward_context_or_none()
+    fb = None if fc is None else fc.forward_batch
+    sp = getattr(fb, "sampling_params", None)
+    return getattr(sp, "quality", None) == "exact"
+
+
 class _Attention(nn.Module):
     def __init__(
         self,
@@ -1103,7 +1110,6 @@ class _Attention(nn.Module):
         self.ring_group = ring_group
         self.ring_size = int(ring_size)
         self.ring_rank = int(ring_rank)
-        self._ring_sdma_agreed: bool | None = None
         self._warned_ring_sol: bool = False
         self.dim = cfg.head_dim
         self.tp_group = _tp_group()
@@ -1788,17 +1794,12 @@ class _Attention(nn.Module):
         q_sub: torch.Tensor,
         k_sub: torch.Tensor,
         v_sub: torch.Tensor,
+        *,
+        use_rocm_v4: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute exact BF16 attention returning pre-sink ``(out, lse)``."""
         scale = self.dim**-0.5
-        if (
-            q_sub.is_cuda
-            and current_platform.is_rocm()
-            and not torch.is_grad_enabled()
-            and not torch.compiler.is_compiling()
-            and request_allows("lossless")
-            and (self.impl is None or type(self.impl).__name__ == "AITerImpl")
-        ):
+        if use_rocm_v4:
             from sglang.multimodal_gen.runtime.layers.attention.backends.aiter_mha_v4 import (
                 mha_v4_forward_with_lse,
                 mha_v4_gqa_lse_supported,
@@ -1809,6 +1810,11 @@ class _Attention(nn.Module):
         if q_sub.is_cuda:
             self._ensure_impl(q_sub.dtype, q_sub.size(2), k_sub.size(2))
             return self.impl.forward(q_sub, k_sub, v_sub, return_softmax_lse=True)
+        if q_sub.device.type != "cpu":
+            raise RuntimeError(
+                "MAGI-2 Ring Attention requires an LSE-capable GPU attention "
+                f"backend; device type {q_sub.device.type!r} is unsupported."
+            )
         # Portable CPU exact FP32 attention (for CPU unit tests).
         gqa = q_sub.size(2) // k_sub.size(2)
         qf = q_sub[0].float().transpose(0, 1)
@@ -1835,6 +1841,7 @@ class _Attention(nn.Module):
         """Apply MAGI-2 learned sink logit and zero-pad to ``total_len``."""
         if (
             out.is_cuda
+            and out.dtype == q_valid.dtype
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
             and request_allows("lossless")
@@ -1858,6 +1865,7 @@ class _Attention(nn.Module):
         q_nv: tuple[int, int],
         k_nv: tuple[int, int],
         fmt: str,
+        use_rocm_v4: bool,
         use_split_quant: bool,
         kv_cache: dict | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1868,10 +1876,11 @@ class _Attention(nn.Module):
         audio/text queries and keys in exact BF16.
         """
         if not use_split_quant:
-            return self._attend_bf16_lse(q_valid, k_chunk, v_chunk)
+            return self._attend_bf16_lse(
+                q_valid, k_chunk, v_chunk, use_rocm_v4=use_rocm_v4
+            )
 
         from sglang.multimodal_gen.runtime.layers.attention.backends.aiter_mha_v4 import (
-            mha_v4_forward_with_lse,
             mha_v4_forward_with_prepared_kv,
             mha_v4_gqa_lse_supported,
             mha_v4_prepare_kv,
@@ -1886,7 +1895,9 @@ class _Attention(nn.Module):
         k_has_nv = k_nv_lo < k_nv_hi
 
         if q_has_nv and q_nv_lo == 0 and q_nv_hi == valid_q:
-            return self._attend_bf16_lse(q_valid, k_chunk, v_chunk)
+            return self._attend_bf16_lse(
+                q_valid, k_chunk, v_chunk, use_rocm_v4=use_rocm_v4
+            )
 
         if not q_has_nv:
             q_vid = q_valid
@@ -1899,7 +1910,9 @@ class _Attention(nn.Module):
 
         k_all_nv = k_has_nv and k_nv_lo == 0 and k_nv_hi == valid_k
         if k_all_nv:
-            o_v, lse_v = self._attend_bf16_lse(q_vid, k_chunk, v_chunk)
+            o_v, lse_v = self._attend_bf16_lse(
+                q_vid, k_chunk, v_chunk, use_rocm_v4=use_rocm_v4
+            )
         else:
             if not k_has_nv:
                 k_vid, v_vid = k_chunk, v_chunk
@@ -1933,20 +1946,20 @@ class _Attention(nn.Module):
                     fmt,
                     build=lambda: mha_v4_prepare_kv(k_vid, v_vid, fmt=fmt),
                 )
-                if prepared is not None:
-                    o_v, lse_v, _ = mha_v4_forward_with_prepared_kv(
-                        q_vid, prepared, scale, restore_k_mean=True
-                    )
-                else:
-                    o_v, lse_v = mha_v4_forward_with_lse(
-                        q_vid, k_vid, v_vid, scale, fmt=fmt
-                    )
+                o_v, lse_v, _ = mha_v4_forward_with_prepared_kv(
+                    q_vid, prepared, scale, restore_k_mean=True
+                )
             else:
-                o_v, lse_v = self._attend_bf16_lse(q_vid, k_vid, v_vid)
+                o_v, lse_v = self._attend_bf16_lse(
+                    q_vid, k_vid, v_vid, use_rocm_v4=use_rocm_v4
+                )
 
             if k_has_nv:
                 o_vn, lse_vn = self._attend_bf16_lse(
-                    q_vid, k_chunk[:, k_nv_lo:k_nv_hi], v_chunk[:, k_nv_lo:k_nv_hi]
+                    q_vid,
+                    k_chunk[:, k_nv_lo:k_nv_hi],
+                    v_chunk[:, k_nv_lo:k_nv_hi],
+                    use_rocm_v4=use_rocm_v4,
                 )
                 o_v, lse_v = merge_two_lse(o_v, lse_v, o_vn, lse_vn)
 
@@ -1954,7 +1967,10 @@ class _Attention(nn.Module):
             return o_v, lse_v
 
         o_n, lse_n = self._attend_bf16_lse(
-            q_valid[:, q_nv_lo:q_nv_hi], k_chunk, v_chunk
+            q_valid[:, q_nv_lo:q_nv_hi],
+            k_chunk,
+            v_chunk,
+            use_rocm_v4=use_rocm_v4,
         )
         if q_nv_hi == valid_q:
             return torch.cat((o_v, o_n), dim=1), torch.cat((lse_v, lse_n), dim=2)
@@ -1964,6 +1980,77 @@ class _Attention(nn.Module):
             torch.cat((o_v[:, :q_nv_lo], o_n, o_v[:, q_nv_lo:]), dim=1),
             torch.cat((lse_v[:, :, :q_nv_lo], lse_n, lse_v[:, :, q_nv_lo:]), dim=2),
         )
+
+    def _resolve_ring_attn_mode(
+        self,
+        q: torch.Tensor,
+        *,
+        valid: int,
+        video_prefix_len: int,
+        has_nonvideo: bool,
+        nonvideo_span: tuple[int, int] | None,
+    ) -> tuple[str, bool, bool, tuple[int, int] | None]:
+        """Resolve Ring Attention format, ROCm v4 eligibility, and split-quant mode."""
+        if (
+            not self._warned_ring_sol
+            and self.layer_idx == 0
+            and (
+                (not current_platform.is_rocm() and is_magi2_cuda_sol_selected())
+                or (
+                    current_platform.is_rocm()
+                    and self._resolved_sol_attn_beta() is not None
+                )
+            )
+        ):
+            self._warned_ring_sol = True
+            logger.warning(
+                "MAGI-2 Sol-Attn is not supported with ring_degree=%d > 1; "
+                "falling back to dense Ring Attention.",
+                self.ring_size,
+            )
+
+        use_rocm_v4 = (
+            q.is_cuda
+            and current_platform.is_rocm()
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and request_allows("lossless")
+            and (self.impl is None or type(self.impl).__name__ == "AITerImpl")
+        )
+        fmt = "bf16"
+        if use_rocm_v4:
+            fmt = self._effective_attn_format(
+                video_prefix_len=video_prefix_len,
+                valid=valid,
+                has_nonvideo=has_nonvideo,
+                nonvideo_span=nonvideo_span,
+            )
+            if fmt not in ("bf16", "bf16_v3", "mxfp8"):
+                raise ValueError(
+                    f"MAGI-2 Ring Attention (ring_degree={self.ring_size}) only supports "
+                    f"attention formats ('bf16', 'bf16_v3', 'mxfp8'), got {fmt!r}."
+                )
+            if fmt == "bf16_v3":
+                use_rocm_v4 = False
+                fmt = "bf16"
+        eff_nv_span = (
+            nonvideo_span
+            if nonvideo_span is not None
+            else ((video_prefix_len, valid) if video_prefix_len > 0 else None)
+        )
+        use_split_quant = (
+            use_rocm_v4
+            and fmt == "mxfp8"
+            and q.size(0) == 1
+            and (
+                not has_nonvideo
+                or (
+                    eff_nv_span is not None
+                    and 0 <= eff_nv_span[0] < eff_nv_span[1] <= valid
+                )
+            )
+        )
+        return fmt, use_rocm_v4, use_split_quant, eff_nv_span
 
     def _attend_ring(
         self,
@@ -1992,22 +2079,10 @@ class _Attention(nn.Module):
             _a2a_staging_buffer,
         )
 
-        if (
-            not self._warned_ring_sol
-            and self.layer_idx == 0
-            and (
-                (not current_platform.is_rocm() and is_magi2_cuda_sol_selected())
-                or (
-                    current_platform.is_rocm()
-                    and self._resolved_sol_attn_beta() is not None
-                )
-            )
-        ):
-            self._warned_ring_sol = True
-            logger.warning(
-                "MAGI-2 Sol-Attn is not supported with ring_degree=%d > 1; "
-                "falling back to dense Ring Attention.",
-                self.ring_size,
+        if _is_exact_quality_request():
+            raise ValueError(
+                "MAGI-2 Ring Attention (ring_degree > 1) does not support "
+                "quality='exact'; use quality='lossless' or quality='high'."
             )
 
         ring_pg = self.ring_group
@@ -2018,41 +2093,12 @@ class _Attention(nn.Module):
         valid_q = max(0, min(valid - q_lo, s_ring))
         q_valid = q[:, :valid_q]
 
-        use_rocm_v4 = (
-            q.is_cuda
-            and current_platform.is_rocm()
-            and not torch.is_grad_enabled()
-            and not torch.compiler.is_compiling()
-            and request_allows("lossless")
-            and (self.impl is None or type(self.impl).__name__ == "AITerImpl")
-        )
-        fmt = "bf16"
-        if use_rocm_v4:
-            fmt = self._effective_attn_format(
-                video_prefix_len=video_prefix_len,
-                valid=valid,
-                has_nonvideo=has_nonvideo,
-                nonvideo_span=nonvideo_span,
-            )
-            if fmt == "bf16_v3":
-                use_rocm_v4 = False
-                fmt = "bf16"
-        eff_nv_span = (
-            nonvideo_span
-            if nonvideo_span is not None
-            else ((video_prefix_len, valid) if video_prefix_len > 0 else None)
-        )
-        use_split_quant = (
-            use_rocm_v4
-            and fmt == "mxfp8"
-            and q.size(0) == 1
-            and (
-                not has_nonvideo
-                or (
-                    eff_nv_span is not None
-                    and 0 <= eff_nv_span[0] < eff_nv_span[1] <= valid
-                )
-            )
+        fmt, use_rocm_v4, use_split_quant, eff_nv_span = self._resolve_ring_attn_mode(
+            q,
+            valid=valid,
+            video_prefix_len=video_prefix_len,
+            has_nonvideo=has_nonvideo,
+            nonvideo_span=nonvideo_span,
         )
 
         def _nv_local(lo_global: int, valid_len: int) -> tuple[int, int]:
@@ -2102,6 +2148,7 @@ class _Attention(nn.Module):
                 q_nv=q_nv,
                 k_nv=_nv_local(k_lo, valid_k),
                 fmt=fmt,
+                use_rocm_v4=use_rocm_v4,
                 use_split_quant=use_split_quant,
                 kv_cache=kv_cache,
             )
@@ -2115,9 +2162,16 @@ class _Attention(nn.Module):
                     lse_c,
                     sinks=sink,
                     total_seqlen=s_ring,
+                    out_dtype=q_valid.dtype,
                 )
             else:
-                acc_o, acc_lse = merge_two_lse(acc_o, acc_lse, o_c, lse_c)
+                acc_o, acc_lse = merge_two_lse(
+                    acc_o,
+                    acc_lse,
+                    o_c,
+                    lse_c,
+                    out_dtype=torch.float32,
+                )
 
         if cached_remote is not None:
             for step in range(ring_size):
@@ -2433,7 +2487,94 @@ class _Attention(nn.Module):
             nonvideo_span=nonvideo_span,
         )
 
-    def _can_sdma_pipeline(self, x: torch.Tensor, tokens: int) -> bool:
+    def _ring_all_agree(self, ok: bool, device: torch.device) -> bool:
+        if self.ring_size <= 1:
+            return ok
+        vote = torch.tensor([int(ok)], dtype=torch.int32, device=device)
+        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.ring_group)
+        return bool(vote.item())
+
+    def _prepare_sdma_buffers(
+        self, plan, dtype: torch.dtype, device: torch.device
+    ) -> bool:
+        from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+            SDMA_A2A,
+            _AttentionLayout,
+        )
+
+        if plan is None or SDMA_A2A.failed:
+            return False
+        esz = torch.empty((), dtype=dtype).element_size()
+        layout = _AttentionLayout(plan, esz, plan.kv_exchange_groups())
+        return SDMA_A2A._ensure_send_scratch(
+            layout.send_bytes, device
+        ) and SDMA_A2A._reserve(layout.recv_bytes)
+
+    def _agree_ring_sdma_attempt(
+        self,
+        *,
+        plan,
+        dtype: torch.dtype,
+        device: torch.device,
+        check,
+        extra_ok: bool = True,
+        buffers_ready: bool = False,
+    ) -> tuple[bool, bool]:
+        """Agree across the Ring on whether an SDMA attempt can run and whether
+        its first-sight check is already verified on every node.
+
+        Returns ``(should_run, was_decided)``.
+        """
+        from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+            SDMA_A2A,
+        )
+
+        if self.ring_size <= 1:
+            was_decided = (
+                check is None
+                or check in SDMA_A2A.verified
+                or check in SDMA_A2A.mismatched
+            )
+            return True, was_decided
+
+        buf_ok = (
+            plan is not None and not SDMA_A2A.failed
+            if buffers_ready
+            else self._prepare_sdma_buffers(plan, dtype, device)
+        )
+        check_ok = check is None or check not in SDMA_A2A.mismatched
+        eligible = extra_ok and buf_ok and check_ok
+        verified = check is None or check in SDMA_A2A.verified
+        vote = torch.tensor(
+            [int(eligible), int(verified), int(check_ok)],
+            dtype=torch.int32,
+            device=device,
+        )
+        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.ring_group)
+        all_eligible, all_verified, all_check_ok = (bool(v) for v in vote.tolist())
+        if check is not None and not all_check_ok:
+            SDMA_A2A.verified.discard(check)
+            SDMA_A2A.mismatched.add(check)
+        if not all_eligible:
+            return False, True
+        if check is not None and not all_verified:
+            SDMA_A2A.verified.discard(check)
+        return True, all_verified
+
+    def _sync_ring_sdma_check(self, check, device: torch.device) -> None:
+        if self.ring_size <= 1 or check is None:
+            return
+        from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+            SDMA_A2A,
+        )
+
+        if not self._ring_all_agree(check in SDMA_A2A.verified, device):
+            SDMA_A2A.verified.discard(check)
+            SDMA_A2A.mismatched.add(check)
+
+    def _can_sdma_pipeline(
+        self, x: torch.Tensor, tokens: int, *, dtype: torch.dtype | None = None
+    ) -> bool:
         from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
             is_in_breakable_cuda_graph,
         )
@@ -2463,11 +2604,12 @@ class _Attention(nn.Module):
 
         ready = sdma_a2a_ready(get_sp_group().ulysses_group, opt_in=True)
         if self.ring_size > 1:
-            if self._ring_sdma_agreed is None:
-                vote = torch.tensor([int(ready)], dtype=torch.int32, device=x.device)
-                dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.ring_group)
-                self._ring_sdma_agreed = bool(vote.item())
-            return self._ring_sdma_agreed
+            if ready:
+                plan = self._sdma_pipeline_plan(tokens)
+                ready = self._prepare_sdma_buffers(
+                    plan, x.dtype if dtype is None else dtype, x.device
+                )
+            return self._ring_all_agree(ready, x.device)
         return ready
 
     def _sdma_pipeline_plan(self, tokens: int):
@@ -2656,26 +2798,48 @@ class _Attention(nn.Module):
         attn_fmt, sol_beta, nv_sig, skip_exact_check = self._sdma_attention_settings(
             valid, video_prefix_len, has_nonvideo, nonvideo_span
         )
-        return SDMA_A2A.pipelined_attention(
+        signature = (
+            "magi2_base_sink",
+            valid,
+            request_allows("lossless"),
+            attn_fmt,
+            sol_beta,
+            sol_modality_valid is not None,
+            bool(force_dense_video_ranges),
+            nv_sig,
+            self.ring_size,
+        )
+        plan = self._sdma_pipeline_plan(q.size(1)) if self.ring_size > 1 else None
+        check = (
+            None
+            if skip_exact_check or plan is None
+            else (("sdma_pipeline", plan, q.dtype), signature)
+        )
+        stride_ok = all(
+            t.stride(-1) == 1 and t.stride(-2) == self.dim for t in (q, k, v)
+        )
+        should_run, was_decided = self._agree_ring_sdma_attempt(
+            plan=plan,
+            dtype=q.dtype,
+            device=q.device,
+            check=check,
+            extra_ok=stride_ok,
+        )
+        if not should_run:
+            return None
+        out = SDMA_A2A.pipelined_attention(
             q,
             k,
             v,
             attend_group,
             groups,
             sequential=None if skip_exact_check else sequential,
-            signature=(
-                "magi2_base_sink",
-                valid,
-                request_allows("lossless"),
-                attn_fmt,
-                sol_beta,
-                sol_modality_valid is not None,
-                bool(force_dense_video_ranges),
-                nv_sig,
-                self.ring_size,
-            ),
+            signature=signature,
             beside_first=beside_first,
         )
+        if not was_decided and out is not None:
+            self._sync_ring_sdma_check(check, q.device)
+        return out
 
     def _linear_qkv_col_slice(
         self,
@@ -2730,6 +2894,7 @@ class _Attention(nn.Module):
         global_unsorted: bool | None = None,
         force_dense_video_ranges: tuple[tuple[int, int], ...] = (),
         has_nonvideo: bool = False,
+        ring_buffers_ready: bool = False,
     ) -> torch.Tensor | None:
         """Zero-copy KV-first SDMA Ulysses GQA pipeline with direct-to/from-SDMA
         Triton kernels and ``linear_g`` hidden behind ``Q_g0`` + ``O_{G-1}`` SDMA."""
@@ -2769,7 +2934,12 @@ class _Attention(nn.Module):
             head_dim=self.dim,
             groups=groups,
         )
-        if plan is None:
+        if self.ring_size > 1 and not ring_buffers_ready:
+            if not self._ring_all_agree(
+                self._prepare_sdma_buffers(plan, x.dtype, x.device), x.device
+            ):
+                return None
+        elif plan is None:
             return None
         attn_fmt, sol_beta, nv_sig, skip_exact_check = self._sdma_attention_settings(
             valid, video_prefix_len, has_nonvideo, nonvideo_span
@@ -2891,7 +3061,18 @@ class _Attention(nn.Module):
                     local_rank=local_rank,
                 )
 
-            return SDMA_A2A.fused_gqa_attention(
+            check = None if skip_exact_check else verification_key
+            should_run, was_decided = self._agree_ring_sdma_attempt(
+                plan=plan,
+                dtype=x.dtype,
+                device=x.device,
+                check=check,
+                buffers_ready=True,
+            )
+            if not should_run:
+                return None
+
+            out = SDMA_A2A.fused_gqa_attention(
                 s_local=tokens,
                 heads=(self.num_heads, self.num_kv_heads, self.num_kv_heads),
                 head_dim=self.dim,
@@ -2905,6 +3086,9 @@ class _Attention(nn.Module):
                 signature=signature,
                 **callbacks,
             )
+            if not was_decided and out is not None:
+                self._sync_ring_sdma_check(check, x.device)
+            return out
 
         signature_fields = (
             valid,
@@ -2919,6 +3103,7 @@ class _Attention(nn.Module):
             sol_beta,
             sol_modality_valid is not None,
             bool(force_dense_video_ranges),
+            self.ring_size,
         )
 
         # Projection and transfer callbacks share the same buffers across
@@ -3250,7 +3435,9 @@ class _Attention(nn.Module):
         early_sigmoid = fuse_qkv and current_platform.is_rocm()
         x = _pre_norm(self.pre_norm, x, ids)
         tokens = x.size(0)
-        use_sdma = self._can_sdma_pipeline(x, tokens)
+        use_sdma = self._can_sdma_pipeline(
+            x, tokens, dtype=x.dtype if fuse_qkv else torch.bfloat16
+        )
         pack_qkv = fuse_qkv and self.size > 1 and not use_sdma
         if fuse_qkv:
             if perm is None:
@@ -3273,6 +3460,7 @@ class _Attention(nn.Module):
                     inv_perm,
                     ordered=ordered,
                     global_unsorted=global_unsorted,
+                    ring_buffers_ready=self.ring_size > 1,
                     **attn_kwargs,
                 )
                 if gated is not None:
@@ -3901,6 +4089,8 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.ring_rank = dist.get_rank(ring_group) if ring_group is not None else 0
         if tp_group is not None and self.ring_size > 1:
             raise ValueError("MAGI-2 cannot combine TP > 1 with ring_degree > 1")
+        if self.ring_size > 1 and current_platform.is_npu():
+            raise ValueError("MAGI-2 does not support ring_degree > 1 on Ascend NPU")
         self.sp_size = self.size * self.ring_size
         self.sp_rank = self.ring_rank * self.size + self.rank
         if self.ring_size == 1:
@@ -4826,6 +5016,11 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         and asymmetric Cache-DiT falls back to modality-split TaylorSeer.
         """
         del plan_step_phase
+        if self.ring_size > 1 and _is_exact_quality_request():
+            raise ValueError(
+                "MAGI-2 Ring Attention (ring_degree > 1) does not support "
+                "quality='exact'; use quality='lossless' or quality='high'."
+            )
         # BCG keeps tensors as top-level arguments for readonly input tracking.
         if step_plan is None and plan_meta is not None:
             if (

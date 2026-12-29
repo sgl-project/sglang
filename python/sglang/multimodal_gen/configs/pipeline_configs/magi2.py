@@ -347,6 +347,11 @@ class Magi2BasePipelineConfig(PipelineConfig):
             raise ValueError(
                 f"MAGI-2 ring_degree ({ring_size}) must divide num_gpus ({size})"
             )
+        if ring_size > 1 and current_platform.is_npu():
+            raise ValueError(
+                "MAGI-2 ring_degree > 1 is not supported on Ascend NPU; "
+                f"got ring_degree={ring_size}"
+            )
         if tp_size > 1 and (
             ring_size != 1
             or not current_platform.is_cuda()

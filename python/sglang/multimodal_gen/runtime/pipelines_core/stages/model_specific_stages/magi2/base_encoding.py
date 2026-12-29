@@ -917,6 +917,7 @@ class Magi2BaseTextEncodingStage(PipelineStage):
     ) -> torch.Tensor:
         global _LOGGED_TP_ACTIVE
         use_tp = self._is_tp_active(group)
+        tp_dispatched = False
         if use_tp:
             if not _LOGGED_TP_ACTIVE:
                 _LOGGED_TP_ACTIVE = True
@@ -929,13 +930,17 @@ class Magi2BaseTextEncodingStage(PipelineStage):
                 # Signal SP peers with a tiny control message, then broadcast
                 # LM activations strictly intra-node on ring_rank 0's ulysses_group.
                 group.broadcast_tensor_dict({"mode": "tp_lm_ulysses"}, src=0)
-                self._broadcast_tp_lm_tensors(
-                    group.ulysses_group,
-                    device,
-                    attention_mask=attention_mask,
-                    inputs_embeds=inputs_embeds,
-                    position_ids=position_ids,
-                )
+                tp_dispatched = True
+                try:
+                    self._broadcast_tp_lm_tensors(
+                        group.ulysses_group,
+                        device,
+                        attention_mask=attention_mask,
+                        inputs_embeds=inputs_embeds,
+                        position_ids=position_ids,
+                    )
+                except Exception as exc:
+                    raise _AlreadySyncedRankError(exc) from exc
             else:
                 payload: dict[str, Any] = {
                     "mode": "tp_lm",
@@ -945,6 +950,7 @@ class Magi2BaseTextEncodingStage(PipelineStage):
                 if position_ids is not None:
                     payload["position_ids"] = position_ids.contiguous()
                 group.broadcast_tensor_dict(payload, src=0)
+                tp_dispatched = True
         kwargs: dict[str, Any] = {
             "attention_mask": attention_mask,
             "inputs_embeds": inputs_embeds,
@@ -960,7 +966,7 @@ class Magi2BaseTextEncodingStage(PipelineStage):
                 ) as enc:
                     hidden = enc(**kwargs)
         except Exception as exc:
-            if use_tp and getattr(group, "ring_world_size", 1) <= 1:
+            if tp_dispatched:
                 raise _AlreadySyncedRankError(exc) from exc
             raise
         result = hidden[0, start:].to(torch.bfloat16).contiguous()
@@ -1200,20 +1206,14 @@ class Magi2BaseTextEncodingStage(PipelineStage):
                                 }
                                 if "position_ids" in msg:
                                     kwargs["position_ids"] = msg["position_ids"]
-                            try:
-                                with self.use_declared_component(
-                                    component_name="text_encoder",
-                                    module=self.text_encoder,
-                                ) as enc:
-                                    hidden = enc(**kwargs)
-                                del hidden
-                                if device.type == "cuda" and torch.cuda.is_available():
-                                    torch.cuda.empty_cache()
-                            except Exception:
-                                if msg.get("mode") != "tp_lm_ulysses":
-                                    raise
-                                # Wait for rank 0's error payload over sp_group so
-                                # non-zero ring nodes never hang.
+                            with self.use_declared_component(
+                                component_name="text_encoder",
+                                module=self.text_encoder,
+                            ) as enc:
+                                hidden = enc(**kwargs)
+                            del hidden
+                            if device.type == "cuda" and torch.cuda.is_available():
+                                torch.cuda.empty_cache()
                             continue
                         payload = msg
                         break

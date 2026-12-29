@@ -19,24 +19,53 @@ def _args(over_cuda_ipc: bool = True, **overrides) -> SimpleNamespace:
             ulysses_exchange_over_cuda_ipc=lambda server_args: over_cuda_ipc
         ),
         nnodes=1,
+        num_gpus=4,
         ulysses_degree=4,
+        sp_degree=4,
+        dp_size=1,
+        tp_size=1,
+        pp_size=1,
+        enable_cfg_parallel=False,
     )
     args.update(overrides)
     return SimpleNamespace(**args)
 
 
 def test_a_node_wide_ulysses_group_gets_every_other_gpu():
-    assert _ulysses_peer_devices(_args(), 4) == {
+    expected = {
         0: (1, 2, 3),
         1: (0, 2, 3),
         2: (0, 1, 3),
         3: (0, 1, 2),
     }
+    assert _ulysses_peer_devices(_args(), 4) == expected
+    assert _ulysses_peer_devices(_args(nnodes=2, num_gpus=8, sp_degree=8), 4) == (
+        expected
+    )
 
 
 def test_other_layouts_get_none():
     assert _ulysses_peer_devices(_args(ulysses_degree=2), 4) == {}
     assert _ulysses_peer_devices(_args(nnodes=2), 4) == {}
+    assert _ulysses_peer_devices(_args(nnodes=2, num_gpus=8, sp_degree=4), 4) == {}
+    assert (
+        _ulysses_peer_devices(_args(nnodes=2, num_gpus=8, sp_degree=8, dp_size=2), 4)
+        == {}
+    )
+    assert (
+        _ulysses_peer_devices(_args(nnodes=2, num_gpus=8, sp_degree=8, tp_size=2), 4)
+        == {}
+    )
+    assert (
+        _ulysses_peer_devices(_args(nnodes=2, num_gpus=8, sp_degree=8, pp_size=2), 4)
+        == {}
+    )
+    assert (
+        _ulysses_peer_devices(
+            _args(nnodes=2, num_gpus=8, sp_degree=8, enable_cfg_parallel=True), 4
+        )
+        == {}
+    )
     assert _ulysses_peer_devices(_args(ulysses_degree=1), 1) == {}
     assert _ulysses_peer_devices(_args(over_cuda_ipc=False), 4) == {}
 

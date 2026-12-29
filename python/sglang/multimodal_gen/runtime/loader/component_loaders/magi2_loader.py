@@ -3181,6 +3181,12 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             )
         sp = get_sp_group()
         tp = server_args.tp_size
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if sp.ring_world_size > 1 and current_platform.is_npu():
+            raise ValueError(
+                "MAGI-2 base does not support ring_degree > 1 on Ascend NPU"
+            )
         if tp > 1 and sp.ring_world_size > 1:
             raise ValueError("MAGI-2 base cannot combine TP > 1 with ring_degree > 1")
         ep_group = get_tp_sp_group().device_group if tp > 1 else sp.ulysses_group
@@ -3192,7 +3198,6 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
         tier = resolve_magi2_base_tier(envs.SGLANG_MAGI2_BASE_TIER)
         if tp > 1 and tier is not None:
             raise ValueError("MAGI-2 DiT TP currently supports BF16 only")
-        from sglang.multimodal_gen.runtime.platforms import current_platform
 
         layerwise = server_args.residency_mode(component_name) == LAYERWISE_OFFLOAD
         gptq = tier is not None and tier.expert_fmt == "gptq_int4"

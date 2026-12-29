@@ -1351,3 +1351,400 @@ def test_ring_ulysses_cross_node_validation_layout_and_attention_parity(monkeypa
         )
         assert entry == kv_tag
     assert builds == [(0, 1), (1, 1)]
+
+
+def test_ring_ulysses_review_invariants_and_failure_guards(monkeypatch):
+    """Ring x Ulysses rejects NPU/exact/audio_never_skip/unsupported formats,
+    preserves FP32 intermediate merges, propagates TP peer OOM, and syncs SDMA fallbacks."""
+    import threading
+
+    from sglang.multimodal_gen.configs.models.dits.magi2 import Magi2BaseArchConfig
+    from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+        Magi2BasePipelineConfig,
+    )
+    from sglang.multimodal_gen.runtime.cache import magi2_cache
+    from sglang.multimodal_gen.runtime.cache.cache_dit_integration import CacheDitConfig
+    from sglang.multimodal_gen.runtime.distributed.device_communicators import sdma_a2a
+    from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_text import (
+        _Magi2BaseTextEncoder,
+        _Magi2BaseVisionPeer,
+    )
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        set_forward_context,
+    )
+    from sglang.multimodal_gen.runtime.models.dits import magi2_base as magi2_base_mod
+    from sglang.multimodal_gen.runtime.models.dits.magi2_base import (
+        Magi2BaseDiT,
+        _Attention,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
+        base_denoising,
+        base_encoding,
+    )
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    # 1) Ring on Ascend NPU is rejected at config validation, DiT init, and _attend_bf16_lse.
+    cfg = Magi2BasePipelineConfig()
+    npu_args = SimpleNamespace(
+        num_gpus=16,
+        nnodes=2,
+        ulysses_degree=8,
+        ring_degree=2,
+        sp_degree=16,
+        dp_size=1,
+        tp_size=1,
+        pp_size=1,
+        enable_cfg_parallel=False,
+        attention_backend="fa",
+        component_attention_backends=None,
+        component_residency=None,
+        layerwise_offload_components=None,
+        explicit_residency_mode=lambda _name: None,
+    )
+    with patch.object(current_platform, "is_npu", return_value=True):
+        with pytest.raises(ValueError, match="Ascend NPU"):
+            cfg.validate_server_args(npu_args)
+        ep_g, ring_g, sp_g = object(), object(), object()
+        ws = {ep_g: 2, ring_g: 2, sp_g: 4}
+        rk = {ep_g: 0, ring_g: 0, sp_g: 0}
+        with (
+            patch.object(torch.distributed, "get_world_size", side_effect=ws.get),
+            patch.object(torch.distributed, "get_rank", side_effect=rk.get),
+            pytest.raises(ValueError, match="Ascend NPU"),
+        ):
+            Magi2BaseDiT(_tiny(), ep_group=ep_g, ring_group=ring_g, sp_group=sp_g)
+
+    arch = Magi2BaseArchConfig(
+        hidden_size=128, num_attention_heads=8, num_query_groups=2, head_dim=16
+    )
+    attn = _Attention(arch, 1, 1, 0, layer_idx=0, ring_group=object(), ring_size=2)
+    with pytest.raises(RuntimeError, match="device type 'meta'"):
+        attn._attend_bf16_lse(
+            torch.empty(1, 4, 8, 16, device="meta"),
+            torch.empty(1, 4, 2, 16, device="meta"),
+            torch.empty(1, 4, 2, 16, device="meta"),
+        )
+
+    # 2) quality="exact" is rejected with ring_degree > 1.
+    exact_batch = SimpleNamespace(sampling_params=SimpleNamespace(quality="exact"))
+    with (
+        set_forward_context(0, None, forward_batch=exact_batch, quality="exact"),
+        pytest.raises(ValueError, match="quality='exact'"),
+    ):
+        attn._attend_ring(
+            torch.zeros(1, 4, 8, 16),
+            torch.zeros(1, 4, 2, 16),
+            torch.zeros(1, 4, 2, 16),
+            valid=8,
+            sink=torch.zeros(8),
+        )
+
+    # 3) R=4 BF16 intermediate merges stay in FP32 and only the final sink merge casts to BF16.
+    torch.manual_seed(7)
+    ring4 = 4
+    s_chunk = 4
+    q_all = torch.randn(1, ring4 * s_chunk, 8, 16, dtype=torch.bfloat16)
+    k_all = torch.randn(1, ring4 * s_chunk, 2, 16, dtype=torch.bfloat16)
+    v_all = torch.randn(1, ring4 * s_chunk, 2, 16, dtype=torch.bfloat16)
+    sink4 = torch.randn(8, dtype=torch.float32)
+    merge_dtypes: list[tuple[bool, torch.dtype | None]] = []
+    real_merge = magi2_base_mod.merge_two_lse
+
+    def _spy_merge(*args, **kwargs):
+        merge_dtypes.append((kwargs.get("sinks") is not None, kwargs.get("out_dtype")))
+        return real_merge(*args, **kwargs)
+
+    # Use pre-populated cached_remote to exercise _attend_ring's 4-step accumulation loop directly.
+    ring_attn = _Attention(
+        arch, 1, 1, 0, layer_idx=0, ring_group=object(), ring_size=ring4, ring_rank=0
+    )
+    remote_chunks = {
+        r: (
+            k_all[:, r * s_chunk : (r + 1) * s_chunk],
+            v_all[:, r * s_chunk : (r + 1) * s_chunk],
+        )
+        for r in range(1, ring4)
+    }
+    ring_kv_cache = {("ring_remote_kv", 0, 2): remote_chunks}
+    with patch.object(magi2_base_mod, "merge_two_lse", side_effect=_spy_merge):
+        out_r4 = ring_attn._attend_ring(
+            q_all[:, :s_chunk],
+            k_all[:, :s_chunk],
+            v_all[:, :s_chunk],
+            valid=ring4 * s_chunk,
+            sink=sink4,
+            heads=slice(0, 8),
+            kv_cache=ring_kv_cache,
+        )
+    assert out_r4.dtype == torch.bfloat16
+    assert merge_dtypes == [
+        (False, torch.float32),
+        (False, torch.float32),
+        (True, torch.bfloat16),
+    ]
+
+    # 4) audio_never_skip with ring_degree > 1 is rejected rather than silently inactive.
+    ring_dit = SimpleNamespace(
+        ring_size=2,
+        sp_size=4,
+        size=2,
+        group=object(),
+        sp_group=object(),
+        modules=lambda: (),
+    )
+    with pytest.raises(ValueError, match="audio_never_skip"):
+        magi2_cache.prepare(ring_dit, CacheDitConfig(audio_never_skip=True), None)
+    with pytest.raises(ValueError, match="audio_never_skip"):
+        magi2_cache.prepare(
+            ring_dit, CacheDitConfig(modality_audio_calibrator="never_skip"), None
+        )
+    ctrl = magi2_cache._Magi2AsymCacheController(num_steps=16)
+    with pytest.raises(ValueError, match="audio_never_skip"):
+        ctrl.begin_forward(
+            coords=torch.zeros(4, 10),
+            modality=torch.zeros(4, dtype=torch.long),
+            valid=4,
+            video_prefix_len=2,
+            count=2,
+            start=0,
+            perm=slice(None),
+            inv_perm=slice(None),
+            bands=torch.zeros(4),
+            group=None,
+            size=2,
+            rank=0,
+            rope_fn=lambda c, b: (c, c),
+            ring_size=2,
+        )
+
+    stage = base_denoising.Magi2BaseDenoisingStage(transformer=ring_dit)
+    stage.server_args = SimpleNamespace(
+        ring_degree=2, pipeline_config=SimpleNamespace(audio_shift=3.0)
+    )
+    stage._cache_dit_request_overrides = {}
+    monkeypatch.delenv("SGLANG_CACHE_DIT_AUDIO_NEVER_SKIP", raising=False)
+    default_cfg = stage._build_cache_dit_config(16, [1] * 8 + [0, 1] * 4, "static")
+    assert default_cfg.audio_never_skip is False
+    stage._cache_dit_request_overrides = {"audio_never_skip": True}
+    with pytest.raises(ValueError, match="audio_never_skip"):
+        stage._build_cache_dit_config(16, [1] * 8 + [0, 1] * 4, "static")
+
+    # 5) bf16_v3 disables MHA v4 through the chunk call and unsupported Ring formats fail fast.
+    lossless_batch = SimpleNamespace(
+        sampling_params=SimpleNamespace(quality="lossless")
+    )
+    high_batch = SimpleNamespace(sampling_params=SimpleNamespace(quality="high"))
+
+    class _FakeCudaTensor:
+        is_cuda = True
+
+        def size(self, dim: int) -> int:
+            return (1, 16, 8, 16)[dim]
+
+    with torch.no_grad(), patch.object(current_platform, "is_rocm", return_value=True):
+        ring_attn.attn_quant_format = "bf16"
+        with set_forward_context(
+            0, None, forward_batch=lossless_batch, quality="lossless"
+        ):
+            fmt, use_v4, use_sq, _ = ring_attn._resolve_ring_attn_mode(
+                _FakeCudaTensor(),
+                valid=16,
+                video_prefix_len=0,
+                has_nonvideo=False,
+                nonvideo_span=None,
+            )
+        assert (fmt, use_v4, use_sq) == ("bf16", True, False)
+
+        ring_attn.attn_quant_format = "bf16_v3"
+        with set_forward_context(
+            0, None, forward_batch=lossless_batch, quality="lossless"
+        ):
+            fmt, use_v4, use_sq, _ = ring_attn._resolve_ring_attn_mode(
+                _FakeCudaTensor(),
+                valid=16,
+                video_prefix_len=0,
+                has_nonvideo=False,
+                nonvideo_span=None,
+            )
+        assert (fmt, use_v4, use_sq) == ("bf16", False, False)
+
+        ring_attn.attn_quant_format = "mxfp8"
+        with set_forward_context(0, None, forward_batch=high_batch, quality="high"):
+            fmt, use_v4, use_sq, _ = ring_attn._resolve_ring_attn_mode(
+                _FakeCudaTensor(),
+                valid=16,
+                video_prefix_len=0,
+                has_nonvideo=False,
+                nonvideo_span=None,
+            )
+        assert (fmt, use_v4, use_sq) == ("mxfp8", True, True)
+
+        ring_attn.attn_quant_format = "fp8"
+        with (
+            set_forward_context(0, None, forward_batch=high_batch, quality="high"),
+            pytest.raises(ValueError, match="only supports attention formats"),
+        ):
+            ring_attn._resolve_ring_attn_mode(
+                _FakeCudaTensor(),
+                valid=16,
+                video_prefix_len=0,
+                has_nonvideo=False,
+                nonvideo_span=None,
+            )
+
+    # 6) U4xR2 Qwen TP peer OOM propagates directly instead of re-entering SP broadcast.
+    sp_bcast_calls = [0, 0]
+
+    class _PeerFailGroup:
+        world_size = 4
+        ulysses_world_size = 2
+        ring_world_size = 2
+        ulysses_group = object()
+
+        def __init__(self, r: int):
+            self.rank_in_group = r
+
+        def broadcast_tensor_dict(self, payload, src=0):
+            sp_bcast_calls[self.rank_in_group] += 1
+            if sp_bcast_calls[self.rank_in_group] == 1:
+                return {"mode": "tp_lm_ulysses"}
+            raise AssertionError("Peer must not re-enter SP broadcast after OOM")
+
+    class _OomPeerEncoder(_Magi2BaseTextEncoder):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.tp_rank = 1
+            self.tp_size = 2
+            self.vision_peer = None
+            self._visual_offloaded = False
+            self._visual_cpu_params = []
+            self._visual_cpu_buffers = []
+            self.model = SimpleNamespace(visual=None)
+
+        def forward(self, **inputs):
+            raise torch.OutOfMemoryError("peer OOM before all_reduce")
+
+    peer_stage = base_encoding.Magi2BaseTextEncodingStage(
+        _OomPeerEncoder().eval(), tokenizer=None
+    )
+    peer_stage._vision_capable_ranks = ()
+    # Non-zero ring node peer stays inactive (does not run TP).
+    idle_stage = base_encoding.Magi2BaseTextEncodingStage(
+        _Magi2BaseVisionPeer(None), tokenizer=None
+    )
+    assert peer_stage._is_tp_active(_PeerFailGroup(1))
+    assert not idle_stage._is_tp_active(_PeerFailGroup(2))
+    with (
+        patch.object(base_encoding, "get_tp_sp_group", return_value=_PeerFailGroup(1)),
+        patch.object(
+            base_encoding, "get_local_torch_device", return_value=torch.device("cpu")
+        ),
+        patch.object(
+            base_encoding.Magi2BaseTextEncodingStage,
+            "_broadcast_tp_lm_tensors",
+            return_value=(
+                torch.ones(1, 4, dtype=torch.long),
+                torch.zeros(1, 4, 8),
+                None,
+            ),
+        ),
+        pytest.raises(torch.OutOfMemoryError, match="peer OOM before all_reduce"),
+    ):
+        peer_stage.forward(
+            SimpleNamespace(prompt="hi", extra={}, sampling_params=None),
+            server_args=SimpleNamespace(),
+        )
+    assert sp_bcast_calls[1] == 1
+
+    # 7) Ring SDMA scratch OOM or asymmetric first-sight mismatch agrees across nodes.
+    ring_barrier = threading.Barrier(2)
+    ring_votes: list[torch.Tensor | None] = [None, None]
+    tls_node = threading.local()
+
+    def _ring_min_all_reduce(tensor: torch.Tensor, op=None, group=None):
+        idx = tls_node.idx
+        ring_votes[idx] = tensor.clone()
+        ring_barrier.wait()
+        merged = torch.minimum(ring_votes[0], ring_votes[1])
+        ring_barrier.wait()
+        tensor.copy_(merged)
+
+    node_attns = [
+        _Attention(
+            arch, 1, 2, 0, layer_idx=0, ring_group=object(), ring_size=2, ring_rank=r
+        )
+        for r in range(2)
+    ]
+    plan = sdma_a2a._PipelinePlan(
+        batch=1,
+        s_local=8,
+        heads=(8, 2, 2),
+        head_dim=16,
+        replicated=(0, 0, 0),
+        replicated_first=True,
+        world=2,
+        groups=2,
+        group_sizes=(2, 2),
+    )
+    check_key = (("sdma_fused_gqa", plan, torch.bfloat16), ("sig",))
+
+    def _run_two_nodes(fn):
+        out: list[object] = [None, None]
+
+        def _worker(idx: int):
+            tls_node.idx = idx
+            out[idx] = fn(idx)
+
+        ts = [threading.Thread(target=_worker, args=(i,)) for i in range(2)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=10.0)
+            assert not t.is_alive()
+        return out
+
+    fake_states = [sdma_a2a.SdmaA2AState(), sdma_a2a.SdmaA2AState()]
+    fake_states[0]._ensure_send_scratch = lambda _n, _d: True
+    fake_states[0]._reserve = lambda _n: True
+    fake_states[1]._ensure_send_scratch = lambda _n, _d: False  # Node 1 scratch OOM
+    fake_states[1]._reserve = lambda _n: True
+
+    class _PerThreadSDMA:
+        def __getattr__(self, name):
+            return getattr(fake_states[tls_node.idx], name)
+
+    with (
+        patch.object(torch.distributed, "all_reduce", side_effect=_ring_min_all_reduce),
+        patch.object(sdma_a2a, "SDMA_A2A", _PerThreadSDMA()),
+    ):
+        # Node 1 scratch OOM forces both nodes to fall back together without poisoning mismatched.
+        res_oom = _run_two_nodes(
+            lambda idx: node_attns[idx]._agree_ring_sdma_attempt(
+                plan=plan,
+                dtype=torch.bfloat16,
+                device=torch.device("cpu"),
+                check=check_key,
+                buffers_ready=False,
+            )
+        )
+        assert res_oom == [(False, True), (False, True)]
+        assert check_key not in fake_states[0].mismatched
+        assert check_key not in fake_states[1].mismatched
+
+        # Asymmetric first-sight mismatch reconciles both nodes to mismatched.
+        fake_states[0].verified.add(check_key)
+        fake_states[1].mismatched.add(check_key)
+
+        res_mm = _run_two_nodes(
+            lambda idx: node_attns[idx]._agree_ring_sdma_attempt(
+                plan=plan,
+                dtype=torch.bfloat16,
+                device=torch.device("cpu"),
+                check=check_key,
+                buffers_ready=True,
+            )
+        )
+        assert res_mm == [(False, True), (False, True)]
+        assert check_key not in fake_states[0].verified
+        assert check_key in fake_states[0].mismatched
+        assert check_key in fake_states[1].mismatched
