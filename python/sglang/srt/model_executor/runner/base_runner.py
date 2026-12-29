@@ -374,7 +374,8 @@ class BaseRunner(ABC):
                 schedule.max_total_tokens or 512,
                 max_prefill_buffer_tokens() or schedule.max_prefill_tokens,
             )
-            # Below 64 tokens, MLP and attention GEMMs pick a kernel per exact token count.
+            # dual_gemm compiles per token count up to 16. Larger GEMMs change kernel at
+            # counts between the capture sizes, such as 33.
             sizes = [*range(1, 65), *generate_prefill_cuda_graph_batch_sizes(limit)]
             for n in sorted({ceil_align(n, align) for n in sizes}):
                 if n <= limit:
