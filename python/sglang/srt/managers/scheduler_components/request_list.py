@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import enum
+import operator
 from abc import ABC, abstractmethod
 from typing import (
     TYPE_CHECKING,
@@ -199,11 +200,23 @@ class IndexedReqList(ReqList):
         """Hold the same items in the order given."""
         items = list(items)
         self._compact()
-        if len(items) != len(self._items) or {
-            id(self._req_of(item)) for item in items
-        } != {id(self._req_of(item)) for item in self._items}:
+        if len(items) != len(self._items) or not self._same_requests(items):
             raise RuntimeError(f"A reorder of {self.kind.name} changed its requests")
         self._items = items
+
+    def _same_requests(self, items: List[Any]) -> bool:
+        # FCFS often returns the same objects in the same order.
+        if all(map(operator.is_, items, self._items)):
+            return True
+        # At equal lengths, a permutation must contain distinct requests
+        # that all belong to this list.
+        seen = set()
+        for item in items:
+            req = self._req_of(item)
+            if req.owner_list is not self:
+                return False
+            seen.add(id(req))
+        return len(seen) == len(items)
 
     def _leave(self, reqs: Iterable[Req]) -> None:
         """Drop the items of the given requests; ones not in are ignored."""
