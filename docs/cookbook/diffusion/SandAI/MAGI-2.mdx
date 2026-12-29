@@ -146,9 +146,9 @@ To run MAGI-2 on a single **H200 or RTX PRO 6000 Blackwell**, offload both Qwen 
 
 The planned INT4 checkpoint targets **less than 300 GB of host RAM** for single-GPU inference.
 
-Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). Start with one denoising step to check memory, then set `--num-inference-steps 16` for a full generation.
+Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint).
 
-```bash Single-GPU memory check (720p, 5 seconds)
+```bash Single-GPU generation (720p, 2 seconds, 16 steps)
 export MODEL_PATH=/data/MAGI-2
 export CUDA_VISIBLE_DEVICES=0
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
@@ -165,13 +165,13 @@ sglang generate \
       text_encoder=layerwise-offload dit=layerwise-offload \
   --dit-layerwise-resident-layers 0 --dit-offload-prefetch-size 1 \
   --quality lossless --enable-cache-dit false \
-  --seed 42 --guidance-scale 1 --num-inference-steps 1 \
-  --width 1280 --height 720 --num-frames 126 --fps 25 \
+  --seed 42 --guidance-scale 1 --num-inference-steps 16 \
+  --width 1280 --height 720 --num-frames 50 --fps 25 \
   --save-output \
   --prompt "An architect draws a precise line on paper."
 ```
 
-On one H200, the Python pipeline used **54.47 GiB** for 2 seconds (50 frames, 16 steps including decoding) and **65.46 GiB** for the first 6 steps of a 5-second clip (126 frames, before decoding). We sampled peaks with NVML under a 90 GiB PyTorch allocator limit.
+On one H200, the Python pipeline peaked at **54.47 GiB** for 50 frames and 16 steps including decoding. We sampled memory with NVML under a 90 GiB PyTorch allocator limit.
 
 ### Three starting configurations
 
@@ -528,7 +528,7 @@ For 16-step requests with `"enable_cache_dit": true` and no threshold or schedul
 }
 ```
 
-The `magi2_*` presets require 16 steps. For other step counts, omit `scm_preset` and use a residual difference threshold. On Ascend, choose either a preset or adaptive RDT. Adaptive RDT requires TaylorSeer with DMD disabled.
+The `magi2_*` presets require 16 steps. On Ascend, choose either a preset or adaptive RDT. Adaptive RDT requires TaylorSeer with DMD disabled.
 
 ### Ascend request
 
@@ -600,31 +600,16 @@ On eight MI355Xs, Fast reduced peak allocation from 225.80 to 88.98 GiB per GPU 
 
 On eight Ascend 950 NPUs, mixed precision kept all 40 DiT blocks resident and used MXFP4 for routed experts in 16 blocks. Streamed MXFP8 kept 32 blocks resident. Check video and audio quality against BF16 before switching profiles.
 
-<Accordion title="Ascend 950 at 102 frames (16 and 100 steps)">
+<Accordion title="Ascend 950 at 102 frames (16 steps)">
 For a four-second clip at 25 fps, set `num_frames` to `102` in the [waterfall request](#ascend-request). MAGI-2 aligns 25 fps clips to `4n + 2` frames. These runs used eight Ascend 950 NPUs at 720p with adaptive Cache-DiT.
 
-| Steps | DiT configuration | Run | Denoising (s) | Pipeline total (s) | Peak reserved (GiB) |
-|---:|---|---|---:|---:|---:|
-| 16 | Resident MXFP8 | Warm | 24.24 | 30.90 | 86.46 |
-| 16 | Streamed MXFP8 | Warm | 42.48 | 49.08 | 76.59 |
-| 16 | Resident MXFP8 + MXFP4 ×16 | Cold | 23.08 | 48.75 | 73.89 |
-| 100 | Resident MXFP8 | Warm | 119.24 | 126.01 | 85.99 |
-| 100 | Resident MXFP8 + MXFP4 ×16 | Warm | 111.79 | 118.58 | 73.90 |
-| 100 | Streamed MXFP8 | Warm | 209.32 | 215.87 | 75.49 |
+| DiT configuration | Run | Denoising (s) | Pipeline total (s) | Peak reserved (GiB) |
+|---|---|---:|---:|---:|
+| Resident MXFP8 | Warm | 24.24 | 30.90 | 86.46 |
+| Streamed MXFP8 | Warm | 42.48 | 49.08 | 76.59 |
+| Resident MXFP8 + MXFP4 ×16 | Cold | 23.08 | 48.75 | 73.89 |
 
 At 16 steps, keeping MXFP8 resident reduced warm pipeline time from 49.08 s to 30.90 s. The mixed-precision run was the first request after startup and included 21.14 s of text encoding.
-</Accordion>
-
-<Accordion title="Ascend 950 at 250 frames (100 steps)">
-Set `num_inference_steps` to `100` in the [250-frame request](#ascend-request). It uses a residual difference threshold (RDT) of 0.4 and allows up to two consecutive cached steps. Each row shows one warm run on eight NPUs.
-
-| DiT configuration | RDT | Denoising (s) | Pipeline total (s) | Peak reserved (GiB) |
-|---|---|---:|---:|---:|
-| Streamed MXFP8 | Adaptive | 505.90 | 521.67 | 88.33 |
-| Resident MXFP8 + MXFP4 ×16 | Adaptive | 385.36 | 395.21 | 88.51 |
-| Streamed MXFP8 | Fixed | 479.11 | 495.84 | 84.04 |
-
-With adaptive RDT, resident mixed precision reduced pipeline time by **24%** compared with streamed MXFP8. Both expert precision and the number of resident blocks changed.
 </Accordion>
 
 <Accordion title="Verify Ascend mixed precision in the server log">

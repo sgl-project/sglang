@@ -28,7 +28,7 @@ LOADER = "srt/model_loader/loader.py"
 LOAD_MODEL_UTILS = "srt/model_executor/model_runner_components/load_model_utils.py"
 RUNNER = "srt/model_executor/model_runner.py"
 EXPERT_PACK_LOADER = "srt/model_loader/expert_pack_loader.py"
-IPC_LOADER = "srt/weight_cache/ipc_loader.py"
+SNAPSHOT_LOADER = "srt/weight_cache/snapshot_loader.py"
 WEIGHT_DAEMON = "srt/weight_cache/daemon.py"
 
 
@@ -68,7 +68,7 @@ STAGE_MARKERS: dict[tuple[str, str], Stage] = {
     (LOAD_MODEL_UTILS, "load_model_with_memory_saver"): Stage.WEIGHTS,
     (LOADER, "*.load_model"): Stage.WEIGHTS,
     (EXPERT_PACK_LOADER, "ExpertPackModelLoader.load_model"): Stage.WEIGHTS,
-    (IPC_LOADER, "WeightCacheModelLoader.load_model"): Stage.WEIGHTS,
+    (SNAPSHOT_LOADER, "WeightSnapshotLoader.load_model"): Stage.WEIGHTS,
     (WEIGHT_DAEMON, "WeightCacheDaemon.load"): Stage.WEIGHTS,
     (LOADER, "*.load_weights_and_postprocess"): Stage.WEIGHTS,
     # Startup weight-load overlap (disallowed in v1, but explicitly mapped to
