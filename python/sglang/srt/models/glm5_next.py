@@ -2026,6 +2026,19 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 "parallelism yet."
             )
 
+        if is_npu():
+            if quant_config is not None:
+                return (
+                    "NPU shared experts fusion currently requires unquantized "
+                    "BF16 experts."
+                )
+            if not get_moe_a2a_backend().is_none():
+                return (
+                    "NPU shared experts fusion requires the standard (no-A2A) "
+                    "MoE path."
+                )
+            return None
+
         if _is_cuda:
             if quant_config is not None and not quant_config.can_fuse_shared_expert():
                 return (

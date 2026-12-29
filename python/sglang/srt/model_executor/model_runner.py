@@ -1588,6 +1588,21 @@ class ModelRunner:
         )
         if is_offset_joiner:
             self._validate_elastic_cuda_graph_recapture()
+        if is_npu() and not self.is_draft_worker:
+            # NPU graph capture cannot create the DeepEP HCCL communicator and
+            # its buffers lazily: the first dispatch inside capture fails
+            # (hcclCommInitRootInfoConfig OOM). Build every dispatcher's lazy
+            # state before capture, as CUDA does through its warmup path.
+            from sglang.srt.layers.moe.token_dispatcher.base import (
+                prebuild_dispatchers,
+            )
+
+            prebuilt = prebuild_dispatchers(self.model)
+            if prebuilt:
+                logger.info(
+                    "Prebuilt %d MoE dispatcher(s) before NPU graph capture",
+                    prebuilt,
+                )
         capture = capture_cuda_graphs(
             model_runner=self,
             capture_decode_cuda_graph=(
