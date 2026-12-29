@@ -104,31 +104,6 @@ def requires_separate_shared_experts(quant_config) -> bool:
     )
 
 
-def remap_exclusions(quant_config, mapper):
-    if quant_config.ignore and selected():
-        quant_config.ignore = list(
-            dict.fromkeys(mapper.apply_list(quant_config.ignore))
-        )
-
-
-def remap_nextn_exclusions(model, config, quant_config):
-    """GLM NextN renames only the draft block. Keep the target's ignore list intact."""
-    import copy
-
-    if not requires_separate_shared_experts(quant_config):
-        return quant_config
-    n = config.num_hidden_layers
-    prefix = f"model.layers.{0 if n == 1 else n}"
-    draft = copy.copy(quant_config)
-    draft.ignore = [
-        model._map_mtp_ckpt_name(name, prefix)
-        if name.startswith(prefix + ".")
-        else name
-        for name in quant_config.ignore
-    ]
-    return draft
-
-
 class ExpertCheckpointValidator:
     """Validate raw shards at the quantization boundary, before slicing or casting.
 

@@ -12,6 +12,18 @@ from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 if TYPE_CHECKING:
     import torch
 
+for _name, _backend in (
+    ("quantize_mxfp4", KernelBackend.TRITON),
+    ("quantize_mla_cache_separate", KernelBackend.JIT),
+):
+    register_op(
+        f"quantization.sail_dsa_{_name}",
+        _backend,
+        frozenset({spec.CapabilityRequirement.cuda(min_sm=(8, 0))}),
+        target=f"sglang.kernels.ops.quantization.sail.dsa:{_name}",
+    )
+del _name, _backend
+
 register_op("quantization.groupwise_int8_dequant", KernelBackend.TRITON, spec.CUDA_ONLY)
 
 

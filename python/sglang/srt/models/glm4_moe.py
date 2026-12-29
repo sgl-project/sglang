@@ -1365,7 +1365,7 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
 
     def _resolve_nextn_quant_config(self, config, quant_config):
         if get_platform().is_sail:
-            from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
+            from sglang.srt.hardware_backend.sail.dsa_model import (
                 remap_nextn_exclusions,
             )
 

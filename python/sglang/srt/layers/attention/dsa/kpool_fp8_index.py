@@ -3,6 +3,7 @@ from typing import Optional, Tuple
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import _topk_unfused
@@ -11,14 +12,19 @@ from sglang.srt.layers.attention.dsa.utils import (
     aiter_can_use_preshuffle_paged_mqa,
 )
 from sglang.srt.runtime_context import get_context, get_exec
-from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils import is_cuda, is_hip, is_sail
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_is_sail = is_sail()
 
 BLOCK_SIZE_K = 64
 INDEX_HEAD_DIM = 128
 KPOOL_SCORE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+def _index_k_dtype(pool):
+    return pool.index_k_dtype if _is_sail else torch.float8_e4m3fn
 
 
 def _preshuffle_tile() -> int:
@@ -872,8 +878,8 @@ def topk_from_pooled_history_logits(
     )
     if v2_result is not None:
         return v2_result
-    if _is_cuda:
-        # CUDA has no legacy k-pool top-k: the v2 kernel takes every supported layout.
+    if _is_cuda and not _is_sail:
+        # SAIL still provides the fused KPool kernel when v2 is disabled.
         raise RuntimeError(
             "index_kpool top-k v2 rejects this layout: "
             f"{logits.dtype=} {logits.stride()=} {logits.data_ptr() % 16=} {kpool=}"
@@ -1081,19 +1087,19 @@ def kpool_softmax_rotate_write_cache(
             return (
                 torch.empty(
                     (0, slot_k.shape[2]),
-                    dtype=torch.float8_e4m3fn,
+                    dtype=_index_k_dtype(pool),
                     device=slot_k.device,
                 ),
                 torch.empty((0,), dtype=torch.float32, device=slot_k.device),
             )
         return None
 
-    buf_fp8 = buf.view(torch.float8_e4m3fn)
+    buf_fp8 = buf.view(_index_k_dtype(pool))
     buf_fp32 = buf.view(torch.float32)
     if return_compressed:
         compressed_k = torch.empty(
             (slot_k.shape[0], slot_k.shape[2]),
-            dtype=torch.float8_e4m3fn,
+            dtype=_index_k_dtype(pool),
             device=slot_k.device,
         )
         compressed_scale = torch.empty(
@@ -1186,7 +1192,7 @@ def kpool_decode_update_and_maybe_write_cache(
     assert block_tables.ndim == 2
     assert block_tables.shape[0] >= batch
 
-    buf_fp8 = buf.view(torch.float8_e4m3fn)
+    buf_fp8 = buf.view(_index_k_dtype(pool))
     buf_fp32 = buf.view(torch.float32)
     _kpool_decode_update_and_maybe_write_cache_kernel[(batch,)](
         buf_fp8,
@@ -1325,8 +1331,8 @@ def _kpool_softmax_rotate_write_cache_kernel(
     x = tl.where(do_write, x, 0.0).to(tl.bfloat16).to(tl.float32)
     x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
 
-    fp8_min = -448.0
-    fp8_max = 448.0
+    fp8_max: tl.constexpr = 127.0 if buf_fp8_ptr.dtype.element_ty == tl.int8 else 448.0
+    fp8_min = -fp8_max
     fp8_max_inv = 1.0 / fp8_max
     absmax = tl.max(tl.abs(x), axis=0)
     absmax = tl.maximum(absmax, 1e-4)
@@ -1339,6 +1345,8 @@ def _kpool_softmax_rotate_write_cache_kernel(
 
     quantized = x / scale
     quantized = tl.minimum(tl.maximum(quantized, fp8_min), fp8_max)
+    if buf_fp8_ptr.dtype.element_ty == tl.int8:
+        quantized = libdevice.round(quantized).to(tl.int8)
 
     if WRITE_CACHE:
         loc = tl.load(loc_ptr + row, mask=do_write, other=0)
@@ -1487,8 +1495,10 @@ def _kpool_decode_update_and_maybe_write_cache_kernel(
         x = (acc / denom).to(tl.bfloat16).to(tl.float32)
         x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
 
-        fp8_min = -448.0
-        fp8_max = 448.0
+        fp8_max: tl.constexpr = (
+            127.0 if buf_fp8_ptr.dtype.element_ty == tl.int8 else 448.0
+        )
+        fp8_min = -fp8_max
         fp8_max_inv = 1.0 / fp8_max
         absmax = tl.max(tl.abs(x), axis=0)
         absmax = tl.maximum(absmax, 1e-4)
@@ -1501,6 +1511,8 @@ def _kpool_decode_update_and_maybe_write_cache_kernel(
 
         quantized = x / scale
         quantized = tl.minimum(tl.maximum(quantized, fp8_min), fp8_max)
+        if buf_fp8_ptr.dtype.element_ty == tl.int8:
+            quantized = libdevice.round(quantized).to(tl.int8)
 
         pool_id = safe_pos // POOL_SIZE
         pool_page_group = pool_id // INDEX_PAGE_SIZE
@@ -1540,18 +1552,23 @@ def _kpool_decode_update_and_maybe_write_cache_kernel(
 
 
 @triton.jit
-def _hadamard_quantize_fp8(acc, denom, ROUND_SCALE: tl.constexpr):
+def _hadamard_quantize_fp8(
+    acc, denom, ROUND_SCALE: tl.constexpr, QUANT_INT8: tl.constexpr
+):
     x = (acc / denom).to(tl.bfloat16).to(tl.float32)
     x = _hadamard128(x).to(tl.bfloat16).to(tl.float32)
 
-    fp8_max_inv = 1.0 / 448.0
+    q_max: tl.constexpr = 127.0 if QUANT_INT8 else 448.0
+    fp8_max_inv = 1.0 / q_max
     absmax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-4)
     if ROUND_SCALE:
         scale = tl.exp2(tl.ceil(tl.log2(absmax * fp8_max_inv)))
     else:
         scale = absmax * fp8_max_inv
 
-    quantized = tl.minimum(tl.maximum(x / scale, -448.0), 448.0)
+    quantized = tl.minimum(tl.maximum(x / scale, -q_max), q_max)
+    if QUANT_INT8:
+        quantized = libdevice.round(quantized).to(tl.int8)
     return quantized, scale
 
 
@@ -1622,7 +1639,9 @@ def _kpool_assemble_softmax_rotate_write_cache_kernel(
         acc = acc * rescale + k * prob
         m = new_m
 
-    quantized, scale = _hadamard_quantize_fp8(acc, denom, ROUND_SCALE)
+    quantized, scale = _hadamard_quantize_fp8(
+        acc, denom, ROUND_SCALE, buf_fp8_ptr.dtype.element_ty == tl.int8
+    )
 
     loc = tl.load(loc_ptr + row)
     loc_page_index = loc // INDEX_PAGE_SIZE
@@ -1677,7 +1696,7 @@ def kpool_assemble_softmax_rotate_write_cache(
         write_mask = write_mask.contiguous()
         has_write_mask = True
 
-    buf_fp8 = buf.view(torch.float8_e4m3fn)
+    buf_fp8 = buf.view(_index_k_dtype(pool))
     buf_fp32 = buf.view(torch.float32)
     index_page_size = pool.index_page_size
 
@@ -1811,7 +1830,9 @@ def _rotate_quant_query_head(
     # act_quant(rotate_activation(q)) and the head-gate scaling of query head i
     # (token row i // Q_HEADS).
     x = tl.load(q_ptr + i * HEAD_DIM + offs).to(tl.float32)
-    quantized, scale = _hadamard_quantize_fp8(x, 1.0, ROUND_SCALE)
+    quantized, scale = _hadamard_quantize_fp8(
+        x, 1.0, ROUND_SCALE, q_fp8_ptr.dtype.element_ty == tl.int8
+    )
     tl.store(q_fp8_ptr + i * HEAD_DIM + offs, quantized)
     tl.store(q_scale_ptr + i, scale)
     w = tl.load(head_w_ptr + (i // Q_HEADS) * head_w_stride_0 + i % Q_HEADS)
@@ -1956,7 +1977,9 @@ def _kpool_write_tail_and_maybe_compress_kernel(
                 acc = acc * rescale + k_ld * prob
                 m = new_m
 
-            quantized, scale = _hadamard_quantize_fp8(acc, denom, ROUND_SCALE)
+            quantized, scale = _hadamard_quantize_fp8(
+                acc, denom, ROUND_SCALE, buf_fp8_ptr.dtype.element_ty == tl.int8
+            )
             loc = tl.load(write_loc_ptr + b * write_loc_stride_0 + p)
             loc_page_index = loc // INDEX_PAGE_SIZE
             loc_token_offset_in_page = loc % INDEX_PAGE_SIZE
@@ -2058,7 +2081,7 @@ def kpool_write_tail_and_maybe_compress(
         effective_n_per_batch = effective_n_per_batch.contiguous()
 
     index_page_size = pool.index_page_size
-    buf_fp8 = buf.view(torch.float8_e4m3fn)
+    buf_fp8 = buf.view(_index_k_dtype(pool))
     buf_fp32 = buf.view(torch.float32)
     ln_w, ln_b, ln_eps = key_norm if key_norm is not None else (key, key, 0.0)
     if q_out is not None:

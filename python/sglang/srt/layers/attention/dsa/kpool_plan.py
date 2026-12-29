@@ -26,29 +26,32 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
 
-_RAGGED_SCRATCH_K_U8: Optional[torch.Tensor] = None
-_RAGGED_SCRATCH_K_SCALE: Optional[torch.Tensor] = None
+@dataclass
+class KPoolRaggedScratch:
+    k_u8: Optional[torch.Tensor] = None
+    k_scale: Optional[torch.Tensor] = None
+
+    def get(
+        self, total_k_rows: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cur = self.k_u8
+        grow = (
+            cur is None
+            or cur.device.type != device.type
+            or (device.index is not None and cur.device.index != device.index)
+            or cur.shape[0] < total_k_rows
+        )
+        if grow:
+            self.k_u8 = torch.empty(
+                (total_k_rows, INDEX_HEAD_DIM), dtype=torch.uint8, device=device
+            )
+            self.k_scale = torch.empty(
+                (total_k_rows,), dtype=torch.float32, device=device
+            )
+        return self.k_u8[:total_k_rows], self.k_scale[:total_k_rows]
 
 
-def _get_ragged_scratch(
-    total_k_rows: int, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor]:
-    global _RAGGED_SCRATCH_K_U8, _RAGGED_SCRATCH_K_SCALE
-    cur = _RAGGED_SCRATCH_K_U8
-    grow = (
-        cur is None
-        or cur.device.type != device.type
-        or (device.index is not None and cur.device.index != device.index)
-        or cur.shape[0] < total_k_rows
-    )
-    if grow:
-        _RAGGED_SCRATCH_K_U8 = torch.empty(
-            (total_k_rows, INDEX_HEAD_DIM), dtype=torch.uint8, device=device
-        )
-        _RAGGED_SCRATCH_K_SCALE = torch.empty(
-            (total_k_rows,), dtype=torch.float32, device=device
-        )
-    return _RAGGED_SCRATCH_K_U8[:total_k_rows], _RAGGED_SCRATCH_K_SCALE[:total_k_rows]
+_RAGGED_SCRATCH = KPoolRaggedScratch()
 
 
 @dataclass(frozen=True)
@@ -382,6 +385,7 @@ def _kpool_plan_to_gpu(
     kpool: int,
     index_page_size: int,
     topk_transform_method: TopkTransformMethod,
+    ragged_scratch: Optional[KPoolRaggedScratch] = None,
 ) -> KPoolExtendPlan:
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 
@@ -521,7 +525,8 @@ def _kpool_plan_to_gpu(
         ragged_paged_page_table = req_to_token
 
     if ragged_total_k_rows > 0:
-        ragged_k_u8, ragged_k_scale = _get_ragged_scratch(ragged_total_k_rows, device)
+        scratch = ragged_scratch if ragged_scratch is not None else _RAGGED_SCRATCH
+        ragged_k_u8, ragged_k_scale = scratch.get(ragged_total_k_rows, device)
     else:
         ragged_k_u8 = None
         ragged_k_scale = None
@@ -570,6 +575,7 @@ def init_kpool_extend_metadata(
     local_seq_lens_cpu: Optional[List[int]] = None,
     local_req_pool_indices: Optional[torch.Tensor] = None,
     build_ragged_metadata: bool = True,
+    ragged_scratch: Optional[KPoolRaggedScratch] = None,
 ) -> DSAMetadata:
     mode = forward_batch.forward_mode
     is_extend_like = mode.is_extend_without_speculative() or mode.is_draft_extend_v2()
@@ -607,6 +613,7 @@ def init_kpool_extend_metadata(
             kpool,
             index_page_size,
             topk_transform_method,
+            ragged_scratch,
         )
     else:
         plan = _kpool_plan_to_npu(cpu, full_real_page_table, kpool, index_page_size)
@@ -635,9 +642,20 @@ def _compute_pool_schedule_metadata(
     pool_seqlens: torch.Tensor,
     *,
     index_page_size: int,
+    schedule_metadata=None,
 ) -> Optional[torch.Tensor]:
+    from sglang.srt.runtime_context import get_platform
+
     if not is_cuda():
         return None
+    if get_platform().is_sail:
+        if schedule_metadata is None:
+            return None
+        from sglang.srt.hardware_backend.sail.attention import (
+            refresh_pooled_mqa_schedule,
+        )
+
+        return refresh_pooled_mqa_schedule(pool_seqlens, schedule_metadata)
     deep_gemm = _get_deep_gemm()
     if deep_gemm is None:
         return None
@@ -742,6 +760,7 @@ def update_pooled_paged_mqa_metadata(
         new_schedule = _compute_pool_schedule_metadata(
             metadata.pooled_cache_seqlens_int32,
             index_page_size=index_page_size,
+            schedule_metadata=metadata.pooled_paged_mqa_schedule_metadata,
         )
         if new_schedule is not None:
             metadata.pooled_paged_mqa_schedule_metadata.copy_(new_schedule)
@@ -891,6 +910,7 @@ def update_kpool_write_plan(
         new_schedule = _compute_pool_schedule_metadata(
             plan.pool_seqlens_per_q,
             index_page_size=index_page_size,
+            schedule_metadata=plan.pool_schedule_metadata,
         )
         if new_schedule is not None:
             plan.pool_schedule_metadata.copy_(new_schedule)

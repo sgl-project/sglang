@@ -5,10 +5,13 @@ the same call interface as sgl_fa3 (the CUDA FA3 wheel) so that the rest of SGLa
 can use SAIL flash attention transparently.
 """
 
+import inspect
 from typing import Optional, Union
 
 import torch
 from sgl_kernel.debug_utils import maybe_wrap_debug_kernel
+
+from sglang.srt.runtime_context import get_buffer
 
 try:
     from flash_attn_interface import flash_attn_varlen_func as _fa_varlen_func
@@ -19,6 +22,16 @@ except ImportError:
         "Cannot import flash-attention for SAIL. "
         "Please check your installation: pip install flash-attn-3."
     )
+
+
+try:
+    _FA_KVCACHE_SUPPORTS_ONLY_QV = (
+        "only_qv" in inspect.signature(_fa_with_kvcache).parameters
+    )
+except (TypeError, ValueError):
+    _FA_KVCACHE_SUPPORTS_ONLY_QV = False
+
+_ONLY_QV_K_HEAD_DIM = 64
 
 
 def get_scheduler_metadata(
@@ -116,47 +129,76 @@ def flash_attn_with_kvcache(
             "FA4 is not available on SAIL: flash_attn_with_kvcache not implemented."
         )
     if only_qv:
-        raise NotImplementedError(
-            "only_qv is not supported by the SAIL FA3 interface: "
-            "flash_attn_with_kvcache not implemented."
-        )
+        if qv is None:
+            raise ValueError("only_qv=True requires qv to be provided")
+        if q is None:
+            q = qv.new_zeros((*qv.shape[:-1], _ONLY_QV_K_HEAD_DIM))
+        if k_cache is None:
+            placeholders = get_buffer("sail_fa3_only_qv_k_placeholders", dict)
+            key = (*v_cache.shape[:-1], q.shape[-1], qv.dtype, qv.device)
+            k_cache = placeholders.get(key)
+            if k_cache is None:
+                k_cache = qv.new_zeros((*v_cache.shape[:-1], q.shape[-1]))
+                placeholders[key] = k_cache
+        if softmax_scale is None:
+            softmax_scale = qv.shape[-1] ** -0.5
+
+    for name, cache in (("k_cache", k_cache), ("v_cache", v_cache)):
+        if cache is not None and cache.dtype == torch.int8:
+            raise ValueError(
+                f"SAIL FA3 received {name} with dtype=int8. Converting the cache "
+                "to bfloat16 would lose in-place updates. Use bf16 KV cache or "
+                "route int8 models through the DSA backend instead."
+            )
 
     attention_chunk = 0 if attention_chunk is None else int(attention_chunk)
 
-    return _fa_with_kvcache(
-        q=q,
-        k_cache=k_cache,
-        v_cache=v_cache,
-        k=k,
-        v=v,
-        qv=qv,
-        rotary_cos=rotary_cos,
-        rotary_sin=rotary_sin,
-        cache_seqlens=cache_seqlens,
-        cache_batch_idx=cache_batch_idx,
-        cache_leftpad=cache_leftpad,
-        page_table=page_table,
-        cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_k_new=cu_seqlens_k_new,
-        max_seqlen_q=max_seqlen_q,
-        max_seqlen_k=max_seqlen_k,
-        rotary_seqlens=rotary_seqlens,
-        q_descale=q_descale,
-        k_descale=k_descale,
-        v_descale=v_descale,
-        softmax_scale=softmax_scale,
-        causal=causal,
-        window_size=window_size,
-        attention_chunk=attention_chunk,
-        softcap=softcap,
-        rotary_interleaved=rotary_interleaved,
-        scheduler_metadata=scheduler_metadata,
-        num_splits=num_splits,
-        pack_gqa=pack_gqa,
-        sm_margin=sm_margin,
-        return_softmax_lse=return_softmax_lse,
-        s_aux=sinks,
-    )
+    try:
+        return _fa_with_kvcache(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            k=k,
+            v=v,
+            qv=qv,
+            rotary_cos=rotary_cos,
+            rotary_sin=rotary_sin,
+            cache_seqlens=cache_seqlens,
+            cache_batch_idx=cache_batch_idx,
+            cache_leftpad=cache_leftpad,
+            page_table=page_table,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k_new=cu_seqlens_k_new,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            rotary_seqlens=rotary_seqlens,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=window_size,
+            attention_chunk=attention_chunk,
+            softcap=softcap,
+            rotary_interleaved=rotary_interleaved,
+            scheduler_metadata=scheduler_metadata,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            sm_margin=sm_margin,
+            return_softmax_lse=return_softmax_lse,
+            s_aux=sinks,
+            **({"only_qv": only_qv} if _FA_KVCACHE_SUPPORTS_ONLY_QV else {}),
+        )
+    except RuntimeError as e:
+        if "q_v" in str(e) and "hopper" in str(e).lower():
+            raise RuntimeError(
+                "SAIL flash_attn_with_kvcache does not support q_v: the vendor "
+                "FA3 library gates the MLA/DSA absorb path on Hopper GPUs. "
+                "For DSA use --dsa-decode-backend flashmla_kv (the SAIL default) "
+                "and --dsa-prefill-backend flashmla_sparse; for dense MLA use "
+                "--decode-attention-backend flashmla."
+            ) from e
+        raise
 
 
 @maybe_wrap_debug_kernel

@@ -37,6 +37,7 @@ from sglang.srt.utils.patch_torch import register_fake_if_exists
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
+    from sglang.srt.model_loader.auto_loader import WeightsMapper
 
 _is_cuda = is_cuda()
 _is_sail = is_sail()
@@ -121,13 +122,13 @@ class W8A8Int8Config(QuantizationConfig):
             for suffix in ("", ".gate_proj", ".up_proj", ".gate_up_proj", ".down_proj")
         )
 
-    def apply_weight_name_mapper(self, hf_to_sglang_mapper):
-        if _is_sail:
-            from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
-                remap_exclusions,
+    def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):
+        """Map INT8 exclusions without changing the target or draft checkpoint."""
+        if _is_sail and self.ignore:
+            self.ignore = list(
+                dict.fromkeys(hf_to_sglang_mapper.apply_list(self.ignore))
             )
-
-            remap_exclusions(self, hf_to_sglang_mapper)
+            self.quant_description = {**self.quant_description, "ignore": self.ignore}
 
     def get_quant_method(
         self,

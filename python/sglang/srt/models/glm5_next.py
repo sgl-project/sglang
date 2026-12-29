@@ -180,6 +180,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_npu,
+    is_sail,
 )
 from sglang.srt.utils.aiter import use_aiter_gfx95
 from sglang.srt.utils.common import BumpAllocator, LazyValue
@@ -2011,6 +2012,14 @@ class Glm5NextForConditionalGeneration(nn.Module):
             return "No shared experts are defined in the config."
         if getattr(text_config, "n_shared_experts", None) != 1:
             return "Shared experts fusion requires exactly one shared expert."
+        if is_sail():
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                shared_experts_fusion_disable_reason,
+            )
+
+            reason = shared_experts_fusion_disable_reason(text_config, quant_config)
+            if reason is not None:
+                return reason
         if quant_config is not None and quant_config.get_name() == "modelopt_fp4":
             first_sparse_layer = getattr(text_config, "first_k_dense_replace", 0)
             for layer_id in range(first_sparse_layer, text_config.num_hidden_layers):

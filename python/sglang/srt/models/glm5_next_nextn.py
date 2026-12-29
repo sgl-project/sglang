@@ -17,15 +17,21 @@ import logging
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_sail
 
 logger = logging.getLogger(__name__)
+_is_sail = is_sail()
 
 _is_gfx95 = is_hip() and is_gfx95_supported()
 
 
 class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
     supports_pd_decode_metadata_only_mm_inputs = True
+    if _is_sail:
+        packed_modules_mapping = {
+            **DeepseekV3ForCausalLMNextN.packed_modules_mapping,
+            "fused_qkv_a_proj_with_mqa": ["q_a_proj", "kv_a_proj_with_mqa"],
+        }
 
     def prepare_cp_inputs(self, forward_batch, **kwargs):
         # The worker has rotated the target's multimodal embeddings per request.
@@ -47,6 +53,10 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             draft_rules[f"{ckpt_prefix}.eh_proj"] = "model.eh_proj"
             draft_rules[f"{ckpt_prefix}.enorm"] = "model.enorm"
             draft_rules[f"{ckpt_prefix}.hnorm"] = "model.hnorm"
+            if _is_sail:
+                draft_rules[f"{ckpt_prefix}.shared_head.norm"] = (
+                    "model.shared_head.norm"
+                )
             draft_rules[ckpt_prefix] = "model.decoder"
         # target rules still normalize the non-draft layers and vision tower in `exclude`
         return Glm5NextForConditionalGeneration.hf_to_sglang_mapper | WeightsMapper(
@@ -78,11 +88,22 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
         if hasattr(raw_quant_config, "to_dict"):
             raw_quant_config = raw_quant_config.to_dict()
         ignored = (
-            raw_quant_config.get("ignore", [])
+            raw_quant_config.get("ignore") or []
             if isinstance(raw_quant_config, dict)
             else []
         )
         nextn_layer_pattern = f"model.layers.{config.num_hidden_layers}.*"
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.dsa_model import (
+                resolve_nextn_quant_config,
+            )
+
+            return resolve_nextn_quant_config(
+                config,
+                super()._resolve_nextn_quant_config(config, quant_config),
+                ignored,
+                self.get_hf_to_sglang_mapper(config),
+            )
         if nextn_layer_pattern in ignored:
             logger.warning(
                 "GLM5 NextN layer %s is checkpoint-declared unquantized; "

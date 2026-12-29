@@ -505,16 +505,28 @@ def handle_sail_backends(server_args: Any):
     # MLA prefill must stay eager on SAIL. DSA models keep their own policy.
     # Decode has no eager escape hatch and is routed off fa3 afterwards, in
     # handle_sail_attention_backend_compatibility.
-    if use_mla_backend(server_args) and not is_deepseek_dsa(
-        model_config_of(server_args).hf_config
-    ):
-        declare_resolution(
-            server_args,
-            "_handle_sail_backends",
-            cuda_graph_config=with_phase(
-                cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
-            ),
+    if not use_mla_backend(server_args):
+        return
+
+    hf_config = model_config_of(server_args).hf_config
+    if is_deepseek_dsa(hf_config):
+        from sglang.srt.hardware_backend.sail.attention import (
+            dsa_decode_backend_defaults,
         )
+
+        dsa_defaults = dsa_decode_backend_defaults(cfg)
+        if dsa_defaults:
+            declare_resolution(server_args, "_handle_sail_backends", **dsa_defaults)
+            logger.info("SAIL DSA decode defaults to flashmla_kv.")
+        return
+
+    declare_resolution(
+        server_args,
+        "_handle_sail_backends",
+        cuda_graph_config=with_phase(
+            cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+        ),
+    )
 
 
 @register_post_process
@@ -593,14 +605,16 @@ def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
     ):
         return {}
 
+    from sglang.srt.hardware_backend.sail.attention import (
+        dsa_fp8_cache_incompatibilities,
+    )
+
     prefill_backend, decode_backend = attention_backends_of(view)
-    incompatible = []
+    incompatible = dsa_fp8_cache_incompatibilities(view)
     if "flashmla" in (prefill_backend, decode_backend):
         incompatible.append("flashmla")
     if view.speculative_draft_attention_backend == "flashmla":
         incompatible.append("draft flashmla")
-    if view.dsa_prefill_backend == "flashmla_sparse":
-        incompatible.append("flashmla_sparse")
     if not incompatible:
         return {}
 

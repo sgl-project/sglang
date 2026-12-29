@@ -123,6 +123,7 @@ if compile_threads < 1:
 # PYTORCH_SAIL_ARCH (`ppu_10`, `ppu_15`, or a semicolon-separated list).
 sgl_kernel_cuda_flags = [
     "-DNDEBUG",
+    "-DSGLANG_SAIL=1",
     f"-DOPERATOR_NAMESPACE={operator_namespace}",
     "-O3",
     "-Xcompiler",

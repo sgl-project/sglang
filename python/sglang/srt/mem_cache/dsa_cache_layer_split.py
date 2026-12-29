@@ -288,6 +288,14 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         self._init_layer_broadcast_comm()
 
     def _create_index_key_cache(self) -> IndexKeyCache:
+        from sglang.srt.runtime_context import get_platform
+
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.attention.dsa_indexer import (
+                SailLayerSplitIndexKeyCache,
+            )
+
+            return SailLayerSplitIndexKeyCache(self, self.index_buf_size)
         return LayerSplitIndexKeyCache(self, self.index_buf_size)
 
     def _clear_buffers(self):

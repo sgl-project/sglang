@@ -217,12 +217,24 @@ def _load_fused_indexer_wk(
 
     # A bf16 checkpoint copies straight in; block-fp8 needs weight + scale.
     is_scale = name.endswith((".weight_scale_inv", ".weight_scale"))
-    if not is_scale and loaded_weight.dtype != torch.float8_e4m3fn:
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.attention.dsa_indexer import (
+            indexer_weight_rows,
+        )
+
+        rows = indexer_weight_rows(
+            name,
+            loaded_weight,
+            pending,
+            getattr(quant_config, "weight_block_size", None) or [128, 128],
+            block_quant_dequant,
+        )
+    elif not is_scale and loaded_weight.dtype != torch.float8_e4m3fn:
         rows = _clone_if_runai_streamed_tensor(loaded_weight)
     else:
         rows = _pair_block_fp8_half(name, loaded_weight, pending, quant_config)
-        if rows is None:
-            return fused_name
+    if rows is None:
+        return fused_name
     if ".indexer.weights_proj." in name:
         fused_param.data[-rows.shape[0] :].copy_(rows)
     else:
@@ -944,8 +956,11 @@ class DeepseekV2WeightLoaderMixin:
                             weight_scale = weight_scale.view(-1, 1)
 
                     if _is_sail:
-                        # dequant channel-wise fp8 to bf16
-                        w = w.to(torch.bfloat16) * weight_scale.to(torch.bfloat16)
+                        from sglang.srt.hardware_backend.sail.attention import (
+                            dequantize_mla_channelwise_weight,
+                        )
+
+                        w = dequantize_mla_channelwise_weight(w, weight_scale)
                     else:
                         w, scale = channel_quant_to_tensor_quant(weight, weight_scale)
                         self_attn.w_scale = scale

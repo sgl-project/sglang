@@ -220,6 +220,22 @@ def configure_kv_cache_dtype(
         # "auto" is the tag for an unquantized pool; backends gate descale on it.
         kv_cache_dtype_str = "auto"
 
+    if (
+        is_draft_worker
+        and is_dflash
+        and get_platform().is_sail
+        and speculative_draft_attention_backend == "flashmla"
+        and kv_cache_dtype != model_dtype
+    ):
+        # The same resolver serves pool budgeting and the draft runner; target KV is unchanged.
+        logger.info(
+            "SAIL DFLASH FlashMLA draft uses compute-dtype KV: %s -> %s.",
+            kv_cache_dtype,
+            model_dtype,
+        )
+        kv_cache_dtype = model_dtype
+        kv_cache_dtype_str = "auto"
+
     # On Ascend, INT8 is the packed DSA record. A draft with any other layout
     # would cast its K/V to INT8 without scales, so it gets its own
     # compute-dtype KV.

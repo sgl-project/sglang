@@ -15,6 +15,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import (
     get_exec,
+    get_platform,
     get_spec,
 )
 
@@ -108,7 +109,10 @@ class HybridAttnBackend(AttentionBackend):
         """
         if forward_mode.is_decode_or_idle():
             return self.decode_backend
-        elif forward_mode.is_target_verify():
+        # SAIL fixed-Q draft-extend uses the same backend as target verify.
+        elif forward_mode.is_target_verify() or (
+            forward_mode.is_draft_extend_v2() and get_platform().is_sail
+        ):
             return self.target_verify_backend()
         else:
             return self.prefill_backend

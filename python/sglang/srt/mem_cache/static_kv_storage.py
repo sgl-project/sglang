@@ -40,6 +40,7 @@ from sglang.srt.mem_cache.kv.plan import (
 from sglang.srt.mem_cache.kv.requests import RowResets
 from sglang.srt.mem_cache.kv.state_storage import StateSlotsExhausted
 from sglang.srt.mem_cache.kv.storage import ResumeUnits, SubPoolUsage, window_tail_len
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_npu
 
 # The static pools' one window pool: `BaseSWAKVPool.WINDOW_SUB_POOL`.
@@ -1277,6 +1278,10 @@ def _static_state_entries(
                             draft_tail_item_lens
                         )
                         if total_kv_layers is None:
+                            if get_platform().is_sail:
+                                raise ValueError(
+                                    "Hybrid DSA draft state transfer requires total_kv_layers"
+                                )
                             ids = []
                         else:
                             end = total_kv_layers + draft_dsa.layer_num

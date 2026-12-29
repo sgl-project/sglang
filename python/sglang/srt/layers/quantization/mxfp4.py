@@ -383,6 +383,14 @@ class Mxfp4Config(QuantizationConfig):
     def is_static_cfg(self):
         return self.is_checkpoint_mxfp4_serialized
 
+    def apply_weight_name_mapper(self, hf_to_sglang_mapper):
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                apply_weight_name_mapper,
+            )
+
+            apply_weight_name_mapper(self, hf_to_sglang_mapper)
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:

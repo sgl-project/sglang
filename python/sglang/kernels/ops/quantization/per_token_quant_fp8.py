@@ -19,20 +19,22 @@ def _jit_per_token_quant_fp8_module(dtype: torch.dtype) -> Module:
         raise RuntimeError(
             f"Unsupported dtype {dtype}. Supported: float16, bfloat16, float32"
         )
+    if is_sail_runtime():
+        from sglang.kernels.ops.quantization.sail.dsa import per_token_quant_fp8_module
+
+        return per_token_quant_fp8_module(dtype)
+    return _jit_per_token_quant_fp8_module_cuda(dtype)
+
+
+def _jit_per_token_quant_fp8_module_cuda(dtype: torch.dtype) -> Module:
     use_fast_math = current_arch().is_sm(9, 0)
     math_mode = "fast_math" if use_fast_math else "precise_math"
-    # SAIL ships its own persistent-prefill / small-batch-decode kernels.
-    cuda_file = (
-        "sail/per_token_quant_fp8.cuh"
-        if is_sail_runtime()
-        else "gemm/per_token_quant_fp8.cuh"
-    )
     args = make_cpp_args(dtype)
     return load_jit(
         "per_token_quant_fp8",
         math_mode,
         *args,
-        cuda_files=[cuda_file],
+        cuda_files=["gemm/per_token_quant_fp8.cuh"],
         cuda_wrappers=[("per_token_quant_fp8", f"per_token_quant_fp8<{args}>")],
         extra_cuda_cflags=["--use_fast_math"] if use_fast_math else [],
     )

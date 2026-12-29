@@ -96,6 +96,52 @@ def resolve_mixed_mxfp4_method(config, layer, prefix):
     return Mxfp4DynamicQuantMoEMethod()
 
 
+def apply_weight_name_mapper(config, hf_to_sglang_mapper):
+    """Match mixed-precision lists to runtime module names before allocation."""
+    if config.ignored_layers:
+        config.ignored_layers = hf_to_sglang_mapper.apply_list(config.ignored_layers)
+    if config.fp8_channelwise_layers:
+        config.fp8_channelwise_layers = hf_to_sglang_mapper.apply_list(
+            config.fp8_channelwise_layers
+        )
+
+
+def shared_experts_fusion_disable_reason(text_config, quant_config):
+    """Prevent fused slots from mixing SAIL checkpoint precisions."""
+    if quant_config is None or quant_config.get_name() != "mxfp4":
+        return None
+    from sglang.srt.layers.quantization.utils import is_layer_skipped
+
+    def precision(prefix):
+        if is_layer_skipped(
+            prefix,
+            quant_config.fp8_channelwise_layers or [],
+            quant_config.packed_modules_mapping,
+        ):
+            return "fp8"
+        if is_layer_skipped(
+            prefix,
+            quant_config.ignored_layers or [],
+            quant_config.packed_modules_mapping,
+        ):
+            return "unquantized"
+        return "mxfp4"
+
+    first_sparse_layer = getattr(text_config, "first_k_dense_replace", 0)
+    for layer_id in range(first_sparse_layer, text_config.num_hidden_layers):
+        moe_prefix = f"model.layers.{layer_id}.mlp"
+        routed_precision = precision(f"{moe_prefix}.experts")
+        if any(
+            precision(f"{moe_prefix}.shared_experts.{projection}") != routed_precision
+            for projection in ("gate_up_proj", "down_proj")
+        ):
+            return (
+                "SAIL MXFP4 shared and routed experts use different precisions; "
+                "shared experts must remain standalone."
+            )
+    return None
+
+
 def preprocess_sail_mxfp4_scales(scales: torch.Tensor) -> torch.Tensor:
     from deep_gemm import preprocess_mxfp4_scales
 

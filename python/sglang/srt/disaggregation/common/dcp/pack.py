@@ -10,6 +10,7 @@ import torch
 
 from sglang.kernels.ops.kvcache.pd_dcp_gather import copy_mla_rows_into_pack
 from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import device_stream_context
 
 logger = logging.getLogger(__name__)
@@ -77,6 +78,9 @@ def try_pack_dcp_src(
         return None
 
     pack = pack_buffer.buffer.narrow(0, pack_offset_bytes, required)
+    if get_platform().is_sail:
+        # Keep transport threads on the pack device after the stream context exits.
+        pack_buffer.device_module.set_device(pack.device)
     row_indices = torch.as_tensor(
         src_token_indices, device=pack.device, dtype=torch.int64
     )
