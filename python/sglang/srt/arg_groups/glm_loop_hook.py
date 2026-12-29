@@ -210,12 +210,48 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
             "cycle-0 Top-K and damp state",
         )
     _validate_prefill_cp(cfg, reject)
-    if cfg.dcp_size > 1:
+    if cfg.dcp_size > 1 and not envs.SGLANG_GLM_LOOP_DCP.get():
         reject(
             "--dcp-size",
             cfg.dcp_size,
             "the dual-bank read requires both KV banks on the same attention rank",
         )
+    if cfg.dcp_size > 1 and envs.SGLANG_GLM_LOOP_DCP.get():
+        if cfg.disaggregation_mode == "prefill":
+            reject(
+                "--dcp-size",
+                cfg.dcp_size,
+                "GLM owner-sharded PD currently requires a DCP1 prefill source",
+            )
+        if cfg.kv_cache_dtype != "bfloat16":
+            reject("--kv-cache-dtype", cfg.kv_cache_dtype, "GLM DCP requires BF16 KV")
+        if cfg.dsa_decode_backend != "flashmla_sparse":
+            reject(
+                "--dsa-decode-backend",
+                cfg.dsa_decode_backend,
+                "GLM DCP requires flashmla_sparse",
+            )
+        if cfg.dsa_prefill_backend not in (None, "flashmla_sparse"):
+            reject(
+                "--dsa-prefill-backend",
+                cfg.dsa_prefill_backend,
+                "GLM DCP requires paged BF16 sparse attention",
+            )
+        if cfg.disable_hybrid_swa_memory:
+            reject(
+                "--disable-hybrid-swa-memory",
+                True,
+                "GLM DCP keeps its window KV in an independent replicated pool",
+            )
+        if (
+            cfg.disaggregation_mode != "null"
+            and cfg.disaggregation_transfer_backend != "mooncake"
+        ):
+            reject(
+                "--disaggregation-transfer-backend",
+                cfg.disaggregation_transfer_backend,
+                "GLM DCP PD currently supports Mooncake",
+            )
     if cfg.cpu_offload_gb > 0:
         reject(
             "--cpu-offload-gb",

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
+from sglang.srt.configs.glm_loop import is_glm_loop_config
 from sglang.srt.configs.model_config import (
     ModelConfig,
     dsa_layer_reads_shared_kv,
@@ -15,6 +16,7 @@ from sglang.srt.configs.model_config import (
     mla_attention_dcp_size,
     uses_dsa_fp8_cast_on_write,
 )
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -131,6 +133,9 @@ def dsa_shared_kv_layer_flags(kvc: KVCacheConfigurator) -> Optional[list[bool]]:
 
 
 def draft_loc_space_scale(*, hf_config, use_mla_backend: bool, dcp_size: int) -> int:
+    if envs.SGLANG_GLM_LOOP_DCP.get() and is_glm_loop_config(hf_config):
+        # The hybrid allocator already addresses the full global slot space.
+        return 1
     execution_width = (
         mla_attention_dcp_size(hf_config, dcp_size=dcp_size, is_nextn=True)
         if use_mla_backend

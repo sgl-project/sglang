@@ -1011,6 +1011,7 @@ class DeepseekSparseAttnBackend(
     extend_dummy_seqs_capped_by_req_pool: bool = True
     # Only the gfx950 FP4 prefill logits read the host copy of the indexer ks
     dsa_fp4_index_k: bool = False
+    glm_loop_dcp: bool = False
     _prims_ts_prefill_shard_q: bool = False
     _trtllm_prefill_shard_q: bool = False
     # Decode/verify/draft graph replay rebuilds metadata from static buffers
@@ -1125,6 +1126,11 @@ class DeepseekSparseAttnBackend(
         else:
             self.attn_dcp_size = get_parallel().attn_dcp_size
             self.attn_dcp_rank = get_parallel().attn_dcp_rank
+        self.glm_loop_dcp = (
+            envs.SGLANG_GLM_LOOP_DCP.get()
+            and is_glm_loop_config(hf_config)
+            and self.attn_dcp_size > 1
+        )
         self.attn_dp_size = get_parallel().attn_dp_size
         sharded_dcp_size = self.attn_dcp_size if self.dsa_shards_index_k else 1
         self.real_page_span = self.physical_page_size * sharded_dcp_size
@@ -3768,6 +3774,20 @@ class DeepseekSparseAttnBackend(
                     page_table_1
                 ).to(torch.int32)
 
+        if self.glm_loop_dcp and not dcp_gathered:
+            from sglang.srt.layers.attention.dsa.glm_loop_dcp import forward_owned
+
+            if q_all is None:
+                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            return forward_owned(
+                self,
+                layer=layer,
+                forward_batch=forward_batch,
+                q_all=q_all,
+                prefix_slots=page_table_1,
+                sm_scale=layer.scaling,
+                v_head_dim=layer.v_head_dim,
+            )
         if dsa_impl == "tilelang":
             if q_rope is not None:
                 # Cat-skip, as in forward_decode: q_rope=None means the caller
@@ -4196,6 +4216,20 @@ class DeepseekSparseAttnBackend(
             )
 
         if dsa_impl == "flashmla_sparse":
+            if self.glm_loop_dcp:
+                from sglang.srt.layers.attention.dsa.glm_loop_dcp import forward_owned
+
+                if q_all is None:
+                    q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+                return forward_owned(
+                    self,
+                    layer=layer,
+                    forward_batch=forward_batch,
+                    q_all=q_all,
+                    prefix_slots=page_table_1,
+                    sm_scale=layer.scaling,
+                    v_head_dim=layer.v_head_dim,
+                )
             if self._use_triton_sink_decode(q_nope, kv_cache, page_table_1, attn_sink):
                 return self._forward_triton_sink_decode(
                     q_nope=q_nope,

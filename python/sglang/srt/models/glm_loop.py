@@ -39,6 +39,7 @@ from sglang.srt.configs.glm_loop import (
     resolve_glm_loop_layout,
 )
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, get_dsa_index_topk
+from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.attention.dsa.dsa_loop import (
     CurrentBankWindow,
@@ -651,6 +652,12 @@ class GlmLoopModel(Glm5NextModel):
                 attn.attn_mqa.loop_current_bank = self.loop_state.current_bank
         if self._uses_index_share():
             self._force_mla_on_every_slot()
+        if envs.SGLANG_GLM_LOOP_DCP.get():
+            from sglang.srt.layers.attention.dsa.glm_loop_dcp import configure_attention
+
+            for layer in self.layers:
+                if isinstance(layer, GlmLoopDecoderLayer):
+                    configure_attention(layer.self_attn)
 
     def _uses_index_share(self) -> bool:
         """Whether a prelude, cycle-0 or coda slot reuses an anchor's Top-K.
