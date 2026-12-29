@@ -148,19 +148,22 @@ test("A PD role points the Flash-1214 Ascend cURL at the router", () => {
   }
 });
 
-test("Playground Env offers only the port that the selected recipe uses", () => {
+test("Playground Env offers only the host and port fields that the selected recipe uses", () => {
   const start = playgroundSource.indexOf("  const placeholderGroups =");
   const end = playgroundSource.indexOf("\n  const handleSaveEnv", start);
   assert.ok(start >= 0 && end > start, "Could not locate placeholderGroups");
   const groupsFor = new Function(
     "config", "base", `${playgroundSource.slice(start, end)}\nreturn placeholderGroups;`,
   );
-  const ports = (sel) => Object.values(groupsFor(config, { ...selection, ...sel }))
-    .flat().map(({ key }) => key).filter((key) => key.endsWith("_PORT"));
-
-  assert.deepEqual(ports({ hw: "a3", variant: "flash-1214", quant: "w4a8" }), ["ASCEND_1214_PORT"]);
-  assert.deepEqual(ports({ hw: "a5", variant: "flash-1214" }), ["ASCEND_1214_PORT"]);
-  assert.deepEqual(ports({ hw: "a5", variant: "flash-1017" }), ["CURL_PORT"]);
+  const isEndpoint = (key) => /(^|_)(PORT|HOST|HOST_IP)$/.test(key);
+  for (const recipe of config.cells) {
+    const text = JSON.stringify([recipe.flags, recipe.env]) + config.curl(recipe.match);
+    const used = Object.keys(config.placeholders)
+      .filter((key) => isEndpoint(key) && text.includes(`{{${key}}}`));
+    const offered = Object.values(groupsFor(config, recipe.match))
+      .flat().map(({ key }) => key).filter(isEndpoint);
+    assert.deepEqual(offered.sort(), used.sort(), JSON.stringify(recipe.match));
+  }
 });
 
 test("A5 Playground Python mode uses the configured setup and launch hooks", () => {

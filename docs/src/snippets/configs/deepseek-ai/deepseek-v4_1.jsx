@@ -50,8 +50,8 @@ export const config = {
   },
 
   placeholders: {
-    HOST_IP:   { target: "command", label: "Bind host",         default: "0.0.0.0"         },
-    PORT:      { target: "command", label: "Bind port",         default: "30000"           },
+    HOST_IP:   { target: "command", label: "Bind host",         default: "0.0.0.0", showWhen: (s) => s.hw !== "a3" && s.hw !== "a5" },
+    PORT:      { target: "command", label: "Bind port",         default: "30000", showWhen: (s) => s.hw !== "a3" && s.hw !== "a5" },
     HF_TOKEN:  { target: "command", label: "HF token (Docker)", default: "<your-hf-token>" },
     A3_MODEL_PATH: { target: "command", label: "A3 model path", default: "/path/to/DeepSeek-V4.1-Flash-1017-w8a8", showWhen: (s) => s.hw === "a3" && s.variant === "flash-1017" },
     MODEL_PATH: { target: "command", label: "A5 model path", default: "/path/to/dsv4.1-1017", showWhen: (s) => s.hw === "a5" && s.variant === "flash-1017" },
@@ -63,7 +63,7 @@ export const config = {
     HCCL_INTERFACE: { target: "command", label: "A5 HCCL interface", default: "lo", showWhen: (s) => s.hw === "a5" },
     GLOO_INTERFACE: { target: "command", label: "A5 GLOO interface", default: "lo", showWhen: (s) => s.hw === "a5" },
     CURL_HOST: { target: "curl",    label: "Server host",       default: "localhost"       },
-    CURL_PORT: { target: "curl",    label: "Server port",       default: "30000", showWhen: (s) => !((s.hw === "a3" || s.hw === "a5") && s.variant === "flash-1214") },
+    CURL_PORT: { target: "curl",    label: "Server port",       default: "30000", showWhen: (s) => s.hw !== "a3" && !(s.hw === "a5" && s.variant === "flash-1214") },
   },
 
   curl: (sel) => {
