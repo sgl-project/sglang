@@ -538,8 +538,7 @@ def mamba_track_aligned_len(track_seqlen, prefix_len, chunk_size: int):
 def _mm_prefill_cache_salts(batch: ScheduleBatch) -> Optional[List[Optional[str]]]:
     """collect caller cache_salt only for multimodal prefill batches"""
     if (
-        batch.forward_mode.is_decode()
-        or batch.forward_mode.is_target_verify()
+        batch.num_prefill_rows() == 0
         or not batch.multimodal_inputs
         or not any(m is not None for m in batch.multimodal_inputs)
     ):

@@ -85,6 +85,14 @@ def _soft_fd_entry_cap() -> int:
     return 0 if soft < 64 else min(4096, soft // 4)
 
 
+def hash_feature_cache_salt(cache_salt: Optional[str]) -> Optional[bytes]:
+    """hash caller cache_salt once into a fixed 32-byte digest; unsalted returns None"""
+    cache_salt = cache_salt or None
+    if cache_salt is None:
+        return None
+    return hashlib.sha256(cache_salt.encode("utf-8")).digest()
+
+
 def make_feature_cache_key(
     identity: bytes,
     field_tag: int,
@@ -93,17 +101,18 @@ def make_feature_cache_key(
     *,
     elem_index: int = -1,
     cache_salt: Optional[str] = None,
+    salt_digest: Optional[bytes] = None,
 ) -> bytes:
     """injective key binding item identity, field, element slot, shape, dtype, and optional cache_salt"""
     dims = tuple(int(d) for d in shape)
     hdr = struct.pack(">Bii", field_tag, elem_index, len(dims))
     dim_bytes = b"".join(struct.pack(">q", d) for d in dims)
     base = b"".join((identity, hdr, dim_bytes, str(dtype).encode("ascii")))
-    cache_salt = cache_salt or None
-    if cache_salt is None:
+    if salt_digest is None and cache_salt:
+        salt_digest = hash_feature_cache_salt(cache_salt)
+    if salt_digest is None:
         return base
     # bind a fixed 32-byte digest so arbitrary-length salts cannot bloat _seen keys
-    salt_digest = hashlib.sha256(cache_salt.encode("utf-8")).digest()
     return b"".join((base, b"\x00", salt_digest))
 
 

@@ -54,6 +54,7 @@ from sglang.srt.multimodal.transport.paired_shm_cache import (
     CachedShmFeatureRef,
     ShmFeatureSenderCache,
     get_mm_shm_receiver_cache,
+    hash_feature_cache_salt,
     make_feature_cache_key,
 )
 from sglang.srt.runtime_context import (
@@ -1948,14 +1949,23 @@ def _iter_cpu_field_tensors(val):
 
 
 def _iter_shm_feature_candidates(
-    obj, *, include_model_data: bool = True
+    obj,
+    *,
+    include_model_data: bool = True,
+    build_keys: bool = True,
+    salt_digest: Optional[bytes] = None,
 ) -> list[tuple[Optional[bytes], int]]:
     """Return ``(cache_key_or_None, nbytes)`` for every CPU tensor ``wrap_shm_features`` writes."""
     if not obj.mm_inputs or not _uses_shm_transport():
         return []
     out: list[tuple[Optional[bytes], int]] = []
     wrap_md = include_model_data and _wraps_model_specific_data(obj.mm_inputs)
-    cache_salt = obj.cache_salt if isinstance(obj, TokenizedGenerateReqInput) else None
+    if (
+        build_keys
+        and salt_digest is None
+        and isinstance(obj, TokenizedGenerateReqInput)
+    ):
+        salt_digest = hash_feature_cache_salt(obj.cache_salt)
     for item in _unique_mm_items(obj.mm_inputs):
         ident = item.identity
         for tag, val in (
@@ -1970,9 +1980,9 @@ def _iter_shm_feature_candidates(
                         t.shape,
                         t.dtype,
                         elem_index=idx,
-                        cache_salt=cache_salt,
+                        salt_digest=salt_digest,
                     )
-                    if ident is not None
+                    if build_keys and ident is not None
                     else None
                 )
                 out.append((key, t.numel() * t.element_size()))
@@ -1992,10 +2002,11 @@ def plan_shm_feature_bytes(
     assumed_seen: Optional[set[bytes]] = None,
 ) -> int:
     """Estimate new /dev/shm bytes needed for ``obj`` without mutating it or the cache."""
-    cands = _iter_shm_feature_candidates(obj)
+    need_keys = shm_cache_sender is not None and shm_cache_sender.enabled
+    cands = _iter_shm_feature_candidates(obj, build_keys=need_keys)
     if not cands:
         return 0
-    if shm_cache_sender is None:
+    if not need_keys:
         return sum(nb for _, nb in cands)
     return shm_cache_sender.plan_bytes(
         cands,
@@ -2024,21 +2035,26 @@ def wrap_cached_shm_features(
         or not shm_cache_sender.enabled
     ):
         return
+    salt_digest = (
+        hash_feature_cache_salt(obj.cache_salt)
+        if isinstance(obj, TokenizedGenerateReqInput)
+        else None
+    )
     admit = False
     if allow_promote:
-        cands = _iter_shm_feature_candidates(obj, include_model_data=False)
+        cands = _iter_shm_feature_candidates(
+            obj, include_model_data=False, salt_digest=salt_digest
+        )
         admit = shm_cache_sender.begin_request(
             [k for k, _ in cands if k is not None],
             expected_generation=shm_cache_generation,
         )
 
-    cache_salt = obj.cache_salt if isinstance(obj, TokenizedGenerateReqInput) else None
-
     def try_one(
         ident: bytes, tag: int, t: torch.Tensor, h: Optional[int], idx: int = -1
     ):
         key = make_feature_cache_key(
-            ident, tag, t.shape, t.dtype, elem_index=idx, cache_salt=cache_salt
+            ident, tag, t.shape, t.dtype, elem_index=idx, salt_digest=salt_digest
         )
         ref = shm_cache_sender.try_wrap_tensor(
             cache_key=key,

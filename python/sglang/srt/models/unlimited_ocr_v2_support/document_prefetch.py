@@ -20,6 +20,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.managers.mm_schedule import (
     PrefetchedEmbeddingFunc,
+    _mm_cache_salt_digest,
     _move_items_to_device,
     _scoped_mm_cache_key,
 )
@@ -126,11 +127,12 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
         Features stay on the item: a retract or a recompute fallback still has
         them, and a miss here costs only time.
         """
+        salt_digest = _mm_cache_salt_digest(cache_salt)
         items = [
             it
             for it in items
             if it.hash is not None
-            and _scoped_mm_cache_key(it.cache_key, cache_salt) not in self._by_key
+            and _scoped_mm_cache_key(it.cache_key, salt_digest) not in self._by_key
         ]
         if not items or any(it.feature is None or not it.offsets for it in items):
             return
@@ -165,7 +167,7 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
             if emb.shape[0] != _token_count(it):
                 continue
             emb.record_stream(forward_stream)
-            scoped_key = _scoped_mm_cache_key(it.cache_key, cache_salt)
+            scoped_key = _scoped_mm_cache_key(it.cache_key, salt_digest)
             self._by_key[scoped_key] = emb
             self._bytes += emb.numel() * emb.element_size()
             owned.add(scoped_key)

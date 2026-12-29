@@ -5,7 +5,7 @@ import logging
 import types
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Dict, Hashable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Hashable, List, Optional, Tuple, Union
 
 import msgspec
 import numpy as np
@@ -49,13 +49,25 @@ def clear_mm_embedding_cache() -> None:
     drop_held_video_tails()
 
 
-def _scoped_mm_cache_key(item_key: bytes, cache_salt: Optional[str]) -> Hashable:
-    """scope an item identity by caller cache_salt; unsalted stays raw bytes"""
-    cache_salt = cache_salt or None
-    if cache_salt is None:
+def _mm_cache_salt_digest(
+    cache_salt: Optional[Union[str, bytes]],
+) -> Optional[bytes]:
+    """hash caller cache_salt once into a fixed 32-byte digest; unsalted returns None"""
+    if not cache_salt:
+        return None
+    if isinstance(cache_salt, bytes):
+        return cache_salt
+    return structured_digest(("mm-cache-salt-v1", cache_salt))
+
+
+def _scoped_mm_cache_key(
+    item_key: bytes, cache_salt: Optional[Union[str, bytes]]
+) -> Hashable:
+    """scope an item identity by caller cache_salt or precomputed digest; unsalted stays raw bytes"""
+    salt_digest = _mm_cache_salt_digest(cache_salt)
+    if salt_digest is None:
         return item_key
-    # bind a fixed 32-byte digest so arbitrary-length salts stay bounded in cache maps
-    return (structured_digest(("mm-cache-salt-v1", cache_salt)), item_key)
+    return (salt_digest, item_key)
 
 
 def get_embedding_chunk(
@@ -441,7 +453,7 @@ def _item_rows_key(
     chunk_end: int,
     prefetched: Optional[PrefetchedEmbeddingFunc],
     *,
-    cache_salt: Optional[str] = None,
+    cache_salt: Optional[Union[str, bytes]] = None,
 ) -> Optional[tuple]:
     if item.offsets[0][0] >= chunk_start and item.offsets[-1][1] < chunk_end:
         return None
@@ -461,7 +473,7 @@ def _item_prefill_chunk(
     chunk_start: int,
     chunk_len: int,
     *,
-    cache_salt: Optional[str] = None,
+    cache_salt: Optional[Union[str, bytes]] = None,
 ) -> torch.Tensor:
     chunk_end = chunk_start + chunk_len
     last_token = item.offsets[-1][1]
@@ -501,14 +513,15 @@ def _get_chunked_embedding_full(
     device: torch.device,
     *,
     owner: Optional[str] = None,
-    cache_salt: Optional[str] = None,
+    cache_salt: Optional[Union[str, bytes]] = None,
 ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
     """
     Fallback: encode all items at once, cache combined result, extract chunk.
     Used for non-bundled items or EVS results.
     """
+    salt_digest = _mm_cache_salt_digest(cache_salt)
     item_hashes = [
-        _scoped_mm_cache_key(item.cache_key, cache_salt)
+        _scoped_mm_cache_key(item.cache_key, salt_digest)
         for item in embedding_items_per_req
     ]
     embedding_items_hash = MultiModalStaticCache.combine_hashes(item_hashes)
@@ -602,10 +615,15 @@ class PerImageRequestInfo:
     extend_prefix_len: int
     extend_seq_len: int
     owner: Optional[str] = None
-    cache_salt: Optional[str] = None
+    cache_salt: Optional[Union[str, bytes]] = None
+    cache_salt_digest: Optional[bytes] = field(default=None, init=False)
     overlapping: List[
         Tuple[MultimodalDataItem, int, Optional[tuple], Optional[_PrefillRows]]
     ] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        # hash once per request and reuse across lookup, assembly, and frame-group paths
+        self.cache_salt_digest = _mm_cache_salt_digest(self.cache_salt)
 
 
 # Per-rank vision patch ceiling for per-image ViT batches when
@@ -912,7 +930,7 @@ def _batch_encode_per_image_misses(
                         chunk_start=chunk_start,
                         chunk_end=chunk_end,
                         prefetched=prefetched,
-                        cache_salt=req_info.cache_salt,
+                        cache_salt=req_info.cache_salt_digest,
                     )
                     kept = _find_prefill_rows(key=key, chunk_start=chunk_start)
                     overlapping.append((item, token_count, key, kept))
@@ -921,7 +939,9 @@ def _batch_encode_per_image_misses(
         for item, expected_token_count, _key, kept in overlapping:
             if kept is not None:
                 continue
-            scoped_key = _scoped_mm_cache_key(item.cache_key, req_info.cache_salt)
+            scoped_key = _scoped_mm_cache_key(
+                item.cache_key, req_info.cache_salt_digest
+            )
             cache_key = (scoped_key, expected_token_count)
             if cache_key in hash_to_embedding:
                 continue
@@ -979,7 +999,7 @@ def _get_chunked_embedding_by_item(
     *,
     owner: Optional[str] = None,
     cache_fresh_rows: bool = True,
-    cache_salt: Optional[str] = None,
+    cache_salt: Optional[Union[str, bytes]] = None,
 ) -> List[torch.Tensor]:
     """
     Return ordered item slices for one request's chunk.
@@ -991,6 +1011,7 @@ def _get_chunked_embedding_by_item(
     if extend_seq_len <= 0:
         return []
 
+    salt_digest = _mm_cache_salt_digest(cache_salt)
     prefetched = _prefetched_source(data_embedding_func)
     overlapping = []
     for idx, item in enumerate(embedding_items_per_req):
@@ -1002,7 +1023,7 @@ def _get_chunked_embedding_by_item(
                 chunk_start=chunk_start,
                 chunk_end=chunk_end,
                 prefetched=prefetched,
-                cache_salt=cache_salt,
+                cache_salt=salt_digest,
             )
             kept = _find_prefill_rows(key=key, chunk_start=chunk_start)
             overlapping.append((idx, item, token_count, key, kept))
@@ -1015,7 +1036,7 @@ def _get_chunked_embedding_by_item(
     for idx, item, expected_token_count, _key, kept in overlapping:
         if kept is not None:
             continue
-        scoped_key = _scoped_mm_cache_key(item.cache_key, cache_salt)
+        scoped_key = _scoped_mm_cache_key(item.cache_key, salt_digest)
         if prefetched is not None:
             early = prefetched.prefetched(scoped_key, expected_token_count)
             if early is not None:
@@ -1046,7 +1067,7 @@ def _get_chunked_embedding_by_item(
         )
 
         for (idx, item, expected_token_count), emb in zip(miss_items, split_embeddings):
-            scoped_key = _scoped_mm_cache_key(item.cache_key, cache_salt)
+            scoped_key = _scoped_mm_cache_key(item.cache_key, salt_digest)
             if cache_fresh_rows and embedding_cache.set(
                 scoped_key, EmbeddingResult(embedding=emb)
             ):
@@ -1063,7 +1084,7 @@ def _get_chunked_embedding_by_item(
             emb=cached_embeddings.get(idx),
             chunk_start=chunk_start,
             chunk_len=extend_seq_len,
-            cache_salt=cache_salt,
+            cache_salt=salt_digest,
         )
         for idx, item, _, key, kept in overlapping
     ]
@@ -1081,13 +1102,13 @@ def _assemble_per_image_chunk(
             kept=kept,
             emb=hash_to_embedding.get(
                 (
-                    _scoped_mm_cache_key(item.cache_key, req_info.cache_salt),
+                    _scoped_mm_cache_key(item.cache_key, req_info.cache_salt_digest),
                     token_count,
                 )
             ),
             chunk_start=req_info.extend_prefix_len,
             chunk_len=req_info.extend_seq_len,
-            cache_salt=req_info.cache_salt,
+            cache_salt=req_info.cache_salt_digest,
         )
         for item, token_count, key, kept in req_info.overlapping
     ]
@@ -1238,7 +1259,7 @@ class _FrameGroupRequest(msgspec.Struct, frozen=True, kw_only=True):
     temporal_patches_per_group: int
     chunk_start: int
     chunk_end: int
-    cache_salt: Optional[str] = None
+    cache_salt: Optional[Union[str, bytes]] = None
 
 
 def _plan_frame_groups(
@@ -1332,7 +1353,7 @@ def _plan_frame_groups(
         temporal_patches_per_group=temporal_patches,
         chunk_start=chunk_start,
         chunk_end=chunk_end,
-        cache_salt=req_info.cache_salt,
+        cache_salt=req_info.cache_salt_digest,
     )
 
 
@@ -1453,7 +1474,7 @@ def _encode_frame_groups(
 
 
 def _cached_single_patch(
-    item: MultimodalDataItem, *, cache_salt: Optional[str] = None
+    item: MultimodalDataItem, *, cache_salt: Optional[Union[str, bytes]] = None
 ) -> Optional[torch.Tensor]:
     cached = embedding_cache.get_single(
         _scoped_mm_cache_key(item.cache_key, cache_salt)
@@ -1633,6 +1654,7 @@ def _get_chunked_prefill_embedding(
     full_path_requests = []  # per-request encoding (EVS etc.)
     frame_group_requests = []  # long videos, per request
     all_chunks: List[Tuple[int, torch.Tensor]] = []
+    salt_digests: Dict[str, bytes] = {}
 
     for i in range(max_iterations):
         if items_size[i] == items_size[i + 1]:
@@ -1654,7 +1676,14 @@ def _get_chunked_prefill_embedding(
         ):
             continue
 
-        req_cache_salt = None if cache_salts is None else cache_salts[i]
+        raw_salt = None if cache_salts is None else (cache_salts[i] or None)
+        if raw_salt is None:
+            req_salt_digest = None
+        else:
+            req_salt_digest = salt_digests.get(raw_salt)
+            if req_salt_digest is None:
+                req_salt_digest = _mm_cache_salt_digest(raw_salt)
+                salt_digests[raw_salt] = req_salt_digest
         req_info = PerImageRequestInfo(
             req_idx=i,
             items=embedding_items_per_req,
@@ -1662,7 +1691,7 @@ def _get_chunked_prefill_embedding(
             extend_prefix_len=extend_prefix_len,
             extend_seq_len=extend_seq_len,
             owner=None if owner_rids is None else owner_rids[i],
-            cache_salt=req_cache_salt,
+            cache_salt=req_salt_digest,
         )
 
         # Audio items may span several runs (interleaved with transcript text).
@@ -1681,7 +1710,7 @@ def _get_chunked_prefill_embedding(
                     extend_seq_len,
                     device,
                     owner=req_info.owner,
-                    cache_salt=req_info.cache_salt,
+                    cache_salt=req_info.cache_salt_digest,
                 )
                 all_chunks.extend((i, chunk) for chunk in chunk_slices)
             else:
@@ -1721,7 +1750,7 @@ def _get_chunked_prefill_embedding(
             input_ids,
             device,
             owner=req_info.owner,
-            cache_salt=req_info.cache_salt,
+            cache_salt=req_info.cache_salt_digest,
         )
         if chunk_embedding is not None:
             all_chunks.append((req_info.req_idx, chunk_embedding))

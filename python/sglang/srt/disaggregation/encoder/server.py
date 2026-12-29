@@ -46,7 +46,10 @@ from sglang.srt.layers.dp_attention import (
     initialize_dp_attention_flags,
 )
 from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
-from sglang.srt.managers.mm_schedule import _scoped_mm_cache_key
+from sglang.srt.managers.mm_schedule import (
+    _mm_cache_salt_digest,
+    _scoped_mm_cache_key,
+)
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
@@ -1759,8 +1762,9 @@ class MMEncoder:
             if use_mm_cache:
                 for mm_item in mm_items:
                     mm_item.set_pad_value()
+                salt_digest = _mm_cache_salt_digest(ctx.cache_salt)
                 mm_hashes = [
-                    _scoped_mm_cache_key(mm_item.cache_key, ctx.cache_salt)
+                    _scoped_mm_cache_key(mm_item.cache_key, salt_digest)
                     for mm_item in mm_items
                 ]
                 mm_hash = MultiModalStaticCache.combine_hashes(mm_hashes)

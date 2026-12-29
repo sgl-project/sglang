@@ -32,6 +32,7 @@ from sglang.srt.managers.req_types import (
     MultimodalInputs,
     MultimodalProcessorOutput,
 )
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.common import match_kv_cache
@@ -460,6 +461,60 @@ class TestLayer2PairedShmCacheSaltIsolation(unittest.TestCase):
                 self.assertTrue(torch.equal(out_a2, t_a))
                 self.assertEqual((sender.promotions, sender.hits, rc.hits), (3, 1, 1))
 
+                # byte-only planning skips key construction & salt hashing; enabled wrap hashes salt once
+                items4 = []
+                for idx in range(4):
+                    it = MultimodalDataItem(
+                        modality=Modality.IMAGE,
+                        feature=torch.full(
+                            (16, 16), float(idx + 1), dtype=torch.float32
+                        ),
+                    )
+                    it.set_identity((500 + idx).to_bytes(32, "big"))
+                    items4.append(it)
+                req4 = _make_tokenized_gen_req(
+                    items4, rid="r-plan", cache_salt="tenant-a"
+                )
+                expected_bytes = 4 * 16 * 16 * 4
+                disabled_sender = SimpleNamespace(enabled=False)
+                with (
+                    patch.object(
+                        mm_utils,
+                        "hash_feature_cache_salt",
+                        wraps=psc.hash_feature_cache_salt,
+                    ) as mock_hash,
+                    patch.object(
+                        mm_utils,
+                        "make_feature_cache_key",
+                        wraps=psc.make_feature_cache_key,
+                    ) as mock_key,
+                ):
+                    self.assertEqual(
+                        mm_utils.plan_shm_feature_bytes(req4, shm_cache_sender=None),
+                        expected_bytes,
+                    )
+                    self.assertEqual(
+                        mm_utils.plan_shm_feature_bytes(
+                            req4, shm_cache_sender=disabled_sender
+                        ),
+                        expected_bytes,
+                    )
+                    self.assertEqual(
+                        (mock_hash.call_count, mock_key.call_count), (0, 0)
+                    )
+
+                    leases4 = []
+                    mm_utils.wrap_cached_shm_features(
+                        req4,
+                        shm_cache_sender=sender,
+                        shm_cache_leases=leases4,
+                        allow_promote=True,
+                    )
+                    for lease in leases4:
+                        lease.release()
+                    # admission + 4 feature wraps must hash the request salt once total
+                    self.assertEqual(mock_hash.call_count, 1)
+
 
 class TestLayers3And4ViTEmbeddingAndBatchDedupIsolation(unittest.TestCase):
     def setUp(self):
@@ -583,6 +638,58 @@ class TestLayers3And4ViTEmbeddingAndBatchDedupIsolation(unittest.TestCase):
         out = [mm_schedule._assemble_per_image_chunk(r, embs)[0] for r in reqs]
         for tensor, expected in zip(out, (111.0, 222.0, 333.0, 111.0)):
             self.assertTrue(torch.equal(tensor, torch.full((4, 4), expected)))
+
+    def test_16_image_prefill_hashes_cache_salt_once_across_lookup_and_assembly(self):
+        items = [
+            _make_item(
+                identity=(1000 + i).to_bytes(32, "big"),
+                value=float(i + 1),
+                start=4 * i,
+                tokens=4,
+            )
+            for i in range(16)
+        ]
+        offsets = [it.offsets[0] for it in items]
+        input_ids = torch.zeros(64, dtype=torch.long)
+
+        def encode(batch_items):
+            return [it.feature.clone() for it in batch_items]
+
+        # cold pass + warm pass (16 images x lookup & assembly) each hash salt once total
+        for pass_idx in range(2):
+            with patch.object(
+                mm_schedule, "structured_digest", wraps=mm_schedule.structured_digest
+            ) as mock_digest:
+                emb, _ = mm_schedule._get_chunked_prefill_embedding(
+                    data_embedding_func=encode,
+                    embedding_items=items,
+                    items_size=[0, 16],
+                    prefix_length=[0],
+                    extend_length=[64],
+                    items_offset_list=[offsets],
+                    input_ids=input_ids,
+                    owner_rids=["r-16"],
+                    cache_salts=["tenant-16"],
+                )
+                self.assertEqual(emb.shape, (64, 4))
+                self.assertEqual(mock_digest.call_count, 1, msg=f"pass={pass_idx}")
+
+        # unsalted 16-image prefill never hashes at all
+        with patch.object(
+            mm_schedule, "structured_digest", wraps=mm_schedule.structured_digest
+        ) as mock_digest:
+            mm_schedule._get_chunked_prefill_embedding(
+                data_embedding_func=encode,
+                embedding_items=items,
+                items_size=[0, 16],
+                prefix_length=[0],
+                extend_length=[64],
+                items_offset_list=[offsets],
+                input_ids=input_ids,
+                owner_rids=["r-16-u"],
+                cache_salts=[None],
+            )
+            self.assertEqual(mock_digest.call_count, 0)
 
     def test_early_embeddings_prefetch_isolated_by_cache_salt(self):
         ident = (88).to_bytes(32, "big")
@@ -874,37 +981,53 @@ class TestEntrypointAndEPDCacheSaltPropagation(unittest.IsolatedAsyncioTestCase)
             "t-a",
         )
 
-        # embed_mm_inputs forwards cache_salts to isolate same-batch ViT dedup
-        # _mm_prefill_cache_salts skips req walks outside MM prefill
+        # _mm_prefill_cache_salts exits before scanning multimodal_inputs/reqs when num_prefill_rows() == 0
         class _PoisonReq:
             @property
             def _user_cache_salt(self):
                 raise AssertionError(
-                    "decode/text-only batches must not read cache_salt"
+                    "decode/draft-extend/text-only batches must not read cache_salt"
                 )
 
-        for mode, mm_inputs in (
-            (ForwardMode.DECODE, None),
-            (ForwardMode.DECODE, [MultimodalInputs(mm_items=[])]),
-            (ForwardMode.TARGET_VERIFY, [MultimodalInputs(mm_items=[])]),
-            (ForwardMode.EXTEND, None),
-            (ForwardMode.EXTEND, [None]),
+        class _PoisonMMInputs:
+            def __bool__(self):
+                return True
+
+            def __iter__(self):
+                raise AssertionError(
+                    "batches with num_prefill_rows() == 0 must not scan multimodal_inputs"
+                )
+
+        for mode in (
+            ForwardMode.DECODE,
+            ForwardMode.TARGET_VERIFY,
+            ForwardMode.DRAFT_EXTEND_V2,
         ):
-            with self.subTest(mode=mode, has_mm=bool(mm_inputs and any(mm_inputs))):
-                batch = SimpleNamespace(
-                    forward_mode=mode,
-                    multimodal_inputs=mm_inputs,
+            with self.subTest(mode=mode):
+                batch = ScheduleBatch(
                     reqs=[_PoisonReq()],
+                    forward_mode=mode,
+                    multimodal_inputs=_PoisonMMInputs(),
+                )
+                self.assertEqual(batch.num_prefill_rows(), 0)
+                self.assertIsNone(_mm_prefill_cache_salts(batch))
+
+        for mm_inputs in (None, [None]):
+            with self.subTest(mm_inputs=mm_inputs):
+                batch = ScheduleBatch(
+                    reqs=[_PoisonReq()],
+                    forward_mode=ForwardMode.EXTEND,
+                    multimodal_inputs=mm_inputs,
                 )
                 self.assertIsNone(_mm_prefill_cache_salts(batch))
 
-        mm_batch = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            multimodal_inputs=[MultimodalInputs(mm_items=[]), None],
+        mm_batch = ScheduleBatch(
             reqs=[
                 SimpleNamespace(_user_cache_salt="tenant-a"),
                 SimpleNamespace(_user_cache_salt=None),
             ],
+            forward_mode=ForwardMode.EXTEND,
+            multimodal_inputs=[MultimodalInputs(mm_items=[]), None],
         )
         self.assertEqual(_mm_prefill_cache_salts(mm_batch), ["tenant-a", None])
         ident = (101).to_bytes(32, "big")
