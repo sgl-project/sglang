@@ -527,11 +527,13 @@ class TestMegaMoEStateContract(CustomTestCase):
         return d
 
     def test_arch22_bf16_experts_keep_nd_layout(self):
-        """MegaMoE needs contiguous ND weights for each transposed BF16 expert."""
+        """Mixed modes need both contiguous ND experts and the BF16 GMM stack."""
         from sglang.srt.hardware_backend.npu.moe import mega_moe
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUUnquantMoEMethod,
+        )
 
-        layer = SimpleNamespace(dispatcher=self._fused_dispatcher())
-        weight = torch.arange(48, dtype=torch.bfloat16).reshape(2, 4, 6).transpose(1, 2)
+        weight = torch.arange(48, dtype=torch.bfloat16).reshape(2, 4, 6)
         with (
             patch(
                 "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
@@ -544,12 +546,29 @@ class TestMegaMoEStateContract(CustomTestCase):
                 side_effect=AssertionError("BF16 MegaMoE weights must stay in ND"),
             ),
         ):
-            self.assertTrue(
-                mega_moe.prepare_mega_moe_arch22_weights(layer, "w13", weight)
-            )
-        experts = layer._mega_moe_w13_weights
-        self.assertTrue(all(expert.is_contiguous() for expert in experts))
-        torch.testing.assert_close(torch.stack(experts), weight)
+            for prefill, decode, keep_stack in (
+                ("alltoallv", "fused_op", True),
+                ("fused_op", "low_latency", True),
+                ("fused_op", "fused_op", False),
+            ):
+                with self.subTest(prefill=prefill, decode=decode):
+                    config = AscendOpsConfig(prefill=prefill, decode=decode)
+                    layer = SimpleNamespace(
+                        dispatcher=_dispatcher(moe_ascend_ops_config=config),
+                        w13_weight=torch.nn.Parameter(
+                            weight.clone(), requires_grad=False
+                        ),
+                    )
+                    NPUUnquantMoEMethod().process_weights_after_loading(layer, "w13")
+                    experts = layer._mega_moe_w13_weights
+                    self.assertTrue(all(expert.is_contiguous() for expert in experts))
+                    torch.testing.assert_close(
+                        torch.stack(experts), weight.transpose(1, 2)
+                    )
+                    if keep_stack:
+                        torch.testing.assert_close(layer.w13_weight, weight)
+                    else:
+                        self.assertEqual(layer.w13_weight.numel(), 0)
 
     def test_valid_topk_ids_flag_is_consumed_once(self):
         d = self._fused_dispatcher()

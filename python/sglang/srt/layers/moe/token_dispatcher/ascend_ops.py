@@ -215,8 +215,8 @@ class AscendOpsDispatcher(BaseDispatcher):
             and getattr(config.layer, "is_draft", False)
             and config.layer.w13_weight.dtype == torch.bfloat16
         ):
-            # A BF16 draft cannot share a quantized target's MegaMoE EP buffer.
-            # Select the GMM paths before allocating the MC2 padding mask.
+            # To avoid EP buffer conflicts with quantized targets, we use GMM
+            # for all BF16 drafts, even when a BF16 target could share its buffer.
             ops = self.moe_ascend_ops_config
             self.moe_ascend_ops_config = replace(
                 ops,
