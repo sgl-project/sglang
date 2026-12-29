@@ -79,7 +79,10 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_base import (
     resolve_magi2_base_tier,
 )
 from sglang.multimodal_gen.runtime.models.dits.magi2_layers import Magi2ModalityRMSNorm
-from sglang.multimodal_gen.runtime.models.dits.magi2_moe import _PackedExperts
+from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
+    ExpertPrefetch,
+    _PackedExperts,
+)
 from sglang.multimodal_gen.runtime.models.dits.magi2_preview import Magi2PreviewDiT
 from sglang.multimodal_gen.runtime.models.dits.magi2_refiner import (
     Magi2BlockGridAttention,
@@ -2276,6 +2279,8 @@ def load_magi2_base_dit(
     quant_tier: str | None = None,
     tier_spec: Magi2BaseTierSpec | None = None,
     auto_gptq_offload: bool = False,
+    expert_prefetch: bool = False,
+    dense_dir: str | None = None,
     quantization: str | None = None,
     hybrid_residency: tuple[float, str, str] | None = None,
 ) -> Magi2BaseDiT:
@@ -2398,8 +2403,7 @@ def load_magi2_base_dit(
                 "Prequantized MAGI-2 NVFP4 requires SGLANG_MAGI2_BASE_TIER="
                 "nvfp4_cost, nvfp4_w4a4 or nvfp4_w4a16"
             )
-        stream_nvfp4 = nvfp4 and shard.ep_size == 2
-        if stream_nvfp4 and not comfy:
+        if nvfp4 and shard.ep_size == 2 and not comfy:
             raise ValueError("SM120 EP2 requires prequantized NVFP4 experts")
         packed = gptq or (nvfp4 and shard.ep_size == 1) or comfy
         if not packed:
@@ -2441,21 +2445,15 @@ def load_magi2_base_dit(
             reader = Magi2PackedCheckpoint(weights, shard, device)
             if gptq:
                 reader.stream_heads = stream_heads
-            elif stream_nvfp4:
-                reader.stream_heads = True
-            if comfy and (dense_dir := envs.SGLANG_MAGI2_NVFP4_DENSE_DIR):
+            if comfy and dense_dir:
                 reader.use_bf16_dense(_read_weight_map(dense_dir))
             reader.load(model, resolved_tier, _base_checkpoint_key)
             if (
-                envs.SGLANG_MAGI2_EXPERT_PREFETCH
+                expert_prefetch
                 and reader.stream_heads
                 and shard.ep_size in (2, 4)
                 and is_cuda_cap(12, 0, reader.compute)
             ):
-                from sglang.multimodal_gen.runtime.models.dits.magi2_prefetch import (
-                    ExpertPrefetch,
-                )
-
                 experts = [
                     model.blocks[i].mlp.moe_mlp.experts
                     for i in sorted(model.config.moe_layers)
@@ -3280,8 +3278,16 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
         if hybrid is not None and quantization == "mxfp8":
             # A whole-model CPU move would undo the permanent block placement.
             self._native_load_manages_placement = True
+        # Streamed experts have separate buffers from the layerwise DiT weights.
+        prefetch, *_ = server_args.layerwise_tuning_for("experts", dit_group=False)
+        if prefetch not in (0, 1):
+            raise ValueError(
+                "MAGI-2 supports --layerwise-prefetch-size experts=0 or experts=1"
+            )
         model = load_magi2_base_dit(
             auto_gptq_offload=auto_gptq,
+            expert_prefetch=bool(prefetch),
+            dense_dir=server_args.component_paths.get("dense"),
             hybrid_residency=hybrid,
             component_path=component_model_path,
             config=server_args.pipeline_config.dit_config,

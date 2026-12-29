@@ -64,7 +64,7 @@ class Magi2PackedCheckpoint:
         self.total = shard.num_heads * shard.num_experts
         self.shard = shard
         self.device = device
-        self.stream_heads = shard.ep_size == 1
+        self.stream_heads = shard.ep_size in (1, 2)
         self.compute = (
             device
             if device.type == "cuda"
