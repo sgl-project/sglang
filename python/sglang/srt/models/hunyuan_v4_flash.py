@@ -1488,6 +1488,13 @@ class HYV4FlashAttention(HYV4Attention):
         return out
 
 
+def _dense_mlp_quant_config(quant_config):
+    # ModelSlim resolves dense and shared projections from per-layer metadata.
+    if quant_config is not None and quant_config.get_name() == "modelslim":
+        return quant_config
+    return None
+
+
 class HYV4FlashDenseMLP(DeepseekV2MLP):
     def __init__(self, config, quant_config, prefix):
         super().__init__(
@@ -1582,7 +1589,7 @@ class HYV4FlashMoE(nn.Module):
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size * config.n_shared_experts,
             hidden_act=config.hidden_act,
-            quant_config=None,
+            quant_config=_dense_mlp_quant_config(quant_config),
             reduce_results=False,
             prefix=f"{prefix}.shared_experts",
         )
@@ -1643,7 +1650,9 @@ class HYV4FlashDecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         if config.mlp_layer_types[layer_id] == "dense":
-            self.mlp = HYV4FlashDenseMLP(config, None, f"{prefix}.mlp")
+            self.mlp = HYV4FlashDenseMLP(
+                config, _dense_mlp_quant_config(quant_config), f"{prefix}.mlp"
+            )
         else:
             self.mlp = HYV4FlashMoE(config, layer_id, quant_config, f"{prefix}.mlp")
         self.hc_attn_layer = HYV4HCLayer(config, f"{prefix}.hc_attn_layer")
