@@ -201,11 +201,15 @@ def deepep_run_moe_deep_preprocess(topk_ids: torch.Tensor, num_experts: int):
     return reorder_topk_ids, src2dst, seg_indptr
 
 
-def cutlass_w4_run_moe_ep_preproess(topk_ids: torch.Tensor):
+def prepare_w4a8_routes(topk_ids: torch.Tensor, num_experts: int):
     src2dst = torch.empty(topk_ids.numel(), device=topk_ids.device, dtype=torch.int32)
-    if topk_ids.numel() == 0:
-        return src2dst
     sorted_topk_ids, reorder_ids = torch.sort(topk_ids.view(-1), stable=True)
+
+    bounds = torch.arange(num_experts + 1, device=topk_ids.device, dtype=topk_ids.dtype)
+    boundaries = torch.searchsorted(sorted_topk_ids, bounds, out_int32=True)
+    offsets = boundaries - boundaries[0]
+    if topk_ids.numel() == 0:
+        return src2dst, offsets
 
     BLOCK_SIZE = 512
     grid = (triton.cdiv(topk_ids.numel(), BLOCK_SIZE),)
@@ -213,7 +217,7 @@ def cutlass_w4_run_moe_ep_preproess(topk_ids: torch.Tensor):
         sorted_topk_ids, reorder_ids, src2dst, topk_ids.numel(), BLOCK_SIZE
     )
 
-    return src2dst
+    return src2dst, offsets
 
 
 @triton.jit
@@ -2091,8 +2095,18 @@ def _fwd_kernel_ep_scatter_1(
     num_experts: tl.constexpr,
     BLOCK_E: tl.constexpr,
     BLOCK_EXPERT_NUM: tl.constexpr,
+    TAIL_SPLITS: tl.constexpr = 1,
 ):
-    cur_expert = tl.program_id(0)
+    pid = tl.program_id(0)
+    if TAIL_SPLITS == 1:
+        cur_expert = pid
+        first = 0
+        stride = BLOCK_E
+    else:
+        # Compact EP assigns all unused graph capacity to the last expert.
+        cur_expert = tl.minimum(pid, num_experts - 1)
+        first = (pid - cur_expert) * BLOCK_E
+        stride = tl.where(cur_expert == num_experts - 1, TAIL_SPLITS, 1) * BLOCK_E
 
     offset_cumsum = tl.arange(0, BLOCK_EXPERT_NUM)
     tokens_per_expert = tl.load(
@@ -2104,15 +2118,16 @@ def _fwd_kernel_ep_scatter_1(
     cur_expert_start = tl.sum(
         tl.where(offset_cumsum < cur_expert, tokens_per_expert, 0), axis=0
     )
-    # Each program owns one entry, consumed by the subsequent scatter kernel.
-    tl.store(expert_start_loc + cur_expert, cur_expert_start)
+    # Only the first CTA per expert publishes the cursor for stage two.
+    if TAIL_SPLITS == 1 or pid < num_experts:
+        tl.store(expert_start_loc + cur_expert, cur_expert_start)
     cur_expert_padded_token_num = tl.load(num_recv_tokens_per_expert + cur_expert)
     cur_expert_valid_token_num = tl.load(num_valid_tokens_per_expert + cur_expert)
 
     m_indices_start_ptr = m_indices + cur_expert_start
     off_expert = tl.arange(0, BLOCK_E)
 
-    for start_m in tl.range(0, cur_expert_padded_token_num, BLOCK_E, num_stages=4):
+    for start_m in tl.range(first, cur_expert_padded_token_num, stride, num_stages=4):
         offsets = start_m + off_expert
         tl.store(
             m_indices_start_ptr + offsets,
@@ -2190,8 +2205,6 @@ def _fwd_kernel_ep_scatter_2(
     HIDDEN_SIZE_PAD: tl.constexpr,
     SCALE_HIDDEN_SIZE: tl.constexpr,
     SCALE_HIDDEN_SIZE_PAD: tl.constexpr,
-    # Platform-specific semaphore for atomic_add performance tuning
-    ATOMIC_ADD_SEM: tl.constexpr,
     IS_FP8: tl.constexpr,
 ):
     start_token_id = tl.program_id(0)
@@ -2228,8 +2241,10 @@ def _fwd_kernel_ep_scatter_2(
             # Initialize non-local/padding lanes in this same kernel.
             tl.store(output_index_ptr, -1)
             if valid:
+                # The counter only hands out distinct slots and orders no other
+                # memory, so relaxed semantics are enough.
                 dest_token_index_int32 = tl.atomic_add(
-                    expert_start_loc + expert_id, 1, sem=ATOMIC_ADD_SEM
+                    expert_start_loc + expert_id, 1, sem="relaxed"
                 )
                 dest_token_index = dest_token_index_int32.to(tl.int64)
 
@@ -2380,6 +2395,7 @@ def ep_scatter(
     quant_block_size: int = 128,
     expert_alignment: int = 128,
     expert_start: int = 0,
+    tail_splits: int = 1,
 ):
     # tl.arange needs pow2, and the kernel's unmasked stores need BLOCK_E to
     # divide the expert_alignment-padded segments; lowbit satisfies both.
@@ -2388,8 +2404,7 @@ def ep_scatter(
     num_warps = 8
     num_experts = num_recv_tokens_per_expert.shape[0]
     hidden_size = recv_x.shape[1]
-    # grid = (triton.cdiv(hidden_size, BLOCK_D), num_experts)
-    grid = num_experts
+    grid = num_experts - 1 + tail_splits
 
     scale_hidden_size = hidden_size // BLOCK_D
     if scale_ue8m0:
@@ -2417,6 +2432,7 @@ def ep_scatter(
         num_warps=num_warps,
         BLOCK_E=BLOCK_E,
         BLOCK_EXPERT_NUM=triton.next_power_of_2(num_experts),
+        TAIL_SPLITS=tail_splits,
     )
 
     grid = min(recv_topk.shape[0], 1024 * 8)
@@ -2450,8 +2466,6 @@ def ep_scatter(
         HIDDEN_SIZE_PAD=triton.next_power_of_2(hidden_size),
         SCALE_HIDDEN_SIZE=scale_hidden_size,
         SCALE_HIDDEN_SIZE_PAD=triton.next_power_of_2(scale_hidden_size),
-        # XXX (MUSA): Atomic add with "relaxed" semaphore on musa backend for better performance
-        ATOMIC_ADD_SEM=None if not _is_musa else "relaxed",
         IS_FP8=is_fp8,
     )
     return
@@ -2638,7 +2652,6 @@ def ep_scatter_from_psum(
         HIDDEN_SIZE_PAD=triton.next_power_of_2(hidden_size),
         SCALE_HIDDEN_SIZE=scale_hidden_size,
         SCALE_HIDDEN_SIZE_PAD=triton.next_power_of_2(scale_hidden_size),
-        ATOMIC_ADD_SEM=None if not _is_musa else "relaxed",
         IS_FP8=is_fp8,
     )
     return
@@ -3261,55 +3274,55 @@ def zero_experts_compute_triton(
 
 @triton.jit
 def compute_problem_sizes_w4a8_kernel(
-    masked_m_ptr,
-    problem_sizes1_ptr,
-    problem_sizes2_ptr,
+    counts_or_offsets,
+    sizes1,
+    sizes2,
+    offsets_out,
     n,
     k,
     num_experts,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = pid < num_experts
-    final_occurrences = tl.load(masked_m_ptr + pid, mask=mask, other=0)
+    expert = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    valid = expert < num_experts
+    first = tl.load(counts_or_offsets + expert, mask=valid, other=0)
+    if offsets_out is None:
+        count = first
+    else:
+        end = tl.load(counts_or_offsets + expert + 1, mask=valid, other=0)
+        count = end - first
+        tl.store(offsets_out + expert, first, mask=valid)
+        tl.store(offsets_out + expert + 1, end, mask=expert == num_experts - 1)
 
-    ps1_idx_0 = pid * 3
-    ps1_idx_1 = ps1_idx_0 + 1
-    ps1_idx_2 = ps1_idx_0 + 2
-
-    ps2_idx_0 = pid * 3
-    ps2_idx_1 = ps2_idx_0 + 1
-    ps2_idx_2 = ps2_idx_0 + 2
-
-    ps1_mask_0 = ps1_idx_0 < num_experts * 3
-    ps1_mask_1 = ps1_idx_1 < num_experts * 3
-    ps1_mask_2 = ps1_idx_2 < num_experts * 3
-    ps2_mask_0 = ps2_idx_0 < num_experts * 3
-    ps2_mask_1 = ps2_idx_1 < num_experts * 3
-    ps2_mask_2 = ps2_idx_2 < num_experts * 3
-
-    tl.store(problem_sizes1_ptr + ps1_idx_0, 2 * n, mask=ps1_mask_0)
-    tl.store(problem_sizes1_ptr + ps1_idx_1, final_occurrences, mask=ps1_mask_1)
-    tl.store(problem_sizes1_ptr + ps1_idx_2, k, mask=ps1_mask_2)
-
-    tl.store(problem_sizes2_ptr + ps2_idx_0, k, mask=ps2_mask_0)
-    tl.store(problem_sizes2_ptr + ps2_idx_1, final_occurrences, mask=ps2_mask_1)
-    tl.store(problem_sizes2_ptr + ps2_idx_2, n, mask=ps2_mask_2)
+    tl.store(sizes1 + expert * 3, 2 * n, mask=valid)
+    tl.store(sizes1 + expert * 3 + 1, count, mask=valid)
+    tl.store(sizes1 + expert * 3 + 2, k, mask=valid)
+    tl.store(sizes2 + expert * 3, k, mask=valid)
+    tl.store(sizes2 + expert * 3 + 1, count, mask=valid)
+    tl.store(sizes2 + expert * 3 + 2, n, mask=valid)
 
 
 def compute_problem_sizes_w4a8(
-    masked_m, problem_sizes1, problem_sizes2, n, k, num_experts
+    counts_or_offsets,
+    problem_sizes1,
+    problem_sizes2,
+    n,
+    k,
+    num_experts,
+    *,
+    offsets_out=None,
 ):
-    BLOCK_SIZE = 256
-    grid = lambda meta: (triton.cdiv(num_experts, meta["BLOCK_SIZE"]),)
-    compute_problem_sizes_w4a8_kernel[grid](
-        masked_m,
+    """Use per-expert counts, or copy segment offsets and take their differences."""
+    block_size = 256
+    compute_problem_sizes_w4a8_kernel[(triton.cdiv(num_experts, block_size),)](
+        counts_or_offsets,
         problem_sizes1,
         problem_sizes2,
+        offsets_out,
         n,
         k,
         num_experts,
-        BLOCK_SIZE=BLOCK_SIZE,
+        BLOCK_SIZE=block_size,
     )
     return problem_sizes1, problem_sizes2
 
