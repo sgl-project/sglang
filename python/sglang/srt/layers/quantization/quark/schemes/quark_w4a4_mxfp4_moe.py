@@ -284,20 +284,25 @@ def _w4a16_tuned_matmuls(matmul, table: dict, num_tokens: int):
 
 
 def _clamped_swiglu_oai(
-    gate_up: torch.Tensor,
-    intermediate_size: int,
-    alpha: float | None,
-    limit: float,
+    gate_up: torch.Tensor, intermediate_size: int, alpha: float, limit: float
 ) -> torch.Tensor:
     """Clamped SwiGLU-OAI (gpt-oss / MiniMax-M3) over split gate/up halves.
-    Mirrors aiter.fused_moe.swiglu(); assumes gemm1_beta == 1. With no alpha it is
-    the clamped SiLU of GLM-5.3-Flash instead: silu(gate) * up, with no + 1."""
+    Mirrors aiter.fused_moe.swiglu(); assumes gemm1_beta == 1."""
     gate_up = gate_up.view(-1, 2 * intermediate_size)
     gate = gate_up[..., :intermediate_size].clamp(max=limit)
     up = gate_up[..., intermediate_size:].clamp(min=-limit, max=limit)
-    if alpha is None:
-        return torch.nn.functional.silu(gate) * up
     return gate * torch.sigmoid(alpha * gate) * (up + 1)
+
+
+def _clamped_silu_and_mul(
+    gate_up: torch.Tensor, intermediate_size: int, limit: float
+) -> torch.Tensor:
+    """silu(gate) * up over split gate/up halves, both clamped before the SiLU:
+    the swiglu_limit activation of GLM-5.3-Flash."""
+    gate_up = gate_up.view(-1, 2 * intermediate_size)
+    gate = gate_up[..., :intermediate_size].clamp(max=limit)
+    up = gate_up[..., intermediate_size:].clamp(min=-limit, max=limit)
+    return torch.nn.functional.silu(gate) * up
 
 
 def _swizzle_mxfp4(quant_tensor, scale, num_warps):
@@ -1482,10 +1487,19 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 "Disable --moe-a2a-backend for this path."
             )
         # Resolve the activation once, here, so the eager forward does no per-call
-        # work. A clamp with gemm1_alpha is SwiGLU-OAI, whose up half gets + 1; a
-        # clamp without one is GLM-5.3-Flash's clamped SiLU, which has no + 1.
-        clamp_limit = float(cfg.gemm1_clamp_limit or cfg.swiglu_limit or 0.0)
+        # work. With gemm1_alpha a clamp is SwiGLU-OAI. Without it, swiglu_limit
+        # clamps the gate before the SiLU (GLM-5.3-Flash), while gemm1_clamp_limit
+        # alone clamps after it (Ling-3), which this path does not implement.
         alpha = cfg.gemm1_alpha
+        if alpha is None and cfg.gemm1_clamp_limit and not cfg.swiglu_limit:
+            raise NotImplementedError(
+                "W4A16 clamped MoE supports gemm1_clamp_limit only with gemm1_alpha "
+                "(SwiGLU-OAI); without it, only swiglu_limit is supported."
+            )
+        if alpha is None:
+            clamp_limit = float(cfg.swiglu_limit or 0.0)
+        else:
+            clamp_limit = float(cfg.gemm1_clamp_limit or cfg.swiglu_limit or 0.0)
         self._w4a16_clamp_limit = clamp_limit
         self._w4a16_alpha = float(alpha) if alpha is not None else None
         logger.info_once(
@@ -1633,7 +1647,11 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             gather_indx=gather,
             precision_config=self.w13_precision_config,
         )
-        if self._w4a16_clamp_limit:
+        if self._w4a16_clamp_limit and self._w4a16_alpha is None:
+            act = _clamped_silu_and_mul(
+                gate_up, self.intermediate_size, self._w4a16_clamp_limit
+            ).to(x.dtype)
+        elif self._w4a16_clamp_limit:
             act = _clamped_swiglu_oai(
                 gate_up,
                 self.intermediate_size,
