@@ -70,24 +70,34 @@ class TestRadixAttentionRopeStore(CustomTestCase):
             layer_router=SimpleNamespace(sub_pool=lambda _kind: None),
         )
         cases = [
-            (False, None, True),
-            (True, SimpleNamespace(direct_mis_kv=False), True),
-            (True, SimpleNamespace(direct_mis_kv=True), False),
+            ("decode", False, SimpleNamespace(token_to_kv_pool=pool), True),
+            ("wrapper_no_metadata", True, SimpleNamespace(token_to_kv_pool=pool), True),
+            (
+                "direct_mis_false",
+                True,
+                SimpleNamespace(
+                    token_to_kv_pool=pool,
+                    forward_metadata=SimpleNamespace(direct_mis_kv=False),
+                ),
+                True,
+            ),
+            (
+                "direct_mis_true",
+                True,
+                SimpleNamespace(
+                    token_to_kv_pool=pool,
+                    forward_metadata=SimpleNamespace(direct_mis_kv=True),
+                ),
+                False,
+            ),
         ]
-        for is_prefill_only, forward_metadata, expected in cases:
+        for label, is_prefill_only, backend, expected in cases:
             batch = SimpleNamespace(
                 is_prefill_only=is_prefill_only,
                 dcp_kv_mask=None,
             )
-            backend = SimpleNamespace(
-                token_to_kv_pool=pool,
-                forward_metadata=forward_metadata,
-            )
             with (
-                self.subTest(
-                    is_prefill_only=is_prefill_only,
-                    direct_mis_kv=getattr(forward_metadata, "direct_mis_kv", None),
-                ),
+                self.subTest(case=label),
                 forward_context(ForwardContext(attn_backend=backend)),
                 patch.object(fused_set_kv_buffer, "_is_cuda", True),
                 patch.object(fused_set_kv_buffer, "_is_hip", False),

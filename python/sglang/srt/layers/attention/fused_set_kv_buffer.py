@@ -41,7 +41,7 @@ def enable_fused_set_kv_buffer(forward_batch: ForwardBatch):
     attn_backend = get_attn_backend()
     # Direct MIS reads K/V views without writing to the KV pool.
     if forward_batch.is_prefill_only and getattr(
-        attn_backend.forward_metadata, "direct_mis_kv", False
+        getattr(attn_backend, "forward_metadata", None), "direct_mis_kv", False
     ):
         return False
     pool = attn_backend.token_to_kv_pool
