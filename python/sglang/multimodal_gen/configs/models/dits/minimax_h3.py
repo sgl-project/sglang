@@ -13,11 +13,15 @@ MINIMAX_H3_MORI_FUSED_PROJ_ALIGNMENT = 1024
 MINIMAX_H3_ADALN_MODALITY_NUM = 3
 
 
-def minimax_h3_packed_sequence_alignment() -> int:
-    """Rows the packed sequence is padded to a multiple of."""
+def minimax_h3_packed_sequence_alignment(quality: str) -> int:
+    """Rows a request at ``quality`` pads the packed sequence to a multiple of."""
     from sglang.multimodal_gen import envs
+    from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 
-    if envs.SGLANG_DIFFUSION_ENABLE_MORI_FUSED_PROJ:
+    # mori's ops serve lossless requests only
+    if envs.SGLANG_DIFFUSION_ENABLE_MORI_FUSED_PROJ and quality_allows(
+        quality, "lossless"
+    ):
         return MINIMAX_H3_MORI_FUSED_PROJ_ALIGNMENT
     return MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT
 

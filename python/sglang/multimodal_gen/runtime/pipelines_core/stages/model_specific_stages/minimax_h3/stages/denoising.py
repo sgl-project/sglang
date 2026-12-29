@@ -14,6 +14,9 @@ from typing import Any
 
 import torch
 
+from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+    minimax_h3_packed_sequence_alignment,
+)
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
     in_warmup_forward,
 )
@@ -845,6 +848,9 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             ctx,
             emb,
             include_video_pos=subblock_enabled,
+            alignment=minimax_h3_packed_sequence_alignment(
+                batch.sampling_params.quality
+            ),
         )
         tags = packed["token_tags"]
         tags[packed["text_pos"].view(-1)] = (
@@ -1605,6 +1611,7 @@ def _build_packed_layout(
     emb: Mapping[str, Any],
     *,
     include_video_pos: bool = False,
+    alignment: int,
 ) -> dict[str, Any]:
     """Build the per-task packed layout for the positive branch."""
 
@@ -1626,6 +1633,7 @@ def _build_packed_layout(
             keyframe_frame_indices=ctx.keyframe_frame_indices,
             frame_count=ctx.keyframe_frame_count,
             include_video_pos=include_video_pos,
+            alignment=alignment,
         )
     else:
         packed = minimax_h3_packed_sequence(
@@ -1640,6 +1648,7 @@ def _build_packed_layout(
             ),
             frame_count=ctx.keyframe_frame_count,
             include_video_pos=include_video_pos,
+            alignment=alignment,
         )
     return packed
 

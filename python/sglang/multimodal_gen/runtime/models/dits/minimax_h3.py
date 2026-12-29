@@ -147,6 +147,7 @@ from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     get_forward_context_or_none,
+    request_allows_lossless,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
@@ -1706,8 +1707,10 @@ def _minimax_h3_mori_fused_proj_ready(
     rope_cache: tuple[torch.Tensor, torch.Tensor] | None,
 ) -> bool:
     """Whether mori's ops serve this call; every rank decides the same."""
+    # other GEMM kernels: an exact request keeps SGLang's rounding
     if (
-        rope_cache is None
+        not request_allows_lossless()
+        or rope_cache is None
         or attention.hybrid is not None
         or attention.tp_size != 1
         or x.shape[0] % mori_fused_proj.GRANULE
