@@ -893,9 +893,7 @@ class MetadataBuffers:
             if self.custom_mem_pool
             else nullcontext()
         ):
-            # We transfer the metadata of first output token to decode
-            # The minimal size for RDMA is 64Bytes, so we pad it to > 64Bytes
-            # Pinned: a GPU copy into it must not hold the host (set_first_token).
+            # RDMA requires 64-byte rows. Pin host rows for asynchronous first-token copies.
             self.output_ids = torch.zeros(
                 (size, 16),
                 dtype=torch.int32,
@@ -1113,12 +1111,10 @@ class MetadataBuffers:
         self.output_customized_info_len[idx, 0] = len(payload)
 
     def set_first_token(self, req: Req, token: torch.Tensor) -> None:
-        """Queue the GPU's copy of a token its forward has yet to sample, on the
-        current stream, for a send made before the request's result."""
+        """Queue the sampled token on the forward stream before the early send."""
         self.output_ids[req.metadata_buffer_index, :1].copy_(token, non_blocking=True)
 
     def set_buf(self, req: Req, first_token_queued: bool = False):
-        # first_token_queued: set_first_token writes that slot.
         self._set_customized_info(req)
         if not first_token_queued:
             self.output_ids[req.metadata_buffer_index][0] = req.output_ids[0]

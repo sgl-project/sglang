@@ -408,8 +408,7 @@ class TestLocalResult(CustomTestCase):
         self.assertEqual(prepared, [kept])
         self.assertEqual(result.next_token_ids.tolist(), [7])
         self.assertEqual(stage._pp_local_outputs, {})
-        # Behind the copy out of the forward's buffers and the forward itself. Not the
-        # schedule stream, which may already wait for the forward launched last.
+        # Completion must be independent of later work on the schedule stream.
         self.assertIs(completion.stream, stage.copy_stream)
         self.assertEqual(completion.after, [ready, forward_done])
 
@@ -547,9 +546,7 @@ class TestLocalResult(CustomTestCase):
                     stage = _LoopStage()
                     stage.model_config.num_hidden_layers = 8
                     stage.model_config.hf_config = SimpleNamespace()
-                    kv_manager = SimpleNamespace(
-                        pp_local_result_last_stage_layers=None,
-                    )
+                    kv_manager = SimpleNamespace(pp_local_result_last_stage_layers=None)
                     stage.disagg_prefill_bootstrap_queue.kv_manager = kv_manager
                     stage.pp_group = SimpleNamespace(
                         is_last_rank=bool(pp_rank), cpu_group=object()

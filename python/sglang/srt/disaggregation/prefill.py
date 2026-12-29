@@ -218,13 +218,13 @@ def _send_takes_host_indices(sender) -> bool:
 
 
 class _SendPrefetch(NamedTuple):
-    """A last send's indices, host copies queued before its forward launched."""
+    """Last-send indices copied before launch or after the request row is final."""
 
     start: int
     end: int
     decode_prefix_len: int
-    pages: torch.Tensor
-    ledger_pages: torch.Tensor
+    pages: torch.Tensor | np.ndarray
+    ledger_pages: torch.Tensor | np.ndarray
     state: tuple  # (state_types, state_indices, ledger_state_indices)
     event: Optional[torch.cuda.Event]  # None: the copies are complete
 
@@ -246,9 +246,8 @@ def _sender_takes_host_indices(sender) -> bool:
 def _may_send_last_chunk_early(req: Req) -> bool:
     """The part of early-send eligibility every PP stage and rank sees alike: what
     the request asks for and how its sender takes indices."""
-    # No pending_bootstrap check: held frees are applied only on the inflight
-    # Success/Failed path, which a parked request skips. Only optimistic prefill
-    # parks one, and _pp_pd_early_send_enabled is off with the policies that use it.
+    # Optimistic prefill can park a request without applying held frees.
+    # Its policies disable PP early sends.
     return (
         not req.return_logprob
         and not req.return_sampling_mask
@@ -530,13 +529,8 @@ def _send_page_indices(
 def _prefetch_last_send_indices(
     scheduler: Scheduler, reqs: List[Req], rows_final: bool = False
 ) -> None:
-    """Queue the host copies of the indices each request's last send takes
-    before the forward that ends its input launches, or on a stream that holds
-    no later forward's work. Queued at the send, after the next forward's
-    launch, they wait behind that forward's work on the shared hardware queues,
-    and the send waits for them. ``rows_final``: that forward has ended, so a
-    sender that needs completed copies takes them here too. Unified memory may
-    remap ids before the send: not there."""
+    """Only final rows allow blocking copies and staging. Unified memory may
+    remap indices before the send, so it always reads them at send time."""
     if scheduler.enable_staging and not rows_final:
         return
     for req in reqs:
@@ -2634,11 +2628,8 @@ class SchedulerDisaggregationPrefillMixin:
         first_token_queued: bool = False,
         send_aux: bool = True,
     ) -> None:
-        """Send the request's KV from start_send_idx up to end_idx to decode. A
-        send ending before the input does stops at the protected prefix and a
-        page boundary; the last send, ending at the input's end, carries all KV
-        not yet sent, with its metadata and state. An early send has the GPU write
-        the first token or leaves aux to the last PP stage with send_aux=False."""
+        """Intermediate sends stop at protected page boundaries. The last send
+        carries the remaining KV and state, even if only metadata remains."""
         page_size = self.token_to_kv_pool_allocator.page_size
         start_idx = req.start_send_idx
         transfer_input_len = len(req.origin_input_ids)
@@ -2669,15 +2660,12 @@ class SchedulerDisaggregationPrefillMixin:
 
         sender = req.disagg_kv_sender
         host_indices = _send_takes_host_indices(sender)
-        # Indices queued before this request's last forward launched (only for
-        # the last send, from start_send_idx then; a later page-aligned start
-        # takes their tail).
+        # Earlier chunks may have advanced the send by whole pages since prefetch.
         prefetched = getattr(req, "disagg_send_prefetch", None) if last else None
         if prefetched is not None:
             req.disagg_send_prefetch = None
         if not (
             prefetched is not None
-            and last
             and prefetched.end == end_idx
             and prefetched.decode_prefix_len == req.disagg_decode_prefix_len
             and start_idx >= prefetched.start
@@ -2747,7 +2735,7 @@ class SchedulerDisaggregationPrefillMixin:
         buffers = self.disagg_metadata_buffers
         metadata_on_device = isinstance(buffers, MetadataBuffers) and buffers.on_device
         if last and metadata_on_device and not host_indices:
-            # This sender takes no event, and prefetched or empty indices waited for nothing.
+            # With prefetched or empty pages, no index copy fences the metadata row.
             self.device_module.current_stream().synchronize()
         for seg_start, seg_end in segments:
             is_final_segment = seg_end == end_idx

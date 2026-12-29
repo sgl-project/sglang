@@ -849,13 +849,8 @@ class Envs:
     # Run PP tensor communication on a dedicated stream so asynchronous sends
     # do not fence the next forward through the scheduler stream.
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
-    # PD prefill under PP: copy each result's sampled ids and EAGLE draft rows to the
-    # host on the copy stream, before the result event. False copies them synchronously
-    # in result processing, which waits for the forward just launched. Only the last
-    # stage gains, with an even pp_size and SGLANG_PP_COMM_OVERLAP off: with an odd
-    # pp_size it sends before it receives, so the copies wait for that forward anyway.
-    # That is the output ring; a result kept on its stage does not wait for it
-    # (SGLANG_ENABLE_PP_PD_LOCAL_RESULT).
+    # Copy sampled IDs and draft rows before result processing. Local results
+    # wait only for their own forward, while ring results also wait for the receive.
     SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H = EnvBool(True)
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
@@ -1511,10 +1506,14 @@ class Envs:
     # Ascend NPU
     # ===================================================================
     SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
+    # Use FlashKDA for supported NPU KDA prefill shapes.
+    SGLANG_NPU_FLASH_KDA = EnvBool(False)
     # True means an unrotated dense DSpark draft needs correction for a GLM DSA
     # ModelSlim QuaRot target: use checkpoint-local vocab and fold Q into the FC
     # weights at load time. False preserves the existing loading behavior.
     SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT = EnvBool(False)
+    # Fuse a single replicated MXFP8 shared expert into MegaMoE on Ascend 950.
+    SGLANG_ENABLE_NPU_MEGA_MOE_SHARED = EnvBool(False)
     SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT = EnvBool(False)
     # Requantize plain block-FP8 (fp32-scale) checkpoints to MXFP8 at load
     # time for arch35 (Ascend 950) Linear and MoE MXFP8 GEMMs. Disabled keeps

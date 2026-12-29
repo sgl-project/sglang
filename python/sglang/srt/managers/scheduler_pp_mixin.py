@@ -467,10 +467,7 @@ class SchedulerPPMixin:
     def _pp_pd_early_send_last_chunks(
         self: Scheduler, batch: ScheduleBatch, result, launch_event
     ) -> None:
-        """Send the last KV chunk of each request batch finishes when this stage's
-        forward of it ends, not when its result returns pp_size - 1 micro-batches
-        later. Every stage sends now, fenced on the forward: a non-last one without
-        aux, the last one with the first token its forward writes into the aux."""
+        """Queue final KV sends at launch. Only the last stage sends the first token."""
         reqs = [
             (i, req)
             for i, req in enumerate(batch.reqs)
@@ -491,7 +488,7 @@ class SchedulerPPMixin:
                 if sender.kv_mgr.decode_pulls_last_pp_stage(
                     sender.bootstrap_room, last_stage_layers
                 ):
-                    self._pp_pd_send_last_chunk_early(req, launch_event, False)
+                    self._pp_pd_send_last_chunk_early(req, launch_event, send_aux=False)
             return
         logits_output = result.logits_output
         # Auxiliary output can add customized_info only when the result is
@@ -519,12 +516,10 @@ class SchedulerPPMixin:
             token_event = self.device_module.Event()
             token_event.record(self.device_module.current_stream())
         for _, req in reqs:
-            self._pp_pd_send_last_chunk_early(req, token_event, True)
+            self._pp_pd_send_last_chunk_early(req, token_event, send_aux=True)
 
     def _pp_pd_prefetch_result_sends(self: Scheduler, batch: ScheduleBatch) -> None:
-        """Copy the indices of the last sends that this micro-batch's result makes
-        beside the schedule stream, which already holds later forwards' work. The
-        micro-batch's own forward has ended, and with it every earlier row write."""
+        # This forward has ended, but the scheduler may already wait for a later one.
         reqs = [
             req
             for req in batch.reqs
@@ -624,8 +619,7 @@ class SchedulerPPMixin:
             return self._pp_make_skip_output_result(batch, mb_metadata)
         ready_event, local_outputs = self._pp_local_outputs.pop(mb_id)
         with self.copy_stream_ctx:
-            # Not the schedule stream: a last stage that sends before it receives has
-            # already made it wait for the forward just launched.
+            # The schedule stream may already wait for a later forward.
             self.copy_stream.wait_event(ready_event)
             batch_result = self._pp_prep_batch_result(batch, mb_metadata, local_outputs)
             copy_pp_prefill_result_to_host(

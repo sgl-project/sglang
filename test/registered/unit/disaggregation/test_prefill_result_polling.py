@@ -1061,13 +1061,6 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                     scheduler.send_kv.assert_not_called()
 
 
-class _ForwardEvent:
-    """A launched forward's event."""
-
-    def record(self, stream=None):
-        pass
-
-
 class _CurrentStream:
     def __init__(self, scheduler, stream):
         self.scheduler, self.stream = scheduler, stream
@@ -1090,7 +1083,7 @@ class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin, SchedulerPPMixi
         self.forward_stream_ctx = _CurrentStream(self, "forward")
         self.copy_stream, self.copy_stream_ctx = "copy", _CurrentStream(self, "copy")
 
-        class Event(_ForwardEvent):
+        class Event:
             def record(event, stream):
                 self.stream_ops.append(("record", event, stream))
 
@@ -1178,7 +1171,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
         logprob = _early_req("logprob", 3, return_logprob=True)
         aborted = _early_req("aborted", 4, to_finish=FINISH_ABORT("abort"))
         batch = _launched([done, chunked, logprob, aborted], chunked_req=chunked)
-        launch_event = _ForwardEvent()
+        launch_event = object()
 
         # A stage before the last sends now, fenced on its forward, without aux.
         stage = _PPEarlySendScheduler(is_last_rank=False)
@@ -1219,8 +1212,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
         self.assertEqual(last.stream_ops, [])
 
     def test_result_sends_copy_their_rows_beside_the_schedule_stream(self):
-        # Not of a request with a chunk in flight, whose row that chunk still extends,
-        # nor of one whose send already left or never will.
+        # Only the unsent request with a finished row needs a copy.
         stage = _PPEarlySendScheduler(is_last_rank=False)
         ready, more, sent, gone = reqs = [
             _early_req(rid, room)
@@ -1254,7 +1246,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
                 else:
                     result.auxiliary_host_output = object()
                 last = _PPEarlySendScheduler(is_last_rank=True)
-                last._pp_pd_early_send_last_chunks(batch, result, _ForwardEvent())
+                last._pp_pd_early_send_last_chunks(batch, result, object())
                 self.assertEqual(last.sent, [])
 
     def test_stage_keeps_the_aux_for_a_decode_that_runs_pp(self):
@@ -1263,7 +1255,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
         self.enterContext(published_topology(pp_size=2))
         matched = _early_req("matched", 1, pulls_every_stage=False)
         stage = _PPEarlySendScheduler(is_last_rank=False)
-        stage._pp_pd_early_send_last_chunks(_launched([matched]), None, _ForwardEvent())
+        stage._pp_pd_early_send_last_chunks(_launched([matched]), None, object())
         self.assertEqual(stage.sent, [])
         self.assertEqual(stage.disagg_prefill_early_sent_rids, set())
 
@@ -1315,7 +1307,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
         )
         stage = _PPEarlySendScheduler(is_last_rank=False)
         stage._pp_kv_source_layers = [0, 1, 2, 3, 4, 3, 6, 3]
-        stage._pp_pd_early_send_last_chunks(_launched([req]), None, _ForwardEvent())
+        stage._pp_pd_early_send_last_chunks(_launched([req]), None, object())
         self.assertEqual(asked, [range(3, 8)])
 
     def test_stage_layout_must_show_which_layers_a_decode_pulls(self):
