@@ -256,6 +256,48 @@ def test_by_item_mismatched_cache_entry_is_reencoded():
     ] == _num_tokens(first_item)
 
 
+def test_batched_shared_image_miss_with_different_prefixes(monkeypatch):
+    """Probe once for a shared miss and serve each request's own row range."""
+    # Zero capacity excludes the read after a successful cache insertion.
+    mm_schedule.init_mm_embedding_cache(0)
+    cache = mm_schedule.embedding_cache
+    get_single = cache.get_single
+    probes = []
+
+    def lookup(key):
+        probes.append(key)
+        return get_single(key)
+
+    monkeypatch.setattr(cache, "get_single", lookup)
+
+    requests = []
+    for i, prefix in enumerate((0, 2)):
+        item = _media_item(modality=Modality.IMAGE, offsets=[(0, 3)])
+        requests.append(
+            mm_schedule.PerImageRequestInfo(
+                req_idx=i,
+                items=[item],
+                items_offset=item.offsets,
+                extend_prefix_len=prefix,
+                extend_seq_len=4 - prefix,
+            )
+        )
+
+    rows = torch.arange(HIDDEN * 4, dtype=torch.float32).reshape(HIDDEN, 4).T
+
+    def encode(items):
+        assert len(items) == 1
+        return [rows]
+
+    embeddings = mm_schedule._batch_encode_per_image_misses(encode, requests, _CPU)
+    full, tail = [
+        mm_schedule._assemble_per_image_chunk(req, embeddings)[0] for req in requests
+    ]
+    assert torch.equal(tail, rows[2:])
+    assert len(probes) == 1
+    assert full is rows
+
+
 def test_batched_colliding_hashes_with_different_lengths_are_not_deduplicated():
     mm_schedule.init_mm_embedding_cache(1 << 30)
     items = _make_items()
