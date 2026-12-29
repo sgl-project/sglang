@@ -479,7 +479,16 @@ class WeightUpdater:
         load_format: Optional[str] = None,
     ):
         error = _unsupported_derived_weight_cache_error(self.get_model())
-        if error is None and load_format == "direct":
+        custom_loader = (
+            _model_load_weights_direct
+            if load_format == "direct"
+            else (
+                dynamic_import(load_format)
+                if error is None and load_format in self.custom_weight_loaders
+                else None
+            )
+        )
+        if error is None and custom_loader is _model_load_weights_direct:
             error = _direct_weight_update_error(self.get_model())
         if error is not None:
             return False, error
@@ -515,10 +524,9 @@ class WeightUpdater:
             (name, _unwrap_tensor(tensor, rank=rank, device=infered_device))
             for name, tensor in named_tensors
         ]
-        if load_format == "direct":
-            _model_load_weights_direct(self.get_model(), named_tensors)
-        elif load_format in self.custom_weight_loaders:
-            custom_loader = dynamic_import(load_format)
+        if custom_loader is _model_load_weights_direct:
+            custom_loader(self.get_model(), named_tensors)
+        elif custom_loader is not None:
             with _partial_weight_update_scope():
                 custom_loader(self.get_model(), named_tensors)
         elif load_format is None:
