@@ -3796,14 +3796,9 @@ class ServerArgs(DisaggServerArgsMixin):
     def scheduler_endpoint_for(self, replica: int) -> str:
         """Ingress endpoint of one DP replica's driver rank.
 
-        The scheduler ingress is an unauthenticated pickle-RPC endpoint
-        (``managers/scheduler.py`` ``recv_reqs`` deserializes client bytes
-        with ``pickle.loads``), so it must never be derived from the public
-        ``--host``: binding it to ``0.0.0.0`` would expose unsafe
-        deserialization to the network (CVE-2026-3059 family). Wildcard hosts
-        are pinned to loopback; IPv6 hosts also use IPv4 loopback for internal
-        ZMQ compatibility. Explicit non-wildcard IPv4 hosts and hostnames
-        (used for intentional cross-machine deployments) are honored.
+        The scheduler RPC socket carries privileged control messages. Keep it
+        on loopback for wildcard and IPv6 public hosts. Explicit concrete IPv4
+        hosts and hostnames support intentional multi-host deployments.
         """
         scheduler_host = self.host
         if (
@@ -3880,6 +3875,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 and alias_suffix is not None
                 and key_part.startswith("--")
                 and key_part.endswith(alias_suffix)
+                # The retired sampling flag must not become a component path.
+                and key_part != "--moba-config-path"
             ):
                 component = key_part[2 : -len(alias_suffix)].replace("-", "_")
 
