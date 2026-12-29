@@ -60,6 +60,17 @@ _DECODE_LOADED = re.compile(
 _PREFILL_LOADED = re.compile(
     r"\[Foundry\] Loaded (\d+) SGLang prefill graphs in ([0-9.]+)s"
 )
+_BREAKABLE_LOADED = re.compile(
+    r"\[Foundry\] Loaded (\d+) SGLang breakable prefill graphs \(\d+ segments\) "
+    r"in ([0-9.]+)s"
+)
+_BREAKABLE_SAVED = re.compile(
+    r"\[Foundry\] Saved SGLang breakable prefill graph t=\d+ pc=\d+: \d+ segments "
+    r"\(\d+ empty\), (\d+) breaks"
+)
+# Foundry's archive name of one breakable segment of the target runner (scope 0);
+# one shape is one (tokens, chunks) pair.
+_BREAKABLE_FILE = re.compile(r"^graph_\d+_BCG0_t(\d+)_s\d+_UX_pc(\d+)\.json$")
 # LOAD's capture loop per graph set: wall, shapes, restore and SGLang's per-shape prep.
 _LOAD_LOOP = re.compile(
     r"\[Foundry\] SGLang (\w+) capture loop on LOAD: ([0-9.]+)s \((\d+) shapes, "
@@ -204,6 +215,8 @@ class FoundryGraphPersistenceBase:
     decode_bs = list(range(1, 129))
     # Empty = prefill graphs disabled; the prefill assertions then expect none.
     prefill_bs = []
+    # Backend of the prefill graphs when prefill_bs is set: "full" or "breakable".
+    prefill_backend = "full"
     # None = SGLang's default (fa3 on Hopper).
     attention_backend = None
     # Decode-type graph kinds SAVE archives and LOAD restores: [None] = target decode;
@@ -239,7 +252,7 @@ class FoundryGraphPersistenceBase:
         )
         if cls.prefill_bs:
             prefill_args = [
-                "full",
+                cls.prefill_backend,
                 "--cuda-graph-bs-prefill",
                 *map(str, cls.prefill_bs),
             ]
@@ -380,11 +393,22 @@ class FoundryGraphPersistenceBase:
         )
         return glob.glob(os.path.join(self.workspace, "rank_0", pattern))
 
+    def _archived_prefill_shapes(self):
+        rank_dir = os.path.join(self.workspace, "rank_0")
+        if self.prefill_backend == "breakable":
+            return sorted(
+                {
+                    match.groups()
+                    for match in map(_BREAKABLE_FILE.match, os.listdir(rank_dir))
+                    if match is not None
+                }
+            )
+        return sorted(glob.glob(os.path.join(rank_dir, "graph_*_PREFILL_t*.json")))
+
     def test_restore_replays_every_archived_graph(self):
         """Catches too few graphs archived or restored, an unused prefill graph,
         Foundry in the wrong engine or mode, or a hook error; outputs miss these."""
-        rank_dir = os.path.join(self.workspace, "rank_0")
-        archived_prefill = glob.glob(os.path.join(rank_dir, "graph_*_PREFILL_t*.json"))
+        archived_prefill = self._archived_prefill_shapes()
         # SGLang clamps or aligns the requested decode batch sizes per layout,
         # so the archive must hold what native captured, one graph per kind and size.
         captured_bs = self._captured_decode_bs()
@@ -404,7 +428,8 @@ class FoundryGraphPersistenceBase:
         log = self.runs["load"]["log"]
         decode = {kind or None: int(n) for n, kind, _ in _DECODE_LOADED.findall(log)}
         # One Loaded line per rank: the set of counts.
-        prefill = sorted({int(n) for n, _ in _PREFILL_LOADED.findall(log)})
+        prefill_loaded = _PREFILL_LOADED.findall(log) + _BREAKABLE_LOADED.findall(log)
+        prefill = sorted({int(n) for n, _ in prefill_loaded})
         # One Loaded line per decode-type kind, each with every archived graph.
         self.assertEqual(decode, {kind: len(captured_bs) for kind in self.decode_kinds})
         if self.prefill_bs:
@@ -418,8 +443,14 @@ class FoundryGraphPersistenceBase:
         else:
             self.assertEqual(prefill, [])
 
+        if self.prefill_backend == "breakable" and self.prefill_bs:
+            # A shape without a break is an ordinary graph and tests nothing breakable.
+            breaks = _BREAKABLE_SAVED.findall(self.runs["save"]["log"])
+            self.assertEqual(len(breaks), len(archived_prefill))
+            self.assertTrue(all(int(n) > 0 for n in breaks), breaks)
+
         times = [float(t) for _, _, t in _DECODE_LOADED.findall(log)]
-        times += [float(t) for _, t in _PREFILL_LOADED.findall(log)]
+        times += [float(t) for _, t in prefill_loaded]
         self.assertTrue(times, "no [Foundry] Loaded line in the LOAD log")
         print(f"[Foundry] LOAD graph restore total: {sum(times):.3f}s {times}")
 

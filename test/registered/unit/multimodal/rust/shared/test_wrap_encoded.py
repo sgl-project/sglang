@@ -17,6 +17,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
+    MultimodalInputs,
     MultimodalProcessorOutput,
 )
 from sglang.srt.multimodal.modality import Modality
@@ -97,6 +98,12 @@ class TestWrapEncoded(CustomTestCase):
         }
         output = RustMmProcessor.wrap_encoded(self.spec, buffers)
         return output, features
+
+    def test_patch_budget_uses_drained_image_grids(self):
+        output, _ = self.build()
+        mm = MultimodalInputs.from_processor_output(output)
+        self.assertEqual(mm.vit_patch_tokens(), 5)
+        self.assertEqual(mm.vit_patch_tokens(8, 9), 1)
 
     def test_wraps_and_slices_native_buffers(self):
         output, features = self.build()
@@ -528,6 +535,24 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
             if tensor.numel():
                 self.assertIn(out[name].data_ptr(), ring, name)
         np.testing.assert_array_equal(out["array"], np.arange(5))
+        self.assertIn(out["array"].ctypes.data, ring)
+
+    def test_python_fallback_round_trips_unlimited_ocr_v2_output(self):
+        import torch
+
+        from sglang.srt.multimodal.processors.unlimited_ocr_v2 import (
+            UnlimitedOCRV2ProcessorOutput,
+        )
+        from sglang.srt.rust_server.multimodal import PythonMmFallback
+
+        item = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(2, 3))
+        words = ring_words(
+            PythonMmFallback.wrap(UnlimitedOCRV2ProcessorOutput(mm_items=[item]))
+        )
+        out = PythonMmFallback.unwrap({"mm.feature.0": words})
+        self.assertIsInstance(out, MultimodalProcessorOutput)
+        self.assertTrue(out.shm_model_specific_data)
+        self.assertTrue(torch.equal(out.mm_items[0].feature, item.feature))
 
     def test_external_wrapper_never_touches_ownership(self):
         """An external package's `_wrap_mm_result` builds stubs from the

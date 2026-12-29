@@ -23,7 +23,7 @@ class TestMegakernelMatrix(unittest.TestCase):
         self.assertTrue(steps[-2]["uses"].startswith("actions/upload-artifact@"))
         self.assertEqual(steps[-1]["if"], "always()")
         self.assertEqual(
-            steps[-1]["run"], "python3 -m pip uninstall -y sgl-nvidia-mega"
+            steps[-1]["run"], "python3 -m pip uninstall -y sgl-nvidia-mega halops"
         )
 
     def test_routing_selection_and_fail_closed_inputs(self):
