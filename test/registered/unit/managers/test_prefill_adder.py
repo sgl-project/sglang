@@ -641,6 +641,42 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
                 self.assertGreaterEqual(adder.rem_total_tokens, 0)
 
+    def test_pp_cut_needs_a_full_next_chunk(self):
+        """A PP batch cuts a request only if what is left fills the next batch."""
+        self.mock_token_allocator.available_size.return_value = 1000
+
+        def prompt(rid, n):
+            return Req(rid, "", array("q", range(n)), SamplingParams(max_new_tokens=1))
+
+        for pp, size, tail, cut in (
+            (True, 20, 7, None),
+            (True, 20, 8, 4),
+            (True, 20, 0, 16),  # alone in its batch
+            (True, 26, 1, 4),  # longer than a batch
+            (False, 20, 7, 4),
+        ):
+            with self.subTest(pp=pp, size=size, tail=tail):
+                req = prompt("candidate", size)
+                waiting = [req, prompt("tail", tail)] if tail else [req]
+                adder = self.create_adder(
+                    rem_chunk_tokens=16, pp_waiting_queue=waiting if pp else None
+                )
+                if tail:
+                    head = prompt("head", 9)
+                    waiting.insert(0, head)
+                    head.init_next_round_input()
+                    _add_req(adder, head)
+                req.init_next_round_input()
+                req.prefix_len = 8 if tail else 0
+                verdict = _add_req(adder, req, truncation_align_size=4)
+                if cut is None:
+                    self.assertEqual(verdict, AddReqResult.OTHER)
+                    self.assertNotIn(req, adder.can_run_list)
+                    self.assertIsNone(req.extend_end)
+                else:
+                    self.assertIs(adder.new_chunked_req, req)
+                    self.assertEqual(req.extend_len, cut)
+
     def test_a_second_unfinished_chunk_is_refused(self):
         """Only one chunked request is tracked: a request that needs a chunk
         while one is unfinished is refused and leaves the budget unchanged,

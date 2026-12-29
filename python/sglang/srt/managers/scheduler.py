@@ -6057,6 +6057,15 @@ class Scheduler(
             max_prefill_mm_patch_tokens=schedule.max_prefill_mm_patch_tokens,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             waiting_queue_len=len(self.waiting_queue),
+            # Only under FCFS does a request left whole lead the next batch.
+            pp_waiting_queue=(
+                self.waiting_queue
+                if get_parallel().pp_size > 1
+                and self.disaggregation_mode == DisaggregationMode.PREFILL
+                and self.schedule_policy == "fcfs"
+                and not self.enable_priority_scheduling
+                else None
+            ),
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
