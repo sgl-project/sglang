@@ -27,21 +27,9 @@ class _Group:
 
 class TestEngramColumnExchange(unittest.TestCase):
     def setUp(self):
-        self.embed = engram.EngramEmbedding.__new__(engram.EngramEmbedding)
-        torch.nn.Module.__init__(self.embed)
-        self.embed.tp_size = 8
-        self.embed._cols_per_rank = 3
-        self.embed.dim = 4
-        self.embed.mxfp4 = False
-        self.embed.lookup = engram.EngramLookup.ALL_REDUCE
-        self.embed.host_table = None
-        self.embed.npu_host_table = None
-        self.embed._offload_backend = None
-        self.embed.peer = None
-        self.embed._log_first_column_exchange = False
         self.config = engram.EngramConfig(lookup=engram.EngramLookup.ALL_REDUCE)
         self.parallel = SimpleNamespace(
-            nnodes=1, attn_cp_size=1, attn_dp_size=8, tp_size=8
+            nnodes=1, attn_cp_size=1, attn_dp_size=8, tp_size=8, tp_rank=0
         )
         self.disagg = SimpleNamespace(
             disaggregation_mode="prefill", enable_pd_role_switch=False
@@ -80,9 +68,13 @@ class TestEngramColumnExchange(unittest.TestCase):
             patch.object(engram, "world_dp_gather_enabled", return_value=False)
         )
         self.enterContext(patch.object(npu_utils, "is_npu_arch35", return_value=True))
-        self.embed._column_exchange_phase = engram._engram_column_exchange_phase(
-            self.config, self.embed._cols_per_rank
-        )
+        with (
+            patch.object(engram, "resolve_engram_config", return_value=self.config),
+            patch.object(engram, "_get_model_ops", return_value=None),
+        ):
+            self.embed = engram.EngramEmbedding(
+                num_embeddings=24, dim=4, layer_id=0, column_bounds=tuple(range(25))
+            )
 
     def test_request_and_reply_layout_matches_reference(self):
         for rows in (1, 5):
@@ -168,8 +160,12 @@ class TestEngramColumnExchange(unittest.TestCase):
         weight = torch.arange(self.embed.rows * self.embed.dim).reshape(
             self.embed.rows, self.embed.dim
         )
-        self.embed.weight = ((weight % 7) - 3).float().to(torch.float8_e4m3fn)
-        self.embed.scale = torch.arange(114, 128, dtype=torch.uint8).view(7, 2)
+        self.embed.weight = torch.nn.Parameter(
+            ((weight % 7) - 3).float().to(torch.float8_e4m3fn), requires_grad=False
+        )
+        self.embed.scale = torch.nn.Parameter(
+            torch.arange(114, 128, dtype=torch.uint8).view(7, 2), requires_grad=False
+        )
         actual = self.embed._dequant_device_rows(local_ids)
         expected = self.embed._owned_rows(local_ids + self.embed.row_start)
         self.assertTrue(
@@ -185,9 +181,13 @@ class TestEngramColumnExchange(unittest.TestCase):
         self.embed.row_start, self.embed.rows = 101, 4
         self.embed.mxfp4 = True
         codes = (torch.arange(4 * self.embed.dim).reshape(4, -1) % 16).to(torch.uint8)
-        self.embed.weight = codes[:, 0::2] | (codes[:, 1::2] << 4)
+        self.embed.weight = torch.nn.Parameter(
+            codes[:, 0::2] | (codes[:, 1::2] << 4), requires_grad=False
+        )
         scale_bytes = torch.tensor([126, 127, 128, 129], dtype=torch.uint8)
-        self.embed.scale = scale_bytes.repeat(4, 1).view(torch.float8_e8m0fnu)
+        self.embed.scale = torch.nn.Parameter(
+            scale_bytes.repeat(4, 1).view(torch.float8_e8m0fnu), requires_grad=False
+        )
 
         magnitudes = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
         values = torch.cat((magnitudes, -magnitudes))
@@ -201,14 +201,18 @@ class TestEngramColumnExchange(unittest.TestCase):
                 patch.object(
                     engram,
                     "_get_model_ops",
-                    return_value=SimpleNamespace(needs_fp8_byte_gather=lambda: byte_gather),
+                    return_value=SimpleNamespace(
+                        needs_fp8_byte_gather=lambda: byte_gather
+                    ),
                 ),
             ):
                 actual = self.embed._dequant_device_rows(local_ids)
                 torch.testing.assert_close(actual, expected[local_ids], rtol=0, atol=0)
                 global_ids = torch.tensor([100, 101, 104, 105])
                 masked = self.embed._owned_rows(global_ids)
-                torch.testing.assert_close(masked[1:3], expected[[0, 3]], rtol=0, atol=0)
+                torch.testing.assert_close(
+                    masked[1:3], expected[[0, 3]], rtol=0, atol=0
+                )
                 self.assertEqual(torch.count_nonzero(masked[[0, 3]]).item(), 0)
 
     def test_hash_ids_stay_inside_the_routed_column_shard(self):
