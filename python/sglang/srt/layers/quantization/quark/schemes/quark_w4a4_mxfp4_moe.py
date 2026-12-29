@@ -366,6 +366,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self.with_bias = False
         # Set where the W4A16 weights are processed, on gfx942, for a covered layer.
         self._w4a16_experts = None
+        # The same, for a clamped SwiGLU-OAI layer the kernel above does not cover.
+        self._w4a16_fused_act = None
 
         if not self.is_checkpoint_mxfp4_serialized:
             if not is_gfx95_supported():
@@ -1546,7 +1548,13 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             layer, w13_rows=_W4A16_W13_ROWS
         )
         self._w4a16_fused_act = None
-        if clamp_limit and self._w4a16_experts is None:
+        # Measured on gfx942 alone. swiglu_fn is SwiGLU-OAI, which needs an alpha.
+        if (
+            _arch == "gfx942"
+            and clamp_limit
+            and self._w4a16_alpha is not None
+            and self._w4a16_experts is None
+        ):
             self._w4a16_fused_act = _fused_swiglu_oai(self._w4a16_alpha, clamp_limit)
             if self._w4a16_fused_act is not None:
                 self.w13_triton_weight, self.w13_precision_config = swizzle(

@@ -140,7 +140,6 @@ def _stub_scheme(shape: str):
     scheme.intermediate_size = intermediate
     scheme._w4a16_clamp_limit = 0.0
     scheme._w4a16_alpha = None
-    scheme._w4a16_fused_act = None
     scheme.w13_triton_weight = "w13"
     scheme.w2_triton_weight = "w2"
     scheme.w13_precision_config = None
