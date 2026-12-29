@@ -1766,9 +1766,10 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       const target = diffTargetTimeRef.current;
       if (target == null) return;
       if (diffWantPlayRef.current) {
-        syncDiffVideoEl(el, isRef ? "ref" : "cand", target);
         const refEl = diffRefVideoRef.current;
         const candEl = diffCandVideoRef.current;
+        syncDiffVideoEl(refEl, "ref", target);
+        syncDiffVideoEl(candEl, "cand", target);
         if (refEl && refEl.readyState >= 1 && (!candEl || candEl.readyState >= 1)) {
           diffTargetTimeRef.current = null;
         }
@@ -1956,6 +1957,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         diffPlayTokenRef.current += 1;
         diffWantPlayRef.current = false;
         diffStartingPlayRef.current = false;
+        diffTargetTimeRef.current = null;
         refEl.pause();
         if (candEl) candEl.pause();
         const pausedAt = refEl.currentTime || 0;
@@ -1980,12 +1982,15 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       const candEl = diffCandVideoRef.current;
       const refReady = syncDiffVideoEl(refEl, "ref", t);
       const candReady = syncDiffVideoEl(candEl, "cand", t);
-      if (refReady && candReady) {
+      if (diffWantPlayRef.current) {
+        const bothHaveMeta = Boolean(refEl && refEl.readyState >= 1 && (!candEl || candEl.readyState >= 1));
+        diffTargetTimeRef.current = bothHaveMeta ? null : t;
+      } else if (refReady && candReady) {
         diffTargetTimeRef.current = null;
-        if (!diffWantPlayRef.current) setDiffLoading(false);
+        setDiffLoading(false);
       } else {
         diffTargetTimeRef.current = t;
-        if (!diffWantPlayRef.current) setDiffLoading(true);
+        setDiffLoading(true);
       }
       setDiffTime(t);
     };
