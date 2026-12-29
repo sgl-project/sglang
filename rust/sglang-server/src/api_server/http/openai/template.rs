@@ -82,9 +82,7 @@ pub(super) fn render_multimodal_chat(
         return Ok((rendered, Some(encoded.images)));
     }
     let mut rendered = render_validated_chat(formatter, chat, defaults, prefer_compat)?;
-    if (server_args.model_config.model_type.as_deref())
-        .is_some_and(|model_type| model_type.eq_ignore_ascii_case("inkling_mm_model"))
-    {
+    if server_args.model_config.model_type.as_deref() == Some("inkling_mm_model") {
         rendered.image_placeholder = Some(-101);
     }
     Ok((rendered, None))

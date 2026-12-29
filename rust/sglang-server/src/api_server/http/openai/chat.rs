@@ -3270,18 +3270,16 @@ mod tests {
         };
         args.model_config.is_multimodal = true;
         args.model_config.model_type = model_type.map(Into::into);
-        let got = Arc::new(std::sync::Mutex::new(None));
-        let answer = {
-            let got = got.clone();
-            move |request: &Request| {
-                let RequestKind::Generate(generate) = &request.kind else {
-                    panic!("expected generation");
-                };
-                let mm = generate.mm.as_ref().expect("the chat's media");
-                let chat = generate.chat_prompt.as_deref().unwrap().clone();
-                *got.lock().unwrap() = Some((mm.image_data.clone(), mm.video_data.clone(), chat));
-                chunk(request.rid.as_str(), "ok", true)
-            }
+        let (tx, rx) = flume::unbounded();
+        let answer = move |request: &Request| {
+            let RequestKind::Generate(generate) = &request.kind else {
+                panic!("expected generation");
+            };
+            let mm = generate.mm.as_ref().expect("the chat's media");
+            let chat = generate.chat_prompt.as_deref().unwrap().clone();
+            tx.send((mm.image_data.clone(), mm.video_data.clone(), chat))
+                .unwrap();
+            chunk(request.rid.as_str(), "ok", true)
         };
         let state = answering_app_state_with_request(Arc::new(args), formatter, None, answer);
         let body = serde_json::json!({
@@ -3291,10 +3289,7 @@ mod tests {
         let app = super::super::routes().with_state(state);
         let response = post_json(app, "/v1/chat/completions", body).await;
         assert_eq!(response.status(), StatusCode::OK);
-        got.lock()
-            .unwrap()
-            .take()
-            .expect("the request reached the MM worker")
+        rx.try_recv().expect("the request reached the MM worker")
     }
 
     /// A DeepSeek-V4.1 image chat on a multimodal server renders through recipe, as Python's

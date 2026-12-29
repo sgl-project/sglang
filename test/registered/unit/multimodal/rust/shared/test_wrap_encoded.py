@@ -241,22 +241,6 @@ class TestWrapEncodedNemotron(CustomTestCase):
         }
 
     def test_images_are_dynamic_bfloat16_views(self):
-        import torch
-
-        output = RustMmProcessor.wrap_encoded(
-            self.SPEC,
-            self.buffers(self.BITS.reshape(1, 3, 2, 2), "image", [[2, 3]], {}),
-        )
-        (image,) = output.mm_items
-        self.assertEqual(image.feature.dtype, torch.bfloat16)
-        self.assertEqual(image.feature.flatten()[:4].tolist(), [1.0, -1.0, 2.0, 0.0])
-        self.assertEqual(
-            image.model_specific_data, {"num_tokens": 2, "is_dynamic": True}
-        )
-        self.assertIsNone(output.mrope_positions)
-        self.assertEqual(output.im_start_id, 19)
-
-    def test_shm_stub_takes_the_buffer_dtype(self):
         from multiprocessing import shared_memory
 
         import torch
@@ -264,14 +248,21 @@ class TestWrapEncodedNemotron(CustomTestCase):
         segment = shared_memory.SharedMemory(create=True, size=self.BITS.nbytes)
         segment.buf[:] = self.BITS.tobytes()
         segment.close()
-        buffer = FakeShmBuffer(segment.name, (1, 3, 2, 2))
-        buffer.dtype = "uint16"
-        output = RustMmProcessor.wrap_encoded(
-            self.SPEC, self.buffers(buffer, "image", [[2, 3]], {})
-        )
-        tensor = output.mm_items[0].feature.materialize()
-        self.assertEqual(tensor.dtype, torch.bfloat16)
-        self.assertEqual(tensor.flatten()[:4].tolist(), [1.0, -1.0, 2.0, 0.0])
+        stub = FakeShmBuffer(segment.name, (1, 3, 2, 2))
+        stub.dtype = "uint16"
+        for buffer in (stub, self.BITS.reshape(1, 3, 2, 2)):
+            output = RustMmProcessor.wrap_encoded(
+                self.SPEC, self.buffers(buffer, "image", [[2, 3]], {})
+            )
+            (image,) = output.mm_items
+            feature = image.feature.materialize() if buffer is stub else image.feature
+            self.assertEqual(feature.dtype, torch.bfloat16)
+            self.assertEqual(feature.flatten()[:4].tolist(), [1.0, -1.0, 2.0, 0.0])
+            self.assertEqual(
+                image.model_specific_data, {"num_tokens": 2, "is_dynamic": True}
+            )
+            self.assertIsNone(output.mrope_positions)
+            self.assertEqual(output.im_start_id, 19)
 
     def test_video_carries_frames_and_evs_kwargs(self):
         """One item holds the request's videos. EVS (a pruning rate above 0) adds

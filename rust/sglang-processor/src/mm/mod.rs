@@ -444,9 +444,7 @@ fn decode_audio(bytes: &[u8]) -> Result<MmDecoded, ProcessorError> {
         channels,
     } = audio::decode(bytes, &limits).map_err(mm_error)?
     else {
-        return Err(ProcessorError::Internal(
-            "the audio decoder gave no audio".into(),
-        ));
+        unreachable!("the audio decoder gives audio");
     };
     // The decoder refuses more than two channels. FFmpeg leaves a float output's
     // matrix unnormalized: each channel at 1/sqrt(2).

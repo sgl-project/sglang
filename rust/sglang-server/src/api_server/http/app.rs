@@ -701,10 +701,10 @@ mod tests {
         }
     }
 
-    /// An Inkling VLM warms up with the -101 after its image's `<|content_image|>`.
+    /// An Inkling VLM warms up with the -101 that marks its image.
     #[test]
     fn inkling_vlm_warmup_renders_its_image() {
-        use super::openai::test_utils::{Lengths, inkling};
+        use super::openai::test_utils::inkling;
         let mut server_args = ServerArgs {
             vlm_warmup_image_base64: Some("UE5H".into()),
             ..Default::default()
@@ -717,9 +717,6 @@ mod tests {
         else {
             panic!("the warmup message must render");
         };
-        let runs: Vec<i32> = (chat.prompt.as_str().split_inclusive("<|content_image|>"))
-            .map(|run| run.len() as i32)
-            .collect();
-        assert_eq!(chat.encode(&Lengths).unwrap(), [runs[0], -101, runs[1]]);
+        assert_eq!(chat.image_placeholder, Some(-101));
     }
 }

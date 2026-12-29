@@ -3,7 +3,6 @@
 
 use std::path::Path;
 
-use dynamo_multimodal::models::muse_spark::MuseSparkOmniSpec;
 use dynamo_multimodal::registry::{self, ProcessorSpec, build_processor};
 use serde_json::json;
 
@@ -56,12 +55,9 @@ pub fn spec_from_model_dir(
             }),
         ),
         (ProcessorSpec::NemotronVl(_), None) => return Err("Nemotron needs its values".into()),
-        (
-            ProcessorSpec::MuseSparkOmni(MuseSparkOmniSpec {
-                video: Some(video), ..
-            }),
-            _,
-        ) => (json!({}), Some(SourceFrames::Muse(video.clone()))),
+        (ProcessorSpec::MuseSparkOmni(spec), _) if spec.video.is_some() => {
+            (json!({}), spec.video.clone().map(SourceFrames::Muse))
+        }
         (ProcessorSpec::MuseSparkOmni(_) | ProcessorSpec::MuseSpark(_), _) => {
             return Err("muse_spark: SGLang needs the checkpoint's video settings".into());
         }

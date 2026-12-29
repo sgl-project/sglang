@@ -355,7 +355,7 @@ fn decoded_items_must_fill_the_placeholders() {
         .map(|id| id.as_i64().unwrap() as i32)
         .collect();
     let items = vec![
-        black_video((32, 32, 1.0), &[0, 1]),
+        black_video((32, 32), &[0, 1]),
         decode_image(&image).unwrap(),
         decode_image(&image).unwrap(),
     ];
@@ -445,14 +445,14 @@ fn kwargs(item: &MmOutputItem) -> Vec<Value> {
 }
 
 /// A black clip of the `picked` frames.
-fn black_video((height, width, fps): (usize, usize, f64), picked: &[u64]) -> MmDecoded {
+fn black_video((height, width): (usize, usize), picked: &[u64]) -> MmDecoded {
     MmDecoded {
         media: DecodedMedia::Video {
             rgb: vec![0; picked.len() * height * width * 3],
             height,
             width,
             frame_indices: picked.to_vec(),
-            fps,
+            fps: 1.0,
         },
         hash: 0,
     }
@@ -462,9 +462,9 @@ fn black_video((height, width, fps): (usize, usize, f64), picked: &[u64]) -> MmD
 /// frames resize to different sizes. Values from SGLang's processor.
 #[test]
 fn nemotron_merges_a_requests_videos_as_python() {
-    let wide = || black_video((90, 160, 30.0), &[0, 19, 39, 59]);
-    let wide_b = black_video((90, 160, 25.0), &[0, 19, 39]);
-    let portrait = || black_video((128, 96, 10.0), &[0, 6, 12, 18, 24]);
+    let wide = || black_video((90, 160), &[0, 19, 39, 59]);
+    let wide_b = black_video((90, 160), &[0, 19, 39]);
+    let portrait = || black_video((128, 96), &[0, 6, 12, 18, 24]);
     let run = |target, videos| {
         let values = NemotronValues {
             video_target_num_patches: target,
@@ -577,10 +577,7 @@ fn python_only_inputs_are_client_errors() {
     let muse = checkpoint("muse-spark-open-816b-a42b-quark-mxfp4", None);
     let image = fixture_bytes("images", &json!(["rgb_333x251.jpg"])).remove(0);
     let webm = fixture_bytes("videos", &json!(["vp9_64x48_30f.webm"])).remove(0);
-    let mixed = vec![
-        decode_image(&image).unwrap(),
-        black_video((90, 160, 30.0), &[0]),
-    ];
+    let mixed = vec![decode_image(&image).unwrap(), black_video((90, 160), &[0])];
     let audio = |bytes: &[u8]| muse.process_media(&[200038], &[], &[], &[bytes], &NoText);
     for (result, want) in [
         (

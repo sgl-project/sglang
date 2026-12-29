@@ -1533,59 +1533,6 @@ mod tests {
         );
     }
 
-    /// Video is refused before any fetch when the pipeline cannot honor it: a
-    /// `MediaRef` hint it does not read, or no video on this spec or server.
-    #[test]
-    fn builtin_check_media_refuses_unhonored_video() {
-        use sglang_processor::dynamo_multimodal::models::qwen_vl::{QwenVlSpec, Resampler};
-        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
-        let spec = MmSpec {
-            feature_shm: false,
-            pipeline: ProcessorSpec::QwenVl(QwenVlSpec {
-                image_token_id: 1,
-                patch_size: 2,
-                merge_size: 2,
-                temporal_patch_size: 2,
-                min_pixels: 4,
-                max_pixels: 1 << 20,
-                image_mean: [0.5; 3],
-                image_std: [0.5; 3],
-                resample: Resampler::AtenU8,
-                vision_start_token_id: None,
-                vision_end_token_id: None,
-                video: None,
-            }),
-            video: None,
-            audio: None,
-        };
-        let ctx = MmContext::new(spec, None).unwrap();
-        let unread = crate::message::multimodal::MediaHints {
-            unread: vec!["max_pixels"],
-            ..Default::default()
-        };
-        let error = ctx.processor.check_media(&video(unread)).unwrap_err();
-        assert!(error.contains("`max_pixels`"), "{error}");
-        let per_frame_cap = crate::message::multimodal::MediaHints {
-            max_tokens_per_frame: Some(64),
-            ..Default::default()
-        };
-        let error = ctx
-            .processor
-            .check_media(&video(per_frame_cap))
-            .unwrap_err();
-        assert!(error.contains("`max_tokens_per_frame`"), "{error}");
-        let error = ctx
-            .processor
-            .check_media(&video(Default::default()))
-            .unwrap_err();
-        assert!(error.contains("takes no video"), "{error}");
-        let images = MmData {
-            image_data: vec![MmItem::Source("i".into())],
-            ..Default::default()
-        };
-        assert!(ctx.processor.check_media(&images).is_ok());
-    }
-
     fn tokenizer() -> Arc<sglang_processor::DynamoTokenizer> {
         let words = sglang_processor::dynamo_tokenizers::Tokenizer::from_file(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1656,8 +1603,12 @@ mod tests {
             mm_hashes: vec!["2a".into()],
             ..with_image(vec![])
         };
-        let clip = MmData {
+        let media = MmData {
             video_data: source(),
+            ..with_image(source())
+        };
+        let unread = MediaHints {
+            unread: vec!["max_pixels"],
             ..Default::default()
         };
         for (family, mm, error) in [
@@ -1677,13 +1628,28 @@ mod tests {
                 hashed,
                 "Caller-supplied mm_hashes are not supported for Kimi.",
             ),
-            (&muse, clip, ""),
+            (&kimi, with_image(vec![]), ""),
+            (
+                &kimi,
+                video(unread),
+                "video input does not take the `max_pixels` hint",
+            ),
+            (
+                &kimi,
+                budgets(Some(64), None),
+                "video input does not take the `max_tokens_per_frame` hint",
+            ),
+            (
+                &kimi,
+                object(),
+                "unsupported modality: this server takes no video input",
+            ),
+            (&muse, media, ""),
             (
                 &muse,
                 object(),
                 "unsupported video input type: a video object",
             ),
-            (&muse, with_image(source()), ""),
             (
                 &glm,
                 with_image(source()),

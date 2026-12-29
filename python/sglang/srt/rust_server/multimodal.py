@@ -489,7 +489,6 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         name="kimi_k25",
         mm_processor="sglang.srt.multimodal.processors.kimi_k25:KimiK2_5VLImageProcessor",
         model_types=frozenset(("kimi_k25",)),
-        # Its CPU path runs the checkpoint's processor, which resizes with PIL bicubic.
         image_processors={"KimiK25VisionProcessor": "pil"},
         model_dir_resolver=lambda *, processor, hf_config: dict(
             token_ids=dict(im_token_id=hf_config.media_placeholder_token_id)
