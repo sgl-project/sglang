@@ -295,7 +295,7 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             ledger_state = ledger_spy.call_args.kwargs["state_indices"][0]
             if host:
                 self.assertIsInstance(ledger_state, torch.Tensor)
-                self.assertEqual(ledger_state.device, _DEV)
+                self.assertEqual(ledger_state.device, r2t.device)
                 kw["indices_event"].synchronize()
             else:
                 self.assertIsInstance(ledger_state, np.ndarray)
