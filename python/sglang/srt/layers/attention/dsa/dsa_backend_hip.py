@@ -1,4 +1,4 @@
-"""Kimi-K3.1 ROCm DSA partials over this rank's fp8_ds_mla shard."""
+"""ROCm DSA replay metadata and partials over this rank's fp8_ds_mla shard."""
 
 from __future__ import annotations
 
@@ -119,3 +119,33 @@ def dcp_gather_kv_cache(
         page_size=backend.physical_page_size,
     )
     return gathered.view(kv_cache.dtype)
+
+
+def grouped_replay_copy(metadata, precomputed, forward_mode) -> bool:
+    """Copy replay metadata in one launch, returning False for unsupported layouts."""
+    from sglang.kernels.ops.memory.small_copy import try_small_copy
+
+    if precomputed.flashmla_metadata is not None:
+        return False
+    decode = forward_mode.is_decode_or_idle()
+    if not decode and not forward_mode.is_target_verify():
+        return False
+    dsts = [metadata.cache_seqlens_int32, metadata.cu_seqlens_k[1:]]
+    srcs = [precomputed.cache_seqlens, precomputed.cu_seqlens_k[1:]]
+    if precomputed.page_indices is not None and metadata.page_table_1 is not None:
+        width = precomputed.max_len if decode else precomputed.max_seqlen_k
+        dsts.append(metadata.page_table_1[:, :width])
+        srcs.append(precomputed.page_indices)
+    if not decode:
+        dsts.append(metadata.dsa_seqlens_expanded)
+        srcs.append(precomputed.seqlens_expanded)
+    dsts.append(metadata.dsa_cache_seqlens_int32)
+    srcs.append(precomputed.dsa_cache_seqlens)
+    size = precomputed.seqlens_expanded_size
+    dsts.append(metadata.dsa_cu_seqlens_k[1 : 1 + size])
+    srcs.append(precomputed.dsa_cu_seqlens_k[1 : 1 + size])
+    if precomputed.real_page_table is not None:
+        rows, cols = precomputed.real_page_table.shape
+        dsts.append(metadata.real_page_table[:rows, :cols])
+        srcs.append(precomputed.real_page_table)
+    return try_small_copy(dsts, srcs)

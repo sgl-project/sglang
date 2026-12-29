@@ -49,8 +49,11 @@ __device__ __forceinline__ float wred64(float v, F op) {
 
 // Interleaved rope on the low 64 dims, held one-per-lane in `v`.  The pair
 // comes from a cross-lane shuffle instead of LDS; the arithmetic is the same.
+// CosT is the cos/sin table type: the bf16 rope cache, or fp32 rows (MRoPE: one
+// row per token, built from its T/H/W positions; ROCm keeps its rope cache fp32).
+template <typename CosT>
 __device__ __forceinline__ float
-rope_lo(float v, int t, const scalar_t* __restrict__ cos_ptr, const scalar_t* __restrict__ sin_ptr) {
+rope_lo(float v, int t, const CosT* __restrict__ cos_ptr, const CosT* __restrict__ sin_ptr) {
   const float pair_val = __shfl_xor(v, 1, 64);
   const int cos_idx = t / 2;
   const float cos_v = static_cast<float>(cos_ptr[cos_idx]);
@@ -79,6 +82,7 @@ __device__ __forceinline__ void hadamard128_wave(float& lo, float& hi, int t, fl
 
 // The k-side epilogue runs in its own block rather than at the end of the
 // head_idx==0 blocks, where it would serialise behind them.
+template <typename CosT>
 __global__ __launch_bounds__(HALF_DIM) void qk_rope_hadamard_quant_kernel(
     const scalar_t* __restrict__ q,
     cache_t* __restrict__ q_out,
@@ -90,8 +94,8 @@ __global__ __launch_bounds__(HALF_DIM) void qk_rope_hadamard_quant_kernel(
     const float* __restrict__ norm_weight,
     const float* __restrict__ norm_bias,
     const int64_t* __restrict__ positions,
-    const scalar_t* __restrict__ cos_cache,
-    const scalar_t* __restrict__ sin_cache,
+    const CosT* __restrict__ cos_cache,
+    const CosT* __restrict__ sin_cache,
     const int n_heads,
     const int cache_block_size,
     const int cache_stride,
@@ -119,8 +123,8 @@ __global__ __launch_bounds__(HALF_DIM) void qk_rope_hadamard_quant_kernel(
   // an arbitrary offset.
   int64_t pos = positions[token_idx];
   pos = pos < 0 ? 0 : (pos >= max_position ? max_position - 1 : pos);
-  const scalar_t* cos_ptr = cos_cache + pos * cos_stride0;
-  const scalar_t* sin_ptr = sin_cache + pos * sin_stride0;
+  const CosT* cos_ptr = cos_cache + pos * cos_stride0;
+  const CosT* sin_ptr = sin_cache + pos * sin_stride0;
 
   auto max_func = [](float a, float b) { return fmaxf(a, b); };
   auto sum_func = [](float a, float b) { return a + b; };
@@ -288,8 +292,11 @@ struct QkRopeHadamardQuantKernel {
     const auto* nwp = static_cast<const fp32_t*>(norm_weight.data_ptr());
     const auto* nbp = static_cast<const fp32_t*>(norm_bias.data_ptr());
     const auto* pp = static_cast<const int64_t*>(positions.data_ptr());
-    const auto* cosp = reinterpret_cast<const impl::scalar_t*>(cos_cache.data_ptr());
-    const auto* sinp = reinterpret_cast<const impl::scalar_t*>(sin_cache.data_ptr());
+    const bool cos_fp32 = is_type<fp32_t>(cos_cache.dtype());
+    RuntimeCheck(
+        cos_fp32 ? is_type<fp32_t>(sin_cache.dtype())
+                 : (is_type<bf16_t>(cos_cache.dtype()) && is_type<bf16_t>(sin_cache.dtype())),
+        "cos/sin must be both bf16 or both fp32");
 
     // rotate_activation(x) == hadamard_transform(x, scale=x.size(-1) ** -0.5)
     const float had_scale = 1.0f / sqrtf(static_cast<float>(impl::HEAD_DIM));
@@ -300,36 +307,44 @@ struct QkRopeHadamardQuantKernel {
     RuntimeCheck(
         weights.stride(1) == 1 && weights_out.stride(1) == 1, "wave kernel needs contiguous head axis on weights");
 
-    LaunchKernel(dim3(num_tokens, n_heads + 1), dim3(impl::HALF_DIM), q.device())(
-        impl::qk_rope_hadamard_quant_kernel,
-        qp,
-        qop,
-        wp,
-        wop,
-        kp,
-        cp,
-        sp,
-        nwp,
-        nbp,
-        pp,
-        cosp,
-        sinp,
-        n_heads,
-        cache_block_size,
-        cache_stride,
-        static_cast<int>(q.stride(0)),
-        static_cast<int>(q.stride(1)),
-        static_cast<int>(q_out.stride(0)),
-        static_cast<int>(q_out.stride(1)),
-        static_cast<int>(weights.stride(0)),
-        static_cast<int>(weights_out.stride(0)),
-        static_cast<int>(k.stride(0)),
-        static_cast<int>(cos_cache.stride(0)),
-        static_cast<int>(sin_cache.stride(0)),
-        static_cast<float>(epsilon),
-        static_cast<float>(weights_scale),
-        had_scale,
-        max_position);
+    const auto launch = [&](auto cos_tag) {
+      using CosT = decltype(cos_tag);
+      LaunchKernel(dim3(num_tokens, n_heads + 1), dim3(impl::HALF_DIM), q.device())(
+          impl::qk_rope_hadamard_quant_kernel<CosT>,
+          qp,
+          qop,
+          wp,
+          wop,
+          kp,
+          cp,
+          sp,
+          nwp,
+          nbp,
+          pp,
+          reinterpret_cast<const CosT*>(cos_cache.data_ptr()),
+          reinterpret_cast<const CosT*>(sin_cache.data_ptr()),
+          n_heads,
+          cache_block_size,
+          cache_stride,
+          static_cast<int>(q.stride(0)),
+          static_cast<int>(q.stride(1)),
+          static_cast<int>(q_out.stride(0)),
+          static_cast<int>(q_out.stride(1)),
+          static_cast<int>(weights.stride(0)),
+          static_cast<int>(weights_out.stride(0)),
+          static_cast<int>(k.stride(0)),
+          static_cast<int>(cos_cache.stride(0)),
+          static_cast<int>(sin_cache.stride(0)),
+          static_cast<float>(epsilon),
+          static_cast<float>(weights_scale),
+          had_scale,
+          max_position);
+    };
+    if (cos_fp32) {
+      launch(float{});
+    } else {
+      launch(impl::scalar_t{});
+    }
   }
 };
 

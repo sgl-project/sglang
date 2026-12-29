@@ -1201,10 +1201,19 @@ def _sparse_mla_split_k_kernel(
     topk_length_ptr=None,
     USE_TOPK_LENGTH: tl.constexpr = False,
     KV_SCALED: tl.constexpr = False,
+    kv_b_ptr=None,
+    idx_b_ptr=None,
+    TOPK_B: tl.constexpr = 0,
+    SPLITS_B: tl.constexpr = 0,
     KV_MXFP4: tl.constexpr = False,
     MXFP4_HW_UNPACK: tl.constexpr = False,
 ):
     """Split-K partial kernel. grid=(seq, head_blocks, kv_splits).
+
+    ``SPLITS_B`` > 0 appends a second KV bank (``kv_b_ptr`` rows, ``idx_b_ptr``
+    [seq, TOPK_B] slots, same row layout) as the last ``SPLITS_B`` of the
+    ``KV_SPLITS`` splits, so one reduce over all partials is one softmax over both
+    banks (GLM LoopLM's prefix + window banks). Not with USE_TOPK_LENGTH.
 
     The decode plan (``_triton_sparse_mla_fwd_splitk(decode_tuned=True)``) turns
     on the specialisations below; every other caller keeps their defaults.
@@ -1228,9 +1237,12 @@ def _sparse_mla_split_k_kernel(
     # FIXED_TRIP's compile-time trip count covers the whole topk; a per-row
     # topk_length bound is only honoured by the runtime trip count.
     tl.static_assert(not (FIXED_TRIP and USE_TOPK_LENGTH))
+    tl.static_assert(not (SPLITS_B > 0 and USE_TOPK_LENGTH))
     t = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1)
     pid_k = tl.program_id(2)
+    # Bank A's splits; the rest of KV_SPLITS read bank B.
+    SPLITS_A: tl.constexpr = KV_SPLITS - SPLITS_B
 
     h_offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
     h_mask = h_offs < H
@@ -1278,6 +1290,22 @@ def _sparse_mla_split_k_kernel(
         tiles_per_segment = tl.cdiv(num_tiles, KV_SPLITS)
         tile_start = pid_k * tiles_per_segment
         tile_end = tl.minimum(tile_start + tiles_per_segment, num_tiles)
+    elif SPLITS_B > 0:
+        # Both banks store every partial (the reduce reads all KV_SPLITS).
+        TPS_A: tl.constexpr = (topk + SPLITS_A * BLOCK_K - 1) // (SPLITS_A * BLOCK_K)
+        TPS_B: tl.constexpr = (TOPK_B + SPLITS_B * BLOCK_K - 1) // (SPLITS_B * BLOCK_K)
+        in_b = pid_k >= SPLITS_A
+        if in_b:
+            bank_topk = TOPK_B
+            tile_start = (pid_k - SPLITS_A) * TPS_B
+            tile_end = tl.minimum(tile_start + TPS_B, tl.cdiv(TOPK_B, BLOCK_K))
+            kv_ptr = kv_b_ptr
+            idx_bank_row = idx_b_ptr + t * TOPK_B
+        else:
+            bank_topk = topk
+            tile_start = pid_k * TPS_A
+            tile_end = tl.minimum(tile_start + TPS_A, tl.cdiv(topk, BLOCK_K))
+            idx_bank_row = idx_ptr + t * topk
     else:
         tiles_per_segment = tl.cdiv(topk, KV_SPLITS * BLOCK_K)
         if pid_k * tiles_per_segment * BLOCK_K >= topk:
@@ -1298,14 +1326,23 @@ def _sparse_mla_split_k_kernel(
         acc3 = tl.zeros((BLOCK_H, GW), dtype=tl.float32)
 
     k_offs = tl.arange(0, BLOCK_K)
-    idx_row = idx_ptr + t * topk
+    if SPLITS_B > 0:
+        idx_row = idx_bank_row
+        # Also bounds a FIXED_TRIP loop sized for the other bank's longer split.
+        row_topk = tl.minimum(bank_topk, tile_end * BLOCK_K)
+    else:
+        idx_row = idx_ptr + t * topk
+        row_topk = topk
     # FIXED_TRIP (see the docstring): a compile-time trip count, with the
     # tiles past ``topk`` masked through the index load below.
     if FIXED_TRIP:
         loop_lo = 0
-        loop_hi: tl.constexpr = (topk + KV_SPLITS * BLOCK_K - 1) // (
-            KV_SPLITS * BLOCK_K
-        )
+        if SPLITS_B > 0:
+            loop_hi: tl.constexpr = max(TPS_A, TPS_B)
+        else:
+            loop_hi: tl.constexpr = (topk + KV_SPLITS * BLOCK_K - 1) // (
+                KV_SPLITS * BLOCK_K
+            )
     else:
         loop_lo = tile_start
         loop_hi = tile_end
@@ -1322,12 +1359,12 @@ def _sparse_mla_split_k_kernel(
         else:
             # Under FIXED_TRIP the last split may run past ``topk``: its
             # extra tiles read slot -1, i.e. fully masked.
-            slot = tl.load(idx_row + k_pos, mask=k_pos < topk, other=-1)
+            slot = tl.load(idx_row + k_pos, mask=k_pos < row_topk, other=-1)
 
         if DENSE_TILES:
             valid = slot >= 0
         else:
-            valid = (k_pos < topk) & (slot >= 0)
+            valid = (k_pos < row_topk) & (slot >= 0)
         page = tl.where(valid, slot, 0)
         if USE_I64_PAGE:
             page = page.to(tl.int64)
@@ -1586,10 +1623,13 @@ def _sparse_mla_reduce_kernel(
     NATURAL_LSE: tl.constexpr = False,
     sink_ptr=None,
     HAS_SINK: tl.constexpr = False,
+    valid_ptr=None,
+    HAS_VALID: tl.constexpr = False,
 ):
     """Reduce split-K partials via log-space combine. grid=(seq, H, d_v_chunks).
 
-    HAS_SINK adds a per-head sink logit to the softmax denominator."""
+    HAS_SINK adds a per-head sink logit to the softmax denominator.
+    HAS_VALID zeros padded rows after the reduction."""
     t = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1)
     dc = tl.program_id(2)
@@ -1631,6 +1671,8 @@ def _sparse_mla_reduce_kernel(
         lse_all = lse_max + tl.log2(tl.maximum(w_sum, 1.0e-30))
         sink2 = tl.load(sink_ptr + h) * 1.4426950408889634
         out = out / (1.0 + tl.exp2(sink2 - lse_all))
+    if HAS_VALID:
+        out = tl.where(tl.load(valid_ptr + t) != 0, out, 0.0)
 
     tl.store(
         out_ptr + t * H * D_V + h * D_V + d_offs,
@@ -1659,6 +1701,11 @@ def _sparse_mla_reduce_dq_kernel(
     D_CHUNK: tl.constexpr,
     H_PADDED: tl.constexpr,
     OUT_STORE_MOD: tl.constexpr = "",
+    lse_out_ptr=None,
+    STORE_LSE: tl.constexpr = False,
+    NATURAL_LSE: tl.constexpr = False,
+    valid_ptr=None,
+    HAS_VALID: tl.constexpr = False,
 ):
     """Reduce split-K partials stored in the ``PARTIAL_DQ`` layout.
 
@@ -1708,6 +1755,8 @@ def _sparse_mla_reduce_dq_kernel(
     )
     out = tl.sum(a_p * scale[:, None, :, None], axis=0)
     out = tl.reshape(tl.permute(out, (1, 0, 2)), (H_PADDED, D_CHUNK))
+    if HAS_VALID:
+        out = tl.where(tl.load(valid_ptr + t) != 0, out, 0.0)
     d_offs = c * D_CHUNK + tl.arange(0, D_CHUNK)
     tl.store(
         out_ptr + t * H * D_V + h_offs[:, None] * D_V + d_offs[None, :],
@@ -1715,6 +1764,12 @@ def _sparse_mla_reduce_dq_kernel(
         mask=h_mask[:, None],
         cache_modifier=OUT_STORE_MOD,
     )
+    if STORE_LSE:
+        if c == 0:
+            lse = lse_max + tl.log2(tl.maximum(w_sum, 1.0e-30))
+            if NATURAL_LSE:
+                lse = tl.where(lse_max > -1.0e38, lse * _LN2, float("-inf"))
+            tl.store(lse_out_ptr + t * H + h_offs, lse, mask=h_mask)
 
 
 def _triton_sparse_mla_fwd_splitk(
@@ -1730,16 +1785,31 @@ def _triton_sparse_mla_fwd_splitk(
     decode_tuned: bool = False,
     return_lse: bool = False,
     bf16_dot: bool = False,
+    natural_lse: bool = True,
+    reduce_dq_chunk: int | None = None,
+    split_stages: int | None = None,
+    kv_b: torch.Tensor | None = None,
+    indices_b: torch.Tensor | None = None,
+    splits_b: int = 0,
+    valid_rows: torch.Tensor | None = None,
     kv_format: str = "auto",
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Split-K path for short sequences.
 
     ``decode_tuned`` selects the gfx950 FP8 decode plan: one head block per row
     (BLOCK_H == H) with the partial-loop specialisations of
-    :func:`_sparse_mla_split_k_kernel` and the ``PARTIAL_DQ`` reduce, which
-    stores no LSE.
+    :func:`_sparse_mla_split_k_kernel` and the ``PARTIAL_DQ`` reduce. The LSE
+    is natural-log unless ``natural_lse`` is False (base 2). ``reduce_dq_chunk``
+    narrows that reduce's d slices (4 warps) for more programs per row; the split
+    sum's fp32 order may differ, so a few outputs move by one bf16 ulp.
+    ``split_stages`` overrides the plan's partial-loop pipeline depth.
+
+    ``kv_b`` / ``indices_b`` [seq, topk_b] (decode plan only) add a second bank of
+    the same row layout in ``splits_b`` more splits of the same launch, and the one
+    reduce is the softmax over both. ``valid_rows`` [seq] zeroes padding rows.
     """
-    assert not (decode_tuned and (return_lse or use_topk_length or kv_splits < 2))
+    assert not (decode_tuned and (use_topk_length or kv_splits < 2))
+    assert kv_b is None or (decode_tuned and splits_b > 0 and not return_lse)
     kv, kv_scaled, is_fp8, kv_row_stride, mxfp4_hw_unpack = _prepare_mla_kv_format(
         q_nope, q_rope, kv, d_v, kv_format
     )
@@ -1842,7 +1912,7 @@ def _triton_sparse_mla_fwd_splitk(
                 KV_SCALED=kv_scaled,
                 lse_out_ptr=lse,
                 STORE_LSE=return_lse,
-                NATURAL_LSE=True,
+                NATURAL_LSE=natural_lse,
                 num_warps=fused_num_warps,
                 num_stages=2,
             )
@@ -1853,6 +1923,18 @@ def _triton_sparse_mla_fwd_splitk(
         tiles_per_split * BLOCK_K
     )
     active_splits = min(active_splits, kv_splits)
+    has_b = kv_b is not None
+    if has_b:
+        # Bank B's splits follow bank A's active ones; every partial is stored.
+        kv_b, _ = _as_scaled_fp8_kv(kv_b, d_v, q_rope.shape[-1])
+        assert kv_b.dtype == kv.dtype and kv_b.shape[-1] == kv.shape[-1]
+        assert kv_b.reshape(-1, kv_dim).stride(0) == kv_dim
+        idx_b_flat = indices_b.reshape(seq, -1)
+        assert idx_b_flat.dtype == torch.int32 and idx_b_flat.is_contiguous()
+        topk_b = idx_b_flat.shape[1]
+        assert topk_b % BLOCK_K == 0
+        kv_splits = active_splits + splits_b
+        active_splits = kv_splits
     split_num_warps = 4
     if optimize_gfx950_fp8:
         split_num_warps = _gfx950_sparse_mla_num_warps(base_ctas, active_splits, num_cu)
@@ -1865,6 +1947,8 @@ def _triton_sparse_mla_fwd_splitk(
     # at a two-deep pipeline.
     split_group_w = 256 if decode_tuned and d_v % 256 == 0 else 128
     split_pipe_stages = 2 if decode_tuned else 3
+    if decode_tuned and split_stages is not None:
+        split_pipe_stages = split_stages
     split_num_groups = d_v // split_group_w
     # Accumulator rescale folded into the MFMA C operand, 1/fp8_max hoisted to
     # the epilogue.
@@ -1939,6 +2023,10 @@ def _triton_sparse_mla_fwd_splitk(
             PARTIAL_STORE_MOD=split_store_mod,
             FIXED_TRIP=split_fixed_trip,
             KV_SCALED=kv_scaled,
+            kv_b_ptr=kv_b if has_b else None,
+            idx_b_ptr=idx_b_flat if has_b else None,
+            TOPK_B=topk_b if has_b else 0,
+            SPLITS_B=splits_b if has_b else 0,
             num_warps=split_num_warps,
             num_stages=2,
             **split_extra,
@@ -1948,6 +2036,9 @@ def _triton_sparse_mla_fwd_splitk(
         # 64-wide d slices x every head, 8 warps: the best of a 4x4
         # (D_CHUNK x num_warps) screen, all within 0.3 us of each other.
         dq_chunk = 64 if d_v % 64 == 0 else d_v
+        dq_warps = 8
+        if reduce_dq_chunk is not None and d_v % reduce_dq_chunk == 0:
+            dq_chunk, dq_warps = reduce_dq_chunk, 4
         with _no_async_copy():
             _sparse_mla_reduce_dq_kernel[(seq, d_v // dq_chunk)](
                 lse_partial,
@@ -1961,9 +2052,14 @@ def _triton_sparse_mla_fwd_splitk(
                 D_CHUNK=dq_chunk,
                 H_PADDED=h_padded,
                 OUT_STORE_MOD=split_store_mod,
-                num_warps=8,
+                lse_out_ptr=lse,
+                STORE_LSE=return_lse,
+                NATURAL_LSE=natural_lse,
+                valid_ptr=valid_rows,
+                HAS_VALID=valid_rows is not None,
+                num_warps=dq_warps,
             )
-        return out.unsqueeze(0)
+        return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)
 
     D_CHUNK = _reduce_d_chunk(active_splits, seq * H) if optimize_gfx950_fp8 else 64
     with _no_async_copy():
@@ -1980,7 +2076,7 @@ def _triton_sparse_mla_fwd_splitk(
             BLOCK_K=BLOCK_K,
             lse_out_ptr=lse,
             STORE_LSE=return_lse,
-            NATURAL_LSE=True,
+            NATURAL_LSE=natural_lse,
             num_warps=4,
         )
     return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)
@@ -2072,6 +2168,14 @@ def triton_sparse_mla_fwd(
         and _is_gfx950_decode_fp8_64h(kv.dtype, H, d_v, q_rope.shape[-1], kv.shape[-1])
     )
     if decode_fp8_64h:
+        # MTP target verify reaches this entry, not the decode launcher: take the
+        # launcher's tuned 64-head plan where it has one
+        from sglang.kernels.ops.attention.dsa import triton_sparse_mla_decode as tsd
+
+        if tsd._gfx950_h64_decode_plan_splits(seq, topk) is not None:
+            return tsd.triton_sparse_mla_decode_splitk(
+                q_nope, q_rope, kv, indices, sm_scale, d_v=d_v
+            )
         # Decode plan: one head block per query row, parallelism bought with KV
         # splits instead. Shapes only -- cudagraph-safe, no tensor reads.
         decode_splits = _decode_splitk_splits(seq, topk, BLOCK_K, num_cu)

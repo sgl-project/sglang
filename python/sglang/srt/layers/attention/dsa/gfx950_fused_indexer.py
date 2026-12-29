@@ -195,8 +195,7 @@ class Gfx950FusedIndexer:
             norm_w = ix.k_norm.weight.detach().float().contiguous()
             norm_b = ix.k_norm.bias.detach().float().contiguous()
 
-            cos2d, sin2d = _rope_2d(ix.rotary_emb, ROPE_DIM)
-            self._const = (w_q_b, w_kw, norm_w, norm_b, cos2d, sin2d)
+            self._const = (w_q_b, w_kw, norm_w, norm_b)
         return self._const
 
     def ensure_workspace(self, *, device, max_cols: int, fp8_dtype) -> bool:
@@ -239,6 +238,7 @@ class Gfx950FusedIndexer:
         x: torch.Tensor | Tuple[torch.Tensor, ...],
         q_lora: torch.Tensor,
         positions: torch.Tensor,
+        rope_rows: Optional[torch.Tensor] = None,
         out_cache_loc: torch.Tensor,
         kv_cache: torch.Tensor,
         kv_cache_read: torch.Tensor,
@@ -248,7 +248,13 @@ class Gfx950FusedIndexer:
         rows: int,
     ) -> torch.Tensor:
         gemv, qk, logits_mod, topk_mod = loader.modules()
-        w_q_b, w_kw, norm_w, norm_b, cos2d, sin2d = self._constants()
+        w_q_b, w_kw, norm_w, norm_b = self._constants()
+        if rope_rows is None:
+            cos2d, sin2d = _rope_2d(self.indexer.rotary_emb, ROPE_DIM)
+        else:
+            # MRoPE supplies one FP32 [cos | sin] row per token.
+            half = ROPE_DIM // 2
+            cos2d, sin2d = rope_rows[:, :half], rope_rows[:, half:]
         ws = self.workspace
         assert ws is not None
 

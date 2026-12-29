@@ -1059,6 +1059,23 @@ def _current_bank_window(
     ):
         return shared.slots, shared.valid_rows, shared.lengths
     window = layer.loop_window
+    fused = None
+    if get_platform().is_gfx95:
+        from sglang.srt.layers.attention.dsa import dsa_loop_hip
+
+        fused = dsa_loop_hip.fused_current_bank_window(
+            backend,
+            layer=layer,
+            forward_batch=forward_batch,
+            num_rows=num_rows,
+            dtype=dtype,
+            leading_in_range=leading_in_range,
+        )
+    if fused is not None:
+        if shared is not None:
+            shared.slots, shared.valid_rows, shared.lengths = fused
+            shared.leading_in_range = leading_in_range
+        return fused
     mode = forward_batch.forward_mode
     runner_ids = backend.runner_ids
     if (
@@ -1185,56 +1202,6 @@ def _ragged_banks(
         slots,
         valid_rows,
     )
-
-
-def forward_dual_bank_triton(
-    backend,
-    *,
-    layer: RadixAttention,
-    forward_batch: ForwardBatch,
-    q_nope: torch.Tensor,
-    q_rope: torch.Tensor,
-    prefix_slots: torch.Tensor,
-    sm_scale: float,
-) -> torch.Tensor:
-    """Merge prefix and current-window attention with one softmax on ROCm."""
-    from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import (
-        triton_sparse_mla_decode_splitk,
-    )
-    from sglang.kernels.ops.attention.merge_state import merge_attn_banks
-
-    rows = q_nope.shape[0]
-    if not rows:
-        return q_nope.new_empty((0, layer.tp_q_head_num, layer.v_head_dim))
-    current_slots, valid_rows, _ = _current_bank_window(
-        backend,
-        layer=layer,
-        forward_batch=forward_batch,
-        num_rows=rows,
-        dtype=torch.int32,
-        leading_in_range=False,
-    )
-    stream = int(torch.cuda.current_stream(q_nope.device).cuda_stream)
-    workspace = backend._triton_sparse_mla_workspaces.setdefault(stream, [])
-    banks = []
-    for layer_id, slots in (
-        (layer.loop_prefix_layer_id, prefix_slots[:rows]),
-        (layer.layer_id, current_slots),
-    ):
-        kv = backend.kv_layers.read(layer_id).key()
-        out, lse = triton_sparse_mla_decode_splitk(
-            q_nope=q_nope,
-            q_rope=q_rope,
-            kv=kv.view(-1, 1, kv.shape[-1]),
-            indices=slots.int().unsqueeze(1),
-            sm_scale=sm_scale,
-            d_v=layer.v_head_dim,
-            workspace=workspace,
-            return_lse=True,
-            natural_lse=True,
-        )
-        banks.append((out.squeeze(0), lse))
-    return merge_attn_banks(*banks[0], *banks[1], valid_rows=valid_rows)
 
 
 def forward_dual_bank(

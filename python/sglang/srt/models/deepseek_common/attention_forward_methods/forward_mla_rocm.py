@@ -24,6 +24,7 @@ from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
     dcp_a2a_lse_reduce_or_fallback_hip,
 )
+from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dcp import (
     all_gather_kv_cache_for_mla_extend,
     all_gather_q_for_mla_decode,
@@ -157,6 +158,10 @@ if _use_aiter:
     from aiter.ops.triton.batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant import (
         batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant,
     )
+
+if _is_gfx95_supported:
+    from sglang.srt.layers.attention.dsa import dsa_loop_hip
+    from sglang.srt.model_executor.forward_context import get_attn_backend
 
 if _use_aiter_gfx95:
     from aiter.ops.triton.fused_fp8_quant import (
@@ -325,6 +330,52 @@ def rocm_absorb_q_bmm(
     return q_nope_out
 
 
+def _rocm_v_absorb_fused_quant_applies(
+    attn: DeepseekV2AttentionMLA, attn_output: torch.Tensor
+) -> bool:
+    """gfx950 decode rows into a block-scale fp8 o_proj: the fp8 absorb GEMM whose
+    bf16 output only feeds fused_flatten_fp8_group_quant."""
+    if not (
+        _use_aiter_gfx95
+        and attn.w_kc.dtype == torch.float8_e4m3fn
+        and attn.w_vc.dtype == torch.float8_e4m3fn
+        and isinstance(attn.w_scale, torch.Tensor)
+        and attn.w_scale.numel() == 1
+        and attn.o_proj.weight.dtype != torch.uint8
+        and _is_block_scale_fp8(attn.o_proj)
+        and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+        and not is_kv_b_lora_active(attn)
+    ):
+        return False
+    from sglang.kernels.ops.attention.mla_v_absorb_fp8_quant import supported
+
+    return supported(attn_output, attn.w_vc.transpose(-1, -2))
+
+
+def _rocm_q_absorb_with_prep_job(
+    attn: DeepseekV2AttentionMLA, q_nope: torch.Tensor
+) -> Optional[tuple]:
+    """The ``q_absorb`` argument of ``glm_loop_decode_prep_triton`` that runs what
+    ``rocm_absorb_q_bmm`` would (its gfx950 fp8 Triton GEMM at a decode tile), or None
+    when that does not apply."""
+    if not (
+        _use_aiter_gfx95
+        and attn.w_kc.dtype == torch.float8_e4m3fn
+        and isinstance(attn.w_scale, torch.Tensor)
+        and attn.w_scale.numel() == 1
+        and q_nope.dtype == torch.bfloat16
+        and q_nope.dim() == 3
+        and q_nope.stride(-1) == 1
+        and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+        and not is_kv_b_lora_active(attn)
+    ):
+        return None
+    cfg = _absorb_bmm_config(q_nope.shape[1], q_nope.shape[0], attn.w_kc.shape[2])
+    if cfg is None or attn.w_kc.shape[2] % cfg["BLOCK_SIZE_N"]:
+        return None
+    return (q_nope, attn.w_kc.transpose(-1, -2), attn.w_scale, cfg)
+
+
 def rocm_absorb_v_bmm(
     attn: DeepseekV2AttentionMLA,
     attn_output: torch.Tensor,
@@ -354,6 +405,28 @@ def rocm_absorb_v_bmm(
         )
     else:
         _bmm_buf = None
+        if _rocm_v_absorb_fused_quant_applies(attn, attn_output):
+            # One launch for the absorb GEMM and the o_proj input quant: bit for
+            # bit the batched GEMM below + fused_flatten_fp8_group_quant.
+            from sglang.kernels.ops.attention.mla_v_absorb_fp8_quant import (
+                mla_v_absorb_fp8_quant,
+            )
+
+            _emit_bpre = emit_transposed_bpreshuffle_scale(
+                attn_output.shape[0],
+                on_bpreshuffle_gfx95=_use_aiter_bpreshuffle_gfx95,
+            )
+            attn_bmm_output = mla_v_absorb_fp8_quant(
+                attn_output,
+                attn.w_vc.transpose(-1, -2),
+                attn.w_scale,
+                transpose_scale=_emit_bpre,
+            )
+            if _emit_bpre:
+                return view_aiter_fused_rms_transposed_fp8_scale_tuple(attn_bmm_output)
+            if _use_aiter_bpreshuffle_gfx95:
+                return materialize_bpreshuffle_fp8_scale_tuple(attn_bmm_output)
+            return attn_bmm_output
         if _use_aiter_gfx95 and attn.w_kc.dtype == torch.float8_e4m3fn:
             # As in the mxfp4 path above, write (batch, heads, dim) so the
             # post-GEMM flatten is a free view instead of a copy.
@@ -751,6 +824,16 @@ def _fused_bmm_rope_cat_and_cache(
     )
 
 
+def _finish_rocm_output(module, output, topk_indices):
+    """The output, with the Top-K when the next layer or a later cycle reuses it."""
+    if module.loop_return_topk:
+        return output, topk_indices
+    if module.next_skip_topk is None:
+        return output
+    # Return topk_indices for the next layer when enabling index cache
+    return output, topk_indices if module.next_skip_topk else None
+
+
 class DeepseekMLARocmForwardMixin:
     """ROCm absorbed MLA with separate arithmetic and kernel selection.
 
@@ -1023,6 +1106,8 @@ class DeepseekMLARocmForwardMixin:
         # draft extend); prefill shapes run faster as the two separate launches.
         # a monokernel plugin that ran q_nope @ w_kc hands q_nope_out in
         pre_qn = pre.get("q_nope_out") if pre is not None else None
+        # the query absorb, when left to the GLM LoopLM decode prep launch
+        q_absorb_job = None
         fuse_bmm_rope_cache = (
             pre_qn is None
             and not q_replicate_active
@@ -1085,6 +1170,12 @@ class DeepseekMLARocmForwardMixin:
                 # The absorb is the first half of the kernel core will run, and
                 # that kernel wants q_nope un-absorbed. Nothing to do here.
                 q_nope_out = None
+            elif (
+                q_absorb_job := _rocm_q_absorb_with_prep_job(self, q_nope)
+            ) is not None:
+                # Left to the GLM LoopLM decode prep launch below (run_split_prep);
+                # run after it where that does not apply.
+                q_nope_out = None
             else:
                 q_nope_out = rocm_absorb_q_bmm(
                     self, q_nope, is_capture_mode=get_is_capture_mode()
@@ -1101,6 +1192,7 @@ class DeepseekMLARocmForwardMixin:
                 elif is_kv_b_lora_active(self):
                     q_nope_out = apply_kv_b_lora_q_correction(self, q_nope, q_nope_out)
 
+        self._kv_cache_saved_early = False
         if pack_q8_for_asm:
             # The fp8 asm attention reads one [T, H, kv_lora_rank + rope] row;
             # the KV write is done here, so core skips it.
@@ -1111,7 +1203,53 @@ class DeepseekMLARocmForwardMixin:
                 [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
             )
         elif self._applies_rope_in_prepare(forward_batch):
-            q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+            q_pe_rotated = None
+            if (
+                _is_gfx95_supported
+                and self.save_kv_cache
+                and self.dcp_size == 1
+                and k_nope is not None
+                and not is_cp_active(forward_batch)
+            ):
+                # GLM LoopLM on the triton DSA route: one kernel rotates q_pe / k_pe
+                # and stores the KV row (dsa_loop_hip.run_split_prep); core then skips
+                # the backend's store.
+                backend = get_attn_backend()
+                if dsa_loop_hip.split_prep_applies(
+                    backend,
+                    layer=self.attn_mqa,
+                    forward_batch=forward_batch,
+                    q_pe=q_pe,
+                    k_nope=k_nope,
+                    k_pe=k_pe,
+                    rotary_emb=self.rotary_emb,
+                    positions=positions,
+                ):
+                    q_pe_rotated = dsa_loop_hip.run_split_prep(
+                        backend,
+                        layer=self.attn_mqa,
+                        forward_batch=forward_batch,
+                        q_pe=q_pe,
+                        k_nope=k_nope,
+                        k_pe=k_pe,
+                        rotary_emb=self.rotary_emb,
+                        positions=positions,
+                        q_absorb=q_absorb_job,
+                    )
+                    if q_absorb_job is not None and q_pe_rotated is not None:
+                        q_pe_rotated, q_nope_absorbed = q_pe_rotated
+                        q_nope_out = q_nope_absorbed.transpose(0, 1)
+                        q_absorb_job = None
+            if q_pe_rotated is not None:
+                q_pe = q_pe_rotated
+                self._kv_cache_saved_early = True
+            else:
+                q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+        if q_absorb_job is not None:
+            # the decode prep did not run: the query absorb on its own
+            q_nope_out = rocm_absorb_q_bmm(
+                self, q_nope, is_capture_mode=get_is_capture_mode()
+            ).transpose(0, 1)
 
         # all_gather q_pe, q_nope_out,take tp8 as an example， q_pe [B, H, ROPE_DIM], q_nope_out [B, H, NOPE_DIM] gathered to [B, H * dcp_world_size, ROPE_DIM] [B, H * dcp_world_size, NOPE_DIM] for decode batch, and all gather k_pe, k_nope for extend batch.
         if self.dcp_size > 1:
@@ -1325,7 +1463,7 @@ class DeepseekMLARocmForwardMixin:
                         forward_batch,
                         q_rope=q_pe,
                         k_rope=k_pe,
-                        save_kv_cache=save_kv_cache,
+                        save_kv_cache=save_kv_cache and not self._kv_cache_saved_early,
                         **extra_args,
                         **(
                             dict(topk_indices=topk_indices)
@@ -1447,11 +1585,7 @@ class DeepseekMLARocmForwardMixin:
                             comm_backend=dcp_comm_backend,
                         ).flatten(1, 2)
                     output, _ = self.o_proj(attn_bmm_output)
-                    if self.next_skip_topk is None:
-                        return output
-                    if not self.next_skip_topk:
-                        return output, None
-                    return output, topk_indices
+                    return _finish_rocm_output(self, output, topk_indices)
                 if dcp_comm_backend in ("a2a", "fi_a2a"):
                     # A2A exchange of head partials + LSE, then local Triton combine.
                     attn_output = dcp_a2a_lse_reduce_or_fallback_hip(
@@ -1519,15 +1653,7 @@ class DeepseekMLARocmForwardMixin:
                 self, attn_output, attn_bmm_output
             )
         output, _ = self.o_proj(attn_bmm_output)
-
-        if self.next_skip_topk is None:
-            return output
-
-        # Return topk_indices for the next layer when enabling index cache
-        if not self.next_skip_topk:
-            return output, None
-        else:
-            return output, topk_indices
+        return _finish_rocm_output(self, output, topk_indices)
 
     def _dcp_q_gather_dtype(self: DeepseekV2AttentionMLA) -> Optional[torch.dtype]:
         """FP8 KV dtype to gather q in, or None to gather it as computed.

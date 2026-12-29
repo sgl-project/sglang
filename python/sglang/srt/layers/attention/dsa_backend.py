@@ -258,6 +258,7 @@ _is_xpu = is_xpu()
 if _is_hip:
     from sglang.kernels.ops.attention.dsa.triton_kernel import get_valid_kv_indices
     from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+    from sglang.srt.layers.attention.dsa import dsa_loop_hip
 
     try:
         from aiter import (  # noqa: F401
@@ -3632,7 +3633,7 @@ class DeepseekSparseAttnBackend(
                     topk_transform_method == TopkTransformMethod.RAGGED
                 ),
             )
-            return dsa_loop.forward_dual_bank_triton(
+            return dsa_loop_hip.forward_dual_bank_triton(
                 self,
                 layer=layer,
                 forward_batch=forward_batch,
@@ -4079,7 +4080,7 @@ class DeepseekSparseAttnBackend(
             )
 
         if _is_hip and layer.loop_prefix_layer_id is not None:
-            return dsa_loop.forward_dual_bank_triton(
+            return dsa_loop_hip.forward_dual_bank_triton(
                 self,
                 layer=layer,
                 forward_batch=forward_batch,
