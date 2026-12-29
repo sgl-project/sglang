@@ -126,6 +126,39 @@ void get_cutlass_w4a8_moe_mm_data_caller(
     const int64_t num_experts,
     const int64_t n,
     const int64_t k) {
+  // The kernels below access these buffers through raw int32_t* pointers
+  // with flat indexing, so validate dtype, contiguity, and size up front
+  // instead of silently writing out of bounds on mismatched inputs.
+  TORCH_CHECK(num_experts >= 1, "num_experts must be >= 1, got ", num_experts);
+  TORCH_CHECK(topk_ids.dtype() == torch::kInt32, "topk_ids must be int32");
+  TORCH_CHECK(expert_offsets.dtype() == torch::kInt32, "expert_offsets must be int32");
+  TORCH_CHECK(problem_sizes1.dtype() == torch::kInt32, "problem_sizes1 must be int32");
+  TORCH_CHECK(problem_sizes2.dtype() == torch::kInt32, "problem_sizes2 must be int32");
+  TORCH_CHECK(input_permutation.dtype() == torch::kInt32, "input_permutation must be int32");
+  TORCH_CHECK(output_permutation.dtype() == torch::kInt32, "output_permutation must be int32");
+  TORCH_CHECK(topk_ids.is_contiguous(), "topk_ids must be contiguous");
+  TORCH_CHECK(expert_offsets.is_contiguous(), "expert_offsets must be contiguous");
+  TORCH_CHECK(problem_sizes1.is_contiguous(), "problem_sizes1 must be contiguous");
+  TORCH_CHECK(problem_sizes2.is_contiguous(), "problem_sizes2 must be contiguous");
+  TORCH_CHECK(
+      problem_sizes1.numel() >= 3 * num_experts,
+      "problem_sizes1 must have at least 3 * num_experts elements, got ",
+      problem_sizes1.numel(),
+      " for num_experts=",
+      num_experts);
+  TORCH_CHECK(
+      problem_sizes2.numel() >= 3 * num_experts,
+      "problem_sizes2 must have at least 3 * num_experts elements, got ",
+      problem_sizes2.numel(),
+      " for num_experts=",
+      num_experts);
+  TORCH_CHECK(
+      expert_offsets.numel() >= num_experts + 1,
+      "expert_offsets must have at least num_experts + 1 elements, got ",
+      expert_offsets.numel(),
+      " for num_experts=",
+      num_experts);
+
   auto stream = at::cuda::getCurrentCUDAStream(topk_ids.device().index());
   auto options_int32 = torch::TensorOptions().dtype(torch::kInt32).device(topk_ids.device());
 
