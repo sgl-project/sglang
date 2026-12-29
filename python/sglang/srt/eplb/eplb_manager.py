@@ -18,6 +18,7 @@ from sglang.srt.eplb.expert_location import (
     ModelConfigForExpertLocation,
     format_expert_location_layout,
     format_expert_location_layout_diff,
+    get_eplb_group,
     get_global_expert_location_metadata,
 )
 from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
@@ -158,6 +159,8 @@ class EPLBManager:
 
         if async_rebalance:
             expert_location_metadata = yield from self._plan_async(logical_count)
+            if expert_location_metadata is None:
+                return
         else:
             expert_location_metadata = self._compute_expert_location_metadata(
                 logical_count,
@@ -257,36 +260,23 @@ class EPLBManager:
                 logical_count, broadcast_over_world=False
             )
 
-        if self._copy_stream is None:
-            self._copy_stream = torch.cuda.Stream()
         host = torch.empty_like(
             logical_count, device="cpu", pin_memory=logical_count.is_cuda
         )
-        self._copy_stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(self._copy_stream):
-            host.copy_(logical_count, non_blocking=True)
-            done = self._copy_stream.record_event()
-        try:
-            yield
-        finally:
-            done.synchronize()
-
-        if self._planner is None:
-            self._planner = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="eplb-plan"
-            )
-        future = self._planner.submit(
+        plan = yield from self._copy_and_plan(
+            logical_count,
+            host,
             eplb_algorithms.rebalance_experts,
-            tokens_per_expert=host.unsqueeze(0) if host.ndim == 2 else host,
             num_physical_experts=common["num_physical_experts"],
             num_local_physical_experts=common["num_local_physical_experts"],
             num_groups=groups,
             num_nodes=nodes,
             algorithm=algorithm,
         )
-        # Polling readiness would let ranks enter collectives on different forwards.
-        yield
-        physical, logical, _ = future.result()
+        if plan is None:
+            return None
+
+        physical, logical, _ = plan
         # Build the CPU mirrors before uploading to avoid a device round trip.
         metadata = ExpertLocationMetadata._init_raw(
             ep_size=common["ep_size"],
@@ -308,6 +298,54 @@ class EPLBManager:
                 device, non_blocking=True
             )
         return metadata
+
+    def _copy_and_plan(self, shard, host, solve, **kwargs):
+        if self._copy_stream is None:
+            self._copy_stream = torch.cuda.Stream()
+        self._copy_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self._copy_stream):
+            host.copy_(shard, non_blocking=True)
+            done = self._copy_stream.record_event()
+        try:
+            yield
+        finally:
+            done.synchronize()
+
+        if self._planner is None:
+            self._planner = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="eplb-plan"
+            )
+        future = self._planner.submit(
+            solve,
+            tokens_per_expert=host.unsqueeze(0) if host.ndim == 2 else host,
+            **kwargs,
+        )
+        # Polling readiness would let ranks enter collectives on different forwards.
+        yield
+        try:
+            plan = future.result()
+            ok = 1
+        except Exception:
+            logger.warning("[EPLBManager] async planning failed", exc_info=True)
+            plan = None
+            ok = 0
+
+        world_size = dist.get_world_size() if dist.is_initialized() else 1
+        if world_size <= 1:
+            return plan
+
+        # Avoid a device sync only when the CPU group covers every rebalance peer.
+        parallel = get_parallel()
+        cpu_group = None
+        if parallel.pp_size == 1 and parallel.tp_size == world_size:
+            cpu_group = getattr(parallel.tp_group, "cpu_group", None)
+        if cpu_group is not None and dist.get_world_size(cpu_group) == world_size:
+            group, device = cpu_group, "cpu"
+        else:
+            group, device = get_eplb_group(), shard.device
+        status = torch.tensor([ok], dtype=torch.int32, device=device)
+        dist.all_reduce(status, op=dist.ReduceOp.MIN, group=group)
+        return plan if status.item() else None
 
     def snapshot_logical_count(self):
         """Dump logical counts while the pre-scale map is installed: the recorder

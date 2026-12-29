@@ -1,14 +1,17 @@
 """Packed rows and published routes must agree at every forward boundary."""
 
 import os
+import tempfile
 import threading
 import unittest
 from contextlib import contextmanager, nullcontext
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from test_flash_rebalance import _mock_nccl
 
 from sglang.srt.eplb import eplb_algorithms, eplb_manager, flash_rebalance
@@ -24,7 +27,7 @@ from sglang.srt.eplb.symm_mem_transfer import (
 )
 from sglang.srt.runtime_context import get_context, get_parallel, get_resources
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
@@ -45,7 +48,7 @@ def _stream(events, name):
 
 
 @contextmanager
-def _runtime(config, events, world):
+def _runtime(config, events, world, rank=0):
     with (
         get_context().override_server_args(
             device="cpu",
@@ -56,7 +59,7 @@ def _runtime(config, events, world):
             eplb_rebalance_num_iterations=2,
             expert_distribution_recorder_buffer_size=2,
         ),
-        get_parallel().override(tp_rank=0),
+        get_parallel().override(tp_rank=rank),
         patch.object(
             ModelConfigForExpertLocation, "from_model_config", return_value=config
         ),
@@ -66,7 +69,7 @@ def _runtime(config, events, world):
         patch.object(torch.cuda, "Stream", return_value=_stream(events, "side")),
         patch.object(torch.cuda, "stream", nullcontext),
     ):
-        meta = ExpertLocationMetadata.init_trivial(config, 0)
+        meta = ExpertLocationMetadata.init_trivial(config, rank)
         with get_resources().override(expert_location_metadata=meta):
             yield meta
 
@@ -201,40 +204,30 @@ class TestAsyncRebalance(CustomTestCase):
                     )
                 )
 
-    def test_planning_reset_interval_and_stock_fallback(self):
+    @contextmanager
+    def _planning_manager(self, events, rank, world):
         config = ModelConfigForExpertLocation(1, 4)
         counts = torch.tensor([[[1, 3, 4, 2]]])
-        events = []
-        workers = []
-        policy = eplb_algorithms.rebalance_experts
-
-        def plan(**kwargs):
-            workers.append(threading.current_thread())
-            self.assertEqual(kwargs["tokens_per_expert"].device.type, "cpu")
-            return policy(**kwargs)
-
         recorder = SimpleNamespace(
             recording=True,
             dump_record=lambda output_mode: dict(
                 logical_count=counts, average_utilization_rate_over_window=None
             ),
         )
-        weights = torch.arange(4)
+        weights = torch.arange(4).chunk(world)[rank]
         model = SimpleNamespace(routed_experts_weights_of_layer={0: [weights]})
         updater = ExpertLocationUpdater()
         with (
-            _runtime(config, events, 1) as meta,
+            _runtime(config, events, world, rank) as meta,
             get_resources().override(expert_distribution_recorder=recorder),
             patch.object(
                 eplb_manager, "get_device", return_value=SimpleNamespace(device="cuda")
             ),
-            patch.object(torch.distributed, "get_world_size", return_value=1),
             patch.object(
                 torch,
                 "get_device_module",
                 return_value=SimpleNamespace(empty_cache=lambda: None),
             ),
-            patch.object(eplb_algorithms, "rebalance_experts", plan),
         ):
             manager = eplb_manager.EPLBManager(
                 model_config=config,
@@ -245,6 +238,26 @@ class TestAsyncRebalance(CustomTestCase):
                     update_weights_from_disk=None
                 ),
             )
+            try:
+                yield manager, weights, meta
+            finally:
+                manager.reset_generator()
+
+    def test_planning_reset_interval_and_stock_fallback(self):
+        events = []
+        workers = []
+        policy = eplb_algorithms.rebalance_experts
+
+        def plan(**kwargs):
+            workers.append(threading.current_thread())
+            self.assertEqual(kwargs["tokens_per_expert"].device.type, "cpu")
+            return policy(**kwargs)
+
+        with (
+            self._planning_manager(events, 0, 1) as (manager, weights, meta),
+            patch.object(dist, "get_world_size", return_value=1),
+            patch.object(eplb_algorithms, "rebalance_experts", plan),
+        ):
             for steps, planned in ((3, 0), (4, 1)):
                 events.clear()
                 for _ in range(steps):
@@ -263,7 +276,76 @@ class TestAsyncRebalance(CustomTestCase):
             self.assertEqual(events[-1], "done")
             manager.on_forward_pass_end()
             self.assertEqual(events[-1], "side")
-            manager.reset_generator()
+
+    def test_peer_planning_failure(self):
+        """One failed plan must skip transfers on every rank for just that cycle."""
+        with tempfile.TemporaryDirectory() as directory:
+            fork_ranks(
+                self._check_planning_failure,
+                args=(f"file://{directory}/rendezvous",),
+                nprocs=2,
+            )
+
+    def _check_planning_failure(self, rank, init_method):
+        timeout = timedelta(seconds=30)
+        dist.init_process_group(
+            "gloo", rank=rank, world_size=2, init_method=init_method, timeout=timeout
+        )
+        try:
+            cpu_group = dist.new_group(backend="gloo", timeout=timeout)
+            for tp_group, expected in (
+                (SimpleNamespace(cpu_group=cpu_group), cpu_group),
+                (SimpleNamespace(), dist.group.WORLD),
+            ):
+                with (
+                    self._planning_manager([], rank, 2) as (manager, weights, meta),
+                    get_parallel().override(tp_group=tp_group),
+                ):
+                    self._run_failed_cycle(manager, rank, expected)
+                    layout = meta.physical_to_logical_map_cpu[0]
+                    self.assertEqual(layout.tolist(), [0, 1, 2, 3])
+                    self.assertTrue(torch.equal(weights, layout.chunk(2)[rank]))
+                    for _ in range(4):
+                        manager.on_forward_pass_end()
+                    self.assertEqual(layout.tolist(), [2, 0, 1, 3])
+                    self.assertTrue(torch.equal(weights, layout.chunk(2)[rank]))
+        finally:
+            dist.destroy_process_group()
+
+    def _run_failed_cycle(self, manager, rank, expected_group):
+        plan_async = manager._plan_async
+        all_reduce = dist.all_reduce
+        plans, votes = [], []
+
+        def observe_plan(counts):
+            result = yield from plan_async(counts)
+            plans.append(result)
+            return result
+
+        def vote(status, op, group):
+            votes.append((group, status.item()))
+            return all_reduce(status, op=op, group=group)
+
+        failure = (
+            patch.object(eplb_algorithms, "rebalance_experts", side_effect=RuntimeError)
+            if rank == 0
+            else nullcontext()
+        )
+        with (
+            failure,
+            patch.object(manager, "_plan_async", observe_plan),
+            patch.object(dist, "all_reduce", vote),
+            patch.object(eplb_manager, "get_eplb_group", return_value=dist.group.WORLD),
+            patch.object(
+                ExpertLocationUpdater,
+                "update_async",
+                side_effect=AssertionError("unexpected transfer"),
+            ),
+        ):
+            for _ in range(5):
+                manager.on_forward_pass_end()
+        self.assertEqual(plans, [None])
+        self.assertEqual(votes, [(expected_group, rank)])
 
 
 if __name__ == "__main__":
