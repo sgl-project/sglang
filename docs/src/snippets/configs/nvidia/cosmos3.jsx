@@ -57,7 +57,6 @@ export const config = (() => {
       { id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" },
       { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
     ],
-    groupHardware: false,
     matchDims: [],
     overlayDims: [
       {
