@@ -10,7 +10,6 @@ import gc
 import os
 import pickle
 import socket
-from pathlib import Path
 import sys
 import tempfile
 import threading
@@ -19,6 +18,7 @@ import unittest
 import weakref
 from array import array
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
