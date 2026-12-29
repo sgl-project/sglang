@@ -233,7 +233,8 @@ def _apply_weights_xpu(
     layer: torch.nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor]
 ) -> torch.Tensor:
     if (
-        layer.weight_prepacked is not None
+        not isinstance(x, tuple)
+        and layer.weight_prepacked is not None
         and bias is None
         and layer.orig_dtype == torch.bfloat16
         and _num_rows(x) >= XPU_MXFP8_PREPACKED_LINEAR_MIN_M
