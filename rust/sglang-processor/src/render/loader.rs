@@ -14,10 +14,11 @@ use serde_json::{Value, json};
 use super::legacy::{
     LegacyFormatter, builtin_template, infer_legacy_template_from_model_path, parse_legacy_template,
 };
+use super::models::RawJinja;
 use super::thinking::ThinkingTemplates;
 use super::{
     ChatFormatter, GLM53_IMAGE_TOKEN, JinjaTemplate, TemplateError, is_beam, is_glm53,
-    is_minimax_m3, is_qwen38, is_step3p5, preserve_messages, takes_content_parts,
+    is_minimax_m3, is_qwen38, is_step3p5, takes_content_parts,
 };
 use crate::model_files::CheckpointChatTemplates;
 
@@ -473,36 +474,24 @@ impl ChatFormatter {
         let (thinking, template_effort) = ThinkingTemplates::from_config_with_effort(&config);
         let unported_jinja =
             chat_template.is_some_and(super::thinking::needs_unported_jinja_normalizer);
-        let message_context = if !preserve_model_context || force_compat {
-            String::new()
-        } else if glm53 {
-            preserve_messages(&mut config, "__sglang_glm53_messages")
-        } else if minimax_m3 {
-            preserve_messages(&mut config, "__sglang_minimax_m3_messages")
-        } else if !qwen38 && step3p5 {
-            preserve_messages(&mut config, "__sglang_step3p5_messages")
-        } else if !qwen38 && beam {
-            preserve_messages(&mut config, "__sglang_beam_messages")
-        } else if qwen38 || unported_jinja {
-            String::new()
-        } else {
-            super::models::preserve_jinja_context(&mut config)
-        };
         let template = ChatTemplate::deserialize(&config)
             .map_err(|source| TemplateError::Config { source })?;
         if template.chat_template.is_none() {
             return Err(TemplateError::Missing);
         }
-        let PromptFormatter::OAI(formatter) = PromptFormatter::from_parts(
-            template,
-            ContextMixins::new(&[PromptContextMixin::OaiChat]),
-            true,
-        )
-        .map_err(|error| TemplateError::Renderer {
-            message: error.to_string(),
-        })?;
-        let formatter = PromptFormatter::OAI(Arc::new(WholePrompt(formatter)));
-        let make_hf = |mode: super::HuggingFaceMode| {
+        let make_oai_formatter =
+            |template: ChatTemplate| -> Result<PromptFormatter, TemplateError> {
+                let PromptFormatter::OAI(formatter) = PromptFormatter::from_parts(
+                    template,
+                    ContextMixins::new(&[PromptContextMixin::OaiChat]),
+                    true,
+                )
+                .map_err(|error| TemplateError::Renderer {
+                    message: error.to_string(),
+                })?;
+                Ok(PromptFormatter::OAI(Arc::new(WholePrompt(formatter))))
+            };
+        let make_hf = |formatter: PromptFormatter, mode: super::HuggingFaceMode| {
             let developer_errors = DeveloperErrors::probe(&config, &formatter);
             let is_compat = !matches!(mode, super::HuggingFaceMode::Strict(_));
             let mut hooks = super::models::ModelReasoningHooks::from_model_type(model_type);
@@ -510,7 +499,7 @@ impl ChatFormatter {
                 hooks = hooks.with_template_effort(template_effort);
             }
             Self::HuggingFace {
-                formatter: formatter.clone(),
+                formatter,
                 thinking,
                 developer_errors,
                 mode,
@@ -520,14 +509,25 @@ impl ChatFormatter {
                 model_hooks: hooks,
             }
         };
-        Ok(if !preserve_model_context {
-            make_hf(super::HuggingFaceMode::EncodingSpec)
-        } else if force_compat {
-            make_hf(super::HuggingFaceMode::CompatJinja)
-        } else if glm53 {
+        if !preserve_model_context {
+            return Ok(make_hf(
+                make_oai_formatter(template)?,
+                super::HuggingFaceMode::EncodingSpec,
+            ));
+        }
+        if force_compat || (!glm53 && !minimax_m3 && !qwen38 && !step3p5 && !beam && unported_jinja)
+        {
+            return Ok(make_hf(
+                make_oai_formatter(template)?,
+                super::HuggingFaceMode::CompatJinja,
+            ));
+        }
+        let raw_jinja = RawJinja::new(&template, &config)?;
+        let formatter = make_oai_formatter(template)?;
+        Ok(if glm53 {
             Self::Glm53 {
                 formatter,
-                message_context,
+                raw_jinja,
                 has_image_placeholder: config["chat_template"]
                     .as_str()
                     .is_some_and(|template| template.contains(GLM53_IMAGE_TOKEN)),
@@ -537,13 +537,14 @@ impl ChatFormatter {
         } else if minimax_m3 {
             Self::MiniMaxM3 {
                 formatter,
-                message_context,
+                raw_jinja,
                 content_parts,
                 response_template_parser: false,
             }
         } else if qwen38 {
             Self::Qwen38 {
                 formatter,
+                raw_jinja,
                 thinking,
                 content_parts: qwen38_content_parts,
                 response_template_parser: false,
@@ -551,23 +552,26 @@ impl ChatFormatter {
         } else if step3p5 {
             Self::Step3p5 {
                 formatter,
+                raw_jinja,
                 thinking,
-                message_context,
                 content_parts,
                 response_template_parser: false,
             }
         } else if beam {
             Self::Beam {
                 formatter,
-                message_context,
+                raw_jinja,
                 response_template_parser: false,
             }
-        } else if unported_jinja {
-            make_hf(super::HuggingFaceMode::CompatJinja)
         } else {
-            make_hf(super::HuggingFaceMode::Strict(Box::new(
-                JinjaTemplate::new(&config, message_context, content_parts),
-            )))
+            make_hf(
+                formatter,
+                super::HuggingFaceMode::Strict(Box::new(JinjaTemplate::new(
+                    raw_jinja,
+                    &config,
+                    content_parts,
+                ))),
+            )
         })
     }
 }

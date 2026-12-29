@@ -1,17 +1,14 @@
 //! GLM-5.3 prompts as SGLang's `serving_chat.py` renders them with the
-//! checkpoint's Jinja template, on Dynamo's template formatter.
+//! checkpoint's Jinja template, on Dynamo's `HfJinjaRenderer`.
 
 use std::collections::HashMap;
 
-use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
-use super::pydantic_dump::{
-    continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
-};
+use super::pydantic_dump::{continues_final_message, engine_message, parse_tool_arguments};
 use super::template_context::{
-    decline_unrepresentable_numbers, join_text_parts, prepare_model_jinja_args, render_model_jinja,
-    template_tools,
+    ImagePlaceholderCheck, RawJinja, join_text_parts, prepare_model_jinja_args,
+    split_non_empty_continuation, template_tools,
 };
 use crate::render::RenderError;
 use crate::render::media::MediaRef;
@@ -37,15 +34,14 @@ pub(crate) fn is_glm53(template: &str) -> bool {
 /// Render an SGLang chat request body. Returns the prompt and the
 /// `continue_final_message` prefix, which SGLang tokenizes separately.
 pub(crate) fn render(
-    formatter: &PromptFormatter,
-    message_context: &str,
+    raw_jinja: &RawJinja,
     request: &Value,
     defaults: &HashMap<String, Value>,
     mut media: Option<&mut Vec<MediaRef>>,
     input: ChatInput,
 ) -> Result<(String, String), RenderError> {
     let format = input.format();
-    let args = prepare_model_jinja_args(request, defaults, input, Default::default(), false)?;
+    let args = prepare_model_jinja_args(request, defaults, input, Default::default())?;
     let tools = template_tools(request, input)?;
     let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
@@ -56,54 +52,15 @@ pub(crate) fn render(
         .collect::<Result<Vec<_>, _>>()?;
     let rendered_images = media.as_deref().map_or(0, Vec::len);
     let continuing = continues_final_message(request)?;
-    let prefix = split_jinja_continuation(&mut messages, continuing, format);
-    if rendered_images > 0 && !prefix.is_empty() {
-        return Err(RenderError::Declined(
-            "images with continue_final_message".into(),
-        ));
-    }
-    // `apply_chat_template` fails on an empty conversation.
-    if messages.is_empty() {
-        return Err("no messages to render".into());
-    }
+    let prefix = split_non_empty_continuation(&mut messages, continuing, format, rendered_images)?;
     messages.iter_mut().for_each(join_text_parts);
-    decline_unrepresentable_numbers(&messages, tools.as_deref())?;
-    if media.is_some()
-        && (messages.iter().any(spells_image_placeholder)
-            || tools.iter().flatten().any(spells_image_placeholder)
-            || args.iter().any(|(key, value)| {
-                key.contains(IMAGE_PLACEHOLDER) || spells_image_placeholder(value)
-            }))
-    {
-        return Err(RenderError::Declined(
-            "text that spells the image placeholder".into(),
-        ));
-    }
-    let prompt = render_model_jinja(
-        formatter,
-        Some(message_context),
-        messages,
-        tools,
-        args,
-        format,
-    )?;
-    if media.is_some() && prompt.matches(IMAGE_PLACEHOLDER).count() != rendered_images {
-        return Err(RenderError::Declined(
-            "image placeholders that do not match the images".into(),
-        ));
-    }
+    let image_check = media.is_some().then_some(ImagePlaceholderCheck {
+        placeholder: IMAGE_PLACEHOLDER,
+        expected: rendered_images,
+    });
+    let prompt =
+        raw_jinja.render_checked(messages, tools, args, format.unwrap_or(true), image_check)?;
     Ok((prompt, prefix))
-}
-
-fn spells_image_placeholder(value: &Value) -> bool {
-    match value {
-        Value::String(text) => text.contains(IMAGE_PLACEHOLDER),
-        Value::Array(items) => items.iter().any(spells_image_placeholder),
-        Value::Object(fields) => fields
-            .iter()
-            .any(|(key, value)| key.contains(IMAGE_PLACEHOLDER) || spells_image_placeholder(value)),
-        _ => false,
-    }
 }
 
 /// The message SGLang's Jinja path hands the template: the pydantic dump without
@@ -115,7 +72,7 @@ fn template_message(
 ) -> Result<Value, RenderError> {
     let mut message = engine_message(message)?;
     if let Some(fields) = message.as_object_mut() {
-        // Only request tools reach the template; Dynamo rejects message-level ones.
+        // Only request tools reach the template.
         fields.remove("tools");
     }
     parse_tool_arguments(&mut message)?;
@@ -149,7 +106,7 @@ fn template_message(
 }
 
 /// `normalize_tool_content`: a tool result's text parts join with spaces.
-pub(crate) fn normalize_tool_content(message: &mut Value) {
+fn normalize_tool_content(message: &mut Value) {
     if message["role"] == "tool"
         && let Some(parts) = message["content"]
             .as_array()
@@ -200,39 +157,6 @@ mod tests {
             super::normalize_tool_content(&mut normalized);
             assert_eq!(normalized, message);
         }
-    }
-
-    /// The fallback binds the conversation after merging template kwargs.
-    #[test]
-    fn fallback_preserves_glm53_messages() {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../../../tests/fixtures/parity/glm-5.3.json"))
-                .unwrap();
-        let mut config = fixture["config"].clone();
-        config["chat_template"] = fixture["chat_template"].clone();
-        let formatter = ChatFormatter::from_tokenizer_config(&config).unwrap();
-        let case = fixture["cases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|case| case["name"] == "developer")
-            .unwrap();
-        let request =
-            serde_json::from_value::<dynamo_protocols::types::CreateChatCompletionRequest>(
-                case["request"].clone(),
-            )
-            .unwrap();
-        let request = crate::render::TemplateArgsRequest {
-            request: &request,
-            args: std::collections::HashMap::from([("__sglang_glm53_messages".into(), json!([]))]),
-            messages: None,
-            tools: None,
-            add_generation_prompt: None,
-        };
-        assert_eq!(
-            formatter.render_prompt(&request).unwrap().as_str(),
-            case["prompt"].as_str().unwrap()
-        );
     }
 
     /// GLM-5.3 is known by its template and always thinks; GLM-4.5's toggle is not GLM-5.3.

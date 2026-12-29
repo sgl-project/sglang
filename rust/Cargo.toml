@@ -68,3 +68,10 @@ codegen-units = 16
 [profile.dev]
 opt-level = 0
 debug = 1
+
+# Temporary patch until ai-dynamo/frontend-crates#720 and #728 merge and
+# publish to crates.io. Remove this section and bump dynamo-* before merging.
+[patch.crates-io]
+dynamo-protocols = { git = "https://github.com/dengyx21/frontend-crates", rev = "3d6fcff13155c7ec377e3896c58c8b230140bebc" }
+dynamo-renderer = { git = "https://github.com/dengyx21/frontend-crates", rev = "3d6fcff13155c7ec377e3896c58c8b230140bebc" }
+dynamo-tokenizers = { git = "https://github.com/dengyx21/frontend-crates", rev = "3d6fcff13155c7ec377e3896c58c8b230140bebc" }

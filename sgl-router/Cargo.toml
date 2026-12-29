@@ -23,11 +23,11 @@ unused_qualifications = "warn"
 
 [dependencies]
 # Pin Dynamo versions and commit Cargo.lock so builds are reproducible.
-dynamo-tokenizers = "=5.0.0"
+dynamo-tokenizers = "=5.1.0"
 # Renders the model's chat template (HF Jinja, or Dynamo's built-in encoder for
 # template-less models like DeepSeek-V4) so cache-aware routing hashes the same
 # tokens the engine caches.
-dynamo-renderer = "=12.0.2"
+dynamo-renderer = "=12.0.3"
 # `OAIChatLikeRequest` speaks minijinja values.
 minijinja = "2.24"
 # SGLang chat rendering shared with the Rust server; DeepSeek-V4 renders through it.
@@ -162,3 +162,10 @@ path = "benches/tree_lookup.rs"
 name = "policy_select"
 harness = false
 path = "benches/policy_select.rs"
+
+# Temporary patch until ai-dynamo/frontend-crates#720 and #728 merge and
+# publish to crates.io. Remove this section and bump dynamo-* before merging.
+[patch.crates-io]
+dynamo-protocols = { git = "https://github.com/dengyx21/frontend-crates", rev = "3d6fcff13155c7ec377e3896c58c8b230140bebc" }
+dynamo-renderer = { git = "https://github.com/dengyx21/frontend-crates", rev = "3d6fcff13155c7ec377e3896c58c8b230140bebc" }
+dynamo-tokenizers = { git = "https://github.com/dengyx21/frontend-crates", rev = "3d6fcff13155c7ec377e3896c58c8b230140bebc" }

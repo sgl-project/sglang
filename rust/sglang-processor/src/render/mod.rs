@@ -32,9 +32,9 @@ pub(crate) use self::models::kimi_k3_chunks;
 pub use self::models::{DeepSeekTokenizer, continues_final_message};
 use self::models::{
     GLM53_IMAGE_TOKEN, MINIMAX_M3_IMAGE_TOKEN, ModelReasoningHooks, QWEN38_DEVELOPER_ERROR,
-    deep_sort, encode_tools_to_typescript, is_beam, is_glm53, is_minimax_m3, is_qwen38, is_step3p5,
-    preserve_messages, render_beam, render_deepseek_v4, render_glm53, render_kimi_k3,
-    render_minimax_m3, render_qwen38, render_step3p5, takes_content_parts,
+    RawJinja, deep_sort, encode_tools_to_typescript, is_beam, is_glm53, is_minimax_m3, is_qwen38,
+    is_step3p5, render_beam, render_deepseek_v4, render_glm53, render_kimi_k3, render_minimax_m3,
+    render_qwen38, render_step3p5, takes_content_parts,
 };
 #[cfg(feature = "openai")]
 pub(crate) use self::models::{
@@ -125,8 +125,7 @@ pub enum ChatFormatter {
     /// Beam's Jinja template, which `render_request` renders as SGLang does.
     Beam {
         formatter: PromptFormatter,
-        /// Private context key, chosen not to collide with template variables.
-        message_context: String,
+        raw_jinja: RawJinja,
         response_template_parser: bool,
     },
     /// DeepSeek-V4 through deepseek-recipe, with the checkpoint tokenizer when known.
@@ -136,7 +135,7 @@ pub enum ChatFormatter {
     /// GLM-5.3's Jinja template, which `render_request` renders as SGLang does.
     Glm53 {
         formatter: PromptFormatter,
-        message_context: String,
+        raw_jinja: RawJinja,
         /// Whether the checkpoint template emits `<|image|>` placeholders for image parts.
         has_image_placeholder: bool,
         response_template_parser: bool,
@@ -150,15 +149,15 @@ pub enum ChatFormatter {
     /// MiniMax-M3's and M3.1's Jinja template, which `render_request` renders as SGLang does.
     MiniMaxM3 {
         formatter: PromptFormatter,
+        raw_jinja: RawJinja,
         /// Python's content format; unknown formats decline parts-list requests.
         content_parts: Option<bool>,
-        /// Private context key, chosen not to collide with template variables.
-        message_context: String,
         response_template_parser: bool,
     },
     /// Qwen3.8's Jinja template, which `render_request` renders as SGLang does.
     Qwen38 {
         formatter: PromptFormatter,
+        raw_jinja: RawJinja,
         thinking: ThinkingTemplates,
         /// SGLang hands the template content parts lists rather than strings.
         content_parts: bool,
@@ -168,11 +167,10 @@ pub enum ChatFormatter {
     /// which `render_request` renders as SGLang does.
     Step3p5 {
         formatter: PromptFormatter,
+        raw_jinja: RawJinja,
         thinking: ThinkingTemplates,
         /// Python's content format; unknown formats decline parts-list requests.
         content_parts: Option<bool>,
-        /// Private context key, chosen not to collide with template variables.
-        message_context: String,
         response_template_parser: bool,
     },
     Legacy(Box<LegacyFormatter>),
@@ -313,39 +311,8 @@ impl ChatFormatter {
                     message: QWEN38_DEVELOPER_ERROR.to_owned(),
                 })
             }
-            ChatFormatter::Glm53 {
-                formatter,
-                message_context,
-                ..
-            } => {
-                let mut messages = match request.typed_messages() {
-                    Some(messages) => serde_json::to_value(messages),
-                    None => serde_json::to_value(request.messages()),
-                }
-                .map_err(|error| TemplateError::Renderer {
-                    message: error.to_string(),
-                })?;
-                dynamo_renderer::request_rules::normalize_tool_call_arguments(&mut messages)
-                    .map_err(|error| TemplateError::Renderer {
-                        message: error.to_string(),
-                    })?;
-                if let Some(messages) = messages.as_array_mut() {
-                    messages.iter_mut().for_each(models::normalize_tool_content);
-                }
-                let mut args = request.chat_template_args().cloned().unwrap_or_default();
-                args.insert(message_context.clone(), messages);
-                render_oai(
-                    formatter,
-                    &TemplateArgsRequest {
-                        request,
-                        args,
-                        messages: None,
-                        tools: None,
-                        add_generation_prompt: None,
-                    },
-                )
-            }
             ChatFormatter::Beam { formatter, .. }
+            | ChatFormatter::Glm53 { formatter, .. }
             | ChatFormatter::MiniMaxM3 { formatter, .. }
             | ChatFormatter::Qwen38 { formatter, .. }
             | ChatFormatter::Step3p5 { formatter, .. } => render_oai(formatter, request),
@@ -455,11 +422,9 @@ impl ChatFormatter {
         reject_input_ids_for_render(request)?;
         let text = |(prompt, prefix)| (RenderedPrompt::text(prompt), prefix);
         let rendered = match self {
-            ChatFormatter::Beam {
-                formatter,
-                message_context,
-                ..
-            } => render_beam(formatter, message_context, request, default_kwargs, input).map(text),
+            ChatFormatter::Beam { raw_jinja, .. } => {
+                render_beam(raw_jinja, request, default_kwargs, input).map(text)
+            }
             // recipe renders a continued final message itself, so no prefix follows.
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
                 let v41 = matches!(self, ChatFormatter::DeepSeekV41(_));
@@ -483,33 +448,21 @@ impl ChatFormatter {
                     Err(message) => Err(RenderError::Failed(message)),
                 }
             }
-            ChatFormatter::Glm53 {
-                formatter,
-                message_context,
-                ..
-            } => render_glm53(
-                formatter,
-                message_context,
-                request,
-                default_kwargs,
-                None,
-                input,
-            )
-            .map(text),
+            ChatFormatter::Glm53 { raw_jinja, .. } => {
+                render_glm53(raw_jinja, request, default_kwargs, None, input).map(text)
+            }
             ChatFormatter::KimiK3 | ChatFormatter::KimiK31 => {
                 let is_k31 = matches!(self, ChatFormatter::KimiK31);
                 return render_kimi_k3(is_k31, request, default_kwargs, input)
                     .map_err(TemplateError::from);
             }
             ChatFormatter::MiniMaxM3 {
-                formatter,
+                raw_jinja,
                 content_parts,
-                message_context,
                 ..
             } => render_minimax_m3(
-                formatter,
+                raw_jinja,
                 *content_parts,
-                message_context,
                 request,
                 default_kwargs,
                 None,
@@ -517,31 +470,23 @@ impl ChatFormatter {
             )
             .map(text),
             ChatFormatter::Qwen38 {
-                formatter,
+                raw_jinja,
                 content_parts,
                 ..
-            } => render_qwen38(formatter, *content_parts, request, default_kwargs, input).map(text),
+            } => render_qwen38(raw_jinja, *content_parts, request, default_kwargs, input).map(text),
             ChatFormatter::Step3p5 {
-                formatter,
+                raw_jinja,
                 content_parts,
-                message_context,
                 ..
-            } => render_step3p5(
-                formatter,
-                *content_parts,
-                message_context,
-                request,
-                default_kwargs,
-                input,
-            )
-            .map(text),
+            } => {
+                render_step3p5(raw_jinja, *content_parts, request, default_kwargs, input).map(text)
+            }
             ChatFormatter::HuggingFace {
-                formatter,
                 mode: HuggingFaceMode::Strict(jinja),
                 model_hooks,
                 ..
             } => jinja
-                .render(formatter, *model_hooks, request, default_kwargs, input)
+                .render(*model_hooks, request, default_kwargs, input)
                 .map_err(RenderError::from),
             ChatFormatter::Legacy(_) => {
                 return self
@@ -614,27 +559,23 @@ impl ChatFormatter {
         let mut media = Vec::new();
         let (prompt, prefix) = match self {
             ChatFormatter::Glm53 {
-                formatter,
+                raw_jinja,
                 has_image_placeholder: true,
-                message_context,
                 ..
             } => render_glm53(
-                formatter,
-                message_context,
+                raw_jinja,
                 &request,
                 default_kwargs,
                 Some(&mut media),
                 ChatInput::Chat,
             )?,
             ChatFormatter::MiniMaxM3 {
-                formatter,
+                raw_jinja,
                 content_parts,
-                message_context,
                 ..
             } => render_minimax_m3(
-                formatter,
+                raw_jinja,
                 *content_parts,
-                message_context,
                 &request,
                 default_kwargs,
                 Some(&mut media),

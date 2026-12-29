@@ -1,16 +1,13 @@
 //! Qwen3.8 prompts as SGLang's `serving_chat.py` renders them with the
-//! checkpoint's Jinja template, on Dynamo's template formatter.
+//! checkpoint's Jinja template, on Dynamo's `HfJinjaRenderer`.
 
 use std::collections::HashMap;
 
-use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
-use super::pydantic_dump::{
-    continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
-};
+use super::pydantic_dump::{continues_final_message, engine_message, parse_tool_arguments};
 use super::template_context::{
-    decline_unrepresentable_numbers, join_text_parts, prepare_model_jinja_args, render_model_jinja,
+    RawJinja, join_text_parts, prepare_model_jinja_args, split_non_empty_continuation,
     template_tools,
 };
 use crate::chat_protocol::is_media_part_type;
@@ -45,14 +42,14 @@ pub(crate) fn takes_content_parts(template: &str) -> bool {
 /// Render an SGLang chat request body. Returns the prompt and the
 /// `continue_final_message` prefix, which SGLang tokenizes separately.
 pub(crate) fn render(
-    formatter: &PromptFormatter,
+    raw_jinja: &RawJinja,
     content_parts: bool,
     request: &Value,
     defaults: &HashMap<String, Value>,
     input: ChatInput,
 ) -> Result<(String, String), RenderError> {
     let format = input.format();
-    let args = prepare_model_jinja_args(request, defaults, input, Default::default(), false)?;
+    let args = prepare_model_jinja_args(request, defaults, input, Default::default())?;
     let tools = template_tools(request, input)?;
     let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
@@ -62,8 +59,8 @@ pub(crate) fn render(
         .map(|message| template_message(message, content_parts))
         .collect::<Result<Vec<_>, _>>()?;
     let continuing = continues_final_message(request)?;
-    let prefix = split_jinja_continuation(&mut messages, continuing, format);
-    // The template raises on a later system turn, which Dynamo would demote to a user turn.
+    let prefix = split_non_empty_continuation(&mut messages, continuing, format, 0)?;
+    // Reject a later system turn before rendering, matching the template.
     if messages.iter().skip(1).any(|m| m["role"] == "system") {
         return Err("System message must be at the beginning.".into());
     }
@@ -71,8 +68,7 @@ pub(crate) fn render(
         return Err(DEVELOPER_ERROR.into());
     }
     messages.iter_mut().for_each(join_text_parts);
-    decline_unrepresentable_numbers(&messages, tools.as_deref())?;
-    let prompt = render_model_jinja(formatter, None, messages, tools, args, format)?;
+    let prompt = raw_jinja.render_checked(messages, tools, args, format.unwrap_or(true), None)?;
     Ok((prompt, prefix))
 }
 
@@ -82,7 +78,7 @@ pub(crate) fn render(
 fn template_message(message: &Value, content_parts: bool) -> Result<Value, RenderError> {
     let mut message = engine_message(message)?;
     if let Some(fields) = message.as_object_mut() {
-        // Only request tools reach the template; Dynamo rejects message-level ones.
+        // Only request tools reach the template.
         fields.remove("tools");
     }
     parse_tool_arguments(&mut message)?;

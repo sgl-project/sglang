@@ -59,21 +59,18 @@ renders the model:
   `PromptFormatter`, replace that branch.
 - **Python calls `apply_chat_template` with standard SGLang Jinja rules** (Jinja, spec `None`, no model-specific context overrides): `ChatFormatter::HuggingFace` with its generic strict `JinjaTemplate` (`src/render/template.rs`, exposed via `prepare_chat` / `PreparedChat::encode`) already handles Draft 2020-12 tool schema validation, `apply_chat_template` kwargs checks (`TokenizationKwargMode::Decline`), folded assistant `thinking`/`reasoning` content parts (via `Option<String>` so empty thinking emits `reasoning_content: ""`), content-format detection, and `continue_final_message` parity (see `tests/fixtures/parity/shared-jinja.json` and `qwen3.5-9b.json`). Plug narrow model-specific effort/tool-order rules into `ModelReasoningHooks` (`src/render/models/mod.rs`) rather than branching on model names in generic code. Add parity cases without creating a new `ChatFormatter` variant.
 - **Python calls `apply_chat_template` with model-specific context/validation** (Jinja, spec `None`): give the model a
-  variant holding Dynamo's Jinja `PromptFormatter`, picked in
+  variant holding `formatter: PromptFormatter` (for `render_prompt` compat
+  fallback) and `RawJinja` (over Dynamo's `HfJinjaRenderer`), picked in
   `ChatFormatter::from_tokenizer_config` from the template text (as
   `parser/template_detection.py` picks it, where it has a detector), and build the
   template context that `_process_messages` and `_apply_jinja_template` build, like
   GLM-5.3 (`models/glm53.rs`) and Qwen3.8 (`models/qwen38.rs`). Reuse the shared
   Jinja helpers in `src/render/models/template_context.rs` (`validate_jinja_kwargs`,
   `TokenizationKwargMode`, `prepare_model_jinja_args`, `template_tools`,
-  `render_model_jinja`, `join_text_parts`, `decline_unrepresentable_numbers`,
-  `has_negative_zero_or_huge_int_float`, `prints_unlike_python`, `preserve_messages`,
-  `preserve_jinja_context`) and
+  `split_non_empty_continuation`, `ImagePlaceholderCheck`, `RawJinja` /
+  `render_checked`, `join_text_parts`, `prints_unlike_python`) and
   `src/chat_protocol.rs` (`is_media_part_type`, `pydantic_bool`) instead of
   duplicating kwargs validation or formatter tail code.
-  Dynamo's formatter rewrites shapes its load-time probes find the template rejects
-  (a later system turn, for one); SGLang raises on them, so check those before
-  rendering.
 
 ## Method
 
