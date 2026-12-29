@@ -14,6 +14,10 @@ from huggingface_hub.errors import EntryNotFoundError
 from sglang.multimodal_gen.configs.minimax_h3_metadata import (
     validate_minimax_h3_sigma_shift_scales,
 )
+from sglang.multimodal_gen.runtime.loader.weights.overlay import (
+    BUILTIN_MODEL_OVERLAY_REGISTRY,
+    MODEL_OVERLAY_METADATA_PATTERNS,
+)
 from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import (
     FastH3Pipeline,
     MiniMaxH3ImagePipeline,
@@ -28,10 +32,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import 
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.release_metadata import (
     MiniMaxH3ReleaseMetadata,
-)
-from sglang.multimodal_gen.runtime.loader.weights.overlay import (
-    BUILTIN_MODEL_OVERLAY_REGISTRY,
-    MODEL_OVERLAY_METADATA_PATTERNS,
 )
 from sglang.test.test_utils import CustomTestCase
 
