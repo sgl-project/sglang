@@ -5718,6 +5718,13 @@ class UnifiedRadixCache(BasePrefixCache):
             or (self.buffer_pipeline is not None and not self.buffer_pipeline.is_idle())
         )
 
+    def drain_host_transfers(self) -> None:
+        cc = self.cache_controller
+        if cc is None:
+            return
+        self.writing_check(write_back=True)
+        self.loading_check(finish_count=len(cc.ack_load_queue))
+
     def flush_pending_backups(self) -> None:
         """Back queued write-through nodes up and submit every pending D2H backup."""
         if self.linker is not None or self.cache_controller is None:

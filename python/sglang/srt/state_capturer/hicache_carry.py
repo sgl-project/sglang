@@ -16,6 +16,11 @@ old data. Inside ``deferring_inflight`` such backups are deferred: the host rows
 stay invalid until every capture output still in flight has been finalized, then
 copy from the finalized buffer. The stashed node stays on the device meanwhile.
 
+The same schedules free a slot (a finished request's stop-token slot, an aborted
+chunk) while the forward that writes it is still in flight. A ``load`` into such a
+slot would be overwritten when that forward's capture is finalized, so rows loaded
+while captures are in flight are written again once those captures have landed.
+
 All calls run on the scheduler thread, which also finalizes capture outputs.
 """
 
@@ -46,6 +51,8 @@ _waiters: dict[int, set[int]] = {}
 _tracked: dict[int, weakref.finalize] = {}
 # deferral id -> [(capturer, device slots, host slots)] to copy once it resolves.
 _deferred: dict[int, list] = {}
+# deferral id -> [(capturer, device slots, rows)] to write again once it resolves.
+_reloads: dict[int, list] = {}
 # The deferral that backups inside ``deferring_inflight`` join: (id, device slots).
 _active: Optional[tuple[int, torch.Tensor]] = None
 
@@ -250,6 +257,14 @@ def load(host_indices: torch.Tensor, device_indices: torch.Tensor) -> None:
         plans.append((capturer, carry, device, host))
     for capturer, carry, device, host in plans:
         _copy_rows(carry.store, host, capturer.host_cache.buffer, device)
+    if plans and _outstanding:
+        # The host rows can be reused before the captures land, so keep a copy.
+        deferral_id = next(_deferral_ids)
+        _reloads[deferral_id] = [
+            (capturer, device, carry.store[host])
+            for capturer, carry, device, host in plans
+        ]
+        _wait_for_outstanding(deferral_id)
 
 
 def _never_backed_up(capturer) -> RuntimeError:
@@ -331,7 +346,8 @@ def release_output(output_id: int) -> None:
     if not output_id:
         return
     _outstanding.discard(output_id)
-    for deferral_id in _waiters.pop(output_id, ()):
+    # In order, so the latest load into a slot is the last one written again.
+    for deferral_id in sorted(_waiters.pop(output_id, ())):
         waiting = _waiting.get(deferral_id)
         if waiting is None:
             continue
@@ -351,6 +367,14 @@ def _resolve(deferral_id: int) -> None:
         _copy_rows(capturer.host_cache.buffer, device, carry.store, host)
         carry.owner[host] = 0
         carry.valid[host] = True
+    for capturer, device, rows in _reloads.pop(deferral_id, ()):
+        capturer.host_cache.buffer[device] = rows
+
+
+def _wait_for_outstanding(deferral_id: int) -> None:
+    _waiting[deferral_id] = set(_outstanding)
+    for output_id in _outstanding:
+        _waiters.setdefault(output_id, set()).add(deferral_id)
 
 
 @contextlib.contextmanager
@@ -375,9 +399,7 @@ def deferring_inflight(req, tree_cache, get_req_to_token_pool) -> Iterator[None]
     finally:
         _active = previous
         if deferral_id in _deferred:
-            _waiting[deferral_id] = set(_outstanding)
-            for output_id in _outstanding:
-                _waiters.setdefault(output_id, set()).add(deferral_id)
+            _wait_for_outstanding(deferral_id)
 
 
 def reset() -> None:
@@ -390,4 +412,5 @@ def reset() -> None:
     _waiting.clear()
     _waiters.clear()
     _deferred.clear()
+    _reloads.clear()
     _active = None
