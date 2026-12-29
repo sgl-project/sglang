@@ -50,26 +50,35 @@ class TestFusedMoeNative(CustomTestCase):
 
         torch.testing.assert_close(output, reference)
 
-    def test_swiglu_limit(self):
-        """Cap the gate only from above before SiLU and bound both signs of up."""
-        config = MoeRunnerConfig(swiglu_limit=10.0)
+    def test_native_activation_limits(self):
+        x = torch.tensor([[20.0, -12.0]])
         layer = SimpleNamespace(
             num_experts=1,
             w13_weight=torch.cat([torch.eye(2), -torch.eye(2)]).unsqueeze(0),
             w2_weight=torch.eye(2).unsqueeze(0),
-            moe_runner_config=config,
         )
-        x = torch.tensor([[20.0, -12.0]])
         topk = (torch.ones(1, 1), torch.zeros(1, 1, dtype=torch.long), None)
         dispatch = StandardDispatchOutput(
             hidden_states=x, hidden_states_scale=None, topk_output=topk
         )
-        gate = torch.tensor([[10.0, -12.0]])
-        expected = torch.nn.functional.silu(gate) * torch.tensor([[-10.0, 10.0]])
-        torch.testing.assert_close(moe_forward_native(layer, x, topk, config), expected)
-        torch.testing.assert_close(
-            fused_moe_forward_native(layer, dispatch).hidden_states, expected
+        silu = torch.nn.functional.silu(torch.tensor([[10.0, -12.0]]))
+        situ = 4.0 * torch.tanh(x / 4.0) * torch.sigmoid(x)
+        cases = (
+            (MoeRunnerConfig(swiglu_limit=10.0), silu * torch.tensor([[-10.0, 10.0]])),
+            (
+                MoeRunnerConfig(
+                    activation="situ", gemm1_alpha=4.0, gemm1_clamp_limit=25.0
+                ),
+                situ * (25.0 * torch.tanh(-x / 25.0)),
+            ),
         )
+        for config, expected in cases:
+            with self.subTest(activation=config.activation):
+                layer.moe_runner_config = config
+                loop = moe_forward_native(layer, x, topk, config)
+                fused = fused_moe_forward_native(layer, dispatch).hidden_states
+                torch.testing.assert_close(loop, expected)
+                torch.testing.assert_close(fused, expected)
 
     def test_relu2_non_gated_matches_between_native_paths(self):
         torch.manual_seed(0)

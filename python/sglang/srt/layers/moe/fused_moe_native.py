@@ -6,7 +6,13 @@ It is based on https://github.com/pytorch-labs/gpt-fast/blob/32971d3129541c5bfb4
 import torch
 from torch.nn import functional as F
 
-from sglang.srt.layers.activation import GeluAndMul, ReLU2, SiluAndMul, SituAndMul
+from sglang.srt.layers.activation import (
+    GeluAndMul,
+    ReLU2,
+    SiluAndMul,
+    SituAndMul,
+    situ_and_mul_native,
+)
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
     swiglu_gpt_oss_sigmoid_alpha,
@@ -50,22 +56,22 @@ def fused_moe_forward_native(
         if moe_runner_config.activation == "silu":
             if moe_runner_config.swiglu_limit is not None:
                 x1, x3 = _clamp_swiglu_inputs(x1, x3, moe_runner_config.swiglu_limit)
-            x1 = F.silu(x1)
+            expert_acts = F.silu(x1) * x3
         elif moe_runner_config.activation == "gelu":
-            x1 = F.gelu(x1)
+            expert_acts = F.gelu(x1) * x3
         elif moe_runner_config.activation == "gelu_tanh":
-            x1 = F.gelu(x1, approximate="tanh")
+            expert_acts = F.gelu(x1, approximate="tanh") * x3
         elif moe_runner_config.activation == "situ":
             beta = (
                 moe_runner_config.gemm1_alpha
                 if moe_runner_config.gemm1_alpha is not None
                 else 4.0
             )
-            x1 = beta * torch.tanh(x1.float() / beta) * torch.sigmoid(x1.float())
-            x1 = x1.to(x.dtype)
+            expert_acts = situ_and_mul_native(
+                x1, x3, beta, moe_runner_config.gemm1_clamp_limit
+            )
         else:
             raise ValueError(f"Unsupported activation: {moe_runner_config.activation=}")
-        expert_acts = x1 * x3
     expert_outs = torch.einsum("tao, taio -> tai", expert_acts, w2_weights)
     expert_outs = torch.einsum(
         "tai,ta -> ti", expert_outs, topk_weights.to(expert_outs.dtype)
