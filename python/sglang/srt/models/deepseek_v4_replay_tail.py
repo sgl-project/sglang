@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import weakref
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
@@ -199,6 +200,7 @@ class DecoderReplayTail:
         self.runner = RowBucketGraphRunner(
             row_step=row_step, max_rows=max_rows, label="Decoder tail graph"
         )
+        self._counts_owner: Optional[Tuple[weakref.ReferenceType, int]] = None
         self._static_ids_global: dict[torch.dtype, torch.Tensor] = {}
         # Older, smaller sets stay alive for the graphs that write and read them.
         self._bridge_buffers: dict[tuple, List[List[Optional[torch.Tensor]]]] = {}
@@ -351,6 +353,22 @@ class DecoderReplayTail:
             and get_attn_backend().token_to_kv_pool.request_window is None
         )
 
+    def _refresh_replay_counts(self) -> Optional[torch.Tensor]:
+        recorder = get_global_expert_distribution_recorder()
+        counts = recorder.decoder_tail_counts()
+        if self._counts_owner is not None:
+            owner, counts_id = self._counts_owner
+            # An excluded pass can temporarily hide the same recorder's buffer.
+            if owner() is recorder and (counts is None or id(counts) == counts_id):
+                return counts
+            self.runner.evict(
+                lambda key: any(isinstance(part, _CountsKey) for part in key)
+            )
+            self._counts_owner = None
+        if counts is not None:
+            self._counts_owner = (weakref.ref(recorder), id(counts))
+        return counts
+
     def run(
         self,
         *,
@@ -430,7 +448,7 @@ class DecoderReplayTail:
 
         key: tuple = (capture_dspark, has_pre, layout, gather_ids)
         capture_scope = _preserve_counts
-        counts = get_global_expert_distribution_recorder().decoder_tail_counts()
+        counts = self._refresh_replay_counts()
         if counts is not None:
             key += (_CountsKey(identity=id(counts), owner=counts),)
             capture_scope = partial(_preserve_counts, counts)

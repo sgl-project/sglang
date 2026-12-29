@@ -17,9 +17,11 @@ peer rank's rows, which collapsed gsm8k accuracy under DP attention with
 second table locks that MoE input x layout x CP decision.
 """
 
+import gc
 import unittest
 import weakref
 from contextlib import contextmanager, nullcontext
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -609,6 +611,7 @@ class TestTailExpertCounts(CustomTestCase):
         self.enterContext(
             patch.object(expert_distribution, "get_device", return_value="cpu")
         )
+        self.enterContext(get_resources().override(expert_distribution_recorder=None))
 
     def _recorder(self):
         metadata = SimpleNamespace(
@@ -617,9 +620,7 @@ class TestTailExpertCounts(CustomTestCase):
             physical_to_logical_map=torch.tensor([[0, 1], [0, 1]]),
         )
         recorder = expert_distribution.ExpertDistributionRecorder.init_new(metadata, 0)
-        self.enterContext(
-            get_resources().override(expert_distribution_recorder=recorder)
-        )
+        expert_distribution.set_global_expert_distribution_recorder(recorder)
         return recorder
 
     def test_recorded_tail_counts_only_live_replays(self):
@@ -669,6 +670,73 @@ class TestTailExpertCounts(CustomTestCase):
                         self.assertEqual(
                             recorder.decoder_tail_counts().tolist(), [[7, 0], [0, step]]
                         )
+
+    def _cached_tail(self):
+        batch, tail = TestDecoderReplayTailMoeBound._batch_and_tail(False, 3, 3, False)
+        decoder = replay_tail.DecoderReplayTail(
+            model=torch.nn.Module(), layer_ids=range(1, 2), row_step=4, max_rows=8
+        )
+        runner = decoder.runner
+
+        def capture(*args, output_key, **kwargs):
+            return SimpleNamespace(
+                graph=SimpleNamespace(replay=lambda: None),
+                packed_token_counts=None,
+                num_token_non_padded=None,
+                outputs=runner._outputs.setdefault(output_key, [tail.positions, None]),
+            )
+
+        self.enterContext(patch.object(torch.Tensor, "is_cuda", True))
+        self.enterContext(patch.object(decoder, "_break_context", nullcontext))
+        self.enterContext(patch.object(runner, "_capture", capture))
+        run = partial(
+            decoder.run,
+            state=replay_tail.HcState(tail.positions),
+            positions=tail.positions,
+            input_ids=tail.positions,
+            input_ids_global=None,
+            forward_batch=batch,
+            capture_dspark=False,
+        )
+        return batch, runner, run
+
+    def test_recorder_replacement_releases_recorded_buckets(self):
+        """A new recorder without counts must release only the recorded buckets."""
+        batch, runner, run = self._cached_tail()
+        recorder = self._recorder()
+        run()
+        startup_graphs = runner._graphs.copy()
+        startup_outputs = runner._outputs.copy()
+        recorder.start_record()
+        with recorder.with_forward_pass(0, batch):
+            run()
+            old_counts = weakref.ref(recorder.decoder_tail_counts())
+        old_recorder = weakref.ref(recorder)
+        self._recorder()
+        del recorder
+        self.assertIsNone(old_recorder())
+        self.assertIsNotNone(old_counts())
+        self.assertIsNotNone(run(may_capture=False))
+        gc.collect()
+        self.assertIsNone(old_counts())
+        self.assertEqual(runner._graphs, startup_graphs)
+        self.assertEqual(runner._outputs, startup_outputs)
+
+    def test_recorded_buckets_survive_exclusion_until_buffer_changes(self):
+        """An excluded pass keeps the cache reusable until the count buffer changes."""
+        batch, _, run = self._cached_tail()
+        previous = self._recorder()
+        recorder = self._recorder()
+        recorder.start_record()
+        with recorder.with_forward_pass(0, batch):
+            run()
+            with recorder.disable_this_region():
+                run()
+            self.assertIsNotNone(run(may_capture=False))
+            old_counts = weakref.ref(recorder.decoder_tail_counts())
+            recorder.adopt_single_pass_gatherers(previous)
+            run()
+            self.assertIsNone(old_counts())
 
     def test_startup_and_excluded_pass_do_not_record_tail(self):
         """Unkeyed tails must omit hooks even while the stream is capturing."""

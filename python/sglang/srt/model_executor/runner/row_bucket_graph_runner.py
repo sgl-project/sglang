@@ -144,6 +144,15 @@ class RowBucketGraphRunner:
             return None
         return -(-num_rows // self.row_step) * self.row_step
 
+    def evict(self, predicate: Callable[[tuple], bool]) -> None:
+        """Drop all row buckets and shared outputs matching the caller's ``key``."""
+        for rows, graph_key in list(self._graphs):
+            if predicate(graph_key[0]):
+                del self._graphs[rows, graph_key]
+        for graph_key in list(self._outputs):
+            if predicate(graph_key[0]):
+                del self._outputs[graph_key]
+
     def run(
         self,
         *,
