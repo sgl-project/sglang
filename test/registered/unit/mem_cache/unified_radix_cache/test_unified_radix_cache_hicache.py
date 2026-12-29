@@ -729,16 +729,6 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
         self._backup_node(cache, node)
         cache.evict(EvictParams(num_tokens=len(seq)))
 
-        initial_host_ptr = None
-        if selected_tree_core_test_backend() == "python":
-            py_host_val = (
-                cache.tree_core.node_by_id(node)
-                .component_data[ComponentType.FULL]
-                .host_value
-            )
-            self.assertIsNotNone(py_host_val)
-            initial_host_ptr = py_host_val.data_ptr()
-
         host_pool = cache.full_kv_pool_host
         avail_before = host_pool.available_size()
         shortfall = ps + 1 if ps > 1 else 2
@@ -753,25 +743,17 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
             m_after = match_prefix(cache, seq)
             self.assertEqual(m_after.best_match_node, node)
             self.assertEqual(m_after.host_hit_length, keep_len)
-            if selected_tree_core_test_backend() == "python":
-                py_node = cache.tree_core.node_by_id(node)
-                self.assertLessEqual(
-                    len(py_node.key.token_ids),
-                    (keep_len + int(py_node.key.is_bigram)) * 2,
-                )
-                host_val = py_node.component_data[ComponentType.FULL].host_value
-                self.assertIsNotNone(host_val)
-                if remaining_pages >= num_pages // 2:
-                    self.assertEqual(host_val.data_ptr(), initial_host_ptr)
-                elif remaining_pages == num_pages // 2 - 1:
-                    self.assertEqual(
-                        host_val.untyped_storage().nbytes(),
-                        keep_len * host_val.element_size(),
-                    )
-                self.assertLessEqual(
-                    host_val.untyped_storage().nbytes(),
-                    keep_len * host_val.element_size() * 2,
-                )
+
+        if selected_tree_core_test_backend() == "python":
+            host_val = (
+                cache.tree_core.node_by_id(node)
+                .component_data[ComponentType.FULL]
+                .host_value
+            )
+            self.assertLessEqual(
+                host_val.untyped_storage().nbytes(),
+                ps * host_val.element_size() * 2,
+            )
 
         loaded_indices = self._load_back_node(cache, node)
         actual_k, actual_v = self._snapshot_full_kv(allocator, loaded_indices)

@@ -3548,32 +3548,15 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     fn can_trim_host_leaf_tail_(&self, node_id: NodeIdx_) -> bool {
-        if !self.enable_hicache
-            || self.is_host_memory_buffer_only
-            || self.enable_storage
-            || self.enable_external_cache_linker
-            || self.ongoing_backup_leaf == Some(node_id)
-            || self.components.len() != 1
-            || !self.components[0].supports_host_tail_trim()
-        {
-            return false;
-        }
-        let node = self.arena.node(node_id);
-        if !self.is_evictable_host_leaf_(node)
-            || node.rotation_base.is_some()
-            || node.write_through_pending_id.is_some()
-            || node.write_back_queued
-            || node.external_cache_stored
-        {
-            return false;
-        }
-        let node_len = node.key.atom_len();
-        node_len > self.page_size
-            && node_len.is_multiple_of(self.page_size)
-            && node.host_value_len(FULL) == node_len
+        self.enable_hicache
+            && !self.is_host_memory_buffer_only
+            && !self.enable_storage
+            && !self.enable_external_cache_linker
+            && self.components.len() == 1
+            && self.components[0].supports_host_tail_trim()
+            && self.arena.node(node_id).rotation_base.is_none()
     }
 
-    /// Trim a page-aligned host tail covering `remaining_tokens` in place; return `false` if ineligible.
     fn try_trim_host_leaf_tail_(
         &mut self,
         node_id: NodeIdx_,
@@ -3581,7 +3564,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         tracker: &mut HashMap<ComponentType, usize>,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
     ) -> bool {
-        if remaining_tokens == 0 || !self.can_trim_host_leaf_tail_(node_id) {
+        if !self.can_trim_host_leaf_tail_(node_id) {
             return false;
         }
         let node_len = self.arena.node(node_id).key.atom_len();
@@ -4417,14 +4400,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             .into_iter()
             .map(|hash| namespaced_block_hash(namespace_seed.as_ref(), hash))
             .collect();
-        if !block_hashes.is_empty() {
-            let extra_key = node.namespace.extra_key_arc();
-            self.enqueue_kv_event_(KvCacheEvent::BlockRemoved {
-                block_hashes,
-                medium,
-                extra_key,
-            });
-        }
+        let extra_key = node.namespace.extra_key_arc();
+        self.enqueue_kv_event_(KvCacheEvent::BlockRemoved {
+            block_hashes,
+            medium,
+            extra_key,
+        });
     }
 
     /// The namespaced-hash seed of `node_id`; None in the default format.

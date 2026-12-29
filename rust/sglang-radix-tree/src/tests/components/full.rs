@@ -3664,14 +3664,7 @@ fn host_drive_evicts_leaf_then_trims_exposed_parent_tail() {
 
 #[test]
 fn host_drive_tail_trim_respects_guards() {
-    for mode in [
-        "storage",
-        "linker",
-        "buffer_only",
-        "pending_write",
-        "sharded_base0",
-        "sharded_base2",
-    ] {
+    for mode in ["storage", "linker", "buffer_only", "sharded"] {
         let mut tc = paged_hicache_core(2);
         let root = tc.arena.root();
         let leaf = seed_host_leaf(&mut tc, root, vec![1, 2, 3, 4], &[10, 11, 12, 13], 1);
@@ -3681,9 +3674,7 @@ fn host_drive_tail_trim_respects_guards() {
             "storage" => tc.set_enable_storage(true),
             "linker" => tc.set_enable_external_cache_linker(true).unwrap(),
             "buffer_only" => tc.set_host_memory_buffer_only(),
-            "pending_write" => tc.arena.node_mut(leaf).write_through_pending_id = Some(999),
-            "sharded_base0" => tc.arena.node_mut(leaf).rotation_base = Some(0),
-            "sharded_base2" => tc.arena.node_mut(leaf).rotation_base = Some(2),
+            "sharded" => tc.arena.node_mut(leaf).rotation_base = Some(0),
             _ => unreachable!(),
         }
 

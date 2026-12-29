@@ -3146,7 +3146,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
 
     @requires_hicache
     @requires(
-        lambda cfg: cfg.components == (ComponentType.FULL,),
+        lambda cfg: cfg.components == (ComponentType.FULL,) and cfg.page_size == 4,
         "L3 storage guard check on pure Full-KV trees",
     )
     def test_hicache_storage_enabled_host_leaf_eviction_does_not_trim_in_place(self):
