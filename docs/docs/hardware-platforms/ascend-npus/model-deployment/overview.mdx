@@ -1,0 +1,89 @@
+---
+title: "Model Deployment Overview"
+metatags:
+  description: "Overview of deploying a model on Ascend NPU in SGLang: where to start, featured models, and the full model catalog."
+---
+
+This page is the overview of model deployment on Ascend NPU. It states the deployment path and points at the page that owns each detail. Tutorials own setup and launch commands. Best Practices pages own validated card counts, quantization, and benchmark tables. Do not copy those numbers onto this page.
+
+## Deployment path
+
+1. **Install** the host, driver, container, and SGLang. See [Installation](/docs/hardware-platforms/ascend-npus/getting-started/installation).
+2. **Pick a model** from [Featured Models](#featured-models) or the [Model Catalog](#model-catalog).
+3. **Launch from that model's Tutorial.** Card count, `--tp-size`, quantization, and graph capture lists live on the Tutorial or Best Practices page, not here. On A3 Series each card has 2 dies, so `--tp-size` is often 2× the card count — confirm on the model page and in [Glossary — Hardware](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware).
+4. **Choose PD Mixed or PD Disaggregation** only as the model page describes it.
+5. **Quantization, NPU Graph, measurement, and errors** each have their own page: [Quantization](/docs/hardware-platforms/ascend-npus/optimization/quantization), [NPU Graph Mode](/docs/hardware-platforms/ascend-npus/optimization/npu_graph_mode), [Performance Testing](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing), [Accuracy Evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation), [Performance Profiling](/docs/hardware-platforms/ascend-npus/optimization/profiling), [Troubleshooting and FAQ](/docs/hardware-platforms/ascend-npus/faq).
+
+The command shape is:
+
+```bash Command
+sglang serve \
+  --model-path /path/to/weights
+```
+
+This is a syntax example, not a deployable command. Required NPU flags are on the model page.
+
+## Featured Models
+
+**Rule:** the newest published line in each family (DeepSeek V4, GLM-5, Qwen3.6, Kimi K) that already has a Tutorial or Best Practices page in this tree. Older lines stay in the catalog below.
+
+| Model | Tutorial | Best Practices |
+| --- | --- | --- |
+| DeepSeek-V4.1-Flash | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash) | — |
+| DeepSeek-V4-Flash | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4_flash) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_flash) |
+| DeepSeek-V4-Pro | — | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_pro) |
+| GLM-5.3 | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_3) |
+| Qwen3.6-27B | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_6_27b) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_27b) |
+| Qwen3.6-35B-A3B | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_6_35b_a3b) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_35b_a3b) |
+| Kimi-K3 | — | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/kimi_k3) |
+
+## Model Catalog
+
+Every model with a published Ascend NPU page. **Tutorial** is the deployment walkthrough. **Best Practices** is the validated configuration. A dash means that page is not published yet.
+
+| Model | Tutorial | Best Practices |
+| --- | --- | --- |
+| DeepSeek-R1 | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_r1) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_r1) |
+| DeepSeek-V3.2 | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v3_2) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v3_2) |
+| DeepSeek-V4-Flash | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4_flash) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_flash) |
+| DeepSeek-V4.1-Flash | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash) | — |
+| DeepSeek-V4-Pro | — | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v4_pro) |
+| GLM-5.1 | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_1) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1) |
+| GLM-5.2 | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_2) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_2) |
+| GLM-5.3 | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_3) |
+| GLM-5.3-Flash | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3_flash) | — |
+| Kimi-K2.6 | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/kimi_k2_6) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/kimi_k2_6) |
+| Kimi-K3 | — | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/kimi_k3) |
+| MiniMax-M2.5 | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/minimax_m2_5) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/minimax_m2_5) |
+| MiMo-V2-Flash | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/mimo_v2_flash) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/mimo_v2_flash) |
+| MiMo-V2.5-Pro | — | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/mimo_v2_5_pro) |
+| Qwen3-8B | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_8b) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_8b) |
+| Qwen3.8-Max | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_8_max) | — |
+| Qwen3-32B | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_32b) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_32b) |
+| Qwen3-30B-A3B | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_30b_a3b) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_30b_a3b) |
+| Qwen3-235B-A22B | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_235b_a22b) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_235b_a22b) |
+| Qwen3.5-35B-A3B | — | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_35b_a3b) |
+| Qwen3.5-122B | — | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_122b) |
+| Qwen3.5-397B-A17B | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_397b) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_397b) |
+| Qwen3.6-27B | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_6_27b) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_27b) |
+| Qwen3.6-35B-A3B | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_6_35b_a3b) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_35b_a3b) |
+| Qwen3-Next-80B-A3B-Instruct | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_next_80b_a3b_instruct) | [Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_next_80b_a3b_instruct) |
+| Hy3 | [Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/hy3) | — |
+
+## Maintenance
+
+When a new model page lands:
+
+1. Register the tutorial and/or Best Practices page in `docs.json`.
+2. Add a catalog row. Use `—` when a page does not exist. Do not invent a link.
+3. If it is the newest line in DeepSeek V4, GLM-5, Qwen3.6, or Kimi K, add it under Featured Models and drop the previous line of that family from Featured only.
+
+## See Also
+
+- [Supported Models](/docs/hardware-platforms/ascend-npus/reference/support_models)
+- [Supported Features](/docs/hardware-platforms/ascend-npus/reference/support_features)
+- [Glossary](/docs/hardware-platforms/ascend-npus/reference/glossary)
+- [Quantization](/docs/hardware-platforms/ascend-npus/optimization/quantization)
+- [NPU Graph Mode](/docs/hardware-platforms/ascend-npus/optimization/npu_graph_mode)
+- [Parameter Tuning](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning)
+- [Troubleshooting and FAQ](/docs/hardware-platforms/ascend-npus/faq)
