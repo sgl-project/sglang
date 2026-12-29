@@ -1,12 +1,26 @@
 # Measurement scripts
 
-Prepare scripts under `$LOCAL_TRIAL/scripts/<full-model-name>/` on the coordinator. Run only with compute authorization, after the [service checks](adaptation.md#s3-acceptance-and-baseline). Verify syntax with `bash -n`, [stage only execution inputs](state-templates.md#artifact-transfer) and save the actual command, log and producer exit locally. Return native reports, timing data and gate evidence to `$LOCAL_TRIAL/results/` after the measurement. The examples take no arguments. Use separate directories for each variant.
+Prepare local copies under `$LOCAL_TRIAL/scripts/<full-model-name>/` while the service loads. Verify with `bash -n`. Confirm settings against the live server before use. Run only with compute authorization and the [service checks](adaptation.md#s3-acceptance-and-baseline). [Stage only execution inputs](state-templates.md#artifact-transfer). Keep each variant separate and save the actual command, logs, producer exit, native reports and gate evidence locally.
 
 ## AISBench
 
 Copy [pure P](../assets/bench/bench_16k_0k_r0_p0_cc32_rr0_n64.sh) and [pure D](../assets/bench/bench_16k_1k_r100_p1_cc32_rr0_n64.sh) to `bench/`. Match `AISBENCH` and `tools/config.py` to the actual `/server_info`. Serialize clients using the same tools checkout. Set `--npu_num` to physical packages and D's `--dp` to the number of prefix caches to warm. Run each with Bash. Use the [measurement contract](gates.md#tuning-checks-s3s5) for validity and scoring. For diagnostics use [native profiling](performance-tuning.md#native-profiling) separately.
 
-Both cases use `tools/GSM8K.jsonl`. The wrapper repeats or truncates tokenized questions. `normal` may reuse an existing file. Preserve the baseline JSONL and SHA256, and use `--dataset <frozen-jsonl>` on repeat P runs. A radix-enabled service can measure P when reuse is low. For D remove `--disable-radix-cache`. Preserve `--prefix_test`, `--prefix_seed 42` and `--repeat_rate 100%` to construct and warm a shared prefix. Read the second report for D.
+Keep independent launch and benchmark copies for P and D. For example, use `serve/mix/serve_p.sh` with the P case and `serve/mix/serve_d.sh` with the D case. Link an identical launcher once. Set `CONCURRENCY` and `REQUESTS` in each benchmark copy for `--concurrency` and `--data_num`. Use at least as many requests as the intended concurrency. Check endpoint, device count, warmup and cache settings against that phase's service. Keep the sample scripts unchanged and name each trial copy for its actual settings.
+
+Both cases use `tools/GSM8K.jsonl`. Preserve each comparison group's JSONL and SHA256. `normal` may reuse an existing file, so use `--dataset <frozen-jsonl>` on repeat P runs. Keep warmup and formal inputs separate. Verify low P reuse. Enable prefix reuse for D and keep `--prefix_test`, `--prefix_seed 42` and `--repeat_rate 100%`. Read the second report for D.
+
+During P, prepare D settings locally. During D, review P evidence already on the coordinator. Keep competing jobs, large copies and heavy analysis off the serving host throughout formal timing.
+
+### Warmup and timing audit
+
+1. Warm only missing per-rank chunks, batch shapes and graph buckets outside timing. For P use separate AISBench inputs with different prefixes. For D cover sustained decode if needed and keep the native prefix warmup. Let compilation finish. Keep profiling and debug hooks off.
+2. Save the formal output directory, exit and service log range across ranks. Check the first formal send through the last completion against compile and profiling events on a common clock. If clocks differ, bracket the entire client run with service log positions. Resolve any overlap with that wider interval before accepting the result.
+3. Send PM the window, sources, compile and profiling counts (including zero), successes, lengths and cache reuse. PM checks the [timing rules](gates.md#tuning-checks-s3s5) and the owner flags any [comparison still needed](performance-tuning.md#before-leaving-a-candidate) before planned shutdown or a configuration change. Recover incomplete evidence first. For an invalid window, preserve it, fix the cause and repeat that phase in a fresh trial. Keep the other result only if still valid.
+
+Use the deployed AISBench event definitions. For a stream with request start followed by token delivery timestamps, use the **last** delivery even when chunks coalesce. Read the generated token count from the result. Timestamp counts can differ. Check units and compare with native percentiles and elapsed time. Investigate contradictions before ranking candidates.
+
+On P retries check for cached frozen prompts. Only if reuse is materially high, restore low reuse with a supported request-cache flush on the drained, owned service when authorized, or relaunch the same configuration if necessary. Recheck readiness and warmup. Keep the frozen inputs and compilation caches intact.
 
 ### Optional stable summary
 
@@ -25,7 +39,7 @@ mkdir "${out:?}/stable" && mkdir -p "$out/stable/$folder" &&
 
 ## S6 evaluation
 
-Before stopping the final service, copy [eval_gpqa.sh](../assets/eval/eval_gpqa.sh) to `eval/` on the [E0-selected runtime](environment.md#accuracy-preparation). Use `evidence.accuracy` from the original full receipt. Verify the version, executable, dataset directory and digest.
+For each distinct final inference path, run [eval_gpqa.sh](../assets/eval/eval_gpqa.sh) from `eval/` on the [E0-selected runtime](environment.md#accuracy-preparation) before stopping its service. Use `evidence.accuracy` from the original full receipt. Verify the version, executable, dataset directory and digest. If only AISBench settings differ, link the same verified G2 result to both phases. Keep EvalScope settings independent of AISBench concurrency.
 
 For `container`, use the verified container, its installed EvalScope and the service's loopback endpoint. Keep the full receipt on the coordinator. Generate only this runtime input there from the verified original, stage it beside the evaluation script and check its digest.
 

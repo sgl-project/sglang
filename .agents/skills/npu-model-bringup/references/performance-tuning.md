@@ -1,6 +1,6 @@
 # S3.5–S5 tuning guide
 
-Before S3.5–S5, including resume, check the verified control with PM. Require G1, G3 and G4, including [one real answer](gates.md#one-real-answer-s2s3). Keep [G2](gates.md#g2-gpqa-diamond-accuracy) pending for S6. Tune only the assigned direction. Change one factor in a private trial, preserve the control and record rollback. Recheck affected gates and the answer after inference changes. A failed candidate returns to its owner for repair. PM may prepare independent work while the owner investigates. Use the [expected gain and repair procedure](#expected-gain-and-repair) for each change.
+Check the verified control and [scope of the assignment](../SKILL.md#whole-model-decisions) with PM, including on resume. Require G1, G3 and G4 with [one real answer](gates.md#one-real-answer-s2s3). Keep [G2](gates.md#g2-gpqa-diamond-accuracy) pending until S6. Use the [comparison procedure](#expected-gain-and-repair) for actual changes. Read capture details only when profiling.
 
 ## Native profiling
 
@@ -119,47 +119,103 @@ Use the [knowledge lookup procedure](model-contract.md#knowledge-lookup) and ver
 
 ## S3.5 baseline diagnosis
 
-Start from the verified S3 service and its unprofiled P and D results. Preserve the original evidence. Use a separate trial directory for diagnostics and each fix.
+Start from the verified S3 launch and unprofiled result for each phase. Preserve the original evidence. Use a separate trial directory for diagnostics and each fix.
 
-1. **Capture P and D separately.** Follow [native profiling](#native-profiling) on the warmed S3 deployment with the frozen inputs and concurrency. Sample representative prefill chunks and sustained decode after prefix warmup. Record actual batch shapes, reuse, ranks, streams and time ranges. Reuse matching traces only for the shapes they cover. Keep trace export and heavy analysis outside capture. Check for profiler distortion before attributing small differences.
+1. **Capture P and D separately.** Follow [native profiling](#native-profiling) on each corresponding warmed S3 deployment with its own frozen inputs and concurrency. Sample representative prefill chunks and sustained decode after prefix warmup. Record actual batch shapes, reuse, ranks, streams and time ranges. Reuse matching traces only for the shapes they cover. Keep trace export and heavy analysis outside capture. Check for profiler distortion before attributing small differences.
 2. **Account for the critical path.** Align host scheduling and kernel launches with device work and peer ranks. Separate queueing, synchronization and uncovered device gaps. For MoE, follow routing, dispatch, collectives, combine and waits for peers. Inspect Attention, Indexer where present, and KV reads, writes, layout and quantization. Measure exposed time per comparable chunk or decode step without double-counting overlap. Narrow unexplained intervals with targeted tracing before blaming host or device.
-3. **Audit S2 patches against the traces.** Map hot calls to the deployed diff and check their frequency. Look for fallback paths, repeated conversions, redundant cache movement and host readbacks. Test the largest actionable cost first with one reversible change. Preserve precision and model semantics. Keep optional features in S4 and new performance kernels in S5.
-4. **Verify and hand off.** Apply the [repair and retest procedure](#expected-gain-and-repair). Keep verified improvements or roll back. If no baseline fix is justified, document the evidence and retain S3.
+3. **Audit baseline anomalies.** Map S2 patches to their actual calls. Fix unintended fallback, redundant transfers or host readbacks that distort the baseline. Preserve model semantics and precision. A correct but expensive operator is an observation. Identify which topology or feature could change its workload. Skip tiling searches, fusion development and kernel rewrites for speed.
+4. **Verify and hand off.** For each necessary fix use the [repair and retest procedure](#expected-gain-and-repair). Otherwise retain S3. Stop when both paths are understood well enough to select a trustworthy control and guide feature tests.
 
 ### S3.5 handoff
 
-Before S4 or on resume, PM checks `BOTTLENECKS.md` against both S3 results. For each phase link the trace, critical path, S2 patch audit, fixes and unprofiled retests. Identify the verified S4 control. Use the [template](state-templates.md#bottlenecksmd) only when creating the record. Repair failed or unrepresentative captures and retry only the affected windows. Return actionable gaps to their owners before handoff.
+PM checks each S3 result, representative trace, verified fixes and retained control. Summarize the critical path and the feature questions it raises for each phase in [BOTTLENECKS.md](state-templates.md#bottlenecksmd). Repair gaps in baseline evidence before handoff. Record other costs with the shapes and conditions that could change them. They require no speed experiment here.
 
 ## Expected gain and repair
 
-**Before changing code or launch settings**, use the control trace to identify the work to remove and its exposed cost per chunk or committed token. Give PM a prediction for each affected phase: which trace interval should shrink, how throughput or latency should change, and what must not regress. Estimate a range when the evidence supports one. Otherwise state a falsifiable prediction, not a universal percentage. Do not revise it to fit the result.
+### Before changing the control
 
-Apply this to S3.5 fixes and every S4/S5 optimization. Investigate a smaller gain than expected, a tie, a regression, missing local savings or disagreement between a short trace and formal results **on this item**. Evaluate the feature separately from the service latency target.
+Use the same evidence standard at different depths. In S3.5 test a demonstrated baseline defect. In S4 test the feature and its integration. In S5 test the selected whole-model bottleneck. Diagnose any shortfall within the assigned decision.
 
-1. **Match the work.** Reuse or [capture](#native-profiling) warmed control and candidate traces. Check the actual calls, coverage, fallback, shapes and cache reuse. Isolate coupled changes or evaluate the combination. If results disagree, check tail batches, queueing, sampling bias and profiler interference. Alternate unprofiled runs if noise could explain the delta.
-2. **Find the blocking dependency.** Align the slow rank and its peers across host calls, device streams and collectives. Follow the last completed work to the next delayed launch. Map the wait to the deployed source line or effective launch option. Quantify saved and added time excluding overlap. A larger `Free` bucket, a call count or a sum of kernel durations is not a cause.
-3. **Test one explanation.** Predict which wait or operation should change, then isolate one factor. For communication, distinguish late peer arrival from host readback before dispatch. For graphs, compare replay coverage against metadata refresh and copies. For overlap, measure work hidden before the join. For low speculative acceptance, align history, positions and KV state and separate proposal and verification cost per committed token. If the predicted effect is absent, revise the hypothesis rather than repeating the same capture.
-4. **Repair and verify.** Correct the launch script if effective options or shapes prevent the intended path. Fix the implementation for fallback, redundant work or synchronization. Preserve semantics and precision. Recheck affected gates and one real answer, reprofile the changed path, then retime without instrumentation under the [same workload](gates.md#tuning-checks-s3s5). Retest both phases for shared changes. If the expected gain is still missing, follow the remaining exposed cost and repeat until the [outcome criteria](gates.md#feature-outcomes) are met.
+Within each affected phase, keep a verified control **A**. Name one change **B** and its rollback. A client-only [concurrency sweep](#search-concurrency-per-phase) uses a fixed launch and needs no feature diagnosis per load. In the [existing record](state-templates.md#bottlenecksmd), link the control trace, the work to remove and the first consumer that should start earlier. For each affected phase predict a measurable change and what must hold steady. Use exposed time to estimate a range when possible. Keep the original prediction even if a later explanation is better.
+
+For example, a 10 ms operation may overlap 8 ms of independent work. Removing it can save at most 2 ms at that join if the other work stays fixed. Check whether a later dependency absorbs even that saving. Do not convert a kernel percentage directly into a p95 prediction.
+
+### Before leaving a candidate
+
+Audit each [formal window](measurement.md#warmup-and-timing-audit) as it finishes. A failed gate, hang or invalid measurement goes to [triage](adaptation.md#failure-triage) before a performance verdict. When the same error recurs, use the first differing event to choose the next test.
+
+For a shortfall, tie, regression, missing local saving or unexplained jump, **secure paired A/B traces for the affected phase before routine rollback**. Reuse matching evidence. If missing, capture on the healthy service after formal timing, or preserve its exact deployment and run a separate diagnostic copy. If unsafe, preserve what is available and recover first. Keep the item open through the retry. Do not replay an invalid window as a control.
+
+### Locate the lost time
+
+1. Align comparable requests and complete steps in [official exports](#verify-and-analyze). Check rank mapping, layer, batch, sequence lengths, precision, cache reuse, useful and padded rows. Account for the factor deliberately changed. Compare a similar amount of **new input** for P or **committed output** for D. A longer chunk or more speculative rows changes the denominator.
+2. Start at the delayed response or step end. Trace the last dependency backward across the slow rank, host launch, device streams, waits and peers until the first divergence from A. Record the producer, waiting consumer and source line. For a p95 miss inspect tail requests and queueing alongside steady work. A `Free` interval, summed kernel durations or a host stack at synchronization cannot identify the cause alone.
+3. Account for time removed, new preparation or waits, and overlap before the join. Compare the resulting **exposed** delta with unprofiled step cost and the service trend. Keep unexplained time visible. Check profiling distortion and alternate clean runs when noise could explain the difference.
+
+Choose **one** test that distinguishes a defect in this change from an independent cost. Predict its trace signal first.
+
+| Observation | Discriminating test and repair target |
+| --- | --- |
+| The option changed but the same calls ran | Check effective sizes, ABI, coverage and fallback. Fix the launch or dispatch predicate and prove the new call ran. |
+| A faster call leaves its consumer waiting | Include packing, padding, copies and joins in the comparison. Vary the suspected preparation alone. Check whether the change introduced it. |
+| An apparent communication hotspot | Align the same collective across peers. If one arrives late, inspect its upstream work or host readback. With aligned arrivals compare actual payload, layout and communication path. |
+| A larger chunk or bucket loses throughput | Compare useful tokens per step, occupancy, tail work, queue depth and padded rows. Separate capacity reserved from work actually issued. Check the full request after changing one limit. |
+| Overlap, graph or speculation loses its predicted gain | Check work still exposed after the join, [actual replay](#verify-served-replay) and refresh costs, or proposal, verification and rollback per committed token. Hold routing and history fixed where relevant. |
+
+### Verify the repair
+
+**If the assigned path is defective**, patch its code or launch script now. Verify the deployed diff and actual dispatch, recheck affected G1/G3/G4 and one real answer, then recapture the interval. Confirm the predicted event moved. Retest each affected phase without instrumentation under [its own matched workload](gates.md#tuning-checks-s3s5). For a shared fix affecting both paths, run both with their respective launchers.
+
+For repaired **B′**, report B′ vs B as recovery and B′ vs A as net gain. Skip ratios against invalid results. For coupled changes claim only the combination unless isolated.
+
+**If the path works but another cost limits the gain**, establish that limit under the [outcome rules](gates.md#feature-outcomes). Report the affected shapes, measured impact and conditions for reassessment. Stop at the boundary of the assignment. If the shortfall is still unexplained, keep it open and run the next discriminating test.
 
 ## S4: choose the execution path
+
+Develop each applicable feature in order. Adapt missing operators and repair faulty dispatch, extra synchronization or padding introduced by the feature. Verify what ran and its effect on each affected phase. A feature can be retained for just one phase. For example, fix a decode path that processes capacity-sized padding. If the correct rows are issued and a working matmul independently dominates, quantify the limit before handing it off. Leave kernel tuning for speed to the selected combination.
 
 | Order | What to test | Evidence before moving on |
 | --- | --- | --- |
 | 1. Parallelism | Compare feasible splits on the same devices. Check head/expert divisibility and group mapping. Test prefill CP for long-input work and decode CP for replicated KV/index storage separately. | Check cross-rank causal bounds, global selection, merge precision, communication and draft acceptance. Establish a control at the chosen topology. |
 | 2. Attention and state | Separate prefill, decode and verify. Check which backend runs at actual lengths, batch shapes, page layouts and sparsity. For sparse paths, look for redundant ranking, expanded indices or reusable selection. | Preserve masking, precision and window semantics. Verify actual dispatch and fallback around transitions with [G3](gates.md#g3-state-graph-speculation). |
-| 3. Scheduling | At fixed concurrency vary prefill chunk and admission limits independently. Check the per-rank chunk after partitioning. | Queueing, actual batch sizes, preemption, TTFT and peak memory. Do not use mixed traffic as P/D evidence. |
+| 3. Scheduling | Within each phase hold client concurrency fixed while comparing chunk size or admission limits. Check the per-rank chunk after partitioning. | Queueing, actual batch sizes, preemption, TTFT and peak memory. Do not use mixed traffic as P/D evidence. |
 | 4. Graphs | Compare eager with decode replay, then prefill if applicable. Choose buckets from actual per-rank batches. Check how indices, page tables and valid lengths refresh between replays. | Record [replay vs fallback](#verify-served-replay), alignment, padding and memory. Recheck when topology or speculation changes. |
 | 5. Speculation | Check draft weights and positions. Inspect draft decode, target verify and draft extension separately. Compare fixed vs compact verification where supported and check safe reuse of shared computations. | Check commit/rollback, actual verified vs padded rows, acceptance length/rate, TPOT and throughput against non-speculative decode at target load. |
 | 6. Multi-stream and overlap | Isolate scheduling, transfers, communication and shared-expert overlap. Test shared-expert fusion separately in S5. Speculation is optional. | Compare overlap off/on. Check stream joins during capture, buffer lifetime, concurrent outputs and replay. |
 | 7. Communication and MoE | Compare collectives and dispatch/combine, including padded buffer capacity. Test EPLB or redundant experts only on measured routing skew. | Same EP topology off/on. Check routing weights, packed storage and graph addresses after migration. Include migration cost and tail latency. |
 
-When adapting [serve.sh](../assets/serve/serve.sh), check effective sizes after partitioning. Its 30,720-token chunk splits into 1,920 per attention group. Use `fused_op_max_tokens_per_rank` only on compatible revisions. Size `SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` for actual fused decode rows including speculative verification and graph padding. Test `SGLANG_NPU_USE_MULTI_STREAM` only on a path that consumes it and try `SGLANG_ENABLE_OVERLAP_PLAN_STREAM` separately.
+When adapting [serve.sh](../assets/serve/serve.sh), check effective sizes after partitioning. Its 30,720-token chunk splits into 1,920 per attention group. Size dispatch limits for actual rows including speculative verification and graph padding. Test `SGLANG_NPU_USE_MULTI_STREAM` only on a path that consumes it and try `SGLANG_ENABLE_OVERLAP_PLAN_STREAM` separately.
+
+For P and D separately, PM hands off the retained launcher (topology, backends, flags and patches), matching benchmark, control, supported shapes, memory headroom, latency gap and rollback. Recheck interactions on the retained path. A change to the parallel split, graph coverage or effective batch can invalidate an earlier hotspot ranking.
 
 ## S5: improve and confirm the operating point
 
-- **Reuse first.** Check the [operator catalog](operator-catalog.md) and [related fixes](model-contract.md#related-prs). Verify actual dispatch, scaling, clipping order, rounding, padded rows and fallback for the installed version.
-- **Profile P and D separately.** Apply the [baseline trace method](#s35-baseline-diagnosis) to the selected deployment after existing fusions. Reuse valid traces for unchanged paths. Prioritize remaining exposed time on the critical path.
-- **Remove redundant work.** Check repeated casts, transposes and index expansion. Fold constants or prepack weights at load time only after checking every consumer, including cached and draft paths. Preserve an unfused control. Write new performance kernels only for remaining measured gaps. Verify service gains without profiling.
+- **Reuse first.** Check the [operator catalog](operator-catalog.md#dispatch-evidence) and [related fixes](model-contract.md#related-prs). Prefer installed CANN or model-vendor fusions with matching semantics. Verify actual dispatch, scaling, clipping order, rounding and fallback. Check revision support for `fused_op_max_tokens_per_rank` and size `SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` from effective shapes where applicable.
+- **Reassess the whole model.** After existing fusions, [capture P and D separately](#native-profiling) or reuse traces matching each phase’s retained launch and load. Recheck earlier observations against current shapes, calls and dependencies. Drop costs that disappeared or are fully hidden. Rank remaining work by recoverable end-to-end time at representative frequencies, memory and risk for that phase. Avoid counting a shared wait twice.
+- **Act on the largest exposed cost.** For a device hotspot [optimize the operator or caller](#optimize-a-measured-operator). For a host gap follow the next step. After each verified change update the ranking from the new trace. Continue while a measured, actionable gap remains in scope. Record the evidence when no further change is justified.
 - **Host.** For exposed stalls, trace data-dependent indexing, scalar reads and device-to-host copies. Check whether valid metadata already exists where it is consumed and how it stays current. For input starvation, isolate tokenization, output processing and process affinity within assigned CPUs. Leave host-wide settings untouched.
 - **Capacity and load.** Inspect redundant KV, index and workspace allocations before sizing the final graph, draft and communication buffers. Distinguish submitted requests, admitted requests and active rows per group. Tune one limit at a time. Report capacity separately from same-load speed and maximum eligible throughput.
-- **Search and accept.** Freeze the server for each client sweep. Start at the agreed point. If latency misses, try lower concurrency. If it passes, increase and refine near the boundary. Do not sweep a fixed load. Keep at least one full batch. If more requests are needed, freeze a new dataset and rerun the control. Verify finalists against matched controls at the same concurrency in alternating AB/BA order. Retain the original point and report the best observed eligible results or the misses.
+- **Search and accept.** [Search concurrency per phase](#search-concurrency-per-phase) and independently verify each finalist. Report the highest measured eligible P input rate and D output rate with their respective scripts and constraints.
+
+### Search concurrency per phase
+
+1. Hold that phase's server settings fixed for one client sweep. Use the [phase workload and latency limit](gates.md#tuning-checks-s3s5). Retain the initial result. Unless the user fixes concurrency, test lower loads after a miss and higher loads after a pass, including above 32. Refine near the boundary and check for throughput plateaus or reversals. Do not assume the largest concurrency wins.
+2. Check requested vs achieved concurrency and admission, queueing and cache reuse. Use enough requests to reach the tested concurrency. If the input set grows, freeze the new group and rerun its matched control. If launch settings change, revalidate the service and start a separate sweep. Use the representative load for any new hotspot analysis.
+3. For each phase record tested points, the best valid result below its limit or a miss, and why the search stopped. A single C32 result leaves the search open unless explicitly fixed or constrained by evidence. Verify each finalist against its own control at matched load in alternating AB/BA order. Keep feature deltas separate from the effect of changing concurrency.
+
+### Optimize a measured operator
+
+Use this only for a hotspot selected above. The service owner controls deployment and traffic even if a specialist prepares the patch.
+
+1. **Locate the executed call.** Map the exposed interval to the [actual dispatch](operator-catalog.md#dispatch-evidence) and deployed source line. Compare the complete chain including preparation, packing and writeback. Fix the caller first if it dominates.
+2. **Choose one mechanism.** Use the [official operator guide](#official-sources) and a real-shape benchmark. Reuse or improve an existing implementation first. Develop a new performance kernel only for a measured gap, with an explicit capability check and fallback.
+
+| Observed cost | Candidate change | What could disprove it |
+| --- | --- | --- |
+| Repeated reads, casts or format copies | Reuse a layout, prepack an invariant weight or fuse a compatible epilogue | Extra workspace, invalidation, another consumer repacking or an unchanged critical interval |
+| Excess padded work or long tails on a few cores | Separate reserved capacity from valid rows or adjust tile size and work partition | Tail masks, local memory limits, tiling fallback or more idle cores at the common shape |
+| Gaps between dependent kernels | Check submission and producer completion. If launches dominate, batch or fuse operations | A late peer, host readback or stream join still delays the consumer |
+
+3. **Deploy the patch.** Use an authorized writable checkout and matching toolkit. Preserve the reference trees, installed control and unfused path. Record the diff, build command and artifact hash or JIT identity. After reload verify the loaded path and actual dispatch. Resolve stale artifacts without clearing shared caches.
+4. **Check the contract.** Use existing tests at representative and relevant boundary shapes (empty, tail, alignment, partial graph batch). Compare identical inputs against a trusted implementation with justified numerical tolerances. Check accumulation, scales, clipping order, masks, state writes and buffer lifetime as applicable. Test shared consumers including mixed fused/unfused phases.
+5. **Verify the service gain.** [Recapture and retest](#verify-the-repair) the integrated model. If a local saving disappears, follow the next dependency. Report the measured service effect, unsupported shapes and rollback before reranking.

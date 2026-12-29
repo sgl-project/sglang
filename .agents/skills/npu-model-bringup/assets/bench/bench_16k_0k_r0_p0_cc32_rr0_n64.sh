@@ -4,6 +4,9 @@
 set -euo pipefail
 
 AISBENCH=/workspace/bringup/aisbench
+# Adjust these in the P trial copy for the TTFT target.
+CONCURRENCY=32
+REQUESTS=64
 cd "$AISBENCH/tools"
 export PATH="$AISBENCH/bin:$PATH"
 export NO_PROXY=127.0.0.1,localhost
@@ -16,8 +19,8 @@ flock -n 9 || { printf 'AISBench is busy.\n' >&2; exit 1; }
 exec python3 aisbench_test.py \
     --input_len 16384 \
     --output_len 1 \
-    --data_num 64 \
-    --concurrency 32 \
+    --data_num "$REQUESTS" \
+    --concurrency "$CONCURRENCY" \
     --dataset_type normal \
     --request_rate 0 \
     --npu_num 8 \

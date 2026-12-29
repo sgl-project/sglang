@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A3 MoE example: 16 logical devices. Remove --disable-radix-cache for pure decode.
+# A3 MoE example with 16 logical devices. Keep radix enabled for D prefix reuse.
 set -eo pipefail
 
 REPO=/workspace/bringup/repos/sglang
@@ -62,7 +62,6 @@ exec python3 -m sglang.launch_server \
     --chunked-prefill-size 30720 \
     --load-balance-method round_robin \
     --language-model-only \
-    --disable-radix-cache \
     --disable-overlap-schedule \
     --trust-remote-code \
     --enable-metrics \

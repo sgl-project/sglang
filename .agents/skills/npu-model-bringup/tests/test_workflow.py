@@ -61,27 +61,24 @@ class WorkflowTest(unittest.TestCase):
     def test_service_copy_uses_model_and_topology_edits(self):
         baseline = self.argv(SERVE)
         self.assertEqual(baseline[:2], ["-m", "sglang.launch_server"])
-        self.assertIn("--disable-radix-cache", baseline)
         self.assertIn("--trust-remote-code", baseline)
         self.assertNotIn("--dp-size", baseline)
-        decode = self.argv(
+        edited = self.argv(
             SERVE,
             ("MODEL=/models/Qwen3-235B-A22B-Instruct-2507", 'MODEL="/weights/Model Q"'),
             ("--tp-size 16", "--tp-size 8"),
             ("--ep-size 16", "--ep-size 8"),
             ("--attn-dp-size 16", "--attn-dp-size 8"),
             ("--port 30000", "--port 30123"),
-            ("--disable-radix-cache", ""),
             ("--trust-remote-code", ""),
         )
-        self.assertEqual(decode[decode.index("--model-path") + 1], "/weights/Model Q")
-        self.assertEqual(decode[decode.index("--served-model-name") + 1], "Model Q")
+        self.assertEqual(edited[edited.index("--model-path") + 1], "/weights/Model Q")
+        self.assertEqual(edited[edited.index("--served-model-name") + 1], "Model Q")
         for flag in ("--tp-size", "--ep-size", "--attn-dp-size"):
             self.assertEqual(baseline[baseline.index(flag) + 1], "16")
-            self.assertEqual(decode[decode.index(flag) + 1], "8")
-        self.assertEqual(decode[decode.index("--port") + 1], "30123")
-        self.assertNotIn("--disable-radix-cache", decode)
-        self.assertNotIn("--trust-remote-code", decode)
+            self.assertEqual(edited[edited.index(flag) + 1], "8")
+        self.assertEqual(edited[edited.index("--port") + 1], "30123")
+        self.assertNotIn("--trust-remote-code", edited)
 
     def test_moe_tuning_example(self):
         args = self.argv(SERVE)
@@ -213,10 +210,27 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(d[d.index("--repeat_rate") + 1], "100%")
         self.assertEqual(d[d.index("--prefix_num") + 1], "1")
         service = self.argv(SERVE)
+        self.assertNotIn("--disable-radix-cache", service)
         self.assertEqual(d[d.index("--dp") + 1], service[service.index("--attn-dp-size") + 1])
-        edited = self.argv(DECODE, ("--dp 16", "--dp 2"), ("--npu_num 8", "--npu_num 4"))
-        self.assertEqual(edited[edited.index("--dp") + 1], "2")
-        self.assertEqual(edited[edited.index("--npu_num") + 1], "4")
+        p_trial = self.argv(PREFILL, ("CONCURRENCY=32", "CONCURRENCY=4"))
+        d_trial = self.argv(
+            DECODE,
+            ("CONCURRENCY=32", "CONCURRENCY=96"),
+            ("REQUESTS=64", "REQUESTS=192"),
+            ("--dp 16", "--dp 2"),
+            ("--npu_num 8", "--npu_num 4"),
+        )
+        for args, concurrency, requests, output in [
+            (p_trial, "4", "64", "1"),
+            (d_trial, "96", "192", "1024"),
+        ]:
+            self.assertEqual(args[args.index("--concurrency") + 1], concurrency)
+            self.assertEqual(args[args.index("--data_num") + 1], requests)
+            self.assertEqual(args[args.index("--output_len") + 1], output)
+        self.assertNotIn("--prefix_test", p_trial)
+        self.assertIn("--prefix_test", d_trial)
+        self.assertEqual(d_trial[d_trial.index("--dp") + 1], "2")
+        self.assertEqual(d_trial[d_trial.index("--npu_num") + 1], "4")
 
     def test_benchmark_checks_actual_dataset_and_stream_mode(self):
         """Working help commands must not hide a missing GSM8K runtime dependency."""

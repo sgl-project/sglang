@@ -26,6 +26,13 @@ Save the smallest reproducer, first failing operation, stderr and producer exit 
 
 Test the hypothesis, make the smallest fix, rebuild if needed and rerun the failing case and affected gates. Append the diagnosis, patch, SHA256, regression and rollback to the trial evidence. Preserve previous attempts and keep unexplained failures open.
 
+### Hangs during serving or evaluation
+
+1. Separate a slow request from lost progress. Correlate client completions, last advancing decode step, health, queue and device errors. Preserve available rank stacks, runtime logs and the last completed collective before [safe cleanup](#device-ownership). A host wait at sampling can surface earlier asynchronous work.
+2. Align the failing step across peers. Check which ranks changed batch, finished requests or went idle, their actual replay buckets, valid and padded rows, collective order and sizes. Find the first missing launch, completion or unmatched peer. A full steady batch may miss the transition.
+3. Reproduce just that transition on the owned deployment. Choose one comparison that distinguishes the remaining explanations, e.g. replay vs eager with the same routing and load. Verify the switch took effect. If both hang, inspect the shared dependency. If only one hangs, restore the suspect path to confirm it before editing. Preserve a safe control and the failed trials.
+4. Repair the responsible path and retest the transition and normal traffic. A changed sampler, subset or diagnostic build cannot supply [G2](gates.md#g2-gpqa-diamond-accuracy). After an interrupted S6 evaluation, recheck the repaired deployment, refresh affected performance results and restart all 198 questions in a fresh trial.
+
 ## Device ownership
 
 Under `direct`, choose the smallest authorized set that tests the claim: one logical device for an isolated kernel, a topology-compatible group for a collective. Disjoint probes may run concurrently with separate writable resources and ports. Full-model loads, services and formal measurements default to all authorized devices. Never shrink a required topology because a device is busy or use a subset result as full-model evidence.
@@ -62,6 +69,6 @@ If S3.5 is in scope, prepare [native profiling](performance-tuning.md#native-pro
 
 ## S3 acceptance and baseline
 
-Reuse an uninstrumented S2 service only when its owner, serving revision, patch, weights, topology and flags match. Recheck health and effective configuration. If restarting, drain only the owned service and follow [device ownership](#device-ownership). Reuse matching [G1](gates.md#g1-loader--config), [G3](gates.md#g3-state-graph-speculation) and [G4](gates.md#g4-serving-end-to-end) evidence. Fill missing checks before timing. Send failures to the owner for [triage](#failure-triage).
+Use the verified launch for each phase. P and D may have different topologies, backends, cache policies and features. Reuse the live service when owner, revision, patch, weights, topology and flags match and the phase's cache conditions hold. Client-only changes need no restart. When switching launches on the same devices, drain and stop only the owned service, verify release under [device ownership](#device-ownership), then recheck the new service and affected gates before traffic.
 
-Run the [AISBench cases](measurement.md#aisbench) under the [measurement rules](gates.md#tuning-checks-s3s5). Preserve both reports. Keep the verified owner for [baseline diagnosis](performance-tuning.md#s35-baseline-diagnosis) if in scope, otherwise drain or complete an explicit handoff.
+Reuse matching [G1](gates.md#g1-loader--config), [G3](gates.md#g3-state-graph-speculation) and [G4](gates.md#g4-serving-end-to-end) evidence. Fill missing checks before timing. Run the [AISBench cases](measurement.md#aisbench) separately and send each result for [window verification](measurement.md#warmup-and-timing-audit) immediately. Once PM accepts both, continue with [baseline diagnosis](performance-tuning.md#s35-baseline-diagnosis) if in scope. Otherwise drain or complete an explicit handoff.
