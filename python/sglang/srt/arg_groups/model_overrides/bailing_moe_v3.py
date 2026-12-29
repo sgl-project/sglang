@@ -80,8 +80,8 @@ def _bailing_moe_v3_vl_nextn_overrides(server_args: Any, hf_config: Any) -> dict
 def _ling_csa_overrides(cfg, dtype, sparse):
     from torch import bfloat16
 
-    if cfg.device != "cuda" or get_platform().is_hip or get_platform().device_sm < 90:
-        raise ValueError("CSA requires CUDA SM90 or newer")
+    if cfg.device != "cuda" or not (get_platform().is_sm90 or get_platform().is_sm100):
+        raise ValueError("CSA requires FlashMLA on CUDA SM90 or SM10x")
     if set(attention_backends_of(cfg)) - {None, "dsa"}:
         raise ValueError("CSA requires DSA for both prefill and decode")
     if dtype != bfloat16 or cfg.kv_cache_dtype not in ("auto", "bf16", "bfloat16"):

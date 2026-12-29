@@ -32,6 +32,18 @@ from sglang.srt.configs.mamba_utils import (
 from sglang.srt.configs.qwen3_vl import Qwen3VLMoeVisionConfig
 from sglang.srt.runtime_context import get_parallel
 
+YARN_SCALING_KEYS = (
+    "factor",
+    "original_max_position_embeddings",
+    "beta_fast",
+    "beta_slow",
+    "mscale",
+    "mscale_all_dim",
+    "attn_factor",
+    "extrapolation_factor",
+    "truncate",
+)
+
 
 def is_bailing_multi_gate_enabled(config: PretrainedConfig) -> bool:
     """Select MultiRouter only when the checkpoint config declares it."""
@@ -372,6 +384,14 @@ class BailingMoeV3VLConfig(PretrainedConfig):
             raise ValueError("VL text_config must be a config object")
         if getattr(text, "index_compress_ratio", 1) > 1:
             nested = overrides.get("text_config", overrides.get("llm_config", {}))
+            rope = text.rope_parameters
+            if rope.get("rope_type") not in ("yarn", "deepseek_yarn") and any(
+                "rope_type" in (source.get(key) or {})
+                for source in (overrides, nested)
+                for key in ("rope_parameters", "rope_scaling")
+            ):
+                for key in YARN_SCALING_KEYS:
+                    rope.pop(key, None)
             sections = overrides.get("mrope_section", nested.get("mrope_section"))
             self.mrope_section = text.mrope_section = _reconcile_vl_rope(
                 text, overrides, sections, require_explicit=True

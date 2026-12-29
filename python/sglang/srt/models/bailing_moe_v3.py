@@ -20,7 +20,10 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     block_quant_fp8,
     is_fp8_fnuz,
 )
-from sglang.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
+from sglang.srt.configs.bailing_hybrid import (
+    YARN_SCALING_KEYS,
+    is_bailing_multi_gate_enabled,
+)
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.configs.ling import (
     prepare_ling_rope_scaling,
@@ -180,18 +183,6 @@ def resolve_bailing_mla_rope(config: PretrainedConfig) -> tuple[float, Optional[
     return rope_theta, rope_scaling
 
 
-_YARN_SCALING_KEYS = (
-    "factor",
-    "original_max_position_embeddings",
-    "beta_fast",
-    "beta_slow",
-    "mscale",
-    "mscale_all_dim",
-    "attn_factor",
-    "extrapolation_factor",
-)
-
-
 def isolate_bailing_video_rope(rope_scaling: Optional[dict]) -> Optional[dict]:
     if not (
         rope_scaling is not None
@@ -201,7 +192,7 @@ def isolate_bailing_video_rope(rope_scaling: Optional[dict]) -> Optional[dict]:
         return rope_scaling
     if rope_scaling.get("rope_type") != "default":
         return dict(rope_scaling)
-    return {k: v for k, v in rope_scaling.items() if k not in _YARN_SCALING_KEYS}
+    return {k: v for k, v in rope_scaling.items() if k not in YARN_SCALING_KEYS}
 
 
 class DsV3MLA(DeepseekV2AttentionMLA):
@@ -2380,6 +2371,7 @@ class BailingMoeV3ForCausalLM(nn.Module):
         self.pp_group = get_parallel().pp_group
         self.config = config
         self.quant_config = quant_config
+        self._pending_weight_halves = {}
 
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
@@ -2835,6 +2827,11 @@ class BailingMoeV3ForCausalLM(nn.Module):
             num_groups=None if num_groups == 0 else num_groups,
         )
 
+    def discard_pending_weight_halves(self) -> List[str]:
+        names = sorted(self._pending_weight_halves)
+        self._pending_weight_halves.clear()
+        return names
+
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False
     ) -> Set[str]:
@@ -2893,8 +2890,17 @@ class BailingMoeV3ForCausalLM(nn.Module):
         fuse_qkv_a_proj = hasattr(self.config, "q_lora_rank") and (
             self.config.q_lora_rank is not None
         )
-        cached_a_proj = {} if fuse_qkv_a_proj else None
-        split_kv = {}
+        partial_update = use_csa and is_partial_weight_update()
+        pending = self._pending_weight_halves if partial_update else {}
+
+        def take_pair(first, second, name, tensor):
+            # Update buckets may reuse their storage before the partner arrives.
+            other = pending.pop(second if name == first else first, None)
+            if other is None:
+                pending[name] = tensor.clone() if partial_update else tensor
+                return None
+            return (tensor, other) if name == first else (other, tensor)
+
         local_layers = range(self.start_layer, self.end_layer) if use_csa else None
 
         if self.num_fused_shared_experts > 0:
@@ -2932,17 +2938,19 @@ class BailingMoeV3ForCausalLM(nn.Module):
             if use_csa and name.endswith((".attention.w_kc", ".attention.w_vc")):
                 # Interleave the separate K and V projections by head before
                 # the TP loader shards kv_b_proj.
-                prefix, part = name.rsplit(".", 1)
-                name = prefix + ".kv_b_proj.weight"
-                if name not in params_dict:
+                prefix = name.rsplit(".", 1)[0]
+                dest = prefix + ".kv_b_proj.weight"
+                if dest not in params_dict:
                     continue
-                pair = split_kv.setdefault(name, {})
-                if part in pair or name in loaded_params:
+                if name in pending or dest in loaded_params:
                     raise ValueError(f"Duplicate Ling MLA projection for {name}")
-                pair[part] = loaded_weight
-                if len(pair) < 2:
+                pair = take_pair(
+                    prefix + ".w_kc", prefix + ".w_vc", name, loaded_weight
+                )
+                if pair is None:
                     continue
-                k, v = pair["w_kc"], pair["w_vc"]
+                k, v = pair
+                name = dest
                 heads = self.config.num_attention_heads
                 rank = self.config.kv_lora_rank
                 if (
@@ -2953,7 +2961,7 @@ class BailingMoeV3ForCausalLM(nn.Module):
                 ):
                     raise ValueError(f"Invalid Ling split MLA projections for {name}")
                 loaded_weight = torch.cat((k, v.transpose(1, 2)), dim=1).flatten(0, 1)
-                del split_kv[name], pair, k, v
+                del pair, k, v
 
             weight_names.append(name)
 
@@ -3063,53 +3071,32 @@ class BailingMoeV3ForCausalLM(nn.Module):
                     if fuse_qkv_a_proj and (
                         ".q_a_proj." in name or ".kv_a_proj_with_mqa." in name
                     ):
-                        cached_a_proj[name] = loaded_weight
-                        q_a_proj_name = (
-                            name
-                            if "q_a_proj" in name
-                            else name.replace("kv_a_proj_with_mqa", "q_a_proj")
+                        prefix, _, suffix = name.rsplit(".", 2)
+                        pair = take_pair(
+                            f"{prefix}.q_a_proj.{suffix}",
+                            f"{prefix}.kv_a_proj_with_mqa.{suffix}",
+                            name,
+                            loaded_weight,
                         )
-                        kv_a_proj_name = (
-                            name
-                            if "kv_a_proj_with_mqa" in name
-                            else name.replace("q_a_proj", "kv_a_proj_with_mqa")
-                        )
-
+                        loaded_params.add(name)
+                        if pair is None:
+                            continue
+                        name = f"{prefix}.fused_qkv_a_proj_with_mqa.{suffix}"
+                        if name not in params_dict:
+                            continue
+                        cat_dim = 0
                         if (
-                            q_a_proj_name in cached_a_proj
-                            and kv_a_proj_name in cached_a_proj
+                            self.quant_config is not None
+                            and self.quant_config.get_name()
+                            in ("awq", "awq_marlin", "moe_wna16")
                         ):
-                            q_a_proj_weight = cached_a_proj[q_a_proj_name]
-                            kv_a_proj_weight = cached_a_proj[kv_a_proj_name]
-                            cat_dim = 0
-                            if self.quant_config is not None and (
-                                self.quant_config.get_name() == "awq"
-                                or self.quant_config.get_name() == "awq_marlin"
-                                or self.quant_config.get_name() == "moe_wna16"
-                            ):
-                                cat_dim = 1
-                            fused_weight = torch.cat(
-                                [q_a_proj_weight, kv_a_proj_weight], dim=cat_dim
-                            )
-                            param_name = (
-                                name.replace("q_a_proj", "fused_qkv_a_proj_with_mqa")
-                                if "q_a_proj" in name
-                                else name.replace(
-                                    "kv_a_proj_with_mqa",
-                                    "fused_qkv_a_proj_with_mqa",
-                                )
-                            )
-                            if param_name not in params_dict:
-                                continue
-                            param = params_dict[param_name]
-                            weight_loader = getattr(
-                                param, "weight_loader", default_weight_loader
-                            )
-
-                            weight_loader(param, fused_weight)
-                            loaded_params.add(param_name)
-                            cached_a_proj.pop(q_a_proj_name)
-                            cached_a_proj.pop(kv_a_proj_name)
+                            cat_dim = 1
+                        param = params_dict[name]
+                        weight_loader = getattr(
+                            param, "weight_loader", default_weight_loader
+                        )
+                        weight_loader(param, torch.cat(pair, dim=cat_dim))
+                        del pair
                     else:
                         if name not in params_dict:
                             name = name.replace(".dense.", ".o_proj.")
@@ -3132,21 +3119,23 @@ class BailingMoeV3ForCausalLM(nn.Module):
                         )
                         weight_loader(param, loaded_weight)
             loaded_params.add(name)
-        if use_csa:
-            missing = set(split_kv).union(cached_a_proj or ())
-            if not is_partial_weight_update():
-                projections = (
-                    ".attention.kv_b_proj.weight",
-                    ".attention.fused_qkv_a_proj_with_mqa.weight",
-                    ".attention.q_b_proj.weight",
-                    ".attention.q_proj.weight",
-                    ".attention.kv_a_proj_with_mqa.weight",
-                )
-                missing.update(
-                    key
-                    for key in params_dict.keys() - loaded_params
-                    if ".attention.indexer." in key or key.endswith(projections)
-                )
+        if use_csa and not partial_update:
+            projections = (
+                ".attention.kv_b_proj",
+                ".attention.fused_qkv_a_proj_with_mqa",
+                ".attention.q_b_proj",
+                ".attention.q_proj",
+                ".attention.kv_a_proj_with_mqa",
+            )
+            missing = set(pending)
+            for key in params_dict.keys() - loaded_params:
+                module, _, field = key.rpartition(".")
+                if ".attention.indexer." in key or (
+                    module.endswith(projections)
+                    and field
+                    in ("weight", "weight_scale", "weight_scale_inv", "input_scale")
+                ):
+                    missing.add(key)
             if missing:
                 raise ValueError(f"Incomplete CSA/MLA weights: {sorted(missing)}")
         # DefaultModelLoader invokes each quant method immediately after this
