@@ -10,6 +10,10 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
+from sglang.kernels.ops.gemm.blackwell_fp8_block_gemv import (
+    blackwell_fp8_block_gemv,
+    use_blackwell_fp8_block_gemv,
+)
 from sglang.kernels.ops.gemm.fp8_kernel import (
     get_w8a8_channelwise_fp8_config,
     triton_scaled_mm,
@@ -1997,6 +2001,25 @@ def _fp8_block_gemv_enabled() -> bool:
     return envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get() and get_platform().is_sm90
 
 
+def _use_blackwell_fp8_block_gemv(
+    m: int,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    block_size: List[int],
+) -> bool:
+    n, k = weight.shape
+    return (
+        use_blackwell_fp8_block_gemv(m, n, k, block_size)
+        and get_fp8_gemm_runner_backend().is_auto()
+        and not _deterministic_inference_enabled()
+        and not is_batch_invariant_mode_enabled()
+        and weight.dtype == torch.float8_e4m3fn
+        and weight.is_contiguous()
+        and weight_scale.dtype == torch.int32
+        and weight_scale.shape == (n, ceil_div(k // 128, 4))
+    )
+
+
 def _use_fp8_block_gemv(
     input_2d: torch.Tensor,
     weight: torch.Tensor,
@@ -2255,15 +2278,22 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
                 device=input.device,
             )
             return _finish(result)
-        result = w8a8_block_fp8_matmul_deepgemm(
-            input_2d,
-            weight,
-            input_scale,
-            weight_scale,
-            block_size,
-            output_dtype=output_dtype,
-            output=gemm_out,
-        )
+        if input_scale.dtype == torch.int32 and _use_blackwell_fp8_block_gemv(
+            input_2d.shape[0], weight, weight_scale, block_size
+        ):
+            result = blackwell_fp8_block_gemv(
+                input_2d, input_scale, weight, weight_scale, out=gemm_out
+            )
+        else:
+            result = w8a8_block_fp8_matmul_deepgemm(
+                input_2d,
+                weight,
+                input_scale,
+                weight_scale,
+                block_size,
+                output_dtype=output_dtype,
+                output=gemm_out,
+            )
         if bias is not None:
             result += bias
         if direct:
