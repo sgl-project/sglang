@@ -7,6 +7,7 @@ import torch
 from transformers.image_utils import SizeDict
 
 from sglang.srt.hardware_backend.npu.modules import qwen_vl_processor as mod
+from sglang.srt.utils import is_npu
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -90,15 +91,18 @@ class TestImageWrapper(CustomTestCase):
         )
 
         rng = torch.Generator().manual_seed(42)
-        for h, w in [(96, 64), (97, 64), (96, 65), (93, 65), (192, 128)]:
-            with self.subTest(h=h, w=w):
-                x = torch.randint(256, (2, 3, h, w), generator=rng, dtype=torch.uint8)
-                before = x.clone()
-                ref = resize(x, [96, 64], InterpolationMode.BICUBIC, antialias=True)
-                torch.testing.assert_close(
-                    resize_bicubic_u8(x, 96, 64), ref, rtol=0, atol=0
-                )
-                self.assertTrue(torch.equal(x, before))
+        devices = ("cpu", "npu") if is_npu() else ("cpu",)
+        shapes = [(96, 64), (97, 64), (96, 65), (93, 65), (192, 128), (193, 65)]
+        for h, w in shapes:
+            x = torch.randint(256, (2, 3, h, w), generator=rng, dtype=torch.uint8)
+            ref = resize(x, [96, 64], InterpolationMode.BICUBIC, antialias=True)
+            for device in devices:
+                with self.subTest(h=h, w=w, device=device):
+                    inputs = x.to(device, copy=True)
+                    actual = resize_bicubic_u8(inputs, 96, 64)
+                    self.assertEqual(actual.device.type, device)
+                    torch.testing.assert_close(actual.cpu(), ref, rtol=0, atol=0)
+                    self.assertTrue(torch.equal(inputs.cpu(), x))
 
     def test_grouped_image_processor_parity(self):
         from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
@@ -106,17 +110,18 @@ class TestImageWrapper(CustomTestCase):
         )
 
         processor = Qwen2VLImageProcessor(
-            patch_size=16, image_mean=[0.5] * 3, image_std=[0.5] * 3
+            patch_size=16,
+            size={"shortest_edge": 32 * 32, "longest_edge": 96 * 96},
+            image_mean=[0.5] * 3,
+            image_std=[0.5] * 3,
         )
         rng = torch.Generator().manual_seed(0)
         images = [
             torch.randint(256, (3, h, w), dtype=torch.uint8, generator=rng)
-            for h, w in [(95, 64), (65, 97), (95, 64)]
+            for h, w in [(95, 64), (65, 97), (384, 384), (95, 64)]
         ]
         refs = [processor(x, return_tensors="pt") for x in images]
-        devices = ["cpu"]
-        if hasattr(torch, "npu") and torch.npu.is_available():
-            devices.append("npu")
+        devices = ("cpu", "npu") if is_npu() else ("cpu",)
         with (
             mod.envs.SGLANG_USE_NPU_QWEN_VL_FIXED_POINT_RESIZE.override(True),
             patch.object(

@@ -53,7 +53,9 @@ def resize_bicubic_u8(images: torch.Tensor, height: int, width: int) -> torch.Te
         if total.dtype == torch.float32:
             total.mul_(2.0**-bits).floor_()
         else:
-            total.bitwise_right_shift_(bits)
+            # Int32 right shift falls back to CPU on A2. Mask before the
+            # float cast to keep rounding from crossing a pixel boundary.
+            total = total.bitwise_and_(-(1 << bits)).float().mul_(2.0**-bits)
         # Keep the exact byte values between passes, including at saturated edges.
         pixels = total.clamp_(0, 255)
     return pixels.to(torch.uint8)

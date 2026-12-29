@@ -107,8 +107,6 @@ def npu_wrapper_preprocess(func):
                     and stacked_images.shape[1] == 3
                     and resample
                     in (PILImageResampling.BICUBIC, tvF.InterpolationMode.BICUBIC)
-                    and height <= 2 * resized_height
-                    and width <= 2 * resized_width
                 ):
                     from sglang.srt.hardware_backend.npu.modules.qwen_vl_resize import (
                         resize_bicubic_u8,
