@@ -240,10 +240,6 @@ def _device_normalization_table(
     target_dtype = (
         output_dtype if output_dtype in _DIRECT_OUTPUT_DTYPES else torch.float32
     )
-    # keep CPU mock tests (fake CUDA tensors without a real CUDA device) on CPU LUTs
-    if device.type != "cuda" or not torch.cuda.is_available():
-        return lut if target_dtype == torch.float32 else lut.to(target_dtype)
-
     device_index = (
         torch.cuda.current_device() if device.index is None else int(device.index)
     )
@@ -366,7 +362,6 @@ def _classify_fast_images(
     input_data_format,
 ) -> Optional[tuple[list[tuple[str, object]], tuple[tuple[int, int], ...]]]:
     """Validate RGB uint8 inputs (CUDA/CPU tensors, PIL RGB, NumPy HWC/CHW) before any H2D copy."""
-    cuda_available = torch.cuda.is_available()
     specs: list[tuple[str, object]] = []
     shapes: list[tuple[int, int]] = []
     for image in images:
@@ -394,15 +389,13 @@ def _classify_fast_images(
                 else:
                     return None
             else:
-                if not cuda_available:
-                    return None
                 layout = _infer_host_rgb_layout(image.shape, input_data_format)
                 if layout is None:
                     return None
                 specs.append((f"cpu_{layout[0]}", image))
                 shapes.append((layout[1], layout[2]))
         elif isinstance(image, Image.Image):
-            if not cuda_available or image.mode != "RGB":
+            if image.mode != "RGB":
                 return None
             width, height = image.size
             if width <= 0 or height <= 0 or width * height * 3 > _MAX_INDEX:
@@ -411,8 +404,7 @@ def _classify_fast_images(
             shapes.append((height, width))
         elif isinstance(image, np.ndarray):
             if (
-                not cuda_available
-                or image.dtype != np.uint8
+                image.dtype != np.uint8
                 or image.ndim != 3
                 or image.size == 0
                 or image.size > _MAX_INDEX
@@ -436,8 +428,15 @@ def _writable_contiguous_u8(image: np.ndarray) -> np.ndarray:
 
 def _materialize_cuda_hwc(
     specs: list[tuple[str, object]], target_device: torch.device
-) -> list[torch.Tensor]:
-    """Convert validated RGB uint8 inputs into CUDA HWC [H, W, 3] tensors without CHW roundtrips."""
+) -> tuple[
+    list[torch.Tensor], Optional[torch.Tensor], Optional[dict[int, tuple[int, int]]]
+]:
+    """Convert validated RGB uint8 inputs into CUDA HWC [H, W, 3] tensors without CHW roundtrips.
+
+    Also returns the backing staged ``gpu_blob`` and per-index ``(start, end)``
+    byte spans when host HWC inputs were packed into one pinned DMA, so
+    same-shape runs can pass a zero-copy NHWC view directly to ``resize_rgb``.
+    """
     # pack contiguous host RGB HWC inputs into one double-buffered pinned DMA when
     # they fit the fixed 8 MiB staging slot to avoid pageable H2D stalls and extra copies
     host_hwc_indices: list[int] = []
@@ -454,6 +453,8 @@ def _materialize_cuda_hwc(
             host_hwc_bytes += image.numel()
 
     staged_gpu: dict[int, torch.Tensor] = {}
+    staged_blob: Optional[torch.Tensor] = None
+    staged_spans: Optional[dict[int, tuple[int, int]]] = None
     if host_hwc_indices:
         acquired = _acquire_host_h2d_slot(host_hwc_bytes)
         if acquired is not None:
@@ -482,10 +483,12 @@ def _materialize_cuda_hwc(
                 _host_h2d_staging.events[slot] = torch.cuda.current_stream(
                     target_device
                 ).record_event()
+            staged_blob = gpu_blob
+            staged_spans = {}
             for idx, start, nbytes, height, width in spans:
-                staged_gpu[idx] = gpu_blob[start : start + nbytes].view(
-                    height, width, 3
-                )
+                end = start + nbytes
+                staged_spans[idx] = (start, end)
+                staged_gpu[idx] = gpu_blob[start:end].view(height, width, 3)
 
     hwc_images: list[torch.Tensor] = []
     for idx, (kind, image) in enumerate(specs):
@@ -518,7 +521,7 @@ def _materialize_cuda_hwc(
             hwc_images.append(
                 image.contiguous().to(target_device, non_blocking=True).permute(1, 2, 0)
             )
-    return hwc_images
+    return hwc_images, staged_blob, staged_spans
 
 
 def _geometry_config_key(image_processor, resolved: dict, *, family: str) -> tuple:
@@ -550,6 +553,31 @@ def _geometry_config_key(image_processor, resolved: dict, *, family: str) -> tup
     )
 
 
+def _staged_run_view(
+    staged_blob: Optional[torch.Tensor],
+    staged_spans: Optional[dict[int, tuple[int, int]]],
+    start_index: int,
+    end_index: int,
+    height: int,
+    width: int,
+) -> Optional[torch.Tensor]:
+    """Return a zero-copy [N, H, W, 3] view when every frame in the run is contiguous in staged_blob."""
+    if staged_blob is None or staged_spans is None:
+        return None
+    first = staged_spans.get(start_index)
+    if first is None:
+        return None
+    expected_start = first[1]
+    for idx in range(start_index + 1, end_index):
+        span = staged_spans.get(idx)
+        if span is None or span[0] != expected_start:
+            return None
+        expected_start = span[1]
+    return staged_blob[first[0] : expected_start].view(
+        end_index - start_index, height, width, 3
+    )
+
+
 def _resize_hwc_on_gpu_with_plan(
     hwc_images: list[torch.Tensor],
     *,
@@ -558,6 +586,8 @@ def _resize_hwc_on_gpu_with_plan(
     lut: Optional[torch.Tensor],
     lut_key: tuple,
     output_dtype: Optional[torch.dtype] = None,
+    staged_blob: Optional[torch.Tensor] = None,
+    staged_spans: Optional[dict[int, tuple[int, int]]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Execute mm.resize_rgb using a cached BatchResizePlan, batching same-shape runs."""
     patch_size = kwargs["patch_size"]
@@ -601,7 +631,18 @@ def _resize_hwc_on_gpu_with_plan(
         if run_len == 1:
             _run_kernel(hwc_images[run.start_index], plan, run.row_start, run.row_end)
         elif run_len * plan.source_height * plan.source_width * 3 <= _MAX_INDEX:
-            batched = torch.stack(hwc_images[run.start_index : run.end_index], dim=0)
+            batched = _staged_run_view(
+                staged_blob,
+                staged_spans,
+                run.start_index,
+                run.end_index,
+                plan.source_height,
+                plan.source_width,
+            )
+            if batched is None:
+                batched = torch.stack(
+                    hwc_images[run.start_index : run.end_index], dim=0
+                )
             _run_kernel(batched, plan, run.row_start, run.row_end)
         else:
             row_start = run.row_start
@@ -702,7 +743,6 @@ def _try_fast_gpu_image_preprocess(
         geo_key,
         lambda h, w: _canvas_tuple(canvas_of(h, w, resolved)),
         patch_size=resolved["patch_size"],
-        merge_size=resolved["merge_size"],
     )
     if (
         max_gpu_bytes is not None
@@ -710,7 +750,7 @@ def _try_fast_gpu_image_preprocess(
     ):
         return None
 
-    hwc_images = _materialize_cuda_hwc(specs, target_device)
+    hwc_images, staged_blob, staged_spans = _materialize_cuda_hwc(specs, target_device)
     pixel_values, image_grid_thw = _resize_hwc_on_gpu_with_plan(
         hwc_images,
         batch_plan=batch_plan,
@@ -718,6 +758,8 @@ def _try_fast_gpu_image_preprocess(
         lut=lut,
         lut_key=lut_key,
         output_dtype=output_dtype,
+        staged_blob=staged_blob,
+        staged_spans=staged_spans,
     )
     return pixel_values, image_grid_thw, batch_plan, resolved
 
@@ -814,7 +856,6 @@ def _resize_on_gpu(
         geo_key,
         lambda h, w: _canvas_tuple(canvas_of(h, w, kwargs)),
         patch_size=kwargs["patch_size"],
-        merge_size=kwargs["merge_size"],
     )
     pixel_values, image_grid_thw = _resize_hwc_on_gpu_with_plan(
         [image.permute(1, 2, 0) for image in images],

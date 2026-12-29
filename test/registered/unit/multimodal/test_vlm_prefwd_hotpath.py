@@ -1471,9 +1471,19 @@ class TestPoolRecycleAndExactGpuWrapper(CustomTestCase):
                 def cpu_empty(shape, *, dtype=None, device=None):
                     return original_empty(shape, dtype=dtype, device="cpu")
 
+                def fake_device_lut(lut, *, output_dtype=None, **_):
+                    if lut is None or output_dtype is None:
+                        return lut
+                    return lut.to(output_dtype)
+
                 with (
                     patch.object(
                         ip, "rescale_and_normalize", side_effect=counted_rescale
+                    ),
+                    patch.object(
+                        exact_mod,
+                        "_device_normalization_table",
+                        side_effect=fake_device_lut,
                     ),
                     patch.object(exact_mod, "get_kernel", return_value=fake_resize),
                     patch.object(exact_mod.torch, "empty", side_effect=cpu_empty),
@@ -1497,6 +1507,11 @@ class TestPoolRecycleAndExactGpuWrapper(CustomTestCase):
                 old_cache = ip._exact_fast_cache
                 ip.image_mean = (0.25, 0.25, 0.25)
                 with (
+                    patch.object(
+                        exact_mod,
+                        "_device_normalization_table",
+                        side_effect=fake_device_lut,
+                    ),
                     patch.object(exact_mod, "get_kernel", return_value=fake_resize),
                     patch.object(exact_mod.torch, "empty", side_effect=cpu_empty),
                 ):

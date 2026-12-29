@@ -46,11 +46,8 @@ class ImageGeometryPlan(msgspec.Struct, frozen=True):
     content_width: int
     pad_bottom: int
     pad_right: int
-    canvas_height: int
-    canvas_width: int
     grid_thw: tuple[int, int, int]
     num_patches: int
-    num_tokens: int
     estimated_gpu_bytes: int
 
 
@@ -67,7 +64,6 @@ class SameShapeRun(msgspec.Struct, frozen=True):
 class BatchResizePlan(msgspec.Struct, frozen=True):
     """Cached multi-camera batch resize layout derived purely from input shapes and config."""
 
-    plans: tuple[ImageGeometryPlan, ...]
     runs: tuple[SameShapeRun, ...]
     total_patches: int
     row_counts: tuple[int, ...]
@@ -122,7 +118,6 @@ class ResolutionGeometryPlanCache:
         compute_canvas: Callable[[int, int], tuple[int, int, int, int]],
         *,
         patch_size: int,
-        merge_size: int,
     ) -> ImageGeometryPlan:
         """Return cached geometry plan for (height, width, config_key), building on miss."""
         key = (height, width, config_key)
@@ -145,11 +140,8 @@ class ResolutionGeometryPlanCache:
             content_width=content_w,
             pad_bottom=pad_bottom,
             pad_right=pad_right,
-            canvas_height=canvas_h,
-            canvas_width=canvas_w,
             grid_thw=(1, grid_h, grid_w),
             num_patches=num_patches,
-            num_tokens=num_patches // (merge_size * merge_size),
             estimated_gpu_bytes=(
                 height * width * _PREPROCESS_SOURCE_BYTES_PER_PIXEL
                 + canvas_h * canvas_w * _PREPROCESS_TARGET_BYTES_PER_PIXEL
@@ -166,7 +158,6 @@ class ResolutionGeometryPlanCache:
         compute_canvas: Callable[[int, int], tuple[int, int, int, int]],
         *,
         patch_size: int,
-        merge_size: int,
     ) -> BatchResizePlan:
         """Return cached multi-image resize plan including consecutive same-shape runs."""
         batch_key = (shapes, config_key)
@@ -183,7 +174,6 @@ class ResolutionGeometryPlanCache:
                 config_key,
                 compute_canvas,
                 patch_size=patch_size,
-                merge_size=merge_size,
             )
             for height, width in shapes
         )
@@ -215,7 +205,6 @@ class ResolutionGeometryPlanCache:
             idx = end_idx
 
         batch_plan = BatchResizePlan(
-            plans=plans,
             runs=tuple(runs),
             total_patches=row_cursor,
             row_counts=tuple(plan.num_patches for plan in plans),

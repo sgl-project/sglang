@@ -32,7 +32,6 @@ from sglang.srt.models.qwen3_omni_moe import Qwen3OmniMoeForConditionalGeneratio
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
 from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
-from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.identity import (
     next_uncached_identity,
     resolve_multimodal_item_hashes,
@@ -78,7 +77,10 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     smart_nframes as smart_nframes,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import smart_resize as smart_resize
-from sglang.srt.multimodal.serving_preprocessing import is_cuda_out_of_memory
+from sglang.srt.multimodal.serving_preprocessing import (
+    is_cuda_out_of_memory,
+    retry_on_cpu_after_gpu_oom,
+)
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
@@ -817,9 +819,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 features, grid, len(entries), self._maybe_offload_features
             )
 
-        # Direct fixed-resolution fast path: reuses cached geometry/batch plans,
+        # direct fixed-resolution fast path: reuses cached geometry/batch plans,
         # skips redundant smart_resize cost checks, writes model dtype directly
-        # via CUDA LUT when eligible, and batches consecutive same-shape cameras.
+        # via CUDA LUT when eligible, and batches consecutive same-shape cameras
         ip = processor.image_processor
         if isinstance(ip, ExactGpuImageProcessorBase):
             skip_cast = bool(image_kwargs.get("_sglang_skip_pixel_cast", False))
@@ -834,8 +836,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             )
             direct_dtype = None if skip_cast else self._pixel_values_dtype
             raw_images = [entry.media for entry in entries]
-            fast_oom = False
-            try:
+
+            def _run_direct_gpu():
                 with self._temporary_fast_processor_cuda_pool(processor_device):
                     fast = ip.try_fast_preprocess_batch(
                         raw_images,
@@ -844,29 +846,32 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                         output_dtype=direct_dtype,
                         max_gpu_bytes=_PREPROCESS_GPU_BUDGET_BYTES,
                     )
-                    if fast is not None:
-                        features, grid, batch_plan = fast
-                        if not skip_cast:
-                            features = self._cast_pixel_values(features)
-                        offload = self._maybe_offload_features
-                        split_features = [
-                            offload(part)
-                            for part in features.split(batch_plan.row_counts)
-                        ]
-                        del features
-                        return split_features, grid
-            except RuntimeError as e:
-                if not is_cuda_out_of_memory(e):
-                    raise
-                logger.warning("Qwen-VL image preprocessing OOM; retrying on CPU")
-                fast_oom = True
-            if fast_oom:
-                # Outside the except block so failed GPU tensors are freed before empty_cache.
-                torch.cuda.empty_cache()
+                    if fast is None:
+                        return None
+                    features, grid, batch_plan = fast
+                    if not skip_cast:
+                        features = self._cast_pixel_values(features)
+                    offload = self._maybe_offload_features
+                    split_features = [
+                        offload(part) for part in features.split(batch_plan.row_counts)
+                    ]
+                    del features
+                    return split_features, grid
+
+            def _retry_direct_on_cpu():
                 features, grid = self._run_image_processor_on_cpu(
                     processor, entries, image_kwargs
                 )
                 return self._split_per_image(features, grid, len(entries), _keep)
+
+            direct_result = retry_on_cpu_after_gpu_oom(
+                _run_direct_gpu,
+                _retry_direct_on_cpu,
+                device=processor_device,
+                what="Qwen-VL image preprocessing",
+            )
+            if direct_result is not None:
+                return direct_result
 
         factor, min_pixels, max_pixels = self._preprocess_cost_params(
             processor, image_kwargs
@@ -1308,13 +1313,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 item.processor_fingerprint = fingerprint
                 item.set_identity(raw_identity)
             elif fingerprint is not None:
-                # Compute processor-bound identity once before building
-                # padded_input_ids so neither _compute_pad_values nor padding
-                # runs twice during finalize_cache_identities.
-                item.processor_fingerprint = fingerprint
-                item.set_identity(
-                    structured_digest(("processor", fingerprint, raw_identity))
-                )
+                # assign raw identity then bind via MultimodalDataItem's canonical
+                # helper before padding so pad values and padded_input_ids run once
+                item.identity = raw_identity
+                item.bind_processor_fingerprint(fingerprint)
             else:
                 item.set_identity(raw_identity)
             mm_items.append(item)

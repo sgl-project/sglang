@@ -205,12 +205,8 @@ class TestResolutionGeometryPlanCacheAndMropeCache(CustomTestCase):
             return (h // 32) * 32, (w // 32) * 32, 0, 0
 
         real = ((540, 960), (360, 640), (360, 640))
-        p1 = cache.get_or_build_batch_plan(
-            real, ("q", 16), canvas, patch_size=16, merge_size=2
-        )
-        p2 = cache.get_or_build_batch_plan(
-            real, ("q", 16), canvas, patch_size=16, merge_size=2
-        )
+        p1 = cache.get_or_build_batch_plan(real, ("q", 16), canvas, patch_size=16)
+        p2 = cache.get_or_build_batch_plan(real, ("q", 16), canvas, patch_size=16)
         self.assertIs(p1, p2)
         self.assertEqual(calls, 2)
         self.assertEqual(
@@ -218,7 +214,7 @@ class TestResolutionGeometryPlanCacheAndMropeCache(CustomTestCase):
         )
 
         abc = cache.get_or_build_batch_plan(
-            ((450, 600),) * 3, ("q", 16), canvas, patch_size=16, merge_size=2
+            ((450, 600),) * 3, ("q", 16), canvas, patch_size=16
         )
         self.assertEqual([(r.start_index, r.end_index) for r in abc.runs], [(0, 3)])
         self.assertEqual(abc.total_patches, sum(abc.row_counts))
@@ -228,7 +224,6 @@ class TestResolutionGeometryPlanCacheAndMropeCache(CustomTestCase):
             ("q", 16),
             canvas,
             patch_size=16,
-            merge_size=2,
         )
         self.assertEqual(len(interleaved.runs), 3)
 
@@ -239,10 +234,9 @@ class TestResolutionGeometryPlanCacheAndMropeCache(CustomTestCase):
                 ("c", 16),
                 lambda h, w: (64, 64, 0, 0),
                 patch_size=16,
-                merge_size=2,
             )
-            for ip in pl.plans:
-                for val in msgspec.structs.asdict(ip).values():
+            for run in pl.runs:
+                for val in msgspec.structs.asdict(run.plan).values():
                     self.assertNotIsInstance(
                         val, (torch.Tensor, np.ndarray, Image.Image)
                     )
@@ -431,17 +425,30 @@ class TestFixedCameraExactGpuParity(CustomTestCase):
                     exact_ip([pil_img], device="cuda", return_tensors="pt", **kw),
                 )
 
-        # warm fixed-camera steps skip smart_resize + HF _preprocess and batch same-shape runs
+        # warm fixed-camera steps skip smart_resize + HF _preprocess, batch same-shape
+        # runs, and reuse zero-copy staged gpu_blob views instead of torch.stack
         real_b, abc_b = _real_pils(70), [_pil(450, 600, 73 + i) for i in range(3)]
+        abc_cuda = [
+            torch.from_numpy(_rgb(450, 600, 73 + i).copy())
+            .permute(2, 0, 1)
+            .contiguous()
+            .cuda()
+            for i in range(3)
+        ]
         exact_ip(real_b, device="cuda", return_tensors="pt")
         exact_ip(abc_b, device="cuda", return_tensors="pt")
-        orig_resize = get_kernel("mm.resize_rgb")
-        calls = 0
+        orig_resize, orig_stack = get_kernel("mm.resize_rgb"), torch.stack
+        calls, stack_calls = 0, 0
 
         def count_resize(*a, **kw):
             nonlocal calls
             calls += 1
             return orig_resize(*a, **kw)
+
+        def count_stack(*a, **kw):
+            nonlocal stack_calls
+            stack_calls += 1
+            return orig_stack(*a, **kw)
 
         with (
             patch.object(
@@ -455,13 +462,17 @@ class TestFixedCameraExactGpuParity(CustomTestCase):
                 side_effect=AssertionError("warm HF _preprocess"),
             ),
             patch.object(exact_mod, "get_kernel", return_value=count_resize),
+            patch.object(exact_mod.torch, "stack", side_effect=count_stack),
         ):
-            calls = 0
+            calls = stack_calls = 0
             exact_ip(abc_b, device="cuda", return_tensors="pt")
-            self.assertEqual(calls, 1)
-            calls = 0
+            self.assertEqual((calls, stack_calls), (1, 0))
+            calls = stack_calls = 0
             exact_ip(real_b, device="cuda", return_tensors="pt")
-            self.assertEqual(calls, 2)
+            self.assertEqual((calls, stack_calls), (2, 0))
+            calls = stack_calls = 0
+            exact_ip(abc_cuda, device="cuda", return_tensors="pt")
+            self.assertEqual((calls, stack_calls), (1, 1))
 
         # mutating processor config invalidates cached plans and LUTs
         for ip in (ref_ip, exact_ip):
@@ -524,14 +535,18 @@ class TestQwenVLEndToEndFixedCameraFastPath(CustomTestCase):
                         )
                         self.assertEqual(a_it.identity, w_it.identity)
 
-            # EXIF Orientation=6 (90-degree rotation) parity on JPEG bytes and PIL
+            # lazy Image.open() inputs stay on io_executor; loaded single PIL runs inline
             exif = Image.Exif()
             exif[274] = 6
             buf = io.BytesIO()
             _pil(360, 480, 85).save(buf, format="JPEG", quality=92, exif=exif.tobytes())
             exif_jpeg = buf.getvalue()
             exif_pil = Image.open(io.BytesIO(exif_jpeg))
+            probe_proc = _make_qwen3_proc(device="cuda")
+            self.assertFalse(probe_proc._is_in_memory_fast_image(exif_pil, batch_len=1))
             exif_pil.load()
+            self.assertTrue(probe_proc._is_in_memory_fast_image(exif_pil, batch_len=1))
+            self.assertFalse(probe_proc._is_in_memory_fast_image(exif_pil, batch_len=3))
             ids1 = _prompt_ids(1)
             for apply_exif in (True, False):
                 for kind, sample in (("jpeg", exif_jpeg), ("pil", exif_pil)):

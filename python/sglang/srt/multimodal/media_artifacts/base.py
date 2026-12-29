@@ -843,24 +843,38 @@ class MediaArtifactCacheMixin:
                 data = data["image"]
         return data
 
+    @staticmethod
+    def _is_loaded_pil_image(data: Any) -> bool:
+        """Whether data is a PIL image whose pixels are already decoded in memory."""
+        if not isinstance(data, Image.Image):
+            return False
+        # Pillow <13 stores ImagingCore in "im"; Pillow 13+ uses "_im" (and its
+        # .im property asserts non-None). Keep lazy Image.open() inputs on
+        # io_executor so file I/O and decode never block the tokenizer loop.
+        attrs = data.__dict__
+        if attrs.get("fp") is not None:
+            return False
+        return (attrs.get("_im") if "_im" in attrs else attrs.get("im")) is not None
+
     def _is_in_memory_fast_image(self, source: Any, *, batch_len: int) -> bool:
         """Whether source avoids io_executor fan-out.
 
-        Tensors, arrays, single PIL images, and GPU-decodable JPEG bytes run
-        inline on one worker; multi-image PIL batches stay on io_executor so
-        CPU RGBX->RGB scanline packing and BLAKE3 hashing run in parallel.
+        Tensors, arrays, single already-loaded PIL images, and GPU-decodable
+        JPEG bytes run inline on one worker; lazy PIL inputs and multi-image
+        PIL batches stay on io_executor so I/O, decode, RGBX->RGB packing, and
+        BLAKE3 hashing never block the tokenizer loop.
         """
         data = self._unwrap_image_source(source)
         if isinstance(data, (torch.Tensor, np.ndarray)):
             return True
         if isinstance(data, Image.Image):
-            return batch_len == 1
+            return batch_len == 1 and self._is_loaded_pil_image(data)
         return isinstance(data, bytes) and is_jpeg_with_cuda(
             data, self.gpu_image_decode
         )
 
     def _is_in_memory_pil_image(self, source: Any) -> bool:
-        return isinstance(self._unwrap_image_source(source), Image.Image)
+        return self._is_loaded_pil_image(self._unwrap_image_source(source))
 
     def _uncached_image_artifact_key(self, source: Any, modality: Modality) -> str:
         if self.processor_fingerprint is None:
