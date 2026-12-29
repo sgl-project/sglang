@@ -138,6 +138,7 @@ from sglang.srt.utils.device import (
     get_available_gpu_memory,
     is_cpu,
     is_cuda,
+    is_gfx95_supported,
     is_hip,
     is_mlu,
     is_musa,
@@ -152,6 +153,7 @@ _is_npu = is_npu()
 _is_cuda = is_cuda()
 _is_musa = is_musa()
 _is_hip = is_hip()
+_is_gfx95 = is_gfx95_supported()
 _is_mlu = is_mlu()
 _is_xpu = is_xpu()
 
@@ -992,7 +994,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 != positions.untyped_storage().data_ptr()
             ):
                 mrope_commit = mrope_candidate
-                if fold is not None:
+                if fold is not None or _is_gfx95:
                     mrope = mrope_candidate
 
         # Forward multiple steps
@@ -1092,7 +1094,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             forward_batch.positions,
                             draft_tokens_topk1,
                             i + 1,
+                            mrope_positions=mrope,
                         )
+                        mrope_updated = mrope is not None
                     else:
                         topk_index = torch.argmax(
                             logits_output.next_token_logits, dim=-1, keepdim=True
