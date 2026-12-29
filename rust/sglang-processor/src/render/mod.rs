@@ -145,6 +145,8 @@ pub enum ChatFormatter {
     /// Dynamo's K3 formatter: [`Self::render_prompt`] keeps Dynamo's request
     /// semantics, while [`Self::render_request`] follows SGLang's.
     KimiK3,
+    /// Kimi-K3.1 (`model_type == "kimi_k31"`), which adds `"medium"` effort.
+    KimiK31,
     /// MiniMax-M3's and M3.1's Jinja template, which `render_request` renders as SGLang does.
     MiniMaxM3 {
         formatter: PromptFormatter,
@@ -380,6 +382,11 @@ impl ChatFormatter {
                         message: error.to_string(),
                     })
             }
+            ChatFormatter::KimiK31 => KimiK3Formatter::new_k31(true)
+                .render_prompt(request)
+                .map_err(|error| TemplateError::Renderer {
+                    message: error.to_string(),
+                }),
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
                 // Typed messages serialize straight to JSON, skipping minijinja.
                 let messages = match request.typed_messages() {
@@ -411,9 +418,9 @@ impl ChatFormatter {
     /// dispatching; callers that need full chat-field validation first can use
     /// [`Self::prepare_chat`] or [`Self::validate_chat_input`]. Generic
     /// HuggingFace Jinja templates (`HuggingFace { mode: HuggingFaceMode::Strict(_), .. }`),
-    /// Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, Legacy, MiniMax-M3, Qwen3.8
-    /// and StepFun render this way; downgraded/native or unported
-    /// `HuggingFace` and Kimi K2.5 decline with
+    /// Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, Kimi K3.1, Legacy,
+    /// MiniMax-M3, Qwen3.8 and StepFun render this way; downgraded/native or
+    /// unported `HuggingFace` and Kimi K2.5 decline with
     /// [`TemplateError::NeedsRenderFallback`] and use [`Self::render_prompt`]
     /// or [`Self::prepare_chat_compat`].
     pub fn render_request(
@@ -489,8 +496,10 @@ impl ChatFormatter {
                 input,
             )
             .map(text),
-            ChatFormatter::KimiK3 => {
-                return render_kimi_k3(request, default_kwargs, input).map_err(TemplateError::from);
+            ChatFormatter::KimiK3 | ChatFormatter::KimiK31 => {
+                let is_k31 = matches!(self, ChatFormatter::KimiK31);
+                return render_kimi_k3(is_k31, request, default_kwargs, input)
+                    .map_err(TemplateError::from);
             }
             ChatFormatter::MiniMaxM3 {
                 formatter,
@@ -766,6 +775,7 @@ impl ChatFormatter {
         let needs_compat = match self {
             Self::Legacy(_)
             | Self::KimiK3
+            | Self::KimiK31
             | Self::DeepSeekV4(_)
             | Self::DeepSeekV41(_)
             | Self::HuggingFace {
@@ -822,7 +832,7 @@ impl ChatFormatter {
                 message: message.into(),
             });
         }
-        if matches!(formatter, Some(Self::KimiK3))
+        if matches!(formatter, Some(Self::KimiK3 | Self::KimiK31))
             || model_type.is_some_and(|t| {
                 t.eq_ignore_ascii_case("kimi_k3") || t.eq_ignore_ascii_case("kimi_k31")
             })
@@ -854,7 +864,7 @@ impl ChatFormatter {
     pub fn allows_compat_fallback(&self) -> bool {
         !matches!(
             self,
-            Self::KimiK3 | Self::DeepSeekV4(_) | Self::DeepSeekV41(_)
+            Self::KimiK3 | Self::KimiK31 | Self::DeepSeekV4(_) | Self::DeepSeekV41(_)
         )
     }
 
@@ -887,6 +897,21 @@ impl ChatFormatter {
         self.prepare_chat_with(request, defaults, options)?
             .encode(tokenizer)
             .map_err(TemplateError::Tokenize)
+    }
+
+    /// Select `KimiK31` vs `KimiK3` matching `dynamo_renderer::kimi_k3::KimiVersion::detect`:
+    /// `model_type` is authoritative; fall back to display-name basename only when absent.
+    pub fn kimi_k3_for(model_type: Option<&str>, display_name: &str) -> Self {
+        let model_type = model_type.map(str::to_ascii_lowercase);
+        let trimmed = display_name.trim_end_matches('/');
+        let basename = trimmed
+            .rsplit_once('/')
+            .map_or(trimmed, |(_, base)| base)
+            .to_ascii_lowercase();
+        match dynamo_renderer::kimi_k3::KimiVersion::detect(model_type.as_deref(), &basename) {
+            Some(dynamo_renderer::kimi_k3::KimiVersion::K31) => Self::KimiK31,
+            _ => Self::KimiK3,
+        }
     }
 
     /// DeepSeek-V4 or V4.1 through deepseek-recipe; `tokenizer_json`, the
@@ -989,6 +1014,7 @@ impl ChatFormatter {
             | ChatFormatter::DeepSeekV41(_)
             | ChatFormatter::Glm53 { .. }
             | ChatFormatter::KimiK3
+            | ChatFormatter::KimiK31
             | ChatFormatter::MiniMaxM3 { .. }
             | ChatFormatter::Qwen38 { .. }
             | ChatFormatter::Step3p5 { .. } => None,
@@ -1044,7 +1070,7 @@ impl ChatFormatter {
             | ChatFormatter::Step3p5 { thinking, .. } => {
                 thinking.default_policy().apply(args, named_tool_choice)
             }
-            ChatFormatter::KimiK3 => ThinkingTemplates::native(true, true)
+            ChatFormatter::KimiK3 | ChatFormatter::KimiK31 => ThinkingTemplates::native(true, true)
                 .default_policy()
                 .apply(args, named_tool_choice),
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
@@ -1682,6 +1708,7 @@ mod tests {
                 .unwrap(),
             ),
             ("kimi_k3", ChatFormatter::KimiK3),
+            ("kimi_k31", ChatFormatter::KimiK31),
             (
                 "minimax_m3",
                 ChatFormatter::from_tokenizer_config_with_type(
