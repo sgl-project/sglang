@@ -538,8 +538,8 @@ def moe_align_block_size_small(
     return sorted_ids, expert_ids, num_post
 
 
-# Prefill meets every row count: neither kernel below is compiled per row count (a plain int argument would be, for
-# 1 and for multiples of 16, and a compile-time block count for every power of two).
+# The slot and block counts of the next two kernels stay dynamic, so a new prompt length does not compile them again
+# (Triton would otherwise specialize an int argument on being a multiple of 16).
 @triton.jit(do_not_specialize=["n"])
 def _align_count_kernel(
     ids_ptr, counts_ptr, n, local_start, E: tl.constexpr, BLOCK: tl.constexpr
