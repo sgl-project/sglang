@@ -77,13 +77,86 @@ def _div_ceil(a: int, b: int) -> int:
     return -(-a // b)
 
 
-# Measured on B200
-_RMSNORM_SCHEDULE_OVERRIDES = {
+# Measured on B200 (32 B vector loads)
+_RMSNORM_SCHEDULE_OVERRIDES_32B = {
     1536: ((96, 1), (96, 2)),
     3072: ((192, 1), (64, 1)),
 }
-_RMSNORM_MAX_THREADS = 256
-_RMSNORM_MAX_THREADS_FUSED = 512
+_RMSNORM_MAX_THREADS_32B = 256
+_RMSNORM_MAX_THREADS_FUSED_32B = 512
+
+# Measured on H100 (SM90) and L4 (SM89) with 16 B loads; double the SM100 cap for 2x num_vecs.
+_RMSNORM_MAX_THREADS_16B = 512
+_RMSNORM_MAX_DECODE_1VEC_THREADS_16B = 256
+
+
+def _rmsnorm_vec_bytes() -> int:
+    if is_hip_runtime() or is_musa_runtime():
+        return 16
+    return 32 if current_arch().is_sm_at_least(10) else 16
+
+
+def _schedule_rmsnorm_for_vec_bytes(
+    dim: int,
+    dtype_bytes: int,
+    fused_add: bool,
+    vec_bytes: int,
+) -> Tuple[RMSNormSchedule, RMSNormSchedule, int]:
+    def _threads_per_row(num_vecs: int, vecs_per_thread: int, max_threads: int) -> int:
+        if num_vecs < 32:
+            # a row shorter than a warp takes a power-of-two slice of it
+            # only one vector per thread
+            return 1 << (num_vecs - 1).bit_length()
+        threads = _div_ceil(_div_ceil(num_vecs, vecs_per_thread), 32) * 32
+        return min(max_threads, threads)
+
+    num_vecs = _div_ceil(dim * dtype_bytes, vec_bytes)
+    if vec_bytes == 32:
+        threads = _threads_per_row(num_vecs, 2, _RMSNORM_MAX_THREADS_32B)
+        if num_vecs < 32:
+            # several short rows share a warp; the CTA is always 4 warps, one vector per thread
+            decode = prefill = (threads, 128 // threads)
+        else:
+            default_config = (threads, 1), (threads, max(1, min(8, 256 // threads)))
+            decode, prefill = _RMSNORM_SCHEDULE_OVERRIDES_32B.get(dim, default_config)
+            if fused_add:
+                # two streams per thread: one vector each at decode, at most two at prefill
+                decode = (
+                    _threads_per_row(num_vecs, 1, _RMSNORM_MAX_THREADS_FUSED_32B),
+                    1,
+                )
+                threads = _threads_per_row(num_vecs, 2, _RMSNORM_MAX_THREADS_FUSED_32B)
+                if threads > prefill[0]:
+                    prefill = (threads, max(1, min(8, 256 // threads)))
+        # small rows switch to the packed form earlier: at D <= 1536 the one-row CTA loses from N = 256
+        threshold = 128 if dim <= 1536 else 512
+    else:
+        if num_vecs <= 32:
+            # At most one warp per row: pack to 4 warps/CTA with zero CTA barriers.
+            threads = 1 << (num_vecs - 1).bit_length()
+            decode = prefill = (threads, 128 // threads)
+            threshold = 512
+        else:
+            prefill_threads = _threads_per_row(num_vecs, 2, _RMSNORM_MAX_THREADS_16B)
+            # 1 vec/thread wins decode on 64 < num_vecs <= 256; keep <= 64 at 1 warp (no barrier).
+            decode_threads = (
+                _threads_per_row(num_vecs, 1, _RMSNORM_MAX_DECODE_1VEC_THREADS_16B)
+                if 64 < num_vecs <= 256
+                else prefill_threads
+            )
+            # Pack 4 rows/CTA only at <= 2 warps/row; >= 96 threads/row already fills SM warp slots.
+            prefill_rows = 4 if prefill_threads <= 64 else 1
+            decode_rows = 4 if (decode_threads == 32 and not fused_add) else 1
+            decode = (decode_threads, decode_rows)
+            prefill = (prefill_threads, prefill_rows)
+            # Measured crossover on H100/L4: packed 4-row CTAs need N > 512 to fill SMs.
+            threshold = 512 if prefill_rows > 1 else 256
+
+    return (
+        RMSNormSchedule(vec_bytes, *decode),
+        RMSNormSchedule(vec_bytes, *prefill),
+        threshold,
+    )
 
 
 @cache_once
@@ -93,41 +166,8 @@ def _schedule_rmsnorm(
     fused_add: bool,
 ) -> Tuple[RMSNormSchedule, RMSNormSchedule, int]:
     """(decode schedule, prefill schedule, token threshold)."""
-
-    def _rmsnorm_vec_bytes() -> int:
-        if is_hip_runtime() or is_musa_runtime():
-            return 16
-        return 32 if current_arch().is_sm_at_least(10) else 16
-
-    def _threads_per_row(num_vecs: int, vecs_per_thread: int, max_threads: int) -> int:
-        if num_vecs < 32:
-            # a row shorter than a warp takes a power-of-two slice of it
-            # only one vector per thread
-            return 1 << (num_vecs - 1).bit_length()
-        threads = _div_ceil(_div_ceil(num_vecs, vecs_per_thread), 32) * 32
-        return min(max_threads, threads)
-
-    vec_bytes = _rmsnorm_vec_bytes()
-    num_vecs = _div_ceil(dim * dtype_bytes, vec_bytes)
-    threads = _threads_per_row(num_vecs, 2, _RMSNORM_MAX_THREADS)
-    if num_vecs < 32:
-        # several short rows share a warp; the CTA is always 4 warps, one vector per thread
-        decode = prefill = (threads, 128 // threads)
-    else:
-        default_config = (threads, 1), (threads, max(1, min(8, 256 // threads)))
-        decode, prefill = _RMSNORM_SCHEDULE_OVERRIDES.get(dim, default_config)
-        if fused_add:
-            # two streams per thread: one vector each at decode, at most two at prefill
-            decode = (_threads_per_row(num_vecs, 1, _RMSNORM_MAX_THREADS_FUSED), 1)
-            threads = _threads_per_row(num_vecs, 2, _RMSNORM_MAX_THREADS_FUSED)
-            if threads > prefill[0]:
-                prefill = (threads, max(1, min(8, 256 // threads)))
-    # small rows switch to the packed form earlier: at D <= 1536 the one-row CTA loses from N = 256
-    threshold = 128 if dim <= 1536 else 512
-    return (
-        RMSNormSchedule(vec_bytes, *decode),
-        RMSNormSchedule(vec_bytes, *prefill),
-        threshold,
+    return _schedule_rmsnorm_for_vec_bytes(
+        dim, dtype_bytes, fused_add, _rmsnorm_vec_bytes()
     )
 
 
