@@ -40,9 +40,9 @@ def _verify_batch(bs: int, draft_token_num: int) -> SimpleNamespace:
 
 
 class TestLoRASpecVerifyBatchInfo(CustomTestCase):
-    def _backend(self, max_loras_per_batch: int = 2) -> TritonLoRABackend:
+    def _backend(self, max_device_loras: int = 2) -> TritonLoRABackend:
         return TritonLoRABackend(
-            max_loras_per_batch=max_loras_per_batch, device=torch.device("cuda")
+            max_device_loras=max_device_loras, device=torch.device("cuda")
         )
 
     def _prepare(self, backend, forward_batch, use_cuda_graph: bool):

@@ -41,11 +41,12 @@ def share_input_buffer(name: str, new_buffer: torch.Tensor) -> torch.Tensor:
     return canonical.as_strided(new_buffer.size(), new_buffer.stride())
 
 
-# Values that index the rope table, the KV pool, req_to_token, or the mamba
-# state pool, so stale content is unsafe to execute. build_decode_registry
-# asserts its ZERO-policy slots against this set.
+# Values that index the embedding table, rope table, the KV pool, req_to_token,
+# or the mamba state pool, so stale content is unsafe to execute.
+# build_decode_registry asserts its ZERO-policy slots against this set.
 INDEX_SEMANTIC_BUFFERS = frozenset(
     {
+        "input_ids",
         "positions",
         "mrope_positions",
         "out_cache_loc",

@@ -19,6 +19,7 @@ from sglang.multimodal_gen.runtime.distributed import get_decode_parallel_world_
 from sglang.multimodal_gen.runtime.layers.parallel_conv import (
     disable_spatial_parallel_decode,
 )
+from sglang.multimodal_gen.runtime.models.vaes.common import blend_tile_overlap
 from sglang.multimodal_gen.runtime.models.vaes.parallel.diffusers_spatial import (
     spatial_parallel_diffusers_decode,
 )
@@ -85,20 +86,10 @@ class AutoencoderKLMixin:
         )
 
     def blend_v(self, a: torch.Tensor, b: torch.Tensor, blend_extent: int):
-        blend_extent = min(a.shape[2], b.shape[2], blend_extent)
-        for y in range(blend_extent):
-            b[:, :, y, :] = a[:, :, -blend_extent + y, :] * (1 - y / blend_extent) + b[
-                :, :, y, :
-            ] * (y / blend_extent)
-        return b
+        return blend_tile_overlap(a, b, blend_extent, dim=2)
 
     def blend_h(self, a: torch.Tensor, b: torch.Tensor, blend_extent: int):
-        blend_extent = min(a.shape[3], b.shape[3], blend_extent)
-        for x in range(blend_extent):
-            b[:, :, :, x] = a[:, :, :, -blend_extent + x] * (1 - x / blend_extent) + b[
-                :, :, :, x
-            ] * (x / blend_extent)
-        return b
+        return blend_tile_overlap(a, b, blend_extent, dim=3)
 
     def _blend_tiles(self, rows, blend_extent: int, row_limit: int) -> torch.Tensor:
         # blending mutates tiles; preserve above-then-left order and row traversal

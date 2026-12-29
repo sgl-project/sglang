@@ -20,9 +20,10 @@
 //!   `tokenizer` and `mm` (the worker pools'), `scheduler` (the scheduler's
 //!   request ring);
 //! * `sglang:frontend_queue_full_total` (counter, `stage`): generations failed
-//!   as overloaded (503, or a 503 error item in a stream or batch) because a
+//!   as overloaded (503 by default; 429 for `mm` with `SGLANG_MM_QUEUE_FULL_SHED`) because a
 //!   stage queue was full: `tokenizer`, `mm` or `scheduler` (intake waits for
-//!   room instead);
+//!   room instead); and, as `mm_family`, those MM family admission turned
+//!   away above the MM queue's high-water mark (429, or a 429 error item);
 //! * `sglang:frontend_media_fetch_slot_wait_seconds` (histogram): how long a
 //!   media fetch waited for one of the process's fetch slots.
 //!
@@ -32,14 +33,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::message::config::{DisaggregationMode, MetricsConfig};
 use crate::message::finish_reason::FinishReason;
 use crate::message::request::GenerateRequest;
-use crate::message::response::{CachedTokensSplit, ChunkEvent, RequestStats, ResponseItem};
+use crate::message::response::{CachedTokensSplit, ChunkEvent, ResponseItem};
 use crate::utils::error::{Error, QueueStage};
 use crate::utils::prometheus::{self, Entry};
 
@@ -175,7 +176,12 @@ impl CounterFamily {
     /// sample keeps it.
     fn entries(&self, out: &mut Vec<Entry>) {
         let metric_name = self.name.strip_suffix("_total").unwrap_or(self.name);
-        for (labels, counter) in self.series.read().unwrap().iter() {
+        for (labels, counter) in self
+            .series
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
             out.push(Entry {
                 key: prometheus::mmap_key(metric_name, self.name, labels, self.help),
                 value: counter.0.load(Ordering::Relaxed) as f64,
@@ -207,10 +213,16 @@ impl ExtensionCounter {
                 .find(|counter| counter.0.name == name)
                 .copied()
         };
-        if let Some(counter) = find(&EXTENSION_COUNTERS.read().unwrap()) {
+        if let Some(counter) = find(
+            &EXTENSION_COUNTERS
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        ) {
             return counter;
         }
-        let mut counters = EXTENSION_COUNTERS.write().unwrap();
+        let mut counters = EXTENSION_COUNTERS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(counter) = find(&counters) {
             return counter;
         }
@@ -263,10 +275,16 @@ impl ExtensionHistogram {
                 .find(|histogram| histogram.0.name == name)
                 .copied()
         };
-        if let Some(histogram) = find(&EXTENSION_HISTOGRAMS.read().unwrap()) {
+        if let Some(histogram) = find(
+            &EXTENSION_HISTOGRAMS
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        ) {
             return Ok(histogram);
         }
-        let mut histograms = EXTENSION_HISTOGRAMS.write().unwrap();
+        let mut histograms = EXTENSION_HISTOGRAMS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(histogram) = find(&histograms) {
             return Ok(histogram);
         }
@@ -301,6 +319,84 @@ impl ExtensionHistogram {
     }
 }
 
+/// Every [`ExtensionGauge`] registered in this process.
+static EXTENSION_GAUGES: RwLock<Vec<&'static ExtensionGauge>> = RwLock::new(Vec::new());
+
+/// A gauge family set by code that holds no [`FrontendMetrics`], written
+/// with the frontend's own families (see [`ExtensionCounter`]) as a
+/// prometheus_client `livemin` gauge: `/metrics` shows each series' least
+/// value over processes, as suits a deadline such as a certificate's expiry.
+pub(crate) struct ExtensionGauge {
+    name: &'static str,
+    help: &'static str,
+    /// Each series' value, as `f64` bits.
+    series: Series<AtomicU64>,
+}
+
+impl ExtensionGauge {
+    /// Register a family. A name registered again returns the first
+    /// registration (and its help). The family lives for the rest of the
+    /// process.
+    pub(crate) fn register(name: &'static str, help: &'static str) -> &'static Self {
+        let find =
+            |gauges: &[&'static Self]| gauges.iter().find(|gauge| gauge.name == name).copied();
+        if let Some(gauge) = find(
+            &EXTENSION_GAUGES
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        ) {
+            return gauge;
+        }
+        let mut gauges = EXTENSION_GAUGES
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(gauge) = find(&gauges) {
+            return gauge;
+        }
+        let gauge: &'static Self = Box::leak(Box::new(Self {
+            name,
+            help,
+            series: RwLock::default(),
+        }));
+        gauges.push(gauge);
+        gauge
+    }
+
+    /// Set the series with these labels to `value`.
+    pub(crate) fn set(&self, labels: &[(&str, &str)], value: f64) {
+        series_or_insert(
+            &self.series,
+            |l| same_labels(l, labels),
+            || owned_labels(labels),
+            AtomicU64::default,
+        )
+        .store(value.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The value of the series with these labels; `None` when there is no
+    /// such series.
+    #[cfg(test)]
+    pub(crate) fn value(&self, labels: &[(&str, &str)]) -> Option<f64> {
+        existing_series(&self.series, labels)
+            .map(|value| f64::from_bits(value.load(Ordering::Relaxed)))
+    }
+
+    fn entries(&self, out: &mut Vec<Entry>) {
+        for (labels, value) in self
+            .series
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            out.push(Entry {
+                key: prometheus::mmap_key(self.name, self.name, labels, self.help),
+                value: f64::from_bits(value.load(Ordering::Relaxed)),
+                timestamp: 0.0,
+            });
+        }
+    }
+}
+
 /// An extension's labels as a series key: sorted by name, as the written key
 /// sorts them, so one label set in any order is one series.
 fn owned_labels(labels: &[(&str, &str)]) -> Labels {
@@ -330,7 +426,7 @@ fn same_labels(stored: &Labels, labels: &[(&str, &str)]) -> bool {
 fn existing_series<T>(series: &Series<T>, labels: &[(&str, &str)]) -> Option<Arc<T>> {
     series
         .read()
-        .unwrap()
+        .unwrap_or_else(PoisonError::into_inner)
         .iter()
         .find(|(l, _)| same_labels(l, labels))
         .map(|(_, series)| series.clone())
@@ -346,10 +442,15 @@ fn series_or_insert<T>(
     labels: impl FnOnce() -> Labels,
     new: impl FnOnce() -> T,
 ) -> Arc<T> {
-    if let Some((_, found)) = series.read().unwrap().iter().find(|(l, _)| matches(l)) {
+    if let Some((_, found)) = series
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(l, _)| matches(l))
+    {
         return found.clone();
     }
-    let mut series = series.write().unwrap();
+    let mut series = series.write().unwrap_or_else(PoisonError::into_inner);
     // Another thread may have created it between the two locks.
     if let Some((_, found)) = series.iter().find(|(l, _)| matches(l)) {
         return found.clone();
@@ -403,7 +504,12 @@ impl HistogramFamily {
     /// prometheus_client's entries, in its creation order: `_sum`, then one
     /// `_bucket` per bound.
     fn entries(&self, out: &mut Vec<Entry>) {
-        for (labels, histogram) in self.series.read().unwrap().iter() {
+        for (labels, histogram) in self
+            .series
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
             let sum = f64::from_bits(histogram.sum.load(Ordering::Relaxed));
             out.push(Entry {
                 key: prometheus::mmap_key(
@@ -447,12 +553,26 @@ struct RequestSeries {
     uncached_prompt_tokens_histogram: Arc<Histogram>,
     generation_tokens_histogram: Arc<Histogram>,
     e2e_request_latency: Arc<Histogram>,
-    /// None of these on a PD prefill server.
-    time_to_first_token: Option<Arc<Histogram>>,
-    time_per_output_token: Option<Arc<Histogram>>,
-    inter_token_latency: Option<Arc<Histogram>>,
+    /// Registered on the first request that can decode (never while in PD
+    /// prefill mode).
+    time_to_first_token: OnceLock<Arc<Histogram>>,
+    time_per_output_token: OnceLock<Arc<Histogram>>,
+    inter_token_latency: OnceLock<Arc<Histogram>>,
     /// The label set, which `cached_tokens` extends with its `cache_source`.
     labels: Labels,
+    /// `labels` plus `is_streaming`, for TTFT and TPOT series.
+    stream_labels: Labels,
+}
+
+impl RequestSeries {
+    fn ensure_decode_latencies(&self, metrics: &FrontendMetrics) {
+        self.time_to_first_token
+            .get_or_init(|| metrics.time_to_first_token.series(&self.stream_labels));
+        self.time_per_output_token
+            .get_or_init(|| metrics.time_per_output_token.series(&self.stream_labels));
+        self.inter_token_latency
+            .get_or_init(|| metrics.inter_token_latency.series(&self.labels));
+    }
 }
 
 /// The frontend's metric families and where they are written.
@@ -463,7 +583,7 @@ pub(crate) struct FrontendMetrics {
     /// request's priority.
     priority_label: bool,
     /// A PD prefill server never observes TTFT, inter-token latency or TPOT.
-    prefill: bool,
+    prefill: AtomicBool,
     num_requests: CounterFamily,
     prompt_tokens: CounterFamily,
     generation_tokens: CounterFamily,
@@ -491,6 +611,8 @@ pub(crate) struct FrontendMetrics {
     counter_file: String,
     histogram_file: String,
     gauge_file: String,
+    /// The [`ExtensionGauge`]s' file.
+    min_gauge_file: String,
     /// The bytes last written per file; an unchanged file is not rewritten.
     written: Mutex<BTreeMap<String, Vec<u8>>>,
     /// When [`Self::flush_or_warn`] last logged a failure.
@@ -513,7 +635,7 @@ impl FrontendMetrics {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             priority_label: config.priority_label,
-            prefill: disaggregation_mode == DisaggregationMode::Prefill,
+            prefill: AtomicBool::new(disaggregation_mode == DisaggregationMode::Prefill),
             num_requests: CounterFamily::new(
                 "sglang:num_requests_total",
                 "Number of requests processed.",
@@ -590,7 +712,8 @@ impl FrontendMetrics {
             )?,
             queue_full: CounterFamily::new(
                 "sglang:frontend_queue_full_total",
-                "Generations the frontend failed as overloaded because a stage queue was full.",
+                "Generations the frontend failed as overloaded because a stage queue was full \
+                 (stage mm_family: turned away above the MM queue's high-water mark).",
             ),
             fetch_slot_wait: HistogramFamily::new(
                 "sglang:frontend_media_fetch_slot_wait_seconds",
@@ -603,6 +726,7 @@ impl FrontendMetrics {
             counter_file: format!("counter_rust-{pid}.db"),
             histogram_file: format!("histogram_rust-{pid}.db"),
             gauge_file: format!("gauge_livesum_rust-{pid}.db"),
+            min_gauge_file: format!("gauge_livemin_rust-{pid}.db"),
             written: Mutex::new(BTreeMap::new()),
             last_flush_warning: Mutex::new(None),
         };
@@ -610,9 +734,12 @@ impl FrontendMetrics {
         for stage in QueueStage::ALL {
             metrics.queue_full(stage);
         }
-        FETCH_SLOT_WAITS.lock().unwrap().push(Arc::downgrade(
-            &metrics.fetch_slot_wait.series(&metrics.labels),
-        ));
+        FETCH_SLOT_WAITS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::downgrade(
+                &metrics.fetch_slot_wait.series(&metrics.labels),
+            ));
         Ok(metrics)
     }
 
@@ -622,6 +749,14 @@ impl FrontendMetrics {
         request: &GenerateRequest,
         created_at: Instant,
     ) -> RequestMetrics {
+        // Never negative: a prefill clock ahead of this one must not make the
+        // time to first token shorter than this server's own.
+        let since_prefill_received = request.prefill_received_ts.map_or(0.0, |received| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            (now.as_secs_f64() - created_at.elapsed().as_secs_f64() - received).max(0.0)
+        });
         let sampling = &request.sampling_params;
         let has_grammar = [
             &sampling.json_schema,
@@ -637,6 +772,7 @@ impl FrontendMetrics {
             stream: request.stream,
             has_grammar,
             created_at,
+            since_prefill_received,
             first_output_at: None,
             last_at: created_at,
             ttft_observed: false,
@@ -646,8 +782,18 @@ impl FrontendMetrics {
             prompt_tokens: 0,
             cached_tokens: 0,
             cached_tokens_split: CachedTokensSplit::default(),
+            spec_verify_ct: 0,
             terminal: false,
         }
+    }
+
+    /// Update whether this server is currently in PD prefill mode.
+    pub(crate) fn set_prefill(&self, prefill: bool) {
+        self.prefill.store(prefill, Ordering::Release);
+    }
+
+    fn is_prefill(&self) -> bool {
+        self.prefill.load(Ordering::Acquire)
     }
 
     /// `/v1/loads` time spent reading the snapshots.
@@ -659,8 +805,17 @@ impl FrontendMetrics {
 
     fn request_series(&self, priority: Option<i64>, stream: bool) -> Arc<RequestSeries> {
         let priority = priority.filter(|_| self.priority_label);
-        if let Some(series) = self.by_label_set.read().unwrap().get(&(priority, stream)) {
-            return series.clone();
+        if let Some(series) = self
+            .by_label_set
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(priority, stream))
+        {
+            let series = series.clone();
+            if !self.is_prefill() {
+                series.ensure_decode_latencies(self);
+            }
+            return series;
         }
         // Python's `collect_metrics` labels, `is_streaming` added where the
         // family takes it.
@@ -672,7 +827,6 @@ impl FrontendMetrics {
         }
         let mut stream_labels = labels.clone();
         stream_labels.push(("is_streaming".into(), stream.to_string()));
-        let decodes = !self.prefill;
         let series = Arc::new(RequestSeries {
             num_requests: self.num_requests.series(&stream_labels),
             prompt_tokens: self.prompt_tokens.series(&stream_labels),
@@ -684,18 +838,23 @@ impl FrontendMetrics {
             uncached_prompt_tokens_histogram: self.uncached_prompt_tokens_histogram.series(&labels),
             generation_tokens_histogram: self.generation_tokens_histogram.series(&labels),
             e2e_request_latency: self.e2e_request_latency.series(&stream_labels),
-            time_to_first_token: decodes.then(|| self.time_to_first_token.series(&stream_labels)),
-            time_per_output_token: decodes
-                .then(|| self.time_per_output_token.series(&stream_labels)),
-            inter_token_latency: decodes.then(|| self.inter_token_latency.series(&labels)),
+            time_to_first_token: OnceLock::new(),
+            time_per_output_token: OnceLock::new(),
+            inter_token_latency: OnceLock::new(),
             labels,
+            stream_labels,
         });
-        self.by_label_set
+        let series = self
+            .by_label_set
             .write()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .entry((priority, stream))
             .or_insert(series)
-            .clone()
+            .clone();
+        if !self.is_prefill() {
+            series.ensure_decode_latencies(self);
+        }
+        series
     }
 
     fn counters(&self) -> [&CounterFamily; 7] {
@@ -729,29 +888,46 @@ impl FrontendMetrics {
         // Held from the snapshot through the write, so a scrape-triggered
         // flush racing the periodic one cannot write an older snapshot over
         // a newer one.
-        let mut written = self.written.lock().unwrap();
+        let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
         let mut counters = Vec::new();
         for family in self.counters() {
             family.entries(&mut counters);
         }
-        for counter in EXTENSION_COUNTERS.read().unwrap().iter() {
+        for counter in EXTENSION_COUNTERS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
             counter.0.entries(&mut counters);
         }
         let mut histograms = Vec::new();
         for family in self.histograms() {
             family.entries(&mut histograms);
         }
-        for histogram in EXTENSION_HISTOGRAMS.read().unwrap().iter() {
+        for histogram in EXTENSION_HISTOGRAMS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
             histogram.0.entries(&mut histograms);
         }
 
         self.queue_full.entries(&mut counters);
         self.fetch_slot_wait.entries(&mut histograms);
         let gauges = self.gauge_entries();
+        let mut min_gauges = Vec::new();
+        for gauge in EXTENSION_GAUGES
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            gauge.entries(&mut min_gauges);
+        }
         for (file, entries) in [
             (&self.counter_file, counters),
             (&self.histogram_file, histograms),
             (&self.gauge_file, gauges),
+            (&self.min_gauge_file, min_gauges),
         ] {
             if entries.is_empty() {
                 continue;
@@ -771,7 +947,10 @@ impl FrontendMetrics {
         let Err(error) = self.flush() else {
             return;
         };
-        let mut last = self.last_flush_warning.lock().unwrap();
+        let mut last = self
+            .last_flush_warning
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if last.is_none_or(|at| at.elapsed() >= FLUSH_WARNING_INTERVAL) {
             *last = Some(Instant::now());
             tracing::warn!(%error, dir = %self.dir.display(), "writing frontend metrics failed");
@@ -786,6 +965,9 @@ pub(crate) struct RequestMetrics {
     stream: bool,
     has_grammar: bool,
     created_at: Instant,
+    /// From the P/D prefill's receipt of the request to `created_at`, which
+    /// the time to first token adds (see [`GenerateRequest::prefill_received_ts`]).
+    since_prefill_received: f64,
     first_output_at: Option<Instant>,
     /// The inter-token latency baseline.
     last_at: Instant,
@@ -799,6 +981,9 @@ pub(crate) struct RequestMetrics {
     cached_tokens: u32,
     /// `cached_tokens` by cache tier.
     cached_tokens_split: CachedTokensSplit,
+    /// The latest output's speculative verify steps, which count with the
+    /// completion tokens seen up to it.
+    spec_verify_ct: u32,
     /// A terminal item (or the end of the stream) was seen; dropping the call
     /// before that aborts the request (see [`Self::call_dropped`]).
     terminal: bool,
@@ -813,6 +998,14 @@ impl RequestMetrics {
             Some(ResponseItem::Error(Error::QueueFull(stage))) => {
                 self.terminal = true;
                 self.metrics.queue_full(*stage).inc(1);
+            }
+            Some(ResponseItem::Error(Error::MmOffloadFull)) => {
+                self.terminal = true;
+                self.metrics.queue_full(QueueStage::Mm).inc(1);
+            }
+            Some(ResponseItem::Error(Error::MmFamilyShed)) => {
+                self.terminal = true;
+                self.metrics.queue_full(QueueStage::MmFamily).inc(1);
             }
             Some(_) | None => self.terminal = true,
         }
@@ -830,6 +1023,7 @@ impl RequestMetrics {
         self.completion_tokens += chunk.completion_tokens;
         self.prompt_tokens = chunk.prompt_tokens;
         self.cached_tokens = chunk.cached_tokens;
+        self.spec_verify_ct = chunk.spec_verify_ct;
         self.cached_tokens_split = extras
             .and_then(|extras| extras.cached_tokens_details.as_ref())
             .map_or(
@@ -849,7 +1043,7 @@ impl RequestMetrics {
             .as_ref()
             .and_then(FinishReason::kind_name);
         if !self.ttft_observed {
-            if finish_type != Some("abort") && !self.metrics.prefill {
+            if finish_type != Some("abort") && !self.metrics.is_prefill() {
                 self.ttft_observed = true;
                 self.last_at = now;
                 self.last_completion_tokens = self.completion_tokens;
@@ -865,8 +1059,11 @@ impl RequestMetrics {
         } else if self.completion_tokens > self.last_completion_tokens {
             let new_tokens = self.completion_tokens - self.last_completion_tokens;
             let interval = (now - self.last_at).as_secs_f64();
-            if let Some(histogram) = &self.series.inter_token_latency {
-                histogram.observe_many(interval, interval / new_tokens as f64, new_tokens);
+            if !self.metrics.is_prefill() {
+                self.series
+                    .inter_token_latency
+                    .get_or_init(|| self.metrics.inter_token_latency.series(&self.series.labels))
+                    .observe_many(interval, interval / new_tokens as f64, new_tokens);
             }
             self.last_at = now;
             self.last_completion_tokens = self.completion_tokens;
@@ -886,38 +1083,20 @@ impl RequestMetrics {
                 self.observe_first_token(first_token_at);
             }
             self.observe_finished(finish_type, first_token_at, now);
-            self.observe_spec_verify_calls(extras.and_then(|extras| extras.request_stats.as_ref()));
-        }
-    }
-
-    /// `observe_one_finished_request`'s `spec_verify_ct`: the verify steps a
-    /// finished request ran, which its terminal row's stats report (under
-    /// the `meta_info` key Python's `populate_spec_info` sets).
-    fn observe_spec_verify_calls(&self, stats: Option<&RequestStats>) {
-        let Some(verify_ct) = stats.and_then(|RequestStats(stats)| stats.get("spec_verify_ct"))
-        else {
-            return;
-        };
-        let Some(verify_ct) = verify_ct.as_u64() else {
-            tracing::error!(%verify_ct, "spec_verify_ct is not a count; not recorded");
-            return;
-        };
-        if verify_ct > 0 {
-            let series = &self.series;
-            series
-                .spec_verify_calls
-                .get_or_init(|| self.metrics.spec_verify_calls.series(&series.labels))
-                .inc(verify_ct);
         }
     }
 
     fn observe_first_token(&self, first_token_at: Instant) {
-        if let Some(histogram) = &self.series.time_to_first_token {
-            histogram.observe(
-                first_token_at
-                    .saturating_duration_since(self.created_at)
-                    .as_secs_f64(),
-            );
+        if !self.metrics.is_prefill() {
+            let latency = first_token_at.saturating_duration_since(self.created_at);
+            self.series
+                .time_to_first_token
+                .get_or_init(|| {
+                    self.metrics
+                        .time_to_first_token
+                        .series(&self.series.stream_labels)
+                })
+                .observe(self.since_prefill_received + latency.as_secs_f64());
         }
     }
 
@@ -926,6 +1105,12 @@ impl RequestMetrics {
         let series = &self.series;
         series.prompt_tokens.inc(u64::from(self.prompt_tokens));
         series.generation_tokens.inc(self.completion_tokens);
+        if self.spec_verify_ct > 0 {
+            series
+                .spec_verify_calls
+                .get_or_init(|| self.metrics.spec_verify_calls.series(&series.labels))
+                .inc(u64::from(self.spec_verify_ct));
+        }
         if self.cached_tokens > 0 {
             let CachedTokensSplit {
                 device,
@@ -956,13 +1141,20 @@ impl RequestMetrics {
         series
             .e2e_request_latency
             .observe((now - self.created_at).as_secs_f64());
-        if let Some(histogram) = &series.time_per_output_token
+        if !self.metrics.is_prefill()
             && matches!(finish_type, Some("stop" | "length"))
             && self.completion_tokens > 1
         {
             let decode = now.saturating_duration_since(first_token_at).as_secs_f64();
             if decode > 0.0 {
-                histogram.observe(decode / (self.completion_tokens - 1) as f64);
+                series
+                    .time_per_output_token
+                    .get_or_init(|| {
+                        self.metrics
+                            .time_per_output_token
+                            .series(&series.stream_labels)
+                    })
+                    .observe(decode / (self.completion_tokens - 1) as f64);
             }
         }
         series
@@ -979,9 +1171,10 @@ impl RequestMetrics {
     /// The request's call is being dropped. Before its terminal item, that
     /// aborts the request (the client went away): Python counts the abort with
     /// the base labels, then records the request as finished when the
-    /// scheduler's abort output arrives. Here the finish has the tokens seen so
-    /// far, and needs one output: before it, the request may still have been
-    /// queued, which Python's scheduler ends outside the stream, unrecorded.
+    /// scheduler's abort output arrives. Here the finish has the tokens and
+    /// verify steps seen so far, and needs one output: before it, the request
+    /// may still have been queued, which Python's scheduler ends outside the
+    /// stream, unrecorded.
     pub(crate) fn call_dropped(&self) {
         if self.terminal {
             return;
@@ -1001,12 +1194,15 @@ static FETCH_SLOT_WAITS: Mutex<Vec<Weak<Histogram>>> = Mutex::new(Vec::new());
 
 /// A media fetch waited `wait` for a fetch slot.
 pub(crate) fn observe_fetch_slot_wait(wait: Duration) {
-    FETCH_SLOT_WAITS.lock().unwrap().retain(|series| {
-        series
-            .upgrade()
-            .map(|histogram| histogram.observe(wait.as_secs_f64()))
-            .is_some()
-    });
+    FETCH_SLOT_WAITS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|series| {
+            series
+                .upgrade()
+                .map(|histogram| histogram.observe(wait.as_secs_f64()))
+                .is_some()
+        });
 }
 
 /// Reads how many items one stage queue holds.
@@ -1086,6 +1282,29 @@ mod tests {
     use crate::message::finish_reason::{AbortReason, FinishKind};
     use crate::message::ids::Rid;
     use crate::message::response::ChunkExtras;
+
+    /// A thread that panicked while holding a family's lock poisons it, but
+    /// later writes and reads of the family go on.
+    #[test]
+    fn a_poisoned_counter_family_still_counts() {
+        let counter = ExtensionCounter::register("sglang:test_poisoned_events_total", "");
+        let labels = [("case", "poisoned")];
+        counter.inc(&labels);
+        let poisoned = std::thread::spawn(move || {
+            let _held = counter.0.series.write().unwrap();
+            panic!("injected panic under the series lock");
+        })
+        .join();
+        assert!(poisoned.is_err());
+        assert!(counter.0.series.is_poisoned());
+        counter.inc(&labels);
+        counter.inc(&[("case", "new series")]);
+        assert_eq!(counter.value(&labels), Some(2));
+        assert_eq!(counter.value(&[("case", "new series")]), Some(1));
+        let mut entries = Vec::new();
+        counter.0.entries(&mut entries);
+        assert_eq!(entries.len(), 2, "both series are written");
+    }
 
     /// One family as Python's `TokenizerMetricsCollector` registers it.
     #[derive(serde::Deserialize, Debug, PartialEq)]
@@ -1208,7 +1427,7 @@ mod tests {
     }
 
     fn stop() -> Option<FinishReason> {
-        Some(FinishReason::Known(FinishKind::Stop { matched: None }))
+        Some(FinishReason::Known(FinishKind::stop(None)))
     }
 
     /// A terminal chunk with the given extras metadata.
@@ -1227,7 +1446,7 @@ mod tests {
     /// inter-token latency per new token after it, and the finished-request
     /// families at the end; a non-streaming request's first token is the
     /// terminal output less the scheduler's decode latency; cached tokens count
-    /// as device hits; verify calls count from the terminal row's stats, and a
+    /// as device hits; verify calls count from the latest output, and a
     /// label set with none has no series; a dropped call counts an abort, and
     /// a finished request once it had an output.
     #[test]
@@ -1252,14 +1471,11 @@ mod tests {
         let mut unary = metrics.start_request(&request(false, None), created);
         let decoded = ChunkExtras {
             decode_latency: Some(0.02),
-            request_stats: Some(RequestStats(serde_json::Map::from_iter([(
-                "spec_verify_ct".to_string(),
-                4.into(),
-            )]))),
             ..Default::default()
         };
         unary.observe(Some(&ResponseItem::Done(ChunkEvent {
             cached_tokens: 3,
+            spec_verify_ct: 4,
             ..terminal(5, stop(), decoded)
         })));
         unary.call_dropped();
@@ -1430,7 +1646,7 @@ mod tests {
             let framed =
                 frame_decode_batch_cols(&bytes(&batch["header"]), &[&bytes(&batch["data"])]);
             let mut events = Vec::new();
-            assert!(for_each_chunk(&framed[1..], |event| events.push(event)).ok);
+            assert!(for_each_chunk(&framed.slice(1..), |event| events.push(event)).ok);
             for event in events {
                 let rid = event.rid.as_str().to_owned();
                 // Never flushed, so the directory is not written.
@@ -1475,6 +1691,8 @@ mod tests {
                 message: None,
                 status_code: None,
                 err_type: None,
+                error_frame: None,
+                extra: Default::default(),
             },
         ))));
         let mut aborted = metrics.start_request(&request(true, None), Instant::now());
@@ -1528,6 +1746,43 @@ mod tests {
         }
     }
 
+    /// A PD decode's time to first token counts from its prefill's receipt
+    /// when the router names it, and never less than from its own receipt (a
+    /// prefill clock ahead of this one).
+    #[test]
+    fn decode_counts_time_to_first_token_from_the_prefill_receipt() {
+        let dir = temp_dir("decode");
+        let metrics = Arc::new(
+            FrontendMetrics::new(&config(&dir, BTreeMap::new()), DisaggregationMode::Decode)
+                .unwrap(),
+        );
+        let start = Instant::now();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let created = Instant::now() - Duration::from_millis(50);
+        // Received 200 ms before this server (plus the time from `now` to
+        // `created`), none named, a clock 10 s ahead: each adds that to its own
+        // latency, between 50 ms and the time elapsed since `created`.
+        for prefill_received_ts in [Some(now - 0.25), None, Some(now + 10.0)] {
+            let request = GenerateRequest {
+                prefill_received_ts,
+                ..request(true, None)
+            };
+            let mut call = metrics.start_request(&request, created);
+            call.observe(Some(&ResponseItem::Done(chunk(1, stop()))));
+        }
+        let (elapsed, sampled) = (created.elapsed(), start.elapsed());
+        let text = rendered(&metrics, &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let get = |name| sample(&text, &format!(r#"sglang:{name}{{is_streaming="true"}}"#));
+        assert_eq!(get("time_to_first_token_seconds_count"), Some(3.0));
+        let ttft = get("time_to_first_token_seconds_sum").unwrap();
+        let most = 0.2 + sampled.as_secs_f64() + 3.0 * elapsed.as_secs_f64();
+        assert!((0.35 - 1e-3..=most + 1e-3).contains(&ttft), "{ttft} {most}");
+    }
+
     /// Configured buckets replace the defaults; unsorted ones fail at startup,
     /// as prometheus_client's `Histogram` does.
     #[test]
@@ -1550,8 +1805,9 @@ mod tests {
     }
 
     /// Registered extension families are written with the frontend's own: a
-    /// counter series created before its first increment reads zero, and a
-    /// histogram keeps its own buckets.
+    /// counter series created before its first increment reads zero, a
+    /// histogram keeps its own buckets, and a gauge shows its last value with
+    /// no `pid` label (merged by its least value over processes).
     #[test]
     fn extension_families_are_exported() {
         let dir = temp_dir("extension");
@@ -1593,6 +1849,16 @@ mod tests {
             ExtensionHistogram::register("sglang:test_unsorted_seconds", "Unsorted.", &[2.0, 1.0])
                 .is_err()
         );
+        let gauge = ExtensionGauge::register(
+            "sglang:test_extension_deadline_seconds",
+            "A deadline set by a test extension.",
+        );
+        gauge.set(&[("what", "a")], 2.5);
+        gauge.set(&[("what", "a")], 4.0);
+        assert_eq!(gauge.value(&[("what", "a")]), Some(4.0));
+        assert_eq!(gauge.value(&[("what", "b")]), None);
+        let again = ExtensionGauge::register("sglang:test_extension_deadline_seconds", "Other.");
+        assert!(std::ptr::eq(again, gauge));
 
         let text = rendered(&metrics, &dir);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1635,6 +1901,18 @@ mod tests {
             ),
             Some(3.0)
         );
+        assert!(
+            text.contains("# TYPE sglang:test_extension_deadline_seconds gauge"),
+            "{text}"
+        );
+        assert_eq!(
+            sample(
+                &text,
+                r#"sglang:test_extension_deadline_seconds{what="a"} "#
+            ),
+            Some(4.0),
+            "{text}"
+        );
     }
 
     /// A stage queue's depth is read at each flush, without keeping the queue
@@ -1666,13 +1944,19 @@ mod tests {
                 ))
             })
         };
-        assert_eq!(refused(), [Some(0.0); 3]);
+        assert_eq!(refused(), [Some(0.0); 4]);
         let mut call = metrics.start_request(&request(false, None), Instant::now());
         call.observe(Some(&ResponseItem::Error(Error::Disconnected)));
-        assert_eq!(refused(), [Some(0.0); 3]);
+        assert_eq!(refused(), [Some(0.0); 4]);
         let mut call = metrics.start_request(&request(true, None), Instant::now());
         call.observe(Some(&ResponseItem::Error(Error::QueueFull(QueueStage::Mm))));
-        assert_eq!(refused(), [Some(0.0), Some(1.0), Some(0.0)]);
+        assert_eq!(refused(), [Some(0.0), Some(1.0), Some(0.0), Some(0.0)]);
+        let mut call = metrics.start_request(&request(true, None), Instant::now());
+        call.observe(Some(&ResponseItem::Error(Error::MmFamilyShed)));
+        assert_eq!(refused(), [Some(0.0), Some(1.0), Some(0.0), Some(1.0)]);
+        let mut call = metrics.start_request(&request(true, None), Instant::now());
+        call.observe(Some(&ResponseItem::Error(Error::MmOffloadFull)));
+        assert_eq!(refused(), [Some(0.0), Some(2.0), Some(0.0), Some(1.0)]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
