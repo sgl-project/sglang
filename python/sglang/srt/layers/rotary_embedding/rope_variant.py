@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.layers.rotary_embedding.base import (
     RotaryEmbedding,
 )
@@ -46,7 +47,7 @@ if _use_aiter_rope_gfx1250:
     import aiter
 
 
-class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
+class Phi3LongRoPEScaledRotaryEmbedding(BaseFusedOp):
     """Phi3 family of models scaled rotary embedding."""
 
     def __init__(
@@ -143,7 +144,32 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
     def can_fuse_kv_store(self, head_dim: int) -> bool:
         return False
 
-    def forward(
+    def forward_cpu(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        offsets: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # rotary_embedding_cpu only dispatches reduced floating types and needs
+        # query and the cache to share a dtype.
+        if not (
+            _is_cpu_amx_available
+            and query.dtype in (torch.bfloat16, torch.float16)
+            and query.dtype == self.long_short_cos_sin_cache.dtype
+        ):
+            return self.forward_native(positions, query, key, offsets)
+
+        k = self.original_max_position_embeddings
+        # The whole batch switches to the long cache once any position exceeds k.
+        idx = positions + (positions > k).any().long() * k
+        if offsets is not None:
+            idx = idx + offsets
+        return rotary_embedding_cpu(
+            idx, query, key, self.head_size, self.long_short_cos_sin_cache, True
+        )
+
+    def forward_native(
         self,
         positions: torch.Tensor,
         query: torch.Tensor,
@@ -405,12 +431,10 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             device=self.cos_sin_cache.device, dtype=torch.float32
         )
         with torch.no_grad():
-            cache = self._compute_cos_sin_cache()
-            assert cache.shape == self.cos_sin_cache.shape, (
-                cache.shape,
-                self.cos_sin_cache.shape,
+            # Every row, including those _ensure_cos_sin_cache_length appended.
+            self.cos_sin_cache.copy_(
+                self._compute_cos_sin_cache(num_positions=self.cos_sin_cache.shape[0])
             )
-            self.cos_sin_cache.copy_(cache)
         self._aiter_cos_sin = None
 
     def _build_aiter_cos_sin(self, dtype: torch.dtype) -> None:
@@ -473,10 +497,14 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             lerope_alpha=self.lerope_alpha,
         )
 
-    def _compute_cos_sin_cache(self) -> torch.Tensor:
+    def _compute_cos_sin_cache(
+        self, num_positions: Optional[float] = None
+    ) -> torch.Tensor:
+        if num_positions is None:
+            num_positions = self.max_position_embeddings * self.scaling_factor
         inv_freq = self._compute_inv_freq(self.scaling_factor)
         t = torch.arange(
-            self.max_position_embeddings * self.scaling_factor,
+            num_positions,
             device=self.device,
             dtype=torch.float32,
         )

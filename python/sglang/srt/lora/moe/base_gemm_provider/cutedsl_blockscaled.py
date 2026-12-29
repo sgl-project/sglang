@@ -435,6 +435,8 @@ class _CuteDslNvFp4Mixin(_CuteDslBlockScaledMixin):
                 "gemm2": quant_info.w2_input_scale,
             }
         else:
+            # Beside-base routing was tuned with the static activation quantizer.
+            self.routes_beside_base = False
             self._per_row = True
             self._row_denominator = quant_info.activation_denominator
             self._nvfp4_4over6 = quant_info.recipe
@@ -580,6 +582,7 @@ class CuteDslMxfp4ContiguousProvider(_CuteDslBlockScaledContiguousProvider):
 class CuteDslNvFp4MaskedProvider(_CuteDslNvFp4Mixin, _CuteDslBlockScaledMaskedProvider):
     contract = _contract("cutedsl_nvfp4_masked", MoeLoraNvFp4QuantInfo)
     _DTYPE_TAG = "nvfp4"
+    routes_beside_base = True
 
 
 class CuteDslNvFp4ContiguousProvider(

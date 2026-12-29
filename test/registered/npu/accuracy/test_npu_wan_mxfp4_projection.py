@@ -25,7 +25,7 @@ class TestWanDualScaleProjection(unittest.TestCase):
         from sglang.multimodal_gen.runtime.layers.quantization.modelslim import (
             ModelSlimConfig,
         )
-        from sglang.multimodal_gen.runtime.utils.quantization_utils import (
+        from sglang.multimodal_gen.runtime.loader.quantization import (
             process_model_weights_after_loading,
         )
 

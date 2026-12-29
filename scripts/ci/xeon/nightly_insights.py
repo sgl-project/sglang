@@ -332,7 +332,7 @@ def cmd_trend(args) -> None:
 TS_RE = re.compile(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
 TEST_RE = re.compile(r"python3 /sglang-checkout/test/registered/cpu/(test_\w+)\.py")
 BENCH_RE = re.compile(
-    r"Running command: .*sglang\.benchmark\.(one_batch_server|serving)\b.*--model[= ](\S+)"
+    r"Running command: .*sglang\.benchmark\.(server_batch|server_traffic)\b.*--model[= ](\S+)"
 )
 BENCH_END_RE = re.compile(r"[✓✗] FTL|Serving Benchmark Result|Running command:")
 
