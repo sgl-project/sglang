@@ -179,6 +179,83 @@ class TestOptimisticPrefill(
         )
 
 
+class TestOptimisticPrefillCachedPrefix(CustomTestCase):
+    def _generate(self, url, input_ids, max_new_tokens):
+        response = requests.post(
+            url + "/generate",
+            json={
+                "input_ids": input_ids,
+                "sampling_params": {
+                    "temperature": 0,
+                    "ignore_eos": True,
+                    "max_new_tokens": max_new_tokens,
+                },
+            },
+            timeout=120,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(len(result["output_ids"]), max_new_tokens, result)
+        return result
+
+    def _decode_prefix_tokens(self, url):
+        response = requests.get(url + "/server_info", timeout=10)
+        response.raise_for_status()
+        return response.json()["internal_states"][0]["decode_prefix_reuse"][
+            "prefix_tokens"
+        ]
+
+    def _run_pair(self, policy, early_send):
+        common = [
+            "--revision",
+            "c1899de289a04d12100db370d81485cdf75e47ca",
+            "--disaggregation-decode-allocation-policy",
+            policy,
+            "--disaggregation-enable-kv-checksum",
+            "--context-length",
+            "4096",
+            "--max-total-tokens",
+            "8192",
+            "--cuda-graph-backend-decode",
+            "disabled",
+            "--cuda-graph-backend-prefill",
+            "disabled",
+        ]
+
+        class Pair(PDDisaggregationServerBase):
+            model = "Qwen/Qwen3-0.6B"
+            extra_prefill_env = {
+                "SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX": early_send
+            }
+            extra_prefill_args = common + ["--optimistic-prefill-attempts", "1"]
+            extra_decode_args = common + ["--disaggregation-decode-enable-radix-cache"]
+
+        Pair.setUpClass()
+        try:
+            Pair.launch_all()
+            # A one-token request sent directly to prefill warms only its cache.
+            prefix = list(range(1000, 2024))
+            self._generate(Pair.prefill_url, prefix + [10], 1)
+            before = self._decode_prefix_tokens(Pair.decode_url)
+            cold = self._generate(Pair.lb_url, prefix[:512] + [20] * 512, 8)
+            self.assertEqual(cold["meta_info"]["cached_tokens"], 512)
+            self.assertEqual(self._decode_prefix_tokens(Pair.decode_url), before)
+
+            # Decode owns [0, 512). Prefill must send [512, 1024) and the new tail.
+            hit = self._generate(Pair.lb_url, prefix + [30] * 512, 8)
+            self.assertEqual(hit["meta_info"]["cached_tokens"], len(prefix))
+            self.assertEqual(self._decode_prefix_tokens(Pair.decode_url) - before, 512)
+            return cold["output_ids"], hit["output_ids"]
+        finally:
+            Pair.tearDownClass()
+
+    def test_early_send_preserves_output(self):
+        for policy in ("early", "prefill_start"):
+            with self.subTest(policy=policy):
+                baseline = self._run_pair(policy, early_send="0")
+                self.assertEqual(self._run_pair(policy, early_send="1"), baseline)
+
+
 class TestOptimisticPrefillFailure(PDDisaggregationServerBase):
     @classmethod
     def setUpClass(cls):
