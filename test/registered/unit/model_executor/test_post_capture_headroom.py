@@ -280,7 +280,7 @@ class TestPostCaptureTransient(CustomTestCase):
         )
         scheduler = SimpleNamespace(
             tp_worker=SimpleNamespace(model_runner=runner),
-            draft_worker=object() if draft else None,
+            spec_worker=object() if draft else None,
         )
         growth = {
             ("prefill", True): 3 * _GIB,
@@ -373,7 +373,7 @@ class TestSpeculativeStepBacking(CustomTestCase):
             tp_worker=SimpleNamespace(
                 model_runner=SimpleNamespace(token_to_kv_pool=target)
             ),
-            draft_worker=SimpleNamespace(
+            spec_worker=SimpleNamespace(
                 draft_model_runners=lambda: [
                     SimpleNamespace(token_to_kv_pool=draft),
                     SimpleNamespace(token_to_kv_pool=eager),

@@ -458,7 +458,8 @@ _global_profiler_state = {
 }
 
 
-@health_router.api_route("/start_profile", methods=["GET", "POST"])
+@health_router.get("/start_profile")
+@health_router.post("/start_profile")
 async def start_profile(request: Request, obj: Optional[ProfileReqInput] = None):
     """Start profiling."""
     import time as time_module
@@ -540,7 +541,8 @@ async def start_profile(request: Request, obj: Optional[ProfileReqInput] = None)
         )
 
 
-@health_router.api_route("/stop_profile", methods=["GET", "POST"])
+@health_router.get("/stop_profile")
+@health_router.post("/stop_profile")
 async def stop_profile():
     """Stop profiling and save traces."""
     if not _global_profiler_state["is_profiling"]:
