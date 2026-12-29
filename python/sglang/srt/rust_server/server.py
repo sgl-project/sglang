@@ -302,7 +302,6 @@ class RustServer:
         self.server = server
         self.http_port = http_port
         self.mm_spec = mm_spec
-        self._rust_mm_spec: Optional[MmSpec] = None
         self._multimodal_enabled = mm_spec is not None
         self._python_mm_fallback = False
         self._mm_cache_namespace: Optional[str] = None
@@ -403,13 +402,10 @@ class RustServer:
         return load_rust_extension("sglang.srt.rust_extensions._server")
 
     @classmethod
-    def _resolve_multimodal(
-        cls, scheduler: Scheduler
-    ) -> Optional[Tuple[RustMmModelSpec, MmSpec]]:
-        """Resolve the built-in Rust MM pipeline for a multimodal model and its
-        extension ``MmSpec``, or ``None`` to serve it with the Python processor
-        (no pipeline, a spec the Rust side refuses, a medium the Python
-        processor declares that the pipeline lacks, or
+    def _resolve_multimodal(cls, scheduler: Scheduler) -> Optional[RustMmModelSpec]:
+        """Resolve the built-in Rust MM pipeline for a multimodal model, or
+        ``None`` to serve it with the Python processor (no pipeline, a spec
+        Rust refuses, a medium Rust lacks, or
         ``SGLANG_FORCE_PYTHON_MM_PROCESSOR``). A model package whose
         ``_start_multimodal`` starts its own pipeline overrides this to return
         ``None``; its server admits no generation request until that
@@ -433,8 +429,7 @@ class RustServer:
             )
             return None
         try:
-            # A model-dir spec reads the checkpoint's own files here.
-            rust_mm_spec = cls._build_mm_spec(mm_spec)
+            modalities = cls._build_mm_spec(mm_spec).modalities
         except ValueError as e:
             logger.warning(
                 "rust server: the Rust MM pipeline refuses this checkpoint (%s); "
@@ -449,7 +444,7 @@ class RustServer:
             for modality in (Modality.IMAGE, Modality.VIDEO, Modality.AUDIO)
             if mm_tokens is not None
             and mm_tokens.get_token_id_by_modality(modality) is not None
-        } - set(rust_mm_spec.modalities)
+        } - set(modalities)
         if isinstance(mm_spec, RustMmSpec):
             # Qwen2/2.5-VL keep the Rust pipeline and refuse video per request.
             missing.discard("video")
@@ -461,12 +456,9 @@ class RustServer:
             )
             return None
         logger.info(
-            "rust server: the Rust MM pipeline serves %s input; "
-            "SGLANG_FORCE_PYTHON_MM_PROCESSOR=1 serves the model with "
-            "SGLang's Python processor instead",
-            ", ".join(rust_mm_spec.modalities),
+            "rust server: Rust MM pipeline enabled (%s input)", ", ".join(modalities)
         )
-        return mm_spec, rust_mm_spec
+        return mm_spec
 
     def _start_multimodal(self, scheduler: Scheduler) -> None:
         """Start the MM workers for the pipeline ``launch`` resolved, or for
@@ -484,7 +476,7 @@ class RustServer:
                 workers,
             )
         else:
-            self.server.start_mm_workers(self._rust_mm_spec, workers)
+            self.server.start_mm_workers(self._build_mm_spec(self.mm_spec), workers)
 
     @staticmethod
     def _server_core_budget(allowed_core_count: int, mm_workers: int) -> int:
@@ -673,9 +665,7 @@ class RustServer:
             cpu_share=frontend_cpu_share,
         )
 
-        mm_spec, rust_mm_spec = (
-            cls._resolve_multimodal(scheduler) if rust_mm else None
-        ) or (None, None)
+        mm_spec = cls._resolve_multimodal(scheduler) if rust_mm else None
         mm_cache_namespace = (
             build_processor_fingerprint(
                 scheduler.processor,
@@ -744,7 +734,6 @@ class RustServer:
                         "rust server: cannot confine mm threads to server cores: %s", e
                     )
             instance.mm_spec = mm_spec
-            instance._rust_mm_spec = rust_mm_spec
             instance._start_multimodal(scheduler)
             instance._multimodal_enabled = True
             if scheduler_cpus is not None:

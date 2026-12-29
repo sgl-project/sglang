@@ -1474,10 +1474,7 @@ class TestRustServerExtension(CustomTestCase):
                 processor.return_value.resolve_spec.return_value = mm_spec
                 return RustServer._resolve_multimodal(scheduler)
 
-        self.assertEqual(
-            resolve(sentinel.mm_spec, image_token_id=1),
-            (sentinel.mm_spec, rust_mm_spec),
-        )
+        self.assertIs(resolve(sentinel.mm_spec, image_token_id=1), sentinel.mm_spec)
         with self.assertLogs(server_module.logger, level="INFO") as log:
             self.assertIsNone(
                 resolve(
@@ -1497,9 +1494,7 @@ class TestRustServerExtension(CustomTestCase):
         )
         # Qwen2/2.5-VL refuse video per request instead.
         qwen = Mock(spec=server_module.RustMmSpec)
-        self.assertEqual(
-            resolve(qwen, image_token_id=1, video_token_id=2), (qwen, rust_mm_spec)
-        )
+        self.assertIs(resolve(qwen, image_token_id=1, video_token_id=2), qwen)
 
     def test_encoder_handoff_selects_the_receivers_encoder(self):
         from sglang.srt.multimodal.modality import Modality

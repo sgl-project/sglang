@@ -133,19 +133,12 @@ pub(super) fn validate(req: &mut Request, limits: &Limits) -> Result<(), Error> 
 /// It skips [`GenerateRequest::mm_feature_spans`].
 pub(super) fn validate_input_ids(g: &GenerateRequest, vocab_size: u64) -> Result<(), Error> {
     if let Some(ids) = &g.input_ids {
-        let features = (!g.mm_feature_spans.is_empty()).then(|| {
-            let mut features = vec![false; ids.len()];
-            for &(start, end) in &g.mm_feature_spans {
-                let end = (end as usize).saturating_add(1).min(ids.len());
-                if let Some(run) = features.get_mut(start as usize..end) {
-                    run.fill(true);
-                }
-            }
-            features
-        });
+        let is_feature = |i| {
+            (g.mm_feature_spans.iter())
+                .any(|&(start, end)| (start as usize..=end as usize).contains(&i))
+        };
         for (i, &id) in ids.iter().enumerate() {
-            let feature = features.as_ref().is_some_and(|features| features[i]);
-            if (id < 0 || id as u64 >= vocab_size) && !feature {
+            if (id < 0 || id as u64 >= vocab_size) && !is_feature(i) {
                 return Err(Error::Validation(format!(
                     "input_ids contains out-of-vocabulary token id {id}; \
                      valid range is [0, {vocab_size})"
