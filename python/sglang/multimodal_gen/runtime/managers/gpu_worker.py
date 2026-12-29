@@ -63,6 +63,7 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     HOST_COPY_RESERVE_BYTES,
     host_memory_available_bytes,
+    use_exact_size_pinned_blocks,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     WarmupPhasePeak,
@@ -510,6 +511,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         """Initialize the device and load the model."""
         if not current_platform.is_mps():
             current_platform.set_device(current_platform.get_device(self.local_rank))
+        use_exact_size_pinned_blocks()
         self._cap_device_memory_for_tests()
         apply_numerics_policy(
             allow_cudnn_tf32=self.server_args.allow_cudnn_tf32,
