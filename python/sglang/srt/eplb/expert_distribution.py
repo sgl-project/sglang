@@ -114,7 +114,7 @@ def _is_model_capture_mode() -> bool:
 
 # --------------------------------------- Entrypoint -----------------------------------------
 
-_OutputMode = Literal["file", "object", "window_sum"]
+_OutputMode = Literal["file", "object", "rebalance"]
 EPLB_BALANCEDNESS_WINDOW_SIZES = (10, 100, 1000)
 
 
@@ -395,7 +395,7 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         self._recording = False
 
     def dump_record(self, output_mode: _OutputMode = "file"):
-        """Dump the expert distribution record and reset the recorder after dumping."""
+        """Dump and reset the window, including when a rebalance returns None."""
         output = self._accumulator.dump(output_mode=output_mode)
         self._reset()
         return output
@@ -1019,11 +1019,40 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
         self._global_physical_count_of_buffered_step.reset()
 
     def dump(self, output_mode: _OutputMode):
+        # Every rank uses the same broadcast average to decide whether the
+        # planner needs counts, before entering the much larger all-reduce.
+        utilization = self._get_global_average_utilization_rate()
         physical_count = self._global_physical_count_of_buffered_step.get_all()
-        if output_mode == "window_sum":
-            # All steps use the same replica map. Sum locally before folding
-            # replicas and communicating, keeping the planner's step dimension.
-            physical_count = physical_count.sum(dim=0, keepdim=True, dtype=torch.int64)
+        if output_mode == "rebalance":
+            moe = get_exec().moe
+            threshold = moe.eplb_min_rebalancing_utilization_threshold
+            if utilization is not None and utilization > threshold:
+                logger.info(
+                    "[EPLBManager] Skipped ep rebalancing: current GPU utilization "
+                    "%.2f > minimum rebalance threshold %.2f",
+                    utilization,
+                    threshold,
+                )
+                return None
+
+            # Scalar planners sum over time. All steps share a replica map,
+            # so sum locally before folding replicas and communicating.
+            # Vector planners need individual steps to score replicas.
+            if (
+                moe.expert_distribution_recorder_buffer_size > 2
+                and moe.eplb_algorithm
+                in (
+                    "auto",
+                    "deepseek",
+                    "deepseek_hierarchical",
+                    "elasticity_aware",
+                    "elasticity_aware_hierarchical",
+                )
+            ):
+                physical_count = physical_count.sum(
+                    dim=0, keepdim=True, dtype=torch.int64
+                )
+
         logical_count_of_buffered_step = _convert_global_physical_count_to_logical_count(
             physical_count,
             num_layers=self._expert_location_metadata.num_layers,
@@ -1044,13 +1073,13 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
         output = dict(
             rank=self._rank,
             logical_count=logical_count_of_buffered_step,
-            average_utilization_rate_over_window=self._get_global_average_utilization_rate(),
+            average_utilization_rate_over_window=utilization,
         )
 
         if output_mode == "file":
             if self._rank == 0:
                 _dump_to_file(f"expert_distribution_recorder_{time.time()}.pt", output)
-        elif output_mode in ("object", "window_sum"):
+        elif output_mode in ("object", "rebalance"):
             return output
         else:
             raise NotImplementedError
