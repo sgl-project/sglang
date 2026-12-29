@@ -3,7 +3,16 @@
 
 import torch
 
+from sglang.srt.model_loader.auto_loader import WeightsMapper
+
 from .modelslim_kv_cache import ModelSlimKVCacheScheme
+
+HIF8_MLA_SCALE_MAPPER = WeightsMapper(
+    orig_to_new_suffix={
+        ".self_attn.fa_q.scale": ".self_attn.attn_mqa.fa_q_scale",
+        ".self_attn.fa_k.scale": ".self_attn.attn_mqa.fa_k_scale",
+    }
+)
 
 
 def _quantize(x, reciprocal):

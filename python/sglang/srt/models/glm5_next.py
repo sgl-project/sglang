@@ -126,7 +126,6 @@ from sglang.srt.model_executor.forward_batch_info import (
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
-    maybe_remap_kv_scale_name,
     sharded_weight_loader,
 )
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
@@ -2332,7 +2331,17 @@ class Glm5NextForConditionalGeneration(nn.Module):
         return hidden_states
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
-        weights = Glm5NextForConditionalGeneration.hf_to_sglang_mapper.apply(weights)
+        mapper = Glm5NextForConditionalGeneration.hf_to_sglang_mapper
+        if (
+            is_npu()
+            and getattr(self.quant_config, "requested_kv_cache_dtype", None) == "hif8"
+        ):
+            from sglang.srt.layers.quantization.modelslim.schemes.modelslim_qk_hif8_per_tensor import (
+                HIF8_MLA_SCALE_MAPPER,
+            )
+
+            mapper = mapper | HIF8_MLA_SCALE_MAPPER
+        weights = mapper.apply(weights)
         if is_nextn:
             if hasattr(self.config, "num_nextn_predict_layers"):
                 num_nextn_layers = self.config.num_nextn_predict_layers
@@ -2392,10 +2401,6 @@ class Glm5NextForConditionalGeneration(nn.Module):
             fused_cat_dim = 0
 
         params_dict = dict(self.named_parameters())
-
-        load_fa_scales = is_npu() and any(
-            key.endswith(".fa_q_scale") for key in params_dict
-        )
 
         def maybe_map_fp8_block_scale_name(name: str) -> str:
             # Quark stores dequantization scales without native block-FP8's
@@ -2461,11 +2466,6 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 if is_decoder:
                     name = name.replace(nextn_layer_prefix, "model.decoder")
 
-            if load_fa_scales and name.endswith((".fa_q.scale", ".fa_k.scale")):
-                # Resolve after NextN rewrites the checkpoint layer to model.decoder.
-                name = maybe_remap_kv_scale_name(name, params_dict)
-                if name is None:
-                    continue
             if "rotary_emb.inv_freq" in name:
                 continue
             if "hc_head" in name:

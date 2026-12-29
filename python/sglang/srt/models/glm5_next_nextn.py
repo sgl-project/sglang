@@ -17,7 +17,7 @@ import logging
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
 
 logger = logging.getLogger(__name__)
 
@@ -99,19 +99,15 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             prefix=prefix,
         )
         self.visual = None
-        if getattr(quant_config, "requested_kv_cache_dtype", None) == "hif8":
-            # A BF16 draft block may still have independently calibrated FA scales.
-            attn = self.model.decoder.self_attn
-            if attn.quant_config is None:
-                from sglang.srt.hardware_backend.npu.modules.deepseek_v2_attention_mla_npu import (
-                    init_modelslim_mla_kv,
-                )
+        if (
+            is_npu()
+            and getattr(quant_config, "requested_kv_cache_dtype", None) == "hif8"
+        ):
+            from sglang.srt.hardware_backend.npu.modules.deepseek_v2_attention_mla_npu import (
+                init_hif8_nextn_kv,
+            )
 
-                init_modelslim_mla_kv(
-                    attn,
-                    f"model.layers.{self.config.num_hidden_layers}.self_attn",
-                    kv_config=quant_config,
-                )
+            init_hif8_nextn_kv(self.model.decoder.self_attn, self.config, quant_config)
 
     def load_weights(self, weights):
         if not hasattr(self, "fuse_qkv_a_proj"):

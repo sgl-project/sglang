@@ -158,7 +158,8 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         if (
             seed is None
             or metadata.hif8 is None
-            or seed.shape != (metadata.cache_lens_int32.numel(), 2051)
+            or seed.shape
+            != (metadata.cache_lens_int32.numel(), HiF8SparseMLA.FUSED_TOPK_WIDTH)
             or seed.dtype != torch.int32
             or not seed.is_contiguous()
         ):

@@ -12,6 +12,9 @@ class HiF8SparseMLA:
     but their counts agree. Never share a plan between draft steps or forwards.
     """
 
+    # The fused preparation kernel expects 2048 pooled keys and up to 3 tail tokens.
+    FUSED_TOPK_WIDTH = 2048 + 3
+
     def __init__(self, ops, device, batch_size, num_heads, capacity):
         self.ops = ops
         self.plan = torch.empty(
@@ -113,7 +116,7 @@ class HiF8SparseMLA:
         if heads != self.sinks.numel() or rows > self.lengths.shape[0]:
             raise ValueError("HiF8 Q exceeds the captured batch geometry")
         indices = indices.reshape(rows, 1, -1).int()
-        if fixed_width and indices.shape[-1] == 2051:
+        if fixed_width and indices.shape[-1] == self.FUSED_TOPK_WIDTH:
             # KPool returns a compact history, the visible tail, then -1.
             # Consume that order without mutating the MTP carry.
             ordered = indices.contiguous()
@@ -145,7 +148,7 @@ class HiF8SparseMLA:
             if (
                 fixed_width
                 and rows == max_q * kv_lens.numel()
-                and topk == 2051
+                and topk == self.FUSED_TOPK_WIDTH
                 and query_ends.is_contiguous()
             ):
                 from sgl_kernel_npu.operators.attention.prepare_hif8_qsmla import (
@@ -171,7 +174,8 @@ class HiF8SparseMLA:
                     self.cu_q[-1:].fill_(rows)
                 lengths.copy_((ordered >= 0).sum(dim=-1, dtype=torch.int32))
                 valid = (
-                    torch.arange(rows, device=q.device, dtype=torch.int32) < query_ends[-1]
+                    torch.arange(rows, device=q.device, dtype=torch.int32)
+                    < query_ends[-1]
                 )
                 lengths.masked_fill_(~valid[:, None], 0)
                 torch.eq(lengths.unsqueeze(-1), 0, out=empty_rows)

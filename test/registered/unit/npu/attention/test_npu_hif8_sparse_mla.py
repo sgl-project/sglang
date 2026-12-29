@@ -38,6 +38,90 @@ def test_invalid_static_scales(scale):
         _layer(0, q_scale=scale)
 
 
+@pytest.mark.parametrize("draft", [False, True])
+def test_glm_hif8_scale_loading_is_npu_only(monkeypatch, draft):
+    from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
+    from sglang.srt.models import glm5_next
+    from sglang.srt.models.glm5_next_nextn import Glm5NextForConditionalGenerationNextN
+
+    layer = _layer(0)
+    prefix = "model.decoder" if draft else "model.layers.0"
+    source = f"model.language_model.layers.{2 if draft else 0}.self_attn"
+    quant = ModelSlimConfig({f"{source}.quant_type": "QK_HIF8_PER_TENSOR"})
+    quant.configure_kv_cache_quantization("hif8")
+    assert isinstance(
+        quant.get_modelslim_kv_scheme(source), ModelSlimQKHiF8PerTensorScheme
+    )
+    model = SimpleNamespace(
+        config=SimpleNamespace(
+            n_routed_experts=0, num_hidden_layers=2, num_nextn_predict_layers=1
+        ),
+        model=SimpleNamespace(decoder=SimpleNamespace(self_attn=layer)),
+        num_fused_shared_experts=0,
+        quant_config=quant,
+        named_parameters=lambda: (
+            (f"{prefix}.self_attn.attn_mqa.{name}", param)
+            for name, param in layer.named_parameters()
+        ),
+    )
+    monkeypatch.setattr(
+        glm5_next.DeepseekV2WeightLoaderMixin,
+        "post_load_weights",
+        lambda *a, **kw: None,
+    )
+    load = (
+        Glm5NextForConditionalGenerationNextN.load_weights
+        if draft
+        else glm5_next.Glm5NextForConditionalGeneration.load_weights
+    )
+    weights = [
+        (f"{source}.fa_q.scale", torch.tensor(2.0)),
+        (f"{source}.fa_k.scale", torch.tensor(3.0)),
+    ]
+    monkeypatch.setattr(glm5_next, "is_npu", lambda: True)
+    load(model, weights)
+    assert (layer.fa_q_scale.item(), layer.fa_k_scale.item()) == (2.0, 3.0)
+
+    # Reusing the class mapper must not leak HiF8 rules into other loads.
+    monkeypatch.setattr(glm5_next, "is_npu", lambda: False)
+    load(model, [(f"{source}.fa_q.scale", torch.tensor(4.0))])
+    assert layer.fa_q_scale.item() == 2.0
+
+
+def test_hif8_dtype_is_limited_to_npu_kpool(monkeypatch):
+    from sglang.srt.mem_cache import kv_cache_dtype
+
+    hf = SimpleNamespace(
+        architectures=["Glm5NextForConditionalGeneration"],
+        index_topk=2048,
+        index_kpool=4,
+        index_kpool_compress=True,
+    )
+    model = SimpleNamespace(
+        hf_config=hf, kv_lora_rank=512, qk_rope_head_dim=0, quantization="modelslim"
+    )
+
+    def resolve(draft=False):
+        return kv_cache_dtype.configure_kv_cache_dtype(
+            server_args_kv_cache_dtype="hif8",
+            quant_config=None,
+            model_dtype=torch.bfloat16,
+            is_draft_worker=draft,
+            is_dflash=False,
+            speculative_draft_attention_backend="ascend",
+            model_config=model,
+        )
+
+    monkeypatch.setattr(kv_cache_dtype.current_platform, "is_npu", lambda: False)
+    with pytest.raises(ValueError, match="Ascend 950"):
+        resolve()
+    monkeypatch.setattr(kv_cache_dtype.current_platform, "is_npu", lambda: True)
+    assert resolve() == resolve(draft=True) == ("hif8", torch.uint8)
+    hf.index_kpool_compress = False
+    with pytest.raises(ValueError, match="compressed KPool"):
+        resolve()
+
+
 def test_dsa_storage():
     cap = resolve_kv_capability(
         kv_cache_dtype=torch.uint8, is_arch35=True, soc_name="950"

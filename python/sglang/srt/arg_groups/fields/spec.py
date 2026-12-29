@@ -198,7 +198,7 @@ class Spec(msgspec.Struct):
             "pool; the saving shows up as free device memory, so raise "
             "--mem-fraction-static to convert it into KV capacity. Default follows "
             "--kv-cache-dtype.",
-            choices=["auto", "fp8_e5m2", "fp8_e4m3", "bf16", "bfloat16", "hif8"],
+            choices=["auto", "fp8_e5m2", "fp8_e4m3", "bf16", "bfloat16"],
             resolvable=True,
         ),
     ] = None

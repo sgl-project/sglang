@@ -71,6 +71,16 @@ def _dsa_dcp_extend_gathers_kv(forward_batch: "ForwardBatch") -> bool:
     )
 
 
+def init_hif8_nextn_kv(attn, config, quant_config):
+    # A BF16 draft block may still have independently calibrated FA scales.
+    if attn.quant_config is None:
+        init_modelslim_mla_kv(
+            attn,
+            f"model.layers.{config.num_hidden_layers}.self_attn",
+            kv_config=quant_config,
+        )
+
+
 def init_modelslim_mla_kv(m: "DeepseekV2AttentionMLA", prefix: str, *, kv_config=None):
     quant_config = m.quant_config if kv_config is None else kv_config
     if quant_config is None or quant_config.get_name() != "modelslim":

@@ -859,7 +859,7 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
 class TestNpuIndexerSizing(_NpuPatchedTestCase):
     NUM_LAYERS = 3
 
-    def _indexer_bytes(self, dtype, indexer_kv_cache_dtype=None):
+    def _indexer_bytes(self, dtype, indexer_kv_cache_dtype=None, *, kpool=1):
         configurator = object.__new__(DefaultPoolConfigurator)
         kvc = SimpleNamespace(
             kv_cache_dtype=dtype,
@@ -875,7 +875,12 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
             patch.object(
                 pool_configurator, "get_dsa_index_head_dim", return_value=INDEX_HEAD_DIM
             ),
-            patch.object(pool_configurator, "get_dsa_index_kpool", return_value=1),
+            patch.object(pool_configurator, "get_dsa_index_kpool", return_value=kpool),
+            patch.object(
+                pool_configurator,
+                "get_dsa_index_kpool_compress",
+                return_value=kpool > 1,
+            ),
         ):
             return configurator._compute_dsa_indexer_cell_size(
                 kvc=kvc, num_layers=self.NUM_LAYERS, allocate_all_layers=True
@@ -887,6 +892,29 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
         if pool.index_k_scale_buffer is not None:
             per_token += pool.index_k_scale_buffer[0][0].nbytes // pool.index_page_size
         return per_token
+
+    def test_hif8_kpool_uses_tokenwise_fp8_scales(self):
+        self._use_npu(arch35=True)
+        pool = _build_pool(
+            torch.uint8,
+            page_size=64,
+            index_kpool=4,
+            index_kpool_compress=True,
+            max_running_requests=1,
+            qk_rope_head_dim=0,
+            indexer_quant_mode=resolve_indexer_quant_mode(
+                None, torch.uint8, kpool_compressed=True
+            ),
+        )
+        self.assertEqual(pool.indexer_quant_mode, QUANT_MODE_TOKEN_FP8)
+        self.assertEqual(pool.get_index_k_buffer(0).dtype, FP8)
+        scales = pool.get_index_k_scale_buffer(0)
+        self.assertEqual(scales.dtype, torch.float32)
+        self.assertEqual(scales.shape, pool.get_index_k_buffer(0).shape[:-1])
+        self.assertEqual(
+            self._indexer_bytes(torch.uint8, kpool=4),
+            self.NUM_LAYERS * self._pool_indexer_bytes_per_token(pool) // 4,
+        )
 
     def test_sizer_matches_the_pool(self):
         """The sizer and the pool are written separately; a pool that outgrows

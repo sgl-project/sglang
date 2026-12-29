@@ -45,6 +45,30 @@ class PackedQuantKvCapability(msgspec.Struct, frozen=True, kw_only=True):
         return self.unsupported_reason is None
 
 
+def resolve_hif8_kv_dtype(model_config, model_dtype: torch.dtype) -> torch.dtype:
+    from sglang.srt.configs.model_config import (
+        get_dsa_index_kpool,
+        get_dsa_index_kpool_compress,
+        is_deepseek_dsa,
+    )
+
+    if (
+        model_config is None
+        or not is_deepseek_dsa(model_config.hf_config)
+        or get_dsa_index_kpool(model_config.hf_config) <= 1
+        or not get_dsa_index_kpool_compress(model_config.hf_config)
+        or model_config.qk_rope_head_dim != 0
+        or model_config.kv_lora_rank != 512
+        or model_dtype != torch.bfloat16
+        or model_config.quantization != "modelslim"
+    ):
+        raise ValueError(
+            "--kv-cache-dtype hif8 requires ModelSlim BF16 compressed KPool DSA "
+            "with a 512-wide NoPE latent"
+        )
+    return torch.uint8
+
+
 def resolve_kv_capability(
     *,
     kv_cache_dtype: torch.dtype,
