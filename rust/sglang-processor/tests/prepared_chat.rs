@@ -221,6 +221,7 @@ fn pretokenized_validation_tokenize_effort_and_legacy_multimodal() {
         sglang_processor::load_chat_formatter(None, None, None, Some("chatml")).unwrap();
     for (fmt, mt) in [
         (Some(&ChatFormatter::KimiK3), None),
+        (Some(&ChatFormatter::KimiK31), None),
         (None, Some("kimi_k3")),
         (Some(&legacy_for_kimi), Some("kimi_k3")),
     ] {

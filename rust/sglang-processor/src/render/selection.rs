@@ -720,7 +720,10 @@ mod tests {
             });
             assert!(error.is_none(), "{label}: {error:?}");
             let formatter = formatter.unwrap();
-            assert!(!matches!(formatter, ChatFormatter::KimiK3), "{label}");
+            assert!(
+                !matches!(formatter, ChatFormatter::KimiK3 | ChatFormatter::KimiK31),
+                "{label}"
+            );
             assert_eq!(
                 formatter.render(&request()).unwrap(),
                 "CUSTOM Be concise.",
