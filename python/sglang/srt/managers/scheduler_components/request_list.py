@@ -140,6 +140,10 @@ class KeyedReqList(ReqList):
         return req in self._reqs
 
 
+def _identity(req: Req) -> Req:
+    return req
+
+
 class IndexedReqList(ReqList):
     """The default list: items in an order the owner sets, held in a list, for a
     queue scanned in order and dropped from in batches. An owner that wraps each
@@ -150,7 +154,7 @@ class IndexedReqList(ReqList):
         kind: ListKind,
         *,
         abort: Optional[Callable[[AbortReq], None]] = None,
-        req_of: Callable[[Any], Req] = lambda x: x,
+        req_of: Callable[[Any], Req] = _identity,
         on_leave: Optional[Callable[[List[Req]], None]] = None,
         track_predicate: Optional[Callable[[Req], bool]] = None,
     ) -> None:
@@ -174,11 +178,26 @@ class IndexedReqList(ReqList):
         self._on_leave = callback
 
     def _compact(self) -> None:
-        if self._num_left:
-            self._items = [
-                item for item in self._items if self._req_of(item).owner_list is self
-            ]
-            self._num_left = 0
+        n = self._num_left
+        if not n:
+            return
+        items = self._items
+        req_of = self._req_of
+        # FCFS usually drains a prefix. The departure count lets us prove
+        # that split by checking just the shorter side.
+        if n <= len(items) - n:
+            left_from_head = all(
+                req_of(items[i]).owner_list is not self for i in range(n)
+            )
+        else:
+            left_from_head = all(
+                req_of(items[i]).owner_list is self for i in range(n, len(items))
+            )
+        if left_from_head:
+            self._items = items[n:]
+        else:
+            self._items = [item for item in items if req_of(item).owner_list is self]
+        self._num_left = 0
 
     def _join(self, items: Iterable, *, at: Optional[int] = None) -> None:
         """Add the given items in order: at the back, or before position `at`."""
@@ -242,8 +261,10 @@ class IndexedReqList(ReqList):
         return iter(self._items)
 
     def __iter__(self) -> Iterator[Req]:
-        self._compact()
-        return map(self._req_of, self._items)
+        items = self.items()
+        if self._req_of is _identity:
+            return items
+        return map(self._req_of, items)
 
     def __len__(self) -> int:
         return len(self._items) - self._num_left
