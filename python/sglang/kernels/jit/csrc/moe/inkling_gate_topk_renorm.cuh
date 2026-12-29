@@ -1,6 +1,7 @@
 #pragma once
 
 #include <sgl_kernel/tensor.h>
+#include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/utils.cuh>
@@ -8,7 +9,6 @@
 #include <sgl_kernel/warp.cuh>
 
 #include <cfloat>
-#include <climits>
 #include <cstdint>
 #include <cuda_bf16.h>
 
@@ -474,7 +474,7 @@ void dispatch_inkling_gate_topk_renorm_v2(
     int64_t logits_stride_m,
     float route_scale,
     bool enable_pdl,
-    int64_t warps_per_block,
+    int32_t warps_per_block,
     DLDevice device) {
   using namespace host;
   if (warps_per_block == 0) {
@@ -483,36 +483,40 @@ void dispatch_inkling_gate_topk_renorm_v2(
   }
   const dim3 block(kInklingWarpSize, static_cast<unsigned int>(warps_per_block));
   const dim3 grid(static_cast<unsigned int>(div_ceil(tokens, warps_per_block)));
-  auto launch = [&](auto kernel) {
-    LaunchKernel(grid, block, device)
-        .enable_pdl(enable_pdl)(
-            kernel,
-            logits,
-            bias,
-            global_scale,
-            routed_w,
-            indices,
-            packed,
-            shared_w,
-            tokens,
-            logits_stride_m,
-            route_scale);
+  auto launch = [&]<int kWarpsPerBlock>() {
+    auto run = [&]<bool kUsePDL>() {
+      LaunchKernel(grid, block, device)
+          .enable_pdl(kUsePDL)(
+              inkling_gate_topk_renorm_v2_kernel<kWarpsPerBlock, kPacked, kUsePDL>,
+              logits,
+              bias,
+              global_scale,
+              routed_w,
+              indices,
+              packed,
+              shared_w,
+              tokens,
+              logits_stride_m,
+              route_scale);
+    };
+    if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {
+      if (enable_pdl) return run.template operator()<true>();
+    } else {
+      CHECK_HOST(!enable_pdl);
+    }
+    return run.template operator()<false>();
   };
   switch (warps_per_block) {
     case 1:
-      return enable_pdl ? launch(inkling_gate_topk_renorm_v2_kernel<1, kPacked, true>)
-                        : launch(inkling_gate_topk_renorm_v2_kernel<1, kPacked, false>);
+      return launch.template operator()<1>();
     case 2:
-      return enable_pdl ? launch(inkling_gate_topk_renorm_v2_kernel<2, kPacked, true>)
-                        : launch(inkling_gate_topk_renorm_v2_kernel<2, kPacked, false>);
+      return launch.template operator()<2>();
     case 4:
-      return enable_pdl ? launch(inkling_gate_topk_renorm_v2_kernel<4, kPacked, true>)
-                        : launch(inkling_gate_topk_renorm_v2_kernel<4, kPacked, false>);
+      return launch.template operator()<4>();
     case 8:
-      return enable_pdl ? launch(inkling_gate_topk_renorm_v2_kernel<8, kPacked, true>)
-                        : launch(inkling_gate_topk_renorm_v2_kernel<8, kPacked, false>);
+      return launch.template operator()<8>();
     default:
-      host::panic({}, "warps_per_block must be one of {0, 1, 2, 4, 8}");
+      SGL_PANIC << warps_per_block;
   }
 }
 
@@ -531,53 +535,84 @@ void dispatch_inkling_gate_gemv(
     int64_t tokens,
     float route_scale,
     bool enable_pdl,
-    int64_t experts_per_block,
+    int32_t experts_per_block,
     DLDevice device) {
   using namespace host;
   if (experts_per_block == 0) {  // auto policy, tuned on B200
     experts_per_block = 2;
   }
   const dim3 block(kInklingGemvThreads);
-  const dim3 grid(static_cast<unsigned int>(div_ceil(kInklingTotalExperts, static_cast<int>(experts_per_block))));
-  auto launch = [&](auto kernel) {
-    LaunchKernel(grid, block, device)
-        .enable_pdl(enable_pdl)(
-            kernel,
-            x,
-            weight,
-            bias,
-            global_scale,
-            logits,
-            routed_w,
-            indices,
-            packed,
-            shared_w,
-            ticket,
-            tokens,
-            route_scale);
+  const dim3 grid(static_cast<unsigned int>(div_ceil(kInklingTotalExperts, experts_per_block)));
+  auto launch = [&]<int kEpb>() {
+    auto run = [&]<bool kUsePDL>() {
+      LaunchKernel(grid, block, device)
+          .enable_pdl(kUsePDL)(
+              inkling_gate_gemv_kernel<kEpb, kFused, kPacked, kUsePDL>,
+              x,
+              weight,
+              bias,
+              global_scale,
+              logits,
+              routed_w,
+              indices,
+              packed,
+              shared_w,
+              ticket,
+              tokens,
+              route_scale);
+    };
+    if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {
+      if (enable_pdl) return run.template operator()<true>();
+    } else {
+      CHECK_HOST(!enable_pdl);
+    }
+    return run.template operator()<false>();
   };
   switch (experts_per_block) {
     case 1:
-      return enable_pdl ? launch(inkling_gate_gemv_kernel<1, kFused, kPacked, true>)
-                        : launch(inkling_gate_gemv_kernel<1, kFused, kPacked, false>);
+      return launch.template operator()<1>();
     case 2:
-      return enable_pdl ? launch(inkling_gate_gemv_kernel<2, kFused, kPacked, true>)
-                        : launch(inkling_gate_gemv_kernel<2, kFused, kPacked, false>);
+      return launch.template operator()<2>();
     default:
       // 4 experts/block would need >48KB static smem (dynamic smem territory).
-      host::panic({}, "experts_per_block must be one of {0, 1, 2}");
+      SGL_PANIC << experts_per_block;
   }
 }
 
-void check_gate_row_alignment(const void* ptr, int64_t stride_m) {
-  host::RuntimeCheck(
-      reinterpret_cast<uintptr_t>(ptr) % device::kMaxVecBytes == 0 &&
-          (stride_m * static_cast<int64_t>(sizeof(float))) % device::kMaxVecBytes == 0,
-      "logits rows must be device::kMaxVecBytes-aligned (production pitch is 264 floats)");
+int64_t verify_inkling_gate_v2_common(
+    tvm::ffi::TensorView logits,
+    tvm::ffi::TensorView bias,
+    tvm::ffi::TensorView global_scale,
+    tvm::ffi::TensorView shared_w,
+    host::SymbolicSize& M,
+    host::SymbolicDevice& device_) {
+  using namespace host;
+
+  TensorMatcher({M, kInklingTotalExperts})  //
+      .with_strides({-1, 1})
+      .with_dtype<fp32_t>()
+      .with_device(device_)
+      .ensure_alignment(device::kMaxVecBytes)
+      .verify(logits);
+  TensorMatcher({kInklingRoutedExperts})  //
+      .with_dtype<fp32_t>()
+      .with_device(device_)
+      .ensure_alignment(device::kMaxVecBytes)
+      .verify(bias);
+  TensorMatcher({1})  //
+      .with_dtype<fp32_t>()
+      .with_device(device_)
+      .verify(global_scale);
+  TensorMatcher({M, kInklingSharedExperts})  //
+      .with_dtype<fp32_t>()
+      .with_device(device_)
+      .verify(shared_w);
+
+  return M.unwrap();
 }
 
 // Uses int32 indices for MoeRunner, optional PDL, and tunable warps (0 = auto).
-// Logit rows must be device::kMaxVecBytes-aligned (the standard pitch is 264).
+// Logit rows and bias must be device::kMaxVecBytes-aligned (production pitch is 264).
 void inkling_gate_topk_renorm_v2(
     tvm::ffi::TensorView logits,
     tvm::ffi::TensorView bias,
@@ -585,33 +620,18 @@ void inkling_gate_topk_renorm_v2(
     tvm::ffi::TensorView routed_w,
     tvm::ffi::TensorView shared_w,
     tvm::ffi::TensorView indices,
-    double route_scale,
+    float route_scale,
     bool enable_pdl,
-    int64_t warps_per_block) {
+    int32_t warps_per_block) {
   using namespace host;
 
   SymbolicSize M{"tokens"};
   SymbolicDevice device_;
   device_.set_options<kDLGPU>();
 
-  TensorMatcher({M, kInklingTotalExperts})
-      .with_strides({-1, 1})
-      .with_dtype<fp32_t>()
-      .with_device<kDLGPU>(device_)
-      .verify(logits);
-  TensorMatcher({kInklingRoutedExperts}).with_dtype<fp32_t>().with_device<kDLGPU>(device_).verify(bias);
-  TensorMatcher({1}).with_dtype<fp32_t>().with_device<kDLGPU>(device_).verify(global_scale);
-  TensorMatcher({M, kInklingTopK}).with_dtype<fp32_t>().with_device<kDLGPU>(device_).verify(routed_w);
-  TensorMatcher({M, kInklingSharedExperts}).with_dtype<fp32_t>().with_device<kDLGPU>(device_).verify(shared_w);
-  TensorMatcher({M, kInklingTopK}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(indices);
-
-  RuntimeCheck(logits.stride(1) == 1, "logits must be contiguous along the expert dimension");
-  RuntimeCheck(bias.stride(0) == 1, "bias must be contiguous");
-  RuntimeCheck(
-      routed_w.stride(1) == 1 && shared_w.stride(1) == 1 && indices.stride(1) == 1, "outputs must be contiguous");
-  check_gate_row_alignment(logits.data_ptr(), logits.stride(0));
-
-  const int64_t tokens = M.unwrap();
+  const auto tokens = verify_inkling_gate_v2_common(logits, bias, global_scale, shared_w, M, device_);
+  TensorMatcher({M, kInklingTopK}).with_dtype<fp32_t>().with_device(device_).verify(routed_w);
+  TensorMatcher({M, kInklingTopK}).with_dtype<int32_t>().with_device(device_).verify(indices);
   if (tokens == 0) {
     return;
   }
@@ -626,7 +646,7 @@ void inkling_gate_topk_renorm_v2(
       static_cast<float*>(shared_w.data_ptr()),
       tokens,
       logits.stride(0),
-      static_cast<float>(route_scale),
+      route_scale,
       enable_pdl,
       warps_per_block,
       device_.unwrap());
@@ -638,31 +658,17 @@ void inkling_gate_topk_renorm_v2_packed(
     tvm::ffi::TensorView global_scale,
     tvm::ffi::TensorView packed,
     tvm::ffi::TensorView shared_w,
-    double route_scale,
+    float route_scale,
     bool enable_pdl,
-    int64_t warps_per_block) {
+    int32_t warps_per_block) {
   using namespace host;
 
   SymbolicSize M{"tokens"};
   SymbolicDevice device_;
   device_.set_options<kDLGPU>();
 
-  TensorMatcher({M, kInklingTotalExperts})
-      .with_strides({-1, 1})
-      .with_dtype<fp32_t>()
-      .with_device<kDLGPU>(device_)
-      .verify(logits);
-  TensorMatcher({kInklingRoutedExperts}).with_dtype<fp32_t>().with_device<kDLGPU>(device_).verify(bias);
-  TensorMatcher({1}).with_dtype<fp32_t>().with_device<kDLGPU>(device_).verify(global_scale);
-  TensorMatcher({M, kInklingTopK}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(packed);
-  TensorMatcher({M, kInklingSharedExperts}).with_dtype<fp32_t>().with_device<kDLGPU>(device_).verify(shared_w);
-
-  RuntimeCheck(logits.stride(1) == 1, "logits must be contiguous along the expert dimension");
-  RuntimeCheck(bias.stride(0) == 1, "bias must be contiguous");
-  RuntimeCheck(packed.stride(1) == 1 && shared_w.stride(1) == 1, "outputs must be contiguous");
-  check_gate_row_alignment(logits.data_ptr(), logits.stride(0));
-
-  const int64_t tokens = M.unwrap();
+  const auto tokens = verify_inkling_gate_v2_common(logits, bias, global_scale, shared_w, M, device_);
+  TensorMatcher({M, kInklingTopK}).with_dtype<int32_t>().with_device(device_).verify(packed);
   if (tokens == 0) {
     return;
   }
@@ -677,7 +683,7 @@ void inkling_gate_topk_renorm_v2_packed(
       static_cast<float*>(shared_w.data_ptr()),
       tokens,
       logits.stride(0),
-      static_cast<float>(route_scale),
+      route_scale,
       enable_pdl,
       warps_per_block,
       device_.unwrap());
@@ -691,23 +697,31 @@ void inkling_gate_gemv(
     tvm::ffi::TensorView weight,
     tvm::ffi::TensorView logits,
     bool enable_pdl,
-    int64_t experts_per_block) {
+    int32_t experts_per_block) {
   using namespace host;
 
   SymbolicSize M{"tokens"};
   SymbolicDevice device_;
   device_.set_options<kDLGPU>();
 
-  TensorMatcher({M, kInklingHidden}).with_dtype<bf16_t>().with_device<kDLGPU>(device_).verify(x);
-  TensorMatcher({-1, kInklingHidden}).with_dtype<bf16_t>().with_device<kDLGPU>(device_).verify(weight);
-  TensorMatcher({M, kInklingLogitsPad}).with_dtype<fp32_t>().with_device<kDLGPU>(device_).verify(logits);
+  TensorMatcher({M, kInklingHidden})  //
+      .with_dtype<bf16_t>()
+      .with_device(device_)
+      .ensure_alignment(device::kMaxVecBytes)
+      .verify(x);
+  TensorMatcher({-1, kInklingHidden})  //
+      .with_dtype<bf16_t>()
+      .with_device(device_)
+      .ensure_alignment(device::kMaxVecBytes)
+      .verify(weight);
+  TensorMatcher({M, kInklingLogitsPad})  //
+      .with_dtype<fp32_t>()
+      .with_device(device_)
+      .verify(logits);
 
-  RuntimeCheck(weight.size(0) >= kInklingTotalExperts, "gate weight must cover 258 experts");
-  RuntimeCheck(x.stride(1) == 1 && x.stride(0) == kInklingHidden, "x must be contiguous");
-  RuntimeCheck(weight.stride(1) == 1 && weight.stride(0) == kInklingHidden, "weight must be contiguous");
-  RuntimeCheck(logits.stride(1) == 1 && logits.stride(0) == kInklingLogitsPad, "logits must be contiguous");
+  CHECK_HOST(weight.size(0) >= kInklingTotalExperts) << weight.size(0);
 
-  const int64_t tokens = M.unwrap();
+  const auto tokens = M.unwrap();
   if (tokens == 0) {
     return;
   }
@@ -743,23 +757,43 @@ int64_t verify_inkling_gate_gemv_fused_common(
     host::SymbolicDevice& device_) {
   using namespace host;
 
-  TensorMatcher({M, kInklingHidden}).with_dtype<bf16_t>().with_device<kDLGPU>(device_).verify(x);
-  TensorMatcher({-1, kInklingHidden}).with_dtype<bf16_t>().with_device<kDLGPU>(device_).verify(weight);
-  TensorMatcher({kInklingRoutedExperts}).with_dtype<fp32_t>().with_device<kDLGPU>(device_).verify(bias);
-  TensorMatcher({1}).with_dtype<fp32_t>().with_device<kDLGPU>(device_).verify(global_scale);
-  TensorMatcher({-1, kInklingLogitsPad}).with_dtype<fp32_t>().with_device<kDLGPU>(device_).verify(workspace);
-  TensorMatcher({1}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(ticket);
-  TensorMatcher({M, kInklingSharedExperts}).with_dtype<fp32_t>().with_device<kDLGPU>(device_).verify(shared_w);
+  TensorMatcher({M, kInklingHidden})  //
+      .with_dtype<bf16_t>()
+      .with_device(device_)
+      .ensure_alignment(device::kMaxVecBytes)
+      .verify(x);
+  TensorMatcher({-1, kInklingHidden})  //
+      .with_dtype<bf16_t>()
+      .with_device(device_)
+      .ensure_alignment(device::kMaxVecBytes)
+      .verify(weight);
+  TensorMatcher({kInklingRoutedExperts})  //
+      .with_dtype<fp32_t>()
+      .with_device(device_)
+      .ensure_alignment(device::kMaxVecBytes)
+      .verify(bias);
+  TensorMatcher({1})  //
+      .with_dtype<fp32_t>()
+      .with_device(device_)
+      .verify(global_scale);
+  TensorMatcher({-1, kInklingLogitsPad})  //
+      .with_dtype<fp32_t>()
+      .with_device(device_)
+      .ensure_alignment(device::kMaxVecBytes)
+      .verify(workspace);
+  TensorMatcher({1})  //
+      .with_dtype<int32_t>()
+      .with_device(device_)
+      .verify(ticket);
+  TensorMatcher({M, kInklingSharedExperts})  //
+      .with_dtype<fp32_t>()
+      .with_device(device_)
+      .verify(shared_w);
 
-  const int64_t tokens = M.unwrap();
-  RuntimeCheck(weight.size(0) >= kInklingTotalExperts, "gate weight must cover 258 experts");
-  RuntimeCheck(tokens <= kInklingFusedMaxTokens, "fused gate GEMV supports at most 64 tokens");
-  RuntimeCheck(workspace.size(0) >= tokens, "workspace too small");
-  RuntimeCheck(x.stride(1) == 1 && x.stride(0) == kInklingHidden, "x must be contiguous");
-  RuntimeCheck(weight.stride(1) == 1 && weight.stride(0) == kInklingHidden, "weight must be contiguous");
-  RuntimeCheck(workspace.stride(1) == 1 && workspace.stride(0) == kInklingLogitsPad, "workspace must be contiguous");
-  RuntimeCheck(bias.stride(0) == 1, "bias must be contiguous");
-  RuntimeCheck(shared_w.stride(1) == 1, "shared_w must be contiguous");
+  const auto tokens = M.unwrap();
+  CHECK_HOST(weight.size(0) >= kInklingTotalExperts) << weight.size(0);
+  CHECK_HOST(tokens <= kInklingFusedMaxTokens) << tokens;
+  CHECK_HOST(workspace.size(0) >= tokens) << workspace.size(0) << ' ' << tokens;
   return tokens;
 }
 
@@ -776,20 +810,19 @@ void inkling_gate_gemv_fused(
     tvm::ffi::TensorView routed_w,
     tvm::ffi::TensorView shared_w,
     tvm::ffi::TensorView indices,
-    double route_scale,
+    float route_scale,
     bool enable_pdl,
-    int64_t experts_per_block) {
+    int32_t experts_per_block) {
   using namespace host;
 
   SymbolicSize M{"tokens"};
   SymbolicDevice device_;
   device_.set_options<kDLGPU>();
 
-  const int64_t tokens =
+  const auto tokens =
       verify_inkling_gate_gemv_fused_common(x, weight, bias, global_scale, workspace, ticket, shared_w, M, device_);
-  TensorMatcher({M, kInklingTopK}).with_dtype<fp32_t>().with_device<kDLGPU>(device_).verify(routed_w);
-  TensorMatcher({M, kInklingTopK}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(indices);
-  RuntimeCheck(routed_w.stride(1) == 1 && indices.stride(1) == 1, "outputs must be contiguous");
+  TensorMatcher({M, kInklingTopK}).with_dtype<fp32_t>().with_device(device_).verify(routed_w);
+  TensorMatcher({M, kInklingTopK}).with_dtype<int32_t>().with_device(device_).verify(indices);
   if (tokens == 0) {
     return;
   }
@@ -806,7 +839,7 @@ void inkling_gate_gemv_fused(
       static_cast<float*>(shared_w.data_ptr()),
       static_cast<int32_t*>(ticket.data_ptr()),
       tokens,
-      static_cast<float>(route_scale),
+      route_scale,
       enable_pdl,
       experts_per_block,
       device_.unwrap());
@@ -821,19 +854,18 @@ void inkling_gate_gemv_fused_packed(
     tvm::ffi::TensorView ticket,
     tvm::ffi::TensorView packed,
     tvm::ffi::TensorView shared_w,
-    double route_scale,
+    float route_scale,
     bool enable_pdl,
-    int64_t experts_per_block) {
+    int32_t experts_per_block) {
   using namespace host;
 
   SymbolicSize M{"tokens"};
   SymbolicDevice device_;
   device_.set_options<kDLGPU>();
 
-  const int64_t tokens =
+  const auto tokens =
       verify_inkling_gate_gemv_fused_common(x, weight, bias, global_scale, workspace, ticket, shared_w, M, device_);
-  TensorMatcher({M, kInklingTopK}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(packed);
-  RuntimeCheck(packed.stride(1) == 1, "packed must be contiguous");
+  TensorMatcher({M, kInklingTopK}).with_dtype<int32_t>().with_device(device_).verify(packed);
   if (tokens == 0) {
     return;
   }
@@ -850,7 +882,7 @@ void inkling_gate_gemv_fused_packed(
       static_cast<float*>(shared_w.data_ptr()),
       static_cast<int32_t*>(ticket.data_ptr()),
       tokens,
-      static_cast<float>(route_scale),
+      route_scale,
       enable_pdl,
       experts_per_block,
       device_.unwrap());

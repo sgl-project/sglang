@@ -12,6 +12,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.moe.gate_topk import (
     fpval_to_key,
@@ -148,6 +149,34 @@ def _sigmoid_gate_topk_renorm_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+def _can_use_inkling_gate_jit(
+    logits: torch.Tensor,
+    k: int,
+    n_shared_experts: int,
+    global_scale: torch.Tensor,
+    bias: torch.Tensor,
+) -> bool:
+    arch = current_arch()
+    if arch.cuda is None:
+        return False
+    tokens, gate_experts = logits.shape
+    if (
+        k != 6
+        or n_shared_experts != 2
+        or gate_experts != 258
+        or logits.dtype != torch.float32
+        or bias.dtype != torch.float32
+        or bias.shape != (256,)
+        or global_scale.dtype != torch.float32
+        or global_scale.shape != (1,)
+    ):
+        return False
+    align = arch.max_vec_bytes
+    if logits.data_ptr() % align != 0 or bias.data_ptr() % align != 0:
+        return False
+    return tokens == 1 or (logits.stride(0) * 4) % align == 0
+
+
 def sigmoid_gate_topk_renorm(
     logits: torch.Tensor,
     k: int,
@@ -185,15 +214,8 @@ def sigmoid_gate_topk_renorm(
     A = k + n_shared_experts
     assert bias.numel() == N and bias.stride(-1) == 1, f"{bias.shape=} expected [{N}]"
 
-    # The production shape uses the specialized CUDA JIT kernel.
-    if (
-        k == 6
-        and n_shared_experts == 2
-        and G == 258
-        and logits.stride(0) % 8 == 0
-        and logits.data_ptr() % 32 == 0
-        and torch.version.hip is None
-    ):
+    # The production Inkling shape uses the specialized CUDA JIT kernel.
+    if _can_use_inkling_gate_jit(logits, k, n_shared_experts, global_scale, bias):
         return inkling_gate_topk_renorm_v2(
             logits,
             bias,

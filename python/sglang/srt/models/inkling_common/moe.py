@@ -9,6 +9,7 @@ import triton.language as tl
 from torch import nn
 from triton.language.extra import libdevice
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.moe.gate_topk import gate_topk
 from sglang.kernels.ops.moe.inkling_gate_topk_renorm import (
@@ -337,14 +338,23 @@ class InklingGate(nn.Module):
             )
         else:
             self.bias = None
+        gemv_mode = envs.SGLANG_OPT_GATE_GEMV_MODE.get()
+        self._gemv_eligible = (
+            gemv_mode != GateGemvMode.OFF
+            and current_arch().cuda is not None
+            and d_model == _INKLING_GATE_GEMV_HIDDEN
+        )
+        self._gemv_fused_eligible = (
+            self._gemv_eligible
+            and gemv_mode >= GateGemvMode.FUSED
+            and self.topk == 6
+            and self.n_shared_experts == 2
+            and self.n_routed_experts == 256
+        )
         # The FUSED gate mode uses persistent scratch buffers; they must exist
         # before CUDA graph capture (with --skip-server-warmup nothing runs
         # eagerly first, so allocating lazily would land in the capture pool).
-        if (
-            envs.SGLANG_OPT_GATE_GEMV_MODE.get() >= GateGemvMode.FUSED
-            and torch.cuda.is_available()
-            and torch.version.hip is None
-        ):
+        if self._gemv_fused_eligible:
             ensure_gate_gemv_fused_scratch(torch.device("cuda"))
 
     def forward_fused(
@@ -354,16 +364,13 @@ class InklingGate(nn.Module):
         # the gate epilogue in the same launch.
         # sigmoid_gate_topk_renorm sees the identical [tokens, 264]-padded slice
         # either way, so the top-k path below is oblivious to the choice.
-        gemv_mode = envs.SGLANG_OPT_GATE_GEMV_MODE.get()
         if (
-            gemv_mode != GateGemvMode.OFF
+            self._gemv_eligible
             and x.shape[0] <= _GATE_GEMV_MAX_TOKENS
             and x.dtype == torch.bfloat16
             and x.is_contiguous()
-            and x.shape[-1] == _INKLING_GATE_GEMV_HIDDEN
-            and torch.version.hip is None
         ):
-            if gemv_mode >= GateGemvMode.FUSED:
+            if self._gemv_fused_eligible:
                 # Single launch: outputs are bitwise-identical to the pair
                 # (shared GEMV + epilogue code paths, asserted in tests).
                 return inkling_gate_gemv_fused(
