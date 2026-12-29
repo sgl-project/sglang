@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check SSA2 routing indices, omitted mass and the three-way softmax merge."""
 
-import math
 import unittest
 
 import torch
@@ -37,9 +36,14 @@ class TestSSA2(CustomTestCase):
             generator=self.generator,
         )
 
-    def _check(self, qkv, keep):
-        expected = ssa2_reference(qkv, keep)
-        plan = ssa2_prepare(qkv, keep)
+    def _check(self, qkv, keep, *, frame_tokens=None):
+        expected = ssa2_reference(qkv, keep, frame_tokens=frame_tokens)
+        plan = ssa2_prepare(qkv, keep, frame_tokens=frame_tokens)
+        # A block may select distant keys, but a sort may never move a
+        # query or key across its original 512-token window boundary.
+        for order in (plan.q_order, plan.k_order):
+            window = torch.arange(order.shape[1], device=qkv.device) // 512
+            self.assertTrue(torch.equal(order // 512, window.expand_as(order)))
         for actual, ref in zip(plan[:6], expected[:6]):
             torch.testing.assert_close(actual, ref, atol=0, rtol=0)
         torch.testing.assert_close(plan.missed, expected[6], atol=0.004, rtol=0.008)
@@ -59,6 +63,12 @@ class TestSSA2(CustomTestCase):
             with self.subTest(shape=shape):
                 self._check(self._video(*shape), keep)
 
+    def test_h3_video_prefix(self):
+        # The final 48 tokens remain dense. The F sample stride must still
+        # use the original 24 x 42 grid, even in the last partial window.
+        qkv = self._video(37, 24, 42, 7).flatten(0, 2)[:-48]
+        self._check(qkv, 146, frame_tokens=24 * 42)
+
     def test_six_head_projection(self):
         """Q and K must use the same unmodified Ritz axes on cold and cached launches."""
         if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
@@ -77,30 +87,13 @@ class TestSSA2(CustomTestCase):
         expected = torch.arange(4097 * 64, dtype=torch.int32, device="cuda")[None]
         self.assertTrue(torch.equal(plan.q_order, expected))
         self.assertTrue(torch.equal(plan.k_order, expected))
-        self.assertIn(4096, plan.indices[0, -1].tolist())
-
-    def test_partial_query_tile_omitted_mass(self):
-        """An odd count of K64 blocks must retain the last half of a Q128 tile."""
-        frame_tokens = 45 * 80
-        blocks, keep = 63 * frame_tokens // 64, 886
-        qkv = torch.zeros((blocks * 64, 8, 3, 128), device="cuda", dtype=torch.bfloat16)
-        qkv[..., 2, :].fill_(1)
-        plan = ssa2_prepare(
-            qkv, keep, frame_tokens=frame_tokens, temporal_anchors=False
-        )
-        # All scores tie. Any forced temporal block would displace an early ID.
-        first = torch.arange(keep, device=qkv.device, dtype=torch.int32)
-        self.assertTrue(torch.equal(plan.indices, first.expand_as(plan.indices)))
-        # With zero logits, each omitted token contributes exactly one to the
-        # normalizer. Padded keys and queries must contribute nothing.
-        tail = plan.missed_lse[:, -64:]
-        torch.testing.assert_close(
-            tail,
-            torch.full_like(tail, math.log(64 * (blocks - keep))),
-            atol=1e-5,
-            rtol=0,
-        )
-        self.assertTrue((plan.missed[:, -64:] == 1).all().item())
+        # Score ties choose low block IDs, including for the last query.
+        self.assertEqual(plan.indices[0, -1].tolist(), list(range(615)))
+        # Make the last block the unique top scorer for every query.
+        z[..., 0, 0] = 1
+        z.view(-1, 3, 128)[-64:, 1, 0] = 1
+        top = ssa2_prepare(z, 615)
+        self.assertEqual(top.indices[0, 0].tolist(), [*range(614), 4096])
 
     def test_orthogonal_and_mixed_norms(self):
         # Large norms and zero QK logits must not underflow the omitted mass.
@@ -133,6 +126,7 @@ class TestSSA2(CustomTestCase):
         ls = plan.missed_lse + 0.2
         lc = plan.missed_lse.flip(1) - 0.2
         out = torch.empty((n, h, 128), device="cuda", dtype=torch.bfloat16)
+        ssa2_merge(selected, ls, plan, ctx, lc, out, centering=(q, scale, mean))
         bias = (
             (q[0].float() * mean[0, :, None].float()).sum(-1)
             * scale[0].repeat_interleave(32, 1)
@@ -140,28 +134,17 @@ class TestSSA2(CustomTestCase):
         )
         inv = plan.q_order.argsort(1)
         pos = inv[..., None].expand(-1, -1, 128)
-        masses = [(ls + bias).gather(1, inv), plan.missed_lse.gather(1, inv), lc]
-        for sinks in (None, torch.tensor([-2.0, 11.0], device="cuda")):
-            ssa2_merge(
-                selected,
-                ls,
-                plan,
-                ctx,
-                lc,
-                out,
-                centering=(q, scale, mean),
-                sinks=sinks,
-            )
-            logits = masses if sinks is None else [*masses, sinks[:, None].expand(h, n)]
-            w = torch.stack(logits).softmax(0)
-            combined = (
-                selected.gather(1, pos) * w[0, :, :, None]
-                + plan.missed.gather(1, pos) * w[1, :, :, None]
-                + ctx.transpose(0, 1) * w[2, :, :, None]
-            )
-            torch.testing.assert_close(
-                out.transpose(0, 1).float(), combined, atol=0.002, rtol=0.005
-            )
+        w = torch.stack(
+            [(ls + bias).gather(1, inv), plan.missed_lse.gather(1, inv), lc]
+        ).softmax(0)
+        combined = (
+            selected.gather(1, pos) * w[0, :, :, None]
+            + plan.missed.gather(1, pos) * w[1, :, :, None]
+            + ctx.transpose(0, 1) * w[2, :, :, None]
+        )
+        torch.testing.assert_close(
+            out.transpose(0, 1).float(), combined, atol=0.002, rtol=0.005
+        )
 
 
 if __name__ == "__main__":

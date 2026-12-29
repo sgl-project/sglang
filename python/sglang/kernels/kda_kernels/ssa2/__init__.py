@@ -46,16 +46,14 @@ class _DeviceState:
         self.basis = (basis / basis.norm(dim=0, keepdim=True)).to(device)
         self.ready = self.stream.record_event()
 
-    def prepare(self, qkv, keep, outputs, frame_tokens, temporal_anchors):
+    def prepare(self, qkv, keep, outputs, frame_tokens):
         # The solver and its workspace cannot be used by concurrent launches.
         # Order only stream changes. Never synchronize the CPU on a CUDA event.
         stream = torch.cuda.current_stream(qkv.device)
         with self.lock:
             if stream != self.stream:
                 stream.wait_event(self.ready)
-            self.runner.run(
-                qkv, self.basis, keep, *outputs, frame_tokens, temporal_anchors
-            )
+            self.runner.run(qkv, self.basis, keep, *outputs, frame_tokens)
             self.ready.record(stream)
             self.stream = stream
 
@@ -70,15 +68,15 @@ def ssa2_prepare(
     keep: int,
     *,
     frame_tokens: int | None = None,
-    temporal_anchors: bool = True,
 ) -> SSA2Plan:
     """Sort within 512-token windows and plan Q64 x K64 attention.
 
     Accept [T,Y,X,H,3,128] or a block-aligned [N,H,3,128] prefix with
     frame_tokens=Y*X. F sampling uses the original frame stride in both
-    layouts, independently of whether selection reserves temporal anchors.
+    layouts, including the last partial frame. Blocks are selected by descending
+    score with ties resolved by ascending block ID.
     """
-    if qkv.ndim == 6 and frame_tokens is None:
+    if qkv.ndim == 6 and frame_tokens is None and qkv.is_contiguous():
         frame_tokens = qkv.shape[1] * qkv.shape[2]
         qkv = qkv.view(-1, *qkv.shape[3:])
     if (
@@ -92,8 +90,8 @@ def ssa2_prepare(
         raise ValueError("SSA2 requires aligned contiguous CUDA BF16 packed QKV")
     tokens, heads = qkv.shape[:2]
     if (
-        not frame_tokens
-        or frame_tokens < 0
+        type(frame_tokens) is not int
+        or frame_tokens <= 0
         or frame_tokens % 16
         or tokens % 64
         or min(tokens, heads) < 1
@@ -129,5 +127,5 @@ def ssa2_prepare(
             rows(),
             torch.empty((heads, tokens), device=device, dtype=torch.float32),
         )
-        _state(device).prepare(qkv, keep, outputs, frame_tokens, temporal_anchors)
+        _state(device).prepare(qkv, keep, outputs, frame_tokens)
     return outputs

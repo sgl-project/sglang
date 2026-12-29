@@ -125,6 +125,81 @@ def _route_tokens_kernel(
     tl.store(w_ptr + row[:, None] * TOP_K + kk[None, :], sel_w, mask=m)
 
 
+@triton.jit
+def _route_tokens_sm10x_tma_kernel(
+    tok_ptr,
+    gate_ptr,
+    bias_ptr,
+    ids_ptr,
+    w_ptr,
+    T,
+    H,
+    route_scale,
+    norm_eps,
+    D: tl.constexpr,
+    E: tl.constexpr,
+    TOP_K: tl.constexpr,
+    NORM: tl.constexpr,
+    BT: tl.constexpr,
+    BD: tl.constexpr,
+    SMS: tl.constexpr,
+):
+    head = tl.program_id(1).to(tl.int64)
+    NK: tl.constexpr = D // BD
+    xd = tl.make_tensor_descriptor(
+        tok_ptr + head * D, shape=[T, D], strides=[H * D, 1], block_shape=[BT, BD]
+    )
+    gd = tl.make_tensor_descriptor(
+        gate_ptr, shape=[3 * H * E, D], strides=[D, 1], block_shape=[E, BD]
+    )
+    e_idx = tl.arange(0, E)
+    bias = tl.load(bias_ptr + head * E + e_idx)
+    kk = tl.arange(0, TOP_K)
+    n_tiles = tl.cdiv(T, BT)
+    for tile in tl.range(
+        tl.program_id(0).to(tl.int64),
+        n_tiles,
+        SMS,
+        flatten=True,
+        warp_specialize=True,
+    ):
+        t0 = tile * BT
+        t = t0 + tl.arange(0, BT)
+        tmask = t < T
+        acc = tl.zeros([BT, E], dtype=tl.float32)
+        for k in range(3 * NK):
+            # Smallest residuals first so they are not lost to FP32 rounding.
+            i = 2 - k // NK
+            k0 = (k % NK) * BD
+            x = xd.load([t0.to(tl.int32), k0])
+            g = gd.load([((i * H + head) * E).to(tl.int32), k0])
+            acc = tl.dot(x, g.T, acc)
+        score = tl.sigmoid(acc)
+        biased0 = score + bias[None, :]
+        biased = tl.where(biased0 == biased0, biased0, float("-inf"))
+        bits = biased.to(tl.uint32, bitcast=True)
+        sign_mask = tl.where((bits & 0x80000000) != 0, 0xFFFFFFFF, 0x80000000).to(
+            tl.uint32
+        )
+        ord_u32 = bits ^ sign_mask
+        # Invert expert index in low bits so the lowest expert id wins FP32 ties.
+        key = (ord_u32.to(tl.uint64) << 16) | ((E - 1 - e_idx)[None, :].to(tl.uint64))
+        top_k = tl.topk(key, TOP_K, dim=1)
+        sel_ids = E - 1 - (top_k & 0xFFFF).to(tl.int32)
+        sel_w = tl.gather(score, sel_ids, axis=1)
+        if NORM:
+            total = tl.sum(tl.abs(sel_w), axis=1)
+            sel_w = sel_w / tl.maximum(total, norm_eps)[:, None]
+        sel_w = sel_w * route_scale
+        row = t * H + head
+        tl.store(
+            ids_ptr + row[:, None] * TOP_K + kk[None, :],
+            (sel_ids + (head * E).to(tl.int32)).to(ids_ptr.dtype.element_ty),
+            mask=tmask[:, None],
+        )
+        tl.store(w_ptr + row[:, None] * TOP_K + kk[None, :], sel_w, mask=tmask[:, None])
+
+
 def magi2_route_tokens(
     tokens,
     gate3,
@@ -231,6 +306,41 @@ def magi2_route_tokens(
                     if with_ranks:
                         return ids, weights, ranks, counts
                     return ids, weights
+
+        if (
+            not hip
+            and not with_ranks
+            and (is_cuda_cap(10, 0, tokens.device) or is_cuda_cap(10, 3, tokens.device))
+            and (heads, dim, experts, top_k) == (4, 512, 256, 8)
+            and 0 < tokens.numel() < 2**31
+        ):
+            _init_sms(tokens.device)
+            gate3_c = gate3.contiguous()
+            bias_c = expert_bias.float().contiguous()
+            bt = 64
+            n_tiles = triton.cdiv(num_tokens, bt)
+            sms_per_head = min(max(1, _NUM_SMS // heads), n_tiles)
+            _route_tokens_sm10x_tma_kernel[(sms_per_head, heads)](
+                tokens,
+                gate3_c,
+                bias_c,
+                ids,
+                weights,
+                num_tokens,
+                heads,
+                route_scale,
+                norm_eps,
+                D=dim,
+                E=experts,
+                TOP_K=top_k,
+                NORM=norm_flag,
+                BT=bt,
+                BD=64,
+                SMS=sms_per_head,
+                num_warps=8,
+                num_stages=4,
+            )
+            return ids, weights
 
         if hip:
             BT = 64 if experts <= 256 else 32

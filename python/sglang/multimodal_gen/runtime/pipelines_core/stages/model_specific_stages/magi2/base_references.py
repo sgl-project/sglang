@@ -21,7 +21,7 @@ from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.cache.conditioning import conditioning_weights_epoch
 from sglang.multimodal_gen.runtime.distributed import (
     get_local_torch_device,
-    get_sp_group,
+    get_tp_sp_group,
 )
 from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
     GroupCoordinator,
@@ -856,7 +856,7 @@ class Magi2BaseReferenceStage(PipelineStage):
 
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
-        group = get_sp_group()
+        group = get_tp_sp_group()
         rank = group.rank_in_group
         world = group.world_size
 

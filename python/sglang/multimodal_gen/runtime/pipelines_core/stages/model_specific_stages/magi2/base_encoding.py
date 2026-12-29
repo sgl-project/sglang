@@ -24,7 +24,7 @@ from sglang.multimodal_gen.runtime.cache.qwen_prefix import (
 )
 from sglang.multimodal_gen.runtime.distributed import (
     get_local_torch_device,
-    get_sp_group,
+    get_tp_sp_group,
 )
 from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
     GroupCoordinator,
@@ -1012,7 +1012,7 @@ class Magi2BaseTextEncodingStage(PipelineStage):
         return payload["features"].to(device) if use_host else payload["features"]
 
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
-        group = get_sp_group()
+        group = get_tp_sp_group()
         rank = group.rank_in_group
         device = get_local_torch_device()
         sp = batch.sampling_params

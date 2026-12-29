@@ -384,45 +384,20 @@ def _scores_cov(
             )
 
 
-@triton.jit
-def _anchor_columns(OQ, Inv, h, blk, C: tl.constexpr, PF: tl.constexpr):
-    ob = h * C * 16
-    lim = C * 16
-    j = tl.arange(0, 16)
-    anchor = tl.load(OQ + ob + blk * 64 + (j % 4) * 16 + 8, j < 12, 0).to(tl.int32)
-    tgt = anchor + (j // 4 - 1) * (PF * 16)
-    okm = (tgt >= 0) & (tgt < lim) & (j < 12)
-    col = tl.load(Inv + ob + tgt, okm, -1.0).to(tl.int32, bitcast=True)
-    return col, okm
-
-
-@triton.jit
-def _protect_row(row, OQ, Inv, h, blk, C: tl.constexpr, PF: tl.constexpr):
-    if PF:
-        col, okm = _anchor_columns(OQ, Inv, h, blk, C, PF)
-        tl.store(row + col, tl.full((16,), float("inf"), tl.float32), okm)
-        tl.debug_barrier()
-
-
 @triton.jit(do_not_specialize=["Keep"])
 def _select(
     S,
     Bias,
     Ids,
-    OQ,
-    Inv,
     Keep,
-    C: tl.constexpr,
     CB: tl.constexpr,
     SSP: tl.constexpr,
     BSP: tl.constexpr,
-    PF: tl.constexpr,
     S_OFF: tl.constexpr,
     B_OFF: tl.constexpr,
     BLOCK: tl.constexpr,
     COMPACT: tl.constexpr,
     TCMASK: tl.constexpr,
-    SCATTER: tl.constexpr,
     USE_GDC: tl.constexpr,
     WIDE: tl.constexpr,
 ):
@@ -432,13 +407,7 @@ def _select(
         h = h.to(tl.int64)
     idx = tl.arange(0, BLOCK)
     valid = idx < CB
-    if PF and SCATTER:
-        _protect_row(S + S_OFF + (h * CB + blk) * SSP, OQ, Inv, h, blk, C, PF)
     s = tl.load(S + S_OFF + (h * CB + blk) * SSP + idx, valid, -float("inf"))
-    if PF and not SCATTER:
-        col, okm = _anchor_columns(OQ, Inv, h, blk, C, PF)
-        prot = tl.histogram(tl.where(okm, col, 0), BLOCK, mask=okm) > 0
-        s = tl.where(prot, float("inf"), s)
     bits = s.to(tl.int32, bitcast=True)
     key = bits ^ ((bits >> 31) | (-2147483648))
     ukey = key.to(tl.uint32, bitcast=True)
@@ -557,14 +526,10 @@ def _select576(
     S,
     Bias,
     Ids,
-    OQ,
-    Inv,
     Keep,
-    C: tl.constexpr,
     CB: tl.constexpr,
     SSP: tl.constexpr,
     BSP: tl.constexpr,
-    PF: tl.constexpr,
     S_OFF: tl.constexpr,
     B_OFF: tl.constexpr,
     USE_GDC: tl.constexpr,
@@ -579,7 +544,6 @@ def _select576(
     valid1 = idx1 < CB
 
     score_row = S + S_OFF + (h * CB + blk) * SSP
-    _protect_row(score_row, OQ, Inv, h, blk, C, PF)
 
     s0 = tl.load(score_row + idx0, valid0, -float("inf"))
     s1 = tl.load(score_row + idx1, valid1, -float("inf"))
@@ -667,14 +631,10 @@ def _select_1280(
     S,
     Bias,
     Ids,
-    OQ,
-    Inv,
     Keep,
-    C: tl.constexpr,
     CB: tl.constexpr,
     SSP: tl.constexpr,
     BSP: tl.constexpr,
-    PF: tl.constexpr,
     S_OFF: tl.constexpr,
     B_OFF: tl.constexpr,
     USE_GDC: tl.constexpr,
@@ -688,7 +648,6 @@ def _select_1280(
     valid1 = idx1 < CB
 
     score_row = S + S_OFF + (h * CB + blk) * SSP
-    _protect_row(score_row, OQ, Inv, h, blk, C, PF)
 
     s0 = tl.load(score_row + idx0, valid0, -float("inf"))
     s1 = tl.load(score_row + idx1, valid1, -float("inf"))
@@ -768,14 +727,10 @@ def _select_3k(
     S,
     Bias,
     Ids,
-    OQ,
-    Inv,
     Keep,
-    C: tl.constexpr,
     CB: tl.constexpr,
     SSP: tl.constexpr,
     BSP: tl.constexpr,
-    PF: tl.constexpr,
     S_OFF: tl.constexpr,
     B_OFF: tl.constexpr,
     USE_GDC: tl.constexpr,
@@ -795,7 +750,6 @@ def _select_3k(
     valid1 = idx1 < CB
 
     score_row = S + S_OFF + (h * CB + blk) * SSP
-    _protect_row(score_row, OQ, Inv, h, blk, C, PF)
 
     s0 = tl.load(score_row + idx0, valid0, -float("inf"))
     s1 = tl.load(score_row + idx1, valid1, -float("inf"))
@@ -877,14 +831,10 @@ def _select_1792(
     S,
     Bias,
     Ids,
-    OQ,
-    Inv,
     Keep,
-    C: tl.constexpr,
     CB: tl.constexpr,
     SSP: tl.constexpr,
     BSP: tl.constexpr,
-    PF: tl.constexpr,
     S_OFF: tl.constexpr,
     B_OFF: tl.constexpr,
     USE_GDC: tl.constexpr,
@@ -900,7 +850,6 @@ def _select_1792(
     valid2 = idx2 < CB
 
     score_row = S + S_OFF + (h * CB + blk) * SSP
-    _protect_row(score_row, OQ, Inv, h, blk, C, PF)
 
     s0 = tl.load(score_row + idx0, valid0, -float("inf"))
     s1 = tl.load(score_row + idx1, valid1, -float("inf"))
@@ -1007,14 +956,10 @@ def _select_1920(
     S,
     Bias,
     Ids,
-    OQ,
-    Inv,
     Keep,
-    C: tl.constexpr,
     CB: tl.constexpr,
     SSP: tl.constexpr,
     BSP: tl.constexpr,
-    PF: tl.constexpr,
     S_OFF: tl.constexpr,
     B_OFF: tl.constexpr,
     USE_GDC: tl.constexpr,
@@ -1032,7 +977,6 @@ def _select_1920(
     valid3 = idx3 < CB
 
     score_row = S + S_OFF + (h * CB + blk) * SSP
-    _protect_row(score_row, OQ, Inv, h, blk, C, PF)
 
     s0 = tl.load(score_row + idx0, valid0, -float("inf"))
     s1 = tl.load(score_row + idx1, valid1, -float("inf"))
@@ -1156,14 +1100,10 @@ def _select_896(
     S,
     Bias,
     Ids,
-    OQ,
-    Inv,
     Keep,
-    C: tl.constexpr,
     CB: tl.constexpr,
     SSP: tl.constexpr,
     BSP: tl.constexpr,
-    PF: tl.constexpr,
     S_OFF: tl.constexpr,
     B_OFF: tl.constexpr,
     USE_GDC: tl.constexpr,
@@ -1179,7 +1119,6 @@ def _select_896(
     valid2 = idx2 < CB
 
     score_row = S + S_OFF + (h * CB + blk) * SSP
-    _protect_row(score_row, OQ, Inv, h, blk, C, PF)
 
     s0 = tl.load(score_row + idx0, valid0, -float("inf"))
     s1 = tl.load(score_row + idx1, valid1, -float("inf"))
@@ -1400,7 +1339,6 @@ def _q1_persist6(
     BQ: tl.constexpr,
     BK: tl.constexpr,
     FUSE_VALUE: tl.constexpr,
-    MULTI_ACC: tl.constexpr,
     USE_GDC: tl.constexpr,
     FULL: tl.constexpr,
     WIDE: tl.constexpr,
@@ -1429,8 +1367,9 @@ def _q1_persist6(
         m = tl.full((BQ,), -3.4028234663852886e38, tl.float32)
         l = tl.zeros((BQ,), tl.float32)
         a = tl.zeros((BQ, 128), tl.float32)
+        # Multiple accumulators can require 704 TMEM columns on Triton 3.8.
         for start in tl.range(
-            0, NBP, BK, warp_specialize=True, disallow_acc_multi_buffer=not MULTI_ACC
+            0, NBP, BK, warp_specialize=True, disallow_acc_multi_buffer=True
         ):
             j = start + tl.arange(0, BK)
             off = (h * NBP + j[:, None]) * 128 + d[None, :]
@@ -2609,7 +2548,6 @@ def _axes_project_persistent(
     NTILES: tl.constexpr,
     UT_OFF: tl.constexpr,
     VV_OFF: tl.constexpr,
-    ROT_OFF: tl.constexpr,
     AX_OFF: tl.constexpr,
     PCTA: tl.constexpr,
     SR: tl.constexpr,
@@ -2628,7 +2566,7 @@ def _axes_project_persistent(
     d = tl.arange(0, 128)
     e = tl.arange(0, 8)
     j = tl.arange(0, 8)
-    r = tl.load(Rot + ROT_OFF + head * 64 + e[:, None] * SR + (7 - j)[None, :] * SC)
+    r = tl.load(Rot + head * 64 + e[:, None] * SR + (7 - j)[None, :] * SC)
     u = tl.load(Fit + UT_OFF + head * 1024 + d[:, None] + e[None, :] * 128)
     qaxis = tl.dot(u, r, input_precision="ieee")
     pivot_row = tl.argmax(tl.abs(qaxis), 0)
@@ -2720,13 +2658,6 @@ def _project_axes_persistent(
         tl.extra.cuda.gdc_launch_dependents()
 
 
-# Cache only compiled Triton launchers. Every call still passes fresh tensor
-# pointers and scalar values and executes the complete pipeline.
-# The same tiny cuSOLVER eigensolve used by torch.linalg.eigh, issued directly
-# so ATen does not copy the device-side info word back to the host mid-call.
-_EIG_RESERVE = 8192
-
-
 # CUDA dev-resource ABI v1: the SM union starts at byte 96 and occupies
 # 40 bytes. Keep the trailing next-resource pointer for newer drivers.
 class _DevResource(ctypes.Structure):
@@ -2764,129 +2695,12 @@ _RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
 
 class Runner:
-    """Keep compiled launches, cuSOLVER handles and scratch state local to one device."""
+    """Keep compiled launches and scratch state local to one device."""
 
     def __init__(self):
-        self._CUSOLVER = None
-        self._CUSOLVER_X = None
-        self._EIG_WORK = {}
-        self._EIG_WORK_X = {}
         self._LAUNCH = {}
         self._PLAN = {}
         self._SMCOUNT = {}
-
-    def _cusolver(self):
-        if self._CUSOLVER is not None:
-            return self._CUSOLVER
-        import ctypes
-        import glob
-        import os
-
-        lib = None
-        names = ["libcusolver.so.12", "libcusolver.so.11", "libcusolver.so"]
-        roots = [
-            os.path.join(os.path.dirname(os.path.dirname(torch.__file__)), "nvidia")
-        ]
-        cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
-        for root in roots:
-            names.extend(
-                sorted(
-                    glob.glob(
-                        os.path.join(root, "**", "lib", "libcusolver.so*"),
-                        recursive=True,
-                    )
-                )
-            )
-        names.append(os.path.join(cuda_home, "lib64", "libcusolver.so"))
-        for name in names:
-            try:
-                lib = ctypes.CDLL(name)
-                break
-            except OSError:
-                continue
-        if lib is None:
-            self._CUSOLVER = False
-            return False
-        try:
-            handle = ctypes.c_void_p()
-            if lib.cusolverDnCreate(ctypes.byref(handle)) != 0:
-                raise OSError("cusolverDnCreate")
-            params = ctypes.c_void_p()
-            if lib.cusolverDnCreateSyevjInfo(ctypes.byref(params)) != 0:
-                raise OSError("cusolverDnCreateSyevjInfo")
-            if lib.cusolverDnXsyevjSetSortEig(params, ctypes.c_int(1)) != 0:
-                raise OSError("cusolverDnXsyevjSetSortEig")
-        except (OSError, AttributeError):
-            self._CUSOLVER = False
-            return False
-        self._CUSOLVER = (lib, handle, params, ctypes, [0])
-        return self._CUSOLVER
-
-    def _eigh_rot(self, scratch, reg_off, h, base_ptr, eig_byte_off, stream):
-        """Overwrite the symmetric matrices with ascending eigenvectors."""
-
-        def torch_fallback():
-            # The Triton consumers use the cuSOLVER column-major stride contract
-            # (SR=1, SC=8).  Materialize PyTorch's row-major eigenvectors transposed
-            # so the same launch remains correct on fallback paths.
-            reg = torch.as_strided(scratch, (h, 8, 8), (64, 8, 1), reg_off)
-            eigenvectors = (
-                torch.linalg.eigh(reg).eigenvectors.transpose(-1, -2).contiguous()
-            )
-            reg.copy_(eigenvectors)
-            return scratch
-
-        if h > 20:
-            return torch_fallback()
-        cu = self._cusolver()
-        if cu is False:
-            return torch_fallback()
-        lib, handle, params, ctypes, last = cu
-        if last[0] != stream:
-            lib.cusolverDnSetStream(handle, ctypes.c_void_p(stream))
-            last[0] = stream
-        a = ctypes.c_void_p(base_ptr + 4 * reg_off)
-        wptr = base_ptr + eig_byte_off
-        w = ctypes.c_void_p(wptr)
-        info = ctypes.c_void_p(wptr + 32 * h)
-        work = ctypes.c_void_p(wptr + 64 * h)
-        # A batch of one follows the legacy single-matrix divide-and-conquer path.
-        # It returns the same ascending column-major eigenvectors without the
-        # caller-owned host workspace used by the generic X API.
-        eig_state = self._EIG_WORK.get(h)
-        if eig_state is None:
-            one = ctypes.c_int(1)
-            zero = ctypes.c_int(0)
-            n = ctypes.c_int(8)
-            bs = ctypes.c_int(h)
-            size = ctypes.c_int()
-            if h > 1:
-                st = lib.cusolverDnSsyevjBatched_bufferSize(
-                    handle, one, zero, n, a, n, w, ctypes.byref(size), params, bs
-                )
-            else:
-                st = lib.cusolverDnSsyevd_bufferSize(
-                    handle, one, zero, n, a, n, w, ctypes.byref(size)
-                )
-            if st != 0:
-                return torch_fallback()
-            lwork = size.value
-            if lwork > _EIG_RESERVE:
-                return torch_fallback()
-            eig_state = (lwork, one, zero, n, bs, ctypes.c_int(lwork))
-            self._EIG_WORK[h] = eig_state
-        lwork, one, zero, n, bs, lwork_arg = eig_state
-        if h > 1:
-            st = lib.cusolverDnSsyevjBatched(
-                handle, one, zero, n, a, n, w, work, lwork_arg, info, params, bs
-            )
-        else:
-            st = lib.cusolverDnSsyevd(
-                handle, one, zero, n, a, n, w, work, lwork_arg, info
-            )
-        if st != 0:
-            return torch_fallback()
-        return scratch
 
     def _fit_sm_count(self, stream):
         # Query on every call: a stream/green context may change or be destroyed
@@ -2977,7 +2791,6 @@ class Runner:
         missed,
         lse,
         frame_tokens,
-        temporal_anchors,
     ):
         n, h = qkv.shape[:2]
         dev = qkv.get_device()
@@ -2989,7 +2802,7 @@ class Runner:
             ).multi_processor_count
             self._SMCOUNT[dev] = sm_count
         fit_sms = self._fit_sm_count(stream) if n > 4096 and h < 8 else sm_count
-        launch_key = (n, h, frame_tokens, temporal_anchors, sm_count, fit_sms)
+        launch_key = (n, h, frame_tokens, sm_count, fit_sms)
         plan = self._PLAN.get(launch_key)
         if plan is None:
             cb, c, h2 = n // 64, n // 16, 2 * h
@@ -3025,8 +2838,6 @@ class Runner:
             temp_elems = center_elems + 2 * score_pad + cov_elems
             workspace_elems = max(2 * fit_elems, temp_elems)
             workspace_elems = (workspace_elems + 1) // 2 * 2
-            eig_byte_off = 2 * workspace_elems
-            workspace_elems += 2 * (64 + 16 * h + _EIG_RESERVE)
             stride = (n + 4095) // 4096
             nstat = (n + stride - 1) // stride
             route_start = h2 * c * 2
@@ -3134,7 +2945,6 @@ class Runner:
                 select_warps,
                 workspace_elems,
                 inv_ns,
-                eig_byte_off,
             )
         (
             n,
@@ -3183,14 +2993,12 @@ class Runner:
             select_warps,
             workspace_elems,
             inv_ns,
-            eig_byte_off,
         ) = plan
 
         # Both the packed input and the largest scratch plane must fit int32.
         # Small inputs retain the original int32 instructions in every kernel.
         wide = max(n * h * 384, workspace_elems) >= 2**31
         workspace = qkv.new_empty(workspace_elems)
-        workspace_ptr = workspace.data_ptr()
         temp32 = workspace.view(torch.float32)
         scratch = temp32
         scratch_i = scratch.view(torch.int32)
@@ -3234,21 +3042,9 @@ class Runner:
                 ).transpose(1, 2)
             vfit = mq @ u
             gram = vfit.transpose(1, 2) @ (mk @ vfit)
-            if n > 4096 and h <= 16:
-                # Preserve the original graph-compatible eigensolver for the
-                # head range newly routed through the exact Ritz arithmetic.
-                reg = torch.as_strided(scratch, (h, 8, 8), (64, 8, 1), reg_off)
-                reg.copy_(0.5 * (gram + gram.transpose(1, 2)))
-                eigenvectors = self._eigh_rot(
-                    scratch, reg_off, h, workspace_ptr, eig_byte_off, stream
-                )
-                rot = torch.as_strided(
-                    eigenvectors, (h, 8, 8), (64, 1, 8), reg_off
-                ).flip(-1)
-            else:
-                rot = torch.linalg.eigh(
-                    0.5 * (gram + gram.transpose(1, 2))
-                ).eigenvectors.flip(-1)
+            rot = torch.linalg.eigh(
+                0.5 * (gram + gram.transpose(1, 2))
+            ).eigenvectors.flip(-1)
             u, vfit = u @ rot, vfit @ rot
             pivot = u.gather(1, u.abs().argmax(dim=1, keepdim=True))
             sign = torch.where(pivot < 0, -1.0, 1.0)
@@ -3327,9 +3123,10 @@ class Runner:
                 4,
                 stream=stream,
             )
-            rot = self._eigh_rot(
-                scratch, reg_off, h, workspace_ptr, eig_byte_off, stream
-            )
+            # Use the reference solver for the small symmetric Ritz matrices.
+            # Different batched Jacobi rounding can cross a Morton bin boundary.
+            gram = torch.as_strided(scratch, (h, 8, 8), (64, 8, 1), reg_off)
+            rot = torch.linalg.eigh(gram).eigenvectors
             self._lk(
                 _axes_project_persistent,
                 (launch_key, 3, "persistent", pcta, project_full, project_gdc),
@@ -3345,11 +3142,10 @@ class Runner:
                     project_grid,
                     ut_off,
                     vv_off,
-                    reg_off,
                     axes_off,
                     pcta,
-                    1,
-                    8,
+                    rot.stride(1),
+                    rot.stride(2),
                     project_b,
                     project_full,
                     project_gdc,
@@ -3526,7 +3322,6 @@ class Runner:
             maxnreg=score_rmax,
             launch_pdl=reorder_gdc,
         )
-        anchor_pf = pf if temporal_anchors else 0
         use_gdc = cb >= 128
         scatter_select = BLK >= 512
         selector1280 = (
@@ -3549,14 +3344,10 @@ class Runner:
                     temp32,
                     workspace,
                     ids,
-                    oq,
-                    lse,
                     keep,
-                    c,
                     cb,
                     sp,
                     2 * sp,
-                    anchor_pf,
                     score_off,
                     2 * score_off,
                     use_gdc,
@@ -3574,14 +3365,10 @@ class Runner:
                     temp32,
                     workspace,
                     ids,
-                    oq,
-                    lse,
                     keep,
-                    c,
                     cb,
                     sp,
                     2 * sp,
-                    anchor_pf,
                     score_off,
                     2 * score_off,
                     use_gdc,
@@ -3599,14 +3386,10 @@ class Runner:
                     temp32,
                     workspace,
                     ids,
-                    oq,
-                    lse,
                     keep,
-                    c,
                     cb,
                     sp,
                     2 * sp,
-                    anchor_pf,
                     score_off,
                     2 * score_off,
                     use_gdc,
@@ -3624,14 +3407,10 @@ class Runner:
                     temp32,
                     workspace,
                     ids,
-                    oq,
-                    lse,
                     keep,
-                    c,
                     cb,
                     sp,
                     2 * sp,
-                    anchor_pf,
                     score_off,
                     2 * score_off,
                     use_gdc,
@@ -3649,14 +3428,10 @@ class Runner:
                     temp32,
                     workspace,
                     ids,
-                    oq,
-                    lse,
                     keep,
-                    c,
                     cb,
                     sp,
                     2 * sp,
-                    anchor_pf,
                     score_off,
                     2 * score_off,
                     use_gdc,
@@ -3674,14 +3449,10 @@ class Runner:
                     temp32,
                     workspace,
                     ids,
-                    oq,
-                    lse,
                     keep,
-                    c,
                     cb,
                     sp,
                     2 * sp,
-                    anchor_pf,
                     score_off,
                     2 * score_off,
                     use_gdc,
@@ -3699,20 +3470,15 @@ class Runner:
                     temp32,
                     workspace,
                     ids,
-                    oq,
-                    lse,
                     keep,
-                    c,
                     cb,
                     sp,
                     2 * sp,
-                    anchor_pf,
                     score_off,
                     2 * score_off,
                     BLK,
                     compact,
                     tcmask,
-                    scatter_select,
                     use_gdc,
                     wide,
                 ),
@@ -3831,11 +3597,7 @@ class Runner:
                         q_np = max(q_np, sm_count - 4)
                 if h == 3 and cb == 1920:
                     q_np = sm_count
-                q_stages = 2 if cb < 256 else 3
                 fuse_value = cb >= 208
-                multi_acc = (cb == 960 and h == 3) or (
-                    h == 3 and (cb == 448 or cb == 546 or cb == 896)
-                )
                 self._lk(
                     _q1_persist6,
                     (
@@ -3845,7 +3607,6 @@ class Runner:
                         BK,
                         single_acc,
                         fuse_value,
-                        multi_acc,
                         cb * 64 % BQ == 0,
                     ),
                     (q_np,),
@@ -3868,13 +3629,13 @@ class Runner:
                         BQ,
                         BK,
                         fuse_value,
-                        multi_acc,
                         True,
                         cb * 64 % BQ == 0,
                         wide,
                     ),
                     8,
-                    q_stages,
+                    # Three K/V stages exceed SM103 shared memory on Triton 3.8.
+                    2,
                     stream=stream,
                     launch_pdl=True,
                 )

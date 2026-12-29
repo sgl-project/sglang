@@ -871,13 +871,9 @@ def _select(
     SCO,
     Fi,
     Ids,
-    OQ,
-    Inv,
     Cov,
     Keep,
-    C,
     CB,
-    PF: tl.constexpr,
     NORM,
     BLOCK: tl.constexpr,
     COMPACT: tl.constexpr,
@@ -890,29 +886,7 @@ def _select(
     h = tl.program_id(1)
     idx = tl.arange(0, BLOCK)
     valid = idx < CB
-    if PF == 0:
-        s = tl.load(F + SCO + (h * CB + blk) * CB + idx, valid, -float("inf"))
-    elif BLOCK <= 256:
-        s = tl.load(F + SCO + (h * CB + blk) * CB + idx, valid, -float("inf"))
-        prot = tl.zeros((BLOCK,), tl.int1)
-        for jj in tl.static_range(12):
-            cell = tl.load(OQ + h * C * 16 + blk * 64 + (jj & 3) * 16 + 8).to(tl.int32)
-            tgt = cell + (jj // 4 - 1) * PF * 16
-            ok = (tgt >= 0) & (tgt < C * 16)
-            col = tl.load(Inv + h * C * 16 + tgt, ok, -1).to(tl.int32)
-            prot |= (idx == col) & ok
-        s = tl.where(prot, float("inf"), s)
-    else:
-        j = tl.arange(0, 16)
-        cell = tl.load(OQ + h * C * 16 + blk * 64 + (j & 3) * 16 + 8, j < 12, 0).to(
-            tl.int32
-        )
-        tgt = cell + (j // 4 - 1) * PF * 16
-        protected = (j < 12) & (tgt >= 0) & (tgt < C * 16)
-        col = tl.load(Inv + h * C * 16 + tgt, protected, 0).to(tl.int32)
-        tl.store(F + SCO + (h * CB + blk) * CB + col, float("inf"), protected)
-        tl.debug_barrier()
-        s = tl.load(F + SCO + (h * CB + blk) * CB + idx, valid, -float("inf"))
+    s = tl.load(F + SCO + (h * CB + blk) * CB + idx, valid, -float("inf"))
     bits = s.to(tl.int32, bitcast=True)
     key = (bits ^ ((bits >> 31) & 0x7FFFFFFF)) ^ (-2147483648)
     ukey = key.to(tl.uint32, bitcast=True)
@@ -1000,12 +974,8 @@ def _select_split(
     SCO,
     Fi,
     Ids,
-    OQ,
-    Inv,
     Keep,
-    C,
     CB,
-    PF: tl.constexpr,
     B0: tl.constexpr,
     B1: tl.constexpr,
     COMPACT: tl.constexpr,
@@ -1022,16 +992,6 @@ def _select_split(
     v0 = i0 < CB
     v1 = i1 < CB
 
-    if PF:
-        j = tl.arange(0, 16)
-        cell = tl.load(OQ + h * C * 16 + blk * 64 + (j & 3) * 16 + 8, j < 12, 0).to(
-            tl.int32
-        )
-        tgt = cell + (j // 4 - 1) * PF * 16
-        protected = (j < 12) & (tgt >= 0) & (tgt < C * 16)
-        col = tl.load(Inv + h * C * 16 + tgt, protected, 0).to(tl.int32)
-        tl.store(F + SCO + row + col, float("inf"), protected)
-        tl.debug_barrier()
     s0 = tl.load(F + SCO + row + i0, v0, -float("inf"))
     s1 = tl.load(F + SCO + row + i1, v1, -float("inf"))
     b0 = s0.to(tl.int32, bitcast=True)
@@ -1818,7 +1778,6 @@ class Runner:
         missed,
         lse,
         frame_tokens,
-        temporal_anchors,
     ):
         n, h = qkv.shape[:2]
         cb = n >> 6
@@ -2276,7 +2235,6 @@ class Runner:
                 8,
                 score_stages,
             )
-        anchor_pf = pf if temporal_anchors else 0
         if select_covnorm:
             # This family is already sequential.  Producing covariance before
             # selection lets the selector normalize it without another launch.
@@ -2311,12 +2269,8 @@ class Runner:
                     sco,
                     Fi,
                     ids,
-                    iq,
-                    inv,
                     keep,
-                    c,
                     cb,
-                    anchor_pf,
                     SB0,
                     SB1,
                     compact,
@@ -2328,7 +2282,6 @@ class Runner:
                     28,
                     n,
                     h,
-                    anchor_pf,
                     keep,
                     SB0,
                     SB1,
@@ -2359,13 +2312,9 @@ class Runner:
                     sco,
                     Fi,
                     ids,
-                    iq,
-                    inv,
                     cov,
                     keep,
-                    c,
                     cb,
-                    anchor_pf,
                     norm,
                     BLK,
                     compact,
@@ -2378,7 +2327,6 @@ class Runner:
                     8,
                     n,
                     h,
-                    anchor_pf,
                     keep,
                     compact,
                     short_list,

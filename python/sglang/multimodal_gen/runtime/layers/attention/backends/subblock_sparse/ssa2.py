@@ -196,9 +196,7 @@ def video_attention(
             packed = _pack(
                 q_part, k[:n, kv].expand_as(q_part), v[:n, kv].expand_as(q_part)
             )
-            plan = ssa2_prepare(
-                packed, keep, frame_tokens=frame_tokens, temporal_anchors=sinks is None
-            )
+            plan = ssa2_prepare(packed, keep, frame_tokens=frame_tokens)
             selected, lse, centering = _selected(plan)
             if start == 0:
                 current.wait_stream(aux)

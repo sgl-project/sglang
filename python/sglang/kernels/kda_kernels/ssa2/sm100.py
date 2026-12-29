@@ -232,37 +232,19 @@ def _select(
     MissIds,
     MIO: tl.constexpr,
     Ids,
-    OQ,
-    Inv,
     Keep: tl.constexpr,
-    C: tl.constexpr,
     CB: tl.constexpr,
-    PF: tl.constexpr,
     NMiss: tl.constexpr,
     BLOCK: tl.constexpr,
-    INLINE_PROTECT: tl.constexpr,
     BYTE_RADIX: tl.constexpr,
 ):
     S = S.to(tl.pointer_type(tl.int32)) + SO
     MissIds = MissIds.to(tl.pointer_type(tl.int32)) + MIO
-    Inv = Inv.to(tl.pointer_type(tl.int32))
     blk = tl.program_id(0)
     h = tl.program_id(1)
     idx = tl.arange(0, BLOCK)
     valid = idx < CB
     ukey = tl.load(S + (h * CB + blk) * CB + idx, valid, 0).to(tl.uint32, bitcast=True)
-    if INLINE_PROTECT:
-        # One anchor per sorted Q16, as in the sequence baseline where all
-        # 16 members map to the same target K64 for any valid temporal offset.
-        prot = tl.zeros((BLOCK,), tl.int1)
-        for dt in tl.static_range(3):
-            for q16 in tl.static_range(4):
-                cell = tl.load(OQ + h * C * 16 + blk * 64 + q16 * 16 + 8).to(tl.int32)
-                tgt = cell + (dt - 1) * PF * 16
-                ok = (tgt >= 0) & (tgt < C * 16)
-                col = tl.load(Inv + h * C * 16 + tgt, ok, -1).to(tl.int32)
-                prot = prot | ((idx == col) & ok)
-        ukey = tl.where(prot, tl.full((BLOCK,), 0xFFFFFFFF, tl.uint32), ukey)
     prefix = tl.zeros((), tl.uint32)
     remaining = Keep
     done = False
@@ -404,48 +386,6 @@ def _select2(
     mdst = (h * CB + blk) * NMiss
     tl.store(MissIds + mdst + i0 - p0, (h * CB + i0) * 128, u0)
     tl.store(MissIds + mdst + i1 - p1, (h * CB + i1) * 128, u1)
-
-
-@triton.jit
-def _protect_scores(
-    S,
-    SO: tl.constexpr,
-    OQ,
-    Inv,
-    C: tl.constexpr,
-    CB: tl.constexpr,
-    PF: tl.constexpr,
-    B: tl.constexpr,
-    VEC: tl.constexpr,
-):
-    S = S.to(tl.pointer_type(tl.int32)) + SO
-    Inv = Inv.to(tl.pointer_type(tl.int32))
-    pid = tl.program_id(0)
-    blk = pid * B + tl.arange(0, B)
-    h = tl.program_id(1)
-    valid = blk < CB
-    if VEC:
-        j = tl.arange(0, 16)
-        jvalid = j < 12
-        cell = tl.load(
-            OQ + h * C * 16 + blk[:, None] * 64 + (j[None, :] % 4) * 16 + 8,
-            mask=valid[:, None] & jvalid[None, :],
-            other=0,
-        ).to(tl.int32)
-        tgt = cell + (j[None, :] // 4 - 1) * PF * 16
-        ok = valid[:, None] & jvalid[None, :] & (tgt >= 0) & (tgt < C * 16)
-        col = tl.load(Inv + h * C * 16 + tgt, ok, 0).to(tl.int32)
-        tl.store(S + (h * CB + blk[:, None]) * CB + col, -1, mask=ok)
-    else:
-        for dt in tl.static_range(3):
-            for q16 in tl.static_range(4):
-                cell = tl.load(
-                    OQ + h * C * 16 + blk * 64 + q16 * 16 + 8, mask=valid, other=0
-                ).to(tl.int32)
-                tgt = cell + (dt - 1) * PF * 16
-                ok = valid & (tgt >= 0) & (tgt < C * 16)
-                col = tl.load(Inv + h * C * 16 + tgt, ok, 0).to(tl.int32)
-                tl.store(S + (h * CB + blk) * CB + col, -1, mask=ok)
 
 
 @triton.jit
@@ -911,20 +851,6 @@ def _radix_sel(
 
 
 @triton.jit
-def _prot_one(OQ, Inv, blk, h, C: tl.constexpr, PF: tl.constexpr, BLOCK: tl.constexpr):
-    idx = tl.arange(0, BLOCK)
-    prot = tl.zeros((BLOCK,), tl.int1)
-    for dt in tl.static_range(3):
-        for q16 in tl.static_range(4):
-            cell = tl.load(OQ + h * C * 16 + blk * 64 + q16 * 16 + 8).to(tl.int32)
-            tgt = cell + (dt - 1) * PF * 16
-            ok = (tgt >= 0) & (tgt < C * 16)
-            col = tl.load(Inv + h * C * 16 + tgt, ok, -1).to(tl.int32)
-            prot = prot | ((idx == col) & ok)
-    return prot
-
-
-@triton.jit
 def _selectp(
     S,
     SO: tl.constexpr,
@@ -933,17 +859,12 @@ def _selectp(
     UCNT,
     UCO: tl.constexpr,
     Ids,
-    OQ,
-    Inv,
     Keep: tl.constexpr,
-    C: tl.constexpr,
     CB: tl.constexpr,
-    PF: tl.constexpr,
     NPAIR: tl.constexpr,
     UCAP: tl.constexpr,
     H: tl.constexpr,
     BLOCK: tl.constexpr,
-    INLINE_PROTECT: tl.constexpr,
     BYTE_RADIX: tl.constexpr,
 ):
     """Select two adjacent Q64 blocks and emit their shared missed-center list.
@@ -956,21 +877,15 @@ def _selectp(
     S = S.to(tl.pointer_type(tl.int32)) + SO
     MissIds = MissIds.to(tl.pointer_type(tl.int32)) + MIO
     UCNT = UCNT.to(tl.pointer_type(tl.int32)) + UCO
-    Inv = Inv.to(tl.pointer_type(tl.int32))
     pair = tl.program_id(0)
     h = tl.program_id(1)
     idx = tl.arange(0, BLOCK)
     valid = idx < CB
     b0 = pair * 2
     b1 = b0 + 1
-    full = tl.full((BLOCK,), 0xFFFFFFFF, tl.uint32)
     k0 = tl.load(S + (h * CB + b0) * CB + idx, valid, 0).to(tl.uint32, bitcast=True)
-    if INLINE_PROTECT:
-        k0 = tl.where(_prot_one(OQ, Inv, b0, h, C, PF, BLOCK), full, k0)
     sel0 = _radix_sel(k0, valid, Keep, CB, BLOCK, BYTE_RADIX)
     k1 = tl.load(S + (h * CB + b1) * CB + idx, valid, 0).to(tl.uint32, bitcast=True)
-    if INLINE_PROTECT:
-        k1 = tl.where(_prot_one(OQ, Inv, b1, h, C, PF, BLOCK), full, k1)
     sel1 = _radix_sel(k1, valid, Keep, CB, BLOCK, BYTE_RADIX)
     s0i = tl.where(sel0, 1, 0)
     s1i = tl.where(sel1, 1, 0)
@@ -1011,28 +926,19 @@ def _selectpf(
     S,
     SO: tl.constexpr,
     Ids,
-    OQ,
-    Inv,
     Keep: tl.constexpr,
-    C: tl.constexpr,
     CB: tl.constexpr,
-    PF: tl.constexpr,
     BLOCK: tl.constexpr,
-    INLINE_PROTECT: tl.constexpr,
     BYTE_RADIX: tl.constexpr,
 ):
     """Select one Q64 block and leave its selected-prefix ranks in place."""
     S = S.to(tl.pointer_type(tl.int32)) + SO
-    Inv = Inv.to(tl.pointer_type(tl.int32))
     blk = tl.program_id(0)
     h = tl.program_id(1)
     idx = tl.arange(0, BLOCK)
     valid = idx < CB
     row = (h * CB + blk) * CB
     key = tl.load(S + row + idx, valid, 0).to(tl.uint32, bitcast=True)
-    if INLINE_PROTECT:
-        full = tl.full((BLOCK,), 0xFFFFFFFF, tl.uint32)
-        key = tl.where(_prot_one(OQ, Inv, blk, h, C, PF, BLOCK), full, key)
     sel = _radix_sel(key, valid, Keep, CB, BLOCK, BYTE_RADIX)
     si = tl.where(sel, 1, 0)
     pos = tl.cumsum(si, 0) - si
@@ -2554,7 +2460,6 @@ class Runner:
         missed,
         lse,
         frame_tokens,
-        temporal_anchors,
     ):
         n, h = qkv.shape[:2]
         # Torch as_strided offsets are relative to storage, not to the logical
@@ -2568,7 +2473,6 @@ class Runner:
             n,
             h,
             frame_tokens,
-            temporal_anchors,
             keep,
             qkv.device.type,
             qkv.device.index,
@@ -2704,10 +2608,7 @@ class Runner:
             BN = 128 if cb >= 768 else 64
             score_stages = 2
             BLK = triton.next_power_of_2(cb)
-            external_protect = cb >= 512
-            pb = 8
-            pg = triton.cdiv(cb, pb)
-            split_select = (external_protect and 4 * cb <= 3 * BLK) and not paired
+            split_select = (cb >= 512 and 4 * cb <= 3 * BLK) and not paired
             p = BLK // 2
             tail_block = triton.next_power_of_2(cb - p)
             corr_norm = 1.0 if overlap_cov else norm
@@ -2730,9 +2631,6 @@ class Runner:
                 BN,
                 score_stages,
                 BLK,
-                external_protect,
-                pb,
-                pg,
                 split_select,
                 p,
                 tail_block,
@@ -2810,9 +2708,6 @@ class Runner:
             BN,
             score_stages,
             BLK,
-            external_protect,
-            pb,
-            pg,
             split_select,
             p,
             tail_block,
@@ -3753,39 +3648,6 @@ class Runner:
         else:
             plan[10](missed, qpoff, kmoff, sbase, soff, c, cb, BM, BN)
         itemp = temp
-        inline_protect = temporal_anchors and not external_protect
-        if temporal_anchors and external_protect:
-            if plan[11] is None:
-                self._lx(
-                    plan,
-                    11,
-                    _protect_scores,
-                    (pg, h),
-                    (
-                        sbase,
-                        soff,
-                        iq,
-                        inv,
-                        c,
-                        cb,
-                        pf,
-                        pb,
-                        pb == 8,
-                    ),
-                    1,
-                )
-            else:
-                plan[11](
-                    sbase,
-                    soff,
-                    iq,
-                    inv,
-                    c,
-                    cb,
-                    pf,
-                    pb,
-                    pb == 8,
-                )
         if paired:
             if h == 3 and cb >= 1536:
                 if plan[41] is None:
@@ -3798,14 +3660,9 @@ class Runner:
                             sbase,
                             soff,
                             ids,
-                            iq,
-                            inv,
                             keep,
-                            c,
                             cb,
-                            pf,
                             BLK,
-                            inline_protect,
                             BLK >= 256,
                         ),
                         self._SELW(BLK),
@@ -3815,14 +3672,9 @@ class Runner:
                         sbase,
                         soff,
                         ids,
-                        iq,
-                        inv,
                         keep,
-                        c,
                         cb,
-                        pf,
                         BLK,
-                        inline_protect,
                         BLK >= 256,
                     )
                 if plan[46] is None:
@@ -3877,17 +3729,12 @@ class Runner:
                             itemp,
                             ucnt_o,
                             ids,
-                            iq,
-                            inv,
                             keep,
-                            c,
                             cb,
-                            pf,
                             npair,
                             ucap,
                             h,
                             BLK,
-                            inline_protect,
                             BLK >= 256,
                         ),
                         min(8, max(2, BLK // 256)),
@@ -3901,17 +3748,12 @@ class Runner:
                         itemp,
                         ucnt_o,
                         ids,
-                        iq,
-                        inv,
                         keep,
-                        c,
                         cb,
-                        pf,
                         npair,
                         ucap,
                         h,
                         BLK,
-                        inline_protect,
                         BLK >= 256,
                     )
         elif split_select:
@@ -3961,15 +3803,10 @@ class Runner:
                         itemp,
                         missoff // 2,
                         ids,
-                        iq,
-                        inv,
                         keep,
-                        c,
                         cb,
-                        pf,
                         nmiss,
                         BLK,
-                        inline_protect,
                         BLK >= 256,
                     ),
                     self._SELW(BLK),
@@ -3981,15 +3818,10 @@ class Runner:
                     itemp,
                     missoff // 2,
                     ids,
-                    iq,
-                    inv,
                     keep,
-                    c,
                     cb,
-                    pf,
                     nmiss,
                     BLK,
-                    inline_protect,
                     BLK >= 256,
                 )
         if cov_stream is not None:

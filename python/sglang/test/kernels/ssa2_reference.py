@@ -119,24 +119,18 @@ def _correction(sq, km, vm, mask, kk, kv):
     return missed, lse
 
 
-def _select(scores, iq, ik, frame, keep):
-    h, n = iq.shape
+def _select(scores, ik, keep):
+    h, n = ik.shape
     parent = torch.arange(n, device=ik.device).expand_as(ik) // 64
     inv = torch.empty_like(ik).scatter_(1, ik, parent)
-    anchors = iq[:, 8::16]
-    for off in (-frame, 0, frame):
-        j = anchors + off
-        col = inv.gather(1, torch.where((j >= 0) & (j < n), j, anchors))
-        scores.scatter_(2, col.reshape(h, -1, 4), torch.inf)
     ids = scores.argsort(dim=2, descending=True, stable=True)[:, :, :keep]
     mask = torch.zeros_like(scores, dtype=torch.bool).scatter_(2, ids, True)
     return ids.sort(dim=2).values.int(), mask, inv
 
 
-def _run(qkv, keep, iq, ik):
-    t, y, x, h = qkv.shape[:4]
-    n = t * y * x
-    assert (y * x) % 16 == n % 64 == 0 and 12 <= keep < n // 64
+def _run(qkv, keep, iq, ik, frame_tokens):
+    n, h = qkv.shape[:2]
+    assert frame_tokens % 16 == n % 64 == 0 and 12 <= keep < n // 64
     q, k, v = qkv.reshape(n, h, 3, 128).permute(2, 1, 0, 3).unbind(0)
 
     def gather(a, i):
@@ -147,9 +141,9 @@ def _run(qkv, keep, iq, ik):
         sq.view(h, -1, 16, 128).float().mean(2) * (128**-0.5 * math.log2(math.e))
     ).bfloat16()
     kp = sk.view(h, -1, 16, 128).float().mean(2).bfloat16()
-    ids, mask, parent = _select(_scores(qp, kp), iq, ik, y * x, keep)
+    ids, mask, parent = _select(_scores(qp, kp), ik, keep)
     km, vm = [a.view(h, -1, 64, 128).float().mean(2) for a in (sk, sv)]
-    groups = sample_ids(n // 16, y * x // 16, h, qkv.device)
+    groups = sample_ids(n // 16, frame_tokens // 16, h, qkv.device)
     # A sampled original K16 may map to 16 different sorted parents.
     physical = (groups[:, :, None] * 16 + torch.arange(16, device=qkv.device)).flatten(
         1
@@ -164,7 +158,7 @@ def _run(qkv, keep, iq, ik):
     return sq, sk, sv, iq.int(), ik.int(), ids, tail, lse
 
 
-def ssa2_reference(qkv, keep):
+def ssa2_reference(qkv, keep, *, frame_tokens=None):
     """Independently compute the eight preprocessing results from packed QKV."""
     basis = torch.randn(
         128,
@@ -174,10 +168,12 @@ def ssa2_reference(qkv, keep):
         dtype=torch.float32,
     )
     basis = (basis / basis.norm(dim=0, keepdim=True)).to(qkv.device)
-    t, y, x, h = qkv.shape[:4]
-    n = t * y * x
+    if qkv.ndim == 6:
+        frame_tokens = qkv.shape[1] * qkv.shape[2]
+        qkv = qkv.flatten(0, 2)
+    n, h = qkv.shape[:2]
     q, k, v = qkv.view(n, h, 3, 128).permute(2, 1, 0, 3).unbind(0)
     step = (n + 1023) // 1024
     axes = _ritz(torch.cat([q[:, ::step], k[:, ::step]], 0).contiguous(), basis)
     iq, ik = _morton(torch.cat([q, k], 0), axes).chunk(2, 0)
-    return _run(qkv, keep, iq, ik)
+    return _run(qkv, keep, iq, ik, frame_tokens)

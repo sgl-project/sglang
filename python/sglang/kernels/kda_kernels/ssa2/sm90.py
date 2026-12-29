@@ -232,13 +232,8 @@ def _select(
     SOFF,
     Miss,
     Ids,
-    OQ,
-    OOFF,
-    Inv,
     Keep,
-    C,
     CB,
-    PF,
     LM,
     BLOCK: tl.constexpr,
     PACK: tl.constexpr,
@@ -252,38 +247,7 @@ def _select(
     if WIDE:
         rowoff = rowoff.to(tl.int64)
     srow = S + SOFF + rowoff
-    # One anchor per sorted Q16, as in the sequence baseline where all
-    # 16 members map to the same target K64 for any valid temporal offset.
-    # This program exclusively owns the score row and destroys it after
-    # selection, so patch the protected keys in place for every wide row.
-    # Avoiding twelve BLOCK-wide equality vectors is especially useful for
-    # the 4096-lane selector used by the longest measured sequences.
-    if PF == 0:
-        ukey = tl.load(srow + idx, valid, 0.0).to(tl.uint32, bitcast=True)
-    elif BLOCK >= 1024:
-        a_ = tl.arange(0, 16)
-        cell = tl.load(
-            OQ + OOFF + h * C * 16 + blk * 64 + (a_ % 4) * 16 + 8, a_ < 12, 0
-        ).to(tl.int32)
-        tgt = cell + (a_ // 4 - 1) * PF * 16
-        okm = (tgt >= 0) & (tgt < C * 16) & (a_ < 12)
-        col = tl.load(Inv + h * C * 16 + tgt, okm, -1).to(tl.int32)
-        infkey = tl.full((), 0xFF800000, tl.uint32).to(tl.float32, bitcast=True)
-        tl.store(srow + col, infkey, okm & (col >= 0))
-        tl.debug_barrier()
-        ukey = tl.load(srow + idx, valid, 0.0).to(tl.uint32, bitcast=True)
-    else:
-        ukey = tl.load(srow + idx, valid, 0.0).to(tl.uint32, bitcast=True)
-        prot = idx < 0
-        for a2 in tl.static_range(12):
-            cell = tl.load(OQ + OOFF + h * C * 16 + blk * 64 + (a2 % 4) * 16 + 8).to(
-                tl.int32
-            )
-            tgt = cell + (a2 // 4 - 1) * PF * 16
-            okm = (tgt >= 0) & (tgt < C * 16)
-            col = tl.load(Inv + h * C * 16 + tgt, okm, -1).to(tl.int32)
-            prot = prot | (idx == col)
-        ukey = tl.where(prot, tl.full((), 0xFF800000, tl.uint32), ukey)
+    ukey = tl.load(srow + idx, valid, 0.0).to(tl.uint32, bitcast=True)
     ukey = tl.where(valid, ukey, 0)
     prefix = tl.zeros((), tl.uint32)
     need = Keep
@@ -367,23 +331,6 @@ def _select(
         if WIDE:
             moff = moff.to(tl.int64)
         tl.store(Miss + SOFF + moff, idx, msi)
-
-
-@triton.jit
-def _wide_protect(S, SOFF, OQ, OOFF, Inv, C, CB, PF):
-    """Patch the twelve protected columns before chunked wide-row selection."""
-    blk = tl.program_id(0)
-    h = tl.program_id(1)
-    a = tl.arange(0, 16)
-    cell = tl.load(OQ + OOFF + h * C * 16 + blk * 64 + (a % 4) * 16 + 8, a < 12, 0).to(
-        tl.int32
-    )
-    tgt = cell + (a // 4 - 1) * PF * 16
-    valid = (a < 12) & (tgt >= 0) & (tgt < C * 16)
-    col = tl.load(Inv + h * C * 16 + tgt, valid, -1).to(tl.int32)
-    infkey = tl.full((), 0xFF800000, tl.uint32).to(tl.float32, bitcast=True)
-    rowoff = ((h * CB + blk) * CB).to(tl.int64)
-    tl.store(S + SOFF + rowoff + col, infkey, valid & (col >= 0))
 
 
 @triton.jit
@@ -1515,13 +1462,8 @@ class Runner:
         state_off,
         count_off,
         ids,
-        order,
-        ord_i,
-        inv,
         keep,
-        c,
         cb,
-        pf,
         nchunk,
         nrow,
     ):
@@ -1530,20 +1472,6 @@ class Runner:
         hist = scratch[hist_off:]
         state = scratch[state_off:]
         counts = scratch[count_off:]
-        if pf:
-            common_protect = (score, soff, order, ord_i, inv, c, cb, pf)
-            if hot:
-                self._raw(P, 40, common_protect)
-            else:
-                self._lau(
-                    P,
-                    40,
-                    _wide_protect,
-                    (cb, nrow // cb),
-                    common_protect,
-                    (),
-                    num_warps=1,
-                )
         for p, shift in enumerate((24, 16, 8, 0)):
             first = p == 0
             clear_args = (hist, state, keep, nrow)
@@ -1808,11 +1736,7 @@ class Runner:
         bn,
         ti,
         ids,
-        mi,
-        ord_i,
-        inv,
         keep,
-        pf,
         blk,
         g_sc,
         g_sel,
@@ -1863,20 +1787,13 @@ class Runner:
                     state_off,
                     count_off,
                     ids,
-                    mi,
-                    ord_i,
-                    inv,
                     keep,
-                    c,
                     cb,
-                    pf,
                     nchunk,
                     nrow,
                 )
             else:
-                self._raw(
-                    P, 10, (tf, soff, ti, ids, mi, ord_i, inv, keep, c, cb, pf, cb)
-                )
+                self._raw(P, 10, (tf, soff, ti, ids, keep, cb, cb))
         else:
             self._lau(
                 P,
@@ -1912,13 +1829,8 @@ class Runner:
                     state_off,
                     count_off,
                     ids,
-                    mi,
-                    ord_i,
-                    inv,
                     keep,
-                    c,
                     cb,
-                    pf,
                     nchunk,
                     nrow,
                 )
@@ -1928,7 +1840,7 @@ class Runner:
                     10,
                     _select,
                     g_sel,
-                    (tf, soff, ti, ids, mi, ord_i, inv, keep, c, cb, pf, cb),
+                    (tf, soff, ti, ids, keep, cb, cb),
                     (blk, pack, wide_score),
                     num_warps=2 if blk <= 1024 else (4 if blk <= 2048 else 8),
                 )
@@ -1947,9 +1859,8 @@ class Runner:
         missed,
         lse,
         frame_tokens,
-        temporal_anchors,
     ):
-        key = (qkv.shape, keep, frame_tokens, temporal_anchors)
+        key = (qkv.shape, keep, frame_tokens)
         P = self._PLANS.get(key)
         if P is None:
             P = self._mkplan(qkv.shape, keep, frame_tokens)
@@ -2259,7 +2170,6 @@ class Runner:
 
         # Residual covariance and routing scores depend on disjoint reorder
         # products.  Run covariance on a side stream, then join before Q1.
-        anchor_pf = pf if temporal_anchors else 0
         if overlap:
             L["ready_event"].record(main_stream)
             aux_stream.wait_event(L["ready_event"])
@@ -2309,13 +2219,8 @@ class Runner:
                     state_off,
                     count_off,
                     ids,
-                    missed,
-                    ord_i,
-                    lse,
                     keep,
-                    c,
                     cb,
-                    anchor_pf,
                     nchunk,
                     nrow,
                 )
@@ -2323,7 +2228,7 @@ class Runner:
                 self._raw(
                     L,
                     10,
-                    (tb, soff, tb, ids, missed, ord_i, lse, keep, c, cb, anchor_pf, cb),
+                    (tb, soff, tb, ids, keep, cb, cb),
                 )
         else:
             self._score_select(
@@ -2340,11 +2245,7 @@ class Runner:
                 bn,
                 tb.view(torch.int32),
                 ids,
-                mi,
-                ord_i,
-                inv,
                 keep,
-                anchor_pf,
                 blk,
                 g_sc,
                 g_sel,
