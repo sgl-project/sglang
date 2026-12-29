@@ -238,10 +238,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             spec=MetadataBuffers,
             on_device=True,
             set_buf=lambda *_: order.append("row"),
-            set_kv_checksum=lambda *_: order.append("checksum"),
         )
-        scheduler.kv_checksum_computer = Mock(compute=Mock(return_value=1))
-        scheduler.disagg_prefill_bootstrap_queue.kv_checksum_signature = 0
         scheduler.enable_staging = False
         req.start_send_idx = page_size
         with patch(
@@ -251,7 +248,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             _prefetch_last_send_indices(scheduler, [req])
         sender.send.side_effect = lambda *_, **__: order.append("send")
         SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
-        self.assertEqual(order, ["event", "row", "checksum", "event", "send"])
+        self.assertEqual(order, ["event", "row", "event", "send"])
 
 
 class TestTryDcpPack(CustomTestCase):
