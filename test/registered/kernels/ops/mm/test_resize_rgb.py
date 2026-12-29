@@ -77,7 +77,7 @@ def torchvision_reference(array, height, width, *, filter):
     return image[0].permute(1, 2, 0).contiguous()
 
 
-def torch_float_reference(frames, size):
+def torch_interpolate_reference(frames, size):
     threads = torch.get_num_threads()
     try:
         torch.set_num_threads(1)
@@ -149,7 +149,7 @@ class TestResizeRGB(CustomTestCase):
                         self.assertEqual(output.dtype, torch.uint8)
                         self.assertTrue(output.is_contiguous())
 
-    def test_torch_float_bilinear_fusions(self):
+    def test_torch_interpolate_bilinear_fusions(self):
         rng = np.random.default_rng(81)
         normalize = dict(mean=(0.25, 0.5, 0.125), std=(0.5, 0.25, 0.75))
         round_pixels = dict(round_output_to_uint8_grid=True)
@@ -169,7 +169,9 @@ class TestResizeRGB(CustomTestCase):
                     )
                 )
                 images = frames.cuda()[:, :, :-2]
-                expected = torch_float_reference(frames[:, :, :-2].contiguous(), size)
+                expected = torch_interpolate_reference(
+                    frames[:, :, :-2].contiguous(), size
+                )
                 if options.get("round_output_to_uint8_grid"):
                     expected = (expected * 255).round().clamp(0, 255) / 255
                 if "pad" in options:
@@ -184,11 +186,15 @@ class TestResizeRGB(CustomTestCase):
                         expected - torch.tensor(options["mean"])
                     ) / torch.tensor(options["std"])
                 actual = resize_rgb(
-                    images, *size, filter="bilinear", reference="torch_float", **options
+                    images,
+                    *size,
+                    filter="bilinear",
+                    reference="torch_interpolate",
+                    **options,
                 )
                 torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
-    def test_torch_float_ignores_caller_thread_count(self):
+    def test_torch_interpolate_ignores_caller_thread_count(self):
         frames = torch.randint(
             256,
             (2, 256, 256, 3),
@@ -199,22 +205,22 @@ class TestResizeRGB(CustomTestCase):
         frames[1, :, :, 0] = 0
         frames[1, :4, :, 0] = 255
         size = (224, 224)
-        expected = torch_float_reference(frames, size).permute(0, 2, 3, 1)
+        expected = torch_interpolate_reference(frames, size).permute(0, 2, 3, 1)
         images = frames.cuda()
         threads = torch.get_num_threads()
         try:
             for count in (1, 2):
                 torch.set_num_threads(count)
                 actual = resize_rgb(
-                    images, *size, filter="bilinear", reference="torch_float"
+                    images, *size, filter="bilinear", reference="torch_interpolate"
                 )
                 torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
         finally:
             torch.set_num_threads(threads)
 
-    def test_torch_float_crop_padding_and_patch_output(self):
+    def test_torch_interpolate_crop_padding_and_patch_output(self):
         frames = torch.arange(2 * 7 * 9 * 3, dtype=torch.uint8).reshape(2, 7, 9, 3)
-        reference = torch_float_reference(frames, (6, 8))
+        reference = torch_interpolate_reference(frames, (6, 8))
         # Crop to 5x6, then pad to an 8x8 canvas; the 2x2 patches repeat twice.
         pixels = F.pad(reference[:, :, 1:6, 2:8], (1, 1, 2, 1))
         expected = (
@@ -231,7 +237,7 @@ class TestResizeRGB(CustomTestCase):
             6,
             8,
             filter="bilinear",
-            reference="torch_float",
+            reference="torch_interpolate",
             crop=(1, 2, 5, 6),
             pad=(1, 1, 2, 1),
             patches=(2, 2, 2),
@@ -476,16 +482,25 @@ class TestResizeRGB(CustomTestCase):
         for pad in ((0, 0, 1, -1), (1, 0, 2)):
             with self.subTest(pad=pad), self.assertRaisesRegex(ValueError, "pad"):
                 resize_rgb(
-                    image, 4, 4, filter="bilinear", reference="torch_float", pad=pad
+                    image,
+                    4,
+                    4,
+                    filter="bilinear",
+                    reference="torch_interpolate",
+                    pad=pad,
                 )
         lut = torch.zeros((3, 256), dtype=torch.float32)
-        with self.assertRaisesRegex(ValueError, "reference='torch_float'.*Omit lut"):
-            resize_rgb(image, 4, 4, filter="bilinear", reference="torch_float", lut=lut)
+        with self.assertRaisesRegex(
+            ValueError, "reference='torch_interpolate'.*Omit lut"
+        ):
+            resize_rgb(
+                image, 4, 4, filter="bilinear", reference="torch_interpolate", lut=lut
+            )
         # Torchvision's CUDA path silently swaps Lanczos for bicubic; never do that.
         for filter, reference in (
             ("lanczos", "torchvision"),
             ("bicubic", "cv2"),
-            ("bicubic", "torch_float"),
+            ("bicubic", "torch_interpolate"),
         ):
             with (
                 self.subTest(filter=filter, reference=reference),

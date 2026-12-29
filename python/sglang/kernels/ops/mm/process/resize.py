@@ -18,7 +18,7 @@ from triton.language.extra import libdevice
 _REFERENCE_FILTERS = {
     "pillow": ("lanczos", "bicubic", "bilinear"),
     "torchvision": ("bicubic", "bilinear"),
-    "torch_float": ("bilinear",),
+    "torch_interpolate": ("bilinear",),
 }
 _SUPPORT = {"lanczos": 3.0, "bicubic": 2.0, "bilinear": 1.0}
 _PILLOW_PRECISION = 22
@@ -505,9 +505,9 @@ def _check_options(
         or left + output_w > width
     ):
         raise ValueError("crop must be a positive rectangle within the resized image")
-    if reference == "torch_float" and lut is not None:
+    if reference == "torch_interpolate" and lut is not None:
         raise ValueError(
-            "reference='torch_float' uses interpolated FP32 values. "
+            "reference='torch_interpolate' uses interpolated FP32 values. "
             "Omit lut or pass mean and std for normalization."
         )
     if pad is None:
@@ -515,10 +515,10 @@ def _check_options(
     if len(pad) == 2:
         bottom, right = pad
         pad = (0, right, 0, bottom)
-    elif reference != "torch_float" or len(pad) != 4:
+    elif reference != "torch_interpolate" or len(pad) != 4:
         raise ValueError(
             f"reference={reference!r} accepts pad=(bottom, right). "
-            "Only reference='torch_float' also accepts (left, right, top, bottom)."
+            "Only reference='torch_interpolate' also accepts (left, right, top, bottom)."
         )
     if min(pad) < 0:
         raise ValueError("pad values must be non-negative")
@@ -563,13 +563,13 @@ def resize_rgb(
 
     Choose ``reference`` to match the model's CPU preprocessing:
 
-    ===========  ==========================  ===================================  ==============
-    Reference    Allowed filters             Reference-specific options           Default output
-    ===========  ==========================  ===================================  ==============
-    pillow       lanczos, bicubic, bilinear  lut                                  uint8
-    torchvision  bicubic, bilinear           lut                                  uint8
-    torch_float  bilinear                    round_output_to_uint8_grid           float32
-    ===========  ==========================  ===================================  ==============
+    =================  ==========================  ===================================  ==============
+    Reference          Allowed filters             Reference-specific options           Default output
+    =================  ==========================  ===================================  ==============
+    pillow             lanczos, bicubic, bilinear  lut                                  uint8
+    torchvision        bicubic, bilinear           lut                                  uint8
+    torch_interpolate  bilinear                    round_output_to_uint8_grid           float32
+    =================  ==========================  ===================================  ==============
 
     ``pillow`` matches Pillow <13 ``Image.resize`` (22-bit weights).
     On RGBA input it resizes premultiplied colors, or copies the pixels when
@@ -580,7 +580,7 @@ def resize_rgb(
     Optional ``lut`` maps those bytes through a float32 ``[3, 256]`` table on
     the CPU or input device. Choose either ``lut`` or the ``mean``/``std`` pair.
 
-    ``torch_float`` converts bytes to float32 in [0, 1] before interpolation.
+    ``torch_interpolate`` converts bytes to float32 in [0, 1] before interpolation.
     With ``align_corners=False`` and ``antialias=False``, the GPU output matches
     the single-threaded PyTorch CPU result bit for bit. Setting
     ``round_output_to_uint8_grid=True`` rounds the interpolated output to the
@@ -609,7 +609,7 @@ def resize_rgb(
     crop, pad, mean, std = _check_options(
         image, height, width, filter, reference, crop, mean, std, lut, patches, pad
     )
-    float_resize = reference == "torch_float"
+    float_resize = reference == "torch_interpolate"
     if not float_resize and round_output_to_uint8_grid:
         raise ValueError(
             f"reference={reference!r} already rounds to uint8 after each resized axis. "

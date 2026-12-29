@@ -214,7 +214,7 @@ class Pi05Preprocessor:
                 resized_h,
                 resized_w,
                 filter="bilinear",
-                reference="torch_float",
+                reference="torch_interpolate",
                 pad=(left, left + extra_w, top, top + extra_h),
                 round_output_to_uint8_grid=True,
                 mean=(0.5, 0.5, 0.5),
