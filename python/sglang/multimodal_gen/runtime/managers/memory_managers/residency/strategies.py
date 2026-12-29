@@ -61,7 +61,7 @@ if TYPE_CHECKING:
 
 
 def _module_to_local_device(
-    module: nn.Module, *, dtype: torch.dtype | None = None
+    module: nn.Module, *, dtype: torch.dtype | None = None, non_blocking: bool = True
 ) -> None:
     device = get_local_torch_device()
     tensor = _module_reference_tensor(module)
@@ -79,9 +79,9 @@ def _module_to_local_device(
         original_tensors = _original_tensors(module, device)
     try:
         if dtype is None:
-            module.to(device, non_blocking=True)
+            module.to(device, non_blocking=non_blocking)
         else:
-            module.to(device, dtype=dtype, non_blocking=True)
+            module.to(device, dtype=dtype, non_blocking=non_blocking)
     except BaseException as error:
         _undo_failed_move(
             module,
@@ -426,7 +426,9 @@ class ResidentStrategy(ComponentResidencyStrategy):
 class ComponentOffloadStrategy(ComponentResidencyStrategy):
     """Move a complete component between CPU and device around each use."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, non_blocking: bool = True) -> None:
+        # Async NPU copies can allocate pinned host buffers even for pageable weights.
+        self._non_blocking = non_blocking
         self._prefetch_stream: object | None = None
         self._ready_events: dict[str, object] = {}
 
@@ -466,7 +468,9 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
                     # preserve reclaimable mappings under host pressure; with
                     # room, the normal swap-out yields faster pinned H2D next time
                     capture_weight_snapshot(module)
-        _module_to_local_device(module, dtype=target_dtype)
+        _module_to_local_device(
+            module, dtype=target_dtype, non_blocking=self._non_blocking
+        )
 
     def prepare_for_use(
         self,
@@ -549,7 +553,8 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
             # and exhausted a GB10. Take the synchronous, pageable path there.
             module.to(
                 "cpu",
-                non_blocking=not current_platform.device_shares_host_memory(),
+                non_blocking=self._non_blocking
+                and not current_platform.device_shares_host_memory(),
             )
         # the module is whole on the host, but a cast it missed is still pending
         if module.__dict__.get(_PARTIAL_MOVE_ATTR) is None:

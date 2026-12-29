@@ -178,7 +178,9 @@ def _build_residency_strategy(
         and not is_fsdp_managed_module(module)
         and residency_mode == COMPONENT_OFFLOAD
     ):
-        return ComponentOffloadStrategy()
+        return ComponentOffloadStrategy(
+            non_blocking=not current_platform.is_npu() or server_args.pin_cpu_memory
+        )
     return ResidentStrategy()
 
 
