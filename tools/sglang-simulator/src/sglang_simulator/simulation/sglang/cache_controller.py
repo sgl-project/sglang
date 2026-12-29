@@ -4,7 +4,10 @@ from typing import Optional
 
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager import ConfigManager, Envs, StateManager
-from sglang_simulator.simulation.sglang.parallel import iter_folded_parallel_layouts
+from sglang_simulator.simulation.sglang.parallel import (
+    is_pp_rank_zero,
+    iter_folded_parallel_layouts,
+)
 from sglang_simulator.simulation.sglang.req_stats_manager import request_stats_manager
 
 _STORAGE_WORKER_METHODS = (
@@ -52,14 +55,15 @@ def _wrap_storage_hit_query(original_fn):
     return wrapped_storage_hit_query
 
 
-def _complete_sidecar_prefetch(controller, operation) -> None:
+def _complete_sidecar_prefetch(controller, operation) -> Optional[dict[str, int]]:
     pool_transfers = getattr(operation, "pool_transfers", None)
     if not pool_transfers:
-        return
+        return None
     from sglang.srt.mem_cache.hicache_storage import PoolName, count_pool_hits
 
     kv_completed_pages = int(operation.completed_tokens) // controller.page_size
     transfers_nonkv = [t for t in pool_transfers if t.indices_from_pool != PoolName.KV]
+    pool_hits: Optional[dict[str, int]] = None
     if transfers_nonkv and kv_completed_pages == len(operation.hash_value):
         sidecar_hashes = operation.sidecar_hash_values or operation.hash_value
         sidecar_hit_pages = (
@@ -72,10 +76,10 @@ def _complete_sidecar_prefetch(controller, operation) -> None:
         )
         controller._resolve_sidecar_nonkv_derived_pool_transfers(operation)
         results = controller.storage_backend.batch_get_v2(transfers_nonkv)
-        operation.pool_storage_result.update_extra_pool_hit_pages(
-            count_pool_hits(results)
-        )
+        pool_hits = count_pool_hits(results)
+        operation.pool_storage_result.update_extra_pool_hit_pages(pool_hits)
     operation.pool_transfers_done = True
+    return pool_hits
 
 
 def _release_untransferred_prefetch(controller, operation, start_token: int) -> None:
@@ -90,6 +94,56 @@ def _release_untransferred_prefetch(controller, operation, start_token: int) -> 
         )
     else:
         controller.append_host_mem_release(operation.host_indices[start_token:])
+
+
+def _publish_prefetch_completion(
+    controller,
+    operation,
+    completed_tokens: int,
+    pool_hits: Optional[dict[str, int]] = None,
+) -> None:
+    if getattr(operation, "is_pp_broadcast", False):
+        lock = getattr(controller, "pp_prefetch_state_lock", None)
+        states = getattr(controller, "pp_prefetch_states", None)
+        if lock is not None and states is not None:
+            with lock:
+                state = states.get(operation.request_id)
+                if state is not None:
+                    operation.hash_value = operation.hash_value[
+                        : completed_tokens // controller.page_size
+                    ]
+                    operation.storage_hit_count = completed_tokens
+                    state.ready_event.set()
+                    if state.release_requested:
+                        controller._free_pp_prefetch_state(state)
+                        states.pop(operation.request_id, None)
+        return
+
+    ack_queue = getattr(controller, "ack_prefetch_queue", None)
+    hit_queue = getattr(controller, "prefetch_hit_queue", None)
+    multi_rank_sync = bool(getattr(controller, "prefetch_completion_sync_groups", None))
+    if ack_queue is not None and hit_queue is not None:
+        from sglang.srt.managers.cache_controller import PrefetchAck
+
+        if not multi_rank_sync:
+            if not operation._terminated_flag:
+                operation.mark_terminate()
+            _release_untransferred_prefetch(controller, operation, completed_tokens)
+            operation.ack_releases_incomplete_host_indices = False
+        ack_queue.put(
+            PrefetchAck(
+                rid=operation.request_id,
+                operation=operation,
+                completed_tokens=completed_tokens,
+                pool_hits=pool_hits,
+                completed_req=True,
+            )
+        )
+        return
+
+    if not operation._terminated_flag:
+        operation.mark_terminate()
+    _release_untransferred_prefetch(controller, operation, completed_tokens)
 
 
 class C_HiCacheController(BaseHook):
@@ -211,6 +265,9 @@ class C_HiCacheController(BaseHook):
                     0.0 if prev_wall is None else max(0.0, now_wall - prev_wall)
                 )
                 self.sim_last_prefetch_wall_ts = now_wall
+            elif not is_pp_rank_zero():
+                # PP0 owns the OFFLINE virtual clock and gates multi-stage ACK drains.
+                remain_dur = float("inf")
             else:
                 # TODO: Overlap schedule
                 remain_dur = StateManager.get_current_inference_dur()
@@ -312,7 +369,7 @@ class C_HiCacheController(BaseHook):
 
                 if operation._terminated_flag:
                     self.chunked_prefetch_operation = None
-                    _release_untransferred_prefetch(
+                    _publish_prefetch_completion(
                         self,
                         operation,
                         int(operation.completed_tokens)
@@ -339,14 +396,17 @@ class C_HiCacheController(BaseHook):
                     }
                     remain_dur = 0
                 else:
-                    operation.completed_tokens = int(
+                    completed_tokens = int(
                         storage_hit_count // self.page_size * self.page_size
                     )
-                    _complete_sidecar_prefetch(self, operation)
-                    operation.mark_terminate()
+                    operation.completed_tokens = completed_tokens
+                    pool_hits = _complete_sidecar_prefetch(self, operation)
+                    _record_req_storage_stat(
+                        operation, "final_storage_hit_len", completed_tokens
+                    )
                     self.chunked_prefetch_operation = None
-                    self.append_host_mem_release(
-                        operation.host_indices[operation.completed_tokens :]
+                    _publish_prefetch_completion(
+                        self, operation, completed_tokens, pool_hits
                     )
                     remain_dur -= prefetch_dur
 
@@ -459,6 +519,9 @@ class C_HybridCacheController(BaseHook):
         # handle_* methods installed on HiCacheController. Its own initialization
         # creates Unified's control queues after the base initializer returns.
         original_init = target.__init__
+        original_take_ready_pp_prefetch = getattr(
+            target, "take_ready_pp_prefetch", None
+        )
 
         def wrapped_init(self, *args, **kwargs):
             result = original_init(self, *args, **kwargs)
@@ -466,6 +529,22 @@ class C_HybridCacheController(BaseHook):
             return result
 
         target.__init__ = wrapped_init
+        if original_take_ready_pp_prefetch is not None:
+
+            def wrapped_take_ready_pp_prefetch(self, rid, *args, **kwargs):
+                deadline = time.monotonic() + 30.0
+                while time.monotonic() < deadline:
+                    self.handle_prefetch_operation()
+                    with self.pp_prefetch_state_lock:
+                        state = self.pp_prefetch_states.get(rid)
+                    if state is not None and (
+                        state.consumed or state.ready_event.is_set()
+                    ):
+                        break
+                    time.sleep(0.0005)
+                return original_take_ready_pp_prefetch(self, rid, *args, **kwargs)
+
+            target.take_ready_pp_prefetch = wrapped_take_ready_pp_prefetch
         target._storage_hit_query = _wrap_storage_hit_query(target._storage_hit_query)
         for method_name in _STORAGE_WORKER_METHODS:
             setattr(target, method_name, _park_storage_worker)
