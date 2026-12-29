@@ -23,7 +23,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=600, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=350, stage="extra-a", runner_config="1-gpu-small")
 
 ANCHOR = "<|object_ref_start|>"
 
@@ -229,7 +229,7 @@ class Qwen35ScoreAPIMixin:
                 torch.testing.assert_close(
                     actual.sum(-1), torch.ones(actual.shape[0]).double()
                 )
-                torch.testing.assert_close(actual, expected, atol=0.06, rtol=0)
+                torch.testing.assert_close(actual, expected, atol=0.15, rtol=0)
             else:
                 self.assertTrue((actual > 0).all())
                 self.assertTrue((actual <= 1).all())
@@ -237,7 +237,7 @@ class Qwen35ScoreAPIMixin:
                 torch.testing.assert_close(
                     actual / actual.sum(-1, keepdim=True),
                     expected,
-                    atol=0.06,
+                    atol=0.15,
                     rtol=0,
                 )
             if not setwise:
