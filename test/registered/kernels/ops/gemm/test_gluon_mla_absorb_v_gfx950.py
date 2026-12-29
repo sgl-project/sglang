@@ -1,5 +1,11 @@
 """gfx950 Gluon absorb_v BMM vs the aiter kernel ``rocm_absorb_v_bmm`` runs on main."""
 
+import contextlib
+import threading
+import time
+from types import SimpleNamespace
+from unittest import mock
+
 import pytest
 import torch
 
@@ -15,7 +21,9 @@ if _ON_GFX950:
     from aiter.ops.triton.batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant import (
         batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant as aiter_bmm,
     )
+    from triton import knobs
 
+    from sglang.kernels.jit.utils.gluon_gfx950.knobs import kernarg_preload
     from sglang.kernels.ops.gemm import gluon_mla_absorb_v_gfx950 as kernel_mod
     from sglang.kernels.ops.gemm.gluon_mla_absorb_v_gfx950 import (
         _ROWS,
@@ -163,6 +171,72 @@ def test_scale_load_reads_only_the_one_fp32(h, m, monkeypatch):
     control = _amdgcn(h, _VECTOR_SCALE_M, monkeypatch)
     assert asm.count("s_load_dwordx2") == control.count("s_load_dwordx2")
     assert "s_load_dword " in asm
+
+
+@contextlib.contextmanager
+def _observable_knob():
+    """``triton.knobs.amd`` is process-global; swap in one we can read back."""
+    fake = SimpleNamespace(kernarg_preload_max_dwords=0)
+    with mock.patch.object(knobs, "amd", fake):
+        yield fake
+
+
+def test_kernarg_preload_excludes_the_other_kernel():
+    """Both gfx950 wrappers override the one process-global preload knob.
+
+    Holding a lock per module lets them interleave: the second one in saves the
+    first one's override as the value to restore, so once both have returned the
+    knob is left at an override nobody asked for and every later compile reads it.
+    """
+    with _observable_knob() as knob:
+        seen = []
+        entered, release = threading.Event(), threading.Event()
+
+        def holder():
+            with kernarg_preload(2):
+                seen.append(("holder", knob.kernarg_preload_max_dwords))
+                entered.set()
+                release.wait(timeout=10)
+            seen.append(("holder-exit", knob.kernarg_preload_max_dwords))
+
+        def other():
+            entered.wait(timeout=10)
+            with kernarg_preload(8):
+                seen.append(("other", knob.kernarg_preload_max_dwords))
+            seen.append(("other-exit", knob.kernarg_preload_max_dwords))
+
+        threads = [threading.Thread(target=holder), threading.Thread(target=other)]
+        for t in threads:
+            t.start()
+        try:
+            assert entered.wait(timeout=10)
+            time.sleep(0.2)  # long enough for `other` to run if nothing held it
+            assert seen == [("holder", 2)]
+        finally:
+            release.set()
+            for t in threads:
+                t.join(timeout=10)
+        assert seen == [
+            ("holder", 2),
+            ("holder-exit", 0),
+            ("other", 8),
+            ("other-exit", 0),
+        ]
+
+
+def test_kernarg_preload_restores_after_an_exception():
+    with _observable_knob() as knob:
+        with pytest.raises(RuntimeError):
+            with kernarg_preload(8):
+                raise RuntimeError("compile failed")
+        assert knob.kernarg_preload_max_dwords == 0
+
+
+def test_kernarg_preload_without_the_knob_is_a_no_op():
+    """Upstream Triton has no such knob; the wrappers still have to run."""
+    with mock.patch.object(knobs, "amd", SimpleNamespace()):
+        with kernarg_preload(8):
+            pass
 
 
 def test_supported_rejects_what_the_kernel_does_not_implement():

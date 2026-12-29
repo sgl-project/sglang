@@ -11,16 +11,14 @@ aiter kernel; the speedup is in the launch shape and the epilogue.
   out: [M, H, 256] bf16, written in place
 """
 
-import contextlib
-import threading
-
 import torch
 import triton
-from triton import knobs
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.amd import cdna4
 from triton.language.extra.hip.libdevice import fast_dividef
+
+from sglang.kernels.jit.utils.gluon_gfx950.knobs import kernarg_preload
 
 
 @gluon.constexpr_function
@@ -443,25 +441,6 @@ _ROWS = {
 _SMALL_M_ROW = dict(BM=8, STC=1)
 _ROW = dict(BM=16)
 
-_KNOB_LOCK = threading.Lock()
-
-
-@contextlib.contextmanager
-def _kernarg_preload(dwords: int):
-    # Read by the compiler only when this launch compiles the variant. The knob is
-    # process-global and exists only in the ROCm Triton build; upstream Triton has
-    # no per-kernel equivalent, so elsewhere the compiler default applies.
-    if not hasattr(knobs.amd, "kernarg_preload_max_dwords"):
-        yield
-        return
-    with _KNOB_LOCK:
-        saved = knobs.amd.kernarg_preload_max_dwords
-        knobs.amd.kernarg_preload_max_dwords = dwords
-        try:
-            yield
-        finally:
-            knobs.amd.kernarg_preload_max_dwords = saved
-
 
 def _served(h: int, m: int) -> bool:
     # 16 heads at 72 < M <= 96 and above 120: the aiter kernel was as fast.
@@ -504,7 +483,7 @@ def gluon_mla_absorb_v(
     bm = row["BM"]
     preload = row.get("PRELOAD", 2)
     grid = (h * triton.cdiv(m, bm) * (_N // _BLOCK_N),)
-    with _kernarg_preload(preload):
+    with kernarg_preload(preload):
         _mla_absorb_v_kernel[grid](
             x,
             w,

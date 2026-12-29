@@ -9,16 +9,14 @@ M programs rope q_pe into ``q_cat[:, :, 512:]`` and write one KV-cache row each
 ``q_cat[:, :, :512]``.
 """
 
-import contextlib
-import threading
-
 import torch
 import triton
-from triton import knobs
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.amd import cdna4
 from triton.language.extra.hip.libdevice import fast_dividef
+
+from sglang.kernels.jit.utils.gluon_gfx950.knobs import kernarg_preload
 
 # amax over 16 lanes with DPP, clamped at 1e-10 (0x2edbe6ff).
 _DPP1X16 = gl.constexpr(
@@ -483,26 +481,6 @@ _ROWS = {
 _GENERIC_ROW = dict(BM=16)
 
 
-_KNOB_LOCK = threading.Lock()
-
-
-@contextlib.contextmanager
-def _kernarg_preload(dwords: int):
-    # Read by the compiler only when this launch compiles the variant. The knob is
-    # process-global and exists only in the ROCm Triton build; upstream Triton has
-    # no per-kernel equivalent, so elsewhere the compiler default applies.
-    if not hasattr(knobs.amd, "kernarg_preload_max_dwords"):
-        yield
-        return
-    with _KNOB_LOCK:
-        saved = knobs.amd.kernarg_preload_max_dwords
-        knobs.amd.kernarg_preload_max_dwords = dwords
-        try:
-            yield
-        finally:
-            knobs.amd.kernarg_preload_max_dwords = saved
-
-
 def gluon_mla_absorb_rope_cache_supported(
     q_nope: torch.Tensor,
     q_pe: torch.Tensor,
@@ -568,7 +546,7 @@ def gluon_mla_absorb_rope_cache(
         (m, h, _KV_LORA + _D_PE), dtype=kv_cache.dtype, device=q_nope.device
     )
     n_gemm = h * triton.cdiv(m, bm) * (_KV_LORA // _BLOCK_N)
-    with _kernarg_preload(_PRELOAD_DWORDS):
+    with kernarg_preload(_PRELOAD_DWORDS):
         _mla_absorb_rope_cache_kernel[(m + n_gemm,)](
             q_nope,
             w_kc,
