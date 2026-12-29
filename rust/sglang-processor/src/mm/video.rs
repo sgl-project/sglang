@@ -57,7 +57,7 @@ pub struct VideoSampling {
 pub enum VideoPolicy {
     /// `qwen_vl_media_processing.py`: `smart_nframes`, then the pre-resize.
     Qwen(VideoSampling),
-    /// Frames picked and decoded at the source size; the family resizes them itself.
+    /// Frames picked and decoded at the source size, and resized after that.
     AtSource(SourceFrames),
 }
 

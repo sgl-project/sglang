@@ -511,6 +511,25 @@ fn nemotron_merges_a_requests_videos_as_python() {
     );
 }
 
+/// Values from Python's `get_video_target_size_and_feature_size`.
+#[test]
+fn nemotron_sizes_video_frames_as_python() {
+    let square = NemotronValues {
+        video_target_num_patches: 1000,
+        video_maintain_aspect_ratio: false,
+        ..NEMOTRON
+    };
+    for (values, height, width, want) in [
+        (NEMOTRON, 480, 720, [416, 608]),
+        (square, 480, 720, [480, 480]),
+    ] {
+        let processor = checkpoint(NEMOTRON_DIR, Some(values));
+        let clip = black_video((height, width), &[0]);
+        let output = (processor.process_decoded(&[18], vec![clip], &Texts)).unwrap();
+        assert_eq!(output.items[0].feature.shape[2..], want, "{height}x{width}");
+    }
+}
+
 /// `nano_nemotron_vl.py`'s text path: each of the request's videos takes the
 /// next `<video>` as the image token (18), and the text between encodes alone.
 #[test]

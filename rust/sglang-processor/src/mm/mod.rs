@@ -1,5 +1,6 @@
 //! Multimodal preprocessing over `dynamo-multimodal`.
 
+mod nemotron;
 mod spec;
 mod video;
 
@@ -207,16 +208,20 @@ impl MmProcessor {
         let modalities: Vec<Modality> = items.iter().map(|item| item.media.modality()).collect();
         let order = self.prompt_order(input_ids, &modalities)?;
         let mut slots: Vec<Option<MmDecoded>> = items.into_iter().map(Some).collect();
-        let (media, hashes): (Vec<DecodedMedia>, Vec<u64>) = order
+        let (mut media, hashes): (Vec<DecodedMedia>, Vec<u64>) = order
             .iter()
             .map(|&i| {
                 let item = slots[i].take().expect("a permutation");
                 (item.media, item.hash)
             })
             .unzip();
-        let processed = (self.family)
-            .process_items(input_ids, &media)
-            .map_err(mm_error)?;
+        let nemotron_videos = (self.nemotron.as_ref()).filter(|_| modalities[0] == Modality::Video);
+        let processed = match nemotron_videos {
+            Some(spec) => nemotron::size_videos(spec.clone(), &mut media)
+                .and_then(|family| family.process_items(input_ids, &media)),
+            None => self.family.process_items(input_ids, &media),
+        }
+        .map_err(mm_error)?;
         drop(media);
 
         let layout = (self.family)
@@ -263,7 +268,7 @@ impl MmProcessor {
         if self.split_runs {
             items = items.into_iter().flat_map(split_runs).collect();
         }
-        if self.nemotron.is_some() && modalities[0] == Modality::Video {
+        if nemotron_videos.is_some() {
             items = merge_videos(items).into_iter().collect();
         }
         Ok(MmOutput {
