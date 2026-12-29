@@ -184,6 +184,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
+from sglang.srt.sampling.sampling_mask import returns_sampling_output
 from sglang.srt.sampling.watermarking.runtime import (
     pd_watermark_policy,
     seed_pd_watermark,
@@ -2694,6 +2695,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             not is_fake
             and not decode_req.is_rebootstrap
             and output_token_sampling_mask_len is not None
+            and returns_sampling_output(decode_req.req)
             # Decode's clamps can leave no output token, which drops its capture;
             # prefill always budgets one.
             and decode_req.req.sampling_params.max_new_tokens > 0

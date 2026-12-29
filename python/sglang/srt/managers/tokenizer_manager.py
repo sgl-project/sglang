@@ -393,7 +393,6 @@ class ReqState:
     unsent_tokens: int = 0
     abort_sent: bool = False
     abort_exact_only: bool = False
-    filters_sampling: bool = False
     # obj.input_ids was dropped after dispatch, so the request cannot be dumped.
     prompt_released: bool = False
     # Held at generate_request's pause gate; an abort_all leaves it to run
@@ -428,7 +427,7 @@ class ReqState:
     text_chunks: List[str] = dataclasses.field(default_factory=list)
 
     # Whether responses carry the sampling fields; read for every streamed row, so
-    # it is decided once.
+    # it is decided before dispatch.
     emits_sampling_output: bool = dataclasses.field(init=False, default=False)
 
     def __post_init__(self):
@@ -638,8 +637,6 @@ def _add_sampling_output_to_meta_info(
     chunk: Optional[SamplingMaskChunk],
     finished: bool,
 ):
-    if not state.filters_sampling:
-        return
     obj = state.obj
     if chunk is not None:
         if obj.return_sampling_logprobs:
@@ -3381,7 +3378,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     (tokenized_obj.mm_inputs,)
                 )
             )
-            self._record_filters_sampling(tokenized_obj)
+            self._omit_unfiltered_sampling_output(tokenized_obj)
             if self._skip_dispatch_if_aborted(tokenized_obj.rid):
                 return
             after_rid = _uocr_doc_after_rid(tokenized_obj)
@@ -3686,14 +3683,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Tell the DPC the retiring slots are staying, so it routes to them again."""
         self._dispatch_to_scheduler(ElasticDrainClearReq())
 
-    def _record_filters_sampling(
+    def _omit_unfiltered_sampling_output(
         self,
         tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
     ) -> None:
         # Called before the abort check: a request aborted before dispatch still answers.
         state = self.rid_to_state.get(tokenized_obj.rid)
-        if state is not None:
-            state.filters_sampling = tokenized_obj.sampling_params.filters_sampling()
+        if state is not None and not tokenized_obj.sampling_params.filters_sampling():
+            state.emits_sampling_output = False
 
     def _mark_state_dispatched(self, rid: str):
         """Record that *rid* reached the scheduler.
@@ -3750,7 +3747,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
             )
             for tokenized_obj in tokenized_objs:
-                self._record_filters_sampling(tokenized_obj)
+                self._omit_unfiltered_sampling_output(tokenized_obj)
             tokenized_objs = self._drop_aborted_before_dispatch(tokenized_objs)
             if not tokenized_objs:
                 return
@@ -4103,7 +4100,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             state = self.rid_to_state[tmp_obj.rid]
                             if tmp_obj.return_prompt_token_ids:
                                 state.prompt_token_ids = list(tokenized_obj.input_ids)
-                            self._record_filters_sampling(tokenized_obj)
+                            self._omit_unfiltered_sampling_output(tokenized_obj)
                         except BaseException:
                             self._cancel_cuda_ipc_features((tokenized_obj,))
                             raise
@@ -6049,7 +6046,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         return_b64=state.obj.return_flat_raw_top_logprobs_b64,
                     )
                 )
-            if state.filters_sampling and state.obj.return_flat_raw_sampling_mask:
+            if state.emits_sampling_output and state.obj.return_flat_raw_sampling_mask:
                 meta_info.update(
                     _build_flat_sampling_mask_fields(
                         [], return_b64=state.obj.return_flat_raw_sampling_mask_b64

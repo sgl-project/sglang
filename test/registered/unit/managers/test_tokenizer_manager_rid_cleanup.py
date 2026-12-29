@@ -663,8 +663,8 @@ class TestAbortOutputPayload(CustomTestCase):
                     event=asyncio.Event(),
                     obj=obj,
                     time_stats=APIServerReqTimeStats(),
-                    filters_sampling=filters,
                 )
+                state.emits_sampling_output = filters
                 state.output_ids = [5, 2]
                 _add_sampling_output_to_meta_info({}, state, chunk, finished=False)
                 tm.rid_to_state[obj.rid] = state
@@ -2489,9 +2489,10 @@ class TestAbortBeforeDispatch(CustomTestCase):
             tokenized.rid = rid
             tokenized.mm_inputs = self._mm_inputs()
             tokenized_objs.append(tokenized)
-        aborted_obj = tm.rid_to_state[aborted].obj
-        aborted_obj.return_sampling_logprobs = True
-        aborted_obj.return_flat_raw_sampling_mask = False
+        aborted_state = tm.rid_to_state[aborted]
+        aborted_state.emits_sampling_output = True
+        aborted_state.obj.return_sampling_logprobs = True
+        aborted_state.obj.return_flat_raw_sampling_mask = False
         tokenized_objs[1].sampling_params.filters_sampling.return_value = True
 
         async def publish(_mm_inputs):

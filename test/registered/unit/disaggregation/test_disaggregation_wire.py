@@ -5388,6 +5388,8 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             require_reasoning=False,
             _is_reasoning_over=True,
             return_logprob=False,
+            return_sampling_logprobs=True,
+            return_sampling_mask=True,
             captures_sampling=captures_sampling,
             sampling_params=SimpleNamespace(max_new_tokens=max_new_tokens),
             sampling_mask_rows=SamplingMaskRows(),
