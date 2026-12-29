@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 class CompressedTensorsW8A16Fp8MoE(CompressedTensorsMoEScheme):
     """CPU-only fallback for fp8 MoE: weights stay fp8 (per-channel scale),
     activations are not quantized (weight-only dequant happens inside the
-    fused_experts_cpu kernel via CPUQuantMethod.FP8_W8A16).
+    fused_experts_cpu kernel via CPUQuantMethod.FP8).
     """
 
     def __init__(self, weight_quant, input_quant):
@@ -147,7 +147,7 @@ class CompressedTensorsW8A16Fp8MoE(CompressedTensorsMoEScheme):
             topk_weights,
             topk_ids,
             False,  # inplace: must be False, see [Note] in fused_experts.
-            CPUQuantMethod.FP8_W8A16,
+            CPUQuantMethod.FP8,
             layer.w13_weight_scale,  # w1_scale
             layer.w2_weight_scale,  # w2_scale
             None,  # w1_zp

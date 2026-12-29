@@ -610,7 +610,7 @@ at::Tensor fp8_w8a16_scaled_mm_cpu(
       });
 }
 
-static bool use_fp8_brgemm() {
+bool use_fp8_brgemm() {
 #if defined(CPU_CAPABILITY_AMX_FP8) && defined(CPUBLAS_BRGEMM_F8F8F32)
   return CPU_DISPATCH_ISA([&] {
     if constexpr (isa == CpuIsa::AMX_FP8) {
@@ -1036,6 +1036,40 @@ at::Tensor fp8_w8a8_gemm(
 }
 }  // anonymous namespace
 #endif
+
+template <typename scalar_t>
+void store_fp8_moe_result(const float* input, scalar_t* output, int64_t rows, int64_t stride, const float* scales) {
+#if defined(CPU_CAPABILITY_AMX_FP8) && defined(CPUBLAS_BRGEMM_F8F8F32)
+  store_out<scalar_t, block_size_n(), PER_ROW, PER_GROUP>(input, output, rows, stride, scales, nullptr, nullptr);
+#else
+  TORCH_CHECK(false, "FP8 MoE requires AMX-FP8 and FP8 BRGEMM");
+#endif
+}
+
+#define INSTANTIATE_STORE_FP8_MOE_RESULT(TYPE) \
+  template void store_fp8_moe_result<TYPE>(    \
+      const float* input, TYPE* output, int64_t rows, int64_t stride, const float* scales)
+
+INSTANTIATE_STORE_FP8_MOE_RESULT(at::BFloat16);
+INSTANTIATE_STORE_FP8_MOE_RESULT(at::Half);
+
+void fp8_moe_gemm_tile(
+    float* C,
+    const at::Float8_e4m3fn* A,
+    const at::Float8_e4m3fn* B,
+    const float* scales_b,
+    int64_t M,
+    int64_t K,
+    int64_t lda,
+    float* ukernel_buf) {
+#if defined(CPU_CAPABILITY_AMX_FP8) && defined(CPUBLAS_BRGEMM_F8F8F32)
+  constexpr int64_t block_n = block_size_n();
+  at::native::cpublas::brgemm(M, block_n, K, lda, block_n, block_n, false, A, B, ukernel_buf, true);
+  _accumulate_result<true, block_n, PER_ROW, PER_GROUP>(C, ukernel_buf, nullptr, scales_b, M, block_n, block_n);
+#else
+  TORCH_CHECK(false, "FP8 MoE requires AMX-FP8 and FP8 BRGEMM");
+#endif
+}
 
 at::Tensor fp8_scaled_mm_cpu(
     at::Tensor& mat1,

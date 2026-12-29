@@ -385,6 +385,21 @@ def torch_w8a8_per_column_fused_moe(a, w1, w2, w1_s, w2_s, topk_weight, topk_ids
     )
 
 
+def fp8_w8a8_linear_reference(x, weight, scales):
+    x = x.float()
+    scale = x.abs().amax(dim=-1) / 448.0
+    inverse = torch.where(scale == 0, 0.0, scale.reciprocal())
+    quantized = (x * inverse.unsqueeze(-1)).clamp(-448, 448).to(torch.float8_e4m3fn)
+    result = torch.zeros(x.shape[0], weight.shape[0], dtype=torch.float32)
+    for group in range(weight.shape[1] // 128):
+        begin = group * 128
+        result += (
+            quantized[:, begin : begin + 128].float()
+            @ weight[:, begin : begin + 128].float().T
+        ) * scales[:, group].repeat_interleave(128)
+    return (result * scale.unsqueeze(-1)).bfloat16()
+
+
 def native_fp8_fused_moe(a, w1, w2, topk_weight, topk_ids, topk, activation="silu"):
     B, D = a.shape
     a = a.view(B, -1, D).repeat(1, topk, 1).reshape(-1, D).float()

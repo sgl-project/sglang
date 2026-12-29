@@ -3,6 +3,51 @@
 #include "vec.h"
 
 template <typename scalar_t>
+void shared_expert_fp8_w8a8_kernel_impl(
+    scalar_t* output,
+    scalar_t* ic0,
+    scalar_t* silu_tmp,
+    at::Float8_e4m3fn* Aq_tmp,
+    float* As_tmp,
+    const scalar_t* input,
+    const at::Float8_e4m3fn* packed_w1,
+    const at::Float8_e4m3fn* packed_w2,
+    const float* w1s,
+    const float* w2s,
+    const scalar_t* fused_experts_out,
+    float routed_scaling_factor,
+    int64_t M,
+    int64_t N,
+    int64_t K);
+
+template <typename scalar_t>
+void fused_experts_fp8_w8a8_kernel_impl(
+    scalar_t* output,
+    scalar_t* ic0,
+    scalar_t* ic1,
+    scalar_t* ic2,
+    at::Float8_e4m3fn* A_tmp,
+    float* C_tmp,
+    float* Ukernel_tmp,
+    at::Float8_e4m3fn* Aq_tmp,
+    float* As_tmp,
+    const at::Float8_e4m3fn* input,
+    const at::Float8_e4m3fn* packed_w1,
+    const at::Float8_e4m3fn* packed_w2,
+    const float* As,
+    const float* w1s,
+    const float* w2s,
+    const float* topk_weights,
+    const int32_t* sorted_ids,
+    const int32_t* expert_ids,
+    const int32_t* offsets,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t topk,
+    int64_t num_tokens_post_pad);
+
+template <typename scalar_t>
 inline void fill_stub(scalar_t* __restrict__ out, scalar_t val, int64_t size) {
   using Vec = at::vec::Vectorized<scalar_t>;
   const Vec data_vec(val);

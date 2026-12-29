@@ -5,6 +5,8 @@
 #include "moe_align.h"
 #include "workspace.h"
 
+std::tuple<at::Tensor, at::Tensor> per_token_quant_fp8_cpu(at::Tensor& input);
+
 namespace {
 
 // [NOTE]: Fused MoE kernel with AMX
@@ -746,7 +748,7 @@ void shared_expert_kernel_impl(
 
 int64_t btmp_size_per_thread(CPUQuantMethod quant, int64_t N, int64_t K) {
   switch (quant) {
-    case CPUQuantMethod::FP8_W8A16:
+    case CPUQuantMethod::FP8:
       return moe_btmp_elems_per_thread<at::Float8_e4m3fn>(N, K) * static_cast<int64_t>(sizeof(uint16_t));
     case CPUQuantMethod::MXFP4_W4A16:
       return moe_btmp_elems_per_thread<uint8_t>(N, K) * static_cast<int64_t>(sizeof(uint16_t));
@@ -767,11 +769,14 @@ struct MoeScratch {
   uint8_t* Aq_tmp = nullptr;
   float* As_tmp = nullptr;
   int32_t* Azp_tmp = nullptr;
+  void* ic0 = nullptr;
+  float* fp8_gemm_tmp = nullptr;
 };
 
 MoeScratch alloc_moe_scratch(
     cpu::Workspace& ws,
     CPUQuantMethod quant,
+    bool fp8_w8a8,
     int64_t M,
     int64_t N,
     int64_t K,
@@ -779,15 +784,19 @@ MoeScratch alloc_moe_scratch(
     int num_threads,
     int64_t align_elems) {
   constexpr int64_t BLOCK_M = block_size_m();
+  constexpr int64_t BLOCK_N = block_size_n();
 
   // M-invariant per-thread scratch first so thread slice addresses stay fixed across dynamic M.
-  const int64_t b_bytes = num_threads * btmp_size_per_thread(quant, N, K);
+  const int64_t b_bytes = fp8_w8a8 ? 0 : num_threads * btmp_size_per_thread(quant, N, K);
   const size_t off_B = b_bytes > 0 ? ws.reserve_bytes(static_cast<size_t>(b_bytes)) : 0;
-  const size_t off_A = ws.reserve_bytes(static_cast<size_t>(num_threads * BLOCK_M * K * get_act_elem_size(quant)));
+  const size_t off_A =
+      ws.reserve_bytes(static_cast<size_t>(num_threads * BLOCK_M * K * (fp8_w8a8 ? 1 : get_act_elem_size(quant))));
+  const size_t off_fp8_gemm = fp8_w8a8 ? ws.reserve<float>(num_threads * 4 * BLOCK_M * BLOCK_N) : 0;
+  const size_t off_fp8_silu = fp8_w8a8 ? ws.reserve<uint16_t>(num_threads * N) : 0;
 
   // M-dependent scratch second.
   const bool need_act_quant = quant == CPUQuantMethod::INT8_W8A8 || quant == CPUQuantMethod::MXFP4_W4A8_INT8 ||
-                              quant == CPUQuantMethod::INT4_W4A8;
+                              quant == CPUQuantMethod::INT4_W4A8 || fp8_w8a8;
   const bool need_act_zp = quant == CPUQuantMethod::MXFP4_W4A8_INT8 || quant == CPUQuantMethod::INT4_W4A8;
   const int64_t act_groups_k =
       quant == CPUQuantMethod::INT4_W4A8 ? int4_w4a8_num_k_blocks(K) : mxfp4_w4a8_num_act_groups(K);
@@ -796,8 +805,9 @@ MoeScratch alloc_moe_scratch(
   const int64_t act_scale_elems = need_act_zp ? std::max(M * act_groups_k, M * topk * act_groups_n) : M * topk;
 
   const size_t off_align = ws.reserve<int32_t>(align_elems);
-  const size_t off_ic1 = ws.reserve<uint16_t>(M * topk * N);
+  const size_t off_ic1 = fp8_w8a8 ? off_fp8_silu : ws.reserve<uint16_t>(M * topk * N);
   const size_t off_ic2 = ws.reserve<uint16_t>(M * topk * K);
+  const size_t off_ic0 = fp8_w8a8 ? ws.reserve<uint16_t>(M * topk * 2 * N) : 0;
   const size_t off_Aq = need_act_quant ? ws.reserve<uint8_t>(std::max(M * K, M * topk * N)) : 0;
   const size_t off_As = need_act_quant ? ws.reserve<float>(act_scale_elems) : 0;
   const size_t off_Azp = need_act_zp ? ws.reserve<int32_t>(act_scale_elems) : 0;
@@ -813,6 +823,8 @@ MoeScratch alloc_moe_scratch(
       need_act_quant ? ws.ptr<uint8_t>(off_Aq) : nullptr,
       need_act_quant ? ws.ptr<float>(off_As) : nullptr,
       need_act_zp ? ws.ptr<int32_t>(off_Azp) : nullptr,
+      fp8_w8a8 ? ws.ptr<void>(off_ic0) : nullptr,
+      fp8_w8a8 ? ws.ptr<float>(off_fp8_gemm) : nullptr,
   };
 }
 
@@ -827,10 +839,10 @@ static inline void check_moe_scales(
   if constexpr (quant == CPUQuantMethod::INT8_W8A8) {
     TORCH_CHECK(w1_scale.has_value(), "missing w1_scale for int8 w8a8.");
     TORCH_CHECK(w2_scale.has_value(), "missing w2_scale for int8 w8a8.");
-  } else if constexpr (quant == CPUQuantMethod::FP8_W8A16) {
-    TORCH_CHECK(w1_scale.has_value(), "missing w1_scale for fp8 w8a16.");
-    TORCH_CHECK(w2_scale.has_value(), "missing w2_scale for fp8 w8a16.");
-    TORCH_CHECK(block_size.has_value(), "missing block_size for fp8 w8a16.");
+  } else if constexpr (quant == CPUQuantMethod::FP8) {
+    TORCH_CHECK(w1_scale.has_value(), "missing w1_scale for fp8.");
+    TORCH_CHECK(w2_scale.has_value(), "missing w2_scale for fp8.");
+    TORCH_CHECK(block_size.has_value(), "missing block_size for fp8.");
     TORCH_CHECK(block_size.value().size() == 2, "expect block_size.size() to be 2.");
   } else if constexpr (quant == CPUQuantMethod::MXFP4_W4A16) {
     TORCH_CHECK(w1_scale.has_value(), "missing w1_scale for mxfp4.");
@@ -852,8 +864,8 @@ static inline void check_moe_scales(
     const std::optional<std::vector<int64_t>> block_size) {
   if (moe_comp_method == CPUQuantMethod::INT8_W8A8) {
     check_moe_scales<CPUQuantMethod::INT8_W8A8>(w1_scale, w2_scale, block_size);
-  } else if (moe_comp_method == CPUQuantMethod::FP8_W8A16) {
-    check_moe_scales<CPUQuantMethod::FP8_W8A16>(w1_scale, w2_scale, block_size);
+  } else if (moe_comp_method == CPUQuantMethod::FP8) {
+    check_moe_scales<CPUQuantMethod::FP8>(w1_scale, w2_scale, block_size);
   } else if (moe_comp_method == CPUQuantMethod::MXFP4_W4A16) {
     check_moe_scales<CPUQuantMethod::MXFP4_W4A16>(w1_scale, w2_scale, block_size);
   } else if (moe_comp_method == CPUQuantMethod::MXFP4_W4A8_INT8) {
@@ -905,6 +917,17 @@ at::Tensor fused_experts_cpu(
     const std::optional<std::string>& activation) {
   const CPUActMethod act_func = act_method_from_string(activation, alpha.has_value(), limit.has_value());
   const bool is_relu2 = act_func == CPUActMethod::relu2;
+  const bool fp8_w8a8 = moe_comp_method == CPUQuantMethod::FP8 && w1.dim() == 5;
+  if (fp8_w8a8) {
+    TORCH_CHECK(use_fp8_brgemm(), "FP8 W8A8 MoE requires AMX-FP8 and FP8 BRGEMM");
+    TORCH_CHECK(
+        hidden_states.scalar_type() == at::kBFloat16 && is_vnni && !inplace && act_func == CPUActMethod::silu_and_mul &&
+            !alpha && !limit && !w1_bias && !w2_bias,
+        "FP8 W8A8 MoE requires BF16 input, packed weights, SiLU and no bias or clamp");
+    TORCH_CHECK(
+        block_size && *block_size == std::vector<int64_t>({128, 128}),
+        "FP8 W8A8 MoE requires [128, 128] weight blocks");
+  }
   // The int8 kernel only supports SiLU; int4 supports SiLU and GELU; relu2 is UNQUANT only.
   TORCH_CHECK(
       !(moe_comp_method == CPUQuantMethod::INT8_W8A8) || act_func == CPUActMethod::silu_and_mul,
@@ -933,8 +956,13 @@ at::Tensor fused_experts_cpu(
   CHECK_INPUT(w2);
   CHECK_EQ(topk_weights.sizes(), topk_ids_.sizes());
   CHECK_DIM(2, hidden_states);
-  CHECK_DIM(3, w1);
-  CHECK_DIM(3, w2);
+  if (fp8_w8a8) {
+    CHECK_DIM(5, w1);
+    CHECK_DIM(5, w2);
+  } else {
+    CHECK_DIM(3, w1);
+    CHECK_DIM(3, w2);
+  }
   CHECK_DIM(2, topk_weights);
   CHECK_DIM(2, topk_ids_);
 
@@ -948,10 +976,14 @@ at::Tensor fused_experts_cpu(
 
   int64_t M = hidden_states.size(0);
   int64_t K = hidden_states.size(1);
-  int64_t N = moe_comp_method == CPUQuantMethod::INT4_W4A8 ? w1_scale.value().size(1) * w1_scale.value().size(3) / 2
-                                                           : (is_relu2 ? w1.size(1) : w1.size(1) / 2);
+  int64_t N = fp8_w8a8                                       ? w1.size(1) * w1.size(4) / 2
+              : moe_comp_method == CPUQuantMethod::INT4_W4A8 ? w1_scale.value().size(1) * w1_scale.value().size(3) / 2
+                                                             : (is_relu2 ? w1.size(1) : w1.size(1) / 2);
   int64_t E = w1.size(0);
   int64_t topk = topk_weights_.size(1);
+  if (fp8_w8a8) {
+    TORCH_CHECK(topk_weights_.size(0) == M, "FP8 W8A8 MoE routing rows must match input rows");
+  }
 
   // we use int32_t compensation for int8 w8a8
   int64_t packed_K = get_row_size(static_cast<CPUQuantMethod>(moe_comp_method), K);
@@ -959,7 +991,20 @@ at::Tensor fused_experts_cpu(
 
   // check weight shapes
   CHECK_EQ(w2.size(0), E);
-  if (moe_comp_method != CPUQuantMethod::INT4_W4A8) {
+  if (fp8_w8a8) {
+    TORCH_CHECK(
+        K > 0 && N > 0 && K % 128 == 0 && N % 128 == 0 && w1.scalar_type() == at::kFloat8_e4m3fn &&
+            w2.scalar_type() == at::kFloat8_e4m3fn &&
+            w1.sizes() == at::IntArrayRef({E, 2 * N / BLOCK_N, K / 128, 128, BLOCK_N}) &&
+            w2.sizes() == at::IntArrayRef({E, K / BLOCK_N, N / 128, 128, BLOCK_N}),
+        "Invalid packed FP8 W8A8 MoE weight shapes");
+    TORCH_CHECK(
+        w1_scale && w2_scale && w1_scale->is_cpu() && w2_scale->is_cpu() && w1_scale->scalar_type() == at::kFloat &&
+            w2_scale->scalar_type() == at::kFloat && w1_scale->is_contiguous() && w2_scale->is_contiguous() &&
+            w1_scale->sizes() == at::IntArrayRef({E, 2 * N / BLOCK_N, K / 128, BLOCK_N}) &&
+            w2_scale->sizes() == at::IntArrayRef({E, K / BLOCK_N, N / 128, BLOCK_N}),
+        "Invalid packed FP8 W8A8 MoE scales");
+  } else if (moe_comp_method != CPUQuantMethod::INT4_W4A8) {
     CHECK_EQ(w2.size(1), K);
     CHECK_EQ(packed_w1.size(2), packed_K);
     CHECK_EQ(packed_w2.size(2), packed_N);
@@ -968,6 +1013,9 @@ at::Tensor fused_experts_cpu(
   check_moe_scales(moe_comp_method, w1_scale, w2_scale, block_size);
 
   at::Tensor out_hidden_states = inplace ? hidden_states : at::empty_like(hidden_states);
+  if (fp8_w8a8 && M == 0) {
+    return out_hidden_states;
+  }
 
   int num_threads = at::get_num_threads();
   int64_t max_num_tokens_padded = M * topk + E * (BLOCK_M - 1);
@@ -976,8 +1024,8 @@ at::Tensor fused_experts_cpu(
       max_num_tokens_padded + max_num_blocks + (num_threads + 1) * E + (E + 1) + (max_num_blocks + 1);
 
   cpu::Workspace ws;
-  const MoeScratch buf =
-      alloc_moe_scratch(ws, static_cast<CPUQuantMethod>(moe_comp_method), M, N, K, topk, num_threads, align_elems);
+  const MoeScratch buf = alloc_moe_scratch(
+      ws, static_cast<CPUQuantMethod>(moe_comp_method), fp8_w8a8, M, N, K, topk, num_threads, align_elems);
 
   // Keep sorted_ids/expert_ids/total_cnts/cumsums/offsets contiguous; zeroing below spans total_cnts + cumsums.
   int32_t* __restrict__ sorted_ids = buf.align;
@@ -1037,11 +1085,37 @@ at::Tensor fused_experts_cpu(
           E,
           topk,
           num_tokens_post_pad);
-    } else if (moe_comp_method == CPUQuantMethod::FP8_W8A16) {
+    } else if (fp8_w8a8) {
+      auto [input_q, input_s] = per_token_quant_fp8_cpu(hidden_states);
+      fused_experts_fp8_w8a8_kernel_impl<scalar_t>(
+          out_hidden_states.data_ptr<scalar_t>(),
+          static_cast<scalar_t*>(buf.ic0),
+          intermediate_cache1,
+          intermediate_cache2,
+          static_cast<at::Float8_e4m3fn*>(buf.A_tmp),
+          buf.fp8_gemm_tmp,
+          buf.fp8_gemm_tmp + num_threads * 2 * BLOCK_M * BLOCK_N,
+          reinterpret_cast<at::Float8_e4m3fn*>(buf.Aq_tmp),
+          buf.As_tmp,
+          input_q.data_ptr<at::Float8_e4m3fn>(),
+          packed_w1.data_ptr<at::Float8_e4m3fn>(),
+          packed_w2.data_ptr<at::Float8_e4m3fn>(),
+          input_s.data_ptr<float>(),
+          w1_scale->data_ptr<float>(),
+          w2_scale->data_ptr<float>(),
+          topk_weights_.data_ptr<float>(),
+          sorted_ids,
+          expert_ids,
+          offsets,
+          M,
+          N,
+          K,
+          topk,
+          num_tokens_post_pad);
+    } else if (moe_comp_method == CPUQuantMethod::FP8) {
       bool with_bias = w1_bias.has_value();
-
       CHECK_MOE_SCALES_FP8(1, 2);
-      fused_experts_fp8_kernel_impl<scalar_t>(
+      fused_experts_fp8_w8a16_kernel_impl<scalar_t>(
           out_hidden_states.data_ptr<scalar_t>(),
           intermediate_cache1,
           intermediate_cache2,
@@ -1237,12 +1311,20 @@ at::Tensor shared_expert_cpu(
     const std::optional<double> routed_scaling_factor,
     bool inplace,
     bool use_int8_w8a8,
-    bool use_fp8_w8a16,
+    bool use_fp8,
     const std::optional<at::Tensor>& w1_scale,
     const std::optional<at::Tensor>& w2_scale,
     const std::optional<std::vector<int64_t>> block_size,
     bool is_vnni,
     const std::optional<double>& limit) {
+  const bool fp8_w8a8 = use_fp8 && w1.dim() == 4;
+  if (fp8_w8a8) {
+    TORCH_CHECK(use_fp8_brgemm(), "FP8 W8A8 shared expert requires AMX-FP8 and FP8 BRGEMM");
+    TORCH_CHECK(
+        hidden_states.scalar_type() == at::kBFloat16 && is_vnni && !limit && !use_int8_w8a8 && block_size &&
+            *block_size == std::vector<int64_t>({128, 128}),
+        "FP8 W8A8 shared expert requires BF16 input, packed weights, [128, 128] blocks and no clamp");
+  }
   TORCH_CHECK(!(use_int8_w8a8 && limit.has_value()), "shared_expert_cpu: INT8_W8A8 does not support clamp limit");
   const bool has_limit = limit.has_value();
   const float limit_val = has_limit ? static_cast<float>(limit.value()) : 0.0f;
@@ -1264,46 +1346,88 @@ at::Tensor shared_expert_cpu(
   CHECK_INPUT(w1);
   CHECK_INPUT(w2);
   CHECK_DIM(2, hidden_states);
-  CHECK_DIM(2, w1);
-  CHECK_DIM(2, w2);
+  if (fp8_w8a8) {
+    CHECK_DIM(4, w1);
+    CHECK_DIM(4, w2);
+  } else {
+    CHECK_DIM(2, w1);
+    CHECK_DIM(2, w2);
+  }
   CHECK_EQ(hidden_states.scalar_type(), st);
 
   int64_t M = hidden_states.size(0);
   int64_t K = hidden_states.size(1);
-  int64_t N = w1.size(0) / 2;
+  int64_t N = fp8_w8a8 ? w1.size(0) * w1.size(3) / 2 : w1.size(0) / 2;
 
   // we use int32_t compensation for int8 w8a8
   int64_t packed_K = get_row_size(K, use_int8_w8a8);
   int64_t packed_N = get_row_size(N, use_int8_w8a8);
 
   // check weight shapes
-  CHECK_EQ(w2.size(0), K);
-  CHECK_EQ(packed_w1.size(1), packed_K);
-  CHECK_EQ(packed_w2.size(1), packed_N);
+  if (fp8_w8a8) {
+    constexpr int64_t bn = block_size_n();
+    TORCH_CHECK(
+        K > 0 && N > 0 && K % 128 == 0 && N % 128 == 0 && w1.scalar_type() == at::kFloat8_e4m3fn &&
+            w2.scalar_type() == at::kFloat8_e4m3fn && w1.sizes() == at::IntArrayRef({2 * N / bn, K / 128, 128, bn}) &&
+            w2.sizes() == at::IntArrayRef({K / bn, N / 128, 128, bn}),
+        "Invalid packed FP8 W8A8 shared expert weight shapes");
+    TORCH_CHECK(
+        w1_scale && w2_scale && w1_scale->is_cpu() && w2_scale->is_cpu() && w1_scale->scalar_type() == at::kFloat &&
+            w2_scale->scalar_type() == at::kFloat && w1_scale->is_contiguous() && w2_scale->is_contiguous() &&
+            w1_scale->sizes() == at::IntArrayRef({2 * N / bn, K / 128, bn}) &&
+            w2_scale->sizes() == at::IntArrayRef({K / bn, N / 128, bn}),
+        "Invalid packed FP8 W8A8 shared expert scales");
+  } else {
+    CHECK_EQ(w2.size(0), K);
+    CHECK_EQ(packed_w1.size(1), packed_K);
+    CHECK_EQ(packed_w2.size(1), packed_N);
+  }
 
   // check scales
   if (use_int8_w8a8) {
     check_moe_scales<CPUQuantMethod::INT8_W8A8>(w1_scale, w2_scale, block_size);
-  } else if (use_fp8_w8a16) {
-    check_moe_scales<CPUQuantMethod::FP8_W8A16>(w1_scale, w2_scale, block_size);
+  } else if (use_fp8) {
+    check_moe_scales<CPUQuantMethod::FP8>(w1_scale, w2_scale, block_size);
   }
 
   at::Tensor out_hidden_states = inplace ? hidden_states : at::empty_like(hidden_states);
+  if (fp8_w8a8 && M == 0) {
+    return out_hidden_states;
+  }
 
   int num_threads = at::get_num_threads();
   cpu::Workspace ws;
   const size_t off_B =
-      use_fp8_w8a16 ? ws.reserve<uint16_t>(num_threads * moe_btmp_elems_per_thread<at::Float8_e4m3fn>(N, K)) : 0;
-  const size_t off_ic = ws.reserve<uint16_t>(M * N);
-  const size_t off_Aq = use_int8_w8a8 ? ws.reserve<uint8_t>(std::max(M * K, M * N)) : 0;
-  const size_t off_As = use_int8_w8a8 ? ws.reserve<float>(M) : 0;
+      use_fp8 && !fp8_w8a8 ? ws.reserve<uint16_t>(num_threads * moe_btmp_elems_per_thread<at::Float8_e4m3fn>(N, K)) : 0;
+  const size_t off_silu = fp8_w8a8 ? ws.reserve<uint16_t>(num_threads * N) : 0;
+  const size_t off_ic = ws.reserve<uint16_t>(M * (fp8_w8a8 ? 2 * N : N));
+  const bool need_act_quant = use_int8_w8a8 || fp8_w8a8;
+  const size_t off_Aq = need_act_quant ? ws.reserve<uint8_t>(std::max(M * K, M * N)) : 0;
+  const size_t off_As = need_act_quant ? ws.reserve<float>(M) : 0;
   ws.allocate();
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "share_experts_kernel_impl", [&] {
     static_assert(sizeof(scalar_t) == sizeof(uint16_t));
     scalar_t* __restrict__ ic = ws.ptr<scalar_t>(off_ic);
 
-    if (use_int8_w8a8) {
+    if (fp8_w8a8) {
+      shared_expert_fp8_w8a8_kernel_impl<scalar_t>(
+          out_hidden_states.data_ptr<scalar_t>(),
+          ws.ptr<scalar_t>(off_ic),
+          ws.ptr<scalar_t>(off_silu),
+          ws.ptr<at::Float8_e4m3fn>(off_Aq),
+          ws.ptr<float>(off_As),
+          hidden_states.data_ptr<scalar_t>(),
+          packed_w1.data_ptr<at::Float8_e4m3fn>(),
+          packed_w2.data_ptr<at::Float8_e4m3fn>(),
+          w1_scale->data_ptr<float>(),
+          w2_scale->data_ptr<float>(),
+          conditional_data_ptr<scalar_t>(fused_experts_out),
+          routed_scaling_factor_value,
+          M,
+          N,
+          K);
+    } else if (use_int8_w8a8) {
       auto w1s = w1_scale.value();
       auto w2s = w2_scale.value();
       TORCH_CHECK(w1s.numel() == 2 * N);
@@ -1324,9 +1448,9 @@ at::Tensor shared_expert_cpu(
           M,
           N,
           K);
-    } else if (use_fp8_w8a16) {
+    } else if (use_fp8) {
       CHECK_MOE_SCALES_FP8(0, 1);
-      shared_expert_fp8_kernel_impl<scalar_t>(
+      shared_expert_fp8_w8a16_kernel_impl<scalar_t>(
           out_hidden_states.data_ptr<scalar_t>(),
           ic,
           ws.ptr<scalar_t>(off_B),
