@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import functools
-from dataclasses import dataclass, field
 from typing import Any, Optional
 
+import msgspec
 import torch
 
 from sglang.srt.environ import envs
@@ -17,8 +17,7 @@ LOCALIZED_TRTLLM_MOE_MIN_TOKENS = 16
 LOCALIZED_TRTLLM_MOE_MAX_TOKENS = 512
 
 
-@dataclass
-class LocalizedMoeWeights:
+class LocalizedMoeWeights(msgspec.Struct, frozen=True, kw_only=True):
     """Per-layer locality-domain shards, streams, and optional prims_ts resources."""
 
     shards: list[dict[str, torch.Tensor]]
@@ -26,7 +25,7 @@ class LocalizedMoeWeights:
     sm_count: int
     prims_ts_shards: Optional[tuple[list[torch.Tensor], ...]] = None
     prims_ts_resources: Any = None
-    _weight_ptrs: Optional[tuple[int, int]] = field(default=None, repr=False)
+    _weight_ptrs: Optional[tuple[int, int]] = None
 
     def trtllm_kwargs(self, num_tokens: int) -> dict[str, Any]:
         """FlashInfer TRT-LLM localized-MoE arguments when this call runs localized."""
