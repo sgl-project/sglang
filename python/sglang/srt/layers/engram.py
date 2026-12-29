@@ -2177,25 +2177,31 @@ class EngramEmbedding(nn.Module):
         """Route IDs to column owners and return BF16 rows in token order."""
         group = get_parallel().tp_group
         columns = self._cols_per_rank
-        # Each peer receives its columns for all tokens from this requester.
-        # For one token the transpose is already contiguous.
-        ids_by_owner = (
-            indices.reshape(rows, self.tp_size, columns)
-            .transpose(0, 1)
-            .contiguous()
-            .view(-1)
+        width = self.tp_size * columns
+        valid_shape = (
+            indices.ndim >= 2
+            and indices.shape[0] == rows
+            and indices.numel() == rows * width
         )
+        if valid_shape:
+            # For one token the transpose is already contiguous.
+            ids_by_owner = (
+                indices.reshape(rows, self.tp_size, columns)
+                .transpose(0, 1)
+                .contiguous()
+                .view(-1)
+            )
+        else:
+            # Peers already agreed on the exchange size. Send invalid IDs and
+            # serve their requests before reporting a local shape mismatch.
+            ids_by_owner = indices.new_full((rows * width,), -1)
         ids_from_requesters = indices.new_empty((self.tp_size * rows, columns))
         group.all_to_all_single(ids_from_requesters.view(-1), ids_by_owner)
         del ids_by_owner
 
-        # The hash limits each column's IDs to its table segment. Because
-        # shard_range splits on those boundaries, every received ID is local.
-        # Reuse this private receive buffer for the shard-local IDs.
-        ids_from_requesters.sub_(self.row_start)
-        vectors_for_requesters = self._dequant_device_rows(
-            ids_from_requesters
-        ).contiguous()
+        # A padded or malformed ID can fall outside the receiving shard.
+        # Mask it before indexing and return a zero vector for that entry.
+        vectors_for_requesters = self._owned_rows(ids_from_requesters).contiguous()
         del ids_from_requesters
 
         # The default SUM adds positive zeros from other owners. Preserve its
@@ -2208,6 +2214,11 @@ class EngramEmbedding(nn.Module):
             vectors_from_owners.view(-1), vectors_for_requesters.view(-1)
         )
         del vectors_for_requesters
+        if not valid_shape:
+            raise ValueError(
+                f"Engram column exchange expected rows={rows}, IDs per row={width}, "
+                f"got shape {tuple(indices.shape)}"
+            )
         # [owner rank, token, column * dim] -> concatenate each token's columns.
         width_per_owner = columns * self.dim
         return (

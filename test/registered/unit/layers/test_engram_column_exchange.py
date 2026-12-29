@@ -99,6 +99,7 @@ class TestEngramColumnExchange(unittest.TestCase):
                 self.parallel.tp_group = group
                 self.parallel.attn_dp_rank = rank
                 self.parallel.tp_rank = rank
+                self.embed.rows = cols * world * rows
                 self.embed.row_start = rank * cols * world * rows
 
                 def lookup(hashed):
@@ -280,6 +281,69 @@ class TestEngramColumnExchange(unittest.TestCase):
         with patch.object(self.batch, "global_num_tokens_cpu", [5] * 7 + [4]):
             self.assertEqual(self.embed._dp_column_exchange_rows(self.batch), 0)
 
+    def _set_int8_shard(self, rank):
+        self.parallel.tp_rank = self.parallel.attn_dp_rank = rank
+        self.embed.row_start = rank * self.embed.rows
+        self.embed.dim = engram.FP8_BLOCK_SIZE
+        # All rows are nonzero so an unmasked read of row zero is visible.
+        values = torch.arange(1, self.embed.rows + 1, dtype=torch.int8)
+        self.embed.weight = torch.nn.Parameter(
+            values[:, None].repeat(1, self.embed.dim), requires_grad=False
+        )
+        self.embed.scale = torch.nn.Parameter(
+            torch.full((self.embed.rows, 1), 127, dtype=torch.uint8),
+            requires_grad=False,
+        )
+
+    def test_column_exchange_masks_invalid_ids_before_lookup(self):
+        world, cols = self.embed.tp_size, self.embed._cols_per_rank
+        ids = torch.arange(world * cols).view(1, -1)
+        for rank in (1, 2, 7):
+            with self.subTest(rank=rank):
+                self._set_int8_shard(rank)
+                start = self.embed.row_start
+                received = torch.arange(start, start + cols).repeat(world, 1)
+                received[0].zero_()  # Padding on a peer with no live tokens.
+                received[3] = torch.tensor([start - 1, start + 1, start + cols])
+                received[4] = torch.tensor([-1, start, torch.iinfo(torch.int64).max])
+                replies = self.embed.weight.bfloat16().repeat(world, 1, 1)
+                expected = replies.clone()
+                expected[0].zero_()
+                expected[3, [0, 2]] = 0
+                expected[4, [0, 2]] = 0
+                expected[4, 1] = 1
+                self.parallel.tp_group = _Group(
+                    [
+                        (ids.flatten(), received.flatten()),
+                        (expected.flatten(), replies.flatten()),
+                    ]
+                )
+                out = self.embed._dp_column_exchange_lookup(ids, 1)
+                torch.testing.assert_close(out, replies.view(1, -1), rtol=0, atol=0)
+                self.assertFalse(self.parallel.tp_group.exchanges)
+
+    def test_shape_mismatch_serves_peers_before_raising(self):
+        self._set_int8_shard(0)
+        world, cols = self.embed.tp_size, self.embed._cols_per_rank
+        width = world * cols
+        received = torch.arange(cols).repeat(world, 1)
+        received[0].fill_(-1)
+        replies = self.embed.weight.bfloat16().repeat(world, 1, 1)
+        replies[0].zero_()
+        # The first shape has the right total size but the wrong row count.
+        for shape in ((2, width // 2), (1, width - 1), (0, width), (width,), ()):
+            with self.subTest(shape=shape):
+                self.parallel.tp_group = _Group(
+                    [
+                        (torch.full((width,), -1), received.flatten()),
+                        (replies.flatten(), torch.zeros_like(replies).flatten()),
+                    ]
+                )
+                ids = torch.zeros(shape, dtype=torch.int64)
+                with self.assertRaisesRegex(ValueError, f"rows=1, IDs per row={width}"):
+                    self.embed._dp_column_exchange_lookup(ids, 1)
+                self.assertFalse(self.parallel.tp_group.exchanges)
+
     def test_single_row_keeps_wire_order_and_aliases_contiguous_buffers(self):
         self.embed.row_start = 0
         dim, columns = self.embed.dim, self.embed._cols_per_rank
@@ -292,7 +356,10 @@ class TestEngramColumnExchange(unittest.TestCase):
             with self.subTest(contiguous=indices.is_contiguous()):
                 group = _Group(
                     [
-                        (indices.flatten(), torch.arange(total_cols)),
+                        (
+                            indices.flatten(),
+                            torch.arange(columns).repeat(self.embed.tp_size),
+                        ),
                         (values.flatten(), values.flatten()),
                     ]
                 )
