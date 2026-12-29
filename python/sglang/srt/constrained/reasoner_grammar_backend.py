@@ -836,14 +836,18 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
             framed = self._frame_answer(ret, variant)
             if framed is not None:
                 return framed
-        if (
-            not self.enable_strict_thinking
-            and key[0] == "structural_tag"
+        owns_turn = (
+            key[0] == "structural_tag"
             and self._answer_frame is not None
             and self._answer_frame.owns_turn(key[1])
-        ):
+        )
+        if owns_turn and not self.enable_strict_thinking:
             return ret
-        return self._make_grammar_object(ret, reasoning)
+        obj = self._make_grammar_object(ret, reasoning)
+        if owns_turn:
+            # Strict thinking still filters the reasoning that the tag describes.
+            obj.set_reasoning_in_grammar()
+        return obj
 
     def _frame_answer(
         self, grammar: BaseGrammarObject, variant: str

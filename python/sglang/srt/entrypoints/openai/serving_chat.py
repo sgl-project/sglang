@@ -134,6 +134,7 @@ from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.kimik3_detector import KimiK3Detector
+from sglang.srt.function_call.muse_glimmer_detector import MuseGlimmerDetector
 from sglang.srt.function_call.qwen3_coder_detector import Qwen3CoderDetector
 from sglang.srt.function_call.utils import (
     get_json_schema_constraint,
@@ -2829,10 +2830,30 @@ class OpenAIServingChat(OpenAIServingBase):
                 "Automatic tool choice with strict tools or parallel_tool_calls=False "
                 "requires XGrammar without another output constraint."
             )
+        if isinstance(parser.detector, MuseGlimmerDetector) and (
+            # Other backends cannot compile the tag of forced calls, and it covers
+            # a whole turn: not a continued message, nor a client's own grammar.
+            not allow_auto_structural_tag
+            or request.regex
+            or request.ebnf
+            or (
+                request.response_format is not None
+                and request.response_format.type == "structural_tag"
+            )
+            or (
+                request.continue_final_message
+                and request.messages
+                and request.messages[-1].role == "assistant"
+            )
+        ):
+            return None
         template_parser = isinstance(parser.detector, ResponseTemplateToolDetector)
-        # Template tags can use think literals as their own closers.
+        # Template tags can use think literals as their own closers. Muse
+        # needs the same literals to stay excluded inside invocation bodies.
         stripped_excludes = (
-            None if template_parser else self._tool_call_stripped_excludes()
+            None
+            if template_parser or isinstance(parser.detector, MuseGlimmerDetector)
+            else self._tool_call_stripped_excludes()
         )
         full_assistant_constraint = parser.uses_full_assistant_constraint()
         key = None
@@ -3258,6 +3279,8 @@ class OpenAIServingChat(OpenAIServingBase):
             self.tokenizer_manager.config_value("grammar_backend") != "xgrammar"
             or isinstance(parser.detector, ResponseTemplateToolDetector)
             or isinstance(self._reasoning_detector, ResponseTemplateReasoningDetector)
+            # Muse's answer frame already lets calls replace the answer.
+            or isinstance(parser.detector, MuseGlimmerDetector)
         ):
             return None
         serving = get_serving()
@@ -3436,6 +3459,13 @@ class OpenAIServingChat(OpenAIServingBase):
                             == "xgrammar"
                         ),
                     )
+                    if (
+                        tool_call_constraint is not None
+                        and answer_json_schema is not None
+                        and isinstance(parser.detector, MuseGlimmerDetector)
+                    ):
+                        # Forced calls leave no answer for the JSON format.
+                        tool_call_constraint_covers_answer = True
                 required_parsed_natively = parser.detector.parses_required_natively()
                 if isinstance(parser.detector, ResponseTemplateToolDetector):
                     template_tool_parser = parser

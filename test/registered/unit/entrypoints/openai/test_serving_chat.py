@@ -2240,6 +2240,51 @@ class ServingChatTestCase(CustomTestCase):
                 custom_params = adapted.sampling_params.get("custom_params")
                 self.assertEqual(get_request_answer_frame(custom_params), frame)
 
+    def test_muse_forced_tool_choice_gets_the_grammar_of_its_calls(self):
+        """The prompt does not state tool_choice, so only a grammar can enforce it.
+        A JSON format gives way to the calls; auto keeps its answer frame."""
+        self.template_manager.chat_template_name = None
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        self.tm.tokenizer.chat_template = "{{ response_format }}"
+        self.tm._config_overrides.update(
+            {"reasoning_parser": "muse", "tool_call_parser": "muse"}
+        )
+        self.chat = OpenAIServingChat(self.tm, self.template_manager)
+        named = {"type": "function", "function": {"name": "get_weather"}}
+        json_format = {"response_format": {"type": "json_object"}}
+        continued = {
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "The"},
+            ],
+            "continue_final_message": True,
+        }
+        for backend, fields, constraint in (
+            ("xgrammar", {"tool_choice": "required"}, "structural_tag"),
+            ("xgrammar", {"tool_choice": named}, "structural_tag"),
+            ("xgrammar", {"tool_choice": "required", **json_format}, "structural_tag"),
+            ("xgrammar", {"tool_choice": "auto"}, None),
+            ("xgrammar", {"tool_choice": "auto", **json_format}, "json_schema"),
+            ("xgrammar", {"tool_choice": "required", "regex": "a+"}, "regex"),
+            ("xgrammar", {"tool_choice": "required", **continued}, None),
+            ("llguidance", {"tool_choice": "required"}, None),
+        ):
+            with self.subTest(backend=backend, fields=fields):
+                self.tm._config_overrides["grammar_backend"] = backend
+                adapted, _ = self._convert_rendered_as(
+                    "<|start|>assistant", tools=[_WEATHER_TOOL], **fields
+                )
+                set_ = [
+                    key
+                    for key in ("structural_tag", "json_schema", "regex", "ebnf")
+                    if adapted.sampling_params.get(key)
+                ]
+                self.assertEqual(set_, [constraint] if constraint else [])
+                if constraint == "structural_tag":
+                    # Chat used to strip the message boundary from the tag.
+                    # The parser then ended the channel in the middle of a value.
+                    self.assertIn('"<|eom|>"', adapted.sampling_params[constraint])
+
     def test_template_turn_grammar_frames_unconstrained_turns(self):
         """Beam holds every turn nothing else constrains to the template's framing,
         opening with the reasoning; other template parsers leave it unconstrained."""

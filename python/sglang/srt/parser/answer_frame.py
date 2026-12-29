@@ -8,6 +8,10 @@ from sglang.srt.function_call.muse_glimmer_format import (
     END_OF_TEXT,
     EOM,
     EOT,
+    FUNCTION_CALLS_CLOSE,
+    FUNCTION_CALLS_OPEN,
+    INVOKE_CLOSE,
+    INVOKE_OPEN,
     MESSAGE,
     MUSE_SPECIAL_TOKEN_IDS,
     REASONING_RECIPIENT,
@@ -203,6 +207,89 @@ def _muse_tool_recipient_ebnf() -> str:
     )
 
 
+_MUSE_BODY_MARKERS = (START, MESSAGE, EOM, EOT)
+
+
+def _muse_next_message() -> list:
+    return [_muse_token(EOM), _muse_token(START), _const(_MUSE_ASSISTANT)]
+
+
+def _muse_body(max_tokens: int = -1) -> dict:
+    tokens = {
+        "type": "any_tokens",
+        "exclude_tokens": [MUSE_SPECIAL_TOKEN_IDS[t] for t in _MUSE_BODY_MARKERS],
+    }
+    if max_tokens >= 0:
+        tokens["max_tokens"] = max_tokens
+    return tokens
+
+
+def _muse_private_recipient() -> dict:
+    return {
+        "type": "or",
+        "elements": [
+            _muse_recipient(REASONING_RECIPIENT),
+            _muse_recipient(COMMENTARY_RECIPIENT),
+        ],
+    }
+
+
+def _muse_private_messages(max_think_tokens: int = -1) -> dict:
+    """Any number of ``to=self`` and ``to=commentary`` messages, each followed
+    by the start of the next message."""
+    return {
+        "type": "star",
+        "content": {
+            "type": "sequence",
+            "elements": [
+                _muse_private_recipient(),
+                _muse_token(MESSAGE),
+                _muse_body(max_think_tokens),
+                *_muse_next_message(),
+            ],
+        },
+    }
+
+
+def muse_forced_calls_structural_tag(names: Sequence[str], *, parallel: bool) -> dict:
+    """A whole turn that ends in calls to ``names``: one message per call, each
+    with a single invoke, as the chat template asks. Arguments cannot contain
+    message or invocation markers, where the parser would cut them."""
+    call = {
+        "type": "or",
+        "elements": [
+            {
+                "type": "sequence",
+                "elements": [
+                    _muse_recipient(name),
+                    _muse_token(MESSAGE),
+                    {
+                        "type": "tag",
+                        "begin": f'{FUNCTION_CALLS_OPEN}\n{INVOKE_OPEN} name="{name}">\n',
+                        "content": {
+                            "type": "any_text",
+                            "excludes": [
+                                *_MUSE_BODY_MARKERS,
+                                INVOKE_OPEN,
+                                INVOKE_CLOSE,
+                            ],
+                        },
+                        "end": f"{INVOKE_CLOSE}\n{FUNCTION_CALLS_CLOSE}",
+                    },
+                ],
+            }
+            for name in names
+        ],
+    }
+    elements = [_muse_private_messages(), call]
+    if parallel:
+        more_calls = [*_muse_next_message(), _muse_private_messages(), call]
+        elements.append(
+            {"type": "star", "content": {"type": "sequence", "elements": more_calls}}
+        )
+    return _structural_tag(elements)
+
+
 class MuseAnswerFrame(AnswerFrame):
     """Any number of ``to=self`` (reasoning) and ``to=commentary`` (visible
     preamble) messages, then the ``to=user`` answer holding the constrained
@@ -231,26 +318,7 @@ class MuseAnswerFrame(AnswerFrame):
         if in_answer_block:
             return _structural_tag([content])
 
-        def body(max_tokens: int = -1) -> dict:
-            tokens = {
-                "type": "any_tokens",
-                "exclude_tokens": [
-                    MUSE_SPECIAL_TOKEN_IDS[t] for t in (START, MESSAGE, EOM, EOT)
-                ],
-            }
-            if max_tokens >= 0:
-                tokens["max_tokens"] = max_tokens
-            return tokens
-
-        private = {
-            "type": "or",
-            "elements": [
-                _muse_recipient(REASONING_RECIPIENT),
-                _muse_recipient(COMMENTARY_RECIPIENT),
-            ],
-        }
         tool = {"type": "grammar", "grammar": _muse_tool_recipient_ebnf()}
-        next_message = [_muse_token(EOM), _muse_token(START), _const(_MUSE_ASSISTANT)]
         answer = {
             "type": "sequence",
             "elements": [
@@ -266,33 +334,27 @@ class MuseAnswerFrame(AnswerFrame):
             "elements": [
                 tool,
                 _muse_token(MESSAGE),
-                body(),
+                _muse_body(),
                 {
                     "type": "star",
                     "content": {
                         "type": "sequence",
                         "elements": [
-                            *next_message,
-                            {"type": "or", "elements": [tool, private]},
+                            *_muse_next_message(),
+                            {
+                                "type": "or",
+                                "elements": [tool, _muse_private_recipient()],
+                            },
                             _muse_token(MESSAGE),
-                            body(),
+                            _muse_body(),
                         ],
                     },
                 },
             ],
         }
-        private_message = {
-            "type": "sequence",
-            "elements": [
-                private,
-                _muse_token(MESSAGE),
-                body(max_think_tokens),
-                *next_message,
-            ],
-        }
         return _structural_tag(
             [
-                {"type": "star", "content": private_message},
+                _muse_private_messages(max_think_tokens),
                 (
                     {"type": "or", "elements": [answer, tool_calls]}
                     if allows_tools
@@ -302,4 +364,11 @@ class MuseAnswerFrame(AnswerFrame):
         )
 
     def owns_turn(self, structural_tag: str) -> bool:
-        return False
+        # The tag of forced calls also describes the reasoning before them.
+        # Serializing a tag adds its unset fields as nulls.
+        tag = json.loads(
+            structural_tag,
+            object_hook=lambda d: {k: v for k, v in d.items() if v is not None},
+        )
+        elements = tag.get("format", {}).get("elements")
+        return bool(elements) and elements[0] == _muse_private_messages()

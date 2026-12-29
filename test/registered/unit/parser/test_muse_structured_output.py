@@ -23,7 +23,10 @@ from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
     ResponsesRequest,
+    Tool,
+    ToolChoice,
 )
+from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.muse_glimmer_format import (
     END_OF_TEXT,
     EOT,
@@ -81,8 +84,7 @@ def _chat(**kwargs):
     )
 
 
-@pytest.fixture(scope="module")
-def reasoner():
+def _reasoner(strict_thinking=False):
     # ASCII plus Muse's framing IDs keeps these checks independent of model files.
     vocab = [""] * VOCAB_SIZE
     for token_id in range(128):
@@ -100,13 +102,19 @@ def reasoner():
         XGrammarGrammarBackend(tokenizer, VOCAB_SIZE),
         SimpleNamespace(detector=MuseGlimmerDetector()),
         tokenizer,
+        strict_thinking,
     )
 
 
-def _accepts(reasoner, mode, turn):
+@pytest.fixture(scope="module")
+def reasoner():
+    return _reasoner()
+
+
+def _accepts(reasoner, mode, turn, key=KEY):
     """Whether the request grammar for ``mode`` admits ``turn``, then <|eot|>."""
     key = reasoner.get_request_grammar_key(
-        KEY, input_ids=[], thinking_budget=None, answer_frame=mode
+        key, input_ids=[], thinking_budget=None, answer_frame=mode
     )
     grammar = reasoner._init_value_dispatch(key, reasoning=True)
     for token_id in _encode(turn) + [MUSE_SPECIAL_TOKEN_IDS[EOT]]:
@@ -165,6 +173,79 @@ def test_answer_frame_constrains_only_the_answer(
     assert _accepts(reasoner, None, turn) is framed
     assert _accepts(reasoner, ANSWER_FRAME_ALLOWS_TOOLS, turn) is with_tools
     assert _accepts(reasoner, ANSWER_FRAME_OFF, turn) is unframed
+
+
+def _call(name):
+    return (
+        f" to={name}<|message|><atem:function_calls>\n"
+        f'<atem:invoke name="{name}">\n<atem:parameter name="x">1</atem:parameter>\n'
+        "</atem:invoke>\n</atem:function_calls>"
+    )
+
+
+def _forced_calls_key(tool_choice, names=("f", "ns.g"), parallel=True):
+    tools = [Tool(type="function", function={"name": name}) for name in names]
+    if tool_choice != "required":
+        tool_choice = ToolChoice(function={"name": tool_choice})
+    constraint = FunctionCallParser(tools, "muse").get_structure_constraint(
+        tool_choice, parallel_tool_calls=parallel
+    )
+    return constraint and (constraint[0], constraint[1].model_dump_json(by_alias=True))
+
+
+NEXT = "<|eom|><|start|>assistant"
+
+
+@pytest.fixture(scope="module", params=[False, True])
+def forced_reasoner(request):
+    return _reasoner(strict_thinking=request.param)
+
+
+@pytest.mark.parametrize(
+    ("turn", "required", "named_f", "one_call"),
+    [
+        (_call("f"), True, True, True),
+        # The parser would close the invocation before it reads x.
+        (_call("f").replace(">1<", "></atem:invoke><"), False, False, False),
+        (REASONING + COMMENTARY + _call("f"), True, True, True),
+        (_call("ns.g"), True, False, True),
+        (_call("f") + NEXT + REASONING + _call("f"), True, True, False),
+        # What the choice rules out: an answer, a tool that was not offered,
+        # no call at all, and a call without its block.
+        (" to=user<|message|>Hello.", False, False, False),
+        (REASONING + " to=user<|message|>Hello.", False, False, False),
+        (_call("f") + NEXT + " to=user<|message|>Hello.", False, False, False),
+        (_call("h"), False, False, False),
+        # Parallel calls must have separate messages and recipients.
+        (
+            _call("f").replace(
+                "</atem:function_calls>",
+                '<atem:invoke name="ns.g">\n</atem:invoke>\n</atem:function_calls>',
+            ),
+            False,
+            False,
+            False,
+        ),
+        (" to=self<|message|>Plan.", False, False, False),
+        (" to=f<|message|>Hello.", False, False, False),
+    ],
+)
+def test_forced_tool_choice_admits_only_calls(
+    forced_reasoner, turn, required, named_f, one_call
+):
+    for key, admitted in (
+        (_forced_calls_key("required"), required),
+        (_forced_calls_key("f"), named_f),
+        (_forced_calls_key("required", parallel=False), one_call),
+    ):
+        assert key is not None, "forced choice produced no grammar"
+        assert _accepts(forced_reasoner, None, turn, key) is admitted
+
+
+@pytest.mark.parametrize("name", ["R&D", "user"])
+def test_forced_tool_choice_skips_names_it_cannot_write(name):
+    """The first name needs escaping, and the second one is the answer."""
+    assert _forced_calls_key("required", names=(name,)) is None
 
 
 def test_cache_key_separates_frame_modes_and_budgets(reasoner, monkeypatch):
