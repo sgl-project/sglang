@@ -1867,6 +1867,21 @@ class Glm5NextForConditionalGeneration(nn.Module):
     }
     fall_back_to_pt_during_load = False
 
+    @classmethod
+    def _get_weights_mapper(
+        cls, quant_config: Optional[QuantizationConfig]
+    ) -> WeightsMapper:
+        if (
+            is_npu()
+            and getattr(quant_config, "requested_kv_cache_dtype", None) == "hif8"
+        ):
+            from sglang.srt.layers.quantization.modelslim.schemes.modelslim_qk_hif8_per_tensor import (
+                HIF8_MLA_SCALE_MAPPER,
+            )
+
+            return cls.hf_to_sglang_mapper | HIF8_MLA_SCALE_MAPPER
+        return cls.hf_to_sglang_mapper
+
     def get_hidden_dim(self, module_name: str, layer_idx: int):
         if self.config.is_kda_layer(layer_idx):
             linear = self.config.linear_attn_config
@@ -2331,16 +2346,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         return hidden_states
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
-        mapper = Glm5NextForConditionalGeneration.hf_to_sglang_mapper
-        if (
-            is_npu()
-            and getattr(self.quant_config, "requested_kv_cache_dtype", None) == "hif8"
-        ):
-            from sglang.srt.layers.quantization.modelslim.schemes.modelslim_qk_hif8_per_tensor import (
-                HIF8_MLA_SCALE_MAPPER,
-            )
-
-            mapper = mapper | HIF8_MLA_SCALE_MAPPER
+        mapper = Glm5NextForConditionalGeneration._get_weights_mapper(self.quant_config)
         weights = mapper.apply(weights)
         if is_nextn:
             if hasattr(self.config, "num_nextn_predict_layers"):
