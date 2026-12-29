@@ -26,7 +26,9 @@ from sglang.multimodal_gen.configs.models.dits.minimax_h3 import MiniMaxH3DiTCon
 from sglang.multimodal_gen.runtime.distributed import (
     maybe_init_distributed_environment_and_model_parallel,
 )
-from sglang.multimodal_gen.runtime.loader import rank_local_checkpoint
+from sglang.multimodal_gen.runtime.loader.checkpoints import (
+    rank_local as rank_local_checkpoint,
+)
 from sglang.multimodal_gen.runtime.loader.fsdp_load import maybe_load_fsdp_model
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import MiniMaxH3DiTModel
 from sglang.srt.runtime_context import publish
