@@ -19,7 +19,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.base import (
     pack_latents_2x2,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 
 OVIS_IMAGE_SYSTEM_PROMPT = (
     "Describe the image by detailing the color, quantity, text, shape, size, "

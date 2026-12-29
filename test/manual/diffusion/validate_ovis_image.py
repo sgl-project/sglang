@@ -534,7 +534,7 @@ def native_run(args):
             from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
                 get_global_component_residency_manager,
             )
-            from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+            from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.setup import (
                 configure_layerwise_offload_modules,
             )
 

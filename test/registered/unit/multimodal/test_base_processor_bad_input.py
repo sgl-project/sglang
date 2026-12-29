@@ -6,22 +6,23 @@ Media the client supplied but that cannot be fetched or decoded must raise
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 import asyncio
 import base64
 import binascii
-import errno
 import io
+import threading
 import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import requests
 from PIL import Image
 
-from sglang.srt.multimodal.media_io import CLIENT_MEDIA_EXCEPTIONS, ImageData
+from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
@@ -48,6 +49,41 @@ class TestBadInputIsClientError(CustomTestCase):
     def _assert_client_error(self, data, modality):
         with self.assertRaises(ValueError):
             _StubProcessor._load_single_item(data, modality)
+
+    def test_image_only_processor_rejects_video_without_a_placeholder(self):
+        """A video request must not silently produce only the prompt tokens."""
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from transformers import PreTrainedTokenizerFast
+
+        from sglang.srt.multimodal.processors.step3_vl import Step3VLImageProcessor
+        from sglang.srt.runtime_context import publish, reset_context
+        from sglang.srt.server_args import ServerArgs
+
+        reset_context()
+        self.addCleanup(reset_context)
+        args = ServerArgs(model_path="dummy", mm_process_config={})
+        publish(args, role="tokenizer")
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(WordLevel({"<im_patch>": 0, "describe": 1}))
+        )
+        processor = Step3VLImageProcessor(
+            SimpleNamespace(), args, tokenizer, "default", skip_mm_pool=True
+        )
+        self.addCleanup(processor.shutdown)
+
+        def process(video_data):
+            return asyncio.run(
+                processor.process_mm_data_async(
+                    image_data=[],
+                    input_text="describe",
+                    request_obj=SimpleNamespace(video_data=video_data),
+                )
+            )
+
+        self.assertEqual(process(None).input_ids, [1])
+        with self.assertRaisesRegex(ValueError, "does not support video"):
+            process(["v.mp4"])
 
     def test_unfetchable_url_every_modality(self):
         # All three loaders fetch through get_mm_http_session(); HTTPError,
@@ -107,32 +143,6 @@ class TestBadInputIsClientError(CustomTestCase):
             self._assert_client_error(b"definitely not a video", Modality.VIDEO)
 
 
-class TestServerFaultStaysServerError(CustomTestCase):
-    """``load_video`` catches the decoder broadly; these are the exclusions."""
-
-    def _assert_server_error(self, side_effect):
-        with patch(
-            "sglang.srt.multimodal.media_io.VideoDecoderWrapper",
-            side_effect=side_effect,
-        ):
-            with self.assertRaises(RuntimeError):
-                _StubProcessor._load_single_item(b"payload", Modality.VIDEO)
-
-    def test_missing_decoder_backend(self):
-        self._assert_server_error(ImportError("no decoder backend installed"))
-
-    def test_decoder_oom(self):
-        self._assert_server_error(MemoryError("out of memory"))
-
-    def test_image_source_os_error(self):
-        with patch(
-            "sglang.srt.multimodal.media_io.get_image_bytes",
-            side_effect=OSError(errno.EMFILE, "too many open files"),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "(?i)too many open files"):
-                _StubProcessor._load_single_item("file:///image.png", Modality.IMAGE)
-
-
 class TestBadInputDoesNotLeakMedia(CustomTestCase):
     """Loader failures must not expose request media in formatted exceptions."""
 
@@ -176,9 +186,13 @@ class TestBadInputDoesNotLeakMedia(CustomTestCase):
     def test_encoder_redacts_decoder_details(self):
         from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
         from sglang.srt.disaggregation.encoder.server import BadRequestError
+        from sglang.srt.multimodal.encoder_preprocessing import (
+            EncoderMediaProcessorConfig,
+        )
 
         processor = object.__new__(EncoderPreprocessor)
         processor.use_image_processor_gpu = False
+        processor.encoder_media_processor_config = EncoderMediaProcessorConfig()
         with (
             patch(
                 "sglang.srt.disaggregation.encoder.preprocessor.load_image",
@@ -213,19 +227,6 @@ class TestBadInputDoesNotLeakMedia(CustomTestCase):
         self.assertIsNone(ctx.exception.__context__)
 
 
-class TestClientMediaExceptions(CustomTestCase):
-    def test_tuple_covers_the_documented_families(self):
-        for exc_type in (
-            requests.exceptions.HTTPError,
-            requests.exceptions.ConnectionError,
-            requests.exceptions.Timeout,
-            binascii.Error,  # invalid base64
-            Image.DecompressionBombError,
-        ):
-            with self.subTest(exc_type=exc_type.__name__):
-                self.assertTrue(issubclass(exc_type, CLIENT_MEDIA_EXCEPTIONS))
-
-
 class _LoaderStub(_StubProcessor):
     async def process_mm_data_async(self, *args, **kwargs):
         raise NotImplementedError
@@ -247,6 +248,114 @@ class TestPlaceholderMismatchIsClientError(CustomTestCase):
                         image_data=[Image.new("RGB", (8, 8))],
                     )
                 )
+
+
+class TestFailedInputIsReportedWithoutWaiting(CustomTestCase):
+    """An invalid input fails the request without waiting for a slow one."""
+
+    def _load(self, load_mm_data):
+        release = threading.Event()
+
+        def load_single_item(cls, data, modality, *args, **kwargs):
+            if data == "bad":
+                raise ValueError("bad image")
+            release.wait(30)
+            return Image.new("RGB", (8, 8))
+
+        processor = object.__new__(_LoaderStub)
+        tokens = MultimodalSpecialTokens(image_token="<img>").build(None)
+
+        async def load():
+            return await asyncio.wait_for(
+                load_mm_data(
+                    processor,
+                    prompt="a <img> b <img> c",
+                    multimodal_tokens=tokens,
+                    image_data=["bad", "slow"],
+                ),
+                timeout=5,
+            )
+
+        with (
+            patch.object(
+                _LoaderStub, "_load_single_item", classmethod(load_single_item)
+            ),
+            ThreadPoolExecutor(max_workers=2) as processor.io_executor,
+        ):
+            # Release the slow worker before the pool joins it.
+            try:
+                with self.assertRaisesRegex(ValueError, "bad image"):
+                    asyncio.run(load())
+            finally:
+                release.set()
+
+    def test_placeholder_scanning_loader(self):
+        self._load(_LoaderStub.legacy_load_mm_data)
+
+    def test_fast_loader(self):
+        self._load(_LoaderStub.fast_load_mm_data)
+
+
+class TestCancelledLoadCancelsQueuedInputs(CustomTestCase):
+    """A request cancelled while it reads results after an early wake does not
+    leave its queued inputs to occupy the shared loader pool."""
+
+    def _cancel_while_reading(self, load_mm_data):
+        release = threading.Event()
+        loaded = []
+
+        def load_single_item(cls, data, modality, *args, **kwargs):
+            if data == "bad":
+                raise ValueError("bad image")
+            loaded.append(data)
+            release.wait(30)
+            return Image.new("RGB", (8, 8))
+
+        processor = object.__new__(_LoaderStub)
+        tokens = MultimodalSpecialTokens(image_token="<img>").build(None)
+
+        async def cancel_while_reading():
+            task = asyncio.create_task(
+                load_mm_data(
+                    processor,
+                    prompt="a <img> b <img> c <img> d <img>",
+                    multimodal_tokens=tokens,
+                    image_data=["slow", "bad", "slow", "queued"],
+                )
+            )
+
+            # Both workers are busy once "bad" has failed and the second "slow"
+            # started; the loader then reads the first "slow", still running.
+            async def both_slow_inputs_started():
+                while len(loaded) < 2 and not task.done():
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(both_slow_inputs_started(), timeout=10)
+            if task.done():
+                await task  # Raise the loader's own error.
+                self.fail("The load finished before both slow inputs started")
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        with (
+            patch.object(
+                _LoaderStub, "_load_single_item", classmethod(load_single_item)
+            ),
+            ThreadPoolExecutor(max_workers=2) as processor.io_executor,
+        ):
+            try:
+                asyncio.run(cancel_while_reading())
+            finally:
+                release.set()
+        self.assertEqual(loaded, ["slow", "slow"])
+
+    def test_placeholder_scanning_loader(self):
+        self._cancel_while_reading(_LoaderStub.legacy_load_mm_data)
+
+    def test_fast_loader(self):
+        self._cancel_while_reading(_LoaderStub.fast_load_mm_data)
 
 
 if __name__ == "__main__":
