@@ -2246,6 +2246,21 @@ class Engram(nn.Module):
         )
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
+        self._gate_backend = None
+
+    def refresh_gate_weight(self) -> None:
+        ops = _get_model_ops()
+        if ops is not None:
+            self._gate_backend = ops.prepare_engram_gate(
+                self.q_weight,
+                self.k_weight,
+                self.eps,
+                self.clamp_value,
+                self.image_token_id,
+                self._gate_backend,
+            )
+
+    _refresh_after_direct_weight_update = refresh_gate_weight
 
     def forward(
         self,
@@ -2297,6 +2312,10 @@ class Engram(nn.Module):
         gate_basis: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         image_ids = input_ids if self.image_token_id is not None else None
+        if self._gate_backend is not None and gate_basis is None:
+            result = self._gate_backend(x, kv, image_ids)
+            if result is not None:
+                return result
         return engram_gate(
             x,
             kv,
