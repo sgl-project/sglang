@@ -26,8 +26,9 @@ from sglang.srt.sampling.sampling_batch_info import (
     SamplingBatchInfo,
     SamplingFacts,
 )
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.sampling_pipeline import _adjust_after_watermark
-from sglang.srt.utils import is_hip, kill_process_tree
+from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
@@ -35,6 +36,7 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
 register_cuda_ci(est_time=220, stage="extra-a", runner_config="2-gpu-large")
@@ -52,9 +54,7 @@ _SERVER_ARGS = (
     "--sampling-mask-max-tokens",
     "64",
 )
-_INVALID_SAMPLING_MASK_ERROR = (
-    "return_sampling_mask requires top_k=1 for greedy sampling"
-)
+_INVALID_SAMPLING_MASK_ERROR = "return_sampling_mask requires 1 <= top_k"
 
 
 class TestSamplingMaskCapture(CustomTestCase):
@@ -92,15 +92,16 @@ class TestSamplingMaskCapture(CustomTestCase):
         batch_size = len(probs)
         if requested_rows is None:
             requested_rows = range(batch_size)
+        top_ks = [top_k] * batch_size if isinstance(top_k, int) else top_k
         sampling_info = SimpleNamespace(
             sampling_seeds=None,
-            facts=SamplingFacts(
-                need_top_k=True,
+            facts=SamplingFacts.from_top_ks(
+                min(top_ks),
+                max(top_ks),
                 need_top_p=top_p < 1.0,
                 need_min_p=min_p > 0.0,
-                max_top_k=top_k,
             ),
-            top_ks=torch.full((batch_size,), top_k, dtype=torch.int32, device="cuda"),
+            top_ks=torch.tensor(top_ks, dtype=torch.int32, device="cuda"),
             top_ps=torch.full((batch_size,), top_p, device="cuda"),
             min_ps=torch.full((batch_size,), min_p, device="cuda"),
             sampling_mask_batch_indices=torch.tensor(requested_rows, device="cuda"),
@@ -195,6 +196,32 @@ class TestSamplingMaskCapture(CustomTestCase):
                 torch.testing.assert_close(
                     output.support_logprobs[0, :4], expected_probs.log()
                 )
+
+    def test_unset_top_k_row_keeps_its_nucleus_beside_a_finite_k_row(self):
+        """A finite-k peer sends every row, TOP_K_ALL included, to top-k renorm."""
+        # A production-sized vocabulary selects FlashInfer's multi-CTA kernel.
+        probs = torch.zeros((2, 128 * 1024), device="cuda")
+        probs[:, :4] = torch.tensor([0.4, 0.3, 0.2, 0.1], device="cuda")
+        backends = ("pytorch",) if is_hip() else ("pytorch", "flashinfer")
+        for backend in backends:
+            for min_p in (0.0, 0.1):
+                with self.subTest(backend=backend, min_p=min_p):
+                    sampled, capture = self._sample(
+                        probs.clone(),
+                        backend,
+                        top_k=[TOP_K_ALL, 2],
+                        top_p=0.85,
+                        min_p=min_p,
+                    )
+                    output = self.sampler._build_sampling_mask_output(
+                        sampled, capture, support_capture_indices=None
+                    )
+                    self.assertEqual(
+                        output.statuses.tolist(), [SamplingMaskStatus.OK] * 2
+                    )
+                    self.assertEqual(output.lengths.tolist(), [3, 2])
+                    self.assertEqual(set(output.token_ids[0, :3].tolist()), {0, 1, 2})
+                    self.assertEqual(set(output.token_ids[1, :2].tolist()), {0, 1})
 
     def test_hard_exclusion_replay_in_mixed_batch(self):
         backends = ["pytorch"] if is_hip() else ["pytorch", "flashinfer"]
@@ -368,7 +395,8 @@ class SamplingMaskTestMixin:
 
     @classmethod
     def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
+        if hasattr(cls, "process") and cls.process:
+            terminate_and_kill_process_tree(cls.process)
 
     def _post_generate(
         self,
@@ -476,6 +504,21 @@ class TestSamplingMask(SamplingMaskTestMixin, CustomTestCase):
         self.assertAlmostEqual(
             sampling_logprobs[mask.index(token)], expected, delta=1e-2
         )
+
+    def test_zero_output_has_empty_sampling_rows(self):
+        """Zero-token requests must not expose a sampled dummy row."""
+        for mode in ("selected", "support"):
+            with self.subTest(mode=mode):
+                response = self._post_generate(
+                    {"top_p": 0.99, "max_new_tokens": 0}, sampling_logprobs_mode=mode
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                output = response.json()
+                self.assertEqual(output["output_ids"], [])
+                meta = output["meta_info"]
+                self.assertEqual(meta["output_token_sampling_mask_length"], 0)
+                self.assertEqual(meta["output_token_sampling_mask"], [])
+                self.assertEqual(meta["output_token_sampling_logprobs"], [])
 
     def test_sampling_logprobs_default_to_selected_token(self):
         response = self._post_generate(
@@ -612,8 +655,42 @@ class TestSamplingMask(SamplingMaskTestMixin, CustomTestCase):
 
         self.assertEqual(len(output_ids), _MAX_NEW_TOKENS)
 
+    def test_top_p_only_returns_the_exact_nucleus(self):
+        # Scale the model logits down and separate the first three ranks.
+        # Their weights are approximately proportional to 1, exp(-1), exp(-2).
+        response = self._post_generate(
+            {
+                "temperature": 100,
+                "logit_bias": {"0": 30000, "1": 29900, "2": 29800},
+                "top_p": 0.8,
+                "max_new_tokens": 1,
+            },
+            return_logprob=True,
+            top_logprobs_num=3,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        output = response.json()
+        meta = output["meta_info"]
+        mask = self._assert_sampling_masks(output["output_ids"], meta)[0]
+        self.assertEqual(set(mask), {0, 1})
+        probs = {tid: math.exp(lp) for lp, tid, _ in meta["output_top_logprobs"][0]}
+        mass = probs[0] + probs[1]
+        self.assertLess(probs[0], 0.8)
+        self.assertGreater(mass, 0.8)
+        for token, actual in zip(mask, meta["output_token_sampling_logprobs"][0]):
+            self.assertAlmostEqual(actual, math.log(probs[token] / mass), delta=1e-3)
+
+    def test_top_p_only_rejects_realized_support_over_capacity(self):
+        response = self._post_generate(
+            {"top_k": -1, "top_p": 0.99, "temperature": 100, "max_new_tokens": 1}
+        )
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn(
+            "Sampling support exceeds --sampling-mask-max-tokens=64", response.text
+        )
+
     def test_generate_rejects_unbounded_sampling_mask(self):
-        for params in ({"top_p": _TOP_P}, {"top_k": 65}, {"top_p": 1.0}):
+        for params in ({"top_p": _TOP_P, "min_p": 0.1}, {"top_k": 65}, {"top_p": 1.0}):
             with self.subTest(sampling_params=params):
                 response = self._post_generate(params)
                 self.assertEqual(response.status_code, 400, response.text)
@@ -956,8 +1033,7 @@ class TestDistributedSamplingMask(CustomTestCase):
             self.assertNotIn("output_token_sampling_mask", ordinary["meta_info"])
         finally:
             if process is not None:
-                kill_process_tree(process.pid)
-                process.wait(timeout=30)
+                terminate_and_kill_process_tree(process)
 
     def _generate(self, *, return_sampling_mask, return_logprob):
         payload = {

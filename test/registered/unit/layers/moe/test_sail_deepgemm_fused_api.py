@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
@@ -26,7 +26,7 @@ from sglang.srt.hardware_backend.sail.deep_gemm.kernel_types import (
 )
 from sglang.srt.layers.deep_gemm_wrapper import compile_utils
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_ppu_ci(est_time=5, suite="extra-test-1-gpu-ppu")
 
 
 def _patch_sail_runner(stack, runner_module, ep_module):

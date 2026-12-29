@@ -221,6 +221,10 @@ _EXPORTS: dict[str, str] = {
     "flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
     "can_use_cosmos3_lidar_qknorm_rope_pad": "rope.cosmos3_lidar_qkv_triton",
     "cosmos3_lidar_qknorm_rope_pad": "rope.cosmos3_lidar_qkv_triton",
+    "can_use_praxis_qk_rope_rmsnorm": "rope.praxis_rope_rmsnorm_triton",
+    "praxis_qk_rope_rmsnorm": "rope.praxis_rope_rmsnorm_triton",
+    "can_use_praxis_rope_rmsnorm": "rope.praxis_rope_rmsnorm_triton",
+    "praxis_rope_rmsnorm": "rope.praxis_rope_rmsnorm_triton",
     "fused_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_relu_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",
@@ -234,6 +238,9 @@ _EXPORTS: dict[str, str] = {
     # Activation-function fusions
     "fused_bias_glu": "activation.sana_conv_post_triton",
     "fused_bias_silu": "activation.sana_conv_post_triton",
+    "add_transposed_residual": "sglang.kernels.kda_kernels.residual_gate_add_jit",
+    "try_unpack_sana_value": "layout.sana_value_triton",
+    "try_sana_context_scale": "attention.sana_context_triton",
     "sana_wm_spatial_glu": "sglang.kernels.kda_kernels.sana_wm_spatial_glu",
     "fused_depthwise_conv3x3_bias_glu": "sglang.kernels.kda_kernels.sana_depthwise_glu_triton",
     "fused_packed_silu_mul_bitexact": "activation.silu_mul_bitexact",
@@ -407,6 +414,19 @@ _register(
     KernelBackend.KDA,
     op="depthwise_conv3x3_bias_glu",
 )
+_register("add_transposed_residual", KernelBackend.KDA, spec.CUDA_SM10X)
+_register(
+    "try_unpack_sana_value",
+    KernelBackend.TRITON,
+    spec.CUDA_SM10X,
+    op="unpack_sana_value",
+)
+_register(
+    "try_sana_context_scale",
+    KernelBackend.TRITON,
+    spec.CUDA_SM10X,
+    op="sana_context_scale",
+)
 _register("sana_wm_spatial_glu", KernelBackend.KDA)
 _register("fused_packed_swiglu_fp8_rowwise", KernelBackend.TRITON, spec.CUDA_SM89_PLUS)
 _register("residual_gate_fp32", KernelBackend.TRITON)
@@ -562,6 +582,8 @@ _register(
     "fused_rope_rotate_half_bitexact", KernelBackend.TRITON, op="rope_rotate_half"
 )
 _register("flux3_video_qknorm_rope", KernelBackend.TRITON)
+_register("praxis_qk_rope_rmsnorm", KernelBackend.TRITON)
+_register("praxis_rope_rmsnorm", KernelBackend.TRITON)
 for _op, _symbol in (
     ("interleaved_rope_fp64", "fused_interleaved_rope_fp64"),
     ("relu_interleaved_rope_fp64", "fused_relu_interleaved_rope_fp64"),
