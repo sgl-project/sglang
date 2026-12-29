@@ -10,6 +10,7 @@ from sglang.srt.disaggregation.common.dcp.pack import (
     dcp_pack_buffer_bytes,
     try_pack_dcp_src,
 )
+from sglang.srt.disaggregation.common.dcp.pages import DCPPageTransfer
 from sglang.srt.disaggregation.common.dcp.plan import (
     build_dcp_token_transfer_plan,
     dcp_pack_windows,
@@ -54,6 +55,55 @@ class TestDcpPlacement(CustomTestCase):
                 self.assertTrue(torch.equal(local[owned], torch.arange(owned.sum())))
                 self.assertTrue(
                     torch.equal(layout.local_lengths(positions + 1), owned.cumsum(0))
+                )
+
+    def test_chunked_page_transfer_reconstructs_the_prompt(self):
+        """Restarting the stripe at a chunk boundary or sending a padded stripe corrupts KV."""
+        for cp, cd in ((1, 2), (2, 2), (2, 4), (4, 8), (16, 32)):
+            with self.subTest(prefill=cp, decode=cd):
+                writes = []
+                # Two source virtual pages and a final partial page.
+                tokens = 2 * cp * 4 + 3
+                for rank in range(cd):
+                    src = DCPLayout(
+                        size=cp,
+                        rank=rank % cp,
+                        page_size=4,
+                        interleave_size=4 if cp > 1 else 1,
+                    )
+                    dst = DCPLayout(size=cd, rank=rank, page_size=4, interleave_size=4)
+                    plan = DCPPageTransfer(src=src, dst=dst)
+                    for offset, pages, count in (
+                        (0, [9], 4 * cp),
+                        (1, [3, 8], tokens - 4 * cp),
+                    ):
+                        sent, received = plan.pages(
+                            np.array(pages),
+                            np.array([12, 6, 4]),
+                            src_page_offset=offset,
+                            decode_prefix_len=4 * cd,
+                            num_kv_tokens=count,
+                        )
+                        for a, b in zip(sent, received, strict=True):
+                            stripe = [9, 3, 8].index(a) * cp + src.rank
+                            self.assertEqual(stripe, [12, 6, 4].index(b) * cd + rank)
+                            writes.append(stripe)
+                self.assertEqual(sorted(writes), list(range(2 * cp + 1)))
+
+    def test_page_transfer_rejects_unaddressable_destinations(self):
+        """A misaligned prefix or a short destination list must fail before writing."""
+        plan = DCPPageTransfer(
+            src=DCPLayout(size=1, rank=0, page_size=4),
+            dst=DCPLayout(size=2, rank=0, page_size=4, interleave_size=4),
+        )
+        for prefix, dst in ((4, [8]), (0, [])):
+            with self.assertRaises(ValueError):
+                plan.pages(
+                    np.array([3]),
+                    np.array(dst),
+                    src_page_offset=0,
+                    decode_prefix_len=prefix,
+                    num_kv_tokens=4,
                 )
 
 

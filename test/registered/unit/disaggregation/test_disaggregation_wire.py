@@ -4343,6 +4343,55 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
                     None if version == self.HV1_TV1 else manager.kv_args.dsa_kv_format,
                 )
 
+    def test_page_stripe_writes_only_its_head_slice(self):
+        """One decode rank owns the odd pages of the second of two KV heads."""
+        prefill = self._prefill_manager()
+        prefill.attn_tp_size = 1
+        prefill.kv_args = SimpleNamespace(
+            engine_rank=0,
+            page_size=4,
+            dcp_interleave=1,
+            state_types=[],
+            num_draft_entries=0,
+            kv_layer_ids=[0],
+            kv_item_lens=[8],
+            total_kv_head_num=2,
+            kv_layout="head_major",
+        )
+        memory = np.zeros(256, dtype=np.uint8)
+        memory[:64] = np.arange(64)
+        attach_nixl_transport(
+            prefill,
+            _MemcpyNixlAgent(memory),
+            kv=[0],
+            peers=("decode",),
+            peer_kv=[128],
+            peer_layout=nixl_peer_layout(
+                attn_tp_size=4,
+                tp_rank=3,
+                dcp_size=2,
+                dcp_rank=1,
+                dcp_interleave=4,
+                kv_layer_ids=[0],
+                kv_item_lens=[4],
+            ),
+        )
+        peer = prefill._prepare_payload_xfer(prefill._peers["decode"])
+        chunk = TransferKVChunk(
+            room=1,
+            prefill_kv_indices=np.array([3, 6, 2], dtype=np.int32),
+            index_slice=slice(0, 3),
+            num_kv_tokens=11,
+            prefill_aux_index=0,
+            state_indices=None,
+            is_last_chunk=True,
+        )
+        req = SimpleNamespace(dst_kv_indices=np.array([5, 1]), decode_prefix_len=0)
+        prefill._send_dcp_pages(peer, req, chunk)
+        expected = np.zeros(128, dtype=np.uint8)
+        expected[20:24] = [52, 53, 54, 55]
+        np.testing.assert_array_equal(memory[128:], expected)
+
     def test_page_interleave_cannot_silently_downgrade_to_token_striping(self):
         """An older export cannot tell the sender which rank owns a whole page."""
         manager = self._manager()

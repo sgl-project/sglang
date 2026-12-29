@@ -2303,6 +2303,8 @@ class KVCache(abc.ABC):
     rows_are_dcp_collapsed: bool = False
     # Consecutive tokens per DCP rank. Whole-page pools set this to page_size.
     dcp_interleave: int = 1
+    # A contiguous head range within one physical page is a single byte range.
+    kv_head_major: bool = False
 
     @property
     def backing_owner(self):
