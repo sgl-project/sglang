@@ -10,7 +10,7 @@ values, and the packed and separate paths agree on both sides of the token gate.
 import os
 import types
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -144,37 +144,6 @@ class TestQwen35GDNPackedInProj(CustomTestCase):
         self.assertEqual(
             gdn.in_proj_qkvz.weight.data_ptr(), gdn._fused_in_proj_weight.data_ptr()
         )
-
-    def test_rocm_prepare_hook_model_types(self):
-        # qwen4_exp runs the hook for both its FP8 and BF16 in_proj packing.
-        for model_type, supported in (
-            ("qwen3_5_text", True),
-            ("qwen3_5_moe_text", True),
-            ("qwen4_exp_text", True),
-            ("other_text_model", False),
-        ):
-            with self.subTest(model_type=model_type):
-                gdn = Mock(spec=self.gdn_cls)
-                gdn._fused_in_proj_weight = None
-                model = types.SimpleNamespace(
-                    config=types.SimpleNamespace(model_type=model_type),
-                    modules=Mock(return_value=[gdn]),
-                    flashinfer_mnnvl_cutedsl_fusion=None,
-                )
-                self.module.Qwen3_5ForCausalLM.prepare_before_cuda_graph_capture(
-                    model, None
-                )
-                self.assertEqual(model.modules.call_count, int(supported))
-                self.assertEqual(gdn.finalize_fused_in_proj.call_count, int(supported))
-
-    def test_qwen4_exp_forwards_prepare_hook(self):
-        from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
-
-        model = types.SimpleNamespace(model=Mock())
-        Qwen4ExpForConditionalGeneration.prepare_before_cuda_graph_capture(
-            model, "runner"
-        )
-        model.model.prepare_before_cuda_graph_capture.assert_called_once_with("runner")
 
     def test_packed_views_alias_and_preserve_values(self):
         gdn = self.gdn

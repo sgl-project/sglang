@@ -113,11 +113,19 @@ for (const [hw, quant, tp] of [["a3", "w4a8", 16], ["a5", "fp4", 8]]) {
   });
 }
 
+test("Ascend recipes select the V4.1 reasoning parser", () => {
+  const ascend = config.cells.filter(({ match }) => ["a3", "a5"].includes(match.hw));
+  assert.equal(ascend.length, 4);
+  for (const { match, flags } of ascend) {
+    assert.ok(flags.includes("--reasoning-parser deepseek-v41"), `${match.hw} ${match.variant}`);
+  }
+});
+
 test("A5 Playground Python mode uses the configured setup and launch hooks", () => {
   const command = renderCommandLines(cell, cell.flags, cell.env, selection, envValues, null, "python");
   assert.ok(command.includes("source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh"));
   assert.ok(command.includes("source /usr/local/Ascend/nnal/atb/set_env.sh"));
-  assert.ok(command.includes("python3 -m sglang.launch_server"));
+  assert.ok(command.includes("sglang serve"));
   assert.ok(command.includes("HCCL_OP_EXPANSION_MODE=AIV"));
   assert.ok(command.includes("--attn-dp-size 8"));
   assert.doesNotMatch(command, /--enable-dp-attention|--dp-size 8/);

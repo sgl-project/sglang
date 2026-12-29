@@ -167,7 +167,9 @@ class StepTrace:
             logger.exception("Stopping engine step tracing")
             self.close()
 
-    def request(self, req):
+    def request(self, req, *, has_lora=False):
+        if has_lora:
+            return self._write({"rid": req.rid, "unsupported": "LoRA"})
         if req.mm_inputs is not None or req.input_ids is None:
             return self._write(
                 {"rid": req.rid, "unsupported": "multimodal or embedded inputs"}

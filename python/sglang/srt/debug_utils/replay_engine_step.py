@@ -6,6 +6,7 @@ import argparse
 import os
 import sys
 from array import array
+from collections import deque
 from copy import copy
 
 import msgspec
@@ -36,25 +37,26 @@ _SAMPLING_DEFAULTS = {
 def records(path):
     """Yield steps in launch order, including unfinished steps at EOF."""
     pending = {}
+    ordered = deque()
     with open(path, "rb") as f:
         for line in f:
             # A killed scheduler can leave a partial last line.
             if not line.endswith(b"\n"):
                 break
             row = msgspec.json.decode(line)
-            if "rids" in row and "tokens" not in row:
-                pending[row["step"]] = row
-            elif "tokens" in row and "rids" not in row:
-                pending[row["step"]].update(row)
-                while pending:
-                    first = next(iter(pending))
-                    if "tokens" not in pending[first]:
-                        break
-                    yield pending.pop(first)
+            if "tokens" in row and "rids" not in row:
+                pending.pop(row["step"]).update(row)
             else:
-                yield row
-    for row in pending.values():
-        yield {"tokens": None, "graph_size": None} | row
+                if "rids" in row and "tokens" not in row:
+                    pending[row["step"]] = row
+                # A reused rid must not replace a request with a launch still in flight.
+                ordered.append(row)
+            while ordered and ("rids" not in ordered[0] or "tokens" in ordered[0]):
+                yield ordered.popleft()
+    for row in ordered:
+        if "rids" in row and "tokens" not in row:
+            row.update(tokens=None, graph_size=None)
+        yield row
 
 
 def _inspect(rows):
@@ -74,6 +76,20 @@ def _reproducible(params):
     return params["top_k"] == 1 or params["sampling_seed"] is not None
 
 
+def _unsupported_reason(req):
+    if "unsupported" in req:
+        return req["unsupported"]
+    if req["return_logprob"]:
+        return "logprobs"
+    params = req["sampling_params"]
+    if (params["beam_width"] or 1) > 1:
+        return "beam search"
+    for name, default in _SAMPLING_DEFAULTS.items():
+        if params[name] != default:
+            return name
+    return None
+
+
 class ReplayStep(msgspec.Struct):
     step: int
     mode: str
@@ -85,6 +101,7 @@ class ReplayStep(msgspec.Struct):
     # Steps share each request's history. seq_lens bounds the input to this step.
     requests: list[dict]
     source: ReplayStep | None = None
+    is_target: bool = False
 
     def can_continue(self, previous):
         return (
@@ -154,14 +171,6 @@ def _load_batch(row, requests, pending=None):
                 f"(seq_len={length}, history={available}). Check for a missing "
                 "token or chunked prefill after retraction."
             )
-        params = req["sampling_params"]
-        if req["return_logprob"] or (params["beam_width"] or 1) > 1:
-            raise ValueError("Replay does not support logprobs or beam search")
-        for name, default in _SAMPLING_DEFAULTS.items():
-            if params[name] != default:
-                raise ValueError(
-                    f"Step {row['step']}: cannot replay {rid}: unsupported {name}"
-                )
         batch.append(req)
     return ReplayStep(**row, requests=batch, source=source)
 
@@ -183,6 +192,8 @@ def load_steps(rows, steps):
     pending = None
     for row in rows:
         if "rid" in row:
+            if reason := _unsupported_reason(row):
+                row["unsupported"] = reason
             if "input_ids" in row:
                 row["input_ids"] = array("q", row["input_ids"])
                 row["prompt_len"] = len(row["input_ids"])
@@ -214,18 +225,35 @@ def _walk_ids(rows, targets):
     """Find the first launch of each target request without retaining all batches."""
     wanted = set(targets)
     first, bounds = {}, {}
+    unsupported = {}
+    resume = warned = 0
     ids = []
     for row in rows:
         if "rid" in row:
             # A new request can reuse the ID of a completed request.
             first.pop(row["rid"], None)
+            unsupported[row["rid"]] = _unsupported_reason(row)
             continue
         n = row["step"]
         for rid in row["rids"]:
             first.setdefault(rid, len(ids))
+            if reason := unsupported.get(rid):
+                if n in wanted:
+                    raise ValueError(
+                        f"Step {n}: cannot replay {rid}: unsupported {reason}"
+                    )
+                resume = len(ids) + 1
         ids.append(n)
         if n in wanted:
-            bounds[n] = min(first[rid] for rid in row["rids"]), len(ids)
+            start = min(first[rid] for rid in row["rids"])
+            if start < resume and resume != warned:
+                warned = resume
+                print(
+                    f"Step {n}: starting at step {ids[resume]} after unsupported "
+                    f"batch {ids[resume - 1]}",
+                    file=sys.stderr,
+                )
+            bounds[n] = max(start, resume), len(ids)
             wanted.remove(n)
             if not wanted:
                 break
@@ -327,6 +355,7 @@ def _fill_prefix(scheduler, row, prefix, length, decode):
     """Build only the prefix that predates this request's first recorded batch."""
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.common import checkpoint_kv_cache, match_kv_cache
+    from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
     from sglang.srt.sampling.sampling_params import SamplingParams
 
     # Keep the whole prompt across recorded prefill chunks.
@@ -343,7 +372,12 @@ def _fill_prefix(scheduler, row, prefix, length, decode):
 
     # A decode needs at least one prefill token to acquire a row and a batch.
     tree = scheduler.tree_cache
-    hit = match_kv_cache(req, tree, max_prefix_len=prefix - 1 if decode else prefix)
+    hit = match_kv_cache(
+        req,
+        tree,
+        match_mode=PrefixMatchMode.PREFILL,
+        max_prefix_len=prefix - 1 if decode else prefix,
+    )
     if hit.cache_protected_len is None:
         req.kv.protect_prefix(req.prefix_len)
     req.lock = tree.lock(req.last_node)
@@ -356,7 +390,7 @@ def _fill_prefix(scheduler, row, prefix, length, decode):
         if chunk <= 0:
             raise ValueError("Replay prefill limit is smaller than one KV page")
         req.extend_end = min(req.prefix_len + chunk, prefix)
-        batch = scheduler._build_prefill_batch(
+        batch = scheduler._prepare_prefill_batch(
             [req], None if req.extend_is_final else req
         )
         scheduler.tp_worker.model_runner.forward(_forward_batch(scheduler, batch))
@@ -391,16 +425,12 @@ def _prepare_batch(scheduler, step, active):
     rows, reqs = [], []
     for row, prefix, length in zip(step.requests, step.prefix_lens, step.seq_lens):
         previous = active.get(id(row))
-        if previous is not None:
-            source, index = previous
-            req = source.reqs[index]
-            if not decode and req.extend_is_final:
-                # A retracted request can be admitted for prefill again.
-                scheduler.request_retirer.release(req, checkpoint=False)
-                previous = None
         if previous is None:
             req, source = _fill_prefix(scheduler, row, prefix, length, decode)
             index = 0
+        else:
+            source, index = previous
+            req = source.reqs[index]
         if decode:
             rows.append((source, index))
         else:
@@ -411,7 +441,7 @@ def _prepare_batch(scheduler, step, active):
     if decode:
         return _merge_decode_rows(rows)
     chunked_req = next((r for r in reqs if not r.extend_is_final), None)
-    return scheduler._build_prefill_batch(reqs, chunked_req)
+    return scheduler._prepare_prefill_batch(reqs, chunked_req)
 
 
 def _check_inputs(step, fb):
@@ -474,10 +504,26 @@ def _run_target(worker, step, fb):
             status = "TOKEN_MISMATCH"
     print(
         f"{status} step={step.step} mode={step.mode} batch={len(step.rids)} "
-        f"graph_size={actual} checked={checked} uncommitted={uncommitted}",
+        f"graph_size={actual} checked={checked} uncommitted={uncommitted}"
+        + (" target=true" if step.is_target else ""),
         flush=True,
     )
     return status
+
+
+def _release_points(steps):
+    # A re-prefill starts a new KV lifetime. Only consecutive chunks of the
+    # same prompt keep the old row until the next extend.
+    next_prefix = {}
+    for step in reversed(steps):
+        for row, length, prefix in zip(step.requests, step.seq_lens, step.prefix_lens):
+            key = id(row)
+            if key not in next_prefix or (
+                next_prefix[key] is not None
+                and (length >= row["prompt_len"] or next_prefix[key] != length)
+            ):
+                yield step.step, key
+            next_prefix[key] = prefix if step.mode == "EXTEND" else None
 
 
 def _run_walk(scheduler, steps):
@@ -490,9 +536,7 @@ def _run_walk(scheduler, steps):
     scheduler.token_to_kv_pool_allocator.clear()
     scheduler.req_to_token_pool.reset_aux_cache_allocator()
 
-    # A trace request shares one history dict across steps, even when a later
-    # request reuses its rid. Keep its batch and row until its last launch.
-    last = {id(row): step.step for step in steps for row in step.requests}
+    release = set(_release_points(steps))
     active = {}
     previous = batch = None
     for step in steps:
@@ -501,7 +545,8 @@ def _run_walk(scheduler, steps):
             if step.source
             else ""
         )
-        print(f"Replaying step {step.step}{detail}", flush=True)
+        target = " (target)" if step.is_target else ""
+        print(f"Replaying step {step.step}{target}{detail}", flush=True)
         if not step.can_continue(previous):
             batch = _prepare_batch(scheduler, step, active)
         if step.mode == "DECODE":
@@ -515,7 +560,7 @@ def _run_walk(scheduler, steps):
         for i, (row, req) in enumerate(zip(step.requests, batch.reqs, strict=True)):
             if step.mode == "EXTEND":
                 checkpoint_kv_cache(req, scheduler.tree_cache)
-            if last[id(row)] == step.step:
+            if (step.step, id(row)) in release:
                 active.pop(id(row), None)
                 scheduler.request_retirer.release(req, checkpoint=False)
             else:
@@ -572,7 +617,8 @@ def _main(*, bootstrap=True):
         type=_step_range,
         nargs="+",
         help="Target IDs or inclusive ranges, e.g. 10 25 30-40. Replay starts "
-        "at the earliest launch of the target batch's requests.",
+        "at the earliest launch of the target batch's requests or after the "
+        "last unsupported batch, whichever is later.",
     )
     parser.add_argument(
         "--repeat",
@@ -607,13 +653,16 @@ def _main(*, bootstrap=True):
         config["launch_env"] | config["versions"], execution_env() | library_versions()
     )
     # Resolve walk boundaries first so we only materialize the required batches.
-    selections = _walk_ids(rows, [n for group in args.steps for n in group])
+    targets = [n for group in args.steps for n in group]
+    selections = _walk_ids(rows, targets)
     rows.close()
     rows = records(args.trace)
     _check_settings(config, read_config(rows))
     steps = load_steps(rows, sorted({n for walk in selections for n in walk}))
     rows.close()
     by_id = {step.step: step for step in steps}
+    for n in targets:
+        by_id[n].is_target = True
     walks = [[by_id[n] for n in walk] for walk in selections]
 
     import torch

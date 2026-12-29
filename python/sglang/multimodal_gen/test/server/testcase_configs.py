@@ -368,6 +368,8 @@ class DiffusionTestCase:
     reference_quality: str | None = None
     # ... and must change once the server's LoRA adapter is deactivated
     run_lora_effect_check: bool = False
+    # Reason the case is skipped in CI test runs; None runs it.
+    disabled: str | None = None
 
     def lead_case(self) -> DiffusionTestCase:
         """The lead request as a case named "<id>_lead" (its golden's name)."""
@@ -781,6 +783,9 @@ COSMOS3_NANO_CI_sampling_params = DiffusionSamplingParams(
         "num_inference_steps": 35,
         "seed": 0,
         "max_sequence_length": 128,
+        # Exercise the default lossless serving path (ragged batched CFG matches
+        # the golden at >46 dB PSNR / >0.9999 SSIM).
+        "quality": "lossless",
         "extra_args": {
             "guardrails": False,
             "use_resolution_template": False,
@@ -1241,6 +1246,7 @@ def _make_modelopt_ci_case(
     env_vars: dict[str, str] | None = None,
     run_consistency_check: bool = False,
     run_perf_check: bool = False,
+    disabled: str | None = None,
 ) -> DiffusionTestCase:
     return DiffusionTestCase(
         case_id,
@@ -1254,6 +1260,7 @@ def _make_modelopt_ci_case(
         run_perf_check=run_perf_check,
         run_consistency_check=run_consistency_check,
         run_component_accuracy_check=False,
+        disabled=disabled,
     )
 
 
