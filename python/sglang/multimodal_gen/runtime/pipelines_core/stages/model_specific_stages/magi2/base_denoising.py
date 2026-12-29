@@ -391,9 +391,11 @@ _MAGI2_BASE_16STEP_PRESETS = {
     **_preset(
         _MAGI2_BASE_S3_AUDIO_SAFE_16STEP_SCM_MASK, "magi2_s3_audio_safe", "magi2_s3"
     ),
-    **dict.fromkeys(
-        ("magi2_s7", "magi2_ultra"),
-        ("magi2_s7_ultra", _MAGI2_BASE_ULTRA_7SKIP_16STEP_SCM_MASK),
+    **_preset(
+        _MAGI2_BASE_ULTRA_7SKIP_16STEP_SCM_MASK,
+        "magi2_s7_ultra",
+        "magi2_s7",
+        "magi2_ultra",
     ),
 }
 _MAGI2_BASE_DEFAULT_AUDIO_CALIBRATOR = "ts_o1"
@@ -498,75 +500,43 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             current_platform.is_npu() and srt_envs.SGLANG_CACHE_DIT_ADAPTIVE_RDT.get()
         )
 
-    def _uses_default_16step_scm(self, primary_num_steps: int) -> bool:
-        if primary_num_steps != len(_MAGI2_BASE_DEFAULT_16STEP_SCM_MASK):
-            return False
+    def _cache_dit_scm_masks(
+        self, primary_num_steps: int, secondary_num_steps: int | None = None
+    ) -> tuple[str, str, list[int] | None, list[int] | None]:
         overrides = self._cache_dit_request_overrides
-        if self._adaptive_rdt_requested():
-            return False
-        if "residual_diff_threshold" in overrides or any(
-            key in overrides for key in _MAGI2_BASE_SCM_OVERRIDE_KEYS
-        ):
-            return False
-        if "SGLANG_CACHE_DIT_RDT" in os.environ or any(
-            env_name in os.environ for env_name in _MAGI2_BASE_SCM_ENV_NAMES
-        ):
-            return False
-        return True
+        # Explicit bins take precedence over a server-wide 16-step preset.
+        compute, cache, preset = self._parse_cache_dit_scm_bins()
+        if compute is not None and cache is not None:
+            return super()._cache_dit_scm_masks(primary_num_steps, secondary_num_steps)
 
-    def _resolve_magi2_16step_preset(
-        self, primary_num_steps: int
-    ) -> tuple[str, str, list[int]] | None:
-        overrides = self._cache_dit_request_overrides
-        raw_preset = overrides.get(
-            "scm_preset", os.environ.get("SGLANG_CACHE_DIT_SCM_PRESET")
-        )
-        preset_entry = (
-            _MAGI2_BASE_16STEP_PRESETS.get(str(raw_preset).strip().lower())
-            if raw_preset is not None
-            else None
-        )
-        # A MAGI-2 schedule is a 16-entry mask; at another step count it must
-        # not fall through to cache-dit's generic policy resolver.
-        if preset_entry is not None and primary_num_steps != len(
-            _MAGI2_BASE_DEFAULT_16STEP_SCM_MASK
-        ):
-            raise ValueError(
-                f"cache_dit_params.scm_preset {raw_preset!r} applies to a 16-step "
-                f"request, got {primary_num_steps} steps. Use 16 steps, omit the "
-                "preset, or pass scm_compute_bins and scm_cache_bins."
+        entry = _MAGI2_BASE_16STEP_PRESETS.get(str(preset).strip().lower())
+        if entry is not None:
+            name, mask = entry
+            if primary_num_steps != len(mask):
+                raise ValueError(
+                    f"cache_dit_params.scm_preset {preset!r} applies to a 16-step "
+                    f"request, got {primary_num_steps} steps. Omit the preset or "
+                    "pass scm_compute_bins and scm_cache_bins."
+                )
+            policy = overrides.get(
+                "scm_policy", os.environ.get("SGLANG_CACHE_DIT_SCM_POLICY", "static")
             )
-        if primary_num_steps != len(_MAGI2_BASE_DEFAULT_16STEP_SCM_MASK):
-            return None
-        has_custom_bins = (
-            overrides.get("scm_compute_bins") is not None
-            or overrides.get("scm_cache_bins") is not None
-            or bool(os.environ.get("SGLANG_CACHE_DIT_SCM_COMPUTE_BINS"))
-            or bool(os.environ.get("SGLANG_CACHE_DIT_SCM_CACHE_BINS"))
-        )
-        if has_custom_bins:
-            return None
-        if self._uses_default_16step_scm(primary_num_steps):
+            return name, policy, list(mask), None
+
+        if (
+            primary_num_steps == len(_MAGI2_BASE_DEFAULT_16STEP_SCM_MASK)
+            and not self._adaptive_rdt_requested()
+            and "residual_diff_threshold" not in overrides
+            and "SGLANG_CACHE_DIT_RDT" not in os.environ
+            and not any(key in overrides for key in _MAGI2_BASE_SCM_OVERRIDE_KEYS)
+            and not any(key in os.environ for key in _MAGI2_BASE_SCM_ENV_NAMES)
+        ):
             return (
                 "magi2_base_16step",
                 "static",
                 list(_MAGI2_BASE_DEFAULT_16STEP_SCM_MASK),
+                None,
             )
-        if preset_entry is None:
-            return None
-        canonical_name, mask = preset_entry
-        policy = overrides.get(
-            "scm_policy", os.environ.get("SGLANG_CACHE_DIT_SCM_POLICY", "static")
-        )
-        return canonical_name, policy, list(mask)
-
-    def _cache_dit_scm_masks(
-        self, primary_num_steps: int, secondary_num_steps: int | None = None
-    ) -> tuple[str, str, list[int] | None, list[int] | None]:
-        resolved = self._resolve_magi2_16step_preset(primary_num_steps)
-        if resolved is not None:
-            name, policy, mask = resolved
-            return name, policy, mask, None
         return super()._cache_dit_scm_masks(primary_num_steps, secondary_num_steps)
 
     def _cache_dit_knob(self, key, env_value, env_secondary_value, *, secondary):

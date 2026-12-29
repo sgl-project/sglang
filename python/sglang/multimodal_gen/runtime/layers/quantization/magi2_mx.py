@@ -475,34 +475,33 @@ class Magi2NpuHeadExperts(nn.Module):
 _FP32_NAME_MARKS = ("router", "mhc", "adapter", "sinks", "norm", "expert_bias")
 
 
-def _parse_block_selection(spec: str) -> int | frozenset[int] | None:
-    """``""`` -> every block, ``"8"`` -> a count, ``"2-9,20"`` -> explicit block indices."""
+def _select_expert_blocks(spec: str, moe_layers: list[int]) -> frozenset[int]:
+    """Select all blocks, a count in MAGI-2 order, or explicit MoE block IDs."""
     if not spec:
-        return None
-    if spec.isdigit():
-        return int(spec)
-    blocks: set[int] = set()
-    for part in re.split(r"[,;]", spec):
-        start, sep, end = part.partition("-")
-        if not start.isdigit() or (
-            sep and (not end.isdigit() or int(end) < int(start))
-        ):
+        return frozenset(moe_layers)
+    if spec.isdecimal():
+        count = int(spec)
+        if not 0 < count <= len(moe_layers):
             raise ValueError(
-                f"--magi2-expert-mxfp4 block list must be integers or "
-                f"'first-last' ranges, got {part!r}"
+                f"--magi2-expert-mxfp4 expects 1..{len(moe_layers)} MoE blocks, got {count}"
             )
-        blocks.update(range(int(start), int(end) + 1) if end else (int(start),))
-    if not blocks:
-        raise ValueError("--magi2-expert-mxfp4 block list is empty")
+        # Preserve the block order used for partial MAGI-2 quantization.
+        middle = len(moe_layers) / 2
+        ranked = sorted(moe_layers, key=lambda i: abs(i + 0.5 - middle))
+        return frozenset(ranked[:count])
+
+    blocks = set()
+    for part in re.split(r"[,;]", spec):
+        match = re.fullmatch(r"([0-9]+)(?:-([0-9]+))?", part)
+        if not match:
+            raise ValueError(f"Invalid --magi2-expert-mxfp4 block range {part!r}")
+        first = int(match[1])
+        last = int(match[2] or match[1])
+        selected = {i for i in moe_layers if first <= i <= last}
+        if not selected or len(selected) != last - first + 1:
+            raise ValueError(f"Invalid --magi2-expert-mxfp4 MoE block range {part!r}")
+        blocks.update(selected)
     return frozenset(blocks)
-
-
-def parse_expert_mxfp4_policy(policy: str) -> tuple[str, int | frozenset[int] | None]:
-    """An optional suffix selects an MoE block count or explicit indices."""
-    name, sep, spec = policy.partition(":")
-    if sep and (not spec or name == "off"):
-        raise ValueError(f"Invalid --magi2-expert-mxfp4 policy {policy!r}")
-    return name, _parse_block_selection(spec)
 
 
 def expert_projection_schemes(policy: str) -> tuple[str, str] | None:
@@ -537,23 +536,14 @@ class Magi2NpuQuantizer:
             raise ValueError(f"MAGI-2 --quantization {scheme} requires Ascend 950")
         self.compute_device = get_local_torch_device()
         self.scheme = scheme
-        self.expert_policy, self.w4a4_block_selection = parse_expert_mxfp4_policy(
-            policy
-        )
+        self.expert_policy, sep, self.block_spec = policy.partition(":")
+        if sep and (not self.block_spec or self.expert_policy == "off"):
+            raise ValueError(f"Invalid --magi2-expert-mxfp4 policy {policy!r}")
         self.expert_schemes = expert_projection_schemes(self.expert_policy)
         if self.expert_schemes is not None and self.scheme != "mxfp8":
             raise ValueError(
                 "Projection-specific MXFP4 requires --quantization mxfp8 "
                 "and MXFP8 shared/modality linears"
-            )
-        if self.expert_schemes is not None:
-            logger.info(
-                "[magi2] expert-only MXFP4 policy=%s w13=%s w2=%s blocks=%s",
-                self.expert_policy,
-                *self.expert_schemes,
-                self.w4a4_block_selection
-                if self.w4a4_block_selection is not None
-                else "all",
             )
         self.w4a4_blocks: frozenset[int] = frozenset()
         self.model_name = model_name
@@ -571,32 +561,9 @@ class Magi2NpuQuantizer:
 
     def configure_w4a4_blocks(self, moe_layers: list[int]) -> None:
         """Resolve the online expert policy before loading any block."""
-        selection = self.w4a4_block_selection
         if self.expert_schemes is None:
-            self.w4a4_blocks = frozenset()
             return
-        if selection is None:
-            self.w4a4_blocks = frozenset(moe_layers)
-            return
-        if isinstance(selection, frozenset):
-            unknown = selection.difference(moe_layers)
-            if unknown:
-                raise ValueError(
-                    "--magi2-expert-mxfp4 names non-MoE blocks "
-                    f"{sorted(unknown)}; MoE blocks are {moe_layers[0]}..{moe_layers[-1]}"
-                )
-            self.w4a4_blocks = selection
-            return
-        count = selection
-        if not 0 < count <= len(moe_layers):
-            raise ValueError(
-                f"--magi2-expert-mxfp4 asks for {count} W4A4 blocks but the "
-                f"model has {len(moe_layers)} MoE blocks"
-            )
-        # Preserve the block order used for partial MAGI-2 quantization.
-        middle = len(moe_layers) / 2
-        ranked = sorted(moe_layers, key=lambda i: abs(i + 0.5 - middle))
-        self.w4a4_blocks = frozenset(ranked[:count])
+        self.w4a4_blocks = _select_expert_blocks(self.block_spec, moe_layers)
         logger.info(
             "[magi2] %s routed experts in %d/%d MoE blocks: %s",
             "W4A4"
