@@ -986,6 +986,26 @@ class TestNativeToolLoading(CustomTestCase):
         )
         self.assertEqual(json.loads(arguments), {"city": "Paris"})
 
+    def test_messages_honors_disable_parallel_tool_use(self):
+        """Messages spells the policy `disable_parallel_tool_use` on `tool_choice`."""
+        output = _dsml_calls(
+            _invoke("search_docs", q="a"), _invoke("search_docs", q="b")
+        )
+        for disabled, queries in ((False, ["a", "b"]), (True, ["a"])):
+            with self.subTest(disabled=disabled):
+                anthropic, engine = self._messages()
+                engine.outputs = [output]
+                request = self._messages_request(
+                    [{"role": "user", "content": "hi"}],
+                    tools=[SEARCH_DOCS_TOOL],
+                    tool_choice={"type": "auto", "disable_parallel_tool_use": disabled},
+                )
+                response = asyncio.run(anthropic.handle_messages(request, None))
+                body = json.loads(response.body)
+                self.assertEqual(
+                    [block["input"]["q"] for block in body["content"]], queries
+                )
+
     def test_serial_tool_calls_leave_web_calls_to_the_budget(self):
         """WebToolBudget refuses and reports the extra web calls, so the parser must
         keep them; the client still gets at most one call."""
