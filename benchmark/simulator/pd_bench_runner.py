@@ -115,19 +115,28 @@ def _restore_hicache_l3_keys(snapshot: Optional[_HiCacheL3Snapshot]) -> None:
 
 @contextmanager
 def _offline_l3_clock_barrier(runners: Sequence, jobs: Sequence[tuple[int, list]]):
-    l3_entries = [
+    l3_instances = [
         (
             os.path.realpath(runners[index].output_dir),
             min(float(req.custom_params.get("created_time", 0.0)) for req in reqs),
+            max(1, int(getattr(runners[index].server_args, "pp_size", 1) or 1)),
         )
         for index, reqs in jobs
         if runners[index].server_args.enable_hierarchical_cache
         and runners[index].server_args.hicache_storage_backend
     ]
+    l3_entries = [
+        (
+            base_id if pp_rank == 0 else f"{base_id}#pp{pp_rank}",
+            init_clock,
+        )
+        for base_id, init_clock, pp_size in l3_instances
+        for pp_rank in range(pp_size)
+    ]
     keys_path = os.path.abspath(Envs.hicache_storage_keys_path())
     is_sqlite = False
     if (
-        len(l3_entries) >= 2
+        len(l3_instances) >= 2
         and os.path.exists(keys_path)
         and os.path.getsize(keys_path) > 0
     ):

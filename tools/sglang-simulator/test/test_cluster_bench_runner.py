@@ -75,6 +75,7 @@ def test_cluster_bench_runner_rejects_non_offline_mode(
     import benchmark.simulator.cluster_bench_runner as cluster_mod
     from benchmark.simulator.cluster_bench_runner import ClusterBenchmarkRunner
     from benchmark.simulator.pd_bench_runner import (
+        _offline_l3_clock_barrier,
         _restore_hicache_l3_keys,
         _snapshot_hicache_l3_keys,
     )
@@ -148,6 +149,40 @@ def test_cluster_bench_runner_rejects_non_offline_mode(
         ]
         assert cleared_replicas == [0, 1]
         assert remaining == ["prewarmed_k0"]
+
+        # Multi-stage PP (pp_size=2) registers per-stage frontier rows when >= 2
+        # L3 instances run concurrently, and stays inactive for a single instance.
+        pp2_l3_args = SimpleNamespace(
+            enable_hierarchical_cache=True, hicache_storage_backend="file", pp_size=2
+        )
+        pp2_runners = [
+            SimpleNamespace(server_args=pp2_l3_args, output_dir=f"/tmp/pp2_rep_{i}")
+            for i in range(2)
+        ]
+        sample_req = SimpleNamespace(custom_params={"created_time": 1.5})
+        with _offline_l3_clock_barrier(pp2_runners, [(0, [sample_req])]):
+            tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            assert "hicache_clock_frontier" not in tables
+        with _offline_l3_clock_barrier(
+            pp2_runners, [(0, [sample_req]), (1, [sample_req])]
+        ):
+            frontier_ids = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT instance_id FROM hicache_clock_frontier ORDER BY instance_id"
+                ).fetchall()
+            ]
+            assert len(frontier_ids) == 4
+            assert sum("#pp1" in fid for fid in frontier_ids) == 2
+        assert (
+            conn.execute("SELECT COUNT(*) FROM hicache_clock_frontier").fetchone()[0]
+            == 0
+        )
     finally:
         conn.close()
         for suffix in ("", "-wal", "-shm"):
