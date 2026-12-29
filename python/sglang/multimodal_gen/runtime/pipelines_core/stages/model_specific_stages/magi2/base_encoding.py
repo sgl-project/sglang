@@ -1001,7 +1001,6 @@ class Magi2BaseTextEncodingStage(PipelineStage):
                         payload = _move_payload(payload, "cpu")
                     del inputs, hidden
                 except Exception as exc:
-                    logger.exception("MAGI-2 Qwen shard failed on rank %d", owner)
                     payload = {"error": str(exc)}
             else:
                 payload = None
