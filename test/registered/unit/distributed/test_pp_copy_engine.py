@@ -14,6 +14,7 @@ import torch.distributed as dist
 from sglang.srt.distributed import pp_copy_engine as ce
 from sglang.srt.managers import scheduler_pp_mixin as pp_mod
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.buffers import allocate_pp_proxy_tensors
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, fork_ranks
@@ -242,6 +243,13 @@ class _Transport:
 def _scheduler(transport, inbound=()):
     sent = []
     inbound = deque(inbound)
+
+    def send_tensor_dict(
+        tensor_dict, all_gather_group, async_send, no_all_gather_keys=None
+    ):
+        sent.append(dict(tensor_dict))
+        return []
+
     scheduler = SchedulerPPMixin()
     scheduler.__dict__.update(
         pp_copy_engine=transport,
@@ -253,9 +261,7 @@ def _scheduler(transport, inbound=()):
         attn_tp_group=None,
         _pp_tensor_dict_inbox=defaultdict(deque),
         pp_group=SimpleNamespace(
-            send_tensor_dict=lambda tensor_dict, all_gather_group, async_send: (
-                sent.append(dict(tensor_dict)) or []
-            ),
+            send_tensor_dict=send_tensor_dict,
             recv_tensor_dict=lambda all_gather_group: inbound.popleft(),
         ),
         device_module=SimpleNamespace(
@@ -278,7 +284,7 @@ class TestCopyEngineScheduling(CustomTestCase):
             "residual": torch.ones(2, device="meta"),
         }
         result = SimpleNamespace(
-            pp_hidden_states_proxy_tensors=SimpleNamespace(tensors=proxy),
+            pp_hidden_states_proxy_tensors=PPProxyTensors(proxy),
             can_run_cuda_graph=True,
         )
         scheduler._pp_send_proxy_to_next_stage(result)
