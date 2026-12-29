@@ -778,11 +778,6 @@ class TestMistralLarge4LoraCuteDsl(CustomTestCase):
         )
 
         quant_config = ModelOptFp4Config(is_checkpoint_nvfp4_serialized=True)
-        layer = SimpleNamespace(
-            moe_runner_config=SimpleNamespace(is_gated=True),
-            w13_weight=torch.zeros(2, 256, 64, dtype=torch.uint8),
-            w13_weight_scale_2=torch.tensor([[0.5, 1.0], [2.0, 2.0]]),
-        )
         with (
             patch(
                 "sglang.srt.layers.quantization.modelopt_quant.get_moe_runner_backend",
@@ -806,11 +801,19 @@ class TestMistralLarge4LoraCuteDsl(CustomTestCase):
             ) as mock_prepare,
         ):
             method = ModelOptNvFp4FusedMoEMethod(quant_config)
-            with self.assertRaisesRegex(
-                NotImplementedError, "different gate and up global weight scales"
-            ):
-                method.process_weights_after_loading(layer)
-            mock_prepare.assert_not_called()
+            for pair in ([0.5, 1.0], [2e-9, 8e-9]):
+                with self.subTest(pair=pair):
+                    layer = SimpleNamespace(
+                        moe_runner_config=SimpleNamespace(is_gated=True),
+                        w13_weight=torch.zeros(2, 256, 64, dtype=torch.uint8),
+                        w13_weight_scale_2=torch.tensor([pair, [2.0, 2.0]]),
+                    )
+                    with self.assertRaisesRegex(
+                        NotImplementedError,
+                        "different gate and up global weight scales",
+                    ):
+                        method.process_weights_after_loading(layer)
+                    mock_prepare.assert_not_called()
 
 
 if __name__ == "__main__":

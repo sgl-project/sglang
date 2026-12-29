@@ -3170,29 +3170,25 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                     w13_weight_scale_2 = layer.w13_weight_scale_2
                 else:
                     if layer.w13_weight_scale_2.shape[1] >= 2:
+                        w1_scale = layer.w13_weight_scale_2[:, 0]
+                        w3_scale = layer.w13_weight_scale_2[:, 1]
                         check_gated_w13_scale_collapse_for_marlin(
                             intermediate_size=layer.w13_weight.shape[1] // 2,
-                            w1_global_scale=layer.w13_weight_scale_2[:, 0],
-                            w3_global_scale=layer.w13_weight_scale_2[:, 1],
+                            w1_global_scale=w1_scale,
+                            w3_global_scale=w3_scale,
                         )
-                        if not torch.allclose(
-                            layer.w13_weight_scale_2[:, 0],
-                            layer.w13_weight_scale_2[:, 1],
+                        if self._moe_runner_backend.is_lora_marlin() and not (
+                            torch.equal(w1_scale, w3_scale)
                         ):
-                            if self._moe_runner_backend.is_lora_marlin():
-                                untied = int(
-                                    (
-                                        layer.w13_weight_scale_2[:, 0]
-                                        != layer.w13_weight_scale_2[:, 1]
-                                    ).sum()
-                                )
-                                raise NotImplementedError(
-                                    f"{untied} of {layer.w13_weight_scale_2.shape[0]} "
-                                    "local experts have different gate and up global "
-                                    "weight scales; lora_marlin applies one per expert "
-                                    "to both halves. Use --moe-runner-backend "
-                                    "lora_cutedsl to preserve both scales."
-                                )
+                            untied = int((w1_scale != w3_scale).sum())
+                            raise NotImplementedError(
+                                f"{untied} of {layer.w13_weight_scale_2.shape[0]} "
+                                "local experts have different gate and up global "
+                                "weight scales; lora_marlin applies one per expert "
+                                "to both halves. Use --moe-runner-backend "
+                                "lora_cutedsl to preserve both scales."
+                            )
+                        if not torch.allclose(w1_scale, w3_scale):
                             logger.warning_once(
                                 "w1_weight_scale_2 must match w3_weight_scale_2. "
                                 "Accuracy may be affected."
