@@ -1015,7 +1015,7 @@ def _gluon_sparse_mla_prefill(q_nope, q_rope, kv, indices, variant):
     from sglang.srt.environ import envs
 
     if (
-        variant in _GLUON_PREFILL_STATE["errors"]
+        variant in _GLUON_PREFILL_BUILD_ERRORS
         or not envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.get()
         or not _gluon_prefill_importable()
     ):
@@ -1048,28 +1048,26 @@ def _gluon_prefill_importable() -> bool:
 
 
 # The JIT only reaches mfma_scaled, the cdna4 async copies and the schedule_hint launch
-# argument when it compiles, which a probe cannot see, so the first launch of each
-# specialization is guarded. Both entries are keyed on what the JIT specializes on,
-# (top-k, query dtype, return_lse): "launched" holds the variants that have compiled,
-# "errors" maps a variant to why its build failed.
-_GLUON_PREFILL_STATE = {"launched": set(), "errors": {}}
+# argument when it compiles, which the probe above cannot see. Maps what the JIT
+# specializes on, (top-k, query dtype, return_lse), to why its build failed.
+_GLUON_PREFILL_BUILD_ERRORS = {}
 
 
 def _run_gluon_sparse_mla_prefill(
     gluon_prefill, q_nope, q_rope, kv, indices, sm_scale, return_lse, variant
 ):
-    """Run the Gluon prefill, or return None if this variant never compiled."""
-    launched = _GLUON_PREFILL_STATE["launched"]
+    """Run the Gluon prefill, or return None if this variant does not compile. Any other
+    error, such as a failed allocation, belongs to the caller."""
+    from sglang.kernels.ops.attention.dsa.gluon_sparse_mla_prefill import (
+        GluonPrefillBuildError,
+    )
+
     try:
-        res = gluon_prefill(
+        return gluon_prefill(
             q_nope, q_rope, kv, indices, sm_scale, return_lse=return_lse
         )
-    except Exception as e:
-        # Only the first launch of a specialization can fail over a missing Gluon API;
-        # once it has run, a failure is a real runtime error and belongs to the caller.
-        if variant in launched:
-            raise
-        _GLUON_PREFILL_STATE["errors"][variant] = f"{type(e).__name__}: {e}"
+    except GluonPrefillBuildError as e:
+        _GLUON_PREFILL_BUILD_ERRORS[variant] = str(e)
         # a default-on kernel that turns itself off is worth more than a log line
         # nobody reads, and the reason is the only clue the next reader gets
         print_warning_once(
@@ -1077,9 +1075,6 @@ def _run_gluon_sparse_mla_prefill(
             f"return_lse) = {variant}, using Triton: {e}"
         )
         return None
-    if variant not in launched:
-        launched.add(variant)
-    return res
 
 
 def _triton_sparse_mla_fwd_prefill_fp8_h64(

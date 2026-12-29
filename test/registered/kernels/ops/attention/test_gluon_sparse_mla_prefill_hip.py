@@ -34,11 +34,11 @@ def _gluon_module():
     """The Gluon kernel's module, or a skip on a Triton that cannot build it."""
     if not tsm._gluon_prefill_importable():
         pytest.skip("this Triton cannot build the Gluon sparse MLA prefill kernel")
-    if tsm._GLUON_PREFILL_STATE["errors"]:
+    if tsm._GLUON_PREFILL_BUILD_ERRORS:
         # without this every later case only reports "took triton", which says
         # nothing about why the kernel turned itself off
         pytest.fail(
-            f"the Gluon prefill turned itself off: {tsm._GLUON_PREFILL_STATE['errors']}"
+            f"the Gluon prefill turned itself off: {tsm._GLUON_PREFILL_BUILD_ERRORS}"
         )
     return pytest.importorskip(
         "sglang.kernels.ops.attention.dsa.gluon_sparse_mla_prefill"
@@ -108,15 +108,13 @@ def _snr_db(ref, out):
 
 
 @pytest.fixture
-def gluon_state():
-    """The launch guard is module state; put it back so one test cannot disable the
-    Gluon kernel for the rest of the file."""
-    saved = {
-        "launched": set(tsm._GLUON_PREFILL_STATE["launched"]),
-        "errors": dict(tsm._GLUON_PREFILL_STATE["errors"]),
-    }
-    yield tsm._GLUON_PREFILL_STATE
-    tsm._GLUON_PREFILL_STATE.update(saved)
+def fresh_gluon(monkeypatch):
+    """The Gluon module as if nothing had compiled yet. What has is module state, so it
+    is put back afterwards and one test cannot disable the kernel for the rest."""
+    gluon_mod = _gluon_module()
+    monkeypatch.setattr(gluon_mod, "_BUILT", set())
+    monkeypatch.setattr(tsm, "_GLUON_PREFILL_BUILD_ERRORS", {})
+    return gluon_mod
 
 
 @pytest.mark.parametrize("topk", [1024, 2048, 4096])
@@ -217,34 +215,6 @@ def test_masked_slots_ignore_nans_in_an_unselected_row(gluon):
     torch.testing.assert_close(lse[1:], ref_lse[1:], rtol=0, atol=2e-2)
 
 
-def test_gluon_failure_falls_back_to_triton(gluon_state, monkeypatch):
-    """A Triton whose Gluon cannot build this kernel only finds out when it compiles,
-    so the first failure has to land on the Triton h64 kernel and stay there."""
-    gluon_state.update(launched=set(), errors={})
-    gluon_mod = _gluon_module()
-    q_nope, q_rope, kv, idx = _inputs(1024, torch.bfloat16, seed=1)
-    calls = []
-
-    def explode(*args, **kwargs):
-        calls.append("compile")
-        raise AttributeError("'gluon.language.amd.cdna4' has no attr 'mfma_scaled'")
-
-    monkeypatch.setattr(gluon_mod, "gluon_sparse_mla_prefill", explode)
-
-    with envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.override(True):
-        first = triton_sparse_mla_fwd(q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE)
-        second = triton_sparse_mla_fwd(q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE)
-
-    assert calls == ["compile"]  # the second call does not try Gluon again
-    variant = (1024, torch.bfloat16, False)
-    assert not gluon_state["launched"] and list(gluon_state["errors"]) == [variant]
-    assert "mfma_scaled" in gluon_state["errors"][variant]  # the reason survives
-    ref, _ = _reference(q_nope, q_rope, kv, idx)
-    keep = torch.arange(_ROWS, device=first.device) != 0
-    assert _snr_db(ref[keep], first[0][keep]) > _MIN_SNR_DB
-    torch.testing.assert_close(first, second, rtol=0, atol=0)
-
-
 class _UnbuildableKernel:
     """The Gluon kernel, except that one (top-k, q dtype, return_lse) cannot compile."""
 
@@ -268,6 +238,28 @@ class _UnbuildableKernel:
         return launch
 
 
+def test_gluon_failure_falls_back_to_triton(fresh_gluon, monkeypatch):
+    """A Triton whose Gluon cannot build this kernel only finds out when it compiles,
+    so the first failure has to land on the Triton h64 kernel and stay there."""
+    variant = (1024, torch.bfloat16, False)
+    kernel = _UnbuildableKernel(fresh_gluon._sparse_mla_prefill_kernel, variant)
+    monkeypatch.setattr(fresh_gluon, "_sparse_mla_prefill_kernel", kernel)
+    q_nope, q_rope, kv, idx = _inputs(1024, torch.bfloat16, seed=1)
+
+    with envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.override(True):
+        first = triton_sparse_mla_fwd(q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE)
+        second = triton_sparse_mla_fwd(q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE)
+
+    assert kernel.attempts == 1  # the second call does not try Gluon again
+    assert list(tsm._GLUON_PREFILL_BUILD_ERRORS) == [variant]
+    # the reason survives
+    assert "injected build failure" in tsm._GLUON_PREFILL_BUILD_ERRORS[variant]
+    ref, _ = _reference(q_nope, q_rope, kv, idx)
+    keep = torch.arange(_ROWS, device=first.device) != 0
+    assert _snr_db(ref[keep], first[0][keep]) > _MIN_SNR_DB
+    torch.testing.assert_close(first, second, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("broken_first", [True, False])
 @pytest.mark.parametrize(
     "broken",
@@ -279,15 +271,13 @@ class _UnbuildableKernel:
     ids=["q_dtype", "return_lse", "topk"],
 )
 def test_build_failure_is_scoped_to_its_specialization(
-    broken, broken_first, gluon_state, monkeypatch
+    broken, broken_first, fresh_gluon, monkeypatch
 ):
     """Each of these differs from the healthy variant in one thing the JIT specializes
     on. Whichever is called first, the broken one goes to Triton, once and for good, and
     the healthy one stays on Gluon."""
-    gluon_state.update(launched=set(), errors={})
-    gluon_mod = _gluon_module()
-    kernel = _UnbuildableKernel(gluon_mod._sparse_mla_prefill_kernel, broken)
-    monkeypatch.setattr(gluon_mod, "_sparse_mla_prefill_kernel", kernel)
+    kernel = _UnbuildableKernel(fresh_gluon._sparse_mla_prefill_kernel, broken)
+    monkeypatch.setattr(fresh_gluon, "_sparse_mla_prefill_kernel", kernel)
     triton_h64 = tsm._triton_sparse_mla_fwd_prefill_fp8_h64
     fell_back = []
 
@@ -313,7 +303,30 @@ def test_build_failure_is_scoped_to_its_specialization(
             )
         assert bool(fell_back) == ((topk, q_dtype, return_lse) == broken)
     assert kernel.attempts == 1
-    assert list(gluon_state["errors"]) == [broken]
+    assert list(tsm._GLUON_PREFILL_BUILD_ERRORS) == [broken]
+
+
+def test_first_call_allocation_failure_is_not_a_build_failure(fresh_gluon, monkeypatch):
+    """Running out of memory on the first call says nothing about whether the kernel
+    compiles: it has to reach the caller, and the next call still runs Gluon."""
+    q_nope, q_rope, kv, idx = _inputs(1024, torch.bfloat16, seed=1)
+
+    def triton_h64(*args, **kwargs):
+        pytest.fail("took the Triton fallback")
+
+    monkeypatch.setattr(tsm, "_triton_sparse_mla_fwd_prefill_fp8_h64", triton_h64)
+
+    def no_memory(*args, **kwargs):
+        raise torch.OutOfMemoryError("injected allocation failure")
+
+    with envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.override(True):
+        with monkeypatch.context() as m:
+            m.setattr(torch, "empty", no_memory)
+            with pytest.raises(torch.OutOfMemoryError, match="injected"):
+                triton_sparse_mla_fwd(q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE)
+        assert not tsm._GLUON_PREFILL_BUILD_ERRORS and not fresh_gluon._BUILT
+        triton_sparse_mla_fwd(q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE)
+    assert fresh_gluon._BUILT == {(1024, torch.bfloat16, False)}
 
 
 @pytest.mark.parametrize("gluon", [True, False], ids=["gluon", "triton"])

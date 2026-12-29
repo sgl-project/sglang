@@ -433,6 +433,11 @@ def _sparse_mla_prefill_kernel(
 
 
 _LAYOUTS = None
+_BUILT = set()  # the (top-k, query dtype, return_lse) variants that have compiled
+
+
+class GluonPrefillBuildError(RuntimeError):
+    """This Triton cannot compile the kernel; allocation and launch errors are not this."""
 
 
 def gluon_prefill_layouts() -> dict:
@@ -480,7 +485,8 @@ def gluon_sparse_mla_prefill(
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """q_nope [seq, 64, 512], q_rope [seq, 64, 64] (bf16 or fp8), kv [pool, 1, 576] fp8,
     indices [seq, (1,) topk] (-1 = masked). Returns [seq, 64, 512] bf16, and with
-    return_lse its [seq, 64] fp32 natural-log LSE (-inf for rows with no key)."""
+    return_lse its [seq, 64] fp32 natural-log LSE (-inf for rows with no key).
+    Raises GluonPrefillBuildError if the kernel does not compile."""
     layouts = gluon_prefill_layouts()
     if kv.dtype == torch.uint8:
         kv = kv.view(torch.float8_e4m3fn)
@@ -496,7 +502,7 @@ def gluon_sparse_mla_prefill(
         if return_lse
         else out
     )
-    _sparse_mla_prefill_kernel[(seq,)](
+    args = (
         q_nope,
         q_rope,
         kv,
@@ -508,6 +514,8 @@ def gluon_sparse_mla_prefill(
         q_nope.stride(1),
         q_rope.stride(0),
         q_rope.stride(1),
+    )
+    meta = dict(
         TILES=topk // _BN,
         STAGES=_STAGES,
         STORE_LSE=return_lse,
@@ -517,4 +525,13 @@ def gluon_sparse_mla_prefill(
         # iterative-ILP machine scheduling: interleaves the LDS reads into the MFMA chains
         schedule_hint="memory-bound-attention",
     )
+    variant = (topk, q_nope.dtype, return_lse)
+    if variant not in _BUILT:
+        # warmup compiles without launching, so nothing but a build failure lands here
+        try:
+            _sparse_mla_prefill_kernel.warmup(*args, grid=(seq,), **meta)
+        except Exception as e:
+            raise GluonPrefillBuildError(f"{type(e).__name__}: {e}") from e
+        _BUILT.add(variant)
+    _sparse_mla_prefill_kernel[(seq,)](*args, **meta)
     return (out, lse) if return_lse else out
