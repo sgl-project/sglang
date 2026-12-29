@@ -16,6 +16,7 @@ if _ON_GFX950:
         batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant as aiter_bmm,
     )
 
+    from sglang.kernels.ops.gemm import gluon_mla_absorb_v_gfx950 as kernel_mod
     from sglang.kernels.ops.gemm.gluon_mla_absorb_v_gfx950 import (
         _ROWS,
         gluon_mla_absorb_v,
@@ -116,6 +117,52 @@ def test_epilogue_reads_finished_mfma_results(h, m):
         out.fill_(float("nan"))
         graph.replay()
         check()
+
+
+def _amdgcn(h, m, monkeypatch):
+    """AMDGCN of the variant that (h, m) launches, compiled but not run."""
+    real = kernel_mod._mla_absorb_v_kernel
+    compiled = []
+
+    class _Warmup:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                compiled.append(real.warmup(*args, grid=grid, **kwargs))
+
+            return launch
+
+    # Scoped: the caller compiles a variant and a control, and an undo deferred
+    # to test teardown would leave the second call wrapping the first _Warmup.
+    with monkeypatch.context() as mp:
+        mp.setattr(kernel_mod, "_mla_absorb_v_kernel", _Warmup())
+        x, w, w_scale = _inputs(h, m)
+        out = torch.empty(m, h, 256, dtype=BF16, device="cuda")
+        gluon_mla_absorb_v(x, w, w_scale, out)
+    assert len(compiled) == 1
+    return compiled[0].asm["amdgcn"]
+
+
+# The rows whose epilogue takes the scalar scale load.
+_SCALAR_SCALE_M = sorted(m for m, row in _ROWS.items() if row.get("SLB") == 3)
+# A row that does not, so the comparison only sees the scale load itself.
+_VECTOR_SCALE_M = 36
+
+
+@pytest.mark.parametrize("h", (8, 16))
+@pytest.mark.parametrize("m", _SCALAR_SCALE_M)
+def test_scale_load_reads_only_the_one_fp32(h, m, monkeypatch):
+    """`supported` admits a 1-element fp32 scale, so the load must be one dword.
+
+    These rows read the scale into an SGPR pair for v_pk_mul_f32, which takes a
+    64-bit operand. Loading the pair from memory reads four bytes past the end
+    of a tightly sized allocation. The epilogue selects the low word either way,
+    so only the ISA shows it; the high word must come from a zero-extend.
+    """
+    assert _ROWS[_VECTOR_SCALE_M].get("SLB") != 3
+    asm = _amdgcn(h, m, monkeypatch)
+    control = _amdgcn(h, _VECTOR_SCALE_M, monkeypatch)
+    assert asm.count("s_load_dwordx2") == control.count("s_load_dwordx2")
+    assert "s_load_dword " in asm
 
 
 def test_supported_rejects_what_the_kernel_does_not_implement():

@@ -114,14 +114,19 @@ def _mla_absorb_v_kernel(
     if BSE == 1 and SLB == 0:
         b_scale = gl.load(b_scale_ptr)
     if SLB == 3:
-        bs64 = gl.inline_asm_elementwise(
-            "s_load_dwordx2 $0, $1, 0x0",
+        bs32 = gl.inline_asm_elementwise(
+            "s_load_dword $0, $1, 0x0",
             "=s,s",
             [b_scale_ptr.to(gl.int64, bitcast=True)],
-            dtype=gl.int64,
+            dtype=gl.int32,
             is_pure=False,
             pack=1,
         )
+        # The epilogue reads the scale as src1 of v_pk_mul_f32, which takes a
+        # 64-bit scalar pair, but op_sel_hi:[1,0] selects the low word for both
+        # halves. Zero-extend the one fp32 the caller guarantees instead of
+        # loading a second dword that may sit past the end of its allocation.
+        bs64 = bs32.to(gl.uint32, bitcast=True).to(gl.uint64)
     if HB & 1 != 0:
         a_base = a_ptr
         a_uo = batch_id * CS_AB + row0 * CS_AM
