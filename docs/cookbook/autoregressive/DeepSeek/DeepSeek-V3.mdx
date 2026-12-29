@@ -33,9 +33,10 @@ This section provides a progressive guide from quick deployment to performance o
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model variant, deployment strategy, and thinking capabilities.
 
-import { DeepSeekV3Deployment } from "/src/snippets/autoregressive/deepseek-v3-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/deepseek-ai/deepseek-v3.jsx";
 
-<DeepSeekV3Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
@@ -97,7 +98,7 @@ For basic API usage and request examples, please refer to:
 DeepSeek-V3 supports reasoning mode. Enable the reasoning parser during deployment to separate the thinking and content sections:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model deepseek-ai/DeepSeek-V3 \
   --reasoning-parser deepseek-v3 \
   --tp 8
@@ -194,7 +195,7 @@ DeepSeek-V3 supports tool calling capabilities. Enable the tool call parser:
 **Deployment Command:**
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model deepseek-ai/DeepSeek-V3 \
   --tool-call-parser deepseekv3 \
   --reasoning-parser deepseek-v3 \
@@ -383,7 +384,7 @@ SGLang implements DeepSeek V3 Multi-Token Prediction (MTP) based on [EAGLE specu
 **Enable with:**
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3-0324 \
   --speculative-algorithm EAGLE \
   --trust-remote-code \
@@ -452,7 +453,7 @@ We use SGLang's built-in benchmarking tool to conduct performance evaluation on 
 - Model Deployment Command:
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3 \
   --tp 8 \
   --attn-dp-size 8 \
@@ -525,7 +526,7 @@ Max ITL (ms):                            61.49
 - Model Deployment Command:
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3 \
   --tp 8 \
   --ep 8 \
