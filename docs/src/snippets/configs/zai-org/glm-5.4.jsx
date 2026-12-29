@@ -503,7 +503,7 @@ sgl-eval run ruler2 \\
           "--watchdog-timeout 900",
           ...(tp8
             ? [
-                "--kv-cache-dtype bfloat16",
+                "--kv-cache-dtype fp8_e4m3",
                 "--enable-aiter-allreduce-fusion",
                 "--disable-hybrid-swa-memory",
                 "--mem-fraction-static 0.75",
