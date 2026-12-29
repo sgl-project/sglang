@@ -45,6 +45,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     _validate_remote_media_paths,
     build_sampling_params,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.srt.multimodal.media_budget import MediaBudgetExceeded, media_budget
 from sglang.srt.multimodal.media_io import configure_media_url_security
 
@@ -93,10 +94,13 @@ class TestLocalMediaPolicy(unittest.IsolatedAsyncioTestCase):
 
         def default_prepare(**kwargs):
             sp = kwargs["sampling_params"]
+            if isinstance(sp, SamplingParams):
+                return Req(sampling_params=sp)
             return SimpleNamespace(
                 num_outputs_per_prompt=1,
                 sampling_params=sp,
                 prompt=getattr(sp, "prompt", "test"),
+                seed=getattr(sp, "seed", 42),
                 image_path=getattr(sp, "image_path", None),
                 video_path=getattr(sp, "video_path", None),
                 audio_path=getattr(sp, "audio_path", None),
