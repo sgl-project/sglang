@@ -13,6 +13,7 @@ from sglang.kernels.ops.speculative.dflash import (
     compute_dflash_correct_drafts_and_bonus,
 )
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
+from sglang.srt.batch_invariant_ops.flashinfer_support import flashinfer_bi_supported
 from sglang.srt.environ import envs
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
@@ -20,7 +21,7 @@ from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     build_speculative_verify_target_probs,
 )
-from sglang.srt.utils import is_hip, is_npu, is_sm100_supported
+from sglang.srt.utils import is_hip, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
@@ -656,9 +657,8 @@ class SoftmaxTemp:
         # FlashInfer takes float32 only.
         if _flashinfer_softmax is not None and logits.dtype == torch.float32:
             batch_invariant = not is_hip() and _deterministic_inference_enabled()
-            # The default kernels may reduce differently per batch size. FlashInfer's
-            # batch-invariant ones need datacenter Blackwell.
-            if not batch_invariant or is_sm100_supported():
+            # The default kernels may reduce differently per batch size.
+            if not batch_invariant or _can_use_flashinfer_bi_softmax(logits.device):
                 return cls.flashinfer(
                     logits=logits,
                     temperatures=temperatures,
@@ -714,6 +714,13 @@ class SoftmaxTemp:
             rows_per_request=rows_per_request,
             batch_invariant=batch_invariant,
         )
+
+
+def _can_use_flashinfer_bi_softmax(device: torch.device) -> bool:
+    return (
+        envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.get()
+        and flashinfer_bi_supported(device.index, "softmax")
+    )
 
 
 def _deterministic_inference_enabled() -> bool:

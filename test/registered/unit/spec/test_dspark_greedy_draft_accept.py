@@ -348,13 +348,18 @@ class TestAcceptSamplingPrimitives(CustomTestCase):
     def test_softmax_temp_deterministic_fp32_never_uses_batch_dependent_flashinfer(
         self,
     ):
-        for sm100, want in ((True, "fi"), (False, "tr")):
+        for supported, switch, want in (
+            (True, True, "fi"),
+            (False, True, "tr"),
+            (True, False, "tr"),
+        ):
             with (
-                self.subTest(sm100=sm100),
+                self.subTest(supported=supported, switch=switch),
+                envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.override(switch),
                 mock.patch.object(dspark_accept, "inputs_on_cuda", return_value=True),
                 mock.patch.object(dspark_accept, "is_hip", return_value=False),
                 mock.patch.object(
-                    dspark_accept, "is_sm100_supported", return_value=sm100
+                    dspark_accept, "flashinfer_bi_supported", return_value=supported
                 ),
                 mock.patch.object(
                     dspark_accept,
