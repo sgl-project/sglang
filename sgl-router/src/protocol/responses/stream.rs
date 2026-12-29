@@ -7,8 +7,8 @@
 use serde_json::{json, Value};
 
 use super::{
-    call_item, custom_input, failed_error, message_item, new_id, now_secs, output_text_part,
-    reasoning_item, response_object, usage_from_chat, EchoContext, Finish,
+    call_id_prefix, call_item, custom_input, failed_error, message_item, new_id, now_secs,
+    output_text_part, reasoning_item, response_object, usage_from_chat, EchoContext, Finish,
 };
 use crate::protocol::sse::{data_payload, write_event, Data, LineBuffer, SseTransducer};
 use crate::protocol::upstream_error;
@@ -298,12 +298,13 @@ impl ResponsesStream {
                 // continuing delta is the engine sending a step's text first.
                 self.last_held = false;
                 self.close_open(Finish::Completed, out);
+                let name = name.unwrap_or("");
                 let call = Call {
-                    id: new_id("fc"),
+                    id: new_id(call_id_prefix(name, &self.echo.tools)),
                     index: self.next_index(),
                     tool_index,
                     call_id: chunk_id.map_or_else(|| new_id("call"), str::to_owned),
-                    name: name.unwrap_or("").to_owned(),
+                    name: name.to_owned(),
                     args: String::new(),
                 };
                 let item = call_item(
@@ -332,8 +333,14 @@ impl ResponsesStream {
         };
         let call = &mut self.calls[pos];
         call.args.push_str(delta);
-        // A custom tool's input is JSON-wrapped; it is sent whole on close.
-        if !self.echo.tools.get(&call.name).is_some_and(|t| t.custom) {
+        // A custom tool's input is JSON-wrapped, and a search's arguments are
+        // an object: both are sent whole on close.
+        if !self
+            .echo
+            .tools
+            .get(&call.name)
+            .is_some_and(|t| t.custom || t.search)
+        {
             let data = json!({"item_id": call.id, "output_index": call.index, "delta": delta});
             self.emit("response.function_call_arguments.delta", data, out);
         }
@@ -414,7 +421,9 @@ impl ResponsesStream {
                 status,
                 &self.echo.tools,
             );
-            if item["type"] == "custom_tool_call" {
+            if item["type"] == "tool_search_call" {
+                // Its arguments arrive whole in `output_item.done`.
+            } else if item["type"] == "custom_tool_call" {
                 self.emit(
                     "response.custom_tool_call_input.done",
                     json!({"item_id": c.id, "output_index": c.index,
@@ -718,6 +727,53 @@ mod tests {
     fn stream_without_finish_reason_fails() {
         let evs = run(&[chunk(json!({"content": "cut"}), None)]);
         assert_eq!(evs.last().unwrap().0, "response.failed");
+    }
+
+    #[test]
+    fn streamed_tool_search_call() {
+        let echo = to_chat(
+            json!({"model": "m", "input": "x", "stream": true, "tools": [
+            {"type": "tool_search", "execution": "client"}]}),
+            false,
+        )
+        .unwrap()
+        .echo;
+        let mut s = ResponsesStream::new(echo);
+        let mut raw = Vec::new();
+        for c in [
+            chunk(
+                json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+                         "function": {"name": "tool_search", "arguments": "{\"query\":"}}]}),
+                None,
+            ),
+            chunk(
+                json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"calendar\"}"}}]}),
+                Some("tool_calls"),
+            ),
+        ] {
+            raw.extend(s.feed(c.as_bytes()));
+        }
+        raw.extend(s.finish());
+        let evs = events(&raw);
+        assert_framing(&evs);
+        assert!(!evs
+            .iter()
+            .any(|(e, _)| e.starts_with("response.function_call_arguments")));
+        let items: Vec<&Value> = evs
+            .iter()
+            .filter(|(e, _)| e.starts_with("response.output_item."))
+            .map(|(_, d)| &d["item"])
+            .collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["type"], "tool_search_call");
+        assert_eq!(items[0]["status"], "in_progress");
+        assert_eq!(items[0]["arguments"], json!({}));
+        assert_eq!(items[1]["status"], "completed");
+        assert_eq!(items[1]["arguments"], json!({"query": "calendar"}));
+        assert_eq!(items[1]["call_id"], "c1");
+        assert_eq!(items[1]["execution"], "client");
+        assert!(items[1]["id"].as_str().unwrap().starts_with("tsc_"));
+        assert_eq!(items[0]["id"], items[1]["id"]);
     }
 
     #[test]
