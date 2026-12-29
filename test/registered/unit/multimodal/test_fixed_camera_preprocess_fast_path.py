@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import io
-import os
 import unittest
 import warnings
 from types import SimpleNamespace
@@ -29,6 +28,7 @@ from transformers.models.glm46v.image_processing_glm46v import Glm46VImageProces
 from transformers.models.qwen2_vl import image_processing_qwen2_vl as qwen2_vl_mod
 
 from sglang.kernels import get_kernel
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.multimodal import exact_gpu_image_preprocess as exact_mod
@@ -167,12 +167,18 @@ def _make_qwen3_vl_processor(
     )
     hf_config = SimpleNamespace(
         model_type="qwen3_5",
+        architectures=["Qwen3_5ForConditionalGeneration"],
         dtype=torch.bfloat16,
         vision_start_token_id=_START,
         vision_end_token_id=_END,
         image_token_id=_IMAGE,
         video_token_id=_VIDEO,
-        vision_config=SimpleNamespace(spatial_merge_size=2, tokens_per_second=2.0),
+        vision_config=SimpleNamespace(
+            spatial_merge_size=2,
+            patch_size=16,
+            tokens_per_second=2.0,
+        ),
+        to_dict=lambda: {"model_type": "qwen3_5"},
     )
     server_args = ServerArgs(
         model_path="dummy",
@@ -180,6 +186,8 @@ def _make_qwen3_vl_processor(
         mm_preprocessing_device=mm_preprocessing_device,
         mm_feature_transport=mm_feature_transport,
         mm_preprocess_cache_size_mb=mm_preprocess_cache_size_mb,
+        mm_processor_worker_num=1,
+        mm_io_worker_num=2,
         disable_radix_cache=disable_radix_cache,
     )
     reset_context()
@@ -589,7 +597,7 @@ class TestQwenVLEndToEndFixedCameraFastPath(CustomTestCase):
         ]
         pil_batch = [Image.fromarray(a) for a in real_arrays]
 
-        with patch.dict(os.environ, {"SGLANG_VLM_CACHE_SIZE_MB": "0"}):
+        with envs.SGLANG_VLM_CACHE_SIZE_MB.override(0):
             # reference CPU processor output
             cpu_proc, prompt_ids = _make_qwen3_vl_processor(
                 mm_preprocessing_device="cpu",
@@ -714,7 +722,7 @@ class TestQwenVLEndToEndFixedCameraFastPath(CustomTestCase):
         pil_batch = [Image.fromarray(a) for a in arrays]
         two_prompt = [1, _START, _IMAGE, _END, _START, _IMAGE, _END, 2]
 
-        with patch.dict(os.environ, {"SGLANG_VLM_CACHE_SIZE_MB": "0"}):
+        with envs.SGLANG_VLM_CACHE_SIZE_MB.override(0):
             # reference output
             ref_proc, _ = _make_qwen3_vl_processor(
                 mm_preprocessing_device="cpu",
