@@ -714,6 +714,12 @@ class OpenAIServingResponses(OpenAIServingChat):
             return self.create_error_response(
                 template_error, param="chat_template_kwargs"
             )
+        if request.truncation == "auto":
+            return self.create_error_response(
+                'truncation="auto" is not supported. Shorten the input on the client '
+                'and omit truncation or set it to "disabled".',
+                param="truncation",
+            )
         if not self.enable_response_store and request.previous_response_id is not None:
             return self._response_store_disabled_error("previous_response_id")
 

@@ -2129,6 +2129,7 @@ def test_unservable_web_tool_requests_fail_before_any_turn():
         (_browse_request(include=["message.output_text.logprobs"]), None, "logprobs"),
         (_browse_request(tool_choice="required", max_tool_calls=0), None, "required"),
         (_browse_request(max_output_tokens=-1), None, "max_output_tokens"),
+        (_browse_request(truncation="auto"), None, "truncation"),
         (
             _browse_request(tools=[{**web_search, "external_web_access": False}]),
             None,
