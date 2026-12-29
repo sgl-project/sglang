@@ -23,6 +23,7 @@ from sglang.srt.entrypoints.v1_loads import (
     _num_accelerators_per_dp_rank,
 )
 from sglang.srt.environ import envs
+from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.load_snapshot import ShmLoadSnapshotWriter
 from sglang.srt.managers.utils import compute_num_reserved_tokens
 from sglang.srt.mem_cache.hicache_storage import PoolName
@@ -62,6 +63,9 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs as PyServerArgs
 
 logger = logging.getLogger(__name__)
+
+# The choices of ``--log-requests-level``.
+LOG_REQUESTS_LEVELS = (0, 1, 2, 3)
 
 
 def _build_server_args(
@@ -302,20 +306,7 @@ def _build_server_args(
         metrics=(
             _build_metrics_config(ext) if get_observability().enable_metrics else None
         ),
-        request_log=(
-            ext.RequestLogConfig(
-                **request_log_settings(
-                    get_observability().log_requests_level,
-                    request_class,
-                    get_observability().log_requests_format,
-                ),
-                **_request_log_targets(
-                    get_observability().log_requests_target, port_offset
-                ),
-            )
-            if get_observability().log_requests
-            else None
-        ),
+        **_request_logging(ext, request_class or GenerateReqInput, port_offset),
         crash_dump=bool(get_observability().crash_dump_folder),
         server_added_custom_params=list(server_added_custom_params),
     )
@@ -344,6 +335,48 @@ def vlm_warmup_image_base64(scheduler: Scheduler) -> Optional[str]:
     return _get_vlm_warmup_image_base64(model_info)
 
 
+def _request_logging(
+    ext: ModuleType, request_class: type, port_offset: int
+) -> Dict[str, Any]:
+    """The request log the launch asks for, and what ``/configure_logging``
+    changes it and turns on the request dumps from: every level's settings in
+    both formats, and what a dumped request object holds."""
+    level = get_observability().log_requests_level
+    log_format = get_observability().log_requests_format
+    targets = _request_log_targets(get_observability().log_requests_target, port_offset)
+    modes = {
+        (mode_level, mode_format): ext.RequestLogConfig(
+            **request_log_settings(mode_level, request_class, mode_format), **targets
+        )
+        for mode_level in LOG_REQUESTS_LEVELS
+        for mode_format in ("text", "json")
+    }
+    return dict(
+        request_log=(
+            modes[level, log_format] if get_observability().log_requests else None
+        ),
+        runtime_logging=ext.RuntimeLoggingConfig(
+            log_requests_level=level,
+            json=log_format == "json",
+            modes=[
+                (mode_level, settings) for (mode_level, _), settings in modes.items()
+            ],
+            request_module=request_class.__module__,
+            request_defaults=request_dump_defaults(request_class),
+        ),
+    )
+
+
+def request_dump_defaults(request_class: type) -> List[Tuple[str, str]]:
+    """The attributes of a normalized ``request_class`` request, each with its
+    value as JSON when the client sets none: what a request dump's objects hold
+    beneath the client's own values."""
+    request = request_class(text="")
+    request.normalize_batch_and_arguments()
+    unset = vars(request) | {"rid": None, "text": None}
+    return [(name, json.dumps(value)) for name, value in unset.items()]
+
+
 def request_log_settings(
     level: int, request_class: Optional[type], log_format: str = "text"
 ) -> Dict[str, Any]:
@@ -356,7 +389,6 @@ def request_log_settings(
         ChatCompletionRequest,
         CompletionRequest,
     )
-    from sglang.srt.managers.io_struct import GenerateReqInput
 
     request_class = request_class or GenerateReqInput
     logger = RequestLogger(

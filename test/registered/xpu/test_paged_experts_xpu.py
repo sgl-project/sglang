@@ -22,7 +22,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_xpu_ci(est_time=150, suite="extra-test-1-gpu-xpu")
+register_xpu_ci(est_time=150, suite="extra-scheduled-test-1-gpu-xpu")
 
 PROMPTS = [
     "Natalia sold clips to 48 of her friends in April, and then she sold half as many "
