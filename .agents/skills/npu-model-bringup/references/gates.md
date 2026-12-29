@@ -16,7 +16,7 @@ Check:
 - SGLang model class resolves for this architecture; model instantiation/weight-load path reached.
 - Account for every checkpoint key. Record exact missing or unexpected keys and explain intentional exclusions such as non-text towers or separate draft weights. Verify all required text weights loaded.
 - Inventory each quantization scheme and missing operators. Check precision per projection before merging weights. Verify scales, offsets, packing, shard order, activation scaling and clipping order against the reference. Keep incompatible projections separate. Check the installed operator package version, signature and layout.
-- Reuse matching S2 tests and load logs. CPU checks can establish configuration or mapping, not real loading or device dispatch. Verify those on the actual serving revision and rerun what changed. No mandatory CPU simulation before NPU work.
+- Reuse matching S2 evidence. Verify loading and required dispatch on the serving revision using load logs, effective settings and execution evidence. CPU checks or a correct answer alone cannot prove dispatch. Use [targeted checks](adaptation.md#s2-adaptation) for remaining gaps on the active path. G1 requires no per-operator test suite.
 
 Evidence: `trials/<id>/results/g1_*.log` (or json), key mapping report, `gates.md` entry with verdict + path.
 

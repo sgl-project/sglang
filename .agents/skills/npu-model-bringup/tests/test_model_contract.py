@@ -83,6 +83,7 @@ class ContractTest(unittest.TestCase):
         self.assertIn("current_trial: scan-01", saved)
         self.assertIn("G2=pending", saved)
         self.assertIn("in_flight: unsubmitted", saved)
+        self.assertRegex(saved, r"(?m)^- next_action: .*S1.*baseline")
 
     def test_checkpoint_written_before_review_and_resume_idempotent(self):
         self.initialize_run()

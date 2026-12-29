@@ -304,7 +304,7 @@ def save_checkpoint(run: Path, out: Path, result: dict, digest: str) -> None:
     action = (
         "Resolve invalid scan and retry in a fresh trial"
         if status == "invalid"
-        else ("Record source and KB evidence, then test the first unresolved mapping in S2")
+        else "Review S1 launch requirements for the text baseline in parallel where possible"
     )
     fields = {
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -346,7 +346,7 @@ def save_checkpoint(run: Path, out: Path, result: dict, digest: str) -> None:
                 )
             draft = (
                 f"\n## S1 static evidence: {trial}\n\n{evidence}\n\n"
-                "Checkpoint declarations only. Loader, state, operator and numerical checks remain open.\n\n"
+                "Checkpoint declarations only. Runtime behavior and accuracy are unverified.\n\n"
                 f"    {block}\n"
             )
             replace_run_file(contract, existing.rstrip() + "\n" + draft)

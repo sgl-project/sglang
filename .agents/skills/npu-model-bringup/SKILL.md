@@ -61,7 +61,7 @@ Before E0 handoff use the coordinator binding and [E0 recovery](references/envir
 
 ### E0 ENVIRONMENT
 
-Give the [environment worker](references/environment.md) the intake, mode, run ID and absolute `$RUN` path. Include authorized MindIE installation and client configuration paths. A plan ends here with its actual status. For a successful full check or setup, verify the original receipt on the coordinator using the worker's digest.
+**Establish a reproducible environment without inference.** Give one [environment worker](references/environment.md) the intake, mode, run ID and absolute `$RUN` path. Include authorized MindIE installation and client configuration. A plan ends with its actual status. For a successful full check or setup, verify the original coordinator receipt against the worker's digest.
 
 ```bash
 python3 -I "$SKILL/scripts/e0/e0_bootstrap.py" --config "$RUN/e0.json" --handoff "$RECEIPT_SHA256" --json
@@ -71,17 +71,19 @@ Require exit 0 and `phase=all, status=ok`. Match the action, actual SSH destinat
 
 ### S1 CONTRACT
 
-PM runs [one target scan and a local import](references/model-contract.md#collect-once) for the assigned trial. Keep weights on the target. Check the producer exit, summary and imported evidence before dispatch. Route [scan issues](references/model-contract.md#follow-up-only-where-needed) to the relevant specialist. Give three workers the same local evidence paths and separate local trials. Run concurrently when possible. Workers may write their own trial notes only. No device tests or model edits.
+**Choose a viable text baseline.** PM runs [one target scan and a local import](references/model-contract.md#collect-once). Verify the producer exit, paths and digests. Keep weights on the target. Share the evidence with three analysts in separate local trials. Run concurrently when possible. Ask for startup findings and sources first. Route [scan issues](references/model-contract.md#follow-up-only-where-needed) to the relevant owner.
 
-1. [Architecture](references/model-contract.md) traces the text path, loader, quantization, KV, tokenizer and serving protocol.
-2. [Knowledge](references/model-contract.md#knowledge-lookup) checks KBs and related changes for fixes, gaps and boundary tests.
-3. [Operators](references/operator-catalog.md) checks required operations, implementations and installed ABI.
+1. [Architecture](references/model-contract.md) identifies the text entry point, loader, precision, KV, tokenizer and required flags.
+2. [Knowledge](references/model-contract.md#knowledge-lookup) checks the KBs and relevant fixes for startup constraints.
+3. [Operators](references/operator-catalog.md#static-inventory) checks required implementations and installed ABI. PM merges the catalog and assigns only launch dependencies.
 
-PM [merges the verified sections](references/model-contract.md#hand-off-decisions-not-raw-files) without repeating the surveys. Give each unresolved baseline gap one concrete S2 test.
+For `direct` runs continuing to S2, have the service owner [draft the launcher locally](references/adaptation.md#minimal-service) during this analysis. The architecture worker can own both tasks. No deployment, model edits or device tests in S1.
+
+PM verifies the [launch decisions](references/model-contract.md#hand-off-decisions-not-raw-files) from all three roles. For `stop_after=S1`, finish the static handoff and stop. Otherwise record the decisions and move to S2 without waiting for supporting notes. Track unfinished work in `STATE.md`.
 
 ### S2 ADAPT
 
-Assign each gap and success condition to an [adaptation worker](references/adaptation.md#s2-adaptation). With `direct`, the worker selects the smallest useful CPU or NPU test, reproduces, patches and retests. The service owner validates the integrated model with a real request. With `static-only`, report unverified paths and stop before runtime acceptance.
+**Serve the full text model and get a correct answer.** With `direct`, the [service owner](references/adaptation.md#s2-adaptation) fixes startup and correctness issues on the selected path. Use supplied examples and native commands. Avoid custom frameworks and speculative operator tests. Prepare checks and benchmarks locally during loading. Report the live job and first correct answer promptly. Keep the same owner into S3 when in scope. With `static-only`, report unverified paths and stop before runtime acceptance.
 
 ### S3 BASELINE
 

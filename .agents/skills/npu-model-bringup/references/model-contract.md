@@ -1,10 +1,10 @@
 # S1: interpret checkpoint evidence
 
-Start from the existing `summary.json` and static contract, not a new scan. The architecture worker drafts the model and reference findings in its own trial. Check only relevant fields and serving code. Standalone collection without `--run` writes evidence only.
+Start with the existing `summary.json` and static contract. Use targeted checks and the pinned serving revision. Keep all three analyses on the same scan. Standalone collection without `--run` writes evidence only.
 
 ## Collect once
 
-**Target container.** PM stages and hash-checks the three `scripts/s1/` files under `$REMOTE_RUN`. Using Python 3.11+, scan the verified read-only weights once into a fresh execution directory. `--weights` and `--run` are mutually exclusive.
+**Target container.** PM stages and hash-checks the three `scripts/s1/` files under `$REMOTE_RUN`. Using Python 3.11+, scan the verified read-only weights once. Leave `$REMOTE_TRIAL/s1` absent so the collector can create it. `--weights` and `--run` are mutually exclusive.
 
 ```bash
 python3 -I -B "$REMOTE_RUN/scripts/s1/collect.py" --weights "$WEIGHTS" --out "$REMOTE_TRIAL/s1"
@@ -31,7 +31,7 @@ python3 -I -B "$SKILL/scripts/s1/collect.py" --run "$RUN" --out "$LOCAL_TRIAL/s1
 
 ## Knowledge lookup
 
-In S1 the knowledge worker owns searches. In subsequent stages the assigned owner reuses matching findings and checks new failures or proposed changes. Search both coordinator checkouts with `git grep -il` and read relevant sections only. Start with `cannbot-knowledge` under `knowledge/model/inference/` and `knowledge/ops/`, and `sglang-kb` under `wiki/index.md`, `wiki/运行环境/`, `wiki/推理服务/` and `wiki/算子与编译/`.
+In S1 the knowledge worker searches for startup constraints first. Stop expanding a topic once the launch decision has evidence or a documented gap. Later owners reuse matching findings and check new failures or proposed changes. Search both coordinator checkouts with `git grep -il` and read relevant sections only. Start with `cannbot-knowledge` under `knowledge/model/inference/` and `knowledge/ops/`, and `sglang-kb` under `wiki/index.md`, `wiki/运行环境/`, `wiki/推理服务/` and `wiki/算子与编译/`.
 
 Use the E0 `evidence.local.cli` for `kb query --navigation-only` and `kb explain` on one pinned ref at a time. Check inner status and any spill. For `KB_TOKEN_BUDGET_TOO_SMALL`, use the reported `minimum_tokens` if in scope. Send PM a trial note for `KNOWLEDGE_LOG.md` with queries, pinned sources, applicability, misses and failure evidence. Separate tool faults from KB coverage gaps, argument errors and runtime failures. Include recovered MindIE errors and unresolved gaps in the handoff.
 
@@ -51,14 +51,20 @@ Inspect relevant code and tests from a nearby adaptation and a later fix or reve
 
 ## Hand off decisions, not raw files
 
-Seed the handoff before deeper reading. For each gap, write **known fact → source → unresolved assumption → smallest test** as soon as the evidence is available. If the checkout and imported implementation differ, record both revisions and the single path chosen for testing. Use S2 to decide disputed runtime behavior; do not reread both trees to resolve it statically. Never present unverified behavior as a fact.
+Record **known fact → source → impact on the selected baseline** as evidence arrives. Separate known incompatibilities from questions the first integrated run can answer. Keep unused alternatives marked unverified until selected. If the checkout and imported implementation differ, record both revisions and the single path chosen for testing.
 
-Each worker drafts its section in the assigned trial. Send PM the decisions, gaps, section paths and digests. PM verifies the key claims, resolves conflicts and merges the verified sections into the shared records without retyping them or importing entire reports into chat. Return missing details to their author.
+Each analyst sends the startup decision, evidence path and digest as soon as available. Cite relevant lines and KB results. Skip broad surveys of optional features. PM reconciles all three findings before S2.
 
-- **`MODEL_CONTRACT.md`**: record checkpoint revision and metadata hashes, text architecture, attention/KV/state, MoE, quantization, loader mappings, draft and excluded weights, tokenizer and serving choices. For key claims cite a file/field or commit/line and label `authoritative`, `reference-code`, `inferred` or `unverified`. End with a short S2 list: gap → relevant code → smallest test. Consult vendor recipes, shipped source as text and pinned implementations for unresolved semantics.
+- Confirm the E0 and scan binding, serving revision, import path, text entry point, weights, required precision and proposed split.
+- Identify required operator support, known incompatibilities and any fix needed before loading. Resolve conflicting launch instructions. Keep open questions that the first service run can answer.
+- Lock the agreed settings in `ENDSTATE.md`. Link the scan and the startup findings in the existing records below. Respect `static-only` and `stop_after`.
+
+PM can now assign S2. Finish supporting notes locally in parallel with startup. Report any change to a launch decision immediately. Recheck affected evidence before timing. On clients without interim messages, return the concise findings as the handoff.
+
+- **`MODEL_CONTRACT.md`**: record checkpoint revision and metadata hashes, text architecture, attention/KV/state, MoE, quantization, loader mappings, draft and excluded weights, tokenizer and serving choices. For key claims cite a file/field or commit/line and label `authoritative`, `reference-code`, `inferred` or `unverified`. Identify any prerequisite for loading the selected text model. Consult vendor recipes, shipped source as text and pinned implementations for unresolved semantics.
 - **`KNOWLEDGE_LOG.md`**: incorporate the [knowledge worker's evidence](#knowledge-lookup), including failed calls and coverage gaps.
-- **`OPERATOR_CATALOG.md`**: merge the [operator worker's static findings](operator-catalog.md). Link existing KB searches and name the S2 tests needed to verify actual dispatch.
+- **`OPERATOR_CATALOG.md`** — PM merges the [static inventory](operator-catalog.md#static-inventory) and the knowledge worker's relevant findings. Flag only gaps that affect the selected launch for S2. An `installed_unverified` entry can be verified during full-model execution. No per-operator test queue.
 - **`REFERENCES.md`**: cite the applicable cookbook if available, any gaps, tokenizer hash, template or request handler and recommended sampling. Independent logits or CPU slices are optional diagnostics.
-- PM locks the initial topology, allowed splits, [measurement contract](gates.md#tuning-checks-s3s5), E0 dataset digest and [S6 evaluation settings](gates.md#g2-gpqa-diamond-accuracy) in [ENDSTATE.md](state-templates.md#endstatemd). Keep model recommendations separate from the locked settings. Verify actual KV precision in S2.
+- In [ENDSTATE.md](state-templates.md#endstatemd), PM locks each phase's [workload, target](gates.md#tuning-checks-s3s5) and user constraints, plus the E0 dataset digest and [S6 evaluation settings](gates.md#g2-gpqa-diamond-accuracy). Record starting topologies and allowed splits. Keep launch and benchmark settings tunable per phase unless explicitly fixed. Verify actual KV precision in S2.
 
-Before S2, link the collector summary, `KNOWLEDGE_LOG.md` and merged records in the run checkpoint. Confirm that gaps have source evidence, operator constraints and actionable tests. Static metadata cannot pass G1 or G2.
+PM links verified sections in the run checkpoint. Keep detailed evidence in the originating trial and update only the affected decisions. Static metadata cannot pass G1 or G2.

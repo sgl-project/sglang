@@ -4,13 +4,11 @@ Work only on the assigned gap, files and trial. Do not delegate or change accept
 
 ## S2 adaptation
 
-Choose the smallest test that answers the question. Under `direct` you can schedule and run real NPU tests yourself, including loading the checkpoint and starting a minimal text service. No separate PM approval or prior CPU pass is needed. Follow [device ownership](#device-ownership). Under `static-only` do not use devices, load the model or launch a service; report the remaining checks.
+Under `direct`, the service owner resolves startup issues and runs the [minimal service](#minimal-service) on the full model. Workers follow [device ownership](#device-ownership) within their assignment. Use CPU checks where sufficient. NPU work needs no prior CPU pass or separate PM approval. Under `static-only`, report remaining checks without loading the model or using devices.
 
-- Pure config, mapping or math: use CPU tests when sufficient. If a test needs elaborate device stubs, prefer the real backend when authorized.
-- Quantization, attention or MoE: exercise the actual installed operator at representative shapes, checking layout, scales, packing, activation and dispatch. Reuse compatible operators before implementing new ones.
-- Loader, distributed execution, memory or end-to-end behavior: go directly to the required load, collective or [minimal service](#minimal-service). Do not wait for unrelated CPU suites.
+Use [verified transfers](state-templates.md#artifact-transfer), `flock`, `npu-smi`, process listings, service logs and `curl` directly. Record commands and exits. Avoid custom supervisors, transfer clients and runtime hooks. Add a small check only for missing evidence.
 
-Verify the integrated text path when authorized. A CPU pass or smoke request alone cannot establish full acceptance.
+Start with effective settings, load logs and real requests. Isolate a call only for unresolved failures, contradictory numbers, a patch regression or missing [gate](gates.md) evidence on this path. Reuse existing tests. Match the deployed backend, per-rank shape, inputs and reference. For a required missing or incorrect operation, implement the smallest compatible fix, check [actual dispatch](operator-catalog.md#dispatch-evidence) and retest the integrated model. Stop when the affected path works and the assigned checks pass. An unused backend or a synthetic shape alone does not block this baseline.
 
 ## Failure triage
 
@@ -50,15 +48,17 @@ Under lock, recheck identity, mounts, code, selected devices and memory using st
 
 ## Minimal service
 
-Adapt [serve.sh](../assets/serve/serve.sh) under `scripts/<full-model-name>/serve/mix/` in a private trial. Keep variants separate. Use `bash -n` and verify the synced copy's digest before launching with Bash and no arguments. Under `static-only`, stop at inspection and syntax checks.
+For `direct` work continuing past S1, the assigned service owner can prepare a local copy of [serve.sh](../assets/serve/serve.sh) under `$LOCAL_TRIAL/scripts/<full-model-name>/serve/mix/` during static analysis. Use E0 paths and the applicable cookbook. Run `bash -n`. Wait for PM's S2 handoff before deploying. Check the final flags and synced digest before launching with Bash and no arguments. Keep variants separate.
 
 - Adapt the tuned A3 example for smoke testing. Disable decode graphs, speculation and overlap. Remove the decode batch list and optional fused MoE configuration. Use the simplest compatible backend. Omit MoE-only flags and EP on dense models. Remove `--trust-remote-code` unless reviewed and authorized.
 - Verify model precision, KV and index cache storage, and Attention compute dtype separately. Preserve required quantization and operators. Check context, page size, memory, head and expert partitioning. The example uses 16 logical devices on 8 physical packages with equal TP, EP and Attention DP. Do not also set `--dp-size` to that count.
-- Use the installed CANN setup path and put mounted drivers ahead of development stubs. New A5 containers set `ASCEND_USE_FIA=1`. The loopback interfaces assume one host. Check CPU affinity and measure AIV, HCCL buffers, streams and allocator settings against the baseline.
+- Source the installed CANN setup before enabling Bash nounset. Put mounted drivers ahead of development stubs. Prepend the checkout to `PYTHONPATH` while preserving vendor paths. New A5 containers set `ASCEND_USE_FIA=1`. Loopback assumes one host. Assess CPU affinity, AIV, HCCL buffers, streams and allocator settings during tuning.
 
-Resolve absolute paths before `cd`. Record PID, group, port, argv, startup log and real exit status. Stop polling when the process exits or a scheduler fails; inspect the first failing rank. Verify `/health`, `/server_info` and [one real answer](gates.md#one-real-answer-s2s3) reusable in S3. Report a live service to PM; retain it for S3 only within scope. At a stop boundary drain and verify cleanup unless the user requested a live handoff.
+Resolve absolute paths before `cd`. Record PID, group, port, argv, startup log and real exit status. During loading and graph capture, prepare the local checks and [AISBench copies](measurement.md#aisbench) in scope. On a transient health failure check compilation progress. Stop polling on process exit or scheduler failure and inspect the first failing rank.
 
-When a later trial will use [native profiling](performance-tuning.md#native-profiling), prepare authorized admin access before launch. Keep the profiler off during formal measurements.
+Verify `/health`, `/server_info` and [one real answer](gates.md#one-real-answer-s2s3). Report live ownership and evidence immediately. If a client or check fails, fix and retry just that step on the healthy service. For a server failure, preserve the first error and exit, verify cleanup, apply the smallest fix and retry without waiting for a narrative report. At a stop boundary drain and verify cleanup unless a live handoff was requested.
+
+If S3.5 is in scope, prepare [native profiling](performance-tuning.md#native-profiling) before the first reusable launch. Verify the server mode, admin access, writable trace space and the client's access to `/server_info` without exposing keys. Keep capture and diagnostic logging off during formal measurements.
 
 ## S3 acceptance and baseline
 
