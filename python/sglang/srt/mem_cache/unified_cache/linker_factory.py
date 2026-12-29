@@ -43,7 +43,6 @@ def create_unified_cache_linker(
 ) -> UnifiedCacheLinker:
     options, backend_config = parse_linker_load_options(config)
     load_mode = options.load_mode
-    prefetch_policy = options.prefetch_policy
     prefetch_async_lookup = options.prefetch_async_lookup
     extra_config = backend_config
     if backend == "dynamic":
@@ -113,7 +112,7 @@ def create_unified_cache_linker(
     )
     if load_mode is not None or not isinstance(linker_cls, type):
         linker.load_mode = effective_load_mode
-    linker.prefetch_policy = prefetch_policy
+    linker.prefetch_policy = options.prefetch_policy
     if prefetch_async_lookup is not None or not isinstance(linker_cls, type):
         linker.prefetch_async_lookup = effective_async_lookup
     linker.prefetch_lookahead = options.prefetch_lookahead

@@ -31,7 +31,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from itertools import islice
 from typing import TYPE_CHECKING, NamedTuple, Optional
@@ -51,6 +51,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     evictable_by_sub_pool,
 )
 from sglang.srt.mem_cache.capacity import shares_memory
+from sglang.srt.mem_cache.common import storage_prefetch_end
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -62,11 +63,10 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import (
     ComponentType,
     ExternalLinkerLoadPhase,
-    FullComponent,
     LinkerTransferPhase,
-    MambaComponent,
     TreeComponent,
 )
+from sglang.srt.mem_cache.unified_cache.prefetch_window import PrefetchWindow
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.utils import get_device_module
@@ -267,9 +267,17 @@ class UnifiedCacheLinker(ABC):
             self.layer_done_counter, min(self.pools[PoolName.DRAFT].layer_mapping)
         )
 
+    def eviction_scope(self, transfers: list[PoolTransfer]):
+        """Wrap the allocator frees for a node's resident device rows."""
+        return nullcontext()
+
     def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
         """Read all layers; the future completes after all device writes stop."""
         return None
+
+    def prefetch_direct(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
+        """Read all layers directly from storage, bypassing peer fanout."""
+        return self.prefetch(transfers)
 
     def select_prefetch_path(
         self,
@@ -458,11 +466,6 @@ class _ExternalCachePrefetch:
     discard: bool = False
     # Outcome label when it ends unpublished for a known reason; "failed" otherwise.
     stop_reason: str = ""
-    # Rejected because HBM could not fit the load even after eviction.
-    hbm_alloc_rejected: bool = False
-    # Ensures rejection tokens are published at most once and never after release.
-    rejection_published: bool = False
-    released: bool = False
 
 
 class _PendingOffload(NamedTuple):
@@ -506,7 +509,11 @@ class UnifiedCacheLinkerWrapper:
                 f"supported: {cache_linker.supported_load_modes}."
             )
         self.prefetch_async_lookup = cache_linker.prefetch_async_lookup
-        self.prefetch_lookahead = cache_linker.prefetch_lookahead
+        self.prefetch_window = (
+            PrefetchWindow(self, cache_linker.prefetch_lookahead)
+            if self.load_mode == "prefetch" and cache_linker.prefetch_lookahead >= 0
+            else None
+        )
         self.kv_sharded = (
             page_interleave_shard_size(cache.token_to_kv_pool_allocator) > 1
         )
@@ -526,9 +533,12 @@ class UnifiedCacheLinkerWrapper:
             for component in cache._components_tuple
             if not any(component is window for window in self._skipped_windows)
         )
+        swa = cache.components.get(ComponentType.SWA)
+        self._prefetch_swa = swa if swa not in self._skipped_windows else None
         # rid -> what match found, consumed by the next init_load_back.
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
         self.prefetches: dict[CacheRequestHandle, _ExternalCachePrefetch] = {}
+        self.rejected_tokens: dict[CacheRequestHandle, int] = {}
         # Requests loading in the batch being built, then its counter index once
         # the batch starts; finish_loads consumes both after its forward.
         self.inflight_load_rids: list[str] = []
@@ -557,6 +567,11 @@ class UnifiedCacheLinkerWrapper:
         self.metrics = cache.metrics_collector
         if self.metrics is not None:
             self.metrics.init_linker_metrics()
+
+    def eviction_scope(self, node_id: NodeId):
+        if not self.cache_linker.publishes_inserted_kv:
+            return nullcontext()
+        return self.cache_linker.eviction_scope(self._resident_transfers(node_id))
 
     @property
     def layer_done_counter(self) -> object:
@@ -802,7 +817,12 @@ class UnifiedCacheLinkerWrapper:
             req,
             req.full_untruncated_fill_ids,
             is_bigram=self.cache.tree_core.is_eagle,
-            limit=req._compute_max_prefix_len(len(req.full_untruncated_fill_ids)),
+            # Keep the restored window at the boundary admission can match.
+            limit=storage_prefetch_end(
+                self.cache,
+                req,
+                req._compute_max_prefix_len(len(req.full_untruncated_fill_ids)),
+            ),
         ).page_aligned(page)
         start = req.prefix_len
         last_hash = self.cache.get_last_hash_value(req.last_node)
@@ -839,9 +859,7 @@ class UnifiedCacheLinkerWrapper:
                 )
                 if self.metrics is not None:
                     self.metrics.increment_linker_failures("lookup")
-            accepted = torch.tensor([lookup_future is not None], dtype=torch.int)
-            self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
-            if not accepted.item():
+            if not self._all_ranks_succeeded(lookup_future is not None):
                 if lookup_future is not None:
                     lookup_future.cancel()
                 return
@@ -884,80 +902,31 @@ class UnifiedCacheLinkerWrapper:
         policy = self.cache.prefetch_stop_policy
         if policy == "wait_complete":
             return False
-        if policy == "timeout":
-            now = time.perf_counter()
-            expired = torch.tensor(
-                state.wait_started is not None
-                and now - state.wait_started > state.timeout_s,
-                dtype=torch.int,
-            )
-            self.cache._all_reduce_attn_groups(expired, torch.distributed.ReduceOp.MAX)
-            if not expired.item():
-                if state.wait_started is None:
-                    state.wait_started = now
-                return False
-        # Consume any fully completed read before stopping without launching
-        # new LOAD allocations for unrelated requests mid-admission.
-        self.check_prefetch_events(promote_lookups=False)
-        state = self.prefetches.get(request)
-        if state is not None and not state.stop_reason:
-            state.stop_reason = "stopped"
-        self._cancel_prefetch(request)
+        if policy == "timeout" and not self._expired_prefetches([request]):
+            return False
+        self._stop_prefetches([request])
         return True
 
-    def advance_active_prefetch_timeouts(self) -> None:
-        if self.cache.prefetch_stop_policy != "timeout":
-            return
-        active = [
-            (req, state) for req, state in self.prefetches.items() if not state.discard
-        ]
-        if not active:
-            return
+    def _expired_prefetches(
+        self, requests: list[CacheRequestHandle]
+    ) -> list[CacheRequestHandle]:
         now = time.perf_counter()
-        expired = torch.tensor(
-            [
-                int(
-                    state.wait_started is not None
-                    and now - state.wait_started > state.timeout_s
-                )
-                for _, state in active
-            ],
-            dtype=torch.int,
-        )
-        self.cache._all_reduce_attn_groups(expired, torch.distributed.ReduceOp.MAX)
-        expired_reqs: list[CacheRequestHandle] = []
-        for (req, state), exp in zip(active, expired.tolist(), strict=True):
-            if exp:
-                expired_reqs.append(req)
-            elif state.wait_started is None:
+        expired = []
+        for request in requests:
+            state = self.prefetches[request]
+            if state.wait_started is None:
                 state.wait_started = now
-        if expired_reqs:
-            self.check_prefetch_events(promote_lookups=False)
-            for req in expired_reqs:
-                state = self.prefetches.get(req)
-                if state is not None and not state.stop_reason:
-                    state.stop_reason = "stopped"
-                self._cancel_prefetch(req)
+            expired.append(now - state.wait_started > state.timeout_s)
+        votes = self._max_across_ranks(*expired)
+        return [req for req, stop in zip(requests, votes, strict=True) if stop]
 
-    def stop_displaced_active_prefetches(
-        self, keep_handles: set[CacheRequestHandle]
-    ) -> None:
-        if self.cache.prefetch_stop_policy != "best_effort":
+    def _stop_prefetches(self, requests: list[CacheRequestHandle]) -> None:
+        if not requests:
             return
-        displaced = [
-            req
-            for req, state in self.prefetches.items()
-            if not state.discard and req not in keep_handles
-        ]
-        if not displaced:
-            return
+        # Publish finished reads without allocating unrelated loads mid-admission.
         self.check_prefetch_events(promote_lookups=False)
-        for req in displaced:
-            state = self.prefetches.get(req)
-            if state is not None and not state.discard:
-                if not state.stop_reason:
-                    state.stop_reason = "stopped"
-                self._cancel_prefetch(req)
+        for request in requests:
+            self._cancel_prefetch(request, reason="stopped")
 
     def _cancel_prefetch(self, request: CacheRequestHandle, reason: str = "") -> None:
         state = self.prefetches.get(request)
@@ -1010,14 +979,6 @@ class UnifiedCacheLinkerWrapper:
             if transfer.name == pool and transfer.device_indices is not None
         )
 
-    def active_prefetch_count(self) -> int:
-        """Prefetches still eligible to publish (excludes discarded writes)."""
-        return sum(1 for state in self.prefetches.values() if not state.discard)
-
-    def prefetch_kv_tokens(self) -> int:
-        """KV tokens in flight across all live prefetches."""
-        return self.prefetch_size(PoolName.KV)
-
     def prefetch_capacity_limit(self, spans: Sequence[int]) -> int:
         """Number of leading candidates whose combined prefetch fits on this rank."""
         cache = self.cache
@@ -1039,7 +1000,7 @@ class UnifiedCacheLinkerWrapper:
                 self.cache_linker.pinned_slots(PoolName.KV) * cache.page_size
             )
             full_room = allocator.owner_available_size() + max(
-                0, cache.evictable_size() - pinned_tokens
+                0, cache.full_evictable_size() - pinned_tokens
             )
             window_room = {
                 name: cache.window_available_size(name)
@@ -1220,109 +1181,84 @@ class UnifiedCacheLinkerWrapper:
             return 0, None
         return pages, submit
 
-    def _prefetch_pre_evict_consensus(
-        self, can_load: bool, pages: int
-    ) -> tuple[bool, bool]:
-        full_comp = next(
-            (c for c in self._components if isinstance(c, FullComponent)),
-            None,
-        )
-        mamba_comp = next(
-            (c for c in self._components if isinstance(c, MambaComponent)),
-            None,
-        )
-        allocator = self.cache.token_to_kv_pool_allocator
-        use_uniform_evict = (
-            allocator is not None
-            and not shares_memory(allocator)
-            and (full_comp is not None or mamba_comp is not None)
-        )
-        if not use_uniform_evict:
-            gate = torch.tensor([int(can_load)], dtype=torch.int)
-            self.cache._all_reduce_attn_groups(gate, torch.distributed.ReduceOp.MIN)
-            return bool(gate[0].item()), True
+    def _all_ranks_succeeded(self, local_success: bool) -> bool:
+        vote = torch.tensor([local_success], dtype=torch.int)
+        self.cache._all_reduce_attn_groups(vote, torch.distributed.ReduceOp.MIN)
+        return bool(vote.item())
 
-        num_tokens = pages * self.cache.page_size
-        full_storage_sub = (
-            full_comp.storage_and_sub_pool() if full_comp is not None else None
-        )
-        prev_evictable: Optional[tuple[int, int]] = None
+    def _max_across_ranks(self, *values: int) -> list[int]:
+        vote = torch.tensor(values, dtype=torch.int64)
+        self.cache._all_reduce_attn_groups(vote, torch.distributed.ReduceOp.MAX)
+        return vote.tolist()
+
+    def _can_reclaim(self, component: ComponentType, shortfall: int) -> bool:
+        if component == ComponentType.MAMBA:
+            return shortfall <= self.cache.mamba_evictable_size(include_pinned=False)
+        evictable = self.cache.tree_core.component_evictable_size(component)
+        if component == ComponentType.FULL:
+            evictable -= (
+                self.cache_linker.pinned_slots(PoolName.KV) * self.cache.page_size
+            )
+        return shortfall <= evictable
+
+    def _admit_prefetch(
+        self, request: CacheRequestHandle, *, pages: int, lease_acquired: bool
+    ) -> bool:
+        cache = self.cache
+        if shares_memory(cache.token_to_kv_pool_allocator):
+            # Shared pools reclaim the joint demand during allocation.
+            return self._all_ranks_succeeded(lease_acquired)
+
+        demand = {ComponentType.FULL: pages * cache.page_size}
+        if ComponentType.MAMBA in cache.components:
+            demand[ComponentType.MAMBA] = 1
+        # Static pools have at most one SWA window.
+        swa = self._prefetch_swa
+        if swa is not None:
+            demand[ComponentType.SWA] = (
+                min(pages, swa.full_window_pages) * cache.page_size
+            )
+
+        stalled = False
         while True:
-            if full_storage_sub is not None:
-                storage, sub_pool = full_storage_sub
-                full_fit = bool(storage.units_fit(sub_pool, num_tokens))
-                full_avail = int(storage.available_units(sub_pool))
-                full_evictable = int(self.cache.evictable_size())
-                full_can_fit = full_fit or (full_avail + full_evictable >= num_tokens)
-            else:
-                full_fit = True
-                full_avail = num_tokens
-                full_evictable = 0
-                full_can_fit = True
-
-            if mamba_comp is not None:
-                mamba_avail = int(allocator.state_slots.available_size())
-                mamba_fit = mamba_avail >= 1
-                mamba_evictable = int(
-                    self.cache.mamba_evictable_size(include_pinned=False)
-                )
-                mamba_can_fit = mamba_fit or (mamba_avail + mamba_evictable >= 1)
-            else:
-                mamba_fit = True
-                mamba_avail = 1
-                mamba_evictable = 0
-                mamba_can_fit = True
-
-            gate = torch.tensor(
-                [
-                    int(can_load),
-                    int(full_can_fit and mamba_can_fit),
-                    int(full_fit),
-                    int(mamba_fit),
-                    full_avail,
-                    full_evictable,
-                    mamba_evictable,
-                ],
-                dtype=torch.int64,
+            shortfalls = {
+                component: max(0, required - cache._pool_available(component))
+                for component, required in demand.items()
+            }
+            can_reclaim = not stalled and all(
+                self._can_reclaim(component, shortfall)
+                for component, shortfall in shortfalls.items()
+                if shortfall
             )
-            self.cache._all_reduce_attn_groups(gate, torch.distributed.ReduceOp.MIN)
-            (
-                all_can_load,
-                all_can_fit,
-                all_full_fit,
-                all_mamba_fit,
-                min_full_avail,
-                min_full_evictable,
-                min_mamba_evictable,
-            ) = (int(x) for x in gate.tolist())
-            if not all_can_load:
-                return False, True
-            if not all_can_fit:
-                return True, False
-            if all_full_fit and all_mamba_fit:
-                return True, True
-            full_shortfall = (
-                max(self.cache.page_size, num_tokens - min_full_avail)
-                if not all_full_fit
-                else 0
+            # Check feasibility locally, then evict the same amounts on every rank.
+            lease_failed, blocked, *targets = self._max_across_ranks(
+                not lease_acquired, not can_reclaim, *shortfalls.values()
             )
-            mamba_shortfall = 1 if not all_mamba_fit else 0
-            if (full_shortfall > 0 and min_full_evictable <= 0) or (
-                mamba_shortfall > 0 and min_mamba_evictable <= 0
-            ):
-                return True, False
-            cur_evictable = (min_full_evictable, min_mamba_evictable)
-            if prev_evictable is not None and not (
-                (full_shortfall > 0 and cur_evictable[0] < prev_evictable[0])
-                or (mamba_shortfall > 0 and cur_evictable[1] < prev_evictable[1])
-            ):
-                return True, False
-            prev_evictable = cur_evictable
-            self.cache.evict(
+            if lease_failed:
+                return False
+            if not any(targets):
+                return True
+            if blocked:
+                self.rejected_tokens[request] = demand[ComponentType.FULL]
+                return False
+
+            eviction_targets = dict(zip(demand, targets, strict=True))
+            evicted = cache.evict(
                 EvictParams(
-                    num_tokens=full_shortfall,
-                    mamba_num=mamba_shortfall,
+                    num_tokens=eviction_targets[ComponentType.FULL],
+                    mamba_num=eviction_targets.get(ComponentType.MAMBA, 0),
+                    window_num_tokens=(
+                        {swa.window_sub_pool: eviction_targets[ComponentType.SWA]}
+                        if swa is not None
+                        else {}
+                    ),
                 )
+            )
+            # A peer-pinned victim leaves the tree before its slot becomes reusable.
+            stalled = not (
+                evicted.num_tokens_evicted
+                or evicted.mamba_num_evicted
+                or any(evicted.window_num_tokens_evicted.values())
             )
 
     def _start_prefetch_load(
@@ -1334,77 +1270,51 @@ class UnifiedCacheLinkerWrapper:
         submit: PrefetchSubmitFn | None = None,
     ) -> None:
         submit_fn = self.cache_linker.prefetch if submit is None else submit
-        end = state.device_hit_len + pages * self.cache.page_size
-        state.key = state.key[:end]
-        can_load = False
+        num_tokens = pages * self.cache.page_size
+        state.key = state.key[: state.device_hit_len + num_tokens]
         try:
-            can_load = submit is not None or self._lease_agreed_prefix(
+            lease_acquired = submit is not None or self._lease_agreed_prefix(
                 rid=request.rid,
                 hashes=state.hashes,
                 restorable=restorable,
                 pages=pages,
             )
         except Exception:
+            lease_acquired = False
+            logger.warning("External linker prefetch lease failed", exc_info=True)
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("load")
+
+        if not self._admit_prefetch(
+            request, pages=pages, lease_acquired=lease_acquired
+        ):
+            state.stop_reason = "rejected"
+            self._finish_prefetch(request, publish=False)
+            return
+
+        capacity_rejected = False
+        try:
+            transfers = state.component_transfers
+            hit = ExternalCacheHitMarker(state.hashes[:pages], state.device_hit_len)
+            allocated, _ = self._allocate_load_transfers(state.req, hit, transfers)
+            capacity_rejected = not allocated
+            if allocated:
+                state.load_future = submit_fn([transfer for _, transfer in transfers])
+        except Exception:
             logger.warning("External linker prefetch submission failed", exc_info=True)
             if self.metrics is not None:
                 self.metrics.increment_linker_failures("load")
-        all_can_load, all_can_fit = self._prefetch_pre_evict_consensus(can_load, pages)
-        alloc_ok = all_can_fit
-        if all_can_load and alloc_ok:
-            try:
-                for component in self._components:
-                    transfer = component.build_external_linker_transfer(
-                        LinkerTransferPhase.LOAD, None, state.hashes[:pages]
-                    )
-                    if transfer is None:
-                        alloc_ok = False
-                        break
-                    state.component_transfers.append((component, transfer))
-            except Exception:
-                alloc_ok = False
-                logger.warning(
-                    "External linker prefetch allocation failed", exc_info=True
-                )
-                if self.metrics is not None:
-                    self.metrics.increment_linker_failures("load")
-        if (
-            all_can_load
-            and alloc_ok
-            and len(state.component_transfers) == len(self._components)
-        ):
-            try:
-                state.load_future = submit_fn(
-                    [transfer for _, transfer in state.component_transfers]
-                )
-            except Exception:
-                logger.warning(
-                    "External linker prefetch submission failed", exc_info=True
-                )
-                if self.metrics is not None:
-                    self.metrics.increment_linker_failures("load")
-        accepted = torch.tensor(
-            [
-                state.load_future is not None,
-                state.load_future is None or state.load_future.done(),
-                alloc_ok,
-            ],
-            dtype=torch.int,
+
+        future = state.load_future
+        rejected, writing, out_of_capacity = self._max_across_ranks(
+            future is None, future is not None and not future.done(), capacity_rejected
         )
-        self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
-        all_accepted, all_done, all_alloc_ok = accepted.tolist()
-        if not all_accepted:
-            state.stop_reason = "rejected"
-            state.hbm_alloc_rejected = not all_alloc_ok
-            # Publish the HBM rejection outcome immediately once consensus is
-            # reached so scheduler admission sees it even while another rank's
-            # in-flight load is still draining, and a late release cannot leak.
-            if state.hbm_alloc_rejected and not state.released:
-                needed = max(0, end - state.device_hit_len)
-                if needed > 0:
-                    self.cache.prefetch_rejected_tokens_by_reqid[request] = needed
-                state.rejection_published = True
-            self._cancel_prefetch(request)
-            if all_done:
+        if rejected:
+            # Report rejection once, even while a peer's write is still draining.
+            if out_of_capacity:
+                self.rejected_tokens[request] = num_tokens
+            self._cancel_prefetch(request, reason="rejected")
+            if not writing:
                 self._finish_prefetch(request, publish=False)
 
     def _finish_prefetch(self, request: CacheRequestHandle, *, publish: bool) -> None:
@@ -1423,15 +1333,6 @@ class UnifiedCacheLinkerWrapper:
             self.metrics.increment_linker_prefetch_requests(outcome)
         try:
             if not publish:
-                if (
-                    state.hbm_alloc_rejected
-                    and not state.rejection_published
-                    and not state.released
-                ):
-                    needed = max(0, end - state.device_hit_len)
-                    if needed > 0:
-                        self.cache.prefetch_rejected_tokens_by_reqid[request] = needed
-                    state.rejection_published = True
                 self._update_load(
                     ExternalLinkerLoadPhase.ABORT, None, state.component_transfers, end
                 )
@@ -1524,14 +1425,10 @@ class UnifiedCacheLinkerWrapper:
         self, *, rid: str, hashes: list[str], restorable: list[int], pages: int
     ) -> int:
         """The agreed ``pages`` if every rank holds it leased, else 0."""
-        leased = torch.tensor(
-            self._lease_agreed_prefix(
-                rid=rid, hashes=hashes, restorable=restorable, pages=pages
-            ),
-            dtype=torch.int,
+        leased = self._lease_agreed_prefix(
+            rid=rid, hashes=hashes, restorable=restorable, pages=pages
         )
-        self.cache._all_reduce_attn_groups(leased, torch.distributed.ReduceOp.MIN)
-        return pages if leased.item() else 0
+        return pages if self._all_ranks_succeeded(leased) else 0
 
     def _lease_agreed_prefix(
         self, *, rid: str, hashes: list[str], restorable: list[int], pages: int
@@ -1586,28 +1483,18 @@ class UnifiedCacheLinkerWrapper:
             return 0, req.last_node
 
         device_hit_len = hit.device_hit_len
-        tail_hashes = hit.tail_hashes
-        prefix_len = device_hit_len + len(tail_hashes) * cache.page_size
+        prefix_len = device_hit_len + len(hit.tail_hashes) * cache.page_size
 
-        # Build per-component linker transfers.
-        component_transfers: list[tuple[TreeComponent, PoolTransfer]] = []
-        rotation_base = None
-        for component in self._components:
-            if self.kv_sharded and component.component_type == ComponentType.FULL:
-                rotation_base, transfer = self._take_sharded_load_slots(req, hit)
-            else:
-                transfer = component.build_external_linker_transfer(
-                    LinkerTransferPhase.LOAD, None, tail_hashes
-                )
-            if transfer is None:
-                self._update_load(
-                    ExternalLinkerLoadPhase.ABORT,
-                    req,
-                    component_transfers,
-                    prefix_len,
-                )
-                return 0, req.last_node
-            component_transfers.append((component, transfer))
+        component_transfers = []
+        allocated, rotation_base = self._allocate_load_transfers(
+            req, hit, component_transfers
+        )
+        # finish_loads must see identical request lists on every attention rank.
+        if not self._all_ranks_succeeded(allocated):
+            self._update_load(
+                ExternalLinkerLoadPhase.ABORT, req, component_transfers, prefix_len
+            )
+            return 0, req.last_node
 
         full_transfer = component_transfers[0][1]
         assert full_transfer.name == PoolName.KV
@@ -1684,6 +1571,26 @@ class UnifiedCacheLinkerWrapper:
         req.host_hit_is_storage = True
         return len(full_transfer.device_indices), req.last_node
 
+    def _allocate_load_transfers(
+        self,
+        req: Req,
+        hit: ExternalCacheHitMarker,
+        transfers: list[tuple[TreeComponent, PoolTransfer]],
+    ) -> tuple[bool, int | None]:
+        # Keep partial allocations visible to ABORT even if a later builder raises.
+        rotation_base = None
+        for component in self._components:
+            if self.kv_sharded and component.component_type == ComponentType.FULL:
+                rotation_base, transfer = self._take_sharded_load_slots(req, hit)
+            else:
+                transfer = component.build_external_linker_transfer(
+                    LinkerTransferPhase.LOAD, None, hit.tail_hashes
+                )
+            if transfer is None:
+                return False, None
+            transfers.append((component, transfer))
+        return True, rotation_base
+
     def _take_sharded_load_slots(
         self, req: Req, hit: ExternalCacheHitMarker
     ) -> tuple[Optional[int], Optional[PoolTransfer]]:
@@ -1744,7 +1651,7 @@ class UnifiedCacheLinkerWrapper:
         """Publish newly inserted resident KV rows to a peer-sharing linker."""
         if not self.cache_linker.publishes_inserted_kv or node_id is None:
             return
-        transfers = self._build_publish_transfers(node_id)
+        transfers = self._resident_transfers(node_id)
         if not transfers:
             return
         lock = self.cache.inc_lock_ref(node_id).to_dec_params()
@@ -1761,7 +1668,7 @@ class UnifiedCacheLinkerWrapper:
             node_id, lock, _ = self.pending_publications.popleft()
             self.cache.dec_lock_ref(node_id, lock)
 
-    def _build_publish_transfers(self, node_id: NodeId) -> list[PoolTransfer]:
+    def _resident_transfers(self, node_id: NodeId) -> list[PoolTransfer]:
         tree = self.cache.tree_core
         hashes = tree.get_hash_values(node_id)
         if not hashes:
@@ -1776,7 +1683,7 @@ class UnifiedCacheLinkerWrapper:
 
             hit_policy = PoolHitPolicy.TRAILING_PAGES
             if ct == ComponentType.FULL:
-                name, indices, keys = PoolName.KV, value.to(torch.int64), list(hashes)
+                name, indices, keys = PoolName.KV, value, list(hashes)
                 hit_policy = PoolHitPolicy.ALL_PAGES
             elif ct == ComponentType.MAMBA:
                 name, indices, keys = PoolName.MAMBA, value, [hashes[-1]]
@@ -2046,6 +1953,7 @@ class UnifiedCacheLinkerWrapper:
             state.stop_reason = state.stop_reason or "released"
             self._finish_prefetch(request, publish=False)
         self.hit_markers.clear()
+        self.rejected_tokens.clear()
         self.inflight_load_rids.clear()
         self.rejected_pp_loads.clear()
         self.private_load_indices.clear()
@@ -2067,10 +1975,7 @@ class UnifiedCacheLinkerWrapper:
     def release_request(self, request: CacheRequestHandle) -> None:
         rid = request.rid
         self.hit_markers.pop(rid, None)
-        self.cache.prefetch_rejected_tokens_by_reqid.pop(request, None)
-        state = self.prefetches.get(request)
-        if state is not None:
-            state.released = True
+        self.rejected_tokens.pop(request, None)
         self._cancel_prefetch(request, reason="released")
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.

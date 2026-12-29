@@ -5,8 +5,10 @@ import unittest
 from array import array
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import timedelta
 from itertools import product
 from queue import Queue
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -35,6 +37,8 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
+from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
@@ -73,7 +77,7 @@ from sglang.test.kits.unified_radix_cache.fixtures import (
     node_device_value,
 )
 from sglang.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 from sglang.test.tree_slots import FAMILY_OF
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -217,13 +221,14 @@ def _cache_for_wrapper(**kwargs):
         "_components_tuple": (),
         "components": {},
         "tree_core": SimpleNamespace(enable_external_cache_linker=False),
+        "window_reprefill_tail_tokens": lambda req=None: 0,
         "tree_components": (ComponentType.FULL,),
         "write_through_threshold": 256,
         "pp_size": 1,
         "pp_group": None,
         "metrics_collector": None,
         "token_to_kv_pool_allocator": None,
-        "prefetch_rejected_tokens_by_reqid": {},
+        "_all_reduce_attn_groups": lambda tensor, op: None,
     }
     defaults.update(kwargs)
     # The stand-in's window slots, as a tree with these slots reports them.
@@ -435,70 +440,6 @@ class _StagedObjectStore:
         return [sum(s) for s in sizes]
 
 
-class TestFullComponentSuicidalEvictionGuard(CustomTestCase):
-    """A LOAD transfer that even full eviction cannot fit must not evict."""
-
-    def _component(self, available, evictable, fit):
-        from sglang.srt.mem_cache.unified_cache.components.full import FullComponent
-
-        storage = SimpleNamespace(
-            units_fit=lambda sub_pool, count: fit,
-            available_units=lambda sub_pool: available,
-            take_units=MagicMock(return_value=torch.arange(8, dtype=torch.int64)),
-        )
-        slot = SimpleNamespace(component="FULL")
-        params = SimpleNamespace(tree_slots=(slot,))
-        cache = SimpleNamespace(
-            page_size=1,
-            enable_session_radix_cache=False,
-            token_to_kv_pool_allocator=SimpleNamespace(),
-            evictable_size=lambda: evictable,
-            evict_for_alloc=MagicMock(),
-        )
-        comp = FullComponent(cache, params, slot)
-        comp.storage_and_sub_pool = lambda: (storage, "full")
-        return comp, storage
-
-    def test_impossible_fit_returns_none_without_evicting(self):
-        comp, storage = self._component(available=4, evictable=2, fit=False)
-        with patch(
-            "sglang.srt.mem_cache.unified_cache.components.full.shares_memory",
-            return_value=False,
-        ):
-            result = comp.build_external_linker_transfer(
-                LinkerTransferPhase.LOAD, None, ["k"] * 8
-            )
-        self.assertIsNone(result)
-        comp.cache.evict_for_alloc.assert_not_called()
-        storage.take_units.assert_not_called()
-
-    def test_possible_fit_evicts_and_allocates(self):
-        comp, storage = self._component(available=4, evictable=6, fit=False)
-        with patch(
-            "sglang.srt.mem_cache.unified_cache.components.full.shares_memory",
-            return_value=False,
-        ):
-            result = comp.build_external_linker_transfer(
-                LinkerTransferPhase.LOAD, None, ["k"] * 8
-            )
-        self.assertIsNotNone(result)
-        comp.cache.evict_for_alloc.assert_called_once()
-        storage.take_units.assert_called_once()
-
-    def test_shared_memory_pool_still_evicts(self):
-        # On shared-memory allocators eviction is the allocator's own decision.
-        comp, storage = self._component(available=0, evictable=0, fit=False)
-        with patch(
-            "sglang.srt.mem_cache.unified_cache.components.full.shares_memory",
-            return_value=True,
-        ):
-            result = comp.build_external_linker_transfer(
-                LinkerTransferPhase.LOAD, None, ["k"] * 8
-            )
-        self.assertIsNotNone(result)
-        comp.cache.evict_for_alloc.assert_called_once()
-
-
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class TestStagedLoad(CustomTestCase):
     def setUp(self):
@@ -581,6 +522,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         metrics=None,
         load_mode="prefetch",
         async_lookup=True,
+        lookahead=0,
     ):
         cfg = CacheConfig(
             page_size=1 if mamba else 2,
@@ -602,6 +544,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             backend.pools[PoolName.SWA] = object()
         backend.load_mode = load_mode
         backend.prefetch_policy = policy
+        backend.prefetch_lookahead = lookahead
         if async_lookup:
             backend.prefetch_async_lookup = True
         backend.lookup_futures = []
@@ -690,6 +633,98 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         if complete_lookup and len(backend.lookup_futures) > submitted:
             backend.lookup_futures[-1].set_result(list(backend.restorable))
             cache.linker.check_prefetch_events()
+
+    def test_admission_does_not_promote_an_unrelated_ready_lookup(self):
+        cache, backend, req, allocator = self._fixture(policy="best_effort")
+        self._enqueue(cache, req)
+        self._enqueue(cache, self._request("other", start=11), complete_lookup=False)
+        backend.lookup_futures[-1].set_result(backend.restorable)
+        assert cache.check_prefetch_progress(req.cache_request_handle)
+        assert allocator.available_size() == 26
+        assert len(backend.prefetch_futures) == 1
+        cache.linker.check_prefetch_events()
+        assert len(backend.prefetch_futures) == 2
+        self._assert_balanced(cache, allocator)
+
+    def test_blocked_window_respects_stop_policy(self):
+        for policy in ("best_effort", "timeout", "wait_complete"):
+            with self.subTest(policy=policy):
+                cache, backend, old, allocator = self._fixture(policy=policy)
+                self._enqueue(cache, old)
+                write = backend.prefetch_futures[0]
+                assert write.set_running_or_notify_cancel()
+                head = self._request("head", start=11)
+                head.external_prefetch_pending = True
+                window = cache.linker.prefetch_window
+                window.begin_pass(1)
+                window.dispatch([head, old], allocatable=1, no_token=True, running=1)
+                if policy == "timeout":
+                    assert head.external_prefetch_pending
+                    state = cache.linker.prefetches[old.cache_request_handle]
+                    state.wait_started -= state.timeout_s + 1
+                    window.begin_pass(1)
+                    window.dispatch(
+                        [head, old], allocatable=1, no_token=True, running=1
+                    )
+                assert head.external_prefetch_pending == (policy == "wait_complete")
+                assert allocator.available_size() == 26
+                write.set_result(True)
+                cache.linker.check_prefetch_events()
+                assert self._match(cache, old).device_prefix_len == (
+                    6 if policy == "wait_complete" else 0
+                )
+                self._assert_balanced(cache, allocator)
+
+    def test_fixed_window_counts_draining_writes_only_against_memory(self):
+        cache, backend, old, allocator = self._fixture(lookahead=1)
+        self._enqueue(cache, old)
+        assert backend.prefetch_futures[0].set_running_or_notify_cancel()
+        cache.linker.release_request(old.cache_request_handle)
+        head = self._request("head", start=11)
+        head.external_prefetch_pending = old.external_prefetch_pending = True
+        window = cache.linker.prefetch_window
+        window.begin_pass(2)
+        window.dispatch([old, head], allocatable=2, no_token=False, running=1)
+        assert old.external_prefetch_pending and head.external_prefetch_pending
+        window.dispatch([head, old], allocatable=2, no_token=False, running=1)
+        assert not head.external_prefetch_pending
+        assert allocator.available_size() == 26
+
+    def test_synchronous_capacity_rejection_stops_lookahead(self):
+        cache, backend, head, allocator = self._fixture(async_lookup=False, mamba=True)
+        slots = allocator.state_slots
+        held = slots.alloc(slots.available_size())
+        tail = self._request("tail", start=11)
+        head.external_prefetch_pending = tail.external_prefetch_pending = True
+        window = cache.linker.prefetch_window
+        window.begin_pass(2)
+        window.dispatch([head, tail], allocatable=2, no_token=False, running=1)
+        assert cache.pop_prefetch_rejected_tokens(head.cache_request_handle) == 6
+        assert tail.external_prefetch_pending
+        slots.free(held)
+        self._assert_balanced(cache, allocator)
+
+    def test_prefetch_respects_window_reprefill_tail(self):
+        cache, backend, req, allocator = self._fixture(swa=True)
+        # Seven input tokens with a two-token replay tail leave five usable
+        # tokens, or two complete pages. The last page cannot be admitted.
+        backend.restorable = [1, 2]
+        with patch.object(cache, "window_reprefill_tail_tokens", return_value=2):
+            self._enqueue(cache, req)
+            self.assertEqual(len(backend.submit_lookup.call_args.args[1][0].keys), 2)
+            backend.prefetch_futures[-1].set_result(True)
+            cache.linker.check_prefetch_events()
+            req.init_next_round_input(cache, match_mode=PrefixMatchMode.PROBE)
+            self.assertEqual(req.prefix_len, 4)
+        self._assert_balanced(cache, allocator)
+
+    def test_prefetch_skips_lookup_when_replay_tail_covers_prompt(self):
+        cache, backend, req, allocator = self._fixture(swa=True)
+        with patch.object(cache, "window_reprefill_tail_tokens", return_value=7):
+            self._enqueue(cache, req)
+        backend.submit_lookup.assert_not_called()
+        self.assertFalse(backend.prefetch_futures)
+        self._assert_balanced(cache, allocator)
 
     def test_prefetch_lookup_is_non_blocking_and_allocates_only_after_hit(self):
         cache, backend, req, allocator = self._fixture()
@@ -1177,6 +1212,8 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 available = allocator.available_size()
                 with patch.object(backend, "prefetch", return_value=None):
                     self._enqueue(cache, req)
+                rejected = cache.pop_prefetch_rejected_tokens(req.cache_request_handle)
+                assert rejected == (6 if unavailable == "capacity" else 0)
                 assert cache.check_prefetch_progress(req.cache_request_handle)
                 assert not cache.linker.prefetches
                 assert not backend.prefetch.called
@@ -1284,184 +1321,184 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         self._assert_balanced(cache, allocator)
         cache.sanity_check()
 
-    def test_alloc_failure_records_rejected_tokens(self):
+    def test_impossible_load_preserves_resident_kv(self):
         cache, backend, req, allocator = self._fixture()
-        # The transfer builder bails out before allocating when HBM cannot fit.
-        component = cache.linker._components[0]
-        captured = {}
-        real_build = component.build_external_linker_transfer
-
-        def refuse(phase, node, keys):
-            # Only the LOAD allocation is impossible; LOOKUP/OFFLOAD must
-            # still build or the prefetch never starts.
-            if phase != LinkerTransferPhase.LOAD:
-                return real_build(phase, node, keys)
-            captured["keys"] = list(keys) if keys else keys
-            return None
-
-        component.build_external_linker_transfer = MagicMock(side_effect=refuse)
-        self._enqueue(cache, req, complete_lookup=True)
-
-        self.assertFalse(backend.prefetch_futures)
-        self.assertNotIn(req.cache_request_handle, cache.linker.prefetches)
-        rejected = cache.pop_prefetch_rejected_tokens(req.cache_request_handle)
-        self.assertGreater(rejected, 0)
-        self.assertEqual(rejected, len(captured["keys"]) * cache.page_size)
-        # Popped once, gone the second time.
-        self.assertEqual(
-            cache.pop_prefetch_rejected_tokens(req.cache_request_handle), 0
+        backend.offload = lambda transfers, session_id=None: False
+        cache.insert(
+            InsertParams(key=RadixKey(array("q", [11, 12])), value=allocator.alloc(2))
         )
+        held_tokens = allocator.alloc(26)
+        # The only resident page is still being read by a peer.
+        backend.pinned_slots = lambda pool: int(pool == PoolName.KV)
+        self._enqueue(cache, req)
+        assert not backend.prefetch_futures
+        assert cache.evictable_size() == 2
+        assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 6
+        assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 0
+        allocator.free(held_tokens)
+        self._assert_balanced(cache, allocator)
 
-    def test_backend_rejection_does_not_record_rejected_tokens(self):
+    def test_prefetch_errors_do_not_request_capacity_retry(self):
         cache, backend, req, allocator = self._fixture()
-        # Transfers build fine, but the backend refuses the submission.
-        backend.prefetch = MagicMock(return_value=None)
-        self._enqueue(cache, req, complete_lookup=True)
+        for method in ("_lease_agreed_prefix", "_allocate_load_transfers"):
+            with (
+                self.subTest(method=method),
+                patch.object(cache.linker, method, side_effect=RuntimeError),
+            ):
+                self._enqueue(cache, req)
+                assert not cache.linker.prefetches
+                assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 0
+                self._assert_balanced(cache, allocator)
 
-        self.assertNotIn(req.cache_request_handle, cache.linker.prefetches)
-        self.assertEqual(
-            cache.pop_prefetch_rejected_tokens(req.cache_request_handle), 0
+    def test_prefetch_evicts_past_peer_pinned_mamba(self):
+        """A peer-pinned checkpoint delays slot reuse until the next victim."""
+        from sglang.srt.mem_cache.storage.supernode.peer import SlotGuard
+
+        cache, backend, req, allocator = self._fixture(mamba=True)
+        backend.offload = lambda transfers, session_id=None: False
+        slots = allocator.state_slots
+        guard = SlotGuard(lambda _: None)
+        guard.attach(
+            slots, PoolName.MAMBA, drain_methods=("available_size", "_do_alloc")
         )
+        backend.pinned_slots = lambda pool: guard.resident_pinned_slots_by_pool[pool]
 
-    def test_lease_exception_runs_collective_without_alloc_rejection(self):
-        cache, backend, req, allocator = self._fixture()
-        cache.linker._lease_agreed_prefix = MagicMock(
-            side_effect=RuntimeError("re-lookup failed")
-        )
-        self._enqueue(cache, req, complete_lookup=True)
+        def insert_checkpoint(token):
+            return cache.insert(
+                InsertParams(
+                    key=RadixKey(array("q", [token])),
+                    value=allocator.alloc(1),
+                    mamba_value=slots.alloc(1),
+                )
+            ).last_device_node
 
-        self.assertNotIn(req.cache_request_handle, cache.linker.prefetches)
-        self.assertEqual(
-            cache.pop_prefetch_rejected_tokens(req.cache_request_handle), 0
-        )
+        first_node = insert_checkpoint(11)
+        insert_checkpoint(12)
+        page_hash = cache.tree_core.get_last_hash_value(first_node)
+        checkpoint = node_device_value(cache, first_node, ComponentType.MAMBA).item()
+        pinned_slot = (PoolName.MAMBA, checkpoint)
+        guard.publish([(PoolName.MAMBA, page_hash, checkpoint, pinned_slot)])
+        guard.pin("reader", 10.0, {PoolName.MAMBA: [page_hash]})
 
-    def test_two_rank_asymmetric_availability_prevents_divergent_eviction(self):
-        """When rank 1 cannot fit even after evicting, rank 0 must not evict."""
-        from sglang.srt.mem_cache.unified_cache.components import FullComponent
+        held_states = slots.alloc(slots.available_size())
+        self._enqueue(cache, req)
+        assert pinned_slot in guard.deferred_releases
+        assert len(backend.prefetch_futures) == 1
+        guard.unpin("reader", 10.0)
+        slots.free(held_states)
+        self._assert_balanced(cache, allocator)
 
-        def make_rank(avail: int, evictable: int):
-            evicted = []
-            storage = SimpleNamespace(
-                units_fit=lambda sp, n: avail >= n,
-                available_units=lambda sp: avail,
-                take_units=MagicMock(return_value=torch.arange(8, dtype=torch.int64)),
+    def test_linker_capacity_across_ranks(self):
+        """A single rank can veto a load or set the eviction target for both ranks."""
+
+        def run_rank(rank, store_path):
+            torch.distributed.init_process_group(
+                "gloo",
+                init_method=f"file://{store_path}",
+                rank=rank,
+                world_size=2,
+                timeout=timedelta(seconds=15),
             )
-            slot = SimpleNamespace(component="FULL")
-            params = SimpleNamespace(tree_slots=(slot,))
-            cache = _cache_for_wrapper(
-                page_size=1,
-                enable_session_radix_cache=False,
-                token_to_kv_pool_allocator=SimpleNamespace(pools_share_memory=False),
-                evictable_size=lambda: evictable,
-                evict=lambda ep: evicted.append(ep.num_tokens),
-                evict_for_alloc=MagicMock(),
-            )
-            comp = FullComponent(cache, params, slot)
-            comp.storage_and_sub_pool = lambda: (storage, "full")
-            cache._components_tuple = (comp,)
-            cache.components = {ComponentType.FULL: comp}
-            wrapper = UnifiedCacheLinkerWrapper(cache, _FakeLinker())
-            return wrapper, cache, evicted
+            try:
+                self._check_layer_wise_rollback(rank)
+                self._check_prefetch_capacity(rank)
+                self._check_prefetch_window(rank)
+                self._check_partial_rejection(rank)
+            finally:
+                self.doCleanups()
+                torch.distributed.destroy_process_group()
 
-        w0, c0, ev0 = make_rank(avail=4, evictable=4)
-        w1, c1, ev1 = make_rank(avail=3, evictable=4)
-        c0._all_reduce_attn_groups = lambda v, op: v.copy_(
-            torch.minimum(v, torch.tensor([1, 0, 0, 1, 3, 4, 0], dtype=torch.int64))
+        with TemporaryDirectory() as directory:
+            fork_ranks(run_rank, args=(f"{directory}/store",), nprocs=2)
+
+    def _check_layer_wise_rollback(self, rank):
+        cache, backend, req, allocator = self._fixture(
+            mamba=True, load_mode="layer_wise"
         )
-        c1._all_reduce_attn_groups = lambda v, op: v.copy_(
-            torch.minimum(v, torch.tensor([1, 1, 0, 1, 4, 4, 0], dtype=torch.int64))
-        )
-        self.assertEqual(w0._prefetch_pre_evict_consensus(True, 8), (True, False))
-        self.assertEqual(w1._prefetch_pre_evict_consensus(True, 8), (True, False))
-        self.assertEqual(ev0, [])
-        self.assertEqual(ev1, [])
+        cache.attn_tp_group = torch.distributed.group.WORLD
+        slots = allocator.state_slots
+        held_states = slots.alloc(slots.available_size() if rank == 1 else 0)
+        cache.linker.hit_markers[req.rid] = ExternalCacheHitMarker(["page"], 0)
+        assert cache.linker.load_back(req) == (0, req.last_node)
+        assert not backend.queued_loads
+        assert not cache.linker.inflight_load_rids
+        slots.free(held_states)
+        self._assert_balanced(cache, allocator)
 
-        # When both can fit (rank 0 avail=5, rank 1 avail=3, evictable=6, need 8),
-        # both evict the identical shortfall of 5 tokens.
-        r0_state = {"avail": 5, "evictable": 6}
-        r1_state = {"avail": 3, "evictable": 6}
-        ev_r0, ev_r1 = [], []
+    def _check_prefetch_window(self, rank):
+        cache, backend, head, allocator = self._fixture(mamba=True)
+        backend.publishes_inserted_kv = True
+        cache.attn_tp_group = torch.distributed.group.WORLD
+        window = cache.linker.prefetch_window
+        held = allocator.alloc(28 if rank else 0)
+        head.external_prefetch_pending = True
+        head.external_prefetch_min_hbm_tokens = 6
+        window.begin_pass(1 + rank)
+        assert 1 + rank - window.extra_rows == 1
+        slots = allocator.state_slots
+        held_states = slots.alloc(slots.available_size() if rank else 0)
+        budget = PrefillBudget(allocator, cache)
+        budget.peer_capacity = window.peer_capacity()
+        assert budget.remaining_total == 4
+        assert not budget.state_slots_fit(1)
+        slots.free(held_states)
+        window.dispatch([head], allocatable=1, no_token=False, running=1)
+        assert head.external_prefetch_pending
+        assert not backend.lookup_futures
+        assert window.sync_admission(rank == 0, rank == 1) == (True, True)
+        allocator.free(held)
+        window.begin_pass(2)
+        window.dispatch([head], allocatable=2, no_token=False, running=1)
+        assert not head.external_prefetch_pending
+        assert len(backend.lookup_futures) == 1
 
-        def make_evicting_rank(st, log):
-            storage = SimpleNamespace(
-                units_fit=lambda sp, n: st["avail"] >= n,
-                available_units=lambda sp: st["avail"],
-            )
-            slot = SimpleNamespace(component="FULL")
-            params = SimpleNamespace(tree_slots=(slot,))
+    def _check_prefetch_capacity(self, rank):
+        cache, backend, req, allocator = self._fixture(swa=True)
+        cache.attn_tp_group = torch.distributed.group.WORLD
+        window = allocator.swa_attn_allocator
+        held_window = window.alloc(window.available_size() if rank == 1 else 0)
+        self._enqueue(cache, req)
+        assert not backend.prefetch_futures
+        assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 6
+        window.free(held_window)
 
-            def do_evict(ep):
-                log.append(ep.num_tokens)
-                st["avail"] += ep.num_tokens
-                st["evictable"] -= ep.num_tokens
-
-            cache = _cache_for_wrapper(
-                page_size=1,
-                enable_session_radix_cache=False,
-                token_to_kv_pool_allocator=SimpleNamespace(pools_share_memory=False),
-                evictable_size=lambda: st["evictable"],
-                evict=do_evict,
-            )
-            comp = FullComponent(cache, params, slot)
-            comp.storage_and_sub_pool = lambda: (storage, "full")
-            cache._components_tuple = (comp,)
-            cache.components = {ComponentType.FULL: comp}
-            wrapper = UnifiedCacheLinkerWrapper(cache, _FakeLinker())
-            return wrapper, cache
-
-        w0, c0 = make_evicting_rank(r0_state, ev_r0)
-        w1, c1 = make_evicting_rank(r1_state, ev_r1)
-        steps0 = [
-            torch.tensor([1, 1, 0, 1, 3, 6, 0], dtype=torch.int64),
-            torch.tensor([1, 1, 1, 1, 8, 1, 0], dtype=torch.int64),
-        ]
-        steps1 = [
-            torch.tensor([1, 1, 0, 1, 3, 6, 0], dtype=torch.int64),
-            torch.tensor([1, 1, 1, 1, 8, 1, 0], dtype=torch.int64),
-        ]
-        c0._all_reduce_attn_groups = lambda v, op: v.copy_(steps0.pop(0))
-        c1._all_reduce_attn_groups = lambda v, op: v.copy_(steps1.pop(0))
-        self.assertEqual(w0._prefetch_pre_evict_consensus(True, 8), (True, True))
-        self.assertEqual(w1._prefetch_pre_evict_consensus(True, 8), (True, True))
-        self.assertEqual(ev_r0, [5])
-        self.assertEqual(ev_r1, [5])
-
-    def test_partial_rejection_publishes_immediately_and_release_prevents_late_leak(
-        self,
-    ):
-        cache, backend, req, allocator = self._fixture()
-        orig_reduce = cache._all_reduce_attn_groups
-
-        def peer_alloc_failed(tensor, op):
-            if tensor.numel() == 3 and tensor.dtype == torch.int:
-                tensor.copy_(torch.tensor([0, 0, 0], dtype=torch.int))
-            else:
-                orig_reduce(tensor, op)
-
-        cache._all_reduce_attn_groups = peer_alloc_failed
-        orig_prefetch = backend.prefetch
-
-        def running_prefetch(transfers):
-            fut = orig_prefetch(transfers)
-            self.assertTrue(fut.set_running_or_notify_cancel())
-            return fut
-
-        backend.prefetch = running_prefetch
-        self._enqueue(cache, req, complete_lookup=True)
-
-        # Rejection is published immediately while the local load is still draining.
-        self.assertIn(req.cache_request_handle, cache.linker.prefetches)
-        self.assertGreater(
-            cache.pop_prefetch_rejected_tokens(req.cache_request_handle), 0
-        )
-        # Releasing the request while the Future is running must not leak a second entry.
-        cache.linker.release_request(req.cache_request_handle)
-        backend.prefetch_futures[-1].set_result(True)
-        cache._all_reduce_attn_groups = lambda t, op: None
+        # Both ranks cache a page. Only rank 1 needs to evict it.
+        backend.restorable = [1]
+        self._enqueue(cache, self._request("resident", start=11))
+        backend.prefetch_futures.pop().set_result(True)
         cache.linker.check_prefetch_events()
-        self.assertEqual(
-            cache.pop_prefetch_rejected_tokens(req.cache_request_handle), 0
-        )
+        backend.restorable = [1, 2, 3]
+        full = allocator.full_attn_allocator
+        held_kv = full.alloc(28 if rank == 1 else 0)
+        self._enqueue(cache, req)
+        assert cache.evictable_size() == 2
+        assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 6
+        full.free(held_kv[:2])
+        self._enqueue(cache, req)
+        assert cache.evictable_size() == 0
+        assert len(backend.prefetch_futures) == 1
+        full.free(held_kv[2:])
+        self._assert_balanced(cache, allocator)
+
+    def _check_partial_rejection(self, rank):
+        cache, backend, req, allocator = self._fixture()
+        cache.attn_tp_group = torch.distributed.group.WORLD
+        handle = req.cache_request_handle
+        # Rank 0 has started writing when rank 1 fails to allocate.
+        write = Future()
+        write.set_running_or_notify_cancel()
+        backend.prefetch = lambda transfers: write
+        if rank == 1:
+            allocator.alloc = lambda count: None
+        self._enqueue(cache, req)
+        assert handle in cache.linker.prefetches
+        assert cache.pop_prefetch_rejected_tokens(handle) == 6
+        cache.linker.release_request(handle)
+        write.set_result(True)
+        cache.linker.check_prefetch_events()
+        assert handle not in cache.linker.prefetches
+        assert cache.pop_prefetch_rejected_tokens(handle) == 0
+        self._assert_balanced(cache, allocator)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "cache fixtures need CUDA")
@@ -2853,57 +2890,6 @@ def test_bidir_linker_rejects_partial_and_preserves_complete_split_state(
         )
         wrapper.prefetch(prefetch_req)
         assert prefetch_req.cache_request_handle not in wrapper.prefetches
-
-
-def test_check_prefetch_progress_does_not_promote_unrelated_async_lookups():
-    from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
-        _ExternalCachePrefetch,
-    )
-
-    cache = _cache_for_wrapper(
-        prefetch_stop_policy="best_effort",
-        _all_reduce_attn_groups=lambda _t, _op: None,
-        dec_lock_ref=lambda *_args, **_kwargs: None,
-    )
-    backend = _FakeLinker()
-    backend.prefetch_async_lookup = True
-    wrapper = UnifiedCacheLinkerWrapper(cache=cache, cache_linker=backend)
-    req_a = CacheRequestHandle(rid="a", attempt_id=0)
-    req_b = CacheRequestHandle(rid="b", attempt_id=0)
-    load_fut = Future()
-    lookup_fut = Future()
-    lookup_fut.set_result([1])
-    wrapper.prefetches[req_a] = _ExternalCachePrefetch(
-        req=SimpleNamespace(rid="a", bidir_prefix_len=-1),
-        key=RadixKey(array("q", [1, 2])),
-        device_hit_len=0,
-        anchor_node_id=0,
-        anchor_lock=None,
-        hashes=["h0"],
-        lookup_future=None,
-        load_future=load_fut,
-        component_transfers=[],
-    )
-    wrapper.prefetches[req_b] = _ExternalCachePrefetch(
-        req=SimpleNamespace(rid="b", bidir_prefix_len=-1),
-        key=RadixKey(array("q", [3, 4])),
-        device_hit_len=0,
-        anchor_node_id=0,
-        anchor_lock=None,
-        hashes=["h1"],
-        lookup_future=lookup_fut,
-        load_future=None,
-        component_transfers=[],
-    )
-    promoted = []
-    wrapper._finish_prefetch_lookup = lambda req: promoted.append(req)
-
-    assert wrapper.check_prefetch_progress(req_a) is True
-    assert promoted == []
-    assert wrapper.prefetches[req_b].lookup_future is lookup_fut
-
-    wrapper.check_prefetch_events()
-    assert promoted == [req_b]
 
 
 if __name__ == "__main__":

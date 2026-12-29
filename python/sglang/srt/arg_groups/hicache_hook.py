@@ -85,6 +85,7 @@ def handle_hicache(server_args: Any):
                 "config was removed in SGLang 1.0; pass the same options as a "
                 "JSON object to --unified-cache-external-linker-config."
             )
+        resolve_hicache_key_scheme(server_args)
         return
 
     # Skip all normalization when neither hicache nor decode-offload path is active.
@@ -153,7 +154,7 @@ def handle_hicache_ratio_default(server_args: Any):
     buffer_only stages in flight rather than retaining, so it needs only
     enough to cover the write backlog plus parked prefetches.
 
-    A decode server keeps the ratio unset here: kv_cache_builder resolves
+    A decode server keeps the ratio unset here: tree_cache_builder resolves
     it against the retraction-backup backend: a host_pool used only as the
     retraction backup gets 0.2 (raised, when --hicache-size is unset, to fit
     one maximum-length request, or two when
@@ -317,6 +318,20 @@ def resolve_hicache_key_scheme(server_args: Any):
             raise ValueError(
                 f"--{name.replace('_', '-')} must be positive, got {value}."
             )
+    if cfg.enable_unified_cache_external_linker:
+        if (
+            cfg.unified_cache_external_linker_backend not in ("mooncake", "mori")
+            or cfg.hicache_storage_layer_partition is not None
+            or cfg.pp_size > 1
+            or cfg.attn_cp_size > 1
+            or cfg.dcp_size > 1
+        ):
+            raise ValueError(
+                "--hicache-storage-key-scheme unified with the direct linker requires "
+                "the Mooncake or Mori backend, PP, attention CP, and DCP sizes of 1, "
+                "and no --hicache-storage-layer-partition."
+            )
+        return
     if cfg.hicache_storage_backend is None:
         raise ValueError(
             "--hicache-storage-key-scheme unified names L3 objects, so it needs "
@@ -462,7 +477,7 @@ def validate_hicache_host_memory_mode(server_args: Any):
         )
 
     # Both modes are defaulted upstream (a decode server resolves the
-    # ratio later, in kv_cache_builder), so this fires only if that
+    # ratio later, in tree_cache_builder), so this fires only if that
     # defaulting regresses -- never build an unsized host pool.
     if (
         cfg.hicache_size <= 0

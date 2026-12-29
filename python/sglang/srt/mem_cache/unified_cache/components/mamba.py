@@ -624,6 +624,8 @@ class MambaComponent(TreeComponent):
         cd = node.component_data[self.component_type]
         freed = 0
         host_freed = 0
+        if cd.value is not None and cd.host_value is not None:
+            self.tree_core.mamba_host_duplicates -= 1
 
         # Device layer
         if EvictLayer.DEVICE in target and cd.value is not None:
@@ -1378,10 +1380,9 @@ class MambaComponent(TreeComponent):
             hit_policy=PoolHitPolicy.TRAILING_PAGES,
         )
         if phase == LinkerTransferPhase.LOAD:
-            slot = self._try_alloc_mamba_slot()
-            if slot is None:
+            transfer.device_indices = self._try_alloc_mamba_slot()
+            if transfer.device_indices is None:
                 return None
-            transfer.device_indices = slot
         return transfer
 
     def update_external_linker_load(
@@ -1613,6 +1614,8 @@ class MambaComponent(TreeComponent):
                 cd = node.component_data[ct]
                 if cd.host_value is None:
                     cd.host_value = transfers[0].host_indices.clone()
+                    if cd.value is not None:
+                        self.tree_core.mamba_host_duplicates += 1
 
         elif phase == CacheTransferPhase.LOAD_BACK:
             # Host-only: the only transfer targets the request's slot, which
@@ -1660,7 +1663,9 @@ class MambaComponent(TreeComponent):
                 return
 
             target_node.component_data[ct].host_value = host_indices.clone()
-            if target_node.component_data[ct].value is None:
+            if target_node.component_data[ct].value is not None:
+                self.tree_core.mamba_host_duplicates += 1
+            else:
                 host_lru = self.tree_core.host_lru_lists[ct]
                 if not host_lru.in_list(target_node):
                     host_lru.insert_mru(target_node)
