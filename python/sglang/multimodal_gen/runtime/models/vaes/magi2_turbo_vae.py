@@ -2,8 +2,13 @@
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from einops import rearrange
 
+from sglang.kernels.ops.diffusion.sites.bitexact_gate import (
+    BitExactFusionGate,
+    tensors_equal,
+)
 from sglang.multimodal_gen.configs.models.vaes.magi2 import (
     Magi2TurboVAEArchConfig,
     Magi2TurboVAEConfig,
@@ -11,14 +16,63 @@ from sglang.multimodal_gen.configs.models.vaes.magi2 import (
 from sglang.multimodal_gen.runtime.layers.activation import get_act_fn
 from sglang.multimodal_gen.runtime.models.vaes.common import ParallelTiledVAE
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanUpsample, unpatchify
+from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
+
+if current_platform.is_cuda():
+    try:
+        from sglang.kernels.ops.diffusion import (
+            can_use_channel_rms_norm_act,
+            channel_rms_norm_act,
+        )
+    except ImportError:  # pragma: no cover
+        can_use_channel_rms_norm_act = None
+        channel_rms_norm_act = None
+else:
+    can_use_channel_rms_norm_act = None
+    channel_rms_norm_act = None
 
 # Hardcoded inside every resnet norm; resnet_norm_eps only reaches the shortcut norm.
 RESNET_INNER_NORM_EPS = 1e-8
+
+# First call per signature checks the fused channel norm + activation against
+# the eager chain; a mismatch disables the fast path for the process.
+_NORM_ACT_GATE = BitExactFusionGate(
+    "MAGI-2 turbo VAE channel RMSNorm + activation", per_signature=True
+)
 
 
 def rms_norm_channels(x: torch.Tensor, eps: float) -> torch.Tensor:
     variance = x.float().pow(2).mean(dim=1, keepdim=True)
     return (x * torch.rsqrt(variance + eps)).to(x.dtype)
+
+
+def _eager_norm_act(x: torch.Tensor, eps: float, act: str) -> torch.Tensor:
+    h = rms_norm_channels(x, eps)
+    if act == "silu":
+        return F.silu(h)
+    if act == "relu":
+        return F.relu(h)
+    return h
+
+
+def _norm_act(x: torch.Tensor, eps: float, act: str) -> torch.Tensor:
+    """``act(rms_norm_channels(x, eps))``: fused bit-exact kernel, else eager."""
+    # Post-upsample frame rearranges hand back a non-contiguous view.
+    x = x.contiguous()
+    if channel_rms_norm_act is not None and can_use_channel_rms_norm_act(x, act):
+        sig = (act, tuple(x.shape))
+        if _NORM_ACT_GATE.can_attempt(sig):
+            return _NORM_ACT_GATE.run(
+                lambda: channel_rms_norm_act(x, eps, act),
+                lambda: _eager_norm_act(x, eps, act),
+                sig=sig,
+                equal=tensors_equal,
+                logger=logger,
+            )
+    return _eager_norm_act(x, eps, act)
 
 
 def pad_time_replicate(x: torch.Tensor, kernel_t: int) -> torch.Tensor:
@@ -125,6 +179,7 @@ class Magi2TurboResnetBlock(nn.Module):
         # Distillation swapped the entry activation of post-upsample blocks.
         self.nonlinearity = get_act_fn("relu" if after_upsample else "silu")
         self.nonlinearity2 = get_act_fn("silu")
+        self._entry_act = "relu" if after_upsample else "silu"
 
         self.conv1 = conv_cls(
             in_channels=in_channels,
@@ -143,13 +198,11 @@ class Magi2TurboResnetBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = rms_norm_channels(x, eps=RESNET_INNER_NORM_EPS)
-        h = self.conv1(self.nonlinearity(h))
-        h = rms_norm_channels(h, eps=RESNET_INNER_NORM_EPS)
-        h = self.conv2(self.nonlinearity2(h))
+        h = self.conv1(_norm_act(x, RESNET_INNER_NORM_EPS, self._entry_act))
+        h = self.conv2(_norm_act(h, RESNET_INNER_NORM_EPS, "silu"))
 
         if self.conv_shortcut is not None:
-            x = self.conv_shortcut(rms_norm_channels(x, eps=self.norm_eps))
+            x = self.conv_shortcut(_norm_act(x, self.norm_eps, "none"))
         return h + x
 
 
@@ -325,8 +378,7 @@ class Magi2TurboDecoder3d(nn.Module):
         for up_block in self.up_blocks:
             x = up_block(x, is_first_chunk=is_first_chunk)
 
-        x = rms_norm_channels(x, eps=RESNET_INNER_NORM_EPS)
-        x = self.conv_out(self.conv_act(x))
+        x = self.conv_out(_norm_act(x, RESNET_INNER_NORM_EPS, "silu"))
         return unpatchify(x, patch_size=self.patch_size)
 
 
