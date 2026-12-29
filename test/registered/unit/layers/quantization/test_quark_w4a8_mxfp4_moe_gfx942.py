@@ -2,7 +2,8 @@
 
 gfx942 has no FP4 MoE kernel, so QuarkW4A8MXFp4MoE hands its experts, with their
 biases, to the triton_kernels path of QuarkW4A4MXFp4MoE. The reference decodes the
-MXFP4 bytes itself and computes in float64.
+MXFP4 bytes itself and computes in float64. The tile table's gpt-oss-120b entries are
+compared with triton_kernels' default tiles.
 """
 
 import importlib.util
@@ -43,7 +44,7 @@ def _decode(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     "needs gfx942 and triton_kernels",
 )
 class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
-    def _layer(self, intermediate: int):
+    def _layer(self, intermediate: int, experts: int = EXPERTS, decode: bool = True):
         scheme = QuarkW4A8MXFp4MoE(
             weight_config=dict(
                 dtype="fp4",
@@ -60,7 +61,7 @@ class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
         with torch.device("cuda"):
             scheme.create_weights(
                 layer,
-                num_experts=EXPERTS,
+                num_experts=experts,
                 hidden_size=HIDDEN,
                 intermediate_size_per_partition=intermediate,
                 params_dtype=torch.bfloat16,
@@ -72,7 +73,7 @@ class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
             # Scales near the E8M0 bias keep the outputs finite.
             getattr(layer, f"{name}_weight_scale").random_(116, 121, generator=g)
             getattr(layer, f"{name}_weight_bias").normal_(generator=g)
-        weights = {
+        weights = decode and {
             name: (
                 _decode(
                     getattr(layer, f"{name}_weight"),
@@ -139,6 +140,45 @@ class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
                     self.assertEqual(out.dtype, torch.bfloat16)
                     error = (out.double() - want).norm() / want.norm()
                     self.assertLess(error.item(), 5e-3)
+
+    def test_tuned_tiles_match_the_default_in_every_bucket(self):
+        for intermediate in (2880, 1440):  # TP1, TP2
+            self._check_tiles(intermediate)
+
+    def _check_tiles(self, intermediate: int):
+        # Two sizes past the last bucket's own: wrong tiles showed only on large prefills.
+        scheme, layer, _ = self._layer(intermediate, experts=128, decode=False)
+        moe = scheme._w4a16
+        table = moe._w4a16_tile_table
+        self.assertIsNotNone(table)
+        for tokens in (1, 8, 32, 128, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536):
+            with self.subTest(intermediate=intermediate, tokens=tokens):
+                g = torch.Generator(device="cuda").manual_seed(tokens)
+                x = torch.randn(tokens, HIDDEN, device="cuda", generator=g)
+                order = torch.rand(tokens, 128, device="cuda", generator=g)
+                dispatch_output = StandardDispatchOutput(
+                    hidden_states=(0.1 * x).to(torch.bfloat16),
+                    hidden_states_scale=None,
+                    topk_output=StandardTopKOutput(
+                        topk_weights=torch.rand(
+                            tokens, TOP_K, device="cuda", generator=g
+                        ),
+                        topk_ids=order.argsort(dim=-1)[:, :TOP_K].to(torch.int32),
+                        router_logits=None,
+                    ),
+                )
+                outs = []
+                for tiles in (None, table):
+                    moe._w4a16_tile_table = tiles
+                    outs.append(
+                        scheme.apply_weights(layer, dispatch_output).hidden_states
+                    )
+                torch.cuda.synchronize()
+                default, tuned = (out.float() for out in outs)
+                self.assertTrue(torch.isfinite(default).all())
+                torch.testing.assert_close(
+                    tuned, default, rtol=2e-2, atol=2e-2 * default.abs().max().item()
+                )
 
 
 if __name__ == "__main__":
