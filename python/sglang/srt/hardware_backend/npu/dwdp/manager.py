@@ -116,19 +116,7 @@ class NpuDwdpManager:
             self._imports_started = True
             self._setup_stage(transport.import_peers, metadata, identities, layers)
             self._allgather_small_params(layers)
-            self._copy_streams = [
-                torch.npu.Stream(device=self.device) for _ in range(self.dwdp_size - 1)
-            ]
-            # Each slot has one reader and one independent writer per remote rank.
-            self._ready = [
-                [torch.npu.Event() for _ in self._copy_streams] for _ in range(2)
-            ]
-            logger.info("DWDP peer streams: %d", len(self._copy_streams))
-            self._consumed = [torch.npu.Event() for _ in range(2)]
-            for event in self._consumed:
-                event.record(torch.npu.current_stream(self.device))
-            torch.npu.synchronize(self.device)
-            self._group.barrier()
+            self._setup_stage(self._init_streams_and_events)
             self._setup_complete = True
             logger.info(
                 "NPU DWDP ready: %d ranks, %d MoE layers, native ACL prefetch, "
@@ -141,6 +129,20 @@ class NpuDwdpManager:
         except Exception:
             self.cleanup()
             raise
+
+    def _init_streams_and_events(self) -> None:
+        self._copy_streams = [
+            torch.npu.Stream(device=self.device) for _ in range(self.dwdp_size - 1)
+        ]
+        # Each slot has one reader and one independent writer per remote rank.
+        self._ready = [
+            [torch.npu.Event() for _ in self._copy_streams] for _ in range(2)
+        ]
+        logger.info("DWDP peer streams: %d", len(self._copy_streams))
+        self._consumed = [torch.npu.Event() for _ in range(2)]
+        for event in self._consumed:
+            event.record(torch.npu.current_stream(self.device))
+        torch.npu.synchronize(self.device)
 
     def _publish_weights(self, layers, specs, peer_pids) -> None:
         from sglang.srt.hardware_backend.npu.dwdp.buffer import bind_expert_weights
@@ -165,22 +167,37 @@ class NpuDwdpManager:
 
     def _allgather_small_params(self, layers) -> None:
         for experts in layers.values():
-            for name, data in experts.named_per_expert_tensors(self._local_experts):
-                # MX GMM requires matching transpose flags on weights and scales.
-                mx_scale = (
-                    name in ("w13_weight_scale", "w2_weight_scale")
-                    and getattr(experts, name.removesuffix("_scale")).dtype
-                    == torch.float8_e4m3fn
-                )
-                if mx_scale:
-                    data = data.transpose(1, 2)
-                data = torch.ops.npu.npu_format_cast(data, 2).contiguous()
-                shards = [torch.empty_like(data) for _ in range(self.dwdp_size)]
+            # Agree on all local work for the layer before entering device collectives.
+            params = self._setup_stage(self._prepare_small_params, experts)
+            if not params:
+                continue
+            for _, data, shards, _ in params:
                 dist.all_gather(shards, data, group=self._group.device_group)
-                full = torch.cat(shards, dim=0)
-                if mx_scale:
-                    full = full.transpose(1, 2)
-                experts.replace_expert_tensor(name, full)
+            self._setup_stage(self._bind_small_params, experts, params)
+
+    def _prepare_small_params(self, experts):
+        params = []
+        for name, data in experts.named_per_expert_tensors(self._local_experts):
+            # MX GMM requires matching transpose flags on weights and scales.
+            mx_scale = (
+                name in ("w13_weight_scale", "w2_weight_scale")
+                and getattr(experts, name.removesuffix("_scale")).dtype
+                == torch.float8_e4m3fn
+            )
+            if mx_scale:
+                data = data.transpose(1, 2)
+            data = torch.ops.npu.npu_format_cast(data, 2).contiguous()
+            shards = [torch.empty_like(data) for _ in range(self.dwdp_size)]
+            params.append((name, data, shards, mx_scale))
+        return params
+
+    @staticmethod
+    def _bind_small_params(experts, params) -> None:
+        for name, _, shards, mx_scale in params:
+            full = torch.cat(shards, dim=0)
+            if mx_scale:
+                full = full.transpose(1, 2)
+            experts.replace_expert_tensor(name, full)
 
     def _prefetch_layer(self, position: int) -> None:
         layer = self._layer_indices[position]
