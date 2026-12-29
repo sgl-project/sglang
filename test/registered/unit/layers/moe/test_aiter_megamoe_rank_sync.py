@@ -305,8 +305,10 @@ def test_overlap_follows_the_route_of_the_plan_the_call_runs(
         # MegaMoE drops the out-of-range id 8; a gate that wrote it leaves nothing.
         (MoeA2ABackend.MEGAMOE, True, None, False, False, "dropped"),
         (MoeA2ABackend.MEGAMOE, True, None, False, True, "kept"),
-        # A pass the recorder skips (decode under the prefill-only recorder).
+        # A pass the recorder skips (decode under the prefill-only recorder), on
+        # gfx950 with aiter; elsewhere a recorder keeps the in-range ids as on main.
         (MoeA2ABackend.MEGAMOE, True, "skips", False, False, "dropped"),
+        (MoeA2ABackend.MEGAMOE, True, "skips_off_gfx950", False, False, "zeroed"),
         # A remap table, the recorder or another consumer needs in-range ids.
         (MoeA2ABackend.MEGAMOE, True, "records", False, False, "zeroed"),
         (MoeA2ABackend.MEGAMOE, True, None, True, False, "zeroed"),
@@ -322,6 +324,8 @@ def test_hip_megamoe_padded_rows_leave_topk_with_a_dropped_id(
     monkeypatch.setattr(topk_module, "_is_hip", True)
     monkeypatch.setattr(topk_module, "_is_gfx1250", False)
     monkeypatch.setattr(topk_module, "_skip_hip_pad_mask", False)
+    monkeypatch.setattr(topk_module, "_is_gfx95", recorder == "skips")
+    monkeypatch.setattr(topk_module, "_use_aiter", recorder == "skips")
     monkeypatch.setattr(topk_module, "is_expert_remapping_enabled", lambda: remap)
     monkeypatch.setattr(topk_module, "topk_ids_logical_to_physical", lambda ids, _: ids)
     recording = recorder == "records"
@@ -428,6 +432,47 @@ def test_dynamic_eplb_gate_maps_only_on_passes_the_recorder_skips(
         assert topk_module._router_gate_static_eplb_enabled() is not recording
     finally:
         config.restore()
+
+
+@pytest.mark.parametrize(
+    "routing_overridden, num_shared_topk_slots, gate_maps",
+    [
+        (False, 0, True),
+        # Routing simulation rewrites the gate's ids with logical ones afterwards.
+        (True, 0, False),
+        # Fused shared slots size each rank by the dispatch info's physical count.
+        (False, 1, False),
+    ],
+)
+def test_static_eplb_gate_map_leaves_simulation_and_shared_slots_to_the_remap(
+    monkeypatch, routing_overridden, num_shared_topk_slots, gate_maps
+):
+    monkeypatch.setattr(topk_module, "_is_gfx95", True)
+    monkeypatch.setattr(topk_module, "_use_aiter", True)
+    config = get_context().override_server_args(
+        ep_dispatch_algorithm="static",
+        init_expert_location="map.pt",
+        enable_eplb=False,
+        expert_distribution_recorder_mode=None,
+    )
+    to_physical = torch.tensor([4, 9, 0, 6, 1, 8, 3, 5])
+    info = ExpertLocationDispatchInfo(
+        ep_dispatch_algorithm="static",
+        partial_logical_to_rank_dispatch_physical_map=to_physical,
+        partial_logical_to_all_physical_map=to_physical[:, None],
+        partial_logical_to_all_physical_map_num_valid=torch.ones_like(to_physical),
+        num_physical_experts=10,
+    )
+    config.install()
+    try:
+        gate_map = topk_module._router_gate_static_eplb_map(
+            info,
+            routing_overridden=routing_overridden,
+            num_shared_topk_slots=num_shared_topk_slots,
+        )
+    finally:
+        config.restore()
+    assert (gate_map is to_physical) is gate_maps
 
 
 def test_gfx1250_megamoe_keeps_in_range_padded_ids(monkeypatch):

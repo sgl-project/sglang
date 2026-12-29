@@ -1980,10 +1980,18 @@ def _router_gate_static_eplb_enabled() -> bool:
 
 def _router_gate_static_eplb_map(
     info: Optional[ExpertLocationDispatchInfo],
+    *,
+    routing_overridden: bool,
+    num_shared_topk_slots: int,
 ) -> Optional[torch.Tensor]:
-    """The logical -> physical map the ROCm router gate applies in its launch."""
+    """The logical -> physical map the ROCm router gate applies in its launch, or None
+    to leave the remap to the post-process: routing simulation rewrites the ids after
+    the gate, and fused shared-expert slots size each rank by the physical expert count
+    the post-process reads from the dispatch info."""
     if (
         info is None
+        or routing_overridden
+        or num_shared_topk_slots != 0
         or info.ep_dispatch_algorithm != "static"
         or info.partial_logical_to_rank_dispatch_physical_map is None
         or not _router_gate_static_eplb_enabled()
@@ -2005,7 +2013,10 @@ def megamoe_topk_masks_padded_rows(topk_config: TopKConfig) -> bool:
         and topk_config.shared_experts.num_fused_shared_experts == 0
         and get_moe_a2a_backend().is_megamoe()
         and (not is_expert_remapping_enabled() or _router_gate_static_eplb_enabled())
-        and _expert_recorder_idle()
+        and (
+            get_exec().moe.expert_distribution_recorder_mode is None
+            or (_use_aiter and _is_gfx95 and _expert_recorder_idle())
+        )
     )
 
 
@@ -3247,7 +3258,12 @@ def select_experts(
         and not torch_native
         and (
             expert_location_dispatch_info is None
-            or _router_gate_static_eplb_map(expert_location_dispatch_info) is not None
+            or _router_gate_static_eplb_map(
+                expert_location_dispatch_info,
+                routing_overridden=routing_overridden,
+                num_shared_topk_slots=num_shared_topk_slots,
+            )
+            is not None
         )
         and (
             num_shared_topk_slots == 0
@@ -3413,12 +3429,19 @@ def select_experts(
                 and megamoe_topk_masks_padded_rows(topk_config)
             ):
                 _packed_kwargs["padded_id"] = router_logits.shape[1]
-            _gate_map = _router_gate_static_eplb_map(expert_location_dispatch_info)
+            _gate_map = (
+                _router_gate_static_eplb_map(
+                    expert_location_dispatch_info,
+                    routing_overridden=routing_overridden,
+                    num_shared_topk_slots=num_shared_topk_slots,
+                )
+                if _use_aiter and _is_gfx95
+                else None
+            )
             if (
                 _gate_map is not None
                 and _biased_topk is biased_topk_jit_kernel_impl
                 and scoring_func == "sqrtsoftplus"
-                and num_shared_topk_slots_for_gate == 0
                 and (
                     "router_logits_partials" in _packed_kwargs
                     or "padded_id" in _packed_kwargs
