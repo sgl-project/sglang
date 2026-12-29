@@ -458,6 +458,101 @@ class TestExtendAttention(CustomTestCase):
             is_causal=False,
         )
 
+    def test_extend_attention_sliding_window(self):
+        generator = torch.Generator(device="cpu").manual_seed(42)
+
+        dtype = torch.bfloat16
+        prefix_len = 1025
+        extend_len = 1025
+        seq_len = prefix_len + extend_len
+        window_size = 1024
+
+        num_heads = 4
+        num_kv_heads = 1
+        head_size = 64
+        sm_scale = head_size**-0.5
+
+        q = torch.randn(
+            extend_len, num_heads, head_size, dtype=dtype, generator=generator
+        )
+        k = torch.randn(
+            seq_len, num_kv_heads, head_size, dtype=dtype, generator=generator
+        )
+        v = torch.randn(
+            seq_len, num_kv_heads, head_size, dtype=dtype, generator=generator
+        )
+
+        # Use non-contiguous cache locations to exercise indexed KV packing.
+        token_indices = torch.randperm(seq_len, generator=generator)
+
+        k_buffer = torch.empty_like(k)
+        v_buffer = torch.empty_like(v)
+        k_buffer[token_indices] = k
+        v_buffer[token_indices] = v
+
+        req_to_token = token_indices.to(torch.int32).unsqueeze(0)
+        req_pool_indices = torch.tensor([0], dtype=torch.int64)
+        seq_lens = torch.tensor([seq_len], dtype=torch.int64)
+        extend_seq_lens = torch.tensor([extend_len], dtype=torch.int32)
+        extend_start_loc = torch.tensor([0], dtype=torch.int32)
+
+        k_extend = k[prefix_len:].contiguous()
+        v_extend = v[prefix_len:].contiguous()
+
+        # FP32 reference with causal sliding-window masking.
+        num_groups = num_heads // num_kv_heads
+        k_ref = k.float().repeat_interleave(num_groups, dim=1)
+        v_ref = v.float().repeat_interleave(num_groups, dim=1)
+
+        scores = torch.einsum("qhd,khd->hqk", q.float(), k_ref) * sm_scale
+
+        q_pos = prefix_len + torch.arange(extend_len)
+        k_pos = torch.arange(seq_len)
+
+        mask = (k_pos[None, :] <= q_pos[:, None]) & (
+            k_pos[None, :] >= q_pos[:, None] - window_size + 1
+        )
+
+        scores.masked_fill_(~mask.unsqueeze(0), float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+
+        expected = torch.einsum("hqk,khd->qhd", probs, v_ref)
+
+        # Cover both regular extend and KV-shared attention.
+        for kv_from_cache in (False, True):
+            with self.subTest(kv_from_cache=kv_from_cache):
+                output = torch.full_like(q, float("nan"))
+
+                torch.ops.sgl_kernel.extend_attention_cpu(
+                    q,
+                    None if kv_from_cache else k_extend,
+                    None if kv_from_cache else v_extend,
+                    output,
+                    k_buffer,
+                    v_buffer,
+                    1.0,  # k_buf_scale
+                    1.0,  # v_buf_scale
+                    req_to_token,
+                    req_pool_indices,
+                    seq_lens,
+                    extend_seq_lens,
+                    extend_start_loc,
+                    extend_len,
+                    sm_scale,
+                    0.0,  # logit_cap
+                    False,  # is_cross_attn
+                    window_size,
+                    None,  # encoder_lens
+                    None,  # sinks
+                    None,  # tree_mask
+                    True,  # is_causal
+                )
+
+                self.assertTrue(torch.isfinite(output).all())
+                torch.testing.assert_close(
+                    output.float(), expected, atol=5e-3, rtol=3e-2
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
