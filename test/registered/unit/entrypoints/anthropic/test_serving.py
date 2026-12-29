@@ -3,17 +3,19 @@ import json
 import logging
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()  # must precede imports that may pull in sgl_kernel
 
 import anthropic.types as sdk  # noqa: E402
+import msgspec  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 from fastapi.responses import JSONResponse, StreamingResponse  # noqa: E402
 from jinja2 import Environment  # noqa: E402
 
+import sglang.srt.entrypoints.anthropic.serving as anthropic_serving  # noqa: E402
 from sglang.srt.entrypoints.anthropic.protocol import (  # noqa: E402
     AnthropicCountTokensRequest,
     AnthropicMessage,
@@ -30,6 +32,7 @@ from sglang.srt.parser.template_detection import (  # noqa: E402
     detect_inline_system_support,
 )
 from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
+from sglang.test.test_utils import CustomTestCase  # noqa: E402
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -1937,6 +1940,95 @@ class TestDetectInlineSystemSupport(unittest.TestCase):
     def test_no_template_not_supported(self):
         self.assertFalse(detect_inline_system_support(None))
         self.assertFalse(detect_inline_system_support(""))
+
+
+class _ForcePydanticDecoder:
+    def decode(self, _data):
+        raise msgspec.DecodeError("force pydantic")
+
+
+class TestAnthropicStreamMsgspecDecode(CustomTestCase):
+    """Stream chunk decoding with msgspec and fallback must match Pydantic alone."""
+
+    def test_fast_decode_matches_pydantic(self):
+        cases = (
+            ("text", [_chunk({"content": "hi"}), _chunk({}, finish_reason="stop")]),
+            (
+                "tool_call",
+                [
+                    _tool_chunk(
+                        id="t1", index=0, function={"name": "f", "arguments": "{}"}
+                    ),
+                    _chunk({}, finish_reason="stop"),
+                ],
+            ),
+            (
+                "float_ints",
+                [
+                    _chunk(
+                        {"content": "hi"},
+                        usage={
+                            "prompt_tokens": 10.0,
+                            "completion_tokens": 1.0,
+                            "prompt_tokens_details": {"cached_tokens": 4.0},
+                        },
+                    ),
+                    _chunk({}, finish_reason="stop"),
+                ],
+            ),
+            (
+                "null_tool_type",
+                [
+                    _tool_chunk(
+                        id="t1",
+                        index=0,
+                        type=None,
+                        function={"name": "f", "arguments": "{}"},
+                    )
+                ],
+            ),
+            ("missing_field", ['data: {"id":"c1","choices":[]}\n\n']),
+            (
+                "lone_surrogate",
+                [
+                    'data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"\\ud800"}}]}\n\n'
+                ],
+            ),
+            ("unknown_finish_reason", [_chunk({}, finish_reason="bogus")]),
+            (
+                "second_choice_bad_finish",
+                [
+                    'data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{}},{"index":1,"delta":{},"finish_reason":"bogus"}]}\n\n'
+                ],
+            ),
+        )
+        req = AnthropicMessagesRequest(
+            model="test-model",
+            max_tokens=64,
+            messages=[AnthropicMessage(role="user", content="hi")],
+            stream=True,
+        )
+
+        def collect(lines):
+            events = asyncio.run(
+                _collect_anthropic_events(
+                    AnthropicServing(_FakeOpenAIServingChat(lines)), req
+                )
+            )
+            for event in events:
+                if "message" in event:
+                    event["message"].pop("id", None)
+            return events
+
+        for name, chunks in cases:
+            with self.subTest(case=name):
+                lines = [*chunks, "data: [DONE]\n\n"]
+                fast = collect(lines)
+                with patch.object(
+                    anthropic_serving, "_STREAM_CHUNK_DECODER", _ForcePydanticDecoder()
+                ):
+                    ref = collect(lines)
+                self.assertEqual(fast, ref)
 
 
 if __name__ == "__main__":
