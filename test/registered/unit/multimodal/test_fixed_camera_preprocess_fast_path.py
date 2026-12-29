@@ -43,6 +43,7 @@ from sglang.srt.multimodal.fixed_resolution_plan import (
     ResolutionGeometryPlanCache,
 )
 from sglang.srt.multimodal.mrope_rope_index import get_image_mrope_positions
+from sglang.srt.multimodal.packed_pixels import materialize_pixel_features
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -608,7 +609,7 @@ class TestQwenVLEndToEndFixedCameraFastPath(CustomTestCase):
             ref_out = asyncio.run(
                 cpu_proc.process_mm_data_async(pil_batch, prompt_ids, req_cpu)
             )
-            ref_out.finalize_cache_identities(cpu_proc.processor_fingerprint)
+            cpu_proc.finalize_cache_identities(ref_out)
 
             for disable_radix in (True, False):
                 with self.subTest(disable_radix_cache=disable_radix):
@@ -622,7 +623,7 @@ class TestQwenVLEndToEndFixedCameraFastPath(CustomTestCase):
                     warm_out = asyncio.run(
                         cuda_proc.process_mm_data_async(pil_batch, prompt_ids, req)
                     )
-                    warm_out.finalize_cache_identities(cuda_proc.processor_fingerprint)
+                    cuda_proc.finalize_cache_identities(warm_out)
 
                     # verify bit-exact feature, grid, M-RoPE, and single-pass padding
                     orig_build_padded = MultimodalProcessorOutput.build_padded_input_ids
@@ -641,7 +642,7 @@ class TestQwenVLEndToEndFixedCameraFastPath(CustomTestCase):
                         out = asyncio.run(
                             cuda_proc.process_mm_data_async(pil_batch, prompt_ids, req)
                         )
-                        out.finalize_cache_identities(cuda_proc.processor_fingerprint)
+                        cuda_proc.finalize_cache_identities(out)
 
                     self.assertEqual(pad_calls, 1)
                     self.assertEqual(
@@ -651,7 +652,9 @@ class TestQwenVLEndToEndFixedCameraFastPath(CustomTestCase):
                         torch.equal(out.mrope_positions, ref_out.mrope_positions)
                     )
                     self.assertEqual(len(out.mm_items), len(ref_out.mm_items))
-                    for actual_item, ref_item in zip(out.mm_items, ref_out.mm_items):
+                    for actual_item, warm_item, ref_item in zip(
+                        out.mm_items, warm_out.mm_items, ref_out.mm_items
+                    ):
                         self.assertTrue(
                             torch.equal(
                                 actual_item.feature.cpu(), ref_item.feature.cpu()
@@ -663,10 +666,8 @@ class TestQwenVLEndToEndFixedCameraFastPath(CustomTestCase):
                                 ref_item.model_specific_data["image_grid_thw"],
                             )
                         )
-                        if not disable_radix:
-                            self.assertEqual(actual_item.identity, ref_item.identity)
-                    if not disable_radix:
-                        self.assertEqual(out.input_ids, ref_out.input_ids)
+                        self.assertEqual(actual_item.identity, warm_item.identity)
+                    self.assertEqual(out.input_ids, warm_out.input_ids)
 
             # EXIF Orientation=6 (90-degree rotation) parity on JPEG bytes and PIL
             exif = Image.Exif()
@@ -774,15 +775,17 @@ class TestQwenVLEndToEndFixedCameraFastPath(CustomTestCase):
             out2 = asyncio.run(
                 cached_proc.process_mm_data_async(pil_batch, two_prompt, req)
             )
-            for item1, item2, ref_item in zip(
-                out1.mm_items, out2.mm_items, ref_out.mm_items
-            ):
-                self.assertTrue(
-                    torch.equal(item1.feature.cpu(), ref_item.feature.cpu())
-                )
-                self.assertTrue(
-                    torch.equal(item2.feature.cpu(), ref_item.feature.cpu())
-                )
+            ref_cat = torch.cat(
+                [item.feature.cpu() for item in ref_out.mm_items], dim=0
+            )
+            mat1 = materialize_pixel_features(
+                out1.mm_items, device=torch.device("cuda"), dtype=ref_cat.dtype
+            ).cpu()
+            mat2 = materialize_pixel_features(
+                out2.mm_items, device=torch.device("cuda"), dtype=ref_cat.dtype
+            ).cpu()
+            self.assertTrue(torch.equal(mat1, ref_cat))
+            self.assertTrue(torch.equal(mat2, ref_cat))
 
             # sanity-check global bounded caches remain within caps
             self.assertLessEqual(RESOLUTION_GEOMETRY_PLAN_CACHE.image_entry_count, 256)
