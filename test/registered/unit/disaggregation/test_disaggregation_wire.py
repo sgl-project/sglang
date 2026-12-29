@@ -4343,6 +4343,44 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
                     None if version == self.HV1_TV1 else manager.kv_args.dsa_kv_format,
                 )
 
+    def test_page_routes_count_stripe_owners_in_each_attention_group(self):
+        """A contiguous TP split would pair decode rank 1 with the wrong prefill rank."""
+        manager = self._prefill_manager()
+        manager.attn_tp_size = 8
+        manager.attn_cp_size, manager.attn_cp_rank = 1, 0
+        manager.pp_rank = 0
+        manager.dcp_size = 4
+        manager.kv_layout = None
+        manager.kv_args.dcp_interleave = 16
+        manager.kv_args.state_types = []
+        manager.kv_args.num_draft_entries = 0
+        info = PrefillServerInfo(
+            attn_tp_size=4,
+            attn_cp_size=1,
+            dp_size=1,
+            pp_size=1,
+            page_size=16,
+            kv_cache_dtype="bfloat16",
+            follow_bootstrap_room=True,
+            transfer_backend="nixl",
+            transport_ver=3,
+            dcp_layout=(2, 16),
+        )
+        sources = []
+        for rank in range(8):
+            manager.kv_args.engine_rank = rank
+            manager._resolve_rank_mapping(
+                info, page_route=manager._dcp_page_route(info)
+            )
+            sources.extend(info.target_tp_ranks)
+            self.assertEqual(info.required_prefill_response_num, 1)
+            self.assertEqual(info.required_dst_info_num, 2)
+        self.assertEqual(sources, [0, 1, 0, 1, 2, 3, 2, 3])
+        for invalid in (None, (2, 1), (2, 8), (4, 16)):
+            info.dcp_layout = invalid
+            with self.assertRaises(ValueError):
+                manager._dcp_page_route(info)
+
     def test_page_stripe_writes_only_its_head_slice(self):
         """One decode rank owns the odd pages of the second of two KV heads."""
         prefill = self._prefill_manager()

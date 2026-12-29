@@ -7,6 +7,38 @@ import numpy.typing as npt
 from sglang.srt.layers.dcp.layout import DCPLayout
 
 
+class DCPPageRoute(msgspec.Struct, frozen=True):
+    prefill_rank: int
+    destinations_per_sender: int
+
+
+def dcp_page_route(
+    *, src_tp: int, src_size: int, dst_tp: int, dst_size: int, dst_rank: int
+) -> DCPPageRoute:
+    """Map a decode attention-TP rank to its sole KV and auxiliary row writer."""
+    if (
+        src_tp < 1
+        or src_size < 1
+        or src_tp % src_size
+        or not 0 <= dst_rank < dst_tp
+        or dst_size <= 1
+        or dst_tp % dst_size
+        or dst_tp % src_tp
+    ):
+        raise ValueError(
+            "DCP page transfer requires nested groups and an integral TP fan-out"
+        )
+    fanout = dst_tp // src_tp
+    if src_size == 1:
+        # Dense prefill ranks own consecutive head ranges.
+        return DCPPageRoute(dst_rank // fanout, fanout)
+    if dst_size != src_size * fanout:
+        raise ValueError("Page-striped peers require matching numbers of DCP groups")
+    # Preserve the head group. Inside it, stripe j has owner j % degree.
+    group, rank = divmod(dst_rank, dst_size)
+    return DCPPageRoute(group * src_size + rank % src_size, fanout)
+
+
 class DCPPageTransfer(msgspec.Struct, frozen=True, kw_only=True):
     """One prefill rank's pages for one decode rank, in request order."""
 
@@ -24,7 +56,7 @@ class DCPPageTransfer(msgspec.Struct, frozen=True, kw_only=True):
             raise ValueError("DCP page transfer requires matching whole-page layouts")
         if (
             self.dst.size % self.src.size
-            or self.dst.rank % self.src.size != self.src.rank
+            or self.src.owner(self.dst.rank * self.dst.page_size) != self.src.rank
         ):
             raise ValueError(f"Incompatible DCP page owners: {self.src} -> {self.dst}")
         if not 0 <= self.head_slice < self.head_slices:

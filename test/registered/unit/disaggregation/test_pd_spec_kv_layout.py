@@ -210,6 +210,19 @@ class TestSpecKVLayoutBootstrap(CustomTestCase):
                 self.assertEqual(payload.get("spec_kv_layout"), expected)
                 self.assertEqual("spec_kv_layout" in payload, expected is not None)
 
+    def test_dcp_layout_must_agree_before_publishing_routes(self):
+        """A rank with token striping must not overwrite a whole-page registration."""
+        server = bootstrap_server()
+        layout = [2, PAGE]
+        self.assertEqual(register(server, self.row, dcp_layout=layout).status, 200)
+        conflict = register(server, self.row, pp_rank=1, dcp_layout=[2, 1])
+        self.assertEqual(conflict.status, 400)
+        self.assertEqual(route(server)[0], 503)
+        self.assertEqual(
+            register(server, self.row, pp_rank=1, dcp_layout=layout).status, 200
+        )
+        self.assertEqual(route(server)[1]["dcp_layout"], layout)
+
     def test_a_retried_registration_counts_once(self):
         server = bootstrap_server()
         for _ in range(2):

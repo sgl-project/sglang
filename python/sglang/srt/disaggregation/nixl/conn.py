@@ -24,7 +24,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     CommonKVSender,
 )
-from sglang.srt.disaggregation.common.dcp.pages import DCPPageTransfer
+from sglang.srt.disaggregation.common.dcp.pages import DCPPageTransfer, dcp_page_route
 from sglang.srt.disaggregation.common.dcp.plan import (
     build_dcp_token_transfer_plan,
     dcp_pack_windows,
@@ -1334,6 +1334,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             or layout.state_item_lens
             or args.num_draft_entries
             or layout.staging_total_size
+            or layout.unified_layout is not None
         ):
             raise ValueError(
                 "DCP page transfers require unstaged target KV without state or draft entries"
@@ -1351,8 +1352,18 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             page_size=args.page_size,
             interleave_size=layout.dcp_interleave,
         )
-        if dst.size <= 1 or layout.tp_rank % dst.size != dst.rank:
-            raise ValueError("Decode DCP rank does not match attention TP placement")
+        route = dcp_page_route(
+            src_tp=self.attn_tp_size,
+            src_size=src.size,
+            dst_tp=layout.attn_tp_size,
+            dst_size=dst.size,
+            dst_rank=layout.tp_rank,
+        )
+        if (
+            route.prefill_rank != args.engine_rank % self.attn_tp_size
+            or layout.tp_rank % dst.size != dst.rank
+        ):
+            raise ValueError("DCP rank does not match attention TP placement")
         slices, index = 1, 0
         if not (self.is_mla_backend or self.is_hybrid_mla_backend):
             heads = args.total_kv_head_num
@@ -1362,7 +1373,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             if (
                 remainder
                 or replication % dst.size
-                or layout.attn_tp_size % self.attn_tp_size
+                or (self.attn_tp_size > heads and self.attn_tp_size % heads)
             ):
                 raise ValueError("Each DCP group must share one KV head")
             slices = max(1, heads // self.attn_tp_size)
@@ -1744,8 +1755,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                 packer=packer,
                             )
 
-                        # One rank per decode slot writes the aux row.
-                        if self._is_aux_writer(
+                        # A page route has one sender even when the standard TP
+                        # head mapping would select a different auxiliary writer.
+                        if peer.page_transfer is not None or self._is_aux_writer(
                             dst_tp_rank=peer.layout.tp_rank,
                             dst_attn_tp_size=peer.layout.attn_tp_size,
                         ):
