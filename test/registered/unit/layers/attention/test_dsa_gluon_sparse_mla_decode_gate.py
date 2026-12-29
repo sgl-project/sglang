@@ -14,10 +14,10 @@ import torch
 
 import sglang.kernels.ops.attention.dsa as dsa_kernels
 from sglang.srt.layers.attention import dsa_backend
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_amd_ci(est_time=2, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 _MODULE = "sglang.kernels.ops.attention.dsa.gluon_sparse_mla_decode_gfx950"
 _GOOD = dict(
