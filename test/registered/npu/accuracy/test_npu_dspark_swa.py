@@ -63,6 +63,7 @@ def test_dspark_draft_attention(use_v2, window):
         use_mla=False,
         dense_mla_dcp_target=False,
         use_quant_flash_attn=False,
+        use_flash_attn=False,
         graph_mode=False,
         is_hybrid_swa=False,
         use_fias_v2_bsnd=use_v2,
