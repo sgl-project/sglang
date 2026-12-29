@@ -399,6 +399,10 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
             return
         if self._w4a16 is not None:
             self._w4a16.process_weights_after_loading(layer)
+            layer._derived_weight_cache_error = (
+                "Online weight updates are not supported for Quark MXFP4 experts on "
+                "gfx942: the loaded weights are repacked for triton_kernels and freed."
+            )
             return
         # Mirror native MXFP4 post-load shuffling. The default
         # `SGLANG_USE_AITER_MOE_GU_ITLV=1` path uses the gate-up-aware

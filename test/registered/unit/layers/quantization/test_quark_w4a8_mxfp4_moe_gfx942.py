@@ -5,6 +5,7 @@ biases, to the triton_kernels path of QuarkW4A4MXFp4MoE. The reference decodes t
 MXFP4 bytes itself and computes in float64.
 """
 
+import importlib.util
 import unittest
 
 import torch
@@ -37,7 +38,10 @@ def _decode(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     return value * torch.exp2(scales.double() - 127).repeat_interleave(32, dim=-1)
 
 
-@unittest.skipUnless(_is_gfx942(), "needs gfx942")
+@unittest.skipUnless(
+    _is_gfx942() and importlib.util.find_spec("triton_kernels"),
+    "needs gfx942 and triton_kernels",
+)
 class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
     def _layer(self, intermediate: int):
         scheme = QuarkW4A8MXFp4MoE(
@@ -110,11 +114,12 @@ class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
         # MX blocks: the scheme pads it to 736).
         for intermediate in (2880, 1440, 720):
             scheme, layer, weights = self._layer(intermediate)
+            self.assertTrue(layer._derived_weight_cache_error)
             for tokens in (1, 33, 600):
                 with self.subTest(intermediate=intermediate, tokens=tokens):
                     g = torch.Generator(device="cuda").manual_seed(tokens)
                     x = torch.randn(tokens, HIDDEN, device="cuda", generator=g)
-                    x = (0.1 * x).to(torch.bfloat16)
+                    x = (5 * x).to(torch.bfloat16)  # gate and up reach the clamp
                     order = torch.rand(tokens, EXPERTS, device="cuda", generator=g)
                     topk_ids = order.argsort(dim=-1)[:, :TOP_K].to(torch.int32)
                     topk_weights = torch.rand(tokens, TOP_K, device="cuda", generator=g)
@@ -133,7 +138,7 @@ class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
                     want = self._reference(weights, x, topk_ids, topk_weights)
                     self.assertEqual(out.dtype, torch.bfloat16)
                     error = (out.double() - want).norm() / want.norm()
-                    self.assertLess(error.item(), 1e-2)
+                    self.assertLess(error.item(), 5e-3)
 
 
 if __name__ == "__main__":

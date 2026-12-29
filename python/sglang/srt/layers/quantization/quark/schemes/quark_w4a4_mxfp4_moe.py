@@ -1492,9 +1492,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self._w4a16_clamp_limit = clamp_limit
         self._w4a16_alpha = float(alpha) if alpha is not None else None
         logger.info_once(
-            "Quark MXFP4 MoE on consumer RDNA: no FP4 hardware, running the W4A4 MXFP4 "
-            "checkpoint as W4A16 (bf16 activations, MXFP4 weights upcast in "
-            "triton_kernels)."
+            f"Quark MXFP4 MoE on {_arch}: no FP4 MoE kernel, running the checkpoint as "
+            "W4A16 (bf16 activations, MXFP4 weights upcast in triton_kernels)."
         )
         self.num_experts = layer.w13_weight.shape[0]
         self.intermediate_size = layer.w13_weight.shape[1] // 2
@@ -1544,6 +1543,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             or not self._w4a16_clamp_limit
             or cfg.num_fused_shared_experts
             or self._w13_bias is not None
+            or self._w2_bias is not None
             or batch_invariant_or_deterministic()
         ):
             return None

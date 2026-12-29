@@ -395,6 +395,23 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
                     _run(scheme, layer, **self._batch(8))
                     self.assertEqual(kernel.call_count, 0)
 
+    def test_an_expert_with_a_bias_stays_on_triton_kernels(self):
+        # The kernel adds no bias: either one alone has to keep it off.
+        for name, rows in (
+            ("w13_weight_bias", 2 * self.COVERED_INTERMEDIATE),
+            ("w2_weight_bias", self.COVERED_HIDDEN),
+        ):
+            with self.subTest(bias=name):
+                scheme, layer = self._covered()
+                self.assertIsNotNone(scheme._w4a16_experts)
+                bias = torch.zeros(NUM_EXPERTS, rows, device="cuda")
+                setattr(scheme, f"_{name.replace('_weight', '')}", bias)
+                self.assertIsNone(
+                    scheme._prepare_w4a16_experts_gfx942(
+                        layer, w13_rows=quark_w4a4_mxfp4_moe._W4A16_W13_ROWS
+                    )
+                )
+
     def test_a_batch_the_kernel_does_not_take_stays_on_triton_kernels(self):
         scheme, layer = self._covered()
         batch = self._batch(8)
