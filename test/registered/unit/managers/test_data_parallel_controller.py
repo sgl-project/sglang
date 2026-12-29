@@ -34,6 +34,7 @@ from sglang.srt.managers.data_parallel_controller import (
     DataParallelController,
     DPBudget,
     LoadBalanceMethod,
+    _node_round_robin_order,
 )
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -91,6 +92,7 @@ def _make_controller(
     ctl._active_count_cache = num_dp_ranks
     ctl._draining_slots = set()
     ctl.load_balance_method = LoadBalanceMethod.ROUND_ROBIN
+    ctl._node_order = None
     ctl.round_robin_counter = 0
     ctl.health_round_robin_counter = 0
     ctl.dp_budget = DPBudget(num_dp_ranks=num_dp_ranks)
@@ -593,6 +595,30 @@ class TestDPBudgetUpdateBudget(CustomTestCase):
 
 
 class TestRoundRobinScheduler(CustomTestCase):
+    def test_node_round_robin_covers_nodes_then_local_ranks(self):
+        """Short bursts reach every node and a complete cycle visits each
+        worker once, including after a worker rejoins."""
+        ctl = _make_controller(num_dp_ranks=6)
+        ctl._node_order = _node_round_robin_order(6, nnodes=3)
+        received = []
+
+        def dispatch(count):
+            received.clear()
+            for _ in range(count):
+                ctl.round_robin_scheduler(_req())
+            return list(received)
+
+        for rank, worker in enumerate(ctl.workers):
+            worker.send_pyobj.side_effect = lambda req, r=rank, **kw: received.append(r)
+
+        self.assertEqual(dispatch(6), [0, 2, 4, 1, 3, 5])
+        ctl._draining_slots.add(2)
+        self.assertEqual(dispatch(5), [0, 1, 3, 4, 5])
+        ctl._draining_slots.clear()
+        self.assertEqual(dispatch(3), [0, 2, 4])
+        self.assertEqual(ctl.round_robin_counter, 3)
+        self.assertEqual(ctl._active_workers, list(range(6)))
+
     def test_routed_dp_rank_bypasses_counter(self):
         """External dp-rank routing must not advance the counter."""
         ctl = _make_controller(num_dp_ranks=4)

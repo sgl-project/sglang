@@ -114,6 +114,7 @@ class Parallel(msgspec.Struct):
             choices=[
                 "auto",
                 "round_robin",
+                "node_round_robin",
                 "follow_bootstrap_room",
                 "total_requests",
                 "total_tokens",

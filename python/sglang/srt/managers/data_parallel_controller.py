@@ -109,6 +109,7 @@ class LoadBalanceMethod(Enum):
     FOLLOW_BOOTSTRAP_ROOM = auto()
     TOTAL_REQUESTS = auto()
     TOTAL_TOKENS = auto()
+    NODE_ROUND_ROBIN = auto()
 
     @classmethod
     def from_str(cls, method: str):
@@ -117,6 +118,14 @@ class LoadBalanceMethod(Enum):
             return cls[method]
         except KeyError as exc:
             raise ValueError(f"Invalid load balance method: {method}") from exc
+
+
+def _node_round_robin_order(num_ranks: int, nnodes: int) -> list[int]:
+    """Visit each node once before advancing to its next attention DP rank."""
+    per_node = num_ranks // nnodes
+    return [
+        node * per_node + local for local in range(per_node) for node in range(nnodes)
+    ]
 
 
 class DPBudget:
@@ -193,6 +202,7 @@ class DataParallelController:
         self.health_round_robin_counter = 0
         dispatch_lookup = {
             LoadBalanceMethod.ROUND_ROBIN: self.round_robin_scheduler,
+            LoadBalanceMethod.NODE_ROUND_ROBIN: self.round_robin_scheduler,
             LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM: self.follow_bootstrap_room_scheduler,
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
@@ -205,6 +215,11 @@ class DataParallelController:
 
         parallel = get_parallel()
         self.launch_dp_size: int = parallel.num_dp_ranks
+        self._node_order = (
+            _node_round_robin_order(self.launch_dp_size, parallel.nnodes)
+            if self.load_balance_method == LoadBalanceMethod.NODE_ROUND_ROBIN
+            else None
+        )
         self.attn_replica_size = attn_replica_size()
         if (
             get_exec().moe.elastic_ep_backend is not None
@@ -957,6 +972,9 @@ class DataParallelController:
                 "No active DP workers are available for routing."
             )
 
+        # The launch order is valid only while the full roster is routable.
+        if self._node_order is not None and len(active) == self.launch_dp_size:
+            active = self._node_order
         slot = active[self.round_robin_counter % len(active)]
         self.round_robin_counter = (self.round_robin_counter + 1) % len(active)
         logger.debug(f"Choose worker {slot}")
