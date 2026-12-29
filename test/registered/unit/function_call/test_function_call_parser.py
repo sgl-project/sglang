@@ -2480,6 +2480,369 @@ null
     def test_get_model_structural_tag(self):
         _check_structural_tags(self, "get_current_weather")
 
+    def _run_streaming_segments(self, chunks, tools=None):
+        detector = Qwen3CoderDetector()
+        active_tools = self.tools if tools is None else tools
+        segments = []
+        text_parts = []
+        names_by_idx = {}
+        args_by_idx = {}
+        for chunk in chunks:
+            for seg in detector.parse_streaming_segments(chunk, active_tools):
+                if seg.normal_text or seg.calls:
+                    segments.append(seg)
+                if seg.normal_text:
+                    text_parts.append(seg.normal_text)
+                for call in seg.calls:
+                    if call.name:
+                        names_by_idx[call.tool_index] = call.name
+                    args_by_idx[call.tool_index] = args_by_idx.get(
+                        call.tool_index, ""
+                    ) + (call.parameters or "")
+        fin = detector.finish(active_tools)
+        if fin.normal_text or fin.calls:
+            segments.append(fin)
+        if fin.normal_text:
+            text_parts.append(fin.normal_text)
+        for call in fin.calls:
+            if call.name:
+                names_by_idx[call.tool_index] = call.name
+            args_by_idx[call.tool_index] = args_by_idx.get(call.tool_index, "") + (
+                call.parameters or ""
+            )
+        return "".join(text_parts), names_by_idx, args_by_idx, segments
+
+    def test_streaming_stray_closing_tags_do_not_duplicate_brace(self):
+        tools = [
+            *self.tools,
+            function_tool(
+                name="get_status",
+                parameters={"type": "object", "properties": {}},
+            ),
+        ]
+        raw = (
+            "<tool_call>\n<function=get_current_weather>\n"
+            "<parameter=location>NYC</parameter>\n</function>\n</tool_call>\n"
+            "<tool_call>\n<function=get_status>\n</function>\n</tool_call>"
+            "trailing note\n</parameter>\n</function>\n</tool_call>"
+        )
+        for chunks in ([raw], list(raw)):
+            _, names, args, _ = self._run_streaming_segments(chunks, tools=tools)
+            self.assertEqual(names, {0: "get_current_weather", 1: "get_status"})
+            self.assertEqual(json.loads(args[0]), {"location": "NYC"})
+            self.assertEqual(json.loads(args[1]), {})
+
+    def test_streaming_orphan_parameter_inside_tool_call_does_not_splice_previous_tool(
+        self,
+    ):
+        raw = (
+            "<tool_call>\n<function=get_current_weather>\n"
+            "<parameter=location>Tokyo</parameter>\n</function>\n</tool_call>\n"
+            "<tool_call>\n<parameter=other_tool></parameter>\n"
+            "<parameter=k>v</parameter>\n</function>\n</tool_call>"
+        )
+        for chunks in ([raw], list(raw)):
+            text, names, args, _ = self._run_streaming_segments(chunks)
+            self.assertEqual(names, {0: "get_current_weather"})
+            self.assertEqual(set(args.keys()), {0})
+            self.assertEqual(json.loads(args[0]), {"location": "Tokyo"})
+            self.assertNotIn("other_tool", text)
+
+    def test_streaming_stray_tags_and_bare_function_in_prose_stay_plain_text(self):
+        cases = [
+            "Use <parameter=x>1</parameter> and </function> and </tool_call> in XML.",
+            "Use <function=get_current_weather></function> here.",
+        ]
+        for raw in cases:
+            non_stream = self.detector.detect_and_parse(raw, self.tools)
+            self.assertEqual(non_stream.calls, [])
+            self.assertEqual(non_stream.normal_text, raw)
+            for chunks in ([raw], list(raw)):
+                text, names, args, _ = self._run_streaming_segments(chunks)
+                self.assertEqual(names, {})
+                self.assertEqual(args, {})
+                self.assertEqual(text, raw)
+
+        # Bare <function=...> in prose before an empty <tool_call> must not become calls
+        raw_prose_before_tc = "Use <function=get_current_weather> or <function=sql_interpreter>.\n<tool_call>"
+        non_stream = self.detector.detect_and_parse(raw_prose_before_tc, self.tools)
+        self.assertEqual(non_stream.calls, [])
+        self.assertEqual(
+            non_stream.normal_text,
+            "Use <function=get_current_weather> or <function=sql_interpreter>.\n",
+        )
+        for chunks in ([raw_prose_before_tc], list(raw_prose_before_tc)):
+            text, names, args, _ = self._run_streaming_segments(chunks)
+            self.assertEqual(names, {})
+            self.assertEqual(args, {})
+            self.assertEqual(text, non_stream.normal_text)
+
+    def test_streaming_and_non_streaming_literal_tags_inside_parameter_value(self):
+        raw = (
+            "<tool_call>\n<function=get_current_weather>\n"
+            "<parameter=location>abc</tool_call><tool_call><function=sql_interpreter>xyz</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        expected_val = "abc</tool_call><tool_call><function=sql_interpreter>xyz"
+        non_stream = self.detector.detect_and_parse(raw, self.tools)
+        self.assertEqual(len(non_stream.calls), 1)
+        self.assertEqual(non_stream.calls[0].name, "get_current_weather")
+        self.assertEqual(
+            json.loads(non_stream.calls[0].parameters),
+            {"location": expected_val},
+        )
+        for chunks in ([raw], list(raw)):
+            _, names, args, _ = self._run_streaming_segments(chunks)
+            self.assertEqual(names, {0: "get_current_weather"})
+            self.assertEqual(json.loads(args[0]), {"location": expected_val})
+
+        raw_func_in_param = (
+            "<tool_call>\n<function=get_current_weather>\n"
+            "<parameter=location>abc<function=sql_interpreter>xyz</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        non_stream = self.detector.detect_and_parse(raw_func_in_param, self.tools)
+        self.assertEqual(len(non_stream.calls), 1)
+        self.assertEqual(non_stream.calls[0].name, "get_current_weather")
+        self.assertEqual(
+            json.loads(non_stream.calls[0].parameters),
+            {"location": "abc<function=sql_interpreter>xyz"},
+        )
+        for chunks in ([raw_func_in_param], list(raw_func_in_param)):
+            _, names, args, _ = self._run_streaming_segments(chunks)
+            self.assertEqual(names, {0: "get_current_weather"})
+            self.assertEqual(
+                json.loads(args[0]),
+                {"location": "abc<function=sql_interpreter>xyz"},
+            )
+
+    def test_streaming_and_non_streaming_unclosed_function_recovery_parity(self):
+        cases = [
+            (
+                "<tool_call>\n<function=get_current_weather>\n"
+                "<parameter=location>Paris</parameter>\n"
+                "<function=sql_interpreter>\n<parameter=query>SELECT 1</parameter>\n"
+                "</tool_call>"
+            ),
+            # Missing </parameter> terminated by </function> before a second function
+            (
+                "<tool_call><function=get_current_weather><parameter=location>Paris"
+                "</function><function=sql_interpreter><parameter=query>SELECT 1"
+                "</parameter></function></tool_call>"
+            ),
+        ]
+        for raw in cases:
+            non_stream = self.detector.detect_and_parse(raw, self.tools)
+            self.assertEqual(len(non_stream.calls), 2)
+            self.assertEqual(non_stream.calls[0].name, "get_current_weather")
+            self.assertEqual(
+                json.loads(non_stream.calls[0].parameters), {"location": "Paris"}
+            )
+            self.assertEqual(non_stream.calls[1].name, "sql_interpreter")
+            self.assertEqual(
+                json.loads(non_stream.calls[1].parameters), {"query": "SELECT 1"}
+            )
+
+            for chunks in ([raw], list(raw)):
+                _, names, args, _ = self._run_streaming_segments(chunks)
+                self.assertEqual(
+                    names, {0: "get_current_weather", 1: "sql_interpreter"}
+                )
+                self.assertEqual(json.loads(args[0]), {"location": "Paris"})
+                self.assertEqual(json.loads(args[1]), {"query": "SELECT 1"})
+
+    def test_streaming_batched_chunk_preserves_text_call_text_generation_order(self):
+        raw = (
+            "Before<tool_call>\n<function=get_current_weather>\n"
+            "<parameter=location>Rome</parameter>\n</function>\n</tool_call>After"
+        )
+        text, names, args, segments = self._run_streaming_segments([raw])
+        self.assertEqual(text, "BeforeAfter")
+        self.assertEqual(names, {0: "get_current_weather"})
+        self.assertEqual(json.loads(args[0]), {"location": "Rome"})
+        self.assertGreaterEqual(len(segments), 2)
+        self.assertEqual(segments[0].normal_text, "Before")
+        self.assertTrue(segments[0].calls)
+        self.assertEqual(segments[-1].normal_text, "After")
+        self.assertEqual(segments[-1].calls, [])
+
+        # Direct parse_streaming_increment callers must still receive all calls in one chunk
+        two_calls = (
+            "Checking.\n"
+            "<tool_call>\n<function=get_current_weather>\n"
+            "<parameter=location>Rome</parameter>\n</function>\n</tool_call>\n"
+            "<tool_call>\n<function=sql_interpreter>\n"
+            "<parameter=query>SELECT 1</parameter>\n</function>\n</tool_call>"
+        )
+        direct_det = Qwen3CoderDetector()
+        res = direct_det.parse_streaming_increment(two_calls, self.tools)
+        direct_names = {c.tool_index: c.name for c in res.calls if c.name}
+        direct_args = {}
+        for c in res.calls:
+            direct_args[c.tool_index] = direct_args.get(c.tool_index, "") + (
+                c.parameters or ""
+            )
+        self.assertEqual(direct_names, {0: "get_current_weather", 1: "sql_interpreter"})
+        self.assertEqual(json.loads(direct_args[0]), {"location": "Rome"})
+        self.assertEqual(json.loads(direct_args[1]), {"query": "SELECT 1"})
+
+    def test_streaming_finish_closes_completed_function_and_flushes_prefix(self):
+        text, names, args, _ = self._run_streaming_segments(["a < ", "<to"])
+        self.assertEqual(names, {})
+        self.assertEqual(args, {})
+        self.assertEqual(text, "a < <to")
+
+        # EOS right after completed parameter (or partial closing-tag prefix) closes JSON cleanly
+        for raw_eos in (
+            "<tool_call><function=get_current_weather><parameter=location>Boston</parameter>",
+            "<tool_call><function=get_current_weather><parameter=location>Boston</parameter></fun",
+            "<tool_call><function=get_current_weather><parameter=location>Boston</parameter></tool_c",
+        ):
+            for chunks in ([raw_eos], list(raw_eos)):
+                _, names, args, _ = self._run_streaming_segments(chunks)
+                self.assertEqual(names, {0: "get_current_weather"})
+                self.assertEqual(json.loads(args[0]), {"location": "Boston"})
+
+        # EOS mid-parameter does NOT fabricate a closing brace
+        raw_trunc = (
+            "<tool_call><function=get_current_weather>"
+            "<parameter=location>Boston</parameter><parameter=unit>cel"
+        )
+        _, names, args, _ = self._run_streaming_segments([raw_trunc])
+        self.assertEqual(names, {0: "get_current_weather"})
+        self.assertFalse(args[0].endswith("}"))
+
+    def test_structural_tag_omitted_strict_empty_object_and_trigger(self):
+        ti = xgr.TokenizerInfo(
+            encoded_vocab=[chr(i) for i in range(128)], vocab_type=xgr.VocabType.RAW
+        )
+        gc = xgr.GrammarCompiler(ti)
+
+        def accepts_complete(st, text):
+            cg = gc.compile_grammar(xgr.Grammar.from_structural_tag(st))
+            matcher = xgr.GrammarMatcher(cg)
+            return matcher.accept_string(text) and matcher.is_completed()
+
+        def accepts_prefix(st, text):
+            cg = gc.compile_grammar(xgr.Grammar.from_structural_tag(st))
+            matcher = xgr.GrammarMatcher(cg)
+            return matcher.accept_string(text)
+
+        # 1. Omitted strict (None) stays non-strict: bare {"type": "array"} allows non-empty items
+        bare_array_tool = function_tool(
+            name="search_batch",
+            parameters={
+                "type": "object",
+                "properties": {"queries": {"type": "array"}},
+            },
+        )
+        st_req = self.detector.get_structural_tag(
+            tools=[bare_array_tool], tool_choice="required", thinking_mode=False
+        )
+        self.assertTrue(
+            accepts_complete(
+                st_req,
+                '<tool_call>\n<function=search_batch>\n<parameter=queries>[{"a":1}]</parameter>\n</function>\n</tool_call>',
+            )
+        )
+        # Truncated call missing final '>' must NOT pass complete check
+        self.assertFalse(
+            accepts_complete(
+                st_req,
+                "<tool_call>\n<function=search_batch>\n<parameter=queries>[]</parameter>\n</function>\n</tool_call",
+            )
+        )
+
+        # 2. Zero-parameter tools (both properties:{} and additionalProperties:false) accept
+        #    native 1-newline calls and cap strict whitespace loops
+        empty_schemas = [
+            {"type": "object", "properties": {}},
+            {"type": "object", "additionalProperties": False},
+        ]
+        for schema in empty_schemas:
+            for strict_val in (None, False, True):
+                empty_tool = function_tool(
+                    name="get_status",
+                    parameters=schema,
+                    strict=strict_val,
+                )
+                choice = ToolChoice(function=ToolChoiceFuncName(name="get_status"))
+                for thinking in (False, True):
+                    st = self.detector.get_structural_tag(
+                        tools=[empty_tool], tool_choice=choice, thinking_mode=thinking
+                    )
+                    prefix = "ok</think>\n\n" if thinking else ""
+                    self.assertTrue(
+                        accepts_complete(
+                            st,
+                            prefix
+                            + "<tool_call>\n<function=get_status>\n</function>\n</tool_call>",
+                        )
+                    )
+                    self.assertTrue(
+                        accepts_complete(
+                            st,
+                            prefix
+                            + "<tool_call>\n<function=get_status>\n\n</function>\n</tool_call>",
+                        )
+                    )
+                    if strict_val is True:
+                        self.assertFalse(
+                            accepts_prefix(
+                                st,
+                                prefix
+                                + "<tool_call>\n<function=get_status>\n          ",
+                            )
+                        )
+
+        # 3. Tightened trigger blocks malformed <tool_call>\n<parameter=...>
+        self.assertFalse(
+            accepts_prefix(
+                st_req,
+                "<tool_call>\n<function=search_batch>\n</function>\n</tool_call>\n"
+                "<tool_call>\n<parameter=other></parameter>\n</function>\n</tool_call>",
+            )
+        )
+
+        # 4. Non-empty strict tool (including composed allOf with empty top-level properties)
+        #    accepts both newline before </function> and indented JSON arrays
+        strict_arr = function_tool(
+            name="write_items",
+            parameters={
+                "type": "object",
+                "properties": {"items": {"type": "array", "items": {"type": "string"}}},
+                "required": ["items"],
+            },
+            strict=True,
+        )
+        composed_allof = function_tool(
+            name="write_composed",
+            parameters={
+                "type": "object",
+                "properties": {},
+                "allOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "items": {"type": "array", "items": {"type": "string"}}
+                        },
+                        "required": ["items"],
+                    }
+                ],
+            },
+            strict=True,
+        )
+        for tool in (strict_arr, composed_allof):
+            st_strict = self.detector.get_structural_tag(
+                tools=[tool], tool_choice="required", thinking_mode=False
+            )
+            self.assertTrue(
+                accepts_complete(
+                    st_strict,
+                    f'<tool_call>\n<function={tool.function.name}>\n<parameter=items>\n[\n    "a",\n    "b"\n]\n</parameter>\n</function>\n</tool_call>',
+                )
+            )
+
 
 class TestQwen4ToolCallParser(unittest.TestCase):
     def setUp(self):
