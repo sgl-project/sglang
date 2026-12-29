@@ -138,6 +138,31 @@ def _flat_row_stride(x: torch.Tensor) -> int | None:
     return row_stride
 
 
+def _rows_broadcast_like_x(x: torch.Tensor, other: torch.Tensor) -> bool:
+    """Whether ``other`` broadcasts over rows of ``x`` as the kernels index it.
+
+    The kernels flatten ``x`` to ``(rows, dim)`` and read row
+    ``row // seq_len`` of ``other``, so ``seq_len`` consecutive rows of ``x``
+    share one row of ``other``. That only matches broadcasting when
+    ``other``'s leading shape is a prefix of ``x``'s leading shape followed by
+    ones (or a single all-ones row with no extra leading dimensions). Other
+    broadcastable layouts, such as a per-token table broadcast over the batch,
+    would silently read the wrong row instead of falling back.
+    """
+    x_shape = x.shape[:-1]
+    other_shape = other.shape[:-1]
+    if len(other_shape) > len(x_shape):
+        return False
+    if all(size == 1 for size in other_shape):
+        return True
+    if len(other_shape) != len(x_shape):
+        return False
+    prefix = len(other_shape)
+    while prefix > 0 and other_shape[prefix - 1] == 1:
+        prefix -= 1
+    return other_shape[:prefix] == x_shape[:prefix]
+
+
 def _can_use_operand(
     x: torch.Tensor, weight: torch.Tensor, other: torch.Tensor
 ) -> bool:
@@ -155,6 +180,7 @@ def _can_use_operand(
         and other.dim() >= 2
         and other.shape[-1] == x.shape[-1]
         and other.numel() > 0
+        and _rows_broadcast_like_x(x, other)
         and _flat_row_stride(x) is not None
         and _flat_row_stride(other) is not None
     )

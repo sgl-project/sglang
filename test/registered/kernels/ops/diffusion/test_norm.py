@@ -290,6 +290,76 @@ def test_native_bf16_rmsnorm_rejects_unsupported_inputs(on_host):
         )
 
 
+@pytest.mark.parametrize(
+    "x_shape, mod_shape",
+    [
+        ((2, 3, 64), (2, 1, 64)),
+        ((2, 3, 64), (2, 3, 64)),
+        ((2, 3, 64), (1, 64)),
+        ((2, 3, 64), (1, 1, 64)),
+        ((2, 3, 4, 64), (2, 1, 1, 64)),
+        ((2, 3, 4, 64), (2, 3, 1, 64)),
+    ],
+)
+def test_native_bf16_rmsnorm_accepts_row_broadcast_layouts(x_shape, mod_shape):
+    x = torch.randn(x_shape, device=DEVICE, dtype=torch.bfloat16)
+    weight = torch.randn(x_shape[-1], device=DEVICE, dtype=torch.bfloat16)
+    residual = torch.randn_like(x)
+    modulation = torch.randn(*mod_shape, device=DEVICE, dtype=torch.bfloat16)
+
+    scaled = rmsnorm_scale(x, weight, modulation, EPS)
+    assert scaled is not None
+    torch.testing.assert_close(
+        scaled,
+        (_native_bf16_rmsnorm(x, weight) * modulation).to(torch.bfloat16),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+    gated = rmsnorm_tanh_residual(x, modulation, residual, weight, EPS)
+    assert gated is not None
+    norm = _native_bf16_rmsnorm(x, weight)
+    expected = (
+        residual
+        + (torch.tanh(modulation.float()).to(torch.bfloat16) * norm).to(torch.bfloat16)
+    ).to(torch.bfloat16)
+    torch.testing.assert_close(gated, expected, atol=4e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "x_shape, mod_shape",
+    [
+        ((2, 3, 64), (1, 3, 64)),  # per-token table broadcast over the batch
+        ((2, 3, 64), (3, 64)),
+        ((2, 3, 64), (1, 2, 3, 64)),  # extra leading dimension changes rank
+        ((2, 3, 4, 64), (2, 1, 4, 64)),  # per-token table in an inner dim
+        ((2, 3, 4, 64), (1, 3, 4, 64)),
+    ],
+)
+def test_native_bf16_rmsnorm_rejects_misaligned_row_broadcasts(x_shape, mod_shape):
+    x = torch.randn(x_shape, device=DEVICE, dtype=torch.bfloat16)
+    weight = torch.randn(x_shape[-1], device=DEVICE, dtype=torch.bfloat16)
+    residual = torch.randn_like(x)
+    modulation = torch.randn(*mod_shape, device=DEVICE, dtype=torch.bfloat16)
+
+    assert rmsnorm_scale(x, weight, modulation, EPS) is None
+    assert rmsnorm_tanh_residual(x, modulation, residual, weight, EPS) is None
+
+
+def test_native_bf16_rmsnorm_rejects_misaligned_combined_scale():
+    x = torch.randn(2, 3, 64, device=DEVICE, dtype=torch.bfloat16)
+    weight = torch.randn(64, device=DEVICE, dtype=torch.bfloat16)
+    scale_weight = torch.randn(64, device=DEVICE, dtype=torch.bfloat16)
+    residual = torch.randn_like(x)
+    gate = torch.randn(2, 1, 64, device=DEVICE, dtype=torch.bfloat16)
+    bad_scale = torch.randn(1, 2, 64, device=DEVICE, dtype=torch.bfloat16)
+
+    assert (
+        rmsnorm_tanh_residual(x, gate, residual, weight, EPS, scale_weight, bad_scale)
+        is None
+    )
+
+
 # ---------------------------------------------------------------------------
 # Wan VAE channels_last_3d RMSNorm + SiLU
 # ---------------------------------------------------------------------------
