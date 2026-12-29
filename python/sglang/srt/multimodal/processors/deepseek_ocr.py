@@ -1,4 +1,4 @@
-from typing import List, Union
+from typing import ClassVar, List, Union
 
 from sglang.srt.configs.deepseek_ocr import is_ocr2_config, local_crop_size
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
@@ -7,6 +7,12 @@ from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
 )
+
+
+class DeepseekOCRProcessorOutput(MultimodalProcessorOutput):
+    """Processor output whose crop tiles go over SHM, not pickled inline."""
+
+    shm_model_specific_data: ClassVar[bool] = True
 
 
 def apply_ocr_geometry(processor, hf_config) -> None:
@@ -44,8 +50,11 @@ class DeepseekOCRProcessor(BaseMultimodalProcessor):
         mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
             base_output, self.mm_tokens
         )
+        # Hash the pixels here, in the tokenizer worker, so the scheduler does
+        # not hash them on its critical path.
+        await self.hash_executor.set_pad_values(mm_items)
 
-        return MultimodalProcessorOutput(
+        return DeepseekOCRProcessorOutput(
             mm_items=mm_items,
             input_ids=input_ids.tolist(),
             im_token_id=self.mm_tokens.image_token_id,
