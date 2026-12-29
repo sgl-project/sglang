@@ -475,7 +475,7 @@ class MockHiCacheStorage(HiCacheStorage):
                     )
             return
         conn = self._conn()
-        if not pp_zero:
+        if not pp_zero and clock <= 0.0:
             row = conn.execute(
                 "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ?",
                 (base_id,),
@@ -503,12 +503,12 @@ class MockHiCacheStorage(HiCacheStorage):
             return StateManager.get_global_clock()
         target_id = base_id if for_read else stage_id
         row = conn.execute(
-            "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ? AND finished = 0",
+            "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ?",
             (target_id,),
         ).fetchone()
         if row is None and target_id != base_id:
             row = conn.execute(
-                "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ? AND finished = 0",
+                "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ?",
                 (base_id,),
             ).fetchone()
         return float(row[0]) if row is not None else None
