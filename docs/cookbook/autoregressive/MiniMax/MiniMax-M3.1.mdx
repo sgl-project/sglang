@@ -56,6 +56,8 @@ Then run the **Python** output of the command panel below in that environment.
 docker pull lmsysorg/sglang:latest
 # AMD MI350X / MI355X (ROCm 7.2):
 docker pull lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261113
+# AMD MI300X / MI325X (ROCm 7.2.4):
+docker pull lmsysorg/sglang-rocm:v1.0.1-rocm724-mi30x
 ```
 
 For how to launch the image, see [Install → Method 3: Using Docker](../../../docs/get-started/install#method-3-using-docker). Substitute the inner `sglang serve ...` with what the command generator below produces.
@@ -163,13 +165,13 @@ The B300 **Low-Latency** recipe serves batch-size-1 decode through the MSA-V1 Mo
 
 ### AMD MI300X / MI325X
 
-- **MXFP4 only.** gfx942 (CDNA3) has no FP4 matrix instructions, so it serves `amd/MiniMax-M3.1-Flash-Quark-MXFP4` with the MoE run as W4A16: the MXFP4 expert weights are upcast inside `triton_kernels` and the activations stay bf16. Select **MI325X / MXFP4** and **Low-Latency** (TP4) or **Balanced** (TP2) in the panel.
-- **One server per two GPUs.** The recipe runs `--tp 2`. On an 8-GPU node, start four servers with `HIP_VISIBLE_DEVICES=0,1`, `2,3`, `4,5` and `6,7` on different ports, and put the router in front with `--policy cache_aware`.
+- **MXFP4 only.** gfx942 (CDNA3) has no FP4 matrix instructions, so it serves `amd/MiniMax-M3.1-Flash-Quark-MXFP4` with the MoE run as W4A16: the MXFP4 expert weights are upcast inside `triton_kernels` and the activations stay bf16. Select **MI300X / MXFP4** or **MI325X / MXFP4**, and **Low-Latency** (TP4) or **Balanced** (TP2) in the panel.
+- **One server per two GPUs.** The Balanced recipe runs `--tp 2`. On an 8-GPU node, start four servers with `HIP_VISIBLE_DEVICES=0,1`, `2,3`, `4,5` and `6,7` on different ports, and put the router in front with `--policy cache_aware`. Start each server with `--kv-events-config` on its own port (for example `tcp://*:5557`, `tcp://*:5567`, `tcp://*:5577` and `tcp://*:5587`), because the router learns cached prefixes only from those events.
 - **DSpark runs graphed, without block verification.** On 2x MI325X with 8192 input and 1024 output tokens, DSpark gives 157, 283, 416 and 440 output tokens/s at 4, 16, 64 and 128 concurrent requests: 1.67x, 1.25x, 1.15x and 1.07x the same command without `--speculative-algorithm DSPARK`. With 60,000 input tokens it gives 1.20x at 4 concurrent requests. Full GSM8K (5-shot, thinking mode) is 96.5 with DSpark and 96.7 without. With `--speculative-use-block-verification`, throughput (8192 input tokens, 16 to 128 concurrent requests) and GSM8K were the same.
 - **Keep the full flag set with DSpark.** Without DSpark, dropping the extra flags (`--page-size 128`, `--chunked-prefill-size 32768`, `--cuda-graph-backend-prefill breakable`, `--fp8-gemm-backend aiter`, `--disable-shared-experts-fusion`) changes throughput by less than 3%. With DSpark, the minimal command is 10% slower at 64 concurrent requests and 15% slower at 128.
-- **Hierarchical KV cache on MI325X.** Add `--enable-hierarchical-cache --hicache-size <GB per rank> --hicache-write-policy write_back` and set `HSA_USERPTR_FOR_PAGED_MEM=0`, as on MI355X. The image above does not include the HiCache flags yet, so use a SGLang build that does. On 2x MI325X with random 8192 input and 1024 output tokens, which share no prefixes, HiCache matched the same DSpark command without it at 64 concurrent requests: 438 output tokens/s and 2.8 s median TTFT, against 438 tokens/s and 2.7 s. GSM8K with HiCache was 96.4. The benefit of HiCache is on multi-turn sessions that reuse a prefix, which this measurement does not cover.
+- **Hierarchical KV cache on MI325X.** Add `--enable-hierarchical-cache --hicache-size <GB per rank> --hicache-write-policy write_back` and set `HSA_USERPTR_FOR_PAGED_MEM=0`, as on MI355X. On 2x MI325X with random 8192 input and 1024 output tokens, which share no prefixes, HiCache matched the same DSpark command without it at 64 concurrent requests: 438 output tokens/s and 2.8 s median TTFT, against 438 tokens/s and 2.7 s. GSM8K with HiCache was 96.4. The benefit of HiCache is on multi-turn sessions that reuse a prefix, which this measurement does not cover.
 - **Low-Latency is TP4.** On 4x MI325X with 8192 input and 1024 output tokens, graphed DSpark (with block verification) gives 95, 220, 330, 438 and 551 output tokens/s at 1, 4, 8, 16 and 32 concurrent requests: 3.35x, 2.09x, 1.55x, 1.31x and 1.30x the same command without DSpark, and 1.4x to 1.6x faster per user than one TP2 server. Full GSM8K is 96.2.
-- **MI300X** runs the same gfx942 code path and commands; it has not been measured separately.
+- **MI300X** runs the same gfx942 code path but has 192 GB per GPU against 256 GB on MI325X. Its Balanced recipe therefore uses `--chunked-prefill-size 8192`: at 32768 the prefill CUDA graphs take about 39 GB per GPU and do not fit at `--tp 2`. Low-Latency is the MI325X command. The Balanced recipe was run on 2x MI300X with the image above: full GSM8K 0.969, about 161 GB used per GPU. The Low-Latency recipe has not been run on MI300X; all numbers above are from MI325X.
 
 ## 3. Advanced Usage
 

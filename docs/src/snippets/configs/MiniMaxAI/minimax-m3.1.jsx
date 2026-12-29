@@ -129,8 +129,8 @@ const cfg = {
     h200:  "lmsysorg/sglang:latest",
     mi355x: "lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261113",
     mi350x: "lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261113",
-    mi325x: "lmsysorg/sglang-rocm:v0.5.23-rocm724-mi30x-20261115",
-    mi300x: "lmsysorg/sglang-rocm:v0.5.23-rocm724-mi30x-20261115",
+    mi325x: "lmsysorg/sglang-rocm:v1.0.1-rocm724-mi30x",
+    mi300x: "lmsysorg/sglang-rocm:v1.0.1-rocm724-mi30x",
   },
 
   github: {
@@ -163,8 +163,8 @@ const cfg = {
           { id: null, label: "Inherited" },
           { id: "flashinfer_trtllm_routed", label: "TRT-LLM routed (MoE TP)",
             flags: ["--moe-runner-backend flashinfer_trtllm_routed"],
-            disable: { hw: ["h200", "mi355x", "mi350x"] },
-            disableReason: "The TRT-LLM routed MoE needs the Blackwell NVFP4 kernels; Hopper serves the experts through Marlin W4A16, and AMD gfx950 requantizes them to MXFP4 for aiter." },
+            disable: { hw: ["h200", "mi355x", "mi350x", ...GFX942_HW] },
+            disableReason: "The TRT-LLM routed MoE needs the Blackwell NVFP4 kernels; Hopper serves the experts through Marlin W4A16, AMD gfx950 requantizes them to MXFP4 for aiter, and gfx942 runs the MXFP4 checkpoint through triton_kernels." },
           { id: "megamoe", label: "MegaMoE (EP = TP)",
             flags: ["--moe-a2a-backend megamoe"],
             env: ["SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=32768"],
@@ -186,7 +186,7 @@ const cfg = {
     // The checkpoint ships the DSpark draft in its own dspark/ subfolder; the server
     // finds it there and defaults --speculative-draft-model-path to that folder
     // (local path or Hub snapshot), so no draft flag is needed.
-    // DSpark: Blackwell, H200 or AMD gfx950. On H200 it has been measured at --tp 8,
+    // DSpark: Blackwell, H200 or AMD. On H200 it has been measured at --tp 8,
     // not with DP attention. DFlash2: Blackwell only,
     // no DP attention, colocated serving only (the note says so; this card is
     // applied before the PD card, so it cannot read the PD role).
@@ -204,7 +204,7 @@ const cfg = {
           flags: DFLASH2_FLAGS,
           note: DFLASH2_NOTE,
           disable: [
-            { when: { hw: ["h200", "mi355x", "mi350x"] },
+            { when: { hw: ["h200", "mi355x", "mi350x", ...GFX942_HW] },
               reason: "M3.1 NVFP4 DFlash2 requires NVIDIA Blackwell (B300 / GB300 / B200 / GB200)." },
             { when: { dpAttnOn: [true] },
               reason: "DFlash2 does not support DP attention. Turn DP-Attention off in the Attention card above to use DFlash2." },
@@ -282,7 +282,7 @@ const cfg = {
       backends: [
         { id: null,       label: "None (L2 only)" },
         { id: "mooncake", label: "Mooncake",
-          hide: { hw: ["h200", "mi350x", "mi355x"] } },
+          hide: { hw: ["h200", "mi350x", "mi355x", ...GFX942_HW] } },
       ],
       writePolicies: [
         { id: "auto",                    label: "Auto" },
@@ -811,9 +811,11 @@ const cfg = {
         "--port {{PORT}}",
       ],
     },
-    // MI300X (gfx942): same command as MI325X; not separately measured.
+    // MI300X (gfx942, 192 GB): the MI325X command with --chunked-prefill-size 8192. At 32768
+    // the prefill CUDA graphs take ~39 GB per GPU and do not fit at TP2. Full GSM8K 96.9.
     {
       match: { hw: "mi300x", variant: "flash", quant: "mxfp4", strategy: "balanced", nodes: "single" },
+      verified: true,
       env: ["SGLANG_USE_AITER=1", "SGLANG_USE_AITER_MOE_GU_ITLV=0"],
       flags: [
         "--trust-remote-code",
@@ -826,7 +828,7 @@ const cfg = {
         "--disable-shared-experts-fusion",
         "--cuda-graph-backend-prefill breakable",
         "--fp8-gemm-backend aiter",
-        "--chunked-prefill-size 32768",
+        "--chunked-prefill-size 8192",
         "--max-running-requests 256",
         "--cuda-graph-max-bs-decode 256",
         "--mem-fraction-static 0.8",
@@ -838,8 +840,8 @@ const cfg = {
       ],
     },
     // MI325X (gfx942) Low-Latency: TP4, graphed DSpark with block verification (the MI355X
-    // Low-Latency flags at --tp 4). 4x MI325X, 8192 in / 1024 out: 95 / 220 / 330 / 438 / 551
-    // output tok/s at concurrency 1 / 4 / 8 / 16 / 32 (3.35x / 2.09x / 1.55x / 1.31x / 1.30x the
+    // Low-Latency flags plus the extra flags of the TP2 cell).
+    // 4x MI325X, 8192 in / 1024 out: 95 / 220 / 330 / 438 / 551 output tok/s at concurrency 1 / 4 / 8 / 16 / 32 (3.35x / 2.09x / 1.55x / 1.31x / 1.30x the
     // same command without DSpark); full GSM8K 96.2. Per user it is 1.4-1.6x faster than TP2.
     {
       match: { hw: "mi325x", variant: "flash", quant: "mxfp4", strategy: "low-latency", nodes: "single" },
@@ -868,7 +870,7 @@ const cfg = {
         "--port {{PORT}}",
       ],
     },
-    // MI300X (gfx942): same Low-Latency command as MI325X; not separately measured.
+    // MI300X (gfx942): same Low-Latency command as MI325X. Not run yet.
     {
       match: { hw: "mi300x", variant: "flash", quant: "mxfp4", strategy: "low-latency", nodes: "single" },
       env: ["SGLANG_USE_AITER=1", "SGLANG_USE_AITER_MOE_GU_ITLV=0"],
