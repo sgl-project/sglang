@@ -517,3 +517,44 @@ async fn oversized_body_uses_the_anthropic_envelope() {
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_anthropic_error(&body, "request_too_large");
 }
+
+#[tokio::test]
+async fn count_tokens_accepts_tool_schema_regex_patterns() {
+    let mock = MockWorker::start(vec![]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let tokenizer = dir.path().join("tokenizer.json");
+    std::fs::copy("tests/fixtures/tiny_tokenizer.json", &tokenizer).unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({"chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}{% if tools %}{% for t in tools %}{{ t.function.name }}{% endfor %}{% endif %}"}).to_string(),
+    )
+    .unwrap();
+    let mut cfg = config();
+    cfg.model.tokenizer_path = Some(tokenizer.to_str().unwrap().into());
+    let ctx = build_ctx_with_workers(
+        cfg,
+        [(mock.url.clone(), crate::common::chat_worker_profile())],
+    );
+    let (status, _, body) = post(
+        ctx,
+        "/v1/messages/count_tokens",
+        json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "hello world"}],
+            "tools": [{
+                "name": "lookup",
+                "description": "Look up by id",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"id": {"type": "string", "pattern": "^[a-z]+$"}},
+                },
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let count = serde_json::from_slice::<Value>(&body).unwrap()["input_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(count > 0, "expected non-zero token count: {count}");
+}

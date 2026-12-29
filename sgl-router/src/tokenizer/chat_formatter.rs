@@ -256,7 +256,11 @@ impl ChatFormatter {
                 .context("processor does not encode")?
                 .with_context(|| format!("probe {index}: processor encode"))?;
             let actual = self
-                .encode_processor_segments(tokenizer, probe)
+                .encode_processor_segments(
+                    tokenizer,
+                    probe,
+                    sglang_processor::ChatPrepareOptions::default(),
+                )
                 .with_context(|| format!("probe {index}: router encode"))?;
             anyhow::ensure!(
                 actual == expected,
@@ -281,15 +285,11 @@ impl ChatFormatter {
         &self,
         tokenizer: &Tokenizer,
         request: &JsonValue,
+        options: sglang_processor::ChatPrepareOptions,
     ) -> Result<Vec<u32>> {
-        ProcessorFormatter::validate_chat_input(
-            request,
-            &self.worker_defaults,
-            Default::default(),
-        )?;
         let (prompt, prefix) = self
             .processor
-            .render_request(request.clone(), &self.worker_defaults)
+            .render_request_with(request, &self.worker_defaults, options)
             .context("render chat")?;
         // deepseek-recipe renders a continued final message itself.
         anyhow::ensure!(
@@ -356,15 +356,21 @@ impl ChatFormatter {
         self.encode_for_worker(tokenizer, request, true, false)
     }
 
-    pub(super) fn encode_for_worker(
+    fn encode_for_worker(
         &self,
         tokenizer: &Tokenizer,
         request: &JsonValue,
         routing: bool,
         mistral_common: bool,
     ) -> Result<Vec<u32>> {
-        self.encode_for_worker_counted(tokenizer, request, routing, mistral_common)
-            .map(|(ids, _)| ids)
+        self.encode_for_worker_counted(
+            tokenizer,
+            request,
+            routing,
+            mistral_common,
+            sglang_processor::ChatPrepareOptions::default(),
+        )
+        .map(|(ids, _)| ids)
     }
 
     pub(super) fn encode_for_worker_counted(
@@ -373,11 +379,12 @@ impl ChatFormatter {
         request: &JsonValue,
         routing: bool,
         mistral_common: bool,
+        options: sglang_processor::ChatPrepareOptions,
     ) -> Result<(Vec<u32>, usize)> {
         // A text chat on DeepSeek-V4 / V4.1 encodes on the router's L1-cached
         // tokenizer once startup parity probes confirmed identical IDs.
         if self.router_encodes_segments && text_only_chat(request) {
-            let ids = self.encode_processor_segments(tokenizer, request)?;
+            let ids = self.encode_processor_segments(tokenizer, request, options)?;
             let untagged_len = ids.len();
             return Ok((ids, untagged_len));
         }
@@ -444,7 +451,7 @@ impl ChatFormatter {
         };
         let ids: Vec<u32> = self
             .processor
-            .encode_chat_request(request, defaults.as_ref(), &encoder)?
+            .encode_chat_request_with(request, defaults.as_ref(), &encoder, options)?
             .into_iter()
             .map(|id| id as u32)
             .collect();
@@ -1195,8 +1202,6 @@ mod tests {
                 "defaults={defaults}, request={req}, prompt={prompt}"
             );
         }
-        let enc_k31 = native(ProcessorFormatter::KimiK31);
-        assert!(matches!(enc_k31.processor(), ProcessorFormatter::KimiK31));
     }
 
     #[test]
@@ -1425,9 +1430,8 @@ mod tests {
             .err()
             .expect("broken chat_template.jinja must fail loudly");
         assert!(
-            !err.to_string()
-                .ends_with(&TemplateError::Missing.to_string()),
-            "unexpected error: {err}"
+            err.to_string().contains("syntax error"),
+            "expected Jinja syntax error, got: {err}"
         );
     }
 }

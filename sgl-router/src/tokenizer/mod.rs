@@ -426,15 +426,26 @@ impl TokenizerRegistry {
             .map(|tokens| tokens.ids)
     }
 
-    pub(crate) fn encode_chat_for_worker(
+    /// Local-only token count (`/v1/messages/count_tokens`) where no worker
+    /// fallback exists: admit unverified tool-schema regexes (`pattern` /
+    /// `patternProperties`) instead of declining to HTTP 500.
+    pub(crate) fn encode_chat_for_count_tokens(
         &self,
         model_id: &str,
         request: &serde_json::Value,
-        routing: bool,
         mistral_common: bool,
     ) -> Option<Vec<u32>> {
-        self.chat_tokens(model_id, request, routing, mistral_common)
-            .map(|tokens| tokens.ids)
+        self.chat_tokens_outcome_with(
+            model_id,
+            request,
+            false,
+            mistral_common,
+            sglang_processor::ChatPrepareOptions {
+                allow_unverified_schema_regex: true,
+            },
+        )
+        .into_tokens()
+        .map(|tokens| tokens.ids)
     }
 
     fn chat_tokens(
@@ -455,6 +466,23 @@ impl TokenizerRegistry {
         routing: bool,
         mistral_common: bool,
     ) -> ChatTokenOutcome {
+        self.chat_tokens_outcome_with(
+            model_id,
+            request,
+            routing,
+            mistral_common,
+            sglang_processor::ChatPrepareOptions::default(),
+        )
+    }
+
+    fn chat_tokens_outcome_with(
+        &self,
+        model_id: &str,
+        request: &serde_json::Value,
+        routing: bool,
+        mistral_common: bool,
+        options: sglang_processor::ChatPrepareOptions,
+    ) -> ChatTokenOutcome {
         crate::off_worker::run(|| {
             // Clone the Arc and drop the DashMap guard before the CPU-bound
             // render+encode (mirrors `get`), so no shard read-lock is held across it.
@@ -469,6 +497,7 @@ impl TokenizerRegistry {
                 request,
                 routing,
                 mistral_common,
+                options,
             ) {
                 Ok((ids, untagged_len)) if !ids.is_empty() => {
                     ChatTokenOutcome::Encoded(prompt::RequestTokens {

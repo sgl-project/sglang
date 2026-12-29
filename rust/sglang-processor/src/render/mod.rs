@@ -458,6 +458,19 @@ impl ChatFormatter {
         Ok((prepared.prompt, prepared.continuation))
     }
 
+    /// Validate and render a chat request with caller-selected validation
+    /// options without encoding it with the formatter's own tokenizer.
+    pub fn render_request_with(
+        &self,
+        request: &Value,
+        default_kwargs: &HashMap<String, Value>,
+        options: ChatPrepareOptions,
+    ) -> Result<(RenderedPrompt, String), TemplateError> {
+        Self::validate_chat_request(request, Some(default_kwargs), options)?;
+        let prepared = self.render_chat_request(request, default_kwargs, ChatInput::Chat, false)?;
+        Ok((prepared.prompt, prepared.continuation))
+    }
+
     fn render_chat_request(
         &self,
         request: &Value,
@@ -978,7 +991,7 @@ impl ChatFormatter {
             Some("minimax-m3") => matches!(self, Self::MiniMaxM3 { .. }),
             Some(
                 "deepseek-r1" | "deepseek-v3" | "glm45" | "qwen3" | "qwen3-thinking" | "step3"
-                | "step3p5",
+                | "step3p5" | "step5",
             ) => !is_native_family,
             Some(_) => false,
         };
@@ -993,8 +1006,8 @@ impl ChatFormatter {
             Some("kimi_k3") => is_kimi_k3,
             Some("minimax-m3") => matches!(self, Self::MiniMaxM3 { .. }),
             Some(
-                "qwen25" | "qwen3_coder" | "deepseekv3" | "deepseekv31" | "glm45" | "glm47"
-                | "hermes" | "llama3" | "mistral" | "pythonic" | "step3" | "step3p5" | "minimax-m2",
+                "qwen" | "qwen3_coder" | "deepseekv3" | "deepseekv31" | "glm" | "glm47" | "hermes"
+                | "llama3" | "mistral" | "pythonic" | "step3" | "step3p5" | "step5" | "minimax-m2",
             ) => !is_native_family,
             Some(_) => false,
         }
@@ -1888,7 +1901,11 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(jinja.forwarding_scope(), ChatForwardingScope::Guarded);
-        assert!(jinja.compatible_with_parsers(Some("qwen3"), Some("qwen25"), true));
+        assert!(jinja.compatible_with_parsers(Some("qwen3"), Some("qwen"), true));
+        assert!(jinja.compatible_with_parsers(Some("glm45"), Some("glm"), true));
+        assert!(jinja.compatible_with_parsers(Some("step5"), Some("step5"), true));
+        assert!(!jinja.compatible_with_parsers(None, Some("qwen25"), true));
+        assert!(!jinja.compatible_with_parsers(None, Some("glm45"), true));
         assert!(!jinja.compatible_with_parsers(None, None, false));
         assert!(!jinja.compatible_with_parsers(Some("hunyuan"), None, true));
         assert!(!jinja.compatible_with_parsers(Some("future_custom_reasoning_parser"), None, true));

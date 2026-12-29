@@ -73,7 +73,15 @@ impl Preprocessor {
         if !self.tokenizers.compatible(&model.0, settings) {
             return Err("worker_chat_encoder_differs");
         }
-        if settings.chat_template.is_some() || settings.hf_chat_template_name.is_some() {
+        if settings
+            .chat_template
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+            || settings
+                .hf_chat_template_name
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+        {
             return Err("worker_chat_template_override");
         }
         let defaults_match = match &settings.default_chat_template_kwargs {
@@ -2698,6 +2706,21 @@ mod tests {
                     ..Default::default()
                 },
                 Err("worker_chat_template_override"),
+            ),
+            (
+                OpenAiSettings {
+                    hf_chat_template_name: Some("tool_use".into()),
+                    ..Default::default()
+                },
+                Err("worker_chat_template_override"),
+            ),
+            (
+                OpenAiSettings {
+                    chat_template: Some(String::new()),
+                    hf_chat_template_name: Some(String::new()),
+                    ..Default::default()
+                },
+                Ok(ForwardingScope::Guarded),
             ),
             (
                 OpenAiSettings {
