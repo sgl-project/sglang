@@ -78,12 +78,7 @@ def fused_experts_none_to_experimental_sgl_trtllm_fp8_lora(
     assert runner_config.top_k is not None
 
     if not get_is_capture_mode() and not lora_info.has_active_lora:
-        return fused_experts_fp8_sgl(
-            dispatch_output,
-            quant_info,
-            runner_config,
-            use_routed_topk=True,
-        )
+        return fused_experts_fp8_sgl(dispatch_output, quant_info, runner_config)
 
     topk_ids = topk_output.topk_ids
     topk_weights = topk_output.topk_weights
@@ -242,27 +237,8 @@ def fused_experts_none_to_experimental_sgl_trtllm_fp8_lora(
         runner_config.top_k,
         hidden_states.shape[1],
     )
-    down_delta = (
-        hidden_states.new_empty(down_delta_shape)
-        if use_virtual_lora_store
-        else hidden_states.new_zeros(down_delta_shape)
-    )
-    if use_virtual_lora_store:
-        merged_experts_fused_moe_lora_add(
-            output=down_delta,
-            hidden_states=activation_lora_input.view(-1, quant_info.intermediate_size),
-            lora_a=lora_info.down_lora_a_weights,
-            lora_b=lora_info.down_lora_b_weights,
-            topk_ids=topk_ids,
-            topk_weights=topk_weights,
-            token_lora_mapping=token_lora_mapping,
-            mul_routed_weight=True,
-            experts_shared_outer_loras_a=False,
-            experts_shared_outer_loras_b=lora_info.experts_shared_outer_loras,
-            routing_cache=fused_lora_routing_cache,
-            fuse_add_to_output=False,
-        )
-    elif hooks.after_down is not None:
+    down_delta = hidden_states.new_zeros(down_delta_shape)
+    if hooks.after_down is not None:
         hooks.after_down(
             activation_lora_input.view(-1, quant_info.intermediate_size),
             down_delta,
