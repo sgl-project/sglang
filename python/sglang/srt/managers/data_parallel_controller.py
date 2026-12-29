@@ -406,6 +406,16 @@ class DataParallelController:
         self._last_refresh_time = now
         self.dp_budget.update_budget(self.load_snapshot_reader.read_all())
 
+    @staticmethod
+    def _begin_dispatch(req: Req) -> DPControllerReqTimeStats:
+        time_stats = DPControllerReqTimeStats.new_from_obj(
+            decode_time_stats(req.time_stats)
+        )
+
+        time_stats.set_dp_dispatch_time()
+        req.time_stats = encode_time_stats(time_stats)
+        return time_stats
+
     def dispatching_with_trace(self, req: Req, refresh_load_budget: bool = True):
         is_health_check = is_health_check_generate_req(req)
         if (
@@ -415,12 +425,7 @@ class DataParallelController:
         ):
             self.refresh_load_budget()
 
-        time_stats = DPControllerReqTimeStats.new_from_obj(
-            decode_time_stats(req.time_stats)
-        )
-
-        time_stats.set_dp_dispatch_time()
-        req.time_stats = encode_time_stats(time_stats)
+        time_stats = self._begin_dispatch(req)
         if is_health_check:
             self.dispatch_health_check(req)
         else:
@@ -442,6 +447,59 @@ class DataParallelController:
         self._dispatch_batch_items(batch_req)
 
     def _dispatch_batch_items(self, batch_req) -> None:
+        if self.load_balance_method != LoadBalanceMethod.ROUND_ROBIN:
+            self._dispatch_individually(batch_req)
+            return
+        active = self._routable_workers()
+        width = len(active)
+        if width < 2 or len(batch_req) < 4 * width:
+            self._dispatch_individually(batch_req)
+            return
+
+        # Let all workers start before packing the remaining short requests.
+        items = batch_req.batch
+        self._dispatch_individually(items[:width])
+        start = width
+        if (
+            envs.SGLANG_SCHEDULER_MAX_RECV_PER_POLL.get() < 0
+            and not get_observability().enable_trace
+        ):
+            start = self._send_full_rounds(batch_req, active)
+        self._dispatch_individually(items[start:])
+
+    def _send_full_rounds(self, batch_req, active: list[int]) -> int:
+        # Full rounds leave the cursor unchanged. Bound each frame to eight
+        # requests so a large batch cannot hold up the other workers.
+        width = len(active)
+        items = batch_req.batch
+        start = width
+        while len(items) - start >= 3 * width:
+            rounds = min(8, (len(items) - start) // width)
+            end = start + rounds * width
+            if any(
+                r.routed_dp_rank is not None
+                or r.input_ids is None
+                or len(r.input_ids) > 512
+                or r.mm_inputs is not None
+                or r.positional_embed_overrides is not None
+                or is_health_check_generate_req(r)
+                for r in items[start:end]
+            ):
+                break
+            # The active set may have shrunk since the last automatic pick.
+            self.round_robin_counter %= width
+            for i in range(width):
+                slot = active[(self.round_robin_counter + i) % width]
+                group = items[start + i : end : width]
+                stats = [self._begin_dispatch(req) for req in group]
+                sock_send(self.workers[slot], type(batch_req)(batch=group))
+                for req, timing in zip(group, stats):
+                    req.time_stats = timing
+                    timing.set_dp_dispatch_finish_time()
+            start = end
+        return start
+
+    def _dispatch_individually(self, batch_req) -> None:
         # Per item: the batch has no rid to abort, and one unroutable item must not
         # strand the rest.
         for req in batch_req:

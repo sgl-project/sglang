@@ -607,6 +607,54 @@ class TestRoundRobinScheduler(CustomTestCase):
         ctl.round_robin_scheduler(_req())
         ctl.workers[0].send_pyobj.assert_called_once()
 
+    def test_batch_preserves_worker_fifo_before_abort_and_next_pick(self):
+        """Each worker sees its own subsequence before the following abort."""
+        ctl = _make_controller(num_dp_ranks=2)
+        ctl.round_robin_counter = 1
+        ctl.dispatching = ctl.round_robin_scheduler
+        ctl.refresh_load_budget_on_dispatch = False
+        batch = io_struct.BatchTokenizedEmbeddingReqInput(
+            batch=[
+                io_struct.TokenizedEmbeddingReqInput(
+                    rid=str(i),
+                    input_text=None,
+                    input_ids=[i],
+                    mm_inputs=None,
+                    token_type_ids=None,
+                    sampling_params=SamplingParams(),
+                )
+                for i in range(11)
+            ]
+        )
+        with zmq.Context() as ctx, get_context().override_server_args():
+            ctl.workers = [ctx.socket(zmq.PUSH) for _ in range(2)]
+            pulls = [ctx.socket(zmq.PULL) for _ in range(2)]
+            for i, worker in enumerate(ctl.workers):
+                worker.bind(f"inproc://batch-{i}")
+                pulls[i].connect(f"inproc://batch-{i}")
+            ctl.dispatch_batch_embedding(batch)
+            ctl.send_to_all_workers(AbortReq(rid="4"))
+            self.assertEqual(ctl.round_robin_counter, 0)
+            for rank, sock in enumerate(pulls):
+                receiver = SchedulerRequestReceiver(
+                    recv_from_tokenizer=sock,
+                    recv_skipper=None,
+                    input_blocker=None,
+                    max_recv_per_poll=-1,
+                    get_last_batch=lambda: None,
+                    rust_server_mode=False,
+                )
+                parallel = SimpleNamespace(
+                    num_dp_ranks=2, attn_tp_rank=0, attn_cp_rank=0, pp_rank=0
+                )
+                with patch(_RECEIVER + "get_parallel", return_value=parallel):
+                    items, _ = receiver._pull_raw_reqs()
+                self.assertIsInstance(items[-1], AbortReq)
+                self.assertEqual(
+                    [item.rid for item in items[:-1]],
+                    [str(i) for i in range(1 - rank, 11, 2)],
+                )
+
 
 class TestHealthCheckScheduler(CustomTestCase):
     def test_health_and_user_round_robin_state_are_independent(self):
