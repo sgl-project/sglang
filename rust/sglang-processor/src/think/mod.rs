@@ -563,6 +563,41 @@ mod tests {
     }
 
     #[test]
+    fn tool_argument_keeps_literal_think() {
+        let balanced = "x<think>y</think>z";
+        for (thinking, prefix, value, reasoning, visible) in [
+            (false, "", balanced, "", ""),
+            (false, "answer", balanced, "", "answer"),
+            (false, "answer", "x<think>y", "", "answer"),
+            (true, "plan", "x<think>y", "plan", ""),
+            (true, "plan</think>", balanced, "plan", ""),
+            (true, "<think>plan</think>", balanced, "plan", ""),
+        ] {
+            let call = format!(
+                "<tool_call>write<arg_key>text</arg_key><arg_value>{value}</arg_value></tool_call>"
+            );
+            let text = format!("{prefix}{call}");
+            let expected = (reasoning.to_owned(), format!("{visible}{call}"));
+            let options = ReasoningOptions {
+                force_reasoning: Some(thinking),
+                ..Default::default()
+            };
+            let (left, right) = text.split_at(prefix.len() + 3);
+            for name in ["glm45", "qwen3"] {
+                let config = think_config(name).unwrap();
+                assert_eq!(ThinkDetector::new(config, &options).parse(&text), expected);
+                for chunks in [
+                    vec![text.as_str()],
+                    vec![left, right],
+                    one_char_chunks(&text),
+                ] {
+                    assert_eq!(stream_detector(config, &options, chunks), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn kimi_k3_finish_preserves_delayed_think_close_in_tools_passthrough() {
         let config = think_config("kimi_k3").unwrap();
         let forced = ReasoningOptions {
