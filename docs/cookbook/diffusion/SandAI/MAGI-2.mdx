@@ -15,27 +15,27 @@ import { config } from '/src/snippets/configs/SandAI/magi-2-base.jsx';
 
 ## 1. Quick start
 
-Install SGLang directly from [PR #62561](https://github.com/sgl-project/sglang/pull/62561). On Linux, check the [diffusion prerequisites](/docs/sglang-diffusion/installation) and install Git, Rust (Cargo), FFmpeg and jq. Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint) containing `base/`.
+For NVIDIA and AMD GPUs, install SGLang from `main`. On Linux, check the [diffusion prerequisites](/docs/sglang-diffusion/installation) and install Git, Rust (Cargo), FFmpeg and jq. Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint) containing `base/`.
 
 <Tabs>
 <Tab title="NVIDIA CUDA">
 Use `uv` and a driver compatible with CUDA 13.4. The default BF16 configuration on four B300s streams part of the DiT from host memory. Budget about **1 TiB of host RAM**.
 
-```bash Install directly from PR #62561
+```bash Install SGLang Diffusion from main
+git clone --branch main https://github.com/sgl-project/sglang.git sglang-magi2
+cd sglang-magi2
 uv venv --python 3.12
 source .venv/bin/activate
-uv pip install --prerelease=allow 'sglang[diffusion] @ git+https://github.com/sgl-project/sglang.git@refs/pull/62561/head#subdirectory=python'
+uv pip install -e "python[diffusion]" --prerelease=allow
 export MODEL_PATH=/data/MAGI-2
 ```
 </Tab>
 <Tab title="AMD ROCm">
-Start with a [ROCm environment](/docs/hardware-platforms/amd_gpu) with matching PyTorch and AITER builds. Fetch the same PR to build the HIP kernels for MI350X and MI355X.
+Start with a [ROCm environment](/docs/hardware-platforms/amd_gpu) with matching PyTorch and AITER builds. Build the HIP kernels for MI350X and MI355X.
 
-```bash Build from PR #62561
-git init sglang-magi2
+```bash Build SGLang for ROCm from main
+git clone --branch main https://github.com/sgl-project/sglang.git sglang-magi2
 cd sglang-magi2
-git fetch --depth=1 https://github.com/sgl-project/sglang.git refs/pull/62561/head
-git checkout --detach FETCH_HEAD
 python -c 'import torch; assert torch.version.hip, "ROCm PyTorch required"'
 (cd python/sglang/kernels/aot && AMDGPU_TARGET=gfx950 python setup_rocm.py install)
 cp python/pyproject_other.toml python/pyproject.toml
@@ -47,7 +47,7 @@ export MODEL_PATH=/data/MAGI-2
 <Tab title="Ascend 950">
 Set up the [Ascend NPU environment](/docs/hardware-platforms/ascend-npus/getting-started/installation) with compatible versions of PyTorch, `torch_npu`, Triton and `sgl_kernel_npu`. Follow the [MindIE-SD installation guide](https://gitcode.com/Ascend/MindIE-SD) to install the latest version.
 
-Use [PR #62576](https://github.com/sgl-project/sglang/pull/62576) for Ascend. It includes MAGI-2 Base from #62561.
+The Ascend 950 examples use the NPU optimizations in [PR #62576](https://github.com/sgl-project/sglang/pull/62576).
 
 ```bash Use the Ascend checkout in an existing SGLang NPU environment
 git init sglang-magi2-ascend
@@ -130,7 +130,7 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$MODEL
 
 Select weights at server startup and set `quality` on each request.
 
-- **`exact`** uses the BF16 reference path. Turn off Cache-DiT and leave `SGLANG_MAGI2_BASE_TIER` unset. That development branch accumulates unfused MoE contributions in expert ID order. Changing the reduction order can change outputs even with the same seed.
+- **`exact`** uses the BF16 reference path. Turn off Cache-DiT and leave `SGLANG_MAGI2_BASE_TIER` unset. The unfused MoE path accumulates contributions in expert ID order. Changing the reduction order can change outputs even with the same seed.
 - **`lossless`** uses optimized BF16 kernels. Floating-point rounding can differ. Keep caching off for a dense baseline.
 - **`high`** allows approximate execution. Use it with FP8, NVFP4, GPTQ INT4 or MXFP4 weights. For a controlled comparison, change one setting at a time and keep the prompt, seed and reference order fixed.
 
