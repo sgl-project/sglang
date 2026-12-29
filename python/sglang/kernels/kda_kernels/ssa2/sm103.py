@@ -3954,7 +3954,9 @@ class Runner:
                         wide,
                     ),
                     8,
-                    3,
+                    # Three stages for the 128x128 K/V tiles exceed SM103
+                    # shared memory with Triton 3.8, even for full tiles.
+                    2,
                     stream=stream,
                     launch_pdl=True,
                 )

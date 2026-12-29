@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check SSA2 routing indices, omitted mass and the three-way softmax merge."""
 
+import math
 import unittest
 
 import torch
@@ -77,6 +78,23 @@ class TestSSA2(CustomTestCase):
         self.assertTrue(torch.equal(plan.q_order, expected))
         self.assertTrue(torch.equal(plan.k_order, expected))
         self.assertIn(4096, plan.indices[0, -1].tolist())
+
+    def test_partial_query_tile_omitted_mass(self):
+        """An odd count of K64 blocks must retain the last half of a Q128 tile."""
+        blocks, keep = 3375, 844
+        qkv = torch.zeros((60, 45, 80, 8, 3, 128), device="cuda", dtype=torch.bfloat16)
+        qkv[..., 2, :].fill_(1)
+        plan = ssa2_prepare(qkv, keep)
+        # With zero logits, each omitted token contributes exactly one to the
+        # normalizer. Padded keys and queries must contribute nothing.
+        tail = plan.missed_lse[:, -64:]
+        torch.testing.assert_close(
+            tail,
+            torch.full_like(tail, math.log(64 * (blocks - keep))),
+            atol=1e-5,
+            rtol=0,
+        )
+        self.assertTrue((plan.missed[:, -64:] == 1).all().item())
 
     def test_orthogonal_and_mixed_norms(self):
         # Large norms and zero QK logits must not underflow the omitted mass.
