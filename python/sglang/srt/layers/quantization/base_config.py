@@ -94,6 +94,45 @@ class LinearMethodBase(QuantizeMethodBase):
         raise NotImplementedError()
 
 
+class SchemeLinearMethodMixin:
+    """Linear methods whose quantization scheme is attached to each layer."""
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        layer.scheme.process_weights_after_loading(layer)
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ):
+        weight_loader = extra_weight_attrs.get("weight_loader")
+        layer.scheme.create_weights(
+            layer=layer,
+            input_size=input_size,
+            input_size_per_partition=input_size_per_partition,
+            output_partition_sizes=output_partition_sizes,
+            output_size=output_size,
+            params_dtype=params_dtype,
+            weight_loader=weight_loader,
+        )
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ):
+        scheme = layer.scheme
+        if scheme is None:
+            raise ValueError("A scheme must be defined for each layer")
+        return scheme.apply_weights(layer, x, bias=bias)
+
+
 class FusedMoEMethodBase(QuantizeMethodBase):
     runner: MoeRunner | None = None
 
@@ -167,6 +206,12 @@ class QuantizationConfig(ABC):
     # None means the global default applies; a config sets it to decide for
     # itself whether its MXFP8 weights are converted to block-FP8 at load.
     convert_mxfp8_to_block_fp8: Optional[bool] = None
+    # Set by the model loader from the model class's ``quantize_while_loading``: the
+    # model neither reads nor rewrites its linear weights between construction and
+    # ``process_weights_after_loading`` (no packing in ``__init__``, no folding or
+    # absorption in ``load_weights`` / ``post_load_weights``), so a method may
+    # quantize each weight as soon as it is loaded.
+    model_quantize_while_loading: bool = False
 
     def __init__(self):
         super().__init__()

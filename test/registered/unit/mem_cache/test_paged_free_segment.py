@@ -133,6 +133,7 @@ class TestFreeSegment(unittest.TestCase):
         tree_cache = SimpleNamespace(logical_page_size=PAGE_SIZE, free_kv_row=Mock())
         req = SimpleNamespace(
             kv=ReqKvInfo(req_pool_idx=0),
+            kv_rotation_base=None,
             finished_len=None,
             origin_input_ids=list(range(PAGE_SIZE)),
         )
@@ -164,7 +165,58 @@ class TestFreeSegment(unittest.TestCase):
                 req, start_p=PAGE_SIZE, end_p=2 * PAGE_SIZE, tree_cache=tree_cache
             )
         tree_cache.free_kv_row.assert_called_once_with(
-            req.kv, [(PAGE_SIZE, 2 * PAGE_SIZE)]
+            req.kv, [(PAGE_SIZE, 2 * PAGE_SIZE)], rotation_base=None
+        )
+
+    def test_finish_at_the_committed_end_frees_only_from_the_dropped_token(self):
+        # The overlap row forwarded the finishing token, so committed reaches the
+        # finish; drop_inflight_sampled_tail starts the free one token early. A
+        # free starting at the committed end itself is still unexpected.
+        committed = 2 * PAGE_SIZE
+        tree_cache = SimpleNamespace(logical_page_size=PAGE_SIZE, free_kv_row=Mock())
+        req = SimpleNamespace(
+            kv=ReqKvInfo(
+                req_pool_idx=0,
+                kv_committed_len=committed,
+                kv_allocated_len=3 * PAGE_SIZE,
+            ),
+            kv_rotation_base=None,
+            finished_len=PAGE_SIZE,
+            origin_input_ids=list(range(PAGE_SIZE)),
+        )
+        with (
+            patch(
+                "sglang.srt.mem_cache.common.get_spec",
+                return_value=SimpleNamespace(speculative_algorithm=None),
+            ),
+            patch(
+                "sglang.srt.mem_cache.common.get_serving",
+                return_value=SimpleNamespace(strip_thinking_cache=False),
+            ),
+            patch(
+                "sglang.srt.mem_cache.common.get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_radix_cache_prompt_only=False
+                ),
+            ),
+        ):
+            with self.assertRaises(AssertionError):
+                _release_overallocated_kv_indices(
+                    req,
+                    start_p=committed,
+                    end_p=3 * PAGE_SIZE,
+                    tree_cache=tree_cache,
+                )
+            tree_cache.free_kv_row.assert_not_called()
+
+            _release_overallocated_kv_indices(
+                req,
+                start_p=committed - 1,
+                end_p=3 * PAGE_SIZE,
+                tree_cache=tree_cache,
+            )
+        tree_cache.free_kv_row.assert_called_once_with(
+            req.kv, [(committed, 3 * PAGE_SIZE)], rotation_base=None
         )
 
 

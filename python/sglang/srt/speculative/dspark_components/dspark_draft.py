@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import bisect
 import functools
-from typing import TYPE_CHECKING, NamedTuple, Optional
+from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 
 import msgspec
 import torch
 
+from sglang.kernels.ops.speculative.dspark.draft_params import (
+    resolve_draft_params_by_slot_triton,
+)
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     MarkovGreedyStep,
 )
@@ -40,12 +43,14 @@ from sglang.srt.speculative.spec_info import (
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import draft_tp_context
-from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.device import is_npu, is_pin_memory_available
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 
 if TYPE_CHECKING:
     from sglang.srt.models.dspark import BaseDSparkMarkovHead, VocabShard
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
+
+_is_npu = is_npu()
 
 
 # Draft step logits: NaN is a bug, but -inf is legitimate (masking).
@@ -63,6 +68,8 @@ class DraftBlockResult(msgspec.Struct, frozen=True):
     vocab_shard: Optional[VocabShard] = None
     # The noise the block was drafted with; the sharded accept draws from it too.
     noise: Optional[DraftNoise] = None
+    # Non-zero when corrected_logits are rank-major VP-stacked [vp_size * bsg, gamma, Vs].
+    vp_stacked_bsg: int = 0
 
 
 class DraftForwardResult(msgspec.Struct, frozen=True):
@@ -70,6 +77,7 @@ class DraftForwardResult(msgspec.Struct, frozen=True):
     raw_hidden: torch.Tensor
     draft_hidden_3d: torch.Tensor
     can_run_graph: bool
+    graph_bs: Optional[int] = None
 
 
 class DraftProposal(msgspec.Struct, frozen=True):
@@ -158,6 +166,18 @@ def resolve_greedy_rows_by_slot(
     row greedy at temperature 1. It is set for an all-greedy info: a greedy
     stand-in's rows are not in the table, and nothing reads a greedy row's
     temperature."""
+    if not _is_npu and table.values.is_cuda:
+        resolve_draft_params_by_slot_triton(
+            table.values,
+            slots,
+            force_greedy=force_greedy,
+            temperatures=temperatures,
+            greedy_mask=greedy_mask,
+            step_temperatures=None,
+            temp_row=table.TEMPERATURE,
+            topk_row=table.TOP_K,
+        )
+        return
     torch.clamp(table.temperatures(slots), min=1e-5, out=temperatures)
     temperatures.masked_fill_(force_greedy, 1.0)
     torch.le(table.top_ks(slots), 1, out=greedy_mask)
@@ -175,6 +195,18 @@ def resolve_draft_params_by_slot(
     temperatures, greedy_mask, step_temperatures = (
         buf[: slots.shape[0]] for buf in out
     )
+    if not _is_npu and table.values.is_cuda:
+        resolve_draft_params_by_slot_triton(
+            table.values,
+            slots,
+            force_greedy=force_greedy,
+            temperatures=temperatures,
+            greedy_mask=greedy_mask,
+            step_temperatures=step_temperatures,
+            temp_row=table.TEMPERATURE,
+            topk_row=table.TOP_K,
+        )
+        return
     resolve_greedy_rows_by_slot(
         table,
         slots,
@@ -442,8 +474,6 @@ def sample_draft_block(
 
 
 class DraftBlockProposer:
-    deferred_draft_kv = None
-
     def __init__(
         self,
         *,
@@ -489,8 +519,6 @@ class DraftBlockProposer:
                 )
             )
         )
-        # SGLANG_DSPARK_DEFER_CONTEXT_KV's draft KV store, set by its attach_draft.
-        self.deferred_draft_kv = None
         self._force_draft_embedding = force_draft_embedding
         # Persistent (bs, gamma) mask-token buffer: only column 0 (the bonus
         # token) changes per step, so avoid a fresh torch.full every decode.
@@ -506,10 +534,15 @@ class DraftBlockProposer:
         self._dp_meta_device: Optional[torch.Tensor] = None
         self._dp_meta_copied: list = []
         self._dp_meta_slot = 0
+        self.last_vp_draft_bsg: int = 0
 
     @property
     def noise(self) -> DraftNoise:
         return self._noise
+
+    @property
+    def base_logits_layout(self):
+        return self._base_logits_layout
 
     def attach_draft_sampler(self, draft_sampler) -> None:
         self._draft_sampler = draft_sampler
@@ -529,6 +562,7 @@ class DraftBlockProposer:
         target_model,
         sampling_info,
         anchor_prepared: bool = False,
+        before_forward: Optional[Callable] = None,
     ) -> DraftProposal:
         embed_module = unwrap_lora_layer(
             self.draft_model.embed_tokens
@@ -550,6 +584,7 @@ class DraftBlockProposer:
             draft_sampler=draft_sampler,
             sampling_info=sampling_info,
             anchor_prepared=anchor_prepared,
+            before_forward=before_forward,
         )
         draft_block_ids = fwd.draft_block_ids
 
@@ -561,10 +596,28 @@ class DraftBlockProposer:
             and fwd.can_run_graph
         ):
             folded = True
+            vp_stacked_bsg = (
+                int(fwd.graph_bs)
+                if (
+                    draft_sampler.vp_size > 1
+                    and not self._greedy_draft
+                    and fwd.graph_bs is not None
+                )
+                else 0
+            )
+            self.last_vp_draft_bsg = vp_stacked_bsg
             draft_block = DraftBlockResult(
                 draft_tokens=draft_sampler.out[: bs * self.gamma].view(bs, self.gamma),
                 corrected_logits=(
-                    None if self._greedy_draft else draft_sampler.step_logits[:bs]
+                    None
+                    if self._greedy_draft
+                    else (
+                        draft_sampler.step_logits[
+                            : draft_sampler.vp_size * vp_stacked_bsg
+                        ]
+                        if vp_stacked_bsg > 0
+                        else draft_sampler.step_logits[:bs]
+                    )
                 ),
                 greedy_mask=draft_sampler.params.greedy_mask[:bs],
                 temperatures=draft_sampler.params.temperatures[:bs],
@@ -575,6 +628,7 @@ class DraftBlockProposer:
                     else None
                 ),
                 noise=self._noise if self._sharded_accept else None,
+                vp_stacked_bsg=vp_stacked_bsg,
             )
             if draft_sampler.acceptance_features_out is not None:
                 confidence = draft_sampler.confidence_out[:bs]
@@ -585,6 +639,12 @@ class DraftBlockProposer:
             if draft_sampler.verify_ids is not None:
                 verify_ids = draft_sampler.verify_ids[:bs]
         else:
+            self.last_vp_draft_bsg = 0
+            if draft_sampler is not None and draft_sampler.vp_size > 1:
+                raise RuntimeError(
+                    "DP-spanning LM-head VP requires CUDA-graph draft proposal "
+                    f"(got eager batch bs={bs}); increase cuda_graph_max_bs."
+                )
             with self._base_logits_context():
                 base_logits, confidence_features = self.draft_model.compute_base_logits(
                     fwd.raw_hidden
@@ -631,6 +691,7 @@ class DraftBlockProposer:
         )
 
     def run_idle_participation(self, batch: ScheduleBatch) -> None:
+        self.last_vp_draft_bsg = 0
         if not self._dp_moe_sync or batch.global_num_tokens is None:
             return
         device = self.draft_model_runner.device
@@ -654,7 +715,20 @@ class DraftBlockProposer:
         self.draft_model_runner.runner_ids.bind_own_plan(idle_batch)
         self._fill_dp_moe_sync_metadata(idle_batch, batch)
         with torch.inference_mode():
-            self.draft_model_runner.forward(idle_batch)
+            draft_out = self.draft_model_runner.forward(idle_batch)
+        if self._draft_sampler is not None and self._draft_sampler.vp_size > 1:
+            if not (
+                envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get() and draft_out.can_run_graph
+            ):
+                raise RuntimeError(
+                    "DP-spanning LM-head VP requires CUDA-graph draft proposal "
+                    "on idle DP ranks; increase cuda_graph_max_bs."
+                )
+            if not self._greedy_draft:
+                graph_runner = self.draft_model_runner.decode_cuda_graph_runner
+                self.last_vp_draft_bsg = (
+                    int(graph_runner.bs) if graph_runner is not None else 0
+                )
 
     def draft_block_ids_view(self, *, bs: int, device) -> torch.Tensor:
         """The ``[bs, query_token_num]`` draft input ids: mask tokens past column 0."""
@@ -680,6 +754,7 @@ class DraftBlockProposer:
         sampling_info,
         draft_sampler=None,
         anchor_prepared: bool = False,
+        before_forward: Optional[Callable] = None,
     ) -> DraftForwardResult:
         gamma = self.gamma
         query_token_num = self.query_token_num
@@ -729,11 +804,25 @@ class DraftBlockProposer:
             global_num_token_non_padded=self._num_token_non_padded,
             global_num_token_non_padded_cpu=draft_num_tokens,
         )
+        if getattr(
+            getattr(self.draft_model_runner, "model_config", None),
+            "model_is_mrope",
+            False,
+        ):
+            draft_forward_batch.compute_spec_mrope_positions(
+                self.draft_model_runner, batch, seq_positions=draft_positions
+            )
         verify_window.iteration_ids.bind(
             draft_forward_batch,
             self.draft_model_runner.runner_ids,
             cols=slice(0, query_token_num),
         )
+        draft_ring_locs = getattr(verify_window, "draft_ring_locs", None)
+        if draft_ring_locs is not None:
+            draft_forward_batch.out_cache_loc = draft_ring_locs.view(bs, -1)[
+                :, :query_token_num
+            ].reshape(-1)
+            draft_forward_batch.out_cache_loc_virtual = None
         self._fill_dp_moe_sync_metadata(draft_forward_batch, batch)
         graph_runner = self.draft_model_runner.decode_cuda_graph_runner
         runs_graph = graph_runner is not None and graph_runner.can_run_graph(
@@ -741,9 +830,8 @@ class DraftBlockProposer:
         )
         if draft_sampler is not None:
             draft_sampler.prepare_step(bs=bs, sampling_info=sampling_info)
-        deferred_draft_kv = self.deferred_draft_kv
-        if deferred_draft_kv is not None:
-            deferred_draft_kv.before_draft_forward(
+        if before_forward is not None:
+            before_forward(
                 graph_bs=(
                     graph_runner.capture_bs[
                         bisect.bisect_left(graph_runner.capture_bs, bs)
@@ -755,8 +843,8 @@ class DraftBlockProposer:
             )
         with torch.inference_mode():
             draft_out = self.draft_model_runner.forward(draft_forward_batch)
-        # before_draft_forward took runs_graph as whether the graph writes the staging.
-        assert deferred_draft_kv is None or draft_out.can_run_graph == runs_graph
+        # before_forward took runs_graph as whether the graph writes the staging.
+        assert before_forward is None or draft_out.can_run_graph == runs_graph
         logits_output = draft_out.logits_output
         raw_hidden = logits_output.hidden_states
         if raw_hidden is None:
@@ -781,6 +869,11 @@ class DraftBlockProposer:
             raw_hidden=model_hidden,
             draft_hidden_3d=draft_hidden_3d,
             can_run_graph=draft_out.can_run_graph,
+            graph_bs=(
+                int(graph_runner.bs)
+                if draft_out.can_run_graph and graph_runner is not None
+                else None
+            ),
         )
 
     def _fill_dp_moe_sync_metadata(
@@ -792,6 +885,9 @@ class DraftBlockProposer:
         forward_batch.is_extend_in_batch = batch.is_extend_in_batch
         forward_batch.dp_spec_prefill_coordination_applied = (
             batch.dp_spec_prefill_coordination_applied
+        )
+        forward_batch.dp_spec_prefill_coordination_prefills = getattr(
+            batch, "dp_spec_prefill_coordination_prefills", None
         )
         device = self.draft_model_runner.device
         num_tokens = forward_batch.input_ids.numel()

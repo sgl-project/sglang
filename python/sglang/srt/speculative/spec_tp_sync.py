@@ -142,6 +142,11 @@ class SpecTpSync:
                 [f"{int(s)}:{s.slug}" for s in sorted(sites)] or "no site",
             )
 
+    def require(self, *sites: SpecTpSyncSite) -> None:
+        """Enable broadcasts required by the model's TP execution."""
+        if self._tp_group.world_size > 1:
+            self._sites = self._sites.union(sites)
+
     def enabled(self, site: SpecTpSyncSite) -> bool:
         return site in self._sites
 
@@ -159,3 +164,13 @@ class SpecTpSync:
             distributed=distributed,
             cpu_group=group.cpu_group if distributed else None,
         )
+
+    def group_all(self, site: SpecTpSyncSite, flag: bool, *, group) -> bool:
+        """``flag``, False when it is False on any rank of the group and ``site`` is on."""
+        if not self.enabled(site) or group.world_size <= 1:
+            return flag
+        tensor = torch.tensor(int(flag), dtype=torch.int32)
+        torch.distributed.all_reduce(
+            tensor, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+        )
+        return bool(tensor.item())

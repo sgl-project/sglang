@@ -1,6 +1,6 @@
 ---
 name: ci-workflow-guide
-description: Guide to SGLang CI workflow orchestration -- tiers and their workflows, stage ordering, fail-fast, gating, partitioning, execution modes, adding a runner to a tier, and debugging CI failures. Use when modifying CI workflows, adding stages or runners, debugging CI pipeline issues, or understanding how tests are dispatched and gated across stages.
+description: SGLang CI orchestration (tiers, gating, partitioning, runners); use to edit or debug CI.
 ---
 
 # SGLang CI Workflow Orchestration Guide
@@ -35,7 +35,7 @@ The workflow files settle any disagreement with this guide. Counts that change w
 | Tier (stages) | Workflow | When it runs |
 |---------------|----------|--------------|
 | base (`base-a`, `base-b`, `base-c`) | `pr-test.yml` | Every PR with `run-ci` whose head commit carries a run-ci approval (not needed if its author can approve); on main twice daily (cron) |
-| extra (`extra-a`, `extra-b`) | `pr-test-extra.yml` | PRs with `run-ci`, a run-ci approval of the head commit (as in base), and `run-ci-nv-extra`; on main from `pr-test.yml`'s scheduled run (`call-pr-test-extra`) |
+| extra (`extra-a`, `extra-b`) | `pr-test-extra.yml` | Scheduled on main via `pr-test.yml` (`call-pr-test-extra`) and available by manual dispatch. On PRs use `/rerun-test`. |
 | nightly (`nightly`) | `nightly-test-nvidia.yml` | Every two days, 14:00 UTC |
 | weekly (`weekly`) | `weekly-test-nvidia.yml`, `weekly-test-cpu.yml` | Sunday 00:00 UTC |
 
@@ -48,7 +48,7 @@ The workflow files settle any disagreement with this guide. Counts that change w
 | File | Role |
 |------|------|
 | `.github/workflows/pr-test.yml` | Base tiers: stage jobs, wait jobs, `pr-test-finish` |
-| `.github/workflows/pr-test-extra.yml` | Extra tier, gated by `run-ci` and `run-ci-nv-extra` |
+| `.github/workflows/pr-test-extra.yml` | NVIDIA Extra tier and its PR deprecation message |
 | `.github/workflows/nightly-test-nvidia.yml`, `weekly-test-nvidia.yml` | Scheduled tiers: one matrix row per runner config |
 | `.github/workflows/_pr-test-stage.yml`, `_pr-test-stage-cpu.yml` | Reusable stage: checkout, health check, install, `run_suite.py` per shard |
 | `.github/workflows/_diffusion-pr-test-stage.yml` | Reusable diffusion lane, called by `pr-test-multimodal-gen.yml`: the same steps for one `base-b-diffusion*` stage and runner_config, one job per case partition |
@@ -90,14 +90,16 @@ From fine to coarse:
 |-------|-----------|--------|------------------------|
 | **1. Method -> file** | `-f` (failfast) on every test file `run_unittest_files()` runs | One test method fails -> the rest of the file stops | No |
 | **2. File -> suite** | `run_suite.py` without `--continue-on-error` | One file fails -> the rest of the suite stops | Yes |
-| **3. Job -> job** | `check-pr-test-health` action | One job fails -> jobs that have not started fail fast | Yes |
-| **4. Stage -> stage** | `wait-for-base-*` + `needs` | Base A fails -> base B/C jobs skip entirely (never get a runner) | Yes (wait jobs skipped) |
+| **3. Job -> job** | `check-pr-test-health` action | Test/build step failure (or `Lint` failure) -> jobs that have not started fail fast before prefetch/install | Yes |
+| **4. Stage -> stage** | `wait-for-base-*` + `needs` | Ordering barrier: Base A fails -> Base B/C skip entirely (never get a runner) | Yes (wait jobs skipped) |
+| **5. Run -> cancel** | `cancel-watchdog` (`cancel-pr-test-watchdog.cjs`) + `cancel-pr-test-on-lint-fail.yml` | Test/build step failure (or `Lint` failure via `workflow_run`) -> cancels the PR run to evict queued GPU jobs; setup/infra failures do not abort sibling shards | Yes |
 
 - **Layer 2**: `check-changes` sets `continue_on_error` (true for scheduled runs, `run_all_tests`, and `force_continue_on_error`), and `_pr-test-stage.yml` passes it as `--continue-on-error`.
-- **Layer 3**: skipped when `SKIP_PR_TEST_HEALTH_CHECK` is set (scheduled, `run_all_tests`, `test_parallel_dispatch`).
-- **Layer 4**: `wait-for-base-*` jobs run only on `pull_request_target` events without `test_parallel_dispatch`.
+- **Layer 3**: skipped when `SKIP_PR_TEST_HEALTH_CHECK` is set (scheduled, `run_all_tests`, `test_parallel_dispatch`). Shares `findRootCauseFailures()` with Layer 5: only steps named `Run test` / `Run test: <desc>` or `Build: <desc>` count as root-cause failures, so setup/infra timeouts and disconnected runners do not kill healthy sibling shards.
+- **Layer 4**: `wait-for-base-*` jobs run only on `pull_request_target` events without `test_parallel_dispatch`. They only enforce stage ordering (`actions: read`) and ignore non-blocking jobs via `isNonBlockingJob()` from `.github/scripts/check-pr-test-health.cjs`.
+- **Layer 5**: `cancel-watchdog` is a single trusted base-branch job (`actions: write`, omitted from `pr-test-finish.needs`) that polls the current run with ETag 304 and cancels on test/build root causes; cross-workflow `Lint` cancellation is owned by `.github/workflows/cancel-pr-test-on-lint-fail.yml`.
 
-The control labels `bypass-fail-fast`, `parallel-stages`, `max-concurrency`, and `highest-priority` (all three) relax these limits for one PR; `.github/scripts/ci-labels.cjs` resolves them, and the [contribution guide](https://docs.sglang.io/developer_guide/contribution_guide.html#ci-control-labels) describes each.
+The control labels `bypass-fail-fast`, `parallel-stages`, `max-concurrency`, and `highest-priority` (all three) relax these limits for one PR; `.github/scripts/ci-labels.cjs` resolves them, and the [contribution guide](https://docs.sglang.io/docs/developer_guide/contribution_guide#ci-control-labels) describes each.
 
 ### Stage gating (`wait-for-jobs` action)
 
@@ -133,7 +135,7 @@ Fail-fast: skipping -- root cause job(s): base-b-test-1-gpu-small (0), base-b-te
 | **continue-on-error** | No | Yes | With `force_continue_on_error` or `run_all_tests` |
 | **Shards at once** | `max_parallel` (about a third of the shards); all with `max-concurrency` | All | All with `run_all_tests`; otherwise as on a PR |
 | **PR gate** | Yes (draft, run-ci approval of the head commit, rate limit) | Skipped | Skipped with `test_parallel_dispatch` |
-| **Extra tier** | Only with `run-ci-nv-extra` | Called from the same run | Called with `run_all_tests` or `test_parallel_dispatch` |
+| **Extra tier** | The deprecated opt-in fails at the gate. Use `/rerun-test` | Called from the same run | Called with `run_all_tests` or `test_parallel_dispatch` |
 
 A single test, class, or method on a PR runs through `/rerun-test`, not a stage dispatch.
 
@@ -164,7 +166,9 @@ The `Compute partitions` step summary lists every suite's size and `max_parallel
 
 On `pull_request_target`, `_pr-test-detect-changes.yml` runs `dorny/paths-filter` on the PR's file list from the API (no checkout); `schedule` and `run_all_tests` force every output true. `main_package` gates the base stages; `sgl_kernel` builds the PR-local kernel wheel, runs the kernel suites, and switches B200 jobs to the kernel-build runner labels; `jit_kernel` and `multimodal_gen` gate their workflows. The full output list is in `_pr-test-check-changes.yml`.
 
-`vlm` gates the VLM lane. VLM-only code is `srt/multimodal` that `text_path_multimodal` does not list, plus `test/registered/{vlm,unit/multimodal,e2e/multimodal}/`. It sits outside `main_package`, so a PR that touches only that code runs the CPU stage and the `vlm-test` jobs, not the base stages. A lane is a `_pr-test-stage.yml` job with `test_group` and `suites` (`vlm-test-1-gpu-small` draws on `base-b-test-1-gpu-small,extra-a-test-1-gpu-small`). It runs that group's files from those suites, and `compute_partitions.py` drops the `base-*` suites when `main_package` already runs them. `test_vlm_import_boundary.py` fails when a text-path module imports VLM-only code, or when a test in those directories has no lane. With `run-ci-nv-extra`, a VLM-only PR still runs only the lane, as diffusion- and cookbook-only PRs do; to run the whole extra tier on one, a maintainer dispatches `PR Test (Extra)` on the PR's branch with `run_all_tests=true`, which forces `main_package` (dispatch takes only branches in `sgl-project/sglang`). Media code that srt and diffusion share lives in `python/sglang/media_input/` and `python/sglang/kernels/ops/mm/`; `shared_media` lists those plus the srt modules not moved there yet, and the `multimodal_gen` filters include it. The text path imports all of it, so a change there also runs the base stages. `test_shared_media_imports.py` fails when multimodal_gen reaches media code outside `shared_media`, when `shared_media` lists an srt module it no longer reaches, or when `media_input` imports `srt/multimodal` or `multimodal_gen`.
+`vlm` gates the VLM lane. VLM-only code is `srt/multimodal` that `text_path_multimodal` does not list, plus `test/registered/{vlm,unit/multimodal,e2e/multimodal}/`. It sits outside `main_package`, so a PR that touches only that code runs the CPU stage and the `vlm-test` jobs, not the base stages. A lane is a `_pr-test-stage.yml` job with `test_group` and `suites` (`vlm-test-1-gpu-small` draws on `base-b-test-1-gpu-small,extra-a-test-1-gpu-small`). It runs that group's files from those suites, and `compute_partitions.py` drops the `base-*` suites when `main_package` already runs them. `test_vlm_import_boundary.py` fails when a text-path module imports VLM-only code, or when a test in those directories has no lane. To run the whole Extra tier on a VLM-only PR, a maintainer dispatches `PR Test Extra` on the PR's branch with `run_all_tests=true`, which forces `main_package` (dispatch takes only branches in `sgl-project/sglang`). Media code that srt and diffusion share lives in `python/sglang/media_input/` and `python/sglang/kernels/ops/mm/`; `shared_media` lists those plus the srt modules not moved there yet, and the `multimodal_gen` filters include it. The text path imports all of it, so a change there also runs the base stages. `test_shared_media_imports.py` fails when multimodal_gen reaches media code outside `shared_media`, when `shared_media` lists an srt module it no longer reaches, or when `media_input` imports `srt/multimodal` or `multimodal_gen`.
+
+`cookbook_commands` gates the `cli-test-cpu` lane, a `_pr-test-stage-cpu.yml` job. `python/sglang/cli/_commands/` is generated from the Cookbook and read only by the `cli` group's CPU tests, so a PR that changes nothing else runs that group's files of `base-a-test-cpu`, not the whole suite. With `main_package`, `base-a-test-cpu` runs them and the lane has no partition.
 
 ### Concurrency
 
@@ -201,9 +205,11 @@ A suite left with no tests makes its stage row fail (the partition lookup return
 
 ## Slash Commands
 
-Handled by `scripts/ci/utils/slash_command_handler.py` via `.github/workflows/slash-command-handler.yml`. The commands, their permissions, and their limits are in the [contribution guide](https://docs.sglang.io/developer_guide/contribution_guide.html#how-to-trigger-ci-tests). Tests in the extra, nightly, and weekly tiers do not run on a normal PR; to cover what a change touches, run them with `/rerun-test` ([rerun-test](../rerun-test/SKILL.md)).
+Handled by `scripts/ci/utils/slash_command_handler.py` via `.github/workflows/slash-command-handler.yml`. The commands, their permissions, and their limits are in the [contribution guide](https://docs.sglang.io/docs/developer_guide/contribution_guide#how-to-trigger-ci-tests). Tests in the extra, nightly, and weekly tiers do not run on a normal PR; to cover what a change touches, run them with `/rerun-test` ([rerun-test](../rerun-test/SKILL.md)).
 
 ### Opt-in CI tiers
+
+The `nv-extra` entry stays registered so existing commands still reach the live PR gate. Once a PR meets the usual label and approval requirements, `run-ci-nv-extra` makes the gate fail with `/rerun-test` guidance before checkout. Removing the label and rerunning the workflow restores the normal skip. Scheduled and manual runs still execute Extra.
 
 An opt-in tier is a set of workflows a PR enters by carrying `run-ci-<tier>` on top of `run-ci`. NVIDIA and AMD have a Base selection (`nv`, `amd`, no label) and an Extra tier (`nv-extra` selects `pr-test-extra.yml`, `amd-extra` selects `pr-test-amd-extra.yml`). Every other hardware has only an Extra tier, `<hw>-extra` selecting `pr-test-<hw>.yml` (`xeon`, `npu`, `xpu`, `musa`, `arm64`, `mlx`, `mlu`, `ppu`). Each tier is one entry in `scripts/ci/opt_in_ci_tiers.json`; the slash handler reads it for the hardware arguments of `/run-ci`, `/run-extra-ci`, `/run-full-ci` and `/tag-and-rerun-ci`, so adding a tier needs no handler change. A tier's workflows follow one convention, enforced by `scripts/lint/check_opt_in_ci_tiers.py` (pre-commit):
 

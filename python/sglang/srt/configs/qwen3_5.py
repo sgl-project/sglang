@@ -1,7 +1,8 @@
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_config
 from sglang.srt.configs.qwen3_next import Qwen3NextConfig
-from sglang.srt.configs.qwen3_vl import Qwen3VLVisionConfig
+from sglang.srt.configs.qwen3_vl import Qwen3VLVisionConfig, init_qwen3_vl_sub_configs
 
 
 class Qwen3_5VisionConfig(Qwen3VLVisionConfig):
@@ -92,15 +93,7 @@ class Qwen3_5Config(PretrainedConfig):
         tie_word_embeddings=False,
         **kwargs,
     ):
-        if isinstance(vision_config, dict):
-            self.vision_config = self.sub_configs["vision_config"](**vision_config)
-        elif vision_config is None:
-            self.vision_config = self.sub_configs["vision_config"]()
-
-        if isinstance(text_config, dict):
-            self.text_config = self.sub_configs["text_config"](**text_config)
-        elif text_config is None:
-            self.text_config = self.sub_configs["text_config"]()
+        init_qwen3_vl_sub_configs(self, vision_config, text_config)
 
         self.image_token_id = image_token_id
         self.video_token_id = video_token_id
@@ -136,3 +129,18 @@ class Qwen3_5MoeConfig(Qwen3_5Config):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+
+
+def configure_qwen3_5_draft(model_config) -> None:
+    model_config.hf_config.architectures[0] = "Qwen3_5ForCausalLMMTP"
+    model_config.hf_config.num_nextn_predict_layers = 1
+    model_config.hf_text_config.num_nextn_predict_layers = 1
+
+
+for _arch in (
+    "Qwen3_5ForConditionalGeneration",
+    "Qwen3_5MoeForConditionalGeneration",
+    "Qwen3_5ForCausalLM",
+    "Qwen3_5MoeForCausalLM",
+):
+    register_draft_model_config(_arch, configure_qwen3_5_draft)
