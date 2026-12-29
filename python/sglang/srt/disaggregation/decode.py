@@ -1547,7 +1547,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         failed_reqs = []
         preallocated_reqs = []
         indices_to_remove = set()
-        scan = _ReceiveScan(self)
 
         # Sort by priority before any index-based bookkeeping so that both the
         # abort-scan loop and the preallocation loop operate on the same order.
@@ -1573,11 +1572,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 failed_reqs.append(decode_req)
                 indices_to_remove.add(i)
 
-        # Waiting requests already have their device buffers.
-        limit = self.preallocator.device_limit()
-        if limit is not None:
-            scan.remaining = max(0, limit - len(self.transfer_queue.queue))
-
         if self.scheduler.enable_lora:
             running_batches = (
                 self.scheduler.running_mbs
@@ -1592,6 +1586,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
 
         # Then, preallocate the remaining requests if possible
+        scan = None
         self.host_pool_blocked = False
         for i, decode_req in enumerate(queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
@@ -1630,6 +1625,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             if self.req_to_token_pool.available_size() <= 0:
                 break
+
+            # Only device candidates need the running batch and pending
+            # restore credits. A blocked handshake may be polled many times.
+            if scan is None:
+                scan = _ReceiveScan(self)
+                limit = self.preallocator.device_limit()
+                if limit is not None:
+                    scan.remaining = max(0, limit - len(self.transfer_queue.queue))
 
             use_decode_radix_cache = (
                 get_disagg().disaggregation_decode_enable_radix_cache
