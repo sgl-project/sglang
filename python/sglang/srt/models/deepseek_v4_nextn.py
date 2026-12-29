@@ -328,5 +328,8 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
     def post_load_weights(self, is_nextn=False, weight_names=None):
         super().post_load_weights(is_nextn=True, weight_names=weight_names)
 
+    def bind_runtime(self) -> None:
+        """The draft has one layer, and nothing to link or prewarm."""
+
 
 EntryClass = [DeepseekV4ForCausalLMNextN]

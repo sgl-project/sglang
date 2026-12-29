@@ -283,16 +283,53 @@ def _quark_draft_online_quant_config(
     return QuarkConfig(online_scheme="quark_mxfp4", hf_config=model_config.hf_config)
 
 
-def _read_safetensors_header_keys(path: str) -> Set[str]:
+_SAFETENSORS_DTYPES = {
+    "BOOL": torch.bool,
+    "U8": torch.uint8,
+    "I8": torch.int8,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+    "F8_E8M0": torch.float8_e8m0fnu,
+    "U16": torch.uint16,
+    "I16": torch.int16,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "U32": torch.uint32,
+    "I32": torch.int32,
+    "F32": torch.float32,
+    "U64": torch.uint64,
+    "I64": torch.int64,
+    "F64": torch.float64,
+    "C64": torch.complex64,
+}
+
+
+def _read_safetensors_header(path: str) -> Dict[str, dict]:
+    """The tensor entries of a safetensors header, by name."""
     with open(path, "rb") as f:
         header_len_bytes = f.read(8)
         if len(header_len_bytes) < 8:
-            return set()
+            return {}
         (header_len,) = struct.unpack("<Q", header_len_bytes)
         if header_len <= 0 or header_len > 100 * 1024 * 1024:
-            return set()
+            return {}
         header = json.loads(f.read(header_len))
-    return {k for k in header if k != "__metadata__"}
+    header.pop("__metadata__", None)
+    return header
+
+
+def _read_safetensors_header_keys(path: str) -> Set[str]:
+    return set(_read_safetensors_header(path))
+
+
+def read_safetensors_meta_tensors(path: str) -> Dict[str, torch.Tensor]:
+    """A meta tensor with the dtype and shape of each tensor in the file."""
+    return {
+        name: torch.empty(
+            entry["shape"], dtype=_SAFETENSORS_DTYPES[entry["dtype"]], device="meta"
+        )
+        for name, entry in _read_safetensors_header(path).items()
+    }
 
 
 def inspect_safetensors_tensor_names(

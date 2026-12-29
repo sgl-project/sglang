@@ -121,7 +121,7 @@ class TestModelSlimMapping(CustomTestCase):
                 use_npu_arch35_mxfp8_wo_a=False,
                 num_fused_shared_experts=0,
                 post_load_weights=lambda **_: None,
-                _prewarm_mhc_kernels=lambda: None,
+                bind_runtime=lambda: None,
             )
             DeepseekV4ForCausalLM.load_weights(model, source)
             torch.testing.assert_close(

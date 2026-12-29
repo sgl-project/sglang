@@ -57,6 +57,15 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_loader.weight_layout import (
+    ByDtype,
+    Concat,
+    Experts,
+    Hook,
+    Init,
+    ModelLayout,
+    Shards,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
@@ -686,6 +695,66 @@ def _uses_stage_local_draft_weights() -> bool:
 
 class DeepseekV4ForCausalLMDSpark(nn.Module):
     draft_parallel_spec = DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
+
+    # A stage is a decoder layer of the target, under other names.
+    weight_layout = ModelLayout(
+        when={"model_type": "deepseek_v41", "num_nextn_predict_layers": 3},
+        names={"weight_scale_inv": "scale"},
+        weights={
+            "stages.{stage}": "mtp.{stage}",
+            "stages.{stage}.input_layernorm": "mtp.{stage}.attn_norm",
+            "stages.{stage}.post_attention_layernorm": "mtp.{stage}.ffn_norm",
+            "stages.{stage}.self_attn": "mtp.{stage}.attn",
+            "stages.{stage}.self_attn.wqkv_a": Concat(
+                "mtp.{stage}.attn.wq_a", "mtp.{stage}.attn.wkv"
+            ),
+            "stages.{stage}.self_attn.compressor.wkv_gate": Concat(
+                "mtp.{stage}.attn.compressor.wkv", "mtp.{stage}.attn.compressor.wgate"
+            ),
+            # The checkpoint has FP8. The build keeps it where the kernel can.
+            "stages.{stage}.self_attn.wo_a.weight": ByDtype(
+                fp8="mtp.{stage}.attn.wo_a.weight",
+                bf16=Hook(
+                    "deepseek_v4.dequant_fp8@1",
+                    "mtp.{stage}.attn.wo_a.weight",
+                    "mtp.{stage}.attn.wo_a.scale",
+                ),
+            ),
+            "stages.{stage}.self_attn.attn": Init(
+                "KV cache scales, not in this checkpoint"
+            ),
+            "stages.{stage}.mlp": "mtp.{stage}.ffn",
+            "stages.{stage}.mlp.gate.e_score_correction_bias": "mtp.{stage}.ffn.gate.bias",
+            "stages.{stage}.mlp.gate.e_score_correction_bias_vl?": "mtp.{stage}.ffn.gate.bias_vl",
+            "stages.{stage}.mlp.experts": Experts(
+                "mtp.{stage}.ffn.experts.{expert}",
+                shared="mtp.{stage}.ffn.shared_experts",
+                w1="w1",
+                w2="w2",
+                w3="w3",
+            ),
+            "stages.{stage}.mlp.shared_experts.gate_up_proj": Shards(
+                {
+                    0: "mtp.{stage}.ffn.shared_experts.w1",
+                    1: "mtp.{stage}.ffn.shared_experts.w3",
+                }
+            ),
+            "stages.{stage}.mlp.shared_experts.down_proj": "mtp.{stage}.ffn.shared_experts.w2",
+            "markov_head.markov_w1": "mtp.2.markov_head.embed",
+            "markov_head.markov_w2": "mtp.2.markov_head.head",
+            "confidence_head?": "mtp.2.confidence_head",
+        },
+        # The target model, whose embedding and head the draft shares.
+        ignore=[
+            "embed.*",
+            "layers.*",
+            "norm.*",
+            "head.*",
+            "vision.*",
+            "aligner.*",
+            "image_*",
+        ],
+    )
 
     precompile_kernels_after_loading = (
         DeepseekV4ForCausalLM.precompile_kernels_after_loading

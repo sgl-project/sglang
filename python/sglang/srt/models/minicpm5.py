@@ -62,6 +62,12 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_loader.weight_layout import (
+    Experts,
+    Init,
+    ModelLayout,
+    Shards,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.glm4_moe import Glm4MoeMLP
 from sglang.srt.platforms import current_platform
@@ -543,6 +549,27 @@ class MiniCPM5Model(nn.Module):
 
 
 class MiniCPM5ForCausalLM(nn.Module):
+    # A parameter that is not listed has the same name in the checkpoint.
+    weight_layout = ModelLayout(
+        names={
+            "qkv_proj": Shards({"q": "q_proj", "k": "k_proj", "v": "v_proj"}),
+            "gate_up_proj": Shards({0: "gate_proj", 1: "up_proj"}),
+        },
+        weights={
+            "model.layers.{layer}.self_attn.attn": Init(
+                "KV cache scales, not in the checkpoint"
+            ),
+            "model.layers.{layer}.mlp.experts": Experts(
+                "model.layers.{layer}.mlp.experts.{expert}",
+                shared="model.layers.{layer}.mlp.shared_experts",
+                w1="gate_proj",
+                w2="down_proj",
+                w3="up_proj",
+            ),
+        },
+        ignore=["*.rotary_emb.inv_freq"],
+    )
+
     def __init__(
         self,
         config: PretrainedConfig,

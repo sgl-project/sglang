@@ -196,6 +196,16 @@ from sglang.srt.model_loader.deepseek_v4_names import (
     remap_weight_name_to_dpsk_hf_format,
 )
 from sglang.srt.model_loader.utils import maybe_executor_submit, should_async_load
+from sglang.srt.model_loader.weight_layout import (
+    ByDtype,
+    Concat,
+    Experts,
+    Hook,
+    Init,
+    ModelLayout,
+    Shards,
+    weight_hook,
+)
 from sglang.srt.model_loader.weight_utils import (
     RUNAI_STREAMER_TENSOR_ATTR,
     default_weight_loader,
@@ -5249,6 +5259,68 @@ class DeepseekV4ForCausalLM(
         "image_newline",
     )
 
+    # The longest key decides. What it does not name has the same name in the checkpoint.
+    # The layer entries are repeated for the stages of the DSpark draft.
+    weight_layout = ModelLayout(
+        when={"model_type": "deepseek_v41"},
+        names={"weight_scale_inv": "scale"},
+        weights={
+            "model.embed_tokens": "embed",
+            "model.layers.{layer}": "layers.{layer}",
+            "model.layers.{layer}.input_layernorm": "layers.{layer}.attn_norm",
+            "model.layers.{layer}.post_attention_layernorm": "layers.{layer}.ffn_norm",
+            "model.layers.{layer}.self_attn": "layers.{layer}.attn",
+            "model.layers.{layer}.self_attn.wqkv_a": Concat(
+                "layers.{layer}.attn.wq_a", "layers.{layer}.attn.wkv"
+            ),
+            "model.layers.{layer}.self_attn.compressor.wkv_gate": Concat(
+                "layers.{layer}.attn.compressor.wkv",
+                "layers.{layer}.attn.compressor.wgate",
+            ),
+            # The checkpoint has FP8. The build keeps it where the kernel can.
+            "model.layers.{layer}.self_attn.wo_a.weight": ByDtype(
+                fp8="layers.{layer}.attn.wo_a.weight",
+                bf16=Hook(
+                    "deepseek_v4.dequant_fp8@1",
+                    "layers.{layer}.attn.wo_a.weight",
+                    "layers.{layer}.attn.wo_a.scale",
+                ),
+            ),
+            "model.layers.{layer}.self_attn.attn_mqa": Init(
+                "KV cache scales, not in this checkpoint"
+            ),
+            "model.layers.{layer}.mlp": "layers.{layer}.ffn",
+            "model.layers.{layer}.mlp.topk.tid2eid?": "layers.{layer}.ffn.gate.tid2eid",
+            "model.layers.{layer}.mlp.gate.e_score_correction_bias": "layers.{layer}.ffn.gate.bias",
+            "model.layers.{layer}.mlp.gate.e_score_correction_bias_vl?": "layers.{layer}.ffn.gate.bias_vl",
+            "model.layers.{layer}.mlp.experts": Experts(
+                "layers.{layer}.ffn.experts.{expert}",
+                shared="layers.{layer}.ffn.shared_experts",
+                w1="w1",
+                w2="w2",
+                w3="w3",
+            ),
+            "model.layers.{layer}.mlp.shared_experts.gate_up_proj": Shards(
+                {
+                    0: "layers.{layer}.ffn.shared_experts.w1",
+                    1: "layers.{layer}.ffn.shared_experts.w3",
+                }
+            ),
+            "model.layers.{layer}.mlp.shared_experts.down_proj": "layers.{layer}.ffn.shared_experts.w2",
+            "model.norm": "norm",
+            "lm_head": "head",
+            "vision?": "vision",
+            "vision.blocks.{block}.attn.qkv_proj": "vision.blocks.{block}.attn.wqkv",
+            "vision.blocks.{block}.attn.proj": "vision.blocks.{block}.attn.wo",
+            "aligner?": "aligner",
+            "image_start?": "image_start",
+            "image_end?": "image_end",
+            "image_newline?": "image_newline",
+        },
+        # The DSpark draft.
+        ignore=["mtp.*"],
+    )
+
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
         if _is_quark_checkpoint(config):
@@ -5796,6 +5868,15 @@ class DeepseekV4ForCausalLM(
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        self.transform_weights(is_nextn=is_nextn)
+        if not is_nextn:
+            self._link_layers()
+
+    def transform_weights(self, is_nextn=False) -> None:
+        """Rewrite loaded weights and derive new ones from them.
+
+        Other processes can share the result, so nothing here may set up this one.
+        """
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(is_nextn)
 
@@ -5823,6 +5904,21 @@ class DeepseekV4ForCausalLM(
                 self_attn.indexer.compressor.apply_ape_hotfix()
             self_attn.refresh_attn_sink_cache()
             layer.refresh_mhc_norm_weight_cache()
+
+    @torch.no_grad()
+    def bind_runtime(self) -> None:
+        """Set up this process to serve finished weights, without changing them.
+
+        Every rank calls it: shared Engram tables and the prewarm wait for the others.
+        A second call changes nothing.
+        """
+        self._link_layers()
+        for i, layer in enumerate(self.model.layers):
+            if getattr(layer, "engram", None) is not None:
+                layer.engram.embed.finish_load(label=f"layer {i}")
+        self._prewarm_mhc_kernels()
+
+    def _link_layers(self) -> None:
         layers = self.model.layers
         for i, layer in enumerate(layers):
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):
@@ -6329,12 +6425,9 @@ class DeepseekV4ForCausalLM(
             )
 
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
-
         if not is_nextn:
-            for i, layer in enumerate(self.model.layers):
-                if getattr(layer, "engram", None) is not None:
-                    layer.engram.embed.finish_load(label=f"layer {i}")
-            self._prewarm_mhc_kernels()
+            # The layers are linked twice here. The second time changes nothing.
+            self.bind_runtime()
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
@@ -6373,6 +6466,7 @@ class _DeepSeekV4QuantTargetMapper(WeightsMapper):
         return super()._map_name(mapped)
 
 
+@weight_hook("deepseek_v4.dequant_fp8@1")
 def _dequant_fp8(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     from einops import rearrange
 

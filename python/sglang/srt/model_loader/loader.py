@@ -13,6 +13,7 @@ import fnmatch
 import gc
 import glob
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -35,6 +36,7 @@ from typing import (
     List,
     Optional,
     Protocol,
+    Set,
     Tuple,
     cast,
     runtime_checkable,
@@ -133,6 +135,11 @@ DEFAULT_GPU_MEMORY_FRACTION_FOR_CALIBRATION = (
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers.common import check_gguf_file
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.model_loader.weight_layout import (
+    LoadPlan,
+    choose_weight_layout,
+    get_weight_layout,
+)
 from sglang.srt.model_loader.weight_utils import (
     CheckpointFilePrefetchHandle,
     _drop_file_cache_after_load,
@@ -154,6 +161,7 @@ from sglang.srt.model_loader.weight_utils import (
     multi_thread_pt_weights_iterator,
     np_cache_weights_iterator,
     pt_weights_iterator,
+    read_safetensors_meta_tensors,
     safetensors_weights_iterator,
     set_runai_streamer_env,
     should_auto_prefetch_checkpoints,
@@ -438,6 +446,31 @@ def post_load_weights(model: nn.Module) -> None:
     clear_vision_geometry_caches(model)
 
 
+def _rename_mxfp8_scales(
+    *, model: nn.Module, weights: Iterable[Tuple[str, torch.Tensor]]
+) -> Iterable[Tuple[str, torch.Tensor]]:
+    """An MXFP8 checkpoint says weight_scale for what a model calls weight_scale_inv."""
+    quant_config = getattr(model, "quant_config", None)
+    if quant_config is None or quant_config.get_name() != "mxfp8":
+        return weights
+    return (
+        (f"{name}_inv" if name.endswith(".weight_scale") else name, tensor)
+        for name, tensor in weights
+    )
+
+
+@runtime_checkable
+class SplitPostLoad(Protocol):
+    """A model that does in two steps what others do in ``post_load_weights``.
+
+    ``transform_weights`` finishes the weights. ``bind_runtime`` sets up the process that
+    serves them. It changes no weight, and a second call changes nothing.
+    """
+
+    def transform_weights(self) -> None: ...
+    def bind_runtime(self) -> None: ...
+
+
 def _modules_with_quant_method(model: nn.Module):
     from sglang.srt.lora.layers import BaseLayerWithLoRA
 
@@ -586,6 +619,27 @@ def _validate_default_loader_extra_config(
 class _FullWeightLoadValidatedModel(Protocol):
     def begin_full_weight_load(self) -> None: ...
     def validate_loaded_weights(self) -> None: ...
+
+
+def _read_headers(
+    *, model: nn.Module, sources: Iterable[DefaultModelLoader.ResolvedSource]
+) -> Tuple[Dict[str, torch.Tensor], Dict[str, str]]:
+    """A meta tensor under each name that ``load_weights`` would see, and its file."""
+    if not all(source.use_safetensors for source in sources):
+        raise ValueError(
+            "SGLANG_ENABLE_DECLARATIVE_WEIGHT_LOADER requires a safetensors checkpoint"
+        )
+    headers, file_of = {}, {}
+    for source in sources:
+        for file in source.weight_files:
+            tensors = read_safetensors_meta_tensors(file).items()
+            for name, tensor in _rename_mxfp8_scales(model=model, weights=tensors):
+                name = source.source.prefix + name
+                if name in headers:
+                    # Both would be read, and the last write would win.
+                    raise ValueError(f"{name} is in {file_of[name]} and in {file}")
+                headers[name], file_of[name] = tensor, file
+    return headers, file_of
 
 
 def _load_validated_weights(
@@ -853,6 +907,7 @@ class DefaultModelLoader(BaseModelLoader):
         resolved_source: Optional[ResolvedSource] = None,
         startup_prefetch_started: bool = False,
         startup_prefetch_active: bool = False,
+        needed_files: Optional[Set[str]] = None,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
         extra_config = self.load_config.model_loader_extra_config
@@ -885,6 +940,8 @@ class DefaultModelLoader(BaseModelLoader):
             hf_folder,
             tuple(hf_weights_files),
         )
+        if needed_files is not None:
+            hf_weights_files = [f for f in hf_weights_files if f in needed_files]
 
         row_fp8_precision = (
             get_row_fp8_precision(source.model_config.hf_config)
@@ -1356,9 +1413,70 @@ class DefaultModelLoader(BaseModelLoader):
         model = self.construct_model(
             model_config=model_config, device_config=device_config
         )
+        target_device = torch.device(device_config.device)
+        with set_default_torch_dtype(model_config.dtype):
+            if self._try_load_by_layout(
+                model=model, model_config=model_config, target_device=target_device
+            ):
+                # The plan is gone, so packing frees each parameter that it replaces.
+                self.postprocess_weights(model, target_device)
+                if isinstance(model, SplitPostLoad):
+                    model.bind_runtime()
+                return model.eval()
         return self.load_weights(
             model=model, model_config=model_config, device_config=device_config
         )
+
+    def _may_use_layouts(self) -> bool:
+        """Whether layouts are on. Subclasses and other formats have their own way."""
+        return (
+            envs.SGLANG_ENABLE_DECLARATIVE_WEIGHT_LOADER.get()
+            and type(self) is DefaultModelLoader
+            and self.load_config.load_format
+            in (LoadFormat.AUTO, LoadFormat.SAFETENSORS)
+        )
+
+    def _try_load_by_layout(
+        self,
+        *,
+        model: nn.Module,
+        model_config: ModelConfig,
+        target_device: torch.device,
+    ) -> bool:
+        """Load through the model's own weight layout. False if there is none to use.
+
+        Only a cold start does this. Reloads and overlapped starts call the model's
+        ``load_weights``.
+        """
+        if not self._may_use_layouts():
+            return False
+        declared = get_weight_layout(model)
+        if declared is None:
+            logger.info("%s has no weight layout for this config", type(model).__name__)
+            return False
+        sources = self.resolve_model_weights(model_config, model)
+        headers, file_of = _read_headers(model=model, sources=sources)
+        layout = choose_weight_layout(
+            declared, config=model.config, names=headers.keys()
+        )
+        if layout is None:
+            logger.info("%s has no weight layout for these files", type(model).__name__)
+            return False
+
+        plan = LoadPlan(model=model, layout=layout, checkpoint=headers)
+        logger.info("%s", plan)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("Where each parameter comes from:\n%s", plan.describe())
+
+        needed_files = {file_of[name] for name in plan.reads}
+        weights = itertools.chain.from_iterable(
+            self._get_weights_iterator(
+                source.source, resolved_source=source, needed_files=needed_files
+            )
+            for source in sources
+        )
+        self.load_weights_only(model, weights, target_device, plan=plan)
+        return True
 
     @staticmethod
     def load_weights_and_postprocess(model, weights, target_device):
@@ -1367,7 +1485,12 @@ class DefaultModelLoader(BaseModelLoader):
 
     @staticmethod
     def load_weights_only(
-        model, weights, target_device, *, validate_complete: bool = True
+        model,
+        weights,
+        target_device,
+        *,
+        validate_complete: bool = True,
+        plan: Optional[LoadPlan] = None,
     ):
         # Used in tests to verify memory savings when using online quantization.
         if is_cuda_alike():
@@ -1387,18 +1510,17 @@ class DefaultModelLoader(BaseModelLoader):
             and quant_config.get_name() == "modelopt_fp4"
             and not quant_config.is_checkpoint_nvfp4_serialized
         )
-        is_mxfp8 = quant_config is not None and quant_config.get_name() == "mxfp8"
-        if is_mxfp8:
-            weights = (
-                (
-                    f"{name}_inv" if name.endswith(".weight_scale") else name,
-                    loaded_weight,
-                )
-                for name, loaded_weight in weights
-            )
-
+        weights = _rename_mxfp8_scales(model=model, weights=weights)
         weights = monokernel_weights_iterator(model=model, weights=weights)
-        _load_validated_weights(model, weights, validate_complete=validate_complete)
+        if plan is None:
+            _load_validated_weights(model, weights, validate_complete=validate_complete)
+        else:
+            plan.load(weights)
+            if isinstance(model, SplitPostLoad):
+                # The second step is in load_model, after the packing.
+                model.transform_weights()
+            else:
+                post_load_weights(model)
         if (is_nvfp4_online or is_modelopt_fp4_online) and target_device.type == "cuda":
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
