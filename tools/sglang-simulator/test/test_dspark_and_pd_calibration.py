@@ -15,40 +15,52 @@ from sglang_simulator.simulation.sglang.mem_pool_host import get_transfer_size_p
 from sglang_simulator.simulation.sglang.model_runner import (
     _attach_dspark_draft_swa_layers,
     _dspark_draft_swa_layers,
-    _dspark_swa_sizing_scope,
+    _dspark_kv_layout_scope,
     _dsv4_target_kv_layout_scope,
 )
 
 
-def test_dspark_swa_sizing_scope_and_pool_persisted_draft_layers(monkeypatch):
-    import importlib
+def test_direct_transfer_counts_state_and_aux_only_on_the_final_segment():
+    from sglang_simulator.simulation.sglang.wire_layout import DirectLayout
 
+    args = SimpleNamespace(
+        kv_item_lens=[128, 8],
+        state_types=["swa", "c128_state"],
+        state_item_lens=[[40, 40], [20]],
+    )
+    parallel = SimpleNamespace(pp_size=1, attn_cp_size=1, attn_tp_size=1)
+    profile = dict(
+        one_to_one=True,
+        staging_buffer=False,
+        kv_item_lens=[128, 8],
+        aux_item_lens=[32, 8],
+        states=[
+            dict(type="swa", widths=[40, 40], index=0),
+            dict(type="c128_state", widths=[20], index=1),
+            dict(type="swa", widths=[40], index=0, same_window=True),
+            dict(type="request_row", widths=[8], index=None),
+        ],
+    )
+    layout = DirectLayout.from_registration(args, parallel, profile)
+    assert layout.calls(2, None) == (272,)
+    assert layout.calls(2, [[8], []]) == (272, 80, 40, 8, 40)
+    assert layout.calls(0, [[6, 9], [3]], send_aux=False) == (160, 20, 80, 8)
+    parallel.pp_size = 2
+    with pytest.raises(ValueError, match="one-to-one"):
+        DirectLayout.from_registration(args, parallel, profile)
+
+
+def test_dspark_kv_layout_and_pool_persisted_draft_layers():
     from sglang_simulator.simulation.sglang.sgl_kernel_hook import (
         install_load_utils_stub,
     )
 
     install_load_utils_stub()
-    try:
-        pool_configurator = importlib.import_module(
-            "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing"
-        )
-    except ImportError:
-        pool_configurator = importlib.import_module(
-            "sglang.srt.model_executor.pool_configurator"
-        )
-
-    seen_overrides = []
-
-    class FakeContext:
-        def override(self, name, **kwargs):
-            seen_overrides.append((name, kwargs))
-
-    monkeypatch.setattr("sglang.srt.runtime_context.get_context", lambda: FakeContext())
-    monkeypatch.setattr(
-        pool_configurator,
-        "compute_swa_request_cap",
-        lambda *a, **kw: "sized",
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+        get_compress_state_ring_size,
+        resolve_compress_state_ring_size,
     )
+    from sglang.srt.runtime_context import get_context
 
     server_args = SimpleNamespace(
         _simulator_spec_algorithm="DSPARK", _simulator_verify_width=6
@@ -56,19 +68,14 @@ def test_dspark_swa_sizing_scope_and_pool_persisted_draft_layers(monkeypatch):
     model_config = SimpleNamespace(
         hf_text_config=SimpleNamespace(dspark_target_layer_ids=[10, 20, 30])
     )
-    with _dspark_swa_sizing_scope(server_args, model_config):
-        assert pool_configurator.compute_swa_request_cap() == "sized"
-
-    assert seen_overrides == [
-        (
-            "sim_dspark_swa_cap",
-            {"speculative_algorithm": "DSPARK", "speculative_num_draft_tokens": 6},
-        ),
-        (
-            "sim_dspark_swa_cap_restore",
-            {"speculative_algorithm": None, "speculative_num_draft_tokens": None},
-        ),
-    ]
+    with get_context().override_server_args(
+        speculative_algorithm=None, speculative_num_draft_tokens=None
+    ):
+        with _dspark_kv_layout_scope(server_args):
+            assert resolve_compress_state_ring_size(2) == get_compress_state_ring_size(
+                2, 6
+            )
+        assert resolve_compress_state_ring_size(2) == get_compress_state_ring_size(2)
 
     draft_layers = _dspark_draft_swa_layers(server_args, model_config)
     assert draft_layers == 3
@@ -106,13 +113,34 @@ def test_dspark_swa_sizing_scope_and_pool_persisted_draft_layers(monkeypatch):
     ) == pytest.approx(135168 * 40)
 
 
-def test_apply_simulator_server_args_dsv41_preserves_target_kv_layout(monkeypatch):
-    from sglang_simulator.compat import (
-        apply_simulator_server_args,
+def test_target_swa_policy_preserves_native_cache_params():
+    from sglang_simulator.simulation.target_cache import TargetCache
+
+    from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+
+    params = CacheInitParams(
+        disable=False,
+        req_to_token_pool=None,
+        token_to_kv_pool_allocator=None,
+        page_size=128,
     )
+    assert TargetCache.from_config({}).cache_params(params) is params
+    key = "enable_decoder_swa_bounded_replay"
+    projected = TargetCache.from_config({"target_cache": {key: True}}).cache_params(
+        params
+    )
+    assert projected.decoder_swa_bounded_replay and projected.page_size == 128
+    assert not params.decoder_swa_bounded_replay
+    with pytest.raises(ValueError, match="boolean"):
+        TargetCache.from_config({"target_cache": {key: "false"}})
+
+
+def test_apply_simulator_server_args_dsv41_preserves_target_kv_layout(monkeypatch):
+    from sglang_simulator.compat import apply_simulator_server_args
     from sglang_simulator.simulation.sglang.sgl_kernel_hook import (
         install_load_utils_stub,
     )
+    from sglang_simulator.simulation.types import SchedulerConfig
 
     install_load_utils_stub()
     from sglang.srt.mem_cache import deepseek_v4_memory_pool
@@ -138,7 +166,7 @@ def test_apply_simulator_server_args_dsv41_preserves_target_kv_layout(monkeypatc
     )
     apply_simulator_server_args(args)
     assert args.dsv4_attn_backend == "flashmla"
-    assert args._simulator_execution.dsv4_attn_backend == "flashmla_mega"
+    assert SchedulerConfig(server_info=args).native_dsv4_attn_backend == "flashmla_mega"
     assert '"placement": "cpu"' in args.engram_config
     assert '"lookup": "auto"' in args.engram_config
 
@@ -187,23 +215,16 @@ def test_apply_simulator_server_args_dsv41_preserves_target_kv_layout(monkeypatc
     assert trt_args.dsv4_attn_backend == "flashmla"
     assert trt_args._simulator_execution.dsv4_attn_backend == "trtllm"
 
-    seen = []
+    from sglang.srt.runtime_context import get_context, get_exec
 
-    class FakeCtx:
-        def override(self, name, **kwargs):
-            seen.append((name, kwargs))
-
-    monkeypatch.setattr("sglang.srt.runtime_context.get_context", lambda: FakeCtx())
-    monkeypatch.setattr(
-        "sglang.srt.runtime_context.get_exec",
-        lambda: SimpleNamespace(kernel=SimpleNamespace(dsv4_attn_backend="flashmla")),
-    )
-    with _dsv4_target_kv_layout_scope(trt_args):
-        pass
-    assert seen == [
-        ("sim_dsv4_kv_layout", {"dsv4_attn_backend": "trtllm"}),
-        ("sim_dsv4_kv_layout_restore", {"dsv4_attn_backend": "flashmla"}),
-    ]
+    with get_context().override_server_args(dsv4_attn_backend="flashmla"):
+        with _dsv4_target_kv_layout_scope(trt_args):
+            assert get_exec().kernel.dsv4_attn_backend == "trtllm"
+            assert deepseek_v4_memory_pool.select_dsv4_kv_layout() == (
+                KVLayout.V4,
+                None,
+            )
+        assert get_exec().kernel.dsv4_attn_backend == "flashmla"
 
 
 def test_eager_bootstrap_handoff_is_nonblocking_and_completes(monkeypatch):
@@ -231,7 +252,7 @@ def test_eager_bootstrap_handoff_is_nonblocking_and_completes(monkeypatch):
                 FakeKVSender, FakeKVReceiver
             )
             p_mgr = SimpleNamespace(
-                connections={}, estimator=None, page_bytes=0, pp_local_result=False
+                connections={}, estimator=None, page_bytes=0, direct_layout=None
             )
             d_mgr = SimpleNamespace(connections={})
             addr = f"127.0.0.1:{prefill_port}"
@@ -391,7 +412,7 @@ def test_decode_retraction_rebootstrap_dispatches_and_is_thread_safe(monkeypatch
                     max_workers=2, thread_name_prefix="sim-rebootstrap"
                 )
                 p_mgr = SimpleNamespace(
-                    connections={}, estimator=None, page_bytes=0, pp_local_result=False
+                    connections={}, estimator=None, page_bytes=0, direct_layout=None
                 )
 
                 # Case 1: Normal dispatch succeeds.

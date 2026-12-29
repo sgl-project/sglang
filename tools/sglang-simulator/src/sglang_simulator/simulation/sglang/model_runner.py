@@ -141,71 +141,33 @@ def _dsv4_target_kv_layout_scope(server_args):
             yield
             return
 
-        # trtllm uses uniform FP8 pages (no V4.1 page pad). Temporarily restore
-        # the backend in runtime context so pool_sizing and DeepSeekV4TokenToKVPool
-        # select the exact uniform-FP8 path.
-        from sglang.srt.runtime_context import get_context, get_exec
+        # Native sizing and allocation both read this leaf for uniform FP8 pages.
+        from sglang.srt.runtime_context import get_exec
 
-        ctx = get_context()
-        prev_backend = getattr(get_exec().kernel, "dsv4_attn_backend", "flashmla")
-        ctx.override("sim_dsv4_kv_layout", dsv4_attn_backend="trtllm")
-        try:
+        with get_exec().kernel.override(dsv4_attn_backend=target_backend):
             yield
-        finally:
-            ctx.override("sim_dsv4_kv_layout_restore", dsv4_attn_backend=prev_backend)
 
 
 @contextmanager
-def _dspark_swa_sizing_scope(server_args, model_config):
-    """Preserve DSPARK verify width during SWA pool sizing."""
-    if getattr(server_args, "_simulator_spec_algorithm", None) != "DSPARK":
+def _dspark_kv_layout_scope(server_args):
+    """Expose the deployment spec only while native KV pools are configured.
+
+    The simulator runs a target-only worker. Native sizing, allocation and
+    request-state transport all derive their geometry from the spec bag, so
+    they need the same width even though no real draft model is loaded.
+    """
+    algorithm = getattr(server_args, "_simulator_spec_algorithm", None)
+    if algorithm != "DSPARK":
         yield
         return
     width = getattr(server_args, "_simulator_verify_width", None)
-    if not width:
-        yield
-        return
+    if type(width) is not int or width < 1:
+        raise ValueError("Missing or invalid DSPARK verification width")
 
-    import importlib
+    from sglang.srt.runtime_context import get_spec
 
-    from sglang.srt.runtime_context import get_context
-
-    pool_configurator = None
-    for mod_name in (
-        "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing",
-        "sglang.srt.model_executor.pool_configurator",
-    ):
-        try:
-            mod = importlib.import_module(mod_name)
-        except ImportError:
-            continue
-        if hasattr(mod, "compute_swa_request_cap"):
-            pool_configurator = mod
-            break
-    if pool_configurator is None:
-        yield
-        return
-
-    original_cap = pool_configurator.compute_swa_request_cap
-
-    def dspark_swa_request_cap(*cap_args, **cap_kwargs):
-        ctx = get_context()
-        ctx.override(
-            "sim_dspark_swa_cap",
-            speculative_algorithm="DSPARK",
-            speculative_num_draft_tokens=width,
-        )
-        try:
-            return original_cap(*cap_args, **cap_kwargs)
-        finally:
-            ctx.override(
-                "sim_dspark_swa_cap_restore",
-                speculative_algorithm=None,
-                speculative_num_draft_tokens=None,
-            )
-
-    with patch.object(
-        pool_configurator, "compute_swa_request_cap", dspark_swa_request_cap
+    with get_spec().override(
+        speculative_algorithm=algorithm, speculative_num_draft_tokens=width
     ):
         yield
 
@@ -755,9 +717,7 @@ class C_KVCacheConfiguratorHook(BaseHook):
             with (
                 model_parallel_layout(self.server_args),
                 _dsv4_target_kv_layout_scope(self.server_args),
-                _dspark_swa_sizing_scope(
-                    self.server_args, getattr(self, "model_config", None)
-                ),
+                _dspark_kv_layout_scope(self.server_args),
             ):
                 return wrapped_configure(self, *args, **kwargs)
 

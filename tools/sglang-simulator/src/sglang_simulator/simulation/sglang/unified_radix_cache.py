@@ -1,5 +1,7 @@
+from functools import wraps
+
 from sglang_simulator.hook import BaseHook
-from sglang_simulator.simulation.manager import StateManager
+from sglang_simulator.simulation.manager import ConfigManager, StateManager
 
 
 class C_UnifiedRadixCacheHook(BaseHook):
@@ -11,6 +13,21 @@ class C_UnifiedRadixCacheHook(BaseHook):
 
     @classmethod
     def hook(cls, target):
+        original_init = target.__init__
+
+        @wraps(original_init)
+        def init_cache(self, *args, **kwargs):
+            # Apply the target's prefix policy without changing the CPU kernel flags.
+            if args:
+                params = ConfigManager.target_cache().cache_params(args[0])
+                return original_init(self, params, *args[1:], **kwargs)
+            if "params" in kwargs:
+                kwargs["params"] = ConfigManager.target_cache().cache_params(
+                    kwargs["params"]
+                )
+            return original_init(self, **kwargs)
+
+        target.__init__ = init_cache
         original_check_hicache_events = target.check_hicache_events
 
         def handle_pending_operations(controller):

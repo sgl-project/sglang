@@ -49,7 +49,7 @@ def test_pp_handoff_and_timeout_are_isolated_by_room(monkeypatch):
     estimator = Mock(alpha=0.0, bandwidth=1e9)
     estimator.est_excursion.return_value = 0.0
     prefill = SimpleNamespace(
-        connections={}, estimator=estimator, page_bytes=30 * 10**6
+        connections={}, estimator=estimator, page_bytes=30 * 10**6, direct_layout=None
     )
     addr = "127.0.0.1:8998"
     parallel = get_parallel()

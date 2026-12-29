@@ -472,6 +472,13 @@ from its `/server_info`, pass that value to the simulator's `--max-total-tokens`
 and verify that the simulator reports the same capacity. Set the host-to-device
 cache size ratio with the native `--hicache-ratio` option.
 
+For a deployment with bounded decoder SWA replay, copy its resolved
+`enable_decoder_swa_bounded_replay` boolean into the simulator's
+`target_cache` object. Omit the key to keep the native setting. This projects
+the target's prefix lookup policy without enabling accelerator kernels on the
+simulator host. For DSPARK, the native KV sizing and allocation paths use
+the same verification width, including the request-scoped compression ring.
+
 Supported predictors:
 
 | Predictor | Purpose |
@@ -540,6 +547,18 @@ incoming bandwidth. Each transfer runs at the smaller of its two shares, updated
 as transfers start or finish. The fixed per-send latency consumes no bandwidth.
 Transfers with disjoint endpoints proceed independently. With an empty transfer
 config, BLOCKING still waits for Prefill to finish.
+
+For a verified one-to-one direct transfer, `kv_transfer_config.direct_layout`
+can describe the registered buffers. This requires PP, attention TP and
+attention CP of one, `one_to_one: true` and `staging_buffer: false`.
+Use byte lengths per entry from the target registration for `kv_item_lens`,
+`aux_item_lens` and the `widths` of each item in `states`. Each item names
+its `type` and zero-based native `index` (`swa` or `c128_state`). A
+`request_row` uses a null index. A second SWA group can share an index only
+with matching row widths and an explicitly verified `same_window: true`.
+Each nonempty group incurs one setup delay. State and auxiliary groups are
+charged on the final segment, even if it carries no main pages. Leave out
+`direct_layout` for the existing page-count model.
 
 ### OFFLINE two-pass benchmark
 

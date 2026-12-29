@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Optional
 
 from sglang_simulator.simulation.manager.env import Envs
+from sglang_simulator.simulation.target_cache import TargetCache
 from sglang_simulator.simulation.types import PlatformConfig, SchedulerConfig
 from sglang_simulator.spec import AcceleratorInfo, DataType, ModelInfo
 from sglang_simulator.time_predictor import InferTimePredictor
@@ -59,6 +60,10 @@ class ConfigManager:
         if cls._raw_config is None:
             cls.load_config()
         return cls._raw_config
+
+    @classmethod
+    def target_cache(cls) -> TargetCache:
+        return TargetCache.from_config(cls._get_raw_config())
 
     @classmethod
     def get_output_length_policy(cls, seed: int):
