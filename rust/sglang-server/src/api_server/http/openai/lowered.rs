@@ -9,20 +9,17 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, StatusCode, header::CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
-use serde::Deserialize;
 use serde_json::{Map, Value};
 use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
+use sglang_processor::DynamoTokenizer;
 use sglang_processor::dynamo_tokenizers::{DecodeResult, Tokenizer};
 use sglang_processor::openai::{
     ChatModel, ChatResponder, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, ROUTING_KEY_HEADER,
-    Reply, TokenPieces, has_bigint_tool_arguments, lower_chat_value,
+    Reply, TokenPieces, lower_chat_value,
 };
-use sglang_processor::{DynamoTokenizer, TemplateArgs, TemplateError};
 
 use super::super::request_headers::apply_header_overrides;
-use super::chat::{ChatBody, has_bigint};
 use super::pd_routing::HintRoute;
-use super::template::RenderedChat;
 use super::{AppState, ChatFormatter, batch_n_error};
 use crate::api_server::core::{CoreError, OpenAiRequest, ReceivedAs};
 use crate::api_server::http::native_api::{
@@ -128,47 +125,63 @@ impl OpenAiChat {
         formatter: &ChatFormatter,
         request: &Value,
         defaults: &super::ChatTemplateKwargs,
+        render_declined: &mut bool,
     ) -> Option<Vec<u32>> {
-        if has_bigint_tool_arguments(request) {
-            return None;
-        }
-        if let Some(ids) = formatter.encode_request(request.clone(), defaults) {
-            return ids.ok();
-        }
-        // Only the template needs the typed request, so a body the SGLang path
-        // renders need not fit Dynamo's stricter type.
-        let (prompt, continuation) = match formatter.render_request(request.clone(), defaults) {
-            Err(TemplateError::NeedsRenderFallback { .. }) => {
-                let ChatBody { request: chat, raw } = ChatBody::deserialize(request).ok()?;
-                let args = TemplateArgs::new(&raw, defaults);
-                formatter.render_template(&chat.request, &args).ok()?
+        match formatter.encode_chat_request_with(
+            request,
+            defaults,
+            &*self.tokenizer,
+            super::template::STANDALONE_PREPARE_OPTIONS,
+        ) {
+            Ok(ids) => Some(ids.into_iter().map(|id| id as u32).collect()),
+            Err(sglang_processor::TemplateError::NeedsRenderFallback { .. }) => {
+                *render_declined = true;
+                None
             }
-            rendered => rendered.ok()?,
-        };
-        let rendered = RenderedChat {
-            prompt,
-            continuation,
-            ids: None,
-        };
-        let ids = rendered.encode(&*self.tokenizer).ok()?;
-        Some(ids.into_iter().map(|id| id as u32).collect())
+            Err(_) => None,
+        }
     }
 }
 
-/// Serve a chat body through the processor, or `None` to leave it to the
-/// Dynamo-typed handler.
+/// Input for the typed handler when lowering is disabled or declines.
+pub(super) enum Fallback {
+    Bytes,
+    Invalid(super::chat::ChatJsonError),
+    Parsed { raw: Value, render_declined: bool },
+}
+
+/// Serve a chat body through the processor, returning the parsed request on decline.
 pub(super) async fn chat(
     state: &Arc<AppState>,
     headers: &HeaderMap,
     body: &Bytes,
-) -> Option<Response> {
-    state.openai_chat.as_ref()?;
+) -> Result<Response, Fallback> {
+    state.openai_chat.as_ref().ok_or(Fallback::Bytes)?;
     let header = |name: &str| headers.get(name)?.to_str().ok().map(str::to_owned);
     let routing_key = header(ROUTING_KEY_HEADER);
     let sglext_ids = ["x-sglext-return-input-ids", "x-sglext-return-output-ids"]
         .into_iter()
         .any(|name| header(name).as_deref() == Some("1"));
-    let (mut generate, mut responder) = lower(state, body.clone(), routing_key, sglext_ids).await?;
+    let body_bytes = body.clone();
+    let render_state = state.clone();
+    let (generate, mut responder) = tokio::task::spawn_blocking(move || {
+        let raw = super::chat::parse_chat_json(&body_bytes).map_err(Fallback::Invalid)?;
+        let mut render_declined = false;
+        lower_value(
+            &render_state,
+            &raw,
+            routing_key.as_deref(),
+            sglext_ids,
+            &mut render_declined,
+        )
+        .ok_or(Fallback::Parsed {
+            raw,
+            render_declined,
+        })
+    })
+    .await
+    .map_err(|_| Fallback::Bytes)??;
+    let mut generate = serde_json::to_value(generate).expect("api.v1 types serialize to JSON");
     // Python logs the request once it validates, before adapting it.
     state
         .core
@@ -177,17 +190,17 @@ pub(super) async fn chat(
     let stream = generate["stream"] == true;
     let n = generate["sampling_params"]["n"].as_u64().unwrap_or(1);
     if let Some(message) = batch_n_error(n, max_batch_reqs_per_http_req()) {
-        return Some(error_response(StatusCode::BAD_REQUEST, &message));
+        return Ok(error_response(StatusCode::BAD_REQUEST, &message));
     }
     if let Err(error) = copy_prompt_per_choice(&mut generate) {
-        return Some(error_response(StatusCode::BAD_REQUEST, &error.to_string()));
+        return Ok(error_response(StatusCode::BAD_REQUEST, &error.to_string()));
     }
     // Python's `adapted_request` takes the router's override headers.
     if state.server_args.enable_request_header_overrides
         && let Err(error) = apply_header_overrides(&mut generate, headers)
     {
         // `apply_header_overrides` raises `HTTPException(400)`, typed by its status.
-        return Some(typed_error_response(StatusCode::BAD_REQUEST, "400", &error));
+        return Ok(typed_error_response(StatusCode::BAD_REQUEST, "400", &error));
     }
     // Below the override header, `X-Data-Parallel-Rank` names the DP rank.
     match HintRoute::ChatCompletions
@@ -196,14 +209,14 @@ pub(super) async fn chat(
         Ok(Some(rank)) => generate["routed_dp_rank"] = rank.into(),
         Ok(None) => {}
         Err(error) => {
-            return Some(typed_error_response(StatusCode::BAD_REQUEST, "400", &error));
+            return Ok(typed_error_response(StatusCode::BAD_REQUEST, "400", &error));
         }
     }
     // Failures before the first frame answer unary even for a stream: Python
     // awaits the first chunk before it starts the stream.
     let (requests, is_batch) = match generate_requests(state, generate) {
         Ok(requests) => requests,
-        Err((code, message, _)) => return Some(error_response(code, &message)),
+        Err((code, message, _)) => return Ok(error_response(code, &message)),
     };
     let timing = RequestTiming::new();
     let request_states: Vec<RequestState> = requests
@@ -213,7 +226,7 @@ pub(super) async fn chat(
     let received = ReceivedAs::Typed(state.core.logged_headers(headers));
     let calls: Vec<_> = match state.core.generate_batch(requests, received).await {
         Ok(calls) => calls.into_iter().zip(request_states).collect(),
-        Err(error) => return Some(error_response(error.http_status(), &error.to_string())),
+        Err(error) => return Ok(error_response(error.http_status(), &error.to_string())),
     };
 
     if !stream {
@@ -230,7 +243,7 @@ pub(super) async fn chat(
         .await;
         let items = match drained {
             Ok(items) => items,
-            Err(error) => return Some(call_error_response(&error)),
+            Err(error) => return Ok(call_error_response(&error)),
         };
         // Every item is a frame: a failed one answered above.
         let output = items
@@ -240,7 +253,7 @@ pub(super) async fn chat(
                 serde_json::from_value::<GenerateResponse>(value)
             })
             .collect::<Result<Vec<_>, _>>();
-        return Some(
+        return Ok(
             match output.ok().and_then(|output| responder.unary(output)) {
                 Some(reply) => reply_response(reply),
                 None => error_response(
@@ -262,7 +275,7 @@ pub(super) async fn chat(
         };
         match stream_data(&mut responder, &data) {
             Ok(events) => first = events,
-            Err(reply) => return Some(reply_response(reply)),
+            Err(reply) => return Ok(reply_response(reply)),
         }
     }
     let events = async_stream::stream! {
@@ -278,13 +291,11 @@ pub(super) async fn chat(
             }
         }
     };
-    Some(
-        (
-            [(CONTENT_TYPE, "text/event-stream; charset=utf-8")],
-            Body::from_stream(events),
-        )
-            .into_response(),
+    Ok((
+        [(CONTENT_TYPE, "text/event-stream; charset=utf-8")],
+        Body::from_stream(events),
     )
+        .into_response())
 }
 
 /// A `/generate` item as the processor reads it: a frame, or its error body.
@@ -309,54 +320,36 @@ fn stream_data(responder: &mut ChatResponder, data: &str) -> Result<Vec<String>,
     }
 }
 
-/// The prompt ids lowered chat would send for a chat `body`, or `None` where
-/// chat leaves the request to the typed handler.
-pub(super) async fn prompt_ids(state: &Arc<AppState>, body: Bytes) -> Option<Vec<i64>> {
-    let (generate, _) = lower(state, body, None, false).await?;
-    generate["input_ids"]
-        .as_array()?
-        .iter()
-        .map(Value::as_i64)
-        .collect()
-}
-
-/// [`lower_chat_value`] with this server's processor, as JSON, under the request's
-/// routing key and sglext-ids header.
-async fn lower(
-    state: &Arc<AppState>,
-    body: Bytes,
-    routing_key: Option<String>,
+fn lower_value(
+    state: &AppState,
+    raw: &Value,
+    routing_key: Option<&str>,
     sglext_ids: bool,
-) -> Option<(Value, ChatResponder)> {
-    let state = state.clone();
-    // Rendering and tokenizing are CPU work, kept off the async workers.
-    let (generate, responder) = tokio::task::spawn_blocking(move || {
-        let openai = state.openai_chat.as_ref()?;
-        let formatter = state.chat_formatter.as_ref()?;
-        let headers = OpenAiHeaders {
-            routing_key: routing_key.as_deref(),
-            custom_labels: None,
-            sglext_ids,
-        };
-        let defaults = &state.server_args.default_chat_template_kwargs;
-        let render = |request: &Value| openai.render(formatter, request, defaults);
-        if has_bigint(&body) {
-            return None;
-        }
-        lower_chat_value(
-            &serde_json::from_slice(&body).ok()?,
-            &headers,
-            &openai.settings,
-            &openai.model,
-            render,
-            Some(openai.pieces.clone()),
-        )
-        .ok()
-    })
-    .await
-    .ok()??;
-    let generate = serde_json::to_value(generate).expect("api.v1 types serialize to JSON");
-    Some((generate, responder))
+    render_declined: &mut bool,
+) -> Option<(sglang_api_types::api::v1::GenerateRequest, ChatResponder)> {
+    let openai = state.openai_chat.as_ref()?;
+    let formatter = state.chat_formatter.as_ref()?;
+    let headers = OpenAiHeaders {
+        routing_key,
+        custom_labels: None,
+        sglext_ids,
+    };
+    lower_chat_value(
+        raw,
+        &headers,
+        &openai.settings,
+        &openai.model,
+        |request| {
+            openai.render(
+                formatter,
+                request,
+                &state.server_args.default_chat_template_kwargs,
+                render_declined,
+            )
+        },
+        Some(openai.pieces.clone()),
+    )
+    .ok()
 }
 
 /// A prompt's fields whose list form is repeated with it across `n` choices.
@@ -385,7 +378,7 @@ fn copy_prompt_per_choice(generate: &mut Value) -> Result<(), Error> {
         .map(|key| &generate[*key])
         .filter(|field| field.is_array())
         .collect();
-    check_prompt_copies(ids, &fields, n)?;
+    check_prompt_copies(ids, size_of::<Value>(), &fields, n)?;
     generate["sampling_params"]["n"] = 1.into();
     generate["input_ids"] = Value::Array(vec![generate["input_ids"].take(); n]);
     // Python's parallel sampling repeats the prompt's list-form fields with it,
@@ -592,6 +585,8 @@ mod tests {
         }
     }
 
+    /// Invalid `ignore_eos` (including explicit `null`) fails validation before
+    /// OpenAI request logging even when lowering falls back to the typed handler.
     /// Raw fallback keeps Python's bounds ahead of model and message checks.
     #[tokio::test]
     async fn raw_n_fallback_preserves_errors_and_ordering() {
@@ -648,6 +643,29 @@ mod tests {
                 }
             }
         }
+        // Explicit `ignore_eos: null` also fails before request logging on the lowered-fallback path.
+        let body =
+            r#"{"model":"model","messages":[{"role":"user","content":"hi"}],"ignore_eos":null}"#;
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let response = oneshot(app.clone(), request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body_json(response).await["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("ignore_eos")),
+            "{body}"
+        );
+        assert!(log.logged_lines().is_empty(), "{body}");
+        assert_eq!(
+            submissions.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "{body}"
+        );
     }
 
     #[tokio::test]
@@ -693,15 +711,17 @@ mod tests {
     /// under an `n` the request models allow is a 400, not an allocation.
     #[test]
     fn prompt_copies_are_bounded_before_copying() {
+        // 20_000 tokens sits strictly between `size_of::<Value>()`'s 16_384 cap
+        // and `size_of::<i64>()`'s 65_536 cap at n=128.
         let mut generate = json!({
-            "input_ids": vec![1; 100_000],
+            "input_ids": vec![1; 20_000],
             "sampling_params": {"n": 128},
         });
         let error = copy_prompt_per_choice(&mut generate)
             .unwrap_err()
             .to_string();
         assert!(error.contains("byte limit"), "{error}");
-        assert_eq!(generate["input_ids"].as_array().unwrap().len(), 100_000);
+        assert_eq!(generate["input_ids"].as_array().unwrap().len(), 20_000);
         assert_eq!(generate["sampling_params"]["n"], 128);
     }
 
@@ -1342,15 +1362,48 @@ mod tests {
         );
     }
 
-    /// `/tokenize` takes what chat takes, such as a mixed-case role Dynamo's
-    /// typed request rejects, and returns the ids chat would send.
     #[tokio::test]
-    async fn tokenize_takes_what_chat_takes() {
-        let app = lowered_state(|rid| chunk(rid, "ok", true));
-        let messages =
-            json!([{"role": "System", "content": "Be brief."}, {"role": "user", "content": "hi"}]);
-        let response = post_json(app, "/v1/tokenize", json!({"messages": messages})).await;
-        assert_eq!(response.status(), StatusCode::OK);
+    async fn chat_preserves_fallback_parse_and_input_ids_errors() {
+        let formatter = checkpoint_formatter(
+            &json!({"model_type":"llama"}),
+            "{% for m in messages %}{{ m.content }}{% endfor %}",
+        );
+        let app = |tokenizer| {
+            super::super::routes().with_state(answering_app_state_with(
+                super::super::test_utils::server_args(),
+                formatter.clone(),
+                tokenizer,
+                "ok",
+            ))
+        };
+        let path = "/v1/chat/completions";
+        for (raw, expected) in [
+            (
+                r#"{"model":"model","messages":[{"role":"user","content":"red"}],"input_ids":"bad"}"#,
+                "input_ids must be an array of integers",
+            ),
+            (r#"{"messages":["#, "EOF while parsing"),
+        ] {
+            let request = || {
+                axum::http::Request::post(path)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(raw))
+                    .unwrap()
+            };
+            let direct = oneshot(app(None), request()).await;
+            let fallback = oneshot(app(Some(tokenizer())), request()).await;
+            assert_eq!(direct.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(direct.status(), fallback.status());
+            let direct_body = body_json(direct).await;
+            assert!(
+                direct_body["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains(expected),
+                "expected {expected:?} in {direct_body}"
+            );
+            assert_eq!(direct_body, body_json(fallback).await);
+        }
     }
 
     #[tokio::test]
