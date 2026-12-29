@@ -119,13 +119,15 @@ def _top_p_pass_kernel(
         )
         mass = tl.sum(mass, axis=0)
         # Discard the prefix with cumulative mass <= 1 - top_p (matching CUDA /
-        # FlashInfer's right=True boundary). Clamp below 1.0 in fp32 so tiny
-        # top_p (where 1 - top_p rounds to 1.0) still keeps the max token(s).
-        target = tl.minimum(1.0 - tl.load(top_ps_ptr + row), 0.99999994)
+        # FlashInfer's right=True boundary). When target >= hi_mass (e.g. tiny
+        # top_p with FP32 row sum slightly below 1.0), fall back to the smallest
+        # bucket reaching hi_mass so we converge to max(probs) instead of
+        # overshooting to ONE_KEY (which would yield 0 / 0 = NaN).
+        target = 1.0 - tl.load(top_ps_ptr + row)
+        hi_mass = tl.sum(tl.where(j == FANOUT - 1, mass, 0.0), axis=0)
+        hit = tl.where(hi_mass > target, mass > target, mass >= hi_mass)
         # The last candidate is hi; if rounding leaves even it short, keep hi.
-        first = tl.minimum(
-            tl.min(tl.where(mass > target, j, FANOUT), axis=0), FANOUT - 1
-        )
+        first = tl.minimum(tl.min(tl.where(hit, j, FANOUT), axis=0), FANOUT - 1)
         prev_cand = tl.sum(tl.where(j == first - 1, cand, 0), axis=0)
         hi = tl.sum(tl.where(j == first, cand, 0), axis=0)
         lo = tl.where(first == 0, lo, prev_cand + 1)
