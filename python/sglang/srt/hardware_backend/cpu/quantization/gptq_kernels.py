@@ -264,7 +264,6 @@ class GPTQIntelAMXMoEKernel:
             "gptq",
             is_symmetric=self.quant_config.is_sym,
         )
-        layer.use_intel_amx_backend = True
 
     def apply(
         self,
