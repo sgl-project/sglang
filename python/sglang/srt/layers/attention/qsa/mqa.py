@@ -615,6 +615,26 @@ def tilelang_qsa_mqa_prefill(
 # TileLang specializations.
 _PREFILL_KEY_SPLIT_LEVELS = (1, 2, 4, 8, 16, 32, 64)
 
+# Kernel signatures (all arguments but key_splits) whose every level is compiled.
+_relative_prefill_signatures_compiled = set()
+
+
+def _relative_prefill_kernel(*, key_splits: int, **signature):
+    """The relative prefill kernel, compiling all key-split levels of a signature
+    on its first use. The level grows as fewer rows score longer prefixes, so the
+    prefill graph capture (no cached prefix) reaches only the low ones, while the
+    first prefix-cache hit with few new rows picks a high one; compiling that
+    mid-serving stalls every TP rank for seconds. The first use is normally that
+    capture, so the extra levels compile before serving. The signature counts as
+    compiled only once every level has, so a retry after a failed compile sweeps
+    the remaining levels again."""
+    key = tuple(sorted(signature.items()))
+    if key not in _relative_prefill_signatures_compiled:
+        for level in _PREFILL_KEY_SPLIT_LEVELS:
+            _tilelang_qsa_mqa_prefill_relative_kernel(key_splits=level, **signature)
+        _relative_prefill_signatures_compiled.add(key)
+    return _tilelang_qsa_mqa_prefill_relative_kernel(key_splits=key_splits, **signature)
+
 
 def _prefill_key_splits(row_blocks: int, width: int, block_n: int, device) -> int:
     """Enough key splits for about two CTAs per SM, never more than the tiles."""
@@ -691,7 +711,7 @@ def tilelang_qsa_mqa_prefill_relative(
         starts = torch.cat([starts, starts[-1:].expand(padding)])
         ends = torch.cat([ends, ends[-1:].expand(padding)])
 
-    _tilelang_qsa_mqa_prefill_relative_kernel(
+    _relative_prefill_kernel(
         heads=heads,
         head_dim=head_dim,
         block_n=block_n,
