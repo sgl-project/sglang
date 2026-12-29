@@ -17,6 +17,7 @@ from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalSta
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.evs import EVSEmbeddingResult
 from sglang.srt.multimodal.mm_utils import get_dp_encoder_lb_assignment
+from sglang.srt.multimodal.packed_pixels import PACKED_PIXEL_PATCHES_KEY
 from sglang.srt.multimodal.transport.cuda_ipc import (
     BORROW_CUDA_IPC_FEATURE_KEY,
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
@@ -1314,15 +1315,20 @@ def _frame_group_item(
     # Any transport proxy but a deferred one was reconstructed on receipt.
     assert isinstance(feature, torch.Tensor), type(feature)
     assert feature.shape[0] == t * rows, (tuple(feature.shape), (t, h, w))
+    model_specific_data: Dict[str, Any] = {
+        "video_grid_thw": item.model_specific_data["video_grid_thw"].new_tensor(
+            [[num_patches, h, w]]
+        )
+    }
+    if PACKED_PIXEL_PATCHES_KEY in item.model_specific_data:
+        model_specific_data[PACKED_PIXEL_PATCHES_KEY] = item.model_specific_data[
+            PACKED_PIXEL_PATCHES_KEY
+        ]
     group = MultimodalDataItem(
         modality=item.modality,
         offsets=item.offsets[first_patch : first_patch + num_patches],
         feature=feature.narrow(0, first_patch * rows, num_patches * rows),
-        model_specific_data={
-            "video_grid_thw": item.model_specific_data["video_grid_thw"].new_tensor(
-                [[num_patches, h, w]]
-            )
-        },
+        model_specific_data=model_specific_data,
     )
     group.set_identity(
         structured_digest(

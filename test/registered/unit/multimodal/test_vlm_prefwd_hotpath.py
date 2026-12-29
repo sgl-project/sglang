@@ -1145,7 +1145,7 @@ class TestQwenFastImageTokenExpansion(CustomTestCase):
         prompt = "cam <|vision_start|><|image_pad|><|vision_end|>"
         events: list[str] = []
         orig_prep = processor.prepare_artifact_batch
-        orig_compose = processor.compose_image_artifacts
+        orig_compose = processor.compose_media_artifacts
 
         def tracked_prep(*args, **kwargs):
             events.append("prep")
@@ -1181,7 +1181,7 @@ class TestQwenFastImageTokenExpansion(CustomTestCase):
                     processor, "prepare_artifact_batch", side_effect=tracked_prep
                 ),
                 patch.object(
-                    processor, "compose_image_artifacts", side_effect=tracked_compose
+                    processor, "compose_media_artifacts", side_effect=tracked_compose
                 ),
             ):
                 return await asyncio.gather(

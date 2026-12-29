@@ -52,6 +52,9 @@ from sglang.srt.multimodal.cache.identity import (
     read_media_bytes,
     should_use_batch_only_media_identity,
 )
+from sglang.srt.multimodal.cache.preprocess_cache import (
+    VIDEO_CACHE_MAX_ENTRY_FRACTION,
+)
 from sglang.srt.multimodal.media_budget import (
     decoding_admitted_media,
     wait_for_all,
@@ -162,6 +165,18 @@ class _ClaimedMiss(msgspec.Struct, frozen=True):
     retain: bool = False
 
 
+def _cancel_and_close_media(future: Future, extract: Any = lambda value: value) -> None:
+    """cancel an io future or close its decoded video if it completes late"""
+    if future.cancel():
+        return
+
+    def _on_done(done: Future) -> None:
+        if not done.cancelled() and done.exception() is None:
+            _close_video_decoder(extract(done.result()))
+
+    future.add_done_callback(_on_done)
+
+
 def _with_feature(artifact: MediaArtifact, feature: Any) -> MediaArtifact:
     if isinstance(artifact, msgspec.Struct):
         return msgspec.structs.replace(artifact, feature=feature)
@@ -221,7 +236,7 @@ class MediaArtifactCacheMixin:
     smart_rgb_conversion: bool = False
     apply_exif_orientation: bool = True
     # cap one cached video at half the budget so a giant clip cannot wipe live entries
-    video_artifact_max_cache_fraction: float = 0.5
+    video_artifact_max_cache_fraction: float = VIDEO_CACHE_MAX_ENTRY_FRACTION
 
     def max_artifact_cache_bytes(self, modality: Modality) -> int:
         max_bytes = self.mm_preprocess_cache.max_size_bytes
@@ -654,9 +669,7 @@ class MediaArtifactCacheMixin:
             }
         except BaseException:
             for future in group:
-                future.cancel()
-                if future.done() and not future.cancelled() and not future.exception():
-                    _close_video_decoder(future.result().media)
+                _cancel_and_close_media(future, lambda probe: probe.media)
             claims.release()
             raise
 
@@ -1267,11 +1280,9 @@ class MediaArtifactCacheMixin:
                 )
                 resolved_by_key[claim.miss.key] = artifact
         except BaseException as error:
-            # Drop the decodes that have not started; a running one finishes unused.
+            # Drop the decodes that have not started; close any late video decoder.
             for decode in decodes:
-                decode.cancel()
-                if decode.done() and not decode.cancelled() and not decode.exception():
-                    _close_video_decoder(decode.result())
+                _cancel_and_close_media(decode)
             for media in (
                 *decoded_media.values(),
                 *(entry.media for entry in entries),

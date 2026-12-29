@@ -10,6 +10,7 @@ import io
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -34,15 +35,16 @@ from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
 )
 
 from sglang.srt.managers.io_struct import GenerateReqInput
-from sglang.srt.managers.mm_utils import wrap_cached_shm_features
-from sglang.srt.models.qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
-from sglang.srt.models.qwen2_vl import Qwen2VLForConditionalGeneration
-from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
-from sglang.srt.models.transformers import TransformersMultiModalForCausalLM
+from sglang.srt.managers.mm_schedule import _frame_group_item
+from sglang.srt.managers.mm_utils import (
+    plan_shm_feature_bytes,
+    wrap_cached_shm_features,
+)
 from sglang.srt.multimodal.cache import preprocess_cache as cache_module
 from sglang.srt.multimodal.cache import (
     snapshot_media,
 )
+from sglang.srt.multimodal.media_artifacts.base import _ClaimedMiss
 from sglang.srt.multimodal.media_io import VideoData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.packed_pixels import (
@@ -66,10 +68,18 @@ from sglang.srt.utils import video_decoder
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from sglang.test.test_utils import CustomTestCase
 
-_QWEN2_MEAN = [0.48145466, 0.4578275, 0.40821073]
-_QWEN2_STD = [0.26862954, 0.26130258, 0.27577711]
-_QWEN3_MEAN = [0.5, 0.5, 0.5]
-_QWEN3_STD = [0.5, 0.5, 0.5]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_packed_pixel_cache import (  # noqa: E402
+    _QWEN2_MEAN,
+    _QWEN2_STD,
+    _QWEN3_MEAN,
+    _QWEN3_STD,
+    _CaptureVisual,
+    _Qwen2VLHarness,
+    _Qwen3VLHarness,
+    _Qwen25VLHarness,
+    _TransformersHarness,
+)
 
 
 def _make_tokenizer() -> PreTrainedTokenizerFast:
@@ -279,53 +289,6 @@ class _InMemoryVideo(VideoDecoderWrapper):
 
     def close(self):
         self.closed = True
-
-
-class _CaptureVisual:
-    device = torch.device("cpu")
-    dtype = torch.bfloat16
-    embed_dim = 2048
-
-    def __call__(self, pixel_values, *, grid_thw):
-        return pixel_values
-
-
-class _Qwen2VLHarness(Qwen2VLForConditionalGeneration):
-    def __init__(self):
-        torch.nn.Module.__init__(self)
-        self.visual = _CaptureVisual()
-
-
-class _Qwen25VLHarness(Qwen2_5_VLForConditionalGeneration):
-    def __init__(self):
-        torch.nn.Module.__init__(self)
-        self.visual = _CaptureVisual()
-        self.use_data_parallel = False
-
-
-class _Qwen3VLHarness(Qwen3VLForConditionalGeneration):
-    def __init__(self):
-        torch.nn.Module.__init__(self)
-        self.visual = _CaptureVisual()
-        self.use_data_parallel = False
-
-
-class _TransformersVideoHarness(TransformersMultiModalForCausalLM):
-    def __init__(self):
-        torch.nn.Module.__init__(self)
-        self.model = torch.nn.Linear(4, 4, dtype=torch.bfloat16)
-        self._mm_feature_kwarg = {"video": "pixel_values_videos"}
-        self.captured_kwargs = {}
-
-    def _get_modality_encoder(self, _name):
-        def _enc(pixel_values_videos, **kwargs):
-            self.captured_kwargs.update(kwargs)
-            return pixel_values_videos
-
-        return _enc
-
-    def _get_modality_dtype_device(self, _name):
-        return torch.bfloat16, torch.device("cpu")
 
 
 class TestVideoPreprocessCache(CustomTestCase):
@@ -582,11 +545,17 @@ class TestVideoPreprocessCache(CustomTestCase):
                 )
                 _assert_bitwise_equal(self, unpacked, ref1.mm_items[0].feature)
                 if model_dtype == torch.bfloat16:
-                    model_out = model_cls().get_video_feature([item2])
+                    model_out = model_cls(_CaptureVisual()).get_video_feature([item2])
                     _assert_bitwise_equal(self, model_out, ref1.mm_items[0].feature)
 
         # Also verify TransformersMultiModalForCausalLM strips internal keys on video.
-        tf_harness = _TransformersVideoHarness()
+        captured_kwargs: dict = {}
+
+        def _capture_video_encoder(pixel_values_videos, **kwargs):
+            captured_kwargs.update(kwargs)
+            return pixel_values_videos
+
+        tf_harness = _TransformersHarness(_capture_video_encoder)
         q3 = self._build_processor(
             model_type="qwen3_vl",
             cache_mb=64,
@@ -601,8 +570,8 @@ class TestVideoPreprocessCache(CustomTestCase):
         )
         tf_out = tf_harness.get_video_feature(q3_out.mm_items)
         self.assertEqual(tf_out.dtype, torch.bfloat16)
-        self.assertNotIn(PACKED_PIXEL_PATCHES_KEY, tf_harness.captured_kwargs)
-        self.assertIn("video_grid_thw", tf_harness.captured_kwargs)
+        self.assertNotIn(PACKED_PIXEL_PATCHES_KEY, captured_kwargs)
+        self.assertIn("video_grid_thw", captured_kwargs)
 
     def test_changing_fps_and_max_frames_misses_cleanly(self):
         prompt = "Describe <|vision_start|><|video_pad|><|vision_end|>"
@@ -714,7 +683,7 @@ class TestVideoPreprocessCache(CustomTestCase):
             video_config={"nframes": 8, "max_pixels": 256 * 28 * 28},
         )
         # Seed a live image entry in the cache.
-        asyncio.run(
+        img_out = asyncio.run(
             proc.process_mm_data_async(
                 [self.jpeg_a],
                 prompt_img,
@@ -725,9 +694,10 @@ class TestVideoPreprocessCache(CustomTestCase):
         seeded_bytes = proc.mm_preprocess_cache.current_size_bytes
         seeded_key = next(iter(proc.mm_preprocess_cache._entries))
 
-        # Tight budget: live image fits, but a video larger than 50% of budget must
-        # skip cleanly without evicting the seeded live entry.
-        proc.mm_preprocess_cache.max_size_bytes = max(seeded_bytes * 4, 256 * 1024)
+        # Tight budget: live image fits, and video falls in (50%, 100%) of budget so it
+        # must skip cleanly in BOTH preprocess cache and paired SHM sender without eviction.
+        tight_budget = max(seeded_bytes * 4, 3 * 1024 * 1024)
+        proc.mm_preprocess_cache.max_size_bytes = tight_budget
         frames = np.full((8, 128, 128, 3), 120, dtype=np.uint8)
         with patch(
             "sglang.srt.multimodal.media_artifacts.base.load_video",
@@ -740,13 +710,69 @@ class TestVideoPreprocessCache(CustomTestCase):
                     GenerateReqInput(text=prompt_vid, video_data=[b"big-video"]),
                 )
             )
-        self.assertGreater(
-            out.mm_items[0].feature.nbytes,
-            proc.max_artifact_cache_bytes(Modality.VIDEO),
-        )
+        video_nbytes = out.mm_items[0].feature.nbytes
+        self.assertGreater(video_nbytes, proc.max_artifact_cache_bytes(Modality.VIDEO))
+        self.assertLess(video_nbytes, tight_budget)
         self.assertEqual(proc.mm_preprocess_cache.evictions, 0)
         self.assertIn(seeded_key, proc.mm_preprocess_cache)
         self.assertEqual(len(proc.mm_preprocess_cache), 1)
+
+        with tempfile.TemporaryDirectory() as shm_dir:
+            sender = ShmFeatureSenderCache(
+                max_budget_bytes=tight_budget,
+                admission="all",
+                preprocess_cache=proc.mm_preprocess_cache,
+                shm_dir=shm_dir,
+                min_tensor_bytes=1,
+                async_remove=False,
+                run_startup_reclaim=False,
+            )
+            self.addCleanup(sender.shutdown)
+            with patch(
+                "sglang.srt.managers.mm_utils._uses_shm_transport", return_value=True
+            ):
+                img_leases = []
+                wrap_cached_shm_features(
+                    SimpleNamespace(mm_inputs=img_out),
+                    shm_cache_sender=sender,
+                    shm_cache_leases=img_leases,
+                )
+                for lease in img_leases:
+                    lease.release()
+                self.assertEqual(sender.stats()["entries"], 1)
+                self.assertEqual(sender.stats()["promotions"], 1)
+
+                # Planner must not assume the oversized video promotes across a batch.
+                assumed_promoted: dict = {}
+                assumed_seen: set = set()
+                planned1 = plan_shm_feature_bytes(
+                    SimpleNamespace(mm_inputs=out),
+                    shm_cache_sender=sender,
+                    assumed_promoted=assumed_promoted,
+                    assumed_seen=assumed_seen,
+                )
+                planned2 = plan_shm_feature_bytes(
+                    SimpleNamespace(mm_inputs=out),
+                    shm_cache_sender=sender,
+                    assumed_promoted=assumed_promoted,
+                    assumed_seen=assumed_seen,
+                )
+                self.assertEqual(planned1, video_nbytes)
+                self.assertEqual(planned2, video_nbytes)
+                self.assertEqual(assumed_promoted, {})
+
+                # Sender skips promoting the oversized video and preserves the live image.
+                vid_leases = []
+                wrap_cached_shm_features(
+                    SimpleNamespace(mm_inputs=out),
+                    shm_cache_sender=sender,
+                    shm_cache_leases=vid_leases,
+                )
+                self.assertEqual(vid_leases, [])
+                self.assertIsInstance(out.mm_items[0].feature, torch.Tensor)
+                self.assertEqual(sender.stats()["evictions"], 0)
+                self.assertEqual(sender.stats()["entries"], 1)
+                self.assertGreaterEqual(sender.stats()["skips_over_budget"], 1)
 
         # Oversized CUDA feature must yield cache_value() is None (no featureless stub).
         class _FakeCudaTensor(torch.Tensor):
@@ -998,6 +1024,244 @@ class TestVideoPreprocessCache(CustomTestCase):
             self.assertEqual(len(proc.mm_preprocess_cache), 0)
             self.assertEqual(sender.stats()["entries"], 0)
             self.assertEqual(os.listdir(shm_dir), [])
+
+    def test_chunked_video_frame_group_preserves_packed_lut_and_matches_whole_clip(
+        self,
+    ):
+        prompt = "Describe <|vision_start|><|video_pad|><|vision_end|>"
+        video_cfg = {"nframes": 8, "max_pixels": 64 * 28 * 28}
+        uncached = self._build_processor(
+            model_type="qwen3_vl",
+            cache_mb=0,
+            video_config=video_cfg,
+            model_dtype=torch.bfloat16,
+        )
+        cached = self._build_processor(
+            model_type="qwen3_vl",
+            cache_mb=64,
+            admission="all",
+            video_config=video_cfg,
+            model_dtype=torch.bfloat16,
+        )
+        ref = asyncio.run(
+            uncached.process_mm_data_async(
+                [], prompt, GenerateReqInput(text=prompt, video_data=[self.mp4_a])
+            )
+        )
+        out = asyncio.run(
+            cached.process_mm_data_async(
+                [], prompt, GenerateReqInput(text=prompt, video_data=[self.mp4_a])
+            )
+        )
+        item = out.mm_items[0]
+        self.assertTrue(has_packed_pixel_patches(item))
+        t = int(item.model_specific_data["video_grid_thw"][0, 0])
+        self.assertEqual(t, 4)
+
+        groups = [_frame_group_item(item, 0, 2), _frame_group_item(item, 2, 2)]
+        for group in groups:
+            self.assertTrue(has_packed_pixel_patches(group))
+            self.assertIs(
+                group.model_specific_data[PACKED_PIXEL_PATCHES_KEY],
+                item.model_specific_data[PACKED_PIXEL_PATCHES_KEY],
+            )
+
+        harness = _Qwen3VLHarness(_CaptureVisual())
+        whole_bf16 = harness.get_video_feature([item])
+        chunked_bf16 = torch.cat(
+            [harness.get_video_feature([g]) for g in groups], dim=0
+        )
+        _assert_bitwise_equal(self, whole_bf16, ref.mm_items[0].feature)
+        _assert_bitwise_equal(self, chunked_bf16, whole_bf16)
+
+    def test_single_worker_video_preprocess_runs_off_event_loop(self):
+        prompt = "Describe <|vision_start|><|video_pad|><|vision_end|>"
+        proc = self._build_processor(
+            model_type="qwen3_vl",
+            cache_mb=64,
+            admission="all",
+            video_config={"fps": 2.0, "max_frames": 4, "max_pixels": 64 * 28 * 28},
+        )
+        self.assertIsNone(proc.mm_processor_executor)
+        decode_started = threading.Event()
+        release_decode = threading.Event()
+        decode_threads: list[threading.Thread] = []
+        orig_preprocess = qwen_vl_module.preprocess_video_sync
+
+        def blocking_preprocess(*args, **kwargs):
+            decode_threads.append(threading.current_thread())
+            decode_started.set()
+            assert release_decode.wait(timeout=5)
+            return orig_preprocess(*args, **kwargs)
+
+        async def run():
+            loop_thread = threading.current_thread()
+            video_task = asyncio.create_task(
+                proc.process_mm_data_async(
+                    [], prompt, GenerateReqInput(text=prompt, video_data=[self.mp4_a])
+                )
+            )
+            # Event loop must stay responsive while single-worker video decode blocks.
+            ticks = 0
+            while not decode_started.is_set():
+                await asyncio.sleep(0.005)
+                ticks += 1
+                if ticks > 400:
+                    raise TimeoutError("preprocess_video_sync never started")
+            release_decode.set()
+            result = await video_task
+            return loop_thread, result
+
+        with patch.object(
+            qwen_vl_module, "preprocess_video_sync", side_effect=blocking_preprocess
+        ):
+            loop_thread, result = asyncio.run(run())
+
+        self.assertEqual(len(decode_threads), 1)
+        self.assertIsNot(decode_threads[0], loop_thread)
+        self.assertEqual(len(result.mm_items), 1)
+
+    def test_late_finishing_video_decoders_closed_on_probe_and_retry_failure(self):
+        proc = self._build_processor(
+            model_type="qwen3_vl",
+            cache_mb=64,
+            admission="all",
+            video_config={"fps": 2.0, "max_frames": 4, "max_pixels": 64 * 28 * 28},
+        )
+
+        def make_tracked_video(
+            fill: int, done_event: threading.Event, sink: list[_InMemoryVideo]
+        ) -> _InMemoryVideo:
+            vid = _InMemoryVideo(np.full((4, 64, 64, 3), fill, dtype=np.uint8), fps=4.0)
+            orig_close = vid.close
+
+            def tracked_close():
+                orig_close()
+                done_event.set()
+
+            vid.close = tracked_close
+            sink.append(vid)
+            return vid
+
+        # 1. Probe path: video 0 fails while video 1 is still inside load_video.
+        slow_entered, allow_slow_finish, slow_done = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        late_probe_decoders: list[_InMemoryVideo] = []
+
+        def fake_load_video(data, use_gpu=False):
+            if data == b"fail-fast":
+                assert slow_entered.wait(timeout=5)
+                raise ValueError("broken mp4")
+            slow_entered.set()
+            assert allow_slow_finish.wait(timeout=5)
+            return make_tracked_video(10, slow_done, late_probe_decoders)
+
+        with (
+            patch(
+                "sglang.srt.multimodal.media_artifacts.base.load_video",
+                side_effect=fake_load_video,
+            ),
+            self.assertRaisesRegex(ValueError, "Could not decode video"),
+        ):
+            asyncio.run(
+                proc.prepare_media_artifacts(
+                    [b"fail-fast", b"slow-late"], modality=Modality.VIDEO
+                )
+            )
+        allow_slow_finish.set()
+        self.assertTrue(slow_done.wait(timeout=5))
+        self.assertEqual(len(late_probe_decoders), 1)
+        self.assertTrue(late_probe_decoders[0].closed)
+
+        # 2. Retry-decode path (_compute_claimed_misses): claim 0 fails while claim 1 runs.
+        retry_entered, allow_retry_finish, retry_done = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        late_retry_decoders: list[_InMemoryVideo] = []
+
+        def fake_decode_snapshot(snapshot, modality):
+            if snapshot.data == b"retry-fail":
+                assert retry_entered.wait(timeout=5)
+                raise ValueError("retry decode failed")
+            retry_entered.set()
+            assert allow_retry_finish.wait(timeout=5)
+            return make_tracked_video(20, retry_done, late_retry_decoders)
+
+        snap0 = snapshot_media(b"retry-fail", modality=Modality.VIDEO)
+        snap1 = snapshot_media(b"retry-slow", modality=Modality.VIDEO)
+        m0, m1 = proc.mm_preprocess_cache.lookup_or_claim_many(
+            ["retry-k0", "retry-k1"], record_seen=False
+        )
+        claimed = [
+            _ClaimedMiss(miss=m0, snapshot=snap0, media=None, retain=False),
+            _ClaimedMiss(miss=m1, snapshot=snap1, media=None, retain=False),
+        ]
+        with (
+            patch.object(
+                proc, "decode_media_snapshot", side_effect=fake_decode_snapshot
+            ),
+            self.assertRaisesRegex(ValueError, "retry decode failed"),
+        ):
+            asyncio.run(proc._compute_cache_misses(claimed, {}, Modality.VIDEO))
+        allow_retry_finish.set()
+        self.assertTrue(retry_done.wait(timeout=5))
+        self.assertEqual(len(late_retry_decoders), 1)
+        self.assertTrue(late_retry_decoders[0].closed)
+
+    def test_mixed_request_cancels_and_drains_video_when_image_fails(self):
+        prompt = (
+            "Describe <|vision_start|><|image_pad|><|vision_end|> and "
+            "<|vision_start|><|video_pad|><|vision_end|>"
+        )
+        proc = self._build_processor(
+            model_type="qwen3_vl",
+            cache_mb=64,
+            admission="all",
+            video_config={"fps": 2.0, "max_frames": 4, "max_pixels": 64 * 28 * 28},
+        )
+        video_started = asyncio.Event()
+        video_cancelled = False
+        video_drained = False
+        video_preprocessed = False
+
+        async def fake_prepare(media_data, *, modality=None, content_hashes=None):
+            nonlocal video_cancelled, video_drained, video_preprocessed
+            if modality == Modality.VIDEO:
+                video_started.set()
+                try:
+                    await asyncio.sleep(60)
+                    video_preprocessed = True
+                except asyncio.CancelledError:
+                    video_cancelled = True
+                    # Yield once during cleanup to ensure the caller drains us.
+                    await asyncio.sleep(0)
+                    video_drained = True
+                    raise
+                return []
+            await video_started.wait()
+            raise ValueError("image fetch failed")
+
+        with (
+            patch.object(proc, "prepare_media_artifacts", side_effect=fake_prepare),
+            self.assertRaisesRegex(ValueError, "image fetch failed"),
+        ):
+            asyncio.run(
+                proc.process_mm_data_async(
+                    [self.jpeg_a],
+                    prompt,
+                    GenerateReqInput(
+                        text=prompt, image_data=[self.jpeg_a], video_data=[self.mp4_a]
+                    ),
+                )
+            )
+        self.assertTrue(video_cancelled)
+        self.assertTrue(video_drained)
+        self.assertFalse(video_preprocessed)
 
 
 if __name__ == "__main__":

@@ -42,6 +42,8 @@ ADMIT_ON_REUSE = "reuse"
 # Retain every computed item.
 ADMIT_ALL = "all"
 CACHE_ADMISSION_POLICIES = (ADMIT_ON_REUSE, ADMIT_ALL)
+# cap one cached video at half the budget so a giant clip cannot wipe live entries
+VIDEO_CACHE_MAX_ENTRY_FRACTION = 0.5
 _TRIM_THRESHOLD_BYTES = 256 * 1024 * 1024
 _TRIM_LOCK = threading.Lock()
 _MALLOC_TRIM: Optional[Callable[[int], int]] = None

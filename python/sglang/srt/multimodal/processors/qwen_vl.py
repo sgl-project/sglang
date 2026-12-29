@@ -3,6 +3,7 @@ import logging
 import re
 import threading
 import time
+from collections.abc import Sequence
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -76,6 +77,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     is_qwen4_vl_processor,
     normalize_qwen_chat_messages,
     preprocess_video_sync,
+    qwen_video_frame_timestamps,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     smart_nframes as smart_nframes,
@@ -324,19 +326,6 @@ _QWEN_CACHED_VIDEO_MODEL_TYPES = (_QWEN_TIMESTAMP_VIDEO_MODEL_TYPES - {"qwen4_ex
 }
 
 
-def _calculate_video_timestamps(
-    indices, video_fps: float, temporal_patch_size: int
-) -> tuple[float, ...]:
-    """average first and last frame timestamps per temporal patch, matching HF Qwen3VLProcessor"""
-    idx = list(indices)
-    idx.extend([idx[-1]] * (-len(idx) % temporal_patch_size))
-    ts = [i / video_fps for i in idx]
-    return tuple(
-        (ts[i] + ts[i + temporal_patch_size - 1]) / 2
-        for i in range(0, len(ts), temporal_patch_size)
-    )
-
-
 def _is_uint8_rgb_media(media: Any) -> bool:
     if isinstance(media, Image.Image):
         return media.mode == "RGB"
@@ -436,9 +425,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         self._tokens_per_second = getattr(
             self.hf_config.vision_config, "tokens_per_second", None
         )
-        self._position_id_per_seconds = self.hf_config.__dict__.get(
-            "position_id_per_seconds"
-        )
 
         # Also match the legacy sglang <image> sentinel used by /generate,
         # so the artifact fast path can normalize it before build_input_ids.
@@ -462,9 +448,17 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         return payload
 
     async def _run_preprocess_and_build_artifact_batch(self, entries):
-        has_videos = any(entry.modality == Modality.VIDEO for entry in entries)
-        async with self.media_decode_slots if has_videos else nullcontext():
+        if not any(entry.modality == Modality.VIDEO for entry in entries):
             return await super()._run_preprocess_and_build_artifact_batch(entries)
+        async with self.media_decode_slots:
+            if self.mm_processor_executor is not None:
+                return await self.mm_processor_executor.run(
+                    self._prepare_artifacts, entries
+                )
+            # offload single-worker video decode/preprocess onto the dedicated video pool
+            return await self.video_preprocess_executor.run_to_completion(
+                self._prepare_artifacts, entries
+            )
 
     def normalize_chat_messages(self, messages, template_kwargs):
         return normalize_qwen_chat_messages(self._processor, messages, template_kwargs)
@@ -1192,10 +1186,12 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 else None
             )
             ts = (
-                _calculate_video_timestamps(
-                    vp_meta.frames_indices,
-                    24 if vp_meta.fps is None else vp_meta.fps,
-                    vp.temporal_patch_size,
+                tuple(
+                    qwen_video_frame_timestamps(
+                        frame_indices=vp_meta.frames_indices,
+                        fps=24 if vp_meta.fps is None else vp_meta.fps,
+                        temporal_patch_size=vp.temporal_patch_size,
+                    )
                 )
                 if use_ts
                 else None
@@ -1392,16 +1388,11 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         ]
         return artifacts
 
-    def compose_image_artifacts(
-        self,
-        prompt_ids: list[int],
-        artifacts: list[QwenVLImagePreprocessArtifact],
-    ) -> Optional[MultimodalProcessorOutput]:
-        """Compose prompt tokens and request-owned items from cached images."""
-        return self.compose_media_artifacts(prompt_ids, artifacts, [])
-
     def _collect_artifact_grids(
-        self, artifacts: list[QwenVLImagePreprocessArtifact], key: str, name: str
+        self,
+        artifacts: Sequence[QwenVLImagePreprocessArtifact],
+        key: str,
+        name: str,
     ) -> tuple[Optional[torch.Tensor], tuple[tuple[int, int, int], ...]]:
         if not artifacts:
             return None, ()
@@ -1419,8 +1410,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     def compose_media_artifacts(
         self,
         prompt_ids: list[int],
-        image_artifacts: list[QwenVLImagePreprocessArtifact],
-        video_artifacts: list[QwenVLImagePreprocessArtifact],
+        image_artifacts: Sequence[QwenVLImagePreprocessArtifact],
+        video_artifacts: Sequence[QwenVLImagePreprocessArtifact] = (),
     ) -> Optional[MultimodalProcessorOutput]:
         """Compose prompt tokens and request-owned items from cached images and videos.
 
@@ -1468,10 +1459,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     image_grid_thw=image_grid_thw,
                     video_grid_thw=video_grid_thw,
                     second_per_grid_ts=second_per_grid_ts,
-                    use_audio_in_video=False,
-                    audio_token_id=self.audio_token_id,
-                    audio_start_token_id=self.audio_start_token_id,
-                    position_id_per_seconds=self._position_id_per_seconds,
                 )
                 if mrope_positions.ndim == 3:
                     mrope_positions = mrope_positions.squeeze(1)
@@ -1987,13 +1974,25 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     video_data, modality=Modality.VIDEO
                 )
             else:
-                image_artifacts, video_artifacts = await asyncio.gather(
+                img_task = asyncio.create_task(
                     prepare_artifacts(
                         image_data,
                         content_hashes=getattr(request_obj, "mm_content_hashes", None),
-                    ),
-                    self.prepare_media_artifacts(video_data, modality=Modality.VIDEO),
+                    )
                 )
+                vid_task = asyncio.create_task(
+                    self.prepare_media_artifacts(video_data, modality=Modality.VIDEO)
+                )
+                try:
+                    image_artifacts, video_artifacts = await asyncio.gather(
+                        img_task, vid_task
+                    )
+                except BaseException:
+                    for task in (img_task, vid_task):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(img_task, vid_task, return_exceptions=True)
+                    raise
         except BaseException:
             # A failed or cancelled request must not keep its tokenization queued.
             prompt_ids_future.cancel()
@@ -2001,12 +2000,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         # avoid unconditional event-loop suspension when prompt tokenization already finished
         prompt_ids = await worker_result(prompt_ids_future)
         if prompt_ids is not None:
-            composed = (
-                self.compose_media_artifacts(
-                    prompt_ids, image_artifacts, video_artifacts
-                )
-                if has_videos
-                else self.compose_image_artifacts(prompt_ids, image_artifacts)
+            composed = self.compose_media_artifacts(
+                prompt_ids, image_artifacts, video_artifacts
             )
             if composed is not None:
                 return composed
