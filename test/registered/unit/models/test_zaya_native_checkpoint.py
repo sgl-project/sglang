@@ -19,11 +19,11 @@ from sglang.srt.models.zaya import (
     ZayaForCausalLM,
     _native_weights_to_legacy,
 )
-from sglang.srt.runtime_context import get_context, override_platform
+from sglang.srt.runtime_context import get_context, get_parallel, override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.layer_ut_utils import setup_single_process_dist
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
@@ -267,6 +267,55 @@ class TestZayaNativeConfigAndWeights(CustomTestCase):
                 self.assertEqual(dummy_model.a.tolist(), [2.0])
                 self.assertEqual(dummy_model.b.tolist(), [3.0, 3.0])
                 self.assertEqual(dummy_model._weights_invalid_error, previous_error)
+
+
+class TestZayaDiffusionLogits(CustomTestCase):
+    @torch.no_grad()
+    def test_padded_attn_tp_vocab(self):
+        """Diffusion logits must cover the unpadded vocabulary even for zero rows."""
+        cfg = ZayaConfig(
+            vocab_size=63,
+            hidden_size=2,
+            tie_word_embeddings=False,
+            tidar={"markov_rank": 1},
+        )
+
+        def all_gather(out, local):
+            torch.cat((local, -local), dim=0, out=out)
+
+        group = SimpleNamespace(
+            world_size=2, cpu_group=None, all_gather_into_tensor=all_gather
+        )
+        with (
+            published_topology(tp_size=2, enable_dp_lm_head=True),
+            get_parallel().override(
+                pp_group=SimpleNamespace(is_last_rank=True), attn_tp_group=group
+            ),
+            patch.object(zaya_mod, "ZayaModel", torch.nn.Identity),
+        ):
+            model = ZayaForCausalLM(cfg)
+            lp = model.logits_processor
+            lp.logit_scale = 0.5
+            head = model.diffusion_output_layer.bfloat16()
+            head.weight.copy_(torch.arange(head.weight.numel()).view_as(head.weight))
+            hidden = torch.eye(cfg.hidden_size, dtype=torch.bfloat16)
+            full_weight = torch.cat((head.weight, -head.weight))[: cfg.vocab_size]
+            expected = full_weight.T * lp.logit_scale
+
+            with patch.object(lp, "_casts_gathered_shards", return_value=True):
+                for rows in (2, 0):
+                    with self.subTest(rows=rows):
+                        torch.testing.assert_close(
+                            model.compute_diffusion_logits(hidden[:rows]),
+                            expected[:rows].float(),
+                        )
+
+            lp.final_logit_softcapping = 10.0
+            torch.testing.assert_close(model.compute_diffusion_logits(hidden), expected)
+            torch.testing.assert_close(
+                model._project_vocab_head(hidden, head, apply_softcap=True),
+                10.0 * torch.tanh(expected.float() / 10.0),
+            )
 
 
 if __name__ == "__main__":

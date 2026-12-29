@@ -49,6 +49,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
+    gathered_shards_to_float32,
     should_apply_lm_head_quant_method,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
@@ -1703,7 +1704,6 @@ class ZayaForCausalLM(nn.Module):
         *,
         apply_softcap: bool = False,
     ) -> torch.Tensor:
-        # Compute full-vocabulary logits without an unnecessary FP32 copy.
         lp = self.logits_processor
         logits = lp._compute_lm_head(hidden_states, lm_head, embedding_bias)
         if lp.logit_scale is not None:
@@ -1713,7 +1713,12 @@ class ZayaForCausalLM(nn.Module):
                 logits = lp._gather_attn_tp_logits(logits)
             else:
                 logits = lp._logits_gatherer(logits)
-        if logits.shape[-1] > self.config.vocab_size:
+        # Attention TP can defer merging shards until the FP32 cast.
+        if logits.dim() == 3:
+            logits = gathered_shards_to_float32(
+                logits, vocab_size=self.config.vocab_size
+            )
+        elif logits.shape[-1] > self.config.vocab_size:
             logits = logits[:, : self.config.vocab_size]
         if apply_softcap and lp.final_logit_softcapping:
             cap = float(lp.final_logit_softcapping)
