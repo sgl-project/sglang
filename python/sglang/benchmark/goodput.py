@@ -19,6 +19,7 @@ class GoodputMetrics(msgspec.Struct, frozen=True):
 
     goodput_slos_ms: dict[str, float]
     request_goodput: float  # good requests per second
+    output_token_goodput: float  # output tokens of good requests per second
     slo_attainment: float  # good requests / requests sent
     slo_attainment_by_metric: dict[str, float]
 
@@ -27,6 +28,7 @@ def calculate_goodput(
     outputs: list[RequestFuncOutput], goodput_slos: dict[str, float], dur_s: float
 ) -> GoodputMetrics:
     num_good = 0
+    good_output_tokens = 0
     num_met = dict.fromkeys(goodput_slos, 0)
     for output in outputs:
         if not output.success:
@@ -45,9 +47,11 @@ def calculate_goodput(
             num_met[name] += 1
         if len(met) == len(goodput_slos):
             num_good += 1
+            good_output_tokens += output.output_len
     return GoodputMetrics(
         goodput_slos_ms=goodput_slos,
         request_goodput=num_good / dur_s,
+        output_token_goodput=good_output_tokens / dur_s,
         slo_attainment=num_good / len(outputs),
         slo_attainment_by_metric={
             name: count / len(outputs) for name, count in num_met.items()
@@ -62,6 +66,7 @@ def print_goodput(goodput: GoodputMetrics) -> None:
         [
             ("SLOs (ms):", slos, ""),
             ("Request goodput (req/s):", goodput.request_goodput, ".2f"),
+            ("Output token goodput (tok/s):", goodput.output_token_goodput, ".2f"),
             ("SLO attainment (%):", goodput.slo_attainment * 100, ".2f"),
         ]
         + [

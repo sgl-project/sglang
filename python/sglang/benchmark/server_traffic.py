@@ -41,6 +41,7 @@ from tqdm.asyncio import tqdm
 from transformers import PreTrainedTokenizerBase
 
 from sglang.benchmark.cache_report import calculate_cache_report, print_cache_report
+from sglang.benchmark.cost import CostMetrics, calculate_cost, print_cost
 from sglang.benchmark.datasets import DatasetRow, get_dataset
 from sglang.benchmark.datasets.mooncake import (
     get_mooncake_request_over_time,
@@ -482,6 +483,14 @@ async def benchmark(
         goodput = calculate_goodput(
             outputs=outputs, goodput_slos=dict(args.goodput), dur_s=benchmark_duration
         )
+    cost = None
+    if args.cost_per_hour is not None:
+        cost = calculate_cost(
+            cost_per_hour=args.cost_per_hour,
+            output_throughput=metrics.output_throughput,
+            total_throughput=metrics.total_throughput,
+            goodput=goodput,
+        )
     steady_state = None
     steady_state_ratio = args.steady_state_concurrency_ratio
     if steady_state_ratio is not None:
@@ -503,6 +512,7 @@ async def benchmark(
         benchmark_duration=benchmark_duration,
         accept_length=accept_length,
         goodput=goodput,
+        cost=cost,
         cache_report=cache_report,
     )
     if steady_state is not None:
@@ -562,6 +572,9 @@ async def benchmark(
 
     if goodput:
         result.update(msgspec.structs.asdict(goodput))
+
+    if cost is not None:
+        result.update(msgspec.structs.asdict(cost))
 
     if steady_state is not None:
         result["steady_state"] = asdict(steady_state)
@@ -634,6 +647,7 @@ def print_traffic_result(
     benchmark_duration: float,
     accept_length: Optional[float],
     goodput: Optional[GoodputMetrics],
+    cost: Optional[CostMetrics],
     cache_report: Optional[Dict[str, Any]],
 ) -> None:
     generates = args.backend not in EMBEDDING_BACKENDS
@@ -691,6 +705,8 @@ def print_traffic_result(
     print_rows(rows)
     if goodput:
         print_goodput(goodput)
+    if cost is not None:
+        print_cost(cost, with_goodput=goodput is not None)
     percentiles = ("mean", "median", "p90", "p95", "p99")
     print_section("End-to-End Latency")
     print_rows(_latency_rows(metrics, "e2e_latency", "E2E Latency", percentiles))

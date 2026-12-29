@@ -12,7 +12,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 from sglang.benchmark import traffic_requests
+from sglang.benchmark.cost import calculate_cost
 from sglang.benchmark.datasets.common import DatasetRow
+from sglang.benchmark.goodput import calculate_goodput
 from sglang.benchmark.server_traffic import benchmark
 from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.benchmark.traffic_requests import server_accept_length, set_global_args
@@ -168,6 +170,73 @@ class TestServerAcceptLength(CustomTestCase):
         router = {"prefill": [worker(9.0)], "decode": [worker(2.0), worker(4.0)]}
         self.assertEqual(server_accept_length(router), 3.0)
         self.assertIsNone(server_accept_length(worker()))
+
+
+class TestServerTrafficCost(_BenchmarkRunTestCase):
+    def test_cost_per_hour_adds_cost_per_token(self):
+        rows = [
+            DatasetRow(prompt=f"p{i}", prompt_len=1, output_len=1) for i in range(4)
+        ]
+
+        result = self._run(rows, backend="vllm-chat")
+        self.assertNotIn("cost_per_1m_output_tokens", result)
+
+        # Every stub response meets a 60 s end-to-end SLO.
+        result = self._run(
+            rows, backend="vllm-chat", cost_per_hour=3.6, goodput=[("e2el", 60000.0)]
+        )
+        self.assertEqual(result["cost_per_hour"], 3.6)
+        # $3.6/hour is $1e-3/s, so $1e3 per 1M tokens at 1 tok/s.
+        self.assertAlmostEqual(
+            result["cost_per_1m_output_tokens"], 1e3 / result["output_throughput"]
+        )
+        self.assertAlmostEqual(
+            result["cost_per_1m_total_tokens"], 1e3 / result["total_throughput"]
+        )
+        self.assertAlmostEqual(
+            result["output_token_goodput"], result["output_throughput"]
+        )
+        self.assertAlmostEqual(
+            result["cost_per_1m_good_output_tokens"],
+            result["cost_per_1m_output_tokens"],
+        )
+        with open(os.path.join(self.output_dir.name, "result.jsonl")) as f:
+            records = [json.loads(line) for line in f]
+        self.assertEqual(
+            records[-1]["cost_per_1m_output_tokens"],
+            result["cost_per_1m_output_tokens"],
+        )
+
+
+class TestCostPerToken(CustomTestCase):
+    def test_late_tokens_are_charged_to_good_tokens(self):
+        outputs = []
+        for ttft in (0.1, 0.1, 2.0, 2.0):
+            output = traffic_requests.RequestFuncOutput()
+            output.success, output.ttft, output.latency = True, ttft, ttft + 1.0
+            output.output_len = 100
+            outputs.append(output)
+        goodput = calculate_goodput(outputs, {"ttft": 500.0}, dur_s=10.0)
+        self.assertAlmostEqual(goodput.output_token_goodput, 20.0)
+
+        cost = calculate_cost(
+            cost_per_hour=7.2,
+            output_throughput=40.0,
+            total_throughput=80.0,
+            goodput=goodput,
+        )
+        # $7.2/hour = $0.002/s; 40 tok/s -> $50 per 1M; half the tokens are late.
+        self.assertAlmostEqual(cost.cost_per_1m_output_tokens, 50.0)
+        self.assertAlmostEqual(cost.cost_per_1m_total_tokens, 25.0)
+        self.assertAlmostEqual(cost.cost_per_1m_good_output_tokens, 100.0)
+
+    def test_no_tokens_has_no_cost_per_token(self):
+        cost = calculate_cost(
+            cost_per_hour=1.0, output_throughput=0.0, total_throughput=0.0
+        )
+        self.assertIsNone(cost.cost_per_1m_output_tokens)
+        self.assertIsNone(cost.cost_per_1m_total_tokens)
+        self.assertIsNone(cost.cost_per_1m_good_output_tokens)
 
 
 class TestTrafficArgs(CustomTestCase):

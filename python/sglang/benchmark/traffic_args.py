@@ -160,6 +160,7 @@ class TrafficArgs(
     output_file: Optional[str] = None
     output_details: bool = False
     goodput: Optional[List[Tuple[str, float]]] = None
+    cost_per_hour: Optional[float] = None
     print_requests: bool = False
     disable_tqdm: bool = False
     disable_stream: bool = False
@@ -385,6 +386,15 @@ class TrafficArgs(
             help="SLOs for goodput as KEY:VALUE pairs in milliseconds, with KEY in "
             f"{', '.join(GOODPUT_SLO_METRICS)}, e.g. --goodput ttft:500 tpot:50. A request "
             "counts toward goodput only if it succeeds and meets every given SLO.",
+        )
+        parser.add_argument(
+            "--cost-per-hour",
+            type=_finite_positive_float,
+            default=cls.cost_per_hour,
+            metavar="USD",
+            help="Hourly price of the whole deployment under test (e.g. the $/GPU-hour "
+            "rental price times the number of GPUs). Adds cost per 1M output and total "
+            "tokens to the report, and per 1M good output tokens with --goodput.",
         )
         parser.add_argument(
             "--print-requests",
