@@ -188,6 +188,24 @@ class RequestLogger:
         headers = _extract_whitelisted_headers(request)
         multimodal = _summarize_multimodal(obj)
         obj_to_log = _redact_client_watermark(obj)
+        if (
+            self.log_requests_level >= 2
+            and obj.text is None
+            and obj.input_ids is not None
+            and tokenizer is not None
+        ):
+            # Keep decoded text on the log copy only: writing obj.text sends
+            # sentinel literals such as <image> into raw-prompt placeholder counting.
+            if obj.input_ids and isinstance(obj.input_ids[0], list):
+                # Prefill node warmup while PD disaggregated.
+                decoded = [
+                    tokenizer.decode(_input_ids, skip_special_tokens=False)
+                    for _input_ids in obj.input_ids
+                ]
+            else:
+                decoded = tokenizer.decode(obj.input_ids, skip_special_tokens=False)
+            if dataclasses.is_dataclass(obj_to_log):
+                obj_to_log = dataclasses.replace(obj_to_log, text=decoded)
         if self.log_requests_format == "json":
             log_data = {
                 "rid": obj.rid,
@@ -205,23 +223,6 @@ class RequestLogger:
                 f"Receive: obj={_dataclass_to_string_truncated(obj_to_log, max_length, skip_names=skip_names)}{multimodal_str}{headers_str}"
             )
 
-        # FIXME: This is a temporary fix to get the text from the input ids.
-        # We should remove this once we have a proper way.
-        if (
-            self.log_requests_level >= 2
-            and obj.text is None
-            and obj.input_ids is not None
-            and tokenizer is not None
-        ):
-            if obj.input_ids and isinstance(obj.input_ids[0], list):
-                # Prefill node warmup while PD disaggregated.
-                decoded = [
-                    tokenizer.decode(_input_ids, skip_special_tokens=False)
-                    for _input_ids in obj.input_ids
-                ]
-            else:
-                decoded = tokenizer.decode(obj.input_ids, skip_special_tokens=False)
-            obj.text = decoded
 
     def log_openai_received_request(
         self,
