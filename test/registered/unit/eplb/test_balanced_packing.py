@@ -126,7 +126,22 @@ class TestLocalityPacking(CustomTestCase):
         )
         self.assertEqual(layout.tolist(), [[0, 2, 1, 0]])
 
-    def test_equal_load_ties_can_avoid_cross_node_transfers(self):
+    def test_equal_total_pairs_can_stay_on_their_nodes(self):
+        # Flat packing sends (8, 1) and (5, 4) in opposite directions.
+        # Both ranks are at the peak of nine, so no single swap fits.
+        previous = torch.arange(4).view(1, 4)
+        layout, _, _ = rebalance_experts(
+            torch.tensor([[[5, 4, 8, 1]]]),
+            num_physical_experts=4,
+            num_local_physical_experts=2,
+            num_groups=None,
+            num_nodes=2,
+            algorithm=EplbAlgorithm.deepseek_locality,
+            previous_layout=previous,
+        )
+        self.assertTrue(torch.equal(layout, previous))
+
+    def test_node_exchanges_preserve_rank_loads(self):
         gen = torch.Generator().manual_seed(42)
         counts = torch.randint(0, 8, (1, 8, 64), generator=gen)
         previous = torch.arange(72).remainder(64).repeat(8, 1)
@@ -148,7 +163,10 @@ class TestLocalityPacking(CustomTestCase):
 
         before, flat_cross = plan(1)
         after, node_cross = plan(2)
-        self.assertTrue(torch.equal(after, before))
+        torch.testing.assert_close(after.sum(-1), before.sum(-1), rtol=0, atol=1e-10)
+        # The multi-node pass trades only identical loads, not pairs.
+        four_nodes, _ = plan(4)
+        self.assertTrue(torch.equal(four_nodes, before))
         self.assertTrue(torch.all(node_cross <= flat_cross))
         self.assertLess(node_cross.sum(), flat_cross.sum())
 

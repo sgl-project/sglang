@@ -222,6 +222,53 @@ def _match_remaining_nodes(
     source[remote] = src[pairs]
 
 
+def _swap_equal_load_pairs(
+    layout: np.ndarray,
+    remote: np.ndarray,
+    weight: np.ndarray,
+    capacity: int,
+    width: int,
+) -> None:
+    """On two nodes, exchange disjoint pairs of incoming singletons."""
+    # Every remote expert comes from the opposite node. Two slots on
+    # the same rank can trade for two on the other side with the same
+    # total load, e.g. (8, 1) for (5, 4).
+    i, j = np.triu_indices(capacity, k=1)
+    incoming = remote.reshape(-1, capacity)
+    ranks, pairs = np.nonzero(incoming[:, i] & incoming[:, j])
+    if not ranks.size:
+        return
+    a = ranks * capacity + i[pairs]
+    b = ranks * capacity + j[pairs]
+    loads = weight.ravel()[layout].astype(np.float64)
+    total = loads[a] + loads[b]
+
+    # In each (layer, total) group, the boundary between nodes gives
+    # one candidate swap. Different totals may compete for a slot.
+    node = a // (width // 2)
+    order = np.lexsort((total, a // width))
+    left, right = order[:-1], order[1:]
+    match = (
+        (node[left] % 2 == 0)
+        & (node[right] == node[left] + 1)
+        & (total[left] == total[right])
+    )
+    left, right = left[match], right[match]
+    used = bytearray(layout.size)
+    for x, y, u, v in zip(
+        a[left].tolist(),
+        b[left].tolist(),
+        a[right].tolist(),
+        b[right].tolist(),
+        strict=True,
+    ):
+        if used[x] or used[y] or used[u] or used[v]:
+            continue
+        used[x] = used[y] = used[u] = used[v] = 1
+        layout[x], layout[u] = layout[u], layout[x]
+        layout[y], layout[v] = layout[v], layout[y]
+
+
 def _reduce_migrations(
     previous: np.ndarray,
     proposed: np.ndarray,
@@ -320,6 +367,9 @@ def _reduce_migrations(
                 src, dst, weight.ravel()[old[src]], per_node, num_nodes
             )
         result[dst] = old[src]
+        if num_nodes == 2 and capacity > 1:
+            cross[dst] = src // per_node != dst // per_node
+            _swap_equal_load_pairs(result, cross, weight, capacity, width)
 
     # Reuse the chosen old slot if the new occupant is also movable.
     # Each restored slot removes one source and one destination on that rank.
