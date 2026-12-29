@@ -12,10 +12,13 @@ encoder takes only that exact path: its latents seed the sampler.
 Install is all-or-nothing and fail-closed, per decoder and per encoder.
 """
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.kernels.arch import current_arch
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     VaeFastPathGate,
     register_vae_fast_path_gate,
@@ -29,7 +32,6 @@ try:
         BitExactFusionGate,
         can_use_conv_bias_epilogue,
         can_use_nearest_upsample_nhwc,
-        can_use_wan_norm_silu_post,
         can_use_wan_rmsnorm_silu,
         conv_bias_epilogue,
         nearest_upsample_nhwc,
@@ -62,6 +64,9 @@ class FusedWanRMSNormSiLU(nn.Module):
         self.bias = norm.bias
         self.scale = float(norm.scale)
         self._sgl_gate = gate
+        self._post_eligible = current_arch().cuda is not None and (
+            isinstance(self.bias, torch.Tensor) or self.bias == 0.0
+        )
         self._post_gate = BitExactFusionGate(
             "Wan norm+SiLU post-ops", per_signature=True
         )
@@ -86,49 +91,56 @@ class FusedWanRMSNormSiLU(nn.Module):
             else:
                 x = x + conv_bias.to(x.dtype).view(1, -1, 1, 1, 1)
         if (
-            not torch.compiler.is_compiling()
+            self._post_eligible
+            and not torch.compiler.is_compiling()
             and not self._post_gate.disabled
             and x.is_cuda
             and not torch.is_grad_enabled()
             and x.ndim == 5
+            and x.numel() > 0
             and x.dtype in (torch.float32, torch.bfloat16)
-            and (isinstance(self.bias, torch.Tensor) or self.bias == 0.0)
+            and self.gamma.dtype in (torch.float32, torch.bfloat16)
         ):
+            channels_last = (
+                False
+                if x.is_contiguous() and math.prod(x.shape[2:]) % 4 == 0
+                else True
+                if x.is_contiguous(memory_format=torch.channels_last_3d)
+                and x.shape[1] % 4 == 0
+                else None
+            )
             # Outside autocast a BF16 activation keeps a BF16 norm, and every
-            # op of the chain rounds to BF16.
+            # op of the chain rounds to BF16 (requiring BF16 affine weights).
             half_chain = x.dtype == torch.bfloat16 and not torch.is_autocast_enabled(
                 "cuda"
             )
-            # Every element takes the same ops whatever the sizes, so exactness
-            # depends only on the dtypes and on which layout the kernel runs.
-            sig = (x.device, x.dtype, x.is_contiguous(), self.gamma.dtype, half_chain)
-            verified = self._post_gate.is_verified(sig)
-            if verified or not torch.cuda.is_current_stream_capturing():
-                # Keep this outside the custom op: CUDA autocast promotes the
-                # native norm to FP32, including for BF16 VAE activations.
-                denominator = x.norm(p=2, dim=1, keepdim=True).clamp_min(1e-12)
-                bias = self.bias if isinstance(self.bias, torch.Tensor) else None
-                if can_use_wan_norm_silu_post(x, denominator, self.gamma, bias):
-                    try:
-                        out = wan_norm_silu_post(
-                            x, denominator, self.gamma, bias, scale=self.scale
-                        )
-                        if verified:
-                            return out
-                        ref = F.silu(
-                            (x / denominator) * self.scale * self.gamma + self.bias
-                        )
-                        return self._post_gate.accept_or_fallback(
-                            out,
-                            ref,
-                            sig=sig,
-                            equal=_bits_equal,
-                            logger=logger,
-                        )
-                    except Exception as exc:
-                        self._post_gate.on_exception(exc, logger=logger)
-                # Unsupported layouts/dtypes still reuse the native reduction.
-                return F.silu((x / denominator) * self.scale * self.gamma + self.bias)
+            if channels_last is not None and (
+                not half_chain or self.gamma.dtype == torch.bfloat16
+            ):
+                # Every element takes the same ops whatever the sizes, so exactness
+                # depends only on the dtypes and on which layout the kernel runs.
+                sig = (x.device, x.dtype, channels_last, self.gamma.dtype, half_chain)
+                verified = self._post_gate.is_verified(sig)
+                if verified or not torch.cuda.is_current_stream_capturing():
+                    # Keep this outside the custom op: CUDA autocast promotes the
+                    # native norm to FP32, including for BF16 VAE activations.
+                    denominator = x.norm(p=2, dim=1, keepdim=True).clamp_min(1e-12)
+                    bias = self.bias if isinstance(self.bias, torch.Tensor) else None
+                    out = wan_norm_silu_post(
+                        x, denominator, self.gamma, bias, scale=self.scale
+                    )
+                    if verified:
+                        return out
+                    ref = F.silu(
+                        (x / denominator) * self.scale * self.gamma + self.bias
+                    )
+                    return self._post_gate.accept_or_fallback(
+                        out,
+                        ref,
+                        sig=sig,
+                        equal=_bits_equal,
+                        logger=logger,
+                    )
         # WanRMS_norm.forward (channel-first) + SiLU, same ops in the same
         # order, so the off-path stays bit-identical.
         return F.silu(F.normalize(x, dim=1) * self.scale * self.gamma + self.bias)
@@ -305,7 +317,7 @@ def maybe_optimize_wan_vae(vae: nn.Module) -> nn.Module:
     # the spatial-parallel blocks only swap in halo-exchanging convs
     residual_block_cls = (WanResidualBlock, WanDistResidualBlock)
     # the exact post-op kernel is NVIDIA-only
-    if _HAS_TRITON and vae.config.load_encoder and torch.version.hip is None:
+    if _HAS_TRITON and vae.config.load_encoder and current_arch().cuda is not None:
         _install_exact_encoder_norm_silu(
             vae.encoder,
             residual_block_cls=residual_block_cls,

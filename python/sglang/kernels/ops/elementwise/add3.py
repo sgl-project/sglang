@@ -1,4 +1,4 @@
-"""CUDA JIT elementwise 3-way add: out = bf16(bf16(a + b) + c)."""
+"""CUDA/HIP JIT elementwise 3-way add: out = bf16(bf16(a + b) + c)."""
 
 from __future__ import annotations
 
@@ -12,15 +12,9 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.utils import is_npu
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
-
-# The kernel vectorizes by device::kMaxVecBytes (16B pre-Blackwell, 32B on
-# Blackwell+). Requiring divisibility by the widest case keeps covered()
-# arch-independent and never looser than the compiled kernel's check.
-_MAX_VEC_ELEMS: int = 16
 
 
 @cache_once
@@ -31,23 +25,7 @@ def _jit_add3_module() -> Module:
         *args,
         cuda_files=["elementwise/add3.cuh"],
         cuda_wrappers=[("run", f"Add3Kernel<{args}>::launch")],
-        extra_cuda_cflags=["-O3", "--use_fast_math"],
-    )
-
-
-def covered(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> bool:
-    """Same-shape contiguous CUDA bf16 tensors, numel a multiple of the
-    widest vector (16 elements)."""
-    return (
-        not is_npu()
-        and a.dtype == b.dtype == c.dtype == torch.bfloat16
-        and a.shape == b.shape == c.shape
-        and a.is_contiguous()
-        and b.is_contiguous()
-        and c.is_contiguous()
-        and a.is_cuda
-        and a.numel() > 0
-        and a.numel() % _MAX_VEC_ELEMS == 0
+        extra_cuda_cflags=["--use_fast_math"],
     )
 
 
@@ -62,8 +40,20 @@ def add3(
     """out = bf16(bf16(a + b) + c); double rounding matches the unfused add
     pair bit-for-bit. With prefetch_bc, b/c are loaded before the PDL wait —
     only safe when their producers are at least two kernels back."""
+    if not (a.shape == b.shape == c.shape):
+        raise ValueError(
+            "a, b, and c must have the same shape, got "
+            f"{tuple(a.shape)}, {tuple(b.shape)}, and {tuple(c.shape)}"
+        )
     if out is None:
         out = torch.empty_like(a)
+    elif out.shape != a.shape:
+        raise ValueError(
+            f"out shape {tuple(out.shape)} must match input shape {tuple(a.shape)}"
+        )
     module = _jit_add3_module()
     module.run(a.view(-1), b.view(-1), c.view(-1), out.view(-1), prefetch_bc)
     return out
+
+
+__all__ = ["add3"]

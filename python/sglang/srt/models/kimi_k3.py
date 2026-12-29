@@ -20,6 +20,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.srt.configs.kimi_k3 import KimiK3Config
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
@@ -511,27 +512,6 @@ class KimiK3MLP(nn.Module):
         return hidden_states
 
 
-def _add3(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    c: Optional[torch.Tensor],
-    *,
-    prefetch_bc: bool = False,
-) -> torch.Tensor:
-    """bf16(a + b) [+ c]. A pending c (the attn-res delayed +prefix_sum)
-    collapses the two elementwise adds into the 3-way JIT kernel — one
-    launch and one memory pass; its double rounding matches the unfused
-    pair bit-for-bit. prefetch_bc loads b/c before the PDL wait: only pass
-    True when their producers are at least two kernels back."""
-    if c is None:
-        return a + b
-    from sglang.kernels.ops.elementwise import add3
-
-    if not add3.covered(a, b, c):
-        return (a + b) + c
-    return add3.add3(a, b, c, prefetch_bc=prefetch_bc)
-
-
 # The sharded tail adds one collective launch, so it only pays off at prefill
 # sizes.
 _ROCM_SHARDED_UP_PROJ_MIN_TOKENS = 1024
@@ -1001,6 +981,38 @@ class KimiK3MoE(nn.Module):
             )
         # gfx950's paths, switched on post-load by prepare_hip_paths
         self._hip = KimiK3MoEHip(self) if _is_gfx95 else None
+        arch = current_arch()
+        add3_vec_elems = arch.max_vec_bytes // 2
+        self._add3_fn = None
+        if (
+            self.routed_expert_up_proj is not None
+            and (arch.cuda is not None or arch.hip is not None)
+            and self.routed_expert_up_proj.params_dtype == torch.bfloat16
+            and hidden_size % add3_vec_elems == 0
+            and self.moe_hidden_size % add3_vec_elems == 0
+        ):
+            from sglang.kernels.ops.elementwise.add3 import add3
+
+            self._add3_fn = add3
+
+    def _add3(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        c: Optional[torch.Tensor],
+        *,
+        prefetch_bc: bool = False,
+    ) -> torch.Tensor:
+        """bf16(a + b) [+ c]. A pending c (the attn-res delayed +prefix_sum)
+        collapses the two elementwise adds into the 3-way JIT kernel -- one
+        launch and one memory pass; its double rounding matches the unfused
+        pair bit-for-bit. prefetch_bc loads b/c before the PDL wait: only pass
+        True when their producers are at least two kernels back."""
+        if c is None:
+            return a + b
+        if self._add3_fn is not None and a.is_cuda:
+            return self._add3_fn(a, b, c, prefetch_bc=prefetch_bc)
+        return (a + b) + c
 
     def get_moe_weights(self):
         return get_local_expert_weights(self)
@@ -1776,7 +1788,7 @@ class KimiK3MoE(nn.Module):
                 shared_output = self._reduce_shared(shared_output)
                 if shared_output is not shared_alt_output:
                     release_shared_output()
-            out = _add3(out, shared_output, prefix_sum)
+            out = self._add3(out, shared_output, prefix_sum)
             release_shared_output()
             return out
         out = out if prefix_sum is None else out + prefix_sum
@@ -2109,7 +2121,7 @@ class KimiK3MoE(nn.Module):
 
         # prefetch_bc: b and c complete before the norm / up_proj chain
         # starts; only `a`'s producer can still be in flight at PDL entry.
-        return _add3(out, shared_output, prefix_sum, prefetch_bc=True)
+        return self._add3(out, shared_output, prefix_sum, prefetch_bc=True)
 
     def _forward_sp_rows(
         self,

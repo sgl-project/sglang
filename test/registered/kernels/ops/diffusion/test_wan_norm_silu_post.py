@@ -192,6 +192,27 @@ class TestWanNormSiLUPost(CustomTestCase):
                     actual, reference(x, module.gamma, module.bias, module.scale)
                 )
 
+    @torch.inference_mode()
+    def test_single_axis_divisibility(self):
+        # channels_last_3d only needs C % 4 == 0; NCDHW only needs spatial % 4 == 0.
+        x_cl = torch.randn((1, 8, 1, 1, 3), device="cuda", dtype=torch.bfloat16).to(
+            memory_format=torch.channels_last_3d
+        )
+        d_cl = x_cl.float().norm(p=2, dim=1, keepdim=True).clamp_min(1e-12)
+        g8 = torch.randn((8, 1, 1, 1), device="cuda", dtype=torch.bfloat16)
+        self.assertBitsEqual(
+            wan_norm_silu_post(x_cl, d_cl, g8, scale=1.0),
+            F.silu((x_cl / d_cl) * 1.0 * g8 + 0.0),
+        )
+
+        x_nc = torch.randn((1, 3, 1, 2, 2), device="cuda", dtype=torch.bfloat16)
+        d_nc = x_nc.float().norm(p=2, dim=1, keepdim=True).clamp_min(1e-12)
+        g3 = torch.randn((3, 1, 1, 1), device="cuda", dtype=torch.bfloat16)
+        self.assertBitsEqual(
+            wan_norm_silu_post(x_nc, d_nc, g3, scale=1.0),
+            F.silu((x_nc / d_nc) * 1.0 * g3 + 0.0),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -11,7 +13,6 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <type_traits>
 
@@ -82,43 +83,70 @@ void wan_norm_silu_post(
     tvm::ffi::TensorView input,
     tvm::ffi::TensorView denominator,
     tvm::ffi::TensorView gamma,
-    tvm::ffi::TensorView bias,
+    tvm::ffi::Optional<tvm::ffi::TensorView> bias,
     tvm::ffi::TensorView output,
     int64_t channels,
     int64_t spatial,
-    double scale,
-    bool has_bias) {
+    float scale) {
   using namespace host;
   using D = std::conditional_t<kHalfChain, X, float>;
+
+  constexpr int64_t kVec = 4;
+  constexpr int64_t kInputAlign = kVec * sizeof(X);
+  constexpr int64_t kOutputAlign = kVec * sizeof(D);
+  constexpr int64_t kAffineAlign = kVec * sizeof(A);
+
+  CHECK_HOST(channels > 0 && (!kChannelsLast || channels % kVec == 0)) << channels;
+  CHECK_HOST(spatial > 0 && (kChannelsLast || spatial % kVec == 0)) << spatial;
+
   auto elements = SymbolicSize{"elements"};
   auto pixels = SymbolicSize{"pixels"};
+  auto C = SymbolicSize{"channels"};
+  C.set_value(channels);
   auto device_ = SymbolicDevice{};
   device_.set_options<kDLGPU>();
-  TensorMatcher({elements}).with_dtype<X>().with_device(device_).verify(input);
-  TensorMatcher({pixels}).with_dtype<D>().with_device(device_).verify(denominator);
-  TensorMatcher({channels}).with_dtype<A>().with_device(device_).verify(gamma);
-  TensorMatcher({channels}).with_dtype<A>().with_device(device_).verify(bias);
-  TensorMatcher({elements}).with_dtype<D>().with_device(device_).verify(output);
-  const int64_t count = elements.unwrap();
-  CHECK_HOST(channels > 0 && channels % 4 == 0 && spatial > 0 && spatial % 4 == 0);
-  CHECK_HOST(count > 0 && count % (channels * spatial) == 0);
-  CHECK_HOST(pixels.unwrap() == count / channels);
+
+  TensorMatcher({elements}).with_dtype<X>().with_device(device_).ensure_alignment(kInputAlign).verify(input);
+  if constexpr (kChannelsLast) {
+    TensorMatcher({pixels}).with_dtype<D>().with_device(device_).verify(denominator);
+    TensorMatcher({C}).with_dtype<A>().with_device(device_).ensure_alignment(kAffineAlign).verify(gamma);
+  } else {
+    TensorMatcher({pixels}).with_dtype<D>().with_device(device_).ensure_alignment(kOutputAlign).verify(denominator);
+    TensorMatcher({C}).with_dtype<A>().with_device(device_).verify(gamma);
+  }
+  const auto has_bias = bias.has_value();
+  const A* bias_ptr = nullptr;
+  if (has_bias) {
+    if constexpr (kChannelsLast) {
+      TensorMatcher({C}).with_dtype<A>().with_device(device_).ensure_alignment(kAffineAlign).verify(bias.value());
+    } else {
+      TensorMatcher({C}).with_dtype<A>().with_device(device_).verify(bias.value());
+    }
+    bias_ptr = static_cast<const A*>(bias.value().data_ptr());
+  }
+  TensorMatcher({elements}).with_dtype<D>().with_device(device_).ensure_alignment(kOutputAlign).verify(output);
+
+  const auto count = elements.unwrap();
+  CHECK_HOST(count > 0 && count % spatial == 0 && (count / spatial) % channels == 0)
+      << count << ' ' << channels << ' ' << spatial;
+  CHECK_HOST(pixels.unwrap() == count / channels) << pixels.unwrap() << ' ' << count / channels;
+
   constexpr int64_t threads = 256;
   const auto kernel = wan_norm_silu_post_kernel<X, A, kChannelsLast, kHalfChain>;
   const auto blocks_per_sm = runtime::get_blocks_per_sm(kernel, threads);
   const auto sms = runtime::get_sm_count(device_.unwrap().device_id);
-  const auto blocks = std::min<int64_t>(sms * blocks_per_sm, div_ceil(count / 4, threads));
+  const auto blocks = std::min<int64_t>(sms * blocks_per_sm, div_ceil(count / kVec, threads));
   LaunchKernel(blocks, threads, device_.unwrap())(
       kernel,
       static_cast<const X*>(input.data_ptr()),
       static_cast<const D*>(denominator.data_ptr()),
       static_cast<const A*>(gamma.data_ptr()),
-      static_cast<const A*>(bias.data_ptr()),
+      bias_ptr,
       static_cast<D*>(output.data_ptr()),
-      count / 4,
+      count / kVec,
       channels,
       spatial,
-      static_cast<float>(scale),
+      scale,
       has_bias);
 }
 

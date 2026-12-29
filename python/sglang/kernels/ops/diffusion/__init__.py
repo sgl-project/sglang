@@ -145,7 +145,6 @@ _EXPORTS: dict[str, str] = {
     "can_use_rmsnorm_4096_bitexact": "norm.rmsnorm_4096_bitexact",
     "rmsnorm_4096_bitexact": "norm.rmsnorm_4096_bitexact",
     "residual_add_rmsnorm_4096_bitexact": "norm.rmsnorm_4096_bitexact",
-    "can_use_wan_norm_silu_post": "norm.wan_norm_silu_post",
     "wan_norm_silu_post": "norm.wan_norm_silu_post",
     "can_use_wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
     "wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
