@@ -227,6 +227,10 @@ INT8 Q/K, FP8 V and their scales directly to the SM120 CAKE sparse kernel:
 --attention-backend-config '{"compute_mode":"sage_fp8","quantize_before_a2a":true}'
 ```
 
+The prepared path admits Ulysses degrees 2, 4 and 8 when the head count is
+divisible by the degree. The other eager-SM120 and packed-sequence guards
+remain unchanged.
+
 This draft path needs FlashInfer containing
 [#4924](https://github.com/flashinfer-ai/flashinfer/pull/4924),
 [#4951](https://github.com/flashinfer-ai/flashinfer/pull/4951), and
