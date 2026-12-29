@@ -17,6 +17,7 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 def _cfg(**overrides):
     base = dict(
+        quantization="int_exact",
         attention_backend="int_exact",
         prefill_attention_backend=None,
         decode_attention_backend=None,
@@ -49,13 +50,21 @@ def _cfg(**overrides):
 
 
 def _model(
-    archs=("Qwen3ForCausalLM",), tied=False, hybrid_swa=False, context_len=40960
+    archs=("Qwen3ForCausalLM",),
+    tied=False,
+    hybrid_swa=False,
+    context_len=40960,
+    head_dim=128,
+    rope_scaling=None,
 ):
     return SimpleNamespace(
         hf_config=SimpleNamespace(architectures=list(archs)),
-        hf_text_config=SimpleNamespace(tie_word_embeddings=tied),
+        hf_text_config=SimpleNamespace(
+            tie_word_embeddings=tied, rope_scaling=rope_scaling
+        ),
         is_hybrid_swa=hybrid_swa,
         context_len=context_len,
+        head_dim=head_dim,
     )
 
 
@@ -105,6 +114,15 @@ class TestIntExactStartupCheck(CustomTestCase):
             "context length": (_cfg(), _model(context_len=262144)),
             "sliding-window": (_cfg(), _model(hybrid_swa=True)),
             "tied": (_cfg(), _model(tied=True)),
+            # Phi-3-mini: D = 96, which the Triton kernels cannot tile
+            "head_dim": (_cfg(), _model(archs=("Phi3ForCausalLM",), head_dim=96)),
+            # Phi-3 128k: switches its cos / sin table across the whole batch
+            "longrope": (
+                _cfg(),
+                _model(archs=("Phi3ForCausalLM",), rope_scaling={"type": "longrope"}),
+            ),
+            # the backend alone: float layers would read and write the pool it keeps codes in
+            "without --quantization": (_cfg(quantization=None), _model()),
         }
         for needle, (cfg, model) in cases.items():
             with self.subTest(needle=needle):
@@ -118,6 +136,13 @@ class TestIntExactStartupCheck(CustomTestCase):
         from sglang.srt.server_args import ServerArgs
 
         self.assertEqual(set(vars(_cfg())) - field_names(ServerArgs), set())
+
+    def test_rust_server_is_refused(self):
+        # its routes skip the Python request checks (penalties, scoring)
+        with envs.SGLANG_RUST_SERVER.override(True):
+            problems = _int_exact_problems(_cfg(), _model())
+        self.assertEqual(len(problems), 1)
+        self.assertIn("SGLANG_RUST_SERVER", problems[0])
 
     def test_aiter_is_refused(self):
         with envs.SGLANG_USE_AITER.override(True):

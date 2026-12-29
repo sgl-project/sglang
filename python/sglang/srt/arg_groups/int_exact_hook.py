@@ -23,6 +23,9 @@ _KV_CACHE_DTYPES = ("auto", "fp8_e4m3")
 
 def _backend_problems(cfg: Any) -> List[str]:
     problems = []
+    if cfg.quantization != "int_exact":
+        # its attention reads only the int8 codes its own writes leave beside the KV pool
+        problems.append("int_exact attention without --quantization int_exact")
     for flag, backend in (
         ("--attention-backend", cfg.attention_backend),
         ("--prefill-attention-backend", cfg.prefill_attention_backend),
@@ -36,6 +39,10 @@ def _backend_problems(cfg: Any) -> List[str]:
         problems.append("SGLANG_USE_AITER=1 (AITER's fused paths bypass the exact ops)")
     if envs.SGLANG_FORCE_FUSED_OP_BACKEND.get():
         problems.append("SGLANG_FORCE_FUSED_OP_BACKEND (replaces the exact forwards)")
+    if envs.SGLANG_RUST_SERVER.get():
+        problems.append(
+            "SGLANG_RUST_SERVER=1 (its routes skip the request checks of int_exact)"
+        )
     if cfg.kv_cache_dtype not in _KV_CACHE_DTYPES:
         problems.append(f"--kv-cache-dtype {cfg.kv_cache_dtype} (int_exact keeps int8)")
     return problems
@@ -90,6 +97,17 @@ def _model_problems(model_config: Any) -> List[str]:
         )
     if model_config.is_hybrid_swa:
         problems.append("a hybrid sliding-window KV pool")
+    head_dim = model_config.head_dim
+    if head_dim & (head_dim - 1):
+        problems.append(
+            f"head_dim {head_dim} (the int_exact kernels need a power of two)"
+        )
+    rope_scaling = model_config.hf_text_config.rope_scaling or {}
+    rope_type = rope_scaling.get("rope_type", rope_scaling.get("type"))
+    if rope_type in ("longrope", "su") or rope_scaling.get("use_fope", False):
+        problems.append(
+            f"rope_scaling {rope_type or 'fope'} (no exact form; it switches tables per batch)"
+        )
     if model_config.hf_text_config.tie_word_embeddings:
         problems.append(
             "tied input / output embeddings (the LM head would run in bf16)"
@@ -105,12 +123,16 @@ def _int_exact_problems(cfg: Any, model_config: Any) -> List[str]:
 
 
 def validate_int_exact(server_args: Any) -> None:
-    """Refuse every setting int_exact does not make exact, all at once."""
+    """Refuse every setting int_exact does not make exact, all at once; also when only an
+    attention backend names int_exact."""
     cfg = resolving_view(server_args)
-    if cfg.quantization != "int_exact":
+    backends = (
+        cfg.attention_backend,
+        cfg.prefill_attention_backend,
+        cfg.decode_attention_backend,
+    )
+    if cfg.quantization != "int_exact" and "int_exact" not in backends:
         return
     problems = _int_exact_problems(cfg, model_config_of(server_args))
     if problems:
-        raise ValueError(
-            "--quantization int_exact does not support: " + "; ".join(problems)
-        )
+        raise ValueError("int_exact does not support: " + "; ".join(problems))
