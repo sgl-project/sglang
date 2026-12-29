@@ -833,6 +833,7 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             )
 
         device = current_platform.get_local_torch_device()
+        pipeline = self.pipeline() if self.pipeline else None
         sigmas_video, sigmas_audio = prepare_minimax_h3_rollout(
             batch,
             sigmas_video=[float(v) for v in ctx.sigmas["video"]],
@@ -841,6 +842,7 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             initial_audio_rows=ctx.state["initial_audio_rows"],
             device=device,
             pipeline_config=server_args.pipeline_config,
+            pdd_enabled=bool(getattr(pipeline, "pdd_heads", None)),
         )
         self._maybe_enable_cache_dit_and_torch_compile(
             len(sigmas_video) - 1,
@@ -899,6 +901,17 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 ring_degree=server_args.ring_degree,
             )
 
+        record_minimax_h3_rollout_env(
+            batch,
+            text_embeddings=emb["hidden_states"],
+            packed=packed,
+            token_tags=tags,
+            reference_visual_rows=ctx.cond_rows,
+            reference_audio_rows=ctx.audio_ref_rows,
+            imgvid_noise_aug=imgvid_noise_aug,
+            audio_noise_aug=audio_noise_aug,
+            pipeline_config=server_args.pipeline_config,
+        )
         transformer = self._begin_dit_use(ctx.is_ref2va, batch)
         placement_managed = self._component_residency_manager is not None
         try:
@@ -950,17 +963,6 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 initial_video, initial_audio = _scale_pdd_initial_noise(
                     ctx, positive, initial_video, initial_audio
                 )
-            record_minimax_h3_rollout_env(
-                batch,
-                text_embeddings=emb["hidden_states"],
-                packed=packed,
-                token_tags=tags,
-                reference_visual_rows=ctx.cond_rows,
-                reference_audio_rows=ctx.audio_ref_rows,
-                imgvid_noise_aug=imgvid_noise_aug,
-                audio_noise_aug=audio_noise_aug,
-                pipeline_config=server_args.pipeline_config,
-            )
             renoise_generator = None
             if self.stochastic_sampling:
                 # The plan carries this output's own seed after output expansion

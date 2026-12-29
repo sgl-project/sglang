@@ -215,6 +215,82 @@ class TestCosmos3ServingStep(unittest.TestCase):
         )
         self.assertEqual(len(scheduler.timesteps), 4)
 
+    def test_zero_step_rollout_exits_before_transformer_component_use(self):
+        """rollout_stop_step_index=-1 exits Cosmos3DenoisingStage before
+        use_declared_component('transformer') or any transformer forward."""
+        stage = cosmos3.Cosmos3DenoisingStage.__new__(cosmos3.Cosmos3DenoisingStage)
+        stage.scheduler = _serving_scheduler()
+        stage.transformer = mock.Mock()
+        stage._logged_parallel_config = True
+        stage.log_info = mock.Mock()
+        stage.use_declared_component = mock.Mock(
+            side_effect=AssertionError(
+                "use_declared_component must not run on rollout_stop_step_index=-1"
+            )
+        )
+        stage._run_transformer = mock.Mock(
+            side_effect=AssertionError("transformer must not run on 0-step rollout")
+        )
+        scheduler = FlowMatchEulerDiscreteScheduler(
+            num_train_timesteps=NUM_TRAIN_TIMESTEPS
+        )
+        scheduler.set_shift(3.0)
+        scheduler.set_timesteps(4, device="cpu")
+        expected_timesteps = scheduler.timesteps.clone()
+        expected_sigmas = scheduler.sigmas.clone()
+        text = torch.ones(1, 2, dtype=torch.long)
+        initial_latents = torch.randn(
+            1, 1, 2, 2, 2, generator=torch.Generator().manual_seed(7)
+        )
+        batch = Req(
+            sampling_params=SamplingParams(
+                prompt="test",
+                guidance_scale=1.0,
+                rollout=True,
+                rollout_sde_type="sde",
+                rollout_return_dit_trajectory=True,
+                rollout_return_denoising_env=True,
+                rollout_return_generated_output=False,
+                rollout_stop_step_index=-1,
+            ),
+            latents=initial_latents.clone(),
+            timesteps=expected_timesteps.clone(),
+            scheduler=scheduler,
+            extra={
+                "cond_text_ids": text,
+                "cond_text_mask": text,
+                "uncond_text_ids": text,
+                "uncond_text_mask": text,
+                "cond_text_seq_len": 2,
+                "video_shape": (1, 1, 1),
+            },
+        )
+        pipeline_config = types.SimpleNamespace(
+            shard_latents_for_sp=lambda *, batch, latents: (latents, False),
+            gather_denoising_env_static_for_sp=lambda b, kwargs: kwargs,
+        )
+        server_args = types.SimpleNamespace(
+            pipeline_config=pipeline_config,
+            enable_cfg_parallel=False,
+            enable_layerwise_nvtx_marker=False,
+            comfyui_mode=False,
+        )
+        stage.server_args = server_args
+        stage._current_batch_is_warmup = False
+        stage._current_use_nvtx = False
+        with mock.patch.object(cosmos3, "get_sp_world_size", return_value=1):
+            stage(batch, server_args)
+
+        stage.use_declared_component.assert_not_called()
+        stage._run_transformer.assert_not_called()
+        data = batch.rollout_trajectory_data
+        self.assertIsNotNone(data)
+        self.assertIsNotNone(data.denoising_env)
+        traj = data.streams[PRIMARY_STREAM].dit_trajectory
+        self.assertTrue(torch.equal(traj.latents[0, 0], initial_latents[0]))
+        self.assertTrue(torch.equal(traj.uncut_timesteps, expected_timesteps))
+        self.assertTrue(torch.equal(traj.uncut_sigmas, expected_sigmas))
+
     def test_cfg_window_check_reads_host_timesteps(self):
         """The per-step CFG window check reads a host copy of the schedule: a
         device read per step blocks the host on that step's kernels."""

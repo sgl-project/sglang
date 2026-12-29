@@ -37,6 +37,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     close_request_resources,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
+    zero_step_rollout_published,
+)
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.device_errors import (
     is_out_of_memory_error,
@@ -203,6 +206,24 @@ class PipelineExecutor(ABC):
         profiler = SGLDiffusionProfiler.get_instance()
         if profiler:
             profiler.step_stage()
+
+    @staticmethod
+    def _zero_step_rollout_output_if_done(payload: Any) -> Any | None:
+        """Return ``OutputBatch`` immediately once all requests in ``payload``
+        have published a zero-step rollout, skipping all post-denoising stages."""
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import (
+            rollout_output_without_decode,
+        )
+
+        if zero_step_rollout_published(payload):
+            return rollout_output_without_decode(payload)
+        if (
+            isinstance(payload, list)
+            and payload
+            and all(zero_step_rollout_published(req) for req in payload)
+        ):
+            return [rollout_output_without_decode(req) for req in payload]
+        return None
 
     @staticmethod
     def retain_stage_output(current, result):

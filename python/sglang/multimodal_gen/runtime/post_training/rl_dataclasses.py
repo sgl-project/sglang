@@ -36,6 +36,11 @@ class RolloutDitTrajectory:
     # [K] original step index of each kept latent (0..T); None means the full
     # 0..T trajectory. Set whenever rollout_return_step_indices filtered it.
     latent_step_indices: torch.Tensor | None = None
+    # Pre-stop schedule ([T_uncut] timesteps and [T_uncut+1] sigmas including
+    # terminal), populated when rollout_stop_step_index == -1 stops before step 0
+    # so a trainer-side denoiser can step on the pipeline's exact schedule.
+    uncut_timesteps: torch.Tensor | None = None
+    uncut_sigmas: torch.Tensor | None = None
 
 
 @dataclass
