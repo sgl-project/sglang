@@ -1,11 +1,16 @@
 """Check fused draft metadata against PyTorch and replay changing padded batches."""
 
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
+from sglang.kernels.ops.speculative.dspark.draft_metadata_glue import (
+    DraftMetadataPlan,
+    build_draft_metadata,
+)
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
@@ -23,10 +28,6 @@ else:
 
 
 if _HAS_NPU:
-    from sglang.kernels.ops.speculative.dspark.draft_metadata_glue import (
-        DraftMetadataPlan,
-        build_draft_metadata,
-    )
     from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
         DeepseekV4AscendAttnBackend,
     )
@@ -109,6 +110,106 @@ def _check_swa(
     torch.testing.assert_close(
         plan.sparse_lengths.cpu(), lengths.repeat_interleave(_BLOCK, 0)
     )
+
+
+class TestDraftMetadataGlueDelegation(CustomTestCase):
+    def _cpu_plan(self):
+        return DraftMetadataPlan(
+            start_pos=torch.zeros(_BS, dtype=torch.int32),
+            seqused=torch.zeros(_BS, dtype=torch.int32),
+            actual_kv=torch.zeros(_BS, dtype=torch.int32),
+            sparse_indices=torch.zeros((_TOKENS, 1, _SPARSE_WIDTH), dtype=torch.int32),
+            sparse_lengths=torch.zeros((_TOKENS, 1), dtype=torch.int32),
+            swa_loc=torch.zeros(_TOKENS, dtype=torch.int64),
+            page_table=torch.zeros((_BS, _PAGES), dtype=torch.int32),
+            window=_WINDOW,
+            draft_width=_BLOCK,
+            ring=_RING,
+            page_size=_PAGE_SIZE,
+        )
+
+    def test_delegates_plan_fields_to_sgl_kernel_npu(self):
+        plan = self._cpu_plan()
+        positions = torch.arange(_TOKENS, dtype=torch.int64)
+        seq_lens = torch.tensor([10, 68, 3, 0], dtype=torch.int32)
+        final_lens = seq_lens + _BLOCK
+        req_pool = torch.tensor([1, 2, 3, 0], dtype=torch.int64)
+        valid_from = torch.tensor([0, 4, 65, 0], dtype=torch.int32)
+
+        calls = []
+
+        def fake_npu_op(**kwargs):
+            calls.append(kwargs)
+            kwargs["start_pos"].copy_(kwargs["seq_lens"])
+
+        fake_pkg = SimpleNamespace(build_dspark_draft_metadata=fake_npu_op)
+        with mock.patch.dict(
+            sys.modules, {"sgl_kernel_npu.operators.speculative": fake_pkg}
+        ):
+            build_draft_metadata(
+                plan=plan,
+                positions=torch.empty(0, dtype=torch.int64),
+                seq_lens=seq_lens,
+                final_lens=final_lens,
+                req_pool=req_pool,
+                num_reqs=0,
+                valid_from=valid_from,
+            )
+            self.assertEqual(calls, [])
+
+            build_draft_metadata(
+                plan=plan,
+                positions=positions,
+                seq_lens=seq_lens,
+                final_lens=final_lens,
+                req_pool=req_pool,
+                num_reqs=3,
+                valid_from=valid_from,
+            )
+        torch.testing.assert_close(plan.start_pos, seq_lens)
+        self.assertEqual(len(calls), 1)
+        expected = dict(
+            positions=positions,
+            seq_lens=seq_lens,
+            final_lens=final_lens,
+            req_pool=req_pool,
+            start_pos=plan.start_pos,
+            seqused=plan.seqused,
+            actual_kv=plan.actual_kv,
+            sparse_indices=plan.sparse_indices,
+            sparse_lengths=plan.sparse_lengths,
+            swa_loc=plan.swa_loc,
+            page_table=plan.page_table,
+            num_reqs=3,
+            window=_WINDOW,
+            draft_width=_BLOCK,
+            ring=_RING,
+            page_size=_PAGE_SIZE,
+            valid_from=valid_from,
+        )
+        self.assertEqual(calls[0].keys(), expected.keys())
+        for k, v in expected.items():
+            if isinstance(v, torch.Tensor):
+                self.assertIs(calls[0][k], v, k)
+            else:
+                self.assertEqual(calls[0][k], v, k)
+
+    def test_missing_npu_operator_raises_actionable_import_error(self):
+        plan = self._cpu_plan()
+        with mock.patch.dict(
+            sys.modules, {"sgl_kernel_npu.operators.speculative": SimpleNamespace()}
+        ):
+            with self.assertRaises(ImportError) as ctx:
+                build_draft_metadata(
+                    plan=plan,
+                    positions=torch.arange(_TOKENS, dtype=torch.int64),
+                    seq_lens=torch.zeros(_BS, dtype=torch.int32),
+                    final_lens=torch.zeros(_BS, dtype=torch.int32),
+                    req_pool=torch.zeros(_BS, dtype=torch.int64),
+                    num_reqs=1,
+                )
+        self.assertIn("build_dspark_draft_metadata", str(ctx.exception))
+        self.assertIn("SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED=0", str(ctx.exception))
 
 
 @unittest.skipUnless(_HAS_NPU, "NPU required")
@@ -331,7 +432,6 @@ if _HAS_NPU:
             self._draft_glue_failed = False
             self._draft_glue_skip_logged = False
             self.attn_backend_list = None
-            self.requires_eager_metadata = False
 
             swa_pages = _RING // _PAGE_SIZE
             self.graph_metadata = {
@@ -379,6 +479,8 @@ if _HAS_NPU:
             )
             self.graph_metadata[_BS] = fm
             self.forward_metadata = fm
+
+        requires_eager_metadata = False
 
         def glue_draft_metadata(self) -> str:
             return ""
