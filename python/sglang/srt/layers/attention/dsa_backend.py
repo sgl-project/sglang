@@ -1148,6 +1148,8 @@ class DeepseekSparseAttnBackend(
             and self._shard_q_world > 1
             and self.local_num_q_heads <= 32
             and self.local_num_q_heads * self._shard_q_world <= 128
+            # The split path does not fold attention sinks.
+            and not model_runner.model_config.has_attention_sinks
             and not is_dsa_enable_prefill_cp()
         )
         self._shard_q_multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
@@ -1400,10 +1402,19 @@ class DeepseekSparseAttnBackend(
                     device=model_runner.device,
                 ),
             )
+            # Hy4 Flash's sliding-window layers have more heads than its sparse ones.
+            model_config = model_runner.model_config
+            swa_q_heads = getattr(
+                model_config.hf_text_config, "swa_num_attention_heads", None
+            )
+            max_q_heads = max(model_config.num_attention_heads, swa_q_heads or 0)
+            self._kv_counter_q_heads = trtllm_padded_heads(
+                max_q_heads // get_parallel().attn_tp_size * self.attn_dcp_size
+            )
             self._multi_ctas_kv_counter_buffer = (
                 make_persistent_multi_ctas_kv_counter_buffer(
                     torch.device(self.device),
-                    self.num_dcp_q_heads,
+                    self._kv_counter_q_heads,
                     max_batch_size=model_runner.max_running_requests,
                 )
             )
@@ -2535,7 +2546,7 @@ class DeepseekSparseAttnBackend(
         counter = grow_multi_ctas_kv_counter_buffer_if_needed(
             buffer=self._multi_ctas_kv_counter_buffer,
             device=torch.device(self.device),
-            num_q_heads=self.num_dcp_q_heads,
+            num_q_heads=self._kv_counter_q_heads,
             batch_size=num_query_rows,
         )
         # Capacity is set before capture, so a grow here is a broken invariant.
@@ -2553,7 +2564,7 @@ class DeepseekSparseAttnBackend(
             grow_multi_ctas_kv_counter_buffer_if_needed(
                 buffer=self._multi_ctas_kv_counter_buffer,
                 device=torch.device(self.device),
-                num_q_heads=self.num_dcp_q_heads,
+                num_q_heads=self._kv_counter_q_heads,
                 batch_size=num_query_rows,
             )
         )

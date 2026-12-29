@@ -54,7 +54,7 @@ def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
         _multi_ctas_kv_counter_buffer=None,
         device="cpu",
         num_q_heads=2,
-        num_dcp_q_heads=2,
+        _kv_counter_q_heads=2,
         attn_dcp_size=1,
         dsa_shards_index_k=False,
     )
