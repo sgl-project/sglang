@@ -425,12 +425,25 @@ class GDNKernelDispatcher:
 
             xpu_kernel = XpuGDNKernel()
 
+        cpu_kernel = None
+        if any(
+            backend.is_intel_amx()
+            for backend in (decode_backend, prefill_backend, verify_backend)
+        ):
+            if not is_cpu():
+                raise ValueError("--linear-attn-backend intel_amx requires CPU")
+            from sglang.srt.layers.attention.linear.kernels.gdn_cpu import CpuGDNKernel
+
+            cpu_kernel = CpuGDNKernel()
+
         cutedsl_kernel = None
         flashinfer_kernel = None
         if decode_backend.is_triton():
             self.decode_kernel = triton_kernel
         elif decode_backend.is_intel_xpu():
             self.decode_kernel = xpu_kernel
+        elif decode_backend.is_intel_amx():
+            self.decode_kernel = cpu_kernel
         elif decode_backend.is_cutedsl():
             if not is_cuda():
                 raise ValueError("GDN CuTe DSL backend requires CUDA")
@@ -460,6 +473,8 @@ class GDNKernelDispatcher:
             self.extend_kernel = triton_kernel
         elif prefill_backend.is_intel_xpu():
             self.extend_kernel = xpu_kernel
+        elif prefill_backend.is_intel_amx():
+            self.extend_kernel = cpu_kernel
         elif prefill_backend.is_cutedsl():
             if not is_cuda():
                 raise ValueError("GDN CuTe DSL backend requires CUDA")
@@ -509,6 +524,10 @@ class GDNKernelDispatcher:
         elif verify_backend.is_intel_xpu():
             self.verify_kernel = xpu_kernel
             self.tree_verify_kernel = xpu_kernel
+            self.verify_kernel_is_flashinfer = False
+        elif verify_backend.is_intel_amx():
+            self.verify_kernel = cpu_kernel
+            self.tree_verify_kernel = cpu_kernel
             self.verify_kernel_is_flashinfer = False
         elif verify_backend.is_aiter():
             if not use_aiter():
