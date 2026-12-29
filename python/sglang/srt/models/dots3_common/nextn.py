@@ -195,6 +195,12 @@ class Dots3NoteForCausalLMNextN(Dots3LanguageModelForCausalLM):
         )
         super().load_weights(weights, is_nextn=True)
 
+    def post_load_weights(self, is_nextn=True, weight_names=None):
+        # `is_nextn` is pinned to True for the NextN subclass; the parameter is kept
+        # because `Dots3LanguageModelForCausalLM.load_weights` calls
+        # `self.post_load_weights` with `is_nextn=...` as a kwarg.
+        super().post_load_weights(is_nextn=True, weight_names=weight_names)
+
     def set_embed_and_head(self, embed, head):
         # Preserve a checkpoint-provided MTP embedding; share the output head.
         if not self._mtp_loaded_embed:

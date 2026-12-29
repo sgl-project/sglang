@@ -20,6 +20,7 @@ from transformers.utils import logging
 
 from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
 from sglang.srt.layers.rotary_embedding.utils import rotate_neox
+from sglang.srt.platforms import current_platform
 
 logger = logging.get_logger(__name__)
 
@@ -228,6 +229,12 @@ class WhisperAttention(nn.Module):
         self.v_proj = nn.Linear(embed_dim, embed_dim, bias=bias)
         self.q_proj = nn.Linear(embed_dim, embed_dim, bias=bias)
         self.out_proj = nn.Linear(embed_dim, embed_dim, bias=bias)
+        model_ops = current_platform.get_dots3_model_ops()
+        self._varlen_attn_fn = (
+            model_ops.varlen_attention
+            if model_ops is not None
+            else flash_attn_varlen_func
+        )
 
     def forward_flash_attn(
         self,
@@ -262,7 +269,7 @@ class WhisperAttention(nn.Module):
             attn_output, attn_probs = self._eager_attention(
                 query_states, key_states, value_states, output_attentions
             )
-            attn_output = attn_output.view(bsz, tgt_len, self.embed_dim)
+            attn_output = attn_output.reshape(bsz, tgt_len, self.embed_dim)
         else:
             query_states = query_states.view(-1, self.num_heads, self.head_dim)
             key_states = key_states.view(-1, self.num_heads, self.head_dim)
@@ -271,7 +278,7 @@ class WhisperAttention(nn.Module):
                 query_states, key_states = apply_rotary_pos_emb(
                     query_states, key_states, rotary_cos, rotary_sin
                 )
-            result = flash_attn_varlen_func(
+            result = self._varlen_attn_fn(
                 query_states,
                 key_states,
                 value_states,
@@ -289,7 +296,7 @@ class WhisperAttention(nn.Module):
             else:
                 attn_output = result
                 attn_probs = None
-            attn_output = attn_output.view(-1, self.embed_dim)
+            attn_output = attn_output.reshape(-1, self.embed_dim)
 
         return self.out_proj(attn_output), attn_probs
 

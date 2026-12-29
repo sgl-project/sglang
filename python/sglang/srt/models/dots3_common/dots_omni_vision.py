@@ -12,6 +12,7 @@ from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import VisionAttention as SGLVisionAttention
 from sglang.srt.layers.conv import Conv2dLayer
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.platforms import current_platform
 
 
 class VisionRotaryEmbedding(nn.Module):
@@ -491,7 +492,11 @@ class MoEVisionBlock(nn.Module):
             and layer_number < len(config.pyramid_num_routed)
             and config.pyramid_num_routed[layer_number] > 0
         )
-        if is_moe and config.enable_fp8_moe:
+        model_ops = current_platform.get_dots3_model_ops()
+        supports_fp8_moe = (
+            True if model_ops is None else model_ops.supports_fp8_vision_moe()
+        )
+        if is_moe and config.enable_fp8_moe and supports_fp8_moe:
             self.mlp = MoESwiGLUFFNFP8(config, layer_number)
         elif is_moe:
             self.mlp = MoESwiGLUFFN(config, layer_number)
