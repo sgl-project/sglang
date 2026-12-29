@@ -3,7 +3,7 @@ past the rows a window no longer reads."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Optional, Sequence, Tuple, Union
 
 import msgspec
 
@@ -38,6 +38,10 @@ def advance_tracking(storage, req, update: TrackingAdvance) -> None:
             storage.release_tracking_slot(req, position)
     if update.preserve_previous:
         kv.mamba_prev_track_seqlen = kv.mamba_last_track_seqlen
+    elif update.last_position is not None:
+        # A new checkpoint (including a prefill on a reused row) can
+        # overwrite the position that used to hold the previous depth.
+        kv.mamba_prev_track_seqlen = None
     if update.boundary is not msgspec.UNSET:
         kv.mamba_last_track_seqlen = update.boundary
     if update.last_position is not None:
@@ -48,6 +52,31 @@ def advance_tracking(storage, req, update: TrackingAdvance) -> None:
         kv.mamba_prev_track_seqlen = None
 
 
+def tracking_at_park(table: ReqToTokenPool, kv) -> Optional[TrackingAdvance]:
+    """Release lazy lookahead, keeping readable eager checkpoints for the next key."""
+    position = kv.mamba_last_track_idx
+    if kv.mamba_ping_pong_track_buffer is None or position is None:
+        return None
+    last = kv.mamba_last_track_seqlen
+    end = kv.kv_committed_len
+    if table.enable_mamba_extra_buffer_lazy:
+        return TrackingAdvance(
+            boundary=(
+                last
+                if last is not None
+                and last <= end
+                and not kv.mamba_ping_pong_empty[position]
+                else None
+            ),
+            next_position=position,
+            forget_previous=True,
+            release_positions=(1 - position,),
+        )
+    if last is not None and last > end:
+        return tracking_up_to(table, kv, end)
+    return None
+
+
 def tracking_up_to(table: ReqToTokenPool, kv, up_to: int) -> TrackingAdvance:
     """The tracking of a record cut at ``up_to`` while a forward may still be in
     flight: its latest checkpoint at or before ``up_to``, or none. That forward
@@ -56,7 +85,11 @@ def tracking_up_to(table: ReqToTokenPool, kv, up_to: int) -> TrackingAdvance:
     if kv.mamba_ping_pong_track_buffer is None or position is None:
         return TrackingAdvance()
     last_len = kv.mamba_last_track_seqlen
-    if last_len is None or last_len <= up_to:
+    if (
+        last_len is not None
+        and last_len <= up_to
+        and not kv.mamba_ping_pong_empty[position]
+    ):
         return TrackingAdvance(forget_previous=True)
     other = table.get_mamba_ping_pong_other_idx(position)
     prev_len = kv.mamba_prev_track_seqlen
@@ -101,6 +134,7 @@ def retire_window_rows(
     free_segment: Callable[..., None] | None = None,
     eviction_interval: int = 1,
     reprefill_tail_tokens: int = 0,
+    retain_ranges: Sequence[tuple[int, int]] | None = None,
 ) -> None:
     """Free the rows of a request's ``window_sub_pool`` that fell out of its
     window since its cursor, keeping what a prefix-sharing cache needs and
@@ -142,12 +176,38 @@ def retire_window_rows(
         group_size=window_page_size if cp_sharded else 1,
     )
 
+    if free_segment is None:
+        free_segment = token_to_kv_pool_allocator.free_swa_segment
+    if (
+        new_evicted_seqlen > evicted_seqlen
+        and retain_ranges
+        and supports_prefix_sharing
+    ):
+        # Keep only the given windows of the span the cursor passes; the rows
+        # between them go back now. The request owns the kept ranges until the
+        # tree adopts them or the cache frees them (ReqKvInfo.retained_windows).
+        assert not cp_sharded, "retained windows do not support CP-sharded rows"
+        row = req_to_token_pool.req_to_token[req.kv.req_pool_idx]
+        lo = evicted_seqlen
+        for start, end in sorted(retain_ranges):
+            start, end = max(start, lo), min(end, new_evicted_seqlen)
+            if start >= end:
+                continue
+            assert start % page_size == 0 and end % page_size == 0, (
+                f"retained window [{start}, {end}) must be page-aligned"
+            )
+            if lo < start:
+                free_segment(row[lo:start], start_pos=lo)
+            req.kv.add_retained_window(window_sub_pool, start, end)
+            lo = end
+        if lo < new_evicted_seqlen:
+            free_segment(row[lo:new_evicted_seqlen], start_pos=lo)
+        req.kv.set_evicted_seqlen(window_sub_pool, new_evicted_seqlen)
+        return
     if new_evicted_seqlen > evicted_seqlen:
         free_slots = req_to_token_pool.req_to_token[
             req.kv.req_pool_idx, evicted_seqlen:new_evicted_seqlen
         ]
-        if free_segment is None:
-            free_segment = token_to_kv_pool_allocator.free_swa_segment
         if cp_sharded:
             from sglang.srt.layers.cp.utils import (
                 get_cp_sharded_padded,

@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -9,7 +9,6 @@ from sglang.srt.layers.attention.linear.kda_backend import (
     KDAAttnBackend,
     KDAKernelDispatcher,
 )
-from sglang.srt.layers.attention.linear.kernels.kda_helion import HelionKDAKernel
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
@@ -19,35 +18,6 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestHelionKDADispatcher(unittest.TestCase):
-    def _make_dispatcher(
-        self,
-        decode_backend,
-        prefill_backend,
-        verify_backend=LinearAttnKernelBackend.TRITON,
-    ):
-        helion_kernel = MagicMock(
-            spec=HelionKDAKernel,
-            supports_packed_decode=True,
-            supports_packed_decode_safe_gate=HelionKDAKernel.supports_packed_decode_safe_gate,
-            supports_safe_gate_verify=HelionKDAKernel.supports_safe_gate_verify,
-        )
-        with (
-            patch(
-                "sglang.srt.layers.attention.linear.kda_backend.is_cuda",
-                return_value=True,
-            ),
-            patch(
-                "sglang.srt.layers.attention.linear.kernels.kda_helion.HelionKDAKernel",
-                return_value=helion_kernel,
-            ) as constructor,
-        ):
-            dispatcher = KDAKernelDispatcher(
-                decode_backend=decode_backend,
-                prefill_backend=prefill_backend,
-                verify_backend=verify_backend,
-            )
-        return dispatcher, helion_kernel, constructor
-
     def test_replayssm_accepts_helion_and_rejects_other_backends(self):
         with (
             override_platform(is_sm100=False),

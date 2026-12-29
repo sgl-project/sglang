@@ -14,6 +14,7 @@ from sglang.kernels.ops.diffusion import (
     FLUX2_NVFP4_SWIGLU_QUANT,
     FUSED_GATE_RMSNORM,
     FUSED_LINEAR_GELU,
+    FUSED_LINEAR_SWIGLU,
     FUSED_LN_MODULATE,
     HELIOS_GATED_RESIDUAL,
     HUNYUAN_QKNORM,
@@ -34,6 +35,9 @@ from sglang.kernels.ops.diffusion import (
 from sglang.kernels.ops.diffusion.sites.fused_linear_gelu_site import (
     can_use_linear_gelu_static,
 )
+from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+    MiniMaxH3DiTArchConfig,
+)
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -42,6 +46,7 @@ from sglang.multimodal_gen.runtime.layers.lora.linear import (
     BaseLayerWithLoRA,
     wrap_with_lora_layer,
 )
+from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import MiniMaxH3MLP
 from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
     QwenImageCrossAttention,
 )
@@ -101,10 +106,27 @@ def _qwen_image_added_qkv():
     )
 
 
+def _minimax_h3_swiglu_mlp():
+    arch = MiniMaxH3DiTArchConfig(
+        hidden_size=DIM,
+        ffn_hidden_size=2 * DIM,
+        num_attention_heads=2,
+        attention_head_dim=DIM // 2,
+    )
+    site = MiniMaxH3MLP(arch, quant_config=None, prefix="")
+    return site, ("fc1",), lambda site, x: site(x.reshape(-1, DIM)).view_as(x)
+
+
 # a site builder returns (site, names of its LoRA-wrappable linears, call)
 _LORA_SITES = [
     pytest.param(
         FUSED_LINEAR_GELU, _wan_gelu_mlp, id="linear_gelu", marks=requires_cuda
+    ),
+    pytest.param(
+        FUSED_LINEAR_SWIGLU,
+        _minimax_h3_swiglu_mlp,
+        id="linear_swiglu",
+        marks=requires_cuda,
     ),
     pytest.param(QWEN_IMAGE_ADDED_QKV, _qwen_image_added_qkv, id="qwen_added_qkv"),
 ]
@@ -201,3 +223,25 @@ def test_linear_gelu_static_guard_reads_the_wrapped_layer():
     # the epilogue adds the bias the layer hands back to its caller
     linear.skip_bias_add = True
     assert not can_use_linear_gelu_static(wrapper)
+
+
+@requires_cuda
+@pytest.mark.usefixtures("single_process_model_parallel")
+@torch.no_grad()
+def test_linear_gelu_sm120_production_shape_lora_guard():
+    linear = ColumnParallelLinear(
+        4096, 16384, bias=True, gather_output=False, params_dtype=torch.bfloat16
+    ).to(device="cuda")
+    wrapper = wrap_with_lora_layer(linear, lora_rank=LORA_RANK, lora_alpha=LORA_RANK)
+    wrapper.set_lora_weights(
+        torch.randn(LORA_RANK, 4096, device="cuda", dtype=torch.bfloat16) * 0.01,
+        torch.randn(16384, LORA_RANK, device="cuda", dtype=torch.bfloat16) * 0.01,
+        merge_weights=False,
+    )
+    x = torch.empty((2, 6144, 4096), device="cuda", dtype=torch.bfloat16)
+    assert not can_use_linear_gelu(wrapper, x)
+    wrapper.disable_lora = True
+    assert can_use_linear_gelu(wrapper, x)
+    wrapper.disable_lora = False
+    wrapper.merge_lora_weights()
+    assert can_use_linear_gelu(wrapper, x)

@@ -2,7 +2,6 @@ export const config = {
   modelName: "Ling-3.0-flash-VL",
 
   supportedHardware: ["gb300", "b300", "b200", "h200", "h100", "dgx-spark"],
-  groupHardware: false,
 
   variants: [{ id: "default", label: "Ling-3.0-flash-VL" }],
   quantizations: [

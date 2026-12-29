@@ -26,6 +26,9 @@ from sglang.multimodal_gen.runtime.entrypoints import http_server
 from sglang.multimodal_gen.runtime.entrypoints.openai import utils as openai_utils
 from sglang.multimodal_gen.runtime.entrypoints.openai import video_api, video_cancel
 from sglang.multimodal_gen.runtime.entrypoints.openai.stores import AsyncDictStore
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    AsyncSchedulerClient,
+)
 from sglang.multimodal_gen.runtime.managers import request_cancel
 from sglang.multimodal_gen.runtime.managers import scheduler as scheduler_module
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
@@ -37,6 +40,7 @@ from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
     RequestCancelledError,
 )
 from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
+from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.executors import (
     parallel_executor,
 )
@@ -56,9 +60,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.c
     control_clip,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.scheduler_client import AsyncSchedulerClient
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
 
 
 def _req(request_id="job", cancellable=True, is_warmup=False):
@@ -159,7 +161,7 @@ def test_publish_without_publisher_is_a_no_op(monkeypatch):
         "sglang.multimodal_gen.runtime.managers.request_cancel",
         "sglang.multimodal_gen.runtime.managers.request_cancel_error",
         "sglang.multimodal_gen.runtime.utils.logging_utils",
-        "sglang.multimodal_gen.runtime.utils.perf_logger",
+        "sglang.multimodal_gen.runtime.observability.perf_logger",
         "sglang.multimodal_gen.runtime.entrypoints.openai.video_cancel",
         "sglang.multimodal_gen.runtime.pipelines_core.executors.pipeline_executor",
     ],
