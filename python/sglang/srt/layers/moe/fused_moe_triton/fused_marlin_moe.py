@@ -338,6 +338,7 @@ def _fake_fused_marlin_moe(
     no_combine: bool = False,
     no_combine_keep_router_weight: bool = True,
     apply_router_weight_on_input: bool = False,
+    paged_expert_info: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     if no_combine:
         return hidden_states.new_empty(
