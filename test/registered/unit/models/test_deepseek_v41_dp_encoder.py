@@ -15,6 +15,7 @@ from PIL import Image
 import sglang.srt.models.deepseek_v4 as dsv4
 from sglang.srt.arg_groups.model_overrides.deepseek_v4 import _deepseek_v4_overrides
 from sglang.srt.managers import mm_schedule
+from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
@@ -582,12 +583,19 @@ class TestDeepseekV41DataParallelEncoder(CustomTestCase):
                 dtype=torch.float32,
             )
 
-        # Success path: backing pool is imported at receive time, feature copy stays deferred.
+        # Success path: backing VMM pool is imported at receive time while feature copy
+        # stays deferred; deferred non-VMM (CUDA IPC) proxies stay untouched in the same pass.
         budget = ReceiveFeatureBudget(device_index=0, gpu_budget_bytes=1024)
         ok_proxy = make_vmm_proxy()
+        ipc_slice = _PoolSlice(torch.zeros(4, 4), consumer_count=2)
+        ipc_proxy = _DeferredIpcProxy(ipc_slice, rank=0)
         imported_devices = []
         ok_out = MultimodalProcessorOutput(
-            input_ids=[1, 2], mm_items=[_deferred_item(ok_proxy, 2, 2, identity_byte=1)]
+            input_ids=[1, 2],
+            mm_items=[
+                _deferred_item(ok_proxy, 2, 2, identity_byte=1),
+                _deferred_item(ipc_proxy, 2, 2, identity_byte=4),
+            ],
         )
         with (
             patch.object(
@@ -602,6 +610,8 @@ class TestDeepseekV41DataParallelEncoder(CustomTestCase):
             mm_inputs = budget.materialize(ok_out, requires_mm_token_modalities=False)
         self.assertEqual(imported_devices, [0])
         self.assertIs(mm_inputs.mm_items[0].feature, ok_proxy)
+        self.assertIs(mm_inputs.mm_items[1].feature, ipc_proxy)
+        self.assertEqual(ipc_slice.total_acks, 0)
         self.assertEqual(budget.live_gpu_bytes, 0)
 
         # Failure path: pool import failure raises during materialize (receive-time consensus)
@@ -763,22 +773,45 @@ class TestDeepseekV41ProcessorDeferredMarker(CustomTestCase):
             return orig_to(self_t, *args, **kwargs)
 
         for path, cache_mb in (("uncached", 0), ("cached", 16)):
-            for keep_on_device, dp_encoder, streaming_session, expected in (
-                (True, True, False, True),
-                (True, True, True, False),
-                (True, False, False, False),
-                (False, True, False, False),
+            for (
+                keep_on_device,
+                dp_encoder,
+                streaming_session,
+                session_params,
+                expected,
+            ) in (
+                (True, True, False, None, True),
+                (
+                    True,
+                    True,
+                    True,
+                    None,
+                    True,
+                ),  # regular request on streaming server stays deferred
+                (
+                    True,
+                    True,
+                    True,
+                    {"id": "sess-1"},
+                    False,
+                ),  # session turn stays shareable for fork
+                (True, False, False, None, False),
+                (False, True, False, None, False),
             ):
                 with self.subTest(
                     path=path,
                     keep_on_device=keep_on_device,
                     dp_encoder=dp_encoder,
                     streaming_session=streaming_session,
+                    has_session=session_params is not None,
                 ):
                     proc = self._make_processor(
                         dp_encoder=dp_encoder,
                         cache_mb=cache_mb,
                         enable_streaming_session=streaming_session,
+                    )
+                    request_obj = GenerateReqInput(
+                        input_ids=[1, 99, 2], session_params=session_params
                     )
                     # avoid real CUDA calls on CPU-only unit test hosts
                     with (
@@ -792,7 +825,7 @@ class TestDeepseekV41ProcessorDeferredMarker(CustomTestCase):
                     ):
                         out = asyncio.run(
                             proc.process_mm_data_async(
-                                [png_url], [1, 99, 2], NS(mm_content_hashes=None)
+                                [png_url], [1, 99, 2], request_obj
                             )
                         )
                     self.assertEqual(len(out.mm_items), 1)
@@ -809,7 +842,7 @@ class TestDeepseekV41ProcessorDeferredMarker(CustomTestCase):
                         # hash and pad_value must already exist before cuda_vmm/ipc wrapping
                         self.assertIsNotNone(item.hash)
                         self.assertIsNotNone(item.pad_value)
-                    if streaming_session:
+                    if streaming_session and session_params is not None:
                         # simulate GPU proxy delivery + fork after cache hit (encoder skipped)
                         sl = _PoolSlice(item.feature.clone(), consumer_count=1)
                         item.feature = _DeferredIpcProxy(sl, rank=0)
