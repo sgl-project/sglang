@@ -99,6 +99,7 @@ from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
     draft_kv_ring_holds_whole_heads,
     draft_kv_ring_is_paged,
+    draft_kv_ring_overhead_bytes,
     draft_kv_ring_rows_per_req_from_config,
 )
 from sglang.srt.speculative.dflash_fused_select import FusedSelect, build_fused_select
@@ -674,6 +675,25 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def draft_model_runners(self) -> tuple[ModelRunner, ...]:
         return (self.draft_model_runner,) if self._hosts_draft else ()
+
+    def token_indexed_draft_runners(self) -> tuple[ModelRunner, ...]:
+        if not self._hosts_draft:
+            return ()
+        return tuple(
+            runner
+            for runner in self.draft_model_runners()
+            if not (
+                runner is self.draft_model_runner
+                and get_spec().speculative_dflash_draft_kv_ring
+            )
+        )
+
+    def fixed_kv_overhead_bytes(self, req_to_token_rows: int) -> int:
+        return draft_kv_ring_overhead_bytes(
+            self.draft_model_runner if self._hosts_draft else None,
+            draft_parallel_layout=self.draft_parallel_layout,
+            req_to_token_rows=req_to_token_rows,
+        )
 
     def cuda_graph_runners(self) -> list:
         # Collect only the DFlash runner here so subclasses (DMTPWorkerV2)

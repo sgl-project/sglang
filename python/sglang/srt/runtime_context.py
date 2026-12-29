@@ -794,6 +794,8 @@ class ForwardFlags:
         "attn_tp_sequence_sharded": False,
         # Physical token rows in TP rank order for the current Ascend MoE call.
         "ascend_allgather_row_sizes": None,
+        # Scoped to one Ascend 950 MoE call, from routing through combine.
+        "npu_mega_moe_shared_args": None,
         # One-shot NPU router contract: TopK emits valid, distinct expert ids on
         # every row (including zero-weight padded rows). Consumed by ascend_ops.
         "npu_moe_valid_topk_ids": False,
@@ -823,6 +825,7 @@ class ForwardFlags:
             "sp_active",
             "attn_tp_sequence_sharded",
             "moe_input_attn_tp_sliced",
+            "npu_mega_moe_shared_args",
             "npu_moe_valid_topk_ids",
         }
     )
@@ -2226,6 +2229,28 @@ def published_quantization() -> Optional[str]:
     from sglang.srt.arg_groups.overrides import resolution_result
 
     return resolution_result(get_server_args(), "quantization")
+
+
+def is_swa_ratio_caller_supplied() -> bool:
+    """Whether ``swa_full_tokens_ratio`` was set by CLI, ServerArgs, or override."""
+    from sglang.srt.arg_groups.overrides import caller_supplied
+
+    field = "swa_full_tokens_ratio"
+    server_args = _CONTEXT._server_args
+    if server_args is None:
+        return False
+    for _source, fields in reversed(_CONTEXT._overrides_log):
+        if field in fields:
+            return fields[field] is not None
+    for source, declared in reversed(
+        getattr(server_args, "_resolved_overrides", None) or ()
+    ):
+        if source == "override_server_args" and field in declared:
+            return declared[field] is not None
+    raw = getattr(server_args, "_raw_input", None)
+    if raw is not None and field in raw:
+        return caller_supplied(server_args, field)
+    return getattr(server_args, field, None) is not None
 
 
 def reports_expert_balancedness() -> bool:
