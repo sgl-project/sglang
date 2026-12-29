@@ -49,6 +49,9 @@ _ADAPTER_PREFIX = "base_model.model."
 class Qwen3_5ForCausalLM(nn.Module):
     body_cls = qwen3_5.Qwen3_5ForCausalLM
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return self.body_cls.is_unused_checkpoint_weight(name)
+
     packed_modules_mapping = qwen3_5.Qwen3_5ForCausalLM.packed_modules_mapping
     supported_lora_modules = qwen3_5.Qwen3_5ForCausalLM.supported_lora_modules
 
@@ -260,6 +263,9 @@ class Qwen3_5ForCausalLM(nn.Module):
                     if factors is not None:
                         loaded_weight = _merge_lora(loaded_weight, *factors)
                     yield name, loaded_weight
+                elif name.startswith(_BASE_TEXT_PREFIX):
+                    # Text-only checkpoints exported from the VL stack keep its prefix.
+                    yield name[len(_BASE_TEXT_PREFIX) :], loaded_weight
                 elif name.startswith(_MODEL_PREFIX):
                     yield name[len(_MODEL_PREFIX) :], loaded_weight
                 elif name == "lm_head.weight":
