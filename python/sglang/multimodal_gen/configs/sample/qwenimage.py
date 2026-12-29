@@ -4,6 +4,7 @@
 import os
 from dataclasses import dataclass
 
+from sglang.multimodal_gen.configs.sample.lora import LoRAAdapterRequest
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 
 
@@ -42,17 +43,21 @@ class QwenImageTatamiSamplingParams(QwenImageSamplingParams):
         # material maps feed renderers; JPEG artifacts are not acceptable
         return "png"
 
-    def _validate_with_pipeline_config(self, pipeline_config) -> None:
-        super()._validate_with_pipeline_config(pipeline_config)
-        # Checked before generating so the request fails with HTTP 400, not
+    def _adjust(self, server_args):
+        super()._adjust(server_args)
+        # Checked before the request is queued so it fails with HTTP 400, not
         # with a 500 after the map is computed and cannot be encoded.
+        preset = server_args.pipeline_config.preset_for(self.lora)
         ext = os.path.splitext(self.output_file_name or "")[1].lstrip(".").lower()
-        if (
-            getattr(pipeline_config, "output_bit_depth", 8) == 16
-            and ext
-            and ext != "png"
-        ):
+        if preset.output_bit_depth == 16 and ext and ext != "png":
             raise ValueError(f'16-bit images need output_format="png", got "{ext}"')
+
+    def prepare_synthetic_warmup_request_for_queue(self, req, server_args) -> None:
+        super().prepare_synthetic_warmup_request_for_queue(req, server_args)
+        presets = server_args.pipeline_config.presets
+        if presets:
+            # Warm up on the path a map request takes, through the unmerged LoRA.
+            self.lora = (LoRAAdapterRequest(name=next(iter(presets))),)
 
 
 @dataclass

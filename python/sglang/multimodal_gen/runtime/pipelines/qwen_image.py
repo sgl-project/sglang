@@ -8,6 +8,10 @@ from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
     QwenImagePipelineConfig,
     QwenImageTatamiPipelineConfig,
 )
+from sglang.multimodal_gen.configs.sample.lora import (
+    LoRAAdapterRequest,
+    parse_lora_paths,
+)
 from sglang.multimodal_gen.configs.sample.qwenimage import (
     QwenImageEditPlusSamplingParams,
     QwenImageSamplingParams,
@@ -37,12 +41,17 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.q
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.qwen_image_tatami import (
     CleanImageLatentPreparationStage,
     PrecomputedPromptEmbedsStage,
+    RoutedDecoderDecodingStage,
+    load_decoder_vaes,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.progressive_resolution.qwen_image import (
     QwenImageProgressiveDenoisingStage,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
+
+logger = init_logger(__name__)
 
 
 def prepare_mu(batch: Req, server_args: ServerArgs):
@@ -142,20 +151,50 @@ class QwenImageTatamiPipeline(LoRAPipeline, ComposedPipelineBase):
     # The prompt embedding is precomputed, so no text encoder is loaded.
     _required_config_modules = ["transformer", "vae"]
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        if self.server_args.pipeline_config.preload_preset_loras:
+            self._preload_preset_loras()
+
+    def _preload_preset_loras(self) -> None:
+        names = list(self.server_args.pipeline_config.presets)
+        capacity = self.server_args.max_device_loras
+        if len(names) > capacity:
+            # preloading more would only evict the first ones again
+            logger.warning(
+                "%d presets and --max-device-loras is %d: preloading %s; the "
+                "others load on their first request",
+                len(names),
+                capacity,
+                names[:capacity],
+            )
+        for name in names[:capacity]:
+            self.apply_request_lora((LoRAAdapterRequest(name=name),))
+        self.apply_request_lora(None)
+
     def initialize_pipeline(self, server_args: ServerArgs):
         self.modules["scheduler"] = ImageToImageVelocityScheduler()
 
     def create_pipeline_stages(self, server_args: ServerArgs):
         config = server_args.pipeline_config
-        if config.prompt_embeds_path is None:
+        presets = config.all_presets()
+        if not presets:
             raise ValueError(
-                f"{self.pipeline_name} needs prompt_embeds_path in the pipeline "
-                "config (--pipeline-config-path)"
+                f"{self.pipeline_name} needs prompt_embeds_path or presets in the "
+                "pipeline config (--pipeline-config-path)"
+            )
+        unregistered = sorted(
+            set(config.presets) - set(parse_lora_paths(server_args.lora_paths))
+        )
+        if unregistered:
+            raise ValueError(
+                f"Presets {unregistered} have no LoRA: register each with "
+                "--lora-paths NAME=PATH"
             )
         self.add_stage(InputValidationStage())
         self.add_stage(
             PrecomputedPromptEmbedsStage(
-                prompt_embeds_path=config.prompt_embeds_path,
+                prompt_embeds_paths=[preset.prompt_embeds_path for preset in presets],
                 dtype=PRECISION_TO_TYPE[config.dit_precision],
             )
         )
@@ -168,7 +207,22 @@ class QwenImageTatamiPipeline(LoRAPipeline, ComposedPipelineBase):
         )
         self.add_standard_timestep_preparation_stage()
         self.add_standard_denoising_stage()
-        self.add_standard_decoding_stage()
+        vae_weights_paths = [
+            preset.vae_weights_path
+            for preset in presets
+            if preset.vae_weights_path is not None
+        ]
+        if vae_weights_paths:
+            self.add_standard_decoding_stage(
+                stage_cls=RoutedDecoderDecodingStage,
+                stage_kwargs={
+                    "vaes": load_decoder_vaes(
+                        self.get_module("vae"), server_args, vae_weights_paths
+                    )
+                },
+            )
+        else:
+            self.add_standard_decoding_stage()
 
 
 def prepare_mu_layered(batch: Req, server_args: ServerArgs):

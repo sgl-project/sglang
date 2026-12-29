@@ -6,9 +6,11 @@ z_I - f(z_I, t) at t = 0.5, the prompt embedding is precomputed, and the map
 post-process turns the decoded prediction into pixels.
 """
 
+import json
 from types import SimpleNamespace
 from unittest import mock
 
+import msgspec
 import pytest
 import torch
 from PIL import Image
@@ -18,20 +20,25 @@ from sglang.multimodal_gen.configs.pipeline_configs import qwen_image
 from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
     QwenImageEditPlusPipelineConfig,
     QwenImageTatamiPipelineConfig,
+    TatamiPreset,
 )
+from sglang.multimodal_gen.configs.sample.lora import LoRAAdapterRequest
 from sglang.multimodal_gen.configs.sample.qwenimage import (
     QwenImageTatamiSamplingParams,
 )
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.registry import get_pipeline_config_classes
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_image_to_image_velocity import (
     ImageToImageVelocityScheduler,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import DecodingStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages import (
     qwen_image_tatami,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.qwen_image_tatami import (
     CleanImageLatentPreparationStage,
     PrecomputedPromptEmbedsStage,
+    RoutedDecoderDecodingStage,
     load_precomputed_prompt_embeds,
 )
 from sglang.multimodal_gen.runtime.postprocess.map_output import (
@@ -151,11 +158,14 @@ def test_8_bit_pixels_stay_float_for_the_default_output_path():
 
 def test_height_map_config_emits_16_bit_grayscale():
     config = QwenImageTatamiPipelineConfig(
-        marigold_prediction="depth", output_channels="grayscale", output_bit_depth=16
+        prompt_embeds_path="depth.safetensors",
+        marigold_prediction="depth",
+        output_channels="grayscale",
+        output_bit_depth=16,
     )
     frames = _frames((0.2, 0.3, 0.4), (0.6, 0.7, 0.8))
 
-    pixels = config.post_decoding(frames, server_args=None)
+    pixels = config.postprocess_decoded_batch(frames, _request(), server_args=None)
 
     assert pixels.dtype == torch.uint16
     assert pixels.flatten().tolist() == [65535, 0]
@@ -175,11 +185,14 @@ def test_prompt_embeds_come_from_the_conditioning_tensor(tmp_path):
     embeds = torch.randn(1, 5, 8, dtype=torch.bfloat16)
     path = str(tmp_path / "conditioning.safetensors")
     save_file({"conditioning": embeds}, path)
-    batch = SimpleNamespace(prompt_embeds=[])
+    batch = _request()
+    server_args = SimpleNamespace(
+        pipeline_config=QwenImageTatamiPipelineConfig(prompt_embeds_path=path)
+    )
 
     with mock.patch.object(PrecomputedPromptEmbedsStage, "device", torch.device("cpu")):
-        stage = PrecomputedPromptEmbedsStage(path, dtype=torch.bfloat16)
-        stage.forward(batch, server_args=None)
+        stage = PrecomputedPromptEmbedsStage([path], dtype=torch.bfloat16)
+        stage.forward(batch, server_args)
 
     assert len(batch.prompt_embeds) == 1
     assert torch.equal(batch.prompt_embeds[0], embeds)
@@ -323,27 +336,197 @@ def test_16_bit_output_must_be_grayscale():
         QwenImageTatamiPipelineConfig(output_channels="rgb", output_bit_depth=16)
 
 
+def _preset_config(tmp_path=None) -> QwenImageTatamiPipelineConfig:
+    return QwenImageTatamiPipelineConfig(
+        presets={
+            "basecolor": {
+                "prompt_embeds_path": "albedo.safetensors",
+                "vae_weights_path": "albedo_vae.safetensors",
+            },
+            "height": {
+                "prompt_embeds_path": "depth.safetensors",
+                "vae_weights_path": "depth_vae.safetensors",
+                "marigold_prediction": "depth",
+                "output_channels": "grayscale",
+                "output_bit_depth": 16,
+            },
+        }
+    )
+
+
+def _request(*names: str) -> SimpleNamespace:
+    lora = tuple(LoRAAdapterRequest(name=name) for name in names) or None
+    return SimpleNamespace(sampling_params=SimpleNamespace(lora=lora))
+
+
+@pytest.mark.parametrize("names", ((), ("roughness",), ("basecolor", "height")))
+def test_request_without_exactly_one_known_preset_is_rejected(names):
+    with pytest.raises(ValueError, match="available: \\['basecolor', 'height'\\]"):
+        _preset_config().resolve_preset(_request(*names))
+
+
+def test_request_naming_no_map_is_rejected_when_its_params_are_built():
+    # the HTTP layer turns a ValueError from here into a 400
+    params = QwenImageTatamiSamplingParams(lora=[{"name": "roughness"}])
+    server_args = SimpleNamespace(pipeline_config=_preset_config(), output_path=None)
+
+    with mock.patch.object(SamplingParams, "_adjust"):
+        with pytest.raises(ValueError, match="got \\['roughness'\\]"):
+            params._adjust(server_args)
+        QwenImageTatamiSamplingParams(lora=[{"name": "height"}])._adjust(server_args)
+
+
 @pytest.mark.parametrize(
-    "bit_depth, output_file_name, rejected",
+    "name, output_file_name, rejected",
     (
-        (16, "map.jpg", True),
-        (16, "map.webp", True),
-        (16, "map.png", False),
-        (8, "map.jpg", False),
+        ("height", "map.jpg", True),
+        ("height", "map.webp", True),
+        ("height", "map.png", False),
+        ("basecolor", "map.jpg", False),
     ),
 )
 def test_16_bit_request_for_a_non_png_format_is_rejected_before_generating(
-    bit_depth, output_file_name, rejected
+    name, output_file_name, rejected
 ):
-    config = QwenImageTatamiPipelineConfig(
-        output_channels="grayscale", output_bit_depth=bit_depth
-    )
+    # the bit depth is the selected map's, not the top-level config's 8
     params = QwenImageTatamiSamplingParams(
-        image_path=["texture.png"], output_file_name=output_file_name
+        lora=[{"name": name}], output_file_name=output_file_name
     )
+    server_args = SimpleNamespace(pipeline_config=_preset_config(), output_path=None)
 
-    if rejected:
-        with pytest.raises(ValueError, match='output_format="png"'):
-            params._validate_with_pipeline_config(config)
-    else:
-        params._validate_with_pipeline_config(config)
+    with mock.patch.object(SamplingParams, "_adjust"):
+        if rejected:
+            with pytest.raises(ValueError, match='output_format="png"'):
+                params._adjust(server_args)
+        else:
+            params._adjust(server_args)
+
+
+@pytest.mark.parametrize("multi_map", (True, False))
+def test_warmup_request_runs_through_the_first_maps_lora(multi_map):
+    config = (
+        _preset_config()
+        if multi_map
+        else QwenImageTatamiPipelineConfig(prompt_embeds_path="albedo.safetensors")
+    )
+    params = QwenImageTatamiSamplingParams()
+    server_args = SimpleNamespace(pipeline_config=config)
+
+    params.prepare_synthetic_warmup_request_for_queue(SimpleNamespace(), server_args)
+
+    # a single-map server has its LoRA merged, so warmup names none
+    assert params.lora == (
+        (LoRAAdapterRequest(name="basecolor"),) if multi_map else None
+    )
+    config.resolve_preset(SimpleNamespace(sampling_params=params))
+
+
+def test_single_map_config_needs_no_lora_field():
+    config = QwenImageTatamiPipelineConfig(prompt_embeds_path="albedo.safetensors")
+
+    preset = config.resolve_preset(_request())
+
+    assert preset.prompt_embeds_path == "albedo.safetensors"
+    assert preset.vae_weights_path is None
+    assert config.all_presets() == (preset,)
+
+
+@pytest.mark.parametrize(
+    "preset",
+    (
+        {"vae_weights_path": "vae.safetensors"},
+        {"prompt_embeds_path": "e.safetensors", "lora_path": "l.safetensors"},
+        {"prompt_embeds_path": "e.safetensors", "output_bit_depth": 12},
+    ),
+)
+def test_malformed_preset_fails_when_the_config_loads(preset):
+    with pytest.raises((ValueError, msgspec.ValidationError)):
+        QwenImageTatamiPipelineConfig(presets={"basecolor": preset})
+
+
+def test_presets_and_single_map_fields_are_exclusive():
+    with pytest.raises(ValueError, match="either presets or prompt_embeds_path"):
+        QwenImageTatamiPipelineConfig(
+            prompt_embeds_path="albedo.safetensors",
+            presets={"height": {"prompt_embeds_path": "depth.safetensors"}},
+        )
+
+
+def test_presets_load_from_the_pipeline_config_json(tmp_path):
+    path = tmp_path / "tatami.json"
+    path.write_text(
+        json.dumps({"presets": {"normal": {"prompt_embeds_path": "n.safetensors"}}})
+    )
+    config = QwenImageTatamiPipelineConfig()
+
+    config.load_from_json(str(path))
+
+    assert config.presets == {
+        "normal": TatamiPreset(prompt_embeds_path="n.safetensors")
+    }
+
+
+def test_each_request_gets_its_presets_embedding(tmp_path):
+    paths = {}
+    for name in ("albedo", "depth"):
+        paths[name] = str(tmp_path / f"{name}.safetensors")
+        save_file({"conditioning": torch.randn(1, 5, 8)}, paths[name])
+    config = QwenImageTatamiPipelineConfig(
+        presets={
+            "basecolor": {"prompt_embeds_path": paths["albedo"]},
+            "roughness": {"prompt_embeds_path": paths["albedo"]},
+            "height": {"prompt_embeds_path": paths["depth"]},
+        }
+    )
+    server_args = SimpleNamespace(pipeline_config=config)
+
+    with mock.patch.object(PrecomputedPromptEmbedsStage, "device", torch.device("cpu")):
+        stage = PrecomputedPromptEmbedsStage(
+            [preset.prompt_embeds_path for preset in config.all_presets()],
+            dtype=torch.float32,
+        )
+        seen = {}
+        for name in ("height", "basecolor", "roughness", "height"):
+            batch = _request(name)
+            stage.forward(batch, server_args)
+            seen[name] = batch.prompt_embeds[0]
+
+    assert len(stage.prompt_embeds) == 2
+    assert seen["basecolor"] is seen["roughness"]
+    assert torch.equal(seen["height"], load_precomputed_prompt_embeds(paths["depth"]))
+    assert not torch.equal(seen["height"], seen["basecolor"])
+
+
+def test_each_request_decodes_with_its_presets_vae():
+    config = _preset_config()
+    vaes = {
+        None: torch.nn.Identity(),
+        "albedo_vae.safetensors": torch.nn.Identity(),
+        "depth_vae.safetensors": torch.nn.Identity(),
+    }
+    stage = RoutedDecoderDecodingStage(vae=vaes[None], vaes=vaes)
+    decoded_with = []
+
+    def record(self, batch, server_args):
+        decoded_with.append(self.vae)
+
+    with mock.patch.object(DecodingStage, "forward", record):
+        for name in ("height", "basecolor", "height"):
+            stage.forward(_request(name), SimpleNamespace(pipeline_config=config))
+
+    assert decoded_with == [
+        vaes["depth_vae.safetensors"],
+        vaes["albedo_vae.safetensors"],
+        vaes["depth_vae.safetensors"],
+    ]
+
+
+def test_postprocess_follows_the_requests_preset():
+    config = _preset_config()
+    frames = _frames((0.2, 0.3, 0.4), (0.6, 0.7, 0.8))
+
+    height = config.postprocess_decoded_batch(frames, _request("height"), None)
+    basecolor = config.postprocess_decoded_batch(frames, _request("basecolor"), None)
+
+    assert height.dtype == torch.uint16 and height.shape[1] == 1
+    assert basecolor.dtype == torch.float32 and basecolor.shape[1] == 3
