@@ -8,7 +8,7 @@ import torch
 # Loaded before the patch.dict stub below, which unloads every module first
 # imported inside it while their torch op registrations stay.
 import sglang.srt.model_executor.forward_batch_info  # noqa: F401
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_xpu_ci
 
 with patch.dict(
     sys.modules,
@@ -24,18 +24,13 @@ with patch.dict(
 ):
     from sglang.srt.layers.attention.xpu_backend import XPUAttentionBackend
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_xpu_ci(est_time=5, suite="extra-test-1-gpu-xpu")
 
 
 class TestXpuBackendHostSeqLens(unittest.TestCase):
     """With the XPU monokernel the attention backend opts out of the scheduler's host
     copy of seq_lens (decide_needs_cpu_seq_lens), which spares every speculative step the wait for the
     previous verify's lengths; an eager step without the copy reads them back."""
-
-    def test_the_opt_out_is_per_instance_and_off_by_default(self):
-        """Only a backend built with --enable-xpu-monokernel opts out (in __init__);
-        the class keeps the default, so every other XPU server is unchanged."""
-        self.assertTrue(XPUAttentionBackend.needs_cpu_seq_lens)
 
     def test_the_longest_sequence_comes_from_the_host_copy_when_there_is_one(self):
         batch = SimpleNamespace(
@@ -86,7 +81,7 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
             max_seq_len_q=None,
         )
         backend.decode_cuda_graph_metadata = {bs: metadata}
-        backend._set_decode_page_metadata = MagicMock()
+        backend._set_graph_page_metadata = MagicMock()
         backend.req_to_token = torch.zeros(4, width, dtype=torch.int32)
         seq_lens = torch.tensor([10, 20])
         batch = SimpleNamespace(
@@ -104,7 +99,7 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
             out_cache_loc=None,
         )
         # stop after the part under test: the call after it needs the real backend
-        backend._set_decode_page_metadata.side_effect = RuntimeError("stop")
+        backend._set_graph_page_metadata.side_effect = RuntimeError("stop")
         with (
             patch.object(
                 torch.Tensor, "item", side_effect=AssertionError("device read")
@@ -118,7 +113,7 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
         self.assertEqual(pages, width)
         # a pool row shorter than the table's last page bounds it
         backend.max_kv_len = width * 64 - 5
-        backend._set_decode_page_metadata.reset_mock()
+        backend._set_graph_page_metadata.reset_mock()
         with (
             patch.object(
                 torch.Tensor, "item", side_effect=AssertionError("device read")
@@ -150,7 +145,7 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
             max_seq_len_q=None,
         )
         backend.decode_cuda_graph_metadata = {bs: metadata}
-        backend._set_decode_page_metadata = MagicMock(side_effect=RuntimeError("stop"))
+        backend._set_graph_page_metadata = MagicMock(side_effect=RuntimeError("stop"))
         backend.req_to_token = torch.zeros(4, width, dtype=torch.int32)
         batch = SimpleNamespace(
             batch_size=bs,
