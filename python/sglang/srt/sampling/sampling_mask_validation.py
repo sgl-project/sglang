@@ -5,7 +5,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
-from sglang.srt.disaggregation.utils import TransferBackend, lacks_decode_peer
+from sglang.srt.disaggregation.utils import (
+    ResolvedTransferBackend,
+    TransferBackend,
+    lacks_decode_peer,
+)
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.sampling.sampling_params import TOP_K_ALL, SamplingParams
@@ -24,7 +28,7 @@ def validate_sampling_mask_request(
     max_tokens: int,
     spec_algorithm: SpeculativeAlgorithm,
     disaggregation_mode: DisaggregationMode,
-    transfer_backend: TransferBackend,
+    transfer_backend: ResolvedTransferBackend,
 ) -> Optional[str]:
     """Return an error when this server cannot return the request's masks.
 

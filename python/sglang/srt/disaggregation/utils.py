@@ -34,6 +34,10 @@ from sglang.srt.arg_groups.fields.disagg import DEFERRED_DECODE_ALLOCATION_POLIC
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width, is_deepseek_dsa
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
+from sglang.srt.disaggregation.registry import (
+    TransferBackendClasses,
+    load_transfer_backend,
+)
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
@@ -46,9 +50,12 @@ from sglang.srt.utils import is_npu
 from sglang.srt.utils.msgpack_utils import enc_hook, ext_hook
 
 if TYPE_CHECKING:
-    from sglang.srt.disaggregation.base.conn import KVArgs, StateType
+    from sglang.srt.disaggregation.base.conn import (
+        BaseKVBootstrapServer,
+        KVArgs,
+        StateType,
+    )
     from sglang.srt.disaggregation.common.conn import (
-        CommonKVBootstrapServer,
         CommonKVManager,
         CommonKVReceiver,
         CommonKVSender,
@@ -434,7 +441,7 @@ def lacks_decode_peer(
     req: Union[Req, GenerateReqInput, TokenizedGenerateReqInput],
     *,
     disaggregation_mode: DisaggregationMode,
-    transfer_backend: TransferBackend,
+    transfer_backend: ResolvedTransferBackend,
 ) -> bool:
     """Whether a request to a prefill server names no bootstrap host, so that
     no decode can find its KV. The caller passes its own mode and backend."""
@@ -449,7 +456,7 @@ def answered_by_prefill(
     req: Req,
     *,
     disaggregation_mode: DisaggregationMode,
-    transfer_backend: TransferBackend,
+    transfer_backend: ResolvedTransferBackend,
 ) -> bool:
     """Whether the prefill server answers this admitted request by itself: it
     has no decode peer, and asks for no more than the token prefill samples.
@@ -1214,6 +1221,14 @@ class TransferBackend(Enum):
     ASCEND = "ascend"
     FAKE = "fake"
 
+    @classmethod
+    def resolve(cls, name: str) -> ResolvedTransferBackend:
+        plugin = load_transfer_backend(name)
+        return plugin if plugin is not None else cls(name)
+
+
+ResolvedTransferBackend = TransferBackend | TransferBackendClasses
+
 
 class KVClassType(Enum):
     KVARGS = "kvargs"
@@ -1225,28 +1240,29 @@ class KVClassType(Enum):
 
 @overload
 def get_kv_class(
-    transfer_backend: TransferBackend, class_type: Literal[KVClassType.KVARGS]
+    transfer_backend: ResolvedTransferBackend, class_type: Literal[KVClassType.KVARGS]
 ) -> Type[KVArgs]: ...
 @overload
 def get_kv_class(
-    transfer_backend: TransferBackend, class_type: Literal[KVClassType.MANAGER]
+    transfer_backend: ResolvedTransferBackend, class_type: Literal[KVClassType.MANAGER]
 ) -> Type[CommonKVManager]: ...
 @overload
 def get_kv_class(
-    transfer_backend: TransferBackend, class_type: Literal[KVClassType.SENDER]
+    transfer_backend: ResolvedTransferBackend, class_type: Literal[KVClassType.SENDER]
 ) -> Type[CommonKVSender]: ...
 @overload
 def get_kv_class(
-    transfer_backend: TransferBackend, class_type: Literal[KVClassType.RECEIVER]
+    transfer_backend: ResolvedTransferBackend, class_type: Literal[KVClassType.RECEIVER]
 ) -> Type[CommonKVReceiver]: ...
 @overload
 def get_kv_class(
-    transfer_backend: TransferBackend, class_type: Literal[KVClassType.BOOTSTRAP_SERVER]
-) -> Type[CommonKVBootstrapServer]: ...
+    transfer_backend: ResolvedTransferBackend,
+    class_type: Literal[KVClassType.BOOTSTRAP_SERVER],
+) -> Type[BaseKVBootstrapServer]: ...
 
 
 def get_kv_class(
-    transfer_backend: TransferBackend, class_type: KVClassType
+    transfer_backend: ResolvedTransferBackend, class_type: KVClassType
 ) -> Optional[Type]:
     from sglang.srt.disaggregation.base import KVArgs
 
@@ -1254,7 +1270,14 @@ def get_kv_class(
     if class_type == KVClassType.KVARGS:
         return KVArgs
 
-    if transfer_backend == TransferBackend.MOONCAKE:
+    if isinstance(transfer_backend, TransferBackendClasses):
+        class_mapping = {
+            KVClassType.MANAGER: transfer_backend.manager,
+            KVClassType.SENDER: transfer_backend.sender,
+            KVClassType.RECEIVER: transfer_backend.receiver,
+            KVClassType.BOOTSTRAP_SERVER: transfer_backend.bootstrap_server,
+        }
+    elif transfer_backend == TransferBackend.MOONCAKE:
         from sglang.srt.disaggregation.mooncake import (
             MooncakeKVBootstrapServer,
             MooncakeKVManager,
@@ -2222,7 +2245,7 @@ def setup_page_row_kv_args(
     kv_args: KVArgs,
     *,
     token_to_kv_pool,
-    transfer_backend: TransferBackend,
+    transfer_backend: ResolvedTransferBackend,
     draft_token_to_kv_pool=None,
     draft_window_pages: int = 0,
 ) -> None:

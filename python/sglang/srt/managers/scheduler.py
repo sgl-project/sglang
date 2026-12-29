@@ -1907,7 +1907,7 @@ class Scheduler(
         self.disagg_decode_transfer_queue = None
         self.disagg_decode_admit_cap = None
 
-        self.transfer_backend = TransferBackend(
+        self.transfer_backend = TransferBackend.resolve(
             get_disagg().disaggregation_transfer_backend
         )
 

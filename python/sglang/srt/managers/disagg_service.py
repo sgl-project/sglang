@@ -4,7 +4,12 @@ import logging
 import os
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.disaggregation.utils import KVClassType, TransferBackend, get_kv_class
+from sglang.srt.disaggregation.utils import (
+    KVClassType,
+    ResolvedTransferBackend,
+    TransferBackend,
+    get_kv_class,
+)
 from sglang.srt.runtime_context import (
     get_disagg,
     get_parallel,
@@ -17,7 +22,9 @@ logger = logging.getLogger(__name__)
 def start_disagg_service():
     # Start kv bootstrap server on prefill
     disagg_mode = DisaggregationMode(get_disagg().disaggregation_mode)
-    transfer_backend = TransferBackend(get_disagg().disaggregation_transfer_backend)
+    transfer_backend = TransferBackend.resolve(
+        get_disagg().disaggregation_transfer_backend
+    )
     if transfer_backend is TransferBackend.FAKE:
         return None
 
@@ -57,7 +64,7 @@ def rust_server_serves_kv_bootstrap(transfer_backend: str) -> bool:
     from sglang.srt.disaggregation.common.conn import CommonKVBootstrapServer
 
     server_class = get_kv_class(
-        TransferBackend(transfer_backend), KVClassType.BOOTSTRAP_SERVER
+        TransferBackend.resolve(transfer_backend), KVClassType.BOOTSTRAP_SERVER
     )
     return server_class is not None and issubclass(
         server_class, CommonKVBootstrapServer
@@ -75,7 +82,7 @@ def start_disagg_service_for_rust_server():
     return start_disagg_service()
 
 
-def maybe_create_ascend_config_store(transfer_backend: TransferBackend) -> None:
+def maybe_create_ascend_config_store(transfer_backend: ResolvedTransferBackend) -> None:
     """Also called directly by the rust-server scheduler: there the KV
     bootstrap server is either the embedded rust server's registry (see
     ``rust_server_serves_kv_bootstrap``) or the backend's own server, which

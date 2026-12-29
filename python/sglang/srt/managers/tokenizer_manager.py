@@ -1426,7 +1426,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return False
         if obj.parallel_sample_num == 1:
             return False
-        transfer_backend = TransferBackend(get_disagg().disaggregation_transfer_backend)
+        transfer_backend = TransferBackend.resolve(
+            get_disagg().disaggregation_transfer_backend
+        )
         if transfer_backend == TransferBackend.FAKE:
             return False
         return not all(
@@ -2811,7 +2813,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             bootstrap_room = obj.bootstrap_room
             # Neither has a decode that would look the room up.
-            transfer_backend = TransferBackend(
+            transfer_backend = TransferBackend.resolve(
                 get_disagg().disaggregation_transfer_backend
             )
             if bootstrap_room is None and (

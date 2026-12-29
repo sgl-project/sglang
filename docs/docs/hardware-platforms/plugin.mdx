@@ -974,6 +974,48 @@ sglang serve --model-path <model> [options]
 # Look for "Scheduler initialized!" in logs
 ```
 
+### Prefill-decode transfer backends
+
+A general plugin can add a name to `--disaggregation-transfer-backend`.
+Install the package on both prefill and decode workers and select the same
+backend on both sides. Using the entry point from the quick start, define
+the following functions in `my_general_plugin/__init__.py`.
+
+```python
+from sglang.srt.disaggregation.registry import (
+    TransferBackendClasses,
+    register_transfer_backend,
+)
+
+
+def register():
+    register_transfer_backend("my-transfer", load_backend)
+
+
+def load_backend():
+    from sglang.srt.disaggregation.common.conn import CommonKVBootstrapServer
+
+    from .conn import MyKVManager, MyKVReceiver, MyKVSender
+
+    return TransferBackendClasses(
+        manager=MyKVManager,
+        sender=MyKVSender,
+        receiver=MyKVReceiver,
+        bootstrap_server=CommonKVBootstrapServer,
+    )
+```
+
+SGLang caches the loader result in each process that resolves the backend.
+Keep native imports in the loader and initialize device resources in the
+manager. The manager, sender, and receiver follow the interfaces in
+`sglang.srt.disaggregation.common.conn` and share SGLang's `KVArgs`.
+The manager owns the transport.
+
+The embedded Rust server handles bootstrap for subclasses of
+`CommonKVBootstrapServer`. For a separate bootstrap service, implement
+`BaseKVBootstrapServer` directly. Registration rejects duplicate names
+and keeps existing feature restrictions such as decode context parallelism.
+
 ### Weight placement providers
 
 An SRT general plugin can register a weight offloader without replacing private
