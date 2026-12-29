@@ -550,7 +550,8 @@ app.router.route_class = ORJSONRoute
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    # Auth is a bearer API key, not cookies; wildcard origins must not carry credentials.
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
