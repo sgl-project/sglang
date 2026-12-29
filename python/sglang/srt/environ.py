@@ -2401,8 +2401,9 @@ class Envs:
     # ROCm gfx950 / gfx942, pure TP: each rank keeps 1/tp of a prefill's tokens through
     # the replicated per-token work; attention heads and experts stay TP-sharded.
     SGLANG_DSV4_TOKEN_PARALLEL_PREFILL = EnvBool(False)
-    # ... only for extend batches of at least this many tokens.
-    SGLANG_DSV4_TOKEN_PARALLEL_MIN_TOKENS = EnvInt(2048)
+    # ... only for extend batches of at least this many tokens. Unset defaults to
+    # 2048 on gfx950 and 8192 on gfx942.
+    SGLANG_DSV4_TOKEN_PARALLEL_MIN_TOKENS = EnvInt(None)
     # ... also while DSpark captures the target's aux hidden states; the captured
     # layers are all-gathered for the draft.
     SGLANG_DSV4_TOKEN_PARALLEL_DSPARK = EnvBool(False)

@@ -517,9 +517,16 @@ def _config(model) -> TokenParallelConfig:
     if config is None:
         from sglang.srt.environ import envs
 
+        min_tokens = envs.SGLANG_DSV4_TOKEN_PARALLEL_MIN_TOKENS.get()
+        if min_tokens is None:
+            from sglang.srt.utils import is_gfx942_supported
+
+            # MI300X at TP4 breaks even at 8K tokens: a 4K prompt alone has 8% more
+            # TTFT token-parallel, a 14K one 7% less.
+            min_tokens = 8192 if is_gfx942_supported() else 2048
         config = TokenParallelConfig(
             enabled=envs.SGLANG_DSV4_TOKEN_PARALLEL_PREFILL.get(),
-            min_tokens=envs.SGLANG_DSV4_TOKEN_PARALLEL_MIN_TOKENS.get(),
+            min_tokens=min_tokens,
             dspark=envs.SGLANG_DSV4_TOKEN_PARALLEL_DSPARK.get(),
             bf16_kv_source=envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get(),
         )

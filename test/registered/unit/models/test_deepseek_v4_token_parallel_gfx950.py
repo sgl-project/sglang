@@ -10,9 +10,11 @@ reductions are exact in any order.
 
 A fake AITER engine checks the start-up path: on gfx950 the reduce-scatter engine
 is built with the mesh algorithm and preflighted, and a failed preflight fails the
-start; gfx942 takes ExactCollectives and builds no AITER engine.
+start; gfx942 takes ExactCollectives and builds no AITER engine. The unset batch
+threshold follows the arch.
 """
 
+import os
 import socket
 import sys
 import traceback
@@ -24,6 +26,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from sglang.srt.environ import envs
 from sglang.srt.models.deepseek_common.amd import deepseek_v4_token_parallel as tp
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -434,6 +437,25 @@ class TestStaticCheck(CustomTestCase):
                 mock.patch.dict(sys.modules, modules),
             ):
                 self.assertEqual(tp._static_check(model), want)
+
+
+class TestMinTokensDefault(CustomTestCase):
+    def test_unset_threshold_follows_the_arch(self):
+        """Unset, the smallest token-parallel batch is 2048 tokens on gfx950 and 8192
+        on gfx942, where MI300X breaks even; a set value is used as is on both."""
+        field = envs.SGLANG_DSV4_TOKEN_PARALLEL_MIN_TOKENS
+        for arch, want in (("gfx950", 2048), ("gfx942", 8192)):
+            utils = ModuleType("sglang.srt.utils")
+            utils.is_gfx942_supported = lambda a=arch: a == "gfx942"
+            with (
+                self.subTest(arch=arch),
+                mock.patch.dict(sys.modules, {"sglang.srt.utils": utils}),
+                mock.patch.dict(os.environ),
+            ):
+                field.clear()
+                self.assertEqual(tp._config(SimpleNamespace()).min_tokens, want)
+                with field.override(4096):
+                    self.assertEqual(tp._config(SimpleNamespace()).min_tokens, 4096)
 
 
 class TestStateScope(CustomTestCase):
