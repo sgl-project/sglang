@@ -8,8 +8,9 @@ One rank's ``out[token] = sum over its top-k experts of weight * W2[e] @ swiglu(
 ``QuarkW4A4MXFp4MoE`` keeps them for triton_kernels; nothing is copied or repacked.
 
 Coverage. gfx942 only; one shape, the one it was measured on: up to 128 experts,
-hidden 6144, 768 intermediate columns a rank (MiniMax-M3.1 at TP4), top-4, clamped
-SwiGLU-OAI, an expert's gate rows before its up rows in ``w13``. ``prepare`` returns
+hidden 6144, 768 intermediate columns a rank (MiniMax-M3.1 at TP4, Mistral-Large-4 at
+TP8), top-4, clamped SwiGLU-OAI or plain SwiGLU, an expert's gate rows before its up
+rows in ``w13``. ``prepare`` returns
 None for anything else and the caller keeps the triton_kernels path, which also
 serves every batch of more than ``MAX_ROWS`` rows.
 
@@ -33,7 +34,8 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["MAX_ROWS", "W4a16Experts", "prepare", "w4a16_experts_gfx942"]
 
-# The one shape the kernels are written and measured for: MiniMax-M3.1 at TP4.
+# The one shape the kernels are written and measured for: MiniMax-M3.1 at TP4 and
+# Mistral-Large-4 at TP8.
 HIDDEN = 6144
 INTER = 768  # a rank's share of an expert's intermediate width
 TOP_K = 4
@@ -61,7 +63,8 @@ class W4a16Experts(msgspec.Struct, frozen=True):
     s13: int
     w2: int
     s2: int
-    sigmoid: torch.Tensor
+    # The f32 table gate_up reads: _sigmoid_table or _silu_table.
+    table: torch.Tensor
     kernels: _Kernels
     # The tensors that own the bytes behind the addresses.
     owners: tuple
@@ -69,6 +72,7 @@ class W4a16Experts(msgspec.Struct, frozen=True):
 
 _compiled: dict = {}
 _sigmoid: dict = {}
+_silu: dict = {}
 _logged: set = set()
 
 
@@ -82,7 +86,22 @@ def _sigmoid_table(device) -> torch.Tensor:
     return _sigmoid[device]
 
 
-def _build(*, alpha: float, limit: float, device) -> _Kernels:
+# silu_and_mul's SiLU of every BF16 bit pattern: that kernel fills it (with up = 1),
+# so it is the BF16-rounded SiLU the triton_kernels path multiplies by the up half.
+def _silu_table(device) -> torch.Tensor:
+    if device not in _silu:
+        from sglang.kernels.ops.activation import silu_and_mul
+
+        bits = torch.arange(1 << 16, dtype=torch.int32, device=device)
+        gates = bits.to(torch.int16).view(torch.bfloat16)
+        gate_up = torch.cat([gates, torch.ones_like(gates)]).view(1, -1)
+        out = torch.empty_like(gates).view(1, -1)
+        silu_and_mul(gate_up, out)
+        _silu[device] = out.view(-1).float().contiguous()
+    return _silu[device]
+
+
+def _build(*, alpha: Optional[float], limit: Optional[float], device) -> _Kernels:
     import flydsl.compiler as flyc
 
     from . import combine, down, gate_up, prep
@@ -107,7 +126,9 @@ def _build(*, alpha: float, limit: float, device) -> _Kernels:
 
 # The kernels of this SwiGLU on this device, built once a process;
 # None when they cannot be had here, which is reported once and not retried.
-def _compile(*, alpha: float, limit: float, device) -> Optional[_Kernels]:
+def _compile(
+    *, alpha: Optional[float], limit: Optional[float], device
+) -> Optional[_Kernels]:
     key = (alpha, limit, device)
     if key not in _compiled:
         try:
@@ -152,6 +173,7 @@ def _rejection(
     hidden_size,
     intermediate_size,
     top_k,
+    alpha,
     limit,
 ):
     # The bytes of another row order look the same: the caller has to name its order.
@@ -182,8 +204,10 @@ def _rejection(
         lo, hi = torch.aminmax(scale)
         if int(lo) not in SCALE_CODES or int(hi) not in SCALE_CODES:
             return f"E8M0 scale codes {int(lo)}..{int(hi)} leave the exact BF16 range"
+    if (alpha is None) != (limit is None):
+        return f"SwiGLU with alpha {alpha} and limit {limit} is not covered"
     # torch clamps a BF16 tensor at the BF16 of the limit; the kernel at its f32.
-    if torch.tensor(limit, dtype=torch.bfloat16).item() != limit:
+    if limit is not None and torch.tensor(limit, dtype=torch.bfloat16).item() != limit:
         return f"clamp limit {limit} is not a BF16 value"
     return None
 
@@ -199,15 +223,16 @@ def prepare(
     hidden_size: int,
     intermediate_size: int,
     top_k: Optional[int],
-    alpha: float,
-    limit: float,
+    alpha: Optional[float],
+    limit: Optional[float],
 ) -> Optional[W4a16Experts]:
     """Check one layer against the coverage and compile the kernels (once a process).
 
     ``w13`` / ``w2`` and ``s13`` / ``s2`` are the u8 tensors under the layer's
     triton_kernels weights and scales (``.storage.data``): ``[E, K / 2, N]`` and
     ``[E, K / 32, N]`` views of row-major memory. ``w13_rows`` names the order of an
-    expert's rows in ``w13``; only ``GATE_ROWS_FIRST`` is covered. Returns None, and
+    expert's rows in ``w13``; only ``GATE_ROWS_FIRST`` is covered. ``alpha`` and ``limit``
+    are SwiGLU-OAI's; both None is plain SwiGLU. Returns None, and
     logs why, when the layer is not covered or the kernels cannot be built here."""
     reason = _rejection(
         w13=w13,
@@ -219,6 +244,7 @@ def prepare(
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
         top_k=top_k,
+        alpha=alpha,
         limit=limit,
     )
     if reason is not None:
@@ -226,7 +252,9 @@ def prepare(
             _logged.add(reason)
             logger.info("w4a16_experts_gfx942 is not used: %s", reason)
         return None
-    kernels = _compile(alpha=float(alpha), limit=float(limit), device=w13.device)
+    if limit is not None:
+        alpha, limit = float(alpha), float(limit)
+    kernels = _compile(alpha=alpha, limit=limit, device=w13.device)
     if kernels is None:  # reported where it failed
         return None
     owners = (w13, s13, w2, s2)
@@ -235,7 +263,7 @@ def prepare(
         s13=s13.untyped_storage().data_ptr(),
         w2=w2.untyped_storage().data_ptr(),
         s2=s2.untyped_storage().data_ptr(),
-        sigmoid=_sigmoid_table(w13.device),
+        table=(_silu_table if limit is None else _sigmoid_table)(w13.device),
         kernels=kernels,
         owners=owners,
     )
@@ -281,7 +309,7 @@ def w4a16_experts_gfx942(
     )  # fmt: skip
     k.gate_up(
         layer.w13, layer.s13, xp.data_ptr(), tab.data_ptr(),
-        layer.sigmoid.data_ptr(), act.data_ptr(), stream,
+        layer.table.data_ptr(), act.data_ptr(), stream,
     )  # fmt: skip
     k.down(
         layer.w2, layer.s2, act.data_ptr(), tab.data_ptr(), ids.data_ptr(),

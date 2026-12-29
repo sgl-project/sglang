@@ -65,7 +65,9 @@ def _prepare(packed, **changes):
 
 # Random experts with every E2M1 code pair and E8M0 codes drawn from scale_codes;
 # identity makes expert 0's gate/up product x[:1536], its weight the identity there.
-def _experts(seed: int, scale_codes, identity=False, count=EXPERTS) -> SimpleNamespace:
+def _experts(
+    seed: int, scale_codes, swiglu: str, identity=False, count=EXPERTS
+) -> SimpleNamespace:
     g = torch.Generator(device="cuda").manual_seed(seed)
     choices = torch.tensor(scale_codes, dtype=torch.uint8, device="cuda")
 
@@ -86,9 +88,12 @@ def _experts(seed: int, scale_codes, identity=False, count=EXPERTS) -> SimpleNam
         # E2M1 code 2 is 1.0 and E8M0 code 127 is 2^0; the low nibble is the even K.
         w13[0, n, n // 2] = (2 << (4 * (n % 2))).to(torch.uint8)
         s13[0] = 127
-    layer = _prepare((w13, s13, w2, s2))
+    changes = {} if swiglu == "oai" else dict(alpha=None, limit=None)
+    layer = _prepare((w13, s13, w2, s2), **changes)
     assert layer is not None
-    return SimpleNamespace(layer=layer, packed=(w13, s13, w2, s2), count=count)
+    return SimpleNamespace(
+        layer=layer, packed=(w13, s13, w2, s2), count=count, swiglu=_SWIGLU[swiglu]
+    )
 
 
 # Expert e's exact weights: gate/up f64 [1536, 6144], down f64 [6144, 768].
@@ -97,22 +102,30 @@ def _values(experts, e: int):
     return _decode(codes=w13, scales=s13)[0], _decode(codes=w2, scales=s2)[0]
 
 
+# SwiGLU-OAI is MiniMax-M3.1's activation, plain SwiGLU is Mistral-Large-4's.
+@pytest.fixture(scope="module", params=["oai", "plain"])
+def swiglu(request):
+    return request.param
+
+
 @pytest.fixture(scope="module")
-def experts():
+def experts(swiglu):
     # Scales that keep a random activation's products near one.
-    return _experts(seed=0, scale_codes=range(116, 122))
+    return _experts(seed=0, scale_codes=range(116, 122), swiglu=swiglu)
 
 
 @pytest.fixture(scope="module")
-def edge_experts():
+def edge_experts(swiglu):
     # Both ends of the range the decode covers (2 .. 252), and both parities.
-    return _experts(seed=1, scale_codes=(2, 3, 120, 121, 251, 252), identity=True)
+    codes = (2, 3, 120, 121, 251, 252)
+    return _experts(seed=1, scale_codes=codes, swiglu=swiglu, identity=True)
 
 
 @pytest.fixture(scope="module")
-def all_experts():
+def all_experts(swiglu):
     # As many experts as the model has: the slot table gives a lane two of them.
-    return _experts(seed=2, scale_codes=range(116, 122), count=MAX_EXPERTS)
+    codes = range(116, 122)
+    return _experts(seed=2, scale_codes=codes, swiglu=swiglu, count=MAX_EXPERTS)
 
 
 # Experts on both sides of every boundary of the slot table's prefix sum,
@@ -165,6 +178,18 @@ def _clamped_swiglu_oai(gate_up: torch.Tensor) -> torch.Tensor:
     return swiglu.to(torch.bfloat16)
 
 
+def _plain_swiglu(gate_up: torch.Tensor) -> torch.Tensor:
+    from sgl_kernel import silu_and_mul
+
+    out = torch.empty((len(gate_up), INTER), dtype=torch.bfloat16, device="cuda")
+    silu_and_mul(gate_up.contiguous(), out)
+    return out
+
+
+# What the triton_kernels path applies to a BF16 gate/up product.
+_SWIGLU = {"oai": _clamped_swiglu_oai, "plain": _plain_swiglu}
+
+
 # The kernel's first two launches alone: the SwiGLU of the gate/up product,
 # BF16 [4 S, 768] in K order, zeros for a pair without a slot.
 def _gate_up(*, layer, x, ids, weights) -> torch.Tensor:
@@ -182,7 +207,7 @@ def _gate_up(*, layer, x, ids, weights) -> torch.Tensor:
         rows, stream,
     )  # fmt: skip
     k.gate_up(
-        layer.w13, layer.s13, xp.data_ptr(), tab.data_ptr(), layer.sigmoid.data_ptr(),
+        layer.w13, layer.s13, xp.data_ptr(), tab.data_ptr(), layer.table.data_ptr(),
         act.data_ptr(), stream,
     )  # fmt: skip
     torch.cuda.synchronize()
@@ -208,16 +233,17 @@ def test_gate_up_of_a_one_hot_activation_is_the_swiglu_of_a_weight_column(
         columns = torch.stack(
             [gate_up_of[int(e)][:, hot[t]] for t in range(rows) for e in ids[t]]
         )
-        want = _clamped_swiglu_oai((64.0 * columns).to(torch.bfloat16))
+        want = experts.swiglu((64.0 * columns).to(torch.bfloat16))
         assert torch.equal(act.float(), want.float())
 
 
-# A BF16 gate whose SwiGLU with up = 0 is exactly 1.
-def _unit_gate() -> float:
+# A BF16 gate whose SwiGLU with this up is exactly 1.
+def _unit_gate(swiglu, up: float) -> float:
     gates = torch.arange(1.0, 1.5, 1 / 128, device="cuda").to(torch.bfloat16)
     gate_up = torch.zeros((1, 2 * INTER), dtype=torch.bfloat16, device="cuda")
     gate_up[0, : len(gates)] = gates
-    unit = gates[_clamped_swiglu_oai(gate_up)[0, : len(gates)] == 1.0]
+    gate_up[0, INTER:] = up
+    unit = gates[swiglu(gate_up)[0, : len(gates)] == 1.0]
     assert len(unit) > 0
     return float(unit[0])
 
@@ -228,12 +254,14 @@ def test_block_of_a_one_hot_activation_is_a_down_weight_column(edge_experts):
     rows = 64
     g = torch.Generator().manual_seed(7)
     ids, weights = _only_expert_0(rows)
-    gate = _unit_gate()
+    up = 0.0 if edge_experts.swiglu is _clamped_swiglu_oai else 1.0
+    gate = _unit_gate(edge_experts.swiglu, up)
     down = _values(edge_experts, 0)[1]
     for _ in range(4):
         hot = torch.randint(0, INTER, (rows,), generator=g).cuda()
         x = torch.zeros((rows, HIDDEN), dtype=torch.bfloat16, device="cuda")
         x[torch.arange(rows), hot] = gate
+        x[torch.arange(rows), INTER + hot] = up
         out = w4a16_experts_gfx942(
             layer=edge_experts.layer, x=x, topk_ids=ids, topk_weights=weights
         )
@@ -258,7 +286,7 @@ def test_swiglu_is_identical_to_the_stock_one_on_every_bf16_gate(edge_experts, r
             x[: len(chunk), :INTER] = chunk
             x[: len(chunk), INTER : 2 * INTER] = up
             act = _gate_up(layer=layer, x=x, ids=ids, weights=weights)[::TOP_K]
-            want = _clamped_swiglu_oai(x[:, : 2 * INTER])
+            want = edge_experts.swiglu(x[:, : 2 * INTER])
             # By value: the product of a -0 activation is +0.
             assert torch.equal(act.float(), want.float()), (up, first)
 
@@ -273,7 +301,7 @@ def _reference(*, experts, x, ids, weights):
         gate_up_weight, down_weight = _values(experts, e)
         for token, j in ((ids == e) & routed).nonzero().tolist():
             gate_up = (gate_up_weight @ x[token].double()).to(torch.bfloat16)
-            act = _clamped_swiglu_oai(gate_up[None])[0]
+            act = experts.swiglu(gate_up[None])[0]
             term = (down_weight @ act.double()) * weights[token, j].double()
             terms[token, j] = term.float()
     out = terms[:, 0]
@@ -345,7 +373,7 @@ def _block_over_nan_buffers(*, layer, x, ids, weights) -> torch.Tensor:
         rows, stream,
     )  # fmt: skip
     k.gate_up(
-        layer.w13, layer.s13, xp.data_ptr(), tab.data_ptr(), layer.sigmoid.data_ptr(),
+        layer.w13, layer.s13, xp.data_ptr(), tab.data_ptr(), layer.table.data_ptr(),
         act.data_ptr(), stream,
     )  # fmt: skip
     k.down(
@@ -462,6 +490,7 @@ def test_cuda_graph_replays_are_bit_identical_to_eager(experts, rows):
         "s2 scale 253",
         "s2 scale 255",
         "limit",
+        "limit without alpha",
     ],
 )
 def test_prepare_rejects_what_the_kernel_does_not_cover(experts, change):
@@ -491,6 +520,8 @@ def test_prepare_rejects_what_the_kernel_does_not_cover(experts, change):
         changes[which] = scales.transpose(1, 2)
     elif change == "limit":  # torch would clamp at the BF16 of 7.3, the kernel at 7.3
         changes["limit"] = 7.3
+    elif change == "limit without alpha":  # GLM-5.3-Flash's clamped SiLU
+        changes["alpha"] = None
     assert _prepare(packed, **changes) is None
 
 

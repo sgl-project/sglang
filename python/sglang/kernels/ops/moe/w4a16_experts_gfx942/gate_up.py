@@ -23,8 +23,11 @@ leaves a weight dword in), and the slot table; ``prep`` writes both.
 
 SwiGLU-OAI rounds to BF16 where ``_clamped_swiglu_oai`` (the stock W4A16 path) does,
 and reads the sigmoid from a table ``torch.sigmoid`` filled, so given the same
-gate/up product the two are bit-identical.
+gate/up product the two are bit-identical. Plain SwiGLU does the same against
+``silu_and_mul``, with a table of its BF16-rounded SiLU.
 """
+
+from typing import Optional
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -63,7 +66,7 @@ STEPS = HIDDEN // 128  # 128-K steps a row in the 16-column form
 QUADS = STEPS // 4  # a scale load covers 4 steps
 HALF_SCALE_DWORDS = 8 * SCALE_DWORDS  # the scale codes of a task's gate (or up) rows
 TASK_SCALE_DWORDS = 2 * HALF_SCALE_DWORDS
-SIGMOID_ENTRIES = 1 << 16  # the table: f32 sigmoid of every BF16 bit pattern
+TABLE_ENTRIES = 1 << 16  # f32 sigmoid (or SiLU) of every BF16 bit pattern
 # The one-pair form stages a task's scale codes in the LDS, a region a wave.
 LDS_BYTES = WAVES * TASK_SCALE_DWORDS * 4
 assert LDS_BYTES <= 64 << 10  # gfx942's LDS a workgroup
@@ -140,15 +143,21 @@ def _diagonal_sum(acc, lane):
     return (q[0] + q[1]) + (q[2] + q[3])
 
 
-# _clamped_swiglu_oai on a (gate, up) pair of f32 sums: BF16 after each tensor op.
+# The f32 table entry of a gate that holds a BF16 value.
+def _lookup(a, g):
+    word = (g.bitcast(fx.Int32) >> 16) & (TABLE_ENTRIES - 1)
+    return ld_i32(a["table"], word).bitcast(fx.Float32)
+
+
+# _clamped_swiglu_oai, or without a limit silu_and_mul, on a (gate, up) pair of f32
+# sums: BF16 after each tensor op.
 def _swiglu(a, g, u):
+    if a["limit"] is None:
+        return bf16_round(_lookup(a, bf16_round(g)) * bf16_round(u))
     g = fx.min(bf16_round(g), fx.Float32(a["limit"]))
     u = fx.max(fx.min(bf16_round(u), fx.Float32(a["limit"])), fx.Float32(-a["limit"]))
     ag = bf16_round(g * fx.Float32(a["alpha"]))
-    sig = ld_i32(a["sig"], (ag.bitcast(fx.Int32) >> 16) & (SIGMOID_ENTRIES - 1))
-    return bf16_round(
-        bf16_round(g * sig.bitcast(fx.Float32)) * bf16_round(u + fx.Float32(1.0))
-    )
+    return bf16_round(bf16_round(g * _lookup(a, ag)) * bf16_round(u + fx.Float32(1.0)))
 
 
 # Two f32 that hold BF16 values, packed into one word.
@@ -272,12 +281,12 @@ def _run(a, bid, tid):
             _row_task(a, slot, j, lane)
 
 
-# launch(w13, s13, xp, tab, sig, out, stream) takes addresses;
-# sig is the f32 sigmoid table indexed by BF16 bits, out BF16 [4 S, 768].
-def build_gate_up(alpha: float, limit: float):
+# launch(w13, s13, xp, tab, table, out, stream) takes addresses; table is f32, indexed
+# by BF16 bits: the sigmoid, or SiLU when alpha and limit are None. out: BF16 [4 S, 768].
+def build_gate_up(alpha: Optional[float], limit: Optional[float]):
     @flyc.kernel(name="w4a16_experts_gfx942_gate_up", known_block_size=[THREADS, 1, 1])
-    def kernel(w13: Int64, s13: Int64, xp: Int64, tab: Int64, sig: Int64, out: Int64):
-        a = {"w13": w13, "s13": s13, "xp": xp, "tab": tab, "sig": sig, "out": out}
+    def kernel(w13: Int64, s13: Int64, xp: Int64, tab: Int64, table: Int64, out: Int64):
+        a = {"w13": w13, "s13": s13, "xp": xp, "tab": tab, "table": table, "out": out}
         a["alpha"], a["limit"] = alpha, limit
         a["slds"] = _scale_lds()
         a["wave"] = uniform(fx.thread_idx.x // 64)
@@ -289,11 +298,11 @@ def build_gate_up(alpha: float, limit: float):
         s13: Int64,
         xp: Int64,
         tab: Int64,
-        sig: Int64,
+        table: Int64,
         out: Int64,
         stream: fx.Stream = _STREAM,
     ):
-        kernel(w13, s13, xp, tab, sig, out).launch(
+        kernel(w13, s13, xp, tab, table, out).launch(
             grid=(BLOCKS,), block=(THREADS,), stream=stream
         )
 

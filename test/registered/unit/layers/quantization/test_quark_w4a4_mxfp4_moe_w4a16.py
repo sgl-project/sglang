@@ -9,6 +9,7 @@ moe.w4a16_experts_gfx942; everything else must stay.
 """
 
 import importlib
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -335,10 +336,12 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
     def test_the_kernel_reads_the_gate_up_rows_as_the_loader_orders_them(self):
         # The kernel reads w13 in place, as the loader leaves it: gate rows first;
         # a loader that reorders the rows must fail here, in both forms of gate/up.
-        scheme, layer = self._covered()
-        for num_tokens in (1, 33):  # every slot one pair; slots of up to 16 pairs
+        plain = dict(gemm1_alpha=None, gemm1_clamp_limit=None)  # Mistral-Large-4
+        # num_tokens: every slot one pair; slots of up to 16 pairs
+        for config, num_tokens in itertools.product(({}, plain), (1, 33)):
+            scheme, layer = self._covered(**config)
             batch = self._batch(num_tokens)
-            with self.subTest(num_tokens=num_tokens):
+            with self.subTest(config=config, num_tokens=num_tokens):
                 with self._kernel_calls() as kernel:
                     from_kernel = _run(scheme, layer, **batch)
                     self.assertEqual(kernel.call_count, 1)
@@ -374,10 +377,9 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
         self.assertIsNone(scheme._w4a16_experts)
 
     def test_what_the_kernel_is_not_for_stays_on_triton_kernels(self):
-        # The kernel is SwiGLU-OAI with a clamp, takes top_k columns alone,
-        # and is not batch invariant: its sums follow the batch's routing.
+        # The kernel takes top_k columns alone and is not batch invariant:
+        # its sums follow the batch's routing.
         for name, config, deterministic in (
-            ("no clamp", dict(gemm1_alpha=None, gemm1_clamp_limit=None), False),
             ("fused shared experts", dict(num_fused_shared_experts=1), False),
             ("deterministic inference", {}, True),
         ):
