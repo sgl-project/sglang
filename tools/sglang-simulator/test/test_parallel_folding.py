@@ -914,27 +914,28 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
     ctrl.mem_pool_host = SimpleNamespace(size_per_token=100)
 
     # BLOCKING mode paces cold-engine L3 prefetches on monotonic wall-clock deltas.
-    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "BLOCKING")
-    clock_ticks = iter([10.0, 11.0, 12.5])
-    monkeypatch.setattr(cc_mod.time, "monotonic", lambda: next(clock_ticks))
-    blk_op = SimpleNamespace(
-        request_id="r_blk",
-        _terminated_flag=False,
-        completed_tokens=0,
-        host_indices=torch.arange(32),
-        hash_value=["h0", "h1"],
-        pool_transfers=None,
-        pool_transfers_done=True,
-    )
-    blk_op.mark_terminate = lambda: setattr(blk_op, "_terminated_flag", True)
-    ctrl.prefetch_buffer.put(blk_op)
-    ctrl.handle_prefetch_operation()
-    assert blk_op.completed_tokens == 0 and ctrl.sim_last_prefetch_wall_ts == 10.0
-    ctrl.handle_prefetch_operation()
-    assert blk_op.completed_tokens == 16
-    ctrl.handle_prefetch_operation()
-    assert blk_op.completed_tokens == 32 and blk_op._terminated_flag is True
-    assert ctrl.sim_last_prefetch_wall_ts is None
+    with monkeypatch.context() as blk_mp:
+        blk_mp.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "BLOCKING")
+        clock_ticks = iter([10.0, 11.0, 12.5])
+        blk_mp.setattr(cc_mod.time, "monotonic", lambda: next(clock_ticks))
+        blk_op = SimpleNamespace(
+            request_id="r_blk",
+            _terminated_flag=False,
+            completed_tokens=0,
+            host_indices=torch.arange(32),
+            hash_value=["h0", "h1"],
+            pool_transfers=None,
+            pool_transfers_done=True,
+        )
+        blk_op.mark_terminate = lambda: setattr(blk_op, "_terminated_flag", True)
+        ctrl.prefetch_buffer.put(blk_op)
+        ctrl.handle_prefetch_operation()
+        assert blk_op.completed_tokens == 0 and ctrl.sim_last_prefetch_wall_ts == 10.0
+        ctrl.handle_prefetch_operation()
+        assert blk_op.completed_tokens == 16
+        ctrl.handle_prefetch_operation()
+        assert blk_op.completed_tokens == 32 and blk_op._terminated_flag is True
+        assert ctrl.sim_last_prefetch_wall_ts is None
 
     # Multi-stage PP OFFLINE prefetch advances on non-zero PP stages (even when
     # current_inference_dur is 0.0), commits via ack_prefetch_queue when
@@ -1091,8 +1092,28 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
     monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
     StateManager.reset()
 
+    from sglang_simulator.simulation.sglang.cache_controller import (
+        C_HybridCacheController,
+    )
+
+    class _MiniHybridController(_MiniController):
+        def is_pp_prefetch_ready(self, rid):
+            st = self.pp_prefetch_states.get(rid)
+            return st is not None and not st.consumed and st.ready_event.is_set()
+
+        def take_ready_pp_prefetch(self, rid):
+            st = self.pp_prefetch_states.get(rid)
+            if st is None or st.consumed or not st.ready_event.is_set():
+                return None
+            st.consumed = True
+            return st
+
+    C_HybridCacheController.hook(_MiniHybridController)
+    hctrl = _MiniHybridController()
+    hctrl.prefetch_hit_queue = Queue()
+    hctrl.prefetch_buffer = Queue()
     ready_ev = threading.Event()
-    ctrl.pp_prefetch_state_lock = threading.Lock()
+    hctrl.pp_prefetch_state_lock = threading.Lock()
     pp_bcast_op = SimpleNamespace(
         request_id="r_pp_buf",
         _terminated_flag=False,
@@ -1104,14 +1125,18 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
         pool_transfers=None,
         pool_transfers_done=True,
     )
-    ctrl.pp_prefetch_states = {
+    hctrl.pp_prefetch_states = {
         "r_pp_buf": SimpleNamespace(
-            ready_event=ready_ev, release_requested=False, consumed=False
+            operation=pp_bcast_op,
+            ready_event=ready_ev,
+            release_requested=False,
+            consumed=False,
         )
     }
-    ctrl.prefetch_buffer.put(pp_bcast_op)
-    ctrl.handle_prefetch_operation()
+    hctrl.prefetch_buffer.put(pp_bcast_op)
+    assert hctrl.is_pp_prefetch_ready("r_pp_buf") is True
     assert ready_ev.is_set() and pp_bcast_op.storage_hit_count == 32
+    assert hctrl.take_ready_pp_prefetch("r_pp_buf") is not None
     monkeypatch.setattr(cc_mod, "is_pp_rank_zero", lambda: True)
 
     # Missing or non-positive disk_read_bandwidth_gb fails with a clear ValueError.

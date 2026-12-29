@@ -516,7 +516,9 @@ class C_HiCacheController(BaseHook):
                         break
                     if operation is None:
                         break
-                    storage_hit_count = len(operation.host_indices)
+                    storage_hit_count = len(operation.host_indices) or int(
+                        getattr(operation, "storage_hit_count", 0) or 0
+                    )
                     progress_tokens = 0.0
 
                 multi_rank_sync = _uses_multi_rank_prefetch_sync(self, operation)
@@ -684,9 +686,25 @@ class C_HybridCacheController(BaseHook):
         # handle_* methods installed on HiCacheController. Its own initialization
         # creates Unified's control queues after the base initializer returns.
         original_init = target.__init__
+        original_is_pp_prefetch_ready = getattr(target, "is_pp_prefetch_ready", None)
         original_take_ready_pp_prefetch = getattr(
             target, "take_ready_pp_prefetch", None
         )
+
+        def _pp_ticket_dispatched(controller, state) -> bool:
+            if state is None:
+                return False
+            if state.consumed or state.ready_event.is_set():
+                return True
+            op = state.operation
+            chunked = getattr(controller, "chunked_prefetch_operation", None)
+            if chunked is not None and chunked["operation"] is op:
+                return True
+            for q_name in ("prefetch_buffer", "sim_prefetch_buffer"):
+                q = getattr(controller, q_name, None)
+                if q is not None and op in list(q.queue):
+                    return True
+            return False
 
         def wrapped_init(self, *args, **kwargs):
             result = original_init(self, *args, **kwargs)
@@ -694,6 +712,41 @@ class C_HybridCacheController(BaseHook):
             return result
 
         target.__init__ = wrapped_init
+        if original_is_pp_prefetch_ready is not None:
+
+            def wrapped_is_pp_prefetch_ready(self, rid, *args, **kwargs):
+                thread = getattr(self, "pp_prefetch_command_thread", None)
+                if thread is not None and thread.is_alive():
+                    wait_start = time.time()
+                    slept = False
+                    deadline = time.monotonic() + 5.0
+                    try:
+                        while time.monotonic() < deadline and thread.is_alive():
+                            with self.pp_prefetch_state_lock:
+                                decision = getattr(
+                                    self, "pp_prefetch_decisions", {}
+                                ).get(rid)
+                                state = self.pp_prefetch_states.get(rid)
+                            if (
+                                decision is not None
+                                and getattr(decision, "name", None) != "TICKETED"
+                            ) or _pp_ticket_dispatched(self, state):
+                                break
+                            slept = True
+                            time.sleep(0.0005)
+                    finally:
+                        if (
+                            slept
+                            and Envs.simulation_mode() == "OFFLINE"
+                            and is_pp_rank_zero()
+                        ):
+                            StateManager.record_prediction_time(
+                                time.time() - wait_start
+                            )
+                self.handle_prefetch_operation()
+                return original_is_pp_prefetch_ready(self, rid, *args, **kwargs)
+
+            target.is_pp_prefetch_ready = wrapped_is_pp_prefetch_ready
         if original_take_ready_pp_prefetch is not None:
 
             def wrapped_take_ready_pp_prefetch(self, rid, *args, **kwargs):
