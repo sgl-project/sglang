@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -40,8 +39,6 @@ _FP4_SF_VEC_SIZE = 16
 _cutedsl_logged_scalarize: set = set()
 _firefly_active_logged: bool = False
 _firefly_fallback_logged: set = set()
-
-_DEFAULT_FIREFLY_PATH = "/aria-firefly"
 
 
 # ---------------------------------------------------------------------------
@@ -323,26 +320,10 @@ def _firefly_fused_finalize() -> bool:
     return os.environ.get("SGLANG_PREFILL_FIREFLY_FUSED_FINALIZE", "1") == "1"
 
 
-_BUNDLED_FIREFLY_PATH = os.path.join(os.path.dirname(__file__), "_firefly_vendor")
-
-
 def _import_firefly() -> tuple[Any, Any]:
-    """Import (firefly.moe, firefly.weights).
-
-    Search order:
-      1. Explicit ``SGLANG_FIREFLY_PATH`` env var (if set and directory exists).
-      2. Any pre-installed ``firefly`` on ``sys.path``.
-      3. ``/aria-firefly`` container path (if present).
-      4. Bundled ``_firefly_vendor/`` alongside this module.
-    """
-    env_path = os.environ.get("SGLANG_FIREFLY_PATH", "").strip()
-    if env_path and os.path.isdir(env_path) and env_path not in sys.path:
-        sys.path.insert(0, env_path)
-    for candidate in (_DEFAULT_FIREFLY_PATH, _BUNDLED_FIREFLY_PATH):
-        if candidate and os.path.isdir(candidate) and candidate not in sys.path:
-            sys.path.append(candidate)
-    from firefly import moe as ff_moe
-    from firefly import weights as ff_weights
+    """Import ``(flashinfer.experimental.firefly.moe, weights)``."""
+    from flashinfer.experimental.firefly import moe as ff_moe
+    from flashinfer.experimental.firefly import weights as ff_weights
 
     return ff_moe, ff_weights
 

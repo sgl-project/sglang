@@ -332,10 +332,17 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
         )
 
         skip_ops = get_flashinfer_autotune_skip_ops(mr)
-        # autotune(cache=...) clears all file-loaded tactics on entry, which would drop
-        # the target's tactics when the draft worker loads; load and save them by hand.
+        # autotune(cache=...) only saves on exit after new profiling; load and save by
+        # hand so a restart that tunes nothing still writes the target's tactics here.
         tuner = AutoTuner.get()
-        if reuse_cache and autotune_cache.is_file():
+        if not reuse_cache:
+            # Reuse off must ignore file-loaded tactics, which autotune(cache=...)
+            # keeps since flashinfer-ai/flashinfer#8766; clear_cache() drops tuned too.
+            with tuner._lock:
+                tuner._file_configs.clear()
+                tuner._file_config_policies.clear()
+                tuner._file_config_selections.clear()
+        elif autotune_cache.is_file():
             tuner.load_configs(str(autotune_cache))
         mega_context = empty_context()
         if (
