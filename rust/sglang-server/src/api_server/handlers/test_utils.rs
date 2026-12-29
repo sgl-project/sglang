@@ -71,7 +71,7 @@ pub(super) fn configured_handle(
                 },
                 ..CoreMetadata::default()
             },
-            request_log: None,
+            request_log: Some(crate::api_server::core::RequestLogControl::off()),
             generate_validator: None,
             abort_hook: None,
         },
