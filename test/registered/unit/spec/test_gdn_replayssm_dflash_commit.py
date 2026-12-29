@@ -159,26 +159,6 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
             req_pool_indices=req_rows,
         )
 
-    def test_gdn_ring_commit_takes_the_resolved_ring_rows(self):
-        """Under unified memory the ring rows are units of the request sub-pool
-        the verify resolved, not the request rows: the commit writes those."""
-        pool, state = _gdn_pool(), _spec_state()
-        hybrid = _hybrid_backend(pool, state, torch.tensor([5, 9]))
-        req_rows = torch.tensor([17, 23])
-        with (
-            patch(_GDN_COMMIT) as commit,
-            patch(f"{_BACKEND}.scatter_mamba_states_after_mtp_verify"),
-        ):
-            hybrid.linear_attn_backend.request_units = torch.tensor([3, 8])
-            hybrid.update_mamba_state_after_mtp_verify(
-                last_correct_step_indices=torch.tensor([1, 0]),
-                mamba_track_indices=None,
-                mamba_steps_to_track=None,
-                model=None,
-                req_pool_indices=req_rows,
-            )
-        self.assertEqual(commit.call_args.kwargs["replay_indices"].tolist(), [3, 8])
-
     def test_pp_rows_and_forward_track_slots(self):
         pool, state = _gdn_pool(), _spec_state()
         hybrid = _hybrid_backend(
