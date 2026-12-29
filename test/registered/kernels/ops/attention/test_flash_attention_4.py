@@ -2101,6 +2101,128 @@ class TestFlashAttention4SM90(CustomTestCase):
                         out.float(), torch.cat(refs), atol=0.01, rtol=0.01
                     )
 
+    def test_small_packed_q_tile_m_64_matches_tile_m_128(self):
+        """Short packed SM90 queries run tile_m=64 and match explicit tile_m=128.
+
+        Covers decode (Q=1), speculative-decoding verify up to the 64-row boundary
+        (GQA=8, Q=5 and Q=8), the Q=9 fallback to tile_m=128, non-TMA and TMA
+        paged KV, single-split and Split-KV, and head_dim 64/96/128.
+        """
+        from sglang.kernels.ops.attention.flash_attn.cute.config import (
+            FwdHeuristicInputs,
+            select_fwd_config,
+        )
+
+        num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+        cases = (
+            # (head_dim, q_len, page_size, num_splits, causal, expected_tile_m)
+            (128, 1, 1, 1, True, 64),
+            (128, 1, 1, 3, True, 64),
+            (128, 5, 1, 1, True, 64),
+            (128, 8, 1, 1, True, 64),
+            (128, 8, 128, 3, True, 64),
+            (128, 9, 1, 1, True, 128),
+            (64, 8, 1, 1, True, 64),
+            (96, 8, 1, 1, False, 64),
+        )
+        for dim, q_len, page_size, splits, causal, expected_tile_m in cases:
+            with self.subTest(
+                dim=dim,
+                q_len=q_len,
+                page_size=page_size,
+                splits=splits,
+                causal=causal,
+            ):
+                torch.manual_seed(17 + q_len + dim)
+                lengths = (max(q_len, 19), 527)
+                batch = len(lengths)
+                q_heads, kv_heads = 32, 4
+                pages_per_seq = (max(lengths) + page_size - 1) // page_size
+                table = (
+                    torch.randperm(batch * pages_per_seq, device="cuda")
+                    .reshape(batch, -1)
+                    .int()
+                )
+                q = (
+                    torch.randn(
+                        batch * q_len,
+                        q_heads,
+                        dim,
+                        device="cuda",
+                        dtype=torch.bfloat16,
+                    )
+                    * 0.3
+                )
+                k = (
+                    torch.randn(
+                        batch * pages_per_seq,
+                        page_size,
+                        kv_heads,
+                        dim,
+                        device="cuda",
+                        dtype=torch.bfloat16,
+                    )
+                    * 0.3
+                )
+                v = torch.randn_like(k) * 0.3
+                cu_q = torch.arange(
+                    0, (batch + 1) * q_len, q_len, device="cuda", dtype=torch.int32
+                )
+                seqused_k = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+
+                cfg = select_fwd_config(
+                    FwdHeuristicInputs(
+                        device_arch=90,
+                        num_sms=num_sms,
+                        dtype=str(q.dtype),
+                        head_dim=dim,
+                        head_dim_v=dim,
+                        num_heads=q_heads,
+                        num_heads_kv=kv_heads,
+                        batch_size=batch,
+                        total_q=batch * q_len,
+                        total_k=k.shape[0] * page_size,
+                        max_seqlen_q=q_len,
+                        max_seqlen_k=max(lengths),
+                        causal=causal,
+                        has_cu_seqlens_q=True,
+                        has_seqused_k=True,
+                        page_size=page_size,
+                        requested_num_splits=splits,
+                    )
+                )
+                self.assertEqual(cfg.tile_m, expected_tile_m)
+
+                out_default, *_ = _flash_attn_fwd(
+                    q,
+                    k,
+                    v,
+                    cu_seqlens_q=cu_q,
+                    seqused_k=seqused_k,
+                    max_seqlen_q=q_len,
+                    max_seqlen_k=max(lengths),
+                    page_table=table,
+                    causal=causal,
+                    num_splits=splits,
+                )
+                out_128, *_ = _flash_attn_fwd(
+                    q,
+                    k,
+                    v,
+                    cu_seqlens_q=cu_q,
+                    seqused_k=seqused_k,
+                    max_seqlen_q=q_len,
+                    max_seqlen_k=max(lengths),
+                    page_table=table,
+                    causal=causal,
+                    num_splits=splits,
+                    tile_mn=(128, 128),
+                )
+                self.assertTrue(torch.isfinite(out_default).all())
+                torch.testing.assert_close(
+                    out_default.float(), out_128.float(), atol=1e-2, rtol=1e-2
+                )
+
 
 def test_sm100_masked_block_uses_hardware_exp2():
     """Masked SM100 K-blocks (mask_fn is not None) must use hardware exp2, not ex2_emulation_2.
