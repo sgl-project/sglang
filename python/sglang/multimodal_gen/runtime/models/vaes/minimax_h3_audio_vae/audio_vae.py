@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.utils.parametrizations import weight_norm
 
+from sglang.kernels.ops.diffusion import fused_snake_bitexact
 from sglang.multimodal_gen.runtime.layers.attention import USPAttention
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
@@ -146,8 +147,6 @@ class Snake1d(nn.Module):
         self.alpha = nn.Parameter(torch.ones(1, channels, 1))
 
     def forward(self, x):
-        from sglang.kernels.ops.diffusion import fused_snake_bitexact
-
         return fused_snake_bitexact(x, self.alpha)
 
 

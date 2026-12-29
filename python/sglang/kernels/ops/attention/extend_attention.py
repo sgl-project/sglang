@@ -747,8 +747,7 @@ def _fwd_kernel(
     extend_end = 0 if SKIP_EXTEND else cur_block_m_end
     # Causal or not, the mask below keeps (q, kv) only if q <= kv + SLIDING_WINDOW_SIZE,
     # so no tile under this floor holds an unmasked element -- tight for any
-    # BLOCK_M/BLOCK_N. SKIP_TILE already zeroes them; bounding the loop also drops
-    # their cross-wave tl.max.
+    # BLOCK_M/BLOCK_N.
     extend_start = 0
     if SLIDING_WINDOW_SIZE > 0:
         extend_start = (
@@ -810,7 +809,13 @@ def _fwd_kernel(
             final_mask &= window_mask
 
         SKIP_TILE = False
-        if USE_CUSTOM_MASK or USE_BLOCK_MASK or SLIDING_WINDOW_SIZE > 0:
+        # In causal SWA every visited tile intersects the visible range
+        # [max(0, first_q - window), last_q]. No tile-wide reduction is needed.
+        if (
+            USE_CUSTOM_MASK
+            or USE_BLOCK_MASK
+            or (SLIDING_WINDOW_SIZE > 0 and not IS_CAUSAL)
+        ):
             SKIP_TILE = tl.max(tl.max(final_mask.to(tl.int32), axis=1), axis=0) == 0
 
         if not SKIP_TILE:

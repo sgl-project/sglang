@@ -35,6 +35,7 @@ import torch
 from safetensors import safe_open
 from torch import nn
 
+from sglang.kernels.ops.diffusion import fused_snake_bitexact
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
@@ -48,8 +49,6 @@ class Snake1d(nn.Module):
         self.alpha = nn.Parameter(torch.ones(1, channels, 1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        from sglang.kernels.ops.diffusion import fused_snake_bitexact
-
         return fused_snake_bitexact(x, self.alpha)
 
 
