@@ -207,6 +207,24 @@ class TRTLLMMLADecodeMetadata:
     global_seq_lens_k: Optional[torch.Tensor] = None
 
 
+class MlaPrefillGraphBreakLayer:
+    """Marks a decoder layer that runs its MLA attention as one eager break of the
+    breakable prefill graph when ``mla_runs_as_prefill_graph_break`` is set on its
+    TRTLLMMLABackend, so the layer never reads the FlashInfer fallback."""
+
+
+def mla_runs_as_prefill_graph_break(
+    backend_cls: type, disable_chunked_prefix_cache: bool, model: torch.nn.Module
+) -> bool:
+    # Exact type: the CuteDSL subclasses build Q/K with a fused RoPE that takes
+    # 1-D positions only, so their MLA stays captured.
+    return (
+        backend_cls is TRTLLMMLABackend
+        and not disable_chunked_prefix_cache
+        and any(isinstance(m, MlaPrefillGraphBreakLayer) for m in model.modules())
+    )
+
+
 class TRTLLMMLABackend(FlashInferMLAAttnBackend):
     """TRTLLM MLA attention kernel from flashinfer."""
 
@@ -228,12 +246,14 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         kv_indptr_buf: Optional[torch.Tensor] = None,
         q_indptr_decode_buf: Optional[torch.Tensor] = None,
         backend: str = "trtllm-gen",
+        speculative_step_id: Optional[int] = None,
     ):
         super().__init__(
             model_runner,
             skip_prefill,
             kv_indptr_buf,
             q_indptr_decode_buf,
+            speculative_step_id=speculative_step_id,
         )
 
         config = model_runner.model_config
@@ -312,6 +332,10 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         self.forward_decode_metadata: Union[TRTLLMMLADecodeMetadata, None] = None
 
         self.disable_chunked_prefix_cache = get_schedule().disable_chunked_prefix_cache
+        # Fixed before any forward, so a Foundry LOAD that runs none agrees with it.
+        self.mla_runs_as_prefill_graph_break = mla_runs_as_prefill_graph_break(
+            type(self), self.disable_chunked_prefix_cache, model_runner.model
+        )
 
         self.num_draft_tokens = get_spec().speculative_num_draft_tokens
         # (id(forward_batch), layer_id, indices, counts); a new forward restarts lower.
@@ -659,17 +683,12 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
 
     def _apply_cuda_graph_metadata(
         self,
-        plan: IterationIds,
         bs: int,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
         forward_mode: ForwardMode,
     ):
-        """Shared decode / target-verify / draft-extend capture+replay body.
-
-        Public entry: :py:meth:`init_forward_metadata_out_graph` (which routes
-        the non-decode-family modes to the FlashInferMLA parent).
-        """
+        """Graph-recorded decode / target-verify / draft-extend metadata refresh."""
         metadata = self.decode_cuda_graph_metadata[
             self._graph_metadata_key(bs, forward_mode)
         ]
@@ -694,33 +713,35 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             metadata.sum_seq_lens_q = num_tokens_per_req * bs
             seq_lens = seq_lens[:bs]
             metadata.seq_lens_k.copy_(seq_lens)
+        elif step_tokens := self._draft_step_tokens(forward_mode):
+            # Intentional int64 -> int32 same-kind out= downcast.
+            torch.add(seq_lens[:bs], step_tokens, out=metadata.seq_lens_k)
+            seq_lens = metadata.seq_lens_k
         elif metadata.seq_lens_k is not None:
             # Plain decode: int64 -> int32 downcast copy into the static
             # buffer (once per step, replacing the per-layer conversion).
             metadata.seq_lens_k.copy_(seq_lens[:bs])
 
-        # Update block indices for new sequences.
+        # A translated page table is copied from the host plan before replay.
         if self.runner_ids.is_translating:
-            # The plan's table reaches a verify's draft tail.
-            self.runner_ids.copy_page_table(plan, out=metadata.block_kv_indices[:bs])
-        else:
-            create_flashmla_kv_indices_triton[
-                (
-                    bs,
-                    get_num_kv_index_blocks_flashmla(
-                        metadata.block_kv_indices.shape[1], self.page_size
-                    ),
-                )
-            ](
-                self.req_to_token,
-                req_pool_indices[:bs],
-                seq_lens,
-                None,
-                metadata.block_kv_indices,
-                self.req_to_token.stride(0),
-                metadata.block_kv_indices.shape[1],
-                PAGED_SIZE=self.page_size,
+            return
+        create_flashmla_kv_indices_triton[
+            (
+                bs,
+                get_num_kv_index_blocks_flashmla(
+                    metadata.block_kv_indices.shape[1], self.page_size
+                ),
             )
+        ](
+            self.req_to_token,
+            req_pool_indices[:bs],
+            seq_lens,
+            None,
+            metadata.block_kv_indices,
+            self.req_to_token.stride(0),
+            metadata.block_kv_indices.shape[1],
+            PAGED_SIZE=self.page_size,
+        )
 
     def _apply_dcp_cuda_graph_metadata(
         self,
@@ -756,6 +777,8 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             local_seq_lens = metadata.seq_lens_k
         else:
             seq_lens = seq_lens[:bs]
+            if step_tokens := self._draft_step_tokens(forward_mode):
+                seq_lens = seq_lens + step_tokens
             metadata.global_seq_lens_k.copy_(seq_lens)
             metadata.seq_lens_k.copy_(self._get_dcp_local_seq_lens(seq_lens))
             local_seq_lens = metadata.seq_lens_k
@@ -805,21 +828,29 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             self._init_cuda_graph_metadata(
                 bs, forward_mode, forward_batch.seq_lens.device
             )
-            self._apply_cuda_graph_metadata(
-                plan=forward_batch.iteration_ids,
-                bs=bs,
-                req_pool_indices=forward_batch.req_pool_indices,
-                seq_lens=forward_batch.seq_lens,
-                forward_mode=forward_mode,
+        if self.runner_ids.is_translating and not get_parallel().dcp_enabled:
+            # The plan's table reaches a verify's draft tail.
+            metadata = self.decode_cuda_graph_metadata[
+                self._graph_metadata_key(bs, forward_mode)
+            ]
+            self.runner_ids.copy_page_table(
+                forward_batch.iteration_ids, out=metadata.block_kv_indices[:bs]
             )
-        else:
-            self._apply_cuda_graph_metadata(
-                plan=forward_batch.iteration_ids,
-                bs=bs,
-                req_pool_indices=forward_batch.req_pool_indices,
-                seq_lens=forward_batch.seq_lens,
-                forward_mode=forward_mode,
-            )
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        forward_mode = forward_batch.forward_mode
+        if (
+            not forward_mode.is_decode_or_idle()
+            and not forward_mode.is_target_verify()
+            and not forward_mode.is_draft_extend_v2()
+        ):
+            return super().init_forward_metadata_in_graph(forward_batch)
+        self._apply_cuda_graph_metadata(
+            bs=forward_batch.batch_size,
+            req_pool_indices=forward_batch.req_pool_indices,
+            seq_lens=forward_batch.seq_lens,
+            forward_mode=forward_mode,
+        )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize the metadata for a forward pass."""
@@ -844,6 +875,9 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                 (self.disable_chunked_prefix_cache and has_prefix)
                 or is_in_tc_piecewise_cuda_graph()
                 or is_in_breakable_cuda_graph()
+            ) and not (
+                # Skips a host-synchronizing plan that no layer reads.
+                self.mla_runs_as_prefill_graph_break and is_in_breakable_cuda_graph()
             )
             if fallback_to_flashinfer_impl:
                 super().init_forward_metadata(forward_batch)
@@ -899,6 +933,10 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
                     self.forward_decode_metadata.seq_lens_k
                 )
             elif forward_batch.forward_mode.is_decode_or_idle():
+                step_tokens = self._draft_step_tokens(forward_batch.forward_mode)
+                if step_tokens:
+                    max_seq = max_seq + step_tokens
+                    seq_lens = seq_lens + step_tokens
                 # One int32 conversion per step; forward_decode reads it back
                 # so the per-layer .to(int32) in _run_decode_kernel stays a
                 # no-op (24 elementwise copies/step otherwise).
@@ -1276,6 +1314,16 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         )
         return output, lse
 
+    def _decode_metadata(self, forward_batch: ForwardBatch) -> TRTLLMMLADecodeMetadata:
+        # A multi-step draft plans all its steps on one batch before any step
+        # decodes, so that batch holds only the last step's metadata.
+        if self.speculative_step_id is not None:
+            return self.forward_decode_metadata
+        return (
+            getattr(forward_batch, "decode_trtllm_mla_metadata", None)
+            or self.forward_decode_metadata
+        )
+
     def forward_decode(
         self,
         q: torch.Tensor,  # q_nope
@@ -1386,10 +1434,7 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         kv_cache = paged_row_view(k_cache, self.page_size).unsqueeze(1)
 
         # Get metadata
-        metadata = (
-            getattr(forward_batch, "decode_trtllm_mla_metadata", None)
-            or self.forward_decode_metadata
-        )
+        metadata = self._decode_metadata(forward_batch)
 
         # Backstop: metadata was built pre-pad (marked) and DP padding then
         # grew the batch. The marker path deliberately does not re-plan
@@ -1976,6 +2021,7 @@ class TRTLLMMLAMultiStepDraftBackend(FlashInferMLAMultiStepDraftBackend):
                 kv_indptr_buf=self.kv_indptr[i],
                 q_indptr_decode_buf=self.q_indptr_decode,
                 backend=backend,
+                speculative_step_id=i,
             )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):

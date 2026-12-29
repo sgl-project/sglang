@@ -8,6 +8,8 @@ use crate::discovery::ModelId;
 pub struct RequestTokens {
     /// The prompt token ids.
     pub ids: Vec<u32>,
+    /// Untagged prompt token count before routing-only media identity tags.
+    pub untagged_len: usize,
     /// Whether the IDs came from rendered chat messages.
     /// Forwarding also requires the request safety guard.
     pub rendered_from_chat: bool,
@@ -29,29 +31,45 @@ pub fn request_tokens_for(
     model_id: &ModelId,
     value: &serde_json::Value,
 ) -> Option<RequestTokens> {
+    request_tokens_for_worker(tokenizers, model_id, value, false)
+}
+
+pub(crate) fn request_tokens_for_worker(
+    tokenizers: &TokenizerRegistry,
+    model_id: &ModelId,
+    value: &serde_json::Value,
+    mistral_common: bool,
+) -> Option<RequestTokens> {
     if has_caller_input_ids(value) {
         // A flat u32 array (empty included) supplies routing tokens; anything
         // else yields none, leaving validation to the engine.
-        let ids = serde::Deserialize::deserialize(&value["input_ids"]).ok()?;
+        let ids: Vec<u32> = serde::Deserialize::deserialize(&value["input_ids"]).ok()?;
+        let untagged_len = ids.len();
         return Some(RequestTokens {
             ids,
+            untagged_len,
             rendered_from_chat: false,
         });
     }
     if tokenizers.has_chat_formatter(&model_id.0)
         && value.get("messages").is_some_and(|m| m.is_array())
     {
-        if let Some(ids) = tokenizers.encode_chat_for_routing(&model_id.0, value) {
+        if let Some((ids, untagged_len)) =
+            tokenizers.encode_chat_for_worker_counted(&model_id.0, value, true, mistral_common)
+        {
             return Some(RequestTokens {
                 ids,
+                untagged_len,
                 rendered_from_chat: true,
             });
         }
     }
     let text = extract_prompt_text_from_value(value)?;
     let ids = tokenize_text(tokenizers, model_id, &text)?;
+    let untagged_len = ids.len();
     Some(RequestTokens {
         ids,
+        untagged_len,
         rendered_from_chat: false,
     })
 }
