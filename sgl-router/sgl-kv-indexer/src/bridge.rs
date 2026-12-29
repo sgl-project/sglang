@@ -16,13 +16,14 @@ mod mooncake_events;
 use std::io::Cursor;
 use std::time::Duration;
 
+use omq_tokio::Message;
 use rmpv::decode::value::read_value;
 use rmpv::Value;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status};
 use tracing::{debug, info, warn};
-use zeromq::{Socket, SocketRecv, SubSocket};
 
+use crate::event_socket::EventSocket;
 use crate::lora::{LoraIndex, LoraStore};
 use crate::pb::kv_indexer_client::KvIndexerClient;
 use crate::pb::{
@@ -95,7 +96,7 @@ pub enum BridgeError {
     Rpc(tonic::Status),
     PermanentRpc(tonic::Status),
     Transport(tonic::transport::Error),
-    Zmq(zeromq::ZmqError),
+    Zmq(omq_tokio::Error),
 }
 
 impl std::fmt::Display for BridgeError {
@@ -121,8 +122,8 @@ impl BridgeError {
     }
 }
 
-impl From<zeromq::ZmqError> for BridgeError {
-    fn from(error: zeromq::ZmqError) -> Self {
+impl From<omq_tokio::Error> for BridgeError {
+    fn from(error: omq_tokio::Error) -> Self {
         BridgeError::Zmq(error)
     }
 }
@@ -326,16 +327,14 @@ async fn supervise(config: BridgeConfig) -> Result<(), BridgeError> {
 
 async fn connect(
     config: &BridgeConfig,
-) -> Result<(KvIndexerClient<Channel>, SubSocket), BridgeError> {
+) -> Result<(KvIndexerClient<Channel>, EventSocket), BridgeError> {
     let channel = Endpoint::from_shared(config.indexer_endpoint.clone())?
         .connect_timeout(GRPC_CONNECT_TIMEOUT)
         .timeout(GRPC_REQUEST_TIMEOUT)
         .connect()
         .await?;
     let client = KvIndexerClient::new(channel);
-    let mut subscriber = SubSocket::new();
-    subscriber.subscribe(&config.event_topic).await?;
-    subscriber.connect(&config.event_endpoint).await?;
+    let subscriber = EventSocket::connect(&config.event_endpoint, &config.event_topic).await?;
     info!("bridge session established");
     Ok((client, subscriber))
 }
@@ -346,7 +345,7 @@ async fn connect(
 async fn run_session(
     config: &BridgeConfig,
     mut client: KvIndexerClient<Channel>,
-    mut subscriber: SubSocket,
+    mut subscriber: EventSocket,
     lora: &mut LoraIndex,
 ) -> Result<(), BridgeError> {
     let mut last_seq: Option<u64> = None;
@@ -354,15 +353,15 @@ async fn run_session(
 
     loop {
         let message = tokio::select! {
-            result = tokio::task::unconstrained(subscriber.recv()) => result?,
+            result = subscriber.recv() => result?,
             _ = tokio::signal::ctrl_c() => {
                 info!("received ctrl-c; shutting down bridge");
                 return Ok(());
             }
         };
 
-        let (seq, payload) = match parse_zmq_frames(&message.into_vec()) {
-            Ok((seq, payload)) => (seq, payload.to_vec()),
+        let (seq, payload) = match parse_zmq_frames(&message) {
+            Ok(frames) => frames,
             Err(error) => {
                 warn!(%error, "skipping malformed ZMQ message");
                 continue;
@@ -385,7 +384,7 @@ async fn run_session(
             config,
             &mut client,
             seq,
-            &payload,
+            payload,
             lora,
             store.as_mut(),
             reset,
@@ -393,10 +392,10 @@ async fn run_session(
         .await?;
     }
 }
-fn parse_zmq_frames(frames: &[bytes::Bytes]) -> Result<(u64, &[u8]), BridgeError> {
+fn parse_zmq_frames(frames: &Message) -> Result<(u64, &[u8]), BridgeError> {
     match frames.len() {
-        2 => Ok((decode_seq(&frames[0])?, frames[1].as_ref())),
-        3 => Ok((decode_seq(&frames[1])?, frames[2].as_ref())),
+        2 => Ok((decode_seq(&frames[0])?, &frames[1])),
+        3 => Ok((decode_seq(&frames[1])?, &frames[2])),
         n => Err(BridgeError::Decode(format!(
             "expected 2 or 3 ZMQ frames, got {n}"
         ))),
@@ -1693,18 +1692,18 @@ mod tests {
     #[test]
     fn parse_zmq_frames_two_and_three() {
         let seq = 42_u64;
-        let two = [
+        let two = Message::multipart([
             Bytes::copy_from_slice(&seq.to_be_bytes()),
             Bytes::from_static(b"p"),
-        ];
+        ]);
         assert_eq!(parse_zmq_frames(&two).unwrap().0, seq);
-        let three = [
+        let three = Message::multipart([
             Bytes::from_static(b"kv-events"),
             Bytes::copy_from_slice(&seq.to_be_bytes()),
             Bytes::from_static(b"p"),
-        ];
+        ]);
         assert_eq!(parse_zmq_frames(&three).unwrap().0, seq);
-        let one = [Bytes::from_static(b"p")];
+        let one = Message::single("p");
         assert!(parse_zmq_frames(&one).is_err());
     }
 

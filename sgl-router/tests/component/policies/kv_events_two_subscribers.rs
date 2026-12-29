@@ -20,8 +20,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use zeromq::SocketSend;
-
 use sgl_router::state::kv_events::discovery::EventConfig;
 use sgl_router::state::kv_events::{compute_block_hashes, KvEventIndex, KvWorkerId};
 
@@ -32,7 +30,7 @@ use super::zmq_helpers::{
 #[tokio::test]
 async fn two_independent_subscribers_converge_to_same_tree_state() {
     // 1. One PUB socket — the worker. Both router surrogates connect to it.
-    let (mut publisher, port) = make_pub_bound().await;
+    let (publisher, port) = make_pub_bound().await;
     let worker_url = "http://127.0.0.1:30000";
     let block_size = 4u32;
     let cfg = EventConfig {
@@ -168,8 +166,8 @@ async fn two_independent_subscribers_converge_to_same_tree_state() {
 /// contamination of the worker sets.
 #[tokio::test]
 async fn two_subscribers_merge_events_from_two_publishers() {
-    let (mut pub_x, port_x) = make_pub_bound().await;
-    let (mut pub_y, port_y) = make_pub_bound().await;
+    let (pub_x, port_x) = make_pub_bound().await;
+    let (pub_y, port_y) = make_pub_bound().await;
     let worker_x = "http://127.0.0.1:30001";
     let worker_y = "http://127.0.0.1:30002";
     let block_size = 4u32;

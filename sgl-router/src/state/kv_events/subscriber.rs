@@ -38,11 +38,10 @@
 //!
 //! # Reconnect
 //!
-//! `zeromq::SubSocket::connect` already spawns a background reconnection
-//! task that re-sends our subscriptions on every reconnect, so we do not
-//! need an outer reconnect loop. The initial `connect` + `subscribe` retries
-//! with capped backoff until it succeeds or is cancelled, and
-//! [`RECV_ERROR_CEILING`] consecutive `recv()` errors rebuild the socket.
+//! An [`EventSocket`] ends with its connection, so batches of a restarted
+//! publisher never overtake unread ones of the old. A new socket is then
+//! connected; that retries with capped backoff until it succeeds or is
+//! cancelled.
 //!
 //! # Ordering
 //!
@@ -56,21 +55,22 @@
 //! The per-worker task `await`s `tx.send()` and will not consume new ZMQ
 //! messages while the channel is full. ZMQ's HWM (configured by the
 //! publisher) takes effect upstream — events are dropped at the publisher,
-//! not buffered in the subscriber. Tune the `tx` channel buffer to absorb
-//! expected event-batch bursts. Backpressure is per-worker: a slow consumer
-//! for one worker stalls only that worker's events, not others.
+//! not buffered in the subscriber beyond a few messages. Tune the `tx`
+//! channel buffer to absorb expected event-batch bursts. Backpressure is
+//! per-worker: a slow consumer for one worker stalls only that worker's
+//! events, not others.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
-use bytes::Bytes;
+use omq_tokio::{Message, Options, Socket, SocketType};
+use sgl_kv_indexer::event_socket::EventSocket;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace, warn};
-use zeromq::{DealerSocket, Socket, SocketRecv, SocketSend, SubSocket, ZmqMessage};
 
 use super::discovery::EventConfig;
 use super::index::STREAM_ORIGIN_SEQ;
@@ -78,10 +78,6 @@ use super::tally::{EventTally, ReplayOutcome};
 use super::tree::KvWorkerId;
 use super::wire::{decode_event_batch, KvEventBatch};
 use crate::state::load_monitor::engine_reported_load::{decode_load_stat, LoadStat};
-
-/// Consecutive `recv()` errors after which the socket is treated as dead
-/// and rebuilt; ZMQ's own reconnect covers anything shorter.
-const RECV_ERROR_CEILING: u32 = 64;
 
 /// Connect attempts before a still-unreachable publisher is logged as an
 /// error; retrying continues at [`CONNECT_BACKOFF_CAP`].
@@ -418,7 +414,6 @@ async fn run_subscriber(
         return;
     };
 
-    let mut errors_in_a_row = 0u32;
     // Last seq forwarded from this socket's own stream, never a graft cursor.
     let mut last_seq: Option<i64> = None;
     loop {
@@ -435,7 +430,6 @@ async fn run_subscriber(
             res = sub.recv() => {
                 match res {
                     Ok(msg) => {
-                        errors_in_a_row = 0;
                         let events = match decode_message(&id, msg, kind) {
                             // A gap replay can take REPLAY_TIMEOUT; don't let
                             // it hold up remove_worker / shutdown.
@@ -467,35 +461,19 @@ async fn run_subscriber(
                         }
                     }
                     Err(e) => {
-                        errors_in_a_row += 1;
-                        if errors_in_a_row >= RECV_ERROR_CEILING {
-                            error!(
-                                worker_url = %id.url,
-                                dp_rank = id.dp_rank,
-                                endpoint = %endpoint,
-                                error = %e,
-                                consecutive_errors = errors_in_a_row,
-                                "SUB socket has produced {RECV_ERROR_CEILING} consecutive recv errors; reconnecting"
-                            );
-                            let Some(fresh) =
-                                connect_with_backoff(&id, &endpoint, &topic, &cancel).await
-                            else {
-                                return;
-                            };
-                            sub = fresh;
-                            errors_in_a_row = 0;
-                            continue;
-                        }
-                        // SubSocket auto-reconnects internally; transient
-                        // errors should resume once a new peer attaches.
                         warn!(
                             worker_url = %id.url,
                             dp_rank = id.dp_rank,
+                            endpoint = %endpoint,
                             error = %e,
-                            consecutive_errors = errors_in_a_row,
-                            "recv error from SUB socket; continuing"
+                            "recv error from SUB socket; reconnecting"
                         );
-                        tokio::task::yield_now().await;
+                        let Some(fresh) =
+                            connect_with_backoff(&id, &endpoint, &topic, &cancel).await
+                        else {
+                            return;
+                        };
+                        sub = fresh;
                     }
                 }
             }
@@ -503,7 +481,7 @@ async fn run_subscriber(
     }
 }
 
-/// Open a `SubSocket`, connect to `endpoint`, and subscribe to the
+/// Open an `EventSocket`, connect to `endpoint`, and subscribe to the
 /// supplied `topic` prefix (empty string = receive every message,
 /// matching the prior all-topics behavior).
 ///
@@ -515,48 +493,28 @@ async fn connect_with_backoff(
     endpoint: &str,
     topic: &str,
     cancel: &CancellationToken,
-) -> Option<SubSocket> {
+) -> Option<EventSocket> {
     let mut delay = CONNECT_BACKOFF_BASE;
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        let mut sub = SubSocket::new();
         let connect_res = tokio::select! {
             _ = cancel.cancelled() => {
                 debug!(worker_url = %id.url, dp_rank = id.dp_rank, "cancelled before connect");
                 return None;
             }
-            res = sub.connect(endpoint) => res,
+            res = EventSocket::connect(endpoint, topic) => res,
         };
-        if let Err(e) = connect_res {
-            warn!(
+        match connect_res {
+            Ok(sub) => return Some(sub),
+            Err(e) => warn!(
                 worker_url = %id.url,
                 dp_rank = id.dp_rank,
                 endpoint = %endpoint,
                 attempt,
                 error = %e,
                 "kv-events: connect SUB socket failed; retrying"
-            );
-        } else {
-            let subscribe_res = tokio::select! {
-                _ = cancel.cancelled() => {
-                    debug!(worker_url = %id.url, dp_rank = id.dp_rank, "cancelled before subscribe");
-                    return None;
-                }
-                res = sub.subscribe(topic) => res,
-            };
-            match subscribe_res {
-                Ok(()) => return Some(sub),
-                Err(e) => warn!(
-                    worker_url = %id.url,
-                    dp_rank = id.dp_rank,
-                    endpoint = %endpoint,
-                    attempt,
-                    topic = %topic,
-                    error = %e,
-                    "kv-events: SUB subscribe failed; retrying"
-                ),
-            }
+            ),
         }
         if attempt == CONNECT_MAX_ATTEMPTS {
             error!(
@@ -686,10 +644,9 @@ async fn fetch_replay(
     to: i64,
     batches: &mut Vec<(i64, KvEventBatch)>,
 ) -> anyhow::Result<()> {
-    let mut dealer = DealerSocket::new();
+    let dealer = Socket::new(SocketType::Dealer, Options::default());
     dealer.connect(endpoint).await?;
-    let mut request = ZmqMessage::from(Bytes::new());
-    request.push_back(Bytes::copy_from_slice(&from.to_be_bytes()));
+    let request = Message::multipart([Vec::new(), from.to_be_bytes().to_vec()]);
     dealer.send(request).await?;
     loop {
         let reply = dealer.recv().await?;
@@ -704,13 +661,13 @@ async fn fetch_replay(
         if !delim.is_empty() {
             return Err(anyhow!("replay reply lacks the empty delimiter frame"));
         }
-        let seq = i64::from_be_bytes(seq.as_ref().try_into().context("replay seq frame")?);
+        let seq = i64::from_be_bytes(seq.try_into().context("replay seq frame")?);
         if seq == END_SEQ_SENTINEL || seq >= to {
             return Ok(());
         }
         // Kept strictly increasing, so a full count in fill_gap means no hole.
         if seq >= from && batches.last().is_none_or(|&(last, _)| seq > last) {
-            batches.push((seq, decode_event_batch(payload.as_ref())?));
+            batches.push((seq, decode_event_batch(payload)?));
         }
         if seq == to - 1 {
             return Ok(());
@@ -722,7 +679,7 @@ async fn fetch_replay(
 /// Returns `None` (with logging) for any non-event input (bad frame
 /// count, sentinel sequence, or msgpack decode error). `kind` selects
 /// whether to emit a KV [`WorkerEvent::Batch`] or a [`WorkerEvent::Load`].
-fn decode_message(id: &KvWorkerId, msg: ZmqMessage, kind: SubKind) -> Option<WorkerEvent> {
+fn decode_message(id: &KvWorkerId, msg: Message, kind: SubKind) -> Option<WorkerEvent> {
     if msg.len() != 3 {
         warn!(
             worker_url = %id.url,
@@ -742,7 +699,7 @@ fn decode_message(id: &KvWorkerId, msg: ZmqMessage, kind: SubKind) -> Option<Wor
 
     // Decode the 8-byte BE seq. Frames smaller or larger than 8 bytes
     // mean a malformed publisher; log and drop.
-    let seq_bytes: [u8; 8] = match seq_frame.as_ref().try_into() {
+    let seq_bytes: [u8; 8] = match seq_frame.try_into() {
         Ok(b) => b,
         Err(_) => {
             warn!(
@@ -776,7 +733,7 @@ fn decode_message(id: &KvWorkerId, msg: ZmqMessage, kind: SubKind) -> Option<Wor
     // on two independent sockets.
     match kind {
         SubKind::Kv => {
-            let batch = match decode_event_batch(payload.as_ref()) {
+            let batch = match decode_event_batch(payload) {
                 Ok(b) => b,
                 Err(e) => {
                     warn!(
@@ -803,7 +760,7 @@ fn decode_message(id: &KvWorkerId, msg: ZmqMessage, kind: SubKind) -> Option<Wor
             })
         }
         SubKind::Load => {
-            let load = match decode_load_stat(payload.as_ref()) {
+            let load = match decode_load_stat(payload) {
                 Ok(l) => l,
                 Err(e) => {
                     warn!(
@@ -854,8 +811,8 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
+    use omq_tokio::Endpoint;
     use tokio::time::timeout;
-    use zeromq::{Endpoint, PubSocket, Socket, SocketSend, ZmqMessage};
 
     use crate::state::kv_events::wire::KvCacheEvent;
 
@@ -863,16 +820,20 @@ mod tests {
         use super::*;
         use rmp::encode as mp;
 
+        pub fn new_pub() -> Socket {
+            Socket::new(SocketType::Pub, Options::default())
+        }
+
         /// Bind a PUB socket to an OS-assigned localhost port and return
         /// `(socket, port)`.
-        pub async fn make_pub_bound() -> (PubSocket, u16) {
-            let mut sock = PubSocket::new();
+        pub async fn make_pub_bound() -> (Socket, u16) {
+            let sock = new_pub();
             let endpoint = sock
                 .bind("tcp://127.0.0.1:0")
                 .await
                 .expect("bind PUB socket");
             let port = match endpoint {
-                Endpoint::Tcp(_, p) => p,
+                Endpoint::Tcp { port, .. } => port,
                 other => panic!("unexpected endpoint: {other:?}"),
             };
             (sock, port)
@@ -944,16 +905,27 @@ mod tests {
 
         /// Build a 3-frame multipart with topic="", the given seq (BE i64),
         /// and the given payload bytes.
-        pub fn build_multipart(seq: i64, payload: Vec<u8>) -> ZmqMessage {
+        pub fn build_multipart(seq: i64, payload: Vec<u8>) -> Message {
             build_multipart_with_topic(b"", seq, payload)
         }
 
         /// Build a 3-frame multipart with an explicit topic frame.
-        pub fn build_multipart_with_topic(topic: &[u8], seq: i64, payload: Vec<u8>) -> ZmqMessage {
-            let mut msg = ZmqMessage::from(Bytes::copy_from_slice(topic));
-            msg.push_back(Bytes::copy_from_slice(&seq.to_be_bytes()));
-            msg.push_back(Bytes::from(payload));
-            msg
+        pub fn build_multipart_with_topic(topic: &[u8], seq: i64, payload: Vec<u8>) -> Message {
+            Message::multipart([
+                Bytes::copy_from_slice(topic),
+                Bytes::copy_from_slice(&seq.to_be_bytes()),
+                Bytes::from(payload),
+            ])
+        }
+
+        /// `[client, "", seq, payload]`, as the replay ROUTER sends it.
+        pub fn replay_reply(client: &Bytes, seq: i64, payload: Vec<u8>) -> Message {
+            Message::multipart([
+                client.clone(),
+                Bytes::new(),
+                Bytes::copy_from_slice(&seq.to_be_bytes()),
+                Bytes::from(payload),
+            ])
         }
 
         /// Allows the local PUB/SUB handshake to complete in concurrent tests.
@@ -979,7 +951,7 @@ mod tests {
     /// Single subscriber: publish one batch, see one batch.
     #[tokio::test]
     async fn single_subscriber_receives_one_event() {
-        let (mut pub_sock, port) = helpers::make_pub_bound().await;
+        let (pub_sock, port) = helpers::make_pub_bound().await;
 
         let (tx, mut rx) = mpsc::channel::<WorkerEvent>(8);
         let registry = KvEventSubscriberRegistry::new(tx);
@@ -1034,7 +1006,7 @@ mod tests {
     /// on PUB→SUB delivery ordering as the discriminator.
     #[tokio::test]
     async fn subscriber_filters_by_configured_topic() {
-        let (mut pub_sock, port) = helpers::make_pub_bound().await;
+        let (pub_sock, port) = helpers::make_pub_bound().await;
 
         let (tx, mut rx) = mpsc::channel::<WorkerEvent>(8);
         let registry = KvEventSubscriberRegistry::new(tx);
@@ -1092,7 +1064,7 @@ mod tests {
     /// decodable payload.
     #[tokio::test]
     async fn load_subscriber_filters_by_advertised_topic() {
-        let (mut pub_sock, port) = helpers::make_pub_bound().await;
+        let (pub_sock, port) = helpers::make_pub_bound().await;
         let (tx, mut rx) = mpsc::channel::<WorkerEvent>(8);
         let registry = KvEventSubscriberRegistry::with_kind(tx, SubKind::Load);
 
@@ -1139,9 +1111,9 @@ mod tests {
     /// DP rank fan-out: 3 PUB sockets, 3 distinct events, all delivered.
     #[tokio::test]
     async fn dp_rank_fan_out() {
-        let (mut pub0, p0) = helpers::make_pub_bound().await;
-        let (mut pub1, p1) = helpers::make_pub_bound().await;
-        let (mut pub2, p2) = helpers::make_pub_bound().await;
+        let (pub0, p0) = helpers::make_pub_bound().await;
+        let (pub1, p1) = helpers::make_pub_bound().await;
+        let (pub2, p2) = helpers::make_pub_bound().await;
         // We need contiguous ports for `base_port + dp_rank` to land on
         // each PUB socket. OS-assigned ports won't be contiguous, so we
         // bind one PUB socket per dp_rank with the same `worker_url` but
@@ -1215,20 +1187,20 @@ mod tests {
 
             // Bind PUB at OS-assigned port to learn what's free, then try
             // to bind the next two ports explicitly.
-            let mut p0 = PubSocket::new();
+            let p0 = helpers::new_pub();
             let ep0 = p0.bind("tcp://127.0.0.1:0").await.unwrap();
             let base = match ep0 {
-                Endpoint::Tcp(_, p) => p,
+                Endpoint::Tcp { port, .. } => port,
                 _ => unreachable!(),
             };
 
-            let mut p1 = PubSocket::new();
+            let p1 = helpers::new_pub();
             let ep1 = p1.bind(&format!("tcp://127.0.0.1:{}", base + 1)).await;
             if ep1.is_err() {
                 continue;
             }
 
-            let mut p2 = PubSocket::new();
+            let p2 = helpers::new_pub();
             let ep2 = p2.bind(&format!("tcp://127.0.0.1:{}", base + 2)).await;
             if ep2.is_err() {
                 continue;
@@ -1246,9 +1218,6 @@ mod tests {
             .await;
         helpers::settle().await;
 
-        let mut pub0 = pub0;
-        let mut pub1 = pub1;
-        let mut pub2 = pub2;
         pub0.send(helpers::build_multipart(
             100,
             helpers::encode_all_blocks_cleared_batch(1.0, Some(0)),
@@ -1294,16 +1263,16 @@ mod tests {
     async fn dp_size_eight_per_worker() {
         const N: usize = 8;
         let mut attempt = 0;
-        let mut publishers: Vec<PubSocket> = Vec::new();
+        let mut publishers: Vec<Socket> = Vec::new();
         let base_port: u16 = loop {
             attempt += 1;
             assert!(attempt < 64, "could not find 8 contiguous free ports");
             publishers.clear();
 
-            let mut p0 = PubSocket::new();
+            let p0 = helpers::new_pub();
             let ep0 = p0.bind("tcp://127.0.0.1:0").await.unwrap();
             let base = match ep0 {
-                Endpoint::Tcp(_, p) => p,
+                Endpoint::Tcp { port, .. } => port,
                 _ => unreachable!(),
             };
             // Ensure `base + N - 1` fits in u16 *and* we can bind every
@@ -1315,7 +1284,7 @@ mod tests {
             publishers.push(p0);
             let mut ok = true;
             for offset in 1..N as u16 {
-                let mut p = PubSocket::new();
+                let p = helpers::new_pub();
                 let res = p.bind(&format!("tcp://127.0.0.1:{}", base + offset)).await;
                 if res.is_err() {
                     ok = false;
@@ -1341,7 +1310,7 @@ mod tests {
 
         let mut by_rank: HashMap<u32, i64> = HashMap::new();
         for _ in 0..20 {
-            for (rank, pubsock) in publishers.iter_mut().enumerate() {
+            for (rank, pubsock) in publishers.iter().enumerate() {
                 pubsock
                     .send(helpers::build_multipart(
                         1000 + rank as i64,
@@ -1379,7 +1348,7 @@ mod tests {
     /// still arrives.
     #[tokio::test]
     async fn decoding_error_tolerated() {
-        let (mut pub_sock, port) = helpers::make_pub_bound().await;
+        let (pub_sock, port) = helpers::make_pub_bound().await;
         let (tx, mut rx) = mpsc::channel::<WorkerEvent>(8);
         let registry = KvEventSubscriberRegistry::new(tx);
         registry
@@ -1417,7 +1386,7 @@ mod tests {
     /// 2-frame and 4-frame messages are dropped; valid 3-frame still works.
     #[tokio::test]
     async fn wrong_frame_count_tolerated() {
-        let (mut pub_sock, port) = helpers::make_pub_bound().await;
+        let (pub_sock, port) = helpers::make_pub_bound().await;
         let (tx, mut rx) = mpsc::channel::<WorkerEvent>(8);
         let registry = KvEventSubscriberRegistry::new(tx);
         registry
@@ -1429,14 +1398,17 @@ mod tests {
         helpers::settle().await;
 
         // 2-frame: just topic + payload.
-        let mut bad2 = ZmqMessage::from(Bytes::new());
-        bad2.push_back(Bytes::from_static(b"junk"));
+        let bad2 = Message::multipart(["", "junk"]);
         pub_sock.send(bad2).await.unwrap();
 
         // 4-frame: topic + seq + payload + extra.
         let payload = helpers::encode_all_blocks_cleared_batch(0.0, None);
-        let mut bad4 = helpers::build_multipart(99, payload.clone());
-        bad4.push_back(Bytes::from_static(b"extra"));
+        let bad4 = Message::multipart([
+            Bytes::new(),
+            Bytes::copy_from_slice(&99i64.to_be_bytes()),
+            Bytes::from(payload.clone()),
+            Bytes::from_static(b"extra"),
+        ]);
         pub_sock.send(bad4).await.unwrap();
 
         // Valid 3-frame.
@@ -1460,7 +1432,7 @@ mod tests {
     /// still arrives as a normal `Batch`.
     #[tokio::test]
     async fn sequence_number_sentinel_propagates_as_reset() {
-        let (mut pub_sock, port) = helpers::make_pub_bound().await;
+        let (pub_sock, port) = helpers::make_pub_bound().await;
         let (tx, mut rx) = mpsc::channel::<WorkerEvent>(8);
         let registry = KvEventSubscriberRegistry::new(tx);
         registry
@@ -1504,7 +1476,7 @@ mod tests {
     /// received.
     #[tokio::test]
     async fn remove_worker_cancels() {
-        let (mut pub_sock, port) = helpers::make_pub_bound().await;
+        let (pub_sock, port) = helpers::make_pub_bound().await;
         let (tx, mut rx) = mpsc::channel::<WorkerEvent>(8);
         let registry = KvEventSubscriberRegistry::new(tx);
         registry
@@ -1630,7 +1602,7 @@ mod tests {
         };
 
         // Wrong frame count.
-        let one_frame = ZmqMessage::from(Bytes::from_static(b"only"));
+        let one_frame = Message::single("only");
         assert!(decode_message(&id, one_frame, SubKind::Kv).is_none());
 
         // Sentinel seq = -1 now surfaces as PublisherReset (not None) so
@@ -1641,9 +1613,7 @@ mod tests {
         assert!(matches!(reset, WorkerEvent::PublisherReset { .. }));
 
         // Bad seq frame length.
-        let mut bad_seq = ZmqMessage::from(Bytes::new());
-        bad_seq.push_back(Bytes::from_static(b"abc")); // 3 bytes, not 8
-        bad_seq.push_back(Bytes::from_static(b""));
+        let bad_seq = Message::multipart(["", "abc", ""]); // 3 bytes, not 8
         assert!(decode_message(&id, bad_seq, SubKind::Kv).is_none());
 
         // Bad payload.
@@ -1700,7 +1670,7 @@ mod tests {
     /// on `remove_worker` so the re-added worker's seq=1 is not filtered.
     #[tokio::test]
     async fn restart_after_remove_picks_up_new_events() {
-        let (mut pub_sock, port) = helpers::make_pub_bound().await;
+        let (pub_sock, port) = helpers::make_pub_bound().await;
         let worker_url = "http://127.0.0.1:30000";
         let cfg = helpers::cfg_for(worker_url, port, 1);
 
@@ -1765,26 +1735,25 @@ mod tests {
     /// A gap on the live stream is filled from the replay ROUTER, in order.
     #[tokio::test]
     async fn gap_is_filled_from_replay_socket() {
-        use zeromq::RouterSocket;
-
-        let (mut pub_sock, port) = helpers::make_pub_bound().await;
-        let mut router = RouterSocket::new();
-        let Endpoint::Tcp(_, replay_port) = router.bind("tcp://127.0.0.1:0").await.unwrap() else {
+        let (pub_sock, port) = helpers::make_pub_bound().await;
+        let linger = Options::default().linger(Duration::from_secs(5));
+        let router = Socket::new(SocketType::Router, linger);
+        let Endpoint::Tcp {
+            port: replay_port, ..
+        } = router.bind("tcp://127.0.0.1:0").await.unwrap()
+        else {
             panic!("tcp endpoint");
         };
         let server = tokio::spawn(async move {
             let request = router.recv().await.unwrap();
-            let peer = request.get(0).unwrap().clone();
-            assert_eq!(request.get(2).unwrap().as_ref(), 2i64.to_be_bytes());
+            let peer = request.part_bytes(0).unwrap();
+            assert_eq!(request.get(2).unwrap(), 2i64.to_be_bytes());
             for (seq, payload) in [
                 (2, helpers::encode_all_blocks_cleared_batch(0.0, None)),
                 (3, helpers::encode_all_blocks_cleared_batch(0.0, None)),
                 (-1, Vec::new()),
             ] {
-                let mut reply = ZmqMessage::from(peer.clone());
-                reply.push_back(Bytes::new());
-                reply.push_back(Bytes::copy_from_slice(&i64::to_be_bytes(seq)));
-                reply.push_back(Bytes::from(payload));
+                let reply = helpers::replay_reply(&peer, seq, payload);
                 router.send(reply).await.unwrap();
             }
         });
@@ -1822,34 +1791,26 @@ mod tests {
     /// Replay can time out or fail after useful batches have already arrived.
     #[tokio::test]
     async fn replay_preserves_batches_before_timeout_or_decode_error() {
-        use zeromq::RouterSocket;
-
         for (seqs, malformed_tail, expected) in [
             (vec![2], false, ReplayOutcome::Incomplete),
             (vec![2], true, ReplayOutcome::Incomplete),
             (vec![], true, ReplayOutcome::Failed),
             (vec![2, 3], false, ReplayOutcome::Repaired),
         ] {
-            let mut router = RouterSocket::new();
+            let router = Socket::new(SocketType::Router, Options::default());
             let endpoint = router.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
             let sent = seqs.clone();
             let server = tokio::spawn(async move {
                 let request = router.recv().await.unwrap();
-                let peer = request.get(0).unwrap().clone();
+                let peer = request.part_bytes(0).unwrap();
                 for seq in sent {
-                    let mut reply = ZmqMessage::from(peer.clone());
-                    reply.push_back(Bytes::new());
-                    reply.push_back(Bytes::copy_from_slice(&i64::to_be_bytes(seq)));
-                    reply.push_back(Bytes::from(helpers::encode_all_blocks_cleared_batch(
-                        0.0, None,
-                    )));
+                    let payload = helpers::encode_all_blocks_cleared_batch(0.0, None);
+                    let reply = helpers::replay_reply(&peer, seq, payload);
                     router.send(reply).await.unwrap();
                 }
                 if malformed_tail {
-                    let mut reply = ZmqMessage::from(peer);
-                    reply.push_back(Bytes::new());
-                    reply.push_back(Bytes::copy_from_slice(&3i64.to_be_bytes()));
-                    reply.push_back(Bytes::from_static(&[0xc1])); // Invalid msgpack.
+                    // Invalid msgpack.
+                    let reply = helpers::replay_reply(&peer, 3, vec![0xc1]);
                     router.send(reply).await.unwrap();
                 }
                 // Keep the socket open without END_SEQ. A complete gap must
@@ -2034,7 +1995,7 @@ mod tests {
         kv_reg.add_worker(url, &cfg).await;
         load_reg.add_worker(url, &cfg).await;
         helpers::settle().await;
-        for (r, kv, ld) in &mut pubs {
+        for (r, kv, ld) in &pubs {
             let k = helpers::encode_all_blocks_cleared_batch(0.0, Some(*r));
             kv.send(helpers::build_multipart_with_topic(b"kv", 0, k))
                 .await

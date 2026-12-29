@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use omq_tokio::{Message, Options, Socket, SocketType};
 use rmpv::encode::write_value;
 use rmpv::Value;
 use sgl_kv_indexer::bridge::{run_bridge_until, BridgeConfig, MooncakeEventConfig};
@@ -40,7 +41,6 @@ use test_net::free_addr;
 use tokio::sync::oneshot;
 use tonic::transport::Server;
 use tonic::{Code, Request, Response, Status};
-use zeromq::{Endpoint, PubSocket, Socket, SocketSend, ZmqMessage};
 
 #[derive(Default)]
 struct FakeKvcmState {
@@ -343,24 +343,18 @@ fn mooncake_clear_event(tenant: &str) -> Value {
     ])
 }
 
-fn zmq_multipart(seq: u64, payload: Vec<u8>) -> ZmqMessage {
-    let mut msg = ZmqMessage::from(Bytes::new());
-    msg.push_back(Bytes::copy_from_slice(&seq.to_be_bytes()));
-    msg.push_back(Bytes::from(payload));
-    msg
+fn zmq_multipart(seq: u64, payload: Vec<u8>) -> Message {
+    Message::multipart([
+        Bytes::new(),
+        Bytes::copy_from_slice(&seq.to_be_bytes()),
+        Bytes::from(payload),
+    ])
 }
 
-async fn bind_zmq_pub() -> (PubSocket, String) {
-    let mut pub_sock = PubSocket::new();
-    let ep = pub_sock
-        .bind("tcp://127.0.0.1:0")
-        .await
-        .expect("bind ZMQ pub");
-    let port = match ep {
-        Endpoint::Tcp(_, port) => port,
-        other => panic!("unexpected ZMQ endpoint: {other:?}"),
-    };
-    (pub_sock, format!("tcp://127.0.0.1:{port}"))
+async fn bind_zmq_pub() -> (Socket, String) {
+    let pub_sock = Socket::new(SocketType::Pub, Options::default());
+    let endpoint = pub_sock.bind("tcp://127.0.0.1:0").await.unwrap();
+    (pub_sock, endpoint.to_string())
 }
 
 async fn wait_prefix_blocks(
@@ -671,13 +665,13 @@ async fn mooncake_zmq_bridge_to_kvcm_indexer_end_to_end_hybrid_mamba() {
     kvcm_cfg.heartbeat_interval = None;
     let (indexer_endpoint, _client, indexer_handle) = start_kvcm_indexer(kvcm_cfg).await;
 
-    let (mut pub_sock, zmq_endpoint) = bind_zmq_pub().await;
+    let (pub_sock, zmq_endpoint) = bind_zmq_pub().await;
     let worker_address = "http://10.0.0.5:8000";
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let bridge_cfg = BridgeConfig {
         worker_id: "mooncake-node-0".to_string(),
         worker_address: worker_address.to_string(),
-        event_endpoint: zmq_endpoint,
+        event_endpoint: zmq_endpoint.clone(),
         event_topic: String::new(),
         indexer_endpoint: indexer_endpoint.clone(),
         clear_tiers: vec![dram()],
@@ -783,6 +777,40 @@ async fn mooncake_zmq_bridge_to_kvcm_indexer_end_to_end_hybrid_mamba() {
     let clear_all = encode_mooncake_batch(vec![mooncake_clear_event("default")]);
     pub_sock.send(zmq_multipart(seq, clear_all)).await.unwrap();
     wait_prefix_blocks(&prefix_index, &[h1, h2], None).await;
+
+    // 5. A restarted publisher has a new state, also when its first batch
+    //    continues the sequence -> h1 is gone.
+    let stored = |key: &str| {
+        encode_mooncake_batch(
+            ["_k", "_v", "_m"]
+                .map(|suffix| {
+                    mooncake_event("BlockStored", "default", "cpu", &format!("{key}{suffix}"))
+                })
+                .to_vec(),
+        )
+    };
+    seq += 1;
+    pub_sock
+        .send(zmq_multipart(seq, stored(&k1)))
+        .await
+        .unwrap();
+    wait_prefix_blocks(&prefix_index, &[h1], Some((worker_address, 1))).await;
+    pub_sock.unbind(&zmq_endpoint).await.unwrap(); // `close` does not wait for the port
+    pub_sock.close().await.unwrap();
+
+    let pub_sock = Socket::new(SocketType::Pub, Options::default());
+    pub_sock.bind(&zmq_endpoint).await.unwrap();
+    pub_sock
+        .wait_subscribed(1, Duration::from_secs(5))
+        .await
+        .unwrap();
+    seq += 1;
+    pub_sock
+        .send(zmq_multipart(seq, stored(&k2)))
+        .await
+        .unwrap();
+    wait_prefix_blocks(&prefix_index, &[h2], Some((worker_address, 1))).await;
+    wait_prefix_blocks(&prefix_index, &[h1], None).await;
 
     let _ = shutdown_tx.send(());
     let _ = bridge_handle.await;
