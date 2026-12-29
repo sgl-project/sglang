@@ -2,8 +2,8 @@
 
 Covers ``decode_rgb`` in ``rust/sglang-mm/src/common/mod.rs`` (via the
 ``_core.common.image_decode_rgb`` binding), against PIL's
-``Image.open(...).convert("RGB")``, and ``_core.common.resize_rgb`` against
-``Image.resize``.
+``Image.open(...).convert("RGB")``, and ``_core.common.resize_rgb`` against PIL
+and torchvision.
 """
 
 import io
@@ -12,13 +12,16 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import torch
 from PIL import Image
+from torchvision.transforms.v2 import InterpolationMode
+from torchvision.transforms.v2.functional import resize
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _mm_rust_utils import load_core, make_image  # noqa: E402
+from _mm_rust_utils import load_core  # noqa: E402
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -84,20 +87,24 @@ class TestRustImageDecode(CustomTestCase):
             with self.subTest(fmt=name):
                 self.assert_matches_pil(data)
 
-    def test_resize_matches_pil_exactly(self):
-        image = make_image(97, 61)
-        for name in ("bicubic", "lanczos"):
-            for size in ((40, 29), (150, 131)):
-                with self.subTest(resample=name, size=size):
-                    expected = np.asarray(
-                        image.resize(size, Image.Resampling[name.upper()])
-                    )
-                    actual = CORE.common.resize_rgb(
-                        np.asarray(image), *size, f"pil_{name}"
-                    )
-                    np.testing.assert_array_equal(
-                        np.asarray(actual).reshape(expected.shape), expected
-                    )
+    def test_resize_matches_pil_and_torchvision_exactly(self):
+        rgb = np.random.default_rng(5).integers(0, 256, (61, 97, 3), dtype=np.uint8)
+        w, h = 40, 131
+        image = Image.fromarray(rgb)
+        aten = resize(
+            torch.from_numpy(rgb).permute(2, 0, 1), [h, w], InterpolationMode.BICUBIC
+        )
+        cases = {
+            "pil_bicubic": image.resize((w, h), Image.Resampling.BICUBIC),
+            "pil_lanczos": image.resize((w, h), Image.Resampling.LANCZOS),
+            "aten_u8": aten.permute(1, 2, 0),
+        }
+        for resample, expected in cases.items():
+            with self.subTest(resample=resample):
+                actual = CORE.common.resize_rgb(rgb, w, h, resample)
+                np.testing.assert_array_equal(
+                    np.asarray(actual).reshape(h, w, 3), np.asarray(expected)
+                )
 
     def test_unsupported_inputs_fail(self):
         gray16 = Image.fromarray(np.zeros((9, 9), dtype=np.uint16))

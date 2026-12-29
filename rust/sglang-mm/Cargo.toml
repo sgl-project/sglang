@@ -26,9 +26,7 @@ name = "sglang_mm_core"
 crate-type = ["cdylib"]
 
 [features]
-# Both features are deliberately NOT default, so `cargo test` builds the
-# pure-Rust core; the wheel asks for both via `[package.metadata.sglang]
-# features` above.
+# Not default, so `cargo test` builds the pure-Rust core.
 default = []
 # Every PyO3 binding.
 python = ["dep:base64", "dep:numpy", "dep:pyo3", "dep:sglang-media-fetch"]

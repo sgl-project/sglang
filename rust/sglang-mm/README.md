@@ -4,9 +4,8 @@ Rust-accelerated image preprocessing for SGLang's Python processors. Fused
 image decode, resize, patchify, and content hash — all parallel and
 GIL-released.
 
-The PyO3 extension `sglang.srt.rust_extensions._multimodal` (features
-`python,parallel`, requested by the wheel build) is built via setuptools-rust
-when installing sglang.
+The wheel builds this crate as the PyO3 extension
+`sglang.srt.rust_extensions._multimodal` (features `python,parallel`).
 
 ## Architecture
 
@@ -88,7 +87,7 @@ maturin develop --release --features python
 
 ```bash
 cd rust/sglang-mm
-cargo test --no-default-features  # pure-Rust unit tests (CI: pr-test-rust-exts)
+cargo test                        # pure-Rust unit tests (CI: pr-test-rust-workspace)
 python tests/generate_golden.py   # regenerate fixtures
 pytest tests/test_golden.py       # regression tests
 python bench/bench_parity.py      # parity + benchmark

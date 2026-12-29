@@ -1,8 +1,6 @@
 name: PR Test (Rust extensions)
 
-# In-crate checks that pr-test-rust-workspace.yml does not run: clippy on the
-# test code of rust/sglang-mm and rust/sglang-media-fetch, and sglang-mm's tests
-# with rayon.
+# Checks of sglang-mm and sglang-media-fetch that pr-test-rust-workspace.yml does not run.
 
 on:
   push:

@@ -108,7 +108,6 @@ class RustMmSpec(msgspec.Struct, frozen=True, kw_only=True):
         return 3 * self.temporal_patch_size * self.patch_size * self.patch_size
 
     def rust_json(self) -> str:
-        """The spec as JSON; the server is handed the typed ``MmSpec`` instead."""
         fields = (
             f for f in self.__struct_fields__ if f not in self.DRAIN_ONLY + ("video",)
         )
