@@ -65,7 +65,7 @@ See [Performance Optimization](/docs/sglang-diffusion/performance-optimization) 
 - `--sp-degree {SP_SIZE}`: Sequence parallelism size (typically should match the number of GPUs)
 - `--ulysses-degree {ULYSSES_DEGREE}`: The degree of DeepSpeed-Ulysses-style SP in USP
 - `--ring-degree {RING_DEGREE}`: The degree of ring attention-style SP in USP
-- `--quantization convrot_int8 --quantization-ignored-layers proj_out`: Data-free INT8 for both A14B experts; at 832x480x81 on 1 GPU it reduces peak VRAM from 87.5 to 60.6 GiB (T2V) and from 88.1 to 61.8 GiB (I2V) and generation is about 1.2x faster; see [ConvRot INT8 Quantization](#4-2-4-convrot-int8-quantization)
+- `--quantization convrot_int8 --quantization-ignored-layers proj_out`: Data-free INT8 for both A14B experts; at 832x480x81 on 1 GPU it reduces peak VRAM from 87.5 to 60.6 GiB (T2V) and from 88.1 to 61.8 GiB (I2V) and generation is about 1.2x faster; see [ConvRot INT8 Quantization](#4-2-5-convrot-int8-quantization)
 
 Wan2.2 also supports the optional [UMT5 padding trim](/cookbook/diffusion/Wan/Wan2.1#optional-umt5-padding-trim).
 `SGLANG_DIFFUSION_WAN_TEXT_PADDING=max` remains the default; `longest` and
