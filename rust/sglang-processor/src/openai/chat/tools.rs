@@ -8,8 +8,12 @@ use serde_json::{Map, Value, json};
 
 use super::{Unsupported, schema_is_standard};
 use crate::openai::tag::Calls;
-use crate::openai::tag::deepseek::{Dsml, deepseek_dsml, deepseek_tool_tag};
-use crate::openai::tag::kimi_k3::{kimi_k3_auto_tool_call_tag, kimi_k3_tool_tag};
+use crate::openai::tag::deepseek::{
+    Dsml, deepseek_answer_tool_tag, deepseek_dsml, deepseek_tool_tag,
+};
+use crate::openai::tag::kimi_k3::{
+    kimi_k3_answer_tool_tag, kimi_k3_auto_tool_call_tag, kimi_k3_tool_tag,
+};
 
 const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
 
@@ -318,6 +322,50 @@ impl RequestTools {
             true => Err(Unsupported("invalid_request")),
             false => Ok(Some(ToolConstraint::JsonSchema(schema))),
         }
+    }
+
+    /// `FunctionCallParser.get_answer_structure_constraint` for supported
+    /// parsers (DeepSeek-V4/V4.1 and Kimi-K3); `Ok(None)` for other parsers so
+    /// the caller declines to Python.
+    pub(super) fn answer_constraint(
+        &self,
+        parsers: &Parsers<'_>,
+        parallel_tool_calls: bool,
+        answer_schema: Value,
+        max_whitespace_cnt: Option<i64>,
+        strip_excludes: &[&str],
+    ) -> Result<Option<Value>, Unsupported> {
+        if !self.is_auto() {
+            return Ok(None);
+        }
+        if (parsers.deepseek_dsml().is_some() || parsers.is_kimi_k3())
+            && !self.tools.iter().all(|tool| tool.reproduced(true))
+        {
+            return Err(Unsupported("tool_definition"));
+        }
+        if let Some(dsml) = parsers.deepseek_dsml() {
+            let functions: Vec<_> = self.functions().collect();
+            return deepseek_answer_tool_tag(
+                dsml,
+                &functions,
+                parallel_tool_calls,
+                answer_schema,
+                max_whitespace_cnt,
+            );
+        }
+        if parsers.is_kimi_k3() {
+            let functions: Vec<_> = self.functions().collect();
+            return kimi_k3_answer_tool_tag(
+                &functions,
+                parallel_tool_calls,
+                self.strict(),
+                answer_schema,
+                max_whitespace_cnt,
+                strip_excludes,
+            )
+            .map(Some);
+        }
+        Ok(None)
     }
 
     /// The tools recipe receives: a named choice's alone.

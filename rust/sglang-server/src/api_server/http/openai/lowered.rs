@@ -93,6 +93,17 @@ impl OpenAiChat {
         Self {
             settings: OpenAiSettings {
                 allow_auto_truncate: server_args.allow_auto_truncate,
+                constrained_json_disable_any_whitespace: server_args
+                    .launch_server_info
+                    .0
+                    .get("constrained_json_disable_any_whitespace")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                constrained_json_max_whitespace_cnt: server_args
+                    .launch_server_info
+                    .0
+                    .get("constrained_json_max_whitespace_cnt")
+                    .and_then(Value::as_i64),
                 default_chat_template_kwargs: Some(
                     server_args
                         .default_chat_template_kwargs

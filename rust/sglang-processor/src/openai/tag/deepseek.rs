@@ -6,8 +6,9 @@
 use serde_json::Value;
 
 use super::{
-    Calls, Function, const_string, has_root_structure_ref, json_schema, sequence, structural_tag,
-    tag, tags_with_separator, triggered_tags,
+    Calls, Function, answer_whitespace_pattern, const_string, has_root_structure_ref, json_schema,
+    json_schema_with_whitespace, or, regex, sequence, structural_tag, tag, tags_with_separator,
+    triggered_tags,
 };
 use crate::openai::Unsupported;
 
@@ -66,24 +67,9 @@ pub(in crate::openai) fn deepseek_tool_tag(
     functions: &[Function<'_>],
     parallel_tool_calls: bool,
 ) -> Result<Option<Value>, Unsupported> {
-    let strict = functions
-        .iter()
-        .filter(|(_, _, strict)| *strict == Some(true))
-        .count();
-    if strict != 0 && strict != functions.len() {
-        return Err(Unsupported("invalid_request"));
-    }
-    let any_calls = || -> Result<Value, Unsupported> {
-        let tags = functions
-            .iter()
-            .map(|&(name, parameters, strict)| invoke(dsml, name, parameters, strict))
-            .collect::<Result<_, _>>()?;
-        let mut calls = tags_with_separator(tags, "", true);
-        calls["stop_after_first"] = (!parallel_tool_calls).into();
-        Ok(calls)
-    };
+    let strict = validate_strict_uniformity(functions)?;
     let format = match calls {
-        Calls::Required => calls_block(dsml, any_calls()?),
+        Calls::Required => calls_block(dsml, dsml_calls(dsml, functions, parallel_tool_calls)?),
         Calls::Named(name) => {
             let &(name, parameters, strict) = functions
                 .iter()
@@ -93,12 +79,69 @@ pub(in crate::openai) fn deepseek_tool_tag(
         }
         Calls::Auto if strict > 0 => {
             let open = format!("{}\n", dsml.calls_open);
-            let block = tag(&open, any_calls()?, dsml.calls_close);
+            let block = tag(
+                &open,
+                dsml_calls(dsml, functions, parallel_tool_calls)?,
+                dsml.calls_close,
+            );
             triggered_tags(&[dsml.calls_open], vec![block], false, true, &[])
         }
         Calls::Auto => return Ok(None),
     };
     Ok(Some(structural_tag(format)))
+}
+
+/// `FunctionCallParser.get_answer_structure_constraint` Path B for DeepSeek-V4
+/// and V4.1: `OrFormat(Sequence(ws, json_schema), Sequence(ws, dsml_open, calls, close))`.
+pub(in crate::openai) fn deepseek_answer_tool_tag(
+    dsml: &Dsml,
+    functions: &[Function<'_>],
+    parallel_tool_calls: bool,
+    answer_schema: Value,
+    max_whitespace_cnt: Option<i64>,
+) -> Result<Option<Value>, Unsupported> {
+    if functions.is_empty() {
+        return Ok(None);
+    }
+    validate_strict_uniformity(functions)?;
+    let calls = dsml_calls(dsml, functions, parallel_tool_calls)?;
+    let ws = regex(&answer_whitespace_pattern(max_whitespace_cnt));
+    let answer_branch = sequence(vec![
+        ws.clone(),
+        json_schema_with_whitespace(answer_schema, "json", max_whitespace_cnt),
+    ]);
+    let tool_branch = sequence(vec![
+        ws,
+        const_string(&format!("{}\n", dsml.calls_open)),
+        calls,
+        const_string(dsml.calls_close),
+    ]);
+    Ok(Some(structural_tag(or(vec![answer_branch, tool_branch]))))
+}
+
+fn validate_strict_uniformity(functions: &[Function<'_>]) -> Result<usize, Unsupported> {
+    let strict = functions
+        .iter()
+        .filter(|(_, _, strict)| *strict == Some(true))
+        .count();
+    if strict != 0 && strict != functions.len() {
+        return Err(Unsupported("invalid_request"));
+    }
+    Ok(strict)
+}
+
+fn dsml_calls(
+    dsml: &Dsml,
+    functions: &[Function<'_>],
+    parallel_tool_calls: bool,
+) -> Result<Value, Unsupported> {
+    let tags = functions
+        .iter()
+        .map(|&(name, parameters, strict)| invoke(dsml, name, parameters, strict))
+        .collect::<Result<_, _>>()?;
+    let mut calls = tags_with_separator(tags, "", true);
+    calls["stop_after_first"] = (!parallel_tool_calls).into();
+    Ok(calls)
 }
 
 /// The calls block a forced call must open, after the reply's text.
@@ -236,5 +279,57 @@ mod tests {
             Some(Unsupported("tool_definition"))
         );
         assert_eq!(refused(&[("a", &pool_ref, None)]), None);
+    }
+
+    #[test]
+    fn answer_tool_tag_strips_leading_newlines_and_respects_whitespace_and_strictness() {
+        let city = city();
+        let answer = json!({"type": "object"});
+        let v4 = deepseek_answer_tool_tag(&V4, &[("a", &city, None)], true, answer.clone(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            v4["format"]["elements"][1]["elements"][1]["value"],
+            "<｜DSML｜tool_calls>\n"
+        );
+        let v41 = deepseek_answer_tool_tag(
+            &V41,
+            &[("a", &city, Some(false))],
+            false,
+            answer.clone(),
+            Some(2),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            v41["format"]["elements"][0]["elements"][0]["pattern"],
+            r"[ \t\r\n]{0,2}"
+        );
+        assert_eq!(
+            v41["format"]["elements"][0]["elements"][1]["max_whitespace_cnt"],
+            2
+        );
+        assert_eq!(
+            v41["format"]["elements"][1]["elements"][1]["value"],
+            "<｜DSML｜ calls>\n"
+        );
+        assert_eq!(
+            v41["format"]["elements"][1]["elements"][2]["stop_after_first"],
+            true
+        );
+        assert_eq!(
+            v41["format"]["elements"][1]["elements"][2]["tags"][0]["content"]["json_schema"],
+            true
+        );
+        assert_eq!(
+            deepseek_answer_tool_tag(
+                &V41,
+                &[("a", &city, Some(true)), ("b", &city, None)],
+                true,
+                answer,
+                None,
+            ),
+            Err(Unsupported("invalid_request"))
+        );
     }
 }

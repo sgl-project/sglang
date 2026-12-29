@@ -95,6 +95,8 @@ impl Responder {
 pub struct OpenAiSettings {
     pub allow_auto_truncate: bool,
     pub completion_template: Option<String>,
+    pub constrained_json_disable_any_whitespace: bool,
+    pub constrained_json_max_whitespace_cnt: Option<i64>,
     /// `--context-length`; the model's own when unset.
     pub context_length: Option<u64>,
     pub default_chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,

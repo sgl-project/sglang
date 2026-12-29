@@ -6,9 +6,9 @@ use std::collections::HashSet;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Calls, Function, any_text, const_string, has_root_structure_ref, json_schema, optional, or,
-    regex, sequence, star, strip_structural_tag_excludes, structural_tag, tag, tags_with_separator,
-    triggered_tags,
+    Calls, Function, answer_whitespace_pattern, any_text, const_string, has_root_structure_ref,
+    json_schema, json_schema_with_whitespace, optional, or, regex, sequence, star,
+    strip_structural_tag_excludes, structural_tag, tag, tags_with_separator, triggered_tags,
 };
 use crate::kimi_k3_format::{
     ARGUMENT_CLOSE, CALL_CLOSE, CALL_OPEN, MESSAGE_CLOSE, RESPONSE_CLOSE, RESPONSE_OPEN,
@@ -126,6 +126,50 @@ pub(in crate::openai) fn kimi_k3_tool_tag(
     let mut tag = structural_tag(format);
     strip_structural_tag_excludes(&mut tag, strip);
     Ok(Some(tag))
+}
+
+/// `get_kimik3_answer_structural_tag` (`thinking_mode=False`, `any_whitespace=True`):
+/// admits either a JSON response channel or (when `functions` is non-empty) a
+/// tool-calls section.
+pub(in crate::openai) fn kimi_k3_answer_tool_tag(
+    functions: &[Function<'_>],
+    parallel_tool_calls: bool,
+    strict_arguments: bool,
+    answer_schema: Value,
+    max_whitespace_cnt: Option<i64>,
+    strip: &[&str],
+) -> Result<Value, Unsupported> {
+    let ws = regex(&answer_whitespace_pattern(max_whitespace_cnt));
+    let answer_format = json_schema_with_whitespace(answer_schema, "json", max_whitespace_cnt);
+    let answer_branch = sequence(vec![
+        response(sequence(vec![ws.clone(), answer_format])),
+        optional_message_close(),
+    ]);
+    let format = if functions.is_empty() {
+        answer_branch
+    } else {
+        let call_tags = functions
+            .iter()
+            .map(|&(name, parameters, strict)| {
+                let arguments = if strict_arguments {
+                    tool_arguments_format(parameters, strict)?
+                } else {
+                    auto_arguments_format(parameters).ok_or(Unsupported("tool_definition"))?
+                };
+                Ok(tool_call_tag(name, arguments))
+            })
+            .collect::<Result<Vec<_>, Unsupported>>()?;
+        let tools_tag = tool_calls_tag(call_tags, parallel_tool_calls);
+        let tools_branch = sequence(vec![
+            optional(response(ws)),
+            tools_tag,
+            optional_message_close(),
+        ]);
+        or(vec![answer_branch, tools_branch])
+    };
+    let mut tag = structural_tag(format);
+    strip_structural_tag_excludes(&mut tag, strip);
+    Ok(tag)
 }
 
 fn escape_attr(value: &str) -> String {

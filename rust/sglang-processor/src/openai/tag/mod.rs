@@ -41,14 +41,31 @@ pub(super) fn const_string(value: &str) -> Value {
 /// `JSONSchemaFormat` in `style` with the default ordering, whitespace and
 /// string exclusions.
 pub(super) fn json_schema(schema: Value, style: &str) -> Value {
+    json_schema_with_whitespace(schema, style, None)
+}
+
+/// `JSONSchemaFormat` with an explicit `max_whitespace_cnt`.
+pub(super) fn json_schema_with_whitespace(
+    schema: Value,
+    style: &str,
+    max_whitespace_cnt: Option<i64>,
+) -> Value {
     json!({
         "type": "json_schema",
         "json_schema": schema,
         "style": style,
         "any_order": false,
-        "max_whitespace_cnt": null,
+        "max_whitespace_cnt": max_whitespace_cnt,
         "excludes": [],
     })
+}
+
+/// Whitespace regex shared by `OrFormat(json_answer, tool_calls)` branches.
+pub(super) fn answer_whitespace_pattern(max_whitespace_cnt: Option<i64>) -> String {
+    match max_whitespace_cnt {
+        Some(n) => format!(r"[ \t\r\n]{{0,{n}}}"),
+        None => r"[ \t\r\n]*".into(),
+    }
 }
 
 /// `OptionalFormat`.
@@ -155,6 +172,173 @@ pub(super) fn has_root_structure_ref(schema: &Value) -> bool {
     }
 }
 
+const SINGLE_SUBSCHEMA_KEYWORDS: [&str; 12] = [
+    "additionalItems",
+    "additionalProperties",
+    "contains",
+    "contentSchema",
+    "else",
+    "if",
+    "items",
+    "not",
+    "propertyNames",
+    "then",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+];
+const SUBSCHEMA_ARRAY_KEYWORDS: [&str; 4] = ["allOf", "anyOf", "oneOf", "prefixItems"];
+const SUBSCHEMA_MAP_KEYWORDS: [&str; 5] = [
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+    "patternProperties",
+    "properties",
+];
+const XGRAMMAR_UNSUPPORTED_KEYWORDS: [&str; 11] = [
+    "contains",
+    "dependentRequired",
+    "dependentSchemas",
+    "else",
+    "if",
+    "maxContains",
+    "minContains",
+    "multipleOf",
+    "not",
+    "then",
+    "uniqueItems",
+];
+const XGRAMMAR_STRING_FORMATS: [&str; 14] = [
+    "date",
+    "date-time",
+    "duration",
+    "email",
+    "hostname",
+    "ipv4",
+    "ipv6",
+    "json-pointer",
+    "relative-json-pointer",
+    "time",
+    "uri",
+    "uri-reference",
+    "uri-template",
+    "uuid",
+];
+const MAX_XGRAMMAR_SCHEMA_DEPTH: usize = 64;
+const MAX_XGRAMMAR_SCHEMA_STEPS: usize = 10_000;
+
+/// `base_grammar_backend.py::_grammar_key_contains_nul`: returns `true` if any
+/// string value or object key in `value` contains U+0000 (or if the walk
+/// exceeds the schema bounds, failing closed).
+pub(in crate::openai) fn json_contains_nul(value: &Value) -> bool {
+    let mut steps = 0;
+    value_contains_nul(value, 0, &mut steps)
+}
+
+fn value_contains_nul(value: &Value, depth: usize, steps: &mut usize) -> bool {
+    *steps += 1;
+    if depth > MAX_XGRAMMAR_SCHEMA_DEPTH || *steps > MAX_XGRAMMAR_SCHEMA_STEPS {
+        return true;
+    }
+    match value {
+        Value::String(text) => text.contains('\0'),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| value_contains_nul(item, depth + 1, steps)),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains('\0') || value_contains_nul(v, depth + 1, steps)),
+        _ => false,
+    }
+}
+
+/// `constrained/json_schema_validation.py::validate_xgrammar_json_schema`:
+/// returns `false` when `schema` uses a constraint XGrammar 0.2.x ignores or
+/// exceeds the walk bounds.
+pub(in crate::openai) fn is_xgrammar_json_schema_supported(schema: &Value) -> bool {
+    let mut steps = 0;
+    check_xgrammar_subschema(schema, 0, &mut steps)
+}
+
+fn check_xgrammar_subschema(schema: &Value, depth: usize, steps: &mut usize) -> bool {
+    *steps += 1;
+    if depth > MAX_XGRAMMAR_SCHEMA_DEPTH || *steps > MAX_XGRAMMAR_SCHEMA_STEPS {
+        return false;
+    }
+    let Value::Object(map) = schema else {
+        return true;
+    };
+    if XGRAMMAR_UNSUPPORTED_KEYWORDS
+        .iter()
+        .any(|keyword| map.contains_key(*keyword))
+    {
+        return false;
+    }
+    let can_describe_string = match map.get("type") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(kind)) => kind == "string",
+        Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind == "string"),
+        _ => false,
+    };
+    if can_describe_string {
+        if let Some(format) = map.get("format")
+            && !format
+                .as_str()
+                .is_some_and(|name| XGRAMMAR_STRING_FORMATS.contains(&name))
+        {
+            return false;
+        }
+        let groups = usize::from(map.contains_key("format"))
+            + usize::from(map.contains_key("pattern"))
+            + usize::from(map.contains_key("minLength") || map.contains_key("maxLength"));
+        if groups > 1 {
+            return false;
+        }
+    }
+    for keyword in SINGLE_SUBSCHEMA_KEYWORDS {
+        if let Some(child) = map.get(keyword) {
+            if child.is_boolean() || child.is_object() {
+                if !check_xgrammar_subschema(child, depth + 1, steps) {
+                    return false;
+                }
+            } else if keyword == "items"
+                && let Some(items) = child.as_array()
+                && !items
+                    .iter()
+                    .all(|item| check_xgrammar_subschema(item, depth + 1, steps))
+            {
+                return false;
+            }
+        }
+    }
+    for keyword in SUBSCHEMA_ARRAY_KEYWORDS {
+        if let Some(Value::Array(children)) = map.get(keyword)
+            && !children
+                .iter()
+                .all(|child| check_xgrammar_subschema(child, depth + 1, steps))
+        {
+            return false;
+        }
+    }
+    for keyword in SUBSCHEMA_MAP_KEYWORDS {
+        if let Some(Value::Object(children)) = map.get(keyword)
+            && !children
+                .values()
+                .all(|child| check_xgrammar_subschema(child, depth + 1, steps))
+        {
+            return false;
+        }
+    }
+    if let Some(Value::Object(dependencies)) = map.get("dependencies")
+        && !dependencies
+            .values()
+            .filter(|child| child.is_boolean() || child.is_object())
+            .all(|child| check_xgrammar_subschema(child, depth + 1, steps))
+    {
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,5 +379,41 @@ mod tests {
             python_json(&combinators, true),
             r#"{"type": "structural_tag", "format": {"type": "or", "elements": [{"type": "optional", "content": {"type": "star", "content": {"type": "regex", "pattern": "[a-z]+"}}}, {"type": "any_text", "excludes": ["<e>"], "max_tokens": null, "max_chars": null}]}}"#
         );
+    }
+
+    #[test]
+    fn xgrammar_json_schema_validation_and_nul_checks() {
+        assert!(is_xgrammar_json_schema_supported(&json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "format": "uuid"},
+                "n": {"type": "integer", "format": "unknown_ignored_on_int", "minLength": 1, "pattern": "a"},
+            },
+            "items": [{"type": "string"}],
+            "dependencies": {"a": ["b"], "c": {"type": "string"}},
+        })));
+        for rejected in [
+            json!({"type": "integer", "multipleOf": 2}),
+            json!({"type": "array", "uniqueItems": true}),
+            json!({"type": "object", "properties": {"a": {"type": "string", "format": "custom"}}}),
+            json!({"type": "string", "format": 123}),
+            json!({"type": "string", "format": "uuid", "minLength": 1}),
+            json!({"type": ["string", "null"], "pattern": "a", "maxLength": 5}),
+            json!({"patternProperties": {"^x": {"not": {"type": "null"}}}}),
+            json!({"items": [{"type": "string"}, {"contains": {"type": "integer"}}]}),
+            json!({"dependencies": {"a": {"if": {"type": "string"}}}}),
+        ] {
+            assert!(!is_xgrammar_json_schema_supported(&rejected), "{rejected}");
+        }
+        // Depth bound fails closed.
+        let mut deep = json!({"type": "string"});
+        for _ in 0..=MAX_XGRAMMAR_SCHEMA_DEPTH {
+            deep = json!({"items": deep});
+        }
+        assert!(!is_xgrammar_json_schema_supported(&deep));
+        // NUL detection walks both string values and object keys.
+        assert!(!json_contains_nul(&json!({"a": "ok", "b": [1, true]})));
+        assert!(json_contains_nul(&json!({"a": "bad\u{0000}val"})));
+        assert!(json_contains_nul(&json!({"bad\u{0000}key": "ok"})));
     }
 }

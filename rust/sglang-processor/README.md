@@ -484,8 +484,9 @@ needs no `parser` feature. `tests/reasoning_parity.rs` and the test in
 `tool_call/models/<model>.rs` and its names in that `models/mod.rs`. A detector
 that overrides the base splitting, as Kimi-K3's does, is its own `ThinkConfig`
 variant. Tool detectors get the request's tools: Qwen3-Coder's types argument
-values by their schemas. Kimi-K3's `auto` tool-call structural tag is in `openai/tag/kimi_k3.rs`;
-`tests/fixtures/openai_parity/kimi-k3.json` checks it byte for byte.
+values by their schemas. Kimi-K3's tool-call structural tags (`auto`, `required`, named, `none`, strict
+schemas, and `OrFormat` JSON answers) live in `openai/tag/kimi_k3.rs`;
+`tests/fixtures/openai_parity/kimi-k3.json` checks them byte for byte.
 
 Pass-through for parsing:
 - Other reasoning parsers go through
@@ -537,13 +538,19 @@ Chat splits reasoning with `think/`, and serves only the parser names
 Without a tool-call parser, a `required` or named `tool_choice` is constrained
 by the JSON-schema array `get_json_schema_constraint` builds
 (`openai/chat/tools.rs`), and the model's array comes back as `content`,
-as SGLang returns it without a parser. DeepSeek-V4 and V4.1, under their own
-encoding spec, reasoning parser and tool-call parser, constrain a forced call
-or strict tools by xgrammar's `deepseek_v4` / `deepseek_v4_1` model tag
-(`openai/tag/deepseek.rs`, over the xgrammar formats in
-`openai/tag/mod.rs`). A forced call or strict tools under any other
-tool-call parser or chat encoding spec, and tool schemas with definitions
-nested below their root, are `Unsupported`.
+as SGLang returns it without a parser. DeepSeek-V4 and V4.1 (under their own
+encoding spec, reasoning parser and tool-call parser) and Kimi-K3 (under its
+own encoding spec and tool-call parser) constrain a forced call or strict tools
+by their xgrammar structural tags (`openai/tag/deepseek.rs` and
+`openai/tag/kimi_k3.rs`, over the xgrammar formats in `openai/tag/mod.rs`), and
+compose `OrFormat(json_answer, tool_calls)` when `tool_choice="auto"` (or
+Kimi-K3 `tool_choice="none"` with `reasoning_parser="kimi_k3"`) pairs with a
+JSON `response_format` on xgrammar; Kimi-K3 also emits its `none` structural
+tag when tools are declared under `tool_choice="none"`, and guards `OrFormat`
+JSON answers from tool parsing in `openai/chat/answer_guard.rs`. A forced call,
+strict tools, or `tools + json_schema` under any other tool-call parser or chat
+encoding spec, and tool schemas with definitions nested below their root, are
+`Unsupported`.
 
 ```rust
 chat_model.deepseek_output(reasoning_parser, tool_call_parser)? // Option<&DeepSeekOutput>

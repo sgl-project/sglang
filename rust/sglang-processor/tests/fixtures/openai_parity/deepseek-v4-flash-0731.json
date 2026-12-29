@@ -5829,6 +5829,146 @@
         "temperature": 0
       },
       "unsupported": true
+    },
+    {
+      "name": "tools_auto_json_schema",
+      "endpoint": "chat",
+      "lower_only": true,
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4-Flash-0731",
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+            }
+          }
+        ],
+        "response_format": {
+          "type": "json_schema",
+          "json_schema": {
+            "name": "answer",
+            "schema": {"type": "object", "properties": {"note": {"type": "string"}}, "required": ["note"]}
+          }
+        }
+      },
+      "generate": {
+        "input_ids": [
+          0, 271, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694, 3287, 270,
+          3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825, 72461, 4941,
+          12548, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 72461, 4941, 12548, 1018, 30,
+          128825, 40148, 5406, 2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 41523, 2329, 84476,
+          46630, 4130, 61729, 35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729,
+          56909, 1718, 128825, 41523, 1018, 7835, 1718, 128825, 40148, 5406, 1018, 30, 128825,
+          40148, 5406, 2329, 84476, 6792, 5896, 35044, 20, 3816, 7835, 1718, 128825, 40148, 5406,
+          1018, 1718, 128825, 72461, 4941, 12548, 4697, 3524, 8252, 1531, 366, 12038, 412, 344, 305,
+          1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915, 4815, 343, 62896, 14, 2631, 2065,
+          634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295, 26639, 8786, 305, 1341, 3608, 4463,
+          1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104, 343, 89944, 284, 513, 223, 128821,
+          754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223, 128821, 1613, 128822, 119907, 1117,
+          4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14, 5238, 6578, 1561, 223, 128822, 418,
+          4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249, 13178, 8380, 271, 24313, 2852, 3362,
+          582, 1133, 65, 50219, 1760, 582, 20855, 3362, 51624, 582, 46172, 3362, 28612, 4611, 3362,
+          582, 10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 4,
+          55695, 582, 24486, 3362, 20584, 37399, 13747, 33236, 3476, 74366, 29851, 1605, 270, 3554,
+          6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 22287, 372, 17038,
+          29478, 979, 3476, 74366, 29851, 42917, 304, 270, 2502, 37913, 304, 20430, 1137, 24313,
+          4611, 3362, 582, 10325, 1760, 582, 68838, 3362, 28612, 9595, 3362, 28612, 4611, 3362, 582,
+          4463, 4, 55695, 582, 24486, 3362, 20584, 9595, 13747, 95, 128803, 50219, 33, 128804,
+          128822
+        ],
+        "sampling_params": {
+          "skip_special_tokens": false,
+          "structural_tag": "{\"type\": \"structural_tag\", \"format\": {\"type\": \"or\", \"elements\": [{\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[ \\\\t\\\\r\\\\n]*\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"object\", \"properties\": {\"note\": {\"type\": \"string\"}}, \"required\": [\"note\"]}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[ \\\\t\\\\r\\\\n]*\"}, {\"type\": \"const_string\", \"value\": \"<\\uff5cDSML\\uff5ctool_calls>\\n\"}, {\"type\": \"tags_with_separator\", \"tags\": [{\"type\": \"tag\", \"begin\": \"<\\uff5cDSML\\uff5cinvoke name=\\\"get_weather\\\">\\n\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}, \"style\": \"deepseek_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"</\\uff5cDSML\\uff5cinvoke>\\n\"}], \"separator\": \"\", \"at_least_one\": true, \"stop_after_first\": false}, {\"type\": \"const_string\", \"value\": \"</\\uff5cDSML\\uff5ctool_calls>\"}]}]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      }
+    },
+    {
+      "name": "tools_auto_json_object_serial",
+      "endpoint": "chat",
+      "lower_only": true,
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4-Flash-0731",
+        "messages": [{"role": "user", "content": "Reply as json or check the weather."}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+            }
+          }
+        ],
+        "parallel_tool_calls": false,
+        "response_format": {"type": "json_object"}
+      },
+      "generate": {
+        "input_ids": [
+          0, 271, 372, 27193, 271, 3476, 611, 3278, 304, 260, 1341, 294, 6704, 304, 1694, 3287, 270,
+          3967, 734, 3417, 16, 2042, 588, 34756, 6704, 513, 4985, 260, 38322, 128825, 72461, 4941,
+          12548, 48902, 5603, 1277, 270, 2502, 979, 30, 128825, 72461, 4941, 12548, 1018, 30,
+          128825, 40148, 5406, 2329, 84476, 6792, 5896, 35044, 3816, 30, 128825, 41523, 2329, 84476,
+          46630, 4130, 61729, 35044, 4, 3418, 1281, 11476, 94, 19836, 3320, 6, 46630, 4130, 61729,
+          56909, 1718, 128825, 41523, 1018, 7835, 1718, 128825, 40148, 5406, 1018, 30, 128825,
+          40148, 5406, 2329, 84476, 6792, 5896, 35044, 20, 3816, 7835, 1718, 128825, 40148, 5406,
+          1018, 1718, 128825, 72461, 4941, 12548, 4697, 3524, 8252, 1531, 366, 12038, 412, 344, 305,
+          1341, 3608, 4463, 1281, 11476, 4, 37419, 1884, 710, 915, 4815, 343, 62896, 14, 2631, 2065,
+          634, 14, 31939, 14, 8435, 754, 2281, 270, 1990, 295, 26639, 8786, 305, 1341, 3608, 4463,
+          1281, 19836, 4, 108526, 3575, 6892, 71144, 344, 22104, 343, 89944, 284, 513, 223, 128821,
+          754, 440, 74366, 5238, 782, 5553, 22805, 6352, 223, 128821, 1613, 128822, 119907, 1117,
+          4105, 10699, 469, 4087, 4256, 339, 13079, 6922, 14, 5238, 6578, 1561, 223, 128822, 418,
+          4105, 10699, 469, 4087, 4256, 339, 795, 17829, 28249, 13178, 8380, 271, 24313, 2852, 3362,
+          582, 1133, 65, 50219, 1760, 582, 20855, 3362, 51624, 582, 46172, 3362, 28612, 4611, 3362,
+          582, 10325, 1760, 582, 68838, 3362, 28612, 37399, 3362, 28612, 4611, 3362, 582, 4463, 4,
+          55695, 582, 24486, 3362, 20584, 37399, 13747, 33236, 3476, 74366, 29851, 1605, 270, 3554,
+          6428, 4105, 2329, 305, 10767, 5815, 8380, 304, 34756, 4105, 10699, 22287, 3476, 477, 260,
+          11502, 22896, 6558, 304, 5238, 26639, 603, 372, 17038, 29478, 979, 19905, 418, 26639,
+          2873, 68861, 16, 128803, 19905, 412, 18786, 469, 4085, 270, 9670, 16, 128804, 128822
+        ],
+        "sampling_params": {
+          "skip_special_tokens": false,
+          "structural_tag": "{\"type\": \"structural_tag\", \"format\": {\"type\": \"or\", \"elements\": [{\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[ \\\\t\\\\r\\\\n]*\"}, {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"object\"}, \"style\": \"json\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}]}, {\"type\": \"sequence\", \"elements\": [{\"type\": \"regex\", \"pattern\": \"[ \\\\t\\\\r\\\\n]*\"}, {\"type\": \"const_string\", \"value\": \"<\\uff5cDSML\\uff5ctool_calls>\\n\"}, {\"type\": \"tags_with_separator\", \"tags\": [{\"type\": \"tag\", \"begin\": \"<\\uff5cDSML\\uff5cinvoke name=\\\"get_weather\\\">\\n\", \"content\": {\"type\": \"json_schema\", \"json_schema\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}, \"style\": \"deepseek_xml\", \"any_order\": false, \"max_whitespace_cnt\": null, \"excludes\": []}, \"end\": \"</\\uff5cDSML\\uff5cinvoke>\\n\"}], \"separator\": \"\", \"at_least_one\": true, \"stop_after_first\": true}, {\"type\": \"const_string\", \"value\": \"</\\uff5cDSML\\uff5ctool_calls>\"}]}]}}"
+        },
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      }
+    },
+    {
+      "name": "tools_auto_json_schema_unsupported_keyword",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4-Flash-0731",
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+            }
+          }
+        ],
+        "response_format": {
+          "type": "json_schema",
+          "json_schema": {
+            "name": "even",
+            "schema": {"type": "object", "properties": {"n": {"type": "integer", "multipleOf": 2}}}
+          }
+        }
+      },
+      "unsupported": true
     }
   ],
   "generate_defaults": {
