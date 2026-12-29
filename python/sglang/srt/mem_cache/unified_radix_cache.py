@@ -140,6 +140,7 @@ from sglang.srt.observability.metrics_collector import (
 )
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_exec,
     get_memory,
     get_model,
     get_observability,
@@ -415,6 +416,15 @@ class UnifiedRadixCache(BasePrefixCache):
         # The TreeCore owns the tree member-var state (structure, LRUs, sizes,
         # evictable leaves) and drives the components' tree-level hooks.
         self._tree_core_backend = select_tree_core_backend(params)
+        if get_exec().mamba.hybrid_cache_checkpoint_policy == "selective" and (
+            self._tree_core_backend != "python"
+            or not self.enable_mamba_extra_buffer
+            or self.is_swa_enabled
+        ):
+            raise ValueError(
+                "Selective checkpoints require a Mamba tree with extra_buffer and "
+                "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python."
+            )
         # A disabled tree holds nothing, so it reports no KV events and never
         # evicts; its eviction policy config is not built or validated.
         tree_params = (

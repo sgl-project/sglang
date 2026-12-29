@@ -24,6 +24,17 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 
 
+RECENT_STRIDE = 4096
+HISTORY_STRIDE = 16384
+
+
+def selective_checkpoint(depth: int, prompt_len: int) -> bool:
+    return depth >= HISTORY_STRIDE and (
+        depth % HISTORY_STRIDE == 0
+        or (prompt_len - depth <= HISTORY_STRIDE and depth % RECENT_STRIDE == 0)
+    )
+
+
 def prefill_checkpoint_boundary(
     prefix_len: int, extend_len: int, checkpoint_grid: int
 ) -> Optional[int]:
@@ -104,6 +115,22 @@ def _select_checkpoint(
         ):
             depth = branch
             origin = "branch"
+
+    if (
+        origin == "extend"
+        and get_exec().mamba.hybrid_cache_checkpoint_policy == "selective"
+        and req.bidir_prefix_len < 0
+        and len(req.origin_input_ids) - end >= grid
+    ):
+        # An earlier hit may shift every chunk off the absolute grid. Use
+        # only a real interior snapshot, never relabel the final state.
+        target = depth // RECENT_STRIDE * RECENT_STRIDE
+        if (
+            prefix < target < depth
+            and (target - prefix) % grid == 0
+            and selective_checkpoint(target, len(req.origin_input_ids))
+        ):
+            depth = target
 
     assert (depth - prefix) % chunk == 0, (depth, prefix, chunk)
     return PrefillCheckpoint(position, depth, origin)
