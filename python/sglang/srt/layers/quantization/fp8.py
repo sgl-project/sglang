@@ -680,6 +680,10 @@ def _loading_presharded() -> bool:
     )
 
 
+# FlashInfer's CUTLASS mm_mxfp8 rejects a weight with n or k below this.
+_FLASHINFER_CUTLASS_MXFP8_MIN_DIM = 128
+
+
 class Fp8LinearMethod(LinearMethodBase):
     """Linear method for FP8.
 
@@ -1312,10 +1316,30 @@ class Fp8LinearMethod(LinearMethodBase):
         )
         return True
 
+    def _mxfp8_below_flashinfer_min(self, layer: Module) -> bool:
+        return (
+            self.use_mxfp8
+            and self.mxfp8_dense_backend.is_flashinfer_cutlass()
+            and min(layer.weight.shape) < _FLASHINFER_CUTLASS_MXFP8_MIN_DIM
+        )
+
     def _process_mxfp8_linear_weight_scale(
         self, layer: Module, scale_u8: Optional[torch.Tensor] = None
     ) -> None:
         if not (self.use_mxfp8 or scale_u8 is not None):
+            return
+        if self._mxfp8_below_flashinfer_min(layer):
+            from sglang.srt.layers.quantization.mxfp8_block_convert import (
+                dequant_mxfp8_2d_to_bf16,
+            )
+
+            copy_or_rebind_param(
+                layer,
+                "mxfp8_dequant_weight",
+                dequant_mxfp8_2d_to_bf16(
+                    layer.weight.data, layer.weight_scale_inv.data
+                ),
+            )
             return
 
         backend = self.mxfp8_dense_backend
@@ -1775,6 +1799,8 @@ class Fp8LinearMethod(LinearMethodBase):
             # A legacy (q, scale) block-fp8 pair keeps the block kernel.
             mxfp8_view = False
         if mxfp8_view:
+            if self._mxfp8_below_flashinfer_min(layer):
+                return F.linear(x, layer.mxfp8_dequant_weight.to(x.dtype), bias)
             backend = self.mxfp8_dense_backend
             extra_kwargs = {}
             if self.mxfp8_prefill_autotune_min_tokens is not None:

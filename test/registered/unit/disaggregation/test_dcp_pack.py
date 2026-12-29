@@ -248,6 +248,26 @@ class TestHostTensorIndicesEvent(CustomTestCase):
         SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
         self.assertEqual(order, ["event", "row", "checksum", "event", "send"])
 
+        # A metadata row on the GPU is written after the early copies: the transfer
+        # must wait for that write too, or decode waits forever for the row's room.
+        order = []
+        scheduler.device_module.Event = lambda: Mock(
+            record=lambda _: order.append("event")
+        )
+        scheduler.disagg_metadata_buffers = Mock(
+            spec=MetadataBuffers,
+            on_device=True,
+            set_buf=lambda *_: order.append("row"),
+        )
+        with patch(
+            "sglang.srt.disaggregation.prefill.get_memory",
+            return_value=SimpleNamespace(enable_unified_memory=False),
+        ):
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+        sender.send.side_effect = lambda *_, **__: order.append("send")
+        SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
+        self.assertEqual(order, ["event", "row", "event", "send"])
+
 
 class TestTryDcpPack(CustomTestCase):
     def test_try_pack_uses_requested_region_and_dense_indices(self):

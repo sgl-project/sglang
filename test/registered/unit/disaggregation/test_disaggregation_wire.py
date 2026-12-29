@@ -5494,6 +5494,8 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             prefill_req.customized_info = {"token_ids": [101]}
             buffers.set_buf(prefill_req)
             queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
+            tail = {}
+            queue._on_disagg_decode_commit = tail.update
             queue.scheduler = SimpleNamespace(
                 kv_checksum_computer=None,
                 batch_result_processor=SimpleNamespace(
@@ -5510,6 +5512,8 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 np.array([6, 2], np.int32), np.array([-0.25, -1.75], np.float32)
             )
             req = SimpleNamespace(
+                kv=SimpleNamespace(req_pool_idx=2),
+                origin_input_ids=range(67),
                 rid="r0",
                 bootstrap_host="127.0.0.1",
                 bootstrap_room=9,
@@ -5531,6 +5535,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 )
             )
 
+            self.assertEqual(tail, dict(slot=2, seq_len=68, is_fake_transfer=False))
             self.assertEqual(req.output_ids, [5, 6])
             self.assertEqual(req.customized_info, {"token_ids": [5, 6]})
             self.assertEqual(
