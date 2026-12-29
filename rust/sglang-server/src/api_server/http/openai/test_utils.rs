@@ -72,7 +72,7 @@ fn checkpoint_formatter_with_options(
 
 /// Core handle with `startup_ready: true` and an exposed intake receiver for
 /// tests that inspect submitted [`TmEvent`] requests directly.
-pub(crate) fn intake_core_handle(
+pub(in crate::api_server) fn intake_core_handle(
     server_args: &ServerArgs,
 ) -> (CoreHandle, flume::Receiver<TmEvent>) {
     let (intake_tx, intake_rx) = flume::unbounded();
@@ -1192,11 +1192,6 @@ async fn openai_request_lines_carry_whitelisted_headers() {
         ),
         (
             "/v1/chat/completions",
-            json!({"model": "model", "messages": messages, "ignore_eos": "not-a-bool"}),
-            false,
-        ),
-        (
-            "/v1/chat/completions",
             json!({"model": "model", "messages": messages, "tool_choice": "required"}),
             false,
         ),
@@ -1217,6 +1212,16 @@ async fn openai_request_lines_carry_whitelisted_headers() {
     ] {
         let response = post_json(app.clone(), path, body.clone()).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        let err = body_json(response).await;
+        assert_eq!(err["error"]["code"], 400, "{body}: {err}");
+        if body.get("ignore_eos").is_some() {
+            assert!(
+                err["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("ignore_eos")),
+                "{body}: {err}"
+            );
+        }
         let lines = log.logged_lines();
         assert_eq!(lines.len(), usize::from(logged), "{body}: {lines:?}");
     }

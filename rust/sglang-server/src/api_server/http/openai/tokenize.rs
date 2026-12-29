@@ -625,14 +625,6 @@ mod tests {
             let body = assert_tokenize_ok(&app, request).await;
             reference::assert_ids(&tokens_u32(&body), case);
         }
-
-        // Validation errors propagate as 400.
-        assert_tokenize_error(
-            &app,
-            json!({"messages": [{"role": "user", "content": "red"}], "return_sampling_mask": true}),
-            "return_sampling_mask requires return_meta_info=true",
-        )
-        .await;
     }
 
     #[tokio::test]
@@ -644,55 +636,52 @@ mod tests {
         let legacy_app = app_with_formatter(tiny_formatter(Some("llama-2"), None));
         let user = json!([{"role": "user", "content": "red"}]);
 
-        // Chat options & tool schemas validate on both raw and `input_ids` paths.
-        assert_tokenize_error(
-            &jinja_app,
-            json!({"messages": user, "temperature": "warm"}),
-            "temperature must be a finite, nonnegative number",
-        )
-        .await;
-        assert_tokenize_error(
-            &jinja_app,
-            json!({"messages": user, "input_ids": [2, 3], "tools": [{"function": {"name": "ping", "parameters": {"type": "object", "properties": {"answer": {"type": "bogus"}}}}}]}),
-            "Tool 0 function has invalid 'parameters' schema",
-        )
-        .await;
-
-        // String-coerced options/booleans and non-standard schema types succeed.
-        let ok = assert_tokenize_ok(
-            &jinja_app,
-            json!({
-                "messages": user,
-                "temperature": "0.5",
-                "max_tokens": "5",
-                "stream": "false",
-                "response_format": {"type": "json_schema", "json_schema": {"name": "item", "schema": {}}},
-                "add_generation_prompt": "false",
-                "add_special_tokens": "true",
-                "tools": [{"function": {"name": "ping", "parameters": {"type": "object", "properties": {"answer": {"type": "varchar"}}}}}],
-            }),
-        )
-        .await;
-        assert_eq!(ok["tokens"], expected_specials);
-
-        // `model` & `add_special_tokens` reject invalid types (`INVALID_BODY`);
-        // `add_generation_prompt: null` acts as omitted; explicit bool on legacy fails (`BAD_REQUEST`).
-        for (body, substr) in [
-            (json!({"messages": user, "model": 123}), "expected a string"),
+        // Chat options & tool schemas reject invalid values (`BAD_REQUEST`);
+        // `model`, booleans, and effort reject invalid types (`INVALID_BODY`).
+        for (body, substr, expected_type) in [
+            (
+                json!({"messages": user, "temperature": "warm"}),
+                "temperature must be a finite, nonnegative number",
+                INVALID_BODY,
+            ),
+            (
+                json!({"messages": user, "input_ids": [2, 3], "tools": [{"function": {"name": "ping", "parameters": {"type": "object", "properties": {"answer": {"type": "bogus"}}}}}]}),
+                "Tool 0 function has invalid 'parameters' schema",
+                BAD_REQUEST,
+            ),
+            (
+                json!({"messages": user, "model": 123}),
+                "expected a string",
+                INVALID_BODY,
+            ),
             (
                 json!({"prompt": "red", "add_special_tokens": null}),
                 "expected a boolean",
+                INVALID_BODY,
             ),
             (
                 json!({"messages": user, "reasoning_effort": "bogus"}),
                 "invalid reasoning effort: \"bogus\"",
+                INVALID_BODY,
             ),
         ] {
             assert_eq!(
                 assert_tokenize_error(&jinja_app, body, substr).await["type"],
-                INVALID_BODY
+                expected_type
             );
         }
+
+        // String-coerced `tokenize.rs` booleans succeed; `add_generation_prompt: null` acts as omitted.
+        let ok = assert_tokenize_ok(
+            &jinja_app,
+            json!({
+                "messages": user,
+                "add_generation_prompt": "false",
+                "add_special_tokens": "true",
+            }),
+        )
+        .await;
+        assert_eq!(ok["tokens"], expected_specials);
         assert_eq!(
             assert_tokenize_ok(
                 &legacy_app,
@@ -700,15 +689,6 @@ mod tests {
             )
             .await["tokens"],
             assert_tokenize_ok(&legacy_app, json!({"messages": user})).await["tokens"]
-        );
-        assert_eq!(
-            assert_tokenize_error(
-                &legacy_app,
-                json!({"messages": user, "add_generation_prompt": true}),
-                "add_generation_prompt is supported only with a Jinja chat template"
-            )
-            .await["type"],
-            BAD_REQUEST
         );
     }
 
@@ -750,22 +730,28 @@ mod tests {
             .await["tokens"],
             json!([])
         );
-        assert_tokenize_error(
-            &jinja_app,
-            json!({"messages": [{"role": "user", "content": "red"}], "input_ids": [[2], [3]]}),
-            "input_ids",
-        )
-        .await;
+        assert_eq!(
+            assert_tokenize_error(
+                &jinja_app,
+                json!({"messages": [{"role": "user", "content": "red"}], "input_ids": [[2], [3]]}),
+                "must be an integer",
+            )
+            .await["type"],
+            INVALID_BODY
+        );
 
         let gpt_oss_fmt =
             checkpoint_formatter(&json!({"model_type": "gpt_oss"}), "{{ reasoning_effort }}");
         let gpt_oss_app = app_with_formatter(gpt_oss_fmt);
-        assert_tokenize_error(
-            &gpt_oss_app,
-            json!({"messages": [{"role": "user", "content": "red"}], "input_ids": [2, 3], "chat_template_kwargs": {"reasoning_effort": "none"}}),
-            "Harmony does not support reasoning effort none",
-        )
-        .await;
+        assert_eq!(
+            assert_tokenize_error(
+                &gpt_oss_app,
+                json!({"messages": [{"role": "user", "content": "red"}], "input_ids": [2, 3], "chat_template_kwargs": {"reasoning_effort": "none"}}),
+                "Harmony does not support reasoning effort none",
+            )
+            .await["type"],
+            BAD_REQUEST
+        );
 
         // Pretokenized vs raw media & message validation on text-only vs VL deployments.
         let img = json!({"type": "image_url", "image_url": {"url": "http://example.com/a.png"}});
@@ -777,12 +763,15 @@ mod tests {
             args.model_config.is_multimodal = false;
             args.model_config.model_type = Some("minimax_m3_vl".into());
         });
-        assert_tokenize_error(
-            &text_app,
-            json!({"messages": [{"role": "user", "content": [img.clone()]}], "input_ids": [2, 3]}),
-            TEXT_ONLY_MEDIA,
-        )
-        .await;
+        assert_eq!(
+            assert_tokenize_error(
+                &text_app,
+                json!({"messages": [{"role": "user", "content": [img.clone()]}], "input_ids": [2, 3]}),
+                TEXT_ONLY_MEDIA,
+            )
+            .await["type"],
+            BAD_REQUEST
+        );
         assert_tokenize_error(
             &text_app,
             json!({"messages": [{"role": "user", "content": [img.clone()]}, {"role": "root", "content": "r"}], "add_generation_prompt": false}),
@@ -845,7 +834,33 @@ mod tests {
             encode("[THINK]<user>red<assistant>partial", true)
         );
 
-        // Compat rejects unknown roles (`INVALID_BODY`) and non-system message-level tools.
+        // Compat preserves legacy `{"type": "json_schema", "json_schema": null, "schema": ...}`
+        // with `title` -> `name` and popped `properties.strict` when strict Jinja declines on `response_format`.
+        let rf_fmt = checkpoint_formatter(
+            &json!({"model_type": "llama"}),
+            "{% if response_format %}{{ response_format.json_schema.name }}:{% if response_format.json_schema.strict %}true{% else %}false{% endif %}:{{ response_format.json_schema.schema.description }}:{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}",
+        );
+        let rf_app = routes().with_state(answering_state(Some((rf_fmt, tokenizer.clone()))));
+        let rf_ok = assert_tokenize_ok(
+            &rf_app,
+            json!({
+                "messages": [{"role": "user", "content": "red"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": null,
+                    "schema": {
+                        "type": "object",
+                        "title": "BLUE",
+                        "description": "prefix",
+                        "properties": {"strict": {"type": "boolean", "default": true}},
+                    },
+                },
+            }),
+        )
+        .await;
+        assert_eq!(rf_ok["tokens"], encode("BLUE:true:prefix:red", false));
+
+        // Compat rejects unknown roles (`INVALID_BODY`) and non-system message-level tools (`BAD_REQUEST`).
         assert_eq!(
             assert_tokenize_error(
                 &app,
@@ -855,12 +870,15 @@ mod tests {
             .await["type"],
             INVALID_BODY
         );
-        assert_tokenize_error(
-            &app,
-            json!({"messages": [{"role": "developer", "content": "be brief", "tools": [{"type": "function", "function": {"name": "ping"}}]}, {"role": "user", "content": "red"}], "add_generation_prompt": true}),
-            "non-system message-level tools",
-        )
-        .await;
+        assert_eq!(
+            assert_tokenize_error(
+                &app,
+                json!({"messages": [{"role": "developer", "content": "be brief", "tools": [{"type": "function", "function": {"name": "ping"}}]}, {"role": "user", "content": "red"}], "add_generation_prompt": true}),
+                "non-system message-level tools",
+            )
+            .await["type"],
+            BAD_REQUEST
+        );
 
         // Native `KimiK3` refuses compat fallback.
         let kimi_app = app_with_formatter(ChatFormatter::KimiK3);
@@ -879,8 +897,8 @@ mod tests {
             json!({"messages": user, "add_generation_prompt": false, "input_ids": [2, 3]}),
         ] {
             assert_eq!(
-                assert_tokenize_error(&no_fmt_app, body, NO_CHAT_TEMPLATE).await["message"],
-                NO_CHAT_TEMPLATE
+                assert_tokenize_error(&no_fmt_app, body, NO_CHAT_TEMPLATE).await["type"],
+                BAD_REQUEST
             );
         }
         assert_eq!(

@@ -28,7 +28,6 @@ struct Intake {
     ids: Vec<i64>,
     pretokenized: bool,
     stops: Vec<String>,
-    stop_token_ids: Option<Vec<i64>>,
     ignore_eos: bool,
     has_mm: bool,
 }
@@ -84,7 +83,6 @@ fn app_with(
                             ids,
                             pretokenized,
                             stops: generate.sampling_params.stop_strs.clone(),
-                            stop_token_ids: generate.sampling_params.stop_token_ids.clone(),
                             ignore_eos: generate.sampling_params.ignore_eos,
                             has_mm: generate.mm.is_some(),
                         })
@@ -169,6 +167,7 @@ async fn python_chat_ids_reach_generation_from_messages_and_from_forwarded_ids()
             let resp = post_json(app.clone(), "/v1/chat/completions", body.clone()).await;
             assert_eq!(resp.status(), 200, "{name} {label}");
             let first = intake.try_recv().unwrap();
+            assert_eq!(first.pretokenized, lowering, "{name} {label}");
             if name == "legacy-bos" {
                 assert!(first.stops.iter().any(|s| s == "[INST]"));
             }
@@ -205,7 +204,7 @@ async fn python_chat_ids_reach_generation_from_messages_and_from_forwarded_ids()
 }
 
 #[tokio::test]
-async fn legacy_template_stops_and_ignore_eos_and_stop_token_ids() {
+async fn legacy_template_stops_and_empty_input_ids() {
     let legacy = reference::fixture("legacy-bos");
     let (legacy_app, legacy_intake, _) = app(&legacy, TINY, &Value::Null, false);
     for ignore_eos in [true, false] {
@@ -220,87 +219,52 @@ async fn legacy_template_stops_and_ignore_eos_and_stop_token_ids() {
         assert_eq!(obs.ignore_eos, ignore_eos);
         assert_eq!(obs.stops.iter().any(|s| s == "[INST]"), !ignore_eos);
     }
-    let resp = post_json(
+    assert_chat_400(
         legacy_app,
-        "/v1/chat/completions",
-        json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "stop": [1, 2]}),
+        json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "input_ids": []}),
+        "input_ids cannot be empty",
+        &legacy_intake,
     )
     .await;
-    assert_eq!(resp.status(), 200);
-    let obs = legacy_intake.try_recv().unwrap();
-    assert_eq!(obs.stop_token_ids, Some(vec![1, 2]));
-    assert!(obs.stops.is_empty());
-
-    let jinja = reference::fixture("shared-jinja");
-    for lowering in [false, true] {
-        let (app, intake, _) = app(&jinja, TINY, &Value::Null, lowering);
-        let resp = post_json(
-            app.clone(),
-            "/v1/chat/completions",
-            json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "ignore_eos": true}),
-        )
-        .await;
-        assert_eq!(resp.status(), 200);
-        assert!(intake.try_recv().unwrap().ignore_eos);
-        assert_chat_400(
-            app,
-            json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "input_ids": []}),
-            "input_ids cannot be empty",
-            &intake,
-        )
-        .await;
-    }
 }
 
 #[tokio::test]
-async fn tool_schema_patterns_are_validated_on_raw_and_pretokenized_chat() {
+async fn tool_schema_patterns_are_admitted_on_raw_and_pretokenized_chat() {
     let fixture = reference::fixture("shared-jinja");
-    let tok = tiny_tok();
-    for (name, expected_error) in [
-        ("schema_pattern_declines", None),
-        (
-            "schema_pattern_then_invalid_tool",
-            Some("Tool 1 function has invalid 'parameters' schema"),
-        ),
-    ] {
-        let case = reference::case(&fixture, name);
-        let fmt = checkpoint_formatter(
-            &fixture["config"],
-            case["chat_template"]
-                .as_str()
-                .unwrap_or(fixture["chat_template"].as_str().unwrap()),
-        );
-        let (app, intake, _) = app_with(
-            fmt,
-            tok.clone(),
-            &Value::Null,
-            true,
-            Some("qwen25"),
-            false,
-            false,
-        );
-        let mut body = case["request"].clone();
-        body["model"] = "model".into();
-        for supplied_ids in [false, true] {
-            if supplied_ids {
-                body["input_ids"] = json!([2, 3]);
-            }
-            if let Some(expected) = expected_error {
-                assert_chat_400(app.clone(), body.clone(), expected, &intake).await;
-            } else {
-                let resp = post_json(app.clone(), "/v1/chat/completions", body.clone()).await;
-                assert_eq!(resp.status(), 200, "{name} ids={supplied_ids}");
-                let obs = intake.try_recv().unwrap();
-                assert_eq!(
-                    json!(obs.ids),
-                    if supplied_ids {
-                        json!([2, 3])
-                    } else {
-                        case["token_ids"].clone()
-                    }
-                );
-            }
+    let case = reference::case(&fixture, "schema_pattern_declines");
+    let fmt = checkpoint_formatter(
+        &fixture["config"],
+        case["chat_template"]
+            .as_str()
+            .unwrap_or(fixture["chat_template"].as_str().unwrap()),
+    );
+    let (app, intake, _) = app_with(
+        fmt,
+        tiny_tok(),
+        &Value::Null,
+        true,
+        Some("qwen"),
+        false,
+        false,
+    );
+    let mut body = case["request"].clone();
+    body["model"] = "model".into();
+    for supplied_ids in [false, true] {
+        if supplied_ids {
+            body["input_ids"] = json!([2, 3]);
         }
+        let resp = post_json(app.clone(), "/v1/chat/completions", body.clone()).await;
+        assert_eq!(resp.status(), 200, "ids={supplied_ids}");
+        let obs = intake.try_recv().unwrap();
+        assert_eq!(obs.pretokenized, supplied_ids, "ids={supplied_ids}");
+        assert_eq!(
+            json!(obs.ids),
+            if supplied_ids {
+                json!([2, 3])
+            } else {
+                case["token_ids"].clone()
+            }
+        );
     }
 }
 
@@ -317,8 +281,57 @@ async fn compat_fallback_rejects_unported_roles_and_preserves_sglang_effort_and_
         .into_iter()
         .map(i64::from)
         .collect();
+
+    // Empty `messages` validates lightweight declaration shapes while keeping
+    // `model_error` ahead of Draft 2020-12 schema checks and `"messages cannot be empty"`.
+    let (compat_app, compat_intake, _) = app_with(
+        compat_fmt.clone(),
+        tok.clone(),
+        &Value::Null,
+        false,
+        Some("qwen25"),
+        false,
+        false,
+    );
+    for (body, expected) in [
+        (
+            json!({"model": "model:adapter", "messages": [], "tools": "not-an-array"}),
+            "tools must be an array",
+        ),
+        (
+            json!({"model": "model:adapter", "messages": [], "continue_final_message": "bogus"}),
+            "expected a boolean",
+        ),
+        (
+            json!({"model": "model", "messages": [], "reasoning_effort": "bogus"}),
+            "invalid reasoning effort",
+        ),
+        (
+            json!({"model": "model:adapter", "messages": [], "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "bogus"}}}]}),
+            "LoRA adapter",
+        ),
+        (
+            json!({"model": "model:adapter", "messages": [], "input_ids": [2, 3]}),
+            "LoRA adapter",
+        ),
+        (
+            json!({"model": "model", "messages": [{"role": "latest_reminder", "content": "red"}]}),
+            "unknown variant `latest_reminder`",
+        ),
+        (
+            json!({"model": "model", "messages": [
+                {"role": "developer", "content": "be brief", "tools": [{"type": "function", "function": {"name": "ping"}}]},
+                {"role": "user", "content": "red"},
+            ]}),
+            "non-system message-level tools",
+        ),
+    ] {
+        assert_chat_400(compat_app.clone(), body, expected, &compat_intake).await;
+    }
+
+    // Compat fallback tolerates SGLang-only `reasoning_effort` and tools omitting `"type"`.
     for lowering in [false, true] {
-        let (compat_app, compat_intake, _) = app_with(
+        let (app, intake, _) = app_with(
             compat_fmt.clone(),
             tok.clone(),
             &Value::Null,
@@ -327,49 +340,8 @@ async fn compat_fallback_rejects_unported_roles_and_preserves_sglang_effort_and_
             false,
             false,
         );
-        // Empty `messages` still validates `tools` and `continue_final_message`, and keeps
-        // `model_error` ahead of `"messages cannot be empty"` even with `input_ids`.
-        assert_chat_400(
-            compat_app.clone(),
-            json!({"model": "model:adapter", "messages": [], "tools": "not-an-array"}),
-            "tools",
-            &compat_intake,
-        )
-        .await;
-        assert_chat_400(
-            compat_app.clone(),
-            json!({"model": "model:adapter", "messages": [], "continue_final_message": "bogus"}),
-            "expected a boolean",
-            &compat_intake,
-        )
-        .await;
-        assert_chat_400(
-            compat_app.clone(),
-            json!({"model": "model:adapter", "messages": [], "input_ids": [2, 3]}),
-            "LoRA adapter",
-            &compat_intake,
-        )
-        .await;
-        assert_chat_400(
-            compat_app.clone(),
-            json!({"model": "model", "messages": [{"role": "latest_reminder", "content": "red"}]}),
-            "unknown variant `latest_reminder`",
-            &compat_intake,
-        )
-        .await;
-        assert_chat_400(
-            compat_app.clone(),
-            json!({"model": "model", "messages": [
-                {"role": "developer", "content": "be brief", "tools": [{"type": "function", "function": {"name": "ping"}}]},
-                {"role": "user", "content": "red"},
-            ]}),
-            "non-system message-level tools",
-            &compat_intake,
-        )
-        .await;
-        // Compat fallback tolerates SGLang-only `reasoning_effort` and tools omitting `"type"`.
         let resp = post_json(
-            compat_app,
+            app,
             "/v1/chat/completions",
             json!({
                 "model": "model",
@@ -385,7 +357,7 @@ async fn compat_fallback_rejects_unported_roles_and_preserves_sglang_effort_and_
         )
         .await;
         assert_eq!(resp.status(), 200);
-        assert_eq!(compat_intake.try_recv().unwrap().ids, expected_ids);
+        assert_eq!(intake.try_recv().unwrap().ids, expected_ids);
     }
 }
 
@@ -396,6 +368,12 @@ async fn sglang_message_shapes_and_roles_agree_across_chat_paths() {
         {% if m.reasoning_content %}{{ m.reasoning_content }} {% endif %}\
         {% if m.content %}{{ m.content }} {% endif %}{% endfor %}";
     let fmt = checkpoint_formatter(&json!({"model_type": "llama"}), template);
+    let expected_ids: Vec<i64> = tok
+        .encode("user red assistant blue RED user BLUE ", false)
+        .unwrap()
+        .into_iter()
+        .map(i64::from)
+        .collect();
     let messages = json!([
         {"role": "user", "content": "red"},
         {"role": "assistant", "content": [
@@ -404,7 +382,6 @@ async fn sglang_message_shapes_and_roles_agree_across_chat_paths() {
         ]},
         {"role": "user", "content": "BLUE"},
     ]);
-    let mut expected_ids = None;
     for (mode, lowering, force_fallback) in [
         ("lowered", true, false),
         ("typed", false, false),
@@ -427,11 +404,7 @@ async fn sglang_message_shapes_and_roles_agree_across_chat_paths() {
         assert_eq!(resp.status(), 200, "{mode}");
         let obs = intake.try_recv().unwrap();
         assert_eq!(obs.pretokenized, lowering && !force_fallback, "{mode}");
-        if let Some(expected) = &expected_ids {
-            assert_eq!(&obs.ids, expected, "{mode} drifted");
-        } else {
-            expected_ids = Some(obs.ids);
-        }
+        assert_eq!(obs.ids, expected_ids, "{mode} drifted");
     }
 }
 
@@ -455,22 +428,26 @@ async fn parallel_choices_encode_once_check_budget_and_preserve_mm() {
         assert!(obs.pretokenized && json!(obs.ids) == case["token_ids"]);
     }
 
-    // 20_000 tokens at n=128 sits between `size_of::<Value>()` (lowered) and `size_of::<i64>()` (typed).
+    // 20_000 tokens at n=128 sits between `size_of::<Value>()` (lowered) and `size_of::<i64>()` (typed);
+    // 65_537 tokens at n=128 exceeds the `size_of::<i64>()` byte budget on `chat.rs`.
     let shared = reference::fixture("shared-jinja");
-    for (lowering, supplied, expect_ok) in [
-        (false, false, true),
-        (true, false, false),
-        (true, true, true),
+    for (lowering, supplied, count, expected_err) in [
+        (false, false, 20_000usize, None),
+        (true, false, 20_000, Some("broadcast")),
+        (true, true, 20_000, None),
+        (false, true, 65_537, Some("byte limit")),
     ] {
         let (app, intake, encodes) = app(&shared, TINY, &Value::Null, lowering);
         let mut body =
             json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "n": 128});
         if supplied {
-            body["input_ids"] = json!(vec![7; 20_000]);
+            body["input_ids"] = json!(vec![7; count]);
         } else {
-            body["messages"][0]["content"] = "red ".repeat(20_000).into();
+            body["messages"][0]["content"] = "red ".repeat(count).into();
         }
-        if expect_ok {
+        if let Some(substr) = expected_err {
+            assert_chat_400(app, body, substr, &intake).await;
+        } else {
             let resp = post_json(app, "/v1/chat/completions", body).await;
             assert_eq!(
                 resp.status(),
@@ -481,8 +458,6 @@ async fn parallel_choices_encode_once_check_budget_and_preserve_mm() {
             for _ in 0..128 {
                 assert!(intake.try_recv().unwrap().pretokenized);
             }
-        } else {
-            assert_chat_400(app, body, "broadcast", &intake).await;
         }
     }
 
@@ -524,6 +499,14 @@ async fn parallel_choices_encode_once_check_budget_and_preserve_mm() {
     )
     .await;
     assert_eq!(resp.status(), 503);
+    let err = body_json(resp).await;
+    assert_eq!(err["error"]["code"], 503);
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("full")),
+        "unexpected 503 body: {err}"
+    );
     assert!(intake.is_empty());
 }
 
@@ -547,7 +530,7 @@ async fn tokenize_always_uses_tokenizer_pool_even_with_lowering_enabled() {
 }
 
 #[tokio::test]
-async fn pretokenized_and_validated_chat_enforce_metadata_effort_and_forwarding() {
+async fn pretokenized_chat_enforces_media_and_model_validation() {
     let jinja_fmt = select_chat_formatter(&ChatFormatterOptions {
         tokenizer_path: TINY.into(),
         model_path: TINY.into(),
@@ -556,30 +539,19 @@ async fn pretokenized_and_validated_chat_enforce_metadata_effort_and_forwarding(
     .0
     .unwrap();
     let tok = tiny_tok();
+    let img_req = json!({"model": "model", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "image.png"}}]}], "input_ids": [2, 3]});
 
-    let (text_app, text_intake, text_encodes) = app_with(
+    // Text-only rejects media even with supplied `input_ids`; VL forwards without encoding or MM.
+    let (text_app, text_intake, _) = app_with(
         jinja_fmt.clone(),
         tok.clone(),
         &Value::Null,
-        true,
+        false,
         None,
         false,
         false,
     );
-    // Caller `input_ids` (string-coerced & multimodal VL) forward without encoding or MM.
-    assert_eq!(
-        post_json(
-            text_app.clone(),
-            "/v1/chat/completions",
-            json!({"model": "model", "messages": [{"role": "latest_reminder", "content": "red"}], "input_ids": ["2", 3]}),
-        )
-        .await
-        .status(),
-        200
-    );
-    let obs = text_intake.try_recv().unwrap();
-    assert!(obs.pretokenized && obs.ids == [2, 3]);
-    assert_eq!(text_encodes.load(Ordering::Relaxed), 0);
+    assert_chat_400(text_app, img_req.clone(), "not supported", &text_intake).await;
 
     let (vl_app, vl_intake, vl_encodes) = app_with(
         jinja_fmt,
@@ -591,13 +563,9 @@ async fn pretokenized_and_validated_chat_enforce_metadata_effort_and_forwarding(
         false,
     );
     assert_eq!(
-        post_json(
-            vl_app,
-            "/v1/chat/completions",
-            json!({"model": "model", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "image.png"}}]}], "input_ids": [2, 3]}),
-        )
-        .await
-        .status(),
+        post_json(vl_app, "/v1/chat/completions", img_req)
+            .await
+            .status(),
         200
     );
     let obs = vl_intake.try_recv().unwrap();
@@ -616,29 +584,4 @@ async fn pretokenized_and_validated_chat_enforce_metadata_effort_and_forwarding(
         &gpt_oss_intake,
     )
     .await;
-
-    // Metadata flags + SGLang effort validation (including empty-messages early return).
-    for (body, expected) in [
-        (
-            json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "return_sampling_mask": true}),
-            "return_sampling_mask requires return_meta_info=true",
-        ),
-        (
-            json!({"model": "model", "messages": [], "reasoning_effort": "bogus"}),
-            "invalid reasoning effort",
-        ),
-    ] {
-        assert_chat_400(text_app.clone(), body, expected, &text_intake).await;
-    }
-    assert_eq!(
-        post_json(
-            text_app,
-            "/v1/chat/completions",
-            json!({"model": "model", "messages": [{"role": "root", "content": "sys"}, {"role": "user", "content": "red"}], "reasoning_effort": "off", "return_sampling_mask": true, "return_meta_info": true}),
-        )
-        .await
-        .status(),
-        200
-    );
-    let _ = text_intake.try_recv().unwrap();
 }

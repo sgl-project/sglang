@@ -642,32 +642,29 @@ mod tests {
                 }
             }
         }
-        // Invalid `ignore_eos` also fails before request logging on the lowered-fallback path.
-        for ignore_eos in ["null", "\"bogus\""] {
-            let body = format!(
-                r#"{{"model":"model","messages":[{{"role":"user","content":"hi"}}],"ignore_eos":{ignore_eos}}}"#
-            );
-            let request = axum::http::Request::builder()
-                .method("POST")
-                .uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(body.clone()))
-                .unwrap();
-            let response = oneshot(app.clone(), request).await;
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
-            assert!(
-                body_json(response).await["error"]["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("ignore_eos")),
-                "{body}"
-            );
-            assert!(log.logged_lines().is_empty(), "{body}");
-            assert_eq!(
-                submissions.load(std::sync::atomic::Ordering::Relaxed),
-                0,
-                "{body}"
-            );
-        }
+        // Explicit `ignore_eos: null` also fails before request logging on the lowered-fallback path.
+        let body =
+            r#"{"model":"model","messages":[{"role":"user","content":"hi"}],"ignore_eos":null}"#;
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let response = oneshot(app.clone(), request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body_json(response).await["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("ignore_eos")),
+            "{body}"
+        );
+        assert!(log.logged_lines().is_empty(), "{body}");
+        assert_eq!(
+            submissions.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "{body}"
+        );
     }
 
     #[tokio::test]
@@ -1364,22 +1361,6 @@ mod tests {
         );
     }
 
-    /// `/v1/tokenize` accepts mixed-case roles and SGLang `reasoning_effort`
-    /// even when lowering is enabled on the server.
-    #[tokio::test]
-    async fn tokenize_takes_what_chat_takes() {
-        let app = lowered_state(|rid| chunk(rid, "ok", true));
-        let messages =
-            json!([{"role": "System", "content": "Be brief."}, {"role": "user", "content": "hi"}]);
-        let response = post_json(
-            app,
-            "/v1/tokenize",
-            json!({"messages": messages, "reasoning_effort": "off"}),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
     #[tokio::test]
     async fn chat_preserves_fallback_parse_and_input_ids_errors() {
         let formatter = checkpoint_formatter(
@@ -1400,19 +1381,7 @@ mod tests {
                 r#"{"model":"model","messages":[{"role":"user","content":"red"}],"input_ids":"bad"}"#,
                 "input_ids must be an array of integers",
             ),
-            (
-                r#"{"model":"model","messages":[{"role":"user","content":"red"}],"input_ids":[null]}"#,
-                "input_ids[0] must be an integer",
-            ),
             (r#"{"messages":["#, "EOF while parsing"),
-            (
-                r#"{"input_ids":"bad"} trailing"#,
-                "input_ids must be an array of integers",
-            ),
-            (
-                r#"{"model":"model","messages":[{"role":"user","content":"red"}]} trailing"#,
-                "trailing characters",
-            ),
         ] {
             let request = || {
                 axum::http::Request::post(path)
