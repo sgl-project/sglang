@@ -8,9 +8,12 @@ from unittest import mock
 import torch
 
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
-from sglang.srt.layers.moe.utils import MoeA2ABackend
+from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.moe.token_dispatcher import standard
+from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
-from sglang.srt.runtime_context import get_context, get_model, get_parallel
+from sglang.srt.runtime_context import get_context, get_flags, get_model, get_parallel
 from sglang.srt.state_capturer import base as base_mod
 from sglang.srt.state_capturer import routed_experts as re_mod
 from sglang.srt.state_capturer.base import BaseDeviceCache
@@ -261,11 +264,72 @@ class TestOutputRankHostCache(CustomTestCase):
                 cuda_graph_batch=None,
             )
 
-    def _read(self, cap):
+    def _read(self, cap, start_len=1):
         pool = SimpleNamespace(req_to_token=self.OUT_CACHE_LOC.unsqueeze(0))
         return cap.get_topk(
-            req_pool_idx=0, seqlen=5, req_to_token_pool=pool, start_len=1
+            req_pool_idx=0, seqlen=5, req_to_token_pool=pool, start_len=start_len
         )
+
+    def test_recorded_experts_match_combined_ep_dispatch(self):
+        """A rank can substitute an expert without changing the combined count.
+        Compare global IDs per token, ignoring order but keeping duplicates."""
+        rank0 = torch.tensor(
+            [[5, 3], [6, 2], [7, 3], [4, 0], [0, 1]], dtype=torch.int32
+        )
+        # Reordered, substituted, extra, missing. The final token is not returned.
+        rank1 = torch.tensor(
+            [[3, 5], [2, 7], [6, 7], [0, 1], [0, 1]], dtype=torch.int32
+        )
+        cap = self._capturer(attn_tp_rank=0)
+        self._run_forward(cap, rank0[:, None, :].expand(-1, self.NUM_LAYERS, -1))
+        recorded = self._read(cap, start_len=0)[:, 0].tolist()
+
+        config = MoeRunnerConfig(
+            num_experts=8,
+            num_local_experts=4,
+            num_fused_shared_experts=0,
+            top_k=self.K,
+            runner_backend=MoeRunnerBackend.TRITON,
+        )
+        combined = [[] for _ in recorded]
+        for rank, ids in enumerate((rank0, rank1)):
+            with (
+                get_context().override_server_args(model_path="dummy", device="cpu"),
+                get_flags().moe.override(
+                    runner_backend=config.runner_backend, a2a_backend=MoeA2ABackend.NONE
+                ),
+                get_parallel().override(
+                    tp_size=2,
+                    tp_rank=rank,
+                    attn_tp_size=2,
+                    attn_tp_rank=rank,
+                    moe_ep_size=2,
+                    moe_ep_rank=rank,
+                    moe_tp_size=1,
+                    moe_tp_rank=0,
+                ),
+                mock.patch.object(standard, "get_device", return_value="cpu"),
+            ):
+                dispatcher = standard.StandardDispatcher(config)
+                topk = StandardTopKOutput(
+                    topk_weights=torch.full_like(ids, 0.5, dtype=torch.float32),
+                    topk_ids=ids,
+                    router_logits=None,
+                )
+                local = dispatcher.dispatch(
+                    torch.ones(len(ids), 4), topk
+                ).topk_output.topk_ids
+            offset = rank * config.num_local_experts
+            for row, local_ids in zip(combined, local.tolist()):
+                row.extend(offset + i for i in local_ids if i != -1)
+
+        self.assertEqual([len(row) for row in combined], [2, 2, 3, 1])
+        mismatches = [
+            i
+            for i, (sent, saved) in enumerate(zip(combined, recorded))
+            if sorted(sent) != sorted(saved)
+        ]
+        self.assertEqual(mismatches, [1, 2, 3])
 
     def test_only_output_rank_keeps_rows(self):
         """Only the rank that sends outputs to the detokenizer keeps routed
