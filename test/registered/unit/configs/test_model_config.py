@@ -17,6 +17,7 @@ from transformers import (
 
 from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
 from sglang.srt.configs.model_config import (
+    _MLA_DRAFT_LINEARS,
     ModelConfig,
     get_hybrid_layer_ids,
     is_embedding_gemma,
@@ -222,67 +223,107 @@ class TestDraftModelConfig(CustomTestCase):
 
     def test_online_mxfp4_moe_draft(self):
         """The draft takes the online MXFP4 path only when its own layer is
-        wholly BF16 in the checkpoint. It shares the target's config, so the
-        exclude list spans every layer, and quark can also quantize a module
-        through layer_quant_config, whose keys may be fnmatch patterns."""
-        config = _bare_model_config()
-        config.is_draft_model = True
-        config.is_draft_quantization_explicit = True
-        config.quantization = "mxfp4"
-        # A GLM-5.x draft: one MTP depth appended after a 78-layer trunk.
-        config.hf_text_config = SimpleNamespace(
-            num_hidden_layers=78, num_nextn_predict_layers=1
+        wholly BF16 in the checkpoint: a projection exclude does not name keeps
+        the layer-type or global quark scheme, and online MXFP4 would load it
+        without its scale. The draft shares the target's config, so exclude
+        spans every layer, under either of the two NextN spellings, and
+        layer_quant_config keys may be fnmatch patterns."""
+        config = SimpleNamespace(
+            is_draft_model=True,
+            is_draft_quantization_explicit=True,
+            quantization="mxfp4",
+            # A GLM-5.x draft: one MTP depth appended after a 78-layer trunk.
+            hf_text_config=SimpleNamespace(
+                num_hidden_layers=78, num_nextn_predict_layers=1
+            ),
         )
         experts = "model.layers.78.mlp.experts.0.gate_proj"
-        q_b_proj = "model.layers.78.self_attn.q_b_proj"
-        bf16_layer = [experts, q_b_proj]
+        dense = [f"model.layers.78{suffix}" for suffix in _MLA_DRAFT_LINEARS]
+        bf16_layer = [experts, *dense]  # GLM-5.2 MXFP4 excludes all of layer 78
+        no_kv_b = [n for n in bf16_layer if not n.endswith(".kv_b_proj")]
+        fp8 = {"dtype": "fp8_e4m3", "qscheme": "per_block"}
         cases = [
-            # (exclude, layer_quant_config, gfx95, expected)
-            (bf16_layer, {}, True, True),  # GLM-5.2 MXFP4
-            (bf16_layer, {}, False, False),  # no mxfp4 off gfx95
+            # (exclude, quant_cfg extras, gfx95, expected)
+            (bf16_layer, {}, True, True),
+            (bf16_layer, {}, False, False),  # mxfp4 is gfx95 only
             # GLM-5.3 MXFP4: MXFP4 experts, block-FP8 attention.
             (["model.layers.78.eh_proj", "model.layers.78.mlp.gate"], {}, True, False),
-            ([experts], {}, True, False),  # a quark Q projection loses its scale
-            ([q_b_proj], {}, True, False),  # nothing to requantize
-            (["model.layers.5.mlp.experts.0.gate_proj", q_b_proj], {}, True, False),
-            (["model.layers.780.mlp.experts.0.gate_proj", q_b_proj], {}, True, False),
+            ([experts], {}, True, False),  # the dense projections keep quark
+            (dense, {}, True, False),  # nothing to requantize
+            ([f"model.layers.5{s}" for s in _MLA_DRAFT_LINEARS], {}, True, False),
+            ([f"model.layers.780{s}" for s in _MLA_DRAFT_LINEARS], {}, True, False),
             ([], {}, True, False),
             (None, {}, True, False),
-            # layer_quant_config counts only where it can reach the draft layer.
-            (bf16_layer, None, True, True),
-            (bf16_layer, {"model.layers.23.self_attn.o_proj": {}}, True, True),
-            (bf16_layer, {"model.layers.23.self_attn.o_*": {}}, True, True),
-            (bf16_layer, {"model.layers.2[0-9].self_attn.o_proj": {}}, True, True),
-            (bf16_layer, {"model.layers.78.self_attn.o_proj": {}}, True, False),
-            # The NextN loader takes model.language_model.layers.<n> as well.
-            (bf16_layer, {"model.language_model.layers.78.o_proj": {}}, True, False),
+            # A projection exclude leaves out inherits a scheme, whatever its
+            # source, and a wildcard that can only match the target does not.
+            (no_kv_b, {"global_quant_config": fp8}, True, False),
             (
-                [
-                    "model.language_model.layers.78.mlp.experts.0.gate_proj",
-                    "model.language_model.layers.78.self_attn.q_b_proj",
-                ],
+                no_kv_b,
+                {"layer_type_quant_config": {"ColumnParallelLinear": fp8}},
+                True,
+                False,
+            ),
+            (
+                no_kv_b,
+                {"layer_quant_config": {"model.layers.23.self_attn.o_*": {}}},
+                True,
+                False,
+            ),
+            (
+                bf16_layer,
+                {
+                    "layer_quant_config": {"model.layers.23.self_attn.o_*": {}},
+                    "global_quant_config": fp8,
+                },
+                True,
+                True,
+            ),
+            (bf16_layer, {"layer_quant_config": None}, True, True),
+            (
+                bf16_layer,
+                {"layer_quant_config": {"model.layers.78.self_attn.o_proj": {}}},
+                True,
+                False,
+            ),
+            # The NextN loader takes model.language_model.layers.<n> as well.
+            (
+                bf16_layer,
+                {"layer_quant_config": {"model.language_model.layers.78.o_proj": {}}},
+                True,
+                False,
+            ),
+            (
+                [f"model.language_model.layers.78{s}" for s in _MLA_DRAFT_LINEARS]
+                + ["model.language_model.layers.78.mlp.experts.0.gate_proj"],
                 {},
                 True,
                 True,
             ),
-            (bf16_layer, {"*.self_attn.o_proj": {}}, True, False),
-            (bf16_layer, {"model.layers.7?.self_attn.o_proj": {}}, True, False),
+            (
+                bf16_layer,
+                {"layer_quant_config": {"*.self_attn.o_proj": {}}},
+                True,
+                False,
+            ),
+            (
+                bf16_layer,
+                {"layer_quant_config": {"model.layers.7?.self_attn.o_proj": {}}},
+                True,
+                False,
+            ),
         ]
-        for exclude, layer_quant_config, gfx95, expected in cases:
+        for exclude, extras, gfx95, expected in cases:
             with (
-                self.subTest(exclude=exclude, lqc=layer_quant_config, gfx95=gfx95),
+                self.subTest(exclude=exclude, extras=extras, gfx95=gfx95),
                 mock.patch(
                     "sglang.srt.configs.model_config.is_gfx95_supported",
                     return_value=gfx95,
                 ),
             ):
-                quant_cfg = (
-                    None
-                    if exclude is None
-                    else {"exclude": exclude, "layer_quant_config": layer_quant_config}
-                )
+                quant_cfg = None if exclude is None else {"exclude": exclude, **extras}
                 self.assertEqual(
-                    config._is_online_mxfp4_moe_draft("quark", quant_cfg), expected
+                    ModelConfig._is_online_mxfp4_moe_draft(config, "quark", quant_cfg),
+                    expected,
                 )
 
 

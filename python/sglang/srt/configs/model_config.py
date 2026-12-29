@@ -814,6 +814,16 @@ def get_dsa_index_kpool_compress(config: PretrainedConfig) -> bool:
 
 REQUANTIZATION_METHODS = ["quark_mxfp4"]
 
+# The dense linears of an MLA draft layer. Online MXFP4 unquantizes all of them,
+# so each one has to be BF16 in the checkpoint before the draft can take it.
+_MLA_DRAFT_LINEARS = (
+    ".self_attn.q_a_proj",
+    ".self_attn.q_b_proj",
+    ".self_attn.kv_a_proj_with_mqa",
+    ".self_attn.kv_b_proj",
+    ".self_attn.o_proj",
+)
+
 
 def get_num_indexer_layers(config) -> int:
     """Layer count for the global indexer-topk capturer's host buffer.
@@ -2703,11 +2713,12 @@ class ModelConfig:
             if name.startswith(draft_prefixes)
         ]
         bf16_experts = [name for name in draft_excluded if ".mlp.experts." in name]
-        # mxfp4 unquantizes every draft linear, so a projection the checkpoint
-        # quantized would lose its scale. A BF16 draft MoE comes with a BF16
-        # q_b_proj; GLM-5.3 excludes only indexer.weights_proj there.
-        bf16_q_b_proj = any(
-            name.endswith(".self_attn.q_b_proj") for name in draft_excluded
+        # mxfp4 unquantizes every draft linear, and a projection exclude does not
+        # name keeps the layer-type or global quark scheme, so it would reach the
+        # BF16 loader without its scale. Require the whole MLA block instead.
+        bf16_dense = all(
+            any(name.endswith(suffix) for name in draft_excluded)
+            for suffix in _MLA_DRAFT_LINEARS
         )
 
         def names_a_draft_layer(pattern: str) -> bool:
@@ -2727,7 +2738,7 @@ class ModelConfig:
             names_a_draft_layer(name)
             for name in (quant_cfg or {}).get("layer_quant_config") or ()
         )
-        if bf16_experts and bf16_q_b_proj and not quark_draft_module:
+        if bf16_experts and bf16_dense and not quark_draft_module:
             logger.info_once(
                 "Draft mxfp4 over quark: the checkpoint excludes the draft's MoE "
                 f"experts from quantization ({bf16_experts[:3]}), so they are "
@@ -2736,10 +2747,10 @@ class ModelConfig:
         else:
             logger.info_once(
                 f"Draft mxfp4 over quark: {draft_prefixes} is not wholly BF16 "
-                f"(experts {bool(bf16_experts)}, q_b_proj {bf16_q_b_proj}, quark "
+                f"(experts {bool(bf16_experts)}, dense {bf16_dense}, quark "
                 f"layer_quant_config {quark_draft_module}); keeping its quark schemes."
             )
-        return bool(bf16_experts and bf16_q_b_proj and not quark_draft_module)
+        return bool(bf16_experts and bf16_dense and not quark_draft_module)
 
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _verify_quantization(self) -> None:
