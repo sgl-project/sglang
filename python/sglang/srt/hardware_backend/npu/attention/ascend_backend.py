@@ -2833,16 +2833,22 @@ class AscendAttnBackend(AttentionBackend):
         pos = torch.arange(tokens, device=q.device, dtype=torch.int32)
         ends = q_ends.to(q.device, torch.int32)
         batch = torch.searchsorted(ends, pos, right=True).clamp_max(ends.numel() - 1)
-        limit = lengths.to(q.device, torch.int32)[batch] - ends[batch] + pos + 1
+        prefix = lengths.to(q.device, torch.int32) - ends
+        limit = prefix.index_select(0, batch) + pos + 1
+        # Flatten the page lookup to avoid broadcast Index on AI CPU.
+        page_table = table.flatten()
+        offsets = batch.int() * table.shape[1]
         output = torch.empty_like(q)
         for start in range(0, tokens, 64):
             chunk = slice(start, start + 64)
             idx = indices[chunk].reshape(-1, indices.shape[-1])
             valid = (idx >= 0) & (idx < limit[chunk, None])
             idx = idx.masked_fill(~valid, 0)
-            blocks = table[batch[chunk, None], idx // page]
+            page_ids = offsets[chunk, None] + idx // page
+            blocks = page_table.index_select(0, page_ids.flatten()).view_as(idx)
             slots = (blocks * page + idx % page).masked_fill(~valid, 0)
-            kv, rope = dequantize_mxfp4_kv_cache(rows[slots], rank)
+            records = rows.index_select(0, slots.flatten()).view(*slots.shape, -1)
+            kv, rope = dequantize_mxfp4_kv_cache(records, rank)
             kv = kv.to(q.dtype)
             rope = rope.to(q_rope.dtype)
             kv.masked_fill_(~valid[..., None], 0)
