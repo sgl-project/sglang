@@ -23,6 +23,7 @@ pub struct MessagesStream {
     lines: LineBuffer,
     started: bool,
     terminal: bool,
+    saw_done: bool,
     open: Option<(Kind, usize)>,
     /// Text or thinking that arrived while a tool call was open; emitted
     /// after the call so it cannot split it.
@@ -41,6 +42,7 @@ impl MessagesStream {
             lines: LineBuffer::default(),
             started: false,
             terminal: false,
+            saw_done: false,
             open: None,
             held: Vec::new(),
             next_index: 0,
@@ -56,7 +58,10 @@ impl MessagesStream {
         }
         let chunk = match data_payload(line) {
             None => return,
-            Some(Data::Done) => return self.finalize(out),
+            Some(Data::Done) => {
+                self.saw_done = true;
+                return self.finalize(out);
+            }
             Some(Data::Invalid) => {
                 tracing::warn!("messages: upstream stream chunk is not valid JSON");
                 return self.emit_error("api_error", "Stream processing error", out);
@@ -277,6 +282,10 @@ impl MessagesStream {
 }
 
 impl SseTransducer for MessagesStream {
+    fn drain_upstream(&self) -> bool {
+        self.saw_done
+    }
+
     fn is_terminal(&self) -> bool {
         self.terminal
     }
@@ -466,6 +475,36 @@ mod tests {
 
     fn names(evs: &[(String, Value)]) -> Vec<&str> {
         evs.iter().map(|(e, _)| e.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn only_done_drains_upstream() {
+        use axum::body::Body;
+        use futures::{FutureExt, StreamExt};
+
+        use crate::protocol::sse::transduce_body;
+
+        for (frame, drain) in [
+            ("data: {\"error\":\"busy\"}\n\n", false),
+            ("data: invalid\n\n", false),
+            (
+                "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                true,
+            ),
+        ] {
+            let (tx, rx) = futures::channel::mpsc::unbounded::<Result<&str, std::io::Error>>();
+            tx.unbounded_send(Ok(frame)).unwrap();
+            let body = transduce_body(Body::from_stream(rx), MessagesStream::new(echo()));
+            let mut output = body.into_data_stream();
+            assert!(!output.next().await.unwrap().unwrap().is_empty());
+            assert_eq!(tx.is_closed(), !drain);
+            if drain {
+                tx.unbounded_send(Ok("trailer")).unwrap();
+                assert!(output.next().now_or_never().is_none());
+            }
+            drop(tx);
+            assert!(output.next().await.is_none());
+        }
     }
 
     /// Every failure leaves a well-formed stream: started, blocks closed, stopped.

@@ -55,6 +55,7 @@ pub struct ResponsesStream {
     lines: LineBuffer,
     started: bool,
     terminal: bool,
+    saw_done: bool,
     open: Option<Open>,
     calls: Vec<Call>,
     /// Emitted after the calls so it cannot split one.
@@ -78,6 +79,7 @@ impl ResponsesStream {
             lines: LineBuffer::default(),
             started: false,
             terminal: false,
+            saw_done: false,
             open: None,
             calls: Vec::new(),
             held: Vec::new(),
@@ -95,7 +97,10 @@ impl ResponsesStream {
         }
         let chunk = match data_payload(line) {
             None => return,
-            Some(Data::Done) => return self.complete(out),
+            Some(Data::Done) => {
+                self.saw_done = true;
+                return self.complete(out);
+            }
             Some(Data::Invalid) => return self.emit_failed("Stream processing error", out),
             Some(Data::Json(chunk)) => chunk,
         };
@@ -521,6 +526,10 @@ impl ResponsesStream {
 }
 
 impl SseTransducer for ResponsesStream {
+    fn drain_upstream(&self) -> bool {
+        self.saw_done
+    }
+
     fn is_terminal(&self) -> bool {
         self.terminal
     }
@@ -957,10 +966,12 @@ mod tests {
         let mut raw = s.feed(chunk(json!({"content": "hi"}), Some("stop")).as_bytes());
         raw.extend(s.feed(b"data: [DONE]\n\n"));
         assert!(s.is_terminal());
+        assert!(s.drain_upstream());
         assert_eq!(events(&raw).last().unwrap().0, "response.completed");
 
         let mut s = ResponsesStream::new(echo());
         let raw = s.feed(b"data: {not json\n\n");
+        assert!(!s.drain_upstream());
         let (event, data) = events(&raw).pop().unwrap();
         assert_eq!(event, "response.failed");
         assert_eq!(

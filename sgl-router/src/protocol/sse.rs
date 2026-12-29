@@ -15,39 +15,44 @@ pub trait SseTransducer: Send + 'static {
     fn finish(&mut self) -> Vec<u8>;
     fn fail(&mut self, message: &str) -> Vec<u8>;
     fn is_terminal(&self) -> bool;
+    fn drain_upstream(&self) -> bool;
 }
 
-/// Wrap a chat SSE body in `conv`. After a terminal event the upstream is
-/// drained, so the SSE pump sees a normal end, not a client disconnect.
+/// Drain after `[DONE]` so the pump sees a normal end. Drop failed streams
+/// before returning their terminal frame, even if the client stops polling.
 pub fn transduce_body<T: SseTransducer>(body: Body, mut conv: T) -> Body {
-    let mut inner = body.into_data_stream();
-    // `inner` must not be polled after it ends.
-    let mut inner_done = false;
+    let mut inner = Some(body.into_data_stream());
     let out = futures::stream::poll_fn(move |cx| loop {
-        if inner_done {
+        let Some(stream) = inner.as_mut() else {
             return Poll::Ready(None);
-        }
+        };
         if conv.is_terminal() {
-            return match inner.poll_next_unpin(cx) {
+            return match stream.poll_next_unpin(cx) {
                 Poll::Ready(Some(_)) => continue,
                 Poll::Ready(None) => {
-                    inner_done = true;
+                    inner = None;
                     Poll::Ready(None)
                 }
                 Poll::Pending => Poll::Pending,
             };
         }
-        let bytes = match inner.poll_next_unpin(cx) {
+        let bytes = match stream.poll_next_unpin(cx) {
             Poll::Pending => return Poll::Pending,
-            Poll::Ready(Some(Ok(chunk))) => conv.feed(&chunk),
+            Poll::Ready(Some(Ok(chunk))) => {
+                let bytes = conv.feed(&chunk);
+                if conv.is_terminal() && !conv.drain_upstream() {
+                    inner = None;
+                }
+                bytes
+            }
             Poll::Ready(Some(Err(e))) => {
                 tracing::warn!(error = %e, "protocol stream: upstream body error");
-                inner_done = true;
+                inner = None;
                 let out = conv.fail("upstream stream interrupted");
                 return Poll::Ready(Some(Ok::<_, std::io::Error>(Bytes::from(out))));
             }
             Poll::Ready(None) => {
-                inner_done = true;
+                inner = None;
                 let out = conv.finish();
                 if out.is_empty() {
                     return Poll::Ready(None);
