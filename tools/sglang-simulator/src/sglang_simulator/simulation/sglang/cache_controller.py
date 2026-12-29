@@ -522,20 +522,6 @@ class C_HiCacheController(BaseHook):
                     progress_tokens = 0.0
 
                 multi_rank_sync = _uses_multi_rank_prefetch_sync(self, operation)
-                if operation._terminated_flag:
-                    done_tokens = (
-                        int(
-                            progress_tokens
-                            if multi_rank_sync
-                            else operation.completed_tokens
-                        )
-                        // self.page_size
-                        * self.page_size
-                    )
-                    self.chunked_prefetch_operation = None
-                    _publish_prefetch_completion(self, operation, done_tokens)
-                    continue
-
                 delta_tokens, prefetch_dur = C_HiCacheController.calc_prefetch_pages(
                     storage_hit_count - progress_tokens,
                     _operation_bytes_per_token(self, operation, storage_hit_count),
