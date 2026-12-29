@@ -322,7 +322,6 @@ def test_dcp_pool_sizing(monkeypatch, tp, dcp, budget_mb, rows):
             spec_algorithm=SpeculativeAlgorithm.NONE,
             is_draft_worker=False,
             post_capture_kv_active=False,
-            spec_aux_config=None,
             is_hybrid_swa=False,
             is_hybrid_swa_compress=False,
             use_mla_backend=False,
@@ -635,6 +634,7 @@ def test_moe_validation_and_redundant_experts_meta_memory(tmp_path, monkeypatch)
     # 16 -> 20 experts across EP=4 adds 1 local BF16 routed expert.
     assert deepep_4 - deepep_0 == one_expert_bytes
 
+
 def test_iter_folded_parallel_layouts_enumerates_replica_lanes():
     from sglang.srt.runtime_context import get_parallel
 
@@ -685,6 +685,7 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
     from sglang_simulator.simulation.sglang.cache_controller import (
         C_HiCacheController,
         _complete_sidecar_prefetch,
+        _intra_stage_hits_sync_groups,
     )
     from sglang_simulator.simulation.sglang.req_stats_manager import (
         request_stats_manager,
@@ -916,8 +917,11 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
         completed_tokens=0,
         host_indices=torch.arange(32),
         hash_value=["h0", "h1"],
-        pool_transfers=None,
-        pool_transfers_done=True,
+        sidecar_hash_values=None,
+        sidecar_hit_pages=0,
+        pool_transfers=[swa_transfer],
+        pool_storage_result=PoolTransferResult.empty(),
+        pool_transfers_done=False,
         ack_releases_incomplete_host_indices=True,
     )
     pp_cache_op.mark_terminate = lambda: setattr(pp_cache_op, "_terminated_flag", True)
@@ -925,7 +929,98 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
     ctrl.handle_prefetch_operation()
     pp_ack = ctrl.ack_prefetch_queue.get_nowait()
     assert pp_ack.completed_req is True and pp_ack.completed_tokens == 32
+    assert pp_ack.pool_hits == {PoolName.SWA: 2}
+    # Under multi-rank sync, operation fields remain untouched until _drain_ack_prefetch
+    # commits them in lockstep, avoiding PP0 vs PP1 divergence on early termination.
+    assert pp_cache_op.completed_tokens == 0
+    assert pp_cache_op.pool_transfers_done is False
     assert pp_cache_op._terminated_flag is False
+
+    # Scheduler-thread hit queries filter out the cross-PP sync group (which
+    # would deadlock event_loop_pp when PP0 ingests a request ahead of PP1)
+    # while preserving intra-stage TP/CP sync groups.
+    import torch.distributed as dist
+
+    tp_pg, pp_pg = object(), object()
+    rank_map = {tp_pg: [0, 1], pp_pg: [0, 2]}
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda g: len(rank_map[g]))
+    monkeypatch.setattr(dist, "get_process_group_ranks", lambda g: rank_map[g])
+    ctrl.pp_group = pp_pg
+    ctrl.prefetch_hits_sync_groups = [tp_pg, pp_pg]
+    assert _intra_stage_hits_sync_groups(ctrl) == [tp_pg]
+    ctrl.pp_group = None
+    ctrl.prefetch_hits_sync_groups = []
+
+    # OFFLINE UnifiedRadixCache prefetch timeout uses virtual global clock rather
+    # than wall-clock PollTimer, while BLOCKING retains native wall-clock timing.
+    from sglang_simulator.simulation.sglang.unified_radix_cache import (
+        C_UnifiedRadixCacheHook,
+    )
+
+    class _MiniWaitTimer:
+        def __init__(self):
+            self.started_at = None
+
+        @property
+        def running(self):
+            return self.started_at is not None
+
+        def observe(self, ready: bool):
+            if not ready and not self.running:
+                self.started_at = 999.0
+
+        def elapsed(self):
+            return 100.0 if self.running else 0.0
+
+    class _MiniUnifiedCache:
+        page_size = 16
+        prefetch_stop_policy = "timeout"
+        prefetch_timeout_base = 1.0
+        prefetch_timeout_per_page = 0.25
+
+        def __init__(self):
+            self._storage_prefetch_wait = {}
+
+        def check_hicache_events(self):
+            return None
+
+        def _start_storage_prefetch_wait(self, request, requested_tokens):
+            if request not in self._storage_prefetch_wait:
+                w = SimpleNamespace(
+                    timeout_s=self.prefetch_timeout_base
+                    + (requested_tokens // self.page_size)
+                    * self.prefetch_timeout_per_page,
+                    expired=False,
+                    timer=_MiniWaitTimer(),
+                )
+                w.timer.observe(ready=False)
+                self._storage_prefetch_wait[request] = w
+
+        def _storage_prefetch_wait_expired(self, request):
+            w = self._storage_prefetch_wait.get(request)
+            return w is not None and (
+                w.expired or (w.timer.running and w.timer.elapsed() > w.timeout_s)
+            )
+
+    C_UnifiedRadixCacheHook.hook(_MiniUnifiedCache)
+    ucache = _MiniUnifiedCache()
+    StateManager.set_global_clock(0.0)
+    ucache._start_storage_prefetch_wait("req_off", 32)
+    assert ucache._storage_prefetch_wait["req_off"].timer.started_at == 0.0
+    # Even though wall-clock elapsed() returns 100.0s, virtual clock is 1.4s <= 1.5s.
+    StateManager.set_global_clock(1.4)
+    assert ucache._storage_prefetch_wait_expired("req_off") is False
+    StateManager.set_global_clock(1.6)
+    assert ucache._storage_prefetch_wait_expired("req_off") is True
+
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "BLOCKING")
+    ucache._start_storage_prefetch_wait("req_blk", 32)
+    assert ucache._storage_prefetch_wait["req_blk"].timer.started_at == 999.0
+    assert ucache._storage_prefetch_wait_expired("req_blk") is True
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
+    StateManager.reset()
 
     ready_ev = threading.Event()
     ctrl.pp_prefetch_state_lock = threading.Lock()

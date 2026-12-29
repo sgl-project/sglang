@@ -41,9 +41,38 @@ def _reset_sim_prefetch_state(controller) -> None:
 
 
 def _record_req_storage_stat(operator, field_name: str, value: int) -> None:
+    if not is_pp_rank_zero():
+        return
     rid = getattr(operator, "request_id", None)
     if rid and rid != "__storage_hit_query__":
         setattr(request_stats_manager.get_req_stats(rid), field_name, value)
+
+
+def _uses_multi_rank_prefetch_sync(controller, operation) -> bool:
+    return (
+        not getattr(operation, "is_pp_broadcast", False)
+        and getattr(controller, "ack_prefetch_queue", None) is not None
+        and getattr(controller, "prefetch_hit_queue", None) is not None
+        and bool(getattr(controller, "prefetch_completion_sync_groups", None))
+    )
+
+
+def _intra_stage_hits_sync_groups(controller) -> list:
+    groups = list(getattr(controller, "prefetch_hits_sync_groups", None) or ())
+    if not groups:
+        return []
+    pp_group = getattr(controller, "pp_group", None)
+    if pp_group is None:
+        return groups
+    import torch.distributed as dist
+
+    if not dist.is_available() or not dist.is_initialized():
+        return groups
+    pg = getattr(pp_group, "cpu_group", pp_group)
+    if pg is None or dist.get_world_size(pg) <= 1:
+        return groups
+    pp_ranks = tuple(dist.get_process_group_ranks(pg))
+    return [g for g in groups if tuple(dist.get_process_group_ranks(g)) != pp_ranks]
 
 
 def _wrap_storage_hit_query(original_fn):
@@ -55,16 +84,26 @@ def _wrap_storage_hit_query(original_fn):
     return wrapped_storage_hit_query
 
 
-def _complete_sidecar_prefetch(controller, operation) -> Optional[dict[str, int]]:
+def _complete_sidecar_prefetch(
+    controller,
+    operation,
+    completed_tokens: Optional[int] = None,
+    *,
+    mutate_operation: bool = True,
+) -> Optional[dict[str, int]]:
     pool_transfers = getattr(operation, "pool_transfers", None)
     if not pool_transfers:
         return None
     from sglang.srt.mem_cache.hicache_storage import PoolName, count_pool_hits
 
-    kv_completed_pages = int(operation.completed_tokens) // controller.page_size
+    tokens = (
+        operation.completed_tokens if completed_tokens is None else completed_tokens
+    )
+    kv_completed_pages = int(tokens) // controller.page_size
     transfers_nonkv = [t for t in pool_transfers if t.indices_from_pool != PoolName.KV]
-    pool_hits: Optional[dict[str, int]] = None
-    if transfers_nonkv and kv_completed_pages == len(operation.hash_value):
+    full_kv = kv_completed_pages == len(operation.hash_value)
+    pool_hits: Optional[dict[str, int]] = {} if full_kv else None
+    if transfers_nonkv and full_kv:
         sidecar_hashes = operation.sidecar_hash_values or operation.hash_value
         sidecar_hit_pages = (
             operation.sidecar_hit_pages
@@ -77,8 +116,10 @@ def _complete_sidecar_prefetch(controller, operation) -> Optional[dict[str, int]
         controller._resolve_sidecar_nonkv_derived_pool_transfers(operation)
         results = controller.storage_backend.batch_get_v2(transfers_nonkv)
         pool_hits = count_pool_hits(results)
-        operation.pool_storage_result.update_extra_pool_hit_pages(pool_hits)
-    operation.pool_transfers_done = True
+        if mutate_operation:
+            operation.pool_storage_result.update_extra_pool_hit_pages(pool_hits)
+    if mutate_operation:
+        operation.pool_transfers_done = True
     return pool_hits
 
 
@@ -288,10 +329,20 @@ class C_HiCacheController(BaseHook):
                             hash_value, storage_hit_count = self._storage_hit_query(
                                 operation
                             )
-                        if getattr(self, "prefetch_hits_sync_groups", None):
-                            storage_hit_count = self._sync_prefetch_hit_query(
-                                operation, storage_hit_count
+                        sync_fn = getattr(self, "_sync_prefetch_hit_query", None)
+                        if sync_fn is not None:
+                            saved_groups = getattr(
+                                self, "prefetch_hits_sync_groups", None
                             )
+                            self.prefetch_hits_sync_groups = (
+                                _intra_stage_hits_sync_groups(self)
+                            )
+                            try:
+                                storage_hit_count = sync_fn(
+                                    operation, storage_hit_count
+                                )
+                            finally:
+                                self.prefetch_hits_sync_groups = saved_groups
                         operation.hash_value = hash_value[
                             : (storage_hit_count // self.page_size)
                         ]
@@ -367,15 +418,19 @@ class C_HiCacheController(BaseHook):
                     storage_hit_count = len(operation.host_indices)
                     progress_tokens = 0.0
 
+                multi_rank_sync = _uses_multi_rank_prefetch_sync(self, operation)
                 if operation._terminated_flag:
-                    self.chunked_prefetch_operation = None
-                    _publish_prefetch_completion(
-                        self,
-                        operation,
-                        int(operation.completed_tokens)
+                    done_tokens = (
+                        int(
+                            progress_tokens
+                            if multi_rank_sync
+                            else operation.completed_tokens
+                        )
                         // self.page_size
-                        * self.page_size,
+                        * self.page_size
                     )
+                    self.chunked_prefetch_operation = None
+                    _publish_prefetch_completion(self, operation, done_tokens)
                     continue
 
                 delta_tokens, prefetch_dur = C_HiCacheController.calc_prefetch_pages(
@@ -386,9 +441,10 @@ class C_HiCacheController(BaseHook):
                 )
                 if progress_tokens + delta_tokens < storage_hit_count:
                     progress_tokens += delta_tokens
-                    operation.completed_tokens = (
-                        int(progress_tokens) // self.page_size * self.page_size
-                    )
+                    if not multi_rank_sync:
+                        operation.completed_tokens = (
+                            int(progress_tokens) // self.page_size * self.page_size
+                        )
                     self.chunked_prefetch_operation = {
                         "operation": operation,
                         "storage_hit_count": storage_hit_count,
@@ -399,8 +455,14 @@ class C_HiCacheController(BaseHook):
                     completed_tokens = int(
                         storage_hit_count // self.page_size * self.page_size
                     )
-                    operation.completed_tokens = completed_tokens
-                    pool_hits = _complete_sidecar_prefetch(self, operation)
+                    if not multi_rank_sync:
+                        operation.completed_tokens = completed_tokens
+                    pool_hits = _complete_sidecar_prefetch(
+                        self,
+                        operation,
+                        completed_tokens,
+                        mutate_operation=not multi_rank_sync,
+                    )
                     _record_req_storage_stat(
                         operation, "final_storage_hit_len", completed_tokens
                     )

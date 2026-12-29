@@ -387,7 +387,6 @@ def model_parallel_layout(
         yield
 
 
-
 def iter_folded_parallel_layouts(server_args):
     """Yield parallel layouts for each deployment lane folded into this worker."""
     topology = getattr(server_args, "_simulator_parallel", None)
