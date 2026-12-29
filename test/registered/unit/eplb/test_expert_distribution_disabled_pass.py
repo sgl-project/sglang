@@ -133,6 +133,7 @@ class TestPerTokenRecording(CustomTestCase):
             input_ids=torch.tensor([1]),
             positions=torch.tensor([0]),
             extend_seq_lens_cpu=None,
+            rids=None,
             forward_mode=ForwardMode.DECODE,
         )
         metadata = SimpleNamespace(num_layers=2, num_physical_experts=10)
