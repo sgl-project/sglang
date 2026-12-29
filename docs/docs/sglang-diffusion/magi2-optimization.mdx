@@ -102,9 +102,9 @@ python -m "$tool" --model-path "$MODEL_PATH" --build-rank 0
 python -m "$tool" --model-path "$MODEL_PATH" --build-rank 1
 ```
 
-The parallel CPU loader looks for packs in `base/.packed-ep2-v2`. A missing
-pack sends that rank through the regular BF16 loader. Rerun both commands
-after changing weights. The key uses local device, inode, file size, mtime
+The parallel CPU loader looks for packs in `base/.packed-ep2-v2`. If any
+pack file is missing, the rank uses the regular BF16 loader. Rerun both
+commands after changing weights. The key uses local device, inode, file size, mtime
 and ctime, so the filesystem must report reliable change timestamps.
 If verification fails, stop the workers and holder, move the cache directory
 aside and rebuild it.
@@ -119,9 +119,10 @@ python -m sglang.multimodal_gen.tools.magi2_ep2_cache --model-path "$MODEL_PATH"
 ```
 
 Workers need access to the holder's file descriptors through Linux procfs.
-Check for `reused 36/36 expert layers from memfd` on each rank. Without the
-holder the loader reads the disk packs. Stop the holder with Ctrl+C. Its
-pages are released once the last worker using them also exits.
+Check for `reused 36/36 expert layers from memfd` on each rank. If the holder
+is unavailable or its manifest is invalid, the loader reads the disk packs.
+Stop the holder with Ctrl+C. Its pages are released once the last worker
+using them also exits.
 
 ## Long clips and references
 

@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from itertools import groupby
 from pathlib import Path
 
+import msgspec
 import torch
 from safetensors.torch import load
 
@@ -52,13 +53,18 @@ def _read(fd, data, offset, digest):
         raise ValueError("MAGI-2 cache checksum mismatch")
 
 
+class _HostManifest(msgspec.Struct, frozen=True):
+    pid: int
+    fds: dict[str, int]
+
+
 def _host_buffer(root, digest, nbytes, manifest):
-    if manifest is None or root.name not in manifest["fds"]:
+    if manifest is None or root.name not in manifest.fds:
         return None
     import fcntl
 
     # Reopen locally before checking identity so PID or fd reuse cannot race mmap.
-    remote = f"/proc/{manifest['pid']}/fd/{manifest['fds'][root.name]}"
+    remote = f"/proc/{manifest.pid}/fd/{manifest.fds[root.name]}"
     expected = f"/memfd:magi2-{digest} (deleted)"
     try:
         if os.readlink(remote) != expected:
@@ -84,7 +90,7 @@ def _host_buffer(root, digest, nbytes, manifest):
 def _disk_buffer(root, nbytes, checks, pool):
     storage = mapped._shared_storage(nbytes)
     if storage is None:
-        raise OSError("Cannot allocate shared storage for MAGI-2 cache")
+        storage = torch.UntypedStorage(nbytes, device="cpu")
     buffer = torch.empty(0, dtype=torch.uint8).set_(storage, 0, (nbytes,), (1,))
     view = memoryview(buffer.numpy())
     with open(root / "data", "rb") as f:
@@ -180,16 +186,23 @@ def restore(items, rank, threads, install):
             return None
         root = cache_root(src, rank)
         pair = list(group)
-        if not root.is_dir() or [x.name for x in pair] != ["w2", "w13_weight"]:
+        # Check every shard before install replaces the first BF16 parameter.
+        if [x.name for x in pair] != ["w2", "w13_weight"] or not all(
+            (root / name).is_file()
+            for name in ("data", "meta.safetensors", "meta.sha256")
+        ):
             logger.info("No matching EP2 cache for %s, using BF16 loader", path)
             return None
         layers.append((root, pair))
     manifest = None
     if sys.platform == "linux":
+        path = layers[0][0].parent / "host.json"
         try:
-            manifest = json.loads((layers[0][0].parent / "host.json").read_text())
+            manifest = msgspec.json.decode(path.read_bytes(), type=_HostManifest)
         except FileNotFoundError:
             pass
+        except (msgspec.DecodeError, PermissionError, IsADirectoryError) as exc:
+            logger.warning("Cannot use %s, reading EP2 packs from disk: %s", path, exc)
     hits = 0
     total = 0
     with ThreadPoolExecutor(threads) as pool:
