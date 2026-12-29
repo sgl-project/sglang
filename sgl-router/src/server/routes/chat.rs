@@ -40,6 +40,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
+pub(super) const MESSAGES_STREAM_HEADER: &str = "x-sgl-messages-stream";
+
 const X_SGL_TTFT_SLO_MS: HeaderName = HeaderName::from_static("x-sgl-ttft-slo-ms");
 const X_SGL_TPS_SLO: HeaderName = HeaderName::from_static("x-sgl-tps-slo");
 
@@ -132,9 +134,10 @@ pub enum Endpoint {
 /// Validate, select workers, and forward a chat-completions request.
 pub async fn chat_completions(
     State(ctx): State<Arc<AppContext>>,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response<Body>, ApiError> {
+    headers.remove(MESSAGES_STREAM_HEADER);
     serve_http(ctx, Endpoint::Chat, headers, body).await
 }
 
@@ -184,14 +187,15 @@ pub async fn rerank(
     serve_http(ctx, Endpoint::Rerank, headers, body).await
 }
 
-async fn serve_http(
+pub(super) async fn serve_http(
     ctx: Arc<AppContext>,
     endpoint: Endpoint,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response<Body>, ApiError> {
     let start = Instant::now();
-    let (request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
+    let (mut request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
+    request.prefetch_media(&ctx).await?;
     routing.dispatch(&ctx, request, headers, start).await
 }
 
@@ -283,8 +287,12 @@ fn prepare_now<'a>(
             } else {
                 COMPLETIONS_PATH
             };
+            let workers = ctx.registry.workers_for(&model);
             ctx.preprocessor.openai(
-                model_openai_settings(ctx, &model).as_deref(),
+                model_openai_settings(&workers, &model)
+                    .as_ref()
+                    .map(|s| s.as_deref())
+                    .map_err(|_| ()),
                 path,
                 model,
                 fields,
@@ -501,6 +509,8 @@ async fn select_workers(
     let decode = pick_decode_worker(ctx, request, &prefill, resolver, &routing_context, true)?;
     record_prefill_route(ctx, routing_context.prefix_matches.as_ref(), &prefill.url);
     Ok(SelectedWorkers {
+        cold_prefill_dp_rank: None,
+        cold_reservation: None,
         prefill,
         decode,
         track_dispatch_timestamps: policy.needs_dispatch_timestamps(),
@@ -822,17 +832,21 @@ fn parse_optional_positive_f64_header(
     Ok(Some(parsed))
 }
 
-/// The OpenAI settings every worker of `model` reports; `None` if any is unread or they differ.
-fn model_openai_settings(ctx: &AppContext, model: &ModelId) -> Option<Arc<OpenAiSettings>> {
-    let workers = ctx.registry.workers_for(model);
-    let first = Arc::clone(workers.first()?.openai_settings()?);
-    let agree = workers.iter().all(|w| w.openai_settings() == Some(&first));
-    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !agree && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        tracing::warn!(model = %model.0, "workers report different OpenAI server args; \
-            serving OpenAI requests through the engines' own routes");
+/// OpenAI settings shared by every worker of `model`: `Ok(Some(settings))` when all
+/// agree, `Ok(None)` when none report them, and `Err(())` when workers disagree.
+fn model_openai_settings(
+    workers: &[Arc<Worker>],
+    model: &ModelId,
+) -> Result<Option<Arc<OpenAiSettings>>, ()> {
+    let first = workers.first().and_then(|w| w.openai_settings());
+    if workers.iter().all(|w| w.openai_settings() == first) {
+        return Ok(first.cloned());
     }
-    agree.then_some(first)
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(model = %model.0, "workers report different OpenAI server args; serving OpenAI requests through the engines' own routes");
+    }
+    Err(())
 }
 
 #[cfg(test)]
@@ -978,6 +992,21 @@ mod tests {
             Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap()),
             Arc::clone(&ctx.metrics),
         );
+        ctx.registry
+            .add_with_cb(
+                crate::discovery::WorkerSpec {
+                    id: WorkerId("slow".into()),
+                    url: "http://127.0.0.1:1".into(),
+                    model_ids: vec![ModelId("stub-model".into())],
+                    ..Default::default()
+                },
+                None,
+                crate::workers::EngineProfile {
+                    openai: Some(Arc::default()),
+                    ..crate::workers::WireProtocol::default().into()
+                },
+            )
+            .unwrap();
         ctx.policies.insert(
             ModelId("stub-model".into()),
             Arc::new(crate::policies::round_robin::RoundRobinPolicy::new()),

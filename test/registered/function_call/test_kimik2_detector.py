@@ -53,6 +53,16 @@ def _collect_streaming_tool_calls(detector, chunks, tools):
     return tool_calls, all_normal_text
 
 
+def _weather_tool(*, include_unit: bool = False) -> Tool:
+    properties = {"city": {"type": "string"}}
+    if include_unit:
+        properties["unit"] = {"type": "string"}
+    return _make_tool(
+        "get_weather",
+        {"type": "object", "properties": properties, "required": ["city"]},
+    )
+
+
 # ============================================================
 # Part 1: KimiK2Detector (function call parsing) tests
 # ============================================================
@@ -64,17 +74,7 @@ class TestKimiK2DetectorBasic(unittest.TestCase):
     def setUp(self):
         self.tools = [
             _make_tool("ReadFile"),
-            _make_tool(
-                "get_weather",
-                {
-                    "type": "object",
-                    "properties": {
-                        "city": {"type": "string"},
-                        "unit": {"type": "string"},
-                    },
-                    "required": ["city"],
-                },
-            ),
+            _weather_tool(include_unit=True),
         ]
         self.detector = KimiK2FuncDetector()
 
@@ -221,14 +221,7 @@ class TestKimiK2DetectorStreaming(unittest.TestCase):
     def setUp(self):
         self.tools = [
             _make_tool("ReadFile"),
-            _make_tool(
-                "get_weather",
-                {
-                    "type": "object",
-                    "properties": {"city": {"type": "string"}},
-                    "required": ["city"],
-                },
-            ),
+            _weather_tool(),
         ]
 
     def test_streaming_single_tool_call(self):
@@ -543,14 +536,7 @@ class TestKimiK2EndToEnd(unittest.TestCase):
     def setUp(self):
         self.tools = [
             _make_tool("ReadFile"),
-            _make_tool(
-                "get_weather",
-                {
-                    "type": "object",
-                    "properties": {"city": {"type": "string"}},
-                    "required": ["city"],
-                },
-            ),
+            _weather_tool(),
         ]
 
     def test_e2e_streaming_reasoning_to_tool_call(self):
@@ -1120,14 +1106,7 @@ class TestKimiK2DetectorOpenAIIndexCompliance(unittest.TestCase):
 
     def setUp(self):
         self.tools = [
-            _make_tool(
-                "get_weather",
-                {
-                    "type": "object",
-                    "properties": {"city": {"type": "string"}},
-                    "required": ["city"],
-                },
-            ),
+            _weather_tool(),
         ]
 
     def _run(self, chunks):
@@ -1261,17 +1240,7 @@ class TestKimiK2BareCounterParsing(unittest.TestCase):
         self.detector = KimiK2FuncDetector()
         self.tools = [
             _make_tool("ReadFile"),
-            _make_tool(
-                "get_weather",
-                {
-                    "type": "object",
-                    "properties": {
-                        "city": {"type": "string"},
-                        "unit": {"type": "string"},
-                    },
-                    "required": ["city"],
-                },
-            ),
+            _weather_tool(include_unit=True),
         ]
 
     # --- _parse_tool_call_id ---

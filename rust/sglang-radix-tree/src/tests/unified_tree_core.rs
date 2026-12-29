@@ -1,5 +1,6 @@
 use crate::cache_action::{
-    BackupKV, FreeDeviceKV, RecoverSwaWithLockedFull, SwaRebuild, UpdatePendingBackupOnNodeSplit,
+    BackupKV, DeviceFrees, FreeDeviceKV, RecoverSwaWithLockedFull, SwaRebuild,
+    UpdatePendingBackupOnNodeSplit,
 };
 use std::sync::Mutex;
 
@@ -8,7 +9,9 @@ use tch::{Device, Tensor};
 use super::*;
 use crate::components::{ComponentSet, FULL, Family, MAMBA, SWA, native_family};
 use crate::node::{NodeAccessError, ValueSlotIdx};
-use crate::test_utils::{accumulate_step, action_kinds, expect_action, matched_device_indices};
+use crate::test_utils::{
+    access_events_recorder, accumulate_step, action_kinds, expect_action, matched_device_indices,
+};
 
 fn core() -> UnifiedTreeCore<Vec<i64>> {
     UnifiedTreeCore::new(CacheInitParams::default(), vec![FULL])
@@ -354,7 +357,7 @@ impl TreeComponent<Vec<i64>> for RecordingComponentForTest {
         &self,
         _tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         _node_id: NodeIdx_,
-        _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        _device_frees: &mut DeviceFrees,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _cache_actions: &mut CacheActions,
         _target: EvictLayer,
@@ -370,7 +373,7 @@ impl TreeComponent<Vec<i64>> for RecordingComponentForTest {
         &self,
         _tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         _tracker: &mut HashMap<ComponentType, usize>,
-        _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        _device_frees: &mut DeviceFrees,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
@@ -406,7 +409,7 @@ impl TreeComponent<Vec<i64>> for RecordingComponentForTest {
         _tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         _num_tokens: usize,
         tracker: &mut HashMap<ComponentType, usize>,
-        _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        _device_frees: &mut DeviceFrees,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _cache_actions: &mut CacheActions,
     ) {
@@ -423,7 +426,7 @@ impl TreeComponent<Vec<i64>> for RecordingComponentForTest {
         _tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         _num_tokens: usize,
         tracker: &mut HashMap<ComponentType, usize>,
-        _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        _device_frees: &mut DeviceFrees,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _cache_actions: &mut CacheActions,
     ) {
@@ -484,7 +487,7 @@ impl TreeComponent<Vec<i64>> for CountingComponentForTest {
         &self,
         _tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         _node_id: NodeIdx_,
-        _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        _device_frees: &mut DeviceFrees,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _cache_actions: &mut CacheActions,
         _target: EvictLayer,
@@ -500,7 +503,7 @@ impl TreeComponent<Vec<i64>> for CountingComponentForTest {
         &self,
         _tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         _tracker: &mut HashMap<ComponentType, usize>,
-        _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        _device_frees: &mut DeviceFrees,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
@@ -570,7 +573,7 @@ impl TreeComponent<Vec<i64>> for LowPriorityComponentForTest {
         &self,
         _tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         _node_id: NodeIdx_,
-        _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        _device_frees: &mut DeviceFrees,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _cache_actions: &mut CacheActions,
         _target: EvictLayer,
@@ -586,7 +589,7 @@ impl TreeComponent<Vec<i64>> for LowPriorityComponentForTest {
         &self,
         _tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         _tracker: &mut HashMap<ComponentType, usize>,
-        _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        _device_frees: &mut DeviceFrees,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
@@ -651,7 +654,7 @@ impl TreeComponent<Vec<i64>> for SwaComponentForTest {
         &self,
         _tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         _node_id: NodeIdx_,
-        _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        _device_frees: &mut DeviceFrees,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _cache_actions: &mut CacheActions,
         _target: EvictLayer,
@@ -667,7 +670,7 @@ impl TreeComponent<Vec<i64>> for SwaComponentForTest {
         &self,
         _tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         _tracker: &mut HashMap<ComponentType, usize>,
-        _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        _device_frees: &mut DeviceFrees,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
@@ -738,7 +741,7 @@ impl TreeComponent<Vec<i64>> for SwaEvictionComponentForTest {
         &self,
         tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         node_id: NodeIdx_,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _cache_actions: &mut CacheActions,
         target: EvictLayer,
@@ -751,7 +754,7 @@ impl TreeComponent<Vec<i64>> for SwaEvictionComponentForTest {
             && let Some(value) = node.values[SWA.idx()].value.take()
         {
             device_freed = value.size()[0] as usize;
-            device_frees.entry(SWA).or_default().push(value);
+            device_frees.entry(SWA).or_default().push(value.into());
         }
         if target.contains(EvictLayer::Host)
             && let Some(value) = node.state_mut_(ValueSlotIdx::host(SWA)).value.take()
@@ -786,7 +789,7 @@ impl TreeComponent<Vec<i64>> for SwaEvictionComponentForTest {
         &self,
         _tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         _tracker: &mut HashMap<ComponentType, usize>,
-        _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        _device_frees: &mut DeviceFrees,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
@@ -2258,6 +2261,79 @@ fn unsharded_node_has_no_rotation_phase() {
     assert_eq!(tc.rotation_phase_of(node).unwrap(), None);
 }
 
+#[test]
+fn tree_frees_carry_their_rotation_phase() {
+    let page_size = 4;
+    let rotation_base = 1;
+    let mut tc: UnifiedTreeCore<Vec<i64>> = UnifiedTreeCore::new(
+        CacheInitParams {
+            page_size,
+            ..Default::default()
+        },
+        vec![FULL],
+    );
+    let key: Vec<i64> = (0..3 * page_size as i64).collect();
+    let value: Vec<i64> = (100..).take(3 * page_size).collect();
+    tc.insert(&InsertParams {
+        rotation_base: Some(rotation_base),
+        ..insert_params(&key, &value)
+    });
+    // A second request recomputed the first two pages under the same base and
+    // adds one of its own: the insert frees its duplicates, which start at
+    // position-page 0.
+    let mut branch = key[..2 * page_size].to_vec();
+    branch.extend((1000..).take(page_size));
+    let branch_value: Vec<i64> = (200..).take(3 * page_size).collect();
+    let result = tc.insert(&InsertParams {
+        rotation_base: Some(rotation_base),
+        ..insert_params(&branch, &branch_value)
+    });
+    let dup_frees: Vec<&FreeDeviceKV> = result
+        .cache_actions
+        .iter()
+        .filter_map(|action| action.as_any().downcast_ref::<FreeDeviceKV>())
+        .collect();
+    let [FreeDeviceKV { indices: freed }] = dup_frees.as_slice() else {
+        panic!(
+            "expected one FreeDeviceKV action, got {:?}",
+            action_kinds(&result.cache_actions)
+        );
+    };
+    assert_eq!(freed.len(), 1);
+    assert!(freed[0].equal(&Tensor::from_slice(&branch_value[..2 * page_size])));
+    assert_eq!(freed[0].rotation_phase, Some(rotation_base));
+
+    // Each evicted value carries the phase of its own first page: the two
+    // 1-page leaves sit at position-page 2, their 2-page parent at 0.
+    let mut tracker = HashMap::from([(FULL, 0)]);
+    let (mut device_frees, mut host_frees) = (DeviceFrees::new(), HashMap::new());
+    tc.evict_device_start(FULL, 100);
+    loop {
+        let (node, step) = tc.evict_device_next_node(FULL, &tracker);
+        accumulate_step(step, &mut tracker, &mut device_frees, &mut host_frees);
+        let Some(node) = node else { break };
+        let (_, step) = tc
+            .evict_device_leaf(node, /* is_write_back = */ false)
+            .expect("live test node");
+        accumulate_step(step, &mut tracker, &mut device_frees, &mut host_frees);
+    }
+    tc.evict_device_end(FULL);
+    let mut phases: Vec<(i64, Option<i64>)> = device_frees[&FULL]
+        .iter()
+        .map(|free| (free.size()[0], free.rotation_phase))
+        .collect();
+    phases.sort();
+    let page = page_size as i64;
+    assert_eq!(
+        phases,
+        vec![
+            (page, Some(rotation_base + 2)),
+            (page, Some(rotation_base + 2)),
+            (2 * page, Some(rotation_base)),
+        ]
+    );
+}
+
 fn tracked_insert_params<'k>(key: &'k Vec<i64>, value: &[i64]) -> InsertParams<'k, Vec<i64>> {
     InsertParams {
         rotation_base: None,
@@ -3238,7 +3314,7 @@ fn write_back_defers_swa_window_backup_until_eviction() {
 }
 
 #[test]
-fn buffer_only_insert_lists_each_unbacked_ancestor_once() {
+fn queued_insert_lists_each_unbacked_ancestor_once() {
     for (buffer_only, inserted_len) in [(false, 0), (true, 0), (false, 2), (true, 2)] {
         let mut tc = core();
         // One node per token, so the path holds four unbacked nodes.
@@ -3271,16 +3347,9 @@ fn buffer_only_insert_lists_each_unbacked_ancestor_once() {
             .collect();
         // Nodes the request already inserted are not counted, so the first backup carries them.
         let first = inserted_len + 1;
-        let expected: Vec<Vec<NodeId>> = if buffer_only {
-            // Later chains stop at the node the walk's previous backup ended on.
-            std::iter::once(path[..first].to_vec())
-                .chain(path[first..].iter().map(|&node| vec![node]))
-                .collect()
-        } else {
-            (first..=path.len())
-                .map(|len| path[..len].to_vec())
-                .collect()
-        };
+        let expected: Vec<Vec<NodeId>> = std::iter::once(path[..first].to_vec())
+            .chain(path[first..].iter().map(|&node| vec![node]))
+            .collect();
         assert_eq!(
             chains, expected,
             "buffer_only={buffer_only} inserted_len={inserted_len}"
@@ -9779,7 +9848,7 @@ fn inspection_rejects_stale_handles_without_panicking() {
         node_id: stale_root,
     };
 
-    assert_eq!(tc.inspect_get_parent_node_id(stale_root), Err(expected));
+    assert_eq!(tc.parent_node_id(stale_root), Err(expected));
     assert_eq!(tc.inspect_get_child_node_ids(stale_root), Err(expected));
     assert_eq!(tc.inspect_get_node_key_length(stale_root), Err(expected));
     assert_eq!(
@@ -9814,7 +9883,7 @@ fn inspection_rejects_stale_handles_without_panicking() {
     assert!(!tc.inspect_is_device_evictable_leaf(stale_root));
     assert!(!tc.inspect_is_host_evictable_leaf(stale_root));
 
-    assert_eq!(tc.inspect_get_parent_node_id(live_root), Ok(None));
+    assert_eq!(tc.parent_node_id(live_root), Ok(None));
     assert_eq!(tc.inspect_is_external_cache_stored(live_root), Ok(false));
 }
 
@@ -10200,7 +10269,7 @@ fn caller_owned_overlap_drains_split_and_backup_before_duplicate_frees() {
     ));
     assert_eq!(walk.total_prefix_length, 0);
     assert!(walk.pending_actions.is_empty());
-    tc.insert_overlap_step_(&mut walk, InsertOverlapContext::default());
+    tc.insert_overlap_step_(&mut walk);
     assert!(!walk.has_barrier_actions_since(0));
     assert!(matches!(
         tc.advance_insert_walk_(&mut walk, true),
@@ -10268,7 +10337,7 @@ fn fixed_components_and_caller_owned_overlap_match_the_stock_insert() {
                 InsertWalkProgress::Overlap => {
                     visited += 1;
                     let start = walk.pending_actions.len();
-                    custom.insert_overlap_step_(&mut walk, InsertOverlapContext::default());
+                    custom.insert_overlap_step_(&mut walk);
                     if walk.has_barrier_actions_since(start) {
                         actions.append(&mut walk.pending_actions);
                     }
@@ -10301,14 +10370,13 @@ fn fixed_components_and_caller_owned_overlap_match_the_stock_insert() {
 }
 
 #[test]
-fn overlap_context_reaches_swa_before_it_replaces_unlocked_full_ids() {
-    let mut tc = UnifiedTreeCore::new(
-        CacheInitParams {
-            swa_sliding_window_size: Some(2),
-            ..Default::default()
-        },
-        vec![FULL, SWA],
-    );
+fn a_preserving_window_keeps_unlocked_full_ids_on_overlap() {
+    let params = CacheInitParams {
+        swa_sliding_window_size: Some(2),
+        ..Default::default()
+    };
+    let swa = Arc::new(SwaComponent::new(&params).preserving_full_ids());
+    let mut tc = UnifiedTreeCore::with_components(params, vec![Arc::new(FullComponent), swa]);
     let root = tc.arena.root();
     let node = add_leaf(&mut tc, root, vec![1, 2]);
     let node_id = tc.arena.node(node).id;
@@ -10323,12 +10391,7 @@ fn overlap_context_reaches_swa_before_it_replaces_unlocked_full_ids() {
         InsertWalkProgress::Overlap
     ));
     let start = walk.pending_actions.len();
-    tc.insert_overlap_step_(
-        &mut walk,
-        InsertOverlapContext {
-            preserve_full_ids: true,
-        },
-    );
+    tc.insert_overlap_step_(&mut walk);
     assert!(walk.has_barrier_actions_since(start));
     let actions = std::mem::take(&mut walk.pending_actions);
     assert_eq!(action_kinds(&actions), vec!["recover_swa_with_locked_full"]);
@@ -10350,4 +10413,154 @@ fn overlap_context_reaches_swa_before_it_replaces_unlocked_full_ids() {
     assert_eq!(step.result.unwrap().prefix_len, 2);
     assert!(step.actions.is_empty());
     tc.sanity_check(&[], &[]);
+}
+
+#[test]
+#[should_panic(expected = "queued for a write-back demote")]
+fn split_node_refuses_a_node_queued_for_write_back() {
+    let mut tc = UnifiedTreeCore::new(CacheInitParams::default(), vec![FULL]);
+    let root = tc.arena.root();
+    let leaf = add_leaf(&mut tc, root, vec![1, 2]);
+    tc.arena.node_mut(leaf).write_back_queued = true;
+    tc.split_node_(leaf, 1);
+}
+
+#[test]
+#[should_panic(expected = "with_components")]
+fn with_components_refuses_drivers_out_of_slot_order() {
+    let params = CacheInitParams {
+        swa_sliding_window_size: Some(2),
+        ..Default::default()
+    };
+    let swa = Arc::new(SwaComponent::new(&params));
+    let _ =
+        UnifiedTreeCore::<Vec<i64>>::with_components(params, vec![swa, Arc::new(FullComponent)]);
+}
+
+#[test]
+fn access_events_hear_a_full_device_release_with_the_victim_tick_and_tokens() {
+    let (events, recorded) = access_events_recorder();
+    let mut tc = core();
+    tc.set_access_events(events);
+    tc.insert(&insert_params(&vec![1, 2, 3], &[10, 11, 12]));
+    tc.insert(&insert_params(&vec![4], &[13]));
+    let victim = tc
+        .match_prefix(&match_params(&vec![1, 2, 3]))
+        .best_match_node_id;
+    let last_access = tc.node(tc.resolve(victim).unwrap()).last_access_counter;
+    tc.match_prefix(&match_params(&vec![4]));
+    tc.evict_device_leaf(victim, /* is_write_back = */ false)
+        .unwrap();
+    assert_eq!(
+        recorded.lock().unwrap().full_device_releases,
+        vec![(last_access, 3)]
+    );
+}
+
+#[test]
+fn access_events_skip_swa_and_zero_token_releases() {
+    let (events, recorded) = access_events_recorder();
+    let mut tc = swa_match_core(/* window = */ 2);
+    tc.set_access_events(events);
+    let root = tc.arena.root();
+    let swa_node = add_leaf(&mut tc, root, vec![1, 2]);
+    set_swa_device_and_list(&mut tc, swa_node);
+    tc.inc_evictable_size(SWA, 2);
+    let host_node = tc
+        .arena
+        .alloc_child(
+            root,
+            /* key = */ vec![3, 4],
+            /* priority = */ 0,
+            /* extra_key = */ None,
+        )
+        .unwrap();
+    tc.arena
+        .set_host_value(host_node, FULL, Tensor::from_slice(&[20i64, 21]));
+    let (mut df, mut hf) = (HashMap::new(), HashMap::new());
+    let swa_freed = tc.evict_component_and_detach_lru_(
+        swa_node,
+        SWA,
+        &mut df,
+        &mut hf,
+        &mut Vec::new(),
+        EvictLayer::Device,
+        None,
+    );
+    let host_freed = tc.evict_component_and_detach_lru_(
+        host_node,
+        FULL,
+        &mut df,
+        &mut hf,
+        &mut Vec::new(),
+        EvictLayer::Host,
+        None,
+    );
+    assert_eq!((swa_freed, host_freed), ((2, 0), (0, 2)));
+    assert!(recorded.lock().unwrap().full_device_releases.is_empty());
+}
+
+#[test]
+fn access_events_hear_a_demote_once_with_the_victim_tick_and_tokens() {
+    let (events, recorded) = access_events_recorder();
+    let mut tc = core();
+    tc.set_access_events(events);
+    tc.set_hicache_enabled();
+    tc.insert(&insert_params(&vec![1, 2], &[10, 11]));
+    let leaf = tc
+        .match_prefix(&match_params(&vec![1, 2]))
+        .best_match_node_id;
+    let last_access = tc.node(tc.resolve(leaf).unwrap()).last_access_counter;
+    tc.commit_backup(leaf, Tensor::from_slice(&[20i64, 21]), HashMap::new())
+        .unwrap();
+    tc.demote(leaf).unwrap();
+    assert_eq!(
+        recorded.lock().unwrap().full_device_releases,
+        vec![(last_access, 2)]
+    );
+}
+
+#[test]
+fn access_events_keep_hearing_after_a_core_reset() {
+    let (events, recorded) = access_events_recorder();
+    let mut tc = core();
+    tc.set_access_events(events);
+    tc.insert(&insert_params(&vec![1], &[10]));
+    let before_reset = recorded.lock().unwrap().issued.len();
+    tc.reset();
+    // The new root's tick 1 marks the reset.
+    assert_eq!(recorded.lock().unwrap().issued[before_reset..], [1]);
+    // The observer still hears ticks and evictions after the reset.
+    tc.insert(&insert_params(&vec![5, 6], &[50, 51]));
+    let leaf = tc
+        .match_prefix(&match_params(&vec![5, 6]))
+        .best_match_node_id;
+    let last_access = tc.node(tc.resolve(leaf).unwrap()).last_access_counter;
+    tc.evict_device_leaf(leaf, /* is_write_back = */ false)
+        .unwrap();
+    let recorded = recorded.lock().unwrap();
+    assert!(
+        recorded.issued[before_reset + 1..]
+            .iter()
+            .any(|&tick| tick > 1 && tick <= last_access)
+    );
+    assert_eq!(recorded.full_device_releases, vec![(last_access, 2)]);
+}
+
+#[test]
+fn access_events_skip_the_host_only_child_of_a_dropped_subtree() {
+    let (events, recorded) = access_events_recorder();
+    let mut tc = write_back_core();
+    tc.set_access_events(events);
+    let (leaf, _child) = unbacked_leaf_with_host_child(&mut tc);
+    let last_access = tc.arena.node(leaf).last_access_counter;
+    let (dropped, _) = tc
+        .drop_subtree_no_host(tc.arena.node(leaf).id)
+        .expect("live test node");
+    assert!(dropped);
+    // The host-only child frees no device tokens, so only the leaf is reported.
+    assert_eq!(
+        recorded.lock().unwrap().full_device_releases,
+        vec![(last_access, 2)]
+    );
 }

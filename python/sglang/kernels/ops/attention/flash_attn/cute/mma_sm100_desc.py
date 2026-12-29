@@ -100,9 +100,7 @@ def to_C_format(cutlass_type) -> int:
         return CFormat.F32
     if cutlass_type is cutlass.Int32:
         return CFormat.S32
-    raise TypeError(
-        f"Unsupported CUTLASS scalar type for accumulator: {cutlass_type!r}"
-    )
+    raise TypeError(f"Unsupported CUTLASS scalar type for accumulator: {cutlass_type!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -171,16 +169,8 @@ def mma_op_to_idesc(op: cute.nvgpu.tcgen05.mma.MmaOp):
         op.acc_dtype,
         op.shape_mnk[0],
         op.shape_mnk[1],
-        (
-            Major.K
-            if op.a_major_mode == cute.nvgpu.tcgen05.mma.OperandMajorMode.K
-            else Major.MN
-        ),
-        (
-            Major.K
-            if op.b_major_mode == cute.nvgpu.tcgen05.mma.OperandMajorMode.K
-            else Major.MN
-        ),
+        Major.K if op.a_major_mode == cute.nvgpu.tcgen05.mma.OperandMajorMode.K else Major.MN,
+        Major.K if op.b_major_mode == cute.nvgpu.tcgen05.mma.OperandMajorMode.K else Major.MN,
     )
 
 
@@ -209,9 +199,7 @@ def _layout_type(swizzle: cute.Swizzle) -> LayoutType:
             1: LayoutType.SWIZZLE_32B,
             2: LayoutType.SWIZZLE_64B,
             3: LayoutType.SWIZZLE_128B,
-        }[
-            B
-        ]  # KeyError ⇒ invalid B→ raise
+        }[B]  # KeyError ⇒ invalid B→ raise
     if M == 5:  # Swizzle<2,5,2> (the only legal triple for M==5)
         if (B, S) != (2, 2):
             raise ValueError("Only Swizzle<2,5,2> supported for 128B_BASE32B")
@@ -221,9 +209,7 @@ def _layout_type(swizzle: cute.Swizzle) -> LayoutType:
     raise ValueError("Unsupported swizzle triple for UMMA smem descriptor")
 
 
-def make_smem_desc_base(
-    layout: cute.Layout, swizzle: cute.Swizzle, major: Major
-) -> int:
+def make_smem_desc_base(layout: cute.Layout, swizzle: cute.Swizzle, major: Major) -> int:
     """
     Convert a 2-D *shared-memory* Cute layout into the Blackwell 64-bit
     smem-descriptor, without the smem start address.
@@ -247,23 +233,16 @@ def make_smem_desc_base(
 
     if major is Major.MN:
         swizzle_atom_k_size = 4 if layout_type is LayoutType.SWIZZLE_128B_BASE32B else 8
-        canonical_layout = cute.logical_divide(
-            layout, (swizzle_atom_mn_size, swizzle_atom_k_size)
-        )
+        canonical_layout = cute.logical_divide(layout, (swizzle_atom_mn_size, swizzle_atom_k_size))
         if not cute.is_congruent(canonical_layout, ((1, 1), (1, 1))):
-            raise ValueError(
-                "Not a canonical UMMA_MN Layout: Expected profile failure."
-            )
+            raise ValueError("Not a canonical UMMA_MN Layout: Expected profile failure.")
         stride_00 = canonical_layout.stride[0][0]
         if layout_type is not LayoutType.SWIZZLE_NONE and stride_00 != 1:
             raise ValueError("Not a canonical UMMA_MN Layout: Expected stride failure.")
         stride_10 = canonical_layout.stride[1][0]
         if stride_10 != swizzle_atom_mn_size:
             raise ValueError("Not a canonical UMMA_MN Layout: Expected stride failure.")
-        stride_01, stride_11 = (
-            canonical_layout.stride[0][1],
-            canonical_layout.stride[1][1],
-        )
+        stride_01, stride_11 = canonical_layout.stride[0][1], canonical_layout.stride[1][1]
         if layout_type is LayoutType.SWIZZLE_NONE:
             stride_byte_offset, leading_byte_offset = stride_01, stride_11
         else:
@@ -272,9 +251,7 @@ def make_smem_desc_base(
         if layout_type == LayoutType.SWIZZLE_128B_BASE32B:
             raise ValueError("SWIZZLE_128B_BASE32B is invalid for Major-K")
         if not cute.size(layout.shape[0]) % 8 == 0:
-            raise ValueError(
-                "Not a canonical UMMA_K Layout: Expected MN-size multiple of 8."
-            )
+            raise ValueError("Not a canonical UMMA_K Layout: Expected MN-size multiple of 8.")
         canonical_layout = cute.logical_divide(layout, (8, 2))
         if not cute.is_congruent(canonical_layout, ((1, 1), (1, 1))):
             raise ValueError("Not a canonical UMMA_K Layout: Expected profile failure.")
@@ -306,8 +283,13 @@ def make_smem_desc_base(
 
 
 def make_smem_desc_start_addr(start_addr: cute.Pointer) -> cutlass.Int32:
-    # 14 bits, remove 4 LSB (bits 0-13 in desc)
-    return (start_addr.toint() & 0x3FFFF) >> 4
+    """Return the descriptor start-address field: the address in 16-byte units.
+
+    The field is 15 bits (descriptor bits 0-14) on sm_107, for its larger shared memory.
+    sm_100/sm_103 use bits 0-13 and stay below 256 KiB of shared memory, so the wider mask
+    leaves their descriptors unchanged.
+    """
+    return (start_addr.toint() & 0x7FFFF) >> 4
 
 
 def smem_desc_base_from_tensor(sA: cute.Tensor, major: Major) -> int:
