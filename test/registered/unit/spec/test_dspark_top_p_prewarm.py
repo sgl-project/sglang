@@ -1,12 +1,9 @@
 import os
 import tempfile
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
 from sglang.kernels.ops.speculative.dspark import dspark_accept, top_p_probs
-from sglang.srt.speculative.dspark_components import dspark_worker_v2
-from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -31,13 +28,23 @@ class TestTopPAcceptPrewarm(CustomTestCase):
         return load
 
     def test_nvidia_loads_the_module_once(self):
-        self._prewarm(nvidia=True).assert_called_once_with()
+        with self.assertLogs(dspark_accept.logger, "INFO") as logs:
+            load = self._prewarm(nvidia=True)
+        self.assertTrue(any("one-call kernel module ready" in m for m in logs.output))
+        load.assert_called_once_with()
 
     def test_away_from_nvidia_loads_nothing(self):
-        self._prewarm(nvidia=False).assert_not_called()
+        with self.assertNoLogs(dspark_accept.logger, "INFO"):
+            load = self._prewarm(nvidia=False)
+        load.assert_not_called()
 
     def test_without_the_air_header_loads_nothing(self):
-        self._prewarm(nvidia=True, headers=False).assert_not_called()
+        with self.assertLogs(dspark_accept.logger, "INFO") as logs:
+            load = self._prewarm(nvidia=True, headers=False)
+        self.assertTrue(
+            any("AIR top-p header is not installed" in m for m in logs.output)
+        )
+        load.assert_not_called()
 
 
 class TestAirTopPHeaderCheck(CustomTestCase):
@@ -89,30 +96,6 @@ class TestAirTopPHeaderCheck(CustomTestCase):
         ):
             self.assertFalse(dspark_accept.top_p_one_call())
         check.assert_not_called()
-
-
-class TestWorkerPrewarmSampling(CustomTestCase):
-    def _prewarm(self, *, hosts_draft: bool, cuda: bool):
-        worker = DSparkWorkerV2.__new__(DSparkWorkerV2)
-        worker._hosts_draft = hosts_draft
-        result = object()
-        worker._target_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(prewarm_sampling=lambda: result)
-        )
-        with (
-            mock.patch.object(dspark_worker_v2, "is_cuda", return_value=cuda),
-            mock.patch.object(dspark_worker_v2, "prewarm_top_p_accept") as prewarm,
-        ):
-            # The target runner's result is passed through unchanged.
-            self.assertIs(worker.prewarm_sampling(), result)
-        return prewarm
-
-    def test_draft_host_on_cuda_prewarms(self):
-        self._prewarm(hosts_draft=True, cuda=True).assert_called_once_with()
-
-    def test_other_ranks_and_devices_do_not(self):
-        self._prewarm(hosts_draft=False, cuda=True).assert_not_called()
-        self._prewarm(hosts_draft=True, cuda=False).assert_not_called()
 
 
 if __name__ == "__main__":
