@@ -1316,18 +1316,21 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def _update_handshake_waiters(
         self,
-        rids_to_check: Optional[List[str]] = None,
         pp_good_rids: Optional[List[str]] = None,
         pp_bad_rids: Optional[List[str]] = None,
-    ) -> None:
-        if not self.queue:
-            return
-
+    ) -> Optional[List[DecodeRequest]]:
         # Receiver polling observes asynchronous failures while KV allocation
         # is blocked.
+        selected = None
         if self.pp_size > 1:
+            if not pp_good_rids and not pp_bad_rids:
+                return []
+            # FIFO can reuse the matched entries. Priority queues still need
+            # to sort all entries before processing failures and admissions.
+            if not self.scheduler.enable_priority_scheduling:
+                selected = []
             polls = poll_and_all_reduce_pp(
-                (req.rid for req in self.queue),
+                (d.req.rid for d in self.queue.items()),
                 KVPoll.WaitingForInput,
                 pp_good_rids,
                 pp_bad_rids,
@@ -1341,8 +1344,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         for decode_req, poll in zip(self.queue.items(), polls):
             if poll is None:
                 continue
-            if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
-                continue
+            if selected is not None:
+                selected.append(decode_req)
 
             if poll == KVPoll.Bootstrapping:
                 pass
@@ -1372,6 +1375,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
             else:
                 raise ValueError(f"Unexpected poll case: {poll}")
+        return selected
 
     def _ensure_prefill_info(
         self, addr_to_reqs: Dict[str, List[DecodeRequest]]
@@ -1551,23 +1555,28 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             raise ValueError("PP consensus is required when pp_size > 1")
 
         self._resolve_pending_reqs()
-        self._update_handshake_waiters(None, pp_good_rids, pp_bad_rids)
-        rids_to_check = set(pp_good_rids) | set(pp_bad_rids) if is_pp_mode else None
         if not self.queue:
-            # Nothing to preallocate: skip the capacity budgets below.
             return [], []
+        selected = self._update_handshake_waiters(pp_good_rids, pp_bad_rids)
 
         failed_reqs = []
         preallocated_reqs = []
 
-        queue = self.queue.items()
+        rids_to_check = None
         if self.scheduler.enable_priority_scheduling:
-            queue = list(queue)
+            queue = list(self.queue.items())
             priority_sign = (
                 1 if self.scheduler.schedule_low_priority_values_first else -1
             )
             queue.sort(key=lambda r: r.req.priority * priority_sign)
             self.queue.reorder(queue)
+            if is_pp_mode:
+                rids_to_check = set(pp_good_rids) | set(pp_bad_rids)
+        elif is_pp_mode:
+            assert selected is not None
+            queue = selected
+        else:
+            queue = self.queue.items()
 
         # Check every failure even if the first ready receiver will block.
         # Keep the eligible receivers in queue order for the admission pass.
