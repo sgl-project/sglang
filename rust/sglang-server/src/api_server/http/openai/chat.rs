@@ -33,6 +33,7 @@ use sglang_processor::{
 };
 
 use super::super::auth::DeclaredRoute;
+use super::super::native_api::SAMPLING_LOGPROBS_MODE_REMOVED;
 use super::completions::completion_usage;
 use super::lowered;
 use super::pd_routing::{HintRoute, PDRoutingFields};
@@ -144,6 +145,13 @@ async fn chat_completions(
     }
     if request.messages.is_empty() {
         return openai_error(StatusCode::BAD_REQUEST, "messages cannot be empty", false);
+    }
+    if !raw["sampling_logprobs_mode"].is_null() {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            SAMPLING_LOGPROBS_MODE_REMOVED,
+            false,
+        );
     }
     // This typed path cannot return sampling outputs, so it refuses a request
     // for them rather than answering 200 without the requested fields.
