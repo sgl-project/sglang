@@ -84,6 +84,8 @@ Choose MAGI-2 for direct 720p/25 fps or 540p/12.5 fps generation with multimodal
 
 ### Prepare the checkpoint
 
+For [RadixArk/MAGI-2-INT4](https://huggingface.co/RadixArk/MAGI-2-INT4), follow the [GPTQ download steps](#gptq-int4-experts) instead of downloading the full BF16 Base.
+
 Point `MODEL_PATH` at the directory containing `base/` (recognized via `base/model.safetensors.index.json` regardless of directory name). Budget about 1 TB of disk for the assembled weights plus download cache. The Base model and Turbo VAE decoder require separate downloads. Check that you have access to both. Record the Base and decoder revisions separately. The tables below identify the weights used for each run.
 
 <Accordion title="Assemble the model, text encoder and codecs">
@@ -221,9 +223,15 @@ On a 96 GiB RTX PRO 6000 Blackwell, use `dit=resident` and omit both DiT offload
 
 ### GPTQ INT4 experts
 
-With a compatible MAGI-2 Base GPTQ checkpoint, set `SGLANG_MAGI2_BASE_TIER=gptq_int4` and `--quality high`. Use a separate model directory with the packed shards and index under `base/`. This tier requires asymmetric 4-bit expert weights with group size 64. It cannot quantize a BF16 checkpoint at startup.
+Download [RadixArk/MAGI-2-INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) V1 into a fresh directory. It contains prequantized experts (asymmetric INT4, group size 64). Only the audio statistics come from the original Base checkpoint.
 
-Point `MODEL_PATH` at the GPTQ checkpoint on local NVMe. The loader checks the weight index, so the directory name does not need a `-gptq` suffix. Keep TP at 1 and use one Ulysses rank per GPU.
+```bash Download the GPTQ Base and audio statistics
+hf download RadixArk/MAGI-2-INT4 --include 'v1/MAGI-2-int4/base/*' --local-dir /data/magi2-gptq
+export MODEL_PATH=/data/magi2-gptq/v1/MAGI-2-int4
+hf download sand-ai/MAGI-2 audio_latent_stats.safetensors --local-dir "$MODEL_PATH/base"
+```
+
+Keep this `MODEL_PATH` and run only the four [encoder and codec downloads](#prepare-the-checkpoint) starting with `sand-ai/MAGI-2-TurboVAED`. Keep TP at 1 and use one Ulysses rank per GPU.
 
 ```bash Two H200s, 5-second clip with automatic placement
 N=2
