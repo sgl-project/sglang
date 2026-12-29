@@ -374,9 +374,16 @@ terminate_process(reward_process)
 
 ## Capture expert selection distribution in MoE models
 
-SGLang Runtime supports recording the number of times an expert is selected in a MoE model run for each expert in the model. This is useful when analyzing the throughput of the model and plan for optimization.
+Use `--expert-distribution-recorder-mode stat` to count how often each expert is selected, as in the example below.
 
-*Note: We only print out the first 10 lines of the csv below for better readability. Please adjust accordingly if you want to analyze the results more deeply.*
+To trace a request across forward passes, use `--expert-distribution-recorder-mode per_token`.
+In the saved `.pt` file, each entry in `records` contains `rids`, a list of request IDs in batch
+order or `None` when IDs are unavailable. For prefill, use `extend_seq_lens` to split the tokens
+by request. For example, if `rids` is `["a", "b"]` and `extend_seq_lens` is `[2, 3]`, the first
+two tokens belong to `a` and the next three to `b`.
+
+Set `SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR` to a private directory because `per_token` dumps
+include request IDs and input token IDs.
 
 ```python Example
 expert_record_server_process, port = launch_server_cmd(
