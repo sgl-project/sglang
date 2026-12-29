@@ -62,9 +62,8 @@
 //                      banner ALONE — no command, header, or copy buttons — for
 //                      cells that only point somewhere else.
 //                      `verified` is the boolean badge baseline.
-//                      `verificationStatus` overrides it with a third state —
-//                      "verified" | "in-progress" | "unverified" — for a recipe
-//                      whose verification round is open rather than absent. It
+//                      `verificationStatus` can also distinguish "in-progress"
+//                      and "offline" (inference tested outside a server). It
 //                      may also be a function of the selection, for a cell whose
 //                      verification depends on an overlay pick (e.g. one
 //                      speculative option still being validated).
@@ -711,6 +710,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const VERIFY_LABEL = {
     verified: "Verified",
     "in-progress": "Verifying",
+    offline: "Offline tested",
     unverified: "Not Verified",
     error: "Invalid",
   };
