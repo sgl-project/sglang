@@ -3,10 +3,14 @@
 import contextlib
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import torch
 
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 from sglang.srt.runtime_context import (
+    get_exec,
     get_parallel,
     get_schedule,
     get_server_args,
@@ -1370,46 +1374,60 @@ class TestSWAPoolFloor(CustomTestCase):
             + cfg._get_c2_state_fixed_bytes(max_running_requests)
         )
 
-    def test_bf16_decode_workspace_is_set_aside_outside_the_pool(self):
-        """The attention backend allocates the BF16 decode gather workspace outside
-        the KV pool, with rows for the largest decode graph bucket the request
-        slots allow (graphs captured or not) and one length per request slot; a
-        budget that ignores it oversizes the pool by that many bytes. FP8 main KV
-        has no such workspace."""
-        from sglang.srt.layers.attention.dsv4.bf16_decode import (
-            bf16_decode_workspace_bytes,
-        )
-        from sglang.srt.mem_cache.kv_cache_configurator import pool_sizing
 
-        cfg = self._dsv4_configurator_for_budget()
-        cfg._main_kv_bf16 = True
-        cfg._bf16_decode_index_topk = 512
-        cfg._bf16_decode_max_kv_len = cfg.context_len + cfg.page_size
-        # 513 pages give 576 c128 indices, over the 512 of c4; with the 128-row
-        # SWA window that is 704, aligned to 768.
-        max_index_width = 768
-        decode = SimpleNamespace(bs=[1, 8, 64])
-        graph = SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
-        with patch.object(
-            pool_sizing, "get_exec", return_value=SimpleNamespace(graph=graph)
+class TestDSV4BF16DecodeWorkspace(CustomTestCase):
+    def test_planner_budgets_the_workspace_each_stage_allocates(self):
+        """The backend allocates the gather workspace outside the KV pool, as wide as
+        its own stage's ratios need; the planner must set aside exactly those bytes."""
+        from sglang.srt.layers.attention.deepseek_v4_backend import (
+            DeepseekV4AttnBackend,
+        )
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+        from sglang.srt.mem_cache.kv_cache_configurator import DSV4PoolConfigurator
+
+        runner = _make_model_runner(
+            self,
+            num_layers=3,
+            head_dim=512,
+            v_head_dim=512,
+            page_size=256,
+            sliding_window_size=128,
+            max_running_requests=256,
+        )
+        # Shape-only tensors: the 1M-context reservation is sized, not allocated.
+        runner.device = torch.device("meta")
+        runner.dsv4_main_kv_bf16 = True
+        runner.kv_cache_dtype_str = "bfloat16"
+        cfg = runner.model_config
+        cfg.context_len = 1 << 20
+        cfg.qk_nope_head_dim, cfg.index_head_dim, cfg.window_size = 448, 128, 128
+        cfg.compress_ratios = [0, 4, 128]
+        cfg.hf_config = cfg.hf_text_config = SimpleNamespace(
+            index_n_heads=64, index_topk=512, kv_source_layer_ids=()
+        )
+        runner.req_to_token_pool.row_width = cfg.context_len + 256
+        # The model-wide ratios; sources_by_ratio below holds the stage's own.
+        pool = Mock(spec=DeepSeekV4TokenToKVPool, present_ratios=(4, 128))
+        pool.swa_page_size, pool.main_kv_bf16, pool.use_bf16_indexer = 256, True, False
+        runner.token_to_kv_pool = pool
+        graphs = CudaGraphConfig(decode=PhaseConfig(bs=[1, 8, 64]))
+        # 512 c4 or 8256 c128 indices plus the 128-row SWA window, aligned to 128;
+        # 15 running requests hold 16 slots, under the largest graph bucket.
+        for start, end, num_reqs, expected in (
+            (0, 2, 256, (64, 640)),
+            (2, 3, 256, (64, 8448)),
+            (0, 3, 15, (16, 8448)),
         ):
-            # 15 running requests hold 16 slots, under the largest bucket.
-            for max_running_requests, max_num_queries in ((256, 64), (15, 16)):
-                with self.subTest(max_running_requests=max_running_requests):
-                    self.assertEqual(
-                        cfg._bf16_decode_workspace_shape(max_running_requests),
-                        (max_num_queries, max_index_width),
-                    )
-                    self.assertEqual(
-                        cfg._bf16_decode_workspace_fixed_bytes(max_running_requests),
-                        bf16_decode_workspace_bytes(
-                            max_num_queries=max_num_queries,
-                            max_index_width=max_index_width,
-                            num_req_slots=max_running_requests + 1,
-                        ),
-                    )
-            cfg._main_kv_bf16 = False
-            self.assertEqual(cfg._bf16_decode_workspace_fixed_bytes(256), 0)
+            runner.layer_info.start_layer, runner.layer_info.end_layer = start, end
+            pool.num_req_slots = num_reqs + 1
+            with get_exec().graph.override(cuda_graph_config=graphs):
+                planner = DSV4PoolConfigurator(runner)
+                pool.sources_by_ratio = planner.stage_owner_layers
+                workspace = DeepseekV4AttnBackend(runner).bf16_decode_workspace
+                budget = planner._bf16_decode_workspace_fixed_bytes(num_reqs)
+            shape = (workspace.max_num_queries, workspace.max_index_width)
+            self.assertEqual(shape, expected)
+            self.assertEqual(budget, workspace.nbytes)
 
 
 class TestDSV4LowRatioBudget(CustomTestCase):

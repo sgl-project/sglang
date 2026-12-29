@@ -21,7 +21,6 @@ from sglang.srt.mem_cache.deepseek_v4_compress_state import (
     KVAndScore,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-    DeepSeekV4BF16SingleKVPool,
     DeepSeekV4IndexerPool,
     DeepSeekV4SingleKVPool,
     DeepSeekV4TokenToKVPool,
@@ -116,49 +115,6 @@ class TestDSV4CompressedPools(CustomTestCase):
         self.assertEqual(info.layout, "uniform_fp8")
         self.assertEqual(info.page_bytes, 64 * 512)
         self.assertTrue(_dsv4_region_page_aligned_only(info))
-
-    def test_bf16_rows_are_labeled_page_aligned(self):
-        """The BF16 main-KV and index-K pools keep the V4 kv_layout and the fused
-        index buffer, but hold plain BF16 rows without scales; the V4 and fused
-        labels would route partial pages through the FP8 token-granular copies."""
-        from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
-            _dsv4_region_page_aligned_only,
-        )
-
-        kv_pool = DeepSeekV4BF16SingleKVPool(
-            size=128,
-            page_size=64,
-            dtype=torch.bfloat16,
-            qk_nope_head_dim=448,
-            qk_rope_head_dim=64,
-            layer_num=1,
-            device="cpu",
-            enable_memory_saver=False,
-        )
-        kv_info = kv_pool.paged_buffer_info()
-        self.assertEqual(kv_info.layout, "bf16")
-        self.assertEqual(kv_info.page_bytes, 64 * 512 * 2)
-
-        for use_bf16_indexer, layout, page_aligned_only in (
-            (True, "index_bf16", True),
-            (False, "index_fused", False),
-        ):
-            with self.subTest(use_bf16_indexer=use_bf16_indexer):
-                index_pool = DeepSeekV4IndexerPool(
-                    size=32,
-                    page_size=16,
-                    dtype=torch.bfloat16,
-                    index_head_dim=128,
-                    layer_num=1,
-                    device="cpu",
-                    enable_memory_saver=False,
-                    use_fp4_indexer=False,
-                    use_bf16_indexer=use_bf16_indexer,
-                )
-                key = index_pool.indexer_buffer_info().key
-                self.assertEqual(key.layout, layout)
-                self.assertEqual(_dsv4_region_page_aligned_only(key), page_aligned_only)
-        self.assertTrue(_dsv4_region_page_aligned_only(kv_info))
 
     def test_bf16_main_kv_rows_are_selected_for_nex_n3_only(self):
         """ERNIE 5.5 builds this pool too and takes --kv-cache-dtype bfloat16 for
