@@ -191,17 +191,21 @@ class HostExpertStore:
         return pinned_host(shape, dtype)
 
     def use_transposed_rows(self, name: str, *, deinterleave: bool = False) -> None:
-        """Store each matrix in column-major order, optionally splitting interleaved gate/up."""
+        """Repack after cache writes finish, using one expert's worth of CPU scratch."""
         host = self.host[name]
-        physical = host.transpose(1, 2)
-        transposed = self._alloc(physical.shape, host.dtype)
-        if deinterleave:
-            gate, up = transposed.chunk(2, dim=-1)
-            gate.copy_(physical[..., ::2])
-            up.copy_(physical[..., 1::2])
-        else:
-            transposed.copy_(physical)
-        self.host[name] = transposed.transpose(1, 2)
+        num_experts, rows, columns = host.shape
+        physical = host.view(num_experts, columns, rows)
+        scratch = torch.empty((columns, rows), dtype=host.dtype, device="cpu")
+        for source, dest in zip(host, physical):
+            transposed = source.t()
+            if deinterleave:
+                gate, up = scratch.chunk(2, dim=-1)
+                gate.copy_(transposed[:, ::2])
+                up.copy_(transposed[:, 1::2])
+            else:
+                scratch.copy_(transposed)
+            dest.copy_(scratch)
+        self.host[name] = physical.transpose(1, 2)
 
     @contextlib.contextmanager
     def host_planned(self):

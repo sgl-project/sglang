@@ -284,8 +284,19 @@ class SglKernelXpuContract(RunnerContract):
             and config.activation == "silu"
             and config.gemm1_alpha is not None
         )
-        for name in ("w13_weight", "w2_weight"):
-            if not getattr(layer, name).is_contiguous():
+        transposed_weights = [
+            name
+            for name, weight in (
+                ("w13_weight", layer.w13_weight),
+                ("w2_weight", layer.w2_weight),
+            )
+            if not weight.is_contiguous()
+        ]
+        if transposed_weights:
+            from sglang.srt.layers.moe.paged_experts.expert_cache import wait_for_writes
+
+            wait_for_writes()
+            for name in transposed_weights:
                 store.use_transposed_rows(
                     name, deinterleave=deinterleave and name == "w13_weight"
                 )
