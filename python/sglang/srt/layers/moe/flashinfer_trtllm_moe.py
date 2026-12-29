@@ -33,13 +33,14 @@ def _fake_fp8_block_scale_moe_out(
     tune_max_num_tokens: int = 8192,
     fp8_quantization_type: Optional[int] = None,
     activation_type: Optional[int] = None,
+    workspace_buffer: torch.Tensor | None = None,
 ) -> None:
     return None
 
 
 @register_custom_op(
     fake_impl=_fake_fp8_block_scale_moe_out,
-    mutates_args=["output"],
+    mutates_args=["output", "workspace_buffer"],
 )
 def trtllm_fp8_block_scale_moe_out_wrapper(
     routing_logits: torch.Tensor,
@@ -69,6 +70,7 @@ def trtllm_fp8_block_scale_moe_out_wrapper(
     tune_max_num_tokens: int = 8192,
     fp8_quantization_type: Optional[int] = None,
     activation_type: Optional[int] = None,
+    workspace_buffer: torch.Tensor | None = None,
 ) -> None:
     try:
         from flashinfer.fused_moe import trtllm_fp8_block_scale_moe
@@ -104,6 +106,7 @@ def trtllm_fp8_block_scale_moe_out_wrapper(
         "weight_layout": weight_layout,
         "enable_pdl": enable_pdl,
         "tune_max_num_tokens": tune_max_num_tokens,
+        "workspace_buffer": workspace_buffer,
     }
     if fp8_quantization_type is not None:
         from flashinfer.fused_moe import Fp8QuantizationType
@@ -147,13 +150,14 @@ def _fake_fp8_block_scale_routed_moe_out(
     tune_max_num_tokens: int = 8192,
     fp8_quantization_type: Optional[int] = None,
     activation_type: Optional[int] = None,
+    workspace_buffer: torch.Tensor | None = None,
 ) -> None:
     return None
 
 
 @register_custom_op(
     fake_impl=_fake_fp8_block_scale_routed_moe_out,
-    mutates_args=["output"],
+    mutates_args=["output", "workspace_buffer"],
 )
 def trtllm_fp8_block_scale_routed_moe_out_wrapper(
     topk_ids: torch.Tensor,
@@ -184,6 +188,7 @@ def trtllm_fp8_block_scale_routed_moe_out_wrapper(
     tune_max_num_tokens: int = 8192,
     fp8_quantization_type: Optional[int] = None,
     activation_type: Optional[int] = None,
+    workspace_buffer: torch.Tensor | None = None,
 ) -> None:
     try:
         from flashinfer.fused_moe import trtllm_fp8_block_scale_routed_moe
@@ -219,6 +224,7 @@ def trtllm_fp8_block_scale_routed_moe_out_wrapper(
         "weight_layout": weight_layout,
         "enable_pdl": enable_pdl,
         "tune_max_num_tokens": tune_max_num_tokens,
+        "workspace_buffer": workspace_buffer,
     }
     if fp8_quantization_type is not None:
         from flashinfer.fused_moe import Fp8QuantizationType
@@ -255,13 +261,17 @@ def _fake_fp8_per_tensor_scale_moe(
     enable_pdl: Optional[bool] = None,
     tune_max_num_tokens: int = 8192,
     activation_type: Optional[int] = None,
+    workspace_buffer: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return torch.empty(
         hidden_states.shape, dtype=torch.bfloat16, device=hidden_states.device
     )
 
 
-@register_custom_op(fake_impl=_fake_fp8_per_tensor_scale_moe)
+@register_custom_op(
+    fake_impl=_fake_fp8_per_tensor_scale_moe,
+    mutates_args=["workspace_buffer"],
+)
 def trtllm_fp8_per_tensor_scale_moe_wrapper(
     routing_logits: torch.Tensor,
     routing_bias: Optional[torch.Tensor],
@@ -284,6 +294,7 @@ def trtllm_fp8_per_tensor_scale_moe_wrapper(
     enable_pdl: Optional[bool] = None,
     tune_max_num_tokens: int = 8192,
     activation_type: Optional[int] = None,
+    workspace_buffer: torch.Tensor | None = None,
 ) -> torch.Tensor:
     # lazy import
     try:
@@ -315,6 +326,7 @@ def trtllm_fp8_per_tensor_scale_moe_wrapper(
         "routing_method_type": routing_method_type,
         "enable_pdl": enable_pdl,
         "tune_max_num_tokens": tune_max_num_tokens,
+        "workspace_buffer": workspace_buffer,
     }
 
     if activation_type is not None:
@@ -325,7 +337,7 @@ def trtllm_fp8_per_tensor_scale_moe_wrapper(
     return trtllm_fp8_per_tensor_scale_moe(**kwargs)
 
 
-@register_custom_op(mutates_args=["output"])
+@register_custom_op(mutates_args=["output", "workspace_buffer"])
 def trtllm_fp8_per_tensor_scale_routed_moe_out_wrapper(
     topk_ids: torch.Tensor,
     topk_weights: Optional[torch.Tensor],
@@ -346,6 +358,7 @@ def trtllm_fp8_per_tensor_scale_routed_moe_out_wrapper(
     enable_pdl: Optional[bool] = None,
     tune_max_num_tokens: int = 8192,
     activation_type: Optional[int] = None,
+    workspace_buffer: torch.Tensor | None = None,
 ) -> None:
     try:
         from flashinfer.fused_moe import trtllm_fp8_per_tensor_scale_routed_moe
@@ -377,6 +390,7 @@ def trtllm_fp8_per_tensor_scale_routed_moe_out_wrapper(
         output=output,
         enable_pdl=enable_pdl,
         tune_max_num_tokens=tune_max_num_tokens,
+        workspace_buffer=workspace_buffer,
     )
     if activation_type is not None:
         from flashinfer.fused_moe.core import ActivationType

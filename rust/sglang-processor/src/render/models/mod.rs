@@ -23,7 +23,10 @@ pub(crate) use self::deepseek_v4::{
     continued_message as deepseek_v4_continued_message, parse_start as deepseek_v4_parse_start,
     special_tokens as deepseek_v4_special_tokens, task as deepseek_v4_task,
 };
-pub(super) use self::glm53::{is_glm53, normalize_tool_content, render as render_glm53};
+pub(super) use self::glm53::{
+    IMAGE_PLACEHOLDER as GLM53_IMAGE_TOKEN, is_glm53, normalize_tool_content,
+    render as render_glm53,
+};
 pub(super) use self::hunyuan::matches_template as is_hunyuan_template;
 #[cfg(feature = "tokenizer")]
 pub(crate) use self::kimi_k3::kimi_k3_chunks;
