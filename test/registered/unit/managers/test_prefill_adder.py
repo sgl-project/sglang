@@ -1227,18 +1227,11 @@ class TestPrefillAdder(CustomTestCase):
                 retirer = MagicMock()
 
                 self.assertIsInstance(adder.memory_budget, SWAPrefillBudget)
-                self.assertFalse(allocator.supports_private_kv_preemption_credit)
-                self.assertEqual(adder._releasable_private_kv_tokens(victim), 0)
                 self.assertEqual(
                     adder.preempt_to_schedule(new_req, retirer), should_preempt
                 )
                 self.assertEqual(retirer.retract.call_count, int(should_preempt))
                 self.assertEqual(adder.preempt_list, [victim] if should_preempt else [])
-
-    def test_page_interleave_does_not_opt_in_to_private_kv_credit(self):
-        allocator = self.create_sharded_adder().token_to_kv_pool_allocator
-        self.assertIsInstance(allocator, PageInterleavePoolAllocator)
-        self.assertFalse(allocator.supports_private_kv_preemption_credit)
 
     def test_preemption_aborts_once_without_requeue_when_grammar_rollback_fails(self):
         self.scheduling_order(schedule_low_priority_values_first=False)

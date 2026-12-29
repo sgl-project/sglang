@@ -61,11 +61,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
 from sglang.srt.mem_cache.kv.alloc.demand import PrefillCost, PrefillWrite
-from sglang.srt.mem_cache.prefill_budget import (
-    DecodeProjection,
-    DecodingRequest,
-    PrefillBudget,
-)
+from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
 from sglang.srt.mem_cache.prefill_match import MatchScope
 from sglang.srt.mem_cache.prefill_plan import PrefillCuts
 from sglang.srt.mem_cache.radix_cache import TreeNode
@@ -357,9 +353,7 @@ class PrefillAdder:
         # length can predict full pages but cannot tell which window pages
         # are still resident. Streaming sessions can also retain the KV row.
         if (
-            type(self.memory_budget) is not PrefillBudget
-            or self.token_to_kv_pool_allocator.supports_private_kv_preemption_credit
-            is not True
+            not self.token_to_kv_pool_allocator.supports_private_kv_preemption_credit
             or is_cp_sharded_padded()
             or not req.kv.holds_kv
             or req.session is not None
