@@ -138,6 +138,13 @@ from sglang.srt.entrypoints.openai.serving_tokenize import (
 from sglang.srt.entrypoints.openai.serving_transcription import (
     OpenAIServingTranscription,
 )
+from sglang.srt.entrypoints.openai.sse_utils import (
+    ClosingStreamingResponse,
+    ExactOwnedRequestAborter,
+    aclose_async_iterator,
+    maybe_raise_prestream_503,
+    prepull_sse_stream,
+)
 from sglang.srt.entrypoints.request_headers import apply_header_overrides
 from sglang.srt.entrypoints.server_utils import (
     add_prometheus_middleware,
@@ -1028,6 +1035,10 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
     if envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get():
         apply_header_overrides(obj, request.headers)
     if obj.stream:
+        aborter = ExactOwnedRequestAborter(
+            tokenizer_manager=_global_state.tokenizer_manager,
+            request_obj=obj,
+        )
 
         async def stream_results() -> AsyncIterator[bytes]:
             # A client may stop reading at a request's finishing event; a proxy
@@ -1038,10 +1049,16 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
             # when it normalizes obj, before the first output; one that
             # normalizes a copy leaves it unset, which reads as a batch.
             done_sent = False
+            stream_started = False
+            gen = _global_state.tokenizer_manager.generate_request(obj, request)
             try:
-                async for out in _global_state.tokenizer_manager.generate_request(
-                    obj, request
-                ):
+                async for out in gen:
+                    maybe_raise_prestream_503(
+                        out,
+                        stream_started=stream_started,
+                        aborter=aborter,
+                    )
+                    stream_started = True
                     event = b"data: " + dumps_json(out) + b"\n\n"
                     if (
                         getattr(obj, "is_single", False)
@@ -1057,6 +1074,7 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                 # emitting a 400.
                 if request is not None and await request.is_disconnected():
                     logger.info(f"[http_server] Client disconnected: {e}")
+                    aborter.abort()
                     return
                 out = {
                     "error": {
@@ -1070,11 +1088,13 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                 logger.error(f"[http_server] Error: {e}")
                 yield b"data: " + dumps_json(out) + b"\n\ndata: [DONE]\n\n"
                 done_sent = True
+            finally:
+                await aclose_async_iterator(gen)
             if not done_sent:
                 yield b"data: [DONE]\n\n"
 
-        return StreamingResponse(
-            stream_results(),
+        return ClosingStreamingResponse(
+            await prepull_sse_stream(stream_results(), on_abort=aborter.abort),
             media_type="text/event-stream",
             background=_global_state.tokenizer_manager.create_abort_task(obj),
         )

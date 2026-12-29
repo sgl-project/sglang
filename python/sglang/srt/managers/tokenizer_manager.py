@@ -4546,6 +4546,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if self.rid_to_state.get(initial_rid) is initial_state:
                     del self.rid_to_state[initial_rid]
                 initial_state.lora_released = True
+            obj.rid = [
+                tmp_obj.rid for samples in sample_requests for tmp_obj, _, _ in samples
+            ]
             for samples in sample_requests:
                 for _, _, state in samples:
                     state.lora_released = False

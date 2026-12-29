@@ -249,6 +249,7 @@ class SchedulerPPMixin:
     _pp_stage_capacity_initialized: bool = False
     # Class-level default for SchedulerPPMixin stand-ins that skip Scheduler.__init__.
     gracefully_exit: bool = False
+    _pp_prefetched_frames: Optional[deque] = None
 
     def _pp_may_launch(self: Scheduler) -> bool:
         if not self.pause_state.may_launch():
@@ -262,6 +263,7 @@ class SchedulerPPMixin:
     def _pp_should_exit(self: Scheduler) -> bool:
         return (
             self.gracefully_exit
+            and not self._has_pp_prefetched_requests()
             and all(mb is None for mb in self.mbs)
             and self.pp_outputs is None
             and not self.last_rank_comm_queue
@@ -381,6 +383,7 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                    self._prefetch_pp0_requests()
                 if not exchange_outputs_before_forward:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -421,7 +424,7 @@ class SchedulerPPMixin:
                     self._pp_finish_shutdown()
                     return
 
-            if server_is_idle:
+            if server_is_idle and not self._has_pp_prefetched_requests():
                 self._sched_idled = True
                 self.on_idle()
 
@@ -775,6 +778,7 @@ class SchedulerPPMixin:
                         self._pp_pd_early_send_last_chunks(
                             cur_batch, result, self.launch_event
                         )
+                    self._prefetch_pp0_requests()
                 if early_send:
                     self._pp_pd_flush_early_sends()
                 if get_parallel().pp_async_batch_depth == 0:
@@ -823,7 +827,7 @@ class SchedulerPPMixin:
                     )
                     return
 
-            if server_is_idle:
+            if server_is_idle and not self._has_pp_prefetched_requests():
                 self._sched_idled = True
                 if len(self.disagg_prefill_transfer_queue) == 0:
                     self.on_idle()
@@ -921,6 +925,7 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                    self._prefetch_pp0_requests()
 
                 if get_parallel().pp_async_batch_depth == 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
@@ -1043,7 +1048,7 @@ class SchedulerPPMixin:
             if get_disagg().disaggregation_decode_enable_offload_kvcache:
                 queue_size += len(self.decode_offload_manager.ongoing_offload)
 
-            if server_is_idle:
+            if server_is_idle and not self._has_pp_prefetched_requests():
                 self._sched_idled = True
                 if queue_size == 0:
                     self.on_idle()
@@ -1192,6 +1197,10 @@ class SchedulerPPMixin:
         self.send_output_work = []
         self.send_proxy_requires_forward_fence = False
         self.launch_event = None
+        if self._pp_prefetched_frames is None:
+            self._pp_prefetched_frames = deque()
+        else:
+            self._pp_prefetched_frames.clear()
         self.pp_proxy_recv_event = None
         self.pp_send_done_event = None
         # With SGLANG_PP_COMM_OVERLAP, PP tensor sends/recvs run on a dedicated

@@ -388,6 +388,7 @@ from sglang.srt.managers.scheduler_components.profiler_manager import (
 from sglang.srt.managers.scheduler_components.recv_skipper import (
     SchedulerRecvSkipper,
 )
+from sglang.srt.managers.scheduler_components.request_frame import RequestHeader
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -618,6 +619,12 @@ def _accumulate_decode_moment(
 _is_npu = is_npu()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
+
+
+class _PPPrefetchedFrame(msgspec.Struct):
+    reqs: List[Any]
+    header: Optional[RequestHeader]
+    recv_start_ns: int
 
 
 class Scheduler(
@@ -2797,17 +2804,23 @@ class Scheduler(
             released = self.uocr_runtime.released
             for req in list(released):
                 self._add_request_to_queue(req)
-        local_reqs = []
-        # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause.
-        if (
-            not self.pause_state.holds_inputs()
-            and get_parallel().pp_rank == 0
-            and get_parallel().attn_tp_rank == 0
-            and get_parallel().attn_cp_rank == 0
-        ):
-            local_reqs = self._poll_timeout_aborts()
-        recv_start_ns = time.monotonic_ns()
-        received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
+        if self._pp_prefetched_frames:
+            frame = self._pp_prefetched_frames.popleft()
+            received_reqs = frame.reqs
+            recv_start_ns = frame.recv_start_ns
+            self.request_receiver.last_header = frame.header
+        else:
+            local_reqs = []
+            # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause.
+            if (
+                not self.pause_state.holds_inputs()
+                and get_parallel().pp_rank == 0
+                and get_parallel().attn_tp_rank == 0
+                and get_parallel().attn_cp_rank == 0
+            ):
+                local_reqs = self._poll_timeout_aborts()
+            recv_start_ns = time.monotonic_ns()
+            received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
         if self.uocr_runtime is not None and received_reqs:
             self.uocr_runtime.prefetch_requests(received_reqs)
         recv_reqs = self.pause_state.take_inputs(
@@ -2832,6 +2845,145 @@ class Scheduler(
             return received_reqs
         finally:
             self._last_dispatched_req_ids = None
+
+    def _has_pp_prefetched_requests(self) -> bool:
+        return bool(self._pp_prefetched_frames)
+
+    def _prefetch_pp0_requests(self) -> None:
+        if (
+            not self.pp_group.is_first_rank
+            or get_parallel().attn_dp_enabled
+            or self.gracefully_exit
+            or self.pause_state.paused
+            or self.pause_state.holds_inputs()
+            or self.request_receiver.recv_skipper is not None
+            or self.request_receiver.scripted_scheduler_hook is not None
+        ):
+            return
+        local_reqs = []
+        if (
+            get_parallel().pp_rank == 0
+            and get_parallel().attn_tp_rank == 0
+            and get_parallel().attn_cp_rank == 0
+        ):
+            local_reqs = self._poll_timeout_aborts()
+            if local_reqs and self._pp_prefetched_frames:
+                queued_aborts = {
+                    r.rid
+                    for frame in self._pp_prefetched_frames
+                    for r in frame.reqs
+                    if isinstance(r, AbortReq) and not r.abort_all and r.rid
+                }
+                if queued_aborts:
+                    local_reqs = [r for r in local_reqs if r.rid not in queued_aborts]
+        recv_start_ns = time.monotonic_ns()
+        reqs, header = self.request_receiver.recv_request_frame(
+            local_reqs=local_reqs,
+            preserve_last_header=True,
+        )
+        if not reqs:
+            return
+        if self._pp_prefetched_frames is None:
+            self._pp_prefetched_frames = deque()
+        self._pp_prefetched_frames.append(
+            _PPPrefetchedFrame(
+                reqs=reqs,
+                header=header,
+                recv_start_ns=recv_start_ns,
+            )
+        )
+
+    def _abort_prefetched_tokenized_req(self, item, recv_req: AbortReq) -> None:
+        if item.positional_embed_overrides is not None:
+            item.positional_embed_overrides.reconstruct(get_device().gpu_id)
+            item.positional_embed_overrides = None
+        if isinstance(item.mm_inputs, MultimodalInputs):
+            for mm_item in item.mm_inputs.mm_items:
+                mm_item.release_transport_proxies()
+            item.mm_inputs.release_features()
+            item.mm_inputs = None
+        elif isinstance(item.mm_inputs, MultimodalProcessorOutput):
+            for mm_item in item.mm_inputs.mm_items:
+                mm_item.release_transport_proxies()
+                mm_item.feature = None
+            item.mm_inputs = None
+        release_held_video_tail(item.rid)
+
+        input_ids = item.input_ids if item.input_ids is not None else array("q", [1])
+        req = Req(
+            item.rid,
+            item.input_text,
+            input_ids,
+            item.sampling_params,
+            vocab_size=self.model_config.token_id_vocab_size,
+            http_worker_ipc=item.http_worker_ipc,
+            time_stats=item.time_stats,
+            filler_seed=(
+                item.filler_seed if isinstance(item, TokenizedGenerateReqInput) else 0
+            ),
+        )
+        if recv_req.finished_reason is not None:
+            reason = FINISH_ABORT(
+                message=recv_req.finished_reason.get("message"),
+                status_code=recv_req.finished_reason.get("status_code"),
+            )
+            finished_reason = recv_req.finished_reason
+        elif recv_req.abort_message:
+            reason = FINISH_ABORT(
+                recv_req.abort_message, HTTPStatus.SERVICE_UNAVAILABLE
+            )
+            finished_reason = reason.to_json()
+        else:
+            reason = FINISH_ABORT()
+            finished_reason = None
+        self.request_retirer.abort(
+            req,
+            reason=reason,
+            finished_reason=finished_reason,
+            checkpoint=False,
+        )
+
+    def _abort_prefetched_requests(self, recv_req: AbortReq) -> None:
+        if not self._pp_prefetched_frames:
+            return
+        kept_frames = deque()
+        for frame in self._pp_prefetched_frames:
+            kept_reqs = []
+            for item in frame.reqs:
+                if isinstance(
+                    item, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)
+                ):
+                    if recv_req.matches(item.rid):
+                        self._abort_prefetched_tokenized_req(item, recv_req)
+                    else:
+                        kept_reqs.append(item)
+                elif isinstance(
+                    item,
+                    (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput),
+                ):
+                    kept_batch = []
+                    for sub in item.batch:
+                        if recv_req.matches(sub.rid):
+                            self._abort_prefetched_tokenized_req(sub, recv_req)
+                        else:
+                            kept_batch.append(sub)
+                    if kept_batch:
+                        kept_reqs.append(
+                            msgspec.structs.replace(item, batch=kept_batch)
+                            if len(kept_batch) != len(item.batch)
+                            else item
+                        )
+                else:
+                    kept_reqs.append(item)
+            if kept_reqs:
+                kept_frames.append(
+                    _PPPrefetchedFrame(
+                        reqs=kept_reqs,
+                        header=frame.header,
+                        recv_start_ns=frame.recv_start_ns,
+                    )
+                )
+        self._pp_prefetched_frames = kept_frames
 
     def _process_input_request(self, recv_req) -> None:
         # Before any early exit, so every request releases its CUDA IPC pool slot.
@@ -4121,6 +4273,8 @@ class Scheduler(
             req.origin_input_ids = join_padded_mm_turn(
                 req.origin_input_ids[:prefix_len], padded_input_ids, image_inputs
             )
+        if isinstance(req, Req) and req.full_untruncated_fill_ids:
+            req.full_untruncated_fill_ids = array("q")
         return True
 
     def _maybe_compute_mrope_positions(self, req) -> None:
@@ -4315,6 +4469,7 @@ class Scheduler(
             if is_beam:
                 error_msg = self.beam_coordinator.validate_and_init(req, recv_req)
                 if error_msg:
+                    self._flush_linker_ingress_batch()
                     logger.error(error_msg)
                     prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
                     self.request_retirer.retire_unadmitted(req)
@@ -4331,6 +4486,7 @@ class Scheduler(
                         f"Invalid request: Disaggregated request received without "
                         f"bootstrap room id. {req.rid=}"
                     )
+                    self._flush_linker_ingress_batch()
                     logger.error(error_msg)
                     prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
                     self.request_retirer.retire_unadmitted(req)
@@ -4412,6 +4568,7 @@ class Scheduler(
             return
 
         if self.dllm_config is not None and isinstance(req.to_finish, FINISH_ABORT):
+            self._flush_linker_ingress_batch()
             finished_reason = req.to_finish.to_json()
             req.time_stats.trace_ctx.abort(abort_info=finished_reason)
             self.request_retirer.abort(
@@ -4422,6 +4579,7 @@ class Scheduler(
             return
 
         if error_msg := self.validate_dllm_request(req):
+            self._flush_linker_ingress_batch()
             finished_reason = {
                 "type": "abort",
                 "status_code": HTTPStatus.BAD_REQUEST,
@@ -4588,6 +4746,8 @@ class Scheduler(
                     self.pad_input_ids_func,
                     prefix_len=prefix_len,
                 )
+                if req.full_untruncated_fill_ids:
+                    req.full_untruncated_fill_ids = array("q")
             if prefix_len and image_inputs.num_image_tokens:
                 if (
                     req.multimodal_inputs is not None
@@ -4655,12 +4815,14 @@ class Scheduler(
             if self.dllm_config is None:
                 self._add_request_to_queue(req)
             else:
+                self._flush_linker_ingress_batch()
                 self.request_retirer.retire_unadmitted(req)
             return
         if self.dllm_config is not None:
             self.init_req_max_new_tokens(req)
             if isinstance(req.to_finish, FINISH_ABORT):
                 # Even a queued abort would have to run a denoising block.
+                self._flush_linker_ingress_batch()
                 self.request_retirer.retire_unadmitted(req)
                 return
         if req.sampling_params.max_new_tokens == 0:
@@ -4837,7 +4999,9 @@ class Scheduler(
                     or not recv_req.session_id.strip()
                 )
             )
-            or recv_req.mm_inputs is not None
+            # Multimodal requests expand content-hashed media pad tokens into
+            # origin_input_ids before ingress matching; raw input_embeds /
+            # positional overrides bypass token IDs.
             or recv_req.input_embeds is not None
             or recv_req.positional_embed_overrides is not None
             or recv_req.return_sampling_mask
@@ -4860,13 +5024,16 @@ class Scheduler(
         # Detach first: queueing a request may reach this method again.
         self._linker_ingress_pending = []
         linker = self.tree_cache.linker
+        enqueued = 0
         try:
             linker.finish_ingress_matches([plan for _, _, plan in pending])
             for req, recv_req, _ in pending:
                 self._publish_pp_linker_boundary(req, recv_req)
                 self._finish_generate_request(req)
+                enqueued += 1
         except BaseException:
-            for req, _, _ in pending:
+            for req, _, _ in pending[enqueued:]:
+                req.release_mm_inputs_on_abort()
                 linker.hit_markers.pop(req.rid, None)
             raise
 
@@ -5346,6 +5513,8 @@ class Scheduler(
                 req.origin_input_ids = duplicate_pad_mm_input_ids(
                     req.origin_input_ids, image_inputs, self.pad_input_ids_func
                 )
+                if req.full_untruncated_fill_ids:
+                    req.full_untruncated_fill_ids = array("q")
 
             req.extend_image_inputs(image_inputs)
             mm_cleanup.pop_all()
@@ -7767,7 +7936,8 @@ class Scheduler(
         # KV cache, or stalled transfer — so they can't carry health info.
         # Batch running status
         idle = (
-            self.running_batch.is_empty()
+            not self._has_pp_prefetched_requests()
+            and self.running_batch.is_empty()
             and (self.last_batch is None or self.last_batch.is_empty())
             and (
                 not get_schedule().launches_before_result
@@ -8228,6 +8398,7 @@ class Scheduler(
         # Encoder waiters were already aborted in arrival order by
         # mm_receiver.process_waiting_requests; scanning them again here would
         # also hit requests that arrived after this AbortReq.
+        self._abort_prefetched_requests(recv_req)
         for request_list in self.request_lists().values():
             request_list.abort(recv_req)
 
