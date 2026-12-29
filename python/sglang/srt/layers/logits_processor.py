@@ -2127,9 +2127,8 @@ class LogitsProcessor(nn.Module):
 
                 if sm12x_fp32_lm_head_applies(hidden_states, lm_head.weight, out):
                     logits = sm12x_fp32_lm_head(hidden_states, lm_head.weight, out)
-                elif (
-                    bf16_fp32.TRITON_SELECTED
-                    and bf16_fp32.uses_triton_bf16_fp32(hidden_states, lm_head.weight)
+                elif bf16_fp32.TRITON_SELECTED and bf16_fp32.uses_triton_bf16_fp32(
+                    hidden_states, lm_head.weight
                 ):
                     # Same backend choice as linear_bf16_fp32 (see bf16_fp32_triton.py).
                     from sglang.kernels.ops.gemm.bf16_fp32_triton import (
