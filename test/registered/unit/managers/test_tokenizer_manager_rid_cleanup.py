@@ -1704,7 +1704,7 @@ class TestResponseBeforeSendResumes(CustomTestCase):
     def test_completed_response_survives_send_resumption(self):
         for request_type, paths in (
             (GenerateReqInput, ("single", "batch", "sequential", "parallel")),
-            (EmbeddingReqInput, ("single", "batch", "sequential")),
+            (EmbeddingReqInput, ("single", "batch", "batch_dispatch", "sequential")),
         ):
             for path in paths:
                 for stream in (
@@ -1788,6 +1788,7 @@ class TestResponseBeforeSendResumes(CustomTestCase):
 
         tm._tokenize_one_request = AsyncMock(side_effect=tokenize)
         tm._should_use_batch_tokenization = Mock(return_value=path == "batch")
+        tm.async_dynamic_batch_tokenizer = Mock() if path == "sequential" else None
         tm._batch_tokenize_and_process = AsyncMock(
             side_effect=lambda size, req: [tokenize(req[i]) for i in range(size)]
         )
@@ -1865,6 +1866,10 @@ class TestResponseBeforeSendResumes(CustomTestCase):
                 outputs = outputs[0]
             expected = 1 if path == "single" else 4 if path == "parallel" else 2
             self.assertEqual(len(outputs), expected)
+            if request_type is EmbeddingReqInput:
+                self.assertEqual(
+                    len(responders), expected if path == "sequential" else 1
+                )
             self.assertEqual(
                 len(completed), expected + (2 if path == "parallel" else 0)
             )

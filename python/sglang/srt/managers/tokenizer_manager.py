@@ -3068,6 +3068,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         )
 
+    def _should_batch_embedding_dispatch(
+        self, obj: Union[GenerateReqInput, EmbeddingReqInput]
+    ) -> bool:
+        if not isinstance(obj, EmbeddingReqInput) or obj.batch_size < 2:
+            return False
+
+        parallel = get_parallel()
+        return (
+            obj.text is not None
+            and not obj.is_cross_encoder_request
+            and not obj.contains_mm_input()
+            and obj.encoding_format in (None, "float")
+            and parallel.num_dp_ranks == 1
+            and not parallel.attn_dp_enabled
+            # A bounded queue may admit more rows between individual sends.
+            and get_schedule().max_queued_requests is None
+            and self.async_dynamic_batch_tokenizer is None
+            and not envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.get()
+        )
+
     async def _send_with_disconnect_monitor(
         self,
         send: Awaitable[None],
@@ -4026,9 +4046,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         generators = []
         rids = []
         if getattr(obj, "parallel_sample_num", 1) == 1:
+            tokenized_objs = None
             if self._should_use_batch_tokenization(batch_size, obj):
                 tokenized_objs = await self._batch_tokenize_and_process(batch_size, obj)
+            elif self._should_batch_embedding_dispatch(obj):
+                # Keep per-item tokenization, but let the scheduler see the entire
+                # embedding request before it starts the first prefill.
+                tokenized_objs = await self._tokenize_batch_requests(
+                    obj[i] for i in range(batch_size)
+                )
 
+            if tokenized_objs is not None:
                 try:
                     for i in range(batch_size):
                         tmp_obj = obj[i]
