@@ -245,7 +245,6 @@ class SchedulerPPMixin:
     pp_comm_stream = None
     pp_comm_stream_ctx = nullcontext()
     _pp_single_gpu_cuda = False
-    _pp_proxy_send_stream_ctx = None
     _pp_stage_capacity_initialized: bool = False
     # Class-level default for SchedulerPPMixin stand-ins that skip Scheduler.__init__.
     gracefully_exit: bool = False
@@ -1456,13 +1455,14 @@ class SchedulerPPMixin:
         self: Scheduler,
         work: List[P2PWork],
         fence_next_forward: bool = False,
-        stream_ctx=None,
     ) -> None:
-        with stream_ctx or self.pp_comm_stream_ctx:
+        with self.pp_comm_stream_ctx:
             for p2p_work in work:
                 p2p_work.work.wait()
         if fence_next_forward and work:
-            # On a dedicated comm stream, fence replay before it reuses graph outputs.
+            # CUDA Graph outputs are views of replay-owned static buffers. Do not
+            # replay the next forward until NCCL has stopped reading the previous
+            # proxy tensors. Eager prefill remains overlapped.
             self.pp_send_done_event = self._pp_record_comm_event()
         work.clear()
 
@@ -1470,9 +1470,7 @@ class SchedulerPPMixin:
         self._pp_commit_comm_work(
             self.send_proxy_work,
             fence_next_forward=self.send_proxy_requires_forward_fence,
-            stream_ctx=self._pp_proxy_send_stream_ctx,
         )
-        self._pp_proxy_send_stream_ctx = None
         self.send_proxy_requires_forward_fence = False
 
     def _pp_wait_forward_dependencies(self: Scheduler) -> None:
@@ -1690,9 +1688,8 @@ class SchedulerPPMixin:
             if p2p_work is not None:
                 return p2p_work
         p2p_work = []
-        proxy_ctx = self._pp_proxy_send_stream_ctx if msg_type == "proxy" else None
-        with proxy_ctx or self.pp_comm_stream_ctx:
-            if ready_event is not None and proxy_ctx is None:
+        with self.pp_comm_stream_ctx:
+            if ready_event is not None:
                 self.device_module.current_stream().wait_event(ready_event)
             p2p_work.extend(
                 self.pp_group.send_tensor_dict(
@@ -2602,12 +2599,6 @@ class SchedulerPPMixin:
         layout = self._pp_check_batch_layout(cur_batch, pp_proxy_tensors)
         verdict_chunked_req = self._pp_mark_linker_verdict_batch(cur_batch)
         pd_local_result = self._pp_pd_local_result(cur_batch)
-        if (
-            self._pp_single_gpu_cuda
-            and not self.pp_group.is_last_rank
-            and cur_batch.forward_mode == ForwardMode.EXTEND
-        ):
-            self._pp_proxy_send_stream_ctx = self.forward_stream_ctx
         earlier_failures = ()
         if pp_proxy_tensors is not None:
             earlier_failures = pp_proxy_tensors.tensors.pop(_PP_FAILED_LOAD_KEY, ())
