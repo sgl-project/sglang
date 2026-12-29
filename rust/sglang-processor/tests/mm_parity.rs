@@ -270,8 +270,7 @@ fn video_case(name: &str) -> Value {
 fn items_follow_python_order_when_a_video_comes_first() {
     let case = video_case("image then video");
     let spec: ProcessorSpec = serde_json::from_value(case["spec"].clone()).unwrap();
-    let sampling: VideoSampling =
-        serde_json::from_value(case["spec"]["video_sampling"].clone()).unwrap();
+    let sampling = serde_json::from_value(case["spec"]["video_sampling"].clone()).unwrap();
     let processor = MmProcessor::from_spec(spec, Some(VideoPolicy::Qwen(sampling))).unwrap();
     let image = fixture_bytes("images", &case["images"]).remove(0);
     let video = fixture_bytes("videos", &case["videos"]).remove(0);
@@ -370,7 +369,6 @@ fn decoded_items_must_fill_the_placeholders() {
     );
 }
 
-/// Encodes each text to one id.
 struct Texts;
 
 impl TextEncoder for Texts {
@@ -444,7 +442,6 @@ fn kwargs(item: &MmOutputItem) -> Vec<Value> {
         .collect()
 }
 
-/// A black clip of the `picked` frames.
 fn black_video((height, width): (usize, usize), picked: &[u64]) -> MmDecoded {
     MmDecoded {
         media: DecodedMedia::Video {
@@ -576,7 +573,6 @@ fn python_only_inputs_are_client_errors() {
     let nemotron = checkpoint(NEMOTRON_DIR, Some(NEMOTRON));
     let muse = checkpoint("muse-spark-open-816b-a42b-quark-mxfp4", None);
     let image = fixture_bytes("images", &json!(["rgb_333x251.jpg"])).remove(0);
-    let webm = fixture_bytes("videos", &json!(["vp9_64x48_30f.webm"])).remove(0);
     let mixed = vec![decode_image(&image).unwrap(), black_video((90, 160), &[0])];
     let audio = |bytes: &[u8]| muse.process_media(&[200038], &[], &[], &[bytes], &NoText);
     for (result, want) in [
@@ -596,7 +592,10 @@ fn python_only_inputs_are_client_errors() {
             audio(&wav_declaring(3, 24_000, 1)),
             "audio: only mono and stereo streams are supported",
         ),
-        (audio(&webm), "audio: only WAV and FLAC input is supported"),
+        (
+            audio(b"OggS"),
+            "audio: only WAV and FLAC input is supported",
+        ),
         (
             audio(&wav_declaring(1, 24_000, 335_544_320)),
             "audio: invalid packet",

@@ -3247,7 +3247,6 @@ mod tests {
         serde_json::json!({"type": "image_url", "image_url": {"url": url}})
     }
 
-    /// "look", image A, "and", image B.
     fn look_and() -> serde_json::Value {
         serde_json::json!([
             {"type": "text", "text": "look"},

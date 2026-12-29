@@ -9,7 +9,7 @@ use sglang_processor::dynamo_protocols::types::CreateChatCompletionRequest;
 use sglang_processor::dynamo_tokenizers::EncodeSegment;
 use sglang_processor::{
     ChatFormatter, ChatFormatterOptions, ChatPrepareOptions, ProcessorError, TemplateError,
-    TextTokenizer, ValidatedTokenizeChat, select_chat_formatter,
+    TextTokenizer, ValidatedChat, ValidatedTokenizeChat, select_chat_formatter,
 };
 
 #[derive(Default)]
@@ -72,8 +72,10 @@ fn deepseek_recipe_ids_and_multimodal_boundaries() {
             if message.contains("DeepSeek prompts without the checkpoint tokenizer")
     ));
     let with_ids = json!({"model": "m", "messages": [{"role": "user", "content": "red"}], "input_ids": [1, 2]});
+    let (with_ids, _) =
+        ValidatedChat::with_tools(with_ids, &empty, ChatPrepareOptions::default()).unwrap();
     assert!(matches!(
-        native.encode_multimodal_request(with_ids, &empty, ChatPrepareOptions::default()),
+        native.encode_multimodal_request(&with_ids, &empty),
         Some(Err(TemplateError::NeedsRenderFallback { ref message })) if message.contains("input_ids")
     ));
 

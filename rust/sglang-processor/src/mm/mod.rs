@@ -40,7 +40,7 @@ pub struct MmProcessor {
     /// Set for Nemotron, which holds a request's videos in one SGLang item.
     nemotron: Option<NemotronVlSpec>,
     /// `apply_exif_orientation`: decode as `exif_transpose(...).convert("RGB")`, where
-    /// GLM, Inkling and Llama 4 decode as their own processors do.
+    /// GLM and Inkling decode as their own processors do.
     exif_transpose: bool,
     /// SGLang's frame sampling; `None` refuses video.
     video: Option<VideoPolicy>,
@@ -103,9 +103,7 @@ impl MmProcessor {
             },
             exif_transpose: !matches!(
                 spec,
-                ProcessorSpec::Glm5NextImage(_)
-                    | ProcessorSpec::Inkling(_)
-                    | ProcessorSpec::Llama4(_)
+                ProcessorSpec::Glm5NextImage(_) | ProcessorSpec::Inkling(_)
             ),
             family: build_processor(spec).map_err(mm_error)?,
             limits,
@@ -170,14 +168,11 @@ impl MmProcessor {
         limits: &AudioDecodeLimits,
     ) -> Result<MmOutput, ProcessorError> {
         let decoded = decode_wav_pcm16(bytes, limits).map_err(mm_error)?;
-        self.expand(
-            input_ids,
-            std::iter::once(Ok(MmDecoded {
-                media: decoded,
-                hash: content_hash_bytes(bytes),
-            })),
-            &NoText,
-        )
+        let item = MmDecoded {
+            media: decoded,
+            hash: content_hash_bytes(bytes),
+        };
+        self.process_decoded(input_ids, vec![item], &NoText)
     }
 
     /// Expand a prompt and preprocess its media, as Python's `process_mm_data_async`
@@ -190,11 +185,12 @@ impl MmProcessor {
         audios: &[&[u8]],
         text: &dyn TextEncoder,
     ) -> Result<MmOutput, ProcessorError> {
+        let rewritten = self.rewrite_prompt(input_ids, videos.len(), text)?;
         let decoded = (images.iter().map(|bytes| self.decode_image(bytes)))
             .chain(videos.iter().map(|video| self.decode_video(video)))
-            .chain(audios.iter().map(|bytes| decode_audio(bytes)));
-        let rewritten = self.rewrite_prompt(input_ids, videos.len(), text)?;
-        self.expand(rewritten.as_deref().unwrap_or(input_ids), decoded, text)
+            .chain(audios.iter().map(|bytes| decode_audio(bytes)))
+            .collect::<Result<_, _>>()?;
+        self.process_decoded(rewritten.as_deref().unwrap_or(input_ids), decoded, text)
     }
 
     /// [`Self::process_media`] for decoded media, without its prompt rewrite, frame sampling
@@ -205,18 +201,6 @@ impl MmProcessor {
         items: Vec<MmDecoded>,
         text: &dyn TextEncoder,
     ) -> Result<MmOutput, ProcessorError> {
-        self.expand(input_ids, items.into_iter().map(Ok), text)
-    }
-
-    /// Every request's path after decode. The family takes all of a request's items
-    /// in one call, because some families size an item against the whole request.
-    fn expand(
-        &self,
-        input_ids: &[i32],
-        items: impl Iterator<Item = Result<MmDecoded, ProcessorError>>,
-        text: &dyn TextEncoder,
-    ) -> Result<MmOutput, ProcessorError> {
-        let items: Vec<MmDecoded> = items.collect::<Result<_, ProcessorError>>()?;
         if items.is_empty() {
             return Err("multimodal request without media".into());
         }
@@ -291,16 +275,13 @@ impl MmProcessor {
 
     fn decode_image(&self, bytes: &[u8]) -> Result<MmDecoded, ProcessorError> {
         let media = if self.exif_transpose {
-            let (rgb, height, width) =
-                decode_rgb_exif_transposed(bytes, &self.limits).map_err(mm_error)?;
-            DecodedMedia::Image { rgb, height, width }
+            decode_rgb_exif_transposed(bytes, &self.limits)
+                .map(|(rgb, height, width)| DecodedMedia::Image { rgb, height, width })
         } else {
-            (self.family)
-                .decode_image(bytes, &self.limits)
-                .map_err(mm_error)?
+            self.family.decode_image(bytes, &self.limits)
         };
         Ok(MmDecoded {
-            media,
+            media: media.map_err(mm_error)?,
             hash: content_hash_bytes(bytes),
         })
     }

@@ -68,14 +68,7 @@ pub(super) fn render_multimodal_chat(
     prefer_compat: bool,
 ) -> Result<(RenderedChat, Option<Vec<String>>), TemplateError> {
     let defaults = &server_args.default_chat_template_kwargs;
-    if matches!(
-        formatter,
-        ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_)
-    ) && let Some(encoded) = formatter.encode_multimodal_request(
-        chat.body().clone(),
-        defaults,
-        STANDALONE_PREPARE_OPTIONS,
-    ) {
+    if let Some(encoded) = formatter.encode_multimodal_request(chat, defaults) {
         let encoded = encoded?;
         let mut rendered = RenderedChat::new(RenderedPrompt::text(encoded.text), String::new());
         rendered.ids = Some(encoded.ids);

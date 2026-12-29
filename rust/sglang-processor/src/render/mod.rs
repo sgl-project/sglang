@@ -969,28 +969,22 @@ impl ChatFormatter {
         )
     }
 
-    /// [`Self::encode_request`] on a multimodal server: validates effective
-    /// tool declarations, Draft 2020-12 parameter schemas, and `tool_choice`,
-    /// then returns the prompt, its ids, and its image sources in recipe's
-    /// placeholder order. `None` unless DeepSeek.
+    /// [`Self::encode_request`] on a multimodal server: the prompt, its ids, and
+    /// its image sources in recipe's placeholder order. `None` unless DeepSeek.
     pub fn encode_multimodal_request(
         &self,
-        request: Value,
+        chat: &ValidatedChat,
         default_kwargs: &HashMap<String, Value>,
-        options: ChatPrepareOptions,
     ) -> Option<Result<EncodedPrompt, TemplateError>> {
         let (v41, tokenizer) = match self {
             ChatFormatter::DeepSeekV4(tokenizer) => (false, tokenizer.as_ref()?),
             ChatFormatter::DeepSeekV41(tokenizer) => (true, tokenizer.as_ref()?),
             _ => return None,
         };
-        if let Err(error) = reject_input_ids_for_render(&request) {
+        if let Err(error) = reject_input_ids_for_render(&chat.0) {
             return Some(Err(error));
         }
-        if let Err(error) = Self::validate_chat_request(&request, Some(default_kwargs), options) {
-            return Some(Err(error));
-        }
-        let encoded = render_deepseek_v4(v41, ChatInput::Chat, &request, default_kwargs).and_then(
+        let encoded = render_deepseek_v4(v41, ChatInput::Chat, &chat.0, default_kwargs).and_then(
             |(prompt, images)| {
                 Ok(EncodedPrompt {
                     ids: tokenizer.encode(&prompt)?,
@@ -1452,7 +1446,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{ChatFormatter, ChatPrepareOptions, TemplateError};
+    use super::{ChatFormatter, ChatPrepareOptions, TemplateError, ValidatedChat};
 
     #[test]
     fn validate_metadata_flags_checks_return_meta_info_unconditionally_and_requires_it_for_masks() {
@@ -1507,13 +1501,6 @@ mod tests {
             Some("minimax_m3_vl"),
         )
         .unwrap();
-        let minimal_tokenizer = json!({
-            "added_tokens": [],
-            "pre_tokenizer": {"type": "Whitespace"},
-            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {"[UNK]": 0, "hi": 1}},
-        })
-        .to_string();
-        let dsv4 = ChatFormatter::deepseek_v4(false, Some(&minimal_tokenizer)).unwrap();
         let defaults = HashMap::new();
         let bad_schema = json!({
             "messages": [{"role": "user", "content": [
@@ -1531,8 +1518,8 @@ mod tests {
                 if message.contains("Tool 0 function has invalid 'parameters' schema:")
         ));
         assert!(matches!(
-            dsv4.encode_multimodal_request(bad_schema, &defaults, ChatPrepareOptions::default()),
-            Some(Err(TemplateError::Renderer { ref message }))
+            ValidatedChat::with_tools(bad_schema, &defaults, ChatPrepareOptions::default()),
+            Err(TemplateError::Renderer { ref message })
                 if message.contains("Tool 0 function has invalid 'parameters' schema:")
         ));
     }
