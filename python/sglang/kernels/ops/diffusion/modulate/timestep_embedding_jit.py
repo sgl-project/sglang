@@ -10,9 +10,15 @@ from sglang.kernels.kernel_api_logging import debug_kernel_api
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
+_SUPPORTED_INPUT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
 
 @cache_once
 def _jit_timestep_embedding_module(dtype: torch.dtype) -> Module:
+    if dtype not in _SUPPORTED_INPUT_DTYPES:
+        raise ValueError(
+            f"timestep_embedding requires input dtype in {_SUPPORTED_INPUT_DTYPES}, got {dtype}"
+        )
     args = make_cpp_args(dtype)
     return load_jit(
         "timestep_embedding",
@@ -37,17 +43,17 @@ def timestep_embedding(
     max_period: int = 10000,
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    if t.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+    (batch_size,) = t.shape
+    if t.dtype not in _SUPPORTED_INPUT_DTYPES:
         t = t.to(dtype)
-    output = torch.empty((t.shape[0], dim), dtype=torch.float32, device=t.device)
     module = _jit_timestep_embedding_module(t.dtype)
+    output = torch.empty((batch_size, dim), dtype=torch.float32, device=t.device)
     module.timestep_embedding(
         t,
         output,
-        dim,
         flip_sin_to_cos,
-        float(downscale_freq_shift),
-        float(scale),
-        int(max_period),
+        downscale_freq_shift,
+        scale,
+        max_period,
     )
     return output
