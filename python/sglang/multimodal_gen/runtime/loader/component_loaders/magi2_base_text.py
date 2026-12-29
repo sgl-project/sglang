@@ -15,6 +15,7 @@ from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.distributed import (
     get_local_torch_device,
     get_sp_group,
+    get_tp_sp_group,
 )
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
@@ -1079,7 +1080,7 @@ class Magi2BaseTextLoader(_Magi2WeightsLoader):
                 )
             return encoder.eval().requires_grad_(False)
 
-        sp_group = get_sp_group()
+        sp_group = get_tp_sp_group()
         if is_qwen_tp_enabled(sp_group):
             rank = sp_group.rank_in_group
             ring_ws = getattr(sp_group, "ring_world_size", 1)

@@ -304,6 +304,7 @@ _EXPORTS: dict[str, str] = {
     "magi2_preshuffle_gfx950_fp8_weights": "gemm.magi2_moe_gfx950",
     "magi2_moe_bf16_ranked": "gemm.magi2_moe_triton",
     "magi2_moe_fp8_ranked": "gemm.magi2_moe_triton",
+    "quantize_magi2_experts_nvfp4": "gemm.magi2_moe_fp4_blackwell",
     "magi2_moe_sm103_fp8_ranked": "gemm.magi2_moe_triton",
     "magi2_moe_ranked_supported": "gemm.magi2_moe_triton",
     "magi2_moe_unpack_scatter_head_major_fp8": "gemm.magi2_moe_triton",
@@ -680,6 +681,9 @@ _register("magi2_bf16x3_linear", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 _register("magi2_base_rmsnorm", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 _register("magi2_sm103_router_logits", KernelBackend.TRITON)
 _register("magi2_route_post_exact", KernelBackend.TRITON, spec.CUDA_OR_HIP)
+_register(
+    "quantize_magi2_experts_nvfp4", KernelBackend.FLASHINFER, spec.CUDA_SM100_OR_SM103
+)
 _register("magi2_route_tokens", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 for _symbol in (
     "magi2_modality_rmsnorm",
@@ -698,7 +702,9 @@ for _symbol in (
 _register(
     "magi2_moe_bf16_ranked",
     KernelBackend.TRITON,
-    spec.CUDA_SM9X_SM10X | spec.HIP_ONLY,
+    spec.CUDA_SM9X_SM10X
+    | spec.HIP_ONLY
+    | frozenset({spec.CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
 )
 _register(
     "magi2_moe_sm103_fp8_ranked",

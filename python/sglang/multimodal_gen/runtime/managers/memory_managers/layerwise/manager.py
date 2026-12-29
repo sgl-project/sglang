@@ -249,6 +249,7 @@ class LayerwiseOffloadManager:
         pin_budget: HostPinBudget | None = None,
         pin_component_name: str = "layerwise offload",
         pin_during_initialization: bool = True,
+        prefer_mapped: bool = False,
     ) -> None:
         self.model = model
         self.layers_attr_str = layers_attr_str
@@ -265,6 +266,7 @@ class LayerwiseOffloadManager:
         self._pin_budget = pin_budget if pin_budget is not None else HostPinBudget()
         self._pin_component_name = pin_component_name
         self._pin_during_initialization = pin_during_initialization
+        self._prefer_mapped = prefer_mapped
         self._layer_hosting: Dict[int, str] = {}
         # an explicit MPS zero avoids staging the next layer alongside the
         # active one; MPS has no transfer overlap to recover from that cost
@@ -563,6 +565,8 @@ class LayerwiseOffloadManager:
         device with no host copy, so there is nothing here to host.
         """
         totals, mapped = self._layer_byte_totals(layer_groups)
+        if self._prefer_mapped:
+            return mapped_weights._shared_pool_hosting(totals, mapped), 0
         if host_copies_are_redundant():
             hosting = mapped_weights._shared_pool_hosting(totals, mapped)
             logger.info(

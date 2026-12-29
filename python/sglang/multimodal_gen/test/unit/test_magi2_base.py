@@ -81,6 +81,40 @@ def _save_shards(path, weights):
     )
 
 
+def test_nvfp4_gate_up_scale_alignment():
+    """An expert's 64-row gate/up permutation must move its tiled scales too."""
+    from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_packed import (
+        _decode_dense,
+        _repack,
+    )
+
+    gen = torch.Generator().manual_seed(43)
+    q = torch.randint(256, (2, 512, 64), dtype=torch.uint8, generator=gen)
+    sf = torch.randint(1, 120, (2, 512, 8), dtype=torch.uint8, generator=gen)
+    packed, tiled = _repack(q, sf.view(torch.float8_e4m3fn), gate_up=True)
+    # Independently index the 128 x 4 scale tiles for every logical row.
+    row = torch.arange(512)[:, None]
+    col = torch.arange(8)
+    offset = (
+        ((row // 128) * 2 + col // 4) * 512
+        + (row % 32) * 16
+        + (row % 128 // 32) * 4
+        + col % 4
+    )
+    order = (1 - row[:, 0] // 64 % 2) * 256 + row[:, 0] // 128 * 64 + row[:, 0] % 64
+    gold = q[:, order]
+    assert torch.equal(packed & 15, gold >> 4)
+    assert torch.equal(packed >> 4, gold & 15)
+    expected = sf.flatten(1)[:, offset]
+    assert torch.equal(tiled.reshape(2, -1)[:, offset], expected[:, order])
+
+    dest = torch.empty(512, 128, dtype=torch.bfloat16)
+    _decode_dense(dest, torch.full_like(q[0], 0xA3), sf[0], torch.tensor(0.5))
+    scale = expected[0].view(torch.float8_e4m3fn).float().repeat_interleave(8, dim=1)
+    assert torch.equal(dest[:, ::2], (-scale * 0.5).bfloat16())
+    assert torch.equal(dest[:, 1::2], (scale * 0.75).bfloat16())
+
+
 def test_base_meta_contract():
     with torch.device("meta"):
         model = Magi2BaseDiT(Magi2BaseConfig())
@@ -1037,7 +1071,7 @@ def test_qwen_tp_stage_forward_cache_and_error_sync(monkeypatch):
             hidden = inputs["inputs_embeds"]
             return hidden * 2.0
 
-    monkeypatch.setattr(encoding, "get_sp_group", lambda: tls.group)
+    monkeypatch.setattr(encoding, "get_tp_sp_group", lambda: tls.group)
     monkeypatch.setattr(encoding, "get_local_torch_device", lambda: torch.device("cpu"))
 
     def _fake_prompt_inputs(_tok, prompt, _groups=(), **_kw):
@@ -1201,6 +1235,7 @@ def test_ring_ulysses_cross_node_validation_layout_and_attention_parity(monkeypa
             pp_size=pp,
             enable_cfg_parallel=False,
             attention_backend=None,
+            component_attention_backends=None,
             layerwise_offload_components=None,
             explicit_residency_mode=lambda _name: None,
             pipeline_config=SimpleNamespace(
@@ -1213,7 +1248,7 @@ def test_ring_ulysses_cross_node_validation_layout_and_attention_parity(monkeypa
     cfg.validate_server_args(_args(16, 8, 2, nnodes=2))
     cfg.validate_server_args(_args(16, 4, 4, nnodes=4))
 
-    # Invalid combos: product mismatch, Ulysses not dividing KV/MoE heads, or TP>1.
+    # Invalid combos: product mismatch, Ulysses not dividing KV/MoE heads, or TP>1 with Ring>1.
     with pytest.raises(ValueError):
         cfg.validate_server_args(_args(16, 4, 2, nnodes=2))
     with pytest.raises(ValueError):

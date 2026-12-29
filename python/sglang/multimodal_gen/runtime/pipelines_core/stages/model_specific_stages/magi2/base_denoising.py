@@ -719,6 +719,18 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                 ) and sdma_a2a_ready(get_sp_group().ulysses_group, opt_in=True):
                     return False
 
+            if any(
+                isinstance(b.mlp, _MoE)
+                and (
+                    b.mlp.moe_mlp.experts._gptq_int4 is not None
+                    or (
+                        is_cuda_sm(12, device)
+                        and b.mlp.moe_mlp.experts._blackwell_fp4 is not None
+                    )
+                )
+                for b in getattr(transformer, "blocks", ())
+            ):
+                return False
             if is_cuda_sm(10, device):
                 blocks = getattr(transformer, "blocks", ())
                 if any(
@@ -924,6 +936,11 @@ class Magi2BaseDenoisingStage(DenoisingStage):
         elif isinstance(sampler, Magi2EulerScheduler):
             dt_v_all, dt_a_all = sampler.precompute_dts(video.device)
 
+        if server_args.tp_size > 1 and (
+            self._cache_dit_requested_for_batch(batch)
+            or batch.sampling_params.quality == "exact"
+        ):
+            raise ValueError("MAGI-2 DiT TP requires non-exact BF16 with Cache-DiT off")
         self._maybe_enable_cache_dit(len(times), batch)
         if sol_anchor_ranges:
             batch.extra["_magi2_sol_anchor_ranges"] = tuple(sol_anchor_ranges)

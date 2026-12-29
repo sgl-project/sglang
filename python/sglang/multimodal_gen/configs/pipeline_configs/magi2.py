@@ -338,31 +338,42 @@ class Magi2BasePipelineConfig(PipelineConfig):
             raise ValueError(
                 "MAGI-2 requires FlashAttention (CUDA), opt-in sol_attn (CUDA), AITer (ROCm) or ascend_sparse_attn (Ascend) with sink support"
             )
-        if server_args.enable_cfg_parallel or any(
-            n != 1 for n in (server_args.dp_size, server_args.tp_size)
-        ):
-            raise ValueError("MAGI-2 requires DP=TP=1 and no CFG parallelism")
+        if server_args.enable_cfg_parallel or server_args.dp_size != 1:
+            raise ValueError("MAGI-2 requires DP=1 and no CFG parallelism")
         size = server_args.num_gpus
+        tp_size = server_args.tp_size
         ring_size = getattr(server_args, "ring_degree", None) or 1
         if ring_size < 1 or size % ring_size:
             raise ValueError(
                 f"MAGI-2 ring_degree ({ring_size}) must divide num_gpus ({size})"
             )
-        ulysses_size = getattr(server_args, "ulysses_degree", None)
-        expected_ulysses = size // ring_size
-        if ulysses_size is not None and ulysses_size != expected_ulysses:
-            raise ValueError(
-                "MAGI-2 requires ulysses_degree * ring_degree == num_gpus "
-                f"(got ulysses_degree={ulysses_size}, ring_degree={ring_size}, "
-                f"num_gpus={size})"
-            )
-        arch = self.dit_config.arch_config
-        if self.ep_size not in (None, expected_ulysses) or any(
-            n % expected_ulysses for n in (arch.num_query_groups, arch.moe_num_heads)
+        if tp_size > 1 and (
+            ring_size != 1
+            or not current_platform.is_cuda()
+            or server_args.attention_backend not in (None, "fa")
+            or (server_args.component_attention_backends or {}).get("transformer")
+            not in (None, "fa")
+            or tp_size * server_args.ulysses_degree != size
         ):
             raise ValueError(
-                "MAGI-2 requires EP=Ulysses dividing KV and MoE heads "
-                f"(got ulysses={expected_ulysses}, ep={self.ep_size}, "
+                "MAGI-2 TP requires Ring=1, CUDA FA and TP x Ulysses = num_gpus"
+            )
+        expected_ep = size // ring_size
+        expected_ulysses = expected_ep // tp_size
+        ulysses_size = getattr(server_args, "ulysses_degree", None)
+        if ulysses_size is not None and ulysses_size != expected_ulysses:
+            raise ValueError(
+                "MAGI-2 requires tp_size * ulysses_degree * ring_degree == num_gpus "
+                f"(got tp_size={tp_size}, ulysses_degree={ulysses_size}, "
+                f"ring_degree={ring_size}, num_gpus={size})"
+            )
+        arch = self.dit_config.arch_config
+        if self.ep_size not in (None, expected_ep) or any(
+            n % expected_ep for n in (arch.num_query_groups, arch.moe_num_heads)
+        ):
+            raise ValueError(
+                "MAGI-2 requires EP=TP x Ulysses dividing KV and MoE heads "
+                f"(got tp={tp_size}, ulysses={expected_ulysses}, ep={self.ep_size}, "
                 f"kv_heads={arch.num_query_groups}, moe_heads={arch.moe_num_heads}); "
                 "for >8 GPUs combine --ulysses-degree (<=8) with --ring-degree"
             )

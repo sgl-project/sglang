@@ -37,7 +37,11 @@ from sglang.multimodal_gen.configs.models.vaes.magi2 import (
     Magi2TurboVAEConfig,
     Magi2VideoVAEConfig,
 )
-from sglang.multimodal_gen.runtime.distributed import get_sp_group
+from sglang.multimodal_gen.runtime.distributed import (
+    get_sp_group,
+    get_tp_sp_group,
+    model_parallel_is_initialized,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
 )
@@ -51,6 +55,7 @@ from sglang.multimodal_gen.runtime.loader.utils import (
 from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
     DIRECT_IO_ALIGN,
     agree_on_read_success,
+    checkpoint_metadata_check,
     open_for_read,
     page_cache_is_hot,
     read_safetensors_header,
@@ -552,11 +557,57 @@ class _BaseTensorReadSpec(msgspec.Struct, frozen=True):
     sharded: bool
 
 
+def _tp_projections(model):
+    # Values are per-rank row widths within each modality. An empty tuple
+    # denotes a row-parallel output projection (slice the input columns).
+    widths = {}
+    for i, block in enumerate(model.blocks):
+        attn = block.attention
+        prefix = f"blocks.{i}."
+        widths[prefix + "attention.linear_qkv.weight"] = attn.widths
+        widths[prefix + "attention.linear_g.weight"] = (attn.num_heads,)
+        widths[prefix + "attention.sinks"] = (attn.num_heads,)
+        widths[prefix + "attention.linear_proj.weight"] = ()
+        if i not in model.config.moe_layers:
+            f = block.mlp.down_proj.in_features
+            widths[prefix + "mlp.gate_up_proj.weight"] = (f, f)
+            widths[prefix + "mlp.down_proj.weight"] = ()
+    return widths
+
+
+def _load_tp_projections(plan, state, widths, tp):
+    rank, size = tp.rank_in_group, tp.world_size
+    for filename, specs in list(plan.items()):
+        local = [s for s in specs if s.target in widths]
+        if not local:
+            continue
+        plan[filename] = [s for s in specs if s.target not in widths]
+        if not plan[filename]:
+            del plan[filename]
+        with safe_open(filename, framework="pt", device="cpu") as handle:
+            for spec in local:
+                dest = state.pop(spec.target)
+                full = handle.get_tensor(spec.source)
+                parts = widths[spec.target]
+                if not parts:
+                    dest.copy_(full.chunk(size, dim=1)[rank])
+                    continue
+                full = full.unflatten(0, (-1, size * sum(parts)))
+                shards = full.split([size * n for n in parts], dim=1)
+                for out, src in zip(
+                    dest.unflatten(0, (-1, sum(parts))).split(parts, dim=1), shards
+                ):
+                    out.copy_(src.chunk(size, dim=1)[rank])
+
+
 def _base_read_plan(
-    model: Magi2BaseDiT, path: str, shard: Magi2ExpertShard
+    model: Magi2BaseDiT,
+    weights: dict[str, str],
+    shard: Magi2ExpertShard,
+    *,
+    tp_widths=None,
 ) -> dict[str, list[_BaseTensorReadSpec]]:
     """Validate all headers in parallel against the meta model and capture byte ranges."""
-    weights = _read_weight_map(path)
     state = model.state_dict()
     targets = {_base_checkpoint_key(k): k for k in state}
     missing = sorted(targets.keys() - weights.keys())
@@ -589,6 +640,9 @@ def _base_read_plan(
             shape = list(tensor.shape)
             if rows is not None:
                 shape[0] *= shard.ep_size
+            if tp_widths and target in tp_widths:
+                axis = 0 if tp_widths[target] else 1
+                shape[axis] *= model.blocks[0].attention.tp_size
             dtype = dtype_names[tensor.dtype]
             entry = header.get(source)
             if entry is None:
@@ -2200,6 +2254,18 @@ def _load_npu_blocks(
     return model.eval().requires_grad_(False)
 
 
+def _gptq_placement(model, budget: int) -> tuple[bool, bool]:
+    # The meta model already contains only the local rank's router and expert rows.
+    dense = packed = 0
+    for name, tensor in model.state_dict().items():
+        if ".moe_mlp.experts." in name:
+            # 64 INT4 codes, one BF16 scale and one byte zero point.
+            packed += tensor.numel() // 64 * 35
+        else:
+            dense += tensor.nbytes
+    return dense > budget, dense + packed > budget
+
+
 def load_magi2_base_dit(
     *,
     component_path: str,
@@ -2211,6 +2277,7 @@ def load_magi2_base_dit(
     pack_experts: bool = False,
     quant_tier: str | None = None,
     tier_spec: Magi2BaseTierSpec | None = None,
+    auto_gptq_offload: bool = False,
     quantization: str | None = None,
     hybrid_residency: tuple[float, str, str] | None = None,
 ) -> Magi2BaseDiT:
@@ -2309,7 +2376,83 @@ def load_magi2_base_dit(
                 "MAGI-2 ModelSlim requires Ascend 950 and unpacked experts without BF16 projection prefetch"
             )
         return _load_base_mx(model, path, shard, offline, device)
-    plan = _base_read_plan(model, path, shard)
+    tp = model.blocks[0].attention.tp_group
+    tp_widths = _tp_projections(model) if tp is not None else None
+    # EP spans TP × Ulysses even when TP is off. Use the CPU group so a
+    # failed GPU allocation does not prevent a rank from reporting the error.
+    vote_group = None
+    vote_device = torch.device("cpu")
+    if shard.ep_size > 1 and dist.is_initialized():
+        vote_group = (
+            get_tp_sp_group().cpu_group if model_parallel_is_initialized() else ep_group
+        )
+        if dist.get_backend(vote_group) != dist.Backend.GLOO:
+            vote_device = current_platform.get_local_torch_device()
+    nvfp4 = resolved_tier is not None and resolved_tier.expert_fmt == "nvfp4"
+    gptq = resolved_tier is not None and resolved_tier.expert_fmt == "gptq_int4"
+    with checkpoint_metadata_check(vote_device, vote_group):
+        weights = _read_weight_map(path)
+        if gptq != any(key.endswith(".moe_mlp.experts.w13_q") for key in weights):
+            raise ValueError(
+                "MAGI-2 GPTQ checkpoints require SGLANG_MAGI2_BASE_TIER=gptq_int4 and vice versa"
+            )
+        comfy = any(key.endswith(".comfy_quant") for key in weights)
+        if comfy and not nvfp4:
+            raise ValueError(
+                "Prequantized MAGI-2 NVFP4 requires SGLANG_MAGI2_BASE_TIER="
+                "nvfp4_cost, nvfp4_w4a4 or nvfp4_w4a16"
+            )
+        packed = gptq or (nvfp4 and shard.ep_size == 1) or comfy
+        if not packed:
+            plan = _base_read_plan(model, weights, shard, tp_widths=tp_widths)
+
+        budget = None
+        if gptq and device.type == "cuda":
+            free, total = torch.cuda.mem_get_info(device)
+            limit = int(total * torch.cuda.get_per_process_memory_fraction(device))
+            available = min(free, limit - torch.cuda.memory_reserved(device))
+            # Reserve 32 GiB for activations and scratch (~31 GiB at 720p/126f).
+            budget = torch.tensor(available - (32 << 30), device=vote_device)
+
+    if packed:
+        if budget is not None and vote_group is not None:
+            dist.all_reduce(budget, op=dist.ReduceOp.MIN, group=vote_group)
+        logger.info(
+            "[magi2] loading packed experts (tier=%s, EP %d/%d)",
+            resolved_tier.name,
+            shard.ep_rank,
+            shard.ep_size,
+        )
+        vote = (
+            torch.empty(1, dtype=torch.int64, device=vote_device)
+            if vote_group is not None
+            else None
+        )
+        error = None
+        try:
+            from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_packed import (
+                Magi2PackedCheckpoint,
+            )
+
+            stream_heads = True
+            if budget is not None:
+                offload_dense, stream_heads = _gptq_placement(model, budget.item())
+                if auto_gptq_offload and offload_dense:
+                    device = torch.device("cpu")
+            reader = Magi2PackedCheckpoint(weights, shard, device)
+            if gptq:
+                reader.stream_heads = stream_heads
+            reader.load(model, resolved_tier, _base_checkpoint_key)
+        except BaseException as exc:
+            error = exc
+        agree_on_read_success(
+            error,
+            "MAGI-2 GPTQ" if gptq else "MAGI-2 NVFP4",
+            vote_device,
+            vote_group,
+            status_buf=vote,
+        )
+        return model
 
     use_fast = (
         quant_device.type == "cuda"
@@ -2506,6 +2649,10 @@ def load_magi2_base_dit(
     model.post_load_weights()
     state = model.state_dict()
     num_tensors = len(state)
+    if tp is not None:
+        # Every rank must finish its local slices before EP broadcasts start.
+        with checkpoint_metadata_check(vote_device, vote_group):
+            _load_tp_projections(plan, state, tp_widths, tp)
     use_cpu_parallel = (
         device.type == "cpu"
         and not pack_experts
@@ -2654,17 +2801,23 @@ def load_magi2_refiner_dit(
 
 
 def _torch_load(path: str) -> dict:
-    """``weights_only=True`` covers the video VAE but rejects the turbo decoder's pickled optimizer state."""
+    """Read external weight files strictly with ``weights_only=True``.
+
+    The shipped ``sand-ai/MAGI-2-preview/turbo_vae/checkpoint.ckpt`` only
+    contains tensor/dict state and loads with ``weights_only=True``. Custom
+    training checkpoints carrying non-tensor optimizer objects must be exported
+    to ``model.safetensors`` (see ``load_magi2_turbo_vae``).
+    """
     try:
         return torch.load(path, map_location="cpu", weights_only=True)
     except (pickle.UnpicklingError, AttributeError) as e:
-        logger.warning(
-            "[magi2] %s needs weights_only=False (%s); it is a training "
-            "checkpoint carrying non-tensor objects",
-            os.path.basename(path),
-            type(e).__name__,
-        )
-        return torch.load(path, map_location="cpu", weights_only=False)
+        raise ValueError(
+            f"[magi2] {os.path.basename(path)} cannot be loaded with weights_only=True "
+            f"({type(e).__name__}: {e}). Export a tensor-only checkpoint with "
+            "strip_turbo_vae_state_dict_prefix(...) and save it as "
+            f"{_SINGLE_NAME!r} in the same directory, or disable the turbo "
+            "decoder via pipeline config {'use_turbo_vae': false}."
+        ) from e
 
 
 def _wan_pth_residual_block_key(tail: str) -> str:
@@ -2773,12 +2926,19 @@ def load_magi2_turbo_vae(
     device: torch.device,
     param_dtype: torch.dtype,
 ) -> Magi2TurboVAE:
-    """Three payload shapes are normalized by ``strip_turbo_vae_state_dict_prefix`` (magi2_core/model/turbo_vaed.py:1038-1061)."""
-    path = os.path.join(component_path, _TURBO_VAE_FILE)
+    """Load the distilled turbo decoder from ``model.safetensors`` if present,
+    else ``checkpoint.ckpt`` (three payload shapes are normalized by
+    ``strip_turbo_vae_state_dict_prefix``, magi2_core/model/turbo_vaed.py:1038-1061)."""
     with set_default_torch_dtype(param_dtype), torch.device("meta"):
         vae = Magi2TurboVAE(config)
 
-    state = strip_turbo_vae_state_dict_prefix(_torch_load(path))
+    safetensors_path = os.path.join(component_path, _SINGLE_NAME)
+    if os.path.exists(safetensors_path):
+        with safe_open(safetensors_path, framework="pt") as handle:
+            raw_state = {name: handle.get_tensor(name) for name in handle.keys()}  # noqa: SIM118
+    else:
+        raw_state = _torch_load(os.path.join(component_path, _TURBO_VAE_FILE))
+    state = strip_turbo_vae_state_dict_prefix(raw_state)
     state = {
         name: tensor.to(device=device, dtype=param_dtype)
         for name, tensor in state.items()
@@ -3019,23 +3179,37 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             raise ValueError(
                 "MAGI-2 base requires BF16 with FP32 adapters, norms and routing"
             )
-        if server_args.tp_size != 1:
-            raise ValueError("MAGI-2 base currently requires TP=1")
         sp = get_sp_group()
+        tp = server_args.tp_size
+        if tp > 1 and sp.ring_world_size > 1:
+            raise ValueError("MAGI-2 base cannot combine TP > 1 with ring_degree > 1")
+        ep_group = get_tp_sp_group().device_group if tp > 1 else sp.ulysses_group
         if getattr(server_args.pipeline_config, "ep_size", None) not in (
             None,
-            sp.ulysses_world_size,
+            tp * sp.ulysses_world_size,
         ):
-            raise ValueError("MAGI-2 base requires EP size equal to Ulysses size")
+            raise ValueError("MAGI-2 base requires EP size equal to TP x Ulysses")
         tier = resolve_magi2_base_tier(envs.SGLANG_MAGI2_BASE_TIER)
+        if tp > 1 and tier is not None:
+            raise ValueError("MAGI-2 DiT TP currently supports BF16 only")
         from sglang.multimodal_gen.runtime.platforms import current_platform
 
         layerwise = server_args.residency_mode(component_name) == LAYERWISE_OFFLOAD
+        gptq = tier is not None and tier.expert_fmt == "gptq_int4"
+        auto_gptq = gptq and server_args.explicit_residency_mode(component_name) is None
         grouped_fp8 = tier is not None and tier.expert_fmt == "grouped_fp8"
         if (
             tier is not None
             and tier.quantizes_weights
-            and not (layerwise and tier.is_hopper_fp8)
+            and not auto_gptq
+            and not (
+                layerwise
+                and (
+                    tier.is_hopper_fp8
+                    or gptq
+                    or (tier.expert_fmt == "nvfp4" and sp.ulysses_world_size == 1)
+                )
+            )
         ):
             server_args.require_component_resident(
                 component_name,
@@ -3047,9 +3221,10 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
         pack_experts = (
             layerwise
             and not grouped_fp8
+            and not gptq
             and not current_platform.is_npu()
             and is_cuda_sm(9)
-            and sp.ulysses_world_size < 8
+            and tp * sp.ulysses_world_size < 8
         )
         hybrid = None
         if current_platform.is_npu() and layerwise:
@@ -3082,20 +3257,36 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
         if hybrid is not None and quantization == "mxfp8":
             # A whole-model CPU move would undo the permanent block placement.
             self._native_load_manages_placement = True
-        return load_magi2_base_dit(
+        model = load_magi2_base_dit(
+            auto_gptq_offload=auto_gptq,
             hybrid_residency=hybrid,
             component_path=component_model_path,
             config=server_args.pipeline_config.dit_config,
-            ep_group=sp.ulysses_group,
+            ep_group=ep_group,
             ring_group=sp.ring_group if sp.ring_world_size > 1 else None,
             sp_group=sp.device_group if sp.ring_world_size > 1 else sp.ulysses_group,
             device=self.target_device(
-                server_args.should_start_component_on_cpu(component_name)
+                not auto_gptq
+                and server_args.should_start_component_on_cpu(component_name)
             ),
             pack_experts=pack_experts,
             tier_spec=tier,
             quantization=quantization,
         )
+        if auto_gptq:
+            if model.layerwise_prefer_mapped:
+                server_args.set_auto_residency_mode(component_name, LAYERWISE_OFFLOAD)
+                selected = server_args.layerwise_offload_components or []
+                if not layerwise and server_args.component_residency is None:
+                    server_args.layerwise_offload_components = [
+                        *selected,
+                        component_name,
+                    ]
+            else:
+                server_args.require_component_resident(
+                    component_name, feature_name="MAGI-2 GPTQ"
+                )
+        return model
 
 
 class Magi2PreviewDiTLoader(_Magi2WeightsLoader):
