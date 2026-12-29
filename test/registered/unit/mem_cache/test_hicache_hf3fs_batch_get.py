@@ -141,6 +141,50 @@ class HiCacheHF3FSBatchGetAlignmentTest(CustomTestCase):
         self._assert_alignment(hits, 7, results, targets, payloads)
 
 
+    def test_close_drains_executor_before_closing_clients(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from sglang.srt.mem_cache.storage.hf3fs.storage_hf3fs import HiCacheHF3FS
+
+        events = []
+        started = threading.Event()
+        release = threading.Event()
+
+        def worker():
+            started.set()
+            release.wait(timeout=2.0)
+            events.append("worker_done")
+
+        c1 = MagicMock()
+        c1.close.side_effect = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+        c2 = MagicMock()
+        c2.close.side_effect = lambda: events.append("client_closed")
+        pool_client = MagicMock()
+        pool_client.close.side_effect = lambda: events.append("pool_client_closed")
+
+        storage = HiCacheHF3FS.__new__(HiCacheHF3FS)
+        storage.executor = ThreadPoolExecutor(max_workers=1)
+        storage.clients = [c1, c2]
+        storage._pool_storage_ctx = {"p0": SimpleNamespace(clients=[pool_client])}
+
+        fut = storage.executor.submit(worker)
+        self.assertTrue(started.wait(timeout=2.0))
+
+        closer = threading.Thread(target=storage.close)
+        closer.start()
+        release.set()
+        fut.result(timeout=2.0)
+        closer.join(timeout=2.0)
+
+        self.assertEqual(
+            events,
+            ["worker_done", "client_closed", "pool_client_closed"],
+        )
+
+
 if __name__ == "__main__":
     import unittest
 

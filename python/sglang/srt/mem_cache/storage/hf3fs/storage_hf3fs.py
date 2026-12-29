@@ -547,14 +547,17 @@ class HiCacheHF3FS(HiCacheStorage):
 
     def close(self) -> None:
         try:
-            for c in self.clients:
-                c.close()
-            for ctx in getattr(self, "_pool_storage_ctx", {}).values():
-                for c in ctx.clients:
-                    c.close()
             self.executor.shutdown(wait=True)
         except Exception as e:
-            logger.error(f"close HiCacheHF3FS: {e}")
+            logger.error(f"close HiCacheHF3FS executor shutdown failed: {e}")
+        clients = list(self.clients)
+        for ctx in getattr(self, "_pool_storage_ctx", {}).values():
+            clients.extend(ctx.clients)
+        for c in clients:
+            try:
+                c.close()
+            except Exception as e:
+                logger.error(f"close HiCacheHF3FS client close failed: {e}")
         logger.info("close HiCacheHF3FS")
 
     def get_stats(self):
