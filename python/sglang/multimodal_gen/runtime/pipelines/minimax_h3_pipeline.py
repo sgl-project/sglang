@@ -59,6 +59,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.task_profiles import (
     MINIMAX_H3_DUAL_VARIANT,
+    MINIMAX_H3_IMAGE_PARTITION,
     MINIMAX_H3_TASK_PARTITIONS,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
@@ -151,7 +152,7 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
                 hf_hub_download_fn=hf_hub_download,
             )
             if model_index is not None:
-                validate_minimax_h3_sigma_shift_scales(model_index)
+                self._validate_sigma_metadata(model_index)
                 return
         elif is_model_overlay(self.model_path):
             # An overlay partition's index (e.g. pi-H3's 2step) exists only
@@ -171,7 +172,15 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
                 revision=self.server_args.revision,
             )
         with open(index_path) as f:
-            validate_minimax_h3_sigma_shift_scales(json.load(f))
+            self._validate_sigma_metadata(json.load(f))
+
+    @staticmethod
+    def _validate_sigma_metadata(model_index: dict) -> None:
+        raw = model_index.get("_minimax_h3") if isinstance(model_index, dict) else None
+        if isinstance(raw, dict) and raw.get("partition") == MINIMAX_H3_IMAGE_PARTITION:
+            # Image releases declare no sigma shifts.
+            return
+        validate_minimax_h3_sigma_shift_scales(model_index)
 
     @classmethod
     def partition_for_variant(cls, variant: str) -> str:

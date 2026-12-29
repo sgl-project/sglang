@@ -16,6 +16,7 @@ from sglang.multimodal_gen.configs.minimax_h3_metadata import (
 )
 from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import (
     FastH3Pipeline,
+    MiniMaxH3ImagePipeline,
     MiniMaxH3Pipeline,
     PiH3Pipeline,
 )
@@ -152,6 +153,23 @@ class TestMiniMaxH3Metadata(CustomTestCase):
         fetch.assert_not_called()
         snapshot.assert_not_called()
         self.assertTrue(download.call_args.kwargs["force_diffusers_model"])
+
+    def test_image_release_without_sigma_shifts_reaches_weight_loading(self):
+        # The image partition has its own schedule and declares no sigma shifts.
+        index = model_index(partition="image")
+        del index["_minimax_h3"]["sigma_shift_scales"]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_index(root, index)
+            obj = pipeline(root, cls=MiniMaxH3ImagePipeline)
+            with (
+                patch(
+                    f"{BASE}.maybe_download_model",
+                    side_effect=RuntimeError("load weights"),
+                ),
+                self.assertRaisesRegex(RuntimeError, "load weights"),
+            ):
+                obj._load_config()
 
     def test_parser_rejects_invalid_scales_before_float_coercion(self):
         for modality in ("video", "audio"):
