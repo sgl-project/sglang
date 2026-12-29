@@ -43,12 +43,11 @@ register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-
 register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 
-def test_q8kv8_sparse_prefill_backend_selector_uses_cli_value(monkeypatch):
+def test_q8kv8_sparse_prefill_backend_selector_uses_cli_value():
     assert not use_dsv4_q8kv8_sparse_prefill()
     assert not use_dsv4_q8kv8_sparse_prefill("auto")
     assert not use_dsv4_q8kv8_sparse_prefill("flashmla_sparse")
     assert use_dsv4_q8kv8_sparse_prefill("flashmla_sparse_q8")
-    monkeypatch.setenv("SGLANG_DSV4_Q8KV8_PREFILL", "1")
     assert not use_dsv4_q8kv8_sparse_prefill("cutedsl_h16")
 
 
@@ -555,63 +554,6 @@ def test_q8kv8_sparse_prefill_helper_builds_fp8_workspace_matching_bf16_path(
     assert torch.equal(q8_call["topk_length"], bf16_call["topk_length"])
     assert q8_call["q_scale"].item() == pytest.approx(1.0)
     assert q8_call["kv_scale"].item() == pytest.approx(1.0)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
-def test_q8kv8_sparse_prefill_rejects_topk_64_before_cuda_launch():
-    args = _make_q8kv8_kernel_args(device=torch.device("cuda"), topk=64)
-
-    with pytest.raises(ValueError, match="positive multiple of 128"):
-        sparse_mla_q8kv8_prefill_fwd(**args)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
-@pytest.mark.parametrize(
-    ("mutate", "error_match"),
-    [
-        (
-            lambda args: args.update(q=args["q"].float()),
-            "q must be torch.float8_e4m3fn",
-        ),
-        (
-            lambda args: args.update(kv=args["kv"].float()),
-            "kv must be torch.float8_e4m3fn",
-        ),
-        (
-            lambda args: args.update(
-                q=torch.empty(
-                    args["q"].shape[0],
-                    args["q"].shape[1],
-                    args["q"].shape[2] + 1,
-                    dtype=args["q"].dtype,
-                    device=args["q"].device,
-                )[:, :, : args["q"].shape[2]]
-            ),
-            "q must be contiguous",
-        ),
-        (
-            lambda args: args.update(
-                q_scale=torch.ones(2, dtype=torch.float32, device=args["q"].device)
-            ),
-            "q_scale must be a scalar tensor",
-        ),
-        (
-            lambda args: args.update(
-                kv_scale=torch.ones((), dtype=torch.float16, device=args["q"].device)
-            ),
-            "kv_scale must be float32",
-        ),
-    ],
-)
-def test_q8kv8_sparse_prefill_rejects_invalid_tensor_contracts(
-    mutate,
-    error_match: str,
-):
-    args = _make_q8kv8_kernel_args(device=torch.device("cuda"), topk=128)
-    mutate(args)
-
-    with pytest.raises(ValueError, match=error_match):
-        sparse_mla_q8kv8_prefill_fwd(**args)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")

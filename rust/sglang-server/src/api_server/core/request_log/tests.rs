@@ -1,6 +1,8 @@
 use super::*;
+use crate::api_server::handlers::health_probe_request;
 use crate::message::finish_reason::{AbortReason, FinishKind, FinishReason};
-use crate::message::ids::Rid;
+use crate::message::ids::{HEALTH_CHECK_RID_PREFIX, Rid};
+use crate::message::io_struct::LoggingConfig;
 use crate::message::request::{GenerationPolicy, into_requests};
 use crate::message::response::ChunkEvent;
 use sglang_api_types::api::v1 as api;
@@ -77,9 +79,22 @@ fn receive_body(
     headers: &http::HeaderMap,
 ) -> Vec<RequestRecord> {
     let snapshot = log.snapshot_body(body, None, headers);
-    let decoded: api::GenerateRequest = serde_json::from_value(body.clone()).unwrap();
-    let (requests, batch) = into_requests(decoded, &GenerationPolicy::default()).unwrap();
-    log.receive(&requests, ReceivedAs::Body(snapshot), batch, true)
+    // A probe never comes in as a body: `into_requests` refuses its rid prefix.
+    let (requests, batch) = match body["rid"].as_str() {
+        Some(rid) if rid.starts_with(HEALTH_CHECK_RID_PREFIX) => (
+            vec![health_probe_request(Rid::from(rid.to_owned()), false)],
+            false,
+        ),
+        _ => {
+            let decoded: api::GenerateRequest = serde_json::from_value(body.clone()).unwrap();
+            into_requests(decoded, &GenerationPolicy::default()).unwrap()
+        }
+    };
+    let received = ReceivedAs::Body {
+        snapshot,
+        started_at: None,
+    };
+    log.receive(&requests, received, batch, true)
 }
 
 /// Every fixture case renders exactly Python's `Receive` and `Finish` lines at
@@ -207,6 +222,36 @@ fn core_output(output: &Value) -> CoreOutput {
     }
 }
 
+/// The halves of a long string are Python's `s[:half]` and `s[-half:]` in
+/// characters (all of `s` for `s[-0:]`), found without walking all of it.
+#[test]
+fn long_strings_cut_as_python_slices() {
+    let python = |s: &str, max_length: usize| {
+        let len = s.chars().count();
+        (len > max_length).then(|| {
+            let (head, tail) = halves(len, max_length);
+            let head: String = s.chars().take(head).collect();
+            (head, s.chars().skip(tail).collect::<String>())
+        })
+    };
+    for s in [
+        "",
+        "a",
+        "ab",
+        "abc",
+        "héllo wörld",
+        "é",
+        "éé",
+        "日本語テキスト",
+        "a😀b😀c",
+    ] {
+        for max_length in 0..12 {
+            let cut = str_halves(s, max_length).map(|(h, t)| (h.to_owned(), t.to_owned()));
+            assert_eq!(cut, python(s, max_length), "{s:?} at {max_length}");
+        }
+    }
+}
+
 /// Python `repr(float)` for the values a request or `meta_info` carries.
 #[test]
 fn floats_print_as_python_repr() {
@@ -262,6 +307,8 @@ fn terminal_output_logs_finish_and_keeps_the_request() {
         message: Some("Abort in waiting queue".into()),
         status_code: Some(503),
         err_type: None,
+        error_frame: None,
+        extra: Default::default(),
     })));
     record.observe(&ResponseItem::Done(chunk(&rid, "b", &[2], Some(abort))));
 
@@ -289,31 +336,98 @@ fn terminal_output_logs_finish_and_keeps_the_request() {
     assert!(finished["finished_time"].as_f64() >= finished["created_time"].as_f64());
 }
 
+/// The `out` of a request with flat prompt top logprobs reports what its
+/// response does: the flat keys and the selector's weights, in place of the
+/// nested rows.
+#[test]
+fn out_reports_the_flat_top_logprob_keys() {
+    let log = RequestLog::for_test(None, true);
+    let body = serde_json::json!({
+        "rid": "r-flat", "text": "hi", "return_logprob": true,
+        "logprob_start_len": 0, "top_logprobs_num": 2,
+        "return_flat_raw_top_logprobs": true,
+    });
+    let decoded: api::GenerateRequest = serde_json::from_value(body.clone()).unwrap();
+    let (mut requests, batch) = into_requests(decoded, &GenerationPolicy::default()).unwrap();
+    requests[0].flat_top_logprobs.prompt = true;
+    let received = ReceivedAs::Body {
+        snapshot: log.snapshot_body(&body, None, &http::HeaderMap::new()),
+        started_at: None,
+    };
+    let mut record = log.receive(&requests, received, batch, true).remove(0);
+    let rid = Rid::from_client("r-flat");
+    let mut done = chunk(
+        &rid,
+        "a",
+        &[1],
+        Some(FinishReason::from(FinishKind::stop(None))),
+    );
+    done.extras = Some(Box::new(crate::message::response::ChunkExtras {
+        in_top_val: [-0.5f32, -1.5, -0.25, -2.0][..].into(),
+        in_top_idx: [7, 8, 9, 10][..].into(),
+        in_top_lens: vec![0, 2, 2],
+        in_top_weights: Some([0.5f32, 0.25, 1.0, 0.0][..].into()),
+        ..Default::default()
+    }));
+    record.observe(&ResponseItem::Done(done));
+
+    let snapshot: Value = serde_json::from_slice(&log.crash_dump_snapshot().unwrap()).unwrap();
+    let meta_info = &snapshot["finished"][0]["out"]["meta_info"];
+    assert_eq!(meta_info.get("input_top_logprobs"), None, "{meta_info}");
+    assert_eq!(
+        meta_info["input_top_logprobs_val_flat"],
+        serde_json::json!([-0.5, -1.5, -0.25, -2.0])
+    );
+    assert_eq!(
+        meta_info["input_top_logprobs_shape"],
+        serde_json::json!([2, 2])
+    );
+    assert_eq!(meta_info["input_top_logprobs_null_prefix"], 1);
+    assert_eq!(
+        meta_info["input_top_logprobs_weights_flat"],
+        serde_json::json!([0.5, 0.25, 1.0, 0.0])
+    );
+}
+
 /// With `--incremental-streaming-output`, a stream's `Finish` shows its
-/// terminal frame: the last delta, with the cumulative completion count.
+/// terminal frame: the last delta, with the cumulative completion count and
+/// the cached tokens by tier an earlier frame reported.
 #[test]
 fn incremental_stream_logs_last_delta() {
     let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
     let log = Arc::new(RequestLog {
-        logger: Some(
+        logger: Some(Arc::new(
             RequestLogger::new(config(&fixture, "3"), LogSink::Memory(Mutex::default())).unwrap(),
-        ),
+        )),
         recorder: None,
+        dumper: None,
         server_added_custom_params: Vec::new(),
         default_priority: None,
         weight_version: Some(Arc::from("default")),
+        dp_rank: None,
         incremental_streaming_output: true,
     });
     let body = serde_json::json!({"rid": "r-inc", "text": "hi", "stream": true});
     let mut record = receive_body(&log, &body, &http::HeaderMap::new()).remove(0);
     let rid = Rid::from_client("r-inc");
-    record.observe(&ResponseItem::Frame(chunk(&rid, "a", &[1], None)));
+    let mut first = chunk(&rid, "a", &[1], None);
+    first.extras = Some(Box::new(crate::message::response::ChunkExtras {
+        cached_tokens_details: Some(crate::message::response::CachedTokensDetails {
+            device: 1,
+            host: 2,
+            storage: None,
+            storage_backend: None,
+        }),
+        ..Default::default()
+    }));
+    record.observe(&ResponseItem::Frame(first));
     record.observe(&ResponseItem::Done(chunk(&rid, "b", &[2], None)));
 
     let finish = log.logged_lines().remove(1);
     assert!(
         finish.contains(", out={'text': 'b', 'output_ids': [2], 'meta_info': {'id': 'r-inc', ")
-            && finish.contains("'completion_tokens': 2, "),
+            && finish.contains("'completion_tokens': 2, ")
+            && finish.contains("'cached_tokens_details': {'device': 1, 'host': 2}"),
         "{finish}"
     );
 }
@@ -357,6 +471,8 @@ fn server_added_custom_params_are_not_logged() {
     assert!(!receive.contains("server_only"), "{receive}");
     assert!(!receive.contains("srv-added"), "{receive}");
     assert!(receive.contains("'client': 1"), "{receive}");
+    // The second item's `custom_params` held only the server's key.
+    assert!(!receive.contains("'custom_params': {}"), "{receive}");
     let rid = Rid::from_client("a");
     records[0].observe(&ResponseItem::Done(chunk(&rid, "z", &[3], None)));
     let finish = log.logged_lines().remove(0);
@@ -423,16 +539,13 @@ fn finish_latency_counts_the_wait_before_generate() {
         false,
     );
     let body = serde_json::json!({"rid": "a", "text": "x"});
-    let snapshot = log
-        .snapshot_body(&body, None, &http::HeaderMap::new())
-        .map(|snapshot| {
-            snapshot.started_at(Some(
-                std::time::Instant::now() - std::time::Duration::from_secs(2),
-            ))
-        });
+    let received = ReceivedAs::Body {
+        snapshot: log.snapshot_body(&body, None, &http::HeaderMap::new()),
+        started_at: Some(std::time::Instant::now() - std::time::Duration::from_secs(2)),
+    };
     let decoded: api::GenerateRequest = serde_json::from_value(body).unwrap();
     let (requests, batch) = into_requests(decoded, &GenerationPolicy::default()).unwrap();
-    let mut records = log.receive(&requests, ReceivedAs::Body(snapshot), batch, true);
+    let mut records = log.receive(&requests, received, batch, true);
     log.logged_lines();
     records[0].observe(&ResponseItem::Done(chunk(
         &Rid::from_client("a"),
@@ -525,8 +638,8 @@ fn recorder_keeps_five_minutes_and_the_unfinished() {
     let _running = recorder.register(dump_request(&recorder, "running"), 1.0, partial);
     let dropped = recorder.register(dump_request(&recorder, "dropped"), 1.0, output());
 
-    recorder.finish(first, true, &Map::new(), 10.0);
-    recorder.finish(probe, false, &Map::new(), 10.0);
+    recorder.finish(first, Some(&Map::new()), 10.0);
+    recorder.finish(probe, None, 10.0);
     recorder.unregister(dropped);
     let (finished, unfinished) = recorded(&recorder);
     assert_eq!(finished, ["first"]);
@@ -539,10 +652,10 @@ fn recorder_keeps_five_minutes_and_the_unfinished() {
 
     // Just inside the window, then out of it once a later request finishes.
     let second = recorder.register(dump_request(&recorder, "second"), 2.0, output());
-    recorder.finish(second, true, &Map::new(), 309.9);
+    recorder.finish(second, Some(&Map::new()), 309.9);
     assert_eq!(recorded(&recorder).0, ["first", "second"]);
     let third = recorder.register(dump_request(&recorder, "third"), 3.0, output());
-    recorder.finish(third, true, &Map::new(), 310.0);
+    recorder.finish(third, Some(&Map::new()), 310.0);
     assert_eq!(recorded(&recorder).0, ["second", "third"]);
 }
 
@@ -637,14 +750,15 @@ fn dump_keeps_the_raw_body() {
 }
 
 /// A request an adapter built keeps its media in the dump, in the fields
-/// Python's request takes them in.
+/// Python's request takes them in; its log line summarizes the media a level
+/// does not show, with or without the dump.
 #[test]
 fn built_request_keeps_its_media() {
     use crate::message::multimodal::MediaHints;
     use crate::message::request::MmData;
 
-    let log = RequestLog::for_test(None, true);
-    let request = GenerateRequest {
+    let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
+    let request = || GenerateRequest {
         rid: Rid::from_client("with-media"),
         text: Some("look".into()),
         mm: Some(Box::new(MmData {
@@ -662,6 +776,8 @@ fn built_request_keeps_its_media() {
                 url: "file:///v.mp4".into(),
                 hints: MediaHints {
                     fps: Some(2.0),
+                    num_frames: Some(8),
+                    min_frames: Some(4),
                     max_frames: Some(16),
                     max_tokens_per_frame: Some(64),
                     ..Default::default()
@@ -671,9 +787,19 @@ fn built_request_keeps_its_media() {
         })),
         ..Default::default()
     };
+    let summary = ", multimodal={'image': {'count': 2, 'payload_len': 39}, \
+                   'video': {'count': 1, 'payload_len': 13}}";
+    let unrecorded = RequestLog::for_test(Some(level1(&fixture)), false);
+    let _record = unrecorded.receive(&[request()], ReceivedAs::without_headers(), false, true);
+    let received = &unrecorded.logged_lines()[0];
+    assert!(received.contains(summary), "{received}");
+
+    let log = RequestLog::for_test(Some(level1(&fixture)), true);
     let _record = log
-        .receive(&[request], ReceivedAs::without_headers(), false, true)
+        .receive(&[request()], ReceivedAs::without_headers(), false, true)
         .remove(0);
+    let received = &log.logged_lines()[0];
+    assert!(received.contains(summary), "{received}");
     let snapshot: Value = serde_json::from_slice(&log.crash_dump_snapshot().unwrap()).unwrap();
     let body = &snapshot["bodies"][snapshot["unfinished"][0]["body"].to_string()];
     assert_eq!(
@@ -686,7 +812,8 @@ fn built_request_keeps_its_media() {
     assert_eq!(
         body["video_data"],
         serde_json::json!([{
-            "url": "file:///v.mp4", "fps": 2.0, "max_frames": 16, "max_tokens_per_frame": 64,
+            "url": "file:///v.mp4", "fps": 2.0, "num_frames": 8, "min_frames": 4,
+            "max_frames": 16, "max_tokens_per_frame": 64,
         }])
     );
     assert_eq!(body["audio_data"], Value::Null);
@@ -796,5 +923,438 @@ fn rollover_keeps_archives_and_survives_a_deleted_file() {
     file.write_line(b"x\n", later + Duration::from_millis(100))
         .unwrap();
     assert_eq!(file.rollover_at, later + ROTATE_INTERVAL);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A writer output that takes no line until it is released.
+struct StuckSink {
+    released: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    written: Arc<Mutex<Vec<String>>>,
+}
+
+impl std::io::Write for StuckSink {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        let (released, wake) = &*self.released;
+        drop(wake.wait_while(lock(released), |released| !*released));
+        lock(&self.written).push(String::from_utf8(line.to_vec()).unwrap());
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes `count` numbered lines from another thread to a writer whose output
+/// is stuck, then releases it and stops the writer. Returns whether every
+/// write returned while the output was stuck, the lines written out in the
+/// end, and the lines dropped.
+fn write_past_a_stuck_sink(full_buffer: FullBuffer, count: usize) -> (bool, Vec<String>, usize) {
+    let released = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let targets = Arc::new(Targets {
+        stdout: false,
+        paths: Vec::new(),
+        files: Mutex::default(),
+    });
+    let sink = StuckSink {
+        released: released.clone(),
+        written: written.clone(),
+    };
+    let writer = Writer::with_output(targets, full_buffer, sink);
+    let mut lines = writer.writer.clone();
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        for i in 0..count {
+            lines.write_all(format!("{i}\n").as_bytes()).unwrap();
+        }
+        done.send(()).unwrap();
+    });
+    let returned_while_stuck = finished.recv_timeout(Duration::from_secs(2)).is_ok();
+    *lock(&released.0) = true;
+    released.1.notify_all();
+    if !returned_while_stuck {
+        finished.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+    let dropped = writer.writer.error_counter().dropped_lines();
+    drop(writer);
+    let written = std::mem::take(&mut *lock(&written));
+    (returned_while_stuck, written, dropped)
+}
+
+/// Under `drop`, a stuck sink holds up no write: a line that does not fit is
+/// dropped whole, and the drops reach the metric when the writer stops. The
+/// lines kept are written out in order.
+#[test]
+fn a_full_buffer_drops_lines_without_waiting() {
+    let before = dropped_lines_metric().value(&[]).unwrap_or(0);
+    let count = BUFFERED_LINES + 100;
+    let (returned_while_stuck, written, dropped) = write_past_a_stuck_sink(FullBuffer::Drop, count);
+    assert!(returned_while_stuck);
+    // The writer thread holds one line; the buffer holds the rest it keeps.
+    assert!(dropped >= count - BUFFERED_LINES - 1, "{dropped} dropped");
+    assert_eq!(written.len() + dropped, count);
+    let numbers: Vec<usize> = written
+        .iter()
+        .map(|line| line.strip_suffix('\n').unwrap().parse().unwrap())
+        .collect();
+    assert!(numbers.is_sorted());
+    // The reporter reports the last drops from its own thread.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while dropped_lines_metric().value(&[]) != Some(before + dropped as u64) {
+        assert!(Instant::now() < deadline, "drops not reported");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Under `wait`, a write waits for room while the sink is stuck, and no line
+/// is lost.
+#[test]
+fn a_full_buffer_waits_until_the_sink_drains() {
+    let count = BUFFERED_LINES + 2;
+    let (returned_while_stuck, written, dropped) = write_past_a_stuck_sink(FullBuffer::Wait, count);
+    assert!(!returned_while_stuck);
+    assert_eq!(dropped, 0);
+    let expected: Vec<String> = (0..count).map(|i| format!("{i}\n")).collect();
+    assert_eq!(written, expected);
+}
+
+/// A converted request's sampling params are ones `/generate` takes back: its
+/// stops kept, under the client's names.
+#[test]
+fn typed_sampling_params_can_be_sent_again() {
+    let sent = serde_json::json!({"stop": "END", "stop_regex": ["a+"], "temperature": 0.0});
+    let mut params: SamplingParams = serde_json::from_value(sent).unwrap();
+    params.normalize(false, 1000).unwrap();
+    let dict = sampling_params_dict(&params);
+    assert_eq!(dict["stop"], serde_json::json!(["END"]));
+    let mut again: SamplingParams = serde_json::from_value(dict).unwrap();
+    again.normalize(false, 1000).unwrap();
+    assert_eq!(again, params);
+}
+
+/// A server launched with request logging off, writing its log lines to
+/// `log_file`, whose request logging and dumps can be changed.
+fn changeable(log_file: &std::path::Path, crash_dump: bool) -> Arc<RequestLogControl> {
+    let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
+    let modes = ["text", "json"]
+        .into_iter()
+        .flat_map(|format| (0..4).map(move |level: i64| (format, level)));
+    RequestLogControl::from_server_args(&ServerArgs {
+        crash_dump,
+        runtime_logging: Some(crate::message::config::RuntimeLoggingConfig {
+            log_requests_level: 2,
+            json: false,
+            modes: modes
+                .map(|(format, level)| {
+                    let config = RequestLogConfig {
+                        stdout: false,
+                        files: vec![log_file.to_string_lossy().into_owned()],
+                        ..config_in(&fixture, format, &level.to_string())
+                    };
+                    (level, config)
+                })
+                .collect(),
+            request_module: "sglang.srt.managers.io_struct".into(),
+            request_defaults: ["rid", "text", "input_ids", "image_data"]
+                .map(|name| (name.to_owned(), "null".to_owned()))
+                .to_vec(),
+        }),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+/// Send one request through `control`'s log, and finish it.
+fn serve_one(control: &RequestLogControl, rid: &str) {
+    if let Some(mut record) = arrive(control, rid) {
+        finish(&mut record);
+    }
+}
+
+fn arrive(control: &RequestLogControl, rid: &str) -> Option<RequestRecord> {
+    let body = serde_json::json!({"rid": rid, "text": "hi"});
+    let log = control.current()?;
+    receive_body(&log, &body, &http::HeaderMap::new()).pop()
+}
+
+fn finish(record: &mut RequestRecord) {
+    let rid = Rid::from_client(&record.rid);
+    let stop = FinishReason::from(FinishKind::stop(None));
+    record.observe(&ResponseItem::Done(chunk(&rid, "z", &[3], Some(stop))));
+}
+
+fn waiting_dumps(control: &RequestLogControl) -> Vec<usize> {
+    control
+        .dumper()
+        .unwrap()
+        .waiting()
+        .try_iter()
+        .map(|dump| dump.len())
+        .collect()
+}
+
+fn scratch_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("request-log-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
+
+/// Logging turned on while the server runs logs each request that arrives from
+/// then on, at the level and in the format asked for, and keeps what a change
+/// does not name.
+#[test]
+fn logging_changes_while_the_server_runs() {
+    let dir = scratch_dir();
+    let path = dir.join("host_0.log");
+    let control = changeable(&path, false);
+    let change = |change: LoggingConfig| control.configure(&change).unwrap();
+    assert!(control.current().is_none(), "nothing on, nothing kept");
+    serve_one(&control, "before");
+    change(LoggingConfig {
+        log_requests: Some(true),
+        ..Default::default()
+    });
+    serve_one(&control, "launch-level");
+    let mut across = arrive(&control, "across").unwrap();
+    change(LoggingConfig {
+        log_requests_level: Some(0),
+        log_requests_format: Some("json".into()),
+        ..Default::default()
+    });
+    serve_one(&control, "level-0");
+    change(LoggingConfig {
+        log_requests: Some(false),
+        ..Default::default()
+    });
+    assert!(control.current().is_none());
+    serve_one(&control, "after");
+    finish(&mut across);
+    flush_request_log();
+
+    let lines = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = lines
+        .lines()
+        .map(|line| line.split_once("] ").unwrap().1)
+        .collect();
+    let starts = |i: usize, start: &str| assert!(lines[i].starts_with(start), "{}", lines[i]);
+    assert_eq!(lines.len(), 6, "{lines:?}");
+    starts(
+        0,
+        "Receive: obj=GenerateReqInput(rid='launch-level', session_id=None, text='hi'",
+    );
+    starts(1, "Finish: obj=GenerateReqInput(rid='launch-level', ");
+    starts(2, "Receive: obj=GenerateReqInput(rid='across', ");
+    let received: Value = serde_json::from_str(lines[3]).unwrap();
+    assert_eq!(received["event"], "request.received");
+    assert_eq!(received["rid"], "level-0");
+    assert_eq!(
+        received["obj"].get("text"),
+        None,
+        "level 0 leaves the prompt out"
+    );
+    assert!(lines[4].contains("request.finished"), "{}", lines[4]);
+    // A request ends in the log it started in.
+    starts(5, "Finish: obj=GenerateReqInput(rid='across', ");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A dump is due at every `dump_requests_threshold` finished requests, over
+/// changes of the folder or threshold; stopping writes nothing more, not even
+/// for a request still running.
+#[test]
+fn requests_are_dumped_at_the_threshold() {
+    let dir = scratch_dir();
+    let control = changeable(&dir.join("host_0.log"), false);
+    let change = |change: LoggingConfig| control.configure(&change).unwrap();
+    let folder = |name: &str| Some(dir.join(name).to_string_lossy().into_owned());
+    change(LoggingConfig {
+        dump_requests_folder: folder("a/b"),
+        dump_requests_threshold: Some(2),
+        ..Default::default()
+    });
+    assert!(dir.join("a/b").is_dir(), "created when asked for");
+    for rid in ["1", "2", "3"] {
+        serve_one(&control, rid);
+    }
+    assert_eq!(waiting_dumps(&control), [2]);
+    change(LoggingConfig {
+        dump_requests_folder: folder("c"),
+        dump_requests_threshold: Some(1),
+        ..Default::default()
+    });
+    serve_one(&control, "4");
+    let dump = control.dumper().unwrap().waiting().try_recv().unwrap();
+    assert_eq!(
+        (dump.folder().to_owned(), dump.len()),
+        (folder("c").unwrap(), 2)
+    );
+
+    let mut running = arrive(&control, "5").unwrap();
+    change(LoggingConfig {
+        dump_requests_folder: Some(String::new()),
+        ..Default::default()
+    });
+    assert!(control.current().is_none());
+    finish(&mut running);
+    assert!(waiting_dumps(&control).is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Dumps no one writes do not pile up in the serving process.
+#[test]
+fn dumps_past_the_waiting_ones_are_dropped() {
+    let dir = scratch_dir();
+    let control = changeable(&dir.join("host_0.log"), false);
+    control
+        .configure(&LoggingConfig {
+            dump_requests_folder: Some(dir.to_string_lossy().into_owned()),
+            dump_requests_threshold: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let logs = crate::utils::logging::capture_logs();
+    for i in 0..6 {
+        serve_one(&control, &i.to_string());
+    }
+    assert_eq!(waiting_dumps(&control), [1; 4]);
+    assert_eq!(logs.text().matches("request dump dropped").count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The crash dump keeps recording through a change, and a health probe is in
+/// no dump.
+#[test]
+fn a_change_keeps_the_crash_dump_history() {
+    let dir = scratch_dir();
+    let control = changeable(&dir.join("host_0.log"), true);
+    serve_one(&control, "before");
+    control
+        .configure(&LoggingConfig {
+            dump_requests_folder: Some(dir.to_string_lossy().into_owned()),
+            dump_requests_threshold: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    serve_one(&control, "after");
+    let log = control.current().unwrap();
+    let snapshot: Value = serde_json::from_slice(&log.crash_dump_snapshot().unwrap()).unwrap();
+    assert_eq!(snapshot["finished"][0]["rid"], "before");
+    assert_eq!(snapshot["finished"][1]["rid"], "after");
+    assert_eq!(waiting_dumps(&control), [1]);
+
+    let probe = health_probe_request(Rid::from(format!("{HEALTH_CHECK_RID_PREFIX}1")), false);
+    let mut records = log.receive(&[probe], ReceivedAs::without_headers(), false, false);
+    finish(&mut records[0]);
+    assert!(waiting_dumps(&control).is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The dumps hold a chat request's prompt: its text until it is encoded, then
+/// the ids alone, which are what ran.
+#[test]
+fn dumps_hold_the_chat_prompt() {
+    let dir = scratch_dir();
+    let control = changeable(&dir.join("host_0.log"), true);
+    control
+        .configure(&LoggingConfig {
+            dump_requests_folder: Some(dir.to_string_lossy().into_owned()),
+            dump_requests_threshold: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut request = GenerateRequest {
+        rid: "chat".into(),
+        chat_prompt: Some(Box::new(crate::message::request::RenderedChat {
+            prompt: sglang_processor::dynamo_renderer::RenderedPrompt::text("<user>hi".into()),
+            continuation: " there".into(),
+            ids: None,
+        })),
+        ..Default::default()
+    };
+    let log = control.current().unwrap();
+    let received = ReceivedAs::without_headers();
+    let mut record = log
+        .receive(std::slice::from_ref(&request), received, false, true)
+        .pop()
+        .unwrap();
+    let crash_dump_body = || {
+        let snapshot: Value = serde_json::from_slice(&log.crash_dump_snapshot().unwrap()).unwrap();
+        let (_, body) = snapshot["bodies"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap();
+        (body["text"].clone(), body["input_ids"].clone())
+    };
+    assert_eq!(crash_dump_body(), ("<user>hi there".into(), Value::Null));
+
+    record.keep_inputs(&mut request);
+    let encoded = request.chat_prompt_ids.unwrap();
+    encoded.set([7, 8].into()).unwrap();
+    let ids = serde_json::json!([7, 8]);
+    assert_eq!(crash_dump_body(), (Value::Null, ids.clone()));
+    finish(&mut record);
+    let dump = control.dumper().unwrap().waiting().try_recv().unwrap();
+    let dumped = dump.attributes();
+    assert_eq!(dumped[0].get("text"), None);
+    assert_eq!(dumped[0]["input_ids"], ids);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A setting that cannot be applied is refused, and nothing changes.
+#[test]
+fn unusable_logging_settings_are_refused() {
+    let dir = scratch_dir();
+    let file = dir.join("file");
+    std::fs::write(&file, "").unwrap();
+    let under_a_file = file.join("dumps").to_string_lossy().into_owned();
+    let control = changeable(&dir.join("host_0.log"), false);
+    let on = LoggingConfig {
+        log_requests: Some(true),
+        ..Default::default()
+    };
+    for (change, refusal) in [
+        (
+            LoggingConfig {
+                log_requests_level: Some(4),
+                ..on.clone()
+            },
+            "invalid log_requests_level: 4",
+        ),
+        (
+            LoggingConfig {
+                log_requests_format: Some("xml".into()),
+                ..on.clone()
+            },
+            "invalid log_requests_format: \"xml\"",
+        ),
+        (
+            LoggingConfig {
+                dump_requests_threshold: Some(0),
+                ..on.clone()
+            },
+            "dump_requests_threshold must be at least 1, got 0",
+        ),
+        (
+            LoggingConfig {
+                dump_requests_folder: Some(under_a_file),
+                ..on.clone()
+            },
+            "cannot write to dump_requests_folder",
+        ),
+        (
+            LoggingConfig {
+                crash_dump_folder: Some("/crash".into()),
+                ..on.clone()
+            },
+            "crash_dump_folder is fixed at launch",
+        ),
+    ] {
+        let error = control.configure(&change).unwrap_err();
+        assert!(error.starts_with(refusal), "{error}");
+        assert!(control.current().is_none(), "{refusal}: applied in part");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

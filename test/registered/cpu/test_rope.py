@@ -9,6 +9,7 @@ from sglang.srt.layers.rotary_embedding import (
 )
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
+    Phi3LongRoPEScaledRotaryEmbedding,
 )
 from sglang.srt.layers.rotary_embedding.utils import (
     apply_rotary_pos_emb_cpu,
@@ -20,8 +21,8 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.cpu_test_utils import precision
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=33, suite="stage-a-test-cpu-intel")
-register_cpu_ci(est_time=10, suite="base-b-test-cpu-arm64")
+register_cpu_ci(est_time=33, suite="extra-test-cpu-intel")
+register_cpu_ci(est_time=10, suite="extra-test-cpu-arm64")
 
 torch.manual_seed(1234)
 
@@ -262,6 +263,44 @@ class TestROPE(CustomTestCase):
                     num_kv_heads,
                 )
 
+    def test_phi3_longrope(self):
+        torch.manual_seed(1234)
+        head_size, rotary_dim = 128, 96
+        num_q_heads, num_kv_heads = 24, 8
+        orig_max, max_pos = 4096, 131072
+        rope = Phi3LongRoPEScaledRotaryEmbedding(
+            head_size,
+            rotary_dim,
+            max_pos,
+            orig_max,
+            10000,
+            True,
+            torch.bfloat16,
+            [1.0 + 0.1 * i for i in range(rotary_dim // 2)],
+            [2.0 + 0.1 * i for i in range(rotary_dim // 2)],
+        )
+        for positions in [
+            torch.arange(64),
+            torch.arange(orig_max - 32, orig_max + 32),
+        ]:
+            n = positions.numel()
+            qkv = torch.randn(
+                n, (num_q_heads + 2 * num_kv_heads) * head_size, dtype=torch.bfloat16
+            )
+            q, k, _ = qkv.split(
+                [
+                    num_q_heads * head_size,
+                    num_kv_heads * head_size,
+                    num_kv_heads * head_size,
+                ],
+                dim=-1,
+            )
+            # float32 inputs take the native path, bf16 inputs take the CPU kernel
+            q_ref, k_ref = rope(positions, q.float(), k.float())
+            q_out, k_out = rope(positions, q.clone(), k.clone())
+            torch.testing.assert_close(q_out.float(), q_ref, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(k_out.float(), k_ref, atol=2e-2, rtol=2e-2)
+
     def test_apply_rotary_pos_emb(self):
         torch.manual_seed(1234)
 
@@ -477,6 +516,102 @@ class TestROPE(CustomTestCase):
                 atol = rtol = precision[dtype]
                 torch.testing.assert_close(query, q_expected, atol=atol, rtol=rtol)
                 torch.testing.assert_close(key, k_expected, atol=atol, rtol=rtol)
+
+    def test_apply_rotary_emb_cpu(self):
+        def _ref(x, freqs_real, positions, inverse):
+            rope_dim = x.shape[-1]
+            f = freqs_real[positions.long()].view(x.shape[0], rope_dim // 2, 2)
+            if x.ndim == 3:
+                f = f.unsqueeze(1)
+            c, s = f[..., 0], (-f[..., 1] if inverse else f[..., 1])
+            x_pair = x.float().view(*x.shape[:-1], rope_dim // 2, 2)
+            o0 = x_pair[..., 0] * c - x_pair[..., 1] * s
+            o1 = x_pair[..., 1] * c + x_pair[..., 0] * s
+            return torch.stack([o0, o1], dim=-1).flatten(-2).to(x.dtype)
+
+        test_config = [
+            (5, 4, 2, 64, 64, torch.bfloat16, torch.int32, False, False),
+            (5, 4, 2, 64, 64, torch.bfloat16, torch.int64, True, False),
+            (5, 4, 2, 64, 64, torch.float16, torch.int32, False, False),
+            (5, 4, 2, 64, 64, torch.float16, torch.int64, True, False),
+            # DSV4.1 main path: k=None and non-contiguous trailing slice [..., -64:]
+            (32, 16, 0, 64, 256, torch.bfloat16, torch.int32, False, True),
+            (32, 16, 0, 64, 256, torch.bfloat16, torch.int64, True, True),
+            # Scalar tail coverage (40 = 32 SIMD + 8 scalar)
+            (17, 3, 2, 40, 128, torch.bfloat16, torch.int32, False, False),
+            (17, 3, 2, 40, 128, torch.float16, torch.int64, True, False),
+            (16, None, 1, 64, 128, torch.bfloat16, torch.int32, False, False),
+            (16, None, 0, 64, 128, torch.bfloat16, torch.int64, True, False),
+        ]
+
+        for (
+            batch_size,
+            num_q_heads,
+            num_kv_heads,
+            rope_dim,
+            max_seq,
+            dtype,
+            pos_dtype,
+            inverse,
+            non_contiguous,
+        ) in test_config:
+            with self.subTest(
+                batch_size=batch_size,
+                num_q_heads=num_q_heads,
+                num_kv_heads=num_kv_heads,
+                rope_dim=rope_dim,
+                dtype=dtype,
+                pos_dtype=pos_dtype,
+                inverse=inverse,
+                non_contiguous=non_contiguous,
+            ):
+                torch.manual_seed(42)
+                angles = torch.randn(max_seq, rope_dim // 2, dtype=torch.float32)
+                freqs_real = (
+                    torch.stack([angles.cos(), angles.sin()], dim=-1)
+                    .flatten(-2)
+                    .contiguous()
+                )
+                positions = torch.randint(0, max_seq, (batch_size,), dtype=pos_dtype)
+
+                if num_q_heads is None:
+                    q = torch.randn(batch_size, rope_dim, dtype=dtype)
+                    k = (
+                        torch.randn(batch_size, rope_dim, dtype=dtype)
+                        if num_kv_heads
+                        else None
+                    )
+                elif non_contiguous:
+                    q_full = torch.randn(
+                        batch_size, num_q_heads, rope_dim + 448, dtype=dtype
+                    )
+                    q = q_full[..., -rope_dim:]
+                    k = (
+                        torch.randn(
+                            batch_size, num_kv_heads, rope_dim + 448, dtype=dtype
+                        )[..., -rope_dim:]
+                        if num_kv_heads
+                        else None
+                    )
+                else:
+                    q = torch.randn(batch_size, num_q_heads, rope_dim, dtype=dtype)
+                    k = (
+                        torch.randn(batch_size, num_kv_heads, rope_dim, dtype=dtype)
+                        if num_kv_heads
+                        else None
+                    )
+
+                q_ref = _ref(q, freqs_real, positions, inverse)
+                k_ref = (
+                    _ref(k, freqs_real, positions, inverse) if k is not None else None
+                )
+                torch.ops.sgl_kernel.apply_rotary_emb_cpu(
+                    q, k, freqs_real, positions, inverse
+                )
+                atol = rtol = precision[dtype]
+                torch.testing.assert_close(q, q_ref, atol=atol, rtol=rtol)
+                if k is not None:
+                    torch.testing.assert_close(k, k_ref, atol=atol, rtol=rtol)
 
 
 if __name__ == "__main__":

@@ -38,6 +38,12 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_world_size,
 )
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention, USPAttention
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _usp_input_all_to_all,
+    _usp_input_all_to_all_varlen,
+    _usp_output_all_to_all,
+    _usp_output_all_to_all_varlen,
+)
 from sglang.multimodal_gen.runtime.layers.elementwise import MulAdd
 from sglang.multimodal_gen.runtime.layers.kvcache.causal_attention_cache import (
     CausalSelfAttentionKVCache,
@@ -65,12 +71,6 @@ from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     RotaryEmbedding,
     get_rotary_pos_embed,
 )
-from sglang.multimodal_gen.runtime.layers.usp import (
-    _usp_input_all_to_all,
-    _usp_input_all_to_all_varlen,
-    _usp_output_all_to_all,
-    _usp_output_all_to_all_varlen,
-)
 from sglang.multimodal_gen.runtime.layers.visual_embedding import (
     PatchEmbed,
     WanCamControlPatchEmbedding,
@@ -79,7 +79,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     request_allows_lossless,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -530,8 +530,6 @@ class LingBotWorldTransformerBlock(nn.Module):
         added_kv_proj_dim: int | None = None,
         supported_attention_backends=None,
         prefix: str = "",
-        attention_type: str = "original",
-        sla_topk: float = 0.1,
         quant_config: QuantizationConfig | None = None,
     ):
         super().__init__()
@@ -584,6 +582,7 @@ class LingBotWorldTransformerBlock(nn.Module):
 
         self.attn1 = USPAttention(
             num_heads=self.local_num_heads,
+            global_num_heads=num_heads,
             head_size=self.dim_head,
             causal=False,
             supported_attention_backends=supported_attention_backends,

@@ -14,8 +14,8 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
-register_cuda_ci(est_time=13, stage="extra-a", runner_config="1-gpu-small")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cuda_ci(est_time=15, stage="extra-a", runner_config="1-gpu-small")
 
 
 def make_conv_bundle(device, page_size=1, lazy=True, state_slots=40):
@@ -48,7 +48,7 @@ def make_conv_bundle(device, page_size=1, lazy=True, state_slots=40):
         swa_max_total_num_tokens=64,
         max_mamba_cache_size=state_slots,
         model_context_len=64,
-        extra_max_context_len=0,
+        req_to_token_row_width=64,
         max_num_reqs=4,
         enable_memory_saver=False,
         enable_mamba_extra_buffer=False,

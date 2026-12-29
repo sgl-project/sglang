@@ -9,7 +9,10 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.arg_groups.model_overrides import minimax_m3_hip as _hip
-from sglang.srt.configs.quant_utils import get_quantization_config
+from sglang.srt.configs.quant_utils import (
+    LOADER_RESOLVED_QUANT_METHODS,
+    get_quantization_config,
+)
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
 
@@ -51,7 +54,8 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
         and not server_args._quantization_explicitly_unset
         and quant_method is not None
     ):
-        overrides["quantization"] = quant_method
+        if quant_method not in LOADER_RESOLVED_QUANT_METHODS:
+            overrides["quantization"] = quant_method
         quant_resolved = quant_method
 
     if quant_resolved == "minimax_m3_nvfp4":
@@ -99,8 +103,8 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
             # Draft tokens come from a cross-rank candidate gather and the greedy
             # accept from gathered target logits, so the ranks agree without
             # rank 0's broadcasts; keep only the RNG-dependent sites.
-            if algorithm == "DSPARK" and not envs.SGLANG_SPEC_TP_SYNC.is_set():
-                envs.SGLANG_SPEC_TP_SYNC.set("rng")
+            if algorithm == "DSPARK":
+                envs.SGLANG_SPEC_TP_SYNC.set_if_unset("rng")
         if cfg.page_size not in (None, 128):
             raise ValueError("M3.1 NVFP4 requires --page-size 128")
         if get_platform().is_hip and get_platform().is_gfx95:
@@ -120,6 +124,12 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
                     "M3.1 NVFP4 flashinfer_trtllm_routed requires "
                     "--moe-a2a-backend none or megamoe"
                 )
+        elif cfg.moe_runner_backend == "flashinfer_cutedsl":
+            if cfg.moe_a2a_backend not in ("none", "deepep"):
+                raise ValueError(
+                    "M3.1 NVFP4 flashinfer_cutedsl requires --moe-a2a-backend deepep"
+                )
+            overrides.update(moe_a2a_backend="deepep")
         else:
             if cfg.moe_a2a_backend not in ("none", "megamoe"):
                 raise ValueError("M3.1 NVFP4 requires --moe-a2a-backend megamoe")
@@ -127,6 +137,14 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
             if cfg.moe_runner_backend == "auto":
                 overrides["moe_runner_backend"] = "deep_gemm"
         overrides.update(page_size=128)
+        # CUTLASS MXFP8 ships prebuilt and runs prefill faster; CuTe-DSL compiles
+        # one kernel per tuned tactic at every start but decodes large batches
+        # faster, so decode-only servers keep it.
+        if (
+            cfg.fp8_gemm_runner_backend == "auto"
+            and cfg.disaggregation_mode != "decode"
+        ):
+            overrides["fp8_gemm_runner_backend"] = "flashinfer_cutlass"
         if cfg.kv_cache_dtype == "auto":
             overrides["kv_cache_dtype"] = "fp8_e4m3"
         elif cfg.kv_cache_dtype != "fp8_e4m3":
@@ -143,8 +161,7 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
             overrides["attention_backend"] = "triton"
         if cfg.moe_runner_backend == "auto" and quant_resolved == "mxfp8":
             overrides["moe_runner_backend"] = "triton"
-        if not envs.USE_ROCM_AITER_ROPE_BACKEND.is_set():
-            envs.USE_ROCM_AITER_ROPE_BACKEND.set("0")
+        envs.USE_ROCM_AITER_ROPE_BACKEND.set_if_unset("0")
         aiter_fusion_resolved = cfg.enable_aiter_allreduce_fusion
         if cfg.ep_size > 1 and cfg.moe_a2a_backend == "none" and aiter_fusion_resolved:
             logger.warning(

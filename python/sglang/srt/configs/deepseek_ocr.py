@@ -2,6 +2,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+import numpy as np
 import torch
 from PIL import Image, ImageOps
 from torchvision.transforms import InterpolationMode
@@ -13,6 +14,9 @@ from transformers import (
     ProcessorMixin,
 )
 
+from sglang.srt.configs.deepseekvl2 import DeepseekV2Config, DictOutput
+from sglang.srt.configs.deepseekvl2 import ImageTransform as VL2ImageTransform
+from sglang.srt.configs.deepseekvl2 import init_vl2_tokenizer
 from sglang.srt.multimodal.customized_mm_processor_utils import (
     register_customized_processor,
 )
@@ -97,23 +101,6 @@ def pad_image(
     return result.contiguous()
 
 
-class DictOutput(object):
-    def items(self):
-        return self.__dict__.items()
-
-    def keys(self):
-        return self.__dict__.keys()
-
-    def __getitem__(self, item):
-        return self.__dict__[item]
-
-    def __contains__(self, key):
-        return key in self.__dict__
-
-    def __setitem__(self, key, value):
-        self.__dict__[key] = value
-
-
 @dataclass
 class VLChatProcessorOutput(DictOutput):
     input_ids: torch.LongTensor
@@ -129,33 +116,38 @@ class VLChatProcessorOutput(DictOutput):
         return len(self.input_ids)
 
 
-class ImageTransform(object):
-    def __init__(
-        self,
-        mean: Optional[Tuple[float, float, float]] = (0.5, 0.5, 0.5),
-        std: Optional[Tuple[float, float, float]] = (0.5, 0.5, 0.5),
-        normalize: bool = True,
-    ):
-        self.mean = mean
-        self.std = std
-        self.normalize = normalize
+class ImageTransform(VL2ImageTransform):
+    def as_uint8(self, img) -> Optional[torch.Tensor]:
+        """Raw CHW uint8 pixels, or None when only the float transform applies.
 
-        # only load torchvision.transforms when needed
-        try:
-            import torchvision.transforms as T
+        Shipping these instead of the transformed floats is exact: the model maps
+        them through `uint8_lut`, built by this very transform, so it recovers the
+        same float values bit for bit at a quarter of the transfer size.
+        """
+        if not self.normalize:
+            return None
+        if isinstance(img, Image.Image):
+            if img.mode != "RGB":
+                return None
+            arr = np.asarray(img)
+            if arr.dtype != np.uint8 or arr.ndim != 3:
+                return None
+            return torch.from_numpy(arr.copy()).permute(2, 0, 1).contiguous()
+        if (
+            isinstance(img, torch.Tensor)
+            and img.dtype == torch.uint8
+            and img.dim() == 3
+        ):
+            return img.contiguous()
+        return None
 
-            # FIXME: add version check for gguf
-        except ImportError as err:
-            raise ImportError(
-                "Please install torchvision via `pip install torchvision` to use Deepseek-VL2."
-            ) from err
-
-        transform_pipelines = [T.ToTensor()]
-
-        if normalize:
-            transform_pipelines.append(T.Normalize(mean, std))
-
-        self.transform = T.Compose(transform_pipelines)
+    def uint8_lut(self) -> torch.Tensor:
+        """float32 [256]: this transform applied to every uint8 value."""
+        ramp = np.arange(256, dtype=np.uint8).reshape(1, 256, 1).repeat(3, axis=2)
+        out = self(Image.fromarray(ramp))
+        lut = out[:, 0, :]
+        assert torch.equal(lut[0], lut[1]) and torch.equal(lut[0], lut[2])
+        return lut[0].contiguous()
 
     def __call__(self, img):
         if isinstance(img, torch.Tensor):
@@ -171,6 +163,25 @@ class ImageTransform(object):
             return x
         x = self.transform(img)
         return x
+
+
+def unify_pixel_dtype(image_transform: ImageTransform, *lists):
+    """All-uint8 stays uint8; otherwise expand uint8 entries to the float transform."""
+    tensors = [t for lst in lists for t in lst]
+    if all(t.dtype == torch.uint8 for t in tensors):
+        return lists
+    lut = None
+    out = []
+    for lst in lists:
+        conv = []
+        for t in lst:
+            if t.dtype == torch.uint8:
+                if lut is None:
+                    lut = image_transform.uint8_lut()
+                t = lut[t.long()]
+            conv.append(t)
+        out.append(conv)
+    return tuple(out)
 
 
 def find_closest_aspect_ratio(aspect_ratio, target_ratios, width, height, image_size):
@@ -281,6 +292,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
         mask_prompt: bool = True,
         ignore_id: int = -100,
         ocr2_mode: bool = False,
+        max_crops: int = MAX_CROPS,
         **kwargs,
     ):
 
@@ -297,47 +309,28 @@ class DeepseekOCRProcessor(ProcessorMixin):
         self.image_transform = ImageTransform(
             mean=image_mean, std=image_std, normalize=normalize
         )
-        self.tokenizer = tokenizer
-        # must set this，padding side with make a difference in batch inference
-        self.tokenizer.padding_side = "left"
-
-        # add the pad_token as special token to use 'tokenizer.pad_token' and 'tokenizer.pad_token_id'
-        if tokenizer.pad_token is None:
-            self.tokenizer.add_special_tokens({"pad_token": pad_token})
-
-        # add image token
-        image_token_id = self.tokenizer.vocab.get(image_token)
-        if image_token_id is None:
-            special_tokens = [image_token]
-            special_tokens_dict = {"additional_special_tokens": special_tokens}
-            self.tokenizer.add_special_tokens(special_tokens_dict)
-        self.image_token_id = self.tokenizer.vocab.get(image_token)
-
-        # add five special tokens for grounding-related tasks
-        # <|ref|>, <|/ref|>, <|det|>, <|/det|>, <|grounding|>
-        special_tokens = ["<|ref|>", "<|/ref|>", "<|det|>", "<|/det|>", "<|grounding|>"]
-        special_tokens_dict = {"additional_special_tokens": special_tokens}
-        self.tokenizer.add_special_tokens(special_tokens_dict)
-
-        # add special tokens for SFT data
-        special_tokens = ["<|User|>", "<|Assistant|>"]
-        special_tokens_dict = {"additional_special_tokens": special_tokens}
-        self.tokenizer.add_special_tokens(special_tokens_dict)
-
-        self.image_token = image_token
-        self.pad_token = pad_token
+        init_vl2_tokenizer(self, tokenizer, pad_token, image_token)
+        # Ship raw uint8 pixels (see ImageTransform.as_uint8) when the model can
+        # rebuild the transform exactly: it does for the shared (0.5, 0.5, 0.5)
+        # mean/std of both DeepSeek-OCR checkpoints.
+        self.uint8_pixels = (
+            normalize
+            and tuple(image_mean) == (0.5, 0.5, 0.5)
+            and tuple(image_std) == (0.5, 0.5, 0.5)
+        )
         self.add_special_token = add_special_token
         self.sft_format = sft_format
         self.mask_prompt = mask_prompt
         self.ignore_id = ignore_id
         self.ocr2_mode = ocr2_mode
+        self.max_crops = max_crops
 
         super().__init__(
             tokenizer,
             **kwargs,
         )
 
-    def format_messages_v2(self, messages: str, pil_images, max_req_input_len=-1):
+    def format_messages_v2(self, messages: str, pil_images):
         """play the role of format_messages_v2 and get_images_info in the last version"""
         masked_tokenized_data = []  # labels
         images_list = []
@@ -409,7 +402,6 @@ class DeepseekOCRProcessor(ProcessorMixin):
         apply_sft_format: bool = False,
         inference_mode: bool = True,
         system_prompt: str = "",
-        max_req_input_len: int = -1,
         cropping: bool = True,
         **kwargs,
     ):
@@ -442,7 +434,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
             images_seq_mask,
             images_spatial_crop,
             images_crop,
-        ) = self.format_messages_v2(prompt, images, max_req_input_len)
+        ) = self.format_messages_v2(prompt, images)
 
         target_ids = torch.LongTensor(masked_tokenized_str)
 
@@ -484,7 +476,6 @@ class DeepseekOCRProcessor(ProcessorMixin):
         apply_sft_format: bool = False,
         inference_mode: bool = True,
         system_prompt: str = "",
-        max_req_input_len: int = -1,
         text: list[str] = None,
         **kwargs,
     ):
@@ -498,10 +489,16 @@ class DeepseekOCRProcessor(ProcessorMixin):
             apply_sft_format=apply_sft_format,
             inference_mode=inference_mode,
             system_prompt=system_prompt,
-            max_req_input_len=max_req_input_len,
         )
 
         return prepare
+
+    def _transform_pixels(self, img):
+        if self.uint8_pixels:
+            raw = self.image_transform.as_uint8(img)
+            if raw is not None:
+                return raw
+        return self.image_transform(img)
 
     def tokenize_with_images(
         self,
@@ -513,7 +510,6 @@ class DeepseekOCRProcessor(ProcessorMixin):
     ):
         """Tokenize text with <image> tags."""
 
-        conversation = conversation
         assert conversation.count(self.image_token) == len(images)
         text_splits = conversation.split(self.image_token)
         images_list, images_crop_list, images_seq_mask, images_spatial_crop = (
@@ -542,7 +538,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
             else:
                 if cropping:
                     images_crop_raw, crop_ratio = dynamic_preprocess(
-                        image, image_size=self.image_size
+                        image, max_num=self.max_crops, image_size=self.image_size
                     )
                 else:
                     crop_ratio = [1, 1]
@@ -559,14 +555,14 @@ class DeepseekOCRProcessor(ProcessorMixin):
                 (self.base_size, self.base_size),
                 tuple(int(x * 255) for x in self.image_transform.mean),
             )
-            images_list.append(self.image_transform(global_view))
+            images_list.append(self._transform_pixels(global_view))
 
             num_width_tiles, num_height_tiles = crop_ratio
             images_spatial_crop.append([num_width_tiles, num_height_tiles])
 
             if num_width_tiles > 1 or num_height_tiles > 1:
                 for i in range(len(images_crop_raw)):
-                    images_crop_list.append(self.image_transform(images_crop_raw[i]))
+                    images_crop_list.append(self._transform_pixels(images_crop_raw[i]))
 
             """add image tokens"""
             num_queries = math.ceil(
@@ -643,15 +639,18 @@ class DeepseekOCRProcessor(ProcessorMixin):
         )
         input_ids[input_ids < 0] = self.pad_id
 
-        inference_mode = True
+        # Remove the ending eos token
+        assert input_ids[-1] == self.eos_id
+        input_ids = input_ids[:-1]
+        target_ids = target_ids[:-1]
+        images_seq_mask = images_seq_mask[:-1]
 
-        if inference_mode:
-            # Remove the ending eos token
-            assert input_ids[-1] == self.eos_id
-            input_ids = input_ids[:-1]
-            target_ids = target_ids[:-1]
-            images_seq_mask = images_seq_mask[:-1]
-
+        images_list, images_crop_list = unify_pixel_dtype(
+            self.image_transform, images_list, images_crop_list
+        )
+        placeholder_dtype = (
+            images_list[0].dtype if images_list else torch.get_default_dtype()
+        )
         if len(images_list) == 0:
             pixel_values = torch.zeros((1, 3, self.base_size, self.base_size))
             images_spatial_crop = torch.zeros((1, 1), dtype=torch.long)
@@ -665,7 +664,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
                 images_crop = torch.stack(images_crop_list, dim=0).unsqueeze(0)
             else:
                 images_crop = torch.zeros(
-                    (1, 3, self.image_size, self.image_size)
+                    (1, 3, self.image_size, self.image_size), dtype=placeholder_dtype
                 ).unsqueeze(0)
 
         input_ids = input_ids.unsqueeze(0)
@@ -759,106 +758,6 @@ class MlpProjectorConfig(PretrainedConfig):
         self.downsample_ratio = downsample_ratio
 
         super().__init__(**kwargs)
-
-
-class DeepseekV2Config(PretrainedConfig):
-    model_type = "deepseek_v2"
-    keys_to_ignore_at_inference = ["past_key_values"]
-
-    def __init__(
-        self,
-        vocab_size=102400,
-        hidden_size=4096,
-        intermediate_size=11008,
-        moe_intermediate_size=1407,
-        num_hidden_layers=30,
-        num_attention_heads=32,
-        num_key_value_heads=32,
-        n_shared_experts=None,
-        n_routed_experts=None,
-        ep_size=1,
-        routed_scaling_factor=1.0,
-        kv_lora_rank=512,
-        q_lora_rank=1536,
-        qk_rope_head_dim=64,
-        v_head_dim=128,
-        qk_nope_head_dim=128,
-        topk_method="gready",
-        n_group=None,
-        topk_group=None,
-        num_experts_per_tok=None,
-        moe_layer_freq=1,
-        first_k_dense_replace=0,
-        norm_topk_prob=False,
-        scoring_func="softmax",
-        aux_loss_alpha=0.001,
-        seq_aux=True,
-        hidden_act="silu",
-        max_position_embeddings=2048,
-        initializer_range=0.02,
-        rms_norm_eps=1e-6,
-        use_cache=True,
-        pad_token_id=None,
-        bos_token_id=100000,
-        eos_token_id=100001,
-        pretraining_tp=1,
-        tie_word_embeddings=False,
-        rope_theta=10000.0,
-        rope_scaling=None,
-        attention_bias=False,
-        attention_dropout=0.0,
-        use_mla=True,
-        **kwargs,
-    ):
-        self.vocab_size = vocab_size
-        self.max_position_embeddings = max_position_embeddings
-        self.hidden_size = hidden_size
-        self.intermediate_size = intermediate_size
-        self.moe_intermediate_size = moe_intermediate_size
-        self.num_hidden_layers = num_hidden_layers
-        self.num_attention_heads = num_attention_heads
-        self.n_shared_experts = n_shared_experts
-        self.n_routed_experts = n_routed_experts
-        self.ep_size = ep_size
-        self.routed_scaling_factor = routed_scaling_factor
-        self.kv_lora_rank = kv_lora_rank
-        self.q_lora_rank = q_lora_rank
-        self.qk_rope_head_dim = qk_rope_head_dim
-        self.v_head_dim = v_head_dim
-        self.qk_nope_head_dim = qk_nope_head_dim
-        self.topk_method = topk_method
-        self.n_group = n_group
-        self.topk_group = topk_group
-        self.num_experts_per_tok = num_experts_per_tok
-        self.moe_layer_freq = moe_layer_freq
-        self.first_k_dense_replace = first_k_dense_replace
-        self.norm_topk_prob = norm_topk_prob
-        self.scoring_func = scoring_func
-        self.aux_loss_alpha = aux_loss_alpha
-        self.seq_aux = seq_aux
-        # for backward compatibility
-        if num_key_value_heads is None:
-            num_key_value_heads = num_attention_heads
-
-        self.num_key_value_heads = num_key_value_heads
-        self.hidden_act = hidden_act
-        self.initializer_range = initializer_range
-        self.rms_norm_eps = float(rms_norm_eps)
-        self.pretraining_tp = pretraining_tp
-        self.use_cache = use_cache
-        self.rope_theta = rope_theta
-        self.rope_scaling = rope_scaling
-        self.attention_bias = attention_bias
-        self.attention_dropout = attention_dropout
-        self.use_mla = use_mla
-
-        super().__init__(
-            pad_token_id=pad_token_id,
-            bos_token_id=bos_token_id,
-            eos_token_id=eos_token_id,
-            tie_word_embeddings=tie_word_embeddings,
-            **kwargs,
-        )
 
 
 @register_customized_processor(processor_class=DeepseekOCRProcessor)

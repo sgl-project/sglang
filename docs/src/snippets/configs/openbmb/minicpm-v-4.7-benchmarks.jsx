@@ -1,8 +1,8 @@
-// Speed: `python3 -m sglang.benchmark.serving --flush-cache` against the exact cell
+// Speed: `python3 -m sglang.benchmark.server_traffic --flush-cache` against the exact cell
 // command on one GPU, PR #41993 head on top of nightly main, so sglang_version
 // names the PR rather than a release. Base rows use random 8192/1024; DSPARK
 // rows use sharegpt, because random tokens collapse draft acceptance.
-// tokens_per_sec_per_gpu is bench_serving's total (input+output) throughput;
+// tokens_per_sec_per_gpu is server_traffic's total (input+output) throughput;
 // sharegpt has no fixed in/out ratio, so it is read from the logs, not derived.
 //
 // GSM8K (GB300 only): sgl-eval, full 1,319 questions, temperature 1.0 /
@@ -22,7 +22,7 @@ export const benchmarks = [
       { workload: { dataset: "random", isl: 8192, osl: 1024, max_concurrency: 16 },
         ttft_ms: 470.91, tpot_ms: 2.24, tokens_per_sec_per_gpu: 53270 },
     ],
-    notes: "1×GB300, TP=1. Speed: bench_serving random 8192/1024, --flush-cache. GSM8K stop rate 100%.",
+    notes: "1×GB300, TP=1. Speed: server_traffic random 8192/1024, --flush-cache. GSM8K stop rate 100%.",
   },
   {
     match: { hw: "gb300", variant: "1b", quant: "bf16", nodes: "single", spec: "dspark" },
@@ -34,7 +34,7 @@ export const benchmarks = [
       { workload: { dataset: "sharegpt", max_concurrency: 16 },
         ttft_ms: 248.32, tpot_ms: 7.48, tokens_per_sec_per_gpu: 5452 },
     ],
-    notes: "1×GB300, TP=1, DSPARK with openbmb/MiniCPM-V-4.7-1B-DSpark. Speed: bench_serving sharegpt, --flush-cache. GSM8K stop rate 99.92% (one of 1,319 requests did not emit EOS at temperature 1.0); accept length about 2.5.",
+    notes: "1×GB300, TP=1, DSPARK with openbmb/MiniCPM-V-4.7-1B-DSpark. Speed: server_traffic sharegpt, --flush-cache. GSM8K stop rate 99.92% (one of 1,319 requests did not emit EOS at temperature 1.0); accept length about 2.5.",
   },
   {
     match: { hw: "gb300", variant: "35b-a3b", quant: "bf16", nodes: "single", spec: "none" },
@@ -46,7 +46,7 @@ export const benchmarks = [
       { workload: { dataset: "random", isl: 8192, osl: 1024, max_concurrency: 16 },
         ttft_ms: 1242.16, tpot_ms: 9.01, tokens_per_sec_per_gpu: 14094 },
     ],
-    notes: "1×GB300, TP=1. Speed: bench_serving random 8192/1024, --flush-cache. GSM8K (measured at TP=2) stop rate 100%.",
+    notes: "1×GB300, TP=1. Speed: server_traffic random 8192/1024, --flush-cache. GSM8K (measured at TP=2) stop rate 100%.",
   },
   {
     match: { hw: "gb300", variant: "35b-a3b", quant: "bf16", nodes: "single", spec: "dspark" },
@@ -58,7 +58,7 @@ export const benchmarks = [
       { workload: { dataset: "sharegpt", max_concurrency: 16 },
         ttft_ms: 842.83, tpot_ms: 16.38, tokens_per_sec_per_gpu: 2267 },
     ],
-    notes: "1×GB300, TP=1, DSPARK with openbmb/MiniCPM-V-4.7-35B-A3B-DSpark. Speed: bench_serving sharegpt, --flush-cache. GSM8K (measured at TP=2) stop rate 100%; accept length about 3.3.",
+    notes: "1×GB300, TP=1, DSPARK with openbmb/MiniCPM-V-4.7-35B-A3B-DSpark. Speed: server_traffic sharegpt, --flush-cache. GSM8K (measured at TP=2) stop rate 100%; accept length about 3.3.",
   },
   {
     match: { hw: "gb300", variant: "35b-a3b", quant: "fp8", nodes: "single", spec: "none" },
@@ -70,7 +70,7 @@ export const benchmarks = [
       { workload: { dataset: "random", isl: 8192, osl: 1024, max_concurrency: 16 },
         ttft_ms: 1057.92, tpot_ms: 7.94, tokens_per_sec_per_gpu: 16059 },
     ],
-    notes: "1×GB300, TP=1. Speed: bench_serving random 8192/1024, --flush-cache. GSM8K (measured at TP=2) stop rate 100%.",
+    notes: "1×GB300, TP=1. Speed: server_traffic random 8192/1024, --flush-cache. GSM8K (measured at TP=2) stop rate 100%.",
   },
   {
     match: { hw: "gb300", variant: "35b-a3b", quant: "fp8", nodes: "single", spec: "dspark" },
@@ -82,7 +82,7 @@ export const benchmarks = [
       { workload: { dataset: "sharegpt", max_concurrency: 16 },
         ttft_ms: 458.23, tpot_ms: 14.94, tokens_per_sec_per_gpu: 2546 },
     ],
-    notes: "1×GB300, TP=1, DSPARK with openbmb/MiniCPM-V-4.7-35B-A3B-DSpark. Speed: bench_serving sharegpt, --flush-cache. GSM8K (measured at TP=2) stop rate 100%; accept length about 3.3.",
+    notes: "1×GB300, TP=1, DSPARK with openbmb/MiniCPM-V-4.7-35B-A3B-DSpark. Speed: server_traffic sharegpt, --flush-cache. GSM8K (measured at TP=2) stop rate 100%; accept length about 3.3.",
   },
   {
     match: { hw: "gb300", variant: "35b-a3b", quant: "int4", nodes: "single", spec: "none" },
@@ -94,7 +94,7 @@ export const benchmarks = [
       { workload: { dataset: "random", isl: 8192, osl: 1024, max_concurrency: 16 },
         ttft_ms: 6068.66, tpot_ms: 51.34, tokens_per_sec_per_gpu: 2516 },
     ],
-    notes: "1×GB300, TP=1. Speed: bench_serving random 8192/1024, --flush-cache. GSM8K stop rate 100%.",
+    notes: "1×GB300, TP=1. Speed: server_traffic random 8192/1024, --flush-cache. GSM8K stop rate 100%.",
   },
   {
     match: { hw: "gb300", variant: "35b-a3b", quant: "int4", nodes: "single", spec: "dspark" },
@@ -106,7 +106,7 @@ export const benchmarks = [
       { workload: { dataset: "sharegpt", max_concurrency: 16 },
         ttft_ms: 643.95, tpot_ms: 51.04, tokens_per_sec_per_gpu: 747 },
     ],
-    notes: "1×GB300, TP=1, DSPARK with openbmb/MiniCPM-V-4.7-35B-A3B-DSpark. Speed: bench_serving sharegpt, --flush-cache. GSM8K stop rate 100%; accept length about 3.3.",
+    notes: "1×GB300, TP=1, DSPARK with openbmb/MiniCPM-V-4.7-35B-A3B-DSpark. Speed: server_traffic sharegpt, --flush-cache. GSM8K stop rate 100%; accept length about 3.3.",
   },
   {
     match: { hw: "h200", variant: "1b", quant: "bf16", nodes: "single", spec: "none" },
@@ -117,7 +117,7 @@ export const benchmarks = [
       { workload: { dataset: "random", isl: 8192, osl: 1024, max_concurrency: 16 },
         ttft_ms: 438.99, tpot_ms: 2.14, tokens_per_sec_per_gpu: 55898 },
     ],
-    notes: "1×H200, TP=1. Speed: bench_serving random 8192/1024, --flush-cache.",
+    notes: "1×H200, TP=1. Speed: server_traffic random 8192/1024, --flush-cache.",
   },
   {
     match: { hw: "h200", variant: "1b", quant: "bf16", nodes: "single", spec: "dspark" },
@@ -128,7 +128,7 @@ export const benchmarks = [
       { workload: { dataset: "sharegpt", max_concurrency: 16 },
         ttft_ms: 233.95, tpot_ms: 6.63, tokens_per_sec_per_gpu: 6240 },
     ],
-    notes: "1×H200, TP=1, DSPARK with openbmb/MiniCPM-V-4.7-1B-DSpark. Speed: bench_serving sharegpt, --flush-cache.",
+    notes: "1×H200, TP=1, DSPARK with openbmb/MiniCPM-V-4.7-1B-DSpark. Speed: server_traffic sharegpt, --flush-cache.",
   },
   {
     match: { hw: "h200", variant: "35b-a3b", quant: "bf16", nodes: "single", spec: "none" },
@@ -139,7 +139,7 @@ export const benchmarks = [
       { workload: { dataset: "random", isl: 8192, osl: 1024, max_concurrency: 16 },
         ttft_ms: 1347.42, tpot_ms: 10.59, tokens_per_sec_per_gpu: 12103 },
     ],
-    notes: "1×H200, TP=1. Speed: bench_serving random 8192/1024, --flush-cache.",
+    notes: "1×H200, TP=1. Speed: server_traffic random 8192/1024, --flush-cache.",
   },
   {
     match: { hw: "h200", variant: "35b-a3b", quant: "bf16", nodes: "single", spec: "dspark" },
@@ -150,7 +150,7 @@ export const benchmarks = [
       { workload: { dataset: "sharegpt", max_concurrency: 16 },
         ttft_ms: 230.7, tpot_ms: 11.33, tokens_per_sec_per_gpu: 3314 },
     ],
-    notes: "1×H200, TP=1, DSPARK with openbmb/MiniCPM-V-4.7-35B-A3B-DSpark. Speed: bench_serving sharegpt, --flush-cache.",
+    notes: "1×H200, TP=1, DSPARK with openbmb/MiniCPM-V-4.7-35B-A3B-DSpark. Speed: server_traffic sharegpt, --flush-cache.",
   },
   {
     match: { hw: "h200", variant: "35b-a3b", quant: "fp8", nodes: "single", spec: "none" },
@@ -161,7 +161,7 @@ export const benchmarks = [
       { workload: { dataset: "random", isl: 8192, osl: 1024, max_concurrency: 16 },
         ttft_ms: 1080.17, tpot_ms: 8.37, tokens_per_sec_per_gpu: 15280 },
     ],
-    notes: "1×H200, TP=1. Speed: bench_serving random 8192/1024, --flush-cache.",
+    notes: "1×H200, TP=1. Speed: server_traffic random 8192/1024, --flush-cache.",
   },
   {
     match: { hw: "h200", variant: "35b-a3b", quant: "fp8", nodes: "single", spec: "dspark" },
@@ -172,7 +172,7 @@ export const benchmarks = [
       { workload: { dataset: "sharegpt", max_concurrency: 16 },
         ttft_ms: 170.36, tpot_ms: 11.12, tokens_per_sec_per_gpu: 3506 },
     ],
-    notes: "1×H200, TP=1, DSPARK with openbmb/MiniCPM-V-4.7-35B-A3B-DSpark. Speed: bench_serving sharegpt, --flush-cache.",
+    notes: "1×H200, TP=1, DSPARK with openbmb/MiniCPM-V-4.7-35B-A3B-DSpark. Speed: server_traffic sharegpt, --flush-cache.",
   },
   {
     match: { hw: "h200", variant: "35b-a3b", quant: "int4", nodes: "single", spec: "none" },
@@ -183,7 +183,7 @@ export const benchmarks = [
       { workload: { dataset: "random", isl: 8192, osl: 1024, max_concurrency: 16 },
         ttft_ms: 1519.9, tpot_ms: 7.63, tokens_per_sec_per_gpu: 15808 },
     ],
-    notes: "1×H200, TP=1. Speed: bench_serving random 8192/1024, --flush-cache.",
+    notes: "1×H200, TP=1. Speed: server_traffic random 8192/1024, --flush-cache.",
   },
   {
     match: { hw: "h200", variant: "35b-a3b", quant: "int4", nodes: "single", spec: "dspark" },
@@ -194,7 +194,7 @@ export const benchmarks = [
       { workload: { dataset: "sharegpt", max_concurrency: 16 },
         ttft_ms: 169.74, tpot_ms: 10.92, tokens_per_sec_per_gpu: 3601 },
     ],
-    notes: "1×H200, TP=1, DSPARK with openbmb/MiniCPM-V-4.7-35B-A3B-DSpark. Speed: bench_serving sharegpt, --flush-cache.",
+    notes: "1×H200, TP=1, DSPARK with openbmb/MiniCPM-V-4.7-35B-A3B-DSpark. Speed: server_traffic sharegpt, --flush-cache.",
   },
   { match: { hw: "h100", variant: "1b",      quant: "bf16", nodes: "single" } },
   { match: { hw: "h100", variant: "35b-a3b", quant: "fp8",  nodes: "single" } },

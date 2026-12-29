@@ -2,9 +2,14 @@
 title: Nemotron 3 Nano Omni
 metatags:
     description: "Deploy NVIDIA Nemotron 3 Nano Omni multimodal MoE model with SGLang - text, image, video, and audio inputs with reasoning and tool calling."
+modalities: [text]
+capabilities: [vlm, mllm, vqa, video-understanding, moe, reasoning, tool-calling]
 ---
 
-import { Nemotron3NanoOmniDeployment } from '/src/snippets/autoregressive/nemotron3-nano-omni-deployment.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/nvidia/nemotron3-nano-omni.jsx";
 
 ## 1. Model Introduction
 
@@ -62,7 +67,7 @@ This section provides a progressive guide from quick deployment to performance t
 
 **Interactive Command Generator**: select hardware, model variant, and common knobs to generate a launch command.
 
-<Nemotron3NanoOmniDeployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
@@ -81,7 +86,7 @@ This section provides a progressive guide from quick deployment to performance t
 
 - **Reasoning parser:**
 
-    Append `--reasoning-parser deepseek-r1` to enable structured reasoning traces (`reasoning_content` field in the response).
+    Append `--reasoning-parser nemotron_3` to enable structured reasoning traces (`reasoning_content` field in the response). It follows the per-request `enable_thinking` setting, so with reasoning off the answer stays in `content`.
 
 - **Tool calling:**
 
@@ -99,7 +104,7 @@ sglang serve \
   --tp 4 \
   --trust-remote-code \
   --tool-call-parser qwen3_coder \
-  --reasoning-parser deepseek-r1
+  --reasoning-parser nemotron_3
 ```
 
 ### 4.1 Basic Usage (Text)
@@ -448,7 +453,7 @@ sglang serve \
   --tp 4 \
   --trust-remote-code \
   --tool-call-parser qwen3_coder \
-  --reasoning-parser deepseek-r1
+  --reasoning-parser nemotron_3
 ```
 
 **NVFP4 variant** (maximum efficiency on Blackwell B200):
@@ -461,7 +466,7 @@ sglang serve \
   --tp 4 \
   --trust-remote-code \
   --tool-call-parser qwen3_coder \
-  --reasoning-parser deepseek-r1
+  --reasoning-parser nemotron_3
 ```
 
 ---
@@ -496,7 +501,7 @@ sglang serve \
 Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 \
   --port 30000 \
@@ -565,7 +570,7 @@ sglang serve \
   --trust-remote-code \
   --tp 4 \
   --attention-backend flashinfer \
-  --reasoning-parser deepseek-r1
+  --reasoning-parser nemotron_3
 ```
 
 #### 5.3.1 GSM8K Benchmark

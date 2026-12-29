@@ -8,12 +8,11 @@ import unittest
 from pathlib import Path
 from typing import ClassVar, Optional
 
-from sglang.benchmark.one_batch_server import (
-    BenchArgs,
-    BenchOneCaseResult,
+from sglang.benchmark.server_batch import (
+    ServerBatchArgs,
+    ServerBatchResult,
     run_benchmark_internal,
 )
-from sglang.srt.entrypoints.http_server import launch_server
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import (
@@ -24,7 +23,7 @@ from sglang.test.test_utils import (
 # CUDA-only: this self-bench asserts a 1.0% kv_canary overhead budget tuned on
 # the CUDA (H100) runner. On ROCm the measured overhead is ~1.26%, so the
 # benchmark is not portable as-is; keep it off AMD CI rather than register-and-skip.
-register_cuda_ci(est_time=480, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=667, stage="nightly", runner_config="1-gpu-large")
 
 
 _QWEN3_MODEL = "Qwen/Qwen3-30B-A3B"
@@ -52,7 +51,7 @@ def _make_server_args(
         *ADMIN_LAUNCH_ARGS_FOR_TEST,
     ]
     if disable_cuda_graph:
-        extra.append("--disable-cuda-graph")
+        extra.extend(["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"])
     if canary_on:
         extra += ["--kv-canary", "raise"]
     extra += ["--port", str(DEFAULT_PORT_FOR_SRT_TEST_RUNNER)]
@@ -70,8 +69,8 @@ def _make_bench_args(
     output_len: int,
     num_runs: int,
     skip_warmup: bool,
-) -> BenchArgs:
-    return BenchArgs(
+) -> ServerBatchArgs:
+    return ServerBatchArgs(
         run_name=f"canary_self_bench_bs{batch_size}_isl{input_len}_osl{output_len}",
         # run_benchmark_internal runs one case per batch_size entry.
         batch_size=(batch_size,) * num_runs,
@@ -96,7 +95,7 @@ def _run_one_canary_setting(
     profile_steps: int = _PROFILE_STEPS,
     num_runs: int = 1,
     skip_warmup: bool = False,
-) -> list[BenchOneCaseResult]:
+) -> list[ServerBatchResult]:
     server_args = _make_server_args(
         canary_on=canary_on, disable_cuda_graph=disable_cuda_graph
     )
@@ -119,7 +118,6 @@ def _run_one_canary_setting(
     results, _server_info = run_benchmark_internal(
         server_args=server_args,
         bench_args=bench_args,
-        launch_server_func=launch_server,
     )
     if not results:
         # run_benchmark_internal returns no rows when the bench was skipped

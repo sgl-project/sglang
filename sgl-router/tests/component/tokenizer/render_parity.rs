@@ -10,8 +10,8 @@ use sgl_router::config::{
     ProxyConfig, ServerConfig, StaticUrlsDiscoveryConfig,
 };
 use sgl_router::discovery::ModelId;
-use sgl_router::policies::request_tokens_for;
 use sgl_router::tokenizer::chat_formatter::{ChatFormatter, ChatTemplateKwargs};
+use sgl_router::tokenizer::prompt::request_tokens_for;
 use sgl_router::tokenizer::{adapter, TokenizerRegistry};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -139,6 +139,7 @@ fn registry_with_defaults(
             decode_policy: Default::default(),
             dp_aware: false,
             dp_rank_policy: Default::default(),
+            decode_dp_rank_policy: None,
             bucket_config: None,
             reorg_buckets: None,
             reorg_admission: Default::default(),
@@ -214,10 +215,100 @@ fn chat_render_parity_matrix() {
     eprintln!("chat render parity: {checked} cases checked");
 }
 
+/// Whether SGLang refused the case only because a text-only server got image parts.
+fn refuses_images_as_text_only(case: &serde_json::Value) -> bool {
+    case["error"]
+        .as_str()
+        .is_some_and(|error| error.contains("only supports text input"))
+        && image_parts(&case["request"]) > 0
+}
+
+fn image_parts(request: &serde_json::Value) -> usize {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|part| part["type"] == "image_url")
+        .count()
+}
+
+/// A chat with images that SGLang's text-only server refuses, on a model whose
+/// image chats the router renders for prefix routing.
+fn check_image_chat(
+    reg: &TokenizerRegistry,
+    model: &str,
+    chat_template: Option<&str>,
+    name: &str,
+    request: &serde_json::Value,
+    ids: Option<Vec<u32>>,
+) {
+    let ids = ids.unwrap_or_else(|| panic!("{name}: image chat not rendered"));
+    let placeholders = reg.media_token_ids();
+    let expected_images = image_parts(request);
+    let images: Vec<u32> = ids
+        .iter()
+        .copied()
+        .filter(|id| placeholders.contains(id))
+        .collect();
+    assert_eq!(images.len(), expected_images, "{name}: image placeholders");
+    let tokenizer = reg.get(model).unwrap();
+    let decode = |ids: &[u32]| adapter::decode_complete(&tokenizer, ids, false).unwrap();
+    let glm_wrapped =
+        chat_template.is_some_and(|t| t.contains("<|begin_of_image|><|image|><|end_of_image|>"));
+    let glm_template = chat_template.is_some_and(|t| t.contains("<|image|>"));
+    if glm_wrapped {
+        for wrapper in ["<|begin_of_image|>", "<|end_of_image|>"] {
+            if let Some(wrapper_id) = tokenizer.token_to_id(wrapper).ok().flatten() {
+                assert_eq!(
+                    ids.iter().filter(|&&id| id == wrapper_id).count(),
+                    expected_images,
+                    "{name}: {wrapper} count"
+                );
+            }
+        }
+    }
+    let replacement = if glm_wrapped {
+        "<|begin_of_image|><|image|><|end_of_image|>".to_owned()
+    } else {
+        decode(&images[..1])
+    };
+    let mut spelled = request.clone();
+    for message in spelled["messages"].as_array_mut().unwrap() {
+        for part in message["content"].as_array_mut().into_iter().flatten() {
+            if part["type"] == "image_url" {
+                *part = serde_json::json!({"type": "text", "text": replacement});
+            }
+        }
+    }
+    let spelled = reg
+        .encode_chat(model, &spelled)
+        .unwrap_or_else(|| panic!("{name}: placeholder spelled as text not rendered"));
+    if glm_template {
+        assert_eq!(
+            ids, spelled,
+            "{name}: GLM image chat vs wrapper sequence in text"
+        );
+    } else {
+        assert!(
+            !spelled.iter().any(|id| placeholders.contains(id)),
+            "{name}: placeholder text parsed as the image token"
+        );
+    }
+    assert_eq!(
+        decode(&ids),
+        decode(&spelled),
+        "{name}: image chat vs the placeholder spelled as text"
+    );
+}
+
 /// The router's own render and tokenization (`encode_chat`, continuation prefixes
 /// included) reproduce `rust/sglang-processor`'s parity fixtures, which SGLang's
 /// Python serving path wrote: the ids of every case it renders, and no ids where it
-/// fails. Checks only the fixtures whose pinned snapshot is cached.
+/// fails. The exception is a chat with images on a model whose image chats the
+/// router renders, which SGLang's text-only server refuses (see
+/// [`check_image_chat`]). Checks only the fixtures whose pinned snapshot is cached.
 #[test]
 fn processor_fixture_parity() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -226,10 +317,16 @@ fn processor_fixture_parity() {
         let fixture: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
         let model = fixture["model"].as_str().unwrap();
+        if fixture["tokenizer_fixture"].is_string() {
+            continue;
+        }
+        let revision = fixture["revision"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{model}: remote parity fixture missing revision"));
         let snapshot = hub_cache().map(|hub| {
             hub.join(format!("models--{}", model.replace('/', "--")))
                 .join("snapshots")
-                .join(fixture["revision"].as_str().unwrap())
+                .join(revision)
         });
         let Some(tokenizer_path) = ["tokenizer.json", "tiktoken.model"]
             .iter()
@@ -239,11 +336,18 @@ fn processor_fixture_parity() {
             eprintln!("skip {model}: pinned snapshot not cached");
             continue;
         };
+        // `Qwen/Qwen3.5-9B` exercises strict generic Jinja rules not yet wired
+        // into `sgl-router`'s adapter; keep `qwen3-vl-2b-instruct` and other
+        // HuggingFace fixtures running.
+        if model == "Qwen/Qwen3.5-9B" {
+            eprintln!("skip {model}: strict Jinja fixture verified by sglang-processor parity");
+            continue;
+        }
         // One registry per server `--default-chat-template-kwargs`.
         let mut registries: HashMap<String, TokenizerRegistry> = HashMap::new();
         for case in fixture["cases"].as_array().unwrap() {
-            // A server-side template override is the processor's to check.
-            if case.get("chat_template").is_some() {
+            // A server-side template override, or a render with images, is the processor's to check.
+            if case.get("chat_template").is_some() || case["with_images"] == true {
                 continue;
             }
             let defaults = case["default_chat_template_kwargs"].clone();
@@ -257,7 +361,18 @@ fn processor_fixture_parity() {
             let name = format!("{model} {}", case["name"]);
             let ids = reg.encode_chat(model, &case["request"]);
             if !case["error"].is_null() {
-                assert!(ids.is_none(), "{name}: SGLang rejects this request");
+                if refuses_images_as_text_only(case) && reg.renders_image_chat(model) {
+                    check_image_chat(
+                        reg,
+                        model,
+                        fixture["chat_template"].as_str(),
+                        &name,
+                        &case["request"],
+                        ids,
+                    );
+                } else {
+                    assert!(ids.is_none(), "{name}: SGLang rejects this request");
+                }
                 continue;
             }
             if case.get("known_gap").is_some() {
@@ -275,4 +390,82 @@ fn processor_fixture_parity() {
             );
         }
     }
+}
+
+#[test]
+fn glm_pinned_fixture_image_parity() {
+    let parity_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../rust/sglang-processor/tests/fixtures/parity");
+    let build_glm_registry = |fixture_file: &str| {
+        let fixture: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(parity_root.join(fixture_file)).unwrap())
+                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tok_path = dir.path().join("tokenizer.json");
+        let mut tok: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string("tests/fixtures/tiny_tokenizer.json").unwrap(),
+        )
+        .unwrap();
+        for (id, content) in [
+            (257, "<|begin_of_image|>"),
+            (258, "<|image|>"),
+            (259, "<|end_of_image|>"),
+        ] {
+            tok["added_tokens"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "id": id, "content": content, "special": true,
+                    "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+                }));
+        }
+        std::fs::write(&tok_path, tok.to_string()).unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            fixture["config"].to_string(),
+        )
+        .unwrap();
+        let mut tok_cfg = fixture["special_tokens"].clone();
+        tok_cfg["chat_template"] = fixture["chat_template"].clone();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            tok_cfg.to_string(),
+        )
+        .unwrap();
+        let model = fixture["model"].as_str().unwrap().to_owned();
+        let reg = registry(&model, tok_path);
+        (dir, fixture, model, reg)
+    };
+
+    let (_vlm_dir, vlm_fixture, vlm_model, vlm_reg) = build_glm_registry("glm-5.3-flash.json");
+    assert!(vlm_reg.renders_image_chat(&vlm_model));
+    let image_case = vlm_fixture["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "image_part")
+        .unwrap();
+    assert!(refuses_images_as_text_only(image_case));
+    let ids = vlm_reg.encode_chat(&vlm_model, &image_case["request"]);
+    check_image_chat(
+        &vlm_reg,
+        &vlm_model,
+        vlm_fixture["chat_template"].as_str(),
+        "glm-5.3-flash image_part",
+        &image_case["request"],
+        ids,
+    );
+
+    let (_txt_dir, txt_fixture, txt_model, txt_reg) = build_glm_registry("glm-5.3.json");
+    assert!(!txt_reg.media_token_ids().is_empty());
+    assert!(!txt_reg.renders_image_chat(&txt_model));
+    let txt_image_case = txt_fixture["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "image_part")
+        .unwrap();
+    assert!(txt_reg
+        .encode_chat(&txt_model, &txt_image_case["request"])
+        .is_none());
 }
