@@ -5,6 +5,7 @@ keep-list."""
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -277,6 +278,76 @@ class TestHybridNeedsCpuSeqLens(CustomTestCase):
         self.assertFalse(
             self._make(False, False, spec_mode="prefill").needs_cpu_seq_lens
         )
+
+
+class TestPrepareLengthBuffers(CustomTestCase):
+    def _make_batch(self, lengths, device="cpu"):
+        from sglang.srt.managers.req import Req
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
+        from sglang.srt.mem_cache import allocation_sizing as sizing
+        from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+        from sglang.srt.mem_cache.radix_cache import RadixCache
+        from sglang.srt.sampling.sampling_params import SamplingParams
+        from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+
+        self.enterContext(patch.object(sizing, "get_decode_ahead", return_value=2))
+        pool = ReqToTokenPool(len(lengths), 16, device, False)
+        alloc = TokenToKVPoolAllocator(32, torch.float16, device, None, False)
+        cache = RadixCache(CacheInitParams(True, pool, alloc, 1))
+        reqs = [Req(str(n), "", [], SamplingParams(top_k=1)) for n in lengths]
+        for req, n in zip(reqs, lengths):
+            req.kv.set_row_len(n)
+        batch = ScheduleBatch(reqs, pool, alloc, cache, device=device)
+        batch.req_pool_indices = torch.tensor(pool.alloc(reqs), device=device)
+        return DFlashDraftInputV2.create_idle_input("cpu"), batch
+
+    def test_pending_copies_keep_step_lengths(self):
+        """Later steps must not overwrite lengths still queued for transfer."""
+        from sglang.srt.speculative import dflash_info_v2
+
+        draft, batch = self._make_batch([3, 8])
+        draft._ensure_prepare_length_buffers(2, "cpu")
+        pending, copy = [], torch.Tensor.copy_
+
+        def enqueue(dst, src, non_blocking=False):
+            if non_blocking:
+                pending.append(src)
+            return copy(dst, src, non_blocking=non_blocking)
+
+        with (
+            patch.object(dflash_info_v2, "is_pin_memory_available", return_value=True),
+            patch.multiple(torch.Tensor, pin_memory=torch.Tensor.clone, copy_=enqueue),
+        ):
+            for step in range(3):
+                draft.prepare_for_decode(batch)
+                if step == 0:
+                    draft.prepare_for_decode(batch)  # No commit, still reserved.
+                for req in batch.reqs:
+                    req.kv.commit_decode(1)
+        expected = [[3, 8], [5, 10], [5, 10], [6, 11], [6, 11], [7, 12]]
+        self.assertEqual([s.tolist() for s in pending], expected)
+
+    @unittest.skipUnless(
+        _HAS_CUDA and torch.version.hip is None, "requires NVIDIA CUDA"
+    )
+    def test_queued_cuda_steps(self):
+        """Each queued step must write only its own request-table slots."""
+        draft, batch = self._make_batch([0], device="cuda")
+        draft.prepare_for_decode(batch)
+        cur = draft._prepare_cur_kv_lens_gpu_buf
+        table = batch.req_to_token_pool.req_to_token
+        rows = table.new_empty((12, table.size(1)))
+        torch.cuda._sleep(50_000_000)
+        for row in rows:
+            batch.reqs[0].kv.commit_decode(1)
+            draft.prepare_for_decode(batch)
+            row.copy_(table[1])
+        torch.cuda.synchronize()
+        self.assertIs(draft._prepare_cur_kv_lens_gpu_buf, cur)
+        for end, row in enumerate(rows.tolist(), 3):
+            self.assertEqual(row, list(range(1, end + 1)) + [0] * (len(row) - end))
 
 
 if __name__ == "__main__":

@@ -122,30 +122,32 @@ class DFlashDraftInputV2(SpecInput):
     def _ensure_prepare_length_buffers(
         self, bs: int, device: torch.device | str
     ) -> None:
-        pin_memory = is_pin_memory_available(device)
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            # Bare "cuda" follows the current device, but tensors report cuda:N.
+            device = torch.device("cuda", torch.cuda.current_device())
 
         def needs_cpu_alloc(buf: Optional[torch.Tensor]) -> bool:
             return buf is None or buf.numel() < bs
 
         def needs_gpu_alloc(buf: Optional[torch.Tensor]) -> bool:
-            return buf is None or buf.numel() < bs or str(buf.device) != str(device)
+            return buf is None or buf.numel() < bs or buf.device != device
 
         def grown_capacity(buf: Optional[torch.Tensor]) -> int:
             current = 0 if buf is None else int(buf.numel())
             return max(bs, 32, current * 2 if current > 0 else 0)
 
-        # The three CPU scratch buffers grow together; capacity is the only
-        # invariant (batch is int64 non-pinned, cur/nxt are int32 pinned).
+        # The three pageable CPU buffers grow together.
         if needs_cpu_alloc(self._prepare_batch_seq_lens_cpu_buf):
             capacity = grown_capacity(self._prepare_batch_seq_lens_cpu_buf)
             self._prepare_batch_seq_lens_cpu_buf = torch.empty(
                 (capacity,), dtype=torch.int64, device="cpu"
             )
             self._prepare_cur_kv_lens_cpu_buf = torch.empty(
-                (capacity,), dtype=torch.int32, device="cpu", pin_memory=pin_memory
+                (capacity,), dtype=torch.int32, device="cpu"
             )
             self._prepare_nxt_kv_lens_cpu_buf = torch.empty(
-                (capacity,), dtype=torch.int32, device="cpu", pin_memory=pin_memory
+                (capacity,), dtype=torch.int32, device="cpu"
             )
 
         if needs_gpu_alloc(self._prepare_cur_kv_lens_gpu_buf):
@@ -237,8 +239,17 @@ class DFlashDraftInputV2(SpecInput):
             # Only the allocation below reads the device copies, and only when
             # it allocates (most steps stay inside the reserved pages).
             if num_new_tokens > 0:
-                cur_kv_lens.copy_(cur_kv_lens_cpu_t, non_blocking=True)
-                nxt_kv_lens.copy_(nxt_kv_lens_cpu_t, non_blocking=True)
+                # The next step can overwrite scratch before this stream reads it.
+                # PyTorch keeps each pinned snapshot alive through its async copy.
+                pin = is_pin_memory_available(batch.device)
+                cur_kv_lens.copy_(
+                    cur_kv_lens_cpu_t.pin_memory() if pin else cur_kv_lens_cpu_t,
+                    non_blocking=True,
+                )
+                nxt_kv_lens.copy_(
+                    nxt_kv_lens_cpu_t.pin_memory() if pin else nxt_kv_lens_cpu_t,
+                    non_blocking=True,
+                )
 
             alloc_for_spec_decode(
                 batch.tree_cache,
