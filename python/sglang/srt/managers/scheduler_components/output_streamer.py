@@ -40,6 +40,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import BaseFinishReason
 from sglang.srt.managers.scheduler_components.exit_ledger import record_send
+from sglang.srt.managers.scheduler_components.output_sender import SenderWrapper
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.runtime_context import (
     get_observability,
@@ -109,6 +110,11 @@ def _pack_tensor_embeddings(
         t.clone() if t is not None and t.untyped_storage().nbytes() > t.nbytes else t
         for t in tensors
     ], None
+
+
+def _drops_outputs(sender) -> bool:
+    """Whether ``sender`` discards what it is given (ranks other than rank 0)."""
+    return isinstance(sender, SenderWrapper) and sender.socket is None
 
 
 @dataclass(kw_only=True, slots=True)
@@ -465,9 +471,12 @@ class SchedulerOutputStreamer:
 
         per_request_tensors = stacked_tensors = None
         if has_tensor_embeddings:
-            per_request_tensors, stacked_tensors = _pack_tensor_embeddings(
-                tensor_embeddings
-            )
+            if _drops_outputs(self.send_to_detokenizer):
+                per_request_tensors = tensor_embeddings
+            else:
+                per_request_tensors, stacked_tensors = _pack_tensor_embeddings(
+                    tensor_embeddings
+                )
 
         self.send_to_detokenizer.send_output(
             BatchEmbeddingOutput(

@@ -5033,6 +5033,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 embedding = recv_obj.embeddings[i]
                 if recv_obj.tensor_embeddings_stacked is not None:
                     embedding = recv_obj.tensor_embeddings_stacked[i]
+                    if self.crash_dump_folder:
+                        # The crash dump pickles each request, and a row view
+                        # would carry the whole stack.
+                        embedding = embedding.clone()
                 elif (
                     recv_obj.tensor_embeddings is not None
                     and recv_obj.tensor_embeddings[i] is not None

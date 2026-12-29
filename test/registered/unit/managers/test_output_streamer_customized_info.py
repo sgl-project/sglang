@@ -653,14 +653,6 @@ class TestOutputStreamerTensorEmbeddings(unittest.TestCase):
 
     def setUp(self):
         _enter_streamer_scope(self)
-        observability = patch(
-            "sglang.srt.managers.scheduler_components.output_streamer.get_observability",
-            return_value=SimpleNamespace(
-                enable_metrics=False, enable_request_time_stats_logging=False
-            ),
-        )
-        observability.start()
-        self.addCleanup(observability.stop)
 
     def _stream(self, embeddings):
         outputs = []
