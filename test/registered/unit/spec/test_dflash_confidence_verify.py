@@ -4,6 +4,7 @@ feature reads the selector row each draft token came from."""
 
 import sys
 import types
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -157,6 +158,61 @@ def test_planner_schedules_online_confidence_without_a_head(monkeypatch):
     # The four most likely drafts by survival: request 0's three and request
     # 2's first; each request also verifies its anchor.
     assert layout.verify_lens.tolist() == [4, 1, 2]
+
+
+@pytest.mark.parametrize("mode", ["cap-accept", "compact"])
+def test_uninitialized_sps_skips_budget_pricing(monkeypatch, mode):
+    _patch_planner_context(monkeypatch)
+    with envs.SGLANG_RAGGED_VERIFY_MODE.override(mode):
+        planner = _planner(online_confidence=True)
+    assert planner.schedules_verify_budget
+    assert not planner.plans_verify_budget(num_reqs=3)
+
+    # Overlap: skip confidence resolution, clear stale draft budget and still
+    # participate in the DP tier collective (mock only the collective boundary).
+    batch = types.SimpleNamespace(
+        spec_info=types.SimpleNamespace(verify_token_budget=1),
+        batch_size=lambda: 3,
+        forward_mode=types.SimpleNamespace(is_extend=lambda: False),
+        is_extend_in_batch=False,
+        req_pool_indices_cpu=torch.arange(3),
+    )
+    future_map = types.SimpleNamespace(resolve_confidence_cpu=Mock())
+    gather = Mock()
+    monkeypatch.setattr(planner, "_maybe_gather_dp_verify_tier", gather)
+    planner.prepare_verify_budget(batch, future_map)
+    future_map.resolve_confidence_cpu.assert_not_called()
+    assert batch.spec_info.verify_token_budget is None
+    assert batch.spec_verify_tier_num_tokens == 12
+    gather.assert_called_once_with(batch=batch, local_tier_num_tokens=12)
+
+    # Non-overlap: no host pricing without a budget; the existing forced
+    # fraction setter must re-enable pricing and clearing it must skip again.
+    monkeypatch.setattr(
+        dspark_planner,
+        "get_schedule",
+        lambda: types.SimpleNamespace(launches_before_result=False),
+    )
+    compute = Mock(return_value=4)
+    monkeypatch.setattr(planner, "compute_budget_sync", compute)
+    resolve_args = dict(
+        draft_input=batch.spec_info,
+        confidence=torch.ones((3, 3)),
+        prefix_lens=torch.full((3,), 5),
+        req_pool_indices=torch.arange(3),
+    )
+    batch.spec_info.verify_token_budget = 1
+    assert planner.resolve_verify_token_budget(**resolve_args) is None
+    assert batch.spec_info.verify_token_budget is None
+    compute.assert_not_called()
+    planner.set_forced_budget_frac(0.5)
+    assert planner.plans_verify_budget(num_reqs=3)
+    assert planner.resolve_verify_token_budget(**resolve_args) == 4
+    compute.assert_called_once()
+    planner.set_forced_budget_frac(None)
+    assert planner.resolve_verify_token_budget(**resolve_args) is None
+    assert batch.spec_info.verify_token_budget is None
+    compute.assert_called_once()
 
 
 def test_compact_plan_on_the_full_block_graph_verifies_every_draft(monkeypatch):

@@ -204,6 +204,21 @@ class RaggedVerifyLayout(msgspec.Struct, frozen=True):
         )
 
 
+def full_coverage_ragged_capture_slots(
+    *, num_tokens: int, max_live_bs: int, num_draft_tokens: int
+) -> int:
+    """Slots for any live layout admitted to this token tier.
+
+    Each live request owns at least one token. For n live requests and L
+    live tokens, n + ceil((num_tokens - L) / width) slots suffice. The
+    worst case is L = n = min(max_live_bs, num_tokens), including tiers
+    forced by a floor. Keep logical admission and the token tier unchanged.
+    """
+    live = min(max_live_bs, num_tokens)
+    padding = num_tokens - live
+    return live + (padding + num_draft_tokens - 1) // num_draft_tokens
+
+
 def build_capture_verify_lens(
     *,
     num_tokens: int,

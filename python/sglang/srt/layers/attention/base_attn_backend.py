@@ -112,6 +112,9 @@ class AttentionBackend(ABC):
     decode_attention_backend_str: Optional[str] = None
 
     supports_ragged_verify_graph: bool = False
+    # The full-attention backend needs to cover every graph query token
+    # without extending a live request or exceeding the capture query bound.
+    requires_full_coverage_ragged_padding: bool = False
     supports_retained_recurrent_state: bool = False
     # Whether decode runs faster when the scheduler orders rows longest KV first.
     prefers_longest_kv_first: bool = False
