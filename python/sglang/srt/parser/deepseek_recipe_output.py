@@ -224,6 +224,14 @@ class DeepSeekRecipeOutputParser:
                 tokens_past_reach += 1
             start -= 1
             text = decode(token_ids[start:], skip_special_tokens=False)
+        if stop not in text:
+            return token_ids
+        # The search window can start in the middle of a UTF-8 character.
+        # Decode from a character boundary before re-encoding the retained text.
+        boundary = self._char_boundary(token_ids, start)
+        if boundary != start:
+            start = boundary
+            text = decode(token_ids[start:], skip_special_tokens=False)
         cut = text.find(stop)
         if cut == -1:
             return token_ids
