@@ -286,7 +286,9 @@ class _LoopScheduler:
         self.chunked_prefill_size = None
         self.dynamic_chunk_sizer = None
         self.tp_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(attn_backend=object(), prefill_aware_swa=False)
+            model_runner=SimpleNamespace(
+                attn_backend=object(), prefill_aware_swa=False, live_scale=None
+            )
         )
         self.max_prefill_tokens = 16384
         self.is_mixed_chunk = False
