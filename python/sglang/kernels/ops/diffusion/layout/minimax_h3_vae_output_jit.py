@@ -1,4 +1,4 @@
-"""Bit-exact temporal blend/write and RGB denormalization for H3 on SM100+.
+"""Bit-exact temporal blend/write and RGB denormalization for H3 on SM89 and SM100+.
 
 Temporal blend preserves aten's reciprocal-first ramp and separate FP32
 multiply/add rounding. Denormalization preserves subtraction/division rounding
@@ -20,10 +20,14 @@ from sglang.srt.utils.custom_op import register_custom_op
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-_MIN_SM = (10, 0)
 # Must match kVecWidth / kVecAlignment in csrc/diffusion/minimax_h3_vae_output.cuh.
 _VEC_WIDTH = 4
 _VEC_ALIGNMENT = 16
+
+
+def _supports_vae_output() -> bool:
+    arch = current_arch()
+    return arch.is_sm(8, 9) or arch.is_sm_at_least(10, 0)
 
 
 @cache_once
@@ -152,7 +156,10 @@ def can_use_minimax_h3_vae_temporal_blend_write(
     out_storage = out.untyped_storage().data_ptr()
     if any(t.untyped_storage().data_ptr() == out_storage for t in tensors[:-1]):
         return False
-    return current_arch().is_sm_at_least(*_MIN_SM) and not torch.compiler.is_compiling()
+    # On Ada a plain slice copy is already as fast as the kernel.
+    if overlap is None and current_arch().is_sm(8, 9):
+        return False
+    return _supports_vae_output() and not torch.compiler.is_compiling()
 
 
 def minimax_h3_vae_denorm_clamp(
@@ -196,7 +203,7 @@ def can_use_minimax_h3_vae_denorm_clamp(
         and (out is None or (out is value and value.is_contiguous()))
         and len(mean) == 3
         and len(std) == 3
-        and current_arch().is_sm_at_least(*_MIN_SM)
+        and _supports_vae_output()
         and not torch.compiler.is_compiling()
     )
 

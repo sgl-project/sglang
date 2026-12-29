@@ -44,8 +44,8 @@ register_amd_ci(est_time=2, stage="base-a-jit-kernel-unit", runner_config="amd")
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
 requires_h3_kernels = pytest.mark.skipif(
-    not current_arch().is_sm_at_least(10, 0),
-    reason="MiniMax-H3 VAE output kernels are gated to SM100+",
+    not (current_arch().is_sm(8, 9) or current_arch().is_sm_at_least(10, 0)),
+    reason="MiniMax-H3 VAE output kernels are gated to SM89 and SM100+",
 )
 
 IMAGENET_MEAN = (-0.485 / 0.229, -0.456 / 0.224, -0.406 / 0.225)
@@ -124,9 +124,10 @@ def test_temporal_blend_write_matches_eager(
 def test_temporal_blend_write_without_overlap_and_alias_guard():
     part = torch.randn(1, 3, 5, 7, 11, device="cuda")
     out = torch.full((1, 3, 8, 7, 11), -9.0, device="cuda")
-    assert can_use_minimax_h3_vae_temporal_blend_write(
+    use_kernel = can_use_minimax_h3_vae_temporal_blend_write(
         part, None, blend_extent=4, out=out, start=2, count=5
     )
+    assert use_kernel == (not current_arch().is_sm(8, 9))
     minimax_h3_vae_temporal_blend_write(
         part, None, blend_extent=4, out=out, start=2, count=5
     )
@@ -237,9 +238,10 @@ def test_minimax_h3_temporal_blend_write_kernel_is_bit_exact(monkeypatch):
     ) as fused:
         vae._write_frames(dec, part, overlap, start=2, count=5)
         vae._write_frames(dec, part, None, start=7, count=4)
-    assert fused.call_count == 2 and not gate.disabled
-    # The blend and the plain copy are verified as separate signatures.
-    assert gate.is_verified(True) and gate.is_verified(False)
+    # Ada keeps the plain copy on the eager path.
+    fuse_copy = not current_arch().is_sm(8, 9)
+    assert fused.call_count == 1 + int(fuse_copy) and not gate.disabled
+    assert gate.is_verified(True) and gate.is_verified(False) == fuse_copy
     assert torch.equal(dec, expected)
 
 

@@ -284,8 +284,8 @@ class VAEProcessor:
         """Undo pixel normalization, reusing storage only when ownership is explicit.
 
         Custom reverse transforms remain out-of-place unless their caller also
-        provides an in-place counterpart. On SM100+ one kernel replaces a
-        Normalize + clamp chain bit for bit, under the same ownership rule: in
+        provides an in-place counterpart. On SM89 and SM100+ one kernel replaces
+        Normalize + clamp bit for bit, under the same ownership rule: in
         place when the caller owns the frames and an in-place transform exists,
         into a fresh buffer otherwise.
         """
