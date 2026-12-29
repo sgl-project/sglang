@@ -66,6 +66,10 @@ For one H200 or RTX PRO 6000 Blackwell, see the [single-GPU recipe](#single-gpu-
 
 <Deployment config={config} />
 
+<Note>
+  The optional NVIDIA [tensor parallelism](#optional-tensor-parallelism-on-nvidia-gpus), [NVFP4](#nvfp4-experts-on-blackwell) and [GPTQ INT4](#gptq-int4-experts) recipes require the [MAGI-2 Base development branch](https://github.com/niehen6174/sglang/pull/39). To try them, use that checkout and run `uv pip install --prerelease=allow -e "python[diffusion]"` from its root instead of installing #62561.
+</Note>
+
 ## 2. Model capabilities
 
 [MAGI-2](https://huggingface.co/sand-ai/MAGI-2) runs a 482B mixture-of-experts diffusion transformer (`Magi2BasePipeline`: 40 blocks, hidden size 6144, 64Q/8KV GQA with attention sinks, 4-stream mHC, 16-head × 256-expert top-8 MoE on blocks 2–37) that synthesizes video and synchronized 44.1 kHz stereo audio in one 16-step Euler trajectory without classifier-free guidance (`guidance_scale=1`). You can condition on text alone, lock the opening latent with a first frame, or pass ordered reference images, videos, and audio tracks (`ref_1`, `ref_2`, ...).
@@ -110,9 +114,9 @@ hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$MODEL
 
 Select weights at server startup and set `quality` on each request.
 
-- **`exact`** uses the BF16 reference path. Turn off Cache-DiT and leave `SGLANG_MAGI2_BASE_TIER` unset. Use it to check a port against the original implementation with identical inputs.
+- **`exact`** uses the BF16 reference path. Turn off Cache-DiT and leave `SGLANG_MAGI2_BASE_TIER` unset. That development branch accumulates unfused MoE contributions in expert ID order. Changing the reduction order can change outputs even with the same seed.
 - **`lossless`** uses optimized BF16 kernels. Floating-point rounding can differ. Keep caching off for a dense baseline.
-- **`high`** allows approximate execution. Use it with FP8 or MXFP4 weights. For a controlled comparison, change one setting at a time and keep the prompt, seed and reference order fixed.
+- **`high`** allows approximate execution. Use it with FP8, NVFP4, GPTQ INT4 or MXFP4 weights. For a controlled comparison, change one setting at a time and keep the prompt, seed and reference order fixed.
 
 <Warning>
 Set `"enable_cache_dit": false` for a dense baseline. Cache-DiT reuses video updates and can change the output even on a BF16 server. For speech, listen for missing words, late starts and lip sync. For references, check identity and motion as well as sharpness.
@@ -120,7 +124,7 @@ Set `"enable_cache_dit": false` for a dense baseline. Cache-DiT reuses video upd
 
 ## 4. Choose a hardware configuration
 
-Use a single node with one Ulysses rank per device. Set `--num-gpus` and `--ulysses-degree` to the same value. The picker generates the launch command and matching JSON. Start from these configurations for a 720p clip.
+Start with one Ulysses rank per device on a single node. The picker uses this layout by default and generates the launch command and matching JSON. Use the following configurations for a 720p clip.
 
 <table>
   <thead><tr><th>Hardware</th><th>Attention</th><th>BF16 resident layers</th><th>FP8 setting</th><th>FP8 resident layers</th></tr></thead>
@@ -139,6 +143,16 @@ Use a single node with one Ulysses rank per device. Set `--num-gpus` and `--ulys
 - **Hopper** needs a Triton build with Hopper Gluon support for FP8 experts. On four H200s, layers stream from host memory. Run once with caching off, then enable W8-S5 for Balanced or Fast.
 - **AMD gfx950** uses AITER. Keep all 40 DiT layers resident with either quantized profile. On four MI355Xs, use `--num-gpus 4 --ulysses-degree 4` and check memory on your inputs. The [eight-GPU timings](#text-to-video-with-audio) apply only to MI355X with eight ranks.
 - **B200 and MI350X** have launch commands but no measured results on this page. Check memory and speed on your own inputs.
+
+### Optional tensor parallelism on NVIDIA GPUs
+
+For MAGI-2 Base, choose **BF16 dense**, **Lossless** and **Cache-DiT off**. Under **Resources → Advanced topology**, keep Ring at 1 and set Tensor parallel × Ulysses to the GPU count. Expert parallelism (EP) uses the same GPUs in all three layouts.
+
+- **SP4 + EP4** (default) `--num-gpus 4 --tp-size 1 --ulysses-degree 4`
+- **TP2 × SP2 + EP4** `--num-gpus 4 --tp-size 2 --ulysses-degree 2`
+- **TP4 + EP4** `--num-gpus 4 --tp-size 4 --ulysses-degree 1`
+
+Keep SP4 for 10-second clips on four H200s. In one 720p text-to-video run with audio and 16 steps, SP4 took 511 s, TP2 × SP2 took 527 s and TP4 took 559 s with 12, 19 and 17 resident layers respectively. TP changes the reduction order and can change the output. Use TP 1 for exact comparisons, quantized weights, Sol attention or Cache-DiT.
 
 ### Single-GPU BF16 with FlashAttention
 
@@ -172,6 +186,46 @@ sglang generate \
 ```
 
 On one H200, the Python pipeline used **54.47 GiB** for 2 seconds (50 frames, 16 steps including decoding) and **65.46 GiB** for the first 6 steps of a 5-second clip (126 frames, before decoding). We sampled peaks with NVML under a 90 GiB PyTorch allocator limit.
+
+### NVFP4 experts on Blackwell
+
+Use four B300s or B200s with a resident DiT, or one RTX PRO 6000 Blackwell or RTX 5090 with streamed experts. Use FlashInfer with CuTe DSL and set `quality="high"`. On SM120, FlashInfer must include `B12xMoEWrapper`. Start with a short clip and Cache-DiT disabled.
+
+See [5-second NVFP4 results](#nvfp4-on-blackwell) for memory, latency and quality on B300 and RTX GPUs. Keep TP at 1.
+
+Choose one Base checkpoint per model directory. Keep the text encoder and codecs from [checkpoint preparation](#prepare-the-checkpoint).
+
+- With `sand-ai/MAGI-2`, SGLang quantizes routed experts at load time. Dense projections keep their original precision.
+- For [mesmertech/MAGI-2-NVFP4](https://huggingface.co/mesmertech/MAGI-2-NVFP4/tree/95c0f349df0df9356a58e0f1babaa47ace4782fa), use a fresh `MODEL_PATH` and replace the Base download command with `hf download mesmertech/MAGI-2-NVFP4 --revision 95c0f349df0df9356a58e0f1babaa47ace4782fa --local-dir "$MODEL_PATH/base"`. SGLang consumes prequantized experts directly. Packed dense projections decode to BF16 and retain their quantization error. Use the official checkpoint for a BF16 reference.
+
+All three tiers store routed expert weights in NVFP4. The tier selects expert activation precision.
+
+- `nvfp4_cost` keeps BF16 activations for the first two steps and all audio and text tokens. Later video tokens use FP4.
+- `nvfp4_w4a4` uses FP4 activations throughout. Check speech quality before deployment.
+- `nvfp4_w4a16` uses BF16 activations throughout. Allow extra workspace and compute for unpacking.
+
+On four GPUs, replace `fp8_experts_fast` in the [B300 launch example](#launch-examples) with the desired tier. On a single GPU, keep roughly 243 GiB of expert weights in host memory or the file cache. Leave additional RAM for dense layers, Qwen, codecs and staging. Use local NVMe for the checkpoint. Expect transfers to dominate when weights do not fit in RAM.
+
+```bash One RTX 5090 or RTX PRO 6000 Blackwell, 2-second smoke test
+CUDA_VISIBLE_DEVICES=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
+SGLANG_MAGI2_BASE_TIER=nvfp4_w4a4 \
+sglang generate --model-path "$MODEL_PATH" \
+  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
+  --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=layerwise-offload \
+  --dit-layerwise-resident-layers 0 --dit-offload-prefetch-size 1 \
+  --quality high --enable-cache-dit false --seed 17 --guidance-scale 1 \
+  --num-inference-steps 16 --width 1280 --height 720 --num-frames 50 --fps 25 \
+  --save-output --prompt "A clockmaker holds up a brass watch. A steady tick is audible."
+```
+
+On a 96 GiB RTX PRO 6000 Blackwell, use `dit=resident` and omit both DiT offload flags to keep the dense layers on GPU. The experts still stream one head at a time. A 32 GiB RTX 5090 needs layerwise offload.
+
+### GPTQ INT4 experts
+
+With a compatible MAGI-2 Base GPTQ checkpoint, set `SGLANG_MAGI2_BASE_TIER=gptq_int4` and `--quality high`. Use a separate model directory with the packed shards and index under `base/`. This tier requires asymmetric 4-bit expert weights with group size 64. It cannot quantize a BF16 checkpoint at startup.
+
+Keep TP at 1 and use one Ulysses rank per GPU. The loader accepts 1, 4 or 8 Hopper GPUs or one RTX Blackwell GPU (SM120). On one GPU, experts stream from host memory. Each head unpacks to BF16 for grouped GEMMs. Start with Cache-DiT off. A single H200 completed a 13-frame, one-step check at 896 × 512 with audio. Full-generation performance and quality still need validation.
 
 ### Three starting configurations
 
@@ -650,6 +704,27 @@ grep -E 'W4A4 routed experts in|using mhMoE|using EagleQBSA|packed MXFP8 Ulysses
 </Accordion>
 
 <a id="sol-mi355x-results" />
+
+### NVFP4 on Blackwell
+
+For this 5-second text-to-video example with audio, [mixed NVFP4](#nvfp4-experts-on-blackwell) used **124.97 GiB per B300** at peak (NVML). Adding S5 reduced latency from **75.85 s to 55.02 s**. S5 computes 11 video steps and all 16 audio steps. Other rows compute all 16 steps.
+
+<table>
+  <thead><tr><th>GPUs</th><th>Tier</th><th>Time</th><th>Allocated / NVML (GiB per GPU)</th><th>PSNR ↑</th><th>LPIPS ↓</th><th>PCM cosine ↑</th></tr></thead>
+  <tbody>
+    <tr><td>4 × B300</td><td>BF16</td><td>89.81 s</td><td>209.21 / 216.53</td><td>Reference</td><td>0</td><td>1</td></tr>
+    <tr><td>4 × B300</td><td>W4A4</td><td>74.42 s</td><td>109.64 / 114.00</td><td>17.37 dB</td><td>0.4298</td><td>0.9193</td></tr>
+    <tr><td>4 × B300</td><td>Mixed</td><td>75.85 s</td><td>120.13 / 124.97</td><td>18.64 dB</td><td>0.3214</td><td>0.9768</td></tr>
+    <tr><td>4 × B300</td><td>W4A16</td><td>81.76 s</td><td>120.13 / 124.49</td><td>18.78 dB</td><td>0.3172</td><td>0.9841</td></tr>
+    <tr><td>4 × B300</td><td>Mixed + S5</td><td>55.02 s</td><td>127.27 / 133.59</td><td>18.71 dB</td><td>0.3203</td><td>0.9764</td></tr>
+    <tr><td>1 × RTX PRO 6000</td><td>W4A4</td><td>1809.67 s</td><td>53.08 / 60.68</td><td>16.60 dB</td><td>0.4843</td><td>0.3031</td></tr>
+    <tr><td>1 × RTX 5090</td><td>W4A4</td><td>3322.43 s</td><td>22.35 / 28.80</td><td>14.35 dB</td><td>0.5791</td><td>0.9304</td></tr>
+  </tbody>
+</table>
+
+- **4 × B300** used the official BF16 checkpoint. NVFP4 quantized experts at load time and kept all 40 layers resident. The BF16 reference used an earlier build with 30 resident layers. Mixed uses `nvfp4_cost`. On a separate three-image request, Mixed + S5 took **64.13 s** versus **103.89 s** for BF16, with 136.38 GiB peak NVML per GPU, 17.49 dB PSNR, 0.3562 LPIPS and 0.9862 PCM cosine.
+- **Single RTX GPU** used the prequantized community checkpoint, which also quantizes some dense layers. Both cards streamed experts from host memory. The PRO 6000 kept dense layers resident and the 5090 offloaded them. Peak process RSS including file mappings reached 300 and 337 GiB respectively. Check speech and timing before choosing W4A4.
+- **Measurement** used 126 frames at 1280 × 720, 25 fps, FlashAttention and seed 17 for the text prompt. Timings include decoding and exclude loading and file encoding. B300 candidates used the second request and RTX used a short warm-up. Each comparison uses the corresponding B300 BF16 output, all raw frames for PSNR and AlexNet LPIPS, and stereo PCM without time alignment. Different checkpoints and layer placement limit direct hardware comparisons.
 
 ### Sol on 8× MI355X
 

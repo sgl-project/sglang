@@ -234,16 +234,23 @@ export const config = (() => {
         autoTopology: (s) => ({ tp_size: 1, ulysses_degree: Number(s.gpus_per_node), ring_degree: 1 }),
         validateTopology: (s, t) => {
           const n = Number(s.gpus_per_node);
+          const tp = Number(t.tp_size);
+          const sp = Number(t.ulysses_degree);
           const allowed = config.commandBuilder.resource.limits.gpus_per_node.allowedValues(s);
           if (
             Number(s.nodes) !== 1 ||
             !allowed.includes(n) ||
-            Number(t.tp_size) !== 1 ||
+            (s.hw === "ascend950" && tp !== 1) ||
             Number(t.ring_degree) !== 1 ||
-            Number(t.ulysses_degree) !== n
+            ![1, 2, 4, 8].includes(tp) ||
+            tp * sp !== n ||
+            !Number.isInteger(sp)
           ) {
             if (s.hw === "ascend950") return ["Use one host with eight Ascend 950 NPUs, TP 1, Ring 1 and Ulysses 8."];
-            return ["Use one host with 4 or 8 accelerators, TP 1, Ring 1 and one Ulysses/EP rank per device."];
+            return ["Use one host with 4 or 8 GPUs, Ring 1 and TP × Ulysses equal to the GPU count."];
+          }
+          if (tp > 1 && (AMD.has(s.hw) || s.profile !== "dense" || s.cache !== "off" || s.quality === "exact")) {
+            return ["For TP above 1, use NVIDIA GPUs, BF16 dense, Cache-DiT off and a non-exact quality setting."];
           }
           return [];
         },
@@ -289,7 +296,8 @@ export const config = (() => {
         const flags = [
           '--model-path "$MODEL_PATH"',
           "--num-gpus " + n,
-          "--ulysses-degree " + n,
+          ...(Number(t.tp_size) > 1 ? ["--tp-size " + t.tp_size] : []),
+          "--ulysses-degree " + t.ulysses_degree,
           "--attention-backend " + (ascend ? "ascend_sparse_attn" : amd ? "aiter" : sol ? "sol_attn" : "fa"),
           "--use-fsdp-inference false",
           "--warmup-mode off",
@@ -354,6 +362,9 @@ export const config = (() => {
           if (s.clip === "low" && s.mode === "text") warnings.push("This 540p clip is too short for sparse attention and runs dense. Use FP8 experts instead.");
           if (s.mode !== "text") warnings.push("Check speech timing and reference identity against FP8 with FlashAttention.");
         }
+        if (Number(t.tp_size) > 1) {
+          warnings.push("MAGI-2 tensor parallelism requires the development branch linked in the quick start.");
+        }
         if (offload && s.cache !== "off") {
           warnings.push("Start with Cache-DiT off. Verify layer streaming and audio on a short cached request before increasing duration.");
         }
@@ -374,7 +385,7 @@ export const config = (() => {
           builder: {
             topology: t,
             topologySummary:
-              "Ulysses/EP " +
+              "TP " + t.tp_size + " × Ulysses " + t.ulysses_degree + " · EP " +
               n +
               " · " +
               (offload ? "Layerwise offload (" + layers + "/40" + " strided)" : "Resident DiT (40/40)"),
