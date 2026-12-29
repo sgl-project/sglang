@@ -2,8 +2,13 @@
 
 import math
 import os
+import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 from types import FunctionType, SimpleNamespace
 from unittest.mock import patch
@@ -12,8 +17,8 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from sglang.srt.eplb import eplb_algorithms
-from sglang.srt.eplb.eplb_algorithms.covariance import _load_gram
+from sglang.srt.eplb import eplb_algorithms, eplb_manager
+from sglang.srt.eplb.eplb_algorithms import covariance
 from sglang.srt.eplb.eplb_algorithms.covariance_swap import swap_experts
 from sglang.srt.eplb.eplb_manager import EPLBManager
 from sglang.srt.eplb.expert_distribution import (
@@ -28,6 +33,7 @@ from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
 from sglang.srt.layers.moe import MoeA2ABackend
 from sglang.srt.runtime_context import (
     get_context,
+    get_device,
     get_flags,
     get_parallel,
     get_resources,
@@ -76,9 +82,132 @@ def _run_rank(rank, url, window, old, expected):
             for layers in (len(old), 1, 0):
                 actual = _solve(window[:, :layers], old[:layers])
                 assert torch.equal(actual, expected[:layers])
+            _check_async_shards(rank, window, old, expected)
             _run_manager(rank)
     finally:
         dist.destroy_process_group()
+
+
+@contextmanager
+def _async_manager(window, old, rank=0):
+    config = ModelConfigForExpertLocation(*old.shape)
+    recorder = SimpleNamespace(recording=True, snapshot_logical_count=lambda: window)
+    done = threading.Event()
+    stream = SimpleNamespace(
+        wait_stream=lambda _: done.clear(),
+        record_event=lambda: SimpleNamespace(synchronize=done.set),
+    )
+    workers = []
+    load_gram = covariance._load_gram
+
+    def check_api(frame, event, arg):
+        if event == "call":
+            module = frame.f_globals.get("__name__", "")
+            assert not module.startswith(("torch.cuda", "torch.distributed")), module
+
+    def checked_gram(counts, *args):
+        assert done.is_set()
+        workers.append((threading.current_thread(), counts))
+        return load_gram(counts, *args)
+
+    planner = partial(
+        ThreadPoolExecutor, initializer=sys.setprofile, initargs=(check_api,)
+    )
+    with (
+        patch.object(
+            ModelConfigForExpertLocation, "from_model_config", return_value=config
+        ),
+        patch.object(eplb_manager, "ThreadPoolExecutor", planner),
+        patch.object(covariance, "_load_gram", checked_gram),
+        patch.object(torch.cuda, "Stream", return_value=stream),
+        patch.object(torch.cuda, "current_stream", torch.cpu.current_stream),
+        patch.object(torch.cuda, "stream", nullcontext),
+        get_resources().override(
+            expert_location_metadata=ExpertLocationMetadata.init_by_mapping(
+                config, old, rank
+            ),
+            expert_distribution_recorder=recorder,
+        ),
+    ):
+        manager = EPLBManager(
+            model_config=config,
+            get_model=lambda: None,
+            get_expert_location_updater=lambda: None,
+            get_expert_backup_client=lambda: None,
+            get_weight_updater=lambda: None,
+        )
+        try:
+            yield manager, done, workers
+        finally:
+            manager.reset_generator()
+
+
+def _finish_plan(manager, window):
+    plan = manager._plan_covariance_async(window)
+    next(plan)
+    next(plan)
+    try:
+        next(plan)
+    except StopIteration as stop:
+        return stop.value
+    raise AssertionError("Planning must yield exactly twice")
+
+
+def _check_async_shards(rank, window, old, expected):
+    cpu_group = dist.new_group(backend="gloo")
+    all_gather = dist.all_gather
+    all_reduce = dist.all_reduce
+    forward = threading.current_thread()
+    groups = []
+    votes = []
+
+    def vote(ok, op, group):
+        assert threading.current_thread() is forward
+        assert ok.device.type == "cpu" and op == dist.ReduceOp.MIN
+        votes.append((group, ok.item()))
+        return all_reduce(ok, op=op, group=group)
+
+    def gather(outputs, local, group):
+        assert threading.current_thread() is forward
+        assert local.device.type == "cpu" and local.dtype == torch.int64
+        groups.append(group)
+        return all_gather(outputs, local, group=group)
+
+    with (
+        get_parallel().override(tp_group=SimpleNamespace(cpu_group=cpu_group)),
+        patch.object(dist, "all_gather", gather),
+        patch.object(dist, "all_reduce", vote),
+        _async_manager(window, old, rank) as (manager, _, workers),
+    ):
+        # A single failed shard must abort both ranks before either enters gather.
+        failure = patch.object(
+            covariance._Shard,
+            "solve_local_layers",
+            side_effect=RuntimeError("failed shard"),
+        )
+        with (
+            failure if rank == 0 else nullcontext(),
+            patch.object(
+                dist, "all_gather", side_effect=AssertionError("unexpected gather")
+            ),
+        ):
+            assert _finish_plan(manager, window) is None
+        assert votes == [(cpu_group, rank)]
+
+        result = _finish_plan(manager, window)
+        worker, host = workers[-1]
+        assert worker is not forward
+        assert torch.equal(host, window[:, rank::2])
+        assert torch.equal(result.physical_to_logical_map, expected)
+        assert torch.equal(result.physical_to_logical_map_cpu, expected)
+        inverse = expected.argsort(-1)
+        assert torch.equal(result.logical_to_all_physical_map_cpu[..., 0], inverse)
+        assert torch.equal(result.logical_to_rank_dispatch_physical_map, inverse)
+        assert torch.all(result.logical_to_all_physical_map_num_valid == 1)
+        with get_parallel().override(tp_group=None):
+            assert _finish_plan(manager, torch.zeros_like(window[0])) is None
+        assert groups == [cpu_group, None]
+        assert votes[-1] == (None, 1)
 
 
 def _run_manager(rank):
@@ -161,7 +290,9 @@ class TestCovarianceEPLB(CustomTestCase):
             (MoeA2ABackend.NONE, [2, 2, 0]),
         ):
             with get_flags().moe.override(a2a_backend=backend):
-                gram, threshold = _load_gram(ring.get_all(), 2, 2, slice(None))
+                gram, threshold = covariance._load_gram(
+                    ring.get_all(), 2, 2, slice(None), covariance._tile_size()
+                )
             p = torch.tensor(cost)
             expected = torch.outer(p, p) / sum(cost)
             expected[2, 2] = 2
@@ -214,6 +345,31 @@ class TestCovarianceEPLB(CustomTestCase):
                 self.assertRaisesRegex(ValueError, message),
             ):
                 ExpertLocationMetadata.init_trivial(None, 0)
+
+    def test_async_noop_and_reset(self):
+        """Reset must finish the copy or join the solver before the next window."""
+        old = torch.tensor([[1, 0, 3, 2]])
+        window = torch.tensor([[[32, 32, 0, 0]], [[0, 0, 32, 32]]])
+        expected = _solve(window, old)
+        with (
+            _config(ep_dispatch_algorithm="dynamic"),
+            _async_manager(window, old) as (manager, done, workers),
+            get_device().override(device="cuda"),
+        ):
+            for steps, planned in ((2, 0), (3, 1)):
+                for _ in range(steps):
+                    manager.on_forward_pass_end()
+                self.assertEqual(done.is_set(), steps == 3)
+                previous = manager._main_generator
+                manager.reset_generator()
+                self.assertTrue(done.is_set())
+                self.assertRaises(StopIteration, next, previous)
+                self.assertEqual(len(workers), planned)
+            ((worker, _),) = workers
+            self.assertFalse(worker.is_alive())
+            self.assertIsNone(_finish_plan(manager, torch.zeros_like(window)))
+            result = _finish_plan(manager, window)
+            self.assertTrue(torch.equal(result.physical_to_logical_map, expected))
 
     def test_sharded_solve_and_chunked_cutovers(self):
         gen = torch.Generator().manual_seed(7)
