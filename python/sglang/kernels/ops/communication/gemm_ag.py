@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -42,6 +43,8 @@ GEMV_MAX_TOKENS = 12
 
 @cache_once
 def _jit_module(world_size: int) -> Module:
+    if not current_arch().is_sm_at_least(10):
+        raise RuntimeError("gemm_ag requires CUDA SM100+")
     args = make_cpp_args(K, N, world_size, GEMV_MAX_TOKENS, is_arch_support_pdl())
     cls = f"GEMMAGKernel<{args}>"
     return load_jit(
@@ -49,7 +52,6 @@ def _jit_module(world_size: int) -> Module:
         *args,
         cuda_files=["kimi_k3/comm/gemm_ag.cuh"],
         cuda_wrappers=[("run", f"{cls}::run"), ("gather", f"{cls}::gather")],
-        extra_cuda_cflags=["-O3"],
     )
 
 

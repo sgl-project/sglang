@@ -1,3 +1,5 @@
+#pragma once
+
 // K3 SP-MoE row-sharded collectives (bf16):
 //
 //   reduce_scatter_res:
@@ -24,6 +26,9 @@
 #include <sgl_kernel/distributed/ptx.cuh>
 
 #include <tvm/ffi/extra/stl.h>
+
+#include <algorithm>
+#include <cstdint>
 
 namespace sglang {
 
@@ -162,11 +167,7 @@ __global__ void all_gather_kernel(const __grid_constant__ Params params) {
   if (threadIdx.x == 0) params.counter->commit();
 }
 
-// Direct variant: output is multicast-bound symmetric memory.  Each producer
-// writes its rank slice straight into every peer's final output, avoiding the
-// staging read/copy/clear.  The two pull-semaphore barriers preserve protocol
-// compatibility with CustomAllReduceV2 and make the remote writes visible
-// before any rank leaves the kernel.
+// Unicast push variant of all_gather_kernel for push planes without multicast.
 template <uint32_t kWorldSize, bool kUsePDL>
 __global__ void all_gather_push_kernel(const __grid_constant__ Params params) {
   using vec_t = device::AlignedVector<bf16x2_t, 4>;  // 16 B
@@ -398,6 +399,11 @@ __launch_bounds__(kUnrolledThreads, 1) void reduce_scatter_res_unrolled_kernel(c
 
 #endif  // USE_ROCM
 
+// Direct variant: output is multicast-bound symmetric memory.  Each producer
+// writes its rank slice straight into every peer's final output, avoiding the
+// staging read/copy/clear.  The two pull-semaphore barriers preserve protocol
+// compatibility with CustomAllReduceV2 and make the remote writes visible
+// before any rank leaves the kernel.
 template <uint32_t kWorldSize, bool kUsePDL>
 __global__ void all_gather_direct_kernel(const __grid_constant__ Params params) {
   using vec_t = device::AlignedVector<bf16x2_t, 4>;  // 16 B
@@ -464,6 +470,8 @@ using host::distributed::CommunicatorRef;
 template <uint32_t kWorldSize, bool kUsePDL>
 struct SPCollectiveKernel {
   using TensorView = tvm::ffi::TensorView;
+  static_assert(
+      kWorldSize >= 2 && kWorldSize <= device::distributed::kMaxWorldSize, "kWorldSize must be in [2, kMaxWorldSize]");
 
   /// Tensor validation shared by every variant. Plane pointers are bound
   /// separately: the push variants stage through the push plane and never
@@ -480,19 +488,36 @@ struct SPCollectiveKernel {
     auto local_elems = SymbolicSize{"local_elems"};
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
-    TensorMatcher({input_elems}).with_dtype<bf16_t>().with_device(device).verify(input);
-    TensorMatcher({local_elems}).with_dtype<bf16_t>().with_device(device).verify(output);
+    TensorMatcher({input_elems})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(input);
+    TensorMatcher({local_elems})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(output);
     if (residual.has_value()) {
       if (residual_is_local) {
-        TensorMatcher({local_elems}).with_dtype<bf16_t>().with_device(device).verify(residual.value());
+        TensorMatcher({local_elems})  //
+            .with_dtype<bf16_t>()
+            .with_device(device)
+            .ensure_alignment(16)
+            .verify(residual.value());
       } else {
-        TensorMatcher({input_elems}).with_dtype<bf16_t>().with_device(device).verify(residual.value());
+        TensorMatcher({input_elems})  //
+            .with_dtype<bf16_t>()
+            .with_device(device)
+            .ensure_alignment(16)
+            .verify(residual.value());
       }
     }
-    CHECK_HOST(comm.get_world_size() == kWorldSize);
-    CHECK_HOST(local_elems.unwrap() > 0);
-    CHECK_HOST(input_elems.unwrap() == local_elems.unwrap() * kWorldSize);
-    CHECK_HOST(local_elems.unwrap() % 8 == 0) << "local shard bytes must be 16B aligned";
+    CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size() << ' ' << kWorldSize;
+    const auto local_n = local_elems.unwrap();
+    const auto input_n = input_elems.unwrap();
+    CHECK_HOST(local_n > 0 && local_n % 8 == 0) << local_n;
+    CHECK_HOST(input_n == local_n * kWorldSize) << input_n << ' ' << local_n;
 
     return sp_collective::Params{
         .input = static_cast<const uint8_t*>(input.data_ptr()),
@@ -507,13 +532,13 @@ struct SPCollectiveKernel {
         .output_mc = nullptr,
         .stride_bytes = 0,
         .rank = comm.get_rank(),
-        .local_vecs = static_cast<uint32_t>(local_elems.unwrap() * sizeof(bf16_t) / 16),
+        .local_vecs = static_cast<uint32_t>(local_n / 8),
         .residual_is_local = static_cast<uint32_t>(residual_is_local),
     };
   }
 
   static void bind_push(sp_collective::Params& params, const host::distributed::PushPlaneObj& push) {
-    CHECK_HOST(int64_t(params.local_vecs) * 16 <= push.slot_bytes) << "local shard exceeds a push slot";
+    CHECK_HOST(int64_t(params.local_vecs) * 16 <= push.slot_bytes) << params.local_vecs << ' ' << push.slot_bytes;
     for (uint32_t i = 0; i < kWorldSize; ++i) {
       params.push_workspaces[i] = push.workspaces[i];
     }
@@ -523,7 +548,7 @@ struct SPCollectiveKernel {
   }
 
   static void bind_pull(sp_collective::Params& params, const host::distributed::PullPlaneObj& pull) {
-    CHECK_HOST(pull.mc_semaphore != nullptr) << "the pull path needs a multicast-capable pull plane";
+    CHECK_HOST(pull.mc_semaphore != nullptr);
     params.sem_local = pull.semaphores[pull.rank];
     params.sem_mc = pull.mc_semaphore;
   }
@@ -600,13 +625,14 @@ struct SPCollectiveKernel {
     auto elems = SymbolicSize{"local_elems"};
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
-    TensorMatcher({elems}).with_dtype<bf16_t>().with_device(device).verify(output);
+    TensorMatcher({elems}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(output);
     CHECK_HOST(ref.get()->get_world_size() == kWorldSize);
-    CHECK_HOST(elems.unwrap() > 0 && elems.unwrap() % 8 == 0) << "local shard bytes must be 16B aligned";
+    const auto local_n = elems.unwrap();
+    CHECK_HOST(local_n > 0 && local_n % 8 == 0) << local_n;
     sp_collective::Params params{};
     params.output = static_cast<uint8_t*>(output.data_ptr());
     params.rank = ref.get()->get_rank();
-    params.local_vecs = static_cast<uint32_t>(elems.unwrap() * sizeof(bf16_t) / 16);
+    params.local_vecs = static_cast<uint32_t>(local_n / 8);
     bind_push(params, push);
 #ifdef USE_ROCM
     if (unrolled) {
@@ -622,16 +648,20 @@ struct SPCollectiveKernel {
 
   static void
   all_gather(CommunicatorRef ref, TensorView input, TensorView output, int64_t num_blocks, int64_t block_size) {
-    const auto& push = ref.get()->get_push_obj();
-    check_push_launch(num_blocks, block_size);
-    // Reuse the RS matcher by swapping input/output roles conceptually.
-    auto params = make_params(*ref.get(), output, input, std::nullopt, false);
-    bind_push(params, push);
-    CHECK_HOST(params.push_ws_mc != nullptr) << "all-gather requires a multicast-capable push plane";
-    params.input = static_cast<const uint8_t*>(input.data_ptr());
-    params.output = static_cast<uint8_t*>(output.data_ptr());
-    host::LaunchKernel(num_blocks, block_size, input.device())
-        .enable_pdl(kUsePDL)(sp_collective::all_gather_kernel<kWorldSize, kUsePDL>, params);
+    if constexpr (!SGL_ARCH_HOPPER_OR_GREATER) {
+      host::Panic("requires SM90+");
+    } else {
+      const auto& push = ref.get()->get_push_obj();
+      check_push_launch(num_blocks, block_size);
+      // Reuse the RS matcher by swapping input/output roles conceptually.
+      auto params = make_params(*ref.get(), output, input, std::nullopt, false);
+      bind_push(params, push);
+      CHECK_HOST(params.push_ws_mc != nullptr);
+      params.input = static_cast<const uint8_t*>(input.data_ptr());
+      params.output = static_cast<uint8_t*>(output.data_ptr());
+      host::LaunchKernel(num_blocks, block_size, input.device())
+          .enable_pdl(kUsePDL)(sp_collective::all_gather_kernel<kWorldSize, kUsePDL>, params);
+    }
   }
 
   static void
@@ -653,16 +683,20 @@ struct SPCollectiveKernel {
       int64_t output_mc_ptr,
       int64_t num_blocks,
       int64_t block_size) {
-    const auto& pull = ref.get()->get_pull_obj();
-    CHECK_HOST(output_mc_ptr != 0) << "direct all-gather needs symmetric output";
-    check_pull_launch(ref.get()->get_pull_blocks(), num_blocks, block_size);
-    auto params = make_params(*ref.get(), output, input, std::nullopt, false);
-    bind_pull(params, pull);
-    params.input = static_cast<const uint8_t*>(input.data_ptr());
-    params.output = static_cast<uint8_t*>(output.data_ptr());
-    params.output_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(output_mc_ptr));
-    host::LaunchKernel(num_blocks, block_size, input.device())
-        .enable_pdl(kUsePDL)(sp_collective::all_gather_direct_kernel<kWorldSize, kUsePDL>, params);
+    if constexpr (!SGL_ARCH_HOPPER_OR_GREATER) {
+      host::Panic("requires SM90+");
+    } else {
+      const auto& pull = ref.get()->get_pull_obj();
+      CHECK_HOST(output_mc_ptr != 0 && static_cast<uintptr_t>(output_mc_ptr) % 16 == 0) << output_mc_ptr;
+      check_pull_launch(ref.get()->get_pull_blocks(), num_blocks, block_size);
+      auto params = make_params(*ref.get(), output, input, std::nullopt, false);
+      bind_pull(params, pull);
+      params.input = static_cast<const uint8_t*>(input.data_ptr());
+      params.output = static_cast<uint8_t*>(output.data_ptr());
+      params.output_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(output_mc_ptr));
+      host::LaunchKernel(num_blocks, block_size, input.device())
+          .enable_pdl(kUsePDL)(sp_collective::all_gather_direct_kernel<kWorldSize, kUsePDL>, params);
+    }
   }
 
   static void reduce_scatter_pull(
@@ -674,15 +708,19 @@ struct SPCollectiveKernel {
       int64_t input_mc_ptr,
       int64_t num_blocks,
       int64_t block_size) {
-    const auto& pull = ref.get()->get_pull_obj();
-    CHECK_HOST(input_mc_ptr != 0) << "pull RS needs symmetric input";
-    check_pull_launch(ref.get()->get_pull_blocks(), num_blocks, block_size);
-    auto params = make_params(*ref.get(), input, output, residual, residual_is_local);
-    bind_pull(params, pull);
-    params.input_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(input_mc_ptr));
-    const auto kernel = residual.has_value() ? sp_collective::reduce_scatter_pull_kernel<kWorldSize, true, kUsePDL>
-                                             : sp_collective::reduce_scatter_pull_kernel<kWorldSize, false, kUsePDL>;
-    host::LaunchKernel(num_blocks, block_size, input.device()).enable_pdl(kUsePDL)(kernel, params);
+    if constexpr (!SGL_ARCH_HOPPER_OR_GREATER) {
+      host::Panic("requires SM90+");
+    } else {
+      const auto& pull = ref.get()->get_pull_obj();
+      CHECK_HOST(input_mc_ptr != 0 && static_cast<uintptr_t>(input_mc_ptr) % 16 == 0) << input_mc_ptr;
+      check_pull_launch(ref.get()->get_pull_blocks(), num_blocks, block_size);
+      auto params = make_params(*ref.get(), input, output, residual, residual_is_local);
+      bind_pull(params, pull);
+      params.input_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(input_mc_ptr));
+      const auto kernel = residual.has_value() ? sp_collective::reduce_scatter_pull_kernel<kWorldSize, true, kUsePDL>
+                                               : sp_collective::reduce_scatter_pull_kernel<kWorldSize, false, kUsePDL>;
+      host::LaunchKernel(num_blocks, block_size, input.device()).enable_pdl(kUsePDL)(kernel, params);
+    }
   }
 };
 

@@ -65,17 +65,20 @@ del _mod, _fns, _fn
 
 
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
-for _mod, _fn in [
-    ("gemm_ag", "gemm_ag_up_proj"),
-    ("moe_front_ag", "moe_front_all_gather"),
-    ("sp_collective", "reduce_scatter_res"),
-    ("sp_collective", "reduce_scatter_pull"),
-    ("sp_collective", "all_gather"),
-    ("sp_collective", "all_gather_direct"),
-    ("gemm_ag", "gather_add3"),
-]:
-    register_op(f"communication.{_fn}", KernelBackend.JIT, spec.CUDA_ONLY, module=_mod)
-del _mod, _fn
+# gemm_ag uses 32B AlignedVector (Blackwell+) and multimem; moe_front_ag and
+# the multicast sp_collective ops require Hopper+ (multimem); reduce_scatter_res
+# runs on both CUDA and ROCm.
+for _mod, _fn, _caps in (
+    ("gemm_ag", "gemm_ag_up_proj", spec.CUDA_SM100_PLUS),
+    ("gemm_ag", "gather_add3", spec.CUDA_SM100_PLUS),
+    ("moe_front_ag", "moe_front_all_gather", spec.CUDA_SM90_PLUS),
+    ("sp_collective", "reduce_scatter_res", spec.CUDA_OR_HIP),
+    ("sp_collective", "reduce_scatter_pull", spec.CUDA_SM90_PLUS),
+    ("sp_collective", "all_gather", spec.CUDA_SM90_PLUS),
+    ("sp_collective", "all_gather_direct", spec.CUDA_SM90_PLUS),
+):
+    register_op(f"communication.{_fn}", KernelBackend.JIT, _caps, module=_mod)
+del _mod, _fn, _caps
 
 for _fn in (
     "attn_res_fused_pull_rs",

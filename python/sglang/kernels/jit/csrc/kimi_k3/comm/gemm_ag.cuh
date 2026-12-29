@@ -1,6 +1,9 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/math.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
@@ -280,13 +283,11 @@ struct GEMMAGKernel {
       std::optional<TensorView> c,
       TensorView out) {
     using namespace host;
-    CHECK_HOST(push.world_size == kWorld) << "the kernel is compiled for TP" << kWorld;
-    CHECK_HOST(push.mc_workspace != nullptr) << "requires a multicast-capable push plane";
+    CHECK_HOST(push.world_size == kWorld) << push.world_size << ' ' << kWorld;
+    CHECK_HOST(push.mc_workspace != nullptr);
     // the dense [world][M][N / world] staging prefix must fit one phase half
-    CHECK_HOST(int64_t(num_tokens) * kNLocal * 2 <= push.slot_bytes)
-        << "staging slice exceeds the push slot size " << push.slot_bytes;
-    CHECK_HOST(2 * kWorld * push.slot_bytes <= std::numeric_limits<uint32_t>::max())
-        << "push plane exceeds the 32-bit offset range";
+    CHECK_HOST(int64_t(num_tokens) * kNLocal * 2 <= push.slot_bytes) << num_tokens << ' ' << push.slot_bytes;
+    CHECK_HOST(2 * kWorld * push.slot_bytes <= std::numeric_limits<uint32_t>::max()) << push.slot_bytes;
     return gemm_ag::ConsumerParams{
         .ws_local = push.workspaces[push.rank],
         .counter = push.counter,
@@ -319,13 +320,13 @@ struct GEMMAGKernel {
     auto M = SymbolicSize{"num_tokens"};
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
-    TensorMatcher({M, K}).with_dtype<bf16_t>().with_device(device).verify(x);
-    TensorMatcher({N, K}).with_dtype<bf16_t>().with_device(device).verify(weight);
-    TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(b);
+    TensorMatcher({M, K}).with_dtype<bf16_t>().with_device(device).ensure_alignment(32).verify(x);
+    TensorMatcher({N, K}).with_dtype<bf16_t>().with_device(device).ensure_alignment(32).verify(weight);
+    TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(b);
     if (c.has_value()) {
-      TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(c.value());
+      TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(c.value());
     }
-    TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(out);
+    TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(out);
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
     CHECK_HOST(num_tokens >= 1 && num_tokens <= kMaxM);
     const auto params = consumer_params(push, num_tokens, b, c, out);
@@ -358,15 +359,14 @@ struct GEMMAGKernel {
     auto M = SymbolicSize{"num_tokens"};
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
-    TensorMatcher({M, kNLocal}).with_dtype<bf16_t>().with_device(device).verify(local);
-    TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(b);
+    TensorMatcher({M, kNLocal}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(local);
+    TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(b);
     if (c.has_value()) {
-      TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(c.value());
+      TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(c.value());
     }
-    TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(out);
+    TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(out);
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
     CHECK_HOST(num_tokens >= 1);
-    CHECK_HOST(reinterpret_cast<uintptr_t>(local.data_ptr()) % 16 == 0) << "the slice is read in 16B vectors";
     const auto params = gemm_ag::GatherParams{
         .consumer = consumer_params(push, num_tokens, b, c, out),
         .ws_mc = push.mc_workspace,
