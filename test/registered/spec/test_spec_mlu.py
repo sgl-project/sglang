@@ -218,6 +218,16 @@ class TestMLUMLAMTP(_MLUMTPFixture):
         with sgl.Engine(**self.engine_kwargs, disable_cuda_graph=True) as engine:
             self._check_mtp_generate(engine)
 
+    def test_mtp_fp16_with_int8_kv_cache(self):
+        # Verify that the MLA draft inherits int8 instead of falling back to FP16.
+        with sgl.Engine(
+            **self.engine_kwargs,
+            dtype="float16",
+            kv_cache_dtype="int8",
+            disable_cuda_graph=True,
+        ) as engine:
+            self._check_mtp_generate(engine)
+
     def test_eagle3_generate(self):
         draft = self.model_config()
         draft.architectures = ["Eagle3DeepseekV2ForCausalLM"]

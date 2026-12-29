@@ -65,6 +65,12 @@ _EXPORTS: dict[str, str] = {
     "moss_gated_resnorm_modulate_raw": "norm.moss_image_fusions_jit",
     "moss_norm_modulate_raw": "norm.moss_image_fusions_jit",
     "moss_qk_rmsnorm_rope_raw": "norm.moss_image_fusions_jit",
+    "can_use_ltx2_gated_resnorm": "norm.ltx2_resnorm_fusions_jit",
+    "can_use_ltx2_gated_resnorm_modulate": "norm.ltx2_resnorm_fusions_jit",
+    "can_use_ltx2_res_rmsnorm_dual_modulate": "norm.ltx2_resnorm_fusions_jit",
+    "ltx2_gated_resnorm": "norm.ltx2_resnorm_fusions_jit",
+    "ltx2_gated_resnorm_modulate": "norm.ltx2_resnorm_fusions_jit",
+    "ltx2_res_rmsnorm_dual_modulate": "norm.ltx2_resnorm_fusions_jit",
     "can_use_fused_scale_residual_norm_scale_shift_sycl": "norm.scale_residual_norm_scale_shift_sycl",
     "can_use_fused_scale_residual_norm_scale_shift_triton": "norm.scale_residual_norm_scale_shift_triton",
     "flydsl_norm_supports": "norm.fused_residual_norm_flydsl",
@@ -142,7 +148,9 @@ _EXPORTS: dict[str, str] = {
     "can_use_wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
     "wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
     "can_use_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
+    "can_use_qk_rmsnorm_rope_native": "norm.zimage_qk_rmsnorm_triton",
     "zimage_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
+    "zimage_qk_rmsnorm_rope_native": "norm.zimage_qk_rmsnorm_triton",
     "conv1d_fp64acc": "conv.conv1d_fp64acc_triton",
     "conv1d_depthwise_fma": "conv.depthwise_conv1d_triton",
     "conv_transpose1d_depthwise": "conv.depthwise_conv1d_triton",
@@ -201,6 +209,7 @@ _EXPORTS: dict[str, str] = {
     "can_use_fused_rmsnorm_interleaved_rope": "rope.rmsnorm_interleaved_rope_cutedsl",
     "fused_rmsnorm_interleaved_rope_": "rope.rmsnorm_interleaved_rope_cutedsl",
     "fused_rmsnorm_interleaved_rope_into_blocks": "rope.rmsnorm_interleaved_rope_cutedsl",
+    "fused_rmsnorm_interleaved_rope_into_head_blocks": "rope.rmsnorm_interleaved_rope_cutedsl",
     "rmsnorm_interleaved_rope_block_cols": "rope.rmsnorm_interleaved_rope_cutedsl",
     "fused_qknorm_rope_pack_kv": "rope.qknorm_rope_jit",
     "try_fused_qwen_qkv_epilogue": "rope.qwen_qkv_epilogue_jit",
@@ -212,6 +221,10 @@ _EXPORTS: dict[str, str] = {
     "flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
     "can_use_cosmos3_lidar_qknorm_rope_pad": "rope.cosmos3_lidar_qkv_triton",
     "cosmos3_lidar_qknorm_rope_pad": "rope.cosmos3_lidar_qkv_triton",
+    "can_use_praxis_qk_rope_rmsnorm": "rope.praxis_rope_rmsnorm_triton",
+    "praxis_qk_rope_rmsnorm": "rope.praxis_rope_rmsnorm_triton",
+    "can_use_praxis_rope_rmsnorm": "rope.praxis_rope_rmsnorm_triton",
+    "praxis_rope_rmsnorm": "rope.praxis_rope_rmsnorm_triton",
     "fused_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_relu_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",
@@ -225,6 +238,9 @@ _EXPORTS: dict[str, str] = {
     # Activation-function fusions
     "fused_bias_glu": "activation.sana_conv_post_triton",
     "fused_bias_silu": "activation.sana_conv_post_triton",
+    "add_transposed_residual": "sglang.kernels.kda_kernels.residual_gate_add_jit",
+    "try_unpack_sana_value": "layout.sana_value_triton",
+    "try_sana_context_scale": "attention.sana_context_triton",
     "sana_wm_spatial_glu": "sglang.kernels.kda_kernels.sana_wm_spatial_glu",
     "fused_depthwise_conv3x3_bias_glu": "sglang.kernels.kda_kernels.sana_depthwise_glu_triton",
     "fused_packed_silu_mul_bitexact": "activation.silu_mul_bitexact",
@@ -317,6 +333,9 @@ _EXPORTS: dict[str, str] = {
     "FUSED_LINEAR_GELU": "sites.fused_linear_gelu_site",
     "can_use_linear_gelu": "sites.fused_linear_gelu_site",
     "fused_linear_gelu_tanh": "sites.fused_linear_gelu_site",
+    "FUSED_LINEAR_SWIGLU": "sites.fused_linear_swiglu_site",
+    "can_use_linear_swiglu": "sites.fused_linear_swiglu_site",
+    "fused_linear_swiglu": "sites.fused_linear_swiglu_site",
     "FUSED_LN_MODULATE": "sites.fused_ln_modulate_site",
     "can_use_ln_modulate": "sites.fused_ln_modulate_site",
     "fused_ln_modulate": "sites.fused_ln_modulate_site",
@@ -394,6 +413,19 @@ _register(
     KernelBackend.KDA,
     op="depthwise_conv3x3_bias_glu",
 )
+_register("add_transposed_residual", KernelBackend.KDA, spec.CUDA_SM10X)
+_register(
+    "try_unpack_sana_value",
+    KernelBackend.TRITON,
+    spec.CUDA_SM10X,
+    op="unpack_sana_value",
+)
+_register(
+    "try_sana_context_scale",
+    KernelBackend.TRITON,
+    spec.CUDA_SM10X,
+    op="sana_context_scale",
+)
 _register("sana_wm_spatial_glu", KernelBackend.KDA)
 _register("fused_packed_swiglu_fp8_rowwise", KernelBackend.TRITON, spec.CUDA_SM89_PLUS)
 _register("residual_gate_fp32", KernelBackend.TRITON)
@@ -468,6 +500,11 @@ _register(
 _register("fused_layernorm_modulate", KernelBackend.KDA, op="layernorm_modulate")
 _register("fused_qk_head_layernorm", KernelBackend.KDA, op="qk_head_layernorm")
 _register("zimage_qk_rmsnorm_native", KernelBackend.TRITON, op="qk_rmsnorm_native")
+_register(
+    "zimage_qk_rmsnorm_rope_native",
+    KernelBackend.TRITON,
+    op="qk_rmsnorm_rope_native",
+)
 for _symbol in (
     "aten_rms_norm_rocm",
     "aten_rms_norm_neox_rope_qk_rocm",
@@ -544,6 +581,8 @@ _register(
     "fused_rope_rotate_half_bitexact", KernelBackend.TRITON, op="rope_rotate_half"
 )
 _register("flux3_video_qknorm_rope", KernelBackend.TRITON)
+_register("praxis_qk_rope_rmsnorm", KernelBackend.TRITON)
+_register("praxis_rope_rmsnorm", KernelBackend.TRITON)
 for _op, _symbol in (
     ("interleaved_rope_fp64", "fused_interleaved_rope_fp64"),
     ("relu_interleaved_rope_fp64", "fused_relu_interleaved_rope_fp64"),
@@ -563,6 +602,12 @@ _register(
 _register("fused_bias_silu", KernelBackend.TRITON, op="bias_silu")
 _register("fused_bias_glu", KernelBackend.TRITON, op="bias_glu")
 _register("fused_linear_gelu_tanh", KernelBackend.AOT, op="linear_gelu_tanh")
+_register(
+    "fused_linear_swiglu",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_SM10X,
+    op="linear_swiglu",
+)
 _register("_attn_fwd", KernelBackend.TRITON, op="sparse_linear_attn_fwd")
 _register("fused_bigdn_func", KernelBackend.TRITON, op="bigdn")
 for _symbol in (

@@ -24,7 +24,6 @@ from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
 from sglang.multimodal_gen.configs.utils import expand_path_fields
 from sglang.multimodal_gen.runtime.utils.argparse import StoreBoolean
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.srt.arg_groups.argparse_actions import DeprecatedAction
 
 logger = init_logger(__name__)
 
@@ -496,6 +495,9 @@ class SamplingParams:
     num_frames_round_down: bool = (
         False  # Whether to round down num_frames if it's not divisible by num_gpus
     )
+
+    # Model-owned records that may appear in Req.extra on the worker wire.
+    request_extra_types: ClassVar[tuple[type, ...]] = ()
 
     # Subclasses can set these to provide model-specific default resolutions.
     # The base __post_init__ will apply them when height/width are not provided.
@@ -1847,13 +1849,6 @@ class SamplingParams:
             help="Kandinsky6 SR total upscale factor: 2, 4 or 2.25 (default: 2.25).",
         )
         add_argument(
-            "--sr-num-steps",
-            action=DeprecatedAction,
-            nargs=None,
-            type=int,
-            help="(Deprecated) No effect: Kandinsky6 SR reads --num-inference-steps.",
-        )
-        add_argument(
             "--sr-tiles-batch-size",
             type=int,
             help="Kandinsky6 SR: number of tiles denoised together (default: 1).",
@@ -1932,13 +1927,6 @@ class SamplingParams:
             "--num-clip",
             type=int,
             help="Optional clip repeat/count override for speech-driven video generation.",
-        )
-        add_argument(
-            "--moba-config-path",
-            action=DeprecatedAction,
-            nargs=None,
-            type=str,
-            help="(Deprecated) No effect: no sampling parameter reads this path.",
         )
         add_argument(
             "--return-trajectory-latents",

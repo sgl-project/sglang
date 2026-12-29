@@ -7,11 +7,13 @@ from typing import TYPE_CHECKING, Callable, Optional
 import torch
 
 from sglang.srt.batch_overlap.two_batch_overlap import TboDPAttentionPreparer
+from sglang.srt.configs.hybrid_arch import uses_ssm_state
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.utils import get_cp_strategy
 from sglang.srt.layers.dp_attention import (
+    dp_gather_slot,
     dp_gather_width,
     require_mlp_tp_gather,
     world_dp_gather_enabled,
@@ -28,7 +30,6 @@ from sglang.srt.managers.scheduler_components.recv_skipper import (
 from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
-from sglang.srt.mem_cache.kv_cache_builder import uses_ssm_state
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -187,6 +188,7 @@ class MLPSyncBatchInfo:
     extension_word: int = 0
     # Per-rank logits rows for draft forwards (which never compute input logprobs).
     num_tokens_for_draft_logprob: Optional[int] = None
+    live_scale_target: Optional[int] = None
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -235,9 +237,10 @@ class MLPSyncBatchInfo:
                 int(self.profiler_decode_hold),
                 self.extension_word,
                 self._local_draft_logprob_tokens(),
-                # Read as the last column; new fields go before it.
-                int(departure_pending()),
-            ],
+            ]
+            + ([] if self.live_scale_target is None else [self.live_scale_target])
+            # Departure is always the last column.
+            + [int(departure_pending())],
             device=device,
             dtype=dtype,
         )
@@ -263,8 +266,9 @@ class MLPSyncBatchInfo:
                 1,  # profiler_decode_hold: an absent slot holds the start.
                 0,  # extension_word
                 0,  # num_tokens_for_draft_logprob
-                0,  # departure_pending: an absent slot cannot post an mlp_sync.
-            ],
+            ]
+            + ([] if self.live_scale_target is None else [0])
+            + [0],  # departure_pending: an absent slot cannot post an mlp_sync.
             device=device,
             dtype=dtype,
         )
@@ -392,6 +396,25 @@ class MLPSyncBatchInfo:
             self.dp_cooperation_info = DPCooperationInfo.create(
                 tp0_info_cpu[:, 5].tolist()
             )
+
+
+# Rank modes whose gathered num_tokens is a request count (decode) or 0.
+_GANG_DECODE_MODES = frozenset(
+    (ForwardMode.DECODE.value, ForwardMode.IDLE.value, ForwardMode.PREBUILT.value)
+)
+
+
+def _gang_decode_reqs(mlp_sync_info: MLPSyncBatchInfo) -> Optional[int]:
+    """Requests the attention-DP ranks run together in an all-decode step,
+    from the rows already gathered: a decode rank sends its request count
+    (also under speculative decoding, whose scheduler batch stays in DECODE
+    mode), an idle or prebuilt rank 0. None when any rank runs another mode,
+    whose count is tokens."""
+    if not all(
+        mode in _GANG_DECODE_MODES for mode in mlp_sync_info.tp0_info_cpu[:, 5].tolist()
+    ):
+        return None
+    return int(sum(mlp_sync_info.global_num_tokens))
 
 
 def _update_gather_batch(
@@ -730,7 +753,7 @@ class DPExtensionWord:
 
 
 class DPShutdownVoteSent:
-    """Whether a gather has carried this rank's own shutdown vote (the adapter is frozen)."""
+    """Whether a gather has carried a shutdown vote (the adapter is frozen)."""
 
     __slots__ = ("value",)
 
@@ -890,6 +913,7 @@ def prepare_mlp_sync_batch_raw(
         )
     skip_all_gather = should_skip_scheduler_all_gather(num_dp_ranks)
 
+    live_scale = model_runner.live_scale
     mlp_sync_info = MLPSyncBatchInfo(
         num_dp_ranks=num_dp_ranks,
         tp_size=attn_tp_size,
@@ -916,6 +940,7 @@ def prepare_mlp_sync_batch_raw(
         ),
         extension_word=extension_word.local if extension_word is not None else 0,
         num_tokens_for_draft_logprob=num_tokens_for_draft_logprob,
+        live_scale_target=(live_scale.local_control_target() if live_scale else None),
     )
 
     if num_dp_ranks == 1:
@@ -936,6 +961,10 @@ def prepare_mlp_sync_batch_raw(
         drain_column.rows = mlp_sync_info.tp0_info_cpu[:, 12].tolist()
     if full_gc_vote is not None and metadata_ready:
         full_gc_vote.any = mlp_sync_info.any_full_gc_vote
+    if live_scale is not None:
+        if not metadata_ready:
+            raise RuntimeError("Live scale requires synchronized DP batch metadata")
+        live_scale.observe_control_targets(mlp_sync_info.tp0_info_cpu[:, -2].tolist())
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(
@@ -977,6 +1006,17 @@ def prepare_mlp_sync_batch_raw(
     # gather: a running batch object outlives its step.
     if local_batch is not None:
         local_batch.dp_step_id = dp_step_id
+        # Rebound at every gather too. Only the rank in gather slot 0 keeps the
+        # gang's moments; one DP rank has no gang to sum. Under PP a launch's
+        # result arrives several launches later, past the cadence's warm-up.
+        local_batch.dp_gang_decode_reqs = (
+            _gang_decode_reqs(mlp_sync_info)
+            if metadata_ready
+            and num_dp_ranks > 1
+            and parallel.pp_size == 1
+            and dp_gather_slot() == 0
+            else None
+        )
 
     if extension_word is not None:
         extension_word.batch = batch_to_gather
@@ -1067,7 +1107,7 @@ class SchedulerDPAttnAdapter:
     # rank's after each gather (see DPExtensionWord).
     get_extension_word: Callable[[Optional[ScheduleBatch]], int] = lambda batch: 0
     on_extension_word: Optional[Callable[[DPExtensionWord], None]] = None
-    # Set once a gather carried this rank's own shutdown vote.
+    # Set once a gather carried any rank's shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
     )
@@ -1136,7 +1176,7 @@ class SchedulerDPAttnAdapter:
             self.on_drain_rows(drain_column.rows)
         if full_gc_vote.any and self.on_full_gc_vote is not None:
             self.on_full_gc_vote()
-        if shutdown_vote.local:
+        if shutdown_vote.any:
             self.shutdown_vote_sent.value = True
         if (
             shutdown_vote.any

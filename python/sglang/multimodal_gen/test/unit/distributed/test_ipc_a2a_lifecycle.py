@@ -1,3 +1,4 @@
+import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -92,7 +93,7 @@ def test_ipc_transport_reinitializes_only_for_a_different_rank_pair(new_ranks):
 
     with (
         patch(f"{_IPC}.IPC_A2A", state),
-        patch(f"{_IPC}.envs.SGLANG_DIFFUSION_IPC_A2A", True),
+        patch.dict(os.environ, {"SGLANG_DIFFUSION_IPC_A2A": "1"}),
         patch(f"{_IPC}.dist.get_process_group_ranks", return_value=new_ranks),
         patch(
             "sglang.multimodal_gen.runtime.platforms.current_platform.is_cuda",
@@ -124,7 +125,7 @@ def test_peer_cuda_device_uses_the_ulysses_group_mapping():
     with (
         patch(f"{_IPC}.socket.gethostname", return_value="node-a"),
         patch(f"{_IPC}.dist.get_world_size", return_value=2),
-        patch(f"{_IPC}.dist.all_gather_object", side_effect=gather),
+        patch(f"{_IPC}.gather_values", side_effect=gather),
     ):
         assert _peer_cuda_device(group, rank=1, device=3) == 2
 
@@ -153,7 +154,7 @@ def test_drop_staging_clears_cached_buffers_and_nothing_else():
 def test_drop_a2a_staging_buffers_clears_the_ulysses_cache():
     import torch
 
-    from sglang.multimodal_gen.runtime.layers import usp
+    from sglang.multimodal_gen.runtime.layers.attention.parallel import usp
 
     usp._A2A_STAGING_BUFFERS[("qkv", torch.float16, 0)] = torch.empty(
         8, dtype=torch.float16
@@ -380,6 +381,7 @@ def test_multi_rank_tile_floor_follows_topology_and_max_sm(
             _StreamMemOps=MagicMock(),
             load_ipc_a2a_sync=MagicMock(),
             _sm_count=MagicMock(return_value=local_sms),
+            gather_values=MagicMock(side_effect=gather_profiles),
         ),
         patch.multiple(
             f"{_MULTI}.torch",
@@ -398,7 +400,6 @@ def test_multi_rank_tile_floor_follows_topology_and_max_sm(
             f"{_MULTI}.dist",
             get_rank=MagicMock(return_value=0),
             get_world_size=MagicMock(return_value=world),
-            all_gather_object=MagicMock(side_effect=gather_profiles),
             all_reduce=MagicMock(side_effect=reduce_min),
         ),
         patch("ctypes.CDLL"),
