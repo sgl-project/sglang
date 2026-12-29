@@ -304,6 +304,9 @@ from sglang.srt.managers.scheduler_components.batch_result_processor import (
 from sglang.srt.managers.scheduler_components.checkpoint_manager import (
     SchedulerCheckpointManager,
 )
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
@@ -357,9 +360,6 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
 )
 from sglang.srt.managers.scheduler_components.mm_request_processor import (
     MultimodalRequestProcessor,
-)
-from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
-    NewTokenRatioTracker,
 )
 from sglang.srt.managers.scheduler_components.output_sender import (
     SchedulerOutputCallback,
@@ -804,7 +804,7 @@ class Scheduler(
         self.init_schedule_planner()
         self.init_prefill_delayer()
         self.init_priority_preemption()
-        self.init_new_token_ratio_tracker()
+        self.init_decode_token_estimator()
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -1852,8 +1852,8 @@ class Scheduler(
             and not get_memory().enable_unified_memory
         )
 
-    def init_new_token_ratio_tracker(self):
-        self.new_token_ratio_tracker = NewTokenRatioTracker.from_config()
+    def init_decode_token_estimator(self):
+        self.decode_token_estimator = DecodeTokenEstimator.from_config()
 
     def feed_watchdog(self) -> None:
         """Tell the watchdogs the scheduler is alive while it waits on the host
@@ -4860,9 +4860,9 @@ class Scheduler(
             # Buffer mode host-backups nothing, so match_prefix anchors at
             # root; re-anchor on the deepest device node. The anchor is only
             # read for hash/extra-key context here (never locked), so a device
-            # node serves. Cache mode keeps the is_backuped gate below: its
-            # write-through prefix is contiguous from root, so an unbacked
-            # anchor means a guaranteed storage miss.
+            # node serves. Write-through keeps the is_backuped gate below: its
+            # host prefix is contiguous from root, so an unbacked anchor means
+            # a guaranteed storage miss.
             if (
                 buffer_mode
                 and tree_cache.is_root(last_host_node)
@@ -4873,11 +4873,13 @@ class Scheduler(
             matched_len = req.prefix_len + req.host_hit_length
             req.storage_prefetch_last_match_len = matched_len
 
+            # Write-back keeps a host-only suffix below a device-only anchor, and
+            # another writer (e.g. a P/D decode) may have stored that suffix.
             if (
                 tree_cache.is_backuped(last_host_node)
                 or tree_cache.is_root(last_host_node)
                 or (
-                    buffer_mode
+                    (buffer_mode or tree_cache.is_write_back)
                     and tree_cache.get_last_hash_value(last_host_node) is not None
                 )
             ):
@@ -6023,7 +6025,7 @@ class Scheduler(
             self.tree_cache,
             self.token_to_kv_pool_allocator,
             running_batch,
-            self.new_token_ratio_tracker.current,
+            self.decode_token_estimator,
             max_prefill_tokens,
             chunked_prefill_size,
             num_mixed_decode_tokens,
@@ -6702,14 +6704,14 @@ class Scheduler(
             if self.decode_offload_manager is not None:
                 self.decode_offload_manager.require_no_pending_offload()
             old_available_tokens = self.token_to_kv_pool_allocator.available_size()
-            old_ratio = self.new_token_ratio_tracker.current
+            old_ratio = self.decode_token_estimator.new_token_ratio
             mamba_allocator = self.tree_cache.token_to_kv_pool_allocator.state_slots
             old_mamba_available = (
                 mamba_allocator.available_size()
                 if mamba_allocator is not None
                 else None
             )
-            retracted_reqs, new_token_ratio, reqs_to_abort = retract_decode(
+            retracted_reqs, reqs_to_abort = retract_decode(
                 batch=batch, request_retirer=self.request_retirer
             )
             new_available_tokens = self.token_to_kv_pool_allocator.available_size()
@@ -6723,7 +6725,7 @@ class Scheduler(
             self.metrics_reporter.record_retractions(
                 retracted_reqs, aborted=reqs_to_abort
             )
-            self.new_token_ratio_tracker.current = new_token_ratio
+            self.decode_token_estimator.on_retract(batch.reqs)
             for req in reqs_to_abort:
                 # retract_decode recorded the reason and freed any member rows.
                 self.request_retirer.abort_retracted(req, reason=req.to_finish)
@@ -6738,14 +6740,15 @@ class Scheduler(
                 msg_details += f", #mamba_num_gained: {mamba_num_gained}"
             if kv_full:
                 msg_details += (
-                    f", #new_token_ratio: {old_ratio:.4f} -> {new_token_ratio:.4f}"
+                    f", #new_token_ratio: {old_ratio:.4f} -> "
+                    f"{self.decode_token_estimator.new_token_ratio:.4f}"
                 )
             logger.warning(msg_prefix + msg_details)
 
             for req in retracted_reqs:
                 self._add_request_to_queue(req, is_retracted=True)
         else:
-            self.new_token_ratio_tracker.decay_step()
+            self.decode_token_estimator.on_decode_step()
 
         if batch.batch_size() < initial_bs:
             batch.batch_is_full = False
@@ -7657,7 +7660,7 @@ class Scheduler(
         self.kv_events_publisher.publish_kv_events()
 
         # reset token ratio
-        self.new_token_ratio_tracker.reset()
+        self.decode_token_estimator.on_idle()
 
         # Fully-idle publish, post-flush so the gauge reflects compacted KV.
         # Forced (immediate) so the busy->idle transition is never delayed.

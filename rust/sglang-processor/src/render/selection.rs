@@ -677,8 +677,8 @@ mod tests {
             "unexpected inkling prompt: {inkling_prompt:?}"
         );
         assert!(matches!(
-            inkling.render_request(
-                serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}),
+            inkling.prepare_chat(
+                &serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}),
                 &Default::default(),
             ),
             Err(TemplateError::NeedsRenderFallback { ref message })
