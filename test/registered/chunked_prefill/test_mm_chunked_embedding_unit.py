@@ -1550,15 +1550,16 @@ def test_item_vision_patches_supports_grid_keys_and_fallback(
 
 def test_scalar_grid_chunking_respects_per_rank_patch_limit():
     """Portrait and landscape images cost the same despite different span lengths."""
+    grids = [(48, 72), (72, 48), (36, 96)]
     items = [
         MultimodalDataItem(
             modality=Modality.IMAGE,
             model_specific_data={"n_vit_h": h, "n_vit_w": w},
         )
-        for h, w in [(48, 72), (72, 48), (36, 96)]
+        for h, w in grids
     ]
     # A 3x3 merge leaves one newline per row and two image delimiters.
-    tokens = [16 * (24 + 1) + 2, 24 * (16 + 1) + 2, 12 * (32 + 1) + 2]
+    tokens = [(h // 3) * (w // 3 + 1) + 2 for h, w in grids]
     patches = 48 * 72
     partition = mm_schedule._partition_image_miss_chunks
     assert partition(items[:2], tokens[:2], 2 * patches) == [(0, 2)]
@@ -1572,6 +1573,8 @@ def test_scalar_grid_chunking_respects_per_rank_patch_limit():
     [
         {"n_vit_h": 48},
         {"n_vit_h": True, "n_vit_w": 72},
+        # A meta tensor fails if either path tries to read a device scalar.
+        {"n_vit_h": 48, "n_vit_w": torch.empty((), dtype=torch.long, device="meta")},
         {"n_vit_h": 48, "n_vit_w": 0},
         {"n_vit_h": -48, "n_vit_w": -72},
     ],
