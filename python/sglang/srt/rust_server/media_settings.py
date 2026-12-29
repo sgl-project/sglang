@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, Optional
 
-from transformers import PreTrainedTokenizerBase
-
 from sglang.api.v1 import api_types as api
 from sglang.srt.hf_transformers.common import (
     _cached_file_exists,
@@ -82,17 +80,15 @@ def resolve_media_settings(
 
 def _runs_unchanged(processor: Any) -> bool:
     """Whether every HF call runs the media processors with their own options."""
-    if isinstance(processor, PreTrainedTokenizerBase):
-        # The tokenizer path holds no processor files.
+    if not hasattr(processor, "video_processor"):
+        # The tokenizer path can hold an image-only processor, or only a tokenizer.
         return False
-    parts = (processor.video_processor, processor.image_processor)
     # HF merges these into only some calls. get_processor adds the size for Qwen2-VL.
-    merged = {
-        key: value
+    return not any(
+        key in part.valid_kwargs.__annotations__ and (key, value) != ("size", part.size)
         for key, value in processor.tokenizer.init_kwargs.items()
-        if any(key in part.valid_kwargs.__annotations__ for part in parts)
-    }
-    return not merged or all(merged == {"size": part.size} for part in parts)
+        for part in (processor.video_processor, processor.image_processor)
+    )
 
 
 def _loaded_size(*, model_type: str, processor: Any) -> dict:
@@ -131,11 +127,7 @@ def _patched(*, modality: str, config: dict, stages: list) -> api.ModalitySettin
 
 
 def _qwen_video(
-    *,
-    model_type: str,
-    video_processor: Any,
-    video_config: dict,
-    token_space: bool,
+    *, model_type: str, video_processor: Any, video_config: dict, token_space: bool
 ) -> api.ModalitySettings:
     from sglang.srt.multimodal import qwen_vl_media_processing as media
 

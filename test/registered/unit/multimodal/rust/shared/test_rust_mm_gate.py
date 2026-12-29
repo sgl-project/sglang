@@ -15,11 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from transformers import (
-    PreTrainedTokenizerBase,
-    Qwen2VLImageProcessor,
-    Qwen3VLVideoProcessor,
-)
+from transformers import Qwen2VLImageProcessor, Qwen3VLVideoProcessor
 from transformers.models.qwen2_vl import Qwen2VLVideoProcessor
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -305,7 +301,7 @@ class TestResolveMediaSettings(CustomTestCase):
             ({}, {"fps": float("inf")}, INEXACT),
             ({"mm_spec": Mock(spec=RustMmSpec, video=None)}, {}, INEXACT),
             ({"tokenizer_options": {"do_resize": False}}, {}, INEXACT),
-            ({"processor": Mock(spec=PreTrainedTokenizerBase)}, {}, INEXACT),
+            ({"processor": Mock(spec=[])}, {}, INEXACT),
             ({"model_type": "qwen2_5_vl"}, {}, INEXACT),
         ]
         for model, config, video in cases:

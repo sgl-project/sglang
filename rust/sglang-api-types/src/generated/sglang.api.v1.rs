@@ -4038,8 +4038,9 @@ pub struct GetModelInfoResponse {
 }
 /// What the engine runs beyond the checkpoint's processor, its class defaults
 /// included and tokenizer options excluded, for media that sets no options of its
-/// own. A router applies it so that it counts media tokens as the engine does. A modality with a file, kind,
-/// rule or param that the router does not know is inexact to it.
+/// own. A router applies it so that it counts media tokens as the engine does. A
+/// modality with a file, kind, rule or param that the router does not know is
+/// inexact to it.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MediaSettings {
     #[prost(message, optional, tag = "1")]
