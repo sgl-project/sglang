@@ -150,6 +150,10 @@ class FakeHostPool:
     def prepare_transfer_indices(self, host_indices, device_indices, io_backend):
         return host_indices, device_indices
 
+    def make_host_to_device_layer_loader(self):
+        # What HostKVCacheBase hands the engine: the bound per-layer loader.
+        return self.load_to_device_per_layer_physical
+
     def load_to_device_per_layer_physical(
         self,
         device_pool,
