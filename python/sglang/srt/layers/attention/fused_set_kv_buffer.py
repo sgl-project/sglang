@@ -39,6 +39,7 @@ def enable_fused_set_kv_buffer(
     forward_batch: ForwardBatch,
     *,
     cp_active: Optional[bool] = None,
+    kv_sharded: Optional[bool] = None,
 ):
     """CUDA needs a bfloat16 NHD KV cache; HIP takes bf16/fp16/fp8, including SHUFFLE 5D pools."""
     # The fused RoPE writer cannot localize DCP slots or filter token owners.
@@ -51,7 +52,9 @@ def enable_fused_set_kv_buffer(
         and not getattr(pool, "use_hnd", False)
         and getattr(pool, "kv_cache_layout", None) in (None, "nhd")
         and pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is None
-        and get_kv_shard_pool(pool) is None
+        and not (
+            get_kv_shard_pool(pool) is not None if kv_sharded is None else kv_sharded
+        )
         and not (is_cp_active(forward_batch) if cp_active is None else cp_active)
         and getattr(forward_batch, "dcp_kv_mask", None) is None
     ) or (

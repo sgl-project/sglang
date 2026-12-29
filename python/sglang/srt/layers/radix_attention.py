@@ -248,25 +248,28 @@ class RadixAttention(nn.Module):
                     q_3d = q.view(batch_size, -1, self.head_dim)
                     k_3d = k.view(batch_size, -1, self.head_dim)
                     kv_dim = k_3d.shape[1] * self.head_dim
-                    cp_active = is_cp_active(forward_batch) if can_fuse_store else False
+                    cp_active: Optional[bool] = None
                     fused_arg = None
                     if (
                         can_fuse_store
-                        and not cp_active
+                        and q.dtype == torch.bfloat16
                         and self.k_scale is None
                         and self.v_scale is None
                         and self.qk_head_dim == self.head_dim == self.v_head_dim
-                        and enable_fused_set_kv_buffer(
-                            forward_batch, cp_active=cp_active
-                        )
                     ):
-                        cand = create_fused_set_kv_buffer_arg(v, self, forward_batch)
-                        if (
-                            isinstance(cand, FusedSetKVBufferArg)
-                            and cand.k_buffer.dtype == q.dtype
-                            and cand.k_buffer.shape[1] == kv_dim
+                        cp_active = is_cp_active(forward_batch)
+                        if not cp_active and enable_fused_set_kv_buffer(
+                            forward_batch, cp_active=cp_active, kv_sharded=False
                         ):
-                            fused_arg = cand
+                            cand = create_fused_set_kv_buffer_arg(
+                                v, self, forward_batch
+                            )
+                            if (
+                                isinstance(cand, FusedSetKVBufferArg)
+                                and cand.k_buffer.dtype == q.dtype
+                                and cand.k_buffer.shape[1] == kv_dim
+                            ):
+                                fused_arg = cand
                     if fused_arg is not None:
                         apply_qknorm_rope_inplace_with_kvcache(
                             q_3d,
@@ -287,9 +290,13 @@ class RadixAttention(nn.Module):
                         save_kv_cache = False
                     else:
                         fp8_target = None
+                        get_target = (
+                            getattr(backend, "fused_kv_write_target", None)
+                            if can_fuse_store
+                            else None
+                        )
                         if (
-                            can_fuse_store
-                            and not cp_active
+                            get_target is not None
                             and forward_batch.dcp_kv_mask is None
                             and not (
                                 forward_batch.forward_mode.is_extend()
@@ -309,8 +316,9 @@ class RadixAttention(nn.Module):
                                 )
                             )
                         ):
-                            get_target = getattr(backend, "fused_kv_write_target", None)
-                            if get_target is not None:
+                            if cp_active is None:
+                                cp_active = is_cp_active(forward_batch)
+                            if not cp_active:
                                 fp8_target = get_target(
                                     self,
                                     forward_batch,
@@ -362,27 +370,24 @@ class RadixAttention(nn.Module):
                             self.q_norm, self.k_norm
                         ),
                     )
-                    fused_arg = None
                     if (
                         q.is_cuda
                         and can_fuse_store
+                        and k.dtype == torch.bfloat16
                         and self.k_scale is None
                         and self.v_scale is None
-                        and enable_fused_set_kv_buffer(forward_batch)
+                        and not self.rotary_emb._forward_hooks
+                        and positions.dtype == forward_batch.out_cache_loc.dtype
+                        and enable_fused_set_kv_buffer(forward_batch, kv_sharded=False)
                         and get_fused_op_backend() is None
                     ):
-                        cand = create_fused_set_kv_buffer_arg(v, self, forward_batch)
-                        if (
-                            not isinstance(cand, FusedSetKVBufferArg)
-                            or cand.k_buffer.dtype == k.dtype
-                        ):
-                            fused_arg = cand
-                    if fused_arg is not None:
                         q, k = self.rotary_emb(
                             positions,
                             q,
                             k,
-                            fused_set_kv_buffer_arg=fused_arg,
+                            fused_set_kv_buffer_arg=create_fused_set_kv_buffer_arg(
+                                v, self, forward_batch
+                            ),
                         )
                         save_kv_cache = False
                     else:

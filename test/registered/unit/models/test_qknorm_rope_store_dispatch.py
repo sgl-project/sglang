@@ -404,11 +404,25 @@ def test_torch_compile_and_deterministic_eager_fallbacks():
                 create=True,
             ),
         ):
-            # 1) Deterministic eager mode on CUDA: keeps CUDA RoPE's fused BF16 KV store (save_kv_cache=False).
+            # 1) Deterministic eager mode on CUDA: keeps CUDA RoPE's fused BF16 KV store (save_kv_cache=False),
+            # unless index dtypes differ (int32 cache_loc vs int64 positions) or RoPE has an output hook.
             with get_context().override_server_args(
                 cuda_graph_config=cg_cfg, enable_deterministic_inference=True
             ):
                 out_det = attn(q, k, v, fb, save_kv_cache=True, positions=pos)
+
+                fb_i32 = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE,
+                    out_cache_loc=torch.empty(T, device="cuda", dtype=torch.int32),
+                    dcp_kv_mask=None,
+                )
+                attn(q, k, v, fb_i32, save_kv_cache=True, positions=pos)
+
+                h = rope.register_forward_hook(lambda _m, _i, o: o)
+                try:
+                    attn(q, k, v, fb, save_kv_cache=True, positions=pos)
+                finally:
+                    h.remove()
 
             # Verify enter_torch_compile immediately flips can_fuse_kv_store off even on CUDA tensors.
             rope.enter_torch_compile(num_tokens=T)
@@ -416,7 +430,7 @@ def test_torch_compile_and_deterministic_eager_fallbacks():
             assert not rope.can_fuse_kv_store(D)
 
     assert out_det.shape == (T, nq * D)
-    assert len(rope_fused_args) == 1 and rope_fused_args[0] is not None
+    assert [a is not None for a in rope_fused_args] == [True, False, False]
 
     # 2) torch.compile mode end-to-end: forward_native runs without fused_set_kv_buffer_arg (save_kv_cache=True).
     with patch.object(rope_base_mod, "_is_cuda", True):
@@ -446,6 +460,8 @@ def test_torch_compile_and_deterministic_eager_fallbacks():
     assert out_tc.shape == (T, nq * D)
     assert recorded_save_kv == [
         (False, (T, nq * D), (T, nk, D)),
+        (True, (T, nq * D), (T, nk, D)),
+        (True, (T, nq * D), (T, nk, D)),
         (True, (T, nq * D), (T, nk, D)),
     ]
 
