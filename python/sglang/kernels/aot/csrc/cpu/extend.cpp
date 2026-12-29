@@ -3,65 +3,31 @@
 #include "gemm.h"
 #include "workspace.h"
 
-// [NB]: CPU AMX Extend Attention (`extend_attention_cpu`)
-//
-//  * Adaptive L1/L2 tiling: prepack path selects (32, 256) / (64, 512) / (128, 512) / (64, 1024) / (128, 1024)
-//    by max_len_extend, concurrency, and max_seq_len_kv; non-prepack path uses (32, 64) / (64, 256) / (128, 256).
-//
-//  * cpu::Workspace (64B-aligned, 2 MB hugepage): reserves M-invariant per-thread scratch first, then metadata
-//    and prepacked K/V buffers.
-//
-//  * Cost-model global K/V VNNI-2 prepack: enabled for non-cross-attn, non-tree-mask calls with
-//    max_seq_len_kv > 64, effective_reuse >= 2.0, and footprint <= 256 MB. Unifies prefix (k_buffer/v_buffer)
-//    and extend (k_extend/v_extend) into contiguous 16-aligned blocks via 64-token sub-chunks (saturating cores
-//    even when H_KV == 1), then orders Phase 2 by (head_kv_id, group_id, q_blk) for GQA L2 KV reuse.
-//
-//  * Load-balanced scheduling & fast masking: causal zigzag pairing + FLOP-weighted prefix-sum partitioning
-//    (`parallel_for_cost`), SWA left-boundary block skipping, and per-row `valid_n`/`is_first` softmax pruning.
-//    (Strided Q is read directly by BRGEMM; per-thread q_buf copy is omitted because small-tile stores stall AMX.)
+/*
+ * NOTE: CPU AMX Extend Attention (`extend_attention_cpu`)
+ *
+ *  * Adaptive L1/L2 tiling: prepack path selects (32, 256) / (64, 512) / (128, 512) / (64, 1024) / (128, 1024)
+ *    by max_len_extend, concurrency, and max_seq_len_kv; non-prepack path uses (32, 64) / (64, 256) / (128, 256).
+ *
+ *  * cpu::Workspace (64B-aligned, 2 MB hugepage): reserves M-invariant per-thread scratch first, then metadata
+ *    and prepacked K/V buffers.
+ *
+ *  * Cost-model global K/V VNNI-2 prepack: enabled for non-cross-attn, non-tree-mask calls with
+ *    max_seq_len_kv > 64, effective_reuse >= 2.0, and footprint <= 256 MB. Unifies prefix (k_buffer/v_buffer)
+ *    and extend (k_extend/v_extend) into contiguous 16-aligned blocks via 64-token sub-chunks (saturating cores
+ *    even when H_KV == 1), then orders Phase 2 by (head_kv_id, group_id, q_blk) for GQA L2 KV reuse.
+ *
+ *  * Load-balanced scheduling & fast masking: causal zigzag pairing + FLOP-weighted prefix-sum partitioning
+ *    (`parallel_for_cost`), SWA left-boundary block skipping, and per-row `valid_n`/`is_first` softmax pruning.
+ *    (Strided Q is read directly by BRGEMM; per-thread q_buf copy is omitted because small-tile stores stall AMX.)
+ */
 
 namespace {
 
+// NOTE: `tree_mask` is a flat [batches * qlen * qlen] bool tensor (TreeMaskMode::QLEN_ONLY, qlen == max_len_extend)
+// where row i = query draft token, col j = key draft token; prefix tokens are implicitly visible.
 constexpr size_t kMaxExtendPrepackBytes = 256ULL * 1024 * 1024;
 constexpr int kPrepackSubChunk = 64;
-
-// Partition [0, total_tasks) across threads by FLOP prefix sum, preserving contiguous
-// (head_kv_id, group_id, q_blk) ranges per thread for L2 KV reuse.
-template <typename func_t>
-inline void parallel_for_cost(
-    int num_heads, int total_q_blocks, const int64_t* __restrict__ q_prefix_cost, int total_tasks, const func_t& f) {
-  const int64_t head_cost = (q_prefix_cost != nullptr && total_q_blocks > 0) ? q_prefix_cost[total_q_blocks] : 0;
-  const int64_t total_cost = static_cast<int64_t>(num_heads) * head_cost;
-  if (total_cost <= 0) {
-    at::parallel_for(0, total_tasks, 0, f);
-    return;
-  }
-
-  const int num_threads = at::get_num_threads();
-  auto task_at_cost = [&](int64_t target) -> int {
-    if (target <= 0) {
-      return 0;
-    }
-    if (target >= total_cost) {
-      return total_tasks;
-    }
-    const int64_t h = target / head_cost;
-    const int64_t rem = target % head_cost;
-    int qb = static_cast<int>(std::lower_bound(q_prefix_cost, q_prefix_cost + total_q_blocks + 1, rem) - q_prefix_cost);
-    if (qb > 0 && (q_prefix_cost[qb] - rem) > (rem - q_prefix_cost[qb - 1])) {
-      --qb;
-    }
-    return std::min<int>(static_cast<int>(h) * total_q_blocks + qb, total_tasks);
-  };
-
-  at::parallel_for(0, num_threads, 1, [&](int64_t raw_begin, int64_t raw_end) {
-    const int begin = (raw_begin == 0) ? 0 : task_at_cost((total_cost * raw_begin) / num_threads);
-    const int end = (raw_end == num_threads) ? total_tasks : task_at_cost((total_cost * raw_end) / num_threads);
-    if (begin < end) {
-      f(begin, end);
-    }
-  });
-}
 
 // Pack K tokens in [chunk_start, chunk_start + chunk_len) into VNNI-2 dst (straddling prefix/extend if needed).
 template <typename scalar_t, typename packed_t, typename index_t>
@@ -355,7 +321,7 @@ void extend_attention_kernel_impl(
     int head_kv_id{0}, group_id{0}, q_blk{0};
     data_index_init(begin, head_kv_id, num_heads_kv, group_id, num_groups, q_blk, total_q_blocks);
 
-    const int tid = at::get_thread_num();
+    const int tid = get_thread_num();
     float* __restrict__ s_i = reinterpret_cast<float*>(static_cast<char*>(buffer) + tid * buffer_size_per_thread);
     float* __restrict__ v_prime = s_i + BLOCK_M * BLOCK_N;
     scalar_t* __restrict__ s_delta = reinterpret_cast<scalar_t*>(v_prime + BLOCK_M * head_size_v);

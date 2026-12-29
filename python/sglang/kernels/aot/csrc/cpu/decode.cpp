@@ -1054,7 +1054,7 @@ void index_gemm_kernel_nn(
     return;
   }
 
-  // pattern: 2-8-16 (cuts D=256 from 3 passes to 2 passes for GQA 2:1, e.g. Gemma-4 SWA)
+  // pattern: 2-8-16
   if (M == 2) {
     constexpr int64_t BLOCK_N = 8 * kVecSize;
     const int64_t NB = div_up(N, BLOCK_N);
@@ -1216,9 +1216,9 @@ void decode_set_kv_buffer(
     bool is_mla) {
   const int64_t total_kv_work = batches * num_heads_kv;
   const int64_t elems_per_head = head_size + (is_mla ? 0 : head_size_v);
-  // Avoid OpenMP fork/join overhead (~6 us) when copying tiny decode KV updates (<= 32 KB).
-  const int64_t grain_size = std::max<int64_t>(1, 16384 / std::max<int64_t>(1, elems_per_head));
-  at::parallel_for(0, total_kv_work, grain_size, [&](int64_t begin, int64_t end) {
+  // Run small KV updates (<= 32 KB) single-threaded to avoid OpenMP overhead.
+  const int64_t threshold = div_up<int64_t>(16384, std::max<int64_t>(1, elems_per_head));
+  parallel_for(total_kv_work, threshold, [&](int64_t begin, int64_t end) {
     int64_t bs{0}, head_kv_id{0};
     data_index_init(begin, bs, batches, head_kv_id, num_heads_kv);
 
@@ -1266,10 +1266,8 @@ void decode_accumulate_kv_splits(
     const float* __restrict__ split_ml = nullptr) {
   using Vec = at::vec::Vectorized<float>;
 
-  // Parallel reduction across [batches, num_heads] for unnormalized split outputs + (m_s, l_s) pairs.
-  // Eliminates per-split v_prime /= s_prime read-modify-write and std::log().
-  // split_ml: [batches, num_heads, num_kv_splits, 2] storing {m_s, l_s}.
-  // When split_ml == nullptr, falls back to reading lse from attn_logits[..., head_size_v] (MHA / MLA).
+  // split_ml: [batches, num_heads, num_kv_splits, 2] storing {m_s, l_s} for unnormalized splits;
+  // nullptr falls back to lse in attn_logits[..., head_size_v] (MHA / MLA).
   at::parallel_for(0, batches * num_heads, 0, [&](int64_t begin, int64_t end) {
     int64_t bi{0}, ni{0};
     data_index_init(begin, bi, batches, ni, num_heads);
@@ -1721,8 +1719,7 @@ void decode_attention_mla_kernel_impl(
       output, attn_logits, sinks, batches, num_heads, head_size_v, num_kv_splits, l_stride1, l_stride2, has_sink);
 }  // MLA
 
-// Pick KV splits to saturate all threads and minimize slowest-thread wave imbalance
-// (e.g. avoids 1.5x-2.0x stragglers when hardcoded 8 splits do not divide num_threads).
+// Pick KV splits to saturate threads and minimize slowest-thread wave imbalance.
 inline int64_t choose_decode_kv_splits(int64_t base_tasks, int64_t max_eff_seq_len, int64_t num_threads) {
   constexpr int64_t kMinTokensPerSplit = 32;
   constexpr int64_t kMaxAutoSplits = 64;
@@ -1793,8 +1790,7 @@ void decode_attention_grouped_kernel_impl(
     }
   }
 
-  // Keep full GQA group together when Split-KV alone has enough tokens to saturate cores
-  // (avoids reading KV cache 2x on small-batch high-GQA models like Gemma-4 Global / Qwen3.8).
+  // Keep full GQA group together when Split-KV alone has enough tokens to saturate cores.
   constexpr int64_t kBLOCK_H = 16;
   const int64_t BLOCK_H = (max_eff_seq_len >= 256) ? kBLOCK_H : std::min(4 * batches, kBLOCK_H);
 
@@ -1821,7 +1817,11 @@ void decode_attention_grouped_kernel_impl(
 
   const bool has_logit_cap = logit_cap > 0;
   float rlogit_cap = has_logit_cap ? 1 / logit_cap : 0.f;
+#if defined(CPU_CAPABILITY_AVX512)
   const bool skip_v_zero_init = std::is_same_v<packed_t, at::BFloat16> && ((head_size_v & 15) == 0);
+#else
+  const bool skip_v_zero_init = false;
+#endif
 
   // parallel on [batches, num_heads_kv, num_blocks, actual_splits]
   at::parallel_for(0, base_tasks * actual_splits, 0, [&](int64_t begin, int64_t end) {
@@ -1957,13 +1957,17 @@ void decode_attention_grouped_kernel_impl(
 
       if (actual_splits == 1) {
         for (int64_t h = 0; h < h_size; ++h) {
-          float sp = s_prime[h];
-          if (has_sink) {
-            sp += std::exp(static_cast<float>(sinks[h_start + h]) - m_prime[h]);
+          scalar_t* out_ptr = output + (bs * num_heads + h_start + h) * head_size_v;
+          if (kv_end <= kv_start) {
+            fill_stub(out_ptr, 0.f, head_size_v);
+          } else {
+            float sp = s_prime[h];
+            if (has_sink) {
+              sp += std::exp(static_cast<float>(sinks[h_start + h]) - m_prime[h]);
+            }
+            const float inv_s = sp > 0.f ? 1.f / sp : 0.f;
+            copy_stub<scalar_t>(out_ptr, v_prime + h * l_stride1, inv_s, head_size_v);
           }
-          const float inv_s = sp > 0.f ? 1.f / sp : 0.f;
-          copy_stub<scalar_t>(
-              output + (bs * num_heads + h_start + h) * head_size_v, v_prime + h * l_stride1, inv_s, head_size_v);
         }
       } else {
         for (int64_t h = 0; h < h_size; ++h) {

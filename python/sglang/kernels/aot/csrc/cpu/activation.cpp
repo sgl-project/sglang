@@ -15,10 +15,10 @@ void act_and_mul_kernel_impl(
   using fVec = at::vec::Vectorized<float>;
 
   constexpr int64_t kVecSize = bVec::size();
-  // Avoid OpenMP fork/join overhead for tiny decode batches (e.g. M=1..4).
+  // Run tiny decode batches single-threaded to avoid OpenMP fork/join overhead.
   constexpr int64_t kMinElemsPerThread = 8192;
-  const int64_t grain_size = std::max<int64_t>(1, kMinElemsPerThread / std::max<int64_t>(1, dim));
-  at::parallel_for(0, num_tokens, grain_size, [&](int64_t begin, int64_t end) {
+  const int64_t threshold = div_up<int64_t>(kMinElemsPerThread, std::max<int64_t>(1, dim));
+  parallel_for(num_tokens, threshold, [&](int64_t begin, int64_t end) {
     for (int64_t i = begin; i < end; ++i) {
       // local ptrs
       const scalar_t* __restrict__ input_ptr = input + i * 2 * dim;

@@ -61,44 +61,6 @@ namespace {
 
 constexpr size_t kMaxPrepackBytes = 256ULL * 1024 * 1024;
 
-// Partition [0, total_tasks) across threads by FLOP prefix sum (when q_prefix_cost is provided),
-// preserving contiguous task ranges per thread for L2 KV reuse.
-template <typename func_t>
-inline void parallel_for_cost(
-    int num_heads, int total_q_blocks, const int64_t* __restrict__ q_prefix_cost, int total_tasks, const func_t& f) {
-  const int64_t head_cost = (q_prefix_cost != nullptr && total_q_blocks > 0) ? q_prefix_cost[total_q_blocks] : 0;
-  const int64_t total_cost = static_cast<int64_t>(num_heads) * head_cost;
-  if (total_cost <= 0) {
-    parallel_for(total_tasks, f);
-    return;
-  }
-
-  const int num_threads = at::get_num_threads();
-  auto task_at_cost = [&](int64_t target) -> int {
-    if (target <= 0) {
-      return 0;
-    }
-    if (target >= total_cost) {
-      return total_tasks;
-    }
-    int64_t h = target / head_cost;
-    int64_t rem = target % head_cost;
-    int qb = static_cast<int>(std::lower_bound(q_prefix_cost, q_prefix_cost + total_q_blocks + 1, rem) - q_prefix_cost);
-    if (qb > 0 && (q_prefix_cost[qb] - rem) > (rem - q_prefix_cost[qb - 1])) {
-      --qb;
-    }
-    return std::min<int>(static_cast<int>(h) * total_q_blocks + qb, total_tasks);
-  };
-
-  parallel_for(num_threads, [&](int raw_begin, int raw_end) {
-    const int begin = (raw_begin == 0) ? 0 : task_at_cost((total_cost * raw_begin) / num_threads);
-    const int end = (raw_end == num_threads) ? total_tasks : task_at_cost((total_cost * raw_end) / num_threads);
-    if (begin < end) {
-      f(begin, end);
-    }
-  });
-}
-
 template <typename scalar_t, int BLOCK_M, int BLOCK_N, bool IS_VARLEN, bool USE_PREPACK>
 void flash_attn_kernel_impl(
     scalar_t* __restrict__ out,
