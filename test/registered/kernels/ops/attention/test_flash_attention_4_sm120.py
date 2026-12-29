@@ -2197,6 +2197,285 @@ def test_sm120_paged_decode_graph_pdl_is_correct_and_eager_reusable(
     assert all(plan.split_qk_n is expected_split_qk for plan in captured_plans)
 
 
+def _compact_wide_reference_plan(
+    cu_q, cache_seqlens, *, live=None, valid_tokens=None, config
+):
+    """Reference CPU planner matching fa4_sm120.compact_wide._build."""
+    heads = config.num_kv_heads
+    cap = config.split_capacity
+    k_min = config.min_blocks
+    slots = len(cache_seqlens)
+    live = slots if live is None else live
+    blocks_per_row = [
+        (length + config.tile_n - 1) // config.tile_n
+        if (cu_q[r + 1] > cu_q[r] and r < live)
+        else 0
+        for r, length in enumerate(cache_seqlens)
+    ]
+    total_blocks = sum(blocks_per_row)
+    grain = max(k_min, (total_blocks + cap - 1) // cap)
+    splits = [(b + grain - 1) // grain for b in blocks_per_row]
+    tasks = []
+    for r, s in enumerate(splits):
+        if not s:
+            continue
+        width = (blocks_per_row[r] + s - 1) // s
+        for h in range(heads):
+            for i in range(s):
+                tasks.append(
+                    [r, h, i, s, i * width, min(blocks_per_row[r], (i + 1) * width)]
+                )
+    last = max(live - 1, 0)
+    inferred_valid = min(cu_q[live], cu_q[last] + config.max_q_len)
+    valid_end = min(
+        inferred_valid if valid_tokens is None else valid_tokens,
+        config.max_q_len * slots,
+    )
+    token_splits = [0] * (config.max_q_len * slots)
+    for r in range(live):
+        start, end = cu_q[r], cu_q[r + 1]
+        for q_off in range(config.max_q_len):
+            pos = start + q_off
+            if pos < end and pos < valid_end:
+                token_splits[pos] = splits[r]
+    return splits, tasks, token_splits
+
+
+def _compact_wide_ref_row(q, k, v, pt_row, kv_len, q0, qn, real):
+    """FP32 causal attention for the first `real` of a row's `qn` query tokens."""
+    idx = pt_row[:kv_len].long()
+    q_per_kv = q.shape[1] // k.shape[2]
+    kb = k[idx, 0].float().repeat_interleave(q_per_kv, dim=1)
+    vb = v[idx, 0].float().repeat_interleave(q_per_kv, dim=1)
+    qb = q[q0 : q0 + real].float()
+    scores = torch.einsum("qhd,khd->hqk", qb, kb) / math.sqrt(128)
+    pos = torch.arange(kv_len - qn, kv_len - qn + real, device=q.device)[:, None]
+    scores = scores.masked_fill(
+        torch.arange(kv_len, device=q.device)[None, :] > pos, float("-inf")
+    )
+    return torch.einsum("hqk,khd->qhd", scores.softmax(-1), vb)
+
+
+def _run_compact_wide_replay_check(
+    slots, real_q, *, padding_q=0, config=None, seed=20261229
+):
+    from sglang.kernels.ops.attention.fa4_sm120.compact_wide import CompactWide
+    from sglang.kernels.ops.attention.fa4_sm120.compact_wide_config import (
+        CompactWideConfig,
+    )
+
+    config = CompactWideConfig(32, 4) if config is None else config
+    torch.manual_seed(seed)
+    bound = max(4096, config.split_capacity * config.min_blocks * config.tile_n)
+    padding = slots - len(real_q)
+    qlens = real_q + [padding_q] * padding
+    offsets = [0]
+    for qn in qlens:
+        offsets.append(offsets[-1] + qn)
+    cu = torch.tensor(offsets, dtype=torch.int32, device="cuda")
+    lengths = torch.full((slots,), bound, dtype=torch.int32, device="cuda")
+    pages = torch.randperm(slots * bound, device="cuda", dtype=torch.int32).view(
+        slots, bound
+    )
+    q = torch.randn(
+        offsets[-1], config.num_q_heads, 128, dtype=torch.bfloat16, device="cuda"
+    )
+    k = torch.randn(
+        slots * bound, 1, config.num_kv_heads, 128, dtype=q.dtype, device=q.device
+    )
+    v = torch.randn_like(k)
+    # Canary past the final token catches over-writes from partial head tiles.
+    storage = torch.empty((len(q) + 1, *q.shape[1:]), dtype=q.dtype, device=q.device)
+    out = storage[:-1]
+    planner = CompactWide(cu, lengths, config)
+    planner.set_live(len(real_q), valid_tokens=offsets[len(real_q)])
+
+    def run():
+        planner()
+        flash_attn_with_kvcache(
+            q=q,
+            k_cache=k,
+            v_cache=v,
+            cu_seqlens_q=cu,
+            cache_seqlens=lengths,
+            page_table=pages,
+            max_seqlen_q=config.max_q_len,
+            max_seqlen_k=bound,
+            softmax_scale=1.0 / math.sqrt(128),
+            causal=True,
+            pack_gqa=True,
+            num_splits=0,
+            out=out,
+            compact_plan=planner,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run()
+
+    # Shrink, empty, and restore live prefixes across long/short KV lengths.
+    for live, first, second in (
+        (2, 4096, 1024),
+        (1, bound, 65),
+        (1, 64, 65),
+        (0, 64, 65),
+        (2, 64, 65),
+        (2, 1024, 4096),
+    ):
+        kv = [first, second] + [max(1, padding_q)] * padding
+        live_tokens = offsets[live]
+        planner.set_live(live, valid_tokens=live_tokens)
+        lengths.copy_(torch.tensor(kv, dtype=torch.int32, device="cuda"))
+        out.fill_(float("nan"))
+        storage[-1].fill_(17)
+        graph.replay()
+        torch.cuda.synchronize()
+
+        assert (storage[-1] == 17).all().item()
+        splits, tasks, expected_token_splits = _compact_wide_reference_plan(
+            offsets, kv, live=live, valid_tokens=live_tokens, config=config
+        )
+        table, total, counts, token_splits, token_cu = planner.buffers
+        assert total.item() == len(tasks)
+        assert table[: len(tasks)].tolist() == tasks
+        assert counts.tolist() == splits
+        assert token_splits[: len(q)].tolist() == expected_token_splits[: len(q)]
+        assert token_cu[: len(q) + 1].tolist() == list(range(len(q) + 1))
+        for row, qn in enumerate(real_q[:live]):
+            start = offsets[row]
+            expected = _compact_wide_ref_row(
+                q, k, v, pages[row], kv[row], start, qlens[row], qn
+            )
+            torch.testing.assert_close(
+                out[start : start + qn].float(), expected, atol=2e-2, rtol=0
+            )
+        assert out[live_tokens:].count_nonzero().item() == 0
+
+
+@pytest.mark.parametrize(
+    ("slots", "real_q", "padding_q", "max_q_len"),
+    [
+        (2, [8, 8], 0, 8),
+        (4, [8, 8], 8, 8),
+        (8, [5, 3], 0, 8),
+        (32, [5, 2], 1, 8),
+        (4, [6, 4], 1, 6),
+    ],
+    ids=["fixed", "fixed_padded", "ragged", "wide", "non_pow2_q"],
+)
+def test_sm120_compact_wide_replay_fixed_and_ragged(
+    slots, real_q, padding_q, max_q_len
+):
+    from sglang.kernels.ops.attention.fa4_sm120.compact_wide_config import (
+        CompactWideConfig,
+    )
+
+    _run_compact_wide_replay_check(
+        slots,
+        real_q,
+        padding_q=padding_q,
+        config=CompactWideConfig(32, 4, max_q_len=max_q_len),
+    )
+
+
+@pytest.mark.parametrize(
+    ("num_q_heads", "num_kv_heads"),
+    [(4, 1), (16, 2), (24, 3), (32, 8), (64, 8)],
+)
+def test_sm120_compact_wide_head_variants(num_q_heads, num_kv_heads):
+    from sglang.kernels.ops.attention.fa4_sm120.compact_wide_config import (
+        CompactWideConfig,
+    )
+
+    _run_compact_wide_replay_check(
+        3,
+        [5, 3],
+        padding_q=1,
+        config=CompactWideConfig(num_q_heads, num_kv_heads),
+    )
+
+
+def test_sm120_compact_wide_disambiguates_tail_row_padding():
+    """Explicit valid_tokens must separate [2,2,8,3] from [2,2,8,4] on [0,2,4,12,16]."""
+    from sglang.kernels.ops.attention.fa4_sm120.compact_wide import CompactWide
+    from sglang.kernels.ops.attention.fa4_sm120.compact_wide_config import (
+        CompactWideConfig,
+    )
+
+    torch.manual_seed(20261230)
+    config = CompactWideConfig(32, 4)
+    slots, bound = 4, 4096
+    # Both real [2,2,8,3] (padded to 16 tokens) and real [2,2,8,4] produce cu=[0,2,4,12,16].
+    offsets = [0, 2, 4, 12, 16]
+    cu = torch.tensor(offsets, dtype=torch.int32, device="cuda")
+    kv = [1024, 512, 4096, 256]
+    lengths = torch.tensor(kv, dtype=torch.int32, device="cuda")
+    pages = torch.randperm(slots * bound, device="cuda", dtype=torch.int32).view(
+        slots, bound
+    )
+    q = torch.randn(16, config.num_q_heads, 128, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn(
+        slots * bound, 1, config.num_kv_heads, 128, dtype=q.dtype, device=q.device
+    )
+    v = torch.randn_like(k)
+    out = torch.empty_like(q)
+    planner = CompactWide(cu, lengths, config)
+    valid_dev = torch.tensor([16], dtype=torch.int32, device="cuda")
+
+    def run():
+        planner()
+        flash_attn_with_kvcache(
+            q=q,
+            k_cache=k,
+            v_cache=v,
+            cu_seqlens_q=cu,
+            cache_seqlens=lengths,
+            page_table=pages,
+            max_seqlen_q=config.max_q_len,
+            max_seqlen_k=bound,
+            softmax_scale=1.0 / math.sqrt(128),
+            causal=True,
+            pack_gqa=True,
+            num_splits=0,
+            out=out,
+            compact_plan=planner,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run()
+
+    for real_last in (3, 4):
+        live_tokens = 12 + real_last
+        valid_dev.fill_(live_tokens)
+        planner.set_live(4, valid_tokens=valid_dev)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+
+        token_splits = planner.buffers[3]
+        assert (token_splits[:live_tokens] > 0).all().item()
+        if live_tokens < 16:
+            assert token_splits[live_tokens:16].count_nonzero().item() == 0
+            assert out[live_tokens:16].count_nonzero().item() == 0
+        expected_tail = _compact_wide_ref_row(
+            q, k, v, pages[3], kv[3], 12, 4, real_last
+        )
+        torch.testing.assert_close(
+            out[12 : 12 + real_last].float(), expected_tail, atol=2e-2, rtol=0
+        )
+
+
 if __name__ == "__main__":
     import sys
 
