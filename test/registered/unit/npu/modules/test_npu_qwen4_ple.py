@@ -30,7 +30,8 @@ class TestNpuQwen4PLE(CustomTestCase):
 
     def _check_prefill(self, mode, lengths):
         channels, state_len, dilation = 2, 9, 3
-        x = torch.randn(sum(lengths), channels)
+        num_reqs, num_tokens = len(lengths), sum(lengths)
+        x = torch.randn(num_tokens, channels)
         weight = torch.randn(channels, 1, 4)
         layer = SimpleNamespace(
             layer_id=0,
@@ -46,50 +47,50 @@ class TestNpuQwen4PLE(CustomTestCase):
             dtype=x.dtype,
             device="cpu",
         )
-        state = pool.layer_cache(0)
-        before = state.normal_().clone()
+        conv_state = pool.layer_cache(0)
+        initial_conv_state = conv_state.normal_().clone()
         router = SimpleNamespace(
             read=lambda *_: SimpleNamespace(view=pool, view_layer_id=0)
         )
         # The first request uses slot 2 and saves a prefix in slot 4.
         # A request shorter than 9 tokens must keep part of its old history.
-        working = [2, 3, 1]
-        slots = SimpleNamespace(working=torch.tensor(working))
-        track = torch.tensor([4, 0, 0])
+        state_indices = [2, 3, 1]
+        state_slots = SimpleNamespace(working=torch.tensor(state_indices))
+        track_indices = torch.tensor([4, 0, 0])
         backend = SimpleNamespace(
             req_to_token_pool=SimpleNamespace(),
             token_to_kv_pool=SimpleNamespace(layer_router=router),
-            forward_state_slots=lambda *_: slots,
-            linear_attn_backend=SimpleNamespace(state_tracking_indices=track),
+            forward_state_slots=lambda *_: state_slots,
+            linear_attn_backend=SimpleNamespace(state_tracking_indices=track_indices),
         )
-        fb = ForwardBatch(
+        forward_batch = ForwardBatch(
             forward_mode=mode,
-            batch_size=len(lengths),
-            input_ids=torch.arange(sum(lengths)),
+            batch_size=num_reqs,
+            input_ids=torch.arange(num_tokens),
             req_pool_indices=torch.tensor([1, 2, 3]),
             seq_lens=torch.tensor(lengths),
-            seq_lens_sum=sum(lengths),
-            out_cache_loc=torch.arange(1, sum(lengths) + 1),
+            seq_lens_sum=num_tokens,
+            out_cache_loc=torch.arange(1, num_tokens + 1),
             extend_seq_lens=torch.tensor(lengths),
             extend_seq_lens_cpu=lengths,
-            extend_prefix_lens=torch.zeros_like(track),
-            mamba_track_indices=track,
-            mamba_track_mask=track.ne(0),
+            extend_prefix_lens=torch.zeros_like(track_indices),
+            mamba_track_indices=track_indices,
+            mamba_track_mask=track_indices.ne(0),
             mamba_track_seqlens=torch.tensor([128, 0, 0]),
         )
 
-        conv1d = F.conv1d
+        original_conv1d = F.conv1d
 
-        def bounded_conv1d(inputs, *args, **kwargs):
+        def bounded_conv1d(conv_input, *args, **kwargs):
             # Allow the real tokens plus one history per request.
             self.assertLessEqual(
-                inputs.numel(), x.numel() + len(lengths) * state_len * channels
+                conv_input.numel(), x.numel() + num_reqs * state_len * channels
             )
-            result = conv1d(inputs, *args, **kwargs)
+            conv_output = original_conv1d(conv_input, *args, **kwargs)
             if len(set(lengths)) == 1:
                 # Equal lengths need no extra windows between requests.
-                self.assertEqual(result.numel(), x.numel())
-            return result
+                self.assertEqual(conv_output.numel(), x.numel())
+            return conv_output
 
         with (
             forward_context(ForwardContext(attn_backend=backend)),
@@ -100,23 +101,38 @@ class TestNpuQwen4PLE(CustomTestCase):
             patch.object(F, "conv1d", bounded_conv1d),
         ):
             batch = qwen4_exp._prepare_ple_batch(
-                fb.input_ids, fb, ngram_size=None, ngram_eos_token_id=None
+                forward_batch.input_ids,
+                forward_batch,
+                ngram_size=None,
+                ngram_eos_token_id=None,
             )
-            output = qwen4_exp.Qwen4ExpPLELayer._short_conv(layer, x, fb, batch)
+            output = qwen4_exp.Qwen4ExpPLELayer._short_conv(
+                layer, x, forward_batch, batch
+            )
 
         # Compare with separate convolutions, one per nonempty request.
-        for slot, tokens, actual in zip(
-            working, x.split(lengths), output.split(lengths)
+        for state_index, req_x, req_output in zip(
+            state_indices, x.split(lengths), output.split(lengths)
         ):
-            if tokens.shape[0] == 0:
-                torch.testing.assert_close(state[slot], before[slot])
+            if req_x.shape[0] == 0:
+                torch.testing.assert_close(
+                    conv_state[state_index], initial_conv_state[state_index]
+                )
                 continue
-            seq = torch.cat([before[slot], tokens.t()], dim=1)
-            expected = F.conv1d(seq, weight, dilation=dilation, groups=channels)
-            torch.testing.assert_close(actual, F.silu(expected.t()))
-            torch.testing.assert_close(state[slot], seq[:, -state_len:])
-            if slot == 2:
-                torch.testing.assert_close(state[4], seq[:, 128 : 128 + state_len])
+            req_conv_input = torch.cat(
+                [initial_conv_state[state_index], req_x.t()], dim=1
+            )
+            expected_conv_output = F.conv1d(
+                req_conv_input, weight, dilation=dilation, groups=channels
+            )
+            torch.testing.assert_close(req_output, F.silu(expected_conv_output.t()))
+            torch.testing.assert_close(
+                conv_state[state_index], req_conv_input[:, -state_len:]
+            )
+            if state_index == 2:
+                torch.testing.assert_close(
+                    conv_state[4], req_conv_input[:, 128 : 128 + state_len]
+                )
 
 
 if __name__ == "__main__":
