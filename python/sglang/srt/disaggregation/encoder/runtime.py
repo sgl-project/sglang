@@ -111,15 +111,20 @@ def validate_encode_request(request: dict) -> Optional[str]:
 
     num_parts = request.get("num_parts")
     part_idx = request.get("part_idx")
-    if not isinstance(num_parts, int) or isinstance(num_parts, bool) or num_parts <= 0:
-        return "num_parts must be a positive integer"
-    if (
-        not isinstance(part_idx, int)
-        or isinstance(part_idx, bool)
-        or part_idx < 0
-        or part_idx >= num_parts
-    ):
-        return f"part_idx must be in [0, {num_parts})"
+    if not (request.get("cache_only") and num_parts is None and part_idx is None):
+        if (
+            not isinstance(num_parts, int)
+            or isinstance(num_parts, bool)
+            or num_parts <= 0
+        ):
+            return "num_parts must be a positive integer"
+        if (
+            not isinstance(part_idx, int)
+            or isinstance(part_idx, bool)
+            or part_idx < 0
+            or part_idx >= num_parts
+        ):
+            return f"part_idx must be in [0, {num_parts})"
 
     hashes = request.get("hashes")
     if hashes is not None and not isinstance(hashes, (list, tuple)):
@@ -199,8 +204,12 @@ class EncoderScheduler:
             if not pending.future.done():
                 pending.future.cancel()
             req_id = request.get("req_id")
-            # Free anything the abandoned batch may still stage for this rid.
-            await self.encoder.release_request(req_id)
+            if request.get("cache_only"):
+                if req_id is not None and hasattr(self.encoder, "_release_admission"):
+                    self.encoder._release_admission(req_id)
+            else:
+                # Free anything the abandoned batch may still stage for this rid.
+                await self.encoder.release_request(req_id)
             logger.error(
                 f"EncoderScheduler.submit timed out after {self.request_timeout}s "
                 f"for req_id={req_id}"
@@ -280,6 +289,9 @@ class EncoderScheduler:
                 valid.append(p)
                 continue
             logger.error(f"Dropping req_id={p.request.get('req_id')} from batch: {err}")
+            bad_rid = p.request.get("req_id")
+            if bad_rid is not None and hasattr(self.encoder, "_release_admission"):
+                self.encoder._release_admission(bad_rid)
             if not p.future.done():
                 p.future.set_exception(server_module.BadRequestError(err))
         if not valid:
@@ -733,11 +745,15 @@ class DPDispatcher:
                 self._mapping_condition.notify_all()
             # An alive-but-stuck worker (NCCL deadlock etc.) wouldn't trip
             # the watchdog, so bound the wait explicitly.
-            return await asyncio.wait_for(
+            res = await asyncio.wait_for(
                 future, timeout=server_module.ENCODER_REQ_TIMEOUT
             )
+            if request.get("cache_only"):
+                self._pending_send_at.pop(req_id, None)
+                self._drop_pending_and_mapping(rank, req_id)
+            return res
         except asyncio.TimeoutError:
-            if dispatched:
+            if dispatched and not request.get("cache_only"):
                 self._release_abandoned_encode(rank, req_id)
             self._drop_pending_and_mapping(rank, req_id)
             return self._timeout_envelope(
@@ -746,7 +762,7 @@ class DPDispatcher:
                 f"Encoder DP rank={rank} timed out after {server_module.ENCODER_REQ_TIMEOUT}s",
             )
         except BaseException:
-            if dispatched:
+            if dispatched and not request.get("cache_only"):
                 self._release_abandoned_encode(rank, req_id)
             self._drop_pending_and_mapping(rank, req_id)
             raise
@@ -1117,14 +1133,25 @@ class DPDispatcher:
                 pending_key.startswith(metadata_prefix)
                 for pending_key in self.pending_futures[rank]
             )
+            is_cache_only_encode = (
+                dp_type == "encode"
+                and isinstance(msg.get("content"), dict)
+                and bool(msg["content"].get("cache_only"))
+            )
             keep_mapping = (
                 dp_type in ("send", "register_destinations", "wait_metadata")
-                or (dp_type == "encode" and msg.get("content") is not None)
+                or (
+                    dp_type == "encode"
+                    and msg.get("content") is not None
+                    and not is_cache_only_encode
+                )
                 or has_pending_registration
                 or has_pending_metadata
             )
             if dp_type == "send" or (
-                dp_type == "encode" and msg.get("content") is not None
+                dp_type == "encode"
+                and msg.get("content") is not None
+                and not is_cache_only_encode
             ):
                 self._pending_send_at[req_id] = time.monotonic()
             if not keep_mapping:
@@ -1202,10 +1229,8 @@ async def _push_embedding_to_prefill(
 
     if backend == "zmq_to_tokenizer":
         try:
-            await enc.send(
-                req_id=req_id,
-                prefill_host=request["prefill_host"],
-                embedding_port=request["embedding_port"],
+            await enc.send_to_host_ports(
+                req_id, request["prefill_host"], [request["embedding_port"]]
             )
         finally:
             await enc.release_request(req_id)
@@ -1215,16 +1240,7 @@ async def _push_embedding_to_prefill(
         ports = request["embedding_port"]
         assert isinstance(ports, list)
         try:
-            await asyncio.gather(
-                *(
-                    enc.send(
-                        req_id=req_id,
-                        prefill_host=request["prefill_host"],
-                        embedding_port=p,
-                    )
-                    for p in ports
-                )
-            )
+            await enc.send_to_host_ports(req_id, request["prefill_host"], ports)
         finally:
             await enc.release_request(req_id)
 
@@ -1335,8 +1351,15 @@ async def execute_encode_pipeline(
     consumer: it waits for encode, sends the embedding, releases it, then returns.
     """
     if err := validate_encode_request(request):
+        bad_rid = request.get("req_id") if isinstance(request, dict) else None
+        is_cache_only_bad = isinstance(request, dict) and bool(
+            request.get("cache_only")
+        )
+        if not is_cache_only_bad and bad_rid and hasattr(enc, "_release_admission"):
+            enc._release_admission(bad_rid)
         raise server_module.BadRequestError(err)
     req_id = request["req_id"]
+    is_cache_only = bool(request.get("cache_only"))
     time_stats_json = request.pop("time_stats_json", None)
     time_stats = EncoderReqTimeStats()
     if time_stats_json:
@@ -1354,6 +1377,29 @@ async def execute_encode_pipeline(
         )
 
     time_stats.set_mm_encode_start_time()
+    if is_cache_only:
+        try:
+            if server_module.encoder_metrics_collector is not None:
+                server_module.encoder_metrics_collector.observe_queue_wait(
+                    max(0.0, time.time() - request["enter_time"]),
+                    modality=modality_str,
+                )
+            content = await asyncio.wait_for(
+                enc.encode_cache_only_request(request, modality),
+                timeout=server_module.ENCODER_REQ_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            time_stats.trace_ctx.abort(abort_info={"reason": "encoder batch timed out"})
+            _record_pipeline_result(modality, "error")
+            raise
+        except BaseException as e:
+            time_stats.trace_ctx.abort(abort_info={"reason": str(e)})
+            _record_pipeline_result(modality, "error")
+            raise
+        time_stats.set_mm_encode_end_time()
+        _record_pipeline_result(modality, "success")
+        return content
+
     try:
         if sched is not None and modality in _BATCHABLE_MODALITIES:
             result = await sched.submit(request)
@@ -1378,70 +1424,77 @@ async def execute_encode_pipeline(
     except asyncio.CancelledError:
         error_msg = "encoder request cancelled"
         time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
-        try:
-            await asyncio.shield(enc.release_request(req_id))
-        except Exception:
-            logger.exception("Failed to release cancelled encoder request %s", req_id)
+        if not is_cache_only:
+            try:
+                await asyncio.shield(enc.release_request(req_id))
+            except Exception:
+                logger.exception(
+                    "Failed to release cancelled encoder request %s", req_id
+                )
         _record_pipeline_result(modality, "error")
         raise
     except asyncio.TimeoutError:
         error_msg = "encoder batch timed out"
         time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
-        error_published = await _publish_pipeline_error(req_id, error_msg)
-        await _release_failed_request(
-            enc,
-            req_id,
-            preserve_metadata=backend == "mooncake" and error_published,
-        )
+        if not is_cache_only:
+            error_published = await _publish_pipeline_error(req_id, error_msg)
+            await _release_failed_request(
+                enc,
+                req_id,
+                preserve_metadata=backend == "mooncake" and error_published,
+            )
         _record_pipeline_result(modality, "error")
         raise
     except Exception as e:
         error_msg = str(e)
         time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
-        error_published = await _publish_pipeline_error(req_id, error_msg)
-        await _release_failed_request(
-            enc,
-            req_id,
-            preserve_metadata=backend == "mooncake" and error_published,
-        )
+        if not is_cache_only:
+            error_published = await _publish_pipeline_error(req_id, error_msg)
+            await _release_failed_request(
+                enc,
+                req_id,
+                preserve_metadata=backend == "mooncake" and error_published,
+            )
         _record_pipeline_result(modality, "error")
         raise
+
+    if is_cache_only and isinstance(result, dict):
+        time_stats.set_mm_encode_end_time()
+        request.pop("mm_items", None)
+        request.update(result)
+        _record_pipeline_result(modality, "success")
+        return request
 
     nbytes, embedding_len, embedding_dim, error_msg, error_code = result
     if error_msg:
         time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
-        error_published = await _publish_pipeline_error(req_id, error_msg)
-        if backend == "mooncake":
-            await _release_failed_request(
-                enc,
-                req_id,
-                preserve_metadata=error_published,
-            )
-        else:
-            try:
-                await _push_embedding_to_prefill(
+        if not is_cache_only:
+            error_published = await _publish_pipeline_error(req_id, error_msg)
+            if backend == "mooncake":
+                await _release_failed_request(
                     enc,
-                    request,
-                    background_url_send=True,
+                    req_id,
+                    preserve_metadata=error_published,
                 )
-            except Exception as send_err:
-                logger.error(
-                    f"Error-send failed for req_id={req_id}: {send_err}",
-                    exc_info=True,
-                )
-                await _release_failed_request(enc, req_id)
+            else:
+                try:
+                    await _push_embedding_to_prefill(
+                        enc,
+                        request,
+                        background_url_send=True,
+                    )
+                except Exception as send_err:
+                    logger.error(
+                        f"Error-send failed for req_id={req_id}: {send_err}",
+                        exc_info=True,
+                    )
+                    await _release_failed_request(enc, req_id)
         _record_pipeline_result(modality, "error")
         raise MMError(error_msg, code=error_code or HTTPStatus.INTERNAL_SERVER_ERROR)
 
     time_stats.set_mm_encode_end_time()
     try:
-        # Publish the actual result for every backend. ZMQ does not consume this
-        # early and removes it when its synchronous send releases the request.
-        await server_module.meta_registry.publish(
-            req_id, nbytes, embedding_len, embedding_dim
-        )
-
-        if backend == "mooncake":
+        if is_cache_only:
             request.pop("mm_items", None)
             request.update(
                 embedding_size=nbytes,
@@ -1450,11 +1503,30 @@ async def execute_encode_pipeline(
             )
             content = request
         else:
-            await _push_embedding_to_prefill(enc, request)
-            content = None
+            # Publish the actual result for every backend. ZMQ does not consume this
+            # early and removes it when its synchronous send releases the request.
+            await server_module.meta_registry.publish(
+                req_id, nbytes, embedding_len, embedding_dim
+            )
+
+            if backend == "mooncake":
+                request.pop("mm_items", None)
+                request.update(
+                    embedding_size=nbytes,
+                    embedding_len=embedding_len,
+                    embedding_dim=embedding_dim,
+                )
+                content = request
+            else:
+                await _push_embedding_to_prefill(enc, request)
+                content = None
     except Exception as e:
         time_stats.trace_ctx.abort(abort_info={"reason": str(e)})
-        await enc.release_request(req_id)
+        if is_cache_only:
+            if hasattr(enc, "_release_admission"):
+                enc._release_admission(req_id)
+        else:
+            await enc.release_request(req_id)
         _record_pipeline_result(modality, "error")
         raise
 
@@ -1484,10 +1556,18 @@ async def _dp_worker_health_encode(enc: MMEncoder) -> None:
 
     # uuid keeps rids unique across workers; a bare time.time() can collide.
     req_id = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
+    health_timeout = 30.0
+    if enc.pull_pipeline is not None and enc.pull_pipeline.is_vit_stalled(
+        health_timeout
+    ):
+        raise MMError(
+            f"Encoder ViT forward stalled past {health_timeout}s",
+            code=HTTPStatus.SERVICE_UNAVAILABLE,
+        )
     try:
         async with enc.encode_dispatch_lock:
             # Traffic may have started while the probe waited for the lock.
-            if enc.has_pending_embeddings():
+            if enc.has_pending_embeddings(max_vit_stall_s=health_timeout):
                 return None
             _, _, _, error_msg, error_code = await enc.encode(
                 mm_items=mm_items,
@@ -1511,14 +1591,27 @@ async def _dp_worker_handle_profile(
     if dp_type == "start_profile":
         req = request.get("profile_req") or ProfileReq()
         req.req_type = ProfileReqType.START_PROFILE
-        ok, msg = enc.profiler.start(req)
+        ok, msg = await enc.start_profiler_async(req, rank=dp_rank)
         detail = (
             f"started profiling, output_dir={enc.profiler.output_dir}" if ok else msg
         )
     else:  # stop_profile
-        ok, msg = enc.profiler.stop()
+        if enc.profiler is None:
+            return {"ok": False, "msg": prefix + "profiling not initialized"}
+        ok, msg = await enc.stop_profiler_async()
         detail = "stopped profiling" if ok else msg
     return {"ok": ok, "msg": prefix + detail}
+
+
+async def _dp_worker_handle_update_weight_version(
+    enc: MMEncoder, dp_rank: int, request: dict
+) -> dict:
+    await enc.update_weight_version_async(request["weight_version"])
+    return {
+        "ok": True,
+        "msg": f"dp_rank={dp_rank}: weight_version={enc.weight_version}",
+        "weight_version": enc.weight_version,
+    }
 
 
 async def _dp_worker_handle_request(
@@ -1536,6 +1629,10 @@ async def _dp_worker_handle_request(
             content = await _dp_worker_handle_profile(enc, dp_rank, dp_type, request)
         elif dp_type == "health_encode":
             content = await _dp_worker_health_encode(enc)
+        elif dp_type == "update_weight_version":
+            content = await _dp_worker_handle_update_weight_version(
+                enc, dp_rank, request
+            )
         elif dp_type == "register_destinations":
             await enc.register_embedding_destinations(
                 request["req_id"],
@@ -1665,6 +1762,7 @@ async def run_dp_worker(
         rank=0,
         gpu_id=gpu_id,
     )
+    enc.dp_rank = dp_rank
 
     if get_observability().enable_metrics:
         set_prometheus_multiproc_dir()
@@ -1721,6 +1819,8 @@ async def run_dp_worker(
     # Acquire-before-recv → back-pressure propagates to the dispatcher
     # PUSH buffer. Must be at least max_batch_size or batching degrades.
     max_inflight = envs.SGLANG_ENCODER_DP_WORKER_MAX_INFLIGHT.get()
+    if enc.use_pull_cache and not envs.SGLANG_ENCODER_DP_WORKER_MAX_INFLIGHT.is_set():
+        max_inflight = max(max_inflight, 512)
     if max_inflight < max_batch_size:
         logger.warning(
             f"SGLANG_ENCODER_DP_WORKER_MAX_INFLIGHT={max_inflight} is below "
@@ -1884,6 +1984,8 @@ def launch_local_runtime(server_args: ServerArgs) -> EncoderRuntime:
         tp_processes.append(process)
 
     encoder = MMEncoder(server_args, dist_init_method=dist_init_method)
+    if encoder.use_mooncake:
+        encoder.enable_admission(envs.SGLANG_ENCODER_DP_WORKER_MAX_INFLIGHT.get())
     max_batch_size, coalesce_same_turn = _resolve_encoder_batch_policy(
         encoder.model_type,
         ENCODER_MAX_BATCH_SIZE,

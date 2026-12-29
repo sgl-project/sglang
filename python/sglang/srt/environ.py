@@ -2339,6 +2339,12 @@ class Envs:
     SGLANG_MM_GLOBAL_CACHE_DRAM_SIZE = EnvStr("")
     SGLANG_MM_GLOBAL_CACHE_BACKEND_EXTRA_CONFIG = EnvStr("")
     SGLANG_ENCODER_DP_WORKER_MAX_INFLIGHT = EnvInt(64)
+    # Host-side pinned CPU embedding pool size (GB) per PP0 rank for EPD pull-cache.
+    SGLANG_EPD_CPU_CACHE_POOL_SIZE_GB = EnvFloat(8.0)
+    # Opt-in stateless Mooncake EPD pull-cache mode (False keeps legacy Mooncake push).
+    SGLANG_EPD_PULL_CACHE = EnvBool(False)
+    SGLANG_EPD_PREENCODE_CHUNK_IMAGES = EnvInt(8)
+    SGLANG_ENCODER_CACHE_ONLY_MAX_INFLIGHT = EnvInt(1024)
 
     # ===================================================================
     # Native gRPC server

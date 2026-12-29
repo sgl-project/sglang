@@ -23,6 +23,7 @@ from grpc_health.v1 import health_pb2, health_pb2_grpc
 from grpc_reflection.v1alpha import reflection
 
 from sglang.encoder.v1 import encoder_pb2, encoder_pb2_grpc
+from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.disaggregation.encoder.runtime import (
     _stop_worker_processes,
     validate_encode_request,
@@ -100,6 +101,13 @@ class SGLangEncoderServer(SGLangEncoderServicer):
     async def Encode(
         self, request: encoder_pb2.EncodeRequest, context
     ) -> encoder_pb2.EncodeResponse:
+        if get_disagg().encoder_transfer_backend == "mooncake":
+            context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+            context.set_details(
+                "gRPC encoder server does not support encoder_transfer_backend='mooncake'; "
+                "use the HTTP encoder server for Mooncake disaggregation."
+            )
+            return encoder_pb2.EncodeResponse()
         try:
             request_dict = {
                 "mm_items": list(request.mm_items),
@@ -253,6 +261,11 @@ async def serve_grpc_encoder(server_args: ServerArgs):
         maybe_launch_mm_dram_donor_async,
     )
 
+    if resolving_view(server_args).encoder_transfer_backend == "mooncake":
+        raise ValueError(
+            "gRPC encoder server does not support encoder_transfer_backend='mooncake'; "
+            "use the HTTP encoder server for Mooncake disaggregation."
+        )
     publish(server_args, role="encoder")
     async with maybe_launch_mm_dram_donor_async(server_args):
         ctx = mp.get_context("spawn")
