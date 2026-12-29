@@ -2206,6 +2206,8 @@ def load_magi2_base_dit(
     config: Magi2BaseConfig,
     device: torch.device,
     ep_group: dist.ProcessGroup | None = None,
+    ring_group: dist.ProcessGroup | None = None,
+    sp_group: dist.ProcessGroup | None = None,
     pack_experts: bool = False,
     quant_tier: str | None = None,
     tier_spec: Magi2BaseTierSpec | None = None,
@@ -2296,7 +2298,9 @@ def load_magi2_base_dit(
     if resolved_tier is not None:
         resolved_tier.validate(quant_device, shard.ep_size, arch.moe_top_k)
     with torch.device("meta"):
-        model = Magi2BaseDiT(config, ep_group=ep_group)
+        model = Magi2BaseDiT(
+            config, ep_group=ep_group, ring_group=ring_group, sp_group=sp_group
+        )
     if offline is not None:
         from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 
@@ -3015,8 +3019,8 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             raise ValueError(
                 "MAGI-2 base requires BF16 with FP32 adapters, norms and routing"
             )
-        if server_args.tp_size != 1 or server_args.ring_degree != 1:
-            raise ValueError("MAGI-2 base currently requires TP=1 and ring_degree=1")
+        if server_args.tp_size != 1:
+            raise ValueError("MAGI-2 base currently requires TP=1")
         sp = get_sp_group()
         if getattr(server_args.pipeline_config, "ep_size", None) not in (
             None,
@@ -3083,6 +3087,8 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             component_path=component_model_path,
             config=server_args.pipeline_config.dit_config,
             ep_group=sp.ulysses_group,
+            ring_group=sp.ring_group if sp.ring_world_size > 1 else None,
+            sp_group=sp.device_group if sp.ring_world_size > 1 else sp.ulysses_group,
             device=self.target_device(
                 server_args.should_start_component_on_cpu(component_name)
             ),

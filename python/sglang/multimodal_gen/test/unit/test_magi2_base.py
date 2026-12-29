@@ -1154,3 +1154,165 @@ def test_public_repo_ids_resolve_to_their_pipelines():
 
     assert get_non_diffusers_pipeline_name("sand-ai/MAGI-2") == "Magi2BasePipeline"
     assert get_non_diffusers_pipeline_name("sand-ai/MAGI-2-preview") == "Magi2Pipeline"
+
+
+def test_ring_ulysses_cross_node_validation_layout_and_attention_parity(monkeypatch):
+    """Cross-node Ulysses x Ring validation, peer access, Qwen TP, MoE layout, and LSE parity."""
+    from sglang.multimodal_gen import envs
+    from sglang.multimodal_gen.configs.models.dits.magi2 import Magi2BaseArchConfig
+    from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+        Magi2BasePipelineConfig,
+    )
+    from sglang.multimodal_gen.runtime.entrypoints.launch_server import (
+        _ulysses_peer_devices,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.backends.sink_utils import (
+        merge_two_lse,
+    )
+    from sglang.multimodal_gen.runtime.models.dits.magi2_base import (
+        Magi2BaseDiT,
+        _Attention,
+    )
+    from sglang.multimodal_gen.runtime.models.encoders.magi2_qwen_tp import (
+        is_qwen_tp_enabled,
+        qwen_tp_world_size,
+    )
+
+    cfg = Magi2BasePipelineConfig()
+
+    def _args(
+        num_gpus: int,
+        ulysses: int,
+        ring: int,
+        *,
+        nnodes: int = 1,
+        tp: int = 1,
+        dp: int = 1,
+        pp: int = 1,
+    ):
+        return SimpleNamespace(
+            num_gpus=num_gpus,
+            nnodes=nnodes,
+            ulysses_degree=ulysses,
+            ring_degree=ring,
+            sp_degree=ulysses * ring,
+            dp_size=dp,
+            tp_size=tp,
+            pp_size=pp,
+            enable_cfg_parallel=False,
+            attention_backend=None,
+            layerwise_offload_components=None,
+            explicit_residency_mode=lambda _name: None,
+            pipeline_config=SimpleNamespace(
+                ulysses_exchange_over_cuda_ipc=lambda _sa: True
+            ),
+        )
+
+    # Valid cross-node Ulysses x Ring shapes (2x4 GB300 U4xR2, 2x8 MI355X/H200 U8xR2, 4x4 U4xR4).
+    cfg.validate_server_args(_args(8, 4, 2, nnodes=2))
+    cfg.validate_server_args(_args(16, 8, 2, nnodes=2))
+    cfg.validate_server_args(_args(16, 4, 4, nnodes=4))
+
+    # Invalid combos: product mismatch, Ulysses not dividing KV/MoE heads, or TP>1.
+    with pytest.raises(ValueError):
+        cfg.validate_server_args(_args(16, 4, 2, nnodes=2))
+    with pytest.raises(ValueError):
+        cfg.validate_server_args(_args(16, 16, 1, nnodes=2))
+    with pytest.raises(ValueError):
+        cfg.validate_server_args(_args(8, 4, 2, nnodes=2, tp=2))
+
+    # Intra-node CUDA IPC peer map works when nnodes > 1 and ulysses == local_num_gpus.
+    assert _ulysses_peer_devices(_args(8, 4, 2, nnodes=2), 4) == {
+        0: (1, 2, 3),
+        1: (0, 2, 3),
+        2: (0, 1, 3),
+        3: (0, 1, 2),
+    }
+    assert _ulysses_peer_devices(_args(8, 4, 2, nnodes=2, dp=2), 4) == {}
+
+    # Intra-node Qwen3.5 TP selects ulysses_world_size when ring_world_size > 1.
+    monkeypatch.setattr(envs, "SGLANG_MAGI2_QWEN_TP", True)
+    g_u4r2 = SimpleNamespace(world_size=8, ulysses_world_size=4, ring_world_size=2)
+    g_u8r2 = SimpleNamespace(world_size=16, ulysses_world_size=8, ring_world_size=2)
+    g_u1r2 = SimpleNamespace(world_size=2, ulysses_world_size=1, ring_world_size=2)
+    assert qwen_tp_world_size(g_u4r2) == 4 and is_qwen_tp_enabled(g_u4r2)
+    assert qwen_tp_world_size(g_u8r2) == 8 and is_qwen_tp_enabled(g_u8r2)
+    assert qwen_tp_world_size(g_u1r2) == 1 and not is_qwen_tp_enabled(g_u1r2)
+
+    # Per-Ring-node MoE non-video slicing for U=2, R=2 (total=16, valid=14,
+    # video=10, audio=2, text=2, pad=2): node 0 [0:8] is 100% video; node 1 [8:16]
+    # has local video prefix 2 (= 10 - 8).
+    tiny = _tiny()
+    coords = torch.zeros(16, 10)
+    modality = torch.tensor([0] * 10 + [1] * 2 + [2] * 4, dtype=torch.long)
+    text = torch.zeros(4, tiny.arch_config.text_in_channels)
+    for ring_rank, exp_moe_vlen, exp_moe_spans in ((0, 0, None), (1, 2, None)):
+        ep_g, ring_g, sp_g = object(), object(), object()
+        ws = {ep_g: 2, ring_g: 2, sp_g: 4}
+        rk = {ep_g: 0, ring_g: ring_rank, sp_g: ring_rank * 2}
+        with (
+            patch.object(torch.distributed, "get_world_size", side_effect=ws.get),
+            patch.object(torch.distributed, "get_rank", side_effect=rk.get),
+        ):
+            model = Magi2BaseDiT(tiny, ep_group=ep_g, ring_group=ring_g, sp_group=sp_g)
+            fake_sp = SimpleNamespace(ulysses_group=ep_g, ring_group=ring_g)
+            with (
+                patch(
+                    "sglang.multimodal_gen.runtime.distributed.parallel_state.model_parallel_is_initialized",
+                    return_value=True,
+                ),
+                patch(
+                    "sglang.multimodal_gen.runtime.distributed.parallel_state.get_sp_group",
+                    return_value=fake_sp,
+                ),
+            ):
+                layout = model._packed_layout(text, coords, modality, valid=14)
+        assert layout.video_prefix_len == 10
+        assert layout.moe_video_prefix_len == exp_moe_vlen
+        assert layout.moe_nonvideo_spans == exp_moe_spans
+
+    # Ring chunked online-softmax + single sink matches exact full attention
+    # including a padded tail across R=2 chunks.
+    torch.manual_seed(11)
+    arch = Magi2BaseArchConfig(
+        hidden_size=128, num_attention_heads=8, num_query_groups=2, head_dim=16
+    )
+    attn = _Attention(arch, 1, 1, 0, layer_idx=2)
+    q = torch.randn(1, 16, 8, 16, dtype=torch.float32)
+    k = torch.randn(1, 16, 2, 16, dtype=torch.float32)
+    v = torch.randn(1, 16, 2, 16, dtype=torch.float32)
+    sink = torch.randn(8, dtype=torch.float32)
+    valid = 13
+    o_full, lse_full = attn._attend_bf16_lse(q[:, :valid], k[:, :valid], v[:, :valid])
+    expected = attn._finish_with_sink(o_full, lse_full, q[:, :valid], sink, 16)
+
+    chunks_out = []
+    for r in range(2):
+        q_r = q[:, r * 8 : (r + 1) * 8]
+        vq = max(0, min(valid - r * 8, 8))
+        o0, l0 = attn._attend_bf16_lse(q_r[:, :vq], k[:, :8], v[:, :8])
+        o1, l1 = attn._attend_bf16_lse(q_r[:, :vq], k[:, 8:valid], v[:, 8:valid])
+        chunks_out.append(merge_two_lse(o0, l0, o1, l1, sinks=sink, total_seqlen=8))
+    got = torch.cat(chunks_out, dim=1)
+    assert torch.allclose(got, expected, atol=1e-5, rtol=1e-5)
+    assert torch.equal(got[:, valid:], torch.zeros_like(got[:, valid:]))
+
+    # Staging-buffer data_ptr() reuse across distinct KV head groups (kv_tag)
+    # must never alias cached per-chunk quantized KV entries.
+    from sglang.multimodal_gen.runtime.models.dits.magi2_base import _get_cached_kv
+
+    kv_cache: dict = {}
+    shared_k = torch.randn(1, 16, 1, 16)
+    shared_v = torch.randn(1, 16, 1, 16)
+    builds = []
+    for kv_tag in ((0, 1), (0, 1), (1, 1)):
+        entry = _get_cached_kv(
+            kv_cache,
+            ("ring_dense_vid", kv_tag, 1),
+            shared_k,
+            shared_v,
+            "mxfp8",
+            build=lambda t=kv_tag: builds.append(t) or t,
+        )
+        assert entry == kv_tag
+    assert builds == [(0, 1), (1, 1)]

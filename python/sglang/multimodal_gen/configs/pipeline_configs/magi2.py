@@ -339,17 +339,32 @@ class Magi2BasePipelineConfig(PipelineConfig):
                 "MAGI-2 requires FlashAttention (CUDA), opt-in sol_attn (CUDA), AITer (ROCm) or ascend_sparse_attn (Ascend) with sink support"
             )
         if server_args.enable_cfg_parallel or any(
-            n != 1
-            for n in (server_args.dp_size, server_args.tp_size, server_args.ring_degree)
+            n != 1 for n in (server_args.dp_size, server_args.tp_size)
         ):
-            raise ValueError("MAGI-2 requires DP=TP=Ring=1 and no CFG parallelism")
+            raise ValueError("MAGI-2 requires DP=TP=1 and no CFG parallelism")
         size = server_args.num_gpus
+        ring_size = getattr(server_args, "ring_degree", None) or 1
+        if ring_size < 1 or size % ring_size:
+            raise ValueError(
+                f"MAGI-2 ring_degree ({ring_size}) must divide num_gpus ({size})"
+            )
+        ulysses_size = getattr(server_args, "ulysses_degree", None)
+        expected_ulysses = size // ring_size
+        if ulysses_size is not None and ulysses_size != expected_ulysses:
+            raise ValueError(
+                "MAGI-2 requires ulysses_degree * ring_degree == num_gpus "
+                f"(got ulysses_degree={ulysses_size}, ring_degree={ring_size}, "
+                f"num_gpus={size})"
+            )
         arch = self.dit_config.arch_config
-        if self.ep_size not in (None, size) or any(
-            n % size for n in (arch.num_query_groups, arch.moe_num_heads)
+        if self.ep_size not in (None, expected_ulysses) or any(
+            n % expected_ulysses for n in (arch.num_query_groups, arch.moe_num_heads)
         ):
             raise ValueError(
-                "MAGI-2 requires EP=Ulysses=num_gpus dividing KV and MoE heads"
+                "MAGI-2 requires EP=Ulysses dividing KV and MoE heads "
+                f"(got ulysses={expected_ulysses}, ep={self.ep_size}, "
+                f"kv_heads={arch.num_query_groups}, moe_heads={arch.moe_num_heads}); "
+                "for >8 GPUs combine --ulysses-degree (<=8) with --ring-degree"
             )
 
 

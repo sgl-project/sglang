@@ -1082,38 +1082,65 @@ class Magi2BaseTextLoader(_Magi2WeightsLoader):
         sp_group = get_sp_group()
         if is_qwen_tp_enabled(sp_group):
             rank = sp_group.rank_in_group
-            try:
-                model = load_qwen_tp_sharded_model(
-                    component_model_path,
-                    tp_rank=rank,
-                    tp_size=sp_group.world_size,
-                    all_reduce_fn=sp_group.all_reduce,
-                    dtype=torch.bfloat16,
-                    fp32_all_reduce=lambda: not _text_fast_gdn_allowed(),
-                )
-            except Exception:
-                if rank == 0:
-                    _broadcast_peer_visual(
-                        sp_group=sp_group,
-                        component_model_path=component_model_path,
-                        rank0_visual=None,
+            ring_ws = getattr(sp_group, "ring_world_size", 1)
+            if ring_ws > 1:
+                # Keep Qwen3.5 TP strictly intra-node on ring_rank 0 (ulysses_group);
+                # non-zero ring nodes hold only the lightweight CPU vision peer.
+                tp_participates = sp_group.ring_rank == 0
+                tp_rank = sp_group.ulysses_rank
+                tp_size = sp_group.ulysses_world_size
+                ulysses_pg = sp_group.ulysses_group
+
+                def _ulysses_all_reduce(tensor: torch.Tensor) -> torch.Tensor:
+                    dist.all_reduce(tensor, group=ulysses_pg)
+                    return tensor
+
+                all_reduce_fn = _ulysses_all_reduce
+            else:
+                tp_participates = True
+                tp_rank = rank
+                tp_size = sp_group.world_size
+                all_reduce_fn = sp_group.all_reduce
+
+            if tp_participates:
+                try:
+                    model = load_qwen_tp_sharded_model(
+                        component_model_path,
+                        tp_rank=tp_rank,
+                        tp_size=tp_size,
+                        all_reduce_fn=all_reduce_fn,
+                        dtype=torch.bfloat16,
+                        fp32_all_reduce=lambda: not _text_fast_gdn_allowed(),
                     )
-                raise
+                except Exception:
+                    if rank == 0:
+                        _broadcast_peer_visual(
+                            sp_group=sp_group,
+                            component_model_path=component_model_path,
+                            rank0_visual=None,
+                        )
+                    raise
+                peer_visual = _broadcast_peer_visual(
+                    sp_group=sp_group,
+                    component_model_path=component_model_path,
+                    rank0_visual=model.visual if rank == 0 else None,
+                )
+                return (
+                    _Magi2BaseTextEncoder(
+                        model,
+                        tp_rank=tp_rank,
+                        tp_size=tp_size,
+                        vision_peer_module=peer_visual if rank != 0 else None,
+                    )
+                    .eval()
+                    .requires_grad_(False)
+                )
             peer_visual = _broadcast_peer_visual(
                 sp_group=sp_group,
                 component_model_path=component_model_path,
-                rank0_visual=model.visual if rank == 0 else None,
+                rank0_visual=None,
             )
-            return (
-                _Magi2BaseTextEncoder(
-                    model,
-                    tp_rank=rank,
-                    tp_size=sp_group.world_size,
-                    vision_peer_module=peer_visual if rank != 0 else None,
-                )
-                .eval()
-                .requires_grad_(False)
-            )
+            return _Magi2BaseVisionPeer(peer_visual)
         if sp_group.rank_in_group != 0:
             peer_visual = _broadcast_peer_visual(
                 sp_group=sp_group,

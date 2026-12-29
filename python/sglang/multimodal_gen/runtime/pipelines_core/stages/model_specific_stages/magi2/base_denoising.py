@@ -696,6 +696,7 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             and quality != "exact"
             and not streams_layers_every_forward(transformer)
             and not cache_dit_enabled
+            and int(getattr(transformer, "ring_size", 1)) == 1
             and getattr(transformer, "_sglang_asym_cache_controller", None) is None
         ):
             return False
@@ -814,7 +815,8 @@ class Magi2BaseDenoisingStage(DenoisingStage):
         text_len = len(text)
         start = end + text_len
         valid = start + sum(len(rows) for _, rows, _ in refs)
-        pad = -valid % self.transformer.size
+        sp_size = int(getattr(self.transformer, "sp_size", self.transformer.size))
+        pad = -valid % sp_size
         # Group references with their modality for contiguous MoE and Cache-DiT
         # paths. Exact preserves source order and rollout needs a static suffix.
         rollout = getattr(batch, "rollout", False)

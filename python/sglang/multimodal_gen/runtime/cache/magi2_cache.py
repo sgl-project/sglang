@@ -484,8 +484,9 @@ class _Magi2AsymCacheController:
         size: int,
         rank: int,
         rope_fn,
+        ring_size: int = 1,
     ) -> None:
-        active = 0 < video_prefix_len < valid
+        active = int(ring_size) == 1 and 0 < video_prefix_len < valid
         self._fwd = {
             "active": active,
             "coords": coords,
@@ -975,8 +976,9 @@ def prepare(transformer: torch.nn.Module, config: "CacheDitConfig", sp_group: An
         if mode not in _VALID_MODALITY_CALIBRATORS:
             choices = sorted(_VALID_MODALITY_CALIBRATORS - {None})
             raise ValueError(f"Unsupported {name} {mode!r}; expected one of {choices}.")
-    if sp_group is None and transformer.size > 1:
-        return transformer.group
+    sp_size = int(getattr(transformer, "sp_size", transformer.size))
+    if sp_group is None and sp_size > 1:
+        return getattr(transformer, "sp_group", transformer.group)
     return sp_group
 
 

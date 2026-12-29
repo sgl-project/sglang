@@ -165,9 +165,18 @@ def _ulysses_peer_devices(server_args: ServerArgs, local_num_gpus: int) -> dict:
     """Each local rank's Ulysses peers, when the node's GPUs form one Ulysses
     group whose exchanges run over CUDA IPC (else none)."""
     if (
-        server_args.nnodes != 1
-        or local_num_gpus < 2
+        local_num_gpus < 2
         or server_args.ulysses_degree != local_num_gpus
+        or (
+            server_args.nnodes > 1
+            and (
+                server_args.dp_size != 1
+                or server_args.tp_size != 1
+                or server_args.pp_size != 1
+                or server_args.enable_cfg_parallel
+                or server_args.sp_degree != server_args.num_gpus
+            )
+        )
         or not server_args.pipeline_config.ulysses_exchange_over_cuda_ipc(server_args)
     ):
         return {}

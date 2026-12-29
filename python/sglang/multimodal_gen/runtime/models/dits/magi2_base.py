@@ -34,6 +34,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sink_utils import (
     apply_attention_sink_and_pad,
     build_mha_v4_sol_modality_force_mask,
     build_mha_v4_sol_range_force_mask,
+    merge_two_lse,
 )
 from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
     uncached_a2a_staging,
@@ -1024,10 +1025,26 @@ def _get_sol_force_mask(
 
 
 class _Attention(nn.Module):
-    def __init__(self, cfg, modalities, size, rank, *, layer_idx=0):
+    def __init__(
+        self,
+        cfg,
+        modalities,
+        size,
+        rank,
+        *,
+        layer_idx=0,
+        ring_group=None,
+        ring_size: int = 1,
+        ring_rank: int = 0,
+    ):
         super().__init__()
         self.layer_idx = layer_idx
         self.size, self.rank = size, rank
+        self.ring_group = ring_group
+        self.ring_size = int(ring_size)
+        self.ring_rank = int(ring_rank)
+        self._ring_sdma_agreed: bool | None = None
+        self._warned_ring_sol: bool = False
         self.dim = cfg.head_dim
         self.num_heads = cfg.num_attention_heads
         self.num_kv_heads = cfg.num_query_groups
@@ -1300,7 +1317,7 @@ class _Attention(nn.Module):
         # quality="high" so exact and lossless requests stay 100% dense, and
         # disabled whenever explicit fmha v3 fallback ("bf16_v3") is selected
         # or during early structure/phoneme-forming BF16 steps (< attn_bf16_steps).
-        if not request_allows("high"):
+        if not request_allows("high") or self.ring_size > 1:
             return None
         if self.attn_bf16_steps > 0:
             try:
@@ -1695,6 +1712,434 @@ class _Attention(nn.Module):
             return out
         return F.pad(out, (0, 0, 0, 0, 0, q.size(1) - valid))
 
+    def _attend_bf16_lse(
+        self,
+        q_sub: torch.Tensor,
+        k_sub: torch.Tensor,
+        v_sub: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute exact BF16 attention returning pre-sink ``(out, lse)``."""
+        scale = self.dim**-0.5
+        if (
+            q_sub.is_cuda
+            and current_platform.is_rocm()
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and request_allows("lossless")
+            and (self.impl is None or type(self.impl).__name__ == "AITerImpl")
+        ):
+            from sglang.multimodal_gen.runtime.layers.attention.backends.aiter_mha_v4 import (
+                mha_v4_forward_with_lse,
+                mha_v4_gqa_lse_supported,
+            )
+
+            if mha_v4_gqa_lse_supported(q_sub, k_sub, v_sub, fmt="bf16"):
+                return mha_v4_forward_with_lse(q_sub, k_sub, v_sub, scale, fmt="bf16")
+        if q_sub.is_cuda:
+            self._ensure_impl(q_sub.dtype, q_sub.size(2), k_sub.size(2))
+            return self.impl.forward(q_sub, k_sub, v_sub, return_softmax_lse=True)
+        # Portable CPU exact FP32 attention (for CPU unit tests).
+        gqa = q_sub.size(2) // k_sub.size(2)
+        qf = q_sub[0].float().transpose(0, 1)
+        kf = k_sub[0].float().repeat_interleave(gqa, dim=1).transpose(0, 1)
+        vf = v_sub[0].float().repeat_interleave(gqa, dim=1).transpose(0, 1)
+        logits = torch.matmul(qf, kf.transpose(-1, -2)) * scale
+        lse = torch.logsumexp(logits, dim=-1).unsqueeze(0)
+        out = (
+            torch.matmul(torch.softmax(logits, dim=-1), vf)
+            .transpose(0, 1)
+            .to(q_sub.dtype)
+            .unsqueeze(0)
+        )
+        return out, lse
+
+    def _finish_with_sink(
+        self,
+        out: torch.Tensor,
+        lse: torch.Tensor,
+        q_valid: torch.Tensor,
+        sink: torch.Tensor,
+        total_len: int,
+    ) -> torch.Tensor:
+        """Apply MAGI-2 learned sink logit and zero-pad to ``total_len``."""
+        if (
+            out.is_cuda
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and request_allows("lossless")
+        ):
+            return apply_attention_sink_and_pad(out, lse, sink, total_len)
+        scale = (lse.transpose(1, 2).float() - sink).sigmoid()
+        scaled = (out.float() * scale.unsqueeze(-1)).to(q_valid.dtype)
+        valid = q_valid.size(1)
+        if valid == total_len:
+            return scaled
+        return F.pad(scaled, (0, 0, 0, 0, 0, total_len - valid))
+
+    def _attend_ring_chunk(
+        self,
+        q_valid: torch.Tensor,
+        k_chunk: torch.Tensor,
+        v_chunk: torch.Tensor,
+        *,
+        src: int,
+        kv_tag: tuple[int, int],
+        q_nv: tuple[int, int],
+        k_nv: tuple[int, int],
+        fmt: str,
+        use_split_quant: bool,
+        kv_cache: dict | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute pre-sink ``(out, lse)`` for one Ring KV chunk ``src``.
+
+        Supports exact BF16 on CUDA/ROCm (FA3/FA4/AITer) and Modality-Split
+        quantized video-to-video attention (ROCm MHA v4) while isolating
+        audio/text queries and keys in exact BF16.
+        """
+        if not use_split_quant:
+            return self._attend_bf16_lse(q_valid, k_chunk, v_chunk)
+
+        from sglang.multimodal_gen.runtime.layers.attention.backends.aiter_mha_v4 import (
+            mha_v4_forward_with_lse,
+            mha_v4_forward_with_prepared_kv,
+            mha_v4_gqa_lse_supported,
+            mha_v4_prepare_kv,
+        )
+
+        scale = self.dim**-0.5
+        valid_q = q_valid.size(1)
+        valid_k = k_chunk.size(1)
+        q_nv_lo, q_nv_hi = q_nv
+        k_nv_lo, k_nv_hi = k_nv
+        q_has_nv = q_nv_lo < q_nv_hi
+        k_has_nv = k_nv_lo < k_nv_hi
+
+        if q_has_nv and q_nv_lo == 0 and q_nv_hi == valid_q:
+            return self._attend_bf16_lse(q_valid, k_chunk, v_chunk)
+
+        if not q_has_nv:
+            q_vid = q_valid
+        elif q_nv_hi == valid_q:
+            q_vid = q_valid[:, :q_nv_lo]
+        elif q_nv_lo == 0:
+            q_vid = q_valid[:, q_nv_hi:]
+        else:
+            q_vid = torch.cat((q_valid[:, :q_nv_lo], q_valid[:, q_nv_hi:]), dim=1)
+
+        k_all_nv = k_has_nv and k_nv_lo == 0 and k_nv_hi == valid_k
+        if k_all_nv:
+            o_v, lse_v = self._attend_bf16_lse(q_vid, k_chunk, v_chunk)
+        else:
+            if not k_has_nv:
+                k_vid, v_vid = k_chunk, v_chunk
+            elif k_nv_hi == valid_k:
+                k_vid, v_vid = k_chunk[:, :k_nv_lo], v_chunk[:, :k_nv_lo]
+            elif k_nv_lo == 0:
+                k_vid, v_vid = k_chunk[:, k_nv_hi:], v_chunk[:, k_nv_hi:]
+            else:
+                k_vid, v_vid = _get_cached_kv(
+                    kv_cache,
+                    ("ring_vid_cat", kv_tag, src),
+                    k_chunk,
+                    v_chunk,
+                    k_nv_lo,
+                    k_nv_hi,
+                    build=lambda: (
+                        torch.cat((k_chunk[:, :k_nv_lo], k_chunk[:, k_nv_hi:]), dim=1),
+                        torch.cat((v_chunk[:, :k_nv_lo], v_chunk[:, k_nv_hi:]), dim=1),
+                    ),
+                )
+            if (
+                q_vid.size(1) >= 256
+                and k_vid.size(1) >= 256
+                and mha_v4_gqa_lse_supported(q_vid, k_vid, v_vid, fmt=fmt)
+            ):
+                prepared = _get_cached_kv(
+                    kv_cache,
+                    ("ring_dense_vid", kv_tag, src),
+                    k_vid,
+                    v_vid,
+                    fmt,
+                    build=lambda: mha_v4_prepare_kv(k_vid, v_vid, fmt=fmt),
+                )
+                if prepared is not None:
+                    o_v, lse_v, _ = mha_v4_forward_with_prepared_kv(
+                        q_vid, prepared, scale, restore_k_mean=True
+                    )
+                else:
+                    o_v, lse_v = mha_v4_forward_with_lse(
+                        q_vid, k_vid, v_vid, scale, fmt=fmt
+                    )
+            else:
+                o_v, lse_v = self._attend_bf16_lse(q_vid, k_vid, v_vid)
+
+            if k_has_nv:
+                o_vn, lse_vn = self._attend_bf16_lse(
+                    q_vid, k_chunk[:, k_nv_lo:k_nv_hi], v_chunk[:, k_nv_lo:k_nv_hi]
+                )
+                o_v, lse_v = merge_two_lse(o_v, lse_v, o_vn, lse_vn)
+
+        if not q_has_nv:
+            return o_v, lse_v
+
+        o_n, lse_n = self._attend_bf16_lse(
+            q_valid[:, q_nv_lo:q_nv_hi], k_chunk, v_chunk
+        )
+        if q_nv_hi == valid_q:
+            return torch.cat((o_v, o_n), dim=1), torch.cat((lse_v, lse_n), dim=2)
+        if q_nv_lo == 0:
+            return torch.cat((o_n, o_v), dim=1), torch.cat((lse_n, lse_v), dim=2)
+        return (
+            torch.cat((o_v[:, :q_nv_lo], o_n, o_v[:, q_nv_lo:]), dim=1),
+            torch.cat((lse_v[:, :, :q_nv_lo], lse_n, lse_v[:, :, q_nv_lo:]), dim=2),
+        )
+
+    def _attend_ring(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        valid: int,
+        sink: torch.Tensor,
+        *,
+        video_prefix_len: int = 0,
+        nonvideo_span: tuple[int, int] | None = None,
+        kv_cache: dict | None = None,
+        heads: slice | None = None,
+        has_nonvideo: bool = False,
+    ) -> torch.Tensor:
+        """Overlapped Ring Attention across ``self.ring_group`` with exact
+        online-softmax LSE merging and a single learned sink logit.
+
+        Each rank exchanges its GQA KV chunk (``H_kv_local`` heads, 8x smaller
+        than Q) with its ring neighbor while computing attention on the current
+        chunk. Across shared-KV SDMA head groups (``heads is not None``), remote
+        KV chunks received on group 0 are reused via ``kv_cache`` so groups
+        ``1..G-1`` perform zero additional cross-node Ring P2P communication.
+        """
+        from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+            _a2a_staging_buffer,
+        )
+
+        if (
+            not self._warned_ring_sol
+            and self.layer_idx == 0
+            and (
+                (not current_platform.is_rocm() and is_magi2_cuda_sol_selected())
+                or (
+                    current_platform.is_rocm()
+                    and self._resolved_sol_attn_beta() is not None
+                )
+            )
+        ):
+            self._warned_ring_sol = True
+            logger.warning(
+                "MAGI-2 Sol-Attn is not supported with ring_degree=%d > 1; "
+                "falling back to dense Ring Attention.",
+                self.ring_size,
+            )
+
+        ring_pg = self.ring_group
+        ring_size = self.ring_size
+        ring_rank = self.ring_rank
+        s_ring = q.size(1)
+        q_lo = ring_rank * s_ring
+        valid_q = max(0, min(valid - q_lo, s_ring))
+        q_valid = q[:, :valid_q]
+
+        use_rocm_v4 = (
+            q.is_cuda
+            and current_platform.is_rocm()
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and request_allows("lossless")
+            and (self.impl is None or type(self.impl).__name__ == "AITerImpl")
+        )
+        fmt = "bf16"
+        if use_rocm_v4:
+            fmt = self._effective_attn_format(
+                video_prefix_len=video_prefix_len,
+                valid=valid,
+                has_nonvideo=has_nonvideo,
+                nonvideo_span=nonvideo_span,
+            )
+            if fmt == "bf16_v3":
+                use_rocm_v4 = False
+                fmt = "bf16"
+        eff_nv_span = (
+            nonvideo_span
+            if nonvideo_span is not None
+            else ((video_prefix_len, valid) if video_prefix_len > 0 else None)
+        )
+        use_split_quant = (
+            use_rocm_v4
+            and fmt == "mxfp8"
+            and q.size(0) == 1
+            and (
+                not has_nonvideo
+                or (
+                    eff_nv_span is not None
+                    and 0 <= eff_nv_span[0] < eff_nv_span[1] <= valid
+                )
+            )
+        )
+
+        def _nv_local(lo_global: int, valid_len: int) -> tuple[int, int]:
+            if eff_nv_span is None or valid_len <= 0:
+                return (0, 0)
+            a = max(0, eff_nv_span[0] - lo_global)
+            b = min(valid_len, eff_nv_span[1] - lo_global)
+            return (a, b) if a < b else (0, 0)
+
+        q_nv = _nv_local(q_lo, valid_q)
+
+        active_steps = [
+            step
+            for step in range(ring_size)
+            if max(0, min(valid - ((ring_rank - step) % ring_size) * s_ring, s_ring))
+            > 0
+        ]
+        last_active_step = active_steps[-1] if active_steps else -1
+
+        gqa_ratio = self.num_heads // self.num_kv_heads
+        kv0 = (0 if heads is None else heads.start) // gqa_ratio
+        kvc = k.size(2)
+        cache_remote = heads is not None and kv_cache is not None
+        cache_key = ("ring_remote_kv", kv0, kvc)
+        cached_remote: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = (
+            kv_cache.get(cache_key) if cache_remote else None
+        )
+
+        acc_o: torch.Tensor | None = None
+        acc_lse: torch.Tensor | None = None
+        final_out: torch.Tensor | None = None
+
+        def _accum(step: int, src: int, k_src: torch.Tensor, v_src: torch.Tensor):
+            nonlocal acc_o, acc_lse, final_out
+            if valid_q <= 0:
+                return
+            k_lo = src * s_ring
+            valid_k = max(0, min(valid - k_lo, s_ring))
+            if valid_k <= 0:
+                return
+            o_c, lse_c = self._attend_ring_chunk(
+                q_valid,
+                k_src[:, :valid_k],
+                v_src[:, :valid_k],
+                src=src,
+                kv_tag=(kv0, kvc),
+                q_nv=q_nv,
+                k_nv=_nv_local(k_lo, valid_k),
+                fmt=fmt,
+                use_split_quant=use_split_quant,
+                kv_cache=kv_cache,
+            )
+            if acc_o is None:
+                acc_o, acc_lse = o_c, lse_c
+            elif step == last_active_step:
+                final_out = merge_two_lse(
+                    acc_o,
+                    acc_lse,
+                    o_c,
+                    lse_c,
+                    sinks=sink,
+                    total_seqlen=s_ring,
+                )
+            else:
+                acc_o, acc_lse = merge_two_lse(acc_o, acc_lse, o_c, lse_c)
+
+        if cached_remote is not None:
+            for step in range(ring_size):
+                src = (ring_rank - step) % ring_size
+                k_src, v_src = (k, v) if src == ring_rank else cached_remote[src]
+                _accum(step, src, k_src, v_src)
+        else:
+            next_global = dist.get_global_rank(ring_pg, (ring_rank + 1) % ring_size)
+            prev_global = dist.get_global_rank(ring_pg, (ring_rank - 1) % ring_size)
+            if k.is_cuda:
+                kv_bufs = [
+                    _a2a_staging_buffer(
+                        f"magi2_ring_kv_{i}", (2, *k.shape), k.dtype, k.device
+                    )
+                    for i in range(2)
+                ]
+            else:
+                kv_bufs = [
+                    torch.empty((2, *k.shape), dtype=k.dtype, device=k.device)
+                    for _ in range(2)
+                ]
+            torch.stack((k, v), out=kv_bufs[0])
+            cur = 0
+            remote_map: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = (
+                {} if cache_remote else None
+            )
+            pending_ops = None
+            for step in range(ring_size):
+                nxt = 1 - cur
+                if step < ring_size - 1:
+                    if kv_bufs[cur].is_cuda:
+                        pending_ops = dist.batch_isend_irecv(
+                            [
+                                dist.P2POp(
+                                    dist.isend,
+                                    kv_bufs[cur],
+                                    next_global,
+                                    group=ring_pg,
+                                ),
+                                dist.P2POp(
+                                    dist.irecv,
+                                    kv_bufs[nxt],
+                                    prev_global,
+                                    group=ring_pg,
+                                ),
+                            ]
+                        )
+                    elif ring_rank % 2 == 0:
+                        pending_ops = [
+                            dist.isend(kv_bufs[cur], dst=next_global, group=ring_pg),
+                            dist.irecv(kv_bufs[nxt], src=prev_global, group=ring_pg),
+                        ]
+                    else:
+                        pending_ops = [
+                            dist.irecv(kv_bufs[nxt], src=prev_global, group=ring_pg),
+                            dist.isend(kv_bufs[cur], dst=next_global, group=ring_pg),
+                        ]
+
+                src = (ring_rank - step) % ring_size
+                if step == 0:
+                    k_src, v_src = k, v
+                elif remote_map is not None and src in remote_map:
+                    k_src, v_src = remote_map[src]
+                else:
+                    k_src, v_src = kv_bufs[cur][0], kv_bufs[cur][1]
+                _accum(step, src, k_src, v_src)
+
+                if pending_ops is not None:
+                    for op in pending_ops:
+                        op.wait()
+                    pending_ops = None
+                    cur = nxt
+
+                if step < ring_size - 1 and remote_map is not None:
+                    next_src = (ring_rank - (step + 1)) % ring_size
+                    if ring_size == 2:
+                        remote_map[next_src] = (kv_bufs[cur][0], kv_bufs[cur][1])
+                    else:
+                        remote_map[next_src] = (
+                            kv_bufs[cur][0].clone(),
+                            kv_bufs[cur][1].clone(),
+                        )
+            if remote_map is not None and kv_cache is not None:
+                kv_cache[cache_key] = remote_map
+
+        if valid_q <= 0:
+            return q.new_zeros(q.shape)
+        if final_out is not None:
+            return final_out
+        if acc_o is None:
+            return q.new_zeros(q.shape)
+        return self._finish_with_sink(acc_o, acc_lse, q_valid, sink, s_ring)
+
     def _call_attend_group(
         self,
         q,
@@ -1744,6 +2189,19 @@ class _Attention(nn.Module):
                 kwargs["sol_force_mask_cache"] = sol_force_mask_cache
             if force_dense_video_ranges:
                 kwargs["force_dense_video_ranges"] = force_dense_video_ranges
+        if self.ring_size > 1:
+            return self._attend_ring(
+                q,
+                k,
+                v,
+                valid,
+                sink,
+                video_prefix_len=video_prefix_len,
+                nonvideo_span=nonvideo_span,
+                kv_cache=kv_cache,
+                heads=heads,
+                has_nonvideo=has_nonvideo,
+            )
         return self._attend_group(q, k, v, valid, sink, **kwargs)
 
     def _attend_nv_with_cached_video_kv(
@@ -1932,7 +2390,14 @@ class _Attention(nn.Module):
             get_sp_group,
         )
 
-        return sdma_a2a_ready(get_sp_group().ulysses_group, opt_in=True)
+        ready = sdma_a2a_ready(get_sp_group().ulysses_group, opt_in=True)
+        if self.ring_size > 1:
+            if self._ring_sdma_agreed is None:
+                vote = torch.tensor([int(ready)], dtype=torch.int32, device=x.device)
+                dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.ring_group)
+                self._ring_sdma_agreed = bool(vote.item())
+            return self._ring_sdma_agreed
+        return ready
 
     def _sdma_pipeline_plan(self, tokens: int):
         from sglang.multimodal_gen import envs
@@ -2136,6 +2601,7 @@ class _Attention(nn.Module):
                 sol_modality_valid is not None,
                 bool(force_dense_video_ranges),
                 nv_sig,
+                self.ring_size,
             ),
             beside_first=beside_first,
         )
@@ -3070,13 +3536,33 @@ class _MoE(nn.Module):
 
 
 class _Block(nn.Module):
-    def __init__(self, cfg, index, group, size, rank):
+    def __init__(
+        self,
+        cfg,
+        index,
+        group,
+        size,
+        rank,
+        *,
+        ring_group=None,
+        ring_size: int = 1,
+        ring_rank: int = 0,
+    ):
         super().__init__()
         self.layer_idx = index
         modalities = 3 if index in cfg.mm_layers else 1
         self.mhc_attn = _HyperConnection(cfg, modalities)
         self.mhc_mlp = _HyperConnection(cfg, modalities)
-        self.attention = _Attention(cfg, modalities, size, rank, layer_idx=index)
+        self.attention = _Attention(
+            cfg,
+            modalities,
+            size,
+            rank,
+            layer_idx=index,
+            ring_group=ring_group,
+            ring_size=ring_size,
+            ring_rank=ring_rank,
+        )
         self.mlp = (
             _MoE(cfg, group) if index in cfg.moe_layers else _Dense(cfg, modalities)
         )
@@ -3095,6 +3581,7 @@ class _Block(nn.Module):
         *,
         reuse=False,
         video_prefix_len=0,
+        moe_video_prefix_len: int | None = None,
         sol_modality_valid=None,
         sol_force_mask_cache=None,
         global_unsorted=None,
@@ -3133,7 +3620,9 @@ class _Block(nn.Module):
                     hidden_states,
                     ids,
                     self.mlp,
-                    video_prefix_len,
+                    video_prefix_len
+                    if moe_video_prefix_len is None
+                    else moe_video_prefix_len,
                     moe_nonvideo_spans,
                     reuse_streams=reuse,
                 )
@@ -3187,6 +3676,7 @@ class _PackedLayout(msgspec.Struct, frozen=True):
     has_nonvideo: bool
     attn_nonvideo_span: tuple[int, int] | None
     moe_nonvideo_spans: tuple[tuple[int, int], ...] | None
+    moe_video_prefix_len: int = 0
 
 
 class _Magi2StepPlanMeta(msgspec.Struct, frozen=True):
@@ -3202,6 +3692,7 @@ class _Magi2StepPlanMeta(msgspec.Struct, frozen=True):
     audio_span: tuple[int, int] | None
     text_span: tuple[int, int] | None
     video_prefix_len: int = 0
+    moe_video_prefix_len: int = 0
     global_unsorted: bool = False
     has_nonvideo: bool = False
     attn_nonvideo_span: tuple[int, int] | None = None
@@ -3268,7 +3759,15 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         AttentionBackendEnum.ASCEND_SPARSE_ATTN,
     }
 
-    def __init__(self, config: Magi2BaseConfig, hf_config=None, *, ep_group=None):
+    def __init__(
+        self,
+        config: Magi2BaseConfig,
+        hf_config=None,
+        *,
+        ep_group=None,
+        ring_group=None,
+        sp_group=None,
+    ):
         super().__init__(config=config, hf_config=hf_config or {})
         self._bcg_owned_tensors: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
         cfg: Magi2BaseArchConfig = self.config
@@ -3278,6 +3777,31 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.group = ep_group
         self.size = dist.get_world_size(ep_group) if ep_group is not None else 1
         self.rank = dist.get_rank(ep_group) if ep_group is not None else 0
+        self.ring_group = ring_group
+        self.ring_size = (
+            dist.get_world_size(ring_group) if ring_group is not None else 1
+        )
+        self.ring_rank = dist.get_rank(ring_group) if ring_group is not None else 0
+        self.sp_size = self.size * self.ring_size
+        self.sp_rank = self.ring_rank * self.size + self.rank
+        if self.ring_size == 1:
+            self.sp_group = ep_group if sp_group is None else sp_group
+        elif sp_group is not None:
+            sp_ws = dist.get_world_size(sp_group)
+            sp_rk = dist.get_rank(sp_group)
+            if sp_ws != self.sp_size or sp_rk != self.sp_rank:
+                raise ValueError(
+                    "MAGI-2 sp_group layout must match ulysses-low order "
+                    f"(expected size={self.sp_size} rank={self.sp_rank}, "
+                    f"got size={sp_ws} rank={sp_rk})"
+                )
+            self.sp_group = sp_group
+        elif self.size == 1:
+            self.sp_group = ring_group
+        else:
+            raise ValueError(
+                "MAGI-2 requires sp_group when both ep_group and ring_group have size > 1"
+            )
         if cfg.num_query_groups % self.size:
             raise ValueError("MAGI-2 Ulysses size must divide the KV head count")
         width = cfg.hidden_size * cfg.num_stream
@@ -3300,7 +3824,16 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                     nn.Linear(width, dim, bias=False, dtype=torch.float32),
                 )
         self.blocks = nn.ModuleList(
-            _Block(cfg, i, ep_group, self.size, self.rank)
+            _Block(
+                cfg,
+                i,
+                ep_group,
+                self.size,
+                self.rank,
+                ring_group=self.ring_group,
+                ring_size=self.ring_size,
+                ring_rank=self.ring_rank,
+            )
             for i in range(cfg.num_layers)
         )
         self.sol_attn_stats = Magi2SolRuntimeStats()
@@ -3651,7 +4184,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 "Invalid MAGI-2 packed latents, coordinates, modalities or time features"
             )
         total = modality.size(0)
-        if total % self.size or not 0 < valid <= total:
+        if total % self.sp_size or not 0 < valid <= total:
             raise ValueError("Expected a nonempty valid prefix padded to the SP size")
         if (
             coords.shape != (total, 10)
@@ -3662,16 +4195,25 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             raise ValueError(
                 "Invalid MAGI-2 packed latents, coordinates, modalities or time features"
             )
-        if self.size > 1:
+        if self.sp_size > 1:
             from sglang.multimodal_gen.runtime.distributed.parallel_state import (
                 get_sp_group,
+                model_parallel_is_initialized,
             )
 
-            if get_sp_group().ulysses_group is not self.group:
-                raise ValueError("MAGI-2 requires the same Ulysses and expert group")
+            if model_parallel_is_initialized():
+                sp = get_sp_group()
+                if self.size > 1 and sp.ulysses_group is not self.group:
+                    raise ValueError(
+                        "MAGI-2 requires the same Ulysses and expert group"
+                    )
+                if self.ring_size > 1 and sp.ring_group is not self.ring_group:
+                    raise ValueError("MAGI-2 ring_group must match the SP ring group")
+            elif self.size > 1:
+                get_sp_group()
 
-        count = total // self.size
-        start = self.rank * count
+        count = total // self.sp_size
+        start = self.sp_rank * count
         local = slice(start, start + count)
         ids = modality[local]
         text_mask = modality == MAGI2_MODALITY_TEXT
@@ -3680,7 +4222,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         # ranks that have no text and would otherwise miss a malformed suffix.
         # Also check global shard-sortedness so every rank constructs the same
         # SDMA verification signature (avoiding rank-local first-sight divergence).
-        shards = modality.view(self.size, count)
+        shards = modality.view(self.sp_size, count)
         shard_vid_counts_t = (shards == MAGI2_MODALITY_VIDEO).sum(dim=1)
         pad_all_text_t = (modality[valid:] == MAGI2_MODALITY_TEXT).all().to(torch.long)
         first_nonvid_t = (~valid_vid_mask).to(torch.int8).argmax().to(torch.long)
@@ -3735,17 +4277,40 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         elif first_vid and vid_trans == 2 and 0 < vid_count < valid:
             nv_start = int(first_nonvid)
             attn_nonvideo_span = (nv_start, nv_start + valid - int(vid_count))
+        # _MoE exchanges only within this Ring node's EP (= Ulysses) subgroup,
+        # covering global tokens [ring_rank * S_ring, (ring_rank + 1) * S_ring).
+        s_ring = self.size * count
+        node_lo = self.ring_rank * s_ring
+        node_hi = node_lo + s_ring
+        moe_video_prefix_len = 0
         moe_nonvideo_spans: tuple[tuple[int, int], ...] | None = None
-        if video_prefix_len == 0 and 0 < vid_count < valid:
+        if video_prefix_len > 0:
+            if node_lo < video_prefix_len < node_hi:
+                moe_video_prefix_len = video_prefix_len - node_lo
+            elif video_prefix_len <= node_lo and node_lo < valid:
+                # Entire Ring node lies in the non-video tail.
+                spans_list = []
+                for u in range(self.size):
+                    g = self.ring_rank * self.size + u
+                    pad_g = (
+                        max(0, (g + 1) * count - max(valid, g * count))
+                        if pad_all_text
+                        else 0
+                    )
+                    spans_list.append((0, count - pad_g))
+                if any(lo < hi for lo, hi in spans_list):
+                    moe_nonvideo_spans = tuple(spans_list)
+        elif 0 < vid_count < valid:
             spans_list = []
-            for r in range(self.size):
-                pad_r = (
-                    max(0, (r + 1) * count - max(valid, r * count))
+            for u in range(self.size):
+                g = self.ring_rank * self.size + u
+                pad_g = (
+                    max(0, (g + 1) * count - max(valid, g * count))
                     if pad_all_text
                     else 0
                 )
-                nv_hi = count - pad_r
-                nv_lo = min(int(shard_vid_counts[r]), nv_hi)
+                nv_hi = count - pad_g
+                nv_lo = min(int(shard_vid_counts[g]), nv_hi)
                 spans_list.append((nv_lo, nv_hi))
             if any(lo < hi for lo, hi in spans_list):
                 moe_nonvideo_spans = tuple(spans_list)
@@ -3761,6 +4326,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             has_nonvideo=int(vid_count) < valid,
             attn_nonvideo_span=attn_nonvideo_span,
             moe_nonvideo_spans=moe_nonvideo_spans,
+            moe_video_prefix_len=moe_video_prefix_len,
         )
 
     def prepare_step_plan(
@@ -3863,6 +4429,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             audio_span=audio_span,
             text_span=text_span,
             video_prefix_len=layout.video_prefix_len,
+            moe_video_prefix_len=layout.moe_video_prefix_len,
             global_unsorted=layout.global_unsorted,
             has_nonvideo=layout.has_nonvideo,
             attn_nonvideo_span=layout.attn_nonvideo_span,
@@ -4164,7 +4731,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                     "Invalid MAGI-2 packed latents, coordinates, modalities or time features"
                 )
             cfg = self.config
-            if total % self.size or not 0 < valid <= total:
+            if total % self.sp_size or not 0 < valid <= total:
                 raise ValueError(
                     "Expected a nonempty valid prefix padded to the SP size"
                 )
@@ -4209,10 +4776,11 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 perm=perm,
                 inv_perm=inv_perm,
                 bands=self.bands,
-                group=self.group,
-                size=self.size,
-                rank=self.rank,
+                group=self.sp_group,
+                size=self.sp_size,
+                rank=self.sp_rank,
                 rope_fn=_rope,
+                ring_size=self.ring_size,
             )
         try:
             for block in self.blocks:
@@ -4225,6 +4793,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                     inv_perm,
                     reuse=reuse_streams,
                     video_prefix_len=layout.video_prefix_len,
+                    moe_video_prefix_len=layout.moe_video_prefix_len,
                     sol_modality_valid=sol_modality_valid,
                     sol_force_mask_cache=sol_force_mask_cache,
                     global_unsorted=layout.global_unsorted,
@@ -4253,10 +4822,10 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                     else out[:, : proj.out_features]
                 )
                 dst.index_copy_(0, index, vals)
-        if self.size == 1:
+        if self.sp_size == 1:
             return out
         full = out.new_empty(total, channels)
-        dist.all_gather_into_tensor(full, out, group=self.group)
+        dist.all_gather_into_tensor(full, out, group=self.sp_group)
         return full
 
 
