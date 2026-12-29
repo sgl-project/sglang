@@ -1,14 +1,19 @@
 ---
 title: Ovis-Image
 description: "Generate images with Ovis-Image 7B using native SGLang components, parallel inference, and CPU offload."
+metatags:
+    description: "Generate images with Ovis-Image 7B using native SGLang components, parallel inference, and CPU offload."
+modalities: [image]
+use_cases: [image-generation]
+capabilities: [t2i]
+highlights: ["English + Chinese text", "7B transformer"]
 tag: NEW
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><span>English + Chinese text</span><span>7B transformer</span></div>
+
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/ATH-MaaS/ovis-image.jsx';
-
-<DiffusionModelTags tags={["image", "text-to-image", "English + Chinese text", "7B transformer"]} />
 
 ## 1. Quick start
 
