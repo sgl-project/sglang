@@ -40,6 +40,7 @@ from __future__ import annotations
 import os
 import sys
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
