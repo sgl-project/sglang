@@ -171,6 +171,9 @@ def nemotron_diffusion_step(
 __all__ = ["argmax", "cake_softmax", "nemotron_diffusion_step", "softmax"]
 
 
+register_op("sampling.clover_penalty", KernelBackend.TRITON, spec.CUDA_ONLY)
+
+
 # Migrated from srt/layers/utils/hash.py (RFC #29630, Phase 2.5).
 register_op("sampling.murmur_hash32", KernelBackend.TRITON, module="murmur_hash")
 
@@ -192,30 +195,31 @@ register_op(
     spec.CUDA_ONLY,
     module="beam_selection",
 )
-register_op(
-    "sampling.synthid_tournament",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    target="sglang.kernels.ops.sampling.synthid_triton:synthid_tournament_triton",
-)
-register_op(
-    "sampling.synthid_sample",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    target="sglang.kernels.ops.sampling.synthid_triton:synthid_sample_triton",
-)
-register_op(
-    "sampling.synthid_project_state",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    target="sglang.kernels.ops.sampling.synthid_triton:synthid_project_state_triton",
-)
-register_op(
-    "sampling.synthid_commit_state",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    target="sglang.kernels.ops.sampling.synthid_triton:synthid_commit_state_triton",
-)
+for _op in (
+    "synthid_tournament",
+    "synthid_sample",
+    "synthid_project_state",
+    "synthid_commit_state",
+):
+    register_op(
+        f"sampling.{_op}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        target=f"sglang.kernels.ops.sampling.synthid_triton:{_op}_triton",
+    )
 for _op in ("sampling.gather_logit_bias", "sampling.add_logit_bias"):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_OR_HIP, module="logit_bias")
 del _op
+
+register_op(
+    "sampling.top_k_renorm_prob_torch",
+    KernelBackend.TORCH,
+    frozenset({CapabilityRequirement.MLU}),
+    target="sglang.srt.hardware_backend.mlu.sampling.renorm:top_k_renorm_prob",
+)
+register_op(
+    "sampling.top_p_renorm_prob",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.MLU}),
+    target="sglang.srt.hardware_backend.mlu.sampling.renorm:top_p_renorm_prob",
+)

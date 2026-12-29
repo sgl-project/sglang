@@ -623,7 +623,6 @@ class NEOChatModel(PreTrainedModel):
         t,
         z,
         image_token_num,
-        timestep_embeddings=None,
         image_size=None,
         decoder_output=None,
     ):
@@ -983,7 +982,7 @@ class NEOChatModel(PreTrainedModel):
 
             use_cfg = needs_cfg and cfg_window[step_i]
             paired = None
-            if use_cfg and cfg_graph is not None and batch_size == 1:
+            if use_cfg and cfg_graph is not None:
                 runner, warmup = cfg_graph
                 paired = runner.predict_cfg(
                     image_embeds,
@@ -1001,7 +1000,6 @@ class NEOChatModel(PreTrainedModel):
                 t,
                 z,
                 image_token_num=token_h * token_w,
-                timestep_embeddings=timestep_embeddings,
                 image_size=image_size,
                 decoder_output=paired[0] if paired is not None else None,
             )
@@ -1015,7 +1013,6 @@ class NEOChatModel(PreTrainedModel):
                     t,
                     z,
                     image_token_num=token_h * token_w,
-                    timestep_embeddings=timestep_embeddings,
                     image_size=image_size,
                     decoder_output=paired[1] if paired is not None else None,
                 )

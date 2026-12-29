@@ -130,7 +130,7 @@ export const config = {
       exportEnv: true,
       stripEnv: [
         "MC_INTRANODE_NVLINK", "MC_TCP_ENABLE_CONNECTION_POOL",
-        "SGLANG_MOONCAKE_CUSTOM_MEM_POOL", "CUDA_VISIBLE_DEVICES",
+        "SGLANG_CUSTOM_MEM_POOL", "CUDA_VISIBLE_DEVICES",
         "NCCL_NVLS_ENABLE", "NCCL_MNNVL_ENABLE", "NCCL_CUMEM_ENABLE", "MC_FORCE_MNNVL",
       ],
       ports: { prefill: 30001, decode: 30002 },
@@ -152,7 +152,7 @@ export const config = {
           env: [
             "MC_INTRANODE_NVLINK=true",
             "MC_TCP_ENABLE_CONNECTION_POOL=true",
-            "SGLANG_MOONCAKE_CUSTOM_MEM_POOL=INTRA_NODE_NVLINK",
+            "SGLANG_CUSTOM_MEM_POOL=INTRA_NODE_NVLINK",
             "CUDA_VISIBLE_DEVICES=0,1,2,3",
           ],
         },
@@ -161,7 +161,7 @@ export const config = {
           env: [
             "MC_INTRANODE_NVLINK=true",
             "MC_TCP_ENABLE_CONNECTION_POOL=true",
-            "SGLANG_MOONCAKE_CUSTOM_MEM_POOL=INTRA_NODE_NVLINK",
+            "SGLANG_CUSTOM_MEM_POOL=INTRA_NODE_NVLINK",
             "CUDA_VISIBLE_DEVICES=4,5,6,7",
           ],
         },
@@ -171,7 +171,7 @@ export const config = {
             "NCCL_NVLS_ENABLE=1",
             "NCCL_MNNVL_ENABLE=1",
             "NCCL_CUMEM_ENABLE=1",
-            "SGLANG_MOONCAKE_CUSTOM_MEM_POOL=NVLINK",
+            "SGLANG_CUSTOM_MEM_POOL=NVLINK",
             "MC_FORCE_MNNVL=1",
           ],
         },
@@ -181,7 +181,7 @@ export const config = {
             "NCCL_NVLS_ENABLE=1",
             "NCCL_MNNVL_ENABLE=1",
             "NCCL_CUMEM_ENABLE=1",
-            "SGLANG_MOONCAKE_CUSTOM_MEM_POOL=NVLINK",
+            "SGLANG_CUSTOM_MEM_POOL=NVLINK",
             "MC_FORCE_MNNVL=1",
           ],
         },
@@ -240,7 +240,7 @@ export const config = {
         ],
       },
       {
-        id: "speculative", title: "Speculative Decoding",
+        id: "speculative", title: "Speculative",
         default: (s) => s.hw === "xeon" || s.strategy === "high-throughput" ? "off" : "dflash-v2",
         stripPrefixes: [
           "--speculative-algorithm", "--speculative-draft-model-path",
@@ -266,8 +266,8 @@ export const config = {
         showWhen: (s, values) => values.speculative === "dflash-v2",
         stripPrefixes: ["--speculative-draft-attention-backend"],
         options: [
-          { id: "fa4", label: "fa4", flags: ["--speculative-draft-attention-backend fa4"] },
-          { id: "triton", label: "triton", flags: ["--speculative-draft-attention-backend triton"] },
+          { id: "fa4", label: "FA4", flags: ["--speculative-draft-attention-backend fa4"] },
+          { id: "triton", label: "Triton", flags: ["--speculative-draft-attention-backend triton"] },
         ],
       },
       {
@@ -290,8 +290,8 @@ export const config = {
         stripPrefixes: ["--mm-feature-transport"],
         options: [
           // CPU preserves the inherited command without adding an override.
-          { id: "cpu", label: "cpu", flags: () => null },
-          { id: "cuda_ipc", label: "cuda ipc", flags: ["--mm-feature-transport cuda_ipc"] },
+          { id: "cpu", label: "CPU", flags: () => null },
+          { id: "cuda_ipc", label: "CUDA IPC", flags: ["--mm-feature-transport cuda_ipc"] },
         ],
       },
       {
@@ -300,7 +300,7 @@ export const config = {
         stripPrefixes: ["--kv-cache-dtype"],
         options: [
           { id: "fp8_e4m3", label: "fp8_e4m3", flags: ["--kv-cache-dtype fp8_e4m3"] },
-          { id: "bf16", label: "bf16", flags: ["--kv-cache-dtype bfloat16"] },
+          { id: "bf16", label: "BF16", flags: ["--kv-cache-dtype bfloat16"] },
         ],
       },
       {
