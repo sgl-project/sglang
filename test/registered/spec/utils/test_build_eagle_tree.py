@@ -2,6 +2,10 @@ import unittest
 
 import torch
 
+from sglang.kernels.ops.speculative.spec_tree import (
+    TreeMaskMode,
+    sgl_build_tree_kernel_triton,
+)
 from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
     organize_draft_results,
@@ -9,8 +13,47 @@ from sglang.srt.speculative.eagle_utils import (
 from sglang.srt.utils import get_device
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=12, stage="extra-a", runner_config="1-gpu-small")
-register_amd_ci(est_time=4, suite="extra-a-test-1-gpu-small-amd")
+register_cuda_ci(est_time=30, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=12, suite="extra-a-test-1-gpu-small-amd")
+
+FULL_MASK, QLEN_ONLY, PACKED_MASK = tuple(TreeMaskMode)
+
+
+def _i64(data, dev):
+    return torch.tensor(data, dtype=torch.int64, device=dev)
+
+
+def _run_tree(par, sel, seq, cfg, mode, mask=None):
+    """Build a tree straight from raw kernel inputs (no organizer)."""
+    topk, depth, dtn = cfg
+    bs, dev = seq.numel(), seq.device
+    draft = torch.zeros(bs, dtn - 1, dtype=torch.int64, device=dev)
+    bonus = torch.zeros(bs, dtype=torch.int32, device=dev)
+    return build_tree_kernel_efficient(
+        bonus, par, sel, draft, seq, int(seq.sum()), topk, depth, dtn, mode, mask
+    )
+
+
+def _run_tree_triton(par, sel, seq, mask, cfg, mode):
+    bs, dev = seq.numel(), seq.device
+    buf = torch.full((3, bs, cfg[2]), -1, dtype=torch.int64, device=dev)
+    pos = torch.empty(bs * cfg[2], dtype=torch.int64, device=dev)
+    sgl_build_tree_kernel_triton(par, sel, seq, mask, pos, *buf, *cfg, mode)
+    return (pos, *buf)
+
+
+def _unpack_mask(mask, bs, dtn):
+    """Little-endian packed mask bytes -> [bs, dtn, dtn] bool tree mask."""
+    n = mask.numel() // (bs * dtn)
+    cells = mask.contiguous().view(torch.uint8).view(bs, dtn, n, 1)
+    bits = cells.to(torch.int64) >> torch.arange(8, device=mask.device)
+    return (bits.reshape(bs, dtn, n * 8)[:, :, :dtn] & 1).bool()
+
+
+def _depth_one_mask(n, device):
+    mask = torch.eye(n, dtype=torch.bool, device=device)
+    mask[:, 0] = True
+    return mask
 
 
 class TestBuildEagleTree(unittest.TestCase):
@@ -399,6 +442,108 @@ class TestBuildEagleTree(unittest.TestCase):
                 torch.equal(filled[idx], skipped[idx]),
                 f"{name} diverged between filled and skipped runs",
             )
+
+    def test_bounds_isolation_and_triton_parity(self):
+        """Orphan nodes, cross-request overreads, sentinel tails, triton parity."""
+        dev, bs = get_device(), 2
+        seq = _i64([5, 6], dev)
+        par = _i64([[-1, 3, 0, 0], [-1, 2, 0, 0]], dev)
+        for dtn in (8, 16, 32):
+            cfg = (1, 4, dtn)
+            # Request 0's non-root parents point at token 3, present only in
+            # request 1's row; request 1's point at token 2, present only past
+            # the batch. A row-bounded lookup must see neither.
+            sel = torch.zeros((bs + 1, dtn - 1), dtype=torch.int64, device=dev)
+            sel[0, :2] = _i64([0, 1], dev)
+            sel[0, -1] = sel[1, -1] = 1
+            sel[1, 0] = 3
+            sel[bs, 0] = 2
+            ref_qlen = None
+            for mode in (QLEN_ONLY, FULL_MASK, PACKED_MASK):
+                # Packed cases exercise exactly 8, 16 and 32 bits per row.
+                width = dtn // 8 if mode == PACKED_MASK else dtn
+                size = bs * dtn * width
+                if mode == FULL_MASK:
+                    size += int(seq.sum()) * dtn
+                buf = torch.zeros(size + 32, dtype=torch.uint8, device=dev)
+                buf[size:] = 0x5A
+                mask, *got = _run_tree(par, sel[:bs], seq, cfg, mode, buf[:size])
+                self.assertTrue((buf[size:] == 0x5A).all(), f"tail {mode=} {dtn=}")
+                if mode == PACKED_MASK:
+                    got_mask = _unpack_mask(mask, bs, dtn)
+                    want, want_mask = ref_qlen[1:5], ref_qlen[0]
+                else:
+                    want_mask = torch.ones(size, dtype=torch.bool, device=dev)
+                    want = _run_tree_triton(par, sel[:bs], seq, want_mask, cfg, mode)
+                    got_mask = mask.bool()
+                    if mode == QLEN_ONLY:
+                        ref_qlen = (got_mask.view(bs, dtn, dtn), *got[:4])
+                self.assertTrue(torch.equal(got_mask, want_mask), f"mask {dtn=}")
+                for a, b in zip(got, want):
+                    self.assertTrue(torch.equal(a, b), f"links {dtn=}")
+
+    def test_negative_cyclic_depth1_and_single_token(self):
+        """Malformed/edge trees must terminate and not alias the root."""
+        dev = get_device()
+        # A parent cycle must hit the depth bound instead of looping forever.
+        cyc = (_i64([[-1, 2, 1]], dev), _i64([[1, 2, 1, 0]], dev), _i64([7], dev))
+        mask, pos, *_ = _run_tree(*cyc, (1, 3, 5), QLEN_ONLY)
+        self.assertEqual(pos.tolist(), [7, 10, 10, 10, 8])
+        rows = mask.view(5, 5).int().tolist()
+        self.assertEqual(rows[1], [1, 1, 1, 0, 0])
+        self.assertEqual(rows[4], [1, 0, 0, 0, 1])
+        # Negative selected_index must not truncate toward the root index 0.
+        seq = _i64([3], dev)
+        neg = (_i64([[-1, 0, 1]], dev), _i64([[-1, -1, 0]], dev), seq)
+        _, pos, _, nxt, sib, _ = _run_tree(*neg, (2, 2, 4), QLEN_ONLY)
+        self.assertEqual(pos.tolist(), [3, 4, 4, 4])
+        self.assertEqual(nxt.tolist(), [[3, -1, -1, -1]])
+        self.assertTrue(sib.eq(-1).all())
+        # depth == 1: parent_list has width 0 and must never be dereferenced.
+        empty = torch.empty((1, 0), dtype=torch.int64, device=dev)
+        d1 = (empty, _i64([[1, 0, 1]], dev), seq)
+        mask, pos, *_ = _run_tree(*d1, (2, 1, 4), QLEN_ONLY)
+        self.assertEqual(pos.tolist(), [3, 4, 4, 4])
+        self.assertTrue(torch.equal(mask.view(4, 4), _depth_one_mask(4, dev)))
+        # Out-of-range step-0 selections are skipped, not dereferenced.
+        _, _, _, nxt, _, _ = _run_tree(
+            empty, _i64([[2, 0, 4]], dev), seq, (2, 1, 4), QLEN_ONLY
+        )
+        self.assertEqual(nxt.tolist(), [[2, -1, -1, -1]])
+        # draft_token_num == 1: one root per request, nothing to link.
+        e2 = torch.empty((2, 0), dtype=torch.int64, device=dev)
+        res = _run_tree(e2, e2, _i64([3, 4], dev), (2, 1, 1), FULL_MASK)
+        mask, pos, ridx, nxt, sib, _ = res
+        self.assertEqual(pos.tolist(), [3, 4])
+        self.assertTrue(mask.all() and ridx.tolist() == [[0], [1]])
+        self.assertTrue(nxt.eq(-1).all() and sib.eq(-1).all())
+
+    def test_full_mask_int64_above_2gib(self):
+        """FULL_MASK offsets past 2 GiB must stay 64-bit (L4: ~2.03 GiB)."""
+        dev = get_device()
+        bs, dtn, seq_len = 260, 64, 131072
+        need = bs * dtn * (seq_len + dtn)
+        if torch.cuda.mem_get_info()[0] < need + (1 << 30):
+            self.skipTest("insufficient GPU memory for >2 GiB mask")
+        seq = torch.full((bs,), seq_len, dtype=torch.int64, device=dev)
+        empty = torch.empty((bs, 0), dtype=torch.int64, device=dev)
+        sel = torch.zeros((bs, dtn - 1), dtype=torch.int64, device=dev)
+        # Host sanity: a FULL_MASK buffer below bs*dtn*dtn must be rejected.
+        tiny = torch.zeros(bs * dtn, dtype=torch.bool, device=dev)
+        with self.assertRaises(RuntimeError):
+            _run_tree(empty, sel, seq, (1, 1, dtn), FULL_MASK, tiny)
+        mask, pos, *_ = _run_tree(empty, sel, seq, (1, 1, dtn), FULL_MASK)
+        torch.cuda.synchronize()
+        self.assertTrue(mask.numel() == need and need > 2**31)
+        # Prefix columns are pre-filled True; depth == 1 marks the root column
+        # plus each node's own column in its tree block.
+        self.assertEqual(int(mask.sum()), int(seq.sum()) * dtn + bs * (2 * dtn - 1))
+        tail = mask[(bs - 1) * dtn * (seq_len + dtn) :].view(dtn, seq_len + dtn)
+        self.assertTrue(tail[:, :seq_len].all())
+        self.assertTrue(torch.equal(tail[:, seq_len:], _depth_one_mask(dtn, dev)))
+        rows = pos.view(bs, dtn)
+        self.assertTrue((rows[:, 0] == seq_len).all())
+        self.assertTrue((rows[:, 1:] == seq_len + 1).all())
 
 
 if __name__ == "__main__":
