@@ -974,13 +974,6 @@ def handle_elastic_ep(server_args: Any):
                 "Elastic EP prefill graphs require graph reuse, FULL decode "
                 "and a full or breakable prefill backend."
             )
-            assert max(cfg.cuda_graph_config.prefill.bs or [0]) <= (
-                envs.SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
-            ), (
-                "Elastic EP prefill capture buckets must fit "
-                "SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK; "
-                "configure smaller --cuda-graph-bs-prefill buckets."
-            )
         if decode_backend == Backend.FULL:
             assert cfg.device == "cuda", (
                 "Elastic EP CUDA graph recapture requires CUDA "

@@ -2903,7 +2903,6 @@ class ModelRunner:
         drop_elastic_cuda_graph_state(
             decode_runner=self.decode_cuda_graph_runner,
             prefill_runner=self.prefill_cuda_graph_runner,
-            eager_runner=self.eager_runner,
         )
         self.decode_cuda_graph_runner = None
         self.prefill_cuda_graph_runner = self.eager_runner

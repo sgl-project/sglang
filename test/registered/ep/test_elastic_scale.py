@@ -619,7 +619,7 @@ class TestElasticScaleUp4To5CudaGraph(_ElasticScaleUpEndToEndBase):
 )
 @_SKIP_NONREPRESENTATIVE_CI
 class TestElasticScaleUp4To8CudaGraph(_ElasticScaleUpEndToEndBase):
-    """Scale from four to eight ranks and recapture decode CUDA graphs."""
+    """Scale live from four to eight ranks and reuse prefill and decode graphs."""
 
     JOIN_TP = LAUNCH_EP_SIZE
     JOIN_DP = LAUNCH_EP_SIZE

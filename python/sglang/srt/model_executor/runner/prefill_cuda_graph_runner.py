@@ -64,6 +64,7 @@ from sglang.kernels.ops.attention.kv_indices import (
 )
 from sglang.srt.configs.model_config import is_kimi_k31, is_qwen4_exp
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
@@ -557,6 +558,18 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         # --- runner bounds --------------------------------------------
         self.max_num_tokens = max(self.capture_num_tokens)
+        moe = get_exec().moe
+        if moe.elastic_ep_reuse_cuda_graph:
+            limit = (
+                envs.SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK
+                if moe.moe_a2a_backend == "mooncake"
+                else envs.SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK
+            ).get()
+            if self.max_num_tokens > limit:
+                raise ValueError(
+                    f"Aligned prefill bucket {self.max_num_tokens} exceeds "
+                    f"the {moe.moe_a2a_backend} dispatch limit of {limit} tokens per rank."
+                )
         self.max_bs = model_runner.req_to_token_pool.size
         self.max_context_size = prefill_config.max_context_size
         self.max_seq_len = prefill_config.max_seq_len

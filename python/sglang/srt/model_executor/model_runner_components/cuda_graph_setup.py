@@ -275,6 +275,8 @@ def resolve_elastic_cuda_graph_config(
                 else None,
             )
         prefill_signature += (
+            # DP selects a raw bucket before the runner aligns it for capture.
+            tuple(tokens),
             tuple(get_prefill_num_tokens_to_capture(tokens)),
             # BCG replays live request metadata outside its token-shaped body.
             # Its automatically sized request pool may differ across cohorts.
@@ -516,14 +518,9 @@ def release_graph_runners(
 def drop_elastic_cuda_graph_state(
     *,
     decode_runner: Optional[BaseRunner],
-    eager_runner: EagerRunner,
-    prefill_runner: Optional[BaseRunner] = None,
+    prefill_runner: Optional[BaseRunner],
 ) -> None:
-    release_decode_cuda_graph(decode_runner=decode_runner, eager_runner=eager_runner)
-    if prefill_runner is not decode_runner:
-        release_decode_cuda_graph(
-            decode_runner=prefill_runner, eager_runner=eager_runner
-        )
+    release_graph_runners(runners=(decode_runner, prefill_runner))
     set_global_graph_memory_pool(None)
     gc.collect()
     current_platform.empty_cache()
