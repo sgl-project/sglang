@@ -2508,11 +2508,11 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 start = time.perf_counter()
                 model_runner.attn_backend.resolve(
                     ForwardMode.EXTEND
-                ).precompile_prefix_prefill(
+                ).precompile_prefill_kernels(
                     layer.attn, layer.indexer, model_runner.dtype
                 )
                 logger.info(
-                    "Precompiled Qwen4 prefill kernels for cached prefixes in %.1f s",
+                    "Precompiled Qwen4 prefill kernels in %.1f s",
                     time.perf_counter() - start,
                 )
                 break

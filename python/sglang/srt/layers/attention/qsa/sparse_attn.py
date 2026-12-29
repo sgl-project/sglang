@@ -881,7 +881,7 @@ def sparse_gqa_paged_prefill_triton(
 
 
 def precompile_sparse_gqa_paged_prefill(
-    k_cache, v_cache, num_q_heads: int, head_dim: int, topk: int, q_dtype
+    k_cache, v_cache, num_q_heads: int, head_dim: int, topk: int, q_dtype, offsets_dtype
 ) -> None:
     """Run every tile config of ``_get_best_config`` once, on rows that select nothing."""
     device = k_cache.device
@@ -894,8 +894,7 @@ def precompile_sparse_gqa_paged_prefill(
             v_cache,
             slot_table,
             torch.full((total_q, topk), -1, dtype=torch.int32, device=device),
-            # Serving's cumsum gives int64 offsets; the pointer type is a compile key.
-            torch.tensor([0, total_q], dtype=torch.int64, device=device),
+            torch.tensor([0, total_q], dtype=offsets_dtype, device=device),
             kv_lens,
             1.0,
             max_q=total_q,

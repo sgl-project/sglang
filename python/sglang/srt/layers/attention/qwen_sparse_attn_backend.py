@@ -1919,9 +1919,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         return self._finish_output(output, q.dtype, output_gate)
 
-    def precompile_prefix_prefill(self, attn, indexer, q_dtype) -> None:
-        """Compile the kernels only a batch behind a cached prefix runs: the batches
-        that start-up captures or warms up with have no prefix."""
+    def precompile_prefill_kernels(self, attn, indexer, q_dtype) -> None:
+        """Compile the variants that start-up batches miss: they reach only some
+        key-split levels of the scorer and, without a prefix, no paged prefill."""
         precompile_qsa_mqa_prefill_relative(
             indexer.index_n_heads,
             indexer.index_head_dim,
@@ -1930,14 +1930,21 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         if self._fp4_kv(attn.layer_id) is None:
             kv = self.token_to_kv_pool.layer_router.read(attn.layer_id)
-            precompile_sparse_gqa_paged_prefill(
-                kv.key(),
-                kv.value(),
-                attn.tp_q_head_num,
-                attn.head_dim,
-                indexer.token_topk + indexer.compress_ratio - 1,
-                q_dtype,
-            )
+            # The offsets' type is a compile key: int64 from a cumsum, int32 from
+            # prefill CP.
+            offsets_dtypes = [torch.int64]
+            if get_parallel().attn_cp_size > 1:
+                offsets_dtypes.append(torch.int32)
+            for offsets_dtype in offsets_dtypes:
+                precompile_sparse_gqa_paged_prefill(
+                    kv.key(),
+                    kv.value(),
+                    attn.tp_q_head_num,
+                    attn.head_dim,
+                    indexer.token_topk + indexer.compress_ratio - 1,
+                    q_dtype,
+                    offsets_dtype,
+                )
 
     def _forward_extend(
         self,
