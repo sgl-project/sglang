@@ -149,7 +149,7 @@ MXFP4 checkpoint with EAGLE MTP on MI355X, benchmarked in [SemiAnalysis Inferenc
 SGLANG_OPT_USE_TOPK_V2=true \
 SGLANG_TIMEOUT_KEEP_ALIVE=900 \
 SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
-python -m sglang.launch_server \
+sglang serve \
   --model-path amd/GLM-5.3-Quark-MXFP4-AttnFP8 \
   --tp-size 4 \
   --ep-size 4 \
@@ -180,7 +180,7 @@ python -m sglang.launch_server \
 SGLANG_OPT_USE_TOPK_V2=true \
 SGLANG_TIMEOUT_KEEP_ALIVE=900 \
 SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
-python -m sglang.launch_server \
+sglang serve \
   --model-path amd/GLM-5.3-Quark-MXFP4-AttnFP8 \
   --tp-size 8 \
   --ep-size 1 \

@@ -889,6 +889,32 @@ def _needs_device_weight_postprocess(
     )
 
 
+def is_streamable_online_quant_config(
+    quant_config: object | None, *, cpu_offload: bool = False
+) -> bool:
+    if not isinstance(quant_config, QuantizationConfig):
+        return False
+    sub_configs = quant_sub_configs(quant_config)
+    return bool(sub_configs) and all(
+        config.quantize_weights_on_load
+        and (not cpu_offload or config.supports_streaming_cpu_offload)
+        for config in sub_configs
+    )
+
+
+def checkpoint_has_fp8_weights(paths: list[str]) -> bool:
+    """Inspect headers before consuming any weights or running quantization hooks."""
+    for path in paths:
+        with safe_open(path, framework="pt", device="cpu") as checkpoint:
+            if any(
+                key.endswith(".weight")
+                and checkpoint.get_slice(key).get_dtype().startswith("F8_")
+                for key in checkpoint.keys()
+            ):
+                return True
+    return False
+
+
 def _config_needs_device_weight_postprocess(quant_config: QuantizationConfig) -> bool:
     quant_name = _get_quant_config_name(quant_config)
     if quant_name in (
@@ -1067,7 +1093,7 @@ def _resolve_weight_override_quantization(
                 len(description_config.fp8_layers),
             )
     if description_config is None and detected_quantized_tensors:
-        from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
+        from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import (
             build_comfy_legacy_fp8_config,
         )
 
