@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.hybrid_cache.linker_staging import (
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_cp_load import (
     CPStripedLoad,
+    cp_load_plans_match,
     cp_load_topology,
 )
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
@@ -732,10 +733,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 else plan
             )
             digest = hashlib.sha256(repr(signature).encode()).digest()
-            group = self.tp_group if cp_group is None else cp_group.cpu_group
-            digests = [None] * torch.distributed.get_world_size(group)
-            torch.distributed.all_gather_object(digests, digest, group=group)
-            if any(other != digest for other in digests):
+            if cp_group is not None:
+                matches = cp_load_plans_match(cp_group, digest)
+            else:
+                digests = [None] * torch.distributed.get_world_size(self.tp_group)
+                torch.distributed.all_gather_object(
+                    digests, digest, group=self.tp_group
+                )
+                matches = all(other == digest for other in digests)
+            if not matches:
                 logger.warning("Linker load plans differ; using all-rank reads.")
                 broadcaster = None
                 cp_group = None

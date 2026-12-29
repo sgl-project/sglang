@@ -56,6 +56,15 @@ def cp_load_topology(params, pools, *, tp_size, load_mode, staged):
     return parallel.attn_cp_group, layout
 
 
+def cp_load_plans_match(group, digest: bytes) -> bool:
+    # The digest has a fixed length, so even an empty batch needs just one
+    # collective. An object gather would exchange lengths separately.
+    local = torch.tensor(list(digest), dtype=torch.uint8, device="cpu")
+    gathered = local.new_empty((group.world_size, len(digest)))
+    all_gather_single(gathered.view(-1), local, group=group.cpu_group)
+    return torch.equal(gathered, local.expand_as(gathered))
+
+
 class CPStripedLoad:
     def __init__(self, group, pools, layer_group):
         self.group = group
