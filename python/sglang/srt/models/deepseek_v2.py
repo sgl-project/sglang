@@ -389,10 +389,11 @@ class DeepseekV2MLP(nn.Module):
 
     @cached_property
     def _can_fuse_silu_fp8_down(self) -> bool:
+        allow_clamped = self.swiglu_limit is not None and self.allow_fused_down
         if (
-            not self._enable_silu_fp8_down_fusion
+            not (self._enable_silu_fp8_down_fusion or allow_clamped)
             or not _is_cuda
-            or self.swiglu_limit is not None
+            or not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
             or get_lora().enable_lora
             or get_lora().lora_paths
             or get_exec().deterministic.enable_deterministic_inference
@@ -526,16 +527,20 @@ class DeepseekV2MLP(nn.Module):
             return down_output
 
         if (
-            self._enable_silu_fp8_down_fusion
-            and self._can_fuse_silu_fp8_down
-            and not torch.compiler.is_compiling()
+            not torch.compiler.is_compiling()
             and not get_forward().sp_active
             and gate_up.ndim == 2
             and gate_up.shape[0] > 0
             and gate_up.dtype == torch.bfloat16
             and gate_up.is_contiguous()
+            and self._can_fuse_silu_fp8_down
         ):
-            x, _ = self.down_proj(_silu_and_mul_fp8_quant(gate_up))
+            swiglu_limit = (
+                float(self.swiglu_limit) if self.swiglu_limit is not None else None
+            )
+            x, _ = self.down_proj(
+                _silu_and_mul_fp8_quant(gate_up, swiglu_limit=swiglu_limit)
+            )
             return x
 
         if self.use_fused_clamp_act_mul and not self._fused_clamp_fp8_checked:
