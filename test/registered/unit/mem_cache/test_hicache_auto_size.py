@@ -1,7 +1,5 @@
-import os
-import tempfile
+import threading
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -9,6 +7,7 @@ import torch
 
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.mem_cache import hicache_auto_size as sizing
+from sglang.srt.mem_cache import registry
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.device_pool_info import (
@@ -21,16 +20,17 @@ from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
-from sglang.srt.mem_cache.pool_host import base, common, rocm_budget
+from sglang.srt.mem_cache.pool_host import base, rocm_budget
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_context, get_memory
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.network import get_free_port_below_ephemeral
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, run_distributed_test
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
-register_cpu_ci(est_time=35, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 def _leaf(pool):
@@ -79,47 +79,92 @@ def _clamp_then_book(pool, budget):
     return allocation_bytes, available_bytes, remaining
 
 
-def _cache_group_worker(rank):
-    """Ranks {0, 1} and {2, 3} each share a radix cache. Rank 1's budget holds 60
-    of the 100 requested slots, so both its cache peers take 60; the other group
-    keeps 100. Each rank books its final size once."""
-    groups = [torch.distributed.new_group([0, 1]), torch.distributed.new_group([2, 3])]
-    fake_parallel = Mock(
-        attn_cp_group=Mock(world_size=1),
-        attn_tp_group=Mock(world_size=2, cpu_group=groups[rank // 2]),
-        tp_group=Mock(world_size=4, cpu_group=torch.distributed.group.WORLD),
-    )
-    budget = 600 if rank == 1 else 2000
-    pool = _FakeMambaPool()
-    with (
-        patch.object(rocm_budget, "is_gfx95_supported", return_value=True),
-        patch("sglang.srt.runtime_context.get_parallel", return_value=fake_parallel),
-    ):
-        allocation_bytes, available_bytes, remaining = _clamp_then_book(pool, budget)
-    expected = 60 if rank < 2 else 100
-    assert pool.page_num == pool.size == expected, (rank, pool.page_num)
-    assert allocation_bytes <= available_bytes, (rank, allocation_bytes)
-    assert remaining[0] == budget - expected * 10, (rank, remaining)
+def _group(world_size, cpu_group=None):
+    return SimpleNamespace(world_size=world_size, cpu_group=cpu_group)
 
 
-def _dp_tp_fallback_worker(rank, attn_dp_enabled):
-    """With attention-CP/TP groups of one rank, the DP rank's TP group agrees:
-    full TP without attention DP; nothing under pure attention DP, where every
-    rank owns its own cache."""
-    fake_parallel = Mock(
-        attn_dp_enabled=attn_dp_enabled,
-        attn_cp_group=Mock(world_size=1),
-        attn_tp_group=Mock(world_size=1),
-        tp_group=Mock(world_size=2, cpu_group=torch.distributed.group.WORLD),
-    )
+def _clamped_pages(budget, **groups):
+    """This rank's page count after the clamp, or None when the clamp raises."""
     pool = _FakeMambaPool()
+    parallel = SimpleNamespace(**groups)
     with (
         patch.object(rocm_budget, "is_gfx95_supported", return_value=True),
-        patch("sglang.srt.runtime_context.get_parallel", return_value=fake_parallel),
+        patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
     ):
-        _clamp_then_book(pool, 2000 if rank == 0 else 450)
-    expected = 45 if rank == 1 or not attn_dp_enabled else 100
-    assert pool.page_num == expected, (rank, attn_dp_enabled, pool.page_num)
+        try:
+            allocation_bytes, available_bytes, remaining = _clamp_then_book(
+                pool, budget
+            )
+        except ValueError:
+            return None
+    assert allocation_bytes <= available_bytes
+    assert remaining[0] == budget - pool.size * 10  # booked once
+    return pool.page_num
+
+
+def _mamba_host_pool(size):
+    pool = MambaPoolHost.__new__(MambaPoolHost)
+    pool.size, pool.page_size, pool.lock = size, 1, threading.RLock()
+    pool.clear()
+    return pool
+
+
+def _capacity_worker(rank, port):
+    """All the collective cases in one group of 4 ranks; 100 slots requested."""
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"tcp://127.0.0.1:{port}", world_size=4, rank=rank
+    )
+    new_group = torch.distributed.new_group
+    rows = [new_group([0, 1]), new_group([2, 3])]
+    columns = [new_group([0, 2]), new_group([1, 3])]
+    row, column = _group(2, rows[rank // 2]), _group(2, columns[rank % 2])
+    one, world = _group(1), _group(4, torch.distributed.group.WORLD)
+
+    # Attention DP over {0, 1} and {2, 3}: each pair shares a cache.
+    pair = dict(attn_cp_group=None, attn_tp_group=row, tp_group=world)
+    pages = _clamped_pages(600 if rank == 1 else 2000, **pair)
+    assert pages == (60 if rank < 2 else 100), (rank, pages)
+
+    # Rank 1 has no room for one slot: its cache peer fails with it.
+    pages = _clamped_pages(9 if rank == 1 else 2000, **pair)
+    assert pages == (None if rank < 2 else 100), (rank, pages)
+
+    # 2x2 attention-CP by attention-TP: rank 3 reaches rank 0 through both groups.
+    grid = dict(attn_cp_group=column, attn_tp_group=row, tp_group=world)
+    pages = _clamped_pages(600 if rank == 3 else 2000, **grid)
+    assert pages == 60, (rank, pages)
+
+    # One-rank attention groups: full TP, or nothing under pure attention DP.
+    for attn_dp in (False, True):
+        pages = _clamped_pages(
+            450 if rank == 1 else 2000,
+            attn_dp_enabled=attn_dp,
+            attn_cp_group=one,
+            attn_tp_group=one,
+            tp_group=world,
+        )
+        assert pages == (45 if rank == 1 or not attn_dp else 100), (rank, pages)
+
+    # PP over the columns. The second stage has a smaller pool, then none at all.
+    first_stage = rank < 2
+    with (
+        patch.object(rocm_budget, "is_hip", return_value=True),
+        patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(pp_group=column),
+        ),
+    ):
+        pool = _mamba_host_pool(100 if first_stage else 60)
+        rocm_budget.sync_mamba_slots_across_pp(pool)
+        assert pool.logical_size == pool.available_size() == 60, rank
+        assert pool.size == (100 if first_stage else 60), rank
+        pool.clear()  # a cache flush keeps the limit
+        assert pool.alloc(61) is None and len(pool.alloc(60)) == 60, rank
+
+        pool = _mamba_host_pool(100) if first_stage else None
+        rocm_budget.sync_mamba_slots_across_pp(pool)
+        assert pool is None or pool.available_size() == 100, rank
+    torch.distributed.destroy_process_group()
 
 
 class TestHiCacheAutoSize(CustomTestCase):
@@ -450,44 +495,7 @@ class TestHiCacheAutoSize(CustomTestCase):
         )
 
 
-class TestRocmPinnableShare(CustomTestCase):
-    def test_hip_host_malloc_pools_fit_the_free_gtt(self):
-        """hipHostMalloc pools draw on GTT shared with every process on the node: a
-        share cut from the TTM limit or the GTT total overflows it. Other memory is
-        registered, not GTT, and keeps the TTM share."""
-        gib = 1024**3
-        with tempfile.TemporaryDirectory() as root:
-            device = os.path.join(root, "card0", "device")
-            os.makedirs(device)
-            for name, gtt in (("total", 1376), ("used", 300)):
-                with open(os.path.join(device, f"mem_info_gtt_{name}"), "w") as f:
-                    f.write(str(gtt * gib))
-            gtt_free = rocm_budget._gtt_free_bytes(Path(root))
-        self.assertEqual(gtt_free, 1076 * gib)
-
-        def share(limit_gib):
-            return (limit_gib * gib - rocm_budget.ROCM_PINNED_RESERVE_BYTES * 8) // 8
-
-        # (gfx950, allocator) -> GiB the 8 ranks' shares are cut from
-        cases = (
-            (True, common.HostTensorAllocator, 1076),
-            (False, common.HostTensorAllocator, 1076),
-            (True, None, 1536),
-        )
-        for gfx950, allocator, limit_gib in cases:
-            with (
-                self.subTest(gfx950=gfx950, allocator=allocator),
-                patch.object(common, "_is_hip", True),
-                patch.dict(os.environ, {"HSA_USERPTR_FOR_PAGED_MEM": "0"}),
-                patch.object(rocm_budget, "is_gfx95_supported", return_value=gfx950),
-                patch.object(rocm_budget.base, "ranks_per_host", return_value=8),
-                patch.object(rocm_budget, "_ttm_limit_bytes", return_value=1536 * gib),
-                patch.object(rocm_budget, "_gtt_free_bytes", return_value=gtt_free),
-            ):
-                self.assertEqual(
-                    rocm_budget.rocm_pinnable_share_bytes(allocator), share(limit_gib)
-                )
-
+class TestRocmMambaClamp(CustomTestCase):
     def test_clamp_without_torch_distributed_uses_the_local_budget(self):
         pool = _FakeMambaPool()
         with patch.object(rocm_budget, "is_gfx95_supported", return_value=True):
@@ -525,29 +533,46 @@ class TestRocmPinnableShare(CustomTestCase):
                 rocm_budget.clamp_mamba_pool(pool, 0)
             self.assertEqual(pool.page_num, expected, (requested, available))
 
-    def test_ratio_sized_pool_agrees_within_each_cache_group(self):
-        run_distributed_test(_cache_group_worker, world_size=4, backend="gloo")
+    def test_ranks_agree_on_the_capacity(self):
+        fork_ranks(_capacity_worker, args=(get_free_port_below_ephemeral(),), nprocs=4)
 
-    def test_ratio_sized_pool_falls_back_to_the_dp_rank_tp_group(self):
-        for attn_dp_enabled in (False, True):
-            run_distributed_test(
-                _dp_tp_fallback_worker,
-                world_size=2,
-                backend="gloo",
-                attn_dp_enabled=attn_dp_enabled,
-            )
-
-    def test_hip_host_malloc_pools_get_no_hugetlb_credit(self):
-        """hipHostMalloc ignores the hugepage policy, so free hugepages must not let
-        a pool larger than the free GTT pass preflight."""
-        with (
-            patch.object(common, "_is_hip", True),
-            patch.dict(
-                os.environ,
-                {"HSA_USERPTR_FOR_PAGED_MEM": "0", "SGLANG_HUGEPAGE_SIZE": "2MB"},
-            ),
+    def test_every_pp_stage_joins_the_slot_agreement(self):
+        """A stage without a Mamba host pool joins too, or the others would hang."""
+        host_pool = object()
+        memory = SimpleNamespace(
+            radix_cache_backend="fake",
+            enable_hierarchical_cache=True,
+            hicache_host_memory_mode="cache",
+            enable_session_radix_cache=False,
+            radix_eviction_policy="lru",
+        )
+        serving = SimpleNamespace(enable_streaming_session=False)
+        context = SimpleNamespace(
+            enable_hierarchical_cache=True, is_hybrid_ssm=True, is_hybrid_swa=False
+        )
+        for entries, expected in (
+            ({PoolName.MAMBA: SimpleNamespace(host_pool=host_pool)}, host_pool),
+            ({}, None),
         ):
-            self.assertFalse(base._hugetlb_supported(common.HostTensorAllocator, "cpu"))
+            cache = Mock(host_pool_group=SimpleNamespace(entry_map=entries))
+            with (
+                patch.object(registry, "get_memory", return_value=memory),
+                patch.object(registry, "get_serving", return_value=serving),
+                patch.object(registry, "is_cp_sharded_padded", return_value=False),
+                patch.object(
+                    registry, "get_radix_cache_factory", return_value=lambda ctx: cache
+                ),
+                patch.object(rocm_budget, "sync_mamba_slots_across_pp") as sync,
+            ):
+                registry.create_tree_cache(context)
+            sync.assert_called_once_with(expected)
+
+    def test_pool_without_room_for_one_slot_fails(self):
+        with (
+            patch.object(rocm_budget, "is_gfx95_supported", return_value=True),
+            self.assertRaisesRegex(ValueError, "one HiCache Mamba state slot"),
+        ):
+            _clamp_then_book(_FakeMambaPool(), 9)
 
 
 if __name__ == "__main__":

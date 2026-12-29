@@ -17,7 +17,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     HostTensorAllocator,
     hip_host_memory_is_gtt,
 )
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
@@ -102,7 +102,7 @@ def _sync_cache_group_min(value: int) -> int:
         groups = [
             group
             for group in (parallel.attn_cp_group, parallel.attn_tp_group)
-            if group.world_size > 1
+            if group is not None and group.world_size > 1
         ]
         if not groups:
             # get_dp_tp_group(): one rank per cache under pure attention DP.
@@ -111,7 +111,7 @@ def _sync_cache_group_min(value: int) -> int:
                 if parallel.attn_dp_enabled
                 else parallel.tp_group
             )
-            if dp_tp_group.world_size > 1:
+            if dp_tp_group is not None and dp_tp_group.world_size > 1:
                 groups = [dp_tp_group]
     except RuntimeError:
         return value
@@ -137,13 +137,13 @@ def _fits(pool: MambaPoolHost, page_num: int) -> bool:
 
 
 def _largest_fitting_page_num(pool: MambaPoolHost) -> int:
-    """Most pages, up to the requested count, this rank's budget can hold (1 if
-    none fit; the caller's booking then fails). Probes without booking, and
-    binary-searches because hugepage rounding makes the size non-linear."""
+    """Most pages, up to the requested count, this rank's budget can hold; 0 if
+    not even one fits. Probes without booking, and binary-searches because
+    hugepage rounding makes the size non-linear."""
     requested = pool.page_num
     if _fits(pool, requested):
         return requested
-    low, high = 1, requested  # page counts below high may fit; high does not.
+    low, high = 0, requested  # low fits (0 trivially); high does not.
     while high - low > 1:
         middle = (low + high) // 2
         if _fits(pool, middle):
@@ -163,6 +163,13 @@ def clamp_mamba_pool(pool: MambaPoolHost, host_size: float) -> None:
     requested = pool.page_num
     # The collective runs on every rank: whether a rank fits is rank-local.
     page_num = _sync_cache_group_min(_largest_fitting_page_num(pool))
+    if page_num == 0:
+        # Raised on every rank of the group, not only on the one without room.
+        raise ValueError(
+            "Not enough host memory available for one HiCache Mamba state slot on "
+            "a rank sharing this cache. Please reduce the size of the "
+            "hierarchical cache."
+        )
     _resize(pool, page_num)
     if page_num < requested:
         logger.warning(
@@ -173,3 +180,32 @@ def clamp_mamba_pool(pool: MambaPoolHost, host_size: float) -> None:
             pool.size * pool.size_per_token / 1e9,
             requested * pool.page_size,
         )
+
+
+def sync_mamba_slots_across_pp(pool: Optional[MambaPoolHost]) -> None:
+    """Let every PP stage use the smallest stage's Mamba slot count: stages own
+    different state layers, so the clamp can leave them different sizes.
+
+    Collective over PP. Call it once per stage after all host pools are built, with
+    None on a stage that has no Mamba pool: a per-pool call would hang there. A
+    larger pool keeps its memory and leaves the slots above the minimum unused."""
+    if not is_hip() or not torch.distributed.is_initialized():
+        return
+    from sglang.srt.runtime_context import get_parallel
+
+    pp_group = get_parallel().pp_group
+    if pp_group.world_size <= 1:
+        return
+    no_limit = torch.iinfo(torch.int64).max
+    slots = torch.tensor(no_limit if pool is None else pool.size, dtype=torch.int64)
+    torch.distributed.all_reduce(
+        slots, op=torch.distributed.ReduceOp.MIN, group=pp_group.cpu_group
+    )
+    if pool is not None and slots.item() < pool.size:
+        logger.warning(
+            "HiCache Mamba host pool uses %d of its %d state slots: the smallest "
+            "pool among the PP stages.",
+            slots.item(),
+            pool.size,
+        )
+        pool.limit_slots(int(slots.item()))

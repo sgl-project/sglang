@@ -63,6 +63,8 @@ _INT8_BACKUP_CHUNK_BYTES = 64 << 20
 
 class MambaPoolHost(HostKVCache):
     mtp_draft_buffer_infos: tuple[MambaStateBufferInfo, ...] = ()
+    # Slots in use when fewer than allocated (limit_slots).
+    _slot_limit: Optional[int] = None
 
     if _is_xpu:
         # {io_backend: {layout: kvcacheio ops}} the transfer methods below call,
@@ -453,9 +455,18 @@ class MambaPoolHost(HostKVCache):
     def _flatten_tensor_bytes(tensor: torch.Tensor) -> torch.Tensor:
         return tensor.contiguous().view(torch.uint8).reshape(-1)
 
+    @property
+    def logical_size(self) -> int:
+        return self.size if self._slot_limit is None else self._slot_limit
+
+    def limit_slots(self, slots: int) -> None:
+        """Hand out only the first ``slots`` slots. For startup: drops the contents."""
+        self._slot_limit = slots
+        self.clear()
+
     @synchronized
     def clear(self):
-        self.free_slots = torch.arange(self.size, dtype=torch.int64)
+        self.free_slots = torch.arange(self.logical_size, dtype=torch.int64)
         self.release_slots = []
         self.num_release_slots = 0
 
