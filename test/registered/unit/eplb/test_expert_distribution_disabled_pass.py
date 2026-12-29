@@ -1,4 +1,4 @@
-"""Draft forwards must not occupy the target expert-distribution window (#48603)."""
+"""Only active target routes should contribute to expert-distribution records."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -12,10 +12,12 @@ from unittest.mock import Mock
 import torch
 
 from sglang.srt.eplb.expert_distribution import (
+    _DetailSinglePassGatherer,
     _ExpertDistributionRecorderReal,
     _SelectExpertsSinglePassGatherer,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.srt.utils import Withable
 from sglang.test.test_utils import CustomTestCase
 
@@ -122,6 +124,41 @@ class TestDisabledForwardPass(CustomTestCase):
             self.assertIsNone(recorder.get_current_pass_count_buffer())
             self.assertTrue(recorder._record_current_pass)
         self.assertIsNotNone(recorder.get_current_pass_count_buffer())
+
+
+class TestPerTokenRecording(CustomTestCase):
+    def test_routed_width_and_counts(self):
+        """Keep every routed ID but count only physical experts, excluding padding."""
+        batch = SimpleNamespace(
+            input_ids=torch.tensor([1]),
+            positions=torch.tensor([0]),
+            extend_seq_lens_cpu=None,
+            forward_mode=ForwardMode.DECODE,
+        )
+        metadata = SimpleNamespace(num_layers=2, num_physical_experts=10)
+        first = torch.tensor([[0, 1]], dtype=torch.int32)
+        with get_context().override_server_args(device="cpu", chunked_prefill_size=4):
+            for k in (2, 8, 12):
+                with self.subTest(k=k):
+                    gatherer = _DetailSinglePassGatherer(metadata, rank=0)
+                    gatherer.reset()
+                    gatherer.on_forward_pass_start(batch)
+                    ids = torch.arange(k, dtype=torch.int32).unsqueeze(0)
+                    with torch.inference_mode():
+                        gatherer.on_select_experts(layer_idx=0, topk_ids=first)
+                        gatherer.on_select_experts(layer_idx=1, topk_ids=ids)
+                    record = gatherer.collect()
+                    gatherer.reset()
+                    expected = torch.full((2, 1, k), -1, dtype=torch.int32)
+                    expected[0, :, :2] = first
+                    expected[1] = ids
+                    torch.testing.assert_close(record["topk_ids_of_layer"], expected)
+                    counts = torch.zeros(
+                        2, metadata.num_physical_experts, dtype=torch.int32
+                    )
+                    counts[0, :2] = 1
+                    counts[1, :k] = 1
+                    torch.testing.assert_close(record["global_physical_count"], counts)
 
 
 if __name__ == "__main__":

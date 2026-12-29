@@ -58,6 +58,7 @@ from sglang.srt.runtime_context import (
     reports_expert_balancedness,
 )
 from sglang.srt.utils import Withable, get_device, get_int_env_var
+from sglang.srt.utils.device import is_device_stream_capturing
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location import ExpertLocationMetadata
@@ -496,9 +497,6 @@ class _SinglePassGatherer(ABC):
 
 
 class _DetailSinglePassGatherer(_SinglePassGatherer):
-    # DeepSeek V3 has this value; should generalize later
-    _TOP_K_NUM = 8
-
     def __init__(
         self,
         expert_location_metadata: ExpertLocationMetadata,
@@ -506,16 +504,11 @@ class _DetailSinglePassGatherer(_SinglePassGatherer):
     ):
         super().__init__(expert_location_metadata, rank)
         self._metadata: Optional[Dict[str, Any]] = None
-        self._topk_ids_of_layer = torch.zeros(
-            (
-                expert_location_metadata.num_layers,
-                # TODO determine the max number
-                get_schedule().chunked_prefill_size * 8,
-                self._TOP_K_NUM,
-            ),
-            dtype=torch.int32,
-            device=get_device_namespace().device,
+        self._buffer_shape = (
+            expert_location_metadata.num_layers,
+            get_schedule().chunked_prefill_size * 8,
         )
+        self._topk_blocks: List[torch.Tensor] = []
         self._misc_objects: List[Dict[str, Any]] = []
         assert not get_exec().overlap.enable_two_batch_overlap, (
             "DetailSinglePassGatherer does not support TBO yet"
@@ -534,9 +527,28 @@ class _DetailSinglePassGatherer(_SinglePassGatherer):
         )
 
     def on_select_experts(self, layer_idx: int, topk_ids: torch.Tensor):
-        self._topk_ids_of_layer[layer_idx, : topk_ids.shape[0], : topk_ids.shape[1]] = (
-            topk_ids
-        )
+        num_tokens = topk_ids.shape[0]
+        for block in self._topk_blocks:
+            width = block.shape[-1]
+            if topk_ids.shape[1] == width:
+                block[layer_idx, :num_tokens] = topk_ids
+                return
+            if topk_ids.shape[1] < width:
+                block[layer_idx, :num_tokens, : topk_ids.shape[1]] = topk_ids
+                return
+            block[layer_idx, :num_tokens] = topk_ids[:, :width]
+            topk_ids = topk_ids[:, width:]
+
+        # Append only new columns so captured graphs retain their write addresses.
+        with torch.inference_mode(False):
+            block = topk_ids.new_empty(
+                (*self._buffer_shape, topk_ids.shape[1]), dtype=torch.int32
+            )
+        # A captured fill would erase earlier layers on replay. reset() runs per pass.
+        if not is_device_stream_capturing(block.device):
+            block.fill_(-1)
+        block[layer_idx, :num_tokens] = topk_ids
+        self._topk_blocks.append(block)
 
     def on_deepep_dispatch_normal(
         self,
@@ -560,23 +572,30 @@ class _DetailSinglePassGatherer(_SinglePassGatherer):
         )
 
     def reset(self):
-        self._topk_ids_of_layer[...] = -1
+        for block in self._topk_blocks:
+            block.fill_(-1)
         self._misc_objects.clear()
         self._metadata = None
 
     def collect(self) -> Dict:
         num_tokens = len(self._metadata["input_ids"])
+        if self._topk_blocks:
+            topk_ids = torch.cat([b[:, :num_tokens] for b in self._topk_blocks], dim=-1)
+        else:
+            topk_ids = torch.empty(
+                (self._expert_location_metadata.num_layers, num_tokens, 0),
+                dtype=torch.int32,
+                device=get_device_namespace().device,
+            )
 
         global_physical_count = _convert_per_token_to_global_physical_count(
-            num_tokens,
-            num_layers=self._expert_location_metadata.num_layers,
+            topk_ids,
             num_physical_experts=self._expert_location_metadata.num_physical_experts,
-            _topk_ids_of_layer=self._topk_ids_of_layer,
         )
 
         return dict(
             **self._metadata,
-            topk_ids_of_layer=self._topk_ids_of_layer[:, :num_tokens, :].clone().cpu(),
+            topk_ids_of_layer=topk_ids.cpu(),
             misc_objects=self._misc_objects,
             global_physical_count=global_physical_count,
         )
@@ -725,24 +744,15 @@ class _DeepepLowLatencySinglePassGatherer(_LayerBasedGpuSinglePassGatherer):
 
 
 def _convert_per_token_to_global_physical_count(
-    num_tokens: int,
-    num_layers: int,
+    topk_ids: torch.Tensor,
     num_physical_experts: int,
-    _topk_ids_of_layer: torch.Tensor,
 ) -> torch.Tensor:
-    topk_ids_layer_major = _topk_ids_of_layer[:, :num_tokens, :].reshape(num_layers, -1)
-    mask = topk_ids_layer_major != -1
-
-    index = topk_ids_layer_major.masked_fill(~mask, 0).long()
-    src = mask.int()
-
-    ans = torch.zeros(
-        (num_layers, num_physical_experts),
-        dtype=_topk_ids_of_layer.dtype,
-        device=_topk_ids_of_layer.device,
-    )
-    ans.scatter_add_(dim=1, index=index, src=src)
-    return ans
+    ids = topk_ids.flatten(1)
+    # Padding and identity experts need safe scatter indices but contribute zero.
+    safe_ids = ids.clamp(0, num_physical_experts - 1)
+    counts = ids.new_zeros((ids.shape[0], num_physical_experts))
+    counts.scatter_add_(dim=1, index=safe_ids.long(), src=(ids == safe_ids).int())
+    return counts
 
 
 def _convert_local_to_global_physical_count(
