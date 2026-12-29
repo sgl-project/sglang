@@ -66,9 +66,7 @@ For one H200 or RTX PRO 6000 Blackwell, see the [single-GPU recipe](#single-gpu-
 
 <Deployment config={config} />
 
-<Note>
-  The optional NVIDIA [tensor parallelism](#optional-tensor-parallelism-on-nvidia-gpus), [NVFP4](#nvfp4-experts-on-blackwell) and [GPTQ INT4](#gptq-int4-experts) recipes require the [MAGI-2 Base development branch](https://github.com/niehen6174/sglang/pull/39). To try them, use that checkout and run `uv pip install --prerelease=allow -e "python[diffusion]"` from its root instead of installing #62561.
-</Note>
+The CUDA installation above includes [BF16 tensor parallelism](#optional-tensor-parallelism-on-nvidia-gpus), [NVFP4](#nvfp4-experts-on-blackwell) and [GPTQ INT4](#gptq-int4-experts). GPTQ INT4 requires a separate prequantized checkpoint.
 
 ## 2. Model capabilities
 
@@ -245,6 +243,8 @@ Set `N` to the GPU count. We observed these placements during loading.
 - **4 × H200** kept dense layers and each rank's packed experts on GPU.
 - **1 or 2 × H200** kept dense layers on GPU and streamed expert heads from host memory. With two GPUs, each rank streamed eight heads per MoE layer.
 - **2 × RTX 5090** streamed expert heads and offloaded dense layers layer by layer.
+
+For **one RTX PRO 6000 Blackwell**, set `N=1` and add `--component-residency text_encoder=layerwise-offload dit=resident` to keep dense layers on GPU and stream experts from host memory.
 
 The earlier RTX 5090 benchmarks on 1, 2 and 4 GPUs explicitly enabled DiT layerwise offload with zero resident layers and one prefetched layer. To reproduce that placement, add the three offload options from the [single-GPU example](#nvfp4-experts-on-blackwell).
 
@@ -747,7 +747,7 @@ For this 5-second text-to-video example with audio, [mixed NVFP4](#nvfp4-experts
 
 ### GPTQ INT4 on Hopper and RTX Blackwell
 
-The target is a **5-second clip with audio** at 1280 × 720, 126 frames and 25 fps. All runs used the same [GPTQ INT4 checkpoint](#gptq-int4-experts), text prompt, seed 17 and FlashAttention with Cache-DiT disabled. Times include decoding and exclude model loading and MP4 encoding.
+The tables below cover a **5-second clip with audio** at 1280 × 720, 126 frames and 25 fps. All runs used the same [GPTQ INT4 checkpoint](#gptq-int4-experts), text prompt, seed 17 and FlashAttention with Cache-DiT disabled. Times include decoding and exclude model loading and MP4 encoding.
 
 **H200 · measured over 16 steps**
 
@@ -774,6 +774,8 @@ The target is a **5-second clip with audio** at 1280 × 720, 126 frames and 25 f
 Estimates add 14 times the mean denoising step time to each two-step request, counting fixed overhead once. On two H200s, the request took 93.78 s including steps of 44.49 s and 46.82 s. The single RTX 5090 steps took 146 s and 214 s, so its estimate is especially uncertain. Memory peaks in this table cover only the short runs and may rise during a full run.
 
 Peak process RSS including file mappings reached **286 GiB** on one H200 and **323 GiB** on one RTX 5090. Leave additional host memory for the OS and other processes. Each row represents one run. Only the dual-H200 timing used automatic placement. The other timings come from earlier builds.
+
+**RTX PRO 6000 Blackwell (1 GPU, 896 × 512, 13 frames at 12.5 fps)** — One DiT step took **36.08 s** (median of three warm runs with cached text). Peak NVML was **44.77 GiB** and peak process RSS was **285 GiB** including file mappings.
 
 <a id="sol-mi355x-results" />
 
