@@ -48,14 +48,15 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.gemma4_audio import Gemma4AudioEncoder
 from sglang.srt.models.gemma4_causal import Gemma4MLP
 from sglang.srt.models.gemma4_mm import (
     Gemma4ForConditionalGeneration,
     Gemma4MultimodalEmbedder,
 )
-from sglang.srt.models.gemma4_vision import Gemma4VisionEncoder
+from sglang.srt.models.gemma_common.gemma4_audio import Gemma4AudioEncoder
+from sglang.srt.models.gemma_common.gemma4_vision import Gemma4VisionEncoder
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_mm, get_parallel
 from sglang.srt.utils import flatten_nested_list
@@ -372,12 +373,8 @@ class EmbeddingGemma2VocabParallelEmbedding(VocabParallelEmbedding):
         self.embed_scale: torch.Tensor
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        if self.mm_token_ids:
-            for mm_id in self.mm_token_ids:
-                if (input_ids == mm_id).any():
-                    input_ids = torch.where(
-                        input_ids == mm_id, self.pad_token_id, input_ids
-                    )
+        for mm_id in self.mm_token_ids:
+            input_ids = torch.where(input_ids == mm_id, self.pad_token_id, input_ids)
         return super().forward(input_ids) * self.embed_scale.to(
             cast(torch.dtype, self.weight.dtype)
         )
@@ -829,14 +826,7 @@ class EmbeddingGemma2Model(nn.Module):
         return self.pooler(h.float(), forward_batch)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> list[str]:
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-        ]
+        stacked_params_mapping = STANDARD_STACKED_MAPPING.mappings
         params_dict = dict(self.named_parameters())
         buffers_dict = dict(self.named_buffers())
         loaded_params = set()

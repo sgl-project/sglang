@@ -21,7 +21,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=679, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=740, stage="extra-b", runner_config="4-gpu-h100")
 
 MAMBA_MODEL = "Qwen/Qwen3-Next-80B-A3B-Instruct-FP8"
 MAMBA_CHUNK_SIZE = 64
@@ -114,6 +114,10 @@ class TestUnifiedMambaHiCache(UnifiedRadixTreeTestMixin, CustomTestCase):
                 "extra_buffer",
                 "--mamba-track-interval",
                 str(MAMBA_TRACK_INTERVAL),
+                # Preserve seeded prefixes on unbranched paths for late-fork reuse
+                # when max_running_requests=4 splits a 3-branch group across waves.
+                "--hybrid-cache-checkpoints-level",
+                "3",
                 "--enable-hierarchical-cache",
                 "--hicache-ratio",
                 "4",
