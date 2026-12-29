@@ -11,7 +11,8 @@ It is designed for workloads whose accept length changes over time, where one st
 
 - Only `--speculative-algorithm EAGLE` or `EAGLE3`
 - Only `--speculative-eagle-topk 1`
-- If either condition is not met, SGLang falls back to static speculative settings
+- No attention DP. `--enable-two-batch-overlap` is supported on the EP path
+- If any of these conditions is not met, SGLang falls back to static speculative settings
 
 ## Why adaptive steps help
 

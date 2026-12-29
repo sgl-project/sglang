@@ -136,18 +136,9 @@ def build_attention_backends(*, model_runner: ModelRunner) -> AttentionBackends:
         ),
     )
 
-    if get_exec().overlap.enable_two_batch_overlap and not model_runner.is_draft_worker:
-        attn_backend = TboAttnBackend.init_new(
-            lambda: _build_resolved_backend(
-                model_runner=model_runner,
-                resolved=resolved,
-                init_new_workspace=False,
-            )
-        )
-    else:
-        attn_backend = _build_resolved_backend(
-            model_runner=model_runner, resolved=resolved, init_new_workspace=False
-        )
+    attn_backend = _build_runner_backend(
+        model_runner=model_runner, resolved=resolved, init_new_workspace=False
+    )
 
     if (
         model_runner.device == "npu"
@@ -165,10 +156,6 @@ def build_attention_backends(*, model_runner: ModelRunner) -> AttentionBackends:
             get_parallel().world_group.cpu_group,
         )
 
-    # Record resolved per-mode backends on the backend for model dispatch.
-    attn_backend.prefill_attention_backend_str = resolved.prefill
-    attn_backend.decode_attention_backend_str = resolved.decode
-
     return AttentionBackends(
         attn_backend=attn_backend,
         prefill_attention_backend_str=resolved.prefill,
@@ -181,7 +168,7 @@ def get_attention_backend(
 ) -> AttentionBackend:
     """Init attention kernel backend."""
     resolved = resolve_attention_backend_strs(model_runner=model_runner)
-    return _build_resolved_backend(
+    return _build_runner_backend(
         model_runner=model_runner,
         resolved=resolved,
         init_new_workspace=init_new_workspace,
@@ -209,6 +196,33 @@ def resolve_attention_backend_strs(
         )
     prefill, decode = attention_backends()
     return ResolvedAttentionBackendStr(prefill=prefill, decode=decode)
+
+
+def _build_runner_backend(
+    *,
+    model_runner: ModelRunner,
+    resolved: ResolvedAttentionBackendStr,
+    init_new_workspace: bool,
+) -> AttentionBackend:
+    """The backend a runner installs. Adaptive speculation swaps it per tier, so
+    startup and tier construction must build the same shape."""
+
+    def build() -> AttentionBackend:
+        return _build_resolved_backend(
+            model_runner=model_runner,
+            resolved=resolved,
+            init_new_workspace=init_new_workspace,
+        )
+
+    if get_exec().overlap.enable_two_batch_overlap and not model_runner.is_draft_worker:
+        attn_backend = TboAttnBackend.init_new(build)
+    else:
+        attn_backend = build()
+
+    # Record resolved per-mode backends on the backend for model dispatch.
+    attn_backend.prefill_attention_backend_str = resolved.prefill
+    attn_backend.decode_attention_backend_str = resolved.decode
+    return attn_backend
 
 
 def _build_resolved_backend(

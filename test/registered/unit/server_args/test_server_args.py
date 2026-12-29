@@ -136,6 +136,7 @@ from sglang.srt.runtime_context import (
     override_platform,
 )
 from sglang.srt.server_args import PortArgs, ServerArgs, prepare_server_args
+from sglang.srt.speculative.adaptive_spec_params import adaptive_unsupported_reason
 from sglang.srt.utils.server_args_config_parser import ConfigArgumentMerger
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
@@ -3981,6 +3982,23 @@ class TestAdaptiveSpecArgs(CustomTestCase):
         self.assertEqual(resolution_result(args, "speculative_eagle_topk"), 1)
         self.assertEqual(resolution_result(args, "speculative_num_steps"), 3)
         self.assertEqual(resolution_result(args, "speculative_num_draft_tokens"), 4)
+
+    def test_adaptive_survives_ep_tbo_but_not_attention_dp(self):
+        """Tier choices are not synchronized across DP ranks, so two-batch
+        overlap must not open a path to adaptive under attention DP."""
+        for attn_dp_size, supported in ((1, True), (2, False)):
+            with self.subTest(attn_dp_size=attn_dp_size):
+                args = ServerArgs(model_path="dummy")
+                args.speculative_algorithm = "EAGLE3"
+                args.moe_a2a_backend = "deepep"
+                args.enable_two_batch_overlap = True
+                args.tp_size = 2
+                args.attn_dp_size = attn_dp_size
+                reason = adaptive_unsupported_reason(args)
+                if supported:
+                    self.assertIsNone(reason)
+                else:
+                    self.assertIn("attention DP", reason)
 
 
 class TestWaterfillArgs(CustomTestCase):
