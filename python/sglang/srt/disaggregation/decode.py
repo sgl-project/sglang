@@ -1525,6 +1525,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         for decode_req, prefill_dp_rank in resolved:
             self._init_receiver(decode_req, prefill_dp_rank)
 
+    def _running_loras(self) -> set[Optional[str]]:
+        running_batches = (
+            self.scheduler.running_mbs
+            if self.pp_size > 1
+            else (self.scheduler.running_batch,)
+        )
+        # Include finished requests; GPU work may still use their adapters.
+        running_loras = {req.lora_id for batch in running_batches for req in batch.reqs}
+        running_loras.update(req.lora_id for req in self.transfer_queue.queue)
+        running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
+        return running_loras
+
     def move_preallocated(
         self,
         dst: ReqList,
@@ -1572,21 +1584,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 failed_reqs.append(decode_req)
                 indices_to_remove.add(i)
 
-        if self.scheduler.enable_lora:
-            running_batches = (
-                self.scheduler.running_mbs
-                if is_pp_mode
-                else (self.scheduler.running_batch,)
-            )
-            # Include finished requests; GPU work may still use their adapters.
-            running_loras = {
-                req.lora_id for batch in running_batches for req in batch.reqs
-            }
-            running_loras.update(req.lora_id for req in self.transfer_queue.queue)
-            running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
-
         # Then, preallocate the remaining requests if possible
         scan = None
+        running_loras = None
         self.host_pool_blocked = False
         for i, decode_req in enumerate(queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
@@ -1601,10 +1601,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
                 break
 
-            if self.scheduler.enable_lora and not self.scheduler.can_schedule_lora_req(
-                decode_req.req, running_loras
-            ):
-                continue
+            if self.scheduler.enable_lora:
+                if running_loras is None:
+                    running_loras = self._running_loras()
+                if not self.scheduler.can_schedule_lora_req(
+                    decode_req.req, running_loras
+                ):
+                    continue
 
             if (
                 get_disagg().disaggregation_decode_host_receive_threshold < 1
@@ -1619,7 +1622,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     break
                 preallocated_reqs.append(decode_req)
                 indices_to_remove.add(i)
-                if self.scheduler.enable_lora:
+                if running_loras is not None:
                     running_loras.add(decode_req.req.lora_id)
                 continue
 
@@ -1748,7 +1751,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             scan.device_count += 1
             preallocated_reqs.append(decode_req)
             indices_to_remove.add(i)
-            if self.scheduler.enable_lora:
+            if running_loras is not None:
                 running_loras.add(decode_req.req.lora_id)
 
         for decode_req in failed_reqs:
