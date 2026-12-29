@@ -12,13 +12,11 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.utils import is_npu
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 _THREADS: int = 256
-_is_npu = is_npu()
 
 
 @cache_once
@@ -29,29 +27,20 @@ def _jit_mla_output_gate_module() -> Module:
         *args,
         cuda_files=["kimi_k3/mla_output_gate.cuh"],
         cuda_wrappers=[("run", f"MlaOutputGateKernel<{args}>::run")],
-        extra_cuda_cflags=["-O3"],
-    )
-
-
-def covered(x: torch.Tensor, gate: torch.Tensor) -> bool:
-    return (
-        x.is_cuda
-        and gate.is_cuda
-        and not _is_npu
-        and x.dtype == torch.bfloat16
-        and gate.dtype == torch.bfloat16
-        and x.shape == gate.shape
-        and x.is_contiguous()
-        and gate.is_contiguous()
-        and x.numel() % 8 == 0
-        and x.numel() > 0
     )
 
 
 # Not fused_sigmoid_mul: this rounds sigmoid(gate) to bf16 before the multiply.
 def kimi_k3_mla_output_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     """out = bf16(x * bf16(sigmoid(gate))); double rounding matches the
-    unfused torch.sigmoid + mul pair bit-for-bit. Caller checks covered()."""
-    out = torch.empty_like(x)
-    _jit_mla_output_gate_module().run(x.view(-1), gate.view(-1), out.view(-1))
+    unfused torch.sigmoid + mul pair bit-for-bit."""
+    if x.shape != gate.shape:
+        raise ValueError(
+            "x and gate must have the same shape, "
+            f"got {tuple(x.shape)} and {tuple(gate.shape)}"
+        )
+    x_flat = x.view(-1)
+    gate_flat = gate.view(-1)
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    _jit_mla_output_gate_module().run(x_flat, gate_flat, out.view(-1))
     return out
