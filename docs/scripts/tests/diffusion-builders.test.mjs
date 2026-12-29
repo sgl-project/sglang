@@ -904,3 +904,83 @@ test("diffusion builder and bare bash blocks enforce neutral palette, frameless 
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \.code-block-fade-overlay\s*\{[^}]*top:\s*36px;[^}]*bottom:\s*0;[^}]*height:\s*auto;[^}]*width:\s*48px;[^}]*border-top-right-radius:\s*0;[^}]*opacity:\s*0;/);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]:has\(> \[data-component-part="code-block-root"\]\[data-overflow-x-end\]\) > \.code-block-fade-overlay\s*\{[^}]*opacity:\s*1;/);
 });
+
+test("MAGI-2 builder exposes official, GPTQ INT4 and NVFP4 derivative checkpoints with strict hardware guards", () => {
+  const magi = get("SandAI/MAGI-2.mdx");
+  assert.ok(magi.supportedHardware.includes("rtxpro6000"));
+  assert.ok(magi.supportedHardware.includes("rtx5090"));
+
+  // H200 GPTQ INT4 uses runtime auto-placement (omits redundant --component-residency).
+  const h200Gptq2 = resolve(magi, {
+    hw: "h200",
+    gpus_per_node: 2,
+    checkpoint: "gptq_int4",
+    profile: "gptq_int4",
+  });
+  assert.equal(h200Gptq2.builder.errors.length, 0);
+  assert.ok(h200Gptq2.env.includes("SGLANG_MAGI2_BASE_TIER=gptq_int4"));
+  assert.ok(!h200Gptq2.flags.some((f) => f.startsWith("--component-residency")));
+
+  // RTX PRO 6000 keeps dense layers resident; RTX 5090 streams 0/40 layers.
+  const pro6000Gptq = resolve(magi, {
+    hw: "rtxpro6000",
+    gpus_per_node: 1,
+    checkpoint: "gptq_int4",
+    profile: "gptq_int4",
+  });
+  assert.equal(pro6000Gptq.builder.errors.length, 0);
+  assert.ok(pro6000Gptq.flags.some((f) => f.includes("dit=resident")));
+
+  const rtx5090Nvfp4 = resolve(magi, {
+    hw: "rtx5090",
+    gpus_per_node: 1,
+    checkpoint: "nvfp4_prequant",
+    profile: "nvfp4_w4a4",
+  });
+  assert.equal(rtx5090Nvfp4.builder.errors.length, 0);
+  assert.equal(rtx5090Nvfp4.builder.verification.serve, "offline");
+  assert.ok(rtx5090Nvfp4.env.includes("SGLANG_MAGI2_BASE_TIER=nvfp4_w4a4"));
+  assert.ok(rtx5090Nvfp4.flags.includes("--dit-layerwise-resident-layers 0"));
+
+  // B300 EP4 supports load-time NVFP4 from official checkpoint without SM103 FP8 overlap flag.
+  const b300Nvfp4 = resolve(magi, {
+    hw: "b300",
+    gpus_per_node: 4,
+    checkpoint: "official",
+    profile: "nvfp4_cost",
+  });
+  assert.equal(b300Nvfp4.builder.errors.length, 0);
+  assert.equal(b300Nvfp4.builder.verification.serve, "offline");
+  assert.ok(b300Nvfp4.env.includes("SGLANG_MAGI2_BASE_TIER=nvfp4_cost"));
+  assert.ok(!b300Nvfp4.env.includes("SGLANG_MAGI2_SM103_EP_OVERLAP=1"));
+
+  // Illegal combos must error cleanly.
+  const badB300Gptq = resolve(magi, {
+    hw: "b300",
+    gpus_per_node: 4,
+    checkpoint: "gptq_int4",
+    profile: "gptq_int4",
+  });
+  assert.ok(badB300Gptq.builder.errors.length > 0);
+  const bad5090MultiNvfp4 = resolve(magi, {
+    hw: "rtx5090",
+    gpus_per_node: 2,
+    checkpoint: "nvfp4_prequant",
+    profile: "nvfp4_w4a4",
+  });
+  assert.ok(bad5090MultiNvfp4.builder.errors.length > 0);
+  const bad5090Official = resolve(magi, {
+    hw: "rtx5090",
+    gpus_per_node: 1,
+    checkpoint: "official",
+    profile: "dense",
+  });
+  assert.ok(bad5090Official.builder.errors.length > 0);
+  const badPro6000Official = resolve(magi, {
+    hw: "rtxpro6000",
+    gpus_per_node: 1,
+    checkpoint: "official",
+    profile: "dense",
+  });
+  assert.ok(badPro6000Official.builder.errors.length > 0);
+});
