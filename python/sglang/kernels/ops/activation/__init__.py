@@ -181,7 +181,7 @@ register_op("activation.multimax", KernelBackend.TRITON, spec.CUDA_ONLY)
 register_op(
     "activation.situ_and_mul",
     KernelBackend.JIT,
-    spec.CUDA_ONLY,
+    spec.CUDA_OR_HIP,
     module="kimi_k3_situ_and_mul",
 )
 

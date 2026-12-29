@@ -4,17 +4,16 @@
 #pragma once
 
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice
-#include <sgl_kernel/utils.h>   // For RuntimeCheck, div_ceil
+#include <sgl_kernel/utils.h>   // For CHECK_HOST, div_ceil
 
 #include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/math.cuh>
-#include <sgl_kernel/tile.cuh>
-#include <sgl_kernel/type.cuh>   // For dtype_trait, bf16_t, fp32_t, cast
+#include <sgl_kernel/type.cuh>   // For DTypeTrait, bf16_t, fp32_t, cast
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel, SGL_DEVICE, PDL helpers
 #include <sgl_kernel/vec.cuh>    // For AlignedVector
 #include <sgl_kernel/warp.cuh>   // For warp::inclusive_sum, reduce_sum, reduce_max
 
-#include <sgl_kernel/deepseek_v4/fp8_utils.cuh>
+#include <sgl_kernel/quantization/fp8.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
@@ -136,14 +135,16 @@ __global__ void situ_and_mul_kernel(const __grid_constant__ SituAndMulParams par
 template <typename TIn, typename TOut, bool kUsePDL>
 struct SituAndMulKernel {
   static constexpr auto kWidest = sizeof(TIn) > sizeof(TOut) ? sizeof(TIn) : sizeof(TOut);
-  static constexpr auto kVecSize = device::kMaxVecBytes / kWidest;
+  static constexpr int64_t kVecSize = device::kMaxVecBytes / kWidest;
+  static constexpr size_t kInVecBytes = sizeof(TIn) * kVecSize;
+  static constexpr size_t kOutVecBytes = sizeof(TOut) * kVecSize;
   static constexpr auto kBlockSize = 256u;
 
   static void
   run(const tvm::ffi::TensorView input,
       const tvm::ffi::TensorView out,
-      const double beta,
-      const double linear_beta,
+      const float beta,
+      const float linear_beta,
       const bool has_linear_beta) {
     launch(input, out, nullptr, nullptr, beta, linear_beta, has_linear_beta);
   }
@@ -154,8 +155,8 @@ struct SituAndMulKernel {
       const tvm::ffi::TensorView out,
       const tvm::ffi::TensorView cast_in,
       const tvm::ffi::TensorView cast_out,
-      const double beta,
-      const double linear_beta,
+      const float beta,
+      const float linear_beta,
       const bool has_linear_beta) {
     launch(input, out, &cast_in, &cast_out, beta, linear_beta, has_linear_beta);
   }
@@ -165,8 +166,8 @@ struct SituAndMulKernel {
       const tvm::ffi::TensorView out,
       const tvm::ffi::TensorView* cast_in,
       const tvm::ffi::TensorView* cast_out,
-      const double beta,
-      const double linear_beta,
+      const float beta,
+      const float linear_beta,
       const bool has_linear_beta) {
     using namespace host;
 
@@ -179,52 +180,62 @@ struct SituAndMulKernel {
     TensorMatcher({N, D_out})  //
         .with_dtype<TOut>()
         .with_device(device_)
+        .ensure_alignment(kOutVecBytes)
         .verify(out);
     TensorMatcher({N, D_in})  //
         .with_dtype<TIn>()
         .with_device(device_)
         .with_strides({-1, 1})
+        .ensure_alignment(kInVecBytes)
         .verify(input);
 
-    const auto hidden_size = static_cast<uint32_t>(D_out.unwrap());
-    const auto num_tokens = static_cast<uint32_t>(N.unwrap());
+    const auto num_tokens = N.unwrap();
+    const auto hidden_dim = D_out.unwrap();
+    const auto input_width = D_in.unwrap();
     const auto device = device_.unwrap();
 
-    if (num_tokens == 0) return;
-    RuntimeCheck(hidden_size * 2 == D_in.unwrap(), "invalid activation dimension: D_out * 2 != D_in");
-    RuntimeCheck(hidden_size % kVecSize == 0, "hidden size must be divisible by vector size");
-    RuntimeCheck(input.stride(0) % kVecSize == 0, "input row stride must be divisible by vector size");
+    CHECK_HOST(hidden_dim > 0) << hidden_dim;
+    CHECK_HOST(hidden_dim * 2 == input_width) << hidden_dim << ' ' << input_width;
+    CHECK_HOST(hidden_dim % kVecSize == 0) << hidden_dim;
 
-    uint32_t cast_vecs = 0, cast_stride_in_vecs = 0;
+    uint32_t cast_vecs = 0;
+    uint32_t cast_stride_in_vecs = 0;
     if (cast_in != nullptr) {
       auto C = SymbolicSize{"cast_width"};
-      TensorMatcher({N, C}).with_dtype<TOut>().with_device(device_).verify(*cast_out);
-      TensorMatcher({N, C}).with_dtype<TIn>().with_device(device_).with_strides({-1, 1}).verify(*cast_in);
-      RuntimeCheck(C.unwrap() % kVecSize == 0, "cast width must be divisible by vector size");
-      RuntimeCheck(cast_in->stride(0) % kVecSize == 0, "cast row stride must be divisible by vector size");
-      RuntimeCheck(
-          reinterpret_cast<uintptr_t>(cast_in->data_ptr()) % device::kMaxVecBytes == 0,
-          "cast input must be vector aligned");
-      cast_vecs = static_cast<uint32_t>(C.unwrap() / kVecSize);
-      cast_stride_in_vecs = static_cast<uint32_t>(cast_in->stride(0) / kVecSize);
+      TensorMatcher({N, C})  //
+          .with_dtype<TOut>()
+          .with_device(device_)
+          .ensure_alignment(kOutVecBytes)
+          .verify(*cast_out);
+      TensorMatcher({N, C})  //
+          .with_dtype<TIn>()
+          .with_device(device_)
+          .with_strides({-1, 1})
+          .ensure_alignment(kInVecBytes)
+          .verify(*cast_in);
+      const auto cast_width = C.unwrap();
+      CHECK_HOST(cast_width % kVecSize == 0) << cast_width;
+      cast_vecs = static_cast<uint32_t>(cast_width / kVecSize);
+      cast_stride_in_vecs = num_tokens > 1 ? static_cast<uint32_t>(cast_in->stride(0) / kVecSize) : 0u;
     }
-    const auto num_total_items = static_cast<uint64_t>(num_tokens) * (hidden_size / kVecSize + cast_vecs);
-    RuntimeCheck(num_total_items <= std::numeric_limits<uint32_t>::max(), "too many items for 32-bit indexing");
 
-    const auto num_blocks = div_ceil(static_cast<uint32_t>(num_total_items), kBlockSize);
-    const float beta_f = static_cast<float>(beta);
-    const float linear_beta_f = static_cast<float>(linear_beta);
+    if (num_tokens == 0) return;
+
+    const auto stride_in_vecs = num_tokens > 1 ? static_cast<uint32_t>(input.stride(0) / kVecSize) : 0u;
+    const auto num_total_items = num_tokens * (hidden_dim / kVecSize + cast_vecs);
+    CHECK_HOST(num_total_items <= std::numeric_limits<uint32_t>::max()) << num_total_items;
+    const auto num_blocks = static_cast<uint32_t>(div_ceil(num_total_items, kBlockSize));
 
     const auto params = SituAndMulParams{
         .input = input.data_ptr(),
         .out = out.data_ptr(),
-        .beta = beta_f,
-        .inv_beta = 1.0f / beta_f,
-        .linear_beta = linear_beta_f,
-        .inv_linear_beta = linear_beta_f != 0.0f ? 1.0f / linear_beta_f : 0.0f,
-        .hidden_dim = hidden_size,
-        .num_tokens = num_tokens,
-        .stride_in_vecs = static_cast<uint32_t>(input.stride(0) / kVecSize),
+        .beta = beta,
+        .inv_beta = 1.0f / beta,
+        .linear_beta = linear_beta,
+        .inv_linear_beta = has_linear_beta ? 1.0f / linear_beta : 0.0f,
+        .hidden_dim = static_cast<uint32_t>(hidden_dim),
+        .num_tokens = static_cast<uint32_t>(num_tokens),
+        .stride_in_vecs = stride_in_vecs,
         .cast_in = cast_in != nullptr ? cast_in->data_ptr() : nullptr,
         .cast_out = cast_out != nullptr ? cast_out->data_ptr() : nullptr,
         .cast_vecs = cast_vecs,
@@ -245,8 +256,11 @@ struct SituAndMulKernel {
 // varlen masked variant with the grouped-quant epilogue. Same activation, a
 // different kernel: __launch_bounds__(1024, 2) plus a per-group scale writeback.
 // ---------------------------------------------------------------------------
-using deepseek_v4::fp8::cast_to_ue8m0;
-using deepseek_v4::fp8::pack_fp8;
+constexpr uint32_t kMaxExperts = 256;
+
+#ifndef USE_ROCM
+using device::fp8::cast_to_ue8m0;
+using device::fp8::pack_fp8;
 
 struct SituMulQuantVarlenParams {
   const bf16_t* __restrict__ input;
@@ -259,8 +273,6 @@ struct SituMulQuantVarlenParams {
   uint32_t num_tokens;
   uint32_t num_experts;
 };
-
-constexpr uint32_t kMaxExperts = 256;
 
 struct alignas(16) CTAWork {
   uint32_t expert_id;
@@ -432,19 +444,21 @@ __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
 template <int64_t kGroupSize, bool kScaleUE8M0, bool kSwizzle, bool kUsePDL>
 struct SituAndMulMaskedPostQuantKernel {
   static_assert(kGroupSize == 128);
+  static constexpr uint32_t kMaxThreads = 1024u;
   static constexpr auto kernel_normal = situ_mul_quant_varlen_kernel<kScaleUE8M0, false, kSwizzle, kUsePDL>;
-  static constexpr auto kernel_transposed = situ_mul_quant_varlen_kernel<true, true, kSwizzle, kUsePDL>;
 
   static void
   run(const tvm::ffi::TensorView input,
       const tvm::ffi::TensorView output,
       const tvm::ffi::TensorView output_scale,
       const tvm::ffi::TensorView masked_m,
-      const uint32_t topk,
+      const int32_t topk,
       const bool transposed,
-      const double beta,
-      const double linear_beta) {
+      const float beta,
+      const float linear_beta) {
     using namespace host;
+
+    CHECK_HOST(topk > 0) << topk;
 
     auto device = SymbolicDevice{};
     auto E = SymbolicSize{"num_experts"};
@@ -457,10 +471,12 @@ struct SituAndMulMaskedPostQuantKernel {
     TensorMatcher({E, T, D})  // input
         .with_dtype<bf16_t>()
         .with_device(device)
+        .ensure_alignment(16)
         .verify(input);
     TensorMatcher({E, T, N})  // output
         .with_dtype<fp8_e4m3_t>()
         .with_device(device)
+        .ensure_alignment(8)
         .verify(output);
     if (!transposed) {
       TensorMatcher({E, T, G})  //
@@ -468,7 +484,7 @@ struct SituAndMulMaskedPostQuantKernel {
           .with_device(device)
           .verify(output_scale);
     } else {
-      RuntimeCheck(kScaleUE8M0, "transposed layout only supports scale_ue8m0=true");
+      CHECK_HOST(kScaleUE8M0);
       auto G_ = SymbolicSize{"G // 4"};
       TensorMatcher({E, G_, T})  //
           .with_dtype<int32_t>()
@@ -481,35 +497,47 @@ struct SituAndMulMaskedPostQuantKernel {
         .with_device(device)
         .verify(masked_m);
 
-    const auto num_experts = static_cast<uint32_t>(E.unwrap());
-    const auto num_tokens = static_cast<uint32_t>(T.unwrap());
-    const auto num_groups = static_cast<uint32_t>(G.unwrap());
+    const auto num_experts = E.unwrap();
+    const auto num_tokens = T.unwrap();
+    const auto num_groups = G.unwrap();
     const auto hidden_dim = N.unwrap();
 
-    RuntimeCheck(D.unwrap() == 2 * hidden_dim, "invalid dimension");
-    RuntimeCheck(hidden_dim % kGroupSize == 0);
-    RuntimeCheck(num_experts <= kMaxExperts, "num_experts exceeds maximum (256)");
-    RuntimeCheck(num_groups * kGroupSize == hidden_dim, "invalid num_groups");
+    CHECK_HOST(hidden_dim > 0) << hidden_dim;
+    CHECK_HOST(D.unwrap() == 2 * hidden_dim) << D.unwrap() << ' ' << hidden_dim;
+    CHECK_HOST(hidden_dim % kGroupSize == 0) << hidden_dim;
+    CHECK_HOST(num_experts <= kMaxExperts) << num_experts;
+    CHECK_HOST(num_groups * kGroupSize == hidden_dim) << num_groups << ' ' << hidden_dim;
+
+    const auto num_threads = hidden_dim / 8;
+    CHECK_HOST(num_threads % device::kWarpThreads == 0) << num_threads;
+    CHECK_HOST(num_threads <= kMaxThreads) << num_threads;
+    CHECK_HOST(num_threads >= num_experts) << num_threads << ' ' << num_experts;
+
+    const auto num_blocks = static_cast<uint32_t>(num_tokens * topk);
 
     const auto params = SituMulQuantVarlenParams{
         .input = static_cast<const bf16_t*>(input.data_ptr()),
         .output = static_cast<fp8_e4m3_t*>(output.data_ptr()),
         .output_scale = static_cast<float*>(output_scale.data_ptr()),
         .masked_m = static_cast<const int32_t*>(masked_m.data_ptr()),
-        .beta = static_cast<float>(beta),
-        .linear_beta = static_cast<float>(linear_beta),
+        .beta = beta,
+        .linear_beta = linear_beta,
         .hidden_dim = hidden_dim,
-        .num_tokens = num_tokens,
-        .num_experts = num_experts,
+        .num_tokens = static_cast<uint32_t>(num_tokens),
+        .num_experts = static_cast<uint32_t>(num_experts),
     };
 
-    const auto num_threads = hidden_dim / 8;
-    RuntimeCheck(num_threads % device::kWarpThreads == 0);
-    RuntimeCheck(num_threads >= num_experts);
-    const auto kernel = transposed ? kernel_transposed : kernel_normal;
-    LaunchKernel(num_tokens * topk, num_threads, device.unwrap())  //
-        .enable_pdl(kUsePDL)(kernel, params);
+    if constexpr (kScaleUE8M0) {
+      if (transposed) {
+        LaunchKernel(num_blocks, static_cast<uint32_t>(num_threads), device.unwrap())
+            .enable_pdl(kUsePDL)(situ_mul_quant_varlen_kernel<true, true, kSwizzle, kUsePDL>, params);
+        return;
+      }
+    }
+    LaunchKernel(num_blocks, static_cast<uint32_t>(num_threads), device.unwrap())
+        .enable_pdl(kUsePDL)(kernel_normal, params);
   }
 };
+#endif
 
 }  // namespace sglang
