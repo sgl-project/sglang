@@ -174,7 +174,7 @@ class Gfx950FusedIndexer:
     # block-FP8 path node 1 calls the live layers and only the norm is stale.
     # Indexer declares this through _derived_weight_cache_error, so online
     # weight updates are rejected rather than served stale.
-    def _constants(self, need_rope_cache: bool = True):
+    def _constants(self):
         if self._const is None:
             ix = self.indexer
             if ix.wq_b.weight.dtype == ix.wk.weight.dtype == torch.bfloat16:
@@ -195,11 +195,7 @@ class Gfx950FusedIndexer:
             norm_w = ix.k_norm.weight.detach().float().contiguous()
             norm_b = ix.k_norm.bias.detach().float().contiguous()
 
-            # MRoPE passes per-token rows to run() instead of the 2-D cache.
-            cos2d, sin2d = (
-                _rope_2d(ix.rotary_emb, ROPE_DIM) if need_rope_cache else (None, None)
-            )
-            self._const = (w_q_b, w_kw, norm_w, norm_b, cos2d, sin2d)
+            self._const = (w_q_b, w_kw, norm_w, norm_b)
         return self._const
 
     def ensure_workspace(self, *, device, max_cols: int, fp8_dtype) -> bool:
@@ -254,10 +250,10 @@ class Gfx950FusedIndexer:
         """``rope_rows``: MRoPE's per-token ``[tokens, 64]`` fp32 ``[cos | sin]``
         table (``positions`` then index its rows) in place of the rope cache."""
         gemv, qk, logits_mod, topk_mod = loader.modules()
-        w_q_b, w_kw, norm_w, norm_b, cos2d, sin2d = self._constants(
-            need_rope_cache=rope_rows is None
-        )
-        if rope_rows is not None:
+        w_q_b, w_kw, norm_w, norm_b = self._constants()
+        if rope_rows is None:
+            cos2d, sin2d = _rope_2d(self.indexer.rotary_emb, ROPE_DIM)
+        else:
             half = ROPE_DIM // 2
             cos2d, sin2d = rope_rows[:, :half], rope_rows[:, half:]
         ws = self.workspace

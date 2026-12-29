@@ -1023,19 +1023,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     def _get_logits_head_gate_fp32_hip(
         self, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]], q_scale: torch.Tensor
     ):
-        # Eager, three same-dtype elementwise kernels. The compiled variant guards
-        # on the layer instance and falls back to eager past the recompile limit,
-        # where the bf16 x fp32 broadcast takes the slow cast-on-load kernel
-        # (~22 us a layer on gfx950). Scaling in fp32 matches the CUDA rounding.
         gate = self._project_head_gates(x)
-        if _is_gfx95_supported:
-            out = dsa_head_gate_scale(
-                gate, q_scale, self.n_heads**-0.5 * self.softmax_scale
-            )
-            if out is not None:
-                return out
-        weights = gate.float().unsqueeze(-1)
-        return (weights * q_scale).mul_(self.n_heads**-0.5 * self.softmax_scale)
+        scale = self.n_heads**-0.5 * self.softmax_scale
+        out = dsa_head_gate_scale(gate, q_scale, scale)
+        if out is not None:
+            return out
+        # Cast before the broadcast to preserve FP32 rounding.
+        return (gate.float().unsqueeze(-1) * q_scale).mul_(scale)
 
     def _bf16_head_gate(self, x: torch.Tensor) -> torch.Tensor:
         # Eager: torch.compile may drop the intermediate bf16 rounding.
