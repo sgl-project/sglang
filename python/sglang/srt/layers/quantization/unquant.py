@@ -21,6 +21,9 @@ from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
+    amx_process_weight_after_loading,
+    dim_is_supported,
+    dtype_is_supported,
 )
 from sglang.srt.layers.moe import (
     MoeRunner,
@@ -1120,6 +1123,19 @@ class _UnquantizedWeightMixin:
 class UnquantizedEmbeddingMethod(_UnquantizedWeightMixin, QuantizeMethodBase):
     """Unquantized method for embeddings."""
 
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # The weight still serves the embedding lookup, so pack a separate copy for the head.
+        if (
+            _is_cpu
+            and _is_cpu_amx_available
+            and layer.is_tied_lm_head
+            and layer.weight.device == torch.device("cpu")
+            and dtype_is_supported(layer.weight)
+            and dim_is_supported(layer.weight)
+        ):
+            layer.packed_weight = amx_process_weight_after_loading(layer.weight.data)
+            layer.use_intel_amx_backend = True
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -1628,6 +1644,16 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                     clamp_limit,
                     persistent=False,
                 )
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                reserve_trtllm_moe_workspace,
+            )
+
+            reserve_trtllm_moe_workspace(
+                layer=layer,
+                hidden_size=layer.hidden_size,
+                intermediate_size=layer.intermediate_size_per_partition,
+                quant_mode="bf16",
+            )
 
         if _is_npu:
             # The kernels set the dispatcher output dtype themselves -- they are
