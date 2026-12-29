@@ -189,16 +189,12 @@ def triton_sparse_mla_decode_splitk(
         BLOCK_K, max_kv_splits = _gfx950_sparse_mla_decode_tile_config(
             base_ctas, topk, BLOCK_K, max_kv_splits
         )
-    optimize_gfx942_bf16 = kv.dtype == torch.bfloat16 and is_gfx942_supported()
     if kv_splits is None:
         # Very sparse BF16 launches benefit from enough split-K work to queue
         # two workgroups per CU. Once token/head parallelism is less sparse, keep the
         # one-wave target to avoid paying extra partial-output reduction cost.
-        # On gfx942 the second workgroup pays off at every row count.
         target_wg_per_cu = 1.0
-        if not use_fp8_dot and (
-            optimize_gfx942_bf16 or base_ctas <= max(1, num_cu // 16)
-        ):
+        if not use_fp8_dot and base_ctas <= max(1, num_cu // 16):
             target_wg_per_cu = 2.0
         kv_splits = min(
             _kv_splits_heuristic(
@@ -231,7 +227,7 @@ def triton_sparse_mla_decode_splitk(
     )
     topk_length = lengths if lengths is not None else idx_flat
     pipe_stages = 3
-    if optimize_gfx942_bf16:
+    if kv.dtype == torch.bfloat16 and is_gfx942_supported():
         # Extra stages buffer the gathered KV rows in the 64 KiB of LDS, which costs
         # more than the overlap saves.
         pipe_stages = 1
