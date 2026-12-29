@@ -120,6 +120,46 @@ class TestDeferredBootstrap(unittest.TestCase):
         self.table.close(1, self.owner, success=True)
         self.assertEqual(self.table.register(1, self.endpoint), ([self.endpoint], True))
 
+    def test_next_request_registered_after_cancel_is_rejected(self):
+        self.table.open(1, self.owner)
+        self.table.register(1, self.endpoint)
+        self.table.complete(1, self.owner)
+        self.table.conclude(1)
+        self.table.cancel(1)
+        next_endpoint = ("decode", 2001)
+        self.assertEqual(self.table.register(1, next_endpoint), ([next_endpoint], True))
+        self.assertNotIn(next_endpoint, self.table.rooms[1].next_endpoints)
+        self.table.close(1, self.owner, success=True)
+        self.assertTrue(self.table.open(1, object()).failed)
+
+    def test_next_request_rejects_mismatched_fan_in_before_release(self):
+        self.table.open(1, self.owner)
+        self.table.register(1, self.endpoint)
+        self.table.complete(1, self.owner)
+        self.table.conclude(1)
+        next_a = ("decode", 2001)
+        next_b = ("decode", 2002)
+        self.assertIsNone(self.table.register(1, next_a, fan_in=2))
+        self.assertEqual(self.table.register(1, next_b, fan_in=3), ([next_b], True))
+        self.table.close(1, self.owner, success=True)
+        self.assertEqual(self.table.rooms[1].endpoints, [next_a])
+        self.assertEqual(self.table.rooms[1].fan_in, 2)
+
+    def test_next_request_rejects_endpoint_past_fan_in(self):
+        self.table.open(1, self.owner)
+        self.table.register(1, self.endpoint)
+        self.table.complete(1, self.owner)
+        self.table.conclude(1)
+        next_endpoint = ("decode", 2001)
+        extra_endpoint = ("decode", 2002)
+        self.assertIsNone(self.table.register(1, next_endpoint))
+        self.assertEqual(
+            self.table.register(1, extra_endpoint), ([extra_endpoint], True)
+        )
+        self.table.close(1, self.owner, success=True)
+        self.assertEqual(self.table.rooms[1].endpoints, [next_endpoint])
+        self.assertEqual(self.table.rooms[1].fan_in, 1)
+
     def test_no_lock_escapes_any_operation(self):
         for operation in (
             lambda: self.table.open(1, self.owner),
