@@ -6,7 +6,7 @@ import torch
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=35, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 _ON_GFX950 = is_hip() and is_gfx95_supported()
 pytestmark = pytest.mark.skipif(not _ON_GFX950, reason="gfx950 Gluon kernels")
