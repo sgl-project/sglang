@@ -955,10 +955,8 @@ def softmax_temp_flashinfer(
         temperatures.reshape(bs).to(torch.float32), rows_per_request, dim=0
     ).contiguous()
     logits_2d = logits.to(torch.float32).contiguous()
-    if not batch_invariant:
-        return _flashinfer_softmax(logits=logits_2d, temperature=temp_per_row)
     return _flashinfer_softmax(
-        logits=logits_2d, temperature=temp_per_row, batch_invariant=True
+        logits=logits_2d, temperature=temp_per_row, batch_invariant=batch_invariant
     )
 
 
