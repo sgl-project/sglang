@@ -245,6 +245,40 @@ class TestHandlerRequestSemantics(CustomTestCase):
             chat._process_messages(request, False).prompt_ids, reference.prompt_ids
         )
 
+    def test_text_parts_continue_like_the_string(self):
+        """A prefix sent as text parts renders after `</think>`, so its continuation
+        must be parsed as the answer, not as reasoning."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(self, self.tokenizer)
+
+        def run(content, **fields):
+            fields = {
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": content},
+                ],
+                "chat_template_kwargs": {"thinking": True},
+                **fields,
+            }
+            prompt = chat._process_messages(ChatCompletionRequest(**fields), False)
+            return prompt.prompt_ids, self._parse(chat, " world", **fields)[:2]
+
+        parts = [{"type": "text", "text": text} for text in ("Hello", "there")]
+        for name, fields, parsed in (
+            ("continued", {"continue_final_message": True}, (None, " world")),
+            (
+                "continued after a task token",
+                {"continue_final_message": True, "task": "action"},
+                (None, " world"),
+            ),
+            ("resent as a user turn", {}, (" world", "")),
+        ):
+            with self.subTest(name):
+                reference = run("Hello\n\nthere", **fields)
+                self.assertEqual(reference[1], parsed)
+                self.assertEqual(run(parts, **fields), reference)
+
     def test_logprob_bytes_are_the_token_bytes(self):
         """The vocabulary is byte-level even though its first ids are special tokens,
         also behind fastokens' backend, whose decoder carries no type, and when the
@@ -300,6 +334,45 @@ class TestHandlerRequestSemantics(CustomTestCase):
                 processed = chat._process_messages(request, False)
                 token = "<think>" if expected else "</think>"
                 self.assertEqual(processed.prompt_ids[-1], self._token(token))
+                self.assertEqual(processed.require_reasoning, expected)
+
+    def test_null_thinking_gates_like_false(self):
+        """``thinking: null`` must gate exactly like ``false``: the prompt side
+        coerces it to the chat recipe, and ``require_reasoning`` is a wire bool
+        the gate may not leak the raw kwarg value into."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        chat = _serving(self, self.tokenizer)
+        with envs.SGLANG_DEFAULT_THINKING.override(True):
+            request = ChatCompletionRequest(
+                messages=[{"role": "user", "content": "hi"}],
+                chat_template_kwargs={"thinking": None},
+            )
+            processed = chat._process_messages(request, False)
+            self.assertEqual(processed.prompt_ids[-1], self._token("</think>"))
+            self.assertIs(processed.require_reasoning, False)
+
+    def test_tasks_gate_like_their_rendering(self):
+        """A task outside TASKS_AFTER_HEADER replaces the think header with the
+        task token (answer-only output), so the grammar gate must stay closed;
+        ``action`` keeps the header and gates like a plain thinking request."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        chat = _serving(self, self.tokenizer)
+        think = self._token("<think>")
+        for task, expected in (("title", False), ("action", True)):
+            with (
+                self.subTest(task=task),
+                envs.SGLANG_DEFAULT_THINKING.override(True),
+            ):
+                request = ChatCompletionRequest(
+                    messages=[{"role": "user", "content": "hi"}],
+                    task=task,
+                )
+                processed = chat._process_messages(request, False)
+                self.assertEqual(think in processed.prompt_ids, expected)
                 self.assertEqual(processed.require_reasoning, expected)
 
     def test_reasoning_effort_matches_across_endpoints(self):
