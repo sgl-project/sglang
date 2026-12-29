@@ -3238,7 +3238,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const describeCurlFooter = (template, text, routedPort) => {
     const raw = String(template || "");
     const usesHost = /\{\{CURL_HOST\}\}/.test(raw);
-    const portVarMatch = raw.match(/\{\{(CURL_DECODE_PORT|CURL_PORT)\}\}/);
+    const portVarMatch = raw.match(/\{\{(CURL_DECODE_PORT|CURL_PORT|ASCEND_1214_PORT)\}\}/);
     const portVar = portVarMatch ? portVarMatch[1] : null;
     if (usesHost && portVar && (routedPort == null || portVar !== "CURL_PORT")) {
       return { kind: "host-and-port", portVar };
