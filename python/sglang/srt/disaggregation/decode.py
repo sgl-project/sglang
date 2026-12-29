@@ -2695,10 +2695,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             not is_fake
             and not decode_req.is_rebootstrap
             and output_token_sampling_mask_len is not None
+            # A zero budget on decode clears its flags; prefill always budgets one token.
             and returns_sampling_output(decode_req.req)
-            # Decode's clamps can leave no output token, which drops its capture;
-            # prefill always budgets one.
-            and decode_req.req.sampling_params.max_new_tokens > 0
         ):
             prefill_captured = bool(output_token_sampling_mask_len[1].item())
             decode_captures = decode_req.req.captures_sampling
