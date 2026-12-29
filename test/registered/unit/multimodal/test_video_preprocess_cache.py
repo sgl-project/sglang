@@ -21,6 +21,11 @@ from unittest.mock import patch
 import numpy as np
 import torch
 from PIL import Image
+
+try:
+    import av
+except ImportError:
+    av = None
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import (
     PreTrainedTokenizerFast,
@@ -195,9 +200,7 @@ def _make_mp4_bytes(
     seed: int = 0,
 ) -> bytes:
     """Create a real encoded MP4 in memory via PyAV or ffmpeg."""
-    try:
-        import av
-
+    if av is not None:
         buf = io.BytesIO()
         rows, cols = np.mgrid[0:height, 0:width]
         with av.open(buf, "w", format="mp4") as container:
@@ -215,8 +218,6 @@ def _make_mp4_bytes(
                 container.mux(stream.encode(av.VideoFrame.from_ndarray(frame, "rgb24")))
             container.mux(stream.encode())
         return buf.getvalue()
-    except ImportError:
-        pass
 
     if shutil.which("ffmpeg") is None:
         raise unittest.SkipTest("Neither PyAV nor ffmpeg is available")
@@ -291,6 +292,22 @@ class _InMemoryVideo(VideoDecoderWrapper):
         self.closed = True
 
 
+class _PyAVVideoDecoder(_InMemoryVideo):
+    """decode real mp4 bytes/paths via pyav when libtorchcodec is unavailable on cpu ci"""
+
+    def __init__(self, source, device: str = "cpu", num_decode_threads: int = 0):
+        del device, num_decode_threads
+        stream_src = io.BytesIO(source) if isinstance(source, bytes) else source
+        with av.open(stream_src) as container:
+            vstream = container.streams.video[0]
+            fps = float(vstream.average_rate or 8.0)
+            frames = np.stack(
+                [f.to_ndarray(format="rgb24") for f in container.decode(video=0)],
+                axis=0,
+            )
+        super().__init__(frames, fps=fps)
+
+
 class TestVideoPreprocessCache(CustomTestCase):
     @classmethod
     def setUpClass(cls):
@@ -298,6 +315,27 @@ class TestVideoPreprocessCache(CustomTestCase):
         cls.mp4_a = _make_mp4_bytes(num_frames=24, height=96, width=128, fps=8, seed=1)
         cls.mp4_b = _make_mp4_bytes(num_frames=24, height=96, width=128, fps=8, seed=2)
         cls.jpeg_a = _make_jpeg_bytes(seed=3)
+        cls._native_decoder_available = False
+        try:
+            with VideoDecoderWrapper(cls.mp4_a, device="cpu") as probe:
+                _ = len(probe)
+            cls._native_decoder_available = True
+        except Exception:
+            cls._native_decoder_available = False
+
+    def setUp(self):
+        super().setUp()
+        if not self._native_decoder_available:
+            if av is None:
+                self.skipTest(
+                    "Neither native VideoDecoderWrapper nor PyAV is available"
+                )
+            p = patch(
+                "sglang.srt.multimodal.media_io.VideoDecoderWrapper",
+                _PyAVVideoDecoder,
+            )
+            p.start()
+            self.addCleanup(p.stop)
 
     def tearDown(self):
         reset_context()
