@@ -42,6 +42,9 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_mult
     IPC_A2A_MULTI,
     IpcPeerTimeoutError,
 )
+from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+    SdmaTransferError,
+)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
     get_classifier_free_guidance_rank,
@@ -117,6 +120,9 @@ from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
 )
 from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
     request_gc,
+)
+from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
+    SDMA_FAILURE_EXIT_CODE,
 )
 from sglang.multimodal_gen.runtime.observability.logging import configure_logger
 from sglang.multimodal_gen.runtime.observability.metrics import (
@@ -969,6 +975,12 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             # this request, before its output is saved or returned
             try:
                 IPC_A2A_MULTI.check_timeout()
+                if torch.version.hip is not None:
+                    from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+                        SDMA_A2A,
+                    )
+
+                    SDMA_A2A.check_timeout()
             except IpcPeerTimeoutError:
                 # a decode that encodes while it decodes (Cosmos 3) has already
                 # written the request's file
@@ -1032,6 +1044,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             output_batch.error = str(e)
             output_batch.cancelled = True
         except Exception as e:
+            if SdmaTransferError.caused(e):
+                measure_server_warmup = False
+                raise _FatalDistributedForward(SDMA_FAILURE_EXIT_CODE) from e
             if (
                 forward_failed
                 and is_out_of_memory_error(e)
@@ -2855,13 +2870,22 @@ def run_scheduler_process(
         logger.exception("Worker %d cannot safely continue: %s", rank, e)
         # CUDA/NCCL teardown can hang on a peer's collective and a broken
         # allocator can fail in cleanup; the HTTP worker monitor rejects new work.
-        os._exit(1)
+        os._exit(SDMA_FAILURE_EXIT_CODE if e.code == SDMA_FAILURE_EXIT_CODE else 1)
     except _oom_exceptions() as _e:
         logger.warning(OOM_MSG)
         raise
     finally:
-        # Clean up resources to speed up shutdown
+        # Drop captured breakable CUDA graphs before destroy_process_group()
+        # so live graph collectives cannot hang teardown; keep no extra local
+        # reference to scheduler.worker past del scheduler.
         if "scheduler" in locals():
+            try:
+                scheduler.worker._drop_breakable_cuda_graphs("scheduler shutdown")
+            except Exception:
+                logger.warning(
+                    "Failed to drop breakable CUDA graphs during scheduler shutdown",
+                    exc_info=True,
+                )
             del scheduler
         gc.collect()
         if _device_initialized():

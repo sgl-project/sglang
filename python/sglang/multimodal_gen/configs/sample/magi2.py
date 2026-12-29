@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
+import math
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from sglang.multimodal_gen.configs.sample.sampling_params import (
+    MediaFieldSpec,
     SamplingParams,
 )
+from sglang.multimodal_gen.configs.utils import optional_positive_finite_float
 
 # 1088 rather than 1080: the VAE stride forces multiples of 16.
 MAGI2_RESOLUTIONS = [(1920, 1088), (896, 512)]
@@ -146,6 +149,13 @@ class Magi2SamplingParams(SamplingParams):
             return
         req.num_frames = MAGI2_NUM_FRAMES
 
+    def expand_video_request_outputs_for_queue(self, req: Any) -> list[Any]:
+        from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
+            expand_request_outputs,
+        )
+
+        return expand_request_outputs(req)
+
     @classmethod
     def video_request_extra_fields(cls) -> frozenset[str]:
         return frozenset(
@@ -176,4 +186,250 @@ class Magi2SamplingParams(SamplingParams):
             kwargs.pop("fps", None)
         if request.num_frames is None:
             kwargs.pop("num_frames", None)
+        return kwargs
+
+
+# Native MAGI-2 presets are VAE-aligned buckets, not literal short-edge sizes.
+MAGI2_BASE_SIZES = {
+    "720p": {
+        "16:9": (1280, 720),
+        "9:16": (720, 1280),
+        "4:3": (1120, 832),
+        "3:4": (832, 1120),
+        "1:1": (960, 960),
+        "21:9": (1472, 640),
+    },
+    "540p": {
+        "16:9": (896, 512),
+        "9:16": (512, 896),
+        "4:3": (832, 624),
+        "3:4": (624, 832),
+        "1:1": (720, 720),
+        "21:9": (1120, 480),
+    },
+}
+
+
+def base_tail_frames(fps: float) -> int:
+    """The causal VAE decodes 4n+1 frames. Only 25 fps repeats the last one."""
+    if fps not in (25, 12.5):
+        raise ValueError("MAGI-2 Base supports 25 or 12.5 fps")
+    return int(fps == 25)
+
+
+def base_decoded_frames(num_frames: int, fps: float) -> int:
+    tail = base_tail_frames(fps)
+    if num_frames <= tail or (num_frames - tail - 1) % 4:
+        raise ValueError(f"MAGI-2 expects 4n+{1 + tail} frames at {fps:g} fps")
+    return num_frames - tail
+
+
+def _base_target(target: dict[str, Any] | None) -> dict[str, Any]:
+    if target is None:
+        return {}
+    if not isinstance(target, dict):
+        raise ValueError("MAGI-2 target must be a JSON object")
+    for key, value in target.items():
+        if key not in ("resolution", "aspect_ratio", "fps", "duration_seconds"):
+            raise ValueError(f"Unknown MAGI-2 target field: {key}")
+        if value is None:
+            raise ValueError(f"target.{key} cannot be null")
+    return target
+
+
+@dataclass
+class Magi2BaseSamplingParams(SamplingParams):
+    """MAGI-2 Base defaults to a two-second clip at either output rate.
+
+    target accepts resolution, aspect_ratio, fps and duration_seconds.
+    num_frames counts delivered frames: 4n+2 at 25 fps, 4n+1 at
+    12.5 fps. A ten-second clip therefore takes 250 or 125 frames.
+    """
+
+    _default_width: ClassVar[int] = 1280
+    _default_height: ClassVar[int] = 720
+    supports_warmup_lightening: ClassVar[bool] = False
+    resolutions: ClassVar[tuple] = tuple(
+        size for sizes in MAGI2_BASE_SIZES.values() for size in sizes.values()
+    )
+    target: dict[str, Any] | None = None
+    num_frames: int | None = None
+    fps: int = 25
+    num_inference_steps: int = 16
+    generate_audio: bool = True
+    negative_prompt: str = ""
+    magi2_chunk_count: int = 1
+    reference_groups: list[dict[str, str]] | str | None = None
+
+    def __post_init__(self):
+        self.adjust_frames = False
+        target = _base_target(self.target)
+        # During the framework's second initialization only explicit values
+        # constrain the target. Other fields still hold model defaults.
+        explicit = getattr(self, "_explicit_fields", None)
+
+        def supplied(name):
+            return explicit is None or name in explicit
+
+        if "resolution" in target or "aspect_ratio" in target:
+            tier = target.get("resolution", "720p")
+            if isinstance(tier, int):
+                tier = f"{tier}p"
+            ratio = target.get("aspect_ratio", "16:9")
+            try:
+                size = MAGI2_BASE_SIZES[tier][ratio]
+            except (KeyError, TypeError):
+                raise ValueError(f"Unsupported MAGI-2 size: {tier} {ratio}") from None
+            for field, value in zip(("width", "height"), size):
+                if supplied(field) and getattr(self, field) not in (None, value):
+                    raise ValueError(f"{field} conflicts with {tier} {ratio}")
+                setattr(self, field, value)
+
+        fps = self._target_fps
+        base_tail_frames(fps)
+        if "fps" in target and "fps" in (explicit or ()) and self.fps != fps:
+            raise ValueError("fps conflicts with target.fps")
+        seconds = optional_positive_finite_float(
+            target.get("duration_seconds"), "target.duration_seconds"
+        )
+        if seconds is not None:
+            frames = self._aligned_frames(seconds * fps, fps)
+            if supplied("num_frames") and self.num_frames not in (None, frames):
+                raise ValueError("num_frames conflicts with target.duration_seconds")
+            self.num_frames = frames
+        elif self.num_frames is None or not supplied("num_frames"):
+            self.num_frames = int(2 * fps)
+        super().__post_init__()
+
+    def _validate(self):
+        super()._validate()
+        if self.fps != 25:
+            raise ValueError("Use target.fps to select the MAGI-2 Base frame rate")
+        base_decoded_frames(self.num_frames, self._target_fps)
+        if (self.width, self.height) not in self.resolutions:
+            raise ValueError(f"MAGI-2 expects one of {self.resolutions}")
+        if self.num_inference_steps < 1:
+            raise ValueError("MAGI-2 needs at least one Euler step")
+        if self.guidance_scale != 1 or self.negative_prompt:
+            raise ValueError("MAGI-2 does not use classifier-free guidance")
+        frames = (base_decoded_frames(self.num_frames, self._target_fps) - 1) // 4 + 1
+        count = self.magi2_chunk_count
+        if type(count) is not int or not 1 <= count <= max(1, (frames + 1) // 2):
+            raise ValueError(
+                f"Invalid magi2_chunk_count={count!r} for {frames} latent frames"
+            )
+        if count > 1:
+            from sglang.multimodal_gen.runtime.platforms import current_platform
+
+            if not current_platform.is_npu():
+                raise ValueError("magi2_chunk_count > 1 is only supported on Ascend")
+        if count > 1 and self.quality != "high":
+            raise ValueError(
+                "MAGI-2 chunking changes temporal context and requires quality=high"
+            )
+        if self.video_path or self.audio_path:
+            raise ValueError(
+                "Use reference_groups to specify MAGI-2 video and audio references"
+            )
+        if isinstance(self.image_path, list) and len(self.image_path) != 1:
+            raise ValueError(
+                "MAGI-2 accepts one first frame. Use reference_groups for multiple images"
+            )
+        if self.num_outputs_per_prompt < 1:
+            raise ValueError("MAGI-2 requires at least one video output")
+        if not self.generate_audio:
+            raise ValueError("MAGI-2 always generates synchronized audio")
+
+    @staticmethod
+    def _quantized_tier() -> str | None:
+        from sglang.multimodal_gen import envs
+        from sglang.multimodal_gen.runtime.models.dits.magi2_base import (
+            resolve_magi2_base_tier,
+        )
+
+        tier = resolve_magi2_base_tier(envs.SGLANG_MAGI2_BASE_TIER)
+        return tier.name if tier is not None and tier.quantizes_weights else None
+
+    def _validate_with_pipeline_config(self, pipeline_config) -> None:
+        super()._validate_with_pipeline_config(pipeline_config)
+        # A quantized tier releases the BF16 weights, so no stricter level can run.
+        tier = self._quantized_tier()
+        if tier is not None and self.quality != "high":
+            raise ValueError(
+                f"SGLANG_MAGI2_BASE_TIER={tier} serves quantized weights and needs "
+                f"quality='high', got {self.quality!r}. Unset the tier to serve BF16."
+            )
+
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return frozenset({"target", "reference_groups", "magi2_chunk_count"})
+
+    @classmethod
+    def request_media_fields(cls) -> dict[str, MediaFieldSpec]:
+        return {
+            **super().request_media_fields(),
+            "image_path": MediaFieldSpec(localize=True),
+            "reference_groups": MediaFieldSpec(
+                keys=frozenset({"image_path", "video_path", "audio_path"}),
+                localize=True,
+            ),
+        }
+
+    @property
+    def _target_fps(self):
+        return (self.target or {}).get("fps", 25)
+
+    def prepare_video_request_for_queue(self, req):
+        super().prepare_video_request_for_queue(req)
+        if req.reference_groups:
+            from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
+                base_media,
+            )
+
+            base_media.parse_groups(req.reference_groups)
+        # The shared sampling schema accepts only integer fps. Resolve the
+        # model rate before both temporal conditioning and output encoding.
+        req.fps = self._target_fps
+
+    def expand_video_request_outputs_for_queue(self, req: Any) -> list[Any]:
+        from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
+            expand_request_outputs,
+        )
+
+        return expand_request_outputs(req)
+
+    def prepare_synthetic_warmup_request_for_queue(self, req, server_args):
+        self.prepare_video_request_for_queue(req)
+        if self._quantized_tier() is not None:
+            self.quality = "high"
+        # The server caps video probes at an arbitrary frame count. Restore
+        # the causal decoder's frame grid even when the request skips _adjust.
+        if server_args.warmup_num_frames is None:
+            req.num_frames = self._aligned_frames(req.num_frames, req.fps)
+
+    @staticmethod
+    def _aligned_frames(frames: float, fps: float) -> int:
+        first = 1 + base_tail_frames(fps)
+        if not math.isfinite(frames):
+            raise ValueError("MAGI-2 duration produces a non-finite frame count")
+        if math.isclose(frames, round(frames), rel_tol=0, abs_tol=1e-6):
+            frames = round(frames)
+        return first + 4 * max(0, math.ceil((frames - first) / 4))
+
+    @classmethod
+    def lower_video_request_kwargs(cls, request, kwargs):
+        kwargs = dict(kwargs)
+        # Ignore synthetic HTTP defaults. An explicit frame count still
+        # takes precedence over the legacy seconds field.
+        if request.fps is None:
+            kwargs.pop("fps", None)
+        if request.num_frames is None:
+            kwargs.pop("num_frames", None)
+            if "seconds" in request.model_fields_set and request.seconds is not None:
+                if request.seconds <= 0:
+                    raise ValueError("MAGI-2 requires a positive duration")
+                target = _base_target(kwargs.get("target"))
+                if target.get("duration_seconds", request.seconds) != request.seconds:
+                    raise ValueError("seconds conflicts with target.duration_seconds")
+                kwargs["target"] = {**target, "duration_seconds": request.seconds}
         return kwargs
