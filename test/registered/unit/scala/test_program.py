@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for the SCALA transfer-program builder (no GPU, no server).
+"""SCALA transfer descriptors and decode graph ordering on CPU.
 
 Derived-property tests: the vectorized builder must equal a slow, obviously
 correct per-descriptor reference for random fragmented memberships and
@@ -9,15 +9,19 @@ multi-tensor families, and the flat layout must match the native ABI contract
 (per-job ``[src*c, dst*c, nbytes*c]`` blocks addressed by ``3 * offsets[j]``).
 """
 
-from sglang.test.ci.ci_register import register_cpu_ci
-
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
-
 import random
 import unittest
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 import numpy as np
 
+from sglang.srt.scala.decode_state_machine import (
+    SCALA_STATE_CONSUMED,
+    SCALA_STATE_READY,
+    DecodeGraphStateMachine,
+)
+from sglang.srt.scala.engine import _FamilyBlocks
 from sglang.srt.scala.families import (
     Ownership,
     StateFamily,
@@ -25,7 +29,24 @@ from sglang.srt.scala.families import (
     Writeback,
     check_families,
 )
+from sglang.srt.scala.kimi import (
+    KIMI_ARENA_COUNT,
+    KIMI_KDA_SLOT_BASE,
+    KIMI_LINEAR_48B_KDA_LAYER_IDS,
+    KIMI_LINEAR_48B_LAYER_COUNT,
+    KIMI_LINEAR_48B_MLA_LAYER_IDS,
+    KIMI_MLA_SLOT_BASE,
+)
+from sglang.srt.scala.membership import (
+    MembershipLedger,
+    MembershipSnapshot,
+    set_request_pages,
+)
 from sglang.srt.scala.program import TransferProgram, coalesce_rows, family_block
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
 def _geometry(layers, arenas, row_bytes, rows, seed, zero_base=0):
@@ -331,6 +352,450 @@ class TestTransferProgram(unittest.TestCase):
             program.set_direction(h2d=True, jobs=[np.zeros((3, 0), dtype=np.uint64)])
         with self.assertRaises(ValueError):
             TransferProgram(state_slots=())
+
+
+ROW = 4096
+LAYERS = 3
+SLOTS = 16
+
+
+def _block_geometry(seed: int) -> TensorGeometry:
+    host = np.arange(LAYERS, dtype=np.int64) * (1 << 24) + seed * (1 << 32)
+    arena = np.arange(2, dtype=np.int64) * (1 << 20) + seed * (1 << 40)
+    return TensorGeometry(
+        host_base=host,
+        arena_base=arena,
+        row_bytes=ROW,
+        rows=SLOTS,
+        zero_base=seed * (1 << 48),
+        host_tensors=tuple(
+            f"host{layer}" for layer in range(LAYERS)
+        ),  # endpoint sentinels
+        arena_tensors=("arena0", "arena1"),
+        zero_rows="zeros",
+    )
+
+
+def _slot_family() -> StateFamily:
+    return StateFamily(
+        name="kda",
+        layer_ids=tuple(range(LAYERS)),
+        ownership=Ownership.REQUEST_SLOTS,
+        writeback=Writeback.FULL_STATE,
+        slot_base=0,
+        tensors=(_block_geometry(1),),
+    )
+
+
+def _snapshot(slots, *, fresh=(), cow=(), tracked=(), version=1, mode="prefill"):
+    return MembershipSnapshot(
+        mode=mode,
+        pages_version=0,
+        pages=np.zeros(0, dtype=np.int64),
+        rows=np.zeros(0, dtype=np.int64),
+        slots_version=version,
+        request_slots=np.array(slots, dtype=np.int64),
+        fresh_request_slots=tuple(fresh),
+        cow_request_slots=tuple(cow),
+        tracked_request_slots=tuple(tracked),
+    )
+
+
+class TestPageBlocks(CustomTestCase):
+    def test_decode_restores_its_pages_after_a_prefill(self):
+        """A prefill's smaller union must not replace a returning decode's H2D.
+
+        This also occurs after eviction when a new request reuses the entire
+        old decode union: the last prefill chunk has only its prefix resident,
+        while replacing the departed request leaves the decode union unchanged.
+        """
+        for reuse in (False, True):
+            with self.subTest(reuse=reuse):
+                ledger = MembershipLedger(page_size=4, track_request_slots=False)
+                geometry = _block_geometry(1)
+                family = StateFamily(
+                    name="kv",
+                    layer_ids=tuple(range(LAYERS)),
+                    ownership=Ownership.TOKEN_PAGES,
+                    writeback=Writeback.APPEND_ROWS,
+                    slot_base=0,
+                    tensors=(geometry,),
+                    page_size=4,
+                )
+                blocks = _FamilyBlocks(family)
+
+                def request(pages):
+                    req = SimpleNamespace(
+                        kv=SimpleNamespace(
+                            scala_serial=None,
+                            scala_pages_version=0,
+                            scala_kv_pages=[],
+                            scala_last_kv_slot=None,
+                            scala_membership_registered=False,
+                        )
+                    )
+                    set_request_pages(req, pages=pages, last_slot=pages[-1] * 4)
+                    return req
+
+                def update(req, *, mode):
+                    batch = SimpleNamespace(reqs=[req])
+                    pages_of_batch = (
+                        ledger._pages_of_prefill_batch
+                        if mode == "prefill"
+                        else ledger._pages_of_batch
+                    )
+                    version, pages = pages_of_batch(batch)
+                    return blocks.update(
+                        MembershipSnapshot(
+                            mode=mode,
+                            pages_version=version,
+                            pages=pages,
+                            rows=np.zeros(0, dtype=np.int64),
+                            slots_version=0,
+                            request_slots=np.zeros(0, dtype=np.int64),
+                        )
+                    )
+
+                old = request([1, 3])
+                update(old, mode="decode")
+                prefill = request([1])
+                update(prefill, mode="prefill")
+                current = request([1, 3]) if reuse else old
+                update(current, mode="decode")
+                self.assertEqual(
+                    blocks.h2d[0, 0].tolist(),
+                    [int(geometry.host_base[0]) + page * 4 * ROW for page in (1, 3)],
+                )
+                self.assertFalse(update(current, mode="decode"))
+
+
+class TestArenaPageBlocks(unittest.TestCase):
+    def _family(self, arena_count):
+        geometry = TensorGeometry(
+            host_base=np.arange(LAYERS, dtype=np.int64) * (1 << 24),
+            arena_base=np.arange(arena_count, dtype=np.int64) * (1 << 20),
+            row_bytes=ROW,
+            rows=SLOTS,
+            zero_base=0,
+            host_tensors=tuple(f"host{layer}" for layer in range(LAYERS)),
+            arena_tensors=tuple(f"arena{arena}" for arena in range(arena_count)),
+            zero_rows=None,
+        )
+        return StateFamily(
+            name="kv",
+            layer_ids=tuple(range(LAYERS)),
+            ownership=Ownership.TOKEN_PAGES,
+            writeback=Writeback.APPEND_ROWS,
+            slot_base=0,
+            tensors=(geometry,),
+            page_size=4,
+            arena_count=arena_count,
+        )
+
+    def _snapshot(self, pages, rows, version=1):
+        return MembershipSnapshot(
+            mode="decode",
+            pages_version=version,
+            pages=np.array(pages, dtype=np.int64),
+            rows=np.array(rows, dtype=np.int64),
+            slots_version=0,
+            request_slots=np.zeros(0, dtype=np.int64),
+        )
+
+    def test_aliased_arenas_still_stage_pages(self):
+        family = self._family(2)
+        blocks = _FamilyBlocks(family)
+        blocks.update(self._snapshot([1, 3], []))
+        self.assertEqual(blocks.h2d.shape, (LAYERS, 3, 2))
+        self.assertEqual(blocks.h2d_bytes, 2 * 4 * ROW * LAYERS)
+
+
+class TestRequestSlotBlocks(unittest.TestCase):
+    def test_cow_fresh_and_checkpoint_slots(self):
+        family = _slot_family()
+        geometry = family.tensors[0]
+        blocks = _FamilyBlocks(family)
+        # slots 2 (fresh), 5 (COW from donated slot 9), 7 (resident); slot 11 is a checkpoint
+        self.assertTrue(
+            blocks.update(
+                _snapshot([2, 5, 7], fresh=(2,), cow=((5, 9),), tracked=(11,))
+            )
+        )
+        h2d = blocks.h2d
+        self.assertEqual(h2d.shape, (LAYERS, 3, 3))
+        for layer in range(LAYERS):
+            sources = h2d[layer, 0].tolist()
+            destinations = h2d[layer, 1].tolist()
+            arena = int(geometry.arena_base[layer % 2])
+            host = int(geometry.host_base[layer])
+            # canonical run for slot 7, then zero row for slot 2, then donor row 9 for slot 5
+            self.assertEqual(
+                sources, [host + 7 * ROW, geometry.zero_base, host + 9 * ROW]
+            )
+            self.assertEqual(
+                destinations, [arena + 7 * ROW, arena + 2 * ROW, arena + 5 * ROW]
+            )
+        d2h = blocks.d2h
+        self.assertEqual(d2h.shape, (LAYERS, 3, 4))  # 2, 5, 7 and checkpoint 11
+        self.assertEqual(
+            d2h[0, 0].tolist(),
+            [int(geometry.arena_base[0]) + s * ROW for s in (2, 5, 7, 11)],
+        )
+        self.assertEqual(
+            d2h[0, 1].tolist(),
+            [int(geometry.host_base[0]) + s * ROW for s in (2, 5, 7, 11)],
+        )
+        self.assertEqual(blocks.h2d_runs, (1, 1, 1))
+        self.assertEqual(blocks.h2d_bytes, 3 * ROW * LAYERS)
+        self.assertEqual(blocks.d2h_bytes, 4 * ROW * LAYERS)
+        copies = blocks.layer_copies(1)
+        self.assertEqual(len(copies.h2d_sources), 3)
+        self.assertIs(
+            copies.h2d_sources[1], geometry.zero_rows
+        )  # zero run reads the pinned zero rows
+        self.assertEqual(len(copies.d2h_sources), 4)
+
+        self.assertEqual(copies.h2d_bounds[0][0, 1].item(), geometry.zero_base)
+        self.assertEqual(copies.h2d_bounds[0][1, 1].item(), ROW)
+        self.assertEqual(copies.d2h_bounds[0][3].tolist(), [geometry.rows * ROW] * 4)
+
+    def test_slots_sharing_one_donor_write_distinct_rows_in_one_batch(self):
+        family = _slot_family()
+        geometry = family.tensors[0]
+        blocks = _FamilyBlocks(family)
+        blocks.update(_snapshot([2, 5, 6, 8], cow=((5, 9), (6, 9), (8, 12))))
+        self.assertEqual(blocks.h2d_runs, (1, 0, 3))
+        self.assertEqual(blocks.h2d.shape, (LAYERS, 3, 4))
+        for ordinal in range(LAYERS):
+            copies = blocks.layer_copies(ordinal)
+            arena = ordinal % family.arena_count
+            self.assertEqual(
+                copies.h2d[0].tolist(),
+                [int(geometry.host_base[ordinal]) + s * ROW for s in (2, 9, 9, 12)],
+            )
+            self.assertEqual(
+                copies.h2d[1].tolist(),
+                [int(geometry.arena_base[arena]) + s * ROW for s in (2, 5, 6, 8)],
+            )
+            self.assertEqual(copies.h2d_sources, [f"host{ordinal}"] * 4)
+            self.assertEqual(copies.h2d_destinations, [f"arena{arena}"] * 4)
+
+    def test_blocks_rebuild_only_when_slot_sets_change(self):
+        blocks = _FamilyBlocks(_slot_family())
+        self.assertTrue(blocks.update(_snapshot([3, 4], version=1)))
+        self.assertFalse(blocks.update(_snapshot([3, 4], version=1)))
+        self.assertTrue(
+            blocks.update(_snapshot([3, 4], version=1, tracked=(8,), mode="decode"))
+        )
+        self.assertEqual(blocks.d2h.shape[2], 2)  # run (3,4) plus checkpoint 8
+        self.assertTrue(blocks.update(_snapshot([3, 4], version=1, mode="decode")))
+        self.assertEqual(blocks.d2h.shape[2], 1)
+        self.assertTrue(blocks.update(_snapshot([3, 4], version=1, cow=((4, 12),))))
+        self.assertEqual(blocks.h2d_runs, (1, 0, 1))
+        self.assertTrue(blocks.update(_snapshot([3, 4], version=2)))
+        self.assertEqual(blocks.h2d_runs, (1, 0, 0))
+
+
+def kimi_decode_state_slots():
+    """Slot per layer in consumer order: family slot base + ordinal parity."""
+    slots = {}
+    for base, layer_ids in (
+        (KIMI_KDA_SLOT_BASE, KIMI_LINEAR_48B_KDA_LAYER_IDS),
+        (KIMI_MLA_SLOT_BASE, KIMI_LINEAR_48B_MLA_LAYER_IDS),
+    ):
+        for ordinal, layer_id in enumerate(layer_ids):
+            slots[layer_id] = base + ordinal % KIMI_ARENA_COUNT
+    return tuple(slots[layer] for layer in range(KIMI_LINEAR_48B_LAYER_COUNT))
+
+
+class CaptureHarness:
+    def __init__(self, consumer_slots):
+        self.log = []
+        self.active_stream = None
+        self.next_event = 0
+        self.main_stream = self.Stream(self, "main", 101)
+        self.state_streams = tuple(
+            self.Stream(self, f"state{slot}", 200 + slot)
+            for slot in range(max(consumer_slots) + 1)
+        )
+        self.machine = DecodeGraphStateMachine(
+            state=SimpleNamespace(device="cuda"),
+            state_streams=self.state_streams,
+            consumer_order=tuple(range(len(consumer_slots))),
+            consumer_state_slots=consumer_slots,
+            state_wait=self.state_wait,
+            state_write=self.state_write,
+            current_stream=lambda _device: self.main_stream,
+            event_factory=self.new_event,
+            stream_context=self.use_stream,
+        )
+
+    class Stream:
+        def __init__(self, harness, name, pointer):
+            self.harness = harness
+            self.name = name
+            self.cuda_stream = pointer
+
+        def wait_event(self, event):
+            self.harness.log.append(("wait_event", self.name, event.name))
+
+    class Event:
+        def __init__(self, harness, name):
+            self.harness = harness
+            self.name = name
+
+        def record(self, stream):
+            self.harness.log.append(("record", self.name, stream.name))
+
+    def new_event(self):
+        event = self.Event(self, f"event{self.next_event}")
+        self.next_event += 1
+        return event
+
+    @contextmanager
+    def use_stream(self, stream):
+        prior, self.active_stream = self.active_stream, stream
+        try:
+            yield
+        finally:
+            self.active_stream = prior
+
+    def state_wait(self, _state, slot, value):
+        self.log.append(("state_wait", self.active_stream.name, slot, value))
+
+    def state_write(self, _state, slot, value):
+        self.log.append(("state_write", self.active_stream.name, slot, value))
+
+    def capture(self):
+        start = len(self.log)
+        for consumer_id in self.machine.consumer_order:
+            self.machine.begin_consumer(consumer_id)
+            self.log.append(("consume", consumer_id))
+            self.machine.end_consumer(consumer_id)
+        self.machine.finish_capture()
+        return self.log[start:]
+
+
+def normalized_topology(log):
+    event_names = {}
+
+    def normalize(value):
+        if isinstance(value, str) and value.startswith("event"):
+            if value not in event_names:
+                event_names[value] = f"event{len(event_names)}"
+            return event_names[value]
+        return value
+
+    return [tuple(normalize(value) for value in entry) for entry in log]
+
+
+class TestDecodeGraphStateMachine(unittest.TestCase):
+    def test_dense_two_slot_ready_consumed_and_tail_join_topology(self):
+        slots = (0, 1, 0, 1)
+        harness = CaptureHarness(slots)
+        log = harness.capture()
+
+        ready_positions = [
+            index for index, entry in enumerate(log) if entry[0] == "state_wait"
+        ]
+        consume_positions = [
+            index for index, entry in enumerate(log) if entry[0] == "consume"
+        ]
+        consumed_positions = [
+            index for index, entry in enumerate(log) if entry[0] == "state_write"
+        ]
+        self.assertEqual(len(ready_positions), len(slots))
+        self.assertEqual(len(consume_positions), len(slots))
+        self.assertEqual(len(consumed_positions), len(slots))
+        self.assertEqual(SCALA_STATE_READY, 1)
+        self.assertEqual(SCALA_STATE_CONSUMED, 0)
+        self.assertEqual(
+            [log[position][3] for position in ready_positions],
+            [SCALA_STATE_READY] * len(slots),
+        )
+        self.assertEqual(
+            [log[position][3] for position in consumed_positions],
+            [SCALA_STATE_CONSUMED] * len(slots),
+        )
+        for ready, consume, consumed in zip(
+            ready_positions, consume_positions, consumed_positions
+        ):
+            self.assertLess(ready, consume)
+            self.assertLess(consume, consumed)
+
+        self.assertEqual(
+            log[-4:],
+            [
+                ("record", "event10", "state0"),
+                ("wait_event", "main", "event10"),
+                ("record", "event11", "state1"),
+                ("wait_event", "main", "event11"),
+            ],
+        )
+        self.assertEqual(len(harness.machine.retained_events), 12)
+        self.assertIsNone(harness.machine.main_stream_pointer)
+
+    def test_kimi_four_slot_topology_is_static_across_captures(self):
+        slots = kimi_decode_state_slots()
+        self.assertEqual(
+            slots,
+            (
+                0,
+                1,
+                0,
+                2,
+                1,
+                0,
+                1,
+                3,
+                0,
+                1,
+                0,
+                2,
+                1,
+                0,
+                1,
+                3,
+                0,
+                1,
+                0,
+                2,
+                1,
+                0,
+                1,
+                3,
+                0,
+                1,
+                2,
+            ),
+        )
+
+        harness = CaptureHarness(slots)
+        first = harness.capture()
+        second = harness.capture()
+        self.assertEqual(normalized_topology(first), normalized_topology(second))
+
+        consumed_order = [entry[1] for entry in first if entry[0] == "consume"]
+        self.assertEqual(consumed_order, list(range(27)))
+        wait_slots = [entry[2] for entry in first if entry[0] == "state_wait"]
+        write_slots = [entry[2] for entry in first if entry[0] == "state_write"]
+        wait_values = [entry[3] for entry in first if entry[0] == "state_wait"]
+        write_values = [entry[3] for entry in first if entry[0] == "state_write"]
+        self.assertEqual(wait_slots, list(slots))
+        self.assertEqual(write_slots, list(slots))
+        self.assertEqual(wait_values, [SCALA_STATE_READY] * len(slots))
+        self.assertEqual(write_values, [SCALA_STATE_CONSUMED] * len(slots))
+
+        tail = first[-8:]
+        self.assertEqual(
+            [entry[2] for entry in tail if entry[0] == "record"],
+            ["state0", "state1", "state2", "state3"],
+        )
+        self.assertEqual(
+            [entry[1] for entry in tail if entry[0] == "wait_event"],
+            ["main", "main", "main", "main"],
+        )
+        self.assertEqual(set(slots), {0, 1, 2, 3})
 
 
 if __name__ == "__main__":

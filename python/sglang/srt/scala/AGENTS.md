@@ -231,17 +231,16 @@ Quick CPU checks from the repository root with SGLang's test dependencies:
 python -m pytest -q test/registered/unit/scala/test_scala_runtime_selection.py \
   test/registered/unit/scala/test_scala_scheduler_hooks.py \
   test/registered/unit/scala/test_membership.py \
-  test/registered/unit/scala/test_decode_state_machine.py
+  test/registered/unit/scala/test_program.py::TestDecodeGraphStateMachine
 ```
 
 For shared hooks, also check native tests with SCALA disabled. Pick further
 tests in [the SCALA suite](../../../../test/registered/unit/scala/) by risk:
 
 - Shared pages and checkpoint reuse: `test_membership_property.py`,
-  `test_radix_eviction_quarantine.py`, `test_recurrent_checkpoint.py`.
+  `test_radix_eviction_quarantine.py`, `test_resident_layers.py`.
 - Progress after retraction: `test_scala_decode_bubble_admission.py`.
-- Descriptors and launch order: `test_engine_blocks.py`, `test_program.py`,
-  `test_scala_runner_wiring.py`.
+- Descriptors and launch order: `test_program.py`, `test_scala_runner_wiring.py`.
 - Buffers and residency: `test_kimi_pool_binding.py`, `test_resident_layers.py`,
   `test_scala_configurator.py`.
 - External readers: `test_scala_canonical_drain.py`, `test_scala_pd.py`.
