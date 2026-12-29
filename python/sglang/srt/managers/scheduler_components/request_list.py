@@ -139,6 +139,10 @@ class KeyedReqList(ReqList):
         return req in self._reqs
 
 
+def _identity(item: Req) -> Req:
+    return item
+
+
 class IndexedReqList(ReqList):
     """The default list: items in an order the owner sets, held in a list, for a
     queue scanned in order and dropped from in batches. An owner that wraps each
@@ -149,7 +153,7 @@ class IndexedReqList(ReqList):
         kind: ListKind,
         *,
         abort: Optional[Callable[[AbortReq], None]] = None,
-        req_of: Callable[[Any], Req] = lambda x: x,
+        req_of: Callable[[Any], Req] = _identity,
         on_leave: Optional[Callable[[List[Req]], None]] = None,
         track_predicate: Optional[Callable[[Req], bool]] = None,
     ) -> None:
@@ -280,6 +284,8 @@ class IndexedReqList(ReqList):
 
     def __iter__(self) -> Iterator[Req]:
         self._compact()
+        if self._req_of is _identity:
+            return iter(self._items)
         return map(self._req_of, self._items)
 
     def __len__(self) -> int:
