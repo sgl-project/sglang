@@ -597,13 +597,6 @@ class FunctionCallParser:
             for tool in self.tools
         ]
 
-    def constrains_auto_tool_choice(self) -> bool:
-        """Whether automatic tool choice takes the tools' structural tag."""
-        return (
-            any(tool.function.strict for tool in self.tools)
-            or self.tool_strict_level >= ToolStrictLevel.FUNCTION
-        )
-
     def should_constrain_reasoning_in_tag(
         self, *, reasoning_parser: Optional[str], tool_choice: Union[ToolChoice, str]
     ) -> bool:
@@ -612,6 +605,13 @@ class FunctionCallParser:
             and reasoning_parser == self._tag_reasoning_parser
             and (tool_choice == "required" or isinstance(tool_choice, ToolChoice))
             and self.detector.supports_structural_tag()
+        )
+
+    def constrains_auto_tool_choice(self) -> bool:
+        """Whether automatic tool choice takes the tools' structural tag."""
+        return (
+            any(tool.function.strict for tool in self.tools)
+            or self.tool_strict_level >= ToolStrictLevel.FUNCTION
         )
 
     def uses_full_assistant_constraint(self) -> bool:
