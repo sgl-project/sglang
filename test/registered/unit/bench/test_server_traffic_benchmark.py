@@ -38,6 +38,9 @@ class _ServerHandler(BaseHTTPRequestHandler):
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.arrivals.append((body["messages"][0]["content"], arrival))
+        if body["messages"][-1]["content"] == "fail":
+            self.send_error(503)
+            return
         message = {"role": "assistant", "content": "hi"}
         choice = {"index": 0, "message": message, "finish_reason": "length"}
         usage = {"completion_tokens": 1, "prompt_tokens": 1}
@@ -136,6 +139,18 @@ class TestServerTrafficCiCacheFlush(_BenchmarkRunTestCase):
                 self.server.flushes.clear()
                 self._run([row], backend="sglang-oai-chat")
                 self.assertEqual(len(self.server.flushes), flushes)
+
+
+class TestServerTrafficFailedRequests(_BenchmarkRunTestCase):
+    def test_summary_counts_failed_turns(self):
+        """Count measured turns even when they belong to one conversation."""
+        row = DatasetRow(prompt=["first", "second", "fail"], prompt_len=1, output_len=1)
+        self._run([row], backend="vllm-chat")
+
+        with open(os.path.join(self.output_dir.name, "result.jsonl")) as f:
+            record = json.load(f)
+        self.assertEqual(record["completed"], 2)
+        self.assertEqual(record["failed"], 1)
 
 
 class TestServerTrafficSteadyState(_BenchmarkRunTestCase):
