@@ -7,7 +7,7 @@ def launch_from_copy(argv, *, module="sglang.launch_server"):
     if find_spec("sglang_live_update") is None:
         raise RuntimeError(
             "--enable-live-update requires the development package. "
-            "Install the matching sglang-live-update wheel in the server environment."
+            "Run 'python -m pip install -e ./tools/live_update' from the SGLang repository root."
         )
     from sglang_live_update.bootstrap import launch_from_copy as launch
 
