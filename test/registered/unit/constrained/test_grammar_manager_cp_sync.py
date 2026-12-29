@@ -147,7 +147,7 @@ def _worker(rank, rendezvous):
             requests[35].grammar = None
             # Only one replica times out. All replicas must reject request32.
             if rank % 4 == 3:
-                requests[32].grammar_wait_ct = 99
+                requests[32].grammar_wait_ct = 100
             manager.grammar_queue = requests[:]
             first = manager.get_ready_grammar_requests()
             expected = sorted(common | {0, 25, 35}) + [27, 28, 29, 32]
