@@ -82,7 +82,8 @@ from sglang.srt.speculative.dfly_utils import (
     split_dfly_drafts_for_verify,
 )
 from sglang.srt.speculative.draft_worker_common import (
-    build_draft_tp_worker,
+    alloc_draft_runner_memory_pool,
+    build_draft_model_runner,
     make_draft_block_spec_info,
     make_draft_input_v2,
 )
@@ -133,7 +134,6 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
         super().__init__()
         self.server_args = server_args
         self._target_worker = target_worker
-        self._draft_worker = None
         self.model_runner = target_worker.model_runner
         self._init_draft(gpu_id, nccl_port)
         self._tp_sync = SpecTpSync(get_dp_tp_group())
@@ -853,7 +853,7 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
         self.device = self.target_worker.device
         self._target_model = _hyv4_language_model(self.model_runner.model)
         # The draft reads and writes target KV, so it must run the target's DSA backend.
-        bundle = build_draft_tp_worker(
+        self.draft_model_runner = build_draft_model_runner(
             server_args=self.server_args,
             gpu_id=gpu_id,
             nccl_port=nccl_port,
@@ -861,9 +861,7 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
             algo_label="DFLY",
             attention_backend_override=attention_backends()[0],
         )
-        self._draft_worker = bundle.draft_worker
-        self.draft_model_runner = bundle.draft_model_runner
-        self.draft_model = bundle.draft_model
+        self.draft_model = self.draft_model_runner.model
         if not getattr(self.draft_model, "is_hyv4_dfly_draft", False):
             raise ValueError(
                 f"DFLY needs the HYV4ForCausalLMDFly draft, got {type(self.draft_model)}"
@@ -897,6 +895,26 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
     def draft_model_runners(self) -> tuple:
         return (self.draft_model_runner,)
 
+    def token_indexed_draft_runners(self) -> tuple:
+        return ()
+
+    def fixed_kv_overhead_bytes(self, req_to_token_rows: int) -> int:
+        from sglang.srt.speculative.dfly_utils import vl_dfly_buffer_bytes
+
+        nbytes = vl_dfly_buffer_bytes(
+            spec=self.spec,
+            hidden_size=self._target_model.config.hidden_size,
+            hidden_dtype=self.model_runner.model_config.dtype,
+            num_request_rows=req_to_token_rows,
+        )
+        logger.info(
+            "DFLY request state and verify buffers: %d request rows, %.2f GB "
+            "charged to the KV budget.",
+            req_to_token_rows,
+            nbytes / (1 << 30),
+        )
+        return nbytes
+
     @property
     def spec_v2_attn_backends(self) -> tuple:
         return (self.model_runner.attn_backend, self.draft_model_runner.attn_backend)
@@ -908,7 +926,8 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
         token_to_kv_pool_allocator=None,
         sampling_params_pool=None,
     ):
-        self._draft_worker.alloc_memory_pool(
+        alloc_draft_runner_memory_pool(
+            self.draft_model_runner,
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
@@ -944,7 +963,7 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
         self._state.invalidate_all()
 
     def init_attention_backends(self):
-        self._draft_worker.init_attention_backends()
+        self.draft_model_runner.init_attention_backends()
         self._physical_ids = self._check_attention_backends()
         self._check_target_kv_layers()
         # One-shot MHA prefill bypasses the MLA core where the top-k capture records.
@@ -985,7 +1004,7 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
         self._capture.disarm()
 
     def init_cuda_graphs(self):
-        self._draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
+        self.draft_model_runner.init_cuda_graphs(capture_decode_cuda_graph=False)
 
     def forward_batch_generation(
         self,
