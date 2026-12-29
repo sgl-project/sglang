@@ -3,24 +3,25 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+import triton
 from packaging import version
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.utils import is_gfx1250_supported
+from sglang.srt.utils.common import torch_release
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 # Before torch 2.13, the kernel torch picks for queries under 128 tokens calls
-# tl.make_block_ptr, which the Triton 3.9 of the gfx1250 images no longer has.
-# BACKEND=TRITON always takes the general kernel, which does not.
+# tl.make_block_ptr, which Triton 3.9 removed. BACKEND=TRITON always takes the
+# general kernel, which does not.
 _KERNEL_OPTIONS = (
     {"BACKEND": "TRITON"}
-    if is_gfx1250_supported() and version.parse(torch.__version__).release < (2, 13)
+    if torch_release < (2, 13) and version.parse(triton.__version__).release >= (3, 9)
     else None
 )
 
