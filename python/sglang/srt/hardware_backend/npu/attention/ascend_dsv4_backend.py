@@ -23,6 +23,7 @@ from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     late_layer_tail_layout,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import swa_ring_rows
+from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
@@ -2863,6 +2864,12 @@ class LowRatioCompressAscendBackendMixin:
             )
         setattr(fm, f"c{ratio}_index_page_table", index_page_table)
 
+    def _alloc_graph_metadata_buffer(self, probe: torch.Tensor) -> torch.Tensor:
+        with self._memory_saver_adapter.region(
+            tag=GPU_MEMORY_TYPE_CUDA_GRAPH, enable_cpu_backup=True
+        ):
+            return torch.zeros_like(probe)
+
     def _init_dsv41_graph_metadata(
         self,
         metadata,
@@ -2939,7 +2946,7 @@ class LowRatioCompressAscendBackendMixin:
                 probe = self._dsv41_smla_schedule(probe_batch, ratio, bs, metadata)
                 buf = self.graph_metadata.get(key)
                 if buf is None or buf.shape != probe.shape:
-                    buf = torch.zeros_like(probe)
+                    buf = self._alloc_graph_metadata_buffer(probe)
                     self.graph_metadata[key] = buf
                 buf.copy_(probe)
                 metadata.kernel_metadata[f"{attention_type}_metadata"] = buf
@@ -2966,7 +2973,7 @@ class LowRatioCompressAscendBackendMixin:
             key = f"kernel_metadata_{attention_type}"
             buf = self.graph_metadata.get(key)
             if buf is None or buf.shape != probe.shape:
-                buf = torch.zeros_like(probe)
+                buf = self._alloc_graph_metadata_buffer(probe)
                 self.graph_metadata[key] = buf
             metadata.kernel_metadata[f"{attention_type}_metadata"] = buf
         for ratio in self._dsv41_low_ratios():
@@ -2992,7 +2999,7 @@ class LowRatioCompressAscendBackendMixin:
             key = f"kernel_metadata_c{ratio}a_qli"
             buf = self.graph_metadata.get(key)
             if buf is None or buf.shape != probe.shape:
-                buf = torch.zeros_like(probe)
+                buf = self._alloc_graph_metadata_buffer(probe)
                 self.graph_metadata[key] = buf
             metadata.kernel_metadata[f"c{ratio}a_qli_metadata"] = buf
 
@@ -3034,7 +3041,7 @@ class LowRatioCompressAscendBackendMixin:
         key = f"kernel_metadata_c{candidate_ratio}a_qli_candidate"
         buf = self.graph_metadata.get(key)
         if buf is None or buf.shape != probe.shape:
-            buf = torch.zeros_like(probe)
+            buf = self._alloc_graph_metadata_buffer(probe)
             self.graph_metadata[key] = buf
         metadata.kernel_metadata[f"c{candidate_ratio}a_qli_candidate_metadata"] = buf
 
@@ -3064,7 +3071,7 @@ class LowRatioCompressAscendBackendMixin:
             key = f"kernel_metadata_c{candidate_ratio}a_qsli"
             buf = self.graph_metadata.get(key)
             if buf is None or buf.shape != probe.shape:
-                buf = torch.zeros_like(probe)
+                buf = self._alloc_graph_metadata_buffer(probe)
                 self.graph_metadata[key] = buf
             metadata.kernel_metadata[f"c{candidate_ratio}a_qsli_metadata"] = buf
 
@@ -3947,106 +3954,114 @@ class DeepseekV4AscendAttnBackend(
         block_tables_shape = self.graph_metadata["block_tables"].shape
         max_pages = block_tables_shape[1]
 
-        if getattr(self, "request_window", None) is None:
-            # Draft ring uses fixed ring_pages columns; paged SWA uses max_pages.
-            ring = self._draft_swa_ring_size
-            swa_pages = ring // self.page_size if ring is not None else max_pages
-            self.graph_metadata["swa_page_table"] = torch.full(
-                (max_bs, swa_pages), -1, dtype=torch.int32, device=device
-            )
-
-        if self._dsv4_has_c4:
-            self.graph_metadata["c4_page_table"] = torch.full(
-                (max_bs, max_pages), -1, dtype=torch.int32, device=device
-            )
-            self.graph_metadata["c128_page_table"] = torch.full(
-                (max_bs, max_pages), -1, dtype=torch.int32, device=device
-            )
-
-        # V4.1 low-ratio indexer page tables: the FULL table expanded to the
-        # index pool's page granularity (full page p -> index pages
-        # [k*p, k*p + k), k = blocks_per_page). One shared buffer per ratio,
-        # row-sliced into each bucket's metadata and rewritten in place by the
-        # replay refresh -- the same lifecycle as the page tables above.
-        if self._dsv4_has_low_ratio:
-            from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-                DSV41_INDEX_PAGE_SIZE,
-            )
-
-            for ratio in self._dsv41_low_ratios():
-                slots_per_page = self.page_size // ratio
-                assert slots_per_page % DSV41_INDEX_PAGE_SIZE == 0, (
-                    f"ratio-{ratio} index pages of {DSV41_INDEX_PAGE_SIZE} slots do "
-                    f"not tile a FULL page of {slots_per_page} slots"
+        # Shared page tables and kernel metadata are reused across bs buckets,
+        # so tag them as cuda_graph like the CUDA DSA backend. Backup keeps
+        # idle/window replay paths safe where a replay refresh is skipped.
+        with self._memory_saver_adapter.region(
+            tag=GPU_MEMORY_TYPE_CUDA_GRAPH, enable_cpu_backup=True
+        ):
+            if getattr(self, "request_window", None) is None:
+                # Draft ring uses fixed ring_pages columns; paged SWA uses max_pages.
+                ring = self._draft_swa_ring_size
+                swa_pages = ring // self.page_size if ring is not None else max_pages
+                self.graph_metadata["swa_page_table"] = torch.full(
+                    (max_bs, swa_pages), -1, dtype=torch.int32, device=device
                 )
-                blocks_per_page = slots_per_page // DSV41_INDEX_PAGE_SIZE
-                self.graph_metadata[f"dsv41_index_page_table_c{ratio}"] = torch.full(
-                    (max_bs, max_pages * blocks_per_page),
-                    -1,
+
+            if self._dsv4_has_c4:
+                self.graph_metadata["c4_page_table"] = torch.full(
+                    (max_bs, max_pages), -1, dtype=torch.int32, device=device
+                )
+                self.graph_metadata["c128_page_table"] = torch.full(
+                    (max_bs, max_pages), -1, dtype=torch.int32, device=device
+                )
+
+            # V4.1 low-ratio indexer page tables: the FULL table expanded to the
+            # index pool's page granularity (full page p -> index pages
+            # [k*p, k*p + k), k = blocks_per_page). One shared buffer per ratio,
+            # row-sliced into each bucket's metadata and rewritten in place by the
+            # replay refresh -- the same lifecycle as the page tables above.
+            if self._dsv4_has_low_ratio:
+                from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+                    DSV41_INDEX_PAGE_SIZE,
+                )
+
+                for ratio in self._dsv41_low_ratios():
+                    slots_per_page = self.page_size // ratio
+                    assert slots_per_page % DSV41_INDEX_PAGE_SIZE == 0, (
+                        f"ratio-{ratio} index pages of {DSV41_INDEX_PAGE_SIZE} slots do "
+                        f"not tile a FULL page of {slots_per_page} slots"
+                    )
+                    blocks_per_page = slots_per_page // DSV41_INDEX_PAGE_SIZE
+                    self.graph_metadata[f"dsv41_index_page_table_c{ratio}"] = (
+                        torch.full(
+                            (max_bs, max_pages * blocks_per_page),
+                            -1,
+                            dtype=torch.int32,
+                            device=device,
+                        )
+                    )
+
+            if not self._uses_v4_kernel_metadata:
+                return
+
+            # Sizes come from the V4 kernels' ABI rather than from probing synthetic
+            # inputs. c1a/c4a/c128a/li_quant serve the V4 kernels; V4.1 sizes its own
+            # buffers through the ds41 probes.
+            attention_metadata_size = (
+                npu_attention_ops.get_mixed_quant_sparse_flash_mla_metadata_size()
+                if is_npu_arch35()
+                else npu_attention_ops.get_sparse_flash_mla_metadata_size()
+            )
+            if self._dsv4_has_c4:
+                for key in (
+                    "kernel_metadata_c1a",
+                    "kernel_metadata_c4a",
+                    "kernel_metadata_c128a",
+                ):
+                    self.graph_metadata[key] = torch.zeros(
+                        attention_metadata_size, dtype=torch.int32, device=device
+                    )
+                self.graph_metadata["kernel_metadata_li_quant"] = torch.zeros(
+                    npu_indexer_ops.get_quant_lightning_indexer_metadata_size(),
                     dtype=torch.int32,
                     device=device,
                 )
 
-        if not self._uses_v4_kernel_metadata:
-            return
-
-        # Sizes come from the V4 kernels' ABI rather than from probing synthetic
-        # inputs. c1a/c4a/c128a/li_quant serve the V4 kernels; V4.1 sizes its own
-        # buffers through the ds41 probes.
-        attention_metadata_size = (
-            npu_attention_ops.get_mixed_quant_sparse_flash_mla_metadata_size()
-            if is_npu_arch35()
-            else npu_attention_ops.get_sparse_flash_mla_metadata_size()
-        )
-        if self._dsv4_has_c4:
-            for key in (
-                "kernel_metadata_c1a",
-                "kernel_metadata_c4a",
-                "kernel_metadata_c128a",
-            ):
-                self.graph_metadata[key] = torch.zeros(
+                self.graph_metadata["c4_topk_indices"] = torch.full(
+                    (max_num_tokens, self._dsv4_index_topk),
+                    -1,
+                    dtype=torch.int32,
+                    device=device,
+                )
+            elif self.is_draft_worker:
+                # A draft worker empties the ratio list, so it matches neither
+                # generation gate -- but its decode graphs still run the SWA
+                # kernels, whose one dispatch table is c1a_metadata.
+                self.graph_metadata["kernel_metadata_c1a"] = torch.zeros(
                     attention_metadata_size, dtype=torch.int32, device=device
                 )
-            self.graph_metadata["kernel_metadata_li_quant"] = torch.zeros(
-                npu_indexer_ops.get_quant_lightning_indexer_metadata_size(),
-                dtype=torch.int32,
-                device=device,
-            )
 
-            self.graph_metadata["c4_topk_indices"] = torch.full(
-                (max_num_tokens, self._dsv4_index_topk),
-                -1,
-                dtype=torch.int32,
-                device=device,
-            )
-        elif self.is_draft_worker:
-            # A draft worker empties the ratio list, so it matches neither
-            # generation gate -- but its decode graphs still run the SWA
-            # kernels, whose one dispatch table is c1a_metadata.
-            self.graph_metadata["kernel_metadata_c1a"] = torch.zeros(
-                attention_metadata_size, dtype=torch.int32, device=device
-            )
-
-        if self._is_dspark_draft_worker:
-            block_size = self._dsv4_graph_tokens_per_req
-            sparse_width = _dspark_sparse_width(
-                self._dsv4_sliding_window_size, block_size
-            )
-            self.graph_metadata["ori_sparse_indices"] = torch.full(
-                (
-                    max_bs * block_size,
-                    self._dsv4_kv_head_num,
-                    sparse_width,
-                ),
-                -1,
-                dtype=torch.int32,
-                device=device,
-            )
-            self.graph_metadata["ori_topk_length"] = torch.zeros(
-                (max_bs * block_size, self._dsv4_kv_head_num),
-                dtype=torch.int32,
-                device=device,
-            )
+            if self._is_dspark_draft_worker:
+                block_size = self._dsv4_graph_tokens_per_req
+                sparse_width = _dspark_sparse_width(
+                    self._dsv4_sliding_window_size, block_size
+                )
+                self.graph_metadata["ori_sparse_indices"] = torch.full(
+                    (
+                        max_bs * block_size,
+                        self._dsv4_kv_head_num,
+                        sparse_width,
+                    ),
+                    -1,
+                    dtype=torch.int32,
+                    device=device,
+                )
+                self.graph_metadata["ori_topk_length"] = torch.zeros(
+                    (max_bs * block_size, self._dsv4_kv_head_num),
+                    dtype=torch.int32,
+                    device=device,
+                )
 
     def init_forward_metadata_out_graph(
         self,

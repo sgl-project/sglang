@@ -4,10 +4,13 @@ from typing import TYPE_CHECKING, Dict, Optional
 
 import torch
 
+from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
     get_exec,
 )
+from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -21,6 +24,7 @@ class GraphSharedOutput:
     """
 
     _process_shared: Optional[GraphSharedOutput] = None
+    _memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False)
 
     def __init__(
         self,
@@ -56,7 +60,13 @@ class GraphSharedOutput:
             and shared.max_rows >= max_rows
         ):
             return shared
-        cls._process_shared = cls(device=device, max_rows=max_rows)
+        shared = cls(device=device, max_rows=max_rows)
+        shared._memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=device.type == "npu"
+            and get_exec().features.enable_memory_saver
+            and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+        )
+        cls._process_shared = shared
         return cls._process_shared
 
     def get_logits_buffer(self, vocab_size: int, *, rows: int) -> torch.Tensor:
@@ -66,9 +76,12 @@ class GraphSharedOutput:
         )
         buffer = self._logits_buffers.get(vocab_size)
         if buffer is None:
-            buffer = torch.zeros(
-                (self.max_rows, vocab_size), dtype=torch.float, device=self.device
-            )
+            with self._memory_saver_adapter.region(
+                tag=GPU_MEMORY_TYPE_CUDA_GRAPH, enable_cpu_backup=True
+            ):
+                buffer = torch.zeros(
+                    (self.max_rows, vocab_size), dtype=torch.float, device=self.device
+                )
             self._logits_buffers[vocab_size] = buffer
         return buffer[:rows]
 
