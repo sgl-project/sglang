@@ -1434,31 +1434,12 @@ class TestRustServerExtension(CustomTestCase):
             instance.server.start_mm_workers.assert_not_called()
             resolve_mm.assert_not_called()
 
-    def test_a_rust_spec_refusal_launches_on_the_python_processor(self):
-        """A checkpoint the Rust MM spec refuses (a knob it cannot mirror) must
-        launch on SGLang's Python processor, not fail the launch."""
-        scheduler = SimpleNamespace(
-            server_args=sentinel.server_args,
-            processor=sentinel.processor,
-            model_config=sentinel.model_config,
-        )
-        with (
-            patch.object(server_module, "RustMmProcessor") as processor,
-            patch.object(
-                RustServer, "_build_mm_spec", side_effect=ValueError("do_normalize")
-            ),
-            self.assertLogs(server_module.logger, level="WARNING") as log,
-        ):
-            processor.return_value.resolve_spec.return_value = sentinel.mm_spec
-            self.assertIsNone(RustServer._resolve_multimodal(scheduler))
-        self.assertIn("do_normalize", log.output[0])
+    def test_what_the_rust_spec_cannot_serve_launches_on_the_python_processor(self):
+        """A knob that the Rust spec refuses, or a placeholder token that the Python
+        processor declares for a medium the Rust pipeline lacks, must not fail the launch."""
+        serves_images = Mock(return_value=SimpleNamespace(modalities=["image"]))
 
-    def test_a_medium_only_the_python_processor_declares_launches_on_it(self):
-        """A checkpoint whose Python processor declares a placeholder token for
-        a medium the Rust pipeline lacks must launch on the Python processor."""
-        rust_mm_spec = SimpleNamespace(modalities=["image"])
-
-        def resolve(model_type, **token_ids):
+        def resolve(model_type, *, build=serves_images, **token_ids):
             scheduler = SimpleNamespace(
                 server_args=sentinel.server_args,
                 processor=sentinel.processor,
@@ -1471,11 +1452,15 @@ class TestRustServerExtension(CustomTestCase):
             )
             with (
                 patch.object(server_module, "RustMmProcessor") as processor,
-                patch.object(RustServer, "_build_mm_spec", return_value=rust_mm_spec),
+                patch.object(RustServer, "_build_mm_spec", build),
             ):
                 processor.return_value.resolve_spec.return_value = sentinel.mm_spec
                 return RustServer._resolve_multimodal(scheduler)
 
+        refuses = Mock(side_effect=ValueError("do_normalize"))
+        with self.assertLogs(server_module.logger, level="WARNING") as log:
+            self.assertIsNone(resolve("qwen3_vl", build=refuses))
+        self.assertIn("do_normalize", log.output[0])
         self.assertIs(resolve("qwen3_vl", image_token_id=1), sentinel.mm_spec)
         media = dict(image_token_id=1, video_token_id=2)
         with self.assertLogs(server_module.logger, level="INFO") as log:

@@ -5,110 +5,73 @@ use std::path::Path;
 
 use dynamo_multimodal::models::qwen_vl::Resampler;
 use dynamo_multimodal::registry::{self, ProcessorSpec, build_processor};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::{SourceFrames, VideoPolicy, mm_error};
 use crate::ProcessorError;
 
-/// A family whose spec comes from the checkpoint directory, by its `RustMmFamily.name`.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MmDirFamily {
-    /// GLM-5.3-Flash.
-    Glm5Next,
-    DeepseekV41,
-    Inkling,
-    /// Nemotron 3.5 Super VL, with the server and `hf_config` values of `RustMmNemotronSpec`.
-    NemotronVl {
-        max_model_len: u32,
-        video_target_num_patches: u32,
-        video_maintain_aspect_ratio: bool,
-        video_pruning_rate: f64,
-        desired_fps: f64,
-        max_frames: u32,
-    },
-    /// Muse Spark Omni: images, and video and audio when the tokenizer names their tokens.
-    MuseSpark,
-    /// Kimi-K2.5 images.
-    KimiK25,
-    Llama4,
+/// The server and `hf_config` values of `RustMmNemotronSpec` that Rust reads.
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+pub struct NemotronValues {
+    pub max_model_len: u32,
+    pub video_target_num_patches: u32,
+    pub video_maintain_aspect_ratio: bool,
+    pub video_pruning_rate: f64,
+    pub desired_fps: f64,
+    pub max_frames: u32,
 }
 
-/// `family`'s spec for the checkpoint in `dir`, with the image `resample` of the
-/// processor SGLang loaded, and how SGLang samples its videos (`None`: no video).
+/// The spec of the checkpoint in `dir`, with the image `resample` of the processor SGLang
+/// loaded, and how SGLang samples its videos (`None`: no video). Nemotron needs `nemotron`.
 pub fn spec_from_model_dir(
-    family: MmDirFamily,
     dir: &Path,
     resample: Resampler,
+    nemotron: Option<NemotronValues>,
 ) -> Result<(ProcessorSpec, Option<VideoPolicy>), ProcessorError> {
-    let patch = match family {
+    let spec = registry::spec_from_model_dir(dir).map_err(mm_error)?;
+    let patch = match (&spec, nemotron) {
         // `--image-processor-backend` can load another class than the checkpoint declares,
         // and `glm4v.py` splits `max_image_tokens` across a request's videos.
-        MmDirFamily::Glm5Next => json!({"resample": resample, "video": {"budget": "split"}}),
-        MmDirFamily::NemotronVl {
-            max_model_len,
-            video_target_num_patches,
-            video_maintain_aspect_ratio,
-            video_pruning_rate,
-            ..
-        } => json!({
+        (ProcessorSpec::Glm5NextImage(_), _) => {
+            json!({"resample": resample, "video": {"budget": "split"}})
+        }
+        (ProcessorSpec::NemotronVl(_), Some(values)) => json!({
             "tile_rule": "native_round",
             "request_budget": "text_aware",
-            "max_model_len": max_model_len,
+            "max_model_len": values.max_model_len,
             "video": {
-                "target_num_patches": video_target_num_patches,
-                "maintain_aspect_ratio": video_maintain_aspect_ratio,
-                "pruning_rate": video_pruning_rate,
+                "target_num_patches": values.video_target_num_patches,
+                "maintain_aspect_ratio": values.video_maintain_aspect_ratio,
+                "pruning_rate": values.video_pruning_rate,
                 "missing_fps": "zero",
             },
         }),
-        // Python resizes these with one kernel under every `--image-processor-backend`,
+        (ProcessorSpec::NemotronVl(_), None) => return Err("Nemotron needs its values".into()),
+        // Python resizes the others with one kernel under every `--image-processor-backend`,
         // so `resample` does not apply.
-        MmDirFamily::DeepseekV41
-        | MmDirFamily::Inkling
-        | MmDirFamily::MuseSpark
-        | MmDirFamily::KimiK25
-        | MmDirFamily::Llama4 => json!({}),
+        _ => json!({}),
     };
-    let Value::Object(patch) = patch else {
-        unreachable!("every family's patch is a JSON object");
-    };
-    let spec = registry::spec_from_model_dir(dir)
-        .and_then(|spec| spec.merge_patch(&patch))
-        .map_err(mm_error)?;
+    let patch = patch.as_object().expect("every patch is a JSON object");
+    let spec = spec.merge_patch(patch).map_err(mm_error)?;
     // The launch serves a spec refused here with SGLang's Python processor.
     build_processor(spec.clone()).map_err(mm_error)?;
-    let video = match (family, &spec) {
-        (MmDirFamily::Glm5Next, ProcessorSpec::Glm5NextImage(spec)) => {
-            (spec.planner.video.as_ref()).map(|video| {
-                VideoPolicy::AtSource(SourceFrames::Glm {
-                    fps: video.fps,
-                    max_frames: video.max_frames,
-                })
+    let frames = match &spec {
+        ProcessorSpec::Glm5NextImage(spec) => {
+            (spec.planner.video.as_ref()).map(|video| SourceFrames::Glm {
+                fps: video.fps,
+                max_frames: video.max_frames,
             })
         }
-        (
-            MmDirFamily::NemotronVl {
-                desired_fps,
-                max_frames,
-                ..
-            },
-            ProcessorSpec::NemotronVl(spec),
-        ) => (spec.video.is_some()).then_some(VideoPolicy::AtSource(SourceFrames::Nemotron {
-            fps: desired_fps,
-            max_frames,
-        })),
-        (MmDirFamily::MuseSpark, ProcessorSpec::MuseSparkOmni(spec)) => {
-            (spec.video.clone()).map(|muse| VideoPolicy::AtSource(SourceFrames::Muse(muse)))
+        ProcessorSpec::NemotronVl(spec) => {
+            (spec.video.as_ref().and(nemotron)).map(|values| SourceFrames::Nemotron {
+                fps: values.desired_fps,
+                max_frames: values.max_frames,
+            })
         }
-        (MmDirFamily::DeepseekV41, ProcessorSpec::DeepseekV41(_))
-        | (MmDirFamily::Inkling, ProcessorSpec::Inkling(_))
-        | (MmDirFamily::MuseSpark, ProcessorSpec::MuseSpark(_))
-        | (MmDirFamily::KimiK25, ProcessorSpec::KimiK25(_))
-        | (MmDirFamily::Llama4, ProcessorSpec::Llama4(_)) => None,
-        _ => return Err(format!("{} does not hold a {family:?} checkpoint", dir.display()).into()),
+        ProcessorSpec::MuseSparkOmni(spec) => spec.video.clone().map(SourceFrames::Muse),
+        _ => None,
     };
-    Ok((spec, video))
+    Ok((spec, frames.map(VideoPolicy::AtSource)))
 }
 
 /// How SGLang's items take one family's tensors.

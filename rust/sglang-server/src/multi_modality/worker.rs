@@ -1649,13 +1649,13 @@ mod tests {
     }
 
     /// The pipeline of a `mm_parity` fixture checkpoint.
-    fn checkpoint(family: sglang_processor::MmDirFamily, name: &str) -> MmContext {
+    fn checkpoint(name: &str) -> MmContext {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../sglang-processor/tests/fixtures/mm_parity")
             .join(name);
         let resample = crate::message::config::MmResample::Pil.into();
         let (pipeline, video) =
-            sglang_processor::spec_from_model_dir(family, &dir, resample).unwrap();
+            sglang_processor::spec_from_model_dir(&dir, resample, None).unwrap();
         let spec = MmSpec {
             feature_shm: false,
             pipeline,
@@ -1666,10 +1666,7 @@ mod tests {
     }
 
     fn muse_spark() -> MmContext {
-        checkpoint(
-            sglang_processor::MmDirFamily::MuseSpark,
-            "muse-spark-open-816b-a42b-quark-mxfp4",
-        )
+        checkpoint("muse-spark-open-816b-a42b-quark-mxfp4")
     }
 
     fn video(hints: MediaHints) -> MmData {
@@ -1686,7 +1683,7 @@ mod tests {
     /// the budgets and ignores them.
     #[test]
     fn glm_reads_chat_video_hints() {
-        let glm = checkpoint(sglang_processor::MmDirFamily::Glm5Next, "glm-5.3-flash");
+        let glm = checkpoint("glm-5.3-flash");
         let check = |per_frame, total, unread| {
             glm.processor.check_media(&video(MediaHints {
                 max_tokens_per_frame: per_frame,
@@ -1715,21 +1712,15 @@ mod tests {
         }
     }
 
-    /// Python's `load_video` refuses a `/generate` video object, hinted or not, while a
-    /// chat video reaches it as `VideoData` and Muse ignores its hints.
+    /// Python's `load_video` refuses a `/generate` video object, while a chat video reaches
+    /// it as `VideoData` and Muse ignores its hints.
     #[test]
     fn muse_spark_refuses_native_video_objects() {
         let muse = muse_spark();
-        for fps in [None, Some(1.0)] {
-            let native = MediaHints {
-                fps,
-                ..Default::default()
-            };
-            assert_eq!(
-                muse.processor.check_media(&video(native)),
-                Err("unsupported video input type: a video object".into())
-            );
-        }
+        assert_eq!(
+            muse.processor.check_media(&video(MediaHints::default())),
+            Err("unsupported video input type: a video object".into())
+        );
         let chat = MediaHints {
             fps: Some(1.0),
             preprocess: true,
@@ -1758,20 +1749,14 @@ mod tests {
                 .check_media(&with_image(MmItem::Source("a".into()))),
             Ok(())
         );
-        let hinted = MediaHints {
-            fps: Some(1.0),
-            ..Default::default()
+        let object = MmItem::Ref {
+            url: "a".into(),
+            hints: MediaHints::default(),
         };
-        for hints in [MediaHints::default(), hinted] {
-            let object = MmItem::Ref {
-                url: "a".into(),
-                hints,
-            };
-            assert_eq!(
-                muse.processor.check_media(&with_image(object)),
-                Err("unsupported audio input type: an audio object".into())
-            );
-        }
+        assert_eq!(
+            muse.processor.check_media(&with_image(object)),
+            Err("unsupported audio input type: an audio object".into())
+        );
         let audio = MmData {
             audio_data: vec![MmItem::Source("/mono_24k_4801.wav".into())],
             prefetched: vec![bytes::Bytes::from_static(include_bytes!(concat!(

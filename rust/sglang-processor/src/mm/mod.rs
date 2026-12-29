@@ -16,7 +16,7 @@ use dynamo_multimodal::registry::{ProcessorSpec, build_processor};
 use dynamo_multimodal::video_decode::{Fit, FrameResize, RgbConversion, Video, VideoDecodeLimits};
 use dynamo_multimodal::{MmError, content_hash_bytes, token_layout};
 
-pub use spec::{MmDirFamily, spec_from_model_dir};
+pub use spec::{NemotronValues, spec_from_model_dir};
 pub use video::{SourceFrames, VideoConfig, VideoHints, VideoPolicy, VideoSampling, frame_indices};
 
 use std::f32::consts::FRAC_1_SQRT_2;
@@ -78,9 +78,8 @@ pub struct MmOutputItem {
 }
 
 impl MmProcessor {
-    /// The pipeline for a spec SGLang resolved from the model's HF processor
-    /// (`rust_server/multimodal.py::RustMmProcessor.resolve_spec`) or from
-    /// its checkpoint directory ([`spec_from_model_dir`]).
+    /// The pipeline for a spec from the model's HF processor (Python's
+    /// `RustMmProcessor.resolve_spec`) or its checkpoint directory ([`spec_from_model_dir`]).
     pub fn from_spec(
         spec: ProcessorSpec,
         video: Option<VideoPolicy>,
@@ -100,11 +99,9 @@ impl MmProcessor {
 
     /// Pre-resize video frames with `filter` instead of the host's kernel, to
     /// replay a reference recorded under another torch CPU dispatch.
-    pub fn with_presize_filter(self, filter: Resample) -> Self {
-        Self {
-            presize_filter: filter,
-            ..self
-        }
+    pub fn with_presize_filter(mut self, filter: Resample) -> Self {
+        self.presize_filter = filter;
+        self
     }
 
     /// The prompt ids to expand, when the family rewrites the prompt text before
@@ -296,7 +293,7 @@ impl MmProcessor {
         })
     }
 
-    /// The frames `QwenVLImageProcessor._process_mm_data_uncached` hands HF for one video.
+    /// The frames SGLang's processor for the family picks from one video.
     fn decode_video(&self, video: &MmVideo<'_>) -> Result<MmDecoded, ProcessorError> {
         let sampling = match &self.video {
             Some(VideoPolicy::Qwen(sampling)) => sampling,
@@ -304,7 +301,9 @@ impl MmProcessor {
                 let mut limits = video_limits();
                 limits.max_output_bytes = MAX_DECODED_BYTES;
                 let source = Video::open(&video.bytes, &limits).map_err(mm_error)?;
-                let indices = (frames.select(&video.hints, &source.info())).map_err(mm_error)?;
+                let info = source.info();
+                let indices = (frames.select(&video.hints, info.frame_count, info.average_fps))
+                    .map_err(mm_error)?;
                 return decode_frames(source, video.bytes, indices, None, &limits);
             }
             None => return Err("this model takes no video input".into()),

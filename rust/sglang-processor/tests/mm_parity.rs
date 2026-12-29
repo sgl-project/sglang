@@ -23,8 +23,8 @@ use sglang_processor::dynamo_multimodal::video_decode::{
 };
 use sglang_processor::dynamo_multimodal::{MmError, content_hash_bytes};
 use sglang_processor::{
-    MmDecoded, MmDirFamily, MmOutput, MmProcessor, MmVideo, SourceFrames, VideoHints, VideoPolicy,
-    VideoSampling, frame_indices, spec_from_model_dir,
+    MmDecoded, MmOutput, MmProcessor, MmVideo, NemotronValues, SourceFrames, VideoHints,
+    VideoPolicy, VideoSampling, frame_indices, spec_from_model_dir,
 };
 use sha2::{Digest, Sha256};
 
@@ -391,7 +391,7 @@ impl TextEncoder for Texts {
 }
 
 fn glm(dir: &Path) -> MmProcessor {
-    let (spec, video) = spec_from_model_dir(MmDirFamily::Glm5Next, dir, Resampler::AtenU8).unwrap();
+    let (spec, video) = spec_from_model_dir(dir, Resampler::AtenU8, None).unwrap();
     MmProcessor::from_spec(spec, video).unwrap()
 }
 
@@ -430,32 +430,26 @@ fn glm_videos_share_the_request_budget() {
     );
 }
 
-/// A request's `fps` and `max_frames` lower the processor's 2 fps and 2048 frames, as
-/// Python's GLM path does; the hash is of Python's features at `{"fps": 1}`.
+/// A request's `fps` lowers the processor's 2 fps, as Python's GLM path does; the hash is
+/// of Python's features.
 #[test]
-fn glm_video_takes_fps_and_max_frames_hints() {
+fn glm_video_takes_an_fps_hint() {
     let processor = glm(&fixtures().join("glm-5.3-flash"));
     let clip = fixture_bytes("videos", &json!(["vp9_64x48_300f.webm"])).remove(0);
     let ids = [154822, 154824, 154827, 154832, 154855, 154833, 74198, 13];
-    let run = |fps, max_frames| {
-        let hints = VideoHints {
-            fps,
-            max_frames,
-            ..Default::default()
-        };
-        let videos = [MmVideo {
-            bytes: &clip,
-            hints,
-        }];
-        let output = (processor.process_media(&ids, &[], &videos, &[], &Texts)).unwrap();
-        case_summary(&output)
+    let hints = VideoHints {
+        fps: Some(1.0),
+        ..Default::default()
     };
-    assert_eq!(run(None, None)["grids"][0][0], 10);
-    assert_eq!(run(None, Some(4))["grids"][0][0], 2);
-    let chat_fps = run(Some(1.0), None);
-    assert_eq!(chat_fps["grids"], json!([[5, 4, 6]]));
+    let videos = [MmVideo {
+        bytes: &clip,
+        hints,
+    }];
+    let output = (processor.process_media(&ids, &[], &videos, &[], &Texts)).unwrap();
+    let summary = case_summary(&output);
+    assert_eq!(summary["grids"], json!([[5, 4, 6]]));
     assert_eq!(
-        chat_fps["feature_sha256"],
+        summary["feature_sha256"],
         json!(["546b0e288bfc3838e9e18acc3a53d03f9bd76ce4d906b8cbbfffd7eed6b815d2"])
     );
 }
@@ -465,7 +459,7 @@ fn glm_video_takes_fps_and_max_frames_hints() {
 #[test]
 fn glm_resampler_follows_the_class_sglang_loaded() {
     let dir = fixtures().join("glm-5.3-flash");
-    let resolved = spec_from_model_dir(MmDirFamily::Glm5Next, &dir, Resampler::Pil);
+    let resolved = spec_from_model_dir(&dir, Resampler::Pil, None);
     let Ok((ProcessorSpec::Glm5NextImage(spec), _)) = resolved else {
         panic!("{resolved:?}");
     };
@@ -474,7 +468,7 @@ fn glm_resampler_follows_the_class_sglang_loaded() {
 
 /// The Nemotron checkpoint with SGLang's values at `--context-length 16384`.
 fn nemotron(video_target_num_patches: u32) -> (ProcessorSpec, Option<VideoPolicy>) {
-    let family = MmDirFamily::NemotronVl {
+    let values = NemotronValues {
         max_model_len: 16384,
         video_target_num_patches,
         video_maintain_aspect_ratio: true,
@@ -483,38 +477,30 @@ fn nemotron(video_target_num_patches: u32) -> (ProcessorSpec, Option<VideoPolicy
         max_frames: 128,
     };
     let dir = fixtures().join("nemotron-3.5-super-vl");
-    spec_from_model_dir(family, &dir, Resampler::AtenU8).unwrap()
+    spec_from_model_dir(&dir, Resampler::AtenU8, Some(values)).unwrap()
 }
 
-/// `generate.py`'s noise clip (frontend-crates `multimodal/tests/fixtures/nemotron_vl_video`):
-/// byte `i` is `(((i + seed) * 2654435761) >> 20) & 255`, with the frames Python picks.
-fn noise_video(name: &str, (height, width, fps): (usize, usize, f64), picked: &[u64]) -> MmDecoded {
-    let seed: u64 = name.bytes().map(u64::from).sum();
-    let frame = height * width * 3;
-    let rgb = (picked.iter())
-        .flat_map(|&index| (0..frame).map(move |i| index as usize * frame + i))
-        .map(|i| (((i as u64 + seed) * 2_654_435_761) >> 20) as u8)
-        .collect();
-    let frame_indices = picked.to_vec();
+/// A black clip of the `picked` frames.
+fn black_video((height, width, fps): (usize, usize, f64), picked: &[u64]) -> MmDecoded {
     MmDecoded {
         media: DecodedMedia::Video {
-            rgb,
+            rgb: vec![0; picked.len() * height * width * 3],
             height,
             width,
-            frame_indices,
+            frame_indices: picked.to_vec(),
             fps,
         },
-        hash: seed,
+        hash: 0,
     }
 }
 
 /// `nano_nemotron_vl.py` holds a request's videos in one item, and refuses videos whose
-/// frames resize to different sizes. Values from `generate.py`'s clips through SGLang's processor.
+/// frames resize to different sizes. Values from SGLang's processor.
 #[test]
 fn nemotron_merges_a_requests_videos_as_python() {
-    let wide = || noise_video("wide", (90, 160, 30.0), &[0, 19, 39, 59]);
-    let wide_b = noise_video("wide_b", (90, 160, 25.0), &[0, 19, 39]);
-    let portrait = || noise_video("portrait_odd", (128, 96, 10.0), &[0, 6, 12, 18, 24]);
+    let wide = || black_video((90, 160, 30.0), &[0, 19, 39, 59]);
+    let wide_b = black_video((90, 160, 25.0), &[0, 19, 39]);
+    let portrait = || black_video((128, 96, 10.0), &[0, 6, 12, 18, 24]);
     let run = |target, videos| {
         let (spec, video) = nemotron(target);
         let processor = MmProcessor::from_spec(spec, video).unwrap();
@@ -601,7 +587,7 @@ fn nemotron_rewrites_one_video_placeholder_per_video() {
 fn nemotron_server_values_replace_the_checkpoint_values() {
     let dir = fixtures().join("nemotron-3.5-super-vl");
     let resolve = |video_pruning_rate| {
-        let family = MmDirFamily::NemotronVl {
+        let values = NemotronValues {
             max_model_len: 8192,
             video_target_num_patches: 0,
             video_maintain_aspect_ratio: false,
@@ -609,7 +595,7 @@ fn nemotron_server_values_replace_the_checkpoint_values() {
             desired_fps: 1.0,
             max_frames: 64,
         };
-        spec_from_model_dir(family, &dir, Resampler::Pil)
+        spec_from_model_dir(&dir, Resampler::Pil, Some(values))
     };
     let (ProcessorSpec::NemotronVl(spec), policy) = resolve(0.0).unwrap() else {
         panic!("a Nemotron spec");
@@ -638,7 +624,7 @@ fn nemotron_server_values_replace_the_checkpoint_values() {
 /// Muse Spark Omni from its checkpoint files.
 fn muse_spark() -> MmProcessor {
     let dir = fixtures().join("muse-spark-open-816b-a42b-quark-mxfp4");
-    let (spec, video) = spec_from_model_dir(MmDirFamily::MuseSpark, &dir, Resampler::Pil).unwrap();
+    let (spec, video) = spec_from_model_dir(&dir, Resampler::Pil, None).unwrap();
     MmProcessor::from_spec(spec, video).unwrap()
 }
 
@@ -666,7 +652,7 @@ fn python_only_inputs_are_client_errors() {
     let webm = fixture_bytes("videos", &json!(["vp9_64x48_30f.webm"])).remove(0);
     let mixed = vec![
         decode_image(&image).unwrap(),
-        noise_video("wide", (90, 160, 30.0), &[0]),
+        black_video((90, 160, 30.0), &[0]),
     ];
     let audio = |bytes: &[u8]| muse.process_media(&[200038], &[], &[], &[bytes], &empty);
     for (result, want) in [

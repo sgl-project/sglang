@@ -23,8 +23,8 @@ use self::legacy::LegacyFormatter;
 use self::loader::DeveloperErrors;
 pub use self::loader::load_chat_formatter;
 pub use self::media::{
-    MediaKind, MediaPlaceholders, MediaPrompt, MediaRef, extract_images, extract_videos,
-    has_image_parts, video_url_objects,
+    MediaKind, MediaPlaceholders, MediaPrompt, MediaRef, extract_images, has_image_parts,
+    video_url_objects,
 };
 pub(crate) use self::models::deepseek_v4_thinking;
 #[cfg(feature = "tokenizer")]
@@ -977,6 +977,7 @@ impl ChatFormatter {
         &self,
         request: Value,
         default_kwargs: &HashMap<String, Value>,
+        options: ChatPrepareOptions,
     ) -> Option<Result<EncodedPrompt, TemplateError>> {
         let (v41, tokenizer) = match self {
             ChatFormatter::DeepSeekV4(tokenizer) => (false, tokenizer.as_ref()?),
@@ -986,12 +987,8 @@ impl ChatFormatter {
         if let Err(error) = reject_input_ids_for_render(&request) {
             return Some(Err(error));
         }
-        let messages = match Self::validate_chat_fields(&request, Some(default_kwargs)) {
-            Ok(messages) => messages,
-            Err(error) => return Some(Err(error)),
-        };
-        if let Err(error) = self::models::validate_tools_only(&request, messages, false) {
-            return Some(Err(TemplateError::from(error)));
+        if let Err(error) = Self::validate_chat_request(&request, Some(default_kwargs), options) {
+            return Some(Err(error));
         }
         let encoded = render_deepseek_v4(v41, ChatInput::Chat, &request, default_kwargs).and_then(
             |(prompt, images)| {
@@ -1534,7 +1531,7 @@ mod tests {
                 if message.contains("Tool 0 function has invalid 'parameters' schema:")
         ));
         assert!(matches!(
-            dsv4.encode_multimodal_request(bad_schema, &defaults),
+            dsv4.encode_multimodal_request(bad_schema, &defaults, ChatPrepareOptions::default()),
             Some(Err(TemplateError::Renderer { ref message }))
                 if message.contains("Tool 0 function has invalid 'parameters' schema:")
         ));

@@ -635,7 +635,10 @@ async fn chat_completions(
                 false,
             );
         };
-        let prepared = if multimodal {
+        let prepared = if images.is_empty() {
+            let defaults = &state.server_args.default_chat_template_kwargs;
+            render_validated_chat(formatter, &history, defaults, render_declined)
+        } else {
             render_multimodal_chat(formatter, &history, &state.server_args, render_declined).map(
                 |(rendered, sources)| {
                     if let Some(sources) = sources {
@@ -644,9 +647,6 @@ async fn chat_completions(
                     rendered
                 },
             )
-        } else {
-            let defaults = &state.server_args.default_chat_template_kwargs;
-            render_validated_chat(formatter, &history, defaults, render_declined)
         };
         match prepared {
             Ok(prompt) => Some(prompt),
@@ -944,7 +944,7 @@ fn chat_video(video_url: &Value) -> Result<MmItem, String> {
         .ok_or("video content part has no video_url url")?
         .to_owned();
     let int = |key| pydantic_int(&video_url[key]);
-    let hints = MediaHints {
+    let mut hints = MediaHints {
         fps: pydantic_float(&video_url["fps"]),
         max_frames: int("max_frames"),
         max_tokens_per_frame: int("max_tokens_per_frame"),
@@ -954,10 +954,7 @@ fn chat_video(video_url: &Value) -> Result<MmItem, String> {
     if hints == MediaHints::default() {
         return Ok(MmItem::Source(url));
     }
-    let hints = MediaHints {
-        preprocess: true,
-        ..hints
-    };
+    hints.preprocess = true;
     Ok(MmItem::Ref { url, hints })
 }
 

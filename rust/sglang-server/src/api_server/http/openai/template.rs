@@ -59,8 +59,8 @@ pub(super) fn render_validated_chat(
     )
 }
 
-/// [`render_validated_chat`] on a multimodal server, where DeepSeek renders the images
-/// too: their sources in its placeholder order, `None` for other formatters.
+/// [`render_validated_chat`] for a chat with images, which DeepSeek renders too: their
+/// sources in its placeholder order, `None` for other formatters.
 pub(super) fn render_multimodal_chat(
     formatter: &ChatFormatter,
     chat: &ValidatedChat,
@@ -71,8 +71,11 @@ pub(super) fn render_multimodal_chat(
     if matches!(
         formatter,
         ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_)
-    ) && let Some(encoded) = formatter.encode_multimodal_request(chat.body().clone(), defaults)
-    {
+    ) && let Some(encoded) = formatter.encode_multimodal_request(
+        chat.body().clone(),
+        defaults,
+        STANDALONE_PREPARE_OPTIONS,
+    ) {
         let encoded = encoded?;
         let mut rendered = RenderedChat::new(RenderedPrompt::text(encoded.text), String::new());
         rendered.ids = Some(encoded.ids);

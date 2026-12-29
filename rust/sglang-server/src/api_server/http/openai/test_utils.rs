@@ -70,18 +70,8 @@ fn checkpoint_formatter_with_options(
     formatter.unwrap_or_else(|| panic!("{error:?}"))
 }
 
-/// The formatter the processor's `inkling-small` MM fixture selects.
 pub(in crate::api_server::http) fn inkling() -> super::ChatFormatter {
-    let (formatter, error) =
-        sglang_processor::select_chat_formatter(&sglang_processor::ChatFormatterOptions {
-            tokenizer_path: concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../sglang-processor/tests/fixtures/mm_parity/inkling-small"
-            )
-            .into(),
-            ..Default::default()
-        });
-    formatter.unwrap_or_else(|| panic!("{error:?}"))
+    checkpoint_formatter(&serde_json::json!({"model_type": "inkling_mm_model"}), "")
 }
 
 /// Encodes each text to its length, which shows where a placeholder splits a prompt.

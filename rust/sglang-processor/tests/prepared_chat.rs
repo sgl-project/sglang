@@ -73,7 +73,7 @@ fn deepseek_recipe_ids_and_multimodal_boundaries() {
     ));
     let with_ids = json!({"model": "m", "messages": [{"role": "user", "content": "red"}], "input_ids": [1, 2]});
     assert!(matches!(
-        native.encode_multimodal_request(with_ids, &empty),
+        native.encode_multimodal_request(with_ids, &empty, ChatPrepareOptions::default()),
         Some(Err(TemplateError::NeedsRenderFallback { ref message })) if message.contains("input_ids")
     ));
 

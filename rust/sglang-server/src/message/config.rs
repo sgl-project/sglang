@@ -1606,26 +1606,28 @@ impl MmSpec {
         }
     }
 
-    /// The spec of `family` (an [`sglang_processor::MmDirFamily`] as JSON) from the
-    /// checkpoint at `model_path`.
+    /// The spec of the checkpoint at `model_path`; `nemotron` is a
+    /// [`sglang_processor::NemotronValues`] as JSON.
     #[staticmethod]
-    #[pyo3(signature = (*, family, model_path, revision, resample, feature_shm))]
+    #[pyo3(signature = (*, model_path, revision, resample, feature_shm, nemotron))]
     fn from_model_dir(
-        family: &str,
         model_path: &str,
         revision: Option<&str>,
         resample: MmResample,
         feature_shm: bool,
+        nemotron: Option<&str>,
     ) -> pyo3::PyResult<Self> {
         let invalid = |e: String| pyo3::exceptions::PyValueError::new_err(e);
-        let family = serde_json::from_str(family).map_err(|e| invalid(e.to_string()))?;
+        let nemotron =
+            (nemotron.map(serde_json::from_str).transpose()).map_err(|e| invalid(e.to_string()))?;
         let config = sglang_processor::resolve_model_file(model_path, revision, "config.json")
             .ok_or_else(|| invalid(format!("no config.json for {model_path}")))?;
         let dir = std::path::Path::new(&config)
             .parent()
             .expect("a file has a parent");
-        let (pipeline, video) = sglang_processor::spec_from_model_dir(family, dir, resample.into())
-            .map_err(|e| invalid(e.to_string()))?;
+        let (pipeline, video) =
+            sglang_processor::spec_from_model_dir(dir, resample.into(), nemotron)
+                .map_err(|e| invalid(e.to_string()))?;
         Ok(Self {
             feature_shm,
             pipeline,
@@ -1900,9 +1902,9 @@ mod tests {
             "/../sglang-processor/tests/fixtures/mm_parity/muse-spark-open-816b-a42b-quark-mxfp4"
         );
         let (pipeline, video) = sglang_processor::spec_from_model_dir(
-            sglang_processor::MmDirFamily::MuseSpark,
             std::path::Path::new(dir),
             MmResample::Pil.into(),
+            None,
         )
         .unwrap();
         let muse = MmSpec {

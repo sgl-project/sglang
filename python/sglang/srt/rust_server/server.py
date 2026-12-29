@@ -1631,13 +1631,13 @@ class RustServer:
             spec.resample
         ]
         if isinstance(spec, RustMmModelDirSpec):
-            family = {spec.family: spec.nemotron} if spec.nemotron else spec.family
+            nemotron = spec.nemotron and msgspec.json.encode(spec.nemotron).decode()
             return ext.MmSpec.from_model_dir(
-                family=msgspec.json.encode(family).decode(),
                 model_path=spec.model_path,
                 revision=spec.revision,
                 resample=resample,
                 feature_shm=spec.feature_shm,
+                nemotron=nemotron,
             )
         return ext.MmSpec(
             family={"qwen_vl": ext.MmFamily.QwenVl}[spec.family],

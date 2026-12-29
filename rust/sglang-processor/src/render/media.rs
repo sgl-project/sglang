@@ -83,20 +83,8 @@ pub fn extract_images(messages: &Value) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// The source of every `video_url` part of `messages`, in message order then
-/// part order, as `process_content_for_template_format` builds `video_data`;
-/// a part without a URL fails, as there.
-pub fn extract_videos(messages: &Value) -> Result<Vec<String>, String> {
-    video_url_objects(messages)
-        .map(|video_url| {
-            (video_url["url"].as_str())
-                .map(str::to_owned)
-                .ok_or_else(|| "video content part has no video_url url".to_owned())
-        })
-        .collect()
-}
-
-/// Each `video_url` part's object, in [`extract_videos`]'s order.
+/// The object of every `video_url` part of `messages`, in message order then part
+/// order, as `process_content_for_template_format` builds `video_data`.
 pub fn video_url_objects(messages: &Value) -> impl Iterator<Item = &Value> {
     (messages.as_array().into_iter().flatten())
         .filter_map(|message| message.get("content")?.as_array())

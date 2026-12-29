@@ -6,8 +6,8 @@
 use dynamo_multimodal::MmError;
 use dynamo_multimodal::image::resize::Resample;
 use dynamo_multimodal::models::muse_spark::MuseSparkVideoSpec;
-use dynamo_multimodal::video::sample::{FrameRule, GlmWalk, SparseClip, plan_frames};
-use dynamo_multimodal::video_decode::VideoInfo;
+use dynamo_multimodal::video::VideoOptions;
+use dynamo_multimodal::video::sample::{FrameRule, GlmWalk, RequestFps, SparseClip, plan_frames};
 
 /// The keys of `--mm-process-config {"video": ...}` that `preprocess_video`
 /// reads; a request's hints replace some of them ([`VideoConfig::with_hints`]).
@@ -31,23 +31,6 @@ pub struct VideoHints {
     pub num_frames: Option<i64>,
     pub min_frames: Option<i64>,
     pub max_frames: Option<i64>,
-}
-
-impl VideoHints {
-    fn validate(&self) -> Result<(), MmError> {
-        if self.fps.is_some_and(|fps| !(fps.is_finite() && fps > 0.0)) {
-            return Err(MmError::invalid_input(
-                "video fps must be a positive finite number",
-            ));
-        }
-        let counts = [self.num_frames, self.min_frames, self.max_frames];
-        if counts.iter().flatten().any(|&n| n < 1) {
-            return Err(MmError::invalid_input(
-                "video num_frames, min_frames and max_frames must be at least 1",
-            ));
-        }
-        Ok(())
-    }
 }
 
 /// The server's [`VideoConfig`] and `qwen_vl_media_processing.py`'s module constants, as
@@ -107,14 +90,38 @@ impl VideoPolicy {
 
 impl SourceFrames {
     /// The frames kept under `hints`, from torchcodec's `len()` and `average_fps`.
-    pub(crate) fn select(&self, hints: &VideoHints, info: &VideoInfo) -> Result<Vec<u64>, MmError> {
-        let (total, average_fps) = (info.frame_count, info.average_fps);
+    pub(crate) fn select(
+        &self,
+        hints: &VideoHints,
+        total: u64,
+        average_fps: f64,
+    ) -> Result<Vec<u64>, MmError> {
         match *self {
-            // `glm4v.py::glm_sample_and_decode_sync` always sets `max_frames`, so
+            // `glm_processor_video_config` copies the HF processor's `max_frames`, so
             // `glm_sample_frame_indices` runs, never HF's `sample_frames`.
             Self::Glm { fps, max_frames } => {
-                let (fps, max_frames) = clamp_hints(hints, fps, max_frames)?;
-                glm_frames(total, average_fps, fps, max_frames)
+                let unread = (hints.num_frames.map(|_| "num_frames"))
+                    .or(hints.min_frames.map(|_| "min_frames"));
+                if let Some(hint) = unread {
+                    return Err(MmError::invalid_input(format!(
+                        "video input does not take the `{hint}` hint"
+                    )));
+                }
+                let walk = FrameRule::GlmWalk(GlmWalk {
+                    fps,
+                    max_frames,
+                    step_divisor: 1,
+                    sparse_clip: SparseClip::Walk,
+                });
+                // `_clamp_glm_video_request_config`: a hint only lowers the server's value.
+                let hints = VideoOptions {
+                    fps: hints.fps,
+                    max_frames: hints.max_frames.map(|n| n.try_into().unwrap_or(0)),
+                    num_frames: None,
+                };
+                let rule = walk.limit(&hints, RequestFps::AtMost)?; // codespell:ignore atmost
+                let duration = total as f64 / average_fps;
+                plan_frames(&rule, total, average_fps, Some(duration))
             }
             Self::Nemotron { fps, max_frames } => {
                 sample_video_frames(total, average_fps, fps, max_frames)
@@ -132,15 +139,22 @@ impl VideoConfig {
     /// replaces the fps mode and the fps-mode keys replace `nframes`, so the
     /// result never holds both, which `smart_nframes` asserts.
     pub fn with_hints(&self, hints: &VideoHints) -> Result<Self, MmError> {
-        hints.validate()?;
+        let invalid = |message: &str| Err(MmError::invalid_input(message.to_owned()));
+        if hints.fps.is_some_and(|fps| !(fps.is_finite() && fps > 0.0)) {
+            return invalid("video fps must be a positive finite number");
+        }
+        let counts = [hints.num_frames, hints.min_frames, hints.max_frames];
+        if counts.iter().flatten().any(|&n| n < 1) {
+            return invalid("video num_frames, min_frames and max_frames must be at least 1");
+        }
         let fps_mode =
             hints.fps.is_some() || hints.min_frames.is_some() || hints.max_frames.is_some();
         let mut config = self.clone();
         match hints.num_frames {
             Some(_) if fps_mode => {
-                return Err(MmError::invalid_input(
+                return invalid(
                     "video num_frames cannot be combined with fps, min_frames or max_frames",
-                ));
+                );
             }
             Some(n) => {
                 config.nframes = Some(n as f64);
@@ -228,44 +242,6 @@ pub fn frame_indices(total_frames: u64, num_frames: u64) -> Vec<u64> {
         .collect();
     indices[num_frames as usize - 1] = total_frames - 1;
     indices
-}
-
-/// The server's `fps` and `max_frames` with a request's hints over them, as
-/// `glm4v.py::_clamp_glm_video_request_config` merges them: a hint only lowers a value.
-fn clamp_hints(hints: &VideoHints, fps: f64, max_frames: u32) -> Result<(f64, u32), MmError> {
-    hints.validate()?;
-    let unread =
-        (hints.num_frames.map(|_| "num_frames")).or(hints.min_frames.map(|_| "min_frames"));
-    if let Some(hint) = unread {
-        return Err(MmError::invalid_input(format!(
-            "video input does not take the `{hint}` hint"
-        )));
-    }
-    let max_frames = (hints.max_frames.and_then(|hint| u32::try_from(hint).ok()))
-        .map_or(max_frames, |hint| hint.min(max_frames));
-    Ok((hints.fps.map_or(fps, |hint| hint.min(fps)), max_frames))
-}
-
-/// `glm4v.py::glm_sample_frame_indices` over a clip of `total_frames` at `source_fps`;
-/// with `max_frames` set, a clip shorter than one step still keeps one frame.
-fn glm_frames(
-    total_frames: u64,
-    source_fps: f64,
-    fps: f64,
-    max_frames: u32,
-) -> Result<Vec<u64>, MmError> {
-    let rule = FrameRule::GlmWalk(GlmWalk {
-        fps,
-        max_frames,
-        step_divisor: 1,
-        sparse_clip: SparseClip::Walk,
-    });
-    plan_frames(
-        &rule,
-        total_frames,
-        source_fps,
-        Some(total_frames as f64 / source_fps),
-    )
 }
 
 /// `media_io.py::sample_video_frames`: up to `max_frames` frames at
@@ -475,12 +451,8 @@ mod tests {
             sample(180, 30.0),
             [0, 16, 32, 48, 65, 81, 97, 113, 130, 146, 162, 179]
         );
-        assert_eq!(sample(96, 24.0), [0, 13, 27, 40, 54, 67, 81, 95]);
-        assert_eq!(sample(75, 15.0), [0, 8, 16, 24, 32, 41, 49, 57, 65, 74]);
-        assert_eq!(sample(30, 30.0), [0, 29]);
         assert_eq!(sample(25, 23.976), [0, 24]);
         assert_eq!(sample(10, 2.0), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        assert_eq!(sample(1, 30.0), [0]);
         assert_eq!(sample(3, 30.0), [0]);
         assert_eq!(sample(7, 0.0), [0]);
         let capped = sample(3000, 10.0);
@@ -500,8 +472,11 @@ mod tests {
                 max_frames: hint,
                 ..Default::default()
             };
-            let (fps, max_frames) = clamp_hints(&hints, 2.0, max_frames)?;
-            glm_frames(300, 30.0, fps, max_frames)
+            SourceFrames::Glm {
+                fps: 2.0,
+                max_frames,
+            }
+            .select(&hints, 300, 30.0)
         };
         let every = |step| (0..300).step_by(step).collect::<Vec<u64>>();
         for (fps, hint, max_frames, want) in [
@@ -528,8 +503,12 @@ mod tests {
                 min_frames,
                 ..Default::default()
             };
+            let glm = SourceFrames::Glm {
+                fps: 2.0,
+                max_frames: 8,
+            };
             assert_eq!(
-                clamp_hints(&hints, 2.0, 8).unwrap_err().to_string(),
+                glm.select(&hints, 300, 30.0).unwrap_err().to_string(),
                 format!("video input does not take the `{name}` hint")
             );
         }

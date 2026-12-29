@@ -146,7 +146,6 @@ class RustMmNemotronSpec(msgspec.Struct, frozen=True, kw_only=True):
 class RustMmModelDirSpec(msgspec.Struct, frozen=True, kw_only=True):
     """A family ``dynamo_multimodal`` resolves from the checkpoint directory."""
 
-    family: str
     feature_shm: bool
     model_path: str
     revision: Optional[str]
@@ -207,9 +206,8 @@ class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
     mm_processor: str
     # Model types whose image-only M-RoPE matches the family's fast path.
     model_types: FrozenSet[str]
-    # HF image processors the Rust resize reproduces bit-exactly, each mapped
-    # to the `resample` the Rust pipeline must use (see `RustMmSpec.resample`).
-    # Empty: the family's Python processor resizes images itself.
+    # HF image processors the Rust resize reproduces bit-exactly, each mapped to its
+    # `RustMmSpec.resample`. Empty: the family's Python processor resizes images itself.
     image_processors: Dict[str, str] = msgspec.field(default_factory=dict)
     # Returns the native audio spec or None. A refused opt-in logs its reason.
     audio_resolver: Optional[_AudioResolver] = None
@@ -821,27 +819,18 @@ class RustMmProcessor:
     ) -> Optional[RustMmModelDirSpec]:
         """Rust reads the processor settings from the checkpoint, so a server
         override of them would not reach it."""
+        overrides = msgspec.json.decode(get_model().json_model_override_args or "{}")
+        mm_process_config = get_mm().mm_process_config or {}
+        refused = None
         # Python loads its processor from --tokenizer-path; Rust reads --model-path.
         if get_serving().tokenizer_path != get_model().model_path:
-            logger.warning(
-                "rust server: %s takes no --tokenizer-path other than --model-path",
-                family.name,
-            )
-            return None
-        overrides = msgspec.json.decode(get_model().json_model_override_args or "{}")
-        if overridden := sorted(family.config_keys & set(overrides)):
-            logger.warning(
-                "rust server: %s takes no --json-model-override-args %s",
-                family.name,
-                overridden,
-            )
-            return None
-        mm_process_config = get_mm().mm_process_config or {}
-        if mm_process_config.get("image") or mm_process_config.get("video"):
-            logger.warning(
-                "rust server: %s takes no --mm-process-config image or video keys",
-                family.name,
-            )
+            refused = "--tokenizer-path other than --model-path"
+        elif keys := {"model_type", *family.config_keys} & set(overrides):
+            refused = f"--json-model-override-args {sorted(keys)}"
+        elif mm_process_config.get("image") or mm_process_config.get("video"):
+            refused = "--mm-process-config image or video keys"
+        if refused is not None:
+            logger.warning("rust server: %s takes no %s", family.name, refused)
             return None
         fields = family.model_dir_resolver(
             processor=self._processor, hf_config=hf_config
@@ -849,7 +838,6 @@ class RustMmProcessor:
         if fields is None:
             return None
         return RustMmModelDirSpec(
-            family=family.name,
             feature_shm=self._use_feature_shm(),
             model_path=self.model_config.model_path,
             revision=self.server_args.revision,

@@ -130,7 +130,6 @@ pub(super) fn validate(req: &mut Request, limits: &Limits) -> Result<(), Error> 
 
 /// Guard the ids that will reach the embedding lookup. Multimodal requests run
 /// this after placeholder expansion; all other requests also run it at intake.
-/// It skips [`GenerateRequest::mm_feature_spans`].
 pub(super) fn validate_input_ids(g: &GenerateRequest, vocab_size: u64) -> Result<(), Error> {
     if let Some(ids) = &g.input_ids {
         let is_feature = |i| {

@@ -717,12 +717,9 @@ mod tests {
         else {
             panic!("the warmup message must render");
         };
-        let (image, text) = chat.prompt.as_str().split_at(
-            chat.prompt.as_str().find("<|content_image|>").unwrap() + "<|content_image|>".len(),
-        );
-        assert_eq!(
-            chat.encode(&Lengths).unwrap(),
-            [image.len() as i32, -101, text.len() as i32]
-        );
+        let mut runs =
+            (chat.prompt.as_str().split_inclusive("<|content_image|>")).map(|run| run.len() as i32);
+        let [image, text] = [(); 2].map(|()| runs.next().unwrap());
+        assert_eq!(chat.encode(&Lengths).unwrap(), [image, -101, text]);
     }
 }

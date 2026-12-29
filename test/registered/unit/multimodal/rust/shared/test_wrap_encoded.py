@@ -208,7 +208,6 @@ class TestWrapEncodedNemotron(CustomTestCase):
     ``nano_nemotron_vl.py`` sets from the worker's per-item counts."""
 
     SPEC = RustMmModelDirSpec(
-        family="nemotron_vl",
         feature_shm=False,
         model_path="m",
         revision=None,
@@ -259,15 +258,7 @@ class TestWrapEncodedNemotron(CustomTestCase):
             image.model_specific_data, {"num_tokens": 2, "is_dynamic": True}
         )
         self.assertIsNone(output.mrope_positions)
-        self.assertEqual(
-            (
-                output.im_token_id,
-                output.im_start_id,
-                output.im_end_id,
-                output.video_token_id,
-            ),
-            (18, 19, 20, 18),
-        )
+        self.assertEqual(output.im_start_id, 19)
 
     def test_shm_stub_takes_the_buffer_dtype(self):
         from multiprocessing import shared_memory

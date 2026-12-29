@@ -98,7 +98,6 @@ MODEL_DIR_FAMILIES = {
             architectures=["Glm5NextForConditionalGeneration"],
             model_type="glm5_next",
             image_token_id=1,
-            video_token_id=2,
         ),
         SimpleNamespace(image_processor=Glm5NextImageProcessor()),
     ),
@@ -110,7 +109,6 @@ MODEL_DIR_FAMILIES = {
             img_start_token="<img>",
             img_end_token="</img>",
             video_target_num_patches=0,
-            video_maintain_aspect_ratio=True,
             dynamic_resolution=True,
             video_pruning_rate=0.7,
             patch_size=16,
@@ -143,8 +141,6 @@ MODEL_DIR_FAMILIES = {
         dict(
             architectures=["MuseSparkForConditionalGeneration"],
             model_type="muse_spark",
-            image_token_id=1,
-            video_token_id=2,
         ),
         PreTrainedTokenizerFast(
             tokenizer_object=Tokenizer(WordLevel(MUSE_SPARK_IDS, unk_token="[UNK]")),
@@ -247,6 +243,7 @@ class TestRustMmGate(CustomTestCase):
             ("glm5_next", "mm_process_config", {"video": {"fps": 1}}, True),
             ("glm5_next", "tokenizer_path", "other", True),
             ("glm5_next", override, '{"image_token_id": 5}', True),
+            ("glm5_next", override, '{"model_type": "glm4v"}', True),
             ("glm5_next", override, '{"rope_theta": 1.0}', False),
             ("nemotron_vl", override, '{"patch_size": 14}', True),
             # Rust takes the EVS pruning rate from Python.
@@ -296,7 +293,6 @@ class TestRustMmGate(CustomTestCase):
                 self.assertEqual(
                     model_dir_host(family).resolve_spec(),
                     RustMmModelDirSpec(
-                        family=family,
                         feature_shm=False,
                         model_path="dummy",
                         revision="r1",
@@ -330,7 +326,6 @@ class TestRustMmGate(CustomTestCase):
             self.assertEqual(
                 spec,
                 RustMmModelDirSpec(
-                    family="nemotron_vl",
                     feature_shm=False,
                     model_path="dummy",
                     revision="r1",

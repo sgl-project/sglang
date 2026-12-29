@@ -2,15 +2,6 @@
   "model_type": "muse_spark",
   "vision_config": {
     "patch_size": 14,
-    "merge_size": 2,
-    "patch_temporal": 2
-  },
-  "audio_config": {
-    "patch_sizes": [
-      16,
-      6,
-      5,
-      4
-    ]
+    "merge_size": 2
   }
 }
