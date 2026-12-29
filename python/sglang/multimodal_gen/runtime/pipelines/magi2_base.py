@@ -18,10 +18,10 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import 
 from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
-    LAYERWISE_OFFLOAD,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     SnapshotOffloadStrategy,
+    is_fsdp_managed_module,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
@@ -82,21 +82,21 @@ class Magi2BasePipeline(ComposedPipelineBase):
         return super()._resolve_component_path(server_args, module_name, folder)
 
     def create_pipeline_stages(self, server_args):
-        text_encoder = self.get_module("text_encoder")
-        if (
-            current_platform.is_npu()
-            and getattr(text_encoder, "sharded", False)
-            and not server_args.pin_cpu_memory
-            and server_args.residency_mode("transformer") == LAYERWISE_OFFLOAD
-            and server_args.residency_mode("text_encoder") == COMPONENT_OFFLOAD
-        ):
-            # Reuse Qwen's CPU weights. Async swap-out can exhaust pinned host
-            # memory while the layerwise DiT also holds host weights.
-            self.component_residency_strategies["text_encoder"] = (
-                SnapshotOffloadStrategy()
-            )
+        if current_platform.is_npu() and not server_args.pin_cpu_memory:
+            # Async swap-out can exhaust pinned host memory even with pinning
+            # disabled. Layerwise offload already keeps its own CPU weights.
+            for name in self.component_loaders:
+                if (
+                    name == "tokenizer"
+                    or server_args.residency_mode(name) != COMPONENT_OFFLOAD
+                ):
+                    continue
+                if not is_fsdp_managed_module(self.get_module(name)):
+                    self.component_residency_strategies[name] = (
+                        SnapshotOffloadStrategy()
+                    )
         text_stage = Magi2BaseTextEncodingStage(
-            text_encoder=text_encoder,
+            text_encoder=self.get_module("text_encoder"),
             tokenizer=self.get_module("tokenizer"),
         )
         self.add_stage(
