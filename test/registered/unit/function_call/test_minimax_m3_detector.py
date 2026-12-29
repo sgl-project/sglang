@@ -84,6 +84,7 @@ def _make_tools():
                         "enum": ["none", "low", "high"],
                     },
                     "optional": {"type": ["string", "null"]},
+                    "req": {"type": "string"},
                 },
             },
         ),
@@ -330,6 +331,83 @@ class TestMinimaxM3NoneNullRegression(CustomTestCase):
         segments = self._configure_segments("optional", "none")
         calls, _ = _parse_segments(segments, self.tools)
         self.assertEqual(calls[0]["args"], {"optional": "none"})
+
+    def _stream_chunks(self, chunks):
+        detector = MinimaxM3Detector()
+        all_calls = []
+        for chunk in chunks:
+            result = detector.parse_streaming_increment(chunk, self.tools)
+            all_calls.extend(result.calls)
+        collected = _collect_streamed_tool_calls(all_calls)
+        return [
+            {"name": c["name"], "args": json.loads(c["parameters"])} for c in collected
+        ]
+
+    def test_nullable_null_streams_as_none(self):
+        segments = self._configure_segments("optional", "null")
+        non_stream, _ = _parse_segments(segments, self.tools)
+        stream = _stream_segments(segments, self.tools)
+        expected = [{"name": "configure", "args": {"optional": None}}]
+        self.assertEqual(non_stream, expected)
+        self.assertEqual(stream, expected)
+        self.assertIsNone(stream[0]["args"]["optional"])
+
+    def test_nullable_string_streams_verbatim(self):
+        segments = self._configure_segments("optional", "hello")
+        non_stream, _ = _parse_segments(segments, self.tools)
+        stream = _stream_segments(segments, self.tools)
+        expected = [{"name": "configure", "args": {"optional": "hello"}}]
+        self.assertEqual(non_stream, expected)
+        self.assertEqual(stream, expected)
+
+    def test_non_nullable_string_null_stays_string(self):
+        segments = self._configure_segments("req", "null")
+        non_stream, _ = _parse_segments(segments, self.tools)
+        stream = _stream_segments(segments, self.tools)
+        expected = [{"name": "configure", "args": {"req": "null"}}]
+        self.assertEqual(non_stream, expected)
+        self.assertEqual(stream, expected)
+        self.assertIsInstance(stream[0]["args"]["req"], str)
+
+    def test_nullable_prefixes_stay_strings(self):
+        for value in ("nullify", "nullx", "nu", "n", "none", "nil"):
+            with self.subTest(value=value):
+                segments = self._configure_segments("optional", value)
+                non_stream, _ = _parse_segments(segments, self.tools)
+                stream = _stream_segments(segments, self.tools)
+                expected = [{"name": "configure", "args": {"optional": value}}]
+                self.assertEqual(non_stream, expected)
+                self.assertEqual(stream, expected)
+
+    def test_nullable_null_case_variants_match_non_streaming(self):
+        cases = (
+            ("Null", None),
+            ("NULL", None),
+            ("nUlL", "nUlL"),
+        )
+        for value, expected_value in cases:
+            with self.subTest(value=value):
+                segments = self._configure_segments("optional", value)
+                non_stream, _ = _parse_segments(segments, self.tools)
+                stream = _stream_segments(segments, self.tools)
+                expected = [{"name": "configure", "args": {"optional": expected_value}}]
+                self.assertEqual(non_stream, expected)
+                self.assertEqual(stream, expected)
+
+    def test_nullable_null_split_across_stream_chunks(self):
+        for param, expected_value in (("optional", None), ("req", "null")):
+            segments = self._configure_segments(param, "null")
+            non_stream, _ = _parse_segments(segments, self.tools)
+            expected = [{"name": "configure", "args": {param: expected_value}}]
+            self.assertEqual(non_stream, expected)
+
+            wire = _wire(*segments)
+            value_start = wire.index(">null") + 1
+            for offset in (1, 2, 3):
+                split = value_start + offset
+                with self.subTest(param=param, offset=offset):
+                    stream = self._stream_chunks((wire[:split], wire[split:]))
+                    self.assertEqual(stream, expected)
 
 
 class TestMinimaxM3Streaming(CustomTestCase):
