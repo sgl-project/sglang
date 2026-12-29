@@ -77,6 +77,7 @@ class PrefillWrite(msgspec.Struct, frozen=True):
 
     extend_input_len: int
     max_new_tokens: int
+    swa_max_new_tokens: int | None = None
     storage_tokens: int | None = None
     extra_tokens: int = 0
     state_slots: int = 0

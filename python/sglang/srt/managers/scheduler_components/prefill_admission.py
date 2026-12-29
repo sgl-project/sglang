@@ -284,8 +284,15 @@ class PrefillAdder:
             running_new_tokens = [
                 self.estimator.running_decode(r) for r in running_batch.reqs
             ]
+            swa_running_new_tokens = (
+                None
+                if self.memory_budget.prices_by_demand
+                else [self.estimator.running_swa_decode(r) for r in running_batch.reqs]
+            )
             self.memory_budget.reserve_running_requests(
-                running_batch.reqs, max_new_tokens=running_new_tokens
+                running_batch.reqs,
+                max_new_tokens=running_new_tokens,
+                swa_max_new_tokens=swa_running_new_tokens,
             )
 
         self.priority_scheduling_preemption_threshold = (
@@ -404,6 +411,11 @@ class PrefillAdder:
         first, instead of charging them all at once."""
 
         input_tokens, output_tokens = self._prefill_lengths(req, block)
+        swa_output_tokens = (
+            None
+            if block is not None or self.memory_budget.prices_by_demand
+            else self.estimator.admitted_swa_decode(req)
+        )
 
         def check(decode_projection):
             return self.memory_budget.check_prefill(
@@ -412,6 +424,7 @@ class PrefillAdder:
                 state_slots=state_slots,
                 request_rows=self.memory_budget.request_rows(req),
                 max_new_tokens=output_tokens,
+                swa_max_new_tokens=swa_output_tokens,
                 input_tokens=input_tokens,
                 chunk_limit=chunk_limit,
                 window_host_hit_lengths=window_host_hit_lengths,
@@ -484,6 +497,11 @@ class PrefillAdder:
             PrefillWrite(
                 extend_input_len=extend_len,
                 max_new_tokens=max_new_tokens,
+                swa_max_new_tokens=(
+                    self.estimator.admitted_swa_decode(req)
+                    if max_new_tokens > 0 and not self.memory_budget.prices_by_demand
+                    else None
+                ),
                 storage_tokens=self._storage_tokens(
                     extend_len, prefix_tokens=prefix_len
                 )
@@ -1538,7 +1556,13 @@ class PrefillAdder:
 
         # Release budget headroom before retract_victim resets KV cursors.
         self.memory_budget.release_running_requests(
-            preemptible_reqs, max_new_tokens=preemptible_tokens
+            preemptible_reqs,
+            max_new_tokens=preemptible_tokens,
+            swa_max_new_tokens=(
+                None
+                if self.memory_budget.prices_by_demand
+                else [self.estimator.running_swa_decode(r) for r in preemptible_reqs]
+            ),
         )
         preemptible_reqs = set(preemptible_reqs)
         keep_indices = []
