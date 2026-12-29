@@ -537,6 +537,7 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
         backend = object.__new__(tm.TRTLLMHAAttnBackend)
         backend.runner_ids = reader
         backend.use_sliding_window_kv_pool = False
+        backend.max_num_pages = 512
         metadata = SimpleNamespace(
             page_table=torch.full((1, 512), -1, dtype=torch.int32, device="cuda"),
             swa_page_table=torch.full((1, 512), -1, dtype=torch.int32, device="cuda"),

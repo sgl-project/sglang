@@ -20,9 +20,7 @@ Keep module scope limited to the standard library and import-neutral types.
 from __future__ import annotations
 
 import ctypes
-import io
 import logging
-import pickle
 import sys
 import threading
 from dataclasses import dataclass, field
@@ -81,43 +79,26 @@ def _warn_if_runtime_imported_early() -> None:
     )
 
 
-def _restore_config_tensor(data: bytes):
-    import torch
-
-    return torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
-
-
-class _ConfigPickler(pickle.Pickler):
-    def reducer_override(self, obj):
-        import torch
-
-        # Tensor subclasses may need globals rejected by the weights-only loader.
-        if type(obj) in (torch.Tensor, torch.nn.Parameter) and obj.device.type == "cpu":
-            # Tensor's pickle reducer uses legacy torch.save, which warns on NPU.
-            buffer = io.BytesIO()
-            torch.save(obj, buffer, _use_new_zipfile_serialization=True)
-            return _restore_config_tensor, (buffer.getvalue(),)
-        return NotImplemented
-
-
 @dataclass(frozen=True, slots=True)
 class ServerArgsPayload:
-    """A deferred ``ServerArgs`` snapshot safe to unpickle before bootstrap."""
+    """Defer configuration imports until after backend activation."""
 
-    _pickle: bytes = field(repr=False)
+    data: bytes = field(repr=False)
+    bindings: tuple[tuple[str, str], ...] = field(repr=False)
 
     @classmethod
     def capture(cls, server_args: ServerArgs) -> ServerArgsPayload:
-        buffer = io.BytesIO()
-        _ConfigPickler(buffer, protocol=pickle.HIGHEST_PROTOCOL).dump(server_args)
-        return cls(buffer.getvalue())
+        from sglang.multimodal_gen.runtime.managers.config_wire import ConfigEncoder
+
+        encoder = ConfigEncoder()
+        data = encoder.encode(server_args)
+        return cls(data, tuple(encoder.bindings))
 
     def materialize(self) -> ServerArgs:
-        # Importing ServerArgs pulls in pipeline configuration modules. This
-        # method must only be called after the process lifecycle is initialized.
+        from sglang.multimodal_gen.runtime.managers.config_wire import ConfigDecoder
         from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
-        server_args = pickle.loads(self._pickle)
+        server_args = ConfigDecoder(self.bindings).decode(self.data)
         if not isinstance(server_args, ServerArgs):
             raise TypeError("Bootstrap payload did not contain diffusion ServerArgs")
         return server_args
@@ -195,15 +176,29 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
 
 
 def _preload_mindiesd(server_args: ServerArgs) -> None:
+    from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+        MiniMaxH3DiTConfig,
+    )
+
     backends = set(server_args.component_attention_backends.values())
     backends.add((server_args.attention_backend or "").lower())
     for roles in server_args.component_attention_backend_roles.values():
         backends.update(roles.values())
     precision = (server_args.attention_backend_config or {}).get("precision")
-    if "ascend_sparse_attn" in backends or (
+    if backends & {"ascend_sparse_attn", "laser_attn"} or (
         "fa" in backends and precision not in (None, "bf16")
     ):
         import mindiesd  # noqa: F401
+    elif isinstance(
+        getattr(server_args.pipeline_config, "dit_config", None),
+        MiniMaxH3DiTConfig,
+    ):
+        # MiniMax-H3 DiT blocks use MindIE-SD fused modulation ops, which must
+        # register their custom OPP library before NPU initialization.
+        try:
+            import mindiesd  # noqa: F401
+        except ImportError:
+            pass
 
 
 def _enable_peer_access_early(device: int, peers: tuple[int, ...]) -> None:

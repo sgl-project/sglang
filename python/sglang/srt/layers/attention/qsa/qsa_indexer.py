@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
@@ -21,6 +22,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
 from sglang.srt.layers.attention.qsa.mqa import (
     HAS_TILELANG,
     _qsa_decode_padded_heads,
+    qsa_logits_width,
     qsa_mqa_decode,
     qsa_mqa_prefill,
     qsa_mqa_prefill_relative,
@@ -38,9 +40,10 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_cuda, is_npu
 
 _is_npu = is_npu()
+_is_cuda = is_cuda()
 
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
@@ -51,7 +54,7 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     if rows <= 0 or keys <= 0:
         return max(rows, 1)
     block_q = max(1, 128 // heads)
-    bytes_per_row = keys * torch.float32.itemsize
+    bytes_per_row = qsa_logits_width(keys) * torch.float32.itemsize
     max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
     return min(rows, max_padded_rows)
@@ -679,12 +682,11 @@ class QSAIndexer(MultiPlatformOp):
         defer_expansion: bool = False,
         rows_per_request: int = 1,
     ) -> torch.Tensor:
-        # fast_topk (k = 512) writes 0..length-1 for rows that fit k without reading
-        # their scores, and never reads past a row's length.
-        use_fast_topk = (
+        # Ragged v2 selects every key on short rows without reading their scores.
+        use_topk_v2 = (
             not _is_npu
             and q.is_cuda
-            and self.block_topk == 512
+            and (_is_cuda or self.block_topk == 512)
             and not is_batch_invariant_mode_enabled()
         )
         logits = qsa_mqa_decode(
@@ -693,21 +695,13 @@ class QSAIndexer(MultiPlatformOp):
             compressed_page_table,
             compressed_lengths,
             max_model_len,
-            min_scored_len=self.block_topk if use_fast_topk else 0,
+            min_scored_len=self.block_topk if use_topk_v2 else 0,
             rows_per_request=rows_per_request,
             num_query_heads=self.index_n_heads,
         )
-        if use_fast_topk:
-            # Decode rows start at zero, so compressed lengths double as row lengths;
-            # skip the generic zero-fill + subtract.
-            from sglang.kernels.ops.attention.fast_topk import fast_topk
-
-            block_indices = fast_topk(
-                logits,
-                compressed_lengths.to(torch.int32),
-                topk=self.block_topk,
-                row_starts=None,
-            )
+        if use_topk_v2:
+            # Decode rows start at zero, so compressed lengths double as row lengths.
+            block_indices = topk_unfused_v2(logits, compressed_lengths, self.block_topk)
         else:
             row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
             block_indices = qsa_fast_topk(
