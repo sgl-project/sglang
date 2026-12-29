@@ -62,7 +62,7 @@ Select **Ascend 950** in the picker or use the [Ascend launch examples](#launch-
 </Tab>
 </Tabs>
 
-Start with a 2-second 720p clip and Cache-DiT off. Use the [single-GPU commands](#single-gpu-options) for RTX 5090, RTX PRO 6000 or H200, [GPTQ INT4](#gptq-int4-experts) for two H200s, or the picker for 4 or 8 devices.
+Start with a 2-second 720p clip and Cache-DiT off. Use the picker below for 1 to 8 devices across Official BF16, [GPTQ INT4 (`RadixArk/MAGI-2-INT4`)](#gptq-int4-experts) and [Pre-quantized NVFP4 (`mesmertech/MAGI-2-NVFP4`)](#nvfp4-experts-on-blackwell), or jump straight to the [offline single-GPU commands](#single-gpu-options).
 
 **Single-GPU memory** is shown as **peak VRAM / peak host RAM** in GiB (NVML / process RSS, including mapped files).
 
@@ -100,6 +100,17 @@ Choose MAGI-2 for direct 720p/25 fps or 540p/12.5 fps generation with multimodal
 Point `MODEL_PATH` at the directory containing `base/` (recognized via `base/model.safetensors.index.json` regardless of directory name). Budget about 1 TB of disk for the assembled weights plus download cache. The Base model and Turbo VAE decoder require separate downloads. Check that you have access to both. Record the Base and decoder revisions separately. The tables below identify the weights used for each run.
 
 For prequantized weights, replace the BF16 Base download with [GPTQ INT4](#gptq-int4-experts) or [NVFP4](#nvfp4-experts-on-blackwell). Use a separate directory for each checkpoint.
+
+<a id="derivative-checkpoints" />
+
+<table>
+  <thead><tr><th>Checkpoint</th><th>Hugging Face repo &amp; pinned revision</th><th>Supported hardware</th><th><code>SGLANG_MAGI2_BASE_TIER</code></th><th>Base disk / 1-GPU host RAM</th><th>Setup</th></tr></thead>
+  <tbody>
+    <tr><td>Official BF16</td><td><a href="https://huggingface.co/sand-ai/MAGI-2"><code>sand-ai/MAGI-2</code></a> (<code>43a3c128</code>)</td><td>4/8× B300/B200, 1/4/8× H200, 1× RTX PRO 6000, 4/8× MI355X/MI350X, 8× Ascend 950</td><td>unset (BF16), <code>fp8_*</code>, <code>nvfp4_*</code> (4× B300/B200), <code>mxfp4_fast</code> (AMD)</td><td>~960 GiB / ~740–1000 GiB</td><td><a href="#prepare-the-checkpoint">Official BF16</a></td></tr>
+    <tr><td>GPTQ INT4 (V1)</td><td><a href="https://huggingface.co/RadixArk/MAGI-2-INT4"><code>RadixArk/MAGI-2-INT4</code></a> (<code>f40a2bb8</code>, <code>v1/MAGI-2-int4</code>)</td><td>1/2/4/8× H200, 1× RTX PRO 6000, 1/2/4× RTX 5090</td><td><code>gptq_int4</code></td><td>271 GiB / ~285–323 GiB</td><td><a href="#gptq-int4-experts">GPTQ INT4</a></td></tr>
+    <tr><td>Pre-quantized NVFP4</td><td><a href="https://huggingface.co/mesmertech/MAGI-2-NVFP4"><code>mesmertech/MAGI-2-NVFP4</code></a> (<code>95c0f349</code>)</td><td>1× RTX PRO 6000, 1× RTX 5090, 4× B300/B200</td><td><code>nvfp4_cost</code> (recommended), <code>nvfp4_w4a4</code>, <code>nvfp4_w4a16</code></td><td>~243 GiB / ~300–337 GiB</td><td><a href="#nvfp4-experts-on-blackwell">NVFP4</a></td></tr>
+  </tbody>
+</table>
 
 <Accordion title="Assemble the model, text encoder and codecs">
 ```bash Official BF16 Base only
