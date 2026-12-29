@@ -62,10 +62,7 @@ class TestSdsaIndexKeySidecar(CustomTestCase):
             self.assertEqual(buffer.data_ptr(), source.data_ptr())
 
 
-try:
-    from sglang.srt.layers.attention import sdsa_decode_select as sds
-except ImportError:  # no triton
-    sds = None
+from sglang.srt.layers.attention import sdsa_decode_select as sds  # noqa: E402
 
 TOPK, INDEX_DIM, PAGE = 2048, 128, 64
 
@@ -82,7 +79,6 @@ def _pool(num_pool_rows, width, lens, device):
     return r2t.to(device), num_pages * PAGE
 
 
-@unittest.skipIf(sds is None, "needs triton")
 class TestDecodeSelectPrep(CustomTestCase):
     """The per-forward tables, on CPU."""
 

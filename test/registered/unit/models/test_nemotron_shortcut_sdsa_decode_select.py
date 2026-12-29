@@ -9,10 +9,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="extra-b", runner_config="4-gpu-b200")
 
-try:
-    from sglang.srt.layers.attention import sdsa_decode_select as sds
-except ImportError:  # no triton
-    sds = None
+from sglang.srt.layers.attention import sdsa_decode_select as sds  # noqa: E402
 
 
 def _has_sdsa() -> bool:
@@ -23,7 +20,7 @@ def _has_sdsa() -> bool:
         from flashinfer.topk import get_num_cached_for_topk  # noqa: F401
     except ImportError:
         return False
-    return sds is not None
+    return True
 
 
 TOPK, INDEX_DIM, PAGE = 2048, 128, 64
