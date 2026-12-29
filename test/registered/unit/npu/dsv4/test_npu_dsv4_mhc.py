@@ -78,6 +78,25 @@ class TestNpuDsv4Mhc(CustomTestCase):
             arch35.return_value = False
             self.assertFalse(mhc.can_use_mega_mhc(cfg, large))
 
+    def test_optional_tile_kernel_discovery(self):
+        """A partial TileKernels install must leave the ordinary mHC path usable."""
+        from sglang.srt.hardware_backend.npu.dsv4 import tile_kernels
+
+        load = tile_kernels._load_tile_kernels_op
+        self.addCleanup(load.cache_clear)
+        for probe, module in (
+            ([True, True, OSError("missing shared library")], None),
+            ([True] * 3, ModuleNotFoundError("tile_kernels.mhc")),
+            ([True] * 3, SimpleNamespace(expand_to_mhc_fwd=42)),
+        ):
+            with (
+                self.subTest(probe=probe, module=module),
+                patch.object(tile_kernels, "find_spec", side_effect=probe),
+                patch.object(tile_kernels, "import_module", side_effect=[module]),
+            ):
+                load.cache_clear()
+                self.assertIsNone(load("mhc", "expand_to_mhc_fwd"))
+
     def test_pre_uses_kernel_default_with_shifted_mix(self):
         """Pinning a backend by CANN version bypassed the fused pre-mix on 9.3."""
         hc = SimpleNamespace(

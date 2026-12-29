@@ -12,13 +12,18 @@ logger = logging.getLogger(__name__)
 
 @cache
 def _load_tile_kernels_op(module, name):
-    if find_spec("tile_kernels") is None or find_spec("tilelang") is None:
+    try:
+        if find_spec("tile_kernels") is None or find_spec("tilelang") is None:
+            return None
+        if find_spec("tilelang.ascend") is None:
+            return None
+        op = getattr(import_module(f"tile_kernels.{module}"), name, None)
+    except (ImportError, OSError) as exc:
+        logger.warning("Cannot load tile_kernels.%s.%s: %s", module, name, exc)
         return None
-    if find_spec("tilelang.ascend") is None:
+    if not callable(op):
         return None
-    op = getattr(import_module(f"tile_kernels.{module}"), name, None)
-    if op is not None:
-        logger.info("DSV41_TILE_KERNELS=%s", name)
+    logger.info("DSV41_TILE_KERNELS=%s", name)
     return op
 
 

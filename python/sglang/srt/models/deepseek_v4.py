@@ -4920,6 +4920,7 @@ class DeepseekV4Model(nn.Module):
                 )
                 op(hidden_states, expanded)
                 hidden_states = expanded
+                del expanded  # Let the layer loop release the initial streams.
             else:
                 hidden_states = hc_broadcast(hidden_states, self.hc_mult)
         else:
