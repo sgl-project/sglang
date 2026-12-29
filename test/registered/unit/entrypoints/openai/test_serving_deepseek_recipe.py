@@ -228,8 +228,7 @@ class TestHandlerRequestSemantics(CustomTestCase):
 
     def test_reasoning_gate_starts_where_the_prompt_ends(self):
         """With thinking on, a prompt that already closed the thinking block must not
-        leave the scheduler waiting for `</think>`: it would never apply the grammar
-        and would count the whole answer as reasoning tokens."""
+        leave the scheduler waiting for `</think>`: it would never apply the grammar."""
         from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 
         chat = _serving(self, self.tokenizer)
@@ -246,6 +245,15 @@ class TestHandlerRequestSemantics(CustomTestCase):
                 {"messages": [user, answer], "continue_final_message": True},
             ),
             (
+                "continued answer sent as input_ids",
+                False,
+                {
+                    "messages": [user, answer],
+                    "continue_final_message": True,
+                    "input_ids": [1, 2, 3],
+                },
+            ),
+            (
                 "continued reasoning",
                 True,
                 {"messages": [user, thought], "continue_final_message": True},
@@ -253,11 +261,11 @@ class TestHandlerRequestSemantics(CustomTestCase):
             ("resent answer", True, {"messages": [user, answer]}),
         ):
             with self.subTest(name):
-                generated, _ = chat._convert_to_internal_request(
-                    ChatCompletionRequest(
-                        chat_template_kwargs={"thinking": True}, **fields
-                    )
+                request = ChatCompletionRequest(
+                    chat_template_kwargs={"thinking": True}, **fields
                 )
+                self.assertIsNone(chat._validate_request(request))
+                generated, _ = chat._convert_to_internal_request(request)
                 self.assertEqual(generated.require_reasoning, expected)
 
     def test_disabled_tools_do_not_leak_dsml(self):

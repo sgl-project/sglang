@@ -115,6 +115,9 @@ class DeepSeekRecipeChatEncodingAdapter:
         return self if self._token_output else None
 
     def validate_request(self, request: ChatCompletionRequest) -> Optional[str]:
+        if request.input_ids is not None and request.continue_final_message:
+            # Supplied prompt ids skip encode_messages.
+            request._prompt_closed_reasoning = self._prompt_closes_reasoning(request)
         return None
 
     @property
@@ -176,6 +179,7 @@ class DeepSeekRecipeChatEncodingAdapter:
         image_data.extend(ImageData(url=url) for url in image_urls)
         if task_prefix:
             prompt_ids += self.deepseek_recipe.encode_text(task_prefix)
+        request._prompt_closed_reasoning = self._prompt_closes_reasoning(request)
         return prompt_ids
 
     def encode_native(
@@ -427,13 +431,14 @@ class DeepSeekRecipeChatEncodingAdapter:
             and not parse_json_output
         )
 
-    def starts_in_reasoning(self, request: ChatCompletionRequest) -> bool:
-        stage = self._parse_start(request)
-        return stage is not None and stage.starts_in_reasoning()
+    def _prompt_closes_reasoning(self, request: ChatCompletionRequest) -> bool:
+        """Whether the prompt is past the thinking block when thinking is on."""
+        stage = self._parse_start(request, thinking=True)
+        return stage is None or not stage.starts_in_reasoning()
 
-    def _parse_start(self, request: ChatCompletionRequest) -> Any:
-        """recipe's ThinkingInitialStage for `request`'s output, None when the prompt
-        opens no thinking block."""
+    def _parse_start(self, request: ChatCompletionRequest, *, thinking: bool) -> Any:
+        """recipe's ThinkingInitialStage for the output of `request`, None when the
+        output is answer only."""
         continued = (
             _trailing_assistant_turn(
                 _null_content_as_empty(
@@ -449,9 +454,7 @@ class DeepSeekRecipeChatEncodingAdapter:
             else None
         )
         return self.deepseek_recipe.parse_start(
-            thinking=self._hooks.thinking_requested(request),
-            task=request.task,
-            continued=continued,
+            thinking=thinking, task=request.task, continued=continued
         )
 
     def _new_output_parser(
@@ -469,7 +472,9 @@ class DeepSeekRecipeChatEncodingAdapter:
         )
         return DeepSeekRecipeOutputParser(
             self.deepseek_recipe,
-            thinking_stage=self._parse_start(request),
+            thinking_stage=self._parse_start(
+                request, thinking=self._hooks.thinking_requested(request)
+            ),
             parse_tool_calls=request.task is None
             and (suppress_calls or self._hooks.tool_call_parsing_active(request)),
             parse_json_output=parse_json_output,

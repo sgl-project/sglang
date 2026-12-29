@@ -3524,15 +3524,11 @@ class OpenAIServingChat(OpenAIServingBase):
             result.uses_response_template = True
         result.tool_call_constraint = tool_call_constraint
         result.tool_call_constraint_covers_answer = tool_call_constraint_covers_answer
-        if (
-            thinking_mode
-            and self.chat_encoding_spec in ("dsv4", "dsv41")
-            and (encoding_output := self._encoding_output()) is not None
-        ):
-            # A task or a continued answer closes the thinking block in the prompt,
-            # so no `</think>` follows to start the grammar.
-            thinking_mode = encoding_output.starts_in_reasoning(request)
-        result.require_reasoning = thinking_mode
+        # No think end follows a prompt that already closed the thinking block, so the
+        # scheduler would hold the grammar for the whole answer.
+        result.require_reasoning = (
+            thinking_mode and not request._prompt_closed_reasoning
+        )
         if template_tool_parser is not None and result.uses_response_template:
             self._record_template_tool_call_grammar(
                 request, result, template_tool_parser

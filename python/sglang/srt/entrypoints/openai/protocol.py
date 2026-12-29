@@ -1010,8 +1010,8 @@ class WebSearchOptions(BaseModel):
 class ChatCompletionRequest(PDRoutingFields):
     _is_anthropic_messages: bool = PrivateAttr(default=False)
     _response_parser_prefix: str = PrivateAttr(default="")
-    # Set by an encoder that closed the final assistant turn's reasoning before
-    # the continued text, so the continuation parses as answer text.
+    # Set by an encoder whose prompt already closed the thinking block, so the output
+    # parses as answer text and its grammar applies from the first token.
     _prompt_closed_reasoning: bool = PrivateAttr(default=False)
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)

@@ -3958,6 +3958,32 @@ class ServingChatTestCase(CustomTestCase):
         self.chat._encoding_adapter = self.chat._build_chat_encoding_adapter()
         self.tm.generate_request.return_value = generate()
 
+    def test_ernie55_reasoning_gate_is_off_on_a_continued_answer(self):
+        """ERNIE's prompt closes the think block before a continued answer, so a gate
+        that waits for </ernie:think> would never apply the grammar."""
+        self.tm.tokenizer.convert_tokens_to_ids.return_value = [1, 2, 3]
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3, 9]
+        self.template_manager.chat_template_name = None
+        self.chat.reasoning_parser = "ernie55"
+        _use_chat_encoding(self.chat, "ernie5_5")
+        user = {"role": "user", "content": "hi"}
+        answer = {"role": "assistant", "content": "Hello"}
+        for messages, continued, expected in (
+            ([user], False, True),
+            ([user, answer], True, False),
+        ):
+            with self.subTest(continued=continued):
+                request = ChatCompletionRequest(
+                    messages=messages, continue_final_message=continued
+                )
+                with patch.object(
+                    self.chat, "_get_reasoning_from_request", return_value=True
+                ):
+                    processed = self.chat._process_messages(
+                        request, is_multimodal=False
+                    )
+                self.assertEqual(processed.require_reasoning, expected)
+
     def _assert_streaming_created_is_stable(self):
         req = _user_request(stream=True, stream_options={"include_usage": True})
 
