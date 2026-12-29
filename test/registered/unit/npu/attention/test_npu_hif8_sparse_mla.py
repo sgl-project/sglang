@@ -195,6 +195,7 @@ class _ReferenceOps:
         assert torch.equal(cu, kw["cu_seqlens_q"])
         assert torch.equal(lengths, kw["ori_topk_length"])
         cache = kw["ori_kv"].float() * kw["ori_kv_descale"]
+        self.indices = kw["ori_sparse_indices"]
         out = torch.full_like(q, float("nan"), dtype=torch.bfloat16)
         for b, (start, end) in enumerate(zip(cu[:-1], cu[1:])):
             pages = cache[kw["ori_block_table"][b].long()].flatten(0, 1)[:, 0]
@@ -202,7 +203,8 @@ class _ReferenceOps:
             for row in range(start, start + used[b]):
                 ids = kw["ori_sparse_indices"][row, 0, : lengths[row, 0]]
                 assert torch.all((ids >= 0) & (ids < kw["seqused_ori_kv"][b]))
-                assert torch.equal(ids, ids.sort().values)
+                if self.indices.shape[-1] != HiF8SparseMLA.FUSED_TOPK_WIDTH:
+                    assert torch.equal(ids, ids.sort().values)
                 kv = pages[ids.long()]
                 score = (q[row].float() * kw["q_descale"]) @ kv.T * kw["softmax_scale"]
                 probs = torch.cat([score, kw["sinks"][:, None]], dim=1).softmax(-1)
@@ -211,7 +213,8 @@ class _ReferenceOps:
 
 
 @pytest.mark.parametrize("width", [1, 4])
-def test_decode_and_mtp_plan_lifetime(monkeypatch, width):
+@pytest.mark.parametrize("fused", [False, True])
+def test_decode_and_mtp_plan_lifetime(monkeypatch, width, fused):
     def encode(x, reciprocal, offset, dtype, axis, div_mode):
         assert x.dtype == reciprocal.dtype == torch.bfloat16
         assert offset is None and dtype == "hif8" and axis == -1 and not div_mode
@@ -228,12 +231,33 @@ def test_decode_and_mtp_plan_lifetime(monkeypatch, width):
     ]
     table = torch.tensor([[1, 0], [0, 1]], dtype=torch.int32)
     ends = torch.tensor([width, rows])
+    prepared = []
+
+    def prepare(ids, query_ends, cu_q, used_q, lengths, empty_rows):
+        prepared.append(ids.clone())
+        cu_q.copy_(torch.tensor([0, width, rows]))
+        used_q.copy_(torch.diff(query_ends, prepend=query_ends.new_zeros(1)))
+        lengths.copy_((ids >= 0).sum(-1))
+        lengths[query_ends[-1] :] = 0
+        empty_rows.copy_(lengths.unsqueeze(-1) == 0)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sgl_kernel_npu.operators.attention.prepare_hif8_qsmla",
+        SimpleNamespace(prepare_hif8_qsmla=prepare),
+    )
     lens = torch.tensor([4, 4], dtype=torch.int32)
     q = torch.zeros(rows, 2, 512, dtype=torch.bfloat16)
     q[:, :, 0] = 2
     latent = torch.zeros(2, 2, 1, 512, dtype=torch.bfloat16)
     latent[:, :, 0, 0] = torch.tensor([[3, 4], [1, 2]])
-    indices = torch.tensor([[2, -1, 0, -1]] * rows, dtype=torch.int32)
+    if fused:
+        indices = torch.full(
+            (rows, HiF8SparseMLA.FUSED_TOPK_WIDTH), -1, dtype=torch.int32
+        )
+        indices[:, :2] = torch.tensor([2, 0])
+    else:
+        indices = torch.tensor([[2, -1, 0, -1]] * rows, dtype=torch.int32)
     original = indices.clone()
 
     def run(layer, ids):
@@ -248,21 +272,26 @@ def test_decode_and_mtp_plan_lifetime(monkeypatch, width):
     expected = torch.softmax(values * 0.25, 0) @ values
     torch.testing.assert_close(result[:, :, 0], expected.bfloat16().expand(rows, 2))
     assert torch.equal(indices, original)
+    if fused:
+        assert torch.equal(prepared[0], original[:, None, :])
+        assert torch.equal(ops.indices, original[:, None, :])
     # A later DSA layer has different selections and static scales but the same counts.
     other = run(_layer(6, 0.25, 0.5), indices + (indices >= 0).int())
     torch.testing.assert_close(
         other[:, :, 0], (expected + 1).bfloat16().expand(rows, 2)
     )
     assert len(ops.plans) == 1
+    assert len(prepared) == int(fused)
     # Same capture bucket, new batch. Mask stale indices in graph padding.
     ends[1] = width
-    indices[:, 0] = -1
+    indices.fill_(-1)
+    indices[:, 0] = 0
     result = run(_layer(2), indices)
     assert len(ops.plans) == 2
     assert ops.plans[-1][0].tolist() == [0, width, rows]
     assert ops.plans[-1][2].tolist() == [width, 0]
     assert torch.all(result[:width, :, 0] == 1)
-    assert torch.count_nonzero(result[width:]) == 0
+    assert ops.plans[-1][1].flatten().tolist() == [1] * width + [0] * width
     assert addresses == [
         x.data_ptr() for x in (state.plan, state.cu_q, state.lengths, state.sinks)
     ]
@@ -302,7 +331,8 @@ def test_variable_prefill_and_combined_storage(monkeypatch):
     )
     assert ops.plans[0][0].tolist() == [0, 2, 4]
     assert ops.plans[0][2].tolist() == [2, 1]
-    assert output[:, 0, 0].tolist() == [2, 2, 1, 0]
+    assert ops.plans[0][1].flatten().tolist() == [1, 2, 1, 0]
+    assert output[:3, 0, 0].tolist() == [2, 2, 1]
 
 
 if __name__ == "__main__":

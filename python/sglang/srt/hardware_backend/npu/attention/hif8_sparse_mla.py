@@ -126,7 +126,6 @@ class HiF8SparseMLA:
             ordered.masked_fill_(ordered == sentinel, -1)
         topk = ordered.shape[-1]
         lengths = self.lengths[:rows]
-        empty_rows = self.empty_rows[:rows]
         common = self._common(kv_lens, lengths)
         signature = (rows, heads, dim, topk, max_q, fixed_width)
         if self.pending_draft is not None:
@@ -156,7 +155,12 @@ class HiF8SparseMLA:
                 )
 
                 prepare_hif8_qsmla(
-                    ordered, query_ends, self.cu_q, self.used_q, lengths, empty_rows
+                    ordered,
+                    query_ends,
+                    self.cu_q,
+                    self.used_q,
+                    lengths,
+                    self.empty_rows[:rows],
                 )
             else:
                 self.cu_q[1:].copy_(query_ends)
@@ -178,7 +182,6 @@ class HiF8SparseMLA:
                     < query_ends[-1]
                 )
                 lengths.masked_fill_(~valid[:, None], 0)
-                torch.eq(lengths.unsqueeze(-1), 0, out=empty_rows)
             self._make_plan(
                 heads, dim, max_q, block_table.shape[1] * cache.shape[1], topk, common
             )
@@ -199,5 +202,4 @@ class HiF8SparseMLA:
             return_softmax_lse=False,
             **common,
         )
-        # Empty rows include graph padding and unused DP slots.
-        return output.masked_fill_(empty_rows, 0)
+        return output
