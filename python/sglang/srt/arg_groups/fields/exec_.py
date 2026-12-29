@@ -236,8 +236,9 @@ class ExecFeatures(msgspec.Struct):
     ] = False
     sampling_mask_max_tokens: A[
         int,
-        "The maximum number of token IDs in a returned sampling mask. Requests "
-        "are aborted if their realized sampling support exceeds this limit. "
+        "The maximum number of token IDs in a returned sampling mask. "
+        "return_sampling_mask requests are aborted if their realized sampling "
+        "support exceeds this limit. "
         "Use the same value on disaggregated prefill and decode nodes; clients "
         "should set top_k below the limit to leave headroom for cutoff ties, or "
         "lower top_p for top-p-only requests.",

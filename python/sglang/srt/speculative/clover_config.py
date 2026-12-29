@@ -116,6 +116,7 @@ def validate_clover_request(req, *, generation_config=None):
             unsupported.append(name)
     for name, value in (
         ("return_logprob", req.return_logprob),
+        ("return_sampling_logprobs", req.return_sampling_logprobs),
         ("return_sampling_mask", req.return_sampling_mask),
         ("custom_logit_processor", req.custom_logit_processor),
         ("input_embeds", req.input_embeds),
