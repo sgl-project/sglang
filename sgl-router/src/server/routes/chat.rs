@@ -202,7 +202,7 @@ pub(super) async fn serve_http(
 
 /// Reject media the served model cannot read, instead of letting the request
 /// fail deep inside the engine's multimodal processor. A modality is
-/// unsupported only when every worker of the model reports its
+/// unsupported only when every media-reading worker of the model reports its
 /// `has_*_understanding` as `false` on `/model_info` (sglang#62720); a worker
 /// with no verdict (an older engine, or an unanswered introspection) keeps
 /// the router forwarding.
@@ -223,16 +223,19 @@ fn reject_unsupported_media(
     Ok(())
 }
 
-/// The first modality of `media` that every worker in `workers` reports it
-/// cannot read; `None` for an empty `workers`.
+/// The first modality of `media` that every media-reading worker in `workers`
+/// reports it cannot read; `None` when no such worker exists. Decode workers
+/// do not vote: they never run multimodal preprocessing and commonly serve
+/// with `--language-model-only`, whose all-`false` verdicts describe that
+/// process, not the model — and a transiently prefill-less fleet must answer
+/// "no prefill available", not 400.
 fn unsupported_modality(workers: &[Arc<Worker>], media: &MediaCounts) -> Option<&'static str> {
-    if workers.is_empty() {
-        return None;
-    }
     let cannot_read = |pick: fn(&ModalitySupport) -> Option<bool>| {
-        workers
+        let mut readers = workers
             .iter()
-            .all(|w| pick(&w.modality_support()) == Some(false))
+            .filter(|w| w.mode() != WorkerMode::Decode)
+            .peekable();
+        readers.peek().is_some() && readers.all(|w| pick(&w.modality_support()) == Some(false))
     };
     if media.images > 0 && cannot_read(|m| m.image) {
         return Some("image");
@@ -898,10 +901,14 @@ mod tests {
     use std::time::Duration;
 
     fn media_worker(image: Option<bool>, video: Option<bool>) -> Arc<Worker> {
+        pd_media_worker(WorkerMode::Plain, image, video)
+    }
+
+    fn pd_media_worker(mode: WorkerMode, image: Option<bool>, video: Option<bool>) -> Arc<Worker> {
         let spec = crate::discovery::WorkerSpec {
             id: WorkerId("http://w".into()),
             url: "http://w".into(),
-            mode: WorkerMode::Plain,
+            mode,
             model_ids: vec![ModelId("m".into())],
             bootstrap_port: None,
             version_group: None,
@@ -979,6 +986,41 @@ mod tests {
             unsupported_modality(&text_only, &video_request),
             Some("image")
         );
+    }
+
+    /// Decode workers never read media (`--language-model-only` reports every
+    /// modality `false` for the process, not the model), so only prefills vote.
+    #[test]
+    fn media_gate_ignores_decode_worker_verdicts() {
+        let video_request = MediaCounts {
+            images: 0,
+            videos: 1,
+            audios: 0,
+        };
+        // Healthy VLM PD pair: the prefill's verdict decides, whatever the
+        // decode reports — unanimous prefill `false` still gates...
+        let lm_only_decode = || pd_media_worker(WorkerMode::Decode, Some(false), Some(false));
+        let pd_image_only = [
+            pd_media_worker(WorkerMode::Prefill, Some(true), Some(false)),
+            lm_only_decode(),
+        ];
+        assert_eq!(
+            unsupported_modality(&pd_image_only, &video_request),
+            Some("video")
+        );
+        // ...a decode `false` never vetoes a capable prefill...
+        let pd_video_capable = [
+            pd_media_worker(WorkerMode::Prefill, Some(true), Some(true)),
+            lm_only_decode(),
+        ];
+        assert_eq!(
+            unsupported_modality(&pd_video_capable, &video_request),
+            None
+        );
+        // ...and a transiently prefill-less fleet forwards, so the dispatch
+        // layer answers "no prefill available" instead of a spurious 400.
+        let decode_only = [lm_only_decode()];
+        assert_eq!(unsupported_modality(&decode_only, &video_request), None);
     }
 
     #[test]
