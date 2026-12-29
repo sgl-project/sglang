@@ -265,6 +265,8 @@ class FunctionCallParser:
                 kwargs["constrained"] = constrained
                 # Forced calls are parsed in the format of the tag for these tools.
                 kwargs["tools"] = self.structural_tag_tools()
+            elif detector_class is Qwen3CoderDetector:
+                kwargs["tools"] = self.tools
             detector = detector_class(**kwargs)
         else:
             message = removed_choice_message("tool_call_parser", tool_call_parser)

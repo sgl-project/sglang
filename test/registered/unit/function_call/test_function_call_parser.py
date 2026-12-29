@@ -2469,6 +2469,50 @@ null
             params["optional_items_to_process"], [True, None, {"enabled": False}]
         )
 
+    def test_wrapperless_function_calls(self):
+        """Wrapperless <function=...> calls parse when declared while leaving prose untruncated."""
+        prose_example = (
+            "Write <function=example>\n<parameter=x>\n1\n</parameter>\n</function>."
+        )
+        truncated = "prefix <function=get_current_weather>\n<parameter=location>London"
+        empty_call = "<function=get_current_time>\n</function>"
+        cases = [
+            (
+                self.tools,
+                "Check:\n<function=get_current_weather>\n<parameter=location>\nNYC\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>",
+                "Check:\n",
+                [("get_current_weather", {"location": "NYC", "days": 2})],
+            ),
+            (
+                self.tools,
+                "<function=sql_interpreter>\n<parameter=query>\nSELECT '</tool_call>'\n</parameter>\n</function>\n<function=get_current_weather>\n<parameter=location>\nBoston\n</parameter>\n</function>\n</tool_call>",
+                "",
+                [
+                    ("sql_interpreter", {"query": "SELECT '</tool_call>'"}),
+                    ("get_current_weather", {"location": "Boston"}),
+                ],
+            ),
+            (
+                self.tools,
+                f"{prose_example}\n`<function=`\n{empty_call}",
+                f"{prose_example}\n`<function=`\n",
+                [("get_current_time", {})],
+            ),
+            (self.tools, prose_example, prose_example, []),
+            (self.tools, "prefix <function=", "prefix <function=", []),
+            (self.tools, truncated, truncated, []),
+            ([], empty_call, empty_call, []),
+        ]
+        for tools, text, expected_normal, expected_calls in cases:
+            with self.subTest(text=text, tools_count=len(tools)):
+                parser = FunctionCallParser(tools, "qwen3_coder")
+                self.assertEqual(parser.has_tool_call(text), bool(expected_calls))
+                normal, calls = parser.parse_non_stream(text)
+                self.assertEqual(normal, expected_normal)
+                self.assertEqual(
+                    [(c.name, json.loads(c.parameters)) for c in calls], expected_calls
+                )
+
     # ==================== Structural tag (xgrammar builtin) ====================
     # Qwen3 Coder uses the new builtin structural tag path. supports_structural_tag()
     # is True so required/named tool_choice routes through FunctionCallParser

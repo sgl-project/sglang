@@ -4,6 +4,7 @@ import re
 from typing import Any, List, Optional
 
 from sglang.srt.entrypoints.openai.protocol import Tool
+from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
@@ -21,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 class Qwen3CoderDetector(BaseFormatDetector):
-    def __init__(self):
+    def __init__(self, tools: Optional[List[Tool]] = None):
         super().__init__()
 
         # Sentinel tokens
@@ -58,9 +59,39 @@ class Qwen3CoderDetector(BaseFormatDetector):
 
         # Initialize attributes that were missing in the original PR
         self.current_func_name: Optional[str] = None
+        self._tools: Optional[List[Tool]] = tools
+
+    def _iter_wrapperless_calls(
+        self, text: str, tools: Optional[List[Tool]] = None
+    ) -> list[tuple[int, str]]:
+        if type(self) is not Qwen3CoderDetector or self.tool_call_prefix not in text:
+            return []
+        forward = envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
+        effective = (self._tools if tools is None else tools) or []
+        allowed = set() if forward else self._get_tool_indices(effective)
+        plen, elen = len(self.tool_call_prefix), len(self.function_end_token)
+        matches, pos = [], 0
+        while (idx := text.find(self.tool_call_prefix, pos)) != -1:
+            if (gt := text.find(">", idx + plen)) == -1:
+                break
+            name = text[idx + plen : gt]
+            if (
+                not name
+                or any(c in name for c in " \t\r\n<")
+                or not (forward or name in allowed)
+            ):
+                pos = idx + plen
+                continue
+            if (end := text.find(self.function_end_token, gt + 1)) == -1:
+                break
+            matches.append((idx, text[idx : end + elen]))
+            pos = end + elen
+        return matches
 
     def has_tool_call(self, text: str) -> bool:
-        return self.tool_call_start_token in text
+        return self.tool_call_start_token in text or bool(
+            self._iter_wrapperless_calls(text)
+        )
 
     def _get_arguments_config(
         self, func_name: str, tools: Optional[list[Tool]]
@@ -187,14 +218,18 @@ class Qwen3CoderDetector(BaseFormatDetector):
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         """One-shot parsing for non-streaming scenarios."""
-        if self.tool_call_start_token not in text:
+        has_start_tag = self.tool_call_start_token in text
+        wrapperless = [] if has_start_tag else self._iter_wrapperless_calls(text, tools)
+        if not has_start_tag and not wrapperless:
             return StreamingParseResult(normal_text=text)
 
         calls = []
         try:
             # Simple cleanup of the text to find tool calls
             # Note: This is a simplified regex approach consistent with vLLM
-            raw_tool_calls = self.tool_call_regex.findall(text)
+            raw_tool_calls = [s for _, s in wrapperless]
+            if has_start_tag:
+                raw_tool_calls = self.tool_call_regex.findall(text)
             if not raw_tool_calls:
                 # Fallback: maybe the whole text is inside the tag or tags are stripped
                 if self.tool_call_prefix in text:
@@ -246,7 +281,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
             # Determine normal text (text before the first tool call)
             start_idx = text.find(self.tool_call_start_token)
             if start_idx == -1:
-                start_idx = text.find(self.tool_call_prefix)
+                start_idx = wrapperless[0][0]
             normal_text = text[:start_idx] if start_idx > 0 else ""
 
             return StreamingParseResult(normal_text=normal_text, calls=calls)
