@@ -134,42 +134,47 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
                     0, self.support_capture_indices
                 ).unsqueeze(-1)
         else:
-            max_top_k = min(int(self.max_top_k), self.target_probs.shape[-1])
-            if max_top_k <= 0:
-                raise ValueError(
-                    "Sampling-mask capture requires a positive finite top_k."
-                )
             target_probs = self.target_probs.index_select(0, batch_indices)
-            support_probs, support_tokens = torch.topk(
-                target_probs, k=max_top_k, dim=-1
-            )
-            support_tokens = support_tokens.to(torch.int32)
-            support_lens = (support_probs > 0).sum(dim=-1, dtype=torch.int32)
             selected_logprobs = torch.log(
                 target_probs.gather(-1, output_tokens.unsqueeze(-1)).squeeze(-1)
             )
-            if self.support_capture_indices is not None:
+            if self.support_capture_indices is None:
+                support_tokens = output_tokens.new_empty(
+                    (*output_tokens.shape, 0), dtype=torch.int32
+                )
+                support_lens = torch.zeros_like(output_tokens, dtype=torch.int32)
+            else:
+                max_top_k = min(int(self.max_top_k), self.target_probs.shape[-1])
+                if max_top_k <= 0:
+                    raise ValueError(
+                        "Sampling-mask capture requires a positive finite top_k."
+                    )
+                support_probs, support_tokens = torch.topk(
+                    target_probs, k=max_top_k, dim=-1
+                )
+                support_tokens = support_tokens.to(torch.int32)
+                support_lens = (support_probs > 0).sum(dim=-1, dtype=torch.int32)
                 support_logprobs = torch.log(
                     support_probs.index_select(0, self.support_capture_indices)
                 )
             if greedy_mask is not None:
                 greedy_rows = greedy_mask[:, None]
-                support_tokens = torch.where(
-                    greedy_rows[:, :, None],
-                    output_tokens[:, :, None],
-                    support_tokens,
-                )
-                support_lens = torch.where(
-                    greedy_rows,
-                    torch.ones_like(support_lens),
-                    support_lens,
-                )
                 selected_logprobs = torch.where(
                     greedy_rows,
                     torch.zeros_like(selected_logprobs),
                     selected_logprobs,
                 )
                 if support_logprobs is not None:
+                    support_tokens = torch.where(
+                        greedy_rows[:, :, None],
+                        output_tokens[:, :, None],
+                        support_tokens,
+                    )
+                    support_lens = torch.where(
+                        greedy_rows,
+                        torch.ones_like(support_lens),
+                        support_lens,
+                    )
                     support_logprobs = torch.where(
                         greedy_rows.index_select(0, self.support_capture_indices)[
                             :, :, None
