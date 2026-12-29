@@ -12,7 +12,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
-from sglang.srt.mem_cache.device_pool_info import IndexKeyLayout
+from sglang.srt.mem_cache.device_pool_info import IndexKeyLayout, MambaStateBufferInfo
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -1293,39 +1293,43 @@ class TestMambaHostRatioScale(CustomTestCase):
                 (0.0, 20.0),
             )
 
-    def test_hicache_ratio_path_scales_the_mamba_host_ratio(self):
-        memory = MagicMock(hicache_ratio=2.0)
-        with (
-            envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(1.25),
-            patch.object(hybrid_pool_assembler, "get_memory", return_value=memory),
-            patch.object(hybrid_pool_assembler, "MambaPoolHost") as host,
-            patch.object(hybrid_pool_assembler, "_device_capacity_tokens"),
-            patch.object(hybrid_pool_assembler, "_get_allocator_type"),
+    def test_hicache_ratio_path_scales_the_mamba_host_slots(self):
+        states = MambaStateBufferInfo(
+            temporal=torch.zeros(1, 9, 2, 2), conv=(torch.zeros(1, 9, 3, 2),)
+        )
+        memory = SimpleNamespace(hicache_ratio=2.0, hicache_mamba_dtype="auto")
+        # 8 device slots x ratio x scale, plus the padding slot.
+        for absolute_ratio, scale, slots in (
+            (None, 1.0, 17),
+            (None, 1.25, 21),
+            (3.0, 1.25, 25),
         ):
-            hybrid_pool_assembler.build_mamba_host_pool(
-                MagicMock(), MagicMock(), host_size=0, layout="layer_first"
-            )
-        self.assertEqual(host.call_args.args[1], 2.5)
-
-    def test_gfx950_mamba_ratio_override_takes_precedence_over_scale(self):
-        memory = MagicMock(hicache_ratio=2.0)
-        for scale in (1.0, 1.25):
             with (
-                self.subTest(scale=scale),
-                envs.SGLANG_HICACHE_MAMBA_HOST_RATIO.override(3.0),
+                self.subTest(absolute_ratio=absolute_ratio, scale=scale),
                 envs.SGLANG_HICACHE_MAMBA_HOST_RATIO_SCALE.override(scale),
                 patch.object(
-                    rocm_budget, "_mamba_host_ratio_override", return_value=3.0
+                    rocm_budget,
+                    "_mamba_host_ratio_override",
+                    return_value=absolute_ratio,
                 ),
                 patch.object(hybrid_pool_assembler, "get_memory", return_value=memory),
-                patch.object(hybrid_pool_assembler, "MambaPoolHost") as host,
-                patch.object(hybrid_pool_assembler, "_device_capacity_tokens"),
-                patch.object(hybrid_pool_assembler, "_get_allocator_type"),
+                patch.object(
+                    hybrid_pool_assembler, "_get_allocator_type", return_value="default"
+                ),
+                patch.object(
+                    hybrid_pool_assembler,
+                    "MambaPoolHost",
+                    partial(hybrid_pool_assembler.MambaPoolHost, pin_memory=False),
+                ),
             ):
-                hybrid_pool_assembler.build_mamba_host_pool(
-                    MagicMock(), MagicMock(), host_size=0, layout="layer_first"
+                host = hybrid_pool_assembler.build_mamba_host_pool(
+                    SimpleNamespace(size=8, host_capacity_tokens=None),
+                    SimpleNamespace(buffer_info=states),
+                    host_size=0,
+                    layout="page_first",
                 )
-            self.assertEqual(host.call_args.args[1], 3.0)
+                self.addCleanup(host.destroy)
+                self.assertEqual(host.size, slots)
 
 
 if __name__ == "__main__":
