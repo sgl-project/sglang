@@ -252,12 +252,8 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
     def supports_last_token_prefill(self, *, kv_cache_dtype: torch.dtype) -> bool:
         from sglang.srt.runtime_context import get_memory
 
-        quant_config = self.quant_config
         return (
-            (
-                quant_config is None
-                or (current_platform.is_cuda() and quant_config.get_name() == "fp8")
-            )
+            self.quant_config is None
             and self.config.model_type == "qwen3_5_text"
             and len(self.model.layers) == 1
             and kv_cache_dtype in (torch.float16, torch.bfloat16)
