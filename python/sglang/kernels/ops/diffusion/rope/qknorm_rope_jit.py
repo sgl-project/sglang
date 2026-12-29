@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -17,19 +17,54 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 
-logger = logging.getLogger(__name__)
-
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 _SUPPORTED_CACHE_DTYPES = (*_SUPPORTED_DTYPES, torch.float32)
 
 
-def _unvalidated_on_hip(
-    is_neox: bool, round_norm_before_rope: bool, pack_kv: bool
-) -> bool:
+def _unsupported_reason(
+    head_dim: int,
+    rope_dim: int,
+    is_neox: bool,
+    dtype: torch.dtype,
+    cache_dtype: torch.dtype,
+    round_norm_before_rope: bool,
+    pack_kv: bool = False,
+    cache_has_full_width: bool = False,
+) -> str | None:
+    arch = current_arch()
+    if arch.cuda is None and arch.hip is None:
+        return f"requires CUDA or HIP, got {type(arch).__name__}"
     # Unrounded NeoX and KV packing have no AMD numerical coverage yet.
-    return torch.version.hip is not None and (
-        pack_kv or (is_neox and not round_norm_before_rope)
-    )
+    if arch.hip is not None and (pack_kv or (is_neox and not round_norm_before_rope)):
+        variant = "KV packing" if pack_kv else "unrounded NeoX RoPE"
+        return f"{variant} requires numerical validation on HIP"
+    if dtype not in _SUPPORTED_DTYPES or cache_dtype not in _SUPPORTED_CACHE_DTYPES:
+        return f"unsupported dtype pair ({dtype}, {cache_dtype})"
+    if head_dim not in (64, 128, 256):
+        return f"unsupported head_dim={head_dim}"
+    if rope_dim <= 0 or rope_dim > head_dim:
+        return f"unsupported rope_dim={rope_dim} for head_dim={head_dim}"
+    elems_per_thread = head_dim // 32
+    if rope_dim % elems_per_thread != 0:
+        return (
+            f"rope_dim={rope_dim} must be divisible by per-thread width="
+            f"{elems_per_thread}"
+        )
+    if is_neox:
+        rotary_lanes = rope_dim // elems_per_thread
+        if rotary_lanes < 2 or rotary_lanes % 2:
+            return (
+                f"rope_dim={rope_dim} yields invalid rotary_lanes={rotary_lanes} "
+                "for neox RoPE; rotary lane count must be even"
+            )
+    if pack_kv and cache_has_full_width:
+        return "KV packing does not support full-width cos/sin caches"
+    if round_norm_before_rope and cache_dtype not in (dtype, torch.float32):
+        return (
+            f"rounded QKNorm+RoPE requires cache dtype {cache_dtype} to match "
+            f"activation dtype {dtype} or use float32"
+        )
+    return None
 
 
 @cache_once
@@ -48,11 +83,18 @@ def _jit_qknorm_rope_module(
 ) -> Module:
     """``half_warp=False`` keeps the one-row-per-warp kernel where the two-rows
     variant would apply; tests use it as the bit-exactness oracle."""
-    if _unvalidated_on_hip(is_neox, round_norm_before_rope, pack_kv):
-        variant = "KV packing" if pack_kv else "unrounded NeoX RoPE"
-        raise NotImplementedError(
-            f"Fused QKNorm+RoPE with {variant} requires numerical validation on HIP"
-        )
+    reason = _unsupported_reason(
+        head_dim,
+        rope_dim,
+        is_neox,
+        dtype,
+        cache_dtype,
+        round_norm_before_rope,
+        pack_kv,
+        cache_has_full_width,
+    )
+    if reason is not None:
+        raise RuntimeError(f"Fused QKNorm+RoPE: {reason}")
     template_args = [
         head_dim,
         rope_dim,
@@ -85,79 +127,6 @@ def _jit_qknorm_rope_module(
     )
 
 
-def _can_use_fused_qknorm_rope(
-    head_dim: int,
-    rope_dim: int,
-    is_neox: bool,
-    dtype: torch.dtype,
-    cache_dtype: torch.dtype,
-    round_norm_before_rope: bool,
-    pack_kv: bool,
-    cache_has_full_width: bool,
-) -> bool:
-    if _unvalidated_on_hip(is_neox, round_norm_before_rope, pack_kv):
-        return False
-    if dtype not in _SUPPORTED_DTYPES or cache_dtype not in _SUPPORTED_CACHE_DTYPES:
-        logger.warning(
-            "Unsupported dtype pair (%s, %s) for JIT fused QKNorm+RoPE",
-            dtype,
-            cache_dtype,
-        )
-        return False
-    if head_dim not in (64, 128, 256):
-        logger.warning(f"Unsupported head_dim={head_dim} for JIT fused QKNorm+RoPE")
-        return False
-    if rope_dim <= 0 or rope_dim > head_dim:
-        logger.warning(
-            f"Unsupported rope_dim={rope_dim} for head_dim={head_dim} in fused QKNorm+RoPE"
-        )
-        return False
-    elems_per_thread = head_dim // 32
-    if rope_dim % elems_per_thread != 0:
-        logger.warning(
-            "rope_dim=%s must be divisible by per-thread width=%s for fused QKNorm+RoPE",
-            rope_dim,
-            elems_per_thread,
-        )
-        return False
-    if is_neox:
-        rotary_lanes = rope_dim // elems_per_thread
-        if rotary_lanes < 2 or rotary_lanes % 2:
-            logger.warning(
-                "rope_dim=%s yields invalid rotary_lanes=%s for neox fused QKNorm+RoPE; rotary lane count must be even",
-                rope_dim,
-                rotary_lanes,
-            )
-            return False
-    if pack_kv and cache_has_full_width:
-        logger.warning("KV packing does not support full-width cos/sin caches")
-        return False
-    if round_norm_before_rope and cache_dtype not in (dtype, torch.float32):
-        logger.warning(
-            "Exact fused QKNorm+RoPE requires cache dtype %s to match activation "
-            "dtype %s or use float32",
-            cache_dtype,
-            dtype,
-        )
-        return False
-    try:
-        _jit_qknorm_rope_module(
-            head_dim,
-            rope_dim,
-            is_neox,
-            dtype,
-            cache_dtype,
-            round_norm_before_rope,
-            pack_kv,
-            cache_has_full_width,
-        )
-        return True
-    except Exception as e:
-        suffix = "+KV pack" if pack_kv else ""
-        logger.warning(f"Failed to load JIT fused QKNorm+RoPE{suffix} kernel: {e}")
-        return False
-
-
 @torch.compiler.assume_constant_result
 @cache_once
 def can_use_fused_inplace_qknorm_rope(
@@ -170,7 +139,22 @@ def can_use_fused_inplace_qknorm_rope(
     pack_kv: bool = False,
     cache_has_full_width: bool = False,
 ) -> bool:
-    return _can_use_fused_qknorm_rope(
+    if (
+        _unsupported_reason(
+            head_dim,
+            rope_dim,
+            is_neox,
+            dtype,
+            cache_dtype,
+            round_norm_before_rope,
+            pack_kv,
+            cache_has_full_width,
+        )
+        is not None
+    ):
+        return False
+    # Prebuild the JIT module at init so compilation is never deferred into graph capture.
+    _jit_qknorm_rope_module(
         head_dim,
         rope_dim,
         is_neox,
@@ -180,6 +164,7 @@ def can_use_fused_inplace_qknorm_rope(
         pack_kv,
         cache_has_full_width,
     )
+    return True
 
 
 @register_custom_op(mutates_args=["q", "k"])
@@ -333,6 +318,7 @@ def fused_qknorm_rope_pack_kv(
     rope_dim = rope_dim or cos_sin_cache.size(-1)
     batch_size, suffix_tokens = q.shape[:2]
     prefix_tokens = k_prefix.shape[1]
+    packed_k, packed_v = packed_kv.unbind(0)
     module = _jit_qknorm_rope_module(
         head_dim,
         rope_dim,
@@ -349,8 +335,8 @@ def fused_qknorm_rope_pack_kv(
         v.view(-1, v.shape[-2], head_dim),
         k_prefix.view(-1, k_prefix.shape[-2], head_dim),
         v_prefix.view(-1, v_prefix.shape[-2], head_dim),
-        packed_kv[0],
-        packed_kv[1],
+        packed_k,
+        packed_v,
         q_weight,
         k_weight,
         cos_sin_cache,

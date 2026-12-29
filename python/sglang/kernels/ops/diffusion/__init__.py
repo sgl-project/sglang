@@ -586,7 +586,7 @@ _register("timestep_embedding", KernelBackend.JIT)
 _register("fused_temb_table_slices", KernelBackend.TRITON, op="temb_table_slices")
 _register("ltx2_ada_values9", KernelBackend.TRITON, op="ltx2_ada_values")
 _register("head_gate_mul", KernelBackend.TRITON)
-_register("fused_inplace_qknorm_rope", KernelBackend.JIT)
+_register("fused_inplace_qknorm_rope", KernelBackend.JIT, spec.CUDA_OR_HIP)
 _register(
     "fused_rmsnorm_interleaved_rope_",
     KernelBackend.CUTE_DSL,
@@ -689,6 +689,9 @@ _register("fused_bigdn_func", KernelBackend.TRITON, op="bigdn")
 for _symbol in (
     "fused_qknorm_rope_out_of_place",
     "fused_qknorm_rope_out_of_place_qkv",
+):
+    _register(_symbol, KernelBackend.JIT, spec.CUDA_OR_HIP)
+for _symbol in (
     "qknorm_complex_rope_cuda",
     "qknorm_complex_rope_pack_",
     "channel_rmsnorm_finish_silu",
