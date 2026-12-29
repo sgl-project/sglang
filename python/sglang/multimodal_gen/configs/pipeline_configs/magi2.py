@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+import json
 import os
 from dataclasses import dataclass, field
 
 from sglang.multimodal_gen.configs.models.dits.magi2 import (
+    Magi2BaseConfig,
     Magi2PreviewConfig,
     Magi2RefinerConfig,
 )
@@ -17,7 +19,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -122,10 +124,68 @@ class Magi2PipelineConfig(PipelineConfig):
             conf or "unset",
         )
 
+    def check_stage_invariants(self) -> None:
+        """The stages hard-code fps, audio alignment and RoPE constants that only
+        hold for these strides and rates. A checkpoint with other strides would
+        decode at the wrong speed, geometry or audio alignment without an error."""
+        from sglang.multimodal_gen.configs.sample.magi2 import (
+            MAGI2_PREVIEW_FPS,
+            MAGI2_REFINER_FPS,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.packed_sequence import (
+            AUDIO_TIME_COMPRESSION,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.preparation import (
+            AUDIO_LATENT_FPS,
+        )
+
+        preview = self.dit_config.arch_config
+        refiner = self.refiner_dit_config.arch_config
+        preview_t, preview_h, preview_w = preview.vae_stride
+        refiner_t, refiner_h, refiner_w = refiner.vae_stride
+        vae = self.vae_config.arch_config
+        audio = self.audio_vae_config.arch_config
+        checks = {
+            "DiT spatial vae_stride equals the VAE's spatial compression": {
+                preview_h,
+                preview_w,
+                refiner_h,
+                refiner_w,
+            }
+            == {vae.scale_factor_spatial},
+            "refiner temporal vae_stride equals the VAE's temporal compression": (
+                refiner_t == vae.scale_factor_temporal
+            ),
+            "MAGI2_PREVIEW_FPS * preview stride_t == MAGI2_REFINER_FPS * refiner stride_t": (
+                MAGI2_PREVIEW_FPS * preview_t == MAGI2_REFINER_FPS * refiner_t
+            ),
+            "AUDIO_TIME_COMPRESSION is audio latents per preview latent frame": (
+                AUDIO_TIME_COMPRESSION * MAGI2_REFINER_FPS
+                == AUDIO_LATENT_FPS * preview_t
+            ),
+            "AUDIO_LATENT_FPS equals the audio VAE's latent_fps": (
+                audio.latent_fps == AUDIO_LATENT_FPS
+            ),
+            "output_audio_sample_rate equals the audio VAE's output_sample_rate": (
+                self.output_audio_sample_rate in (None, audio.output_sample_rate)
+            ),
+            "rotary_dim is the 6 * rope_bands span the Fourier RoPE produces": (
+                preview.rotary_dim == 6 * preview.rope_bands
+                and refiner.rotary_dim == 6 * refiner.rope_bands
+            ),
+        }
+        failed = [name for name, held in checks.items() if not held]
+        if failed:
+            raise ValueError(
+                "MAGI-2 stage constants disagree with the model configs: "
+                + "; ".join(failed)
+            )
+
     def validate_server_args(self, server_args) -> None:
         super().validate_server_args(server_args)
         self._warn_about_allocator()
         self._stream_text_encoder_by_default(server_args)
+        self.check_stage_invariants()
 
         if server_args.enable_cfg_parallel:
             raise ValueError(
@@ -195,8 +255,116 @@ class Magi2PipelineConfig(PipelineConfig):
                 )
 
 
+@dataclass
+class Magi2BasePipelineConfig(PipelineConfig):
+    """Single-stage MAGI-2 joint audio-video generation with optional media conditioning."""
+
+    task_type: ModelTaskType = ModelTaskType.TI2V
+    skip_input_image_preprocess: bool = True
+    vae_precision: str = "fp32"
+    native_only_components: tuple[str, ...] = (
+        "text_encoder",
+        "tokenizer",
+        "transformer",
+        "vae",
+        "turbo_vae",
+        "audio_vae",
+    )
+    dit_config: Magi2BaseConfig = field(default_factory=Magi2BaseConfig)
+    dit_precision: str = "bf16"
+    vae_config: Magi2VideoVAEConfig = field(default_factory=Magi2VideoVAEConfig)
+    audio_vae_precision: str = "fp32"
+    text_encoder_configs: tuple[Magi2TextEncoderConfig, ...] = field(
+        default_factory=lambda: (Magi2TextEncoderConfig(),)
+    )
+    text_encoder_precisions: tuple[str, ...] = ("bf16",)
+    text_encoder_extra_args: list[dict] = field(default_factory=lambda: [{}])
+    output_audio_sample_rate: int = 44100
+    output_audio_channels: int = 2
+    should_use_guidance: bool = False
+    flow_shift: float = 7.0
+    audio_shift: float = 3.0
+    ep_size: int | None = None
+
+    @staticmethod
+    def add_pipeline_cli_args(parser):
+        parser.add_argument(
+            "--target",
+            type=json.loads,
+            help="MAGI-2 Base output as JSON, e.g. "
+            '{"resolution":"540p","aspect_ratio":"16:9","fps":12.5,"duration_seconds":10}.',
+        )
+        parser.add_argument(
+            "--reference-groups",
+            type=str,
+            help="Ordered JSON list of MAGI-2 image, video and audio reference groups.",
+        )
+
+    def get_model_deployment_config(self) -> ModelDeploymentConfig:
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        return ModelDeploymentConfig(
+            supports_cfg_parallel=False,
+            auto_enable_cfg_parallel=False,
+            keep_resident_components=()
+            if current_platform.is_npu()
+            else ("turbo_vae", "audio_vae"),
+        )
+
+    def supports_disaggregation(self) -> bool:
+        return False
+
+    def validate_server_args(self, server_args) -> None:
+        super().validate_server_args(server_args)
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if current_platform.is_npu():
+            for component in ("text_encoder", "vae", "turbo_vae", "audio_vae"):
+                if server_args.explicit_residency_mode(component) is None:
+                    server_args.component_residency = {
+                        **(server_args.component_residency or {}),
+                        component: "component-offload",
+                    }
+        else:
+            Magi2PipelineConfig._stream_text_encoder_by_default(server_args)
+        allowed_backends = (
+            (None, "fa", "ascend_sparse_attn")
+            if current_platform.is_npu()
+            else (None, "fa", "aiter", "sol_attn")
+        )
+        if server_args.attention_backend not in allowed_backends or (
+            server_args.attention_backend == "sol_attn" and current_platform.is_rocm()
+        ):
+            raise ValueError(
+                "MAGI-2 requires FlashAttention (CUDA), opt-in sol_attn (CUDA), AITer (ROCm) or ascend_sparse_attn (Ascend) with sink support"
+            )
+        if server_args.enable_cfg_parallel or any(
+            n != 1 for n in (server_args.dp_size, server_args.ring_degree)
+        ):
+            raise ValueError("MAGI-2 requires DP=Ring=1 and no CFG parallelism")
+        if server_args.tp_size > 1 and (
+            not current_platform.is_cuda()
+            or server_args.attention_backend not in (None, "fa")
+            or (server_args.component_attention_backends or {}).get("transformer")
+            not in (None, "fa")
+            or server_args.tp_size * server_args.ulysses_degree != server_args.num_gpus
+        ):
+            raise ValueError("MAGI-2 TP requires CUDA FA and TP x Ulysses = num_gpus")
+        size = server_args.num_gpus
+        arch = self.dit_config.arch_config
+        if self.ep_size not in (None, size) or any(
+            n % size for n in (arch.num_query_groups, arch.moe_num_heads)
+        ):
+            raise ValueError(
+                "MAGI-2 requires EP=TP x Ulysses=num_gpus dividing KV and MoE heads"
+            )
+
+
 def register():
-    from sglang.multimodal_gen.configs.sample.magi2 import Magi2SamplingParams
+    from sglang.multimodal_gen.configs.sample.magi2 import (
+        Magi2BaseSamplingParams,
+        Magi2SamplingParams,
+    )
     from sglang.multimodal_gen.registry import register_configs
 
     register_configs(
@@ -209,4 +377,11 @@ def register():
                 or "magi2-preview" in model_id.lower()
             )
         ],
+    )
+
+    register_configs(
+        sampling_param_cls=Magi2BaseSamplingParams,
+        pipeline_config_cls=Magi2BasePipelineConfig,
+        hf_model_paths=["sand-ai/MAGI-2"],
+        model_detectors=[lambda name: name.lower() == "magi2basepipeline"],
     )

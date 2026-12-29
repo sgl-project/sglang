@@ -2,8 +2,8 @@
 """Direct worker-to-worker transfers using the existing Mooncake buffer manager."""
 
 import asyncio
+import ipaddress
 import logging
-import pickle
 import uuid
 
 import torch
@@ -11,6 +11,7 @@ import zmq
 import zmq.asyncio
 
 from sglang.multimodal_gen.runtime.disaggregation.deployment.payload import (
+    load_reply,
     pack_fields,
     unpack_fields,
 )
@@ -24,18 +25,66 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.buffer import (
 from sglang.multimodal_gen.runtime.disaggregation.transport.manager import (
     DiffusionTransferManager,
 )
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    decode_message,
+    encode_message,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.srt.utils.network import NetworkAddress, restrict_zmq_peers, zmq_connect
 
 logger = logging.getLogger(__name__)
+
+
+def bind_router(context, socket, endpoint):
+    """Resolve once and apply the same TCP peer policy as SRT before binding."""
+    if not endpoint.startswith("tcp://"):
+        raise ValueError("Expected a TCP stage endpoint")
+    address = NetworkAddress.parse(endpoint.removeprefix("tcp://"))
+    if address.host == "*":
+        raise ValueError("Stage endpoints require a concrete address")
+    address = address.resolved()
+    ip = ipaddress.ip_address(address.host)
+    if (getattr(ip, "ipv4_mapped", None) or ip).is_unspecified:
+        raise ValueError("Stage endpoints require a concrete address")
+    if address.is_ipv6:
+        socket.setsockopt(zmq.IPV6, 1)
+    restrict_zmq_peers(context, socket)
+    socket.bind(address.to_tcp())
+
+
+async def decode_request(socket, frames, allowed_types, *, coordinator=False):
+    """Reject invalid REQ envelopes and messages without retiring the ROUTER."""
+    if len(frames) != 3 or frames[1] != b"":
+        return None
+    try:
+        message = decode_message(frames[-1], allowed_types)
+        if isinstance(message, dict) and isinstance(message.get("method"), str):
+            return message
+        if coordinator:
+            batch = message if isinstance(message, list) else [message]
+            if len(batch) == 1 and isinstance(batch[0], Req):
+                return message
+    except Exception:
+        # Do not echo untrusted class names or decoder exceptions to the peer.
+        pass
+    await socket.send_multipart(
+        [*frames[:-1], encode_message({"error": "Invalid stage request"})]
+    )
+    return None
 
 
 async def rpc(context, endpoint, message, timeout):
     """one private socket per call so cancellation cannot disturb another request"""
     socket = context.socket(zmq.REQ)
     socket.setsockopt(zmq.LINGER, 0)
-    socket.connect(endpoint)
     try:
-        await socket.send(pickle.dumps(message))
-        reply = pickle.loads(await asyncio.wait_for(socket.recv(), timeout))
+        if "[" in endpoint:
+            socket.setsockopt(zmq.IPV6, 1)
+        zmq_connect(socket, endpoint)
+        await socket.send(encode_message(message))
+        reply = load_reply(await asyncio.wait_for(socket.recv(), timeout))
+        if not isinstance(reply, dict):
+            raise ValueError("Invalid stage reply")
         if "error" in reply:
             raise RuntimeError(reply["error"] or "Remote deployment request failed")
         return reply
@@ -46,24 +95,30 @@ async def rpc(context, endpoint, message, timeout):
 class TensorTransport:
     """own registered staging/receive slots; release only after transfer acknowledgement"""
 
+    @property
+    def device_module(self):
+        if self.device.type == "cpu":
+            return None
+        return torch.get_device_module(self.device)
+
     def __init__(self, device, hostname, pool_size, ib_device=None):
         self.device = torch.device(device)
-        if self.device.type == "cuda":
-            torch.cuda.set_device(self.device)
+        if self.device_module is not None:
+            self.device_module.set_device(self.device)
         engine = transfer_engines.create_transfer_engine(
             hostname, self.device.index or 0, ib_device
         )
         buffer = TransferTensorBuffer(pool_size, device=str(self.device))
         self.manager = DiffusionTransferManager(engine, buffer)
         self.receive_stream = (
-            torch.cuda.Stream(device=self.device)
-            if self.device.type == "cuda"
+            self.device_module.Stream(device=self.device)
+            if self.device_module is not None
             else None
         )
 
     def push(self, values, target):
-        if self.device.type == "cuda":
-            torch.cuda.set_device(self.device)
+        if self.device_module is not None:
+            self.device_module.set_device(self.device)
         tensors, scalar = pack_fields(values)
         key = target["key"]
         size = tensor_payload_size(tensors)
@@ -114,10 +169,16 @@ class TensorTransport:
                 timeout,
             )
             acknowledged = True
-            if self.device.type == "cuda":
-                torch.cuda.set_device(self.device)
+            if self.device_module is not None:
+                self.device_module.set_device(self.device)
                 # Mooncake TCP can acknowledge a pageable host copy before its GPU write completes
-                self.receive_stream.wait_stream(torch.cuda.default_stream(self.device))
+                # torch.xpu has no default_stream; this coroutine never leaves the default stream
+                default_stream = getattr(
+                    self.device_module,
+                    "default_stream",
+                    self.device_module.current_stream,
+                )
+                self.receive_stream.wait_stream(default_stream(self.device))
             tensors, event = self.manager.load_tensors_async(
                 key, reply["manifest"], self.device, stream=self.receive_stream
             )
