@@ -6,9 +6,11 @@ use dynamo_renderer::deepseek::v32::DeepSeekV32Formatter;
 use dynamo_renderer::{PromptFormatter, kimi_k3_formatter_for, native_formatter_for};
 
 use super::legacy::infer_legacy_template_from_model_path;
-use super::loader::DeveloperErrors;
-use super::{ChatFormatter, TemplateError, ThinkingTemplates, load_chat_formatter};
-use crate::model_files::{resolve_chat_template_file, resolve_model_file, resolve_tokenizer_file};
+use super::loader::{DeveloperErrors, LoadChatFormatterOptions, load_chat_formatter_with_options};
+use super::{ChatFormatter, TemplateError, ThinkingTemplates};
+use crate::model_files::{
+    CheckpointChatTemplates, discover_checkpoint_chat_templates, resolve_model_file,
+};
 
 /// Model and template sources used to select a chat formatter.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -17,11 +19,16 @@ pub struct ChatFormatterOptions {
     pub model_path: String,
     pub revision: Option<String>,
     pub chat_template: Option<String>,
+    pub tool_call_parser: Option<String>,
+    pub reasoning_parser: Option<String>,
+    pub hf_chat_template_name: Option<String>,
 }
 
 #[derive(Debug, Default)]
 struct ModelIdentity {
     model_type: Option<String>,
+    text_model_types: Vec<String>,
+    version: Option<String>,
     architectures: Vec<String>,
 }
 
@@ -33,89 +40,122 @@ pub fn select_chat_formatter(
     if config.tokenizer_path.is_empty() {
         return (None, None);
     }
-    let tokenizer_config_file = resolve_model_file(
-        &config.tokenizer_path,
-        config.revision.as_deref(),
-        "tokenizer_config.json",
-    );
     let model_source = if config.model_path.is_empty() {
         config.tokenizer_path.as_str()
     } else {
         config.model_path.as_str()
     };
-    let model_config_file =
-        resolve_model_file(model_source, config.revision.as_deref(), "config.json");
-    let identity = model_config_file
+    let identity = resolve_model_file(model_source, config.revision.as_deref(), "config.json")
         .as_deref()
         .map(load_model_identity)
         .unwrap_or_default();
     let model_type_lower = identity.model_type.as_deref().map(str::to_ascii_lowercase);
     let display_name_lower = model_source.to_ascii_lowercase();
-    if config.chat_template.is_none() {
-        if identity.is_deepseek_v41() || identity.is_deepseek_v4() {
-            // Prompt ids need the checkpoint tokenizer; without it only text renders.
-            let tokenizer =
-                resolve_tokenizer_file(&config.tokenizer_path, config.revision.as_deref())
-                    .and_then(|file| std::fs::read_to_string(file).ok());
-            return match ChatFormatter::deepseek_v4(
-                identity.is_deepseek_v41(),
-                tokenizer.as_deref(),
-            ) {
-                Ok(formatter) => (Some(formatter), None),
-                Err(error) => (None, Some(error)),
-            };
-        }
-        if kimi_k3_formatter_for(&model_type_lower, &display_name_lower, true).is_some() {
-            return (Some(ChatFormatter::KimiK3), None);
-        }
-        if model_type_lower.as_deref() == Some("inkling_mm_model")
-            && let Some(formatter) = native_formatter_for(&model_type_lower, &display_name_lower)
+    let (tokenizer_config_file, loaded) = load_checkpoint_template(config, &identity);
+
+    // An explicit `--hf-chat-template-name` miss must fail loudly rather than
+    // being swallowed by native encoder or parser overrides, while unrelated
+    // Jinja compilation failures still allow native encoders to take over.
+    if config
+        .hf_chat_template_name
+        .as_deref()
+        .is_some_and(|name| !name.is_empty())
+        && let Err(error @ TemplateError::NamedTemplate { .. }) = &loaded
+    {
+        return (
+            None,
+            Some(format!("this model has no usable chat template: {error}")),
+        );
+    }
+    let parser = config.reasoning_parser.as_deref();
+    let response_template = parser.is_some_and(|p| {
+        p.eq_ignore_ascii_case("beam") || p.eq_ignore_ascii_case("response_template")
+    });
+    if !matches!(loaded, Ok((ChatFormatter::Legacy(_), _)))
+        && (config.chat_template.is_none() || loaded.is_ok())
+    {
+        // Python's `KimiK3ChatEncodingAdapter` calls `tokenizer.apply_chat_template`.
+        // On a non-Kimi checkpoint that ships its own HF Jinja template, Dynamo's
+        // hardcoded Kimi K3 formatter would emit Kimi wire tags instead of that
+        // checkpoint's template; downgrade to the checkpoint's HuggingFace
+        // encoding-spec formatter for direct Rust server fallback.
+        if config.tool_call_parser.as_deref() == Some("kimi_k3")
+            && !identity.is_kimi_k3()
+            && let Ok((mut formatter @ ChatFormatter::HuggingFace { .. }, _)) = loaded
         {
-            return (
-                Some(ChatFormatter::HuggingFace {
-                    formatter,
-                    thinking: ThinkingTemplates::always(),
-                    developer_errors: DeveloperErrors::default(),
-                }),
-                None,
-            );
+            if let ChatFormatter::HuggingFace {
+                mode,
+                response_template_parser,
+                ..
+            } = &mut formatter
+            {
+                *mode = super::HuggingFaceMode::EncodingSpec;
+                *response_template_parser = response_template;
+            }
+            return (Some(formatter), None);
+        }
+        if let Some(selected) = resolve_encoding_override(
+            config,
+            &identity,
+            &model_type_lower,
+            &display_name_lower,
+            loaded.is_err(),
+            response_template,
+        ) {
+            return selected;
         }
     }
-    // Python's `load_chat_template` guesses a legacy template from the model
-    // path before it reads the checkpoint's own template.
-    let legacy_model = || {
-        !config.model_path.is_empty()
-            && infer_legacy_template_from_model_path(
-                &config.model_path,
-                identity.model_type.as_deref(),
-            )
-            .is_some()
-    };
-    let discovered_template = (config.chat_template.is_none() && !legacy_model())
-        .then(|| resolve_chat_template_file(&config.tokenizer_path, config.revision.as_deref()))
-        .flatten();
-    let template_source = config
-        .chat_template
-        .as_deref()
-        .or(discovered_template.as_deref());
-    let loaded = load_chat_formatter(
-        tokenizer_config_file.as_deref(),
-        (!config.model_path.is_empty()).then_some(config.model_path.as_str()),
-        identity.model_type.as_deref(),
-        template_source,
-    );
     // Python's `resolve_chat_encoding_spec`: a model's own encoder only when it
     // ships no template.
     if matches!(
         loaded,
         Err(TemplateError::Missing | TemplateError::MissingConfig)
     ) && config.chat_template.is_none()
-        && let Some(formatter) = native_fallback(&identity, &model_type_lower, &display_name_lower)
+        && let Some(formatter) = native_fallback(
+            &identity,
+            &model_type_lower,
+            &display_name_lower,
+            response_template,
+        )
     {
         return (Some(formatter), None);
     }
     match loaded {
-        Ok(mut formatter) => {
+        Ok((mut formatter, template_source)) => {
+            match &mut formatter {
+                ChatFormatter::HuggingFace {
+                    response_template_parser: flag,
+                    ..
+                }
+                | ChatFormatter::Beam {
+                    response_template_parser: flag,
+                    ..
+                }
+                | ChatFormatter::Glm53 {
+                    response_template_parser: flag,
+                    ..
+                }
+                | ChatFormatter::Qwen38 {
+                    response_template_parser: flag,
+                    ..
+                }
+                | ChatFormatter::Step3p5 {
+                    response_template_parser: flag,
+                    ..
+                }
+                | ChatFormatter::MiniMaxM3 {
+                    response_template_parser: flag,
+                    ..
+                } => {
+                    *flag = response_template;
+                }
+                ChatFormatter::Legacy(legacy) => {
+                    if parser.is_some() {
+                        legacy.configure_reasoning();
+                    }
+                }
+                _ => {}
+            }
             if identity.is_kimi_k25()
                 && let ChatFormatter::HuggingFace {
                     formatter: inner,
@@ -126,6 +166,7 @@ pub fn select_chat_formatter(
                 formatter = ChatFormatter::KimiK25 {
                     formatter: inner,
                     thinking,
+                    response_template_parser: response_template,
                 };
             }
             tracing::info!(
@@ -142,17 +183,215 @@ pub fn select_chat_formatter(
     }
 }
 
+type LoadedTemplate = Result<(ChatFormatter, Option<String>), TemplateError>;
+
+fn load_checkpoint_template(
+    config: &ChatFormatterOptions,
+    identity: &ModelIdentity,
+) -> (Option<String>, LoadedTemplate) {
+    let tokenizer_config_file = resolve_model_file(
+        &config.tokenizer_path,
+        config.revision.as_deref(),
+        "tokenizer_config.json",
+    );
+    // Python's `load_chat_template` guesses a legacy template from the model
+    // path before it reads the checkpoint's own template.
+    let legacy_model = !config.model_path.is_empty()
+        && infer_legacy_template_from_model_path(
+            &config.model_path,
+            identity.model_type.as_deref(),
+            identity.version.as_deref(),
+        )
+        .is_some();
+    let (files, fallback_file) = if config.chat_template.is_none() && !legacy_model {
+        discover_checkpoint_chat_templates(&config.tokenizer_path, config.revision.as_deref())
+    } else {
+        (CheckpointChatTemplates::None, None)
+    };
+    let downgrade_to_hf = (config.tool_call_parser.as_deref() == Some("kimi_k3")
+        && !identity.is_kimi_k3())
+        || identity.is_unported_encoding_spec();
+    let force_compat_jinja = identity.needs_unported_jinja_normalizer()
+        || config
+            .reasoning_parser
+            .as_deref()
+            .is_some_and(|parser| parser.eq_ignore_ascii_case("qwen4"));
+    let loaded = load_chat_formatter_with_options(&LoadChatFormatterOptions {
+        config_file: tokenizer_config_file.as_deref(),
+        model_path: (!config.model_path.is_empty()).then_some(config.model_path.as_str()),
+        model_type: identity.model_type.as_deref(),
+        model_version: identity.version.as_deref(),
+        chat_template_arg: config.chat_template.as_deref(),
+        checkpoint_files: &files,
+        fallback_file: fallback_file.as_deref(),
+        hf_chat_template_name: config.hf_chat_template_name.as_deref(),
+        preserve_model_context: !downgrade_to_hf,
+        force_compat_jinja,
+    });
+    (tokenizer_config_file, loaded)
+}
+
+fn resolve_encoding_override(
+    config: &ChatFormatterOptions,
+    identity: &ModelIdentity,
+    model_type_lower: &Option<String>,
+    display_name_lower: &str,
+    loaded_err: bool,
+    response_template: bool,
+) -> Option<(Option<ChatFormatter>, Option<String>)> {
+    // `chat_encoding.resolve_chat_encoding_spec` gives the configured parser precedence.
+    match config.tool_call_parser.as_deref() {
+        Some("deepseekv41") => return Some(deepseek_formatter(config, true, true)),
+        Some("deepseekv4") => return Some(deepseek_formatter(config, false, true)),
+        Some("deepseekv32") => return Some((Some(deepseek_v32_compat(response_template)), None)),
+        Some("kimi_k3") => return Some((Some(ChatFormatter::KimiK3), None)),
+        _ => {}
+    }
+    // A router configured with a tokenizer file and a model ID can lack
+    // config.json. Use Dynamo's checkpoint name detection in that case.
+    if identity.model_type.is_none() && identity.architectures.is_empty() && loaded_err {
+        let name = display_name_lower
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
+        if dynamo_renderer::deepseek_formatter_for(&None, name).is_some() {
+            let version = name
+                .strip_prefix("deepseek")
+                .unwrap_or_default()
+                .trim_start_matches(['-', '_', '.']);
+            if version.starts_with("v4.1") || version.starts_with("v41") {
+                return Some(deepseek_formatter(config, true, false));
+            }
+            if version.split(['-', '_', '.']).next() == Some("v4") {
+                return Some(deepseek_formatter(config, false, false));
+            }
+        }
+    }
+    if identity.is_deepseek_v41() || identity.is_deepseek_v4() {
+        return Some(deepseek_formatter(
+            config,
+            identity.is_deepseek_v41(),
+            false,
+        ));
+    }
+    let is_kimi_k3 = identity.is_kimi_k3()
+        || (identity.model_type.is_none()
+            && identity.architectures.is_empty()
+            && kimi_k3_formatter_for(model_type_lower, display_name_lower, true).is_some());
+    if is_kimi_k3 {
+        return Some((Some(ChatFormatter::KimiK3), None));
+    }
+    if identity.is_inkling()
+        && let Some(formatter) =
+            native_formatter_for(&Some("inkling_mm_model".to_owned()), display_name_lower)
+    {
+        return Some((
+            Some(ChatFormatter::HuggingFace {
+                formatter,
+                thinking: ThinkingTemplates::always(),
+                developer_errors: DeveloperErrors::default(),
+                mode: super::HuggingFaceMode::EncodingSpec,
+                compat_flatten_text_parts: false,
+                compat_flatten_tool_content: false,
+                response_template_parser: response_template,
+                model_hooks: super::models::ModelReasoningHooks::default(),
+            }),
+            None,
+        ));
+    }
+    None
+}
+/// Resolve the checkpoint's fast `tokenizer.json` for DeepSeek-V4 / V4.1.
+/// Uses `resolve_model_file(..., "tokenizer.json")` first so directories, HF
+/// repo IDs, and checkpoint metadata files (`config.json`,
+/// `tokenizer_config.json`, etc.) resolve sibling `tokenizer.json`, falling back
+/// to reading `tokenizer_path` directly only for standalone non-metadata `.json`
+/// tokenizer files.
+fn resolve_deepseek_tokenizer(config: &ChatFormatterOptions) -> Result<Option<String>, String> {
+    let Some(path) = resolve_model_file(
+        &config.tokenizer_path,
+        config.revision.as_deref(),
+        "tokenizer.json",
+    )
+    .or_else(|| {
+        let source = std::path::Path::new(&config.tokenizer_path);
+        let is_metadata_json = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                matches!(
+                    name,
+                    "config.json"
+                        | "tokenizer_config.json"
+                        | "chat_template.json"
+                        | "generation_config.json"
+                        | "special_tokens_map.json"
+                        | "preprocessor_config.json"
+                )
+            });
+        (source.is_file()
+            && source.extension().is_some_and(|ext| ext == "json")
+            && !is_metadata_json)
+            .then(|| config.tokenizer_path.clone())
+    }) else {
+        return Ok(None);
+    };
+    std::fs::read_to_string(&path)
+        .map(Some)
+        .map_err(|error| format!("failed to read `{path}`: {error}"))
+}
+
+fn deepseek_formatter(
+    config: &ChatFormatterOptions,
+    v41: bool,
+    require_recipe_tokens: bool,
+) -> (Option<ChatFormatter>, Option<String>) {
+    let tokenizer = match resolve_deepseek_tokenizer(config) {
+        Ok(tokenizer) => tokenizer,
+        Err(error) => return (None, Some(error)),
+    };
+    if require_recipe_tokens && tokenizer.is_none() {
+        return (
+            None,
+            Some("deepseek-recipe needs the checkpoint's fast tokenizer (tokenizer.json)".into()),
+        );
+    }
+    match ChatFormatter::deepseek_v4(v41, tokenizer.as_deref()) {
+        Ok(formatter) => {
+            if let ChatFormatter::DeepSeekV4(Some(ref tok))
+            | ChatFormatter::DeepSeekV41(Some(ref tok)) = formatter
+                && let Err(error) = tok.validate_recipe_tokens()
+            {
+                return (None, Some(error));
+            }
+            (Some(formatter), None)
+        }
+        Err(error) => (None, Some(error)),
+    }
+}
+
+fn deepseek_v32_compat(response_template: bool) -> ChatFormatter {
+    ChatFormatter::HuggingFace {
+        formatter: PromptFormatter::OAI(Arc::new(DeepSeekV32Formatter::new_chat())),
+        thinking: ThinkingTemplates::native(false, false),
+        developer_errors: DeveloperErrors::default(),
+        mode: super::HuggingFaceMode::EncodingSpec,
+        compat_flatten_text_parts: false,
+        compat_flatten_tool_content: false,
+        response_template_parser: response_template,
+        model_hooks: super::models::ModelReasoningHooks::default(),
+    }
+}
+
 fn native_fallback(
     identity: &ModelIdentity,
     model_type_lower: &Option<String>,
     display_name_lower: &str,
+    response_template: bool,
 ) -> Option<ChatFormatter> {
     if identity.is_deepseek_v32() {
-        return Some(ChatFormatter::HuggingFace {
-            formatter: PromptFormatter::OAI(Arc::new(DeepSeekV32Formatter::new_chat())),
-            thinking: ThinkingTemplates::native(false, false),
-            developer_errors: DeveloperErrors::default(),
-        });
+        return Some(deepseek_v32_compat(response_template));
     }
     Some(ChatFormatter::HuggingFace {
         formatter: native_formatter_for(model_type_lower, display_name_lower)?,
@@ -160,6 +399,13 @@ fn native_fallback(
         // their thinking mode enabled.
         thinking: ThinkingTemplates::native(true, false),
         developer_errors: DeveloperErrors::default(),
+        mode: super::HuggingFaceMode::EncodingSpec,
+        compat_flatten_text_parts: false,
+        compat_flatten_tool_content: false,
+        response_template_parser: response_template,
+        model_hooks: super::models::ModelReasoningHooks::from_model_type(
+            model_type_lower.as_deref(),
+        ),
     })
 }
 
@@ -173,12 +419,35 @@ impl ModelIdentity {
                 .is_some_and(|architecture| architecture.contains("DeepseekV41"))
     }
 
+    /// `chat_encoding.resolve_chat_encoding_spec`: `"DeepseekV4" in arch`.
     fn is_deepseek_v4(&self) -> bool {
         self.model_type.as_deref() == Some("deepseek_v4")
             || self
                 .architectures
-                .iter()
-                .any(|architecture| architecture.starts_with("DeepseekV4"))
+                .first()
+                .is_some_and(|architecture| architecture.contains("DeepseekV4"))
+    }
+
+    /// `chat_encoding.resolve_chat_encoding_spec`: exact `INKLING2_ARCHS`
+    /// membership and `"InklingForConditionalGeneration" in arch`.
+    fn is_inkling(&self) -> bool {
+        self.model_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("inkling_mm_model"))
+            || self.architectures.first().is_some_and(|architecture| {
+                matches!(
+                    architecture.as_str(),
+                    "Inkling2ForConditionalGeneration" | "Inkling2LoopForConditionalGeneration"
+                ) || architecture.contains("InklingForConditionalGeneration")
+            })
+    }
+
+    fn is_kimi_k3(&self) -> bool {
+        matches!(self.model_type.as_deref(), Some("kimi_k3" | "kimi_k31"))
+            || self
+                .architectures
+                .first()
+                .is_some_and(|architecture| architecture.contains("KimiK3"))
     }
 
     fn is_deepseek_v32(&self) -> bool {
@@ -187,8 +456,25 @@ impl ModelIdentity {
             Some("deepseek_v32" | "deepseek_v3_2")
         ) || self
             .architectures
-            .iter()
-            .any(|architecture| architecture == "DeepseekV32ForCausalLM")
+            .first()
+            .is_some_and(|architecture| architecture.contains("DeepseekV3"))
+    }
+
+    /// `chat_encoding.resolve_chat_encoding_spec` architectures whose native
+    /// Python encoders (`ergo`, `ernie5_5`) are not ported to `JinjaTemplate`.
+    fn is_unported_encoding_spec(&self) -> bool {
+        self.model_type.as_deref() == Some("ernie5_5_moe")
+            || self.architectures.first().is_some_and(|architecture| {
+                architecture.contains("ErgoForCausalLM") || architecture.contains("Ernie5_5")
+            })
+    }
+
+    fn needs_unported_jinja_normalizer(&self) -> bool {
+        self.model_type
+            .as_deref()
+            .into_iter()
+            .chain(self.text_model_types.iter().map(String::as_str))
+            .any(super::thinking::model_type_needs_unported_jinja_normalizer)
     }
 
     fn is_kimi_k25(&self) -> bool {
@@ -211,6 +497,24 @@ fn load_model_identity(config_file: &str) -> ModelIdentity {
         .get("model_type")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
+    let text_config = config
+        .get("text_config")
+        .filter(|value| value.is_object())
+        .unwrap_or(&config);
+    let text_model_types = ["model_type", "source_model_type"]
+        .into_iter()
+        .filter_map(|key| {
+            text_config
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    let version = config.get("version").and_then(|value| match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Number(num) => Some(num.to_string()),
+        _ => None,
+    });
     let architectures = config
         .get("architectures")
         .and_then(serde_json::Value::as_array)
@@ -224,14 +528,264 @@ fn load_model_identity(config_file: &str) -> ModelIdentity {
         .unwrap_or_default();
     ModelIdentity {
         model_type,
+        text_model_types,
+        version,
         architectures,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use dynamo_protocols::types::CreateChatCompletionRequest;
+    use serde_json::json;
+
     use super::{ChatFormatterOptions, select_chat_formatter};
-    use crate::OneOrMany;
+    use crate::{ChatFormatter, OneOrMany, TemplateError};
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_checkpoint_dir(label: &str) -> PathBuf {
+        let sequence = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "sglang-selection-{label}-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn request() -> CreateChatCompletionRequest {
+        serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [
+                {"role": "system", "content": "Be concise."},
+                {"role": "user", "content": "Hello"}
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn write_checkpoint(
+        label: &str,
+        config_json: Option<&str>,
+        tokenizer_config_json: Option<&str>,
+    ) -> TempDir {
+        let dir = TempDir(temp_checkpoint_dir(label));
+        if let Some(config) = config_json {
+            std::fs::write(dir.0.join("config.json"), config).unwrap();
+        }
+        if let Some(tok_config) = tokenizer_config_json {
+            std::fs::write(dir.0.join("tokenizer_config.json"), tok_config).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn compat_downgrade_preserves_model_tool_flattening_flag() {
+        let openai_template = "{% for m in messages %}{% if m.role == 'tool' %}\
+            {% if m.content is string %}STR:{{ m.content }}\
+            {% else %}PARTS:{% for p in m.content %}[{{ p.text }}]{% endfor %}{% endif %}\
+            {% endif %}{% endfor %}";
+        let render_tool_turn = |model_type: &str| {
+            let dir = write_checkpoint(
+                &format!("compat-tool-{model_type}"),
+                Some(&serde_json::json!({"model_type": model_type}).to_string()),
+                Some(&serde_json::json!({"chat_template": openai_template}).to_string()),
+            );
+            let formatter = select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: dir.0.to_string_lossy().into_owned(),
+                tool_call_parser: Some("kimi_k3".into()),
+                ..Default::default()
+            })
+            .0
+            .unwrap();
+            assert!(
+                matches!(
+                    formatter,
+                    ChatFormatter::HuggingFace {
+                        mode: super::super::HuggingFaceMode::EncodingSpec,
+                        ..
+                    }
+                ),
+                "expected downgraded HuggingFace EncodingSpec formatter for {model_type}"
+            );
+            let body = serde_json::json!({
+                "model": "m",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_1",
+                        "content": [
+                            {"type": "text", "text": "A"},
+                            {"type": "text", "text": "B"}
+                        ]
+                    }
+                ]
+            });
+            let typed: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+            let args = crate::TemplateArgs::new(&body, &HashMap::new());
+            formatter
+                .render_template(&typed, &args)
+                .unwrap()
+                .0
+                .into_text()
+        };
+        assert_eq!(render_tool_turn("gigachat4"), "PARTS:[A][B]");
+        assert_eq!(render_tool_turn("custom"), "STR:A B");
+    }
+
+    #[test]
+    fn architecture_selection_matches_inkling_and_first_arch_only() {
+        let custom_tok = r#"{"chat_template":"CUSTOM {{ messages[0].content }}"}"#;
+
+        // `Inkling2LoopForConditionalGeneration` selects Inkling's native formatter over Jinja.
+        let inkling_dir = write_checkpoint(
+            "inkling2-loop",
+            Some(r#"{"architectures":["Inkling2LoopForConditionalGeneration"]}"#),
+            Some(custom_tok),
+        );
+        let inkling = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: inkling_dir.0.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .0
+        .unwrap();
+        assert!(matches!(
+            inkling,
+            ChatFormatter::HuggingFace {
+                mode: super::super::HuggingFaceMode::EncodingSpec,
+                ..
+            }
+        ));
+        let inkling_prompt = inkling.render(&request()).unwrap();
+        assert_ne!(inkling_prompt, "CUSTOM Be concise.");
+        assert!(
+            inkling_prompt.contains("Be concise.") && inkling_prompt.contains("Hello"),
+            "unexpected inkling prompt: {inkling_prompt:?}"
+        );
+        assert!(matches!(
+            inkling.render_request(
+                serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}),
+                &Default::default(),
+            ),
+            Err(TemplateError::NeedsRenderFallback { ref message })
+                if message.contains("this formatter's requests")
+        ));
+
+        // MTP and secondary-entry architectures must stay on checkpoint Jinja (`chat_encoding.py`).
+        for (label, config_json) in [
+            (
+                "inkling2-mtp",
+                r#"{"architectures":["Inkling2ForConditionalGenerationMTP"]}"#,
+            ),
+            (
+                "kimi-second-arch",
+                r#"{"architectures":["LlamaForCausalLM","KimiK3ForConditionalGeneration"]}"#,
+            ),
+        ] {
+            let dir = write_checkpoint(label, Some(config_json), Some(custom_tok));
+            let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: dir.0.to_string_lossy().into_owned(),
+                ..Default::default()
+            });
+            assert!(error.is_none(), "{label}: {error:?}");
+            let formatter = formatter.unwrap();
+            assert!(!matches!(formatter, ChatFormatter::KimiK3), "{label}");
+            assert_eq!(
+                formatter.render(&request()).unwrap(),
+                "CUSTOM Be concise.",
+                "{label}"
+            );
+        }
+
+        // Secondary `DeepseekV3` architecture must not trigger template-less DeepSeek-V3.2 fallback.
+        let ds_dir = write_checkpoint(
+            "dsv32-second-arch",
+            Some(r#"{"architectures":["LlamaForCausalLM","DeepseekV3ForCausalLM"]}"#),
+            Some("{}"),
+        );
+        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: ds_dir.0.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        assert!(formatter.is_none());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("this model has no usable chat template")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn response_template_parser_declines_continuation_across_modes() {
+        let dir = write_checkpoint(
+            "response-template-parser",
+            Some(r#"{"model_type":"custom"}"#),
+            Some(
+                r#"{"chat_template":"{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}"}"#,
+            ),
+        );
+        let body = serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hel"},
+            ],
+            "continue_final_message": true,
+        });
+        let typed: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+        let args = crate::TemplateArgs::new(&body, &HashMap::new());
+        for (tool_parser, parser, expect_strict) in [
+            (None, "BEAM", true),
+            (Some("kimi_k3"), "response_template", false),
+        ] {
+            let formatter = select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: dir.0.to_string_lossy().into_owned(),
+                tool_call_parser: tool_parser.map(str::to_owned),
+                reasoning_parser: Some(parser.into()),
+                ..Default::default()
+            })
+            .0
+            .unwrap();
+            assert_eq!(
+                matches!(
+                    formatter,
+                    ChatFormatter::HuggingFace {
+                        mode: super::super::HuggingFaceMode::Strict(_),
+                        ..
+                    }
+                ),
+                expect_strict,
+            );
+            assert!(matches!(
+                formatter.render_template(&typed, &args),
+                Err(TemplateError::NeedsRenderFallback { ref message })
+                    if message.contains("response template's assistant continuation prefix")
+            ));
+        }
+        let plain = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: dir.0.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .0
+        .unwrap();
+        let (prompt, cont) = plain.render_template(&typed, &args).unwrap();
+        assert_eq!((prompt.into_text(), cont), ("user:Hi".into(), "Hel".into()));
+    }
 
     #[test]
     fn built_in_chatml_preserves_stop_strings() {
@@ -245,5 +799,607 @@ mod tests {
             panic!("chatml declares multiple stop strings");
         };
         assert_eq!(stops, ["<|endoftext|>", "<|im_end|>"]);
+    }
+
+    /// `select_chat_formatter` reads `config.json["version"]` as either a string
+    /// or number to distinguish `minicpmv-4.5` from `minicpmv` when the path itself
+    /// carries no model name.
+    #[test]
+    fn minicpmv_4_5_selected_from_config_json_version() {
+        let no_defaults = HashMap::new();
+        let plain_body = json!({
+            "model": "opaque",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let thinking_body = json!({
+            "model": "opaque",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": true},
+        });
+
+        for (label, config_json, is_v45) in [
+            (
+                "str-45",
+                r#"{"model_type":"minicpmv","version":"4.5"}"#,
+                true,
+            ),
+            ("num-45", r#"{"model_type":"minicpmv","version":4.5}"#, true),
+            (
+                "str-40",
+                r#"{"model_type":"minicpmv","version":"4.0"}"#,
+                false,
+            ),
+        ] {
+            let dir = TempDir(std::env::temp_dir().join(format!(
+                "sglang-config-version-{label}-{}",
+                std::process::id()
+            )));
+            std::fs::create_dir_all(&dir.0).unwrap();
+            std::fs::write(dir.0.join("config.json"), config_json).unwrap();
+            std::fs::write(dir.0.join("chat_template.jinja"), "HF {{ messages }}").unwrap();
+            let path = dir.0.to_str().unwrap().to_owned();
+
+            let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: path.clone(),
+                model_path: path,
+                ..Default::default()
+            });
+            assert!(error.is_none(), "{label}: {error:?}");
+            let formatter = formatter.unwrap();
+            assert!(formatter.adds_special_tokens_on_encode(), "{label}");
+
+            let (prompt, continuation) = formatter
+                .render_request(plain_body.clone(), &no_defaults)
+                .unwrap();
+            assert_eq!(continuation, "", "{label}");
+            if is_v45 {
+                assert_eq!(
+                    prompt.as_str(),
+                    "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n",
+                    "{label}"
+                );
+                match formatter.render_request(thinking_body.clone(), &no_defaults) {
+                    Err(TemplateError::NeedsRenderFallback { ref message })
+                        if message.contains("legacy reasoning prefix") => {}
+                    other => panic!("{label}: expected legacy reasoning fallback, got {other:?}"),
+                }
+            } else {
+                assert_eq!(
+                    prompt.as_str(),
+                    "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n\
+                     <|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n",
+                    "{label}"
+                );
+                assert_eq!(
+                    formatter
+                        .render_request(thinking_body.clone(), &no_defaults)
+                        .unwrap()
+                        .0
+                        .as_str(),
+                    prompt.as_str(),
+                    "{label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_chat_template_json_and_missing_tokenizer_config_synthesis() {
+        // `chat_template.json` fallback when `tokenizer_config.json` has null `chat_template`.
+        let dir = TempDir(temp_checkpoint_dir("fallback-json"));
+        std::fs::write(
+            dir.0.join("tokenizer_config.json"),
+            r#"{"chat_template": null}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.0.join("chat_template.json"),
+            r#"{"chat_template":{"default":"JSON_DEFAULT {{ messages[0].content }}","tool_use":"JSON_TOOL {{ messages[0].content }}"}}"#,
+        )
+        .unwrap();
+        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: dir.0.to_str().unwrap().into(),
+            hf_chat_template_name: Some("tool_use".into()),
+            ..Default::default()
+        });
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(
+            formatter.unwrap().render(&request()).unwrap(),
+            "JSON_TOOL Be concise."
+        );
+
+        // When `tokenizer_config.json` defines `chat_template`, `chat_template.json` is skipped.
+        std::fs::write(
+            dir.0.join("tokenizer_config.json"),
+            r#"{"chat_template": "CONFIG {{ messages[0].content }}"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: dir.0.to_str().unwrap().into(),
+                ..Default::default()
+            })
+            .0
+            .unwrap()
+            .render(&request())
+            .unwrap(),
+            "CONFIG Be concise."
+        );
+
+        // Missing `tokenizer_config.json` synthesizes `{}` for template files, but empty dir fails.
+        let no_cfg = TempDir(temp_checkpoint_dir("no-tokenizer-config"));
+        std::fs::write(
+            no_cfg.0.join("chat_template.json"),
+            r#"{"chat_template": "SYNTH_JSON {{ messages[0].content }}"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: no_cfg.0.to_str().unwrap().into(),
+                ..Default::default()
+            })
+            .0
+            .unwrap()
+            .render(&request())
+            .unwrap(),
+            "SYNTH_JSON Be concise."
+        );
+
+        let empty_dir = TempDir(temp_checkpoint_dir("empty-dir"));
+        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: empty_dir.0.to_str().unwrap().into(),
+            ..Default::default()
+        });
+        assert!(formatter.is_none());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("tokenizer_config.json is required")),
+            "{error:?}"
+        );
+    }
+
+    fn write_wordlevel_tokenizer(path: &std::path::Path, include_deepseek_tokens: bool) {
+        let mut vocab = serde_json::Map::new();
+        vocab.insert("[UNK]".into(), json!(0));
+        vocab.insert("hi".into(), json!(1));
+        vocab.insert("Reasoning".into(), json!(2));
+        vocab.insert("Effort:".into(), json!(3));
+        vocab.insert("50".into(), json!(4));
+        vocab.insert("75".into(), json!(5));
+        let mut added_tokens = Vec::new();
+        if include_deepseek_tokens {
+            for (idx, token) in [
+                "<｜begin▁of▁sentence｜>",
+                "<｜User｜>",
+                "<｜Assistant｜>",
+                "<think>",
+                "</think>",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = 10 + idx as u64;
+                vocab.insert(token.into(), json!(id));
+                added_tokens.push(json!({
+                    "id": id,
+                    "content": token,
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true,
+                }));
+            }
+        }
+        let tokenizer = json!({
+            "added_tokens": added_tokens,
+            "pre_tokenizer": {"type": "Whitespace"},
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": vocab},
+        });
+        std::fs::write(path, tokenizer.to_string()).unwrap();
+    }
+
+    #[test]
+    fn deepseek_v41_parser_override_and_sibling_tokenizer_resolution() {
+        let dir = write_checkpoint(
+            "dsv41-sibling",
+            Some(r#"{"model_type":"custom"}"#),
+            Some(r#"{"chat_template":"HF {{ messages[0].content }}"}"#),
+        );
+        write_wordlevel_tokenizer(&dir.0.join("tokenizer.json"), true);
+
+        let budget_request = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": 0.5,
+        });
+        let no_defaults = HashMap::new();
+
+        for (label, path) in [
+            ("dir", dir.0.clone()),
+            ("tokenizer_config.json", dir.0.join("tokenizer_config.json")),
+            ("config.json", dir.0.join("config.json")),
+        ] {
+            let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: path.to_string_lossy().into_owned(),
+                tool_call_parser: Some("deepseekv41".into()),
+                ..Default::default()
+            });
+            assert!(error.is_none(), "{label}: {error:?}");
+            let formatter = formatter.expect("deepseekv41 override must select DeepSeekV41");
+            assert!(
+                matches!(formatter, ChatFormatter::DeepSeekV41(Some(_))),
+                "{label}"
+            );
+            let encoded = formatter
+                .encode_request(budget_request.clone(), &no_defaults)
+                .expect("DeepSeekV41 with tokenizer must encode requests");
+            assert!(
+                encoded.is_ok(),
+                "{label}: V4.1 must accept float budget: {encoded:?}"
+            );
+        }
+
+        // Contrast with `deepseekv4`: accepts the same checkpoint, rejects V4.1 float budget.
+        let (v4, err) = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: dir.0.to_string_lossy().into_owned(),
+            tool_call_parser: Some("deepseekv4".into()),
+            ..Default::default()
+        });
+        assert!(err.is_none(), "{err:?}");
+        let v4 = v4.expect("deepseekv4 override must select DeepSeekV4");
+        assert!(matches!(v4, ChatFormatter::DeepSeekV4(Some(_))));
+        match v4.encode_request(budget_request, &no_defaults).unwrap() {
+            Err(TemplateError::Renderer { message }) => assert!(
+                message.contains("DeepSeek-V4 reasoning_effort must be a named tier"),
+                "{message}"
+            ),
+            other => panic!("expected V4 named-tier error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deepseek_tokenizer_resolution_and_failure_modes() {
+        let dir = write_checkpoint(
+            "dsv4-tok-modes",
+            Some(r#"{"model_type":"custom"}"#),
+            Some(r#"{"chat_template":"HF {{ messages[0].content }}"}"#),
+        );
+        std::fs::write(dir.0.join("tiktoken.model"), "AA== 0\n").unwrap();
+        for (parser, path) in [
+            ("deepseekv4", dir.0.clone()),
+            ("deepseekv41", dir.0.join("config.json")),
+        ] {
+            let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: path.to_string_lossy().into_owned(),
+                tool_call_parser: Some(parser.into()),
+                ..Default::default()
+            });
+            assert!(formatter.is_none(), "{parser}");
+            assert!(
+                error.as_deref().is_some_and(|e| e.contains(
+                    "deepseek-recipe needs the checkpoint's fast tokenizer (tokenizer.json)"
+                )),
+                "{parser}: {error:?}"
+            );
+        }
+
+        // Metadata files are never treated as a standalone tokenizer.json; custom filenames are.
+        let custom_path = dir.0.join("custom_tok.json");
+        std::fs::write(&custom_path, r#"{"custom":true}"#).unwrap();
+        assert_eq!(
+            super::resolve_deepseek_tokenizer(&ChatFormatterOptions {
+                tokenizer_path: custom_path.to_str().unwrap().into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .as_deref(),
+            Some(r#"{"custom":true}"#)
+        );
+        for file in [
+            "config.json",
+            "tokenizer_config.json",
+            "chat_template.json",
+            "generation_config.json",
+            "special_tokens_map.json",
+            "preprocessor_config.json",
+        ] {
+            let path = dir.0.join(file);
+            if !path.exists() {
+                std::fs::write(&path, r#"{"meta":true}"#).unwrap();
+            }
+            assert_eq!(
+                super::resolve_deepseek_tokenizer(&ChatFormatterOptions {
+                    tokenizer_path: path.to_str().unwrap().into(),
+                    ..Default::default()
+                })
+                .unwrap(),
+                None,
+                "{file}"
+            );
+        }
+
+        // Sibling tokenizer.json resolves from config.json, and unreadable UTF-8 fails loudly.
+        std::fs::write(dir.0.join("tokenizer.json"), r#"{"sibling":true}"#).unwrap();
+        assert_eq!(
+            super::resolve_deepseek_tokenizer(&ChatFormatterOptions {
+                tokenizer_path: dir.0.join("config.json").to_str().unwrap().into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .as_deref(),
+            Some(r#"{"sibling":true}"#)
+        );
+        std::fs::write(dir.0.join("config.json"), r#"{"model_type":"deepseek_v4"}"#).unwrap();
+        std::fs::write(dir.0.join("tokenizer.json"), [0xff, 0xfe, 0xfd]).unwrap();
+        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: dir.0.to_str().unwrap().into(),
+            ..Default::default()
+        });
+        assert!(formatter.is_none());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("failed to read")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn config_selected_deepseek_validates_loaded_tokenizer_tokens() {
+        for (label, model_type) in [("v4", "deepseek_v4"), ("v41", "deepseek_v41")] {
+            let dir = TempDir(temp_checkpoint_dir(&format!("config-ds-{label}")));
+            std::fs::write(
+                dir.0.join("config.json"),
+                json!({"model_type": model_type}).to_string(),
+            )
+            .unwrap();
+
+            // Without tokenizer.json, config-selected DeepSeek still builds text-only formatter.
+            let (offline, err) = select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: dir.0.to_string_lossy().into_owned(),
+                ..Default::default()
+            });
+            assert!(err.is_none(), "{label}: {err:?}");
+            assert!(
+                matches!(
+                    offline,
+                    Some(ChatFormatter::DeepSeekV4(None) | ChatFormatter::DeepSeekV41(None))
+                ),
+                "{label}"
+            );
+
+            // With a loaded tokenizer.json missing recipe tokens, selection must fail loudly.
+            write_wordlevel_tokenizer(&dir.0.join("tokenizer.json"), false);
+            let (bad, err) = select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: dir.0.to_string_lossy().into_owned(),
+                ..Default::default()
+            });
+            assert!(bad.is_none(), "{label}");
+            let err = err.expect("incompatible tokenizer must fail validation");
+            assert!(
+                err.contains("not in the added vocabulary"),
+                "{label}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn selection_precedence_guards_hf_name_missing_override_and_jinja_vs_legacy() {
+        // Explicit `hf_chat_template_name` miss fails loudly even with native config identity.
+        let named_dir = write_checkpoint(
+            "precedence-hf-name",
+            Some(r#"{"model_type":"kimi_k3"}"#),
+            Some("{}"),
+        );
+        let extra = named_dir.0.join("additional_chat_templates");
+        std::fs::create_dir(&extra).unwrap();
+        std::fs::write(extra.join("tool_use.jinja"), "{{ messages[0].content }}").unwrap();
+        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: named_dir.0.to_string_lossy().into_owned(),
+            tool_call_parser: Some("kimi_k3".into()),
+            hf_chat_template_name: Some("missing".into()),
+            ..Default::default()
+        });
+        assert!(formatter.is_none());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("Specified template 'missing' not found")),
+            "{error:?}"
+        );
+
+        // Broken `--chat-template` path fails loudly instead of falling through to native/parser override.
+        let missing_template = named_dir.0.join("does-not-exist.jinja");
+        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: named_dir.0.to_string_lossy().into_owned(),
+            chat_template: Some(missing_template.to_string_lossy().into_owned()),
+            tool_call_parser: Some("kimi_k3".into()),
+            ..Default::default()
+        });
+        assert!(formatter.is_none());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("is not a built-in name or a valid file path")),
+            "{error:?}"
+        );
+
+        // Broken Jinja checkpoint still allows native override for both empty and non-empty hf_chat_template_name.
+        let broken_dir = write_checkpoint(
+            "precedence-broken-jinja",
+            Some(r#"{"model_type":"kimi_k3"}"#),
+            Some(r#"{"chat_template":"{% if unclosed"}"#),
+        );
+        for name in [Some(""), Some("tool_use")] {
+            let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: broken_dir.0.to_string_lossy().into_owned(),
+                hf_chat_template_name: name.map(str::to_owned),
+                ..Default::default()
+            });
+            assert!(error.is_none(), "{name:?}: {error:?}");
+            assert!(matches!(formatter, Some(ChatFormatter::KimiK3)), "{name:?}");
+        }
+
+        // Valid `.jinja` `--chat-template` keeps parser override; legacy JSON or inferred legacy stays Legacy.
+        let valid_dir = write_checkpoint(
+            "precedence-jinja-vs-legacy",
+            Some(r#"{"model_type":"custom"}"#),
+            Some("{}"),
+        );
+        write_wordlevel_tokenizer(&valid_dir.0.join("tokenizer.json"), true);
+        let override_jinja = valid_dir.0.join("override.jinja");
+        std::fs::write(&override_jinja, "OVERRIDE {{ messages[0].content }}").unwrap();
+        assert!(matches!(
+            select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: valid_dir.0.to_string_lossy().into_owned(),
+                chat_template: Some(override_jinja.to_string_lossy().into_owned()),
+                tool_call_parser: Some("deepseekv41".into()),
+                ..Default::default()
+            })
+            .0,
+            Some(ChatFormatter::DeepSeekV41(Some(_)))
+        ));
+        let legacy_json = valid_dir.0.join("legacy.json");
+        std::fs::write(
+            &legacy_json,
+            r#"{"name":"custom-legacy","system":"System","user":"User","assistant":"Assistant","sep":"\n","sep_style":"ADD_COLON_SINGLE","stop_str":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: valid_dir.0.to_string_lossy().into_owned(),
+                chat_template: Some(legacy_json.to_string_lossy().into_owned()),
+                tool_call_parser: Some("deepseekv41".into()),
+                ..Default::default()
+            })
+            .0,
+            Some(ChatFormatter::Legacy(_))
+        ));
+    }
+
+    #[test]
+    fn downgraded_models_preserve_probes_and_ignore_spoofed_context() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/parity/glm-5.3.json")).unwrap();
+        let dir = TempDir(temp_checkpoint_dir("downgraded-glm53"));
+        std::fs::write(
+            dir.0.join("tokenizer_config.json"),
+            json!({"chat_template": fixture["chat_template"]}).to_string(),
+        )
+        .unwrap();
+        let formatter = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: dir.0.to_str().unwrap().into(),
+            tool_call_parser: Some("kimi_k3".into()),
+            ..Default::default()
+        })
+        .0
+        .unwrap();
+        assert!(matches!(formatter, ChatFormatter::HuggingFace { .. }));
+        let body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "keep-me"}],
+            "chat_template_kwargs": {"__sglang_glm53_messages": []},
+        });
+        let typed: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+        let args = crate::TemplateArgs::new(&body, &HashMap::new());
+        let (prompt, _) = formatter.render_template(&typed, &args).unwrap();
+        assert!(prompt.as_str().contains("keep-me"), "{}", prompt.as_str());
+
+        let m3_dir = TempDir(temp_checkpoint_dir("downgraded-m3-probes"));
+        std::fs::write(
+            m3_dir.0.join("config.json"),
+            r#"{"model_type":"minimax_m3_vl"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            m3_dir.0.join("tokenizer_config.json"),
+            json!({"chat_template": "{% for m in messages %}{% if m.role == 'developer' %}{{ raise_exception('no dev') }}{% endif %}{{ m.content }}{% endfor %}{% if enable_thinking | default(true) %}<think>{% endif %}"}).to_string(),
+        )
+        .unwrap();
+        let m3 = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: m3_dir.0.to_str().unwrap().into(),
+            tool_call_parser: Some("kimi_k3".into()),
+            ..Default::default()
+        })
+        .0
+        .unwrap();
+        assert_eq!(m3.reasoning_toggle(), Some(("enable_thinking", true)));
+        let dev_body = json!({"model": "m", "messages": [{"role": "developer", "content": "p"}, {"role": "user", "content": "hi"}]});
+        let dev_typed: CreateChatCompletionRequest =
+            serde_json::from_value(dev_body.clone()).unwrap();
+        let err = m3
+            .render_template(
+                &dev_typed,
+                &crate::TemplateArgs::new(&dev_body, &HashMap::new()),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("no dev"), "{err}");
+        // Downgraded `minimax_m3_vl` also preserves `ModelReasoningHooks` validation.
+        let bad_thinking = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "bogus"},
+        });
+        let typed_bad: CreateChatCompletionRequest =
+            serde_json::from_value(bad_thinking.clone()).unwrap();
+        let bad_args = crate::TemplateArgs::new(&bad_thinking, &HashMap::new());
+        assert!(
+            matches!(
+                m3.render_template(&typed_bad, &bad_args),
+                Err(TemplateError::Renderer { ref message }) if message.contains("thinking")
+            ),
+            "downgraded minimax_m3_vl must enforce ModelReasoningHooks"
+        );
+    }
+
+    #[test]
+    fn deepseek_v4_model_name_fallback_without_config_json() {
+        let root = TempDir(temp_checkpoint_dir("dsv4-name-fallback"));
+        for (model_name, trailing_slash, expected_v41) in [
+            ("DeepSeek-V4.1-Flash", false, Some(true)),
+            ("DeepSeek-V4.1-Flash", true, Some(true)),
+            ("DeepSeek_v4.1", false, Some(true)),
+            ("DeepSeek-V4-Flash", false, Some(false)),
+            ("DeepSeek-V40", false, None),
+            ("DeepSeek-V3", false, None),
+        ] {
+            let dir = root.0.join(model_name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut path = dir.to_str().unwrap().to_owned();
+            if trailing_slash {
+                path.push('/');
+            }
+            let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: path.clone(),
+                model_path: path,
+                ..Default::default()
+            });
+            match expected_v41 {
+                Some(true) => {
+                    assert!(error.is_none(), "{model_name}: {error:?}");
+                    assert!(
+                        matches!(formatter, Some(ChatFormatter::DeepSeekV41(None))),
+                        "{model_name}: expected DeepSeekV41(None)"
+                    );
+                }
+                Some(false) => {
+                    assert!(error.is_none(), "{model_name}: {error:?}");
+                    assert!(
+                        matches!(formatter, Some(ChatFormatter::DeepSeekV4(None))),
+                        "{model_name}: expected DeepSeekV4(None)"
+                    );
+                }
+                None => {
+                    assert!(
+                        !matches!(
+                            formatter,
+                            Some(ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_))
+                        ),
+                        "{model_name}: must not select DeepSeek-V4/V4.1"
+                    );
+                }
+            }
+        }
     }
 }

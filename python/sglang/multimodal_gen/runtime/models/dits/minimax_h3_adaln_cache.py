@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import struct
 from collections import OrderedDict
+from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from typing import Callable
@@ -21,17 +22,23 @@ from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
 )
 from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
-    tensor_model_parallel_all_gather,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_sp_group,
+    get_sp_parallel_rank,
+    get_sp_world_size,
+    get_tp_group,
     get_tp_rank,
     get_world_group,
+    model_parallel_is_initialized,
     world_group_is_initialized,
 )
+from sglang.multimodal_gen.runtime.distributed.utils import all_gather_single
+from sglang.multimodal_gen.runtime.loader.utils import _list_safetensors_files
 from sglang.multimodal_gen.runtime.loader.weight_readers.safetensors_mmap import (
     on_device_or_cpu,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     HOST_RESERVE_FRACTION,
     MIN_HOST_RESERVE_BYTES,
     host_memory_available_bytes,
@@ -47,6 +54,8 @@ _FP32_DTYPE = torch.float32
 # without them (Diffusers layout, quantized export) cannot serve as a rebuild
 # source.
 _NATIVE_ADALN_PROBE_KEY = "blocks.0.adaln_proj.linear.weight"
+_NATIVE_ADALN_FLOAT_DTYPES = frozenset({"BF16", "F16", "F32"})
+_NATIVE_ADALN_TORCH_FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
 # A ref2va request carrying both a visual and an audio reference reaches four
@@ -65,21 +74,151 @@ def _plan_key(timesteps: torch.Tensor) -> tuple[int, ...]:
     )
 
 
+def has_native_adaln_weights(weight_files: Sequence[str]) -> bool:
+    """Return True if any safetensors shard contains native adaln_proj weights."""
+    for file in weight_files:
+        with safe_open(file, framework="pt", device="cpu") as handle:
+            if _NATIVE_ADALN_PROBE_KEY in handle.keys():
+                return True
+    return False
+
+
+def validate_native_adaln_weights(
+    weight_files: Sequence[str],
+    *,
+    num_layers: int,
+    hidden_size: int,
+    time_embed_dim: int,
+) -> str | None:
+    """Verify every required native adaln_proj tensor's presence, uniqueness, shape, and dtype.
+
+    Reads safetensors headers only (zero tensor data). Returns ``None`` when
+    all required unquantized projection weights and biases are present once
+    across ``weight_files`` and valid, or a short incompatibility description
+    otherwise.
+    """
+    if not weight_files:
+        return "checkpoint has no safetensors files"
+    block_width = 6 * MINIMAX_H3_ADALN_MODALITY_NUM * hidden_size
+    final_width = 2 * hidden_size
+    expected: dict[str, list[int]] = {}
+    for layer in range(num_layers):
+        prefix = f"blocks.{layer}.adaln_proj.linear"
+        expected[f"{prefix}.weight"] = [block_width, time_embed_dim]
+        expected[f"{prefix}.bias"] = [block_width]
+    expected["final_layer.adaln_proj.linear.weight"] = [final_width, time_embed_dim]
+    expected["final_layer.adaln_proj.linear.bias"] = [final_width]
+
+    found: dict[str, tuple[list[int], str, str]] = {}
+    for file in weight_files:
+        with safe_open(file, framework="pt", device="cpu") as handle:
+            for key in handle.keys():
+                if key not in expected:
+                    continue
+                previous = found.get(key)
+                if previous is not None:
+                    # Reject cross-file duplicates up front to match
+                    # safetensors_weights_iterator before any weight write or
+                    # rollback runs.
+                    if previous[2] != file:
+                        return (
+                            f"duplicate native tensor {key!r} across "
+                            f"{os.path.basename(previous[2])!r} and "
+                            f"{os.path.basename(file)!r}"
+                        )
+                    continue
+                tensor_slice = handle.get_slice(key)
+                found[key] = (
+                    list(tensor_slice.get_shape()),
+                    str(tensor_slice.get_dtype()),
+                    file,
+                )
+
+    for key, want_shape in expected.items():
+        meta = found.get(key)
+        if meta is None:
+            return f"missing native tensor {key!r}"
+        got_shape, got_dtype, _ = meta
+        if got_shape != want_shape:
+            return (
+                f"unexpected shape for {key!r}: got {got_shape}, expected {want_shape}"
+            )
+        if got_dtype not in _NATIVE_ADALN_FLOAT_DTYPES:
+            return (
+                f"unsupported dtype {got_dtype!r} for {key!r} "
+                "(expected BF16, F16, or F32)"
+            )
+    return None
+
+
 def native_adaln_weight_files(weights_path: str) -> list[str]:
     """Safetensors under ``weights_path`` usable as an online rebuild source.
 
-    Returns [] when the directory holds no native-layout adaln tensors, so a
-    caller retargeting the rebuild source can fail closed instead of deferring
-    a KeyError to the next request.
+    Uses the weight updater's shard selection (honoring any safetensors index
+    file and filtering duplicate precision variants). Returns [] when the
+    directory holds no native-layout adaln tensors, so a caller retargeting the
+    rebuild source can fail closed instead of deferring a KeyError to the next
+    request.
     """
-    import glob as _glob
+    if not os.path.isdir(weights_path):
+        return []
+    files = _list_safetensors_files(weights_path)
+    return files if has_native_adaln_weights(files) else []
 
-    files = sorted(_glob.glob(os.path.join(weights_path, "*.safetensors")))
-    for file in files:
-        with safe_open(file, framework="pt", device="cpu") as handle:
-            if _NATIVE_ADALN_PROBE_KEY in handle.keys():
-                return files
-    return []
+
+def _get_sp_shard_context():
+    """Return ``(sp_size, sp_rank, sp_group)`` when SP layer sharding applies."""
+    if not torch.distributed.is_initialized() or not model_parallel_is_initialized():
+        return 1, 0, None
+    sp_size = get_sp_world_size()
+    if sp_size <= 1:
+        return 1, 0, None
+    return sp_size, get_sp_parallel_rank(), get_sp_group()
+
+
+def _get_tp_group_for_coord(tp_size: int):
+    """Return the TP group coordinator when TP coordination applies."""
+    if (
+        tp_size <= 1
+        or not torch.distributed.is_initialized()
+        or not model_parallel_is_initialized()
+    ):
+        return None
+    return get_tp_group()
+
+
+def any_parallel_rank_flag(
+    flag: bool,
+    *,
+    tp_group=None,
+    sp_group=None,
+) -> bool:
+    """OR a boolean across the given TP and SP CPU groups."""
+    if tp_group is None and sp_group is None:
+        return flag
+    probe = torch.tensor([1 if flag else 0], dtype=torch.int32, device="cpu")
+    if tp_group is not None and tp_group.cpu_group is not None:
+        torch.distributed.all_reduce(
+            probe,
+            op=torch.distributed.ReduceOp.MAX,
+            group=tp_group.cpu_group,
+        )
+    if sp_group is not None and sp_group.cpu_group is not None:
+        torch.distributed.all_reduce(
+            probe,
+            op=torch.distributed.ReduceOp.MAX,
+            group=sp_group.cpu_group,
+        )
+    return int(probe.item()) > 0
+
+
+def any_active_parallel_rank_flag(flag: bool) -> bool:
+    """OR a boolean across the currently initialized TP and SP CPU groups."""
+    if not torch.distributed.is_initialized() or not model_parallel_is_initialized():
+        return flag
+    tp_group = _get_tp_group_for_coord(get_tp_world_size())
+    _, _, sp_group = _get_sp_shard_context()
+    return any_parallel_rank_flag(flag, tp_group=tp_group, sp_group=sp_group)
 
 
 @contextmanager
@@ -111,6 +250,52 @@ class MiniMaxH3AdalnCacheStats(msgspec.Struct):
 class _HostPlan(msgspec.Struct):
     pages: list[int]
     refcount: int = 0
+
+
+class _CollectiveScratch(msgspec.Struct):
+    """Preallocated collective buffers shared across TP gather and SP broadcast."""
+
+    block_full: torch.Tensor | None = None
+    final_full: torch.Tensor | None = None
+    tp_block_send: torch.Tensor | None = None
+    tp_final_send: torch.Tensor | None = None
+
+
+def _pack_slot_rows(
+    slab: torch.Tensor,
+    slots: Sequence[tuple[int, int, torch.Tensor]],
+    dst: torch.Tensor,
+) -> None:
+    offset = 0
+    for slot, length, _ in slots:
+        dst[offset : offset + length].copy_(slab[slot, :length])
+        offset += length
+
+
+def _unpack_slot_rows(
+    src: torch.Tensor,
+    slots: Sequence[tuple[int, int, torch.Tensor]],
+    slab: torch.Tensor,
+) -> None:
+    offset = 0
+    for slot, length, _ in slots:
+        slab[slot, :length].copy_(src[offset : offset + length])
+        offset += length
+
+
+def _unpack_tp_slot_rows(
+    gathered: torch.Tensor,
+    slots: Sequence[tuple[int, int, torch.Tensor]],
+    slab: torch.Tensor,
+) -> None:
+    """Write ``[tp_size, total_timesteps, shard]`` into ``slab`` without copying."""
+    tp_size, _, shard_width = gathered.shape
+    offset = 0
+    for slot, length, _ in slots:
+        slab[slot, :length].unflatten(-1, (tp_size, shard_width)).copy_(
+            gathered[:, offset : offset + length, :].transpose(0, 1)
+        )
+        offset += length
 
 
 class MiniMaxH3AdalnHostTier:
@@ -370,17 +555,20 @@ def _allocate_host_slab(
 
 def _all_ranks_min(value: int, *, device: torch.device) -> int:
     """Every rank must run the same tier capacity or build()'s collectives
-    desynchronize; MIN over the world group is the conservative agreement."""
+    desynchronize; MIN over the world CPU group works for both resident GPU
+    and CPU-starting component-offloaded DiTs without sending CPU tensors to
+    NCCL."""
+    del device
     if not torch.distributed.is_initialized() or not world_group_is_initialized():
         return value
     if torch.distributed.get_world_size() == 1:
         return value
-    probe = torch.tensor(
-        [value],
-        dtype=torch.int64,
-        device=device if device.type == "cuda" else "cpu",
+    probe = torch.tensor([value], dtype=torch.int64, device="cpu")
+    torch.distributed.all_reduce(
+        probe,
+        op=torch.distributed.ReduceOp.MIN,
+        group=get_world_group().cpu_group,
     )
-    probe = get_world_group().all_reduce(probe, op=torch.distributed.ReduceOp.MIN)
     return int(probe.item())
 
 
@@ -430,6 +618,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         self.max_plan_width = max_plan_width
         self.num_layers = arch.num_layers
         self.hidden_size = arch.hidden_size
+        self.time_embed_dim = arch.time_embed_dim
         self.block_width = 6 * MINIMAX_H3_ADALN_MODALITY_NUM * arch.hidden_size
         self.final_width = 2 * arch.hidden_size
         # Plan bit pattern -> slot, tracked on the host in LRU order (oldest
@@ -747,6 +936,187 @@ class MiniMaxH3AdalnCache(nn.Module):
         self._free_slots = list(range(self.max_plans))
         self.plan_lengths.zero_()
 
+    def _project_owned_shards(
+        self,
+        slots: list[tuple[int, int, torch.Tensor]],
+        *,
+        owned_layers: range,
+        owns_final: bool,
+        tp_size: int,
+        tp_rank: int,
+        target_dtype: torch.dtype,
+        device: torch.device,
+    ) -> None:
+        """Read owned checkpoint shards and project local slices into the slab."""
+        if not owned_layers and not owns_final:
+            return
+        with ExitStack() as stack:
+            index: dict[str, tuple[object, torch.device | str | None, str]] = {}
+            for f in self.weight_files:
+                handle, move_to = on_device_or_cpu(
+                    partial(safe_open, f, framework="pt"), device=str(device)
+                )
+                stack.enter_context(handle)
+                for key in handle.keys():
+                    if ".adaln_proj.linear." not in key:
+                        continue
+                    previous = index.get(key)
+                    if previous is not None and previous[2] != f:
+                        raise ValueError(
+                            f"MiniMax H3 online AdaLN found duplicate tensor "
+                            f"{key!r} across {os.path.basename(previous[2])!r} "
+                            f"and {os.path.basename(f)!r}"
+                        )
+                    index[key] = (handle, move_to, f)
+
+            def read_shard(name: str, out_features: int) -> torch.Tensor:
+                handle, move_to, _ = index[name]
+                if tp_size == 1:
+                    tensor = handle.get_tensor(name)
+                else:
+                    shard = out_features // tp_size
+                    start = tp_rank * shard
+                    tensor = handle.get_slice(name)[start : start + shard]
+                if tensor.dtype not in _NATIVE_ADALN_TORCH_FLOAT_DTYPES:
+                    raise ValueError(
+                        "MiniMax H3 online AdaLN expected BF16/FP16/FP32 "
+                        f"tensor for {name!r}, got {tensor.dtype}"
+                    )
+                if move_to is not None:
+                    tensor = tensor.to(move_to)
+                if tensor.dtype != target_dtype:
+                    tensor = tensor.to(target_dtype)
+                return tensor
+
+            def project_into(prefix: str, width: int, slab: torch.Tensor) -> None:
+                weight = read_shard(f"{prefix}.weight", width)
+                bias = read_shard(f"{prefix}.bias", width)
+                shard = width // tp_size
+                start = tp_rank * shard
+                dst = slab if tp_size == 1 else slab[:, :, start : start + shard]
+                for slot, length, adaln_input in slots:
+                    dst[slot, :length] = nn.functional.linear(adaln_input, weight, bias)
+                del weight, bias
+
+            for layer in owned_layers:
+                project_into(
+                    f"blocks.{layer}.adaln_proj.linear",
+                    self.block_width,
+                    self.block_params[:, :, layer],
+                )
+            if owns_final:
+                project_into(
+                    "final_layer.adaln_proj.linear",
+                    self.final_width,
+                    self.final_params,
+                )
+
+    def _allocate_collective_scratch(
+        self,
+        *,
+        total_timesteps: int,
+        owned_layers: range,
+        owns_final: bool,
+        tp_size: int,
+        sp_size: int,
+        device: torch.device,
+    ) -> _CollectiveScratch:
+        """Preallocate all TP gather and SP broadcast buffers before the vote.
+
+        ``block_full`` / ``final_full`` serve as the in-place TP all-gather
+        receive buffers in Phase 3 and are reused for SP broadcasts in Phase 4,
+        keeping Phase 3 allocation-free without doubling scratch memory.
+        """
+        need_tp = tp_size > 1
+        need_sp = sp_size > 1
+        has_blocks = bool(owned_layers)
+
+        def alloc(enabled: bool, width: int) -> torch.Tensor | None:
+            if not enabled:
+                return None
+            return torch.empty(
+                (total_timesteps, width), dtype=_BF16_DTYPE, device=device
+            )
+
+        return _CollectiveScratch(
+            block_full=alloc(need_sp or (need_tp and has_blocks), self.block_width),
+            final_full=alloc(need_sp or (need_tp and owns_final), self.final_width),
+            tp_block_send=alloc(need_tp and has_blocks, self.block_width // tp_size),
+            tp_final_send=alloc(need_tp and owns_final, self.final_width // tp_size),
+        )
+
+    def _gather_tp_shards(
+        self,
+        slots: list[tuple[int, int, torch.Tensor]],
+        *,
+        owned_layers: range,
+        owns_final: bool,
+        tp_size: int,
+        tp_rank: int,
+        tp_group,
+        scratch: _CollectiveScratch,
+    ) -> None:
+        """Gather TP-sharded outputs into preallocated buffers (zero alloc)."""
+        assert tp_group is not None
+        total_timesteps = sum(length for _, length, _ in slots)
+
+        def gather_slab(
+            slab: torch.Tensor, send_buf: torch.Tensor, full_buf: torch.Tensor
+        ) -> None:
+            shard_width = send_buf.shape[-1]
+            start = tp_rank * shard_width
+            _pack_slot_rows(slab[:, :, start : start + shard_width], slots, send_buf)
+            all_gather_single(
+                full_buf.view(tp_size * total_timesteps, shard_width),
+                send_buf,
+                group=tp_group.device_group,
+            )
+            _unpack_tp_slot_rows(
+                full_buf.view(tp_size, total_timesteps, shard_width), slots, slab
+            )
+
+        if owned_layers:
+            assert scratch.tp_block_send is not None and scratch.block_full is not None
+            for layer in owned_layers:
+                gather_slab(
+                    self.block_params[:, :, layer],
+                    scratch.tp_block_send,
+                    scratch.block_full,
+                )
+            scratch.tp_block_send = None
+        if owns_final:
+            assert scratch.tp_final_send is not None and scratch.final_full is not None
+            gather_slab(self.final_params, scratch.tp_final_send, scratch.final_full)
+            scratch.tp_final_send = None
+
+    def _broadcast_sp_layers(
+        self,
+        slots: list[tuple[int, int, torch.Tensor]],
+        *,
+        sp_size: int,
+        sp_rank: int,
+        sp_group,
+        scratch: _CollectiveScratch,
+    ) -> None:
+        """Broadcast compact per-layer projected outputs across SP peers."""
+        assert sp_group is not None
+        assert scratch.block_full is not None and scratch.final_full is not None
+
+        def broadcast_slab(slab: torch.Tensor, buf: torch.Tensor, owner: int) -> None:
+            if sp_rank == owner:
+                _pack_slot_rows(slab, slots, buf)
+            sp_group.broadcast(buf, src=owner)
+            if sp_rank != owner:
+                _unpack_slot_rows(buf, slots, slab)
+
+        for layer in range(self.num_layers):
+            broadcast_slab(
+                self.block_params[:, :, layer], scratch.block_full, layer % sp_size
+            )
+        scratch.block_full = None
+        broadcast_slab(self.final_params, scratch.final_full, 0)
+        scratch.final_full = None
+
     def _project_plans_from_checkpoint(
         self,
         slots: list[tuple[int, int, torch.Tensor]],
@@ -755,48 +1125,76 @@ class MiniMaxH3AdalnCache(nn.Module):
         tp_rank: int,
         device: torch.device,
     ) -> None:
-        with ExitStack() as stack:
-            index = {}
-            move_to = None
-            for f in self.weight_files:
-                handle, move_to = on_device_or_cpu(
-                    partial(safe_open, f, framework="pt"), device=str(device)
-                )
-                stack.enter_context(handle)
-                index.update(dict.fromkeys(handle.keys(), handle))
+        sp_size, sp_rank, sp_group = _get_sp_shard_context()
+        tp_group = _get_tp_group_for_coord(tp_size)
+        owned_layers = range(sp_rank, self.num_layers, sp_size)
+        owns_final = sp_rank == 0
+        # Match the resident parameter dtype (or fp32 in explicit fp32 mode) so
+        # native unquantized FP32/FP16 weight overrides do not mismatch the
+        # BF16 timestep embedding in F.linear.
+        target_dtype = _FP32_DTYPE if self.precision == "fp32" else slots[0][2].dtype
+        total_timesteps = sum(length for _, length, _ in slots)
 
-            def read_shard(name: str, out_features: int) -> torch.Tensor:
-                if tp_size == 1:
-                    tensor = index[name].get_tensor(name)
-                else:
-                    shard = out_features // tp_size
-                    start = tp_rank * shard
-                    tensor = index[name].get_slice(name)[start : start + shard]
-                if move_to is not None:
-                    tensor = tensor.to(move_to)
-                if self.precision == "fp32":
-                    tensor = tensor.float()
-                return tensor
+        scratch: _CollectiveScratch | None = None
+        local_error: BaseException | None = None
+        try:
+            # Phase 1: run all local checkpoint reads, dtype casts, sharded
+            # GEMMs, and collective buffer allocations before any collective.
+            self._project_owned_shards(
+                slots,
+                owned_layers=owned_layers,
+                owns_final=owns_final,
+                tp_size=tp_size,
+                tp_rank=tp_rank,
+                target_dtype=target_dtype,
+                device=device,
+            )
+            scratch = self._allocate_collective_scratch(
+                total_timesteps=total_timesteps,
+                owned_layers=owned_layers,
+                owns_final=owns_final,
+                tp_size=tp_size,
+                sp_size=sp_size,
+                device=device,
+            )
+        except Exception as exc:
+            local_error = exc
 
-            def project(adaln_input: torch.Tensor, weight, bias) -> torch.Tensor:
-                out = nn.functional.linear(adaln_input, weight, bias)
-                return tensor_model_parallel_all_gather(out) if tp_size > 1 else out
+        # Phase 2: coordinate local read/cast/projection/allocation errors
+        # across TP first, then SP, over CPU groups so any rank failure aborts
+        # all peers symmetrically before any TP gather or SP broadcast starts.
+        if any_parallel_rank_flag(
+            local_error is not None, tp_group=tp_group, sp_group=sp_group
+        ):
+            if local_error is not None:
+                raise local_error
+            raise RuntimeError(
+                "MiniMax H3 AdaLN rebuild aborted because a peer rank "
+                "failed during checkpoint projection"
+            )
 
-            for layer in range(self.num_layers):
-                prefix = f"blocks.{layer}.adaln_proj.linear"
-                weight = read_shard(f"{prefix}.weight", self.block_width)
-                bias = read_shard(f"{prefix}.bias", self.block_width)
-                for slot, length, adaln_input in slots:
-                    self.block_params[slot, :length, layer] = project(
-                        adaln_input, weight, bias
-                    )
-                del weight, bias
-            prefix = "final_layer.adaln_proj.linear"
-            weight = read_shard(f"{prefix}.weight", self.final_width)
-            bias = read_shard(f"{prefix}.bias", self.final_width)
-            for slot, length, adaln_input in slots:
-                self.final_params[slot, :length] = project(adaln_input, weight, bias)
-            del weight, bias
+        assert scratch is not None
+        # Phase 3: gather sharded TP outputs for owned layers across TP peers.
+        if tp_size > 1:
+            self._gather_tp_shards(
+                slots,
+                owned_layers=owned_layers,
+                owns_final=owns_final,
+                tp_size=tp_size,
+                tp_rank=tp_rank,
+                tp_group=tp_group,
+                scratch=scratch,
+            )
+
+        # Phase 4: broadcast compact projected outputs across the SP group.
+        if sp_size > 1:
+            self._broadcast_sp_layers(
+                slots,
+                sp_size=sp_size,
+                sp_rank=sp_rank,
+                sp_group=sp_group,
+                scratch=scratch,
+            )
 
     def resolve_slots(
         self,
