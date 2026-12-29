@@ -600,6 +600,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             ring_indices=ring_indices,
             ssm_committed_in_verify=ssm_committed_in_verify,
             conv_raw_indices=conv_raw_indices,
+            conv_one_launch=envs.SGLANG_OPT_KDA_CONV_COMMIT_ONE_LAUNCH.get(),
         )
 
     def request_scratch_verify_kernels(self) -> dict:

@@ -58,6 +58,8 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 
 _GREEDY_VARIANT = "greedy"
+# try_small_copy's per-tensor element limit.
+_GROUPED_COPY_MAX_NUMEL = 8192
 
 
 @dataclass
@@ -654,6 +656,42 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     # -----------------------------------------------------------------
     # Replay
     # -----------------------------------------------------------------
+
+    @staticmethod
+    def _group_small_draft_copies(forward_batch, buffers, raw_bs, copy_dsts, copy_srcs):
+        """SGLANG_OPT_SPEC_DRAFT_DECODE_GROUPED_COPY: at small batch the hidden-state
+        and DSA seed copies join the grouped small copy (same bytes into disjoint
+        buffers) instead of two more copies. Returns which of the two joined."""
+        if not envs.SGLANG_OPT_SPEC_DRAFT_DECODE_GROUPED_COPY.get():
+            return False, False
+        hidden_grouped = seed_grouped = False
+        hidden = forward_batch.spec_info.hidden_states
+        if (
+            buffers.hidden_states is not None
+            and hidden is not None
+            and not _same_storage(hidden, buffers.hidden_states)
+            and hidden.dim() == 2
+            and hidden.numel() <= _GROUPED_COPY_MAX_NUMEL
+            and hidden.dtype == buffers.hidden_states.dtype
+            and hidden.shape == buffers.hidden_states[:raw_bs].shape
+        ):
+            copy_dsts.append(buffers.hidden_states[:raw_bs])
+            copy_srcs.append(hidden)
+            hidden_grouped = True
+        seed = forward_batch.spec_info.dsa_topk_indices
+        if (
+            buffers.dsa_seed_topk is not None
+            and seed is not None
+            and seed.dim() == 2
+            and seed.numel() <= _GROUPED_COPY_MAX_NUMEL
+            and seed.dtype == buffers.dsa_seed_topk.dtype
+            and seed.shape == buffers.dsa_seed_topk[:raw_bs].shape
+        ):
+            copy_dsts.append(buffers.dsa_seed_topk[:raw_bs])
+            copy_srcs.append(seed)
+            seed_grouped = True
+        return hidden_grouped, seed_grouped
+
     def execute(self, forward_batch: ForwardBatch):
         assert forward_batch.out_cache_loc is not None
         self.deepep_adapter.replay()
@@ -754,6 +792,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         ):
             copy_dsts.append(buffers.bootstrap_room_ids_int[:raw_bs])
             copy_srcs.append(forward_batch.bootstrap_room_ids_int)
+        hidden_grouped, seed_grouped = self._group_small_draft_copies(
+            forward_batch, buffers, raw_bs, copy_dsts, copy_srcs
+        )
         _grouped_foreach_copy_(copy_dsts, copy_srcs)
 
         # hidden_states is large + contiguous: copy_() uses the cudaMemcpyAsync
@@ -764,14 +805,15 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         ):
             buffers.draft_probs[:raw_bs].copy_(forward_batch.spec_info.draft_probs)
         if (
-            buffers.hidden_states is not None
+            not hidden_grouped
+            and buffers.hidden_states is not None
             and forward_batch.spec_info.hidden_states is not None
             and not _same_storage(
                 forward_batch.spec_info.hidden_states, buffers.hidden_states
             )
         ):
             buffers.hidden_states[:raw_bs].copy_(forward_batch.spec_info.hidden_states)
-        if buffers.dsa_seed_topk is not None:
+        if buffers.dsa_seed_topk is not None and not seed_grouped:
             seed = forward_batch.spec_info.dsa_topk_indices
             if seed is not None:
                 buffers.dsa_seed_topk[:raw_bs].copy_(seed)

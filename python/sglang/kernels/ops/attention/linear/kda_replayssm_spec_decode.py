@@ -407,8 +407,13 @@ def commit_kda_replayssm_after_verify(
     ring_indices: torch.Tensor | None = None,
     ssm_committed_in_verify: bool = False,
     conv_raw_indices: bool = False,
+    conv_one_launch: bool = False,
 ) -> None:
     """Fold each layer's accepted window into `temporal` and roll back conv.
+
+    ``conv_one_launch``: the conv rollback and track snapshot of every conv group
+    in one ``fused_conv_window_scatter_multi`` launch when it applies (same element
+    copies; the accept and track sets write disjoint slots).
 
     ``ssm_committed_in_verify``: the verify already updated `temporal` in place
     (see the srt predicate ``kda_replayssm_verify_commits_in_place``), so only
@@ -423,6 +428,7 @@ def commit_kda_replayssm_after_verify(
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         fused_conv_window_scatter_with_mask,
         track_ssm_states_all_layers,
+        try_fused_conv_window_scatter_multi,
     )
 
     L = spec_state.replayssm_rawv.shape[-2]
@@ -458,6 +464,25 @@ def commit_kda_replayssm_after_verify(
     # Conv rollback + track-slot conv snapshot, per conv group (fold already did
     # the ssm side via HAS_TRACK). Loop mirrors the recurrent commit's zip; track
     # scatter is mask-gated (step -1 => skip).
+    track = mamba_track_indices is not None and mamba_steps_to_track is not None
+    if (
+        conv_one_launch
+        and src_indices_raw is None
+        and try_fused_conv_window_scatter_multi(
+            [
+                (conv, window)
+                for conv, window in zip(
+                    spec_state.conv, spec_state.intermediate_conv_window
+                )
+                if conv.numel() > 0
+            ],
+            state_batch_indices,
+            last_correct_step_indices,
+            mamba_track_indices if track else None,
+            mamba_steps_to_track if track else None,
+        )
+    ):
+        return
     for conv_states, interm_conv in zip(
         spec_state.conv, spec_state.intermediate_conv_window
     ):

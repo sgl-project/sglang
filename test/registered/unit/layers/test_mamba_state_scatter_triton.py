@@ -22,6 +22,7 @@ try:
         fused_conv_window_scatter_with_mask,
         fused_mamba_state_scatter_with_mask,
         scatter_mamba_states_after_mtp_verify,
+        try_fused_conv_window_scatter_multi,
     )
 
     _FUSED_IMPORT_ERROR = None
@@ -31,6 +32,7 @@ except Exception as e:  # pragma: no cover
     fused_conv_window_scatter_with_mask = None
     fused_mamba_state_scatter_with_mask = None
     scatter_mamba_states_after_mtp_verify = None
+    try_fused_conv_window_scatter_multi = None
     _FUSED_IMPORT_ERROR = e
 
 from sglang.srt.mem_cache.layout.token_major import (
@@ -546,6 +548,51 @@ class TestFusedConvWindowScatterMulti(CustomTestCase):
         get_device_module().synchronize()
         for i, (exp, (got, _)) in enumerate(zip(expect, pairs)):
             torch.testing.assert_close(got, exp, msg=f"conv type {i} mismatch")
+
+    @unittest.skipUnless(DEVICE == "cuda", "CUDA graph capture")
+    def test_try_multi_matches_loop_and_never_builds_in_capture(self):
+        """try_fused_conv_window_scatter_multi writes what the per-pair loop writes,
+        and inside a capture it declines unless the descriptor table is cached."""
+        torch.manual_seed(3)
+        layers, slots, batch, steps = 2, 12, 3, 4
+        shapes = [(8, 3), (16, 3)]
+
+        def make():
+            return [
+                (
+                    torch.randn(layers, slots, *shape, device="cuda").bfloat16(),
+                    torch.randn(layers, batch, steps, *shape, device="cuda").bfloat16(),
+                )
+                for shape in shapes
+            ]
+
+        pairs = make()
+        ref = [(dst.clone(), src) for dst, src in pairs]
+        dst1 = torch.tensor([1, 4, 7], device="cuda")
+        step1 = torch.tensor([2, -1, 0], device="cuda")
+        dst2 = torch.tensor([2, 5, 8], device="cuda")
+        step2 = torch.tensor([-1, 3, 1], device="cuda")
+        for dst, src in ref:
+            fused_conv_window_scatter_with_mask(dst, src, dst1, step1)
+            fused_conv_window_scatter_with_mask(dst, src, dst2, step2)
+        self.assertTrue(
+            try_fused_conv_window_scatter_multi(pairs, dst1, step1, dst2, step2)
+        )
+        for (got, _), (exp, _) in zip(pairs, ref):
+            self.assertTrue(torch.equal(got.view(torch.int16), exp.view(torch.int16)))
+        # The table above is cached: a capture may use it.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            self.assertTrue(
+                try_fused_conv_window_scatter_multi(pairs, dst1, step1, dst2, step2)
+            )
+        # New pools: no cached table, so the capture declines without launching.
+        fresh = make()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            self.assertFalse(
+                try_fused_conv_window_scatter_multi(fresh, dst1, step1, dst2, step2)
+            )
 
     def test_strided_envelope_commit_and_track(self):
         """Outer strides must not disable fusion or overwrite adjacent state."""

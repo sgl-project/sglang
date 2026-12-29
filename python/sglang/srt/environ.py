@@ -1586,6 +1586,15 @@ class Envs:
     # DSA multi-step draft backend: refresh the replay metadata of draft steps
     # 2..K-1 from step 1 in two fused launches instead of per-tensor copies.
     SGLANG_OPT_DSA_DRAFT_SIBLING_METADATA_FUSED_COPY = EnvBool(False)
+    # KDA verify commit: the conv rollback and track snapshot of every conv group
+    # in one launch instead of two per group.
+    SGLANG_OPT_KDA_CONV_COMMIT_ONE_LAUNCH = EnvBool(False)
+    # Spec v2 on CUDA: gather the next step's seq lens on the forward stream behind
+    # the publish event (the HIP path) when no backend needs the CPU seq lens.
+    SGLANG_OPT_SPEC_STREAM_ORDERED_SEQ_LENS = EnvBool(False)
+    # EAGLE draft decode graph replay: copy the hidden states and the DSA seed rows
+    # in the grouped small copy when they are small.
+    SGLANG_OPT_SPEC_DRAFT_DECODE_GROUPED_COPY = EnvBool(False)
     # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
     # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,
     # per-token activations). Any of o_proj and the fused input projection qkv_proj,

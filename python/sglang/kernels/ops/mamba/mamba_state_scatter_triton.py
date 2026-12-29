@@ -784,13 +784,7 @@ def fused_conv_window_scatter_multi(
         return
 
     BLOCK_SIZE = 1024
-    key = tuple(
-        (dst.data_ptr(), src.data_ptr())
-        + tuple(src.stride())
-        + tuple(dst.stride())
-        + tuple(dst.shape)
-        for dst, src in pairs
-    )
+    key = _conv_multi_meta_key(pairs)
     cached = _conv_multi_meta_cache.get(key)
     if cached is None:
         cached = (
@@ -845,6 +839,52 @@ def fused_conv_window_scatter_multi(
         BLOCK_SIZE=BLOCK_SIZE,
         CONTIGUOUS=contiguous,
     )
+
+
+def _conv_multi_meta_key(pairs) -> tuple:
+    return tuple(
+        (dst.data_ptr(), src.data_ptr())
+        + tuple(src.stride())
+        + tuple(dst.stride())
+        + tuple(dst.shape)
+        for dst, src in pairs
+    )
+
+
+def try_fused_conv_window_scatter_multi(
+    pairs,
+    dst_indices_raw: torch.Tensor,
+    step_indices_raw: torch.Tensor,
+    dst_indices2_raw: torch.Tensor | None = None,
+    step_indices2_raw: torch.Tensor | None = None,
+) -> bool:
+    """``fused_conv_window_scatter_multi`` when it applies, else False (nothing
+    launched; the caller runs its per-pair loop).
+
+    Never builds the descriptor table inside a CUDA graph capture (it is a
+    host-to-device copy); the eager steps before a capture build it.
+    """
+    if not pairs or not _conv_multi_eligible(pairs):
+        return False
+    if (
+        dst_indices_raw.ndim != 1
+        or step_indices_raw.shape != dst_indices_raw.shape
+        or (dst_indices2_raw is None) != (step_indices2_raw is None)
+    ):
+        return False
+    if dst_indices2_raw is not None and (
+        dst_indices2_raw.ndim != 1 or step_indices2_raw.shape != dst_indices2_raw.shape
+    ):
+        return False
+    if (
+        torch.cuda.is_current_stream_capturing()
+        and _conv_multi_meta_cache.get(_conv_multi_meta_key(pairs)) is None
+    ):
+        return False
+    fused_conv_window_scatter_multi(
+        pairs, dst_indices_raw, step_indices_raw, dst_indices2_raw, step_indices2_raw
+    )
+    return True
 
 
 def scatter_mamba_states_after_mtp_verify(
