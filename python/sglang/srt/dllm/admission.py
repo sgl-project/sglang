@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from sglang.srt.dllm.blocks import DllmStep, OutputBlocks
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    clipped_remaining_decode,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
-    CLIP_MAX_NEW_TOKENS,
     AddReqResult,
     BlockConstraint,
     PrefillAdder,
@@ -38,9 +40,8 @@ class DllmAdmission:
         self._separate = config.requires_separate_context_encoding
 
     def _output_span(self, req: Req) -> int:
-        remaining = max(0, req.sampling_params.max_new_tokens - len(req.output_ids))
         return OutputBlocks.at_input(req.dllm_config, req.seqlen).span(
-            min(remaining, CLIP_MAX_NEW_TOKENS)
+            clipped_remaining_decode(req)
         )
 
     def _incoming_block(self, req: Req) -> BlockConstraint:
