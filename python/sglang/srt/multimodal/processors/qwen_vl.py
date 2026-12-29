@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, List, Optional, Union
 
+import numpy as np
 import torch
 from PIL import Image
 from transformers import BaseImageProcessor, ProcessorMixin
@@ -31,6 +32,7 @@ from sglang.srt.models.qwen3_omni_moe import Qwen3OmniMoeForConditionalGeneratio
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
 from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.identity import (
     next_uncached_identity,
     resolve_multimodal_item_hashes,
@@ -375,6 +377,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             and isinstance(_processor, ProcessorMixin)
         ):
             self._processor = with_exact_gpu_image_preprocess(_processor)
+            self.accepts_packed_rgb_arrays = bool(self.gpu_image_decode) and isinstance(
+                self._processor.image_processor, ExactGpuImageProcessorBase
+            )
 
         # Qwen4VLProcessor expands the media placeholders of the ids it is given.
         self._hf_processor_takes_input_ids = is_qwen4_vl_processor(_processor)
@@ -744,8 +749,17 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             kwargs["device"] = device
         else:
             kwargs.pop("device", None)
+        images = [
+            (
+                entry.media.copy()
+                if isinstance(entry.media, np.ndarray)
+                and not entry.media.flags.writeable
+                else entry.media
+            )
+            for entry in entries
+        ]
         result = processor.image_processor(
-            images=[entry.media for entry in entries],
+            images=images,
             return_tensors="pt",
             **kwargs,
         )
@@ -1289,15 +1303,20 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     else dict(artifact.model_specific_data)
                 ),
             )
+            raw_identity = artifact.feature_hash.to_bytes(32, "big")
             if prebind_uncached:
                 item.processor_fingerprint = fingerprint
-                item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
+                item.set_identity(raw_identity)
+            elif fingerprint is not None:
+                # Compute processor-bound identity once before building
+                # padded_input_ids so neither _compute_pad_values nor padding
+                # runs twice during finalize_cache_identities.
+                item.processor_fingerprint = fingerprint
+                item.set_identity(
+                    structured_digest(("processor", fingerprint, raw_identity))
+                )
             else:
-                item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
-                if fingerprint is not None:
-                    # Pre-bind once before building padded_input_ids so
-                    # finalize_cache_identities does not rebuild padding twice.
-                    item.bind_processor_fingerprint(fingerprint)
+                item.set_identity(raw_identity)
             mm_items.append(item)
 
         padded_input_ids = MultimodalProcessorOutput.build_padded_input_ids(

@@ -15,9 +15,11 @@ which also zero-pads the resized image to its aligned canvas.
 """
 
 import copy
+import ctypes
 import logging
 import math
 import threading
+import time
 from collections import OrderedDict
 from functools import lru_cache
 from typing import Callable, Optional
@@ -48,6 +50,7 @@ from sglang.srt.multimodal.fixed_resolution_plan import (
     RESOLUTION_GEOMETRY_PLAN_CACHE,
     BatchResizePlan,
 )
+from sglang.srt.utils.device import is_pin_memory_available
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +76,58 @@ _DEVICE_LUT_CACHE: OrderedDict[tuple, torch.Tensor] = OrderedDict()
 # Dedicated small per-device MemPools keep cached LUTs out of temporary fast-processor pools.
 _DEVICE_LUT_MEM_POOLS: dict[int, torch.cuda.MemPool] = {}
 _DIRECT_OUTPUT_DTYPES = (torch.bfloat16, torch.float16)
+# Double-buffered thread-local pinned H2D staging for host RGB images (2 x 8 MiB = 16 MiB cap).
+_HOST_H2D_STAGING_SLOT_BYTES = 8 << 20
+_HOST_H2D_PIN_RETRY_DELAY_S = 30.0
+
+
+class _HostImageH2DStaging(threading.local):
+    """Per-thread double-buffered pinned staging for host RGB image uploads.
+
+    Synchronizes each slot's recorded CUDA event before refilling it so an
+    in-flight async H2D copy can never be overwritten.
+    """
+
+    def __init__(self) -> None:
+        self.slots: Optional[list[torch.Tensor]] = None
+        self.events: list[Optional[torch.cuda.Event]] = [None, None]
+        self.next_slot: int = 0
+        self.retry_at: float = 0.0
+
+
+_host_h2d_staging = _HostImageH2DStaging()
+
+
+def _acquire_host_h2d_slot(total_bytes: int) -> Optional[tuple[torch.Tensor, int]]:
+    if total_bytes <= 0 or total_bytes > _HOST_H2D_STAGING_SLOT_BYTES:
+        return None
+    if _host_h2d_staging.slots is None:
+        if (
+            time.monotonic() < _host_h2d_staging.retry_at
+            or not is_pin_memory_available()
+        ):
+            return None
+        try:
+            with torch.inference_mode(False):
+                _host_h2d_staging.slots = [
+                    torch.empty(
+                        _HOST_H2D_STAGING_SLOT_BYTES,
+                        dtype=torch.uint8,
+                        pin_memory=True,
+                    )
+                    for _ in range(2)
+                ]
+        except RuntimeError:
+            _host_h2d_staging.retry_at = time.monotonic() + _HOST_H2D_PIN_RETRY_DELAY_S
+            return None
+    slot = _host_h2d_staging.next_slot
+    _host_h2d_staging.next_slot = 1 - slot
+    event = _host_h2d_staging.events[slot]
+    if event is not None:
+        event.synchronize()
+    return _host_h2d_staging.slots[slot], slot
+
+
 # On x86 without AVX2, or with ATEN_CPU_CAPABILITY=default, torchvision resizes
 # uint8 bilinear through float32 on the CPU, which the kernel does not reproduce.
 _NATIVE_UINT8_BILINEAR = _do_native_uint8_resize_on_cpu(InterpolationMode.BILINEAR)
@@ -393,9 +448,54 @@ def _materialize_cuda_hwc(
     specs: list[tuple[str, object]], target_device: torch.device
 ) -> list[torch.Tensor]:
     """Convert validated RGB uint8 inputs into CUDA HWC [H, W, 3] tensors without CHW roundtrips."""
+    # Pack contiguous host RGB HWC inputs into one double-buffered pinned DMA when
+    # they fit the fixed 8 MiB staging slot (avoids multiple pageable H2D stalls
+    # and extra read-only numpy copies).
+    host_hwc_indices: list[int] = []
+    host_hwc_bytes = 0
+    for idx, (kind, image) in enumerate(specs):
+        if kind == "pil_rgb":
+            host_hwc_indices.append(idx)
+            host_hwc_bytes += image.width * image.height * 3
+        elif kind == "np_hwc" and image.flags.c_contiguous:
+            host_hwc_indices.append(idx)
+            host_hwc_bytes += image.nbytes
+
+    staged_gpu: dict[int, torch.Tensor] = {}
+    if host_hwc_indices:
+        acquired = _acquire_host_h2d_slot(host_hwc_bytes)
+        if acquired is not None:
+            staging, slot = acquired
+            base_ptr = staging.data_ptr()
+            offset = 0
+            spans: list[tuple[int, int, int, int, int]] = []
+            for idx in host_hwc_indices:
+                kind, image = specs[idx]
+                if kind == "pil_rgb":
+                    raw = image.tobytes()
+                    nbytes = len(raw)
+                    ctypes.memmove(base_ptr + offset, raw, nbytes)
+                    spans.append((idx, offset, nbytes, image.height, image.width))
+                else:
+                    nbytes = image.nbytes
+                    ctypes.memmove(base_ptr + offset, image.ctypes.data, nbytes)
+                    spans.append((idx, offset, nbytes, image.shape[0], image.shape[1]))
+                offset += nbytes
+            with torch.cuda.device(target_device):
+                gpu_blob = staging[:offset].to(target_device, non_blocking=True)
+                _host_h2d_staging.events[slot] = torch.cuda.current_stream(
+                    target_device
+                ).record_event()
+            for idx, start, nbytes, height, width in spans:
+                staged_gpu[idx] = gpu_blob[start : start + nbytes].view(
+                    height, width, 3
+                )
+
     hwc_images: list[torch.Tensor] = []
-    for kind, image in specs:
-        if kind == "cuda_chw":
+    for idx, (kind, image) in enumerate(specs):
+        if idx in staged_gpu:
+            hwc_images.append(staged_gpu[idx])
+        elif kind == "cuda_chw":
             hwc_images.append(image.permute(1, 2, 0))
         elif kind == "cuda_hwc":
             hwc_images.append(image)

@@ -53,6 +53,7 @@ from sglang.srt.multimodal.cache.identity import (
     should_use_batch_only_media_identity,
 )
 from sglang.srt.multimodal.media_budget import (
+    cpu_only_media_tasks,
     decoding_admitted_media,
     wait_for_all,
     worker_result,
@@ -68,6 +69,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.multimodal_processor_mixin import (
     attach_task_to_active_gpu_mm_slot,
 )
+from sglang.srt.utils.device import is_cuda
 
 # Arbitrary; each retry needs a new owner whose other input fails too. After
 # these, a request computes what is left itself.
@@ -212,6 +214,7 @@ class MediaArtifactCacheMixin:
     """
 
     artifact_modality: Optional[Modality] = None
+    accepts_packed_rgb_arrays: bool = False
     uses_preprocess_cache = True
     artifact_option_defaults: Mapping[str, Any] = {"detail": "auto"}
     artifact_discard_alpha_channel: bool = True
@@ -840,14 +843,24 @@ class MediaArtifactCacheMixin:
                 data = data["image"]
         return data
 
-    def _is_in_memory_fast_image(self, source: Any) -> bool:
-        """Whether source needs no network/disk I/O or CPU JPEG decode fan-out."""
+    def _is_in_memory_fast_image(self, source: Any, *, batch_len: int) -> bool:
+        """Whether source avoids io_executor fan-out.
+
+        Tensors, arrays, single PIL images, and GPU-decodable JPEG bytes run
+        inline on one worker; multi-image PIL batches stay on io_executor so
+        CPU RGBX->RGB scanline packing and BLAKE3 hashing run in parallel.
+        """
         data = self._unwrap_image_source(source)
-        if isinstance(data, (Image.Image, torch.Tensor, np.ndarray)):
+        if isinstance(data, (torch.Tensor, np.ndarray)):
             return True
+        if isinstance(data, Image.Image):
+            return batch_len == 1
         return isinstance(data, bytes) and is_jpeg_with_cuda(
             data, self.gpu_image_decode
         )
+
+    def _is_in_memory_pil_image(self, source: Any) -> bool:
+        return isinstance(self._unwrap_image_source(source), Image.Image)
 
     def _uncached_image_artifact_key(self, source: Any, modality: Modality) -> str:
         if self.processor_fingerprint is None:
@@ -941,31 +954,51 @@ class MediaArtifactCacheMixin:
             return media, identity
 
         media = self._decode_media_without_snapshot(source, modality)
-        if not compute_identity:
-            return media, None
-        backend = self._decoded_media_backend(media)
-        if isinstance(data, bytes):
-            return media, fast_uncached_media_identity(
-                data,
-                artifact_key=artifact_key,
-                decode_backend=backend,
-            )
-        # Copy-once for in-memory RGB PIL images: materialize the contiguous HWC
-        # uint8 array once so both BLAKE3 identity hashing and GPU upload share it.
-        if (
-            isinstance(media, Image.Image)
+        backend = self._decoded_media_backend(media) if compute_identity else None
+        # copy-once for RGB PIL images when the model adapter accepts contiguous
+        # HWC uint8 arrays: pack Pillow's RGBX scanlines once (in parallel on
+        # io_executor for multi-camera batches) so optional BLAKE3 hashing and
+        # pinned H2D upload reuse the exact same buffer
+        can_pack_rgb_pil = (
+            self.accepts_packed_rgb_arrays
+            and is_cuda()
+            and bool(self.gpu_image_decode)
+            and isinstance(media, Image.Image)
             and media.mode == "RGB"
             and media.width > 4
             and media.height > 4
-        ):
-            arr = np.array(media, dtype=np.uint8, copy=True)
+        )
+        if isinstance(data, bytes):
+            identity = (
+                fast_uncached_media_identity(
+                    data,
+                    artifact_key=artifact_key,
+                    decode_backend=backend,
+                )
+                if compute_identity
+                else None
+            )
+            if can_pack_rgb_pil:
+                media = np.frombuffer(media.tobytes(), dtype=np.uint8).reshape(
+                    media.height, media.width, 3
+                )
+            return media, identity
+        if can_pack_rgb_pil:
+            raw_bytes = media.tobytes()
+            arr = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(
+                media.height, media.width, 3
+            )
+            if not compute_identity:
+                return arr, None
             identity = fast_uncached_media_identity(
                 media,
                 artifact_key=artifact_key,
                 decode_backend=backend,
-                raw_pil_bytes=memoryview(arr).cast("B"),
+                raw_pil_bytes=raw_bytes,
             )
             return arr, identity
+        if not compute_identity:
+            return media, None
         return media, fast_uncached_media_identity(
             media,
             artifact_key=artifact_key,
@@ -1042,11 +1075,15 @@ class MediaArtifactCacheMixin:
             not can_skip_snapshot or caller_hash is not None
             for caller_hash in content_hashes
         ]
+        batch_len = len(media_data)
         if (
             can_skip_snapshot
             and media_data
             and not any(needs_snapshot)
-            and all(self._is_in_memory_fast_image(source) for source in media_data)
+            and all(
+                self._is_in_memory_fast_image(source, batch_len=batch_len)
+                for source in media_data
+            )
         ):
             artifact_keys = [
                 self._uncached_image_artifact_key(source, modality)
@@ -1097,15 +1134,16 @@ class MediaArtifactCacheMixin:
                         )
                     )
                 else:
-                    load_futures.append(
-                        self.io_executor.submit(
-                            self._decode_media_and_identity_without_snapshot,
-                            source,
-                            modality,
-                            artifact_key=artifact_key,
-                            compute_identity=compute_uncached_identity,
+                    with cpu_only_media_tasks(self._is_in_memory_pil_image(source)):
+                        load_futures.append(
+                            self.io_executor.submit(
+                                self._decode_media_and_identity_without_snapshot,
+                                source,
+                                modality,
+                                artifact_key=artifact_key,
+                                compute_identity=compute_uncached_identity,
+                            )
                         )
-                    )
             await wait_for_all(load_futures)
         except BaseException:
             for future in load_futures:
