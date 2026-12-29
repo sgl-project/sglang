@@ -164,8 +164,9 @@ _W4A16_W13_ROWS = "gate rows first"
 # triton_kernels' default picks num_warps=2 and block_k=128 for small decode batches,
 # which leaves most of the CUs idle on gfx942. Swept on MI325X for
 # MiniMax-M3.1-Flash at TP2 (intermediate 1536), TP4 (768) and TP8 (384); each entry
-# matches the default output. Prefill buckets (> 512 tokens) keep block_k <= 128 at
-# the default block_m=128, since block_k=256 there exceeds gfx942's 64 KiB LDS.
+# matches the default output. Prefill buckets (> 512 tokens) keep block_k <= 128: at
+# block_m=128, block_k=256 exceeds gfx942's 64 KiB LDS. The last bucket is open-ended:
+# at TP8, w2's 64 / 128 / 64 tile (block_m / n / k) gave wrong values from 22528 tokens.
 _GFX942_W4A16_OPT_FLAGS = {
     (128, 6144, 1536): {
         "w13": {
@@ -242,7 +243,7 @@ _GFX942_W4A16_OPT_FLAGS = {
             2048: dict(block_n=128, block_k=64, num_warps=4),
             4096: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
             8192: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
-            16384: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
+            16384: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
         },
     },
 }

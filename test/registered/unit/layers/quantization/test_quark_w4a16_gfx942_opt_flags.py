@@ -5,7 +5,7 @@ tests (8 experts, hidden 512) never reach it. These tests pin the lookup for the
 MiniMax-M3.1-Flash shapes, check which constraints each GEMM call sees, check
 that a caller's own triton_kernels flags or constraints take precedence, and on
 gfx942 compare tuned and default outputs across the 512 / 513 token cutoff, where
-the tile size changes.
+the tile size changes, and at TP8 in every bucket.
 """
 
 import sys
@@ -19,7 +19,7 @@ import torch
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd")
+register_amd_ci(est_time=80, stage="base-b", runner_config="1-gpu-small-amd")
 
 try:
     import triton_kernels  # noqa: F401
@@ -467,6 +467,29 @@ class TestGfx942TunedTilesOnDevice(unittest.TestCase):
                         self.assertEqual(tuned_spy.tiles[0][2], 256)
                     else:
                         self.assertNotEqual(tuned_spy.tiles[0][2], 256)
+
+    def test_tp8_matches_default_in_every_bucket(self):
+        # 513 stands for the 1024 bucket; 32768 is past the last bucket's own size.
+        table = self.layers["tp8"][0]._w4a16_tile_table
+        for num_tokens in (1, 8, 32, 128, 512, 513, 2048, 4096, 8192, 16384, 32768):
+            with self.subTest(num_tokens=num_tokens):
+                default, default_spy = self._run("tp8", num_tokens, tuned=False)
+                tuned, tuned_spy = self._run("tp8", num_tokens, tuned=True)
+                self.assertEqual(len(default_spy.flags), len(GEMMS))
+                self.assertEqual(len(tuned_spy.flags), len(GEMMS))
+                for gemm, default_flags, flags in zip(
+                    GEMMS, default_spy.flags, tuned_spy.flags
+                ):
+                    entry = _w4a16_opt_flags(table, gemm, num_tokens)
+                    if not entry:
+                        self.assertEqual(flags, default_flags, gemm)
+                    for key, want in entry.items():
+                        self.assertEqual(getattr(flags, key), want, (gemm, key))
+                self.assertTrue(torch.isfinite(default).all())
+                scale = default.float().abs().max().item()
+                torch.testing.assert_close(
+                    tuned.float(), default.float(), rtol=2e-2, atol=2e-2 * scale
+                )
 
     def test_outer_explicit_flags_run_unchanged(self):
         # Before the fix, the inner table scope made make_opt_flags assert here.
