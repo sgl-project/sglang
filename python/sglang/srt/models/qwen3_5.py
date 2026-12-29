@@ -2129,19 +2129,11 @@ class Qwen3_5ForCausalLM(nn.Module):
             self._plain_eager_layers = cached
         if not cached:
             return False
-        if (
-            self.norm._forward_pre_hooks
-            or self.norm._forward_hooks
-            or any(
-                layer._forward_pre_hooks
-                or layer._forward_hooks
-                or layer.input_layernorm._forward_pre_hooks
-                or layer.input_layernorm._forward_hooks
-                or layer.post_attention_layernorm._forward_pre_hooks
-                or layer.post_attention_layernorm._forward_hooks
-                or "forward" in layer.__dict__
-                for _, layer, _, _ in self._plain_eager_plan[0]
-            )
+        if any(
+            layer._forward_pre_hooks
+            or layer._forward_hooks
+            or "forward" in layer.__dict__
+            for _, layer, _, _ in self._plain_eager_plan[0]
         ):
             return False
         return True

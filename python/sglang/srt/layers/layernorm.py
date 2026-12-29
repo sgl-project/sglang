@@ -1449,9 +1449,14 @@ class GemmaRMSNorm(BaseFusedOp):
         if getattr(method, "__func__", None) is not GemmaRMSNorm.forward_cuda:
             return None
 
-        def run(x: torch.Tensor, residual: Optional[torch.Tensor] = None):
+        def run(
+            x: torch.Tensor,
+            residual: Optional[torch.Tensor] = None,
+            post_residual_addition: Optional[torch.Tensor] = None,
+        ):
             if (
-                self._forward_pre_hooks
+                post_residual_addition is not None
+                or self._forward_pre_hooks
                 or self._forward_hooks
                 or nn_module._global_forward_pre_hooks
                 or nn_module._global_forward_hooks
@@ -1463,7 +1468,9 @@ class GemmaRMSNorm(BaseFusedOp):
                 or x.dim() != 2
                 or x.numel() == 0
             ):
-                return self(x) if residual is None else self(x, residual)
+                if residual is None:
+                    return self(x)
+                return self(x, residual, post_residual_addition)
             if residual is None:
                 if _flashinfer_norm is None or _flashinfer_norm._USE_CUDA_NORM:
                     return gemma_rmsnorm(x, self.weight.data, self.variance_epsilon)

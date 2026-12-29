@@ -152,13 +152,16 @@ def test_gemma_rmsnorm_plain_cuda_norm_parity(dtype, monkeypatch):
     )
     torch.testing.assert_close(fast(strided), ref_strided, rtol=2**-7, atol=1e-2)
 
-    hook_hits = []
-    handle = norm.register_forward_hook(lambda _m, _inp, out: hook_hits.append(out))
+    hook_inputs = []
+    handle = norm.register_forward_hook(lambda _m, inp, _out: hook_inputs.append(inp))
     try:
         fast(x)
+        fast(x.clone(), torch.randn_like(x))
     finally:
         handle.remove()
-    assert len(hook_hits) == 1
+    assert len(hook_inputs) == 2
+    assert len(hook_inputs[0]) == 1
+    assert len(hook_inputs[1]) == 3 and hook_inputs[1][2] is None
 
     class _CustomGemmaRMSNorm(GemmaRMSNorm):
         pass
