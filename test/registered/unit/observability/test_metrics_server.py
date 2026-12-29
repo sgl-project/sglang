@@ -223,6 +223,7 @@ class TestDedicatedMetricsServer(CustomTestCase):
             enable_ssl_refresh=False,
             enable_http2=False,
             enable_http_worker_reuseport=False,
+            enable_streaming_session=False,
             fastapi_root_path="",
         )
         fake_obs = SimpleNamespace(
@@ -302,6 +303,7 @@ class TestDedicatedMetricsServer(CustomTestCase):
             enable_ssl_refresh=False,
             enable_http2=False,
             enable_http_worker_reuseport=False,
+            enable_streaming_session=False,
             fastapi_root_path="",
         )
         fake_obs = SimpleNamespace(

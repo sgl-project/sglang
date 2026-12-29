@@ -87,6 +87,7 @@ class TestUvicornWorkerSpawn(CustomTestCase):
             enable_http2=False,
             enable_ssl_refresh=False,
             enable_http_worker_reuseport=False,
+            enable_streaming_session=False,
             host="127.0.0.1",
             port=30000,
             fastapi_root_path="",
