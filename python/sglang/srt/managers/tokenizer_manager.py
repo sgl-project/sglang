@@ -426,12 +426,12 @@ class ReqState:
     text: str = ""
     text_chunks: List[str] = dataclasses.field(default_factory=list)
 
-    # Whether the request sets either sampling flag; read for every streamed
-    # row, so it is decided once.
-    sampling_output_requested: bool = dataclasses.field(init=False, default=False)
+    # Whether responses carry the sampling fields; read for every streamed row, so
+    # it is decided once.
+    emits_sampling_output: bool = dataclasses.field(init=False, default=False)
 
     def __post_init__(self):
-        self.sampling_output_requested = isinstance(
+        self.emits_sampling_output = isinstance(
             self.obj, GenerateReqInput
         ) and returns_sampling_output(self.obj)
 
@@ -4867,7 +4867,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     i,
                     finished=recv_obj.finished_reasons[i] is not None,
                 )
-            if state.sampling_output_requested:
+            if state.emits_sampling_output:
                 output_sampling_mask = recv_obj.output_token_sampling_mask
                 _add_sampling_output_to_meta_info(
                     meta_info,
@@ -5999,7 +5999,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 and not get_serving().skip_tokenizer_init,
                 finished=True,
             )
-        if is_generate and returns_sampling_output(state.obj):
+        if state.emits_sampling_output:
             _add_sampling_output_to_meta_info(meta_info, state, None, finished=True)
 
         output_ids = state.output_ids
