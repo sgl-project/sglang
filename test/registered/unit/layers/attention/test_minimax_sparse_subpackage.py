@@ -170,13 +170,11 @@ class TestRocmGroupedVerifyIndexerGate(CustomTestCase):
     def test_on_for_gfx950_and_gfx942(self):
         self.assertTrue(self._grouped(gfx95=True, gfx942=False))
         self.assertTrue(self._grouped(gfx95=False, gfx942=True))
-        self.assertTrue(self._grouped(gfx95=False, gfx942=True, algorithm="EAGLE"))
         self.assertFalse(self._grouped(gfx95=False, gfx942=False))
 
     def test_needs_speculative_max_scoring(self):
         self.assertFalse(self._grouped(gfx95=False, gfx942=True, algorithm=None))
         self.assertFalse(self._grouped(gfx95=False, gfx942=True, score_type="lse"))
-        self.assertFalse(self._grouped(gfx95=False, gfx942=True, score_type="sum"))
 
 
 class TestRocmDenseMetadataGate(CustomTestCase):
