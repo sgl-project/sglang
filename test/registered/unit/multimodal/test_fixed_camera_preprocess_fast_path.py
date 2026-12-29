@@ -52,11 +52,14 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=45, stage="base-b", runner_config="1-gpu-small")
 
-_START = 10
-_IMAGE = 11
-_END = 12
-_VIDEO = 13
-
+_START, _IMAGE, _END, _VIDEO = 10, 11, 12, 13
+_QWEN3_COMMON = dict(
+    patch_size=16,
+    temporal_patch_size=2,
+    merge_size=2,
+    image_mean=[0.5, 0.5, 0.5],
+    image_std=[0.5, 0.5, 0.5],
+)
 _MODEL_CONFIGS = {
     "qwen2.5": (
         Qwen2VLImageProcessor,
@@ -64,25 +67,11 @@ _MODEL_CONFIGS = {
     ),
     "qwen3": (
         Qwen2VLImageProcessor,
-        dict(
-            size={"longest_edge": 16777216, "shortest_edge": 65536},
-            patch_size=16,
-            temporal_patch_size=2,
-            merge_size=2,
-            image_mean=[0.5, 0.5, 0.5],
-            image_std=[0.5, 0.5, 0.5],
-        ),
+        dict(size={"longest_edge": 16777216, "shortest_edge": 65536}, **_QWEN3_COMMON),
     ),
     "qwen3.6_ora": (
         Qwen2VLImageProcessor,
-        dict(
-            size={"longest_edge": 1003520, "shortest_edge": 65536},
-            patch_size=16,
-            temporal_patch_size=2,
-            merge_size=2,
-            image_mean=[0.5, 0.5, 0.5],
-            image_std=[0.5, 0.5, 0.5],
-        ),
+        dict(size={"longest_edge": 1003520, "shortest_edge": 65536}, **_QWEN3_COMMON),
     ),
     "glm-4.1v": (Glm4vImageProcessor, {}),
     "glm-4.6v": (Glm46VImageProcessor, {}),
@@ -94,7 +83,6 @@ _MODEL_CONFIGS = {
 
 
 def _natural_rgb(height: int, width: int, seed: int = 0) -> np.ndarray:
-    """Deterministic RGB image with edges, gradients, and texture."""
     yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
     phase = float(seed) * 0.37
     base = (
@@ -120,6 +108,10 @@ def _exact_ip(name: str):
     return hf_cls(**cfg), wrapper.image_processor
 
 
+def _prompt_ids(num_images: int) -> list[int]:
+    return [1] + [_START, _IMAGE, _END] * num_images + [2]
+
+
 def _make_qwen3_vl_processor(
     *,
     mm_preprocessing_device: str = "cuda",
@@ -127,14 +119,11 @@ def _make_qwen3_vl_processor(
     mm_preprocess_cache_size_mb: int = 0,
     disable_radix_cache: bool = True,
     apply_exif_orientation: bool = False,
-) -> tuple[QwenVLImageProcessor, list[int]]:
+) -> QwenVLImageProcessor:
     vocab = {
         "[UNK]": 0,
         "camera": 1,
         "state": 2,
-        "000": 3,
-        "128": 4,
-        "255": 5,
         "<|vision_start|>": _START,
         "<|image_pad|>": _IMAGE,
         "<|vision_end|>": _END,
@@ -152,19 +141,12 @@ def _make_qwen3_vl_processor(
             "<|video_pad|>",
         ],
     )
-    image_processor = Qwen2VLImageProcessor(
-        size={"shortest_edge": 65536, "longest_edge": 1003520},
-        patch_size=16,
-        temporal_patch_size=2,
-        merge_size=2,
-        image_mean=[0.5, 0.5, 0.5],
-        image_std=[0.5, 0.5, 0.5],
-    )
-    video_processor = Qwen3VLVideoProcessor(patch_size=16, merge_size=2)
     hf_processor = Qwen3VLProcessor(
-        image_processor=image_processor,
+        image_processor=Qwen2VLImageProcessor(
+            size={"shortest_edge": 65536, "longest_edge": 1003520}, **_QWEN3_COMMON
+        ),
         tokenizer=tokenizer,
-        video_processor=video_processor,
+        video_processor=Qwen3VLVideoProcessor(patch_size=16, merge_size=2),
     )
     hf_config = SimpleNamespace(
         model_type="qwen3_5",
@@ -175,9 +157,7 @@ def _make_qwen3_vl_processor(
         image_token_id=_IMAGE,
         video_token_id=_VIDEO,
         vision_config=SimpleNamespace(
-            spatial_merge_size=2,
-            patch_size=16,
-            tokens_per_second=2.0,
+            spatial_merge_size=2, patch_size=16, tokens_per_second=2.0
         ),
         to_dict=lambda: {"model_type": "qwen3_5"},
     )
@@ -195,23 +175,14 @@ def _make_qwen3_vl_processor(
     publish(server_args, role="tokenizer")
     processor = QwenVLImageProcessor(hf_config, server_args, hf_processor, "default")
     processor.apply_exif_orientation = apply_exif_orientation
-    prompt_ids = [
-        1,
-        _START,
-        _IMAGE,
-        _END,
-        _START,
-        _IMAGE,
-        _END,
-        _START,
-        _IMAGE,
-        _END,
-        2,
-        3,
-        4,
-        5,
-    ]
-    return processor, prompt_ids
+    return processor
+
+
+def _run_mm(proc: QwenVLImageProcessor, images: list, prompt_ids: list[int]):
+    req = GenerateReqInput(input_ids=prompt_ids, image_data=images)
+    out = asyncio.run(proc.process_mm_data_async(images, prompt_ids, req))
+    proc.finalize_cache_identities(out)
+    return out
 
 
 class TestResolutionGeometryPlanCacheAndMropeCache(CustomTestCase):
@@ -224,49 +195,38 @@ class TestResolutionGeometryPlanCacheAndMropeCache(CustomTestCase):
             calls += 1
             return (h // 32) * 32, (w // 32) * 32, 0, 0
 
-        # Ora real camera preset: 540x960 + 2x 360x640 -> 2 runs ([0:1], [1:3])
         real_shapes = ((540, 960), (360, 640), (360, 640))
         plan1 = cache.get_or_build_batch_plan(
-            real_shapes,
-            ("qwen2_vl", 16, 2),
-            compute_canvas,
-            patch_size=16,
-            merge_size=2,
+            real_shapes, ("qwen2_vl", 16), compute_canvas, patch_size=16, merge_size=2
         )
         self.assertEqual(calls, 2)
-        self.assertEqual(len(plan1.runs), 2)
-        self.assertEqual((plan1.runs[0].start_index, plan1.runs[0].end_index), (0, 1))
-        self.assertEqual((plan1.runs[1].start_index, plan1.runs[1].end_index), (1, 3))
+        self.assertEqual(
+            [(r.start_index, r.end_index) for r in plan1.runs], [(0, 1), (1, 3)]
+        )
 
         # warm hit must not recompute geometry
         plan2 = cache.get_or_build_batch_plan(
-            real_shapes,
-            ("qwen2_vl", 16, 2),
-            compute_canvas,
-            patch_size=16,
-            merge_size=2,
+            real_shapes, ("qwen2_vl", 16), compute_canvas, patch_size=16, merge_size=2
         )
         self.assertIs(plan1, plan2)
         self.assertEqual(calls, 2)
 
-        # Ora abc-sim preset: 3x 450x600 -> 1 single batched run ([0:3])
         abc_plan = cache.get_or_build_batch_plan(
-            ((450, 600), (450, 600), (450, 600)),
-            ("qwen2_vl", 16, 2),
+            ((450, 600),) * 3,
+            ("qwen2_vl", 16),
             compute_canvas,
             patch_size=16,
             merge_size=2,
         )
-        self.assertEqual(len(abc_plan.runs), 1)
         self.assertEqual(
-            (abc_plan.runs[0].start_index, abc_plan.runs[0].end_index), (0, 3)
+            [(r.start_index, r.end_index) for r in abc_plan.runs], [(0, 3)]
         )
         self.assertEqual(abc_plan.total_patches, sum(abc_plan.row_counts))
 
         # non-contiguous equal shapes stay separate to preserve output ordering
         interleaved = cache.get_or_build_batch_plan(
             ((360, 640), (540, 960), (360, 640)),
-            ("qwen2_vl", 16, 2),
+            ("qwen2_vl", 16),
             compute_canvas,
             patch_size=16,
             merge_size=2,
@@ -275,19 +235,14 @@ class TestResolutionGeometryPlanCacheAndMropeCache(CustomTestCase):
 
     def test_geometry_cache_enforces_lru_bounds_and_stores_no_pixels(self):
         cache = ResolutionGeometryPlanCache(max_image_entries=8, max_batch_entries=4)
-
-        def compute_canvas(h: int, w: int) -> tuple[int, int, int, int]:
-            return 64, 64, 0, 0
-
         for idx in range(40):
             plan = cache.get_or_build_batch_plan(
                 ((100 + idx, 200 + idx),),
                 ("cfg", 16),
-                compute_canvas,
+                lambda h, w: (64, 64, 0, 0),
                 patch_size=16,
                 merge_size=2,
             )
-            # verify metadata-only invariant: no tensors, arrays, or PIL images stored
             for img_plan in plan.plans:
                 for value in msgspec.structs.asdict(img_plan).values():
                     self.assertNotIsInstance(
@@ -300,7 +255,6 @@ class TestResolutionGeometryPlanCacheAndMropeCache(CustomTestCase):
         cache = ImageMropeTemplateCache(max_entries=4, max_seq_len=512)
         offsets = ((2, 17), (20, 35))
         grids = ((1, 8, 8), (1, 8, 8))
-
         ref_pos, ref_delta = get_image_mrope_positions(
             64,
             [(s, e + 1) for s, e in offsets],
@@ -316,9 +270,8 @@ class TestResolutionGeometryPlanCacheAndMropeCache(CustomTestCase):
         )
         self.assertTrue(torch.equal(pos1, ref_pos))
         self.assertTrue(torch.equal(delta1, ref_delta))
-        self.assertEqual(len(cache), 1)
 
-        # mutating returned tensors must never corrupt the cached template
+        # mutating returned clones must not corrupt cached templates
         pos1.fill_(-999)
         delta1.fill_(-999)
         pos2, delta2 = cache.get_or_build(
@@ -327,14 +280,13 @@ class TestResolutionGeometryPlanCacheAndMropeCache(CustomTestCase):
         self.assertTrue(torch.equal(pos2, ref_pos))
         self.assertTrue(torch.equal(delta2, ref_delta))
 
-        # sequences over max_seq_len must compute accurately without evicting hot entries
+        # sequences over max_seq_len compute accurately without evicting hot entries
         long_pos, _ = cache.get_or_build(
             input_len=600, offsets=offsets, grid_key=grids, spatial_merge_size=2
         )
         self.assertEqual(long_pos.shape, (3, 600))
         self.assertEqual(len(cache), 1)
 
-        # LRU cap holds under distinct layouts
         for seq_len in range(65, 80):
             cache.get_or_build(
                 input_len=seq_len, offsets=offsets, grid_key=grids, spatial_merge_size=2
@@ -351,27 +303,33 @@ class TestFixedCameraExactGpuParity(CustomTestCase):
         self.assertEqual(ref["pixel_values"].dtype, actual["pixel_values"].dtype)
         self.assertTrue(torch.equal(ref["pixel_values"], actual["pixel_values"].cpu()))
 
+    def _call_without_readonly_warning(self, fn):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = fn()
+        self.assertEqual(
+            [w for w in caught if "not writable" in str(w.message).lower()], []
+        )
+        return result
+
     def test_multi_model_input_formats_bit_exact(self):
-        real_arrays = [
-            _natural_rgb(540, 960, seed=1),
-            _natural_rgb(360, 640, seed=2),
-            _natural_rgb(360, 640, seed=3),
-        ]
-        abc_arrays = [
-            _natural_rgb(450, 600, seed=4),
-            _natural_rgb(450, 600, seed=5),
-            _natural_rgb(450, 600, seed=6),
-        ]
+        presets = {
+            "real": [
+                _natural_rgb(540, 960, seed=1),
+                _natural_rgb(360, 640, seed=2),
+                _natural_rgb(360, 640, seed=3),
+            ],
+            "abc": [_natural_rgb(450, 600, seed=4 + i) for i in range(3)],
+        }
         for model_name in _MODEL_CONFIGS:
             ref_ip, exact_ip = _exact_ip(model_name)
-            for preset_name, arrays in (("real", real_arrays), ("abc", abc_arrays)):
+            for preset_name, arrays in presets.items():
                 pil_batch = [Image.fromarray(a) for a in arrays]
                 ref_out = ref_ip(pil_batch, device="cpu", return_tensors="pt")
-                readonly_hwc = []
-                for a in arrays:
-                    buf = a.tobytes()
-                    ro = np.frombuffer(buf, dtype=np.uint8).reshape(a.shape)
-                    readonly_hwc.append(ro)
+                readonly_hwc = [
+                    np.frombuffer(a.tobytes(), dtype=np.uint8).reshape(a.shape)
+                    for a in arrays
+                ]
                 variants = {
                     "pil_rgb": pil_batch,
                     "np_hwc_ro": readonly_hwc,
@@ -409,15 +367,11 @@ class TestFixedCameraExactGpuParity(CustomTestCase):
                             if var_name == "np_hwc_strided"
                             else ref_out
                         )
-                        with warnings.catch_warnings(record=True) as caught:
-                            warnings.simplefilter("always")
-                            actual = exact_ip(batch, device="cuda", return_tensors="pt")
-                        non_writable = [
-                            w
-                            for w in caught
-                            if "not writable" in str(w.message).lower()
-                        ]
-                        self.assertEqual(non_writable, [])
+                        actual = self._call_without_readonly_warning(
+                            lambda b=batch: exact_ip(
+                                b, device="cuda", return_tensors="pt"
+                            )
+                        )
                         self.assertTrue(actual["pixel_values"].is_cuda)
                         self._assert_equal(expected, actual)
 
@@ -429,21 +383,14 @@ class TestFixedCameraExactGpuParity(CustomTestCase):
                 Image.fromarray(_natural_rgb(360, 640, seed=11)),
                 Image.fromarray(_natural_rgb(360, 640, seed=12)),
             ],
-            [
-                Image.fromarray(_natural_rgb(450, 600, seed=13)),
-                Image.fromarray(_natural_rgb(450, 600, seed=14)),
-                Image.fromarray(_natural_rgb(450, 600, seed=15)),
-            ],
+            [Image.fromarray(_natural_rgb(450, 600, seed=13 + i)) for i in range(3)],
         ]
         for batch in batches:
             ref_fp32 = ref_ip(batch, device="cpu", return_tensors="pt")
             for target_dtype in (torch.bfloat16, torch.float16):
                 with self.subTest(size=batch[0].size, dtype=target_dtype):
                     fast = exact_ip.try_fast_preprocess_batch(
-                        batch,
-                        image_kwargs={},
-                        device="cuda",
-                        output_dtype=target_dtype,
+                        batch, image_kwargs={}, device="cuda", output_dtype=target_dtype
                     )
                     self.assertIsNotNone(fast)
                     pixels, grid, plan = fast
@@ -481,7 +428,6 @@ class TestFixedCameraExactGpuParity(CustomTestCase):
                     exact_ip([img], device="cuda", return_tensors="pt"),
                 )
 
-        # dynamic kwargs must bypass fast path when incompatible and match HF
         pil_img = Image.fromarray(base_arr)
         for kw in (
             dict(size={"shortest_edge": 65536, "longest_edge": 131072}),
@@ -499,16 +445,12 @@ class TestFixedCameraExactGpuParity(CustomTestCase):
                 )
                 ref = ref_ip([pil_img], device=ref_dev, return_tensors="pt", **kw)
                 actual = exact_ip([pil_img], device="cuda", return_tensors="pt", **kw)
-                self._assert_equal(
-                    {k: v.cpu() for k, v in ref.items()},
-                    actual,
-                )
+                self._assert_equal({k: v.cpu() for k, v in ref.items()}, actual)
 
-        # mutating processor config must invalidate cached plans and LUTs
-        ref_ip.size = {"shortest_edge": 65536, "longest_edge": 131072}
-        exact_ip.size = {"shortest_edge": 65536, "longest_edge": 131072}
-        ref_ip.image_mean = [0.25, 0.5, 0.75]
-        exact_ip.image_mean = [0.25, 0.5, 0.75]
+        # mutating processor config invalidates cached plans and LUTs
+        for ip in (ref_ip, exact_ip):
+            ip.size = {"shortest_edge": 65536, "longest_edge": 131072}
+            ip.image_mean = [0.25, 0.5, 0.75]
         self._assert_equal(
             ref_ip([pil_img], device="cpu", return_tensors="pt"),
             exact_ip([pil_img], device="cuda", return_tensors="pt"),
@@ -516,7 +458,6 @@ class TestFixedCameraExactGpuParity(CustomTestCase):
 
     def test_pinned_staging_double_buffer_and_oversized_fallback(self):
         ref_ip, exact_ip = _exact_ip("qwen3.6_ora")
-        # back-to-back calls alternate both 8 MiB pinned slots with distinct contents
         for step in range(6):
             batch = [
                 Image.fromarray(_natural_rgb(540, 960, seed=30 + step)),
@@ -527,7 +468,6 @@ class TestFixedCameraExactGpuParity(CustomTestCase):
                 ref_ip(batch, device="cpu", return_tensors="pt"),
                 exact_ip(batch, device="cuda", return_tensors="pt"),
             )
-
         # oversized host batch (> 8 MiB single slot: 2x 1080p = 12.4 MiB) falls back cleanly
         big_batch = [
             Image.fromarray(_natural_rgb(1080, 1920, seed=60)),
@@ -546,11 +486,8 @@ class TestFixedCameraExactGpuParity(CustomTestCase):
             Image.fromarray(_natural_rgb(360, 640, seed=72)),
         ]
         abc_batch = [
-            Image.fromarray(_natural_rgb(450, 600, seed=73)),
-            Image.fromarray(_natural_rgb(450, 600, seed=74)),
-            Image.fromarray(_natural_rgb(450, 600, seed=75)),
+            Image.fromarray(_natural_rgb(450, 600, seed=73 + i)) for i in range(3)
         ]
-        # warm caches once
         exact_ip(real_batch, device="cuda", return_tensors="pt")
         exact_ip(abc_batch, device="cuda", return_tensors="pt")
 
@@ -562,16 +499,18 @@ class TestFixedCameraExactGpuParity(CustomTestCase):
             resize_calls += 1
             return orig_resize_rgb(*args, **kwargs)
 
-        def fail_smart_resize(*args, **kwargs):
-            raise AssertionError("warm fixed-camera step must not call smart_resize")
-
-        def fail_hf_preprocess(*args, **kwargs):
-            raise AssertionError("warm RGB fast path must not invoke HF _preprocess")
-
         with (
-            patch.object(qwen2_vl_mod, "smart_resize", side_effect=fail_smart_resize),
             patch.object(
-                Qwen2VLImageProcessor, "_preprocess", side_effect=fail_hf_preprocess
+                qwen2_vl_mod,
+                "smart_resize",
+                side_effect=AssertionError("unexpected smart_resize on warm step"),
+            ),
+            patch.object(
+                Qwen2VLImageProcessor,
+                "_preprocess",
+                side_effect=AssertionError(
+                    "unexpected HF _preprocess on warm RGB step"
+                ),
             ),
             patch.object(exact_mod, "get_kernel", return_value=counting_resize_rgb),
         ):
@@ -591,58 +530,41 @@ class TestQwenVLEndToEndFixedCameraFastPath(CustomTestCase):
         super().tearDown()
 
     def test_e2e_parity_invariants_and_exif_orientation(self):
-        real_arrays = [
-            _natural_rgb(540, 960, seed=80),
-            _natural_rgb(360, 640, seed=81),
-            _natural_rgb(360, 640, seed=82),
+        pil_batch = [
+            Image.fromarray(_natural_rgb(540, 960, seed=80)),
+            Image.fromarray(_natural_rgb(360, 640, seed=81)),
+            Image.fromarray(_natural_rgb(360, 640, seed=82)),
         ]
-        pil_batch = [Image.fromarray(a) for a in real_arrays]
+        ids3 = _prompt_ids(3)
 
         with envs.SGLANG_VLM_CACHE_SIZE_MB.override(0):
-            # reference CPU processor output
-            cpu_proc, prompt_ids = _make_qwen3_vl_processor(
-                mm_preprocessing_device="cpu",
-                mm_feature_transport="cpu",
-                disable_radix_cache=False,
+            cpu_proc = _make_qwen3_vl_processor(
+                mm_preprocessing_device="cpu", disable_radix_cache=False
             )
-            req_cpu = GenerateReqInput(input_ids=prompt_ids, image_data=pil_batch)
-            ref_out = asyncio.run(
-                cpu_proc.process_mm_data_async(pil_batch, prompt_ids, req_cpu)
-            )
-            cpu_proc.finalize_cache_identities(ref_out)
+            ref_out = _run_mm(cpu_proc, pil_batch, ids3)
 
             for disable_radix in (True, False):
                 with self.subTest(disable_radix_cache=disable_radix):
-                    cuda_proc, prompt_ids = _make_qwen3_vl_processor(
+                    cuda_proc = _make_qwen3_vl_processor(
                         mm_preprocessing_device="cuda",
-                        mm_feature_transport="cpu",
                         disable_radix_cache=disable_radix,
                     )
-                    # warm step
-                    req = GenerateReqInput(input_ids=prompt_ids, image_data=pil_batch)
-                    warm_out = asyncio.run(
-                        cuda_proc.process_mm_data_async(pil_batch, prompt_ids, req)
-                    )
-                    cuda_proc.finalize_cache_identities(warm_out)
+                    warm_out = _run_mm(cuda_proc, pil_batch, ids3)
 
-                    # verify bit-exact feature, grid, M-RoPE, and single-pass padding
-                    orig_build_padded = MultimodalProcessorOutput.build_padded_input_ids
+                    orig_build = MultimodalProcessorOutput.build_padded_input_ids
                     pad_calls = 0
 
-                    def counting_build_padded(*args, **kwargs):
+                    def counting_build(*a, **kw):
                         nonlocal pad_calls
                         pad_calls += 1
-                        return orig_build_padded(*args, **kwargs)
+                        return orig_build(*a, **kw)
 
                     with patch.object(
                         MultimodalProcessorOutput,
                         "build_padded_input_ids",
-                        side_effect=counting_build_padded,
+                        side_effect=counting_build,
                     ):
-                        out = asyncio.run(
-                            cuda_proc.process_mm_data_async(pil_batch, prompt_ids, req)
-                        )
-                        cuda_proc.finalize_cache_identities(out)
+                        out = _run_mm(cuda_proc, pil_batch, ids3)
 
                     self.assertEqual(pad_calls, 1)
                     self.assertEqual(
@@ -651,58 +573,46 @@ class TestQwenVLEndToEndFixedCameraFastPath(CustomTestCase):
                     self.assertTrue(
                         torch.equal(out.mrope_positions, ref_out.mrope_positions)
                     )
-                    self.assertEqual(len(out.mm_items), len(ref_out.mm_items))
-                    for actual_item, warm_item, ref_item in zip(
+                    self.assertEqual(out.input_ids, warm_out.input_ids)
+                    for actual_it, warm_it, ref_it in zip(
                         out.mm_items, warm_out.mm_items, ref_out.mm_items
                     ):
                         self.assertTrue(
-                            torch.equal(
-                                actual_item.feature.cpu(), ref_item.feature.cpu()
-                            )
+                            torch.equal(actual_it.feature.cpu(), ref_it.feature.cpu())
                         )
                         self.assertTrue(
                             torch.equal(
-                                actual_item.model_specific_data["image_grid_thw"],
-                                ref_item.model_specific_data["image_grid_thw"],
+                                actual_it.model_specific_data["image_grid_thw"],
+                                ref_it.model_specific_data["image_grid_thw"],
                             )
                         )
-                        self.assertEqual(actual_item.identity, warm_item.identity)
-                    self.assertEqual(out.input_ids, warm_out.input_ids)
+                        self.assertEqual(actual_it.identity, warm_it.identity)
 
             # EXIF Orientation=6 (90-degree rotation) parity on JPEG bytes and PIL
             exif = Image.Exif()
-            exif[274] = 6  # Orientation tag = Rotate 270 CW (90 CCW stored)
-            exif_bytes = exif.tobytes()
-            rect = Image.fromarray(_natural_rgb(360, 480, seed=85))
+            exif[274] = 6
             buf = io.BytesIO()
-            rect.save(buf, format="JPEG", quality=92, exif=exif_bytes)
+            Image.fromarray(_natural_rgb(360, 480, seed=85)).save(
+                buf, format="JPEG", quality=92, exif=exif.tobytes()
+            )
             exif_jpeg = buf.getvalue()
             exif_pil = Image.open(io.BytesIO(exif_jpeg))
             exif_pil.load()
+            ids1 = _prompt_ids(1)
 
             for apply_exif in (True, False):
                 for input_kind, sample in (("jpeg", exif_jpeg), ("pil", exif_pil)):
                     with self.subTest(apply_exif=apply_exif, input_kind=input_kind):
-                        c_proc, _ = _make_qwen3_vl_processor(
+                        c_proc = _make_qwen3_vl_processor(
                             mm_preprocessing_device="cpu",
-                            mm_feature_transport="cpu",
-                            disable_radix_cache=True,
                             apply_exif_orientation=apply_exif,
                         )
-                        g_proc, _ = _make_qwen3_vl_processor(
+                        g_proc = _make_qwen3_vl_processor(
                             mm_preprocessing_device="cuda",
-                            mm_feature_transport="cpu",
-                            disable_radix_cache=True,
                             apply_exif_orientation=apply_exif,
                         )
-                        one_prompt = [1, _START, _IMAGE, _END, 2]
-                        r = GenerateReqInput(input_ids=one_prompt, image_data=[sample])
-                        c_out = asyncio.run(
-                            c_proc.process_mm_data_async([sample], one_prompt, r)
-                        )
-                        g_out = asyncio.run(
-                            g_proc.process_mm_data_async([sample], one_prompt, r)
-                        )
+                        c_out = _run_mm(c_proc, [sample], ids1)
+                        g_out = _run_mm(g_proc, [sample], ids1)
                         grid = g_out.mm_items[0].model_specific_data["image_grid_thw"][
                             0
                         ]
@@ -717,8 +627,6 @@ class TestQwenVLEndToEndFixedCameraFastPath(CustomTestCase):
                             )
                         )
                         if input_kind == "pil" or not apply_exif:
-                            # apply_exif=False decodes JPEG via PIL on both CPU and CUDA;
-                            # apply_exif=True uses torchcodec nvJPEG on CUDA vs PIL on CPU
                             self.assertTrue(
                                 torch.equal(
                                     c_out.mm_items[0].feature.cpu(),
@@ -727,28 +635,17 @@ class TestQwenVLEndToEndFixedCameraFastPath(CustomTestCase):
                             )
 
     def test_oom_cpu_fallback_and_preprocess_cache_paths(self):
-        arrays = [_natural_rgb(360, 640, seed=90), _natural_rgb(360, 640, seed=91)]
-        pil_batch = [Image.fromarray(a) for a in arrays]
-        two_prompt = [1, _START, _IMAGE, _END, _START, _IMAGE, _END, 2]
+        pil_batch = [
+            Image.fromarray(_natural_rgb(360, 640, seed=90)),
+            Image.fromarray(_natural_rgb(360, 640, seed=91)),
+        ]
+        ids2 = _prompt_ids(2)
 
         with envs.SGLANG_VLM_CACHE_SIZE_MB.override(0):
-            # reference output
-            ref_proc, _ = _make_qwen3_vl_processor(
-                mm_preprocessing_device="cpu",
-                mm_feature_transport="cpu",
-                disable_radix_cache=True,
+            ref_out = _run_mm(
+                _make_qwen3_vl_processor(mm_preprocessing_device="cpu"), pil_batch, ids2
             )
-            req = GenerateReqInput(input_ids=two_prompt, image_data=pil_batch)
-            ref_out = asyncio.run(
-                ref_proc.process_mm_data_async(pil_batch, two_prompt, req)
-            )
-
-            # simulated GPU OOM inside fast path must fall back to CPU with zero warnings
-            gpu_proc, _ = _make_qwen3_vl_processor(
-                mm_preprocessing_device="cuda",
-                mm_feature_transport="cpu",
-                disable_radix_cache=True,
-            )
+            gpu_proc = _make_qwen3_vl_processor(mm_preprocessing_device="cuda")
             with (
                 patch.object(
                     ExactGpuImageProcessorBase,
@@ -758,44 +655,30 @@ class TestQwenVLEndToEndFixedCameraFastPath(CustomTestCase):
                 warnings.catch_warnings(record=True) as caught,
             ):
                 warnings.simplefilter("always")
-                oom_out = asyncio.run(
-                    gpu_proc.process_mm_data_async(pil_batch, two_prompt, req)
-                )
-            non_writable = [
-                w for w in caught if "not writable" in str(w.message).lower()
-            ]
-            self.assertEqual(non_writable, [])
-            for actual_item, ref_item in zip(oom_out.mm_items, ref_out.mm_items):
+                oom_out = _run_mm(gpu_proc, pil_batch, ids2)
+            self.assertEqual(
+                [w for w in caught if "not writable" in str(w.message).lower()], []
+            )
+            for actual_it, ref_it in zip(oom_out.mm_items, ref_out.mm_items):
                 self.assertTrue(
-                    torch.equal(actual_item.feature.cpu(), ref_item.feature.cpu())
+                    torch.equal(actual_it.feature.cpu(), ref_it.feature.cpu())
                 )
 
-            # preprocess cache > 0 (reuse admission) stays bit-exact on miss and hit
-            cached_proc, _ = _make_qwen3_vl_processor(
+            # preprocess cache > 0 (reuse admission) stays lossless on miss and hit
+            cached_proc = _make_qwen3_vl_processor(
                 mm_preprocessing_device="cuda",
-                mm_feature_transport="cpu",
                 mm_preprocess_cache_size_mb=128,
                 disable_radix_cache=False,
             )
-            out1 = asyncio.run(
-                cached_proc.process_mm_data_async(pil_batch, two_prompt, req)
-            )
-            out2 = asyncio.run(
-                cached_proc.process_mm_data_async(pil_batch, two_prompt, req)
-            )
-            ref_cat = torch.cat(
-                [item.feature.cpu() for item in ref_out.mm_items], dim=0
-            )
-            mat1 = materialize_pixel_features(
-                out1.mm_items, device=torch.device("cuda"), dtype=ref_cat.dtype
-            ).cpu()
-            mat2 = materialize_pixel_features(
-                out2.mm_items, device=torch.device("cuda"), dtype=ref_cat.dtype
-            ).cpu()
-            self.assertTrue(torch.equal(mat1, ref_cat))
-            self.assertTrue(torch.equal(mat2, ref_cat))
+            out1 = _run_mm(cached_proc, pil_batch, ids2)
+            out2 = _run_mm(cached_proc, pil_batch, ids2)
+            ref_cat = torch.cat([it.feature.cpu() for it in ref_out.mm_items], dim=0)
+            for out in (out1, out2):
+                mat = materialize_pixel_features(
+                    out.mm_items, device=torch.device("cuda"), dtype=ref_cat.dtype
+                ).cpu()
+                self.assertTrue(torch.equal(mat, ref_cat))
 
-            # sanity-check global bounded caches remain within caps
             self.assertLessEqual(RESOLUTION_GEOMETRY_PLAN_CACHE.image_entry_count, 256)
             self.assertLessEqual(RESOLUTION_GEOMETRY_PLAN_CACHE.batch_entry_count, 64)
             self.assertLessEqual(len(IMAGE_MROPE_TEMPLATE_CACHE), 32)

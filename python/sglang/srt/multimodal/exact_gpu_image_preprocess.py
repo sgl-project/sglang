@@ -340,6 +340,25 @@ def _cached_fast_preprocess_state(
     return resolved, lut, lut_key
 
 
+def _infer_host_rgb_layout(
+    shape: tuple[int, ...], input_data_format
+) -> Optional[tuple[str, int, int]]:
+    """Return ('hwc'|'chw', H, W) matching HF's infer_channel_dimension_format, or None."""
+    if (
+        shape[2] == 3
+        and (shape[0] != 3 or input_data_format in _EXPLICIT_HWC_DATA_FORMATS)
+        and input_data_format in _HWC_DATA_FORMATS
+    ):
+        return "hwc", int(shape[0]), int(shape[1])
+    if (
+        shape[0] == 3
+        and (shape[2] != 3 or input_data_format in _EXPLICIT_CHW_DATA_FORMATS)
+        and input_data_format in _CHW_DATA_FORMATS
+    ):
+        return "chw", int(shape[1]), int(shape[2])
+    return None
+
+
 def _classify_fast_images(
     images: list,
     *,
@@ -377,28 +396,11 @@ def _classify_fast_images(
             else:
                 if not cuda_available:
                     return None
-                if (
-                    image.shape[0] == 3
-                    and (
-                        image.shape[2] != 3
-                        or input_data_format in _EXPLICIT_CHW_DATA_FORMATS
-                    )
-                    and input_data_format in _CHW_DATA_FORMATS
-                ):
-                    specs.append(("cpu_chw", image))
-                    shapes.append((int(image.shape[1]), int(image.shape[2])))
-                elif (
-                    image.shape[2] == 3
-                    and (
-                        image.shape[0] != 3
-                        or input_data_format in _EXPLICIT_HWC_DATA_FORMATS
-                    )
-                    and input_data_format in _HWC_DATA_FORMATS
-                ):
-                    specs.append(("cpu_hwc", image))
-                    shapes.append((int(image.shape[0]), int(image.shape[1])))
-                else:
+                layout = _infer_host_rgb_layout(image.shape, input_data_format)
+                if layout is None:
                     return None
+                specs.append((f"cpu_{layout[0]}", image))
+                shapes.append((layout[1], layout[2]))
         elif isinstance(image, Image.Image):
             if not cuda_available or image.mode != "RGB":
                 return None
@@ -416,32 +418,20 @@ def _classify_fast_images(
                 or image.size > _MAX_INDEX
             ):
                 return None
-            # match HF's infer_channel_dimension_format when shape[0] == shape[2] == 3
-            if (
-                image.shape[2] == 3
-                and (
-                    image.shape[0] != 3
-                    or input_data_format in _EXPLICIT_HWC_DATA_FORMATS
-                )
-                and input_data_format in _HWC_DATA_FORMATS
-            ):
-                specs.append(("np_hwc", image))
-                shapes.append((int(image.shape[0]), int(image.shape[1])))
-            elif (
-                image.shape[0] == 3
-                and (
-                    image.shape[2] != 3
-                    or input_data_format in _EXPLICIT_CHW_DATA_FORMATS
-                )
-                and input_data_format in _CHW_DATA_FORMATS
-            ):
-                specs.append(("np_chw", image))
-                shapes.append((int(image.shape[1]), int(image.shape[2])))
-            else:
+            layout = _infer_host_rgb_layout(image.shape, input_data_format)
+            if layout is None:
                 return None
+            specs.append((f"np_{layout[0]}", image))
+            shapes.append((layout[1], layout[2]))
         else:
             return None
     return specs, tuple(shapes)
+
+
+def _writable_contiguous_u8(image: np.ndarray) -> np.ndarray:
+    if image.flags.c_contiguous and image.flags.writeable:
+        return image
+    return np.array(image, dtype=np.uint8, copy=True)
 
 
 def _materialize_cuda_hwc(
@@ -511,22 +501,14 @@ def _materialize_cuda_hwc(
                 torch.from_numpy(arr).to(target_device, non_blocking=True)
             )
         elif kind == "np_hwc":
-            arr = (
-                image
-                if image.flags.c_contiguous and image.flags.writeable
-                else np.array(image, dtype=np.uint8, copy=True)
-            )
             hwc_images.append(
-                torch.from_numpy(arr).to(target_device, non_blocking=True)
+                torch.from_numpy(_writable_contiguous_u8(image)).to(
+                    target_device, non_blocking=True
+                )
             )
         elif kind == "np_chw":
-            arr = (
-                image
-                if image.flags.c_contiguous and image.flags.writeable
-                else np.array(image, dtype=np.uint8, copy=True)
-            )
             hwc_images.append(
-                torch.from_numpy(arr)
+                torch.from_numpy(_writable_contiguous_u8(image))
                 .to(target_device, non_blocking=True)
                 .permute(1, 2, 0)
             )
@@ -599,50 +581,33 @@ def _resize_hwc_on_gpu_with_plan(
         device=target_device,
     )
     resize_rgb = get_kernel("mm.resize_rgb")
+
+    def _run_kernel(src: torch.Tensor, plan, row_start: int, row_end: int) -> None:
+        resize_rgb(
+            src,
+            plan.content_height,
+            plan.content_width,
+            filter=filter_name,
+            reference="torchvision",
+            pad=(plan.pad_bottom, plan.pad_right),
+            lut=device_lut,
+            patches=patches,
+            out=pixel_values[row_start:row_end],
+        )
+
     for run in batch_plan.runs:
         plan = run.plan
         run_len = run.end_index - run.start_index
-        pad = (plan.pad_bottom, plan.pad_right)
         if run_len == 1:
-            resize_rgb(
-                hwc_images[run.start_index],
-                plan.content_height,
-                plan.content_width,
-                filter=filter_name,
-                reference="torchvision",
-                pad=pad,
-                lut=device_lut,
-                patches=patches,
-                out=pixel_values[run.row_start : run.row_end],
-            )
+            _run_kernel(hwc_images[run.start_index], plan, run.row_start, run.row_end)
         elif run_len * plan.source_height * plan.source_width * 3 <= _MAX_INDEX:
             batched = torch.stack(hwc_images[run.start_index : run.end_index], dim=0)
-            resize_rgb(
-                batched,
-                plan.content_height,
-                plan.content_width,
-                filter=filter_name,
-                reference="torchvision",
-                pad=pad,
-                lut=device_lut,
-                patches=patches,
-                out=pixel_values[run.row_start : run.row_end],
-            )
+            _run_kernel(batched, plan, run.row_start, run.row_end)
         else:
             row_start = run.row_start
             for idx in range(run.start_index, run.end_index):
                 row_end = row_start + plan.num_patches
-                resize_rgb(
-                    hwc_images[idx],
-                    plan.content_height,
-                    plan.content_width,
-                    filter=filter_name,
-                    reference="torchvision",
-                    pad=pad,
-                    lut=device_lut,
-                    patches=patches,
-                    out=pixel_values[row_start:row_end],
-                )
+                _run_kernel(hwc_images[idx], plan, row_start, row_end)
                 row_start = row_end
 
     image_grid_thw = torch.tensor(batch_plan.grid_thw_rows, dtype=torch.long)
