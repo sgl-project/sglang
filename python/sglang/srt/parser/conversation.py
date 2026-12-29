@@ -1268,16 +1268,9 @@ def match_unlimited_ocr(model_path: str):
 def match_paddle_ocr(model_path: str):
     model_type = get_model_type(model_path)
     if "paddleocr" in model_path.lower() or model_type == "paddleocr_vl":
-        # PaddleOCR-VL 1.5+ ships a chat_template.jinja whose generation prompt
-        # is "Assistant:\n"; the built-in paddle-ocr template encodes 1.0's
-        # "Assistant: " and must not shadow the checkpoint template.
-        if os.path.isfile(os.path.join(model_path, "chat_template.jinja")):
-            return None
-        match = re.search(
-            r"paddleocr[-_]?vl[-_]?v?(\d+)\.(\d+)", model_path, re.IGNORECASE
-        )
-        if match and (int(match.group(1)), int(match.group(2))) >= (1, 5):
-            return None
+        # Built-in fallback for checkpoints without a chat template.
+        # TemplateManager prefers the loaded tokenizer/processor template for
+        # PaddleOCR-VL checkpoints when one is available.
         return "paddle-ocr"
     return MODEL_TYPE_TO_TEMPLATE.get(model_type)
 

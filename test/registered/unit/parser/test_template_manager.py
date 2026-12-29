@@ -1,3 +1,5 @@
+import json
+import os
 import sys
 import tempfile
 import unittest
@@ -1191,6 +1193,51 @@ class TestChatTemplateWithoutTokenizer(CustomTestCase):
                 SimpleNamespace(tokenizer=None), f.name, model_path="unused"
             )
         self.assertEqual(manager.jinja_template_content_format, "string")
+
+
+class TestPaddleOCRChatTemplateSelection(CustomTestCase):
+    _PADDLEOCR_TEMPLATE = (
+        "{% for message in messages %}{{ message['content'] }}{% endfor %}"
+        "{% if add_generation_prompt %}Assistant:\n{% endif %}"
+    )
+
+    def _load(self, chat_template, model_path, chat_template_arg=None):
+        tokenizer = _DummyTokenizer([], chat_template=chat_template)
+        tokenizer_manager = SimpleNamespace(
+            tokenizer=tokenizer,
+            processor=None,
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="paddleocr_vl")
+            ),
+        )
+        manager = TemplateManager()
+        manager.load_chat_template(tokenizer_manager, chat_template_arg, model_path)
+        return manager, tokenizer
+
+    def _model_dir(self, tmpdir):
+        with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"model_type": "paddleocr_vl"}, f)
+
+    def test_renamed_checkpoint_prefers_loaded_tokenizer_template(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._model_dir(tmpdir)
+            manager, tokenizer = self._load(self._PADDLEOCR_TEMPLATE, tmpdir)
+        self.assertIsNone(manager.chat_template_name)
+        self.assertEqual(tokenizer.chat_template, self._PADDLEOCR_TEMPLATE)
+
+    def test_builtin_template_is_fallback_without_tokenizer_template(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._model_dir(tmpdir)
+            manager, _ = self._load(None, tmpdir)
+        self.assertEqual(manager.chat_template_name, "paddle-ocr")
+
+    def test_explicit_template_overrides_loaded_tokenizer_template(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._model_dir(tmpdir)
+            manager, _ = self._load(
+                self._PADDLEOCR_TEMPLATE, tmpdir, chat_template_arg="paddle-ocr"
+            )
+        self.assertEqual(manager.chat_template_name, "paddle-ocr")
 
 
 if __name__ == "__main__":

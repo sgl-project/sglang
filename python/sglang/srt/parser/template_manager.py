@@ -182,6 +182,19 @@ class TemplateManager:
             # Guess chat template from model path
             self.guess_chat_template_from_model_path(model_path)
 
+            # PaddleOCR-VL checkpoints ship their own chat template. Prefer the
+            # loaded tokenizer/processor template over the built-in fallback;
+            # this also covers renamed repositories whose path does not reveal
+            # the model version.
+            if self._chat_template_name == "paddle-ocr":
+                model_config = getattr(tokenizer_manager, "model_config", None)
+                hf_config = getattr(model_config, "hf_config", None)
+                if (
+                    getattr(hf_config, "model_type", None) == "paddleocr_vl"
+                    and self._resolve_hf_chat_template(tokenizer_manager) is not None
+                ):
+                    self._chat_template_name = None
+
             # If no pre-defined template was found, fallback to HuggingFace template
             if self._chat_template_name is None:
                 # Try HuggingFace template first
