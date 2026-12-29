@@ -13,8 +13,10 @@ test sends the questions one by one with the decode graph on.
 
 import importlib.metadata
 import json
+import os
 import re
 import unittest
+from decimal import Decimal, InvalidOperation
 
 import requests
 
@@ -32,6 +34,7 @@ register_amd_ci(est_time=180, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 MODEL = "deepseek-ai/DeepSeek-V2-Lite"
 GSM8K_URL = "https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl"
+GSM8K_CACHE = "/tmp/gsm8k_test_aiter_mla_fp8kv_nonpersist.jsonl"
 NUM_SHOTS = 5
 NUM_QUESTIONS = 50
 # Healthy runs score 0.24-0.36 on these 50 questions; the bug scores 0-0.04.
@@ -45,6 +48,11 @@ ACCURACY_THRESHOLD = 0.15
 # TODO: remove this skip once the rocm720 aiter pin moves past 285579b6.
 ROCM720_HELD_AITER_COMMIT = "285579b6"
 
+_NUM_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+_DECODE_GRAPH_METRIC_RE = re.compile(
+    r'sglang:cuda_graph_passes_total\{[^}]*mode="decode_cuda_graph"[^}]*\}\s+([0-9.eE+-]+)'
+)
+
 
 def _aiter_is_rocm720_held_pin() -> bool:
     try:
@@ -55,14 +63,51 @@ def _aiter_is_rocm720_held_pin() -> bool:
 
 
 def _last_number(text: str):
-    nums = re.findall(r"-?\d+", text.replace(",", ""))
-    return int(nums[-1]) if nums else None
+    target = text.split("####")[-1] if "####" in text else text
+    matches = _NUM_RE.findall(target)
+    if not matches and "####" in text:
+        matches = _NUM_RE.findall(text)
+    if not matches:
+        return None
+    try:
+        return Decimal(matches[-1].replace(",", "")).normalize()
+    except InvalidOperation:
+        return None
 
 
-def _is_degenerate(text: str) -> bool:
-    """True when the tail of a generation is a run of the same few words."""
+def _is_degenerate(text: str, output_ids=None) -> bool:
+    """True when a generation collapses into repeated tokens or words."""
+    if output_ids and len(output_ids) >= 64:
+        tail = output_ids[-64:]
+        for period in (1, 2):
+            if all(tail[i] == tail[i % period] for i in range(len(tail))):
+                return True
+    if len(text) >= 64 and len(set(text[-64:])) <= 3:
+        return True
     words = text.split()
     return len(words) >= 20 and len(set(words[-40:])) <= 6
+
+
+def _load_gsm8k_rows(cache_path: str = GSM8K_CACHE):
+    path = download_and_cache_file(GSM8K_URL, filename=cache_path)
+    with open(path) as f:
+        lines = [json.loads(line) for line in f if line.strip()]
+    if len(lines) < NUM_SHOTS + NUM_QUESTIONS and cache_path == GSM8K_CACHE:
+        os.remove(path)
+        path = download_and_cache_file(GSM8K_URL, filename=cache_path)
+        with open(path) as f:
+            lines = [json.loads(line) for line in f if line.strip()]
+    if len(lines) < NUM_SHOTS + NUM_QUESTIONS:
+        raise AssertionError(
+            f"Expected at least {NUM_SHOTS + NUM_QUESTIONS} GSM8K rows, got {len(lines)}"
+        )
+    return lines[:NUM_SHOTS], lines[NUM_SHOTS : NUM_SHOTS + NUM_QUESTIONS]
+
+
+def _decode_graph_passes(base_url: str) -> float:
+    resp = requests.get(base_url + "/metrics", timeout=30)
+    resp.raise_for_status()
+    return sum(float(m) for m in _DECODE_GRAPH_METRIC_RE.findall(resp.text))
 
 
 @unittest.skipIf(
@@ -86,6 +131,7 @@ class TestAiterMlaFp8KvNonPersistent(CustomTestCase):
                 "--kv-cache-dtype",
                 "fp8_e4m3",
                 "--disable-radix-cache",
+                "--enable-metrics",
             ],
             env={"SGLANG_AITER_MLA_PERSIST": "0"},
         )
@@ -95,16 +141,36 @@ class TestAiterMlaFp8KvNonPersistent(CustomTestCase):
         if hasattr(cls, "process") and cls.process:
             terminate_and_kill_process_tree(cls.process)
 
-    def test_gsm8k_sequential(self):
-        with open(download_and_cache_file(GSM8K_URL)) as f:
-            lines = [json.loads(line) for line in f]
-        few_shot = "".join(
-            f"Question: {l['question']}\nAnswer: {l['answer']}\n\n"
-            for l in lines[:NUM_SHOTS]
+    def test_helpers(self):
+        self.assertEqual(_last_number("#### 64"), Decimal("64"))
+        self.assertEqual(_last_number("#### $64.00"), Decimal("64"))
+        self.assertNotEqual(_last_number("#### $0.64"), Decimal("64"))
+        self.assertEqual(_last_number("#### 1,234.00"), Decimal("1234"))
+        self.assertEqual(_last_number("#### -42"), Decimal("-42"))
+        self.assertIsNone(_last_number("no numbers here"))
+
+        self.assertTrue(_is_degenerate("!" * 120))
+        self.assertTrue(_is_degenerate("x", output_ids=[1, 2] * 36))
+        self.assertTrue(_is_degenerate(" ".join(["repeat"] * 25)))
+        self.assertFalse(
+            _is_degenerate(
+                "First add 12 and 15 to get 27, then multiply by 3 for 81, "
+                "and finally subtract 17 leaving 64 as the remaining total."
+            )
         )
+
+    def test_gsm8k_sequential(self):
+        shot_rows, eval_rows = _load_gsm8k_rows()
+        self.assertEqual(len(shot_rows), NUM_SHOTS)
+        self.assertEqual(len(eval_rows), NUM_QUESTIONS)
+
+        few_shot = "".join(
+            f"Question: {l['question']}\nAnswer: {l['answer']}\n\n" for l in shot_rows
+        )
+        passes_before = _decode_graph_passes(self.base_url)
         correct = 0
         degenerate = []
-        for l in lines[NUM_SHOTS : NUM_SHOTS + NUM_QUESTIONS]:
+        for l in eval_rows:
             resp = requests.post(
                 self.base_url + "/generate",
                 json={
@@ -118,12 +184,22 @@ class TestAiterMlaFp8KvNonPersistent(CustomTestCase):
                 timeout=120,
             )
             resp.raise_for_status()
-            text = resp.json()["text"]
+            payload = resp.json()
+            text = payload["text"]
             correct += _last_number(text) == _last_number(l["answer"].split("####")[-1])
-            if _is_degenerate(text):
+            if _is_degenerate(text, payload.get("output_ids")):
                 degenerate.append(text[-200:])
+        passes_after = _decode_graph_passes(self.base_url)
         accuracy = correct / NUM_QUESTIONS
-        print(f"{accuracy=:.3f} degenerate={len(degenerate)}/{NUM_QUESTIONS}")
+        print(
+            f"{accuracy=:.3f} degenerate={len(degenerate)}/{NUM_QUESTIONS} "
+            f"decode_graph_passes={passes_after - passes_before:.0f}"
+        )
+        self.assertGreater(
+            passes_after,
+            passes_before,
+            "decode CUDA graph did not replay during sequential requests",
+        )
         self.assertEqual(degenerate, [], f"{len(degenerate)} degenerate outputs")
         self.assertGreaterEqual(accuracy, ACCURACY_THRESHOLD)
 
