@@ -118,7 +118,11 @@ def test_gfx942_splits_the_context_fc_only_over_shared_rows(same_rows, monkeypat
         return torch.cat([y, F.linear(context, model.fc.weight[4:])], dim=dim)
 
     with get_parallel().override(
-        tp_size=2, tp_rank=0, tp_group=SimpleNamespace(all_gather=all_gather)
+        tp_size=2,
+        tp_rank=0,
+        tp_group=SimpleNamespace(all_gather=all_gather),
+        attn_tp_size=2,
+        moe_tp_size=2,
     ):
         torch.testing.assert_close(model.project_target_hidden(context), whole)
     assert gathered == ([(3, 4)] if same_rows else [])
