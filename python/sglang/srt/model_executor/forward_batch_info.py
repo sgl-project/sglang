@@ -624,8 +624,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     is_prefill_only: bool = False
     beam: Optional[BeamForwardInputs] = None
     spec_algorithm: SpeculativeAlgorithm = None
-    # For matryoshka embeddings
-    dimensions: Optional[list[int]] = None
+    # An omitted Matryoshka dimension means the full projected width.
+    dimensions: Optional[list[Optional[int]]] = None
     # Whether to return pooled hidden states (pre-head transformer output)
     return_pooled_hidden_states: bool = False
 
@@ -1467,10 +1467,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if batch.model_config.is_matryoshka and any(
                 r.dimensions is not None for r in batch.reqs
             ):
-                self.dimensions = [
-                    r.dimensions if r.dimensions else batch.model_config.hidden_size
-                    for r in batch.reqs
-                ]
+                self.dimensions = [r.dimensions for r in batch.reqs]
 
             self.return_pooled_hidden_states = any(
                 r.return_pooled_hidden_states for r in batch.reqs

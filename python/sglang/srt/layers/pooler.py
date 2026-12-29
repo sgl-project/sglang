@@ -283,13 +283,15 @@ class Pooler(nn.Module):
     ) -> EmbeddingPoolerOutput:
         """Apply per-request dimensions and normalization after any projection."""
         if forward_batch.dimensions is not None:
-            all_same_dimensions = len(set(forward_batch.dimensions)) == 1
-            if all_same_dimensions:
-                pooled_data = pooled_data[..., : forward_batch.dimensions[0]]
+            width = pooled_data.shape[-1]
+            dimensions = [
+                dim if dim is not None else width for dim in forward_batch.dimensions
+            ]
+            if len(set(dimensions)) == 1:
+                pooled_data = pooled_data[..., : dimensions[0]]
             else:
                 pooled_data = [
-                    tensor[..., :dim]
-                    for tensor, dim in zip(pooled_data, forward_batch.dimensions)
+                    tensor[..., :dim] for tensor, dim in zip(pooled_data, dimensions)
                 ]
 
         if normalize:
