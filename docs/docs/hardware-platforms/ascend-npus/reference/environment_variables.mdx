@@ -53,6 +53,11 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_ENABLE_SPARSE_KV_SHARED_BUDGET</code></td>
+      <td>Shares <code>--max-total-tokens</code> across decode requests on each attention DP rank. Requires disaggregated decode with <code>SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD=1</code> and <code>SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA=1</code>. Set both <code>--max-total-tokens</code> and <code>--max-running-requests</code> explicitly. The latter is split across ranks. The token pool and resident buffers must fit in HBM. Long requests consume more pages and can reduce concurrency.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT</code></td>
       <td>Disable casting model weight tensor to a specific NPU <br/> ACL format.</td>
       <td><code>false</code></td>

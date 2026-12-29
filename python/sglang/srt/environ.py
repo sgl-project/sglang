@@ -1530,6 +1530,8 @@ class Envs:
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
     # Resident KV tokens per request (0 defaults to max query width * model TopK).
     SGLANG_NPU_SPARSE_KV_CACHE_SIZE = EnvInt(0)
+    # Share the token budget across fused PD decode requests of varying lengths.
+    SGLANG_NPU_ENABLE_SPARSE_KV_SHARED_BUDGET = EnvBool(False)
     SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA = EnvBool(False)
     # Use FIAS V2 for DSpark MLA target verify and MHA draft paths. Graph
     # replay requires torch_npu's V2 handler to update actual_seq_kvlen.

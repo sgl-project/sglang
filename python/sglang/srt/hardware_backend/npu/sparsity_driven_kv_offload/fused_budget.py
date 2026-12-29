@@ -9,10 +9,7 @@ from typing import TYPE_CHECKING
 import msgspec
 import torch
 
-from sglang.srt.mem_cache.kv_cache_dtype import (
-    QUANT_MODE_MXFP4,
-    QUANT_MODE_MXFP8,
-)
+from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_MXFP4, QUANT_MODE_MXFP8
 from sglang.srt.utils.common import ceil_div
 
 if TYPE_CHECKING:
@@ -223,6 +220,51 @@ class BudgetPlan:
             + self.adapter_bytes
             + self.resident_buffers["last_prefix"].nbytes
         )
+
+    def validate_shared_budget(
+        self,
+        *,
+        available_bytes: int,
+        max_total_tokens: int | None,
+        num_reserved_decode_tokens: int,
+        index_k_and_draft_bytes_per_token: int,
+    ) -> None:
+        """Check the physical PD pool independently of the logical row width."""
+        if max_total_tokens is None:
+            raise ValueError("A shared sparse KV budget requires max_total_tokens.")
+        if num_reserved_decode_tokens < 0:
+            raise ValueError("num_reserved_decode_tokens must be nonnegative.")
+        tokens = max_total_tokens // self.page_size * self.page_size
+        # A fresh decode receive needs at least one uncached page plus reserve.
+        if tokens < self.page_size + num_reserved_decode_tokens:
+            raise ValueError(
+                f"A shared sparse KV budget must fit one page ({self.page_size}) "
+                f"plus {num_reserved_decode_tokens} reserved decode tokens "
+                f"after page alignment ({max_total_tokens=})."
+            )
+        # Count the actual buffer specs, including the dummy row and any
+        # request-to-resident mapping, before the generic pool can shrink.
+        fixed_bytes = sum(
+            spec.nbytes
+            for buffers in (
+                self.resident_buffers,
+                self.manager_buffers,
+                self.adapter_buffers,
+            )
+            for spec in buffers.values()
+        )
+        # Indexer K and draft KV each allocate one padding page with DCP=1.
+        physical_tokens = tokens + self.page_size
+        required_bytes = (
+            fixed_bytes + physical_tokens * index_k_and_draft_bytes_per_token
+        )
+        if required_bytes > available_bytes:
+            raise RuntimeError(
+                f"Not enough HBM for the shared sparse KV budget: "
+                f"{self.resident_rows - 1} running requests and {tokens} tokens "
+                f"per attention DP rank need {required_bytes} bytes, "
+                f"have {available_bytes}."
+            )
 
     def full_context_bytes_per_request(
         self, index_k_and_draft_bytes_per_token: int
