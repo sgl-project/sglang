@@ -167,6 +167,7 @@ from sglang.srt.parser.jinja_template_utils import (
     jinja_template_reads_reasoning_content,
     jinja_template_reads_variable,
     process_content_for_template_format,
+    wrap_string_content,
 )
 from sglang.srt.parser.python_chat_template import render_chat_segments
 from sglang.srt.parser.reasoning_parser import (
@@ -3827,6 +3828,11 @@ class OpenAIServingChat(OpenAIServingBase):
                         openai_compatible_messages, request
                     )
                 )
+            wrap_string_content(
+                openai_compatible_messages,
+                self.template_manager.roles_needing_content_parts,
+                template_kwargs,
+            )
             extra_template_kwargs = {}
             if request.reasoning_effort is not None:
                 extra_template_kwargs["reasoning_effort"] = request.reasoning_effort

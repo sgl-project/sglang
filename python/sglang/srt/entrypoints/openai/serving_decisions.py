@@ -30,7 +30,10 @@ from sglang.srt.entrypoints.openai.serving_base import (
 from sglang.srt.entrypoints.openai.serving_chat import _CHAT_TEMPLATE_CLIENT_ERRORS
 from sglang.srt.entrypoints.systemone.nemotron_decision import create_decision_encoder
 from sglang.srt.multimodal.media_io import ImageData
-from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
+from sglang.srt.parser.jinja_template_utils import (
+    process_content_for_template_format,
+    wrap_string_content,
+)
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils.json_response import ORJSONResponse
@@ -420,9 +423,11 @@ class OpenAIServingDecisions(OpenAIServingBase):
         system: Optional[str] = None,
     ) -> str:
         messages = [] if system is None else [{"role": "system", "content": system}]
+        messages.append({"role": "user", "content": content})
+        self._wrap_string_content(messages, chat_template_kwargs)
         try:
             return self.tokenizer_manager.tokenizer.apply_chat_template(
-                [*messages, {"role": "user", "content": content}],
+                messages,
                 tokenize=False,
                 add_generation_prompt=True,
                 **chat_template_kwargs,
@@ -430,15 +435,26 @@ class OpenAIServingDecisions(OpenAIServingBase):
         except _CHAT_TEMPLATE_CLIENT_ERRORS as e:
             raise ValueError(f"the chat template failed: {e}") from e
 
+    def _wrap_string_content(
+        self, messages: List[Dict[str, Any]], chat_template_kwargs: Dict[str, Any]
+    ) -> None:
+        wrap_string_content(
+            messages,
+            self.template_manager.roles_needing_content_parts,
+            chat_template_kwargs,
+        )
+
     def _render_reply(
         self, message: str, chat_template_kwargs: Dict[str, Any]
     ) -> Optional[str]:
+        messages = [
+            {"role": "user", "content": message},
+            {"role": "assistant", "content": _REPLY_SENTINEL},
+        ]
+        self._wrap_string_content(messages, chat_template_kwargs)
         try:
             return self.tokenizer_manager.tokenizer.apply_chat_template(
-                [
-                    {"role": "user", "content": message},
-                    {"role": "assistant", "content": _REPLY_SENTINEL},
-                ],
+                messages,
                 tokenize=False,
                 **chat_template_kwargs,
             )

@@ -93,6 +93,7 @@ class MockTemplateManager:
         self.reasoning_config = None
         self.force_reasoning = False
         self.jinja_template_may_reorder_tool_results = False
+        self.roles_needing_content_parts = frozenset()
         self.python_chat_template = None
 
 

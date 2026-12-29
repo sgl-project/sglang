@@ -54,6 +54,7 @@ from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
     normalize_tool_content,
 )
+from sglang.srt.entrypoints.openai.serving_decisions import OpenAIServingDecisions
 from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
 from sglang.srt.entrypoints.openai.tool_call_constraint_cache import (
     ToolCallConstraintCache,
@@ -332,6 +333,7 @@ class _MockTemplateManager:
         self.reasoning_config = None
         self.force_reasoning = False
         self.jinja_template_may_reorder_tool_results = False
+        self.roles_needing_content_parts = frozenset()
         self.python_chat_template = None
 
 
@@ -491,6 +493,100 @@ class TestPythonChatTemplateSegments(CustomTestCase):
             "<|assistant|><think>reason</think>answer<|assistant|><think>"
         )
         self.assertEqual(result.prompt_ids[-len(suffix) :], suffix)
+
+
+class TestStringContentUnderPartsOnlyTemplate(CustomTestCase):
+    """Text sent as a plain string must reach templates that loop over parts."""
+
+    # LLaVA-HF's shape: given a string, the loops see characters and print nothing.
+    PARTS_ONLY = (
+        "{% for message in messages %}{{ message['role'] }}: "
+        "{% for part in message['content'] | selectattr('type', 'equalto', 'image') %}"
+        "<image>{% endfor %}"
+        "{% for part in message['content'] | selectattr('type', 'equalto', 'text') %}"
+        "{{ part['text'] }}{% endfor %}{{ '\n' }}{% endfor %}"
+    )
+    # HunyuanOCR's shape: the system turn is printed as is, the others as parts.
+    STRING_SYSTEM = (
+        "{% if messages[0]['role'] == 'system' %}"
+        "{% if messages[0]['content'] is string %}{{ messages[0]['content'] }}\n"
+        "{% endif %}{% set messages = messages[1:] %}{% endif %}" + PARTS_ONLY
+    )
+    MESSAGES = [
+        {"role": "system", "content": "be brief"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "a"}},
+                {"type": "text", "text": "what?"},
+            ],
+        },
+        {"role": "assistant", "content": "a cat"},
+        {"role": "user", "content": "sure?"},
+    ]
+
+    def _chat(self, template):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(
+            ServerArgs(model_path="dummy", default_chat_template_kwargs=None),
+            role="tokenizer",
+        )
+        backend = BackendTokenizer(
+            tokenizer_models.WordLevel(vocab={"[UNK]": 0}, unk_token="[UNK]")
+        )
+        tokenizer_manager = _MockTokenizerManager()
+        tokenizer_manager.tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=backend, unk_token="[UNK]", chat_template=template
+        )
+        tokenizer_manager.processor = None
+        template_manager = TemplateManager()
+        template_manager.load_chat_template(tokenizer_manager, None, "dummy")
+        self.assertEqual(template_manager.jinja_template_content_format, "openai")
+        return OpenAIServingChat(tokenizer_manager, template_manager)
+
+    def _prompt(self, chat, messages, **request_kwargs):
+        request = ChatCompletionRequest(model="x", messages=messages, **request_kwargs)
+        rendered = []
+        apply = chat.tokenizer_manager.tokenizer.apply_chat_template
+        with patch.object(
+            chat.tokenizer_manager.tokenizer,
+            "apply_chat_template",
+            side_effect=lambda *a, **k: rendered.append(apply(*a, **k)) or rendered[-1],
+        ):
+            chat._apply_jinja_template(request, None, is_multimodal=True)
+        return rendered[-1]
+
+    def test_string_content_is_rendered(self):
+        turns = "user: <image>what?\nassistant: a cat\nuser: sure?\n"
+        for template, system in (
+            (self.PARTS_ONLY, "system: be brief\n"),
+            (self.STRING_SYSTEM, "be brief\n"),
+        ):
+            with self.subTest(system=system):
+                prompt = self._prompt(self._chat(template), self.MESSAGES)
+                self.assertEqual(prompt, system + turns)
+
+    def test_decisions_render_string_content(self):
+        """/v1/decisions and /v1/systemone render the template on their own."""
+        chat = self._chat(self.PARTS_ONLY)
+        config = chat.tokenizer_manager.model_config
+        config.decision_config = config.joint_head_config = config.pointer_head = None
+        decisions = OpenAIServingDecisions(chat, question_encoder=None)
+        prompt = decisions._apply_chat_template("which?", {}, system="be brief")
+        self.assertEqual(prompt, "system: be brief\nuser: which?\n")
+        self.assertIn(
+            "user: which?\nassistant: ", decisions._render_reply("which?", {})
+        )
+
+    def test_request_chat_template_gets_the_string(self):
+        """The server's template says nothing about one the request brings."""
+        prompt = self._prompt(
+            self._chat(self.PARTS_ONLY),
+            [{"role": "user", "content": "hi"}],
+            chat_template_kwargs={"chat_template": "{{ messages[0]['content'] }}"},
+        )
+        self.assertEqual(prompt, "hi")
 
 
 class ServingChatTestCase(CustomTestCase):

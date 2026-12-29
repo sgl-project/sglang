@@ -61,6 +61,7 @@ class _MockTemplateManager:
             None  # Set to None to avoid template processing
         )
         self.jinja_template_may_reorder_tool_results = False
+        self.roles_needing_content_parts = frozenset()
 
 
 def _cached_response_meta(**details):
