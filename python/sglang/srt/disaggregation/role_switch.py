@@ -281,6 +281,19 @@ def teardown_disaggregation(scheduler: Scheduler) -> None:
         CommonKVReceiver.close_all_sockets()
     scheduler.disagg_metadata_buffers = None
     scheduler.req_to_metadata_buffer_idx_allocator = None
+    mm_receiver = getattr(scheduler, "mm_receiver", None)
+    if mm_receiver is not None:
+        if hasattr(mm_receiver, "close"):
+            mm_receiver.close()
+        scheduler.mm_receiver = None
+        req_recv = getattr(scheduler, "request_receiver", None)
+        mm_proc = (
+            getattr(req_recv, "mm_request_processor", None)
+            if req_recv is not None
+            else None
+        )
+        if mm_proc is not None:
+            mm_proc.mm_receiver = None
     _release_prefix_cache_for_role_switch(scheduler)
 
 

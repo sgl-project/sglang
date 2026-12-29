@@ -22,6 +22,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     CheckpointReqInput,
+    EPDPullStatusReq,
     FlushCacheReqInput,
     PreparedRequestBatchWire,
     RequestBatchWire,
@@ -301,6 +302,7 @@ def _split_work_and_control_reqs(recv_reqs: List) -> tuple[List, List]:
                 BatchTokenizedGenerateReqInput,
                 BatchTokenizedEmbeddingReqInput,
                 AbortReq,
+                EPDPullStatusReq,
             ),
         ) or (
             isinstance(req, (FlushCacheReqInput, CheckpointReqInput)) and req.pp_probe

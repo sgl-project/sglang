@@ -40,7 +40,10 @@ from sglang.srt.managers.io_struct import (
     CheckpointReqType,
     FlushCacheReqInput,
 )
-from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
+from sglang.srt.managers.mm_utils import (
+    strip_epd_stage0_metadata_for_next_pp_stage,
+    strip_mm_features_for_pp_relay,
+)
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -1535,6 +1538,8 @@ class SchedulerPPMixin:
     ):
         p2p_work = []
         if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
+            if self.pp_group.is_first_rank and isinstance(data, list) and data:
+                data = strip_epd_stage0_metadata_for_next_pp_stage(data)
             dp_offset = (
                 get_parallel().attn_dp_rank
                 * get_parallel().attn_cp_size

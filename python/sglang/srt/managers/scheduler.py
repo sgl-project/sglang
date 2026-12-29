@@ -117,6 +117,14 @@ from sglang.srt.disaggregation.decode import (
 from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
 )
+from sglang.srt.disaggregation.encoder.effective_mode import (
+    EPD_MODE_DECODE_MM_METADATA,
+    EPD_MODE_MOONCAKE_PULL,
+    EPD_MODE_MOONCAKE_PUSH,
+    EPD_MODE_ZMQ_TO_SCHEDULER,
+    is_epd_segmented_item,
+    resolve_consumer_epd_effective_mode,
+)
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import (
     DisaggregationMode,
@@ -195,6 +203,7 @@ from sglang.srt.managers.io_struct import (
     DumperControlReqInput,
     DumperControlReqOutput,
     EndWeightUpdateReqInput,
+    EPDPullStatusReq,
     ExpertDistributionReq,
     ExpertDistributionReqOutput,
     ExpertDistributionReqType,
@@ -2079,15 +2088,24 @@ class Scheduler(
             self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
 
         # Init mm receiver for EPD disaggregation mode
-        if (
-            get_disagg().language_only
-            and get_disagg().encoder_transfer_backend
-            in [
-                "zmq_to_scheduler",
-                "mooncake",
-            ]
-            and not self._should_skip_decode_mm_receiver()
-        ):
+        if self.mm_receiver is not None:
+            self.mm_receiver.close()
+            self.mm_receiver = None
+
+        eff_epd_mode = self._resolve_epd_effective_mode()
+        if eff_epd_mode == EPD_MODE_MOONCAKE_PULL:
+            parallel = get_parallel()
+            self.mm_receiver = create_mm_receiver(
+                self.server_args,
+                dtype=self.model_config.dtype,
+                hf_config=self.model_config.hf_config,
+                pp_rank=parallel.pp_rank,
+                tp_rank=parallel.tp_rank,
+                tp_group=self.tp_group,
+                scheduler=self,
+            )
+            self.mm_receiver.expected_weight_version = get_serving().weight_version
+        elif eff_epd_mode in (EPD_MODE_MOONCAKE_PUSH, EPD_MODE_ZMQ_TO_SCHEDULER):
             self.mm_receiver = create_mm_receiver(
                 self.server_args,
                 dtype=self.model_config.dtype,
@@ -2095,9 +2113,14 @@ class Scheduler(
                 scheduler=self,
             )
 
-    def _should_skip_decode_mm_receiver(self) -> bool:
-        if not is_pure_pd_decode():
-            return False
+        req_recv = getattr(self, "request_receiver", None)
+        if req_recv is not None:
+            req_recv.mm_request_processor = MultimodalRequestProcessor.from_config(
+                model_config=self.model_config,
+                mm_receiver=self.mm_receiver,
+            )
+
+    def _get_epd_processor_or_cls(self):
         processor_or_cls = getattr(self, "_mm_processor", None)
         if processor_or_cls is None and self.model_config.is_multimodal:
             import_processors("sglang.srt.multimodal.processors")
@@ -2105,7 +2128,34 @@ class Scheduler(
             processor_or_cls = get_mm_processor_cls(
                 self.model_config.hf_config, self.model_config
             )
-        return should_skip_decode_mm_receiver(processor_or_cls)
+        return processor_or_cls
+
+    def _resolve_epd_effective_mode(self) -> str:
+        processor_or_cls = (
+            self._get_epd_processor_or_cls()
+            if (is_pure_pd_decode() or bool(envs.SGLANG_EPD_PULL_CACHE.get()))
+            else getattr(self, "_mm_processor", None)
+        )
+        skip_decode = (
+            should_skip_decode_mm_receiver(processor_or_cls)
+            if is_pure_pd_decode()
+            else False
+        )
+        return resolve_consumer_epd_effective_mode(
+            language_only=bool(get_disagg().language_only),
+            encoder_transfer_backend=get_disagg().encoder_transfer_backend,
+            disaggregation_mode=get_disagg().disaggregation_mode,
+            enable_pd_role_switch=bool(get_disagg().enable_pd_role_switch),
+            processor_or_cls=processor_or_cls,
+            skip_decode_mm_receiver=skip_decode,
+            hf_config_present=(
+                self.model_config.hf_config is not None
+                and self.model_config.is_multimodal
+            ),
+        )
+
+    def _should_skip_decode_mm_receiver(self) -> bool:
+        return self._resolve_epd_effective_mode() == EPD_MODE_DECODE_MM_METADATA
 
     def init_streams(self, model_runner) -> None:
         # A scheduler that runs ahead of forwards gets its own stream so its
@@ -2345,6 +2395,7 @@ class Scheduler(
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
                 (AbortReq, self.abort_request),
+                (EPDPullStatusReq, self.handle_epd_pull_status),
                 (OpenSessionReqInput, self.open_session),
                 (CloseSessionReqInput, self.close_session),
                 (ReleaseUocrDocReqInput, self.release_uocr_doc),
@@ -2498,6 +2549,8 @@ class Scheduler(
         # HostKVCache.destroy. Called from run_scheduler_process's finally.
         if self.hisparse_coordinator is not None:
             self.hisparse_coordinator.destroy()
+        if self.mm_receiver is not None:
+            self.mm_receiver.close()
         self.tree_cache.release_host_resources()
         if self.decode_offload_manager is not None:
             self.decode_offload_manager.release_host_resources()
@@ -4253,25 +4306,38 @@ class Scheduler(
     @staticmethod
     def _try_apply_padded_mm_input_ids(recv_req, req, image_inputs) -> bool:
         """setup origin_input_ids with trying to reuse existing MultimodalInputs.padded_input_ids first,
-        if absent, call pad_input_ids_func"""
-        padded_input_ids = image_inputs.padded_input_ids
-        if padded_input_ids is None or recv_req.input_ids is None:
+        or reconstruct padded ids in-place for pre-expanded EPD segmented items."""
+        if recv_req.input_ids is None:
             return False
 
         recv_input_len = len(recv_req.input_ids)
-        if len(padded_input_ids) != recv_input_len:
-            return False
-
         prefix_len = len(req.origin_input_ids) - recv_input_len
         if prefix_len < 0:
             return False
 
-        padded_input_ids = array("q", padded_input_ids)
+        padded_input_ids = image_inputs.padded_input_ids
+        if padded_input_ids is None:
+            mm_items = image_inputs.mm_items
+            if not mm_items or not all(is_epd_segmented_item(it) for it in mm_items):
+                return False
+            turn_arr = array("q", recv_req.input_ids)
+            for item in mm_items:
+                for start, end in item.offsets or ():
+                    span = end - start + 1
+                    if not (0 <= start and end < recv_input_len and span > 0):
+                        return False
+                    turn_arr[start : end + 1] = array("q", item.padding_sequence(span))
+            padded_arr = turn_arr
+        else:
+            if len(padded_input_ids) != recv_input_len:
+                return False
+            padded_arr = array("q", padded_input_ids)
+
         if prefix_len == 0:
-            req.origin_input_ids = padded_input_ids
+            req.origin_input_ids = padded_arr
         else:
             req.origin_input_ids = join_padded_mm_turn(
-                req.origin_input_ids[:prefix_len], padded_input_ids, image_inputs
+                req.origin_input_ids[:prefix_len], padded_arr, image_inputs
             )
         if isinstance(req, Req) and req.full_untruncated_fill_ids:
             req.full_untruncated_fill_ids = array("q")
@@ -4783,6 +4849,9 @@ class Scheduler(
 
         if self._reject_over_mm_patch_budget(req):
             return
+
+        if recv_req.epd_pull_pending and not req.finished():
+            req.epd_mm_ready = False
 
         if req.eviction_request is not None:
             try:
@@ -6324,6 +6393,10 @@ class Scheduler(
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if adder.chunked_req_waits or adder.budget_state() == AddReqResult.OTHER:
                 break
+            if not req.epd_mm_ready:
+                if bounded_active:
+                    self.schedule_planner.mark_admission_skipped(req)
+                continue
             if not self._compatible_prefill_candidate(
                 req=req,
                 admitted=adder.can_run_list,
@@ -8002,6 +8075,16 @@ class Scheduler(
                 linker = self.tree_cache.linker
                 idle &= not linker.prefetches and not linker.pending_offloads
 
+            # EPD: requests waiting for encoder embeddings are in no queue above,
+            # and an aborted pull request may still have an IO thread GET or H2D
+            # unpin draining on PP0's host embedding pool.
+            mm_receiver = getattr(self, "mm_receiver", None)
+            if mm_receiver is not None:
+                idle &= len(getattr(mm_receiver, "waiting_list", ())) == 0
+                pull_mgr = getattr(mm_receiver, "_pull_cache_manager", None)
+                if pull_mgr is not None and hasattr(pull_mgr, "is_idle"):
+                    idle &= bool(pull_mgr.is_idle())
+
         return idle
 
     def _pp_microbatches_drained(self) -> bool:
@@ -8335,6 +8418,8 @@ class Scheduler(
 
         old_version = get_serving().weight_version
         get_context().override("scheduler.weight_version", weight_version=new_version)
+        if self.mm_receiver is not None:
+            self.mm_receiver.expected_weight_version = new_version
 
         live_reqs = [req for reqs in self.request_lists().values() for req in reqs]
         num_recorded = record_weight_version_events(live_reqs, old_version=old_version)
@@ -8362,6 +8447,42 @@ class Scheduler(
             # Polling can run intake before the newest queued batch becomes last_batch.
             inflight_batches.extend(step.batch for step in self.inflight_steps)
         return inflight_batches
+
+    def handle_epd_pull_status(self, recv_req: EPDPullStatusReq) -> None:
+        ready_set = set(recv_req.ready_rids)
+        abort_map = {rid: (msg, code) for rid, msg, code in recv_req.abort_items}
+        if not (ready_set or abort_map):
+            return
+
+        to_abort: List[Tuple[Req, str, int]] = []
+        for req in self.waiting_queue:
+            ab = abort_map.get(req.rid)
+            if ab is not None:
+                to_abort.append((req, ab[0], ab[1]))
+            elif req.rid in ready_set:
+                req.epd_mm_ready = True
+
+        if not to_abort:
+            return
+
+        is_decode = self.disaggregation_mode == DisaggregationMode.DECODE
+        is_prefill = self.disaggregation_mode == DisaggregationMode.PREFILL
+        for req, err_msg, err_code in to_abort:
+            req.epd_mm_ready = True
+            reason = FINISH_ABORT(err_msg, HTTPStatus(int(err_code)))
+            if is_prefill:
+                self.release_prefill_sender(req, abort_sender=True)
+            self.request_retirer.abort(
+                req,
+                reason=reason,
+                finished_reason=reason.to_json(),
+                checkpoint=is_decode,
+            )
+            if isinstance(self.waiting_queue, list):
+                self.waiting_queue[:] = [r for r in self.waiting_queue if r is not req]
+            elif isinstance(self.waiting_queue, deque):
+                for _ in range(sum(1 for r in self.waiting_queue if r is req)):
+                    self.waiting_queue.remove(req)
 
     def _abort_waiting(self, recv_req: AbortReq) -> None:
         is_decode = self.disaggregation_mode == DisaggregationMode.DECODE

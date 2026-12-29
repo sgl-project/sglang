@@ -28,11 +28,21 @@ from transformers import PretrainedConfig
 
 from sglang.srt.disaggregation.encoder.effective_mode import (
     EPD_MODE_MOONCAKE_PULL,
+    EPD_SEG_CACHE_REF_KEY,
+    EPD_SEG_OWNER_KEY,
+    EPD_SEG_RELEASED_KEY,
     build_epd_mm_processor,
     resolve_consumer_epd_effective_mode,
 )
 from sglang.srt.disaggregation.encoder.pull_cache import (
+    _EPDPullCacheManager,
+    _PullWaitingRequest,
+)
+from sglang.srt.disaggregation.encoder.pull_cache import (
     preencode_pull_cache_mooncake as _preencode_pull_cache_mooncake,
+)
+from sglang.srt.disaggregation.encoder.pull_cache import (
+    process_pull_cache_requests as _process_pull_cache_requests_impl,
 )
 from sglang.srt.disaggregation.encoder.wire import (
     decode_embedding_metadata,
@@ -72,6 +82,7 @@ from sglang.srt.utils.network import (
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
     from sglang.srt.managers.scheduler import Scheduler
 
 
@@ -2036,6 +2047,51 @@ def _view_pool_buffer_by_modality(raw_buffer, embedding_data, dtype):
     }
 
 
+def release_epd_slots(mm_inputs) -> None:
+    """Return the landing-pool slots or CPU cache pins behind ``mm_inputs`` now (idempotent)."""
+    mm_items = mm_inputs.mm_items if mm_inputs is not None else ()
+    for item in mm_items or ():
+        if item is None:
+            continue
+        msd = item.model_specific_data
+        holder = None
+        if isinstance(msd, dict):
+            if EPD_SEG_OWNER_KEY in msd:
+                msd[EPD_SEG_RELEASED_KEY] = True
+            msd.pop(EPD_SEG_CACHE_REF_KEY, None)
+            holder = msd.pop("_epd_slot_holder", None)
+        dict_holder = item.__dict__.pop("_epd_slot_holder", None)
+        if holder is None:
+            holder = dict_holder
+        if holder is None:
+            continue
+        fin = getattr(holder, "fin", None)
+        if fin is not None:
+            fin()
+        item.precomputed_embeddings = None
+
+
+def mark_epd_slots_read(mm_inputs_list) -> None:
+    """Record on the current stream that a forward read these cached/landed views."""
+    if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+        return
+    event = None
+    for mm_inputs in mm_inputs_list:
+        if mm_inputs is None:
+            continue
+        for item in mm_inputs.mm_items or ():
+            if item is None:
+                continue
+            holder = getattr(item, "_epd_slot_holder", None)
+            cell = getattr(holder, "last_use", None)
+            if cell is None:
+                continue
+            if event is None:
+                event = torch.cuda.Event()
+                event.record()
+            cell[0] = event
+
+
 class MMReceiverBase(ABC):
     context = None
     scheduler_context = None
@@ -2047,7 +2103,10 @@ class MMReceiverBase(ABC):
     mm_processor: Any = None
     expected_embedding_dim: Optional[int] = None
     expected_weight_version: Optional[str] = None
+    pp_rank: Optional[int] = None
     _use_pull_cache: bool = False
+    _pull_cache_manager: Optional[_EPDPullCacheManager] = None
+    _pull_states: Optional[Dict[str, _PullWaitingRequest]] = None
     _epd_encoder_router: Any = None
     _preencode_http_session: Optional[aiohttp.ClientSession] = None
     _preencode_http_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -2060,6 +2119,9 @@ class MMReceiverBase(ABC):
         hf_config: Optional[PretrainedConfig] = None,
         scheduler: Optional["Scheduler"] = None,
         encode_urls: Optional[List[str]] = None,
+        pp_rank: Optional[int] = None,
+        tp_rank: Optional[int] = None,
+        tp_group: Optional["GroupCoordinator"] = None,
     ):
         self.server_args = server_args
         self.context = None
@@ -2075,16 +2137,39 @@ class MMReceiverBase(ABC):
         )
         self.recv_timeout = envs.SGLANG_ENCODER_RECV_TIMEOUT.get()
         self.host = get_local_ip_auto(get_serving().host)
-        # A scheduler-side receiver works across its TP group; the tokenizer
-        # side has no placement.
+        # A scheduler-side receiver works across its shard/TP group; the
+        # tokenizer side has no placement.
         parallel = get_parallel()
-        self.tp_rank = parallel.tp_rank if scheduler is not None else None
-        self.tp_size = parallel.tp_size
-        self.tp_group = parallel.tp_group if scheduler is not None else None
+
+        def _p_attr(name: str, default: Any = None) -> Any:
+            try:
+                return getattr(parallel, name)
+            except (RuntimeError, AttributeError, ValueError):
+                return default
+
+        raw_tp_size = max(int(_p_attr("tp_size", 1) or 1), 1)
+        self.pp_rank = (
+            pp_rank
+            if pp_rank is not None
+            else (_p_attr("pp_rank") if scheduler is not None else None)
+        )
+        self.tp_rank = (
+            tp_rank
+            if tp_rank is not None
+            else (_p_attr("tp_rank") if scheduler is not None else None)
+        )
+        self.tp_size = raw_tp_size
+        self.tp_group = (
+            tp_group
+            if tp_group is not None
+            else (_p_attr("tp_group") if scheduler is not None else None)
+        )
+        self.nnodes = int(_p_attr("nnodes", 1) or 1)
         self.hostname = get_local_ip_auto()
         self.waiting_list: List[WaitingMMRequestBase] = []
         self._preextracted_mm_data = {}
         self.waiting_by_rid: Dict[str, WaitingMMRequestBase] = {}
+        self._pull_states: Dict[str, _PullWaitingRequest] = {}
         self.registration_runner = None
         self.scheduler_embedding_port = None
         self.scheduler_recv_socket = None
@@ -2096,6 +2181,7 @@ class MMReceiverBase(ABC):
         self.embeddings_engine = None
         self.mm_processor = None
         self._use_pull_cache = False
+        self._pull_cache_manager: Optional[_EPDPullCacheManager] = None
         self._epd_encoder_router = None
         self._preencode_http_session = None
         self._preencode_http_loop = None
@@ -2122,36 +2208,17 @@ class MMReceiverBase(ABC):
             )
             self._use_pull_cache = effective_mode == EPD_MODE_MOONCAKE_PULL
             if self._use_pull_cache:
-                attn_dp_sz = 1
-                try:
-                    attn_dp_sz = int(parallel.attn_dp_size or 1)
-                except (AttributeError, RuntimeError, ValueError):
-                    pass
-                p_attn_dp_enabled = False
-                try:
-                    p_attn_dp_enabled = bool(parallel.attn_dp_enabled)
-                except (AttributeError, RuntimeError, ValueError):
-                    pass
-                p_legacy_dp_attn = False
-                try:
-                    p_legacy_dp_attn = bool(parallel.enable_dp_attention)
-                except (AttributeError, RuntimeError, ValueError):
-                    pass
-                p_dp_sz = 1
-                try:
-                    p_dp_sz = int(parallel.dp_size or 1)
-                except (AttributeError, RuntimeError, ValueError):
-                    pass
+                attn_dp_sz = int(_p_attr("attn_dp_size", 1) or 1)
                 enable_dp_attn = (
                     attn_dp_sz > 1
-                    or p_attn_dp_enabled
-                    or p_legacy_dp_attn
+                    or bool(_p_attr("attn_dp_enabled", False))
+                    or bool(_p_attr("enable_dp_attention", False))
                     or bool(getattr(server_args, "enable_dp_attention", False))
                     or int(getattr(server_args, "attn_dp_size", 1) or 1) > 1
                 )
                 dp_sz = max(
                     attn_dp_sz,
-                    p_dp_sz,
+                    int(_p_attr("dp_size", 1) or 1),
                     int(getattr(server_args, "attn_dp_size", 1) or 1),
                     int(getattr(server_args, "dp_size", 1) or 1),
                 )
@@ -2159,6 +2226,22 @@ class MMReceiverBase(ABC):
                     raise ValueError(
                         "Mooncake EPD pull-cache is not supported with "
                         f"enable_dp_attention (dp_size={dp_sz} > 1)."
+                    )
+                is_decode = get_disagg().disaggregation_mode == "decode"
+                is_active_pp0 = (
+                    scheduler is not None
+                    and (self.pp_rank is None or self.pp_rank == 0)
+                    and not is_decode
+                )
+                if is_active_pp0 and hf_config is not None:
+                    self._pull_cache_manager = _EPDPullCacheManager(
+                        hf_config=hf_config,
+                        model_config=model_cfg,
+                        dtype=dtype or torch.bfloat16,
+                        tp_rank=int(self.tp_rank or 0),
+                        gpu_id=self.gpu_id,
+                        host=self.host,
+                        server_args=server_args,
                     )
 
         if not self._use_pull_cache:
@@ -2281,6 +2364,11 @@ class MMReceiverBase(ABC):
                 waiting_req._fail_and_release("Aborted by user", error_code=400)
                 waiting_req.release_resources()
                 logger.info(f"Abort waiting mm request. rid={waiting_req.rid}")
+        if self._pull_states:
+            for rid, st in list(self._pull_states.items()):
+                if recv_req.matches(rid):
+                    st.release_resources()
+                    self._pull_states.pop(rid, None)
 
     async def recv_mm_data(
         self, request_obj, mm_processor, prompt, need_wait_for_mm_inputs=True
@@ -2407,6 +2495,10 @@ class MMReceiverBase(ABC):
             recv_socket.close()
 
     @property
+    def pull_cache_manager(self):
+        return self._pull_cache_manager
+
+    @property
     def use_pull_cache(self) -> bool:
         return bool(self._use_pull_cache)
 
@@ -2435,7 +2527,31 @@ class MMReceiverBase(ABC):
             max_req_input_len=max_req_input_len,
         )
 
+    def process_pull_cache_requests(self, recv_reqs):
+        return self._process_pull_cache_requests(recv_reqs)
+
+    def _process_pull_cache_requests(self, recv_reqs):
+        return _process_pull_cache_requests_impl(
+            self,
+            recv_reqs,
+            fail_status_val=int(WaitingMMRequestStatus.FAIL),
+            pending_status_val=int(WaitingMMRequestStatus.PENDING),
+        )
+
     def close(self) -> None:
+        if self._pull_states:
+            for st in list(self._pull_states.values()):
+                try:
+                    st.release_resources()
+                except Exception:
+                    pass
+            self._pull_states.clear()
+        if self._pull_cache_manager is not None:
+            try:
+                self._pull_cache_manager.close()
+            except Exception:
+                pass
+            self._pull_cache_manager = None
         sess = self._preencode_http_session
         if sess is not None and not sess.closed:
             loop = self._preencode_http_loop
@@ -2539,21 +2655,19 @@ class MMReceiverBase(ABC):
             obj.need_wait_for_mm_inputs = False
             return None
 
-    def _sync_fail_info_across_tp(self, waiting_req: WaitingMMRequestBase) -> None:
-        """Share encoder error fields across TP ranks before abort.
-
-        The encoder sends ZMQ error signals to each TP rank's receive socket,
-        but they can arrive at different times. ``all_reduce`` on status makes
-        every rank enter FAIL together while only some ranks have populated
-        ``error_msg`` / ``error_code``. attn_tp_rank 0 streams the abort to the
-        client, so merge the best-known payload from all ranks first.
-        """
+    def _sync_fail_info_across_tp(self, waiting_req) -> None:
+        """Share encoder error fields across TP ranks before abort."""
         if self.tp_size <= 1 or self.tp_group is None:
             return
 
-        gathered = gather_errors(
-            self.tp_group, (waiting_req.error_msg, waiting_req.error_code)
-        )
+        payload = (waiting_req.error_msg, waiting_req.error_code)
+        if hasattr(self.tp_group, "all_gather_object") and (
+            not hasattr(self.tp_group, "world_size")
+            or isinstance(getattr(self.tp_group, "cpu_group", None), str)
+        ):
+            gathered = self.tp_group.all_gather_object(payload)
+        else:
+            gathered = gather_errors(self.tp_group, payload)
         best_msg = waiting_req.error_msg
         best_code = waiting_req.error_code
         for msg, code in gathered:
@@ -2819,10 +2933,15 @@ class MMReceiverBase(ABC):
     def create_req(self, recv_req: TokenizedGenerateReqInput):
         from sglang.srt.managers.req import Req
 
+        input_ids = recv_req.input_ids
+        if input_ids is None:
+            input_ids = array("q")
+        elif not (isinstance(input_ids, array) and input_ids.typecode == "q"):
+            input_ids = array("q", input_ids)
         req = Req(
             recv_req.rid,
             recv_req.input_text,
-            recv_req.input_ids if recv_req.input_ids is not None else array("q"),
+            input_ids,
             recv_req.sampling_params,
             return_logprob=recv_req.return_logprob,
             top_logprobs_num=recv_req.top_logprobs_num,
@@ -2979,6 +3098,29 @@ class MMReceiverHTTP(MMReceiverBase):
     # For zmq_to_scheduler and mooncake
     def process_waiting_requests(self, recv_reqs):
         if self.encoder_transfer_backend == "mooncake":
+            if self.use_pull_cache:
+                drained_legacy = []
+                if self.waiting_list:
+                    ctrl_only = [
+                        r
+                        for r in recv_reqs
+                        if isinstance(r, (AbortReq, EncoderDispatchErrorReq))
+                    ]
+                    drained_legacy = [
+                        r
+                        for r in self._process_waiting_requests(
+                            ctrl_only,
+                            WaitingRDMARequest,
+                            embeddings_engine=self.embeddings_engine,
+                            dtype=self.dtype,
+                            device_type=self.device_type,
+                            gpu_id=self.gpu_id,
+                            embedding_pool=self.embedding_pool,
+                        )
+                        if not isinstance(r, AbortReq)
+                    ]
+                pull_out = self._process_pull_cache_requests(recv_reqs)
+                return drained_legacy + pull_out if drained_legacy else pull_out
             return self._process_waiting_requests(
                 recv_reqs,
                 WaitingRDMARequest,
@@ -3101,6 +3243,9 @@ class MMReceiverGrpc(MMReceiverBase):
         hf_config: Optional[PretrainedConfig] = None,
         scheduler: Optional["Scheduler"] = None,
         encode_urls: Optional[List[str]] = None,
+        pp_rank: Optional[int] = None,
+        tp_rank: Optional[int] = None,
+        tp_group: Optional["GroupCoordinator"] = None,
     ):
         if get_disagg().encoder_transfer_backend == "mooncake":
             # The RDMA receive path (WaitingRDMARequest + /meta + /send) only
@@ -3115,6 +3260,9 @@ class MMReceiverGrpc(MMReceiverBase):
             hf_config=hf_config,
             scheduler=scheduler,
             encode_urls=encode_urls,
+            pp_rank=pp_rank,
+            tp_rank=tp_rank,
+            tp_group=tp_group,
         )
 
     # For zmq_to_scheduler
@@ -3231,6 +3379,9 @@ def create_mm_receiver(
     scheduler: Optional["Scheduler"] = None,
     transport_mode: Optional[str] = None,
     encode_urls: Optional[List[str]] = None,
+    pp_rank: Optional[int] = None,
+    tp_rank: Optional[int] = None,
+    tp_group: Optional["GroupCoordinator"] = None,
 ):
     if transport_mode is None:
         transport_mode = envs.SGLANG_ENCODER_MM_RECEIVER_MODE.get()
@@ -3248,4 +3399,7 @@ def create_mm_receiver(
         hf_config=hf_config,
         scheduler=scheduler,
         encode_urls=encode_urls,
+        pp_rank=pp_rank,
+        tp_rank=tp_rank,
+        tp_group=tp_group,
     )
