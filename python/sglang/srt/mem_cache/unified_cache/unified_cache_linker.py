@@ -48,6 +48,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InsertParams,
     MatchResult,
+    evictable_by_sub_pool,
 )
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import storage_prefetch_end
@@ -977,6 +978,74 @@ class UnifiedCacheLinkerWrapper:
             for _, transfer in state.component_transfers
             if transfer.name == pool and transfer.device_indices is not None
         )
+
+    def prefetch_capacity_limit(self, spans: Sequence[int]) -> int:
+        """Number of leading candidates whose combined prefetch fits on this rank."""
+        cache = self.cache
+        allocator = cache.token_to_kv_pool_allocator
+        if allocator is None:
+            return len(spans)
+
+        windows = {
+            window.window_sub_pool: window.full_window_pages * cache.page_size
+            for window in self._windows
+            if window not in self._skipped_windows
+        }
+        needs_state = ComponentType.MAMBA in cache.components
+        shared = shares_memory(allocator)
+        if shared:
+            evictable = evictable_by_sub_pool(cache)
+        else:
+            pinned_tokens = (
+                self.cache_linker.pinned_slots(PoolName.KV) * cache.page_size
+            )
+            full_room = allocator.owner_available_size() + max(
+                0, cache.full_evictable_size() - pinned_tokens
+            )
+            window_room = {
+                name: cache.window_available_size(name)
+                + cache.window_evictable_size(name)
+                for name in windows
+            }
+            if needs_state:
+                state_room = (
+                    allocator.state_slots.schedulable_available_size()
+                    + cache.mamba_evictable_size(include_pinned=False)
+                )
+
+        full_tokens = state_slots = 0
+        window_tokens = dict.fromkeys(windows, 0)
+
+        def reserve(tokens: int) -> None:
+            nonlocal full_tokens, state_slots
+            full_tokens += tokens
+            state_slots += int(needs_state)
+            for name, window in windows.items():
+                window_tokens[name] += min(tokens, window)
+
+        # LOOKUP has no slots yet. LOADs, including discarded writes, have
+        # already been charged to the allocator.
+        for state in self.prefetches.values():
+            if not state.discard and state.lookup_future is not None:
+                reserve(len(state.hashes) * cache.page_size)
+
+        for index, tokens in enumerate(spans):
+            if not tokens:
+                continue
+            reserve(tokens)
+            if shared:
+                demand = KVDemand(full_tokens, window_tokens, state_slots)
+                if not allocator.admits(
+                    demand.completed(allocator.window_pool_names()), evictable=evictable
+                ):
+                    return index
+            elif (
+                full_tokens > full_room
+                or (needs_state and state_slots > state_room)
+                or any(window_tokens[name] > window_room[name] for name in windows)
+            ):
+                return index
+        return len(spans)
 
     @staticmethod
     def _load_progress(state: _ExternalCachePrefetch) -> tuple[int, int]:

@@ -5008,10 +5008,36 @@ class Scheduler(
         linker = self.tree_cache.linker
         return linker.prefetch_window if linker is not None else None
 
+    def _should_defer_external_prefetch(self) -> bool:
+        window = self._external_prefetch_window()
+        return window is not None and window.should_defer(
+            queued=len(self.waiting_queue),
+            full=len(self.running_batch.reqs) >= self.get_admission_cap(),
+            no_token=self.prefill_admission_no_token,
+        )
+
+    def _rearm_rejected_prefetch(self, req: Req) -> bool:
+        rejected = self.tree_cache.pop_prefetch_rejected_tokens(
+            req.cache_request_handle
+        )
+        if not (
+            0 < rejected < self.max_total_num_tokens
+            and self._external_prefetch_window() is not None
+            and req.storage_prefetch_retry_attempts < 4
+        ):
+            return False
+        req.storage_prefetch_retry_attempts += 1
+        req.external_prefetch_pending = True
+        req.external_prefetch_min_hbm_tokens = rejected
+        self.prefill_admission_no_token = True
+        return True
+
     def _add_request_to_queue(
         self,
         req: Req,
         is_retracted: bool = False,
+        *,
+        defer_external_prefetch: bool = False,
     ):
         """Queue a request, moving it out of the list it is in, if any. One
         refused at the door (an abort, the queue limit, the KV capacity) is
@@ -5044,12 +5070,7 @@ class Scheduler(
                 return
             if self._abort_on_queued_limit(req):
                 return
-            window = self._external_prefetch_window()
-            if window is not None and window.should_defer(
-                queued=len(self.waiting_queue),
-                full=len(self.running_batch.reqs) >= self.get_admission_cap(),
-                no_token=self.prefill_admission_no_token,
-            ):
+            if defer_external_prefetch or self._should_defer_external_prefetch():
                 req.external_prefetch_pending = True
             else:
                 self._prefetch_kvcache(req)
@@ -5915,7 +5936,7 @@ class Scheduler(
                     num_held_rows=waiting_held_rows,
                 ),
                 no_token=prev_no_token,
-                running=running_bs,
+                running=running_bs + int(chunked_req is not None),
             )
 
         if TEST_RETRACT and len(running_batch.reqs) > TEST_RETRACT_NO_PREFILL_BS:
@@ -5979,7 +6000,7 @@ class Scheduler(
         with self.tree_cache.prefill_scan(
             adder.memory_budget, num_candidates=len(self.waiting_queue)
         ) as scan:
-            self._scan_waiting_queue(
+            retry_external_prefetches = self._scan_waiting_queue(
                 adder=adder,
                 running_batch=running_batch,
                 scan=scan,
@@ -6004,6 +6025,7 @@ class Scheduler(
             adder=adder,
             running_batch=running_batch,
             resumed_req=resumed_req,
+            retry_external_prefetches=retry_external_prefetches,
         )
 
     def _prepare_prefill_admission(
@@ -6152,7 +6174,7 @@ class Scheduler(
         waiting_held_rows: int,
         running_loras: Optional[set[Optional[str]]],
         chunk_share_allows: Optional[Callable[[Req, int], bool]] = None,
-    ) -> None:
+    ) -> List[Req]:
         """Admit compatible waiting requests and abort permanently unschedulable ones."""
         if (
             adder.chunked_req_waits
@@ -6163,6 +6185,9 @@ class Scheduler(
             self.prefill_admission_no_token = True
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
+        # Retrying mid-scan could evict KV that an admitted row still needs
+        # before prepare_for_extend secures its allocation.
+        retry_external_prefetches: List[Req] = []
         streaming_sessions_enabled = bool(
             getattr(
                 getattr(self, "server_args", None), "enable_streaming_session", False
@@ -6236,10 +6261,19 @@ class Scheduler(
                 self.enable_hicache_storage
                 or self.enable_lmcache
                 or self.enable_unified_cache_external_linker
-            ) and not self._prefetch_ready(req):
-                if bounded_active:
-                    self.schedule_planner.mark_admission_skipped(req)
-                continue
+            ):
+                if not self._prefetch_ready(req):
+                    if bounded_active:
+                        self.schedule_planner.mark_admission_skipped(req)
+                    continue
+                if (
+                    self.enable_unified_cache_external_linker
+                    and self.tree_cache.linker is not None
+                    and self._rearm_rejected_prefetch(req)
+                ):
+                    if bounded_active:
+                        self.schedule_planner.mark_admission_skipped(req)
+                    break
 
             with scan.match(req) as scope:
                 if streaming_sessions_enabled:
@@ -6264,6 +6298,25 @@ class Scheduler(
                     )
                 ):
                     break
+                if (
+                    self.enable_unified_cache_external_linker
+                    and self.tree_cache.linker is not None
+                    and self.tree_cache.linker.load_mode == "prefetch"
+                    and req.storage_prefetch_last_match_len is not None
+                    and req.prefix_len < req.storage_prefetch_last_match_len
+                    and req.storage_prefetch_retry_attempts < 2
+                ):
+                    # Queue-time eviction shrank the device match below what the
+                    # prefetch covered; re-prefetch the exposed span once more.
+                    req.storage_prefetch_retry_attempts += 1
+                    req.external_prefetch_min_hbm_tokens = (
+                        req.storage_prefetch_last_match_len - req.prefix_len
+                    )
+                    req.storage_prefetch_last_match_len = None
+                    retry_external_prefetches.append(req)
+                    if bounded_active:
+                        self.schedule_planner.mark_admission_skipped(req)
+                    continue
                 if self.enable_hicache_storage and not self._prepare_matched_prefetch(
                     req
                 ):
@@ -6329,6 +6382,8 @@ class Scheduler(
                     ),
                 )
 
+        return retry_external_prefetches
+
     def _compatible_prefill_candidate(
         self,
         *,
@@ -6392,10 +6447,29 @@ class Scheduler(
         if loaded_tokens > 0:
             req.storage_hit_length = loaded_tokens
             req.storage_hit_start = loaded_start
+            if self.enable_unified_cache_external_linker and loaded_start is not None:
+                req.storage_prefetch_last_match_len = loaded_start + loaded_tokens
             # Cache-mode host memory is a resident L2 tier. Buffer mode
             # marks the staged span when the buffered hit is surfaced.
             req.host_hit_is_storage = False
         return True
+
+    def _dispatch_external_prefetch_retries(self, retries: Sequence[Req]) -> None:
+        if not retries:
+            return
+        window = self._external_prefetch_window()
+        if window is None:
+            limit = len(retries)
+        elif self.prefill_admission_no_token:
+            limit = 0
+        else:
+            limit = window.retry_limit(retries)
+        for index, req in enumerate(retries):
+            if index >= limit:
+                req.external_prefetch_pending = True
+            else:
+                req.external_prefetch_min_hbm_tokens = 0
+                self._prefetch_kvcache(req)
 
     def _finish_prefill_batch(
         self,
@@ -6403,6 +6477,7 @@ class Scheduler(
         running_batch: ScheduleBatch,
         *,
         resumed_req: Optional[Req],
+        retry_external_prefetches: Sequence[Req] = (),
     ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
@@ -6415,6 +6490,7 @@ class Scheduler(
             self._maybe_log_schedule_decision(
                 can_run_list=can_run_list, running_batch=running_batch, adder=adder
             )
+            self._dispatch_external_prefetch_retries(retry_external_prefetches)
             return None, running_batch
 
         can_run_set = set(can_run_list)
@@ -6434,9 +6510,20 @@ class Scheduler(
             [req for req in admitted if req is not new_chunked_req],
             self.prefill_launched_reqs,
         )
+        preempted_for_prefetch: List[Req] = []
         if adder.preempt_list:
+            defer_requeued = (
+                self.disaggregation_mode == DisaggregationMode.NULL
+                and self.enable_unified_cache_external_linker
+                and self.tree_cache.linker is not None
+                and self.tree_cache.linker.load_mode == "prefetch"
+            )
             for req in adder.preempt_list:
-                self._add_request_to_queue(req)
+                if defer_requeued:
+                    self._add_request_to_queue(req, defer_external_prefetch=True)
+                    preempted_for_prefetch.append(req)
+                else:
+                    self._add_request_to_queue(req)
 
         # After the re-queue, so #left-in-queue is what the next pass sees.
         self._maybe_log_schedule_decision(
@@ -6453,6 +6540,15 @@ class Scheduler(
             running_batch=running_batch,
             batch_chunked_req=batch_chunked_req,
         )
+        # Admission memory is secured; re-prefetching now cannot evict it away.
+        for req in preempted_for_prefetch:
+            if (
+                req.external_prefetch_pending
+                and not self._should_defer_external_prefetch()
+            ):
+                req.external_prefetch_pending = False
+                self._prefetch_kvcache(req)
+        self._dispatch_external_prefetch_retries(retry_external_prefetches)
         running_batch = self._mix_prefill_with_running(
             new_batch=new_batch,
             running_batch=running_batch,

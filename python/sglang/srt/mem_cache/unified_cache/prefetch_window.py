@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from itertools import islice
 from typing import TYPE_CHECKING
 
-import torch
-
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle, EvictParams
-from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.hicache_storage import PoolName
 
 if TYPE_CHECKING:
@@ -24,7 +21,6 @@ class PrefetchWindow:
         self.linker = linker
         self.lookahead = lookahead
         self.extra_rows = 0
-        self.room = -1
 
     def should_defer(self, *, queued: int, full: bool, no_token: bool) -> bool:
         return full or no_token or queued >= (self.lookahead or 2)
@@ -32,20 +28,21 @@ class PrefetchWindow:
     def begin_pass(self, free_rows: int) -> None:
         # A locally released session row must not change which ranks enter
         # the prefetch collectives. Keep credit for rows freed later in the pass.
-        cache = self.linker.cache
-        room = -1
-        allocator = cache.token_to_kv_pool_allocator
-        if not shares_memory(allocator):
-            pinned = (
-                self.linker.cache_linker.pinned_slots(PoolName.KV) * cache.page_size
-            )
-            room = allocator.owner_available_size() + max(
-                0, cache.full_evictable_size() - pinned
-            )
-        gate = torch.tensor([free_rows, room], dtype=torch.int64)
-        cache._all_reduce_attn_groups(gate, torch.distributed.ReduceOp.MIN)
-        rows, self.room = gate.tolist()
-        self.extra_rows = free_rows - rows
+        (neg_rows,) = self.linker._max_across_ranks(-free_rows)
+        self.extra_rows = free_rows + neg_rows
+
+    def capacity_limit(self, spans: list[int]) -> int:
+        # Different pools can be tight on each rank. Only dispatch the prefix
+        # that fits on all ranks, including outstanding asynchronous lookups.
+        local = self.linker.prefetch_capacity_limit(spans)
+        (neg_limit,) = self.linker._max_across_ranks(-local)
+        return -neg_limit
+
+    def retry_limit(self, retries: Sequence[Req]) -> int:
+        room = max(0, (self.lookahead or 2) - len(self._active()))
+        return self.capacity_limit(
+            [req.external_prefetch_min_hbm_tokens for req in retries[:room]]
+        )
 
     def peer_capacity(self) -> PeerCapacity | None:
         if self.linker.cache.has_pinned_device_slots:
@@ -90,10 +87,15 @@ class PrefetchWindow:
 
         active = self._active()
         head = candidates[0]
-        blocked = (
-            head.external_prefetch_pending
-            and 0 <= self.room < head.external_prefetch_min_hbm_tokens
-        )
+        spans = [
+            (req.external_prefetch_min_hbm_tokens or len(req.origin_input_ids))
+            if req.external_prefetch_pending
+            and req.cache_request_handle not in self.linker.prefetches
+            else 0
+            for req in candidates
+        ]
+        capacity = self.capacity_limit(spans)
+        blocked = capacity == 0 and head.external_prefetch_min_hbm_tokens > 0
         if active and (len(active) >= limit or blocked):
             self._advance_blocked(active, candidates)
             active = self._active()
@@ -105,7 +107,6 @@ class PrefetchWindow:
             return
 
         slots = limit - len(active)
-        reserved = 0
         for index, req in enumerate(candidates):
             if slots <= 0:
                 break
@@ -115,10 +116,9 @@ class PrefetchWindow:
             if handle in self.linker.prefetches:
                 # The same attempt's discarded write is still draining.
                 continue
-            estimate = max(
-                req.external_prefetch_min_hbm_tokens, len(req.origin_input_ids)
-            )
-            if index and self.room >= 0 and reserved + estimate > self.room:
+            # The first lookup discovers the actual hit even if the prompt
+            # estimate is too large. A retry already knows its missing span.
+            if index and index >= capacity:
                 break
             req.external_prefetch_pending = False
             req.external_prefetch_min_hbm_tokens = 0
@@ -128,7 +128,6 @@ class PrefetchWindow:
             state = self.linker.prefetches.get(handle)
             if state is not None and not state.discard:
                 slots -= 1
-                reserved += estimate
 
 
 class PeerCapacity:

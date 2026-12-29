@@ -1233,6 +1233,64 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 self._assert_balanced(cache, allocator)
                 cache.sanity_check()
 
+    def test_prefetch_retry_waits_for_each_pool(self):
+        """Full KV credit cannot pay for a missing checkpoint or window."""
+        cache, _, _, allocator = self._fixture(swa=True, mamba=True)
+        linker = cache.linker
+        window = allocator.swa_attn_allocator
+        slots = allocator.state_slots
+        held_states = slots.alloc(slots.available_size())
+        held_window = window.alloc(window.available_size())
+        assert linker.prefetch_capacity_limit([6]) == 0
+        slots.free(held_states[:1])
+        assert linker.prefetch_capacity_limit([6]) == 0
+        window.free(held_window[:2])
+        # Only the last two of six tokens need SWA, plus one checkpoint.
+        assert linker.prefetch_capacity_limit([6, 6]) == 1
+        window.free(held_window[2:])
+        assert linker.prefetch_capacity_limit([6, 6]) == 1
+        slots.free(held_states[1:])
+        assert linker.prefetch_capacity_limit([6, 6]) == 2
+        self._assert_balanced(cache, allocator)
+
+    def test_prefetch_retry_cannot_reclaim_peer_pinned_slots(self):
+        cache, backend, req, allocator = self._fixture(mamba=True)
+        backend.offload = lambda transfers, session_id=None: False
+        slots = allocator.state_slots
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", [11])),
+                value=allocator.alloc(1),
+                mamba_value=slots.alloc(1),
+            )
+        )
+        held_kv = allocator.alloc(26)
+        held_states = slots.alloc(slots.available_size())
+        for pinned_pool in (PoolName.KV, PoolName.MAMBA):
+            backend.pinned_slots = lambda pool: int(pool == pinned_pool)
+            assert cache.linker.prefetch_capacity_limit([6]) == 0
+        backend.pinned_slots = lambda pool: 0
+        assert cache.linker.prefetch_capacity_limit([6]) == 1
+        # With KV available, the checkpoint alone must drive eviction.
+        allocator.free(held_kv)
+        self._enqueue(cache, req)
+        assert len(backend.prefetch_futures) == 1
+        assert cache.mamba_evictable_size() == 0
+        slots.free(held_states)
+        self._assert_balanced(cache, allocator)
+
+    def test_retry_counts_pending_lookup_but_skips_unstored_swa(self):
+        cache, backend, req, allocator = self._fixture(swa=True)
+        backend.pools.pop(PoolName.SWA)
+        linker = UnifiedCacheLinkerWrapper(cache, backend)
+        window = allocator.swa_attn_allocator
+        held = window.alloc(window.available_size())
+        assert linker.prefetch_capacity_limit([30]) == 1
+        window.free(held)
+        self._enqueue(cache, req, complete_lookup=False)
+        assert cache.linker.prefetch_capacity_limit([6]) == 1
+        assert cache.linker.prefetch_capacity_limit([30]) == 0
+
     def test_published_prefetch_is_covered_by_its_session_while_queued(self):
         cache, backend, req, allocator = self._fixture(session=True)
         req.session_id = "s"
