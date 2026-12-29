@@ -464,6 +464,86 @@ def test_qwen4_ple_file_backend_keeps_gathers_in_kernel_with_host_page_tables(
         assert staged == []
 
 
+@pytest.mark.skipif(
+    DEVICE != "cuda" or torch.version.hip is not None, reason="CUDA UVA"
+)
+@pytest.mark.parametrize("offload", [False, True])
+@pytest.mark.parametrize("embedding_dim", [16, 128])
+def test_nvfp4_ple_shards_and_lookup(offload, embedding_dim):
+    """Packed rows and both scales survive shard boundaries without FP8 conversion."""
+    from sglang.srt.layers.qwen4_ple import Qwen4ExpNvFp4Embedding
+
+    rows, start, end, shards = 13, 4, 11, 3
+    source = _make_source_embedding(
+        embedding_dim=embedding_dim,
+        vocab_start=start,
+        vocab_end=end,
+        org_vocab_size=rows,
+    )
+    original_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        embedding = Qwen4ExpNvFp4Embedding(
+            source, num_shards=shards, offload=offload, device=torch.device("cuda")
+        )
+    finally:
+        torch.set_default_dtype(original_dtype)
+    packed = torch.arange(rows * embedding_dim // 2).reshape(rows, -1).to(torch.uint8)
+    scales = (
+        (torch.arange(rows * embedding_dim // 16).reshape(rows, -1) % 7 + 1) / 4
+    ).to(torch.float8_e4m3fn)
+    global_scale = torch.tensor([1.7], dtype=torch.float32)
+    with pytest.raises(ValueError, match="Incomplete NVFP4"):
+        embedding.validate_loaded()
+    shard_rows = (rows + shards - 1) // shards
+    for shard in reversed(range(shards)):
+        section = slice(shard * shard_rows, min((shard + 1) * shard_rows, rows))
+        embedding.load_checkpoint_part(f"shard_{shard}.weight_scale", scales[section])
+        embedding.load_checkpoint_part(f"shard_{shard}.weight", packed[section])
+    with pytest.raises(ValueError, match="global scale loaded=False"):
+        embedding.validate_loaded()
+    embedding.load_checkpoint_part("weight_scale_2", global_scale)
+    embedding.validate_loaded()
+
+    lut = torch.tensor(
+        [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6]
+    )
+    codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(1).long()
+    reference = (
+        lut[codes] * scales.float().repeat_interleave(16, dim=1) * global_scale
+    ).to(torch.bfloat16)
+    ids = torch.tensor([[start - 1, start, 7], [end - 1, end, -1]], device="cuda")
+    expected = torch.zeros((*ids.shape, embedding_dim), dtype=torch.bfloat16)
+    for index, token in enumerate(ids.cpu().flatten().tolist()):
+        if start <= token < end:
+            expected.view(-1, embedding_dim)[index] = reference[token]
+    actual = embedding(ids)
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = embedding(ids)
+    ids.copy_(ids.flip(1))
+    graph.replay()
+    torch.testing.assert_close(captured.cpu(), expected.flip(1), atol=0, rtol=0)
+    assert embedding.weight.numel() == (end - start) * embedding_dim // 2
+    assert embedding.weight.is_pinned() == offload
+    torch.testing.assert_close(
+        embedding(torch.empty((0, 2), dtype=torch.long, device="cuda")),
+        torch.empty((0, 2, embedding_dim), dtype=torch.bfloat16, device="cuda"),
+    )
+
+    with pytest.raises(ValueError, match="expected"):
+        embedding.load_checkpoint_part(
+            "shard_0.weight_scale", scales[:shard_rows].float()
+        )
+    with pytest.raises(ValueError, match="one FP32"):
+        embedding.load_checkpoint_part("weight_scale_2", torch.ones(2))
+    embedding.begin_load()
+    embedding.load_checkpoint_part("weight_scale_2", global_scale)
+    with pytest.raises(ValueError, match="missing shard tensors"):
+        embedding.validate_loaded()
+
+
 if __name__ == "__main__":
     import sys
 

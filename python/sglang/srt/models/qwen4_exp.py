@@ -90,6 +90,7 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedEmbeddingMethod,
     register_gfx950_unquantized_gemm_shapes,
 )
+from sglang.srt.layers.qwen4_ple import Qwen4ExpNvFp4Embedding
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.mem_cache.engram.embedding import HiCacheVocabParallelEmbedding
@@ -784,13 +785,26 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         )
         ngram_prefix = f"{prefix}.ngram_embedding" if prefix else "ngram_embedding"
         offload_embedding = bool(config.ple_offload_embedding)
+        nvfp4_embedding = config.ple_embedding_dtype == "nvfp4"
+        if nvfp4_embedding and get_memory().enable_hi_engram:
+            raise NotImplementedError("NVFP4 PLE does not yet support HiEngram")
+        if (
+            nvfp4_embedding
+            and offload_embedding
+            and config.ple_offload_backend != "pinned"
+        ):
+            raise NotImplementedError("NVFP4 PLE offload requires the pinned backend")
         if get_memory().enable_hi_engram:
             embedding_cls = HiCacheVocabParallelEmbedding
         else:
             embedding_cls = VocabParallelEmbedding
         # Offload only needs this embedding's metadata: build it on meta so the
         # shard is never allocated on the device.
-        with torch.device("meta") if offload_embedding else nullcontext():
+        with (
+            torch.device("meta")
+            if offload_embedding or nvfp4_embedding
+            else nullcontext()
+        ):
             engram_options = {}
             if get_memory().enable_hi_engram:
                 engram_options = dict(
@@ -813,7 +827,14 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         ngram_embedding.register_buffer(
             "weight_scale", torch.ones(1, dtype=torch.bfloat16), persistent=True
         )
-        if offload_embedding and not get_memory().enable_hi_engram:
+        if nvfp4_embedding:
+            ngram_embedding = Qwen4ExpNvFp4Embedding(
+                ngram_embedding,
+                num_shards=config.split_ngram_parts,
+                offload=offload_embedding,
+                device=ngram_embedding.weight_scale.device,
+            )
+        elif offload_embedding and not get_memory().enable_hi_engram:
             ngram_embedding = Qwen4ExpPinnedHostEmbedding(
                 ngram_embedding,
                 backend=getattr(config, "ple_offload_backend", "pinned"),
@@ -3045,6 +3066,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         loaded_buffers: Set[str] = set()
         loaded_shard_params: Set[str] = set()
         skipped_visual_count = 0
+        if not is_partial_weight_update():
+            for ple_mod in ple_modules.values():
+                if isinstance(ple_mod.ngram_embedding, Qwen4ExpNvFp4Embedding):
+                    ple_mod.ngram_embedding.begin_load()
 
         for name, loaded_weight in weights:
             if f"pooler.head.{name}" in params_dict:
@@ -3073,6 +3098,18 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             ):
                 continue
 
+            if ".ngram_embedding." in name:
+                mod_prefix, suffix = name.split(".ngram_embedding.", 1)
+                ple_mod = ple_modules.get(mod_prefix)
+                if ple_mod is not None and isinstance(
+                    ple_mod.ngram_embedding, Qwen4ExpNvFp4Embedding
+                ):
+                    ple_mod.ngram_embedding.load_checkpoint_part(suffix, loaded_weight)
+                    loaded_shard_params.update(
+                        f"{mod_prefix}.ngram_embedding.{part}"
+                        for part in ("weight", "block_scales", "global_scale")
+                    )
+                    continue
             if self._load_qwen4_exp_ple_buffer(
                 name, loaded_weight, buffers, loaded_buffers
             ):
@@ -3221,6 +3258,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
         loaded_params.update(loaded_buffers)
         loaded_params.update(loaded_shard_params)
+        if not is_partial_weight_update():
+            for ple_mod in ple_modules.values():
+                if isinstance(ple_mod.ngram_embedding, Qwen4ExpNvFp4Embedding):
+                    ple_mod.ngram_embedding.validate_loaded()
 
         if skipped_visual_count > 0:
             logger.info(
