@@ -18,7 +18,9 @@ Two Triton kernels:
     prefix output), matching ``extend_attention_fwd``'s ``_fwd_kernel``
     (qk *= sm_scale * k_scale; acc += dot(p, v) * v_scale on the prefix loop;
     NO scaling on the draft-draft loop, whose K/V are the fresh bf16 draft
-    tensors, not the fp8 pool). fp8 K/V buffers are handled by casting q to the
+    tensors, not the fp8 pool). Packed FP4-MX block-16 prefixes are decoded
+    in the tile and shared across query heads in the same GQA group.
+    fp8 K/V buffers are handled by casting q to the
     buffer dtype before the dot (mirrors ``q.to(k.dtype)`` in the baseline).
   * ``_verify_combine_stage2``: combines the prefix splits (LSE merge) with the
     small causal draft-draft block and writes the output.
@@ -36,6 +38,10 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.attention.fp4_block16_attention import (
+    _dequant_fp4_mx_tile_2d,
+    _reshape_block16_scales_3d,
+)
 from sglang.srt.utils import is_hip
 
 _MIN_BLOCK_KV = 32
@@ -108,10 +114,25 @@ def choose_n_splits(avg_seqlen):
 
 
 @triton.jit
+def _load_fp4_prefix(data, scales, mask, BLOCK_D: tl.constexpr):
+    # Pair both byte streams to preserve the BF16 dot operand layout.
+    packed = tl.arange(0, BLOCK_D // 4)
+    groups = tl.arange(0, BLOCK_D // 32)
+    values = tl.load(data + packed[None, :], mask=mask[:, None], other=0)
+    sb = tl.load(scales + groups[None, :], mask=mask[:, None], other=0)
+    return _dequant_fp4_mx_tile_2d(
+        tl.interleave(values & 0xFF, values >> 8),
+        tl.interleave(sb & 0xFF, sb >> 8),
+        mask.shape[0],
+        BLOCK_D,
+    ).to(tl.bfloat16)
+
+
+@triton.jit
 def _verify_prefix_stage1(
     Q,  # [extend_tokens, H_Q, D]
-    K_Buffer,  # [pool_tokens, H_KV, D]
-    V_Buffer,  # [pool_tokens, H_KV, Dv]
+    K_Buffer,  # [pool_tokens, H_KV, D] or D // 4 packed uint16 words
+    V_Buffer,  # [pool_tokens, H_KV, Dv] or Dv // 4 packed uint16 words
     sm_scale,
     k_scale,  # fp8 dequant multiplier for prefix K (1.0 if bf16)
     v_scale,  # fp8 dequant multiplier for prefix V (1.0 if bf16)
@@ -142,21 +163,37 @@ def _verify_prefix_stage1(
     BLOCK_DV: tl.constexpr,
     BLOCK_N: tl.constexpr,
     MIN_BLOCK_KV: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    K_Scale=None,
+    V_Scale=None,
+    stride_ks_bs=0,
+    stride_ks_h=0,
+    stride_vs_bs=0,
+    stride_vs_h=0,
 ):
     cur_batch = tl.program_id(0)
-    cur_head = tl.program_id(1)
+    head_tile = tl.program_id(1)
     split_kv_id = tl.program_id(2)
-
-    cur_kv_head = cur_head // kv_group_num
+    TILES_PER_KV: tl.constexpr = tl.cdiv(kv_group_num, BLOCK_H)
+    cur_kv_head = head_tile // TILES_PER_KV
 
     offs_d = tl.arange(0, BLOCK_DMODEL)
     offs_dv = tl.arange(0, BLOCK_DV)
-    offs_l = tl.arange(0, L_EXT)
+    ROWS: tl.constexpr = L_EXT * BLOCK_H
+    rows = tl.arange(0, ROWS)
+    offs_l = rows % L_EXT
 
     # real number of draft query tokens for this seq
     cur_q_start = tl.load(qo_indptr + cur_batch)
     l_ext = tl.load(qo_indptr + cur_batch + 1) - cur_q_start
     mask_l = offs_l < l_ext
+    if kv_group_num % BLOCK_H == 0:
+        heads = head_tile * BLOCK_H + rows // L_EXT
+    else:
+        # A partial tile must never read or write heads from the next KV group.
+        local_head = (head_tile % TILES_PER_KV) * BLOCK_H + rows // L_EXT
+        heads = cur_kv_head * kv_group_num + local_head
+        mask_l = mask_l & (local_head < kv_group_num)
 
     cur_batch_kv_start_idx = tl.load(kv_indptr + cur_batch)
     cur_batch_seq_len = tl.load(kv_indptr + cur_batch + 1) - cur_batch_kv_start_idx
@@ -168,15 +205,15 @@ def _verify_prefix_stage1(
     split_kv_start = kv_len_per_split * split_kv_id
     split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
 
-    e_max = tl.zeros([L_EXT], dtype=tl.float32) - float("inf")
-    e_sum = tl.zeros([L_EXT], dtype=tl.float32)
-    acc = tl.zeros([L_EXT, BLOCK_DV], dtype=tl.float32)
+    e_max = tl.zeros([ROWS], dtype=tl.float32) - float("inf")
+    e_sum = tl.zeros([ROWS], dtype=tl.float32)
+    acc = tl.zeros([ROWS, BLOCK_DV], dtype=tl.float32)
 
     if split_kv_end > split_kv_start:
-        # q tile: [L_EXT, D]
+        # q tile: [ROWS, D]
         offs_q = (
             (cur_q_start + offs_l)[:, None] * stride_qbs
-            + cur_head * stride_qh
+            + heads[:, None] * stride_qh
             + offs_d[None, :]
         )
         q = tl.load(
@@ -184,7 +221,10 @@ def _verify_prefix_stage1(
             mask=mask_l[:, None] & (offs_d[None, :] < HEAD_DIM),
             other=0.0,
         )
-        q_k = q.to(K_Buffer.dtype.element_ty)
+        if K_Scale is not None:
+            q_k = q.to(tl.bfloat16)
+        else:
+            q_k = q.to(K_Buffer.dtype.element_ty)
 
         base_offs_k = cur_kv_head * stride_buf_kh + offs_d[:, None]
         base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[None, :]
@@ -198,25 +238,42 @@ def _verify_prefix_stage1(
                 other=0,
             )
             # K block: [D, BLOCK_N]
-            offs_buf_k = kv_loc[None, :] * stride_buf_kbs + base_offs_k
-            k = tl.load(
-                K_Buffer + offs_buf_k,
-                mask=(offs_d[:, None] < HEAD_DIM) & n_mask[None, :],
-                other=0.0,
-            )
-            qk = tl.dot(q_k, k)  # [L_EXT, BLOCK_N]
+            if K_Scale is not None:
+                slots = kv_loc.to(tl.int64)[:, None]
+                k = _load_fp4_prefix(
+                    K_Buffer + slots * stride_buf_kbs + cur_kv_head * stride_buf_kh,
+                    K_Scale + slots * stride_ks_bs + cur_kv_head * stride_ks_h,
+                    n_mask,
+                    BLOCK_DMODEL,
+                )
+                k = tl.trans(k)
+            else:
+                offs_buf_k = kv_loc[None, :] * stride_buf_kbs + base_offs_k
+                k = tl.load(
+                    K_Buffer + offs_buf_k,
+                    mask=(offs_d[:, None] < HEAD_DIM) & n_mask[None, :],
+                    other=0.0,
+                )
+            qk = tl.dot(q_k, k)  # [ROWS, BLOCK_N]
             qk *= sm_scale * k_scale  # fp8 dequant of prefix K (k_scale==1 if bf16)
             # NO causal mask: full prefix is visible to all draft tokens.
             qk = tl.where(n_mask[None, :], qk, float("-inf"))
 
             # V block: [BLOCK_N, Dv]
-            offs_buf_v = kv_loc[:, None] * stride_buf_vbs + base_offs_v
-            v = tl.load(
-                V_Buffer + offs_buf_v,
-                mask=n_mask[:, None] & (offs_dv[None, :] < V_HEAD_DIM),
-                other=0.0,
-            )
-
+            if K_Scale is not None:
+                v = _load_fp4_prefix(
+                    V_Buffer + slots * stride_buf_vbs + cur_kv_head * stride_buf_vh,
+                    V_Scale + slots * stride_vs_bs + cur_kv_head * stride_vs_h,
+                    n_mask,
+                    BLOCK_DV,
+                )
+            else:
+                offs_buf_v = kv_loc[:, None] * stride_buf_vbs + base_offs_v
+                v = tl.load(
+                    V_Buffer + offs_buf_v,
+                    mask=n_mask[:, None] & (offs_dv[None, :] < V_HEAD_DIM),
+                    other=0.0,
+                )
             n_e_max = tl.maximum(tl.max(qk, 1), e_max)
             re_scale = tl.exp(e_max - n_e_max)
             p = tl.exp(qk - n_e_max[:, None])
@@ -230,7 +287,7 @@ def _verify_prefix_stage1(
 
         offs_o = (
             cur_batch * stride_ob
-            + cur_head * stride_oh
+            + heads[:, None] * stride_oh
             + split_kv_id * stride_os
             + offs_l[:, None] * stride_ol
             + offs_dv[None, :]
@@ -242,23 +299,17 @@ def _verify_prefix_stage1(
         )
 
         offs_lse = (
-            cur_batch * stride_lb
-            + cur_head * stride_lh
-            + split_kv_id * stride_ls
-            + offs_l
+            cur_batch * stride_lb + heads * stride_lh + split_kv_id * stride_ls + offs_l
         )
         tl.store(Att_Lse + offs_lse, e_max + tl.log(e_sum), mask=mask_l)
     else:
         # split did not run: write a sentinel lse so stage2 can ignore it.
         offs_lse = (
-            cur_batch * stride_lb
-            + cur_head * stride_lh
-            + split_kv_id * stride_ls
-            + offs_l
+            cur_batch * stride_lb + heads * stride_lh + split_kv_id * stride_ls + offs_l
         )
         tl.store(
             Att_Lse + offs_lse,
-            tl.zeros([L_EXT], tl.float32) - float("inf"),
+            tl.zeros([ROWS], tl.float32) - float("inf"),
             mask=mask_l,
         )
 
@@ -448,8 +499,16 @@ class VerifySplitKV:
         self.group = h_q // h_kv
         self.head_dim = head_dim
         self.v_head_dim = v_head_dim
-        self.l_ext = l_ext  # real draft tokens per seq (fixed == 4)
+        self.l_ext = l_ext
         self.l_pad = triton.next_power_of_2(l_ext)
+
+        # Three 16-row tiles need less padding than two 32-row tiles
+        # when the second tile is less than half full.
+        group_rows = self.group * self.l_pad
+        tile_rows = 16 if 32 < group_rows < 48 else 32
+        self.fp4_block_h = min(
+            triton.next_power_of_2(self.group), max(1, tile_rows // self.l_pad)
+        )
         self.device = device
         self.n_splits = n_splits
         self.block_n = block_n
@@ -486,8 +545,31 @@ class VerifySplitKV:
         sm_scale,
         k_scale,
         v_scale,
+        fp4_scales=None,
     ):
-        grid = (bs, self.h_q, self.n_splits)
+        block_h = 1
+        head_tiles = self.h_q
+        fp4_args = {}
+        if fp4_scales is not None:
+            block_h = self.fp4_block_h
+            head_tiles = self.h_kv * triton.cdiv(self.group, block_h)
+            k_buffer = k_buffer.view(torch.uint16)
+            v_buffer = v_buffer.view(torch.uint16)
+            ks, vs = (
+                _reshape_block16_scales_3d(
+                    s, k_buffer.size(0), self.h_kv, self.head_dim
+                ).view(torch.uint16)
+                for s in fp4_scales
+            )
+            fp4_args = dict(
+                K_Scale=ks,
+                V_Scale=vs,
+                stride_ks_bs=ks.stride(0),
+                stride_ks_h=ks.stride(1),
+                stride_vs_bs=vs.stride(0),
+                stride_vs_h=vs.stride(1),
+            )
+        grid = (bs, head_tiles, self.n_splits)
         _verify_prefix_stage1[grid](
             q_extend,
             k_buffer,
@@ -524,6 +606,8 @@ class VerifySplitKV:
             MIN_BLOCK_KV=_MIN_BLOCK_KV,
             num_warps=self.num_warps,
             num_stages=1,
+            BLOCK_H=block_h,
+            **fp4_args,
             **_AMD_LAUNCH_KWARGS,
         )
 
@@ -583,6 +667,7 @@ class VerifySplitKV:
         k_scale=1.0,
         v_scale=1.0,
         sinks=None,
+        fp4_scales=None,
     ):
         if o_out is None:
             o_out = torch.empty(
@@ -605,6 +690,7 @@ class VerifySplitKV:
             sm_scale,
             k_scale,
             v_scale,
+            fp4_scales,
         )
         # 2+3+4. fused combine + draft-draft + merge (+ sink)
         self._run_combine_kernel(
@@ -673,6 +759,7 @@ def can_handle(
     sinks=None,
     logit_cap=0.0,
     xai_temperature_len=-1,
+    fp4_scales=None,
 ):
     """Return True iff the split-KV verify path can serve this exact problem
     with the same result as extend_attention_fwd. Conservative: anything not
@@ -709,9 +796,23 @@ def can_handle(
         return False
     if q_extend.shape[2] != k_extend.shape[2]:
         return False
-    if q_extend.shape[2] != k_buffer.shape[2]:
+    pack = 1
+    if fp4_scales is not None:
+        # Smaller head dimensions can select a different MMA K packing.
+        # The packed values and scales must both admit a uint16 view.
+        if q_extend.shape[2] != 128:
+            return False
+        for t in (k_buffer, v_buffer, *fp4_scales):
+            if (
+                t.stride(-1) != 1
+                or t.storage_offset() % 2
+                or any(s % 2 for s in t.stride()[:-1])
+            ):
+                return False
+        pack = 2
+    if q_extend.shape[2] != k_buffer.shape[2] * pack:
         return False
-    if v_extend.shape[2] != v_buffer.shape[2]:
+    if v_extend.shape[2] != v_buffer.shape[2] * pack:
         return False
     # MLA (head_dim != v_head_dim, e.g. DeepSeek 576 vs 512) uses a shared
     # latent KV cache and an absorbed-attention layout the split-KV verify
@@ -770,6 +871,7 @@ def verify_splitkv_fwd(
     window_kv_offsets=None,
     xai_temperature_len=-1,
     max_bs=None,
+    fp4_scales=None,
 ):
     """Drop-in for extend_attention_fwd on the EAGLE target-verify (topk=1)
     shape. Returns True if it ran (o_extend written), False if the case is
@@ -779,8 +881,8 @@ def verify_splitkv_fwd(
     cached scratch buffers; the backend passes its req_to_token_pool size. If
     omitted it defaults to this call's bs.
 
-    Arg order mirrors extend_attention_fwd exactly so the call site is a
-    one-line swap.
+    With fp4_scales=(k_scale_bytes, v_scale_bytes), only the prefix
+    buffers contain packed FP4-MX block-16 data. Draft K/V remain unquantized.
     """
     if not can_handle(
         q_extend,
@@ -799,6 +901,7 @@ def verify_splitkv_fwd(
         sinks=sinks,
         logit_cap=logit_cap,
         xai_temperature_len=xai_temperature_len,
+        fp4_scales=fp4_scales,
     ):
         return False
 
@@ -859,6 +962,7 @@ def verify_splitkv_fwd(
         k_scale=k_scale,
         v_scale=v_scale,
         sinks=sinks,
+        fp4_scales=fp4_scales,
     )
 
     return True

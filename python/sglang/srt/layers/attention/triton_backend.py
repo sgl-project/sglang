@@ -2307,21 +2307,41 @@ class TritonAttnBackend(AttentionBackend):
             verify_fwd is not None
             and score_mod is None
             and forward_batch.forward_mode.is_target_verify()
-            and verify_fwd(
+        ):
+            # Beyond eight draft tokens, the 32-row tile fits at most two
+            # query heads, limiting reuse of the decoded prefix across GQA.
+            draft_len = self.forward_metadata.max_extend_len
+            raw_fp4 = (
+                self._get_fp4_block16_raw_kv(layer.layer_id)
+                if _is_cuda
+                and verify_fwd is self.verify_splitkv_fwd
+                and layer.tp_q_head_num > layer.tp_k_head_num
+                and isinstance(draft_len, int)
+                and 0 < draft_len <= 8
+                and layer.qk_head_dim == 128
+                else None
+            )
+            if raw_fp4 is not None:
+                verify_k, verify_v, ks, vs, _ = raw_fp4
+                verify_options["fp4_scales"] = (ks, vs)
+            else:
+                kv_layer = self.kv_layers.read(layer.layer_id)
+                verify_k, verify_v = kv_layer.key(), kv_layer.value()
+            if verify_fwd(
                 q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                 # the grouped-head kernel reads the draft rows through their strides
                 k if self.use_verify_shared_kv else k.contiguous(),
                 v if self.use_verify_shared_kv else v.contiguous(),
                 o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-                self.kv_layers.read(layer.layer_id).key(),
-                self.kv_layers.read(layer.layer_id).value(),
+                verify_k,
+                verify_v,
                 self.forward_metadata.qo_indptr,
                 kv_indptr,
                 kv_indices,
                 custom_mask,
                 causal,
                 mask_indptr,
-                self.forward_metadata.max_extend_len,
+                draft_len,
                 k_descale,
                 v_descale,
                 layer.scaling,
@@ -2332,9 +2352,8 @@ class TritonAttnBackend(AttentionBackend):
                 xai_temperature_len=layer.xai_temperature_len,
                 max_bs=self.req_to_token_pool.size,
                 **verify_options,
-            )
-        ):
-            return o
+            ):
+                return o
 
         if _is_hip and _hip.takes_rel_extend(self, rel_bias, sinks, layer):
             o = _hip.forward_rel_extend(
