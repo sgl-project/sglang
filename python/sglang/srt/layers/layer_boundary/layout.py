@@ -132,25 +132,16 @@ def decode_on_attention_rows() -> bool:
     )
 
 
-def batch_on_attention_rows(forward_batch, padded_rows: Optional[int] = None) -> bool:
+def batch_on_attention_rows(forward_batch) -> bool:
     """Whether this batch's MoE gets the attention's whole rows (see
     decode_on_attention_rows). Every DP group must agree, so only in steps
-    without an extend anywhere and on the DP-synchronized row count:
-    ``padded_rows`` is a graph replay's bucket, else the batch's largest
-    group."""
-    if not (
+    without an extend anywhere; a rank idling through its group's decode step
+    takes the path with it."""
+    return (
         decode_on_attention_rows()
         and forward_batch.forward_mode.is_decode_or_idle()
         and not forward_batch.is_extend_in_batch
-    ):
-        return False
-    max_rows = envs.SGLANG_A2A_DECODE_ON_ATTENTION_ROWS_MAX_ROWS.get()
-    if max_rows <= 0:
-        return True
-    if padded_rows is None:
-        rows = forward_batch.global_num_tokens_cpu
-        padded_rows = max(rows) if rows else forward_batch.input_ids.shape[0]
-    return padded_rows <= max_rows
+    )
 
 
 def _prefill_cp_shards_tokens() -> bool:

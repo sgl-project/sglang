@@ -774,7 +774,7 @@ def build_decode_registry(
             sharded = (
                 not enable_prefill_cp
                 and attn_tp_sharded_fn(ctx.padded_num_tokens)
-                and not batch_on_attention_rows(fb, ctx.padded_num_tokens)
+                and not batch_on_attention_rows(fb)
             )
             if fb.global_num_token_non_padded_cpu is not None:
                 # Every writer of the device scalar sets the host count with it,

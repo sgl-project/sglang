@@ -36,6 +36,7 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     GraphSlot,
     PaddingPolicy,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.input_buffers import ForwardInputBuffers
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -1015,20 +1016,17 @@ class TestBuildDecodeRegistry(unittest.TestCase):
         self.assertTrue(torch.equal(host, torch.tensor([3], dtype=torch.int32)))
 
 
-class TestDecodeOnAttentionRowsCutoff(unittest.TestCase):
-    """``SGLANG_A2A_DECODE_ON_ATTENTION_ROWS`` keeps a MoRI decode's MoE on the
-    attention's whole rows while the padded rows stay at or under
-    ``SGLANG_A2A_DECODE_ON_ATTENTION_ROWS_MAX_ROWS``. The decode registry reads
-    that cutoff against the bucket being replayed (``ctx.padded_num_tokens``)
-    and the stage plan reads it against the batch's largest DP group, so one
-    live batch can take the two layouts. These pin which rows each side reads,
-    that the LOCAL ``num_token_non_padded`` follows the layout actually taken,
-    and that an idle DP shard decides with the rest of its group.
+class TestDecodeOnAttentionRows(unittest.TestCase):
+    """``SGLANG_A2A_DECODE_ON_ATTENTION_ROWS`` puts a MoRI decode's MoE on the
+    attention's whole rows: every attention-TP rank dispatches all of them, so
+    the LOCAL ``num_token_non_padded`` keeps the DP group's whole live count
+    instead of this rank's slice of it. The decision reads no row count, so the
+    bucket a graph replays cannot move it away from the layout the eager step
+    takes -- these pin that, which forward modes it covers, and that only the
+    MoRI backend opens it.
     """
 
-    MAX_ROWS = 8
     LIVE_ROWS = 6
-    BUCKET_OVER_CUTOFF = 12
 
     def setUp(self):
         from sglang.srt.model_executor import input_buffers
@@ -1037,14 +1035,12 @@ class TestDecodeOnAttentionRowsCutoff(unittest.TestCase):
 
     @contextlib.contextmanager
     def _mori_decode(self, *, attn_tp_rank):
-        """attn-TP 2 of a 2-way DP world on MoRI, with the cutoff turned on."""
+        """attn-TP 2 of a 2-way DP world on MoRI, with the path turned on."""
         from sglang.srt.runtime_context import get_parallel
 
-        cutoff = envs.SGLANG_A2A_DECODE_ON_ATTENTION_ROWS_MAX_ROWS
         with contextlib.ExitStack() as stack:
             enter = stack.enter_context
             enter(envs.SGLANG_A2A_DECODE_ON_ATTENTION_ROWS.override(True))
-            enter(cutoff.override(self.MAX_ROWS))
             enter(
                 get_parallel().override(
                     max_ep_size=None,
@@ -1063,13 +1059,13 @@ class TestDecodeOnAttentionRowsCutoff(unittest.TestCase):
             return_value=SimpleNamespace(is_mori=lambda: is_mori),
         )
 
-    def _decode_batch(self, group_rows):
-        """A decode whose DP groups hold ``group_rows`` rows each."""
+    def _decode_batch(self, forward_mode=ForwardMode.DECODE):
+        """A step of ``forward_mode`` holding this DP group's live rows."""
         return _MiniForwardBatch(
             batch_size=2,
             input_ids=torch.zeros(self.LIVE_ROWS, dtype=torch.int64),
-            forward_mode=SimpleNamespace(is_decode_or_idle=lambda: True),
-            global_num_tokens_cpu=list(group_rows),
+            forward_mode=forward_mode,
+            global_num_tokens_cpu=[self.LIVE_ROWS, 0],
             global_num_token_non_padded=torch.tensor(
                 [self.LIVE_ROWS], dtype=torch.int32
             ),
@@ -1114,61 +1110,39 @@ class TestDecodeOnAttentionRowsCutoff(unittest.TestCase):
             # Another a2a dispatcher has no bound covering this layout.
             with self._backend(is_mori=False):
                 self.assertFalse(decode_on_attention_rows())
+            with envs.SGLANG_A2A_DECODE_ON_ATTENTION_ROWS.override(False):
+                self.assertFalse(decode_on_attention_rows())
 
-    def test_a_bucket_at_the_cutoff_replays_eagers_layout(self):
-        """Bucket 8 <= cutoff 8: replay agrees with eager on the same batch."""
+    def test_every_replayed_bucket_keeps_eagers_layout(self):
+        """A replay localizes the count the eager step would have, whatever
+        bucket it captured: nothing here reads the batch's rows."""
         with self._mori_decode(attn_tp_rank=1):
-            fb = self._decode_batch([self.LIVE_ROWS, 0])
+            fb = self._decode_batch()
             self.assertTrue(batch_on_attention_rows(fb))
-            self.assertTrue(batch_on_attention_rows(fb, self.MAX_ROWS))
-            self.assertEqual(
-                self._replayed_local_count(fb, padded_num_tokens=self.MAX_ROWS),
-                self._eager_local_count(),
-            )
-
-    def test_a_bucket_over_the_cutoff_leaves_eagers_layout(self):
-        """Bucket 12 > cutoff 8 on a batch whose live rows (6) are under it:
-        the replay slices the rows the eager step would have kept whole, and
-        rank 1 of 2 owns rows 6..11 -- none of them live. Both counts are right
-        for the layout their side took; they are not the same number."""
-        with self._mori_decode(attn_tp_rank=1):
-            fb = self._decode_batch([self.LIVE_ROWS, 0])
-            self.assertTrue(batch_on_attention_rows(fb))
-            self.assertFalse(batch_on_attention_rows(fb, self.BUCKET_OVER_CUTOFF))
-            replayed = self._replayed_local_count(
-                fb, padded_num_tokens=self.BUCKET_OVER_CUTOFF
-            )
-            self.assertEqual(replayed, 0)
-            self.assertNotEqual(replayed, self._eager_local_count())
-
-    def test_an_idle_dp_shard_decides_with_its_group(self):
-        """Every rank reads the DP-synchronized group rows, so an idle shard
-        cannot take the other layout and desync the dispatch."""
-        with self._mori_decode(attn_tp_rank=1):
-            busy = self._decode_batch([self.LIVE_ROWS, 0])
-            no_rows = torch.zeros(0, dtype=torch.int64)
-            idle = dataclasses.replace(busy, input_ids=no_rows)
-            for rows in (None, self.MAX_ROWS, self.BUCKET_OVER_CUTOFF):
+            for bucket in (self.LIVE_ROWS, 8, 12):
                 self.assertEqual(
-                    batch_on_attention_rows(idle, rows),
-                    batch_on_attention_rows(busy, rows),
-                    rows,
+                    self._replayed_local_count(fb, padded_num_tokens=bucket),
+                    self._eager_local_count(),
+                    bucket,
                 )
-            # Only a batch that never went through the DP sync falls back to
-            # this rank's own rows.
-            never_synced = dataclasses.replace(
-                busy,
-                global_num_tokens_cpu=None,
-                input_ids=torch.zeros(self.MAX_ROWS + 1, dtype=torch.int64),
-            )
-            self.assertFalse(batch_on_attention_rows(never_synced))
 
-    def test_an_extend_in_the_step_keeps_every_group_off_the_path(self):
+    def test_an_idle_step_takes_the_path_with_its_group(self):
+        """A rank idling through its DP group's decode step must dispatch on
+        the attention's rows like the ranks with work, or the group desyncs."""
+        with self._mori_decode(attn_tp_rank=1):
+            self.assertTrue(
+                batch_on_attention_rows(self._decode_batch(ForwardMode.IDLE))
+            )
+
+    def test_an_extend_keeps_every_group_off_the_path(self):
         """The groups must agree, so one extend anywhere takes the step off."""
         with self._mori_decode(attn_tp_rank=1):
-            fb = self._decode_batch([self.LIVE_ROWS, 0])
-            extending = dataclasses.replace(fb, is_extend_in_batch=True)
-            self.assertFalse(batch_on_attention_rows(extending))
+            self.assertFalse(
+                batch_on_attention_rows(self._decode_batch(ForwardMode.EXTEND))
+            )
+            mixed = self._decode_batch()
+            mixed.is_extend_in_batch = True
+            self.assertFalse(batch_on_attention_rows(mixed))
 
 
 class TestBuildPrefillRegistry(unittest.TestCase):
