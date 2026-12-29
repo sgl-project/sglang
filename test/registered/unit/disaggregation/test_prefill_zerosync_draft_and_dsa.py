@@ -213,6 +213,7 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
                 start_send_idx=128,
                 disagg_decode_prefix_len=128,
                 disagg_kv_sender=sender,
+                disagg_send_prefetch=None,
                 kv=NS(req_pool_idx=0),
             )
             with patch.object(pf, "async_d2h", wraps=pf.async_d2h) as d2h_spy:

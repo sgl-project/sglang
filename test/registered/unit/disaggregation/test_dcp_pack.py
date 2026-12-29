@@ -151,6 +151,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             start_send_idx=0,
             disagg_decode_prefix_len=0,
             disagg_kv_sender=sender,
+            disagg_send_prefetch=None,
         )
         events = []
         scheduler = SimpleNamespace(
@@ -249,13 +250,19 @@ class TestHostTensorIndicesEvent(CustomTestCase):
         req = SimpleNamespace(
             rid="chunked-overlap",
             bootstrap_host="10.0.0.1",
-            kv=SimpleNamespace(req_pool_idx=0, cache_protected_len=total),
+            kv=SimpleNamespace(
+                req_pool_idx=0, cache_protected_len=total, row_rebound=None
+            ),
             origin_input_ids=[0] * total,
             extend_end=10,
+            prefix_len=0,
             start_send_idx=0,
             disagg_decode_prefix_len=0,
             disagg_kv_sender=sender,
+            disagg_send_prefetch=None,
             skip_radix_cache_insert=True,
+            pending_bootstrap=False,
+            finished=lambda: False,
         )
         events = []
         scheduler = SimpleNamespace(
@@ -289,11 +296,21 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             "sglang.srt.disaggregation.prefill.get_memory",
             return_value=SimpleNamespace(enable_unified_memory=False),
         )
-        with no_unified:
+        with (
+            no_unified,
+            get_context().override_server_args(),
+        ):
             # Batch t launches chunk 1 (extend_end=10 -> aligned 8).
             _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
             self.assertEqual(len(events), 1)
             sender.prefetch_send_indices.assert_not_called()
+
+            # Another small chunk aligning to the same boundary (extend_end=11 -> 8)
+            # must keep the earlier Event instead of copying again.
+            req.extend_end = 11
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+            self.assertEqual(len(events), 1)
+            self.assertIs(req.disagg_send_prefetch[0].event, events[0])
 
             # Before chunk 1's result is processed, batch t+1 launches chunk 2
             # (extend_end=18 -> aligned 16, start_send_idx is still 0).
@@ -302,6 +319,17 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             self.assertEqual(len(events), 2)
             self.assertEqual(len(req.disagg_send_prefetch), 2)
             sender.prefetch_send_indices.assert_not_called()
+
+            # Real overlap runs checkpoint_disagg_prefill before _send_kv; with
+            # skip_radix_cache_insert or disabled prefix sharing, no rebind occurs
+            # and prefetched entries must survive.
+            req.extend_end = 10
+            SchedulerDisaggregationPrefillMixin.checkpoint_disagg_prefill(
+                scheduler, req
+            )
+            self.assertIs(req.kv.row_rebound, False)
+            self.assertEqual(len(req.disagg_send_prefetch), 2)
+            req.extend_end = 18
 
             # Chunk 1 result runs send_kv(end_idx=10): consumes P1, keeps P2.
             SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, 10)
@@ -342,21 +370,17 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             self.assertIs(sender.send.call_args.kwargs["indices_event"], events[3])
 
     def test_staging_multi_segment_send_reuses_prefetched_pages_and_state(self):
+        from sglang.srt.disaggregation.base.conn import StateType
+
         page_size, total = 4, 22
         manager = SimpleNamespace(
             enable_all_cp_ranks_for_transfer=False,
             kv_shard_size=1,
             kv_args=SimpleNamespace(
-                state_types=[NixlKVManager.StateType.REQUEST_ROW]
-                if hasattr(NixlKVManager, "StateType")
-                else [],
-                state_sub_pools=[],
+                state_types=[StateType.REQUEST_ROW],
+                state_sub_pools=[None],
             ),
         )
-        from sglang.srt.disaggregation.base.conn import StateType
-
-        manager.kv_args.state_types = [StateType.REQUEST_ROW]
-        manager.kv_args.state_sub_pools = [None]
         for on_device in (False, True):
             sender = SimpleNamespace(
                 supports_host_tensor_indices=True,
@@ -374,6 +398,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
                 start_send_idx=0,
                 disagg_decode_prefix_len=0,
                 disagg_kv_sender=sender,
+                disagg_send_prefetch=None,
                 skip_radix_cache_insert=True,
             )
             events = []
@@ -447,11 +472,15 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             kv=SimpleNamespace(req_pool_idx=0, row_rebound=None),
             origin_input_ids=[0] * 16,
             extend_end=8,
+            prefix_len=0,
             start_send_idx=0,
             disagg_decode_prefix_len=0,
             disagg_kv_sender=sender,
+            disagg_send_prefetch=None,
+            skip_radix_cache_insert=False,
             metadata_buffer_index=-1,
             pending_bootstrap=False,
+            finished=lambda: False,
         )
         scheduler = SimpleNamespace(
             enable_staging=False,
@@ -475,7 +504,10 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             "sglang.srt.disaggregation.prefill.get_memory",
             return_value=SimpleNamespace(enable_unified_memory=False),
         )
-        with no_unified:
+        with (
+            no_unified,
+            get_context().override_server_args(),
+        ):
             # Dropping an intermediate-only prefetch does not call drop_prefetched_send_indices.
             _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
             self.assertIsNotNone(req.disagg_send_prefetch)
@@ -493,6 +525,60 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             )
             self.assertIsNone(req.disagg_send_prefetch)
             sender.drop_prefetched_send_indices.assert_called_once_with()
+
+            # checkpoint_disagg_prefill preserves prefetch when prefix sharing is
+            # disabled (e.g. ChunkCache / --disable-radix-cache), and still drops it
+            # if a cache leaves row_rebound unset (fail-closed) or sets True.
+            scheduler.tree_cache = SimpleNamespace(
+                supports_prefix_sharing=lambda: False,
+                checkpoint=lambda r, up_to: None,
+            )
+            req.extend_end = 8
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+            SchedulerDisaggregationPrefillMixin.checkpoint_disagg_prefill(
+                scheduler, req
+            )
+            self.assertIs(req.kv.row_rebound, False)
+            self.assertIsNotNone(req.disagg_send_prefetch)
+
+            scheduler.tree_cache = SimpleNamespace(
+                supports_prefix_sharing=lambda: True,
+                checkpoint=lambda r, up_to: None,
+            )
+            SchedulerDisaggregationPrefillMixin.checkpoint_disagg_prefill(
+                scheduler, req
+            )
+            self.assertIsNone(req.disagg_send_prefetch)
+
+    def test_copy_mla_rows_into_pack_validates_cached_src_metadata(self):
+        from sglang.kernels.ops.kvcache.pd_dcp_gather import copy_mla_rows_into_pack
+
+        pack = torch.zeros(64, dtype=torch.uint8)
+        rows = torch.tensor([0, 1], dtype=torch.int32)
+        with self.assertRaisesRegex(ValueError, "length mismatch"):
+            copy_mla_rows_into_pack(
+                [0x1000, 0x2000],
+                rows,
+                pack,
+                [16],
+                src_metadata=torch.zeros(8, dtype=torch.int64),
+            )
+        with self.assertRaisesRegex(ValueError, "numel"):
+            copy_mla_rows_into_pack(
+                [0x1000, 0x2000],
+                rows,
+                pack,
+                [16, 16],
+                src_metadata=torch.zeros(4, dtype=torch.int64),
+            )
+        with self.assertRaisesRegex(ValueError, "contiguous"):
+            copy_mla_rows_into_pack(
+                [0x1000],
+                rows,
+                pack,
+                [16],
+                src_metadata=torch.zeros(8, dtype=torch.int64)[::2],
+            )
 
 
 class TestTryDcpPack(CustomTestCase):

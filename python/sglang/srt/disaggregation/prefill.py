@@ -556,6 +556,21 @@ def _prefetch_last_send_indices(scheduler: Scheduler, batch: ScheduleBatch) -> N
         end = raw_end if last else _align_non_last_send_end(scheduler, req, raw_end)
         if start > end or (not last and end <= start):
             continue
+        existing = getattr(req, "disagg_send_prefetch", None)
+        if not isinstance(existing, list):
+            existing = None
+        if (
+            not last
+            and existing is not None
+            and any(
+                not p.last
+                and p.end == end
+                and p.decode_prefix_len == req.disagg_decode_prefix_len
+                and p.start <= start
+                for p in existing
+            )
+        ):
+            continue
         pages, ledger = _send_page_indices(scheduler, req, start, end, True)
         if last:
             state = _send_state_indices(scheduler, req, True)
@@ -567,13 +582,7 @@ def _prefetch_last_send_indices(scheduler: Scheduler, batch: ScheduleBatch) -> N
         entry = _SendPrefetch(
             start, end, last, req.disagg_decode_prefix_len, pages, ledger, state, event
         )
-        existing = getattr(req, "disagg_send_prefetch", None)
-        if isinstance(existing, list):
-            queue = [p for p in existing if p.end < end]
-        elif isinstance(existing, _SendPrefetch) and existing.end < end:
-            queue = [existing]
-        else:
-            queue = []
+        queue = [p for p in existing if p.end < end] if existing is not None else []
         queue.append(entry)
         req.disagg_send_prefetch = queue
 
@@ -581,11 +590,10 @@ def _prefetch_last_send_indices(scheduler: Scheduler, batch: ScheduleBatch) -> N
 def _drop_send_prefetch(req: Req) -> None:
     """Forget a request's queued send indices: the send copies them."""
     existing = getattr(req, "disagg_send_prefetch", None)
-    if existing is None:
+    if not isinstance(existing, list):
         return
-    entries = existing if isinstance(existing, list) else [existing]
     req.disagg_send_prefetch = None
-    if any(getattr(p, "last", True) for p in entries):
+    if any(p.last for p in existing):
         req.disagg_kv_sender.drop_prefetched_send_indices()
 
 
@@ -601,9 +609,9 @@ def _take_send_prefetch(
 ) -> Optional[_SendPrefetch]:
     """Consume or borrow the prefetched indices matching this send range."""
     existing = getattr(req, "disagg_send_prefetch", None)
-    if existing is None:
+    if not isinstance(existing, list):
         return None
-    queue = list(existing) if isinstance(existing, list) else [existing]
+    queue = list(existing)
     cand: Optional[_SendPrefetch] = None
     if last:
         req.disagg_send_prefetch = None
@@ -627,7 +635,7 @@ def _take_send_prefetch(
         and host_indices
         and cand.decode_prefix_len == req.disagg_decode_prefix_len
         and start_idx >= cand.start
-        and end_idx <= cand.end
+        and (end_idx == cand.end if last else end_idx <= cand.end)
         and (start_idx - cand.start) % page_size == 0
         and (
             not scheduler.enable_staging

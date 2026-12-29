@@ -96,6 +96,23 @@ def copy_mla_rows_into_pack(
         src_metadata = make_ptr_table(metadata, device=pack.device)
     elif not kv_data_ptrs:
         return
+    else:
+        if len(kv_data_ptrs) != len(token_item_lens):
+            raise ValueError(
+                f"MLA pack metadata length mismatch: {len(kv_data_ptrs)} pointers "
+                f"vs {len(token_item_lens)} item lengths"
+            )
+        if src_metadata.device != pack.device:
+            raise ValueError(
+                f"src_metadata device {src_metadata.device} != pack device {pack.device}"
+            )
+        if not src_metadata.is_contiguous():
+            raise ValueError("src_metadata must be contiguous")
+        expected_numel = 4 * len(kv_data_ptrs)
+        if src_metadata.numel() != expected_numel:
+            raise ValueError(
+                f"src_metadata numel {src_metadata.numel()} != expected {expected_numel}"
+            )
 
     n = int(row_indices.numel())
     max_item_len = max(int(item_len) for item_len in token_item_lens)

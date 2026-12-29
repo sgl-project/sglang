@@ -74,10 +74,7 @@ class PackedKVSender:
     ):
         num_tokens = len(pages) * page_size
         tensor_bytes = num_tokens * dst_token_bytes
-        if (
-            getattr(self.buffer, "device_module", None) is not None
-            and self.buffer.device.index is not None
-        ):
+        if self.buffer.device.index is not None:
             self.buffer.device_module.set_device(self.gpu_id)
         pages_cpu = torch.as_tensor(pages, dtype=torch.int64)
         stream = self.buffer.get_gather_stream()

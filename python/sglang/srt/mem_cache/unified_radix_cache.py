@@ -2304,6 +2304,7 @@ class UnifiedRadixCache(BasePrefixCache):
             if is_finished:
                 for comp in self._components_tuple:
                     comp.cleanup_after_caching_req(req, is_finished=True)
+            req.kv.row_rebound = False
             return
 
         kv_indices_orig = self.req_to_token_pool.req_to_token[
@@ -2348,6 +2349,7 @@ class UnifiedRadixCache(BasePrefixCache):
             is_bigram=self.tree_core.is_eagle,
         )
 
+        freed_out_of_window = False
         if (
             not is_finished
             # A finished request's final insert keeps every live SWA row; its
@@ -2367,12 +2369,15 @@ class UnifiedRadixCache(BasePrefixCache):
                 frontier = len(token_ids) - 1
             for comp in self._components_tuple:
                 comp.free_out_of_window_slots(req, frontier, insert_params)
+            freed_out_of_window = True
 
         if effective_cache_len <= 0:
             for comp in self._components_tuple:
                 comp.cleanup_after_caching_req(
                     req, is_finished=is_finished, insert_params=insert_params
                 )
+            if not freed_out_of_window:
+                req.kv.row_rebound = False
             return
 
         kv_indices = kv_indices_orig[:effective_cache_len]
@@ -2426,6 +2431,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 comp.cleanup_after_caching_req(
                     req=req, is_finished=is_finished, insert_params=cleanup_params
                 )
+            req.kv.row_rebound = False
             return
         req.kv.record_insert(page_aligned_len, result.prefix_len)
         last_node = result.last_device_node

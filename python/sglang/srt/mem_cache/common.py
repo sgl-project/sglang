@@ -325,8 +325,12 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
         # retracted or rebootstrapped request resumes with its decode-computed
         # output KV committed; inserting it would protect slots the finish frees.
         up_to = min(up_to, len(req.origin_input_ids))
-    if not req.skip_radix_cache_insert:
+    if req.skip_radix_cache_insert:
+        req.kv.row_rebound = False
+    else:
         tree_cache.checkpoint(req, up_to=up_to)
+        if not tree_cache.supports_prefix_sharing() and req.kv.row_rebound is None:
+            req.kv.row_rebound = False
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end
 
