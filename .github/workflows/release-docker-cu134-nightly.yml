@@ -65,6 +65,7 @@ jobs:
       - name: Build image
         run: |
           set -euo pipefail
+          IMAGE="${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.tag }}"
           docker buildx build \
             --builder default \
             --progress=plain \
@@ -73,8 +74,11 @@ jobs:
             --build-arg BRANCH_TYPE=local \
             --build-arg BUILD_TYPE=all \
             --build-arg BUILD_JOBS="$(nproc)" \
+            --build-arg SGLANG_BUILD_COMMIT="$(git rev-parse HEAD)" \
+            --build-arg SGLANG_IMAGE_TAG="${IMAGE}" \
+            --build-arg SGLANG_BUILD_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             -f docker/Dockerfile.cu134 \
-            -t "${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.tag }}" \
+            -t "${IMAGE}" \
             .
 
       - name: Push image
