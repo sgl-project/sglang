@@ -1712,7 +1712,36 @@ class EngramEmbedding(nn.Module):
             return self.weight.data_ptr(), self.scale.data_ptr()
         return self._host_table_ptrs
 
+    def _local_row_slice_and_dst(
+        self, param: nn.Parameter
+    ) -> tuple[slice, torch.Tensor]:
+        rows = slice(self.row_start, self.row_start + self.rows)
+        dst = param.data[rows] if self._shared else param.data
+        return rows, dst
+
+    def cpu_row_slice_target(
+        self, param: nn.Parameter
+    ) -> Optional[tuple[tuple[int, int], torch.Tensor]]:
+        if (
+            self.weight.device.type != "cpu"
+            or self.weight.dtype == torch.int8
+            or (param is not self.weight and param is not self.scale)
+        ):
+            return None
+        rows, dst = self._local_row_slice_and_dst(param)
+        return (rows.start, rows.stop), dst
+
     def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):
+        rows, dst = self._local_row_slice_and_dst(param)
+        # Fast path: loader already populated this rank's row slice in dst.
+        if (
+            loaded_weight.device == dst.device
+            and loaded_weight.data_ptr() == dst.data_ptr()
+            and loaded_weight.shape == dst.shape
+        ):
+            if self.host_table is not None:
+                self.host_table.dirty = True
+            return
         if self.weight.dtype == torch.int8:
             if param is self.scale:
                 if loaded_weight.dtype not in (torch.float8_e8m0fnu, torch.uint8):
@@ -1720,8 +1749,6 @@ class EngramEmbedding(nn.Module):
                 loaded_weight = loaded_weight.view(torch.uint8)
             elif loaded_weight.dtype != torch.int8:
                 raise ValueError("INT8 Engram weights must have dtype torch.int8")
-        rows = slice(self.row_start, self.row_start + self.rows)
-        dst = param.data[rows] if self._shared else param.data
         src = loaded_weight[rows]
         # Outside INT8 scales, uint8 denotes a packed MXFP4 table.
         src_mxfp4, dst_mxfp4 = src.dtype == torch.uint8, dst.dtype == torch.uint8
