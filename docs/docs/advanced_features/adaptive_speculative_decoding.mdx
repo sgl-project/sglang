@@ -11,8 +11,9 @@ It is designed for workloads whose accept length changes over time, where one st
 
 - Only `--speculative-algorithm EAGLE` or `EAGLE3`
 - Only `--speculative-eagle-topk 1`
-- No attention DP. `--enable-two-batch-overlap` is supported on the EP path
+- No attention DP. `--enable-two-batch-overlap` is supported on the EP path with `EAGLE`/MTP drafts
 - If any of these conditions is not met, SGLang falls back to static speculative settings
+- `EAGLE3` with `--enable-two-batch-overlap` does not work, static or adaptive, on targets whose overlapped layers do not capture auxiliary hidden states, such as Qwen3-MoE and DeepSeek-V2/V3. There is no fallback for this case
 
 ## Why adaptive steps help
 

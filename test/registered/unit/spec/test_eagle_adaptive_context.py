@@ -206,7 +206,7 @@ class TestEagleAdaptiveContext(CustomTestCase):
         self.worker._target_worker.model_runner._get_attention_backend.assert_not_called()
 
     def build_tiers(self):
-        """Startup at 3 steps, then the adaptive controller builds the 5-step tier."""
+        """Startup at 3 steps, then the adaptive controller builds tiers 0 and 5."""
         worker = self.worker
         del worker._override_worker_state
         worker.speculative_num_steps, worker.speculative_num_draft_tokens = 3, 4
@@ -222,7 +222,7 @@ class TestEagleAdaptiveContext(CustomTestCase):
             attn_backend=target.attn_backend
         )
         policy = SimpleNamespace(
-            candidate_steps=[3, 5],
+            candidate_steps=[0, 3, 5],
             set_cuda_graph_bs=lambda bs: None,
             cuda_graph_bs_for_step=lambda step: None,
         )
@@ -266,38 +266,51 @@ class TestEagleAdaptiveContext(CustomTestCase):
         ):
             yield
 
+    def switch_tiers(self, controller, target):
+        """Return each tier's target backend, asserting every revisit restores it."""
+        startup = target.attn_backend
+        by_steps = {3: startup}
+        for steps in (5, 3, 0, 3, 5, 0, 5, 3):
+            controller._activate(steps)
+            backend = by_steps.setdefault(steps, target.attn_backend)
+            self.assertEqual(self.worker.speculative_num_steps, steps)
+            self.assertIs(target.attn_backend, backend)
+            self.assertIs(target.decode_cuda_graph_runner.attn_backend, backend)
+        return [by_steps[steps] for steps in (3, 0, 5)]
+
     def test_tier_switches_keep_the_tbo_dispatcher(self):
         """A switch replaces the target backend wholesale; two-batch overlap needs
-        the dispatcher and both children in every tier, not only at startup."""
+        the dispatcher and both children in every tier, not only at startup.
+        Steps 0 disables drafting, not the target's overlap."""
         with self.leaf_backend_runtime(tbo=True):
             controller, target = self.build_tiers()
-            startup = target.attn_backend
-            seen = []
-            for steps in (5, 3, 5, 3):
-                controller._activate(steps)
-                backend = target.attn_backend
-                seen.append(backend)
-                self.assertIsInstance(backend, TboAttnBackend)
-                self.assertIs(target.decode_cuda_graph_runner.attn_backend, backend)
+            tiers = self.switch_tiers(controller, target)
 
-        tier = seen[0]
-        self.assertIs(seen[1], startup)
-        self.assertIs(seen[2], tier)
-        self.assertIs(seen[3], startup)
-
-        # No leaf serves two roles or two tiers: each holds per-forward metadata.
-        leaves = [
-            leaf for tbo in (startup, tier) for leaf in (tbo.primary, *tbo.children)
-        ]
-        self.assertEqual(len({id(leaf) for leaf in leaves}), 6)
-        self.assertEqual(
-            [leaf.owns_workspace for leaf in leaves], [False] * 3 + [True] * 3
-        )
-        self.assertFalse(target.init_new_workspace)
-        for backend in (startup, tier):
+        for backend in tiers:
+            self.assertIsInstance(backend, TboAttnBackend)
             self.assertIs(backend.token_to_kv_pool, target.token_to_kv_pool)
             self.assertEqual(backend.prefill_attention_backend_str, "leaf")
             self.assertEqual(backend.decode_attention_backend_str, "leaf")
+
+        # No leaf serves two roles or two tiers: each holds per-forward metadata.
+        leaves = [leaf for tbo in tiers for leaf in (tbo.primary, *tbo.children)]
+        self.assertEqual(len({id(leaf) for leaf in leaves}), 9)
+        self.assertEqual(
+            [leaf.owns_workspace for leaf in leaves], [False] * 3 + [True] * 6
+        )
+        self.assertFalse(target.init_new_workspace)
+
+    def test_tier_switches_without_tbo_use_plain_backends(self):
+        with self.leaf_backend_runtime(tbo=False):
+            controller, target = self.build_tiers()
+            tiers = self.switch_tiers(controller, target)
+
+        for backend in tiers:
+            self.assertIsInstance(backend, _LeafBackend)
+        self.assertEqual(len({id(backend) for backend in tiers}), 3)
+        self.assertEqual(
+            [backend.owns_workspace for backend in tiers], [False, True, True]
+        )
 
     def test_only_a_tbo_target_gets_the_dispatcher(self):
         for tbo, is_draft_worker in ((False, False), (True, True)):
