@@ -720,10 +720,13 @@ inline __attribute__((always_inline)) __m512 _mm512_fexp_u20_ps(const __m512 val
   return _mm512_castsi512_ps(casted_integer);
 }
 
-// Full-precision (23-bit) reciprocal via rcp14 + 1 Newton-Raphson step (~2x faster than vdivps)
+// Full-precision (23-bit) reciprocal via rcp14 + 1 Newton-Raphson step (~2x faster than vdivps).
+// Keeps plain rcp14 on non-finite/zero lanes where 2 - x * r would produce NaN (e.g. inf * 0).
 inline __attribute__((always_inline)) __m512 _mm512_rcp14_nr_ps(__m512 x) {
   __m512 r = _mm512_rcp14_ps(x);
-  return _mm512_mul_ps(r, _mm512_fnmadd_ps(x, r, _mm512_set1_ps(2.0f)));
+  __m512 corr = _mm512_fnmadd_ps(x, r, _mm512_set1_ps(2.0f));
+  __mmask16 valid = _mm512_cmp_ps_mask(corr, _mm512_setzero_ps(), _CMP_GT_OQ);
+  return _mm512_mask_mul_ps(r, valid, r, corr);
 }
 
 // sigmoid(x) = 1 / (1 + exp(-x)); avoid vdivps via rcp14

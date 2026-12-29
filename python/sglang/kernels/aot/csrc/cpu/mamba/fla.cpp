@@ -1449,7 +1449,8 @@ inline void precompute_delta_rule_step(
     const scalar_t* __restrict__ q_t,
     const scalar_t* __restrict__ k_t,
     const scalar_t* __restrict__ a_t,
-    const std::conditional_t<IS_KDA, float, scalar_t>* __restrict__ dt_t,
+    const void* __restrict__ dt_t,
+    bool dt_bias_is_fp32,
     const scalar_t* __restrict__ b_t,
     float A_val,
     float scale,
@@ -1497,8 +1498,18 @@ inline void precompute_delta_rule_step(
       __m512i a16 = _mm512_loadu_si512(a_t + d);
       __m512 a0 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(a16, 0));
       __m512 a1 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(a16, 1));
-      __m512 x0 = _mm512_add_ps(a0, _mm512_loadu_ps(dt_t + d));
-      __m512 x1 = _mm512_add_ps(a1, _mm512_loadu_ps(dt_t + d + 16));
+      __m512 dt0, dt1;
+      if (dt_bias_is_fp32) {
+        const float* dt_f32 = static_cast<const float*>(dt_t);
+        dt0 = _mm512_loadu_ps(dt_f32 + d);
+        dt1 = _mm512_loadu_ps(dt_f32 + d + 16);
+      } else {
+        __m512i dt16 = _mm512_loadu_si512(static_cast<const scalar_t*>(dt_t) + d);
+        dt0 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(dt16, 0));
+        dt1 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(dt16, 1));
+      }
+      __m512 x0 = _mm512_add_ps(a0, dt0);
+      __m512 x1 = _mm512_add_ps(a1, dt1);
       __m512 g0, g1;
       if (has_lower_bound) {
         __m512 e0 = _mm512_exp_u20_ps(_mm512_mul_ps(v_neg_A, x0));
@@ -1526,7 +1537,9 @@ inline void precompute_delta_rule_step(
       _mm512_store_ps(kd_buf + d + 16, _mm512_mul_ps(kn1, d1));
     });
   } else {
-    const float x = static_cast<float>(*a_t) + static_cast<float>(*dt_t);
+    const float dt_val =
+        dt_bias_is_fp32 ? *static_cast<const float*>(dt_t) : static_cast<float>(*static_cast<const scalar_t*>(dt_t));
+    const float x = static_cast<float>(*a_t) + dt_val;
     g_val_exp = std::exp(-A_val * softplus(x, softplus_threshold));
     const __m512 vg_exp = _mm512_set1_ps(g_val_exp);
     Unroll<COLS32>{}([&](auto col) {
@@ -1729,7 +1742,8 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
     const scalar_t* __restrict__ v_ptr,
     const param_t* __restrict__ A_log_ptr,
     const scalar_t* __restrict__ a_ptr,
-    const std::conditional_t<IS_KDA, float, scalar_t>* __restrict__ dt_bias_ptr,
+    const void* __restrict__ dt_bias_ptr,
+    bool dt_bias_is_fp32,
     const scalar_t* __restrict__ b_ptr,
     const int32_t* __restrict__ initial_state_indices,
     const int32_t* __restrict__ cu_seqlens,
@@ -1801,6 +1815,10 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
 
           float g_val_exp = 1.0f;
           float beta_val = 0.0f;
+          const void* dt_t =
+              dt_bias_is_fp32
+                  ? static_cast<const void*>(static_cast<const float*>(dt_bias_ptr) + (IS_KDA ? hv * D : hv))
+                  : static_cast<const void*>(static_cast<const scalar_t*>(dt_bias_ptr) + (IS_KDA ? hv * D : hv));
           precompute_delta_rule_step<scalar_t, IS_KDA>(
               q_buf,
               k_buf,
@@ -1811,7 +1829,8 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
               q_ptr + t * q_strideT + h * q_strideH,
               k_ptr + t * k_strideT + h * k_strideH,
               IS_KDA ? (a_ptr + t * a_strideT + hv * a_strideH) : (a_ptr + t * a_strideT + hv),
-              IS_KDA ? (dt_bias_ptr + hv * D) : (dt_bias_ptr + hv),
+              dt_t,
+              dt_bias_is_fp32,
               b_ptr + t * b_strideT + hv,
               A_val,
               scale,
@@ -1862,6 +1881,10 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
       int64_t seqlen = cu_seqlens[bs + 1] - cu_seqlens[bs];
       int64_t h = hv / HG;
       float A_val = std::exp(static_cast<float>(A_log_ptr[hv]));
+      const void* dt_t =
+          dt_bias_is_fp32
+              ? static_cast<const void*>(static_cast<const float*>(dt_bias_ptr) + (IS_KDA ? hv * D : hv))
+              : static_cast<const void*>(static_cast<const scalar_t*>(dt_bias_ptr) + (IS_KDA ? hv * D : hv));
 
       int64_t cache_idx = intermediate_states_ptr != nullptr ? intermediate_indices_ptr[bs] : -1;
 
@@ -1897,7 +1920,8 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
                 q_ptr + t * q_strideT + h * q_strideH,
                 k_ptr + t * k_strideT + h * k_strideH,
                 IS_KDA ? (a_ptr + t * a_strideT + hv * a_strideH) : (a_ptr + t * a_strideT + hv),
-                IS_KDA ? (dt_bias_ptr + hv * D) : (dt_bias_ptr + hv),
+                dt_t,
+                dt_bias_is_fp32,
                 b_ptr + t * b_strideT + hv,
                 A_val,
                 scale,
@@ -1949,7 +1973,8 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
                 q_ptr + t * q_strideT + h * q_strideH,
                 k_ptr + t * k_strideT + h * k_strideH,
                 IS_KDA ? (a_ptr + t * a_strideT + hv * a_strideH) : (a_ptr + t * a_strideT + hv),
-                IS_KDA ? (dt_bias_ptr + hv * D) : (dt_bias_ptr + hv),
+                dt_t,
+                dt_bias_is_fp32,
                 b_ptr + t * b_strideT + hv,
                 A_val,
                 scale,
@@ -2034,7 +2059,6 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
           const scalar_t* __restrict__ k_t = k_ptr + t * k_strideT + h * k_strideH;
           const scalar_t* __restrict__ a_t =
               IS_KDA ? (a_ptr + t * a_strideT + hv * a_strideH) : (a_ptr + t * a_strideT + hv);
-          const auto* __restrict__ dt_t = IS_KDA ? (dt_bias_ptr + hv * D) : (dt_bias_ptr + hv);
           const scalar_t* __restrict__ b_t = b_ptr + t * b_strideT + hv;
           precompute_delta_rule_step<scalar_t, IS_KDA>(
               q_buf[0],
@@ -2047,6 +2071,7 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
               k_t,
               a_t,
               dt_t,
+              dt_bias_is_fp32,
               b_t,
               A_val,
               scale,
@@ -3904,7 +3929,11 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
   CHECK_EQ(dt_bias.numel(), Hv * (is_kda ? D : 1));
   CHECK_EQ(a.scalar_type(), at::kBFloat16);
   CHECK_EQ(b.scalar_type(), at::kBFloat16);
-  CHECK_EQ(dt_bias.scalar_type(), is_kda ? at::kFloat : at::kBFloat16);
+  TORCH_CHECK(
+      dt_bias.scalar_type() == at::kFloat || dt_bias.scalar_type() == at::kBFloat16,
+      __func__,
+      ": expect dt_bias dtype to be float32 or bfloat16");
+  const bool dt_bias_is_fp32 = dt_bias.scalar_type() == at::kFloat;
 
   const int32_t* cu_seqlens_ptr = cu_seqlens.data_ptr<int32_t>();
   const int64_t active_tokens = num_seqs > 0 ? cu_seqlens_ptr[num_seqs] : 0;
@@ -3994,7 +4023,8 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
       v.data_ptr<scalar_t>(),                                                        \
       A_log.data_ptr<param_t>(),                                                     \
       a.data_ptr<scalar_t>(),                                                        \
-      dt_bias.data_ptr<std::conditional_t<IS_KDA, float, scalar_t>>(),               \
+      dt_bias.data_ptr(),                                                            \
+      dt_bias_is_fp32,                                                               \
       b.data_ptr<scalar_t>(),                                                        \
       initial_state_indices.data_ptr<int32_t>(),                                     \
       cu_seqlens_ptr,                                                                \

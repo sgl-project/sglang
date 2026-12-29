@@ -3,16 +3,14 @@ from typing import Optional
 import torch
 from sgl_kernel.mamba import chunk_kda_cpu
 
-from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
-    LinearAttnKernelBase,
-)
+from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKernel
 
 fused_sigmoid_gating_delta_rule_update_cpu = (
     torch.ops.sgl_kernel.fused_sigmoid_gating_delta_rule_update_cpu
 )
 
 
-class CpuKDAKernel(LinearAttnKernelBase):
+class CpuKDAKernel(TritonKDAKernel):
     """AMX/AVX-512 CPU kernel backend for KDA (Kimi Delta Attention) linear attention."""
 
     supports_request_scratch = True

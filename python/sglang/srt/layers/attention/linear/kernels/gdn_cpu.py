@@ -3,16 +3,14 @@ from typing import Optional
 import torch
 from sgl_kernel.mamba import chunk_gated_delta_rule_cpu
 
-from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
-    LinearAttnKernelBase,
-)
+from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 
 fused_sigmoid_gating_delta_rule_update_cpu = (
     torch.ops.sgl_kernel.fused_sigmoid_gating_delta_rule_update_cpu
 )
 
 
-class CpuGDNKernel(LinearAttnKernelBase):
+class CpuGDNKernel(TritonGDNKernel):
     """AMX/AVX-512 CPU kernel backend for GDN (Gated Delta Network) linear attention."""
 
     supports_request_scratch = True
