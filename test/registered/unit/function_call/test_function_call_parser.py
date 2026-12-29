@@ -4436,7 +4436,7 @@ class TestLfm2Detector(unittest.TestCase):
 
 
 class TestCohereCommand4Detector(unittest.TestCase):
-    def test_streaming_tool_index_is_call_ordinal(self):
+    def test_calls_across_action_blocks(self):
         """Streamed calls are numbered in emission order. Two calls to one
         tool must not share an index (a client would merge them), and the
         numbering continues across action blocks."""
@@ -4446,24 +4446,31 @@ class TestCohereCommand4Detector(unittest.TestCase):
         ]
         detector = CohereCommand4Detector()
 
-        result1 = detector.parse_streaming_increment(
+        first = (
             '<|START_ACTION|>[{"tool_call_id": "0", "tool_name": "calculator", '
             '"parameters": {"expression": "1+1"}}, {"tool_call_id": "1", '
             '"tool_name": "calculator", "parameters": {"expression": "2+2"}}]'
-            "<|END_ACTION|>",
-            tools,
+            "<|END_ACTION|>"
         )
-        result2 = detector.parse_streaming_increment(
+        second = (
             '<|START_ACTION|>[{"tool_call_id": "2", "tool_name": "search", '
-            '"parameters": {"query": "hotels"}}]<|END_ACTION|>',
-            tools,
+            '"parameters": {"query": "hotels"}}]<|END_ACTION|>'
         )
 
+        result1 = detector.parse_streaming_increment(first, tools)
+        result2 = detector.parse_streaming_increment(second, tools)
         calls = result1.calls + result2.calls
         self.assertEqual(
             [call.name for call in calls], ["calculator", "calculator", "search"]
         )
         self.assertEqual([call.tool_index for call in calls], [0, 1, 2])
+
+        result = detector.detect_and_parse("Plan: " + first + second, tools)
+        self.assertEqual(result.normal_text, "Plan: ")
+        self.assertEqual(
+            [(c.name, c.parameters) for c in result.calls],
+            [(c.name, c.parameters) for c in calls],
+        )
 
 
 class TestGigaChat3Detector(unittest.TestCase):
