@@ -194,6 +194,7 @@ def test_retry_budget_preserves_failure_and_report(tmp_path, monkeypatch, capfd)
 def test_retry_exhaustion_preserves_failure_without_rerunning_passed_items(
     tmp_path, monkeypatch, capfd
 ):
+    monkeypatch.setenv("DIFFUSION_RETRY_DIR", str(tmp_path))
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.delenv("SGLANG_DIFFUSION_RETRY_DEADLINE", raising=False)
     test_file = tmp_path / "test_exhaustion.py"
@@ -217,9 +218,9 @@ def test_retry_exhaustion_preserves_failure_without_rerunning_passed_items(
     assert executed == ["persistent_failure"]
     assert results == {"persistent_failure": "fail"}
     assert test_file.with_suffix(".passed").exists()
-    assert len(test_file.with_suffix(".failed").read_text().splitlines()) == 7
-    assert output.count("Starting pytest attempt") == 7
-    assert "Max retry exceeded (6)" in output
+    assert len(test_file.with_suffix(".failed").read_text().splitlines()) == 4
+    assert output.count("Starting pytest attempt") == 4
+    assert "Job retry limit reached (3 retries)" in output
 
 
 def test_retry_estimate_excludes_successful_cases(tmp_path):
