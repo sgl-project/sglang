@@ -1065,7 +1065,7 @@ The [Ascend best practice](/docs/hardware-platforms/ascend-npus/model-deployment
 
 ```bash Command
 # 1×A3, PD co-located
-python -m sglang.benchmark.server_traffic \
+python -m sglang.benchmark.serving \
   --dataset-name random --backend sglang \
   --host 127.0.0.1 --port 30000 \
   --max-concurrency 224 --num-prompts 896 \
@@ -1075,7 +1075,7 @@ python -m sglang.benchmark.server_traffic \
 
 ```bash Command
 # 2×A3, PD disaggregated (through the Router)
-python -m sglang.benchmark.server_traffic \
+python -m sglang.benchmark.serving \
   --dataset-name random --backend sglang \
   --host 127.0.0.1 --port 6688 \
   --max-concurrency 416 --num-prompts 1664 --request-rate 24 \
