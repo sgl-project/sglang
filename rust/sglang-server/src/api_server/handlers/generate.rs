@@ -16,8 +16,8 @@ use crate::utils::error::Error;
 
 use super::handle::{CoreHandle, ExpectedResponse, LastOutput, RuntimeCall};
 use crate::api_server::core::{
-    BodySnapshot, CoreError, CoreEvent, InFlight, LoggedHeaders, OpenAiRequest, RawBody,
-    ReceivedAs, RequestMetrics, RequestRecord, prefetch,
+    BodySnapshot, CoreError, CoreEvent, DumpedResponse, InFlight, LoggedHeaders, OpenAiRequest,
+    RawBody, ReceivedAs, RequestDump, RequestLog, RequestMetrics, RequestRecord, prefetch,
 };
 
 impl CoreHandle {
@@ -54,15 +54,17 @@ impl CoreHandle {
         raw: Option<RawBody>,
         headers: &http::HeaderMap,
     ) -> Option<BodySnapshot> {
-        self.inner
-            .request_log
-            .as_ref()?
-            .snapshot_body(body, raw, headers)
+        self.request_log()?.snapshot_body(body, raw, headers)
+    }
+
+    /// The request log in force; `None` while nothing is logged or kept.
+    fn request_log(&self) -> Option<Arc<RequestLog>> {
+        self.inner.request_log.as_ref()?.current()
     }
 
     /// The whitelisted headers a built request's log lines carry.
     pub(crate) fn logged_headers(&self, headers: &http::HeaderMap) -> LoggedHeaders {
-        match &self.inner.request_log {
+        match self.request_log() {
             Some(log) => log.logged_headers(headers),
             None => LoggedHeaders::default(),
         }
@@ -70,9 +72,7 @@ impl CoreHandle {
 
     /// Whether OpenAI requests get their own request-log line.
     pub(crate) fn logs_openai_requests(&self) -> bool {
-        self.inner
-            .request_log
-            .as_ref()
+        self.request_log()
             .is_some_and(|log| log.logs_openai_requests())
     }
 
@@ -83,7 +83,7 @@ impl CoreHandle {
         body: &[u8],
         headers: &http::HeaderMap,
     ) {
-        if let Some(log) = &self.inner.request_log {
+        if let Some(log) = self.request_log() {
             log.openai_received(request, body, headers);
         }
     }
@@ -92,7 +92,13 @@ impl CoreHandle {
     /// [`RequestLog::crash_dump_snapshot`](crate::api_server::core::RequestLog::crash_dump_snapshot));
     /// `None` without `--crash-dump-folder`.
     pub(crate) fn crash_dump_snapshot(&self) -> Option<Vec<u8>> {
-        self.inner.request_log.as_ref()?.crash_dump_snapshot()
+        self.request_log()?.crash_dump_snapshot()
+    }
+
+    /// The request dumps waiting to be written; `None` on a server whose
+    /// logging cannot be changed.
+    pub(crate) fn waiting_request_dumps(&self) -> Option<&flume::Receiver<RequestDump>> {
+        Some(self.inner.request_log.as_ref()?.dumper()?.waiting())
     }
 
     /// Register a generation under the public ID `rid` before its request
@@ -137,7 +143,7 @@ impl CoreHandle {
     ) -> Result<CoreCall, CoreError> {
         let created_at = received.created_at();
         self.set_default_priority(&mut request);
-        let record = self
+        let mut record = self
             .receive(std::slice::from_ref(&request), received, false, true)
             .pop();
         self.validate(std::slice::from_ref(&request))?;
@@ -151,6 +157,9 @@ impl CoreHandle {
                 // on its abort output without starting the request.
             }
             result = self.prepare_generations(std::slice::from_mut(&mut request)) => result?,
+        }
+        if let Some(record) = &mut record {
+            record.keep_inputs(&mut request);
         }
         let metrics = self.request_metrics(&request, created_at);
         let prompt_token_ids = request.prompt_token_ids.clone();
@@ -206,7 +215,15 @@ impl CoreHandle {
         batch: bool,
         log_metrics: bool,
     ) -> Vec<RequestRecord> {
-        match &self.inner.request_log {
+        let log = match &received {
+            // A body keeps the log its snapshot was taken for; without one
+            // nothing was on when it came in.
+            ReceivedAs::Body { snapshot, .. } => {
+                snapshot.as_ref().map(|snapshot| snapshot.log().clone())
+            }
+            ReceivedAs::Typed(_) => self.request_log(),
+        };
+        match log {
             Some(log) => log.receive(requests, received, batch, log_metrics),
             None => Vec::new(),
         }
@@ -271,12 +288,15 @@ impl CoreHandle {
         .await?;
 
         let mut calls = Vec::with_capacity(requests.len());
-        for (((request, generation), in_flight), record) in requests
+        for (((mut request, generation), in_flight), mut record) in requests
             .into_iter()
             .zip(generations)
             .zip(in_flight)
             .zip(records)
         {
+            if let Some(record) = &mut record {
+                record.keep_inputs(&mut request);
+            }
             let rid = request.rid.clone();
             let metrics = self.request_metrics(&request, created_at);
             let prompt_token_ids = request.prompt_token_ids.clone();
@@ -532,6 +552,11 @@ impl CoreCall {
             None,
             None,
         )
+    }
+
+    /// See [`RequestRecord::dumped_response`].
+    pub(crate) fn dumped_response(&self) -> Option<DumpedResponse> {
+        self.record.as_ref()?.dumped_response()
     }
 
     /// ID that adapters should return to their client.
@@ -1421,7 +1446,9 @@ mod tests {
                 peer_endpoints: Vec::new(),
                 metadata: CoreMetadata::default(),
                 metrics: None,
-                request_log: Some(crate::api_server::core::RequestLog::for_test(None, true)),
+                request_log: Some(crate::api_server::core::RequestLogControl::fixed(
+                    crate::api_server::core::RequestLog::for_test(None, true),
+                )),
                 generate_validator: None,
                 abort_hook: None,
             },

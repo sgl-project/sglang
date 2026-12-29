@@ -149,7 +149,7 @@ export const config = (() => {
         ''
       ];
       const launch = [
-        'python -m sglang.launch_server',
+        'sglang serve',
         '    --model-path "$MODEL_PATH"',
         '    --tokenizer-path "$TOKENIZER_PATH"',
         '    --device npu --tp-size 8 --quantization modelslim --dtype bfloat16',
@@ -202,7 +202,7 @@ export const config = (() => {
         ''
       ];
       const launch = [
-        'python3 -m sglang.launch_server',
+        'sglang serve',
         '    --model-path "$MODEL_PATH"',
         '    --host 127.0.0.1 --port 6688',
         '    --tp-size 16',
@@ -247,7 +247,7 @@ export const config = (() => {
     if (useAllreduceFusion) {
       cmd += 'SGLANG_USE_FUSED_PARALLEL_QKNORM=1 \\\n';
     }
-    cmd += 'python -m sglang.launch_server \\\n';
+    cmd += 'sglang serve \\\n';
     cmd += `  --model-path ${modelName}`;
 
     if (isXeon) {

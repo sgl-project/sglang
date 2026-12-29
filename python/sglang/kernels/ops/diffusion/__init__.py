@@ -65,6 +65,12 @@ _EXPORTS: dict[str, str] = {
     "moss_gated_resnorm_modulate_raw": "norm.moss_image_fusions_jit",
     "moss_norm_modulate_raw": "norm.moss_image_fusions_jit",
     "moss_qk_rmsnorm_rope_raw": "norm.moss_image_fusions_jit",
+    "can_use_ltx2_gated_resnorm": "norm.ltx2_resnorm_fusions_jit",
+    "can_use_ltx2_gated_resnorm_modulate": "norm.ltx2_resnorm_fusions_jit",
+    "can_use_ltx2_res_rmsnorm_dual_modulate": "norm.ltx2_resnorm_fusions_jit",
+    "ltx2_gated_resnorm": "norm.ltx2_resnorm_fusions_jit",
+    "ltx2_gated_resnorm_modulate": "norm.ltx2_resnorm_fusions_jit",
+    "ltx2_res_rmsnorm_dual_modulate": "norm.ltx2_resnorm_fusions_jit",
     "can_use_fused_scale_residual_norm_scale_shift_sycl": "norm.scale_residual_norm_scale_shift_sycl",
     "can_use_fused_scale_residual_norm_scale_shift_triton": "norm.scale_residual_norm_scale_shift_triton",
     "flydsl_norm_supports": "norm.fused_residual_norm_flydsl",
@@ -142,12 +148,12 @@ _EXPORTS: dict[str, str] = {
     "can_use_wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
     "wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
     "can_use_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
+    "can_use_qk_rmsnorm_rope_native": "norm.zimage_qk_rmsnorm_triton",
     "zimage_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
+    "zimage_qk_rmsnorm_rope_native": "norm.zimage_qk_rmsnorm_triton",
     "conv1d_fp64acc": "conv.conv1d_fp64acc_triton",
     "conv1d_depthwise_fma": "conv.depthwise_conv1d_triton",
     "conv_transpose1d_depthwise": "conv.depthwise_conv1d_triton",
-    "alias_free_upsample1d_r2_k12": "conv.alias_free_triton",
-    "alias_free_downsample1d_s2_k12": "conv.alias_free_triton",
     "aten_head_rmsnorm": "norm.aten_head_rmsnorm_triton",
     "aten_rms_norm_rocm": "norm.aten_rms_norm_rocm_triton",
     "aten_rms_norm_neox_rope_qk_rocm": "norm.aten_rms_norm_rocm_triton",
@@ -163,7 +169,15 @@ _EXPORTS: dict[str, str] = {
     "rmsnorm_scale_shift_per_token": "norm.rmsnorm_scale_shift_triton",
     "h3_vae_rmsnorm": "norm.h3_vae_fused_norm",
     "h3_vae_scale_add_rmsnorm": "norm.h3_vae_fused_norm",
+    "magi2_base_rmsnorm": "norm.magi2_modality_rmsnorm_triton",
+    "magi2_modality_rmsnorm": "norm.magi2_modality_rmsnorm_triton",
+    "magi2_prenorm_bypass": "norm.magi2_modality_rmsnorm_triton",
     # adaLN modulation, gating and timestep conditioning
+    "magi2_mhc_post_mix": "modulate.magi2_mhc_triton",
+    "magi2_mhc_pre_mix": "modulate.magi2_mhc_triton",
+    "magi2_mhc_pre_mix_rmsnorm": "modulate.magi2_mhc_triton",
+    "magi2_mhc_sinkhorn_pre_mix": "modulate.magi2_mhc_triton",
+    "magi2_unmerge_perm_head_gate": "modulate.magi2_mhc_triton",
     "indexed_gate_bf16": "modulate.indexed_modulation_triton",
     "indexed_gate_bf16_": "modulate.indexed_modulation_triton",
     "indexed_scale_shift_bf16_": "modulate.indexed_modulation_triton",
@@ -203,6 +217,7 @@ _EXPORTS: dict[str, str] = {
     "can_use_fused_rmsnorm_interleaved_rope": "rope.rmsnorm_interleaved_rope_cutedsl",
     "fused_rmsnorm_interleaved_rope_": "rope.rmsnorm_interleaved_rope_cutedsl",
     "fused_rmsnorm_interleaved_rope_into_blocks": "rope.rmsnorm_interleaved_rope_cutedsl",
+    "fused_rmsnorm_interleaved_rope_into_head_blocks": "rope.rmsnorm_interleaved_rope_cutedsl",
     "rmsnorm_interleaved_rope_block_cols": "rope.rmsnorm_interleaved_rope_cutedsl",
     "fused_qknorm_rope_pack_kv": "rope.qknorm_rope_jit",
     "try_fused_qwen_qkv_epilogue": "rope.qwen_qkv_epilogue_jit",
@@ -214,6 +229,10 @@ _EXPORTS: dict[str, str] = {
     "flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
     "can_use_cosmos3_lidar_qknorm_rope_pad": "rope.cosmos3_lidar_qkv_triton",
     "cosmos3_lidar_qknorm_rope_pad": "rope.cosmos3_lidar_qkv_triton",
+    "can_use_praxis_qk_rope_rmsnorm": "rope.praxis_rope_rmsnorm_triton",
+    "praxis_qk_rope_rmsnorm": "rope.praxis_rope_rmsnorm_triton",
+    "can_use_praxis_rope_rmsnorm": "rope.praxis_rope_rmsnorm_triton",
+    "praxis_rope_rmsnorm": "rope.praxis_rope_rmsnorm_triton",
     "fused_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_relu_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",
@@ -222,11 +241,16 @@ _EXPORTS: dict[str, str] = {
     "can_use_qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_pack_": "rope.qknorm_complex_rope_jit",
+    "magi2_qkv_norm_rope_perm": "rope.magi2_qkv_norm_rope_triton",
+    "magi2_unmerge_perm_head_gate_from_sdma_fp8": "rope.magi2_unmerge_gate_triton",
     # Tensor layout transformations fused with downstream quantization
     "try_flux2_token_cat_fp8": "sglang.kernels.kda_kernels.flux2_token_cat_fp8_triton",
     # Activation-function fusions
     "fused_bias_glu": "activation.sana_conv_post_triton",
     "fused_bias_silu": "activation.sana_conv_post_triton",
+    "add_transposed_residual": "sglang.kernels.kda_kernels.residual_gate_add_jit",
+    "try_unpack_sana_value": "layout.sana_value_triton",
+    "try_sana_context_scale": "attention.sana_context_triton",
     "sana_wm_spatial_glu": "sglang.kernels.kda_kernels.sana_wm_spatial_glu",
     "fused_depthwise_conv3x3_bias_glu": "sglang.kernels.kda_kernels.sana_depthwise_glu_triton",
     "fused_packed_silu_mul_bitexact": "activation.silu_mul_bitexact",
@@ -234,6 +258,8 @@ _EXPORTS: dict[str, str] = {
     "fused_silu_temporal_pad": "sglang.kernels.kda_kernels.silu_temporal_pad",
     "can_use_fused_situ_softcap_mul": "activation.situ_softcap_mul_bitexact",
     "fused_situ_softcap_mul_bitexact": "activation.situ_softcap_mul_bitexact",
+    "magi2_swiglu7_contiguous": "activation.magi2_swiglu7_triton",
+    "magi2_swiglu7_contiguous_fp8": "activation.magi2_swiglu7_triton",
     # Diffusion attention kernels
     "cam_scan_bidi_chunkwise": "attention.sana_wm_gdn_chunkwise_triton",
     "sana_wm_bidirectional_short_conv": "sglang.kernels.kda_kernels.sana_wm_temporal_k",
@@ -247,6 +273,8 @@ _EXPORTS: dict[str, str] = {
     # MoE routing
     "can_use_group_limited_topk": "routing.group_limited_topk_triton",
     "group_limited_topk": "routing.group_limited_topk_triton",
+    "magi2_sm103_router_logits": "routing.magi2_route_triton",
+    "magi2_route_post_exact": "routing.magi2_route_triton",
     "magi2_route_tokens": "routing.magi2_route_triton",
     "magi2_split_bf16x3": "routing.magi2_route_triton",
     # GEMMs with fused epilogues
@@ -263,14 +291,32 @@ _EXPORTS: dict[str, str] = {
     "quantize_flux3_nvfp4_activation": "gemm.flux3_nvfp4_prims_ts",
     "lingbot_vla_routed_experts": "gemm.lingbot_vla_moe_triton",
     "try_winograd_conv3d": "conv.winograd_conv3d_triton",
+    "magi2_bf16x3_linear": "gemm.magi2_bf16x3_linear_triton",
+    "prepare_magi2_bf16x3_weight": "gemm.magi2_bf16x3_linear_triton",
+    "magi2_pack_bf16": "gemm.magi2_expert_pack_triton",
+    "magi2_unpack_bf16": "gemm.magi2_expert_pack_triton",
+    "npu_combine_routes": "gemm.grouped_moe_npu",
+    "npu_grouped_experts": "gemm.grouped_moe_npu",
+    "can_use_magi2_moe_gfx950": "gemm.magi2_moe_gfx950",
+    "magi2_moe_gfx950_fp8_ranked": "gemm.magi2_moe_gfx950",
+    "magi2_moe_gfx950_mxfp4_a8w4_ranked": "gemm.magi2_moe_gfx950",
+    "magi2_prepare_gfx950_mxfp4_weights": "gemm.magi2_moe_gfx950",
+    "magi2_preshuffle_gfx950_fp8_weights": "gemm.magi2_moe_gfx950",
     "magi2_moe_bf16_ranked": "gemm.magi2_moe_triton",
+    "magi2_moe_fp8_ranked": "gemm.magi2_moe_triton",
+    "quantize_magi2_experts_nvfp4": "gemm.magi2_moe_fp4_blackwell",
+    "magi2_moe_sm103_fp8_ranked": "gemm.magi2_moe_triton",
     "magi2_moe_ranked_supported": "gemm.magi2_moe_triton",
+    "magi2_moe_unpack_scatter_head_major_fp8": "gemm.magi2_moe_triton",
+    "magi2_quantize_w13_fp8": "gemm.magi2_moe_triton",
+    "magi2_quantize_w2_fp8": "gemm.magi2_moe_triton",
     # Data movement: bitwise identical to the aten chains they replace
     "can_use_fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
     "fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
     "fused_causal_conv3d_cat_pad": "layout.causal_conv3d_cat_pad_triton",
     "pack_qkv_destination_major": "layout.ulysses_qkv_triton",
     "pack_qkv_destination_major_cpu": "layout.ulysses_qkv_cpu",
+    "Magi2EP8Exchange": "layout.magi2_ep8_triton",
     "copy_head_groups": "layout.head_group_copy_triton",
     "prebuild_copy_head_groups": "layout.head_group_copy_triton",
     "fused_qknorm_rope_out_of_place": "rope.qknorm_rope_jit",
@@ -319,6 +365,9 @@ _EXPORTS: dict[str, str] = {
     "FUSED_LINEAR_GELU": "sites.fused_linear_gelu_site",
     "can_use_linear_gelu": "sites.fused_linear_gelu_site",
     "fused_linear_gelu_tanh": "sites.fused_linear_gelu_site",
+    "FUSED_LINEAR_SWIGLU": "sites.fused_linear_swiglu_site",
+    "can_use_linear_swiglu": "sites.fused_linear_swiglu_site",
+    "fused_linear_swiglu": "sites.fused_linear_swiglu_site",
     "FUSED_LN_MODULATE": "sites.fused_ln_modulate_site",
     "can_use_ln_modulate": "sites.fused_ln_modulate_site",
     "fused_ln_modulate": "sites.fused_ln_modulate_site",
@@ -396,6 +445,19 @@ _register(
     KernelBackend.KDA,
     op="depthwise_conv3x3_bias_glu",
 )
+_register("add_transposed_residual", KernelBackend.KDA, spec.CUDA_SM10X)
+_register(
+    "try_unpack_sana_value",
+    KernelBackend.TRITON,
+    spec.CUDA_SM10X,
+    op="unpack_sana_value",
+)
+_register(
+    "try_sana_context_scale",
+    KernelBackend.TRITON,
+    spec.CUDA_SM10X,
+    op="sana_context_scale",
+)
 _register("sana_wm_spatial_glu", KernelBackend.KDA)
 _register("fused_packed_swiglu_fp8_rowwise", KernelBackend.TRITON, spec.CUDA_SM89_PLUS)
 _register("residual_gate_fp32", KernelBackend.TRITON)
@@ -470,6 +532,11 @@ _register(
 _register("fused_layernorm_modulate", KernelBackend.KDA, op="layernorm_modulate")
 _register("fused_qk_head_layernorm", KernelBackend.KDA, op="qk_head_layernorm")
 _register("zimage_qk_rmsnorm_native", KernelBackend.TRITON, op="qk_rmsnorm_native")
+_register(
+    "zimage_qk_rmsnorm_rope_native",
+    KernelBackend.TRITON,
+    op="qk_rmsnorm_rope_native",
+)
 for _symbol in (
     "aten_rms_norm_rocm",
     "aten_rms_norm_neox_rope_qk_rocm",
@@ -479,8 +546,6 @@ for _symbol in (
     "conv_transpose1d_depthwise",
 ):
     _register(_symbol, KernelBackend.TRITON, spec.HIP_ONLY)
-_register("alias_free_upsample1d_r2_k12", KernelBackend.TRITON)
-_register("alias_free_downsample1d_s2_k12", KernelBackend.TRITON)
 _register("rmsnorm_scale", KernelBackend.TRITON)
 _register("rmsnorm_tanh_residual", KernelBackend.TRITON)
 _register("modulate_scale_shift", KernelBackend.JIT)
@@ -548,6 +613,8 @@ _register(
     "fused_rope_rotate_half_bitexact", KernelBackend.TRITON, op="rope_rotate_half"
 )
 _register("flux3_video_qknorm_rope", KernelBackend.TRITON)
+_register("praxis_qk_rope_rmsnorm", KernelBackend.TRITON)
+_register("praxis_rope_rmsnorm", KernelBackend.TRITON)
 for _op, _symbol in (
     ("interleaved_rope_fp64", "fused_interleaved_rope_fp64"),
     ("relu_interleaved_rope_fp64", "fused_relu_interleaved_rope_fp64"),
@@ -567,6 +634,12 @@ _register(
 _register("fused_bias_silu", KernelBackend.TRITON, op="bias_silu")
 _register("fused_bias_glu", KernelBackend.TRITON, op="bias_glu")
 _register("fused_linear_gelu_tanh", KernelBackend.AOT, op="linear_gelu_tanh")
+_register(
+    "fused_linear_swiglu",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_SM10X,
+    op="linear_swiglu",
+)
 _register("_attn_fwd", KernelBackend.TRITON, op="sparse_linear_attn_fwd")
 _register("fused_bigdn_func", KernelBackend.TRITON, op="bigdn")
 for _symbol in (
@@ -602,10 +675,54 @@ for _symbol in (
     "vdn_linear_epilogue",
     "indexed_scale_shift_mxfp8_",
     "group_limited_topk",
-    "magi2_route_tokens",
 ):
     _register(_symbol, KernelBackend.TRITON)
-_register("magi2_moe_bf16_ranked", KernelBackend.TRITON, spec.CUDA_SM9X_SM10X)
+_register("magi2_bf16x3_linear", KernelBackend.TRITON, spec.CUDA_OR_HIP)
+_register("magi2_base_rmsnorm", KernelBackend.TRITON, spec.CUDA_OR_HIP)
+_register("magi2_sm103_router_logits", KernelBackend.TRITON)
+_register("magi2_route_post_exact", KernelBackend.TRITON, spec.CUDA_OR_HIP)
+_register(
+    "quantize_magi2_experts_nvfp4", KernelBackend.FLASHINFER, spec.CUDA_SM100_OR_SM103
+)
+_register("magi2_route_tokens", KernelBackend.TRITON, spec.CUDA_OR_HIP)
+for _symbol in (
+    "magi2_modality_rmsnorm",
+    "magi2_mhc_pre_mix",
+    "magi2_mhc_pre_mix_rmsnorm",
+    "magi2_mhc_sinkhorn_pre_mix",
+    "magi2_mhc_post_mix",
+    "magi2_unmerge_perm_head_gate",
+    "magi2_unmerge_perm_head_gate_from_sdma_fp8",
+    "magi2_qkv_norm_rope_perm",
+    "magi2_swiglu7_contiguous",
+    "magi2_swiglu7_contiguous_fp8",
+    "magi2_moe_unpack_scatter_head_major_fp8",
+):
+    _register(_symbol, KernelBackend.TRITON, spec.CUDA_OR_HIP)
+_register(
+    "magi2_moe_bf16_ranked",
+    KernelBackend.TRITON,
+    spec.CUDA_SM9X_SM10X
+    | spec.HIP_ONLY
+    | frozenset({spec.CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
+)
+_register(
+    "magi2_moe_sm103_fp8_ranked",
+    KernelBackend.TRITON,
+    spec.CUDA_SM10X | spec.CUDA_SM90_ONLY,
+)
+_register("magi2_moe_fp8_ranked", KernelBackend.TRITON, spec.HIP_ONLY)
+for _symbol in (
+    "magi2_moe_gfx950_fp8_ranked",
+    "magi2_moe_gfx950_mxfp4_a8w4_ranked",
+):
+    _register(_symbol, KernelBackend.JIT, spec.HIP_ONLY)
+_register(
+    "npu_grouped_experts",
+    KernelBackend.TORCH_NPU,
+    frozenset({CapabilityRequirement.NPU}),
+)
+_register("magi2_unpack_bf16", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 _register("usp_merge_heads", KernelBackend.JIT)
 _register(
     "minimax_h3_vae_temporal_blend_write", KernelBackend.JIT, spec.CUDA_SM100_PLUS
@@ -637,6 +754,9 @@ for _symbol in (
     "cat_pad_channels_last_3d",
     "dup_up3d_add",
     "conv_bias_epilogue",
+):
+    _register(_symbol, KernelBackend.TRITON, spec.CUDA_OR_HIP)
+for _symbol in (
     "add_projection_bias",
     "nearest_upsample_nhwc",
 ):
