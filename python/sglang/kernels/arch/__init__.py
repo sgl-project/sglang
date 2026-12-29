@@ -8,10 +8,10 @@ _DEVICE_ARCH: Optional[DeviceArch] = None
 
 
 def current_arch() -> DeviceArch:
-    """Arch of the local GPU: `CudaArch` / `HipArch`, else a plain `DeviceArch`.
+    """Arch of the local GPU: `CudaArch` / `HipArch` / `MusaDeviceArch`, else a plain `DeviceArch`.
 
-    Use `.cuda` / `.hip` to narrow; both are None off that platform. Call it at
-    call time, not import time: it detects the platform, which initializes CUDA.
+    Use `.cuda` / `.hip` / `.musa` to narrow; each is None off that platform. Call it at
+    call time, not import time: it detects the platform, which initializes the GPU runtime.
     """
     global _DEVICE_ARCH
     if _DEVICE_ARCH is None:
@@ -26,6 +26,10 @@ def current_arch() -> DeviceArch:
             from sglang.kernels.arch._hip import HipArch
 
             _DEVICE_ARCH = HipArch()
+        elif platform.is_musa:
+            from sglang.kernels.arch._musa import MusaDeviceArch
+
+            _DEVICE_ARCH = MusaDeviceArch()
         else:
             _DEVICE_ARCH = DeviceArch()
     return _DEVICE_ARCH

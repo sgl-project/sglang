@@ -263,6 +263,8 @@ python/kernel.lock
 python/sglang/kernels/aot/csrc_musa/
 python/sglang/kernels/aot/include_musa/
 python/sglang/kernels/aot/csrc/**/*_musa/
+# Written by setup_musa.py when the native extensions are built.
+python/sglang/kernels/aot/python/sgl_kernel/_build_info.py
 
 # MUSA core dump files
 *.mudmp

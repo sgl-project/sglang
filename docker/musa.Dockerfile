@@ -44,9 +44,14 @@ ARG MUSA_APT_SOURCE=https://dl.mthreads.com/repo/repository/ubuntu2204/
 ARG INSTALL_MUSA_STACK=1
 ARG MUSA_PIP_INDEX_URL=https://dl.mthreads.com/repo/api/pypi/pypi/simple
 ARG PYPI_INDEX_URL=https://pypi.org/simple
+ARG MTGPU_TARGET=mp_31
+ARG TORCH_MUSA_ARCH_LIST=31
+ARG MATE_MUSA_ARCH_LIST=3.1
 
 ENV MUSA_HOME=/usr/local/musa \
-    MATE_MUSA_ARCH_LIST=3.1 \
+    MTGPU_TARGET=${MTGPU_TARGET} \
+    TORCH_MUSA_ARCH_LIST=${TORCH_MUSA_ARCH_LIST} \
+    MATE_MUSA_ARCH_LIST=${MATE_MUSA_ARCH_LIST} \
     PATH=/usr/local/musa/bin:/usr/local/musa/mudnn/bin:${PATH} \
     LD_LIBRARY_PATH=/usr/local/musa/lib:/usr/local/musa/mudnn/lib:/usr/local/mtshmem/lib:/usr/local/lib \
     TORCH_EXTENSIONS_DIR=/root/.cache/torch_extensions \
@@ -286,6 +291,10 @@ ARG GITHUB_MIRROR_URL=
 ARG MUTLASS_ARCHIVE_URL=
 ARG FLASHINFER_ARCHIVE_URL=
 
+# Before the native build: the arch variables above must name one arch from
+# torchada's table, each spelled for its reader.
+RUN python docker/check_musa_arch_env.py
+
 RUN if [[ -n "${GITHUB_MIRROR_URL}" ]]; then \
         git config --global url."${GITHUB_MIRROR_URL}".insteadOf \
             https://github.com/; \
@@ -313,7 +322,7 @@ RUN if [[ -n "${GITHUB_MIRROR_URL}" ]]; then \
     fi \
     && cd python/sglang/kernels/aot \
     && cp pyproject_musa.toml pyproject.toml \
-    && MTGPU_TARGET=mp_31 python setup_musa.py install \
+    && python setup_musa.py install \
     && cp /tmp/sampling.cuh "${sampling_header}" \
     && rm -f /tmp/sampling.cuh \
     && if [[ -n "${GITHUB_MIRROR_URL}" ]]; then \
@@ -335,7 +344,7 @@ import torch_musa, torchada, torchvision, torchaudio, triton, tilelang, sglang; 
 assert version('torch-musa') == '2.13.0.post1+musa5.2.0', version('torch-musa'); \
 assert version('torchvision') == '0.28.0.post1+musa5.2.0', version('torchvision'); \
 assert version('torchaudio') == '2.11.0.post2+musa5.2.0', version('torchaudio'); \
-assert version('torchada') >= '0.1.112', version('torchada'); \
+assert version('torchada') >= '0.1.123', version('torchada'); \
 import triton.backends.mtgpu; \
 print('Validated MUSA image stack:', sys.version, version('torch'))"
 

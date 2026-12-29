@@ -8,6 +8,7 @@ import torch
 if TYPE_CHECKING:
     from sglang.kernels.arch._cuda import CudaArch
     from sglang.kernels.arch._hip import HipArch
+    from sglang.kernels.arch._musa import MusaDeviceArch
 
 
 class DeviceArch:
@@ -71,6 +72,10 @@ class DeviceArch:
         return None
 
     @property
+    def musa(self) -> Optional[MusaDeviceArch]:
+        return None
+
+    @property
     def supports_pdl(self) -> bool:
         return False
 
@@ -80,4 +85,12 @@ class DeviceArch:
 
     def is_sm_at_least(self, major: int, minor: int = 0) -> bool:
         """Whether this is an NVIDIA GPU with compute capability >= (major, minor)."""
+        return False
+
+    def is_mp(self, major: int, minor: Optional[int] = None) -> bool:
+        """Whether this is a Moore Threads GPU of MP `major` (any minor) or MP `major.minor`."""
+        return False
+
+    def is_mp_at_least(self, major: int, minor: int = 0) -> bool:
+        """Whether this is a Moore Threads GPU with capability >= (major, minor)."""
         return False

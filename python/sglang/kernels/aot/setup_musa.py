@@ -20,14 +20,19 @@ import sys
 from pathlib import Path
 
 # isort: off
-import torch
+# Activate MUSA patches before importing the torch ecosystem.
 import torchada  # noqa: F401
+import torch  # noqa: F401
 
 # isort: on
 from setuptools import find_packages, setup
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
 root = Path(__file__).parent.resolve()
+sys.path.insert(0, str(root))
+
+from build_info import write_build_info  # noqa: E402
+
 third_party = Path(os.environ.get("SGLANG_MUSA_THIRD_PARTY_DIR", "build/_deps"))
 arch = platform.machine().lower()
 
@@ -116,23 +121,28 @@ extra_link_args = [
     "-lmublasLt",
 ]
 
-default_target = "mp_31"
-mtgpu_target = os.environ.get("MTGPU_TARGET", default_target)
+# `arch` is the host CPU architecture in this file.
+from torchada import arch as musa_arch  # noqa: E402
 
-if torch.musa.is_available():
-    try:
-        prop = torch.musa.get_device_properties(0)
-        mtgpu_target = f"mp_{prop.major}{prop.minor}"
-    except Exception as e:
-        print(f"Warning: Failed to detect GPU properties: {e}")
-else:
-    print(f"Warning: torch.musa not available. Using default target: {mtgpu_target}")
-
-if mtgpu_target not in ["mp_22", "mp_31"]:
+# MTGPU_TARGET, then TORCH_MUSA_ARCH_LIST, then the visible devices, then mp_31.
+# No device check: a build may target an arch other than the build host's.
+musa_archs = musa_arch.target_archs(env=("MTGPU_TARGET", "TORCH_MUSA_ARCH_LIST"))
+if len(musa_archs) != 1:
     print(
-        f"Warning: Unsupported GPU architecture detected '{mtgpu_target}'. Expected 'mp_22' or 'mp_31'."
+        "sglang-kernel builds for one MUSA arch per build; "
+        f"got {[a.name for a in musa_archs]}"
     )
     sys.exit(1)
+musa_target = musa_archs[0]
+if musa_target not in musa_arch.ARCHS:
+    print(
+        f"Unsupported GPU architecture '{musa_target.name}'. "
+        f"Expected one of: {[a.name for a in musa_arch.ARCHS]}"
+    )
+    sys.exit(1)
+print(f"Building for MUSA arch {musa_target.name}")
+# torch_musa's MUSAExtension takes --offload-arch from TORCH_MUSA_ARCH_LIST.
+os.environ["TORCH_MUSA_ARCH_LIST"] = musa_arch.torch_arch_list(musa_archs)
 
 mcc_flags = [
     "-DNDEBUG",
@@ -140,7 +150,7 @@ mcc_flags = [
     "-O3",
     "-fPIC",
     "-std=c++17",
-    f"--cuda-gpu-arch={mtgpu_target}",
+    *musa_arch.arch_flags(musa_archs),
     "-x",
     "musa",
     "-mtgpu",
@@ -152,9 +162,14 @@ mcc_flags = [
     "-DENABLE_BF16",
     "-DFLASHINFER_ENABLE_F16",
     "-DFLASHINFER_ENABLE_BF16",
+    # flashinfer's sampling.cuh picks CUB SubtractLeft vs the removed legacy
+    # FlagHeads through nvcc-only macros, which mcc does not define. The shim
+    # is version-gated and is a no-op unless the bundled CUB dropped FlagHeads.
+    "-include",
+    "musa/musa_flashinfer_cub_compat.cuh",
 ]
 
-if mtgpu_target == "mp_31":
+if musa_target.fp8:
     mcc_flags.extend(
         [
             "-DENABLE_FP8",
@@ -182,6 +197,17 @@ ext_modules = [
 
 class _CustomBuildExt(BuildExtension):
     """Custom build extension that clones third-party repositories before building."""
+
+    def build_extensions(self):
+        super().build_extensions()
+        # The source tree serves editable installs; build_lib is what a wheel
+        # or setup.py install packs, and build_py has already copied the package there.
+        package_dirs = {root / "python" / "sgl_kernel"}
+        if self.build_lib and (Path(self.build_lib) / "sgl_kernel").is_dir():
+            package_dirs.add(Path(self.build_lib) / "sgl_kernel")
+        for package_dir in package_dirs:
+            path = write_build_info(package_dir, [a.capability for a in musa_archs])
+            print(f"Recorded MUSA arch {musa_target.name} in {path}")
 
     @staticmethod
     def _clone_and_checkout(repo_path, repo_url, git_tag):

@@ -296,6 +296,7 @@ from sglang.srt.state_capturer.routed_experts import (
 )
 from sglang.srt.utils import (
     get_available_gpu_memory,
+    is_musa,
     is_npu,
     set_cuda_arch,
     slow_rank_detector,
@@ -581,6 +582,11 @@ class ModelRunner:
                 f"Context: {self.device=} {get_device().gpu_id=} {os.environ.get('CUDA_VISIBLE_DEVICES')=} {get_parallel().tp_rank=} {get_parallel().tp_size=}"
             )
             raise
+
+        if is_musa():
+            from sglang.srt.hardware_backend.musa.native_arch import check_device_arch
+
+            check_device_arch(torch.device("musa", get_device().gpu_id))
 
         # Get available memory before model loading.
         # Stored for later use by allocate_runner_memory_pool().
