@@ -1,7 +1,7 @@
 """Aborts that arrive before the request they name, applied when it passes."""
 
 import time
-from typing import Dict
+from collections import OrderedDict
 
 
 class PendingAbortTable:
@@ -11,8 +11,9 @@ class PendingAbortTable:
     TTL = 30.0
 
     def __init__(self) -> None:
-        # Insertion order is deadline order: fixed TTL, and record() re-inserts.
-        self._deadlines: Dict[str, float] = {}
+        # With a fixed TTL, moving refreshed entries to the tail keeps deadline order.
+        # A fresh iterator over a plain dict rescans deleted slots at the head.
+        self._deadlines: OrderedDict[str, float] = OrderedDict()
 
     def __len__(self) -> int:
         self._prune()
@@ -20,8 +21,8 @@ class PendingAbortTable:
 
     def record(self, rid: str) -> None:
         self._prune()
-        self._deadlines.pop(rid, None)
         self._deadlines[rid] = time.monotonic() + self.TTL
+        self._deadlines.move_to_end(rid)
 
     def __contains__(self, rid: str) -> bool:
         self._prune()
@@ -35,9 +36,11 @@ class PendingAbortTable:
         self._deadlines.pop(rid, None)
 
     def _prune(self) -> None:
+        if not self._deadlines:
+            return
         now = time.monotonic()
         while self._deadlines:
-            rid, deadline = next(iter(self._deadlines.items()))
-            if deadline > now:
+            rid = next(iter(self._deadlines))
+            if self._deadlines[rid] > now:
                 break
             del self._deadlines[rid]
