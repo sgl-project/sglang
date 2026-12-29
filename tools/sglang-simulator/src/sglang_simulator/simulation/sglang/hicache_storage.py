@@ -496,21 +496,15 @@ class MockHiCacheStorage(HiCacheStorage):
     def _active_offline_clock(
         self, conn: sqlite3.Connection, *, for_read: bool = False
     ) -> Optional[float]:
-        if not self._offline_coord_active or Envs.simulation_mode() != "OFFLINE":
+        if not self._offline_coord_active:
             return None
         base_id, stage_id = self._stage_ids()
         if stage_id == base_id:
             return StateManager.get_global_clock()
-        target_id = base_id if for_read else stage_id
         row = conn.execute(
             "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ?",
-            (target_id,),
+            (base_id if for_read else stage_id,),
         ).fetchone()
-        if row is None and target_id != base_id:
-            row = conn.execute(
-                "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ?",
-                (base_id,),
-            ).fetchone()
         return float(row[0]) if row is not None else None
 
     def _wait_offline_frontier(
