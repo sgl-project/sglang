@@ -6,7 +6,7 @@ are left to the GPU tests. Everything around them runs here, with host memory
 standing in for the VMM allocations:
 
   - the packing plan: slots, alignment, allocation sizes, aliasing
-  - the daemon's export path (NamedTensorPublisher.export_state ->
+  - the daemon's export path (LegacyIpcPublisher.export_state ->
     VmmFdTransportBackend.prepare_export): values, ties, and freeing every
     original as its allocation is filled
   - the packing plan's sizes and the free device memory, logged before
@@ -39,10 +39,10 @@ import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from sglang.srt.utils import cuda_vmm_utils
-from sglang.srt.weight_cache import named_tensor, transport
+from sglang.srt.weight_cache import legacy_ipc, transport
 from sglang.srt.weight_cache.daemon import WeightCacheDaemon
 from sglang.srt.weight_cache.protocol import PROTOCOL_VERSION, recv_msg, send_msg
-from sglang.srt.weight_cache.sources.local_daemon import NamedTensorPublisher
+from sglang.srt.weight_cache.sources.local_daemon import LegacyIpcPublisher
 from sglang.srt.weight_cache.transport import (
     VMM_FD_BACKEND,
     TorchIpcTransportBackend,
@@ -184,7 +184,7 @@ _CACHE_CONFIG = {"checkpoint_id": "tiny", "tp_rank": 0}
 def _make_daemon(model, backend) -> WeightCacheDaemon:
     """A daemon with a loaded model, without the GPU/distributed setup."""
     daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
-    daemon.publisher = NamedTensorPublisher(backend)
+    daemon.publisher = LegacyIpcPublisher(backend)
     daemon.publisher.model = model
     daemon.gpu_id = 0
     daemon.config = _CACHE_CONFIG
@@ -960,7 +960,7 @@ class TestLoadedModelKeepsItsMappings(CustomTestCase):
         from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 
         backend = mock.Mock(spec=TorchIpcTransportBackend)
-        reader = named_tensor.NamedTensorReader(
+        reader = legacy_ipc.LegacyIpcReader(
             LoadConfig(load_format=LoadFormat.IPC_CACHE),
             backend,
             lambda: {"entries": {"weight": {}, "bias": {}}},
@@ -975,8 +975,8 @@ class TestLoadedModelKeepsItsMappings(CustomTestCase):
             dtype=torch.float32, quantization=None, hf_config=SimpleNamespace()
         )
         with (
-            mock.patch.object(named_tensor, "_LOADED_MODEL_TRANSPORTS", []) as retained,
-            mock.patch.object(named_tensor, "_initialize_model", return_value=skeleton),
+            mock.patch.object(legacy_ipc, "_LOADED_MODEL_TRANSPORTS", []) as retained,
+            mock.patch.object(legacy_ipc, "_initialize_model", return_value=skeleton),
             mock.patch(
                 "sglang.srt.model_loader.loader._get_quantization_config",
                 return_value=None,
@@ -1004,7 +1004,7 @@ class TestLoadedModelKeepsItsMappings(CustomTestCase):
                 closed.append(self)
 
         backend = _Recording()
-        reader = named_tensor.NamedTensorReader(
+        reader = legacy_ipc.LegacyIpcReader(
             LoadConfig(load_format=LoadFormat.IPC_CACHE), backend, dict, b""
         )
         meta_model = torch.nn.Linear(2, 3, bias=False, device="meta")
@@ -1016,10 +1016,10 @@ class TestLoadedModelKeepsItsMappings(CustomTestCase):
         gc.collect()
         try:
             self.assertEqual(closed, [])
-            self.assertIn(backend, named_tensor._LOADED_MODEL_TRANSPORTS)
+            self.assertIn(backend, legacy_ipc._LOADED_MODEL_TRANSPORTS)
             self.assertEqual(weight.sum().item(), 18.0)
         finally:
-            named_tensor._LOADED_MODEL_TRANSPORTS.remove(backend)
+            legacy_ipc._LOADED_MODEL_TRANSPORTS.remove(backend)
 
 
 if __name__ == "__main__":

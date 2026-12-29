@@ -373,8 +373,8 @@ configuration mismatches and failures after selection stop the load.
 
 [`create_daemon_publisher()`](sources/local_daemon.py) selects a
 `LocalDaemonPublisher` for eligible VMM snapshots. For other configurations,
-`NamedTensorPublisher` owns the existing named-tensor transport and
-`NamedTensorReader` binds those tensors to the model. These publications
+`LegacyIpcPublisher` owns the existing named-tensor transport and
+[`LegacyIpcReader`](legacy_ipc.py) binds those tensors to the model. These publications
 lack a load-diff and attestation and cannot be written back as snapshots.
 
 ### Local VMM snapshots

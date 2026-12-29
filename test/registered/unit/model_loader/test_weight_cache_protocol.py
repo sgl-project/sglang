@@ -42,7 +42,7 @@ from sglang.srt.model_loader.loader import DefaultModelLoader, get_model_loader
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.weight_cache.config import build_load_spec, path_checkpoint_id
 from sglang.srt.weight_cache.daemon import WeightCacheDaemon
-from sglang.srt.weight_cache.named_tensor import NamedTensorReader
+from sglang.srt.weight_cache.legacy_ipc import LegacyIpcReader
 from sglang.srt.weight_cache.protocol import (
     PROTOCOL_VERSION,
     ProtocolVersionError,
@@ -57,9 +57,9 @@ from sglang.srt.weight_cache.protocol import (
 )
 from sglang.srt.weight_cache.schema import SNAPSHOT_REVISION, LoadSpec
 from sglang.srt.weight_cache.sources.local_daemon import (
+    LegacyIpcPublisher,
     LocalDaemonPublisher,
     LocalDaemonSource,
-    NamedTensorPublisher,
 )
 from sglang.srt.weight_cache.transport import (
     TORCH_IPC_BACKEND,
@@ -600,7 +600,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
             ),
         )
 
-        self.daemon.publisher = NamedTensorPublisher(self.backend)
+        self.daemon.publisher = LegacyIpcPublisher(self.backend)
 
     def _exchange(self, request):
         client, server = socket.socketpair()
@@ -792,7 +792,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
         self.assertIn("Upgrade", reply["message"])
         self.daemon.publisher.transport.send.assert_not_called()
 
-    def test_rejected_named_reader_releases_its_transport(self):
+    def test_rejected_legacy_ipc_reader_releases_its_transport(self):
         """A rank rejection must release handles acquired during legacy discovery."""
         from sglang.srt.weight_cache.coordinator import RankMessage
 
@@ -800,7 +800,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
             self._collective_client() as (loader, group, device),
             tempfile.TemporaryFile() as handle,
         ):
-            reader = NamedTensorReader(loader.load_config, handle, self.fail, b"legacy")
+            reader = LegacyIpcReader(loader.load_config, handle, self.fail, b"legacy")
             group.all_gather_object.side_effect = lambda local: [
                 local,
                 RankMessage(error="peer rejected publication"),
@@ -825,7 +825,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
             ),
             mock.patch.object(SnapshotLoader, "_build_skeleton") as build,
             mock.patch.object(loader, "_load_raw") as fallback,
-            mock.patch.object(NamedTensorReader, "install") as legacy,
+            mock.patch.object(LegacyIpcReader, "install") as legacy,
         ):
             self.assertNotIn("manifest", self._exchange({"type": "query_config"}))
             # Invalid owner metadata must fail before decoding or fetching.
@@ -871,7 +871,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
             legacy.assert_not_called()
             publisher.transport.send.assert_not_called()
 
-    def test_snapshot_and_named_vmm_are_distinct_collective_choices(self):
+    def test_snapshot_and_legacy_vmm_are_distinct_collective_choices(self):
 
         self.backend.name = VMM_FD_BACKEND
         with (
@@ -880,7 +880,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
                 "sglang.srt.weight_cache.sources.local_daemon.vmm_snapshot_support",
                 return_value=None,
             ),
-            mock.patch.object(NamedTensorReader, "install") as legacy,
+            mock.patch.object(LegacyIpcReader, "install") as legacy,
         ):
             loader._select_snapshot(
                 group=group, model_config=_model_config(), device_config=device
@@ -1150,7 +1150,7 @@ class TestLoadSpecMismatches(CustomTestCase):
         daemon.gpu_id = 0
         daemon.config = _make_message()
         backend = mock.Mock(name="torch_ipc")
-        daemon.publisher = NamedTensorPublisher(backend)
+        daemon.publisher = LegacyIpcPublisher(backend)
         for engine_config, served in (
             (_make_message(tp_rank=1), False),
             (_make_message(), True),
@@ -1196,7 +1196,7 @@ class TestEngineFetchesFromTheDaemon(CustomTestCase):
         daemon = WeightCacheDaemon.__new__(WeightCacheDaemon)
         daemon.gpu_id = 0
         daemon.config = msgspec.to_builtins(msgspec.structs.replace(spec, **overrides))
-        daemon.publisher = NamedTensorPublisher(TorchIpcTransportBackend())
+        daemon.publisher = LegacyIpcPublisher(TorchIpcTransportBackend())
         return daemon
 
     def _fetch(self, daemon, *, model_config=None):
@@ -1958,11 +1958,11 @@ class TestTheEngineAndTheDaemonComputeOneSpec(CustomTestCase):
                 mock.patch.object(DefaultModelLoader, "load_model", return_value=model),
                 # Past the spec check, the engine maps the daemon's tensors.
                 mock.patch(
-                    "sglang.srt.weight_cache.named_tensor._initialize_model",
+                    "sglang.srt.weight_cache.legacy_ipc._initialize_model",
                     return_value=model,
                 ),
                 mock.patch.object(
-                    NamedTensorReader, "_install_from_cache", return_value=model
+                    LegacyIpcReader, "_install_from_cache", return_value=model
                 ),
             ):
                 platform.is_cuda_alike.return_value = True

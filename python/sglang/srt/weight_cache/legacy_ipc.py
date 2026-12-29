@@ -86,7 +86,7 @@ def start_daemon_liveness_watchdog(
     logger.info(f"[weight_cache] Started daemon-liveness watchdog for pid={daemon_pid}")
 
 
-class NamedTensorReader:
+class LegacyIpcReader:
     """One local daemon hit. No source selection or checkpoint fallback."""
 
     def __init__(self, load_config, backend, fetch, agreement_key: bytes):

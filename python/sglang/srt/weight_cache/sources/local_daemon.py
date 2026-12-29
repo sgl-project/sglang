@@ -17,7 +17,7 @@ from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.platforms import current_platform
 
 from ..config import check_export_placement, supports_vmm_snapshot, vmm_snapshot_support
-from ..named_tensor import NamedTensorReader, start_daemon_liveness_watchdog
+from ..legacy_ipc import LegacyIpcReader, start_daemon_liveness_watchdog
 from ..protocol import (
     MAX_MSG_SIZE,
     PROTOCOL_VERSION,
@@ -124,7 +124,7 @@ class LocalDaemonSource(SnapshotSource):
                 except BaseException:
                     transport.close()
                     raise
-                return NamedTensorReader(self.load_config, transport, lambda: data, key)
+                return LegacyIpcReader(self.load_config, transport, lambda: data, key)
 
         def fetch():
             conn = self._connect_to_daemon(device_config)
@@ -140,7 +140,7 @@ class LocalDaemonSource(SnapshotSource):
                     raise RuntimeError("Daemon changed snapshot format after selection")
                 return transport.recv_fetch_state_response(conn, state)
 
-        return NamedTensorReader(self.load_config, transport, fetch, key)
+        return LegacyIpcReader(self.load_config, transport, fetch, key)
 
     @staticmethod
     def _check_config(reply, spec):
@@ -263,7 +263,7 @@ def create_daemon_publisher(
 ) -> DaemonPublisher:
     if transport_name == VMM_FD_BACKEND and supports_vmm_snapshot(spec, load_format):
         return LocalDaemonPublisher.for_device(device_id)
-    return NamedTensorPublisher(
+    return LegacyIpcPublisher(
         create_daemon_transport_backend(transport_name, device_id)
     )
 
@@ -327,7 +327,7 @@ class LocalDaemonPublisher(SnapshotPublisher):
         self.transport.close()
 
 
-class NamedTensorPublisher:
+class LegacyIpcPublisher:
     """Serve the post-processed state dict and non-persistent buffers over IPC."""
 
     def __init__(self, backend: WeightCacheTransportBackend):
@@ -418,4 +418,4 @@ class NamedTensorPublisher:
         self._backend.close()
 
 
-DaemonPublisher = LocalDaemonPublisher | NamedTensorPublisher
+DaemonPublisher = LocalDaemonPublisher | LegacyIpcPublisher

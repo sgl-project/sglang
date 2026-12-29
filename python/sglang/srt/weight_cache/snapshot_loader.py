@@ -59,7 +59,7 @@ from sglang.srt.weight_cache.coordinator import (
     decode_payloads,
     sync_ranks,
 )
-from sglang.srt.weight_cache.named_tensor import NamedTensorReader
+from sglang.srt.weight_cache.legacy_ipc import LegacyIpcReader
 from sglang.srt.weight_cache.schema import LoadSpec, SnapshotManifest, StorageMeta
 from sglang.srt.weight_cache.transport import VmmWeightStorage, WeightTransport
 from sglang.srt.weight_cache.utils import (
@@ -106,7 +106,7 @@ class WeightsOrigin(enum.Enum):
     """Where one rank's weights came from. Whether a snapshot's storages were
     copied or mapped is the transport's concern; see shares_weights."""
 
-    NAMED_TENSORS = "named_tensors"
+    LEGACY_IPC = "legacy_ipc"
     RAW = "raw"  # loaded from the checkpoint
     SNAPSHOT = "snapshot"  # installed from a snapshot
 
@@ -271,7 +271,7 @@ class SnapshotSource(_SnapshotBackend):
         device_config: DeviceConfig,
         get_spec: Callable[[], LoadSpec],
         collective: bool,
-    ) -> bytes | NamedTensorReader | None:
+    ) -> bytes | LegacyIpcReader | None:
         """Optional rank-local discovery before reading a shared marker.
 
         Return a rank-independent agreement key, or None for local absence.
@@ -633,7 +633,7 @@ class SnapshotLoader(BaseModelLoader):
             Optional[SnapshotManifest],
             Optional[SnapshotSource],
         ]
-        | NamedTensorReader
+        | LegacyIpcReader
     ):
         """Pin one spec across sources. An absent daemon alone needs no fingerprint."""
         spec = None
@@ -666,20 +666,20 @@ class SnapshotLoader(BaseModelLoader):
                             get_spec=get_spec,
                             collective=_shares_marker(group),
                         )
-                    named = isinstance(probe, NamedTensorReader)
-                    if named:
+                    is_legacy_ipc = isinstance(probe, LegacyIpcReader)
+                    if is_legacy_ipc:
                         # A protocol-v2 single-rank reply already carries handles.
                         rejected.callback(probe.close)
                     if probe is not None or self.publisher is not None:
                         get_spec()
-                    if named and self.publisher is not None:
+                    if is_legacy_ipc and self.publisher is not None:
                         raise ValueError(
                             "Named tensors cannot be republished as a validated snapshot"
                         )
                     agree = self._preload_agreement(
                         spec=spec,
                         raw_only=raw_only,
-                        probe_key=probe.agreement_key if named else probe,
+                        probe_key=probe.agreement_key if is_legacy_ipc else probe,
                     )
                     if (
                         leader
@@ -704,7 +704,7 @@ class SnapshotLoader(BaseModelLoader):
                     payload=SelectedVersion(version=version),
                     leader_only=True,
                 )
-                if named:
+                if is_legacy_ipc:
                     rejected.pop_all()
                     return probe
             version = selected[0].version
@@ -851,11 +851,11 @@ class SnapshotLoader(BaseModelLoader):
         selected = self._select_snapshot(
             model_config=model_config, device_config=device_config, group=group
         )
-        if isinstance(selected, NamedTensorReader):
+        if isinstance(selected, LegacyIpcReader):
             model, self.preloaded_weights_bytes = selected.install(
                 model_config=model_config, group=group
             )
-            self.origin = WeightsOrigin.NAMED_TENSORS
+            self.origin = WeightsOrigin.LEGACY_IPC
             self.has_shared_weights = True
             return model
         spec, raw_only, manifest, source = selected
