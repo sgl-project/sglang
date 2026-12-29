@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
-from sglang.kernels.arch.cuda_guard import is_cuda_sm_at_least
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -22,10 +22,11 @@ if TYPE_CHECKING:
 def _jit_swa_window_module(
     out_is_i64: bool, has_swa_map: bool, leading_in_range: bool
 ) -> Module:
-    if not is_cuda_sm_at_least(9):
+    if not current_arch().is_sm_at_least(9):
         raise RuntimeError("glm_loop_swa_window requires SM90+")
-    params = (out_is_i64, has_swa_map, leading_in_range, is_arch_support_pdl())
-    args = make_cpp_args(*params)
+    args = make_cpp_args(
+        out_is_i64, has_swa_map, leading_in_range, is_arch_support_pdl()
+    )
     return load_jit(
         "glm_loop_swa_window",
         *args,
@@ -47,33 +48,23 @@ def can_use_glm_loop_swa_window(
     """Whether inputs qualify for the single-launch SWA window kernel."""
     if (
         not req_to_token.is_cuda
-        or not is_cuda_sm_at_least(9, req_to_token.device)
+        or not current_arch().is_sm_at_least(9)
         or req_to_token.dtype != torch.int32
         or req_to_token.ndim != 2
         or req_to_token.stride(1) != 1
         or dtype not in (torch.int32, torch.int64)
     ):
         return False
-    dev = req_to_token.device
-    for t in (req_pool_indices, positions, out_cache_loc):
-        if (
-            not t.is_cuda
-            or t.device != dev
-            or t.ndim != 1
-            or not t.is_contiguous()
-            or t.dtype not in (torch.int32, torch.int64)
-        ):
-            return False
-    if full_to_swa_map is not None:
-        if (
-            not full_to_swa_map.is_cuda
-            or full_to_swa_map.device != dev
-            or full_to_swa_map.ndim != 1
-            or not full_to_swa_map.is_contiguous()
-            or full_to_swa_map.dtype not in (torch.int32, torch.int64)
-        ):
-            return False
-    return True
+    tensors = (req_pool_indices, positions, out_cache_loc) + (
+        () if full_to_swa_map is None else (full_to_swa_map,)
+    )
+    return all(
+        t.device == req_to_token.device
+        and t.ndim == 1
+        and t.is_contiguous()
+        and t.dtype in (torch.int32, torch.int64)
+        for t in tensors
+    )
 
 
 def build_glm_loop_swa_window(

@@ -7,7 +7,6 @@ BF16 activations with width divisible by 256 in ``[1024, 8192]``.
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -29,6 +28,8 @@ _TOPK = 8
 
 @cache_once
 def _jit_module() -> Module:
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("sigmoid_topk_mega_pre_dispatch requires CUDA SM90+")
     args = make_cpp_args(is_arch_support_pdl())
     return load_jit(
         "sigmoid_topk_mega_pre_dispatch",
@@ -40,14 +41,10 @@ def _jit_module() -> Module:
 
 @cache_once
 def available() -> bool:
-    try:
-        _jit_module()
-        return True
-    except Exception as e:  # pragma: no cover - toolchain dependent
-        logging.getLogger(__name__).warning(
-            f"Failed to load the JIT sigmoid top-k + MegaMoE pre-dispatch kernel: {e}"
-        )
+    if not current_arch().is_sm_at_least(9):
         return False
+    _jit_module()
+    return True
 
 
 def covered(
@@ -60,15 +57,17 @@ def covered(
     H = x.shape[-1]
     return (
         topk == _TOPK
-        and current_arch().cuda is not None
         and scores.is_cuda
+        and current_arch().is_sm_at_least(9)
         and scores.ndim == 2
         and scores.shape[1] == _NUM_EXPERTS
         and scores.dtype in (torch.float32, torch.bfloat16)
         and scores.stride(1) == 1
+        and bias.device == scores.device
         and bias.dtype == torch.float32
         and bias.shape == (_NUM_EXPERTS,)
         and bias.stride(0) == 1
+        and x.device == scores.device
         and x.dtype == torch.bfloat16
         and x.ndim == 2
         and x.shape[0] == scores.shape[0]
@@ -78,7 +77,7 @@ def covered(
         and (
             num_token_non_padded is None
             or (
-                num_token_non_padded.is_cuda
+                num_token_non_padded.device == scores.device
                 and num_token_non_padded.dtype == torch.int32
                 and num_token_non_padded.numel() == 1
             )

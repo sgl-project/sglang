@@ -10,13 +10,14 @@ from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
-from sglang.kernels.arch.cuda_guard import is_cuda_sm_at_least
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.ops.quantization.mxfp8_quantize_swizzled import empty_mxfp8_swizzled
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -34,6 +35,13 @@ _SHAPE_CONFIGS = {
     (16, 256, 512): (8, 2, 2),  # H=16 W_UV: 128 CTAs
 }
 
+_MXFP8_SHAPE_CONFIGS = {
+    (8, 256, 512): (8, 2, True),
+    (16, 256, 512): (8, 2, False),
+    (32, 256, 512): (8, 2, False),
+    (64, 256, 512): (8, 2, False),
+}
+
 
 def bmm_small_m_config(
     m: int, h: int, n: int, k: int
@@ -41,6 +49,28 @@ def bmm_small_m_config(
     if not 1 <= m <= MAX_ROWS or k % _CHUNK_K or n % _TILE_N:
         return None
     return _SHAPE_CONFIGS.get((h, n, k))
+
+
+def _bmm_inputs_compatible(x: torch.Tensor, w: torch.Tensor) -> bool:
+    if (
+        not x.is_cuda
+        or w.device != x.device
+        or not current_arch().is_sm_at_least(9)
+        or x.dtype != torch.bfloat16
+        or w.dtype != torch.bfloat16
+        or x.ndim != 3
+        or w.ndim != 3
+    ):
+        return False
+    _, h, k = x.shape
+    if w.shape[0] != h or w.shape[1] != k:
+        return False
+    if x.stride(2) != 1 or (x.stride(0) * 2) % 16 != 0 or (x.stride(1) * 2) % 16 != 0:
+        return False
+    if x.data_ptr() % 16 != 0 or w.data_ptr() % 16 != 0:
+        return False
+    # w.transpose(1, 2) must be contiguous along K with 16-byte aligned head stride (w_s0, K, 1)
+    return w.stride(1) == 1 and w.stride(2) == k and (w.stride(0) * 2) % 16 == 0
 
 
 @cache_once
@@ -51,10 +81,11 @@ def _jit_bmm_module(
     chunks_per_warp: int,
     tiles_per_cta: int,
 ) -> Module:
-    if not is_cuda_sm_at_least(9):
+    if not current_arch().is_sm_at_least(9):
         raise RuntimeError("bf16_bmm_small_m requires SM90+")
-    params = (m, k, num_warps, chunks_per_warp, tiles_per_cta, is_arch_support_pdl())
-    args = make_cpp_args(*params)
+    args = make_cpp_args(
+        m, k, num_warps, chunks_per_warp, tiles_per_cta, is_arch_support_pdl()
+    )
     return load_jit(
         "bf16_bmm_small_m",
         *args,
@@ -66,29 +97,11 @@ def _jit_bmm_module(
 
 def can_use_bf16_bmm_small_m(x: torch.Tensor, w: torch.Tensor) -> bool:
     """Whether ``x[M, H, K]`` and ``w[H, K, N]`` qualify for ``bf16_bmm_small_m``."""
-    if (
-        not x.is_cuda
-        or not w.is_cuda
-        or x.device != w.device
-        or not is_cuda_sm_at_least(9, x.device)
-        or x.dtype != torch.bfloat16
-        or w.dtype != torch.bfloat16
-        or x.ndim != 3
-        or w.ndim != 3
-    ):
-        return False
-    m, h, k = x.shape
-    if w.shape[0] != h or w.shape[1] != k:
-        return False
-    n = w.shape[2]
-    if bmm_small_m_config(m, h, n, k) is None:
-        return False
-    if x.stride(2) != 1 or (x.stride(0) * 2) % 16 != 0 or (x.stride(1) * 2) % 16 != 0:
-        return False
-    if x.data_ptr() % 16 != 0 or w.data_ptr() % 16 != 0:
-        return False
-    # w.transpose(1, 2) must be contiguous along K with 16-byte aligned head stride (w_s0, K, 1)
-    return w.stride(1) == 1 and w.stride(2) == k and (w.stride(0) * 2) % 16 == 0
+    return (
+        _bmm_inputs_compatible(x, w)
+        and bmm_small_m_config(x.shape[0], x.shape[1], w.shape[2], x.shape[2])
+        is not None
+    )
 
 
 def bf16_bmm_small_m(
@@ -108,8 +121,7 @@ def bf16_bmm_small_m(
         )
     if out is None:
         out = torch.empty((m, h, n), dtype=torch.bfloat16, device=x.device)
-    w_t = w.transpose(1, 2)
-    _jit_bmm_module(m, k, *cfg).run(x, w_t, out)
+    _jit_bmm_module(m, k, *cfg).run(x, w.transpose(1, 2), out)
     return out
 
 
@@ -121,10 +133,11 @@ def _jit_bmm_with_decode_prep_module(
     chunks_per_warp: int,
     tiles_per_cta: int,
 ) -> Module:
-    if not is_cuda_sm_at_least(9):
+    if not current_arch().is_sm_at_least(9):
         raise RuntimeError("bf16_bmm_small_m_with_decode_prep requires SM90+")
-    params = (m, k, num_warps, chunks_per_warp, tiles_per_cta, is_arch_support_pdl())
-    args = make_cpp_args(*params)
+    args = make_cpp_args(
+        m, k, num_warps, chunks_per_warp, tiles_per_cta, is_arch_support_pdl()
+    )
     return load_jit(
         "bf16_bmm_small_m_with_decode_prep",
         *args,
@@ -164,10 +177,9 @@ def bf16_bmm_small_m_with_decode_prep(
         out = torch.empty((m, h, n), dtype=torch.bfloat16, device=x.device)
     rotary_emb._match_cos_sin_cache_dtype(q_rope)
     buf = kv_buffer.view(kv_buffer.shape[0], -1)
-    w_t = w.transpose(1, 2)
     _jit_bmm_with_decode_prep_module(m, k, *cfg).run(
         x,
-        w_t,
+        w.transpose(1, 2),
         out,
         buf if buf.dtype == torch.uint8 else buf.view(torch.uint8),
         loc,
@@ -183,14 +195,6 @@ def bf16_bmm_small_m_with_decode_prep(
     return out
 
 
-_MXFP8_SHAPE_CONFIGS = {
-    (8, 256, 512): (8, 2, True),
-    (16, 256, 512): (8, 2, False),
-    (32, 256, 512): (8, 2, False),
-    (64, 256, 512): (8, 2, False),
-}
-
-
 @cache_once
 def _jit_bmm_mxfp8_module(
     m: int,
@@ -199,10 +203,11 @@ def _jit_bmm_mxfp8_module(
     chunks_per_warp: int,
     cluster2: bool = False,
 ) -> Module:
-    if not is_cuda_sm_at_least(9):
+    if not current_arch().is_sm_at_least(9):
         raise RuntimeError("bf16_bmm_small_m_mxfp8 requires SM90+")
-    params = (m, k, num_warps, chunks_per_warp, is_arch_support_pdl(), cluster2)
-    args = make_cpp_args(*params)
+    args = make_cpp_args(
+        m, k, num_warps, chunks_per_warp, is_arch_support_pdl(), cluster2
+    )
     return load_jit(
         "bf16_bmm_small_m_mxfp8",
         *args,
@@ -213,29 +218,12 @@ def _jit_bmm_mxfp8_module(
 
 
 def can_use_bf16_bmm_small_m_mxfp8(x: torch.Tensor, w: torch.Tensor) -> bool:
-    if (
-        not x.is_cuda
-        or not w.is_cuda
-        or x.device != w.device
-        or not is_cuda_sm_at_least(9, x.device)
-        or x.dtype != torch.bfloat16
-        or w.dtype != torch.bfloat16
-        or x.ndim != 3
-        or w.ndim != 3
-    ):
+    if not _bmm_inputs_compatible(x, w):
         return False
     m, h, k = x.shape
-    if not 1 <= m <= MAX_MXFP8_ROWS or w.shape[0] != h or w.shape[1] != k:
-        return False
     n = w.shape[2]
     cfg = _MXFP8_SHAPE_CONFIGS.get((h, n, k))
-    if cfg is None or cfg[0] < m or n % 32 != 0:
-        return False
-    if x.stride(2) != 1 or (x.stride(0) * 2) % 16 != 0 or (x.stride(1) * 2) % 16 != 0:
-        return False
-    if x.data_ptr() % 16 != 0 or w.data_ptr() % 16 != 0:
-        return False
-    return w.stride(1) == 1 and w.stride(2) == k and (w.stride(0) * 2) % 16 == 0
+    return 1 <= m <= MAX_MXFP8_ROWS and cfg is not None and cfg[0] >= m and n % 32 == 0
 
 
 def bf16_bmm_small_m_mxfp8(
@@ -249,10 +237,6 @@ def bf16_bmm_small_m_mxfp8(
         raise ValueError(
             f"Unsupported bf16_bmm_small_m_mxfp8 shape: M={m}, H={h}, N={n}, K={k}"
         )
-    total_cols = h * n
-    n_col_blocks = ((total_cols // 32) + 3) // 4
-    q_out = torch.empty((m, total_cols), dtype=torch.float8_e4m3fn, device=x.device)
-    scales_out = torch.empty(128 * n_col_blocks * 4, dtype=torch.uint8, device=x.device)
-    w_t = w.transpose(1, 2)
-    _jit_bmm_mxfp8_module(m, k, *cfg).run(x, w_t, q_out, scales_out)
+    q_out, scales_out = empty_mxfp8_swizzled(m, h * n, x.device)
+    _jit_bmm_mxfp8_module(m, k, *cfg).run(x, w.transpose(1, 2), q_out, scales_out)
     return q_out, scales_out

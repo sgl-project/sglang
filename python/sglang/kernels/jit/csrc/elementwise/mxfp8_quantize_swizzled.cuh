@@ -10,6 +10,8 @@
 #include <sgl_kernel/vec.cuh>
 #include <sgl_kernel/warp.cuh>
 
+#include <sgl_kernel/quantization/fp8.cuh>
+
 #include <tvm/ffi/container/tensor.h>
 
 #include <cstdint>
@@ -35,17 +37,6 @@ SGL_DEVICE uint32_t compute_ue8m0_sf(float amax) {
   if (exponent == 0xFFu && mantissa != 0u) return 255u;
   const bool bump = (mantissa != 0u) && !((exponent == 0u) && (mantissa <= 0x400000u));
   return (normalized <= 0.0f) ? 0u : min(exponent + static_cast<uint32_t>(bump), 254u);
-}
-
-SGL_DEVICE void zero_padded_scales(const Params& p, uint64_t global_tid, uint64_t total_threads) {
-  const uint32_t rem = p.num_tokens & 127u;
-  if (rem == 0u) return;
-  const uint64_t base = ((static_cast<uint64_t>(p.num_tokens) >> 7) * p.col_blocks) << 7;
-  const uint64_t total_slots = static_cast<uint64_t>(p.col_blocks) * 128ull;
-  for (uint64_t idx = global_tid; idx < total_slots; idx += total_threads) {
-    const uint32_t r_in_tile = static_cast<uint32_t>(((idx & 3ull) << 5) + ((idx & 127ull) >> 2));
-    if (r_in_tile >= rem) p.scales_u32[base + idx] = 0u;
-  }
 }
 
 template <bool kUsePDL, uint32_t kBlockThreads>
@@ -93,8 +84,12 @@ __global__ void __launch_bounds__(kBlockThreads) mxfp8_quantize_swizzled_v8_kern
     p.scales_u32[word_off] = sf0 | (sf1 << 8) | (sf2 << 16) | (sf3 << 24);
   }
   const uint64_t cta_id = static_cast<uint64_t>(blockIdx.x) * gridDim.y + blockIdx.y;
-  zero_padded_scales(
-      p, cta_id * kBlockThreads + threadIdx.x, static_cast<uint64_t>(gridDim.x) * gridDim.y * kBlockThreads);
+  device::fp8::zero_padded_mxfp8_scales(
+      reinterpret_cast<uint8_t*>(p.scales_u32),
+      p.num_tokens,
+      p.col_blocks,
+      cta_id * kBlockThreads + threadIdx.x,
+      static_cast<uint64_t>(gridDim.x) * gridDim.y * kBlockThreads);
   PDLTriggerSecondary<kUsePDL>();
 }
 
@@ -152,8 +147,12 @@ __global__ void __launch_bounds__(kBlockThreads) mxfp8_quantize_swizzled_v32_ker
     p.scales_u32[word_off] = sf0 | (sf1 << 8) | (sf2 << 16) | (sf3 << 24);
   }
   const uint64_t cta_id = static_cast<uint64_t>(blockIdx.x) * gridDim.y + blockIdx.y;
-  zero_padded_scales(
-      p, cta_id * kBlockThreads + threadIdx.x, static_cast<uint64_t>(gridDim.x) * gridDim.y * kBlockThreads);
+  device::fp8::zero_padded_mxfp8_scales(
+      reinterpret_cast<uint8_t*>(p.scales_u32),
+      p.num_tokens,
+      p.col_blocks,
+      cta_id * kBlockThreads + threadIdx.x,
+      static_cast<uint64_t>(gridDim.x) * gridDim.y * kBlockThreads);
   PDLTriggerSecondary<kUsePDL>();
 }
 

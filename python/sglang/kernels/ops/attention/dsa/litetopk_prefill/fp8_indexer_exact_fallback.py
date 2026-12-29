@@ -8,7 +8,11 @@ import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 
-from .fp8_indexer import FP8_INDEXER_NUM_HEADS, is_fp8_indexer_supported
+from .fp8_indexer import (
+    FP8_INDEXER_NUM_HEADS,
+    _device_index,
+    is_fp8_indexer_supported,
+)
 from .topk_candidates import SUPPORTED_TOPK
 
 if TYPE_CHECKING:
@@ -29,7 +33,7 @@ _FB_AUX_SCRATCH: dict[
 
 
 def _fb_logits_scratch(device: torch.device, min_elems: int) -> torch.Tensor:
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    dev_idx = _device_index(device)
     buf = _FB_LOGITS_SCRATCH.get(dev_idx)
     need = max(_FB_LOGITS_ELEMS, min_elems)
     if buf is None or buf.numel() < need:
@@ -42,7 +46,7 @@ def _fb_aux_scratch(
     device: torch.device, min_slots: int, topk: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Persistent self-cleaning auxiliary buffers for 8-CTA/row exact radix top-k."""
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    dev_idx = _device_index(device)
     need_slots = max(_MAX_FB_SLOTS, min_slots)
     entry = _FB_AUX_SCRATCH.get(dev_idx)
     if entry is None or entry[0] < need_slots or entry[1] < topk:

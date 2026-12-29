@@ -192,7 +192,7 @@ register_op(
 register_op(
     "moe.sigmoid_topk_mega_pre_dispatch",
     KernelBackend.JIT,
-    frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))}),
+    spec.CUDA_SM90_PLUS,
 )
 
 
