@@ -116,7 +116,8 @@ _METHOD_BACKEND_LABELS: Dict[str, str] = {
 # must never trigger a surprise compilation in a serving process; force it
 # explicitly when wanted. ``tlx`` is absent too: it needs facebookexperimental/triton
 # or the uTLX plugin, which capabilities cannot express; ``halops`` likewise
-# needs its optional wheel. Per-op priority overrides this (see BaseFusedOp).
+# needs its optional wheel and ``cutile`` needs the optional tileiras compiler.
+# Per-op priority overrides this (see BaseFusedOp).
 DEFAULT_PRIORITY: Tuple[KernelBackend, ...] = (
     KernelBackend.KDA,
     KernelBackend.CAKE,
@@ -436,6 +437,9 @@ class BaseFusedOp(nn.Module, ABC):
 
     def forward_cute_dsl(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no cute_dsl backend")
+
+    def forward_cutile(self, *args, **kwargs):
+        raise NotImplementedError(f"{self._op_label()}: no cutile backend")
 
     def forward_flydsl(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no flydsl backend")

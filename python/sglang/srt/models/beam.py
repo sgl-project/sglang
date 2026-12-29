@@ -35,6 +35,7 @@ from sglang.kernels.ops.gemm.router_gemv import (
 )
 from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
 from sglang.kernels.ops.layernorm.beam_fused import BeamSandwichResidualRMSNormOp
+from sglang.kernels.ops.quantization.bf16x3_split import split_fp32_to_bf16x3
 from sglang.kernels.spec import KernelBackend
 from sglang.srt.configs.beam import BeamConfig
 from sglang.srt.distributed import (
@@ -79,7 +80,10 @@ from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.compressed_tensors.utils import should_ignore_layer
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
-from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedFusedMoEMethod,
+    UnquantizedLinearMethod,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -177,6 +181,28 @@ class BeamUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         # The torch-native fallback rounds route weights and omits the runner
         # scale. Keep the CUDA runner, including during single-token compile.
         return None
+
+
+class BeamRouterLinearMethod(UnquantizedLinearMethod):
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        weight = layer.weight
+        if not weight.is_cuda:
+            return
+
+        # Captured CUDA graphs keep the address of the prepared weight.
+        parts = getattr(layer, "_bf16x3_weight", None)
+        with torch.cuda.device(weight.device):
+            if (
+                parts is not None
+                and parts.shape == (3 * weight.shape[0], weight.shape[1])
+                and parts.device == weight.device
+                and parts.dtype == torch.bfloat16
+                and parts.is_contiguous()
+            ):
+                split_fp32_to_bf16x3(weight, out=parts)
+                return
+            parts = split_fp32_to_bf16x3(weight)
+        layer._bf16x3_weight = parts
 
 
 # Token counts per forward where FlashInfer's MNNVL all-reduce beats the best
@@ -399,14 +425,35 @@ class BeamMoE(nn.Module):
             self.topk.topk_config.apply_routed_scaling_factor_on_output = True
         # Offloading replaces parameters, but TopKConfig keeps an alias.
         self.refresh_correction_bias = get_exec().offload.cpu_offload_gb > 0
-        # Preserve the normal linear path for offloading and strict
-        # deterministic inference. Never cache or downcast router weights.
+        router_backend = envs.SGLANG_BEAM_ROUTER_BACKEND.get()
+        if router_backend not in ("cublas", "cutile", "torch"):
+            raise ValueError(
+                f"Invalid SGLANG_BEAM_ROUTER_BACKEND={router_backend!r}, "
+                "expected cublas, cutile or torch"
+            )
         self.use_fast_router = (
             _is_cuda
             and not self.refresh_correction_bias
             and not get_exec().deterministic.enable_deterministic_inference
             and get_fused_op_backend() != KernelBackend.TORCH
+            and router_backend != "torch"
         )
+        self.use_cutile_router = False
+        if self.use_fast_router and router_backend == "cutile":
+            from sglang.kernels.ops.gemm.router_gemm_cutile import (
+                is_cutile_router_available,
+                router_gemm_bf16x3_cutile,
+            )
+
+            self.use_cutile_router = is_cutile_router_available()
+            if self.use_cutile_router:
+                self.router_gemm_bf16x3_cutile = router_gemm_bf16x3_cutile
+                self.gate.quant_method = BeamRouterLinearMethod()
+            elif envs.SGLANG_BEAM_ROUTER_BACKEND.is_set():
+                print_warning_once(
+                    "SGLANG_BEAM_ROUTER_BACKEND=cutile requires SM90 or SM10x, "
+                    "cuda.tile and a working tileiras compiler. Falling back to cuBLAS."
+                )
         # Tiny GEMM up to 16 tokens.
         self.use_fp32_router = (
             self.use_fast_router
@@ -417,9 +464,11 @@ class BeamMoE(nn.Module):
             and torch.cuda.get_device_capability()[0] in (9, 10)
         )
 
+    def refresh_derived_weights(self) -> None:
+        if self.use_cutile_router:
+            self.gate.quant_method.process_weights_after_loading(self.gate)
+
     def _router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        # All fast paths read BF16 activations and the live FP32 gate; tiny GEMM and
-        # the GEMV are IEEE FP32, the BF16x3 GEMM accumulates on tensor cores.
         if (
             not self.use_fast_router
             or torch.compiler.is_compiling()
@@ -438,6 +487,10 @@ class BeamMoE(nn.Module):
             return tiny_gemm_bf16(
                 hidden_states, self.gate.weight, out_dtype=torch.float32
             )
+        if self.use_cutile_router and hidden_states.is_contiguous():
+            parts = getattr(self.gate, "_bf16x3_weight", None)
+            if parts is not None and parts.device == hidden_states.device:
+                return self.router_gemm_bf16x3_cutile(hidden_states, parts)
         if router_gemv_supported(hidden_states, self.gate.weight):
             return router_gemv(hidden_states, self.gate.weight)
         return router_gemm_bf16x3_cublas(hidden_states, self.gate.weight)
@@ -1033,6 +1086,12 @@ class BeamModel(nn.Module):
         self._flashinfer_ar = None
         self._mlp_has_single_tp_sum = _mlp_owes_single_tp_sum()
 
+    def post_load_weights(self) -> None:
+        for layer_id in range(self.start_layer, self.end_layer):
+            mlp = getattr(self.layers[layer_id], "mlp", None)
+            if isinstance(mlp, BeamMoE):
+                mlp.refresh_derived_weights()
+
     @staticmethod
     def _flashinfer_ar_band() -> Optional[Tuple[int, int]]:
         """This GPU and TP size's measured token band, if FlashInfer is available."""
@@ -1521,6 +1580,9 @@ class BeamForCausalLM(nn.Module):
                         loaded.add(name)
         return loaded
 
+    def post_load_weights(self) -> None:
+        self.model.post_load_weights()
+
 
 class BeamForTokenClassification(nn.Module):
     packed_modules_mapping = BeamForCausalLM.packed_modules_mapping
@@ -1586,6 +1648,9 @@ class BeamForTokenClassification(nn.Module):
         loaded = BeamForCausalLM.load_weights(self, weights)
         self._loaded_head_weights.update(loaded & self._REQUIRED_HEAD_WEIGHTS)
         return loaded
+
+    def post_load_weights(self) -> None:
+        self.model.post_load_weights()
 
     @torch.no_grad()
     def forward(
