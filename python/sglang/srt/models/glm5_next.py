@@ -126,6 +126,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
+    resolve_expert_param_name,
     sharded_weight_loader,
 )
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
@@ -166,6 +167,7 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_model,
     get_parallel,
+    get_platform,
     get_spec,
     linear_attn_parallel_group,
     linear_attn_tp_size,
@@ -2497,6 +2499,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     is_expert_weight = True
                     name = name.replace(weight_name, param_name)
                     name = maybe_map_fp8_block_scale_name(name)
+                    if get_platform().is_sail and get_moe_a2a_backend().is_megamoe():
+                        name = resolve_expert_param_name(name, params_dict) or name
                     if name not in params_dict:
                         continue
                     param = params_dict[name]

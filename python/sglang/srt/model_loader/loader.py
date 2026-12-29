@@ -65,6 +65,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_model,
     get_parallel,
+    get_platform,
     get_server_args,
     get_spec,
     is_pure_pd_decode,
@@ -406,7 +407,15 @@ def _initialize_model(
     if load_config.draft_model_idx is not None:
         kwargs["draft_model_idx"] = load_config.draft_model_idx
 
-    model = model_class(**kwargs)
+    if get_platform().is_sail and model_config.quantization == "compressed-tensors":
+        from sglang.srt.hardware_backend.sail.quantization.fp8_mega_moe import (
+            building_model,
+        )
+
+        with building_model(model_config):
+            model = model_class(**kwargs)
+    else:
+        model = model_class(**kwargs)
     check_stage_producers(model)
     return model
 
@@ -2280,6 +2289,12 @@ class PreshardedModelLoader(DefaultModelLoader):
             shard_config["modelopt_fp8_moe_layout_version"] = 1
         a2a_backend = get_moe_a2a_backend()
         runner_backend = get_moe_runner_backend()
+        if get_platform().is_sail and a2a_backend.is_megamoe():
+            from sglang.srt.hardware_backend.sail.moe.mega_moe_config import (
+                presharded_layout,
+            )
+
+            shard_config["sail_megamoe"] = presharded_layout(model_config)
         if runner_backend.is_flashinfer_cutedsl() and (
             a2a_backend.is_none() or a2a_backend.is_flashinfer()
         ):

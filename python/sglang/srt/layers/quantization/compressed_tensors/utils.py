@@ -116,7 +116,7 @@ def check_equal_or_regex_match(layer_name: str, targets: Iterable[str]) -> bool:
 
 def find_matched_target(
     layer_name: Optional[str],
-    module: Module,
+    module: Module | type[Module],
     targets: Iterable[str],
     fused_mapping: Mapping[str, List[str]] = MappingProxyType({}),
     scheme_key: Optional[Callable[[str], Any]] = None,
@@ -139,7 +139,7 @@ def find_matched_target(
         successful. A successful match returns the first component target
 
     :param layer_name: layer name
-    :param module: torch.nn.Module
+    :param module: module instance, or its class before construction
     :param targets: list of targets to match the layer against
     :param fused_mapping: map from fused layer names to its components
     :param scheme_key: target -> what the loader builds from it; when given,
@@ -153,7 +153,11 @@ def find_matched_target(
 
     matched_target = (
         _find_first_match(layer_name, targets)
-        or _find_first_match(module.__class__.__name__, targets, True)
+        or _find_first_match(
+            module.__name__ if isinstance(module, type) else module.__class__.__name__,
+            targets,
+            True,
+        )
         or _match_fused_layer(
             layer_name=layer_name,
             target_layers=targets,
