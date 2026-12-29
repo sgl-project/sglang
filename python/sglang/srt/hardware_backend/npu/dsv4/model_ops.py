@@ -67,13 +67,6 @@ class _EngramGate:
         self.image_token_id = image_token_id
 
     def __call__(self, x, kv, image_ids):
-        if (
-            x.dtype != torch.bfloat16
-            or kv.dtype != torch.bfloat16
-            or not x.is_contiguous()
-            or not kv.is_contiguous()
-        ):
-            return None
         mask = None if image_ids is None else image_ids == self.image_token_id
         return self.gate_fwd(
             x,
@@ -89,31 +82,13 @@ class _EngramGate:
 
 @torch.inference_mode()
 def prepare_engram_gate(q_weight, k_weight, eps, clamp_value, image_token_id, gate):
-    if q_weight.device.type != "npu" or not is_npu_arch35():
-        return None
-    copies, width = q_weight.shape
-    if (
-        copies != 4
-        or width % 128
-        or q_weight.dtype != torch.bfloat16
-        or k_weight.dtype != torch.bfloat16
-        or not q_weight.is_contiguous()
-        or not k_weight.is_contiguous()
-    ):
-        return None
-    try:
-        from sgl_kernel_npu.operators.engram import engram_gate_fwd, fused_weight
-        from sgl_kernel_npu.operators.utils.tilelang_utils import (
-            tilelang_arch35_api_ready,
-        )
-    except ImportError:
-        # Older kernel wheels do not export the Engram operators.
-        return None
-    if not tilelang_arch35_api_ready():
+    if not is_npu_arch35():
         return None
 
+    from sgl_kernel_npu.operators.engram import engram_gate_fwd, fused_weight
+
     weight = fused_weight(q_weight, k_weight)
-    if gate is not None and gate.weight.device == weight.device:
+    if gate is not None:
         # Graph replay reads the original allocation even after a direct weight update.
         gate.weight.copy_(weight)
         return gate
@@ -123,11 +98,9 @@ def prepare_engram_gate(q_weight, k_weight, eps, clamp_value, image_token_id, ga
     image_ids = (
         None if image_token_id is None else q_weight.new_zeros(1, dtype=torch.int32)
     )
-    gate(
-        q_weight.new_zeros((1, copies, width)),
-        q_weight.new_zeros((1, 5 * width)),
-        image_ids,
-    )
+    copies, width = q_weight.shape
+    hidden = q_weight.new_zeros((1, copies, width), dtype=torch.bfloat16)
+    gate(hidden, hidden.new_zeros((1, 5 * width)), image_ids)
     return gate
 
 

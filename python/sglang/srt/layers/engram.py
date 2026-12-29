@@ -2313,9 +2313,7 @@ class Engram(nn.Module):
     ) -> torch.Tensor:
         image_ids = input_ids if self.image_token_id is not None else None
         if self._gate_backend is not None and gate_basis is None:
-            result = self._gate_backend(x, kv, image_ids)
-            if result is not None:
-                return result
+            return self._gate_backend(x, kv, image_ids)
         return engram_gate(
             x,
             kv,
