@@ -1710,14 +1710,12 @@ def _drain_packed_head(parts, buffers, head, pinned, copy_pool):
     return futures
 
 
-def _install_packed(item, buffers, packed):
-    # Fixed-size CPU parts are already written into their final buffers.
+def _install_packed(item, tensors, escapes):
     mod = _PackedExperts.__new__(_PackedExperts)
     nn.Module.__init__(mod)
     mod.shape = item.shape
     mod.num_heads = item.experts.num_heads
-    mod.escapes = [parts[-2].numel() for parts in packed]
-    tensors = (*buffers, *(torch.cat(col) for col in zip(*packed)))
+    mod.escapes = escapes
     for name, tensor in zip(
         ("low", "high", "top", "index", "value"), tensors, strict=True
     ):
@@ -1875,7 +1873,10 @@ def _load_cpu_packed_plan(
                     packed.append(parts)
                 del parts
                 if head + 1 == heads:
-                    _install_packed(item, buffers, packed)
+                    escapes = [parts[-2].numel() for parts in packed]
+                    tensors = (*buffers, *(torch.cat(col) for col in zip(*packed)))
+                    _install_packed(item, tensors, escapes)
+                    del tensors
                     packed.clear()
             # New parameters aren't consumed until the loader returns.
             for futures in drains:

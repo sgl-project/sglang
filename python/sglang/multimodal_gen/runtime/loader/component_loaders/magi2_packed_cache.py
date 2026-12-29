@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from itertools import groupby
 from pathlib import Path
 
@@ -41,16 +41,37 @@ def pack_signature(root: Path, specs, shapes) -> torch.Tensor:
     )
 
 
-def _read(fd, data, offset, digest):
-    remaining = data
-    while remaining:
-        n = os.preadv(fd, [remaining], offset)
-        if not n:
-            raise EOFError("Short MAGI-2 cache read")
-        remaining = remaining[n:]
-        offset += n
-    if hashlib.sha256(data).digest() != digest:
-        raise ValueError("MAGI-2 cache checksum mismatch")
+def read_metadata(root):
+    raw = (root / "meta.safetensors").read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != (root / "meta.sha256").read_text():
+        raise ValueError(f"Invalid metadata in {root}")
+    return load(raw), digest
+
+
+def read_payload(root, buffer, checks, pool):
+    from .magi2_loader import _pread_exact
+
+    with open(root / "data", "rb") as src, memoryview(buffer) as view:
+        fd = src.fileno()
+
+        def read_chunk(offset, check):
+            # Release even when a failed Future retains the worker traceback.
+            with view[offset : offset + _CHUNK] as chunk:
+                _pread_exact(fd, chunk, offset, len(chunk), len(chunk))
+                if hashlib.sha256(chunk).digest() != check:
+                    raise ValueError(
+                        f"MAGI-2 cache checksum mismatch in {root} at {offset}"
+                    )
+
+        jobs = []
+        try:
+            for pos, check in zip(range(0, len(view), _CHUNK), checks, strict=True):
+                jobs.append(pool.submit(read_chunk, pos, bytes(check)))
+        finally:
+            wait(jobs)
+        for job in jobs:
+            job.result()
 
 
 class _HostManifest(msgspec.Struct, frozen=True):
@@ -92,14 +113,7 @@ def _disk_buffer(root, nbytes, checks, pool):
     if storage is None:
         storage = torch.UntypedStorage(nbytes, device="cpu")
     buffer = torch.empty(0, dtype=torch.uint8).set_(storage, 0, (nbytes,), (1,))
-    view = memoryview(buffer.numpy())
-    with open(root / "data", "rb") as f:
-        futures = [
-            pool.submit(_read, f.fileno(), view[p : p + _CHUNK], p, bytes(check))
-            for p, check in zip(range(0, nbytes, _CHUNK), checks, strict=True)
-        ]
-        for future in futures:
-            future.result()
+    read_payload(root, buffer.numpy(), checks, pool)
     return buffer
 
 
@@ -144,11 +158,7 @@ def _validate_metadata(root, items, meta, nbytes):
 
 
 def read_layer(root, items, pool, manifest):
-    raw = (root / "meta.safetensors").read_bytes()
-    digest = hashlib.sha256(raw).hexdigest()
-    if digest != (root / "meta.sha256").read_text():
-        raise ValueError(f"Invalid metadata in {root}")
-    meta = load(raw)
+    meta, digest = read_metadata(root)
     sizes = [item.shape.numel() * item.experts.num_heads for item in items]
     nbytes = sum(sizes) * 3 // 2
     _validate_metadata(root, items, meta, nbytes)
@@ -166,14 +176,8 @@ def read_layer(root, items, pool, manifest):
         low, high = buffer[pos : pos + size], buffer[pos + size : pos + size * 3 // 2]
         pos += size * 3 // 2
         escapes = meta[f"{i}.escapes"].tolist()
-        packed = list(
-            zip(
-                meta[f"{i}.index"].split(escapes),
-                meta[f"{i}.value"].split(escapes),
-                strict=True,
-            )
-        )
-        result.append(((low, high, meta[f"{i}.top"]), packed))
+        tensors = (low, high, meta[f"{i}.top"], meta[f"{i}.index"], meta[f"{i}.value"])
+        result.append((tensors, escapes))
     return result, hit
 
 
@@ -209,8 +213,8 @@ def restore(items, rank, threads, install):
         for i, (root, pair) in enumerate(layers, 1):
             tensors, hit = read_layer(root, pair, pool, manifest)
             hits += hit
-            for item, (buffers, packed) in zip(pair, tensors, strict=True):
-                install(item, buffers, packed)
+            for item, (parts, escapes) in zip(pair, tensors, strict=True):
+                install(item, parts, escapes)
             if not hit:
                 total += (root / "data").stat().st_size
             total += (root / "meta.safetensors").stat().st_size
@@ -221,6 +225,13 @@ def restore(items, rank, threads, install):
                     i,
                     len(layers),
                 )
+    if manifest is not None and hits < len(layers):
+        logger.warning(
+            "MAGI-2 EP%d read %d packs from disk. Check holder PID %d and procfs permissions.",
+            rank,
+            len(layers) - hits,
+            manifest.pid,
+        )
     logger.info(
         "MAGI-2 EP%d reused %d/%d expert layers from memfd", rank, hits, len(layers)
     )

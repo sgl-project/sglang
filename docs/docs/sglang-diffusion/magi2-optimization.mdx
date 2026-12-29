@@ -91,10 +91,13 @@ Look for `Attached Magi2AsymCacheController` in the worker log. If the memory gu
 
 ### Reuse packed BF16 experts across EP2 restarts
 
-On Linux with two NVIDIA GPUs and CPU layerwise offload, you can prepack
-MAGI-2 Base experts once. Use a trusted, private checkpoint directory with
-about 650 GiB of extra disk space. Keep the source files immutable during
-packing and serving. Build both ranks with the same visible GPU order as the server.
+On Linux, the BF16 EP2 cache requires two NVIDIA Hopper GPUs (SM90, such
+as H100 or H200) and the parallel CPU loader with DiT layerwise offload.
+Other architectures and quantized expert paths do not use these packs.
+Use a trusted, private checkpoint directory with about 650 GiB of extra
+disk space. Each expert layer needs its own shard containing both BF16
+expert matrices. Keep the source files immutable during packing and serving.
+Build both ranks with the same visible GPU order as the server.
 
 ```bash
 tool=sglang.multimodal_gen.tools.magi2_ep2_cache
@@ -102,8 +105,9 @@ python -m "$tool" --model-path "$MODEL_PATH" --build-rank 0
 python -m "$tool" --model-path "$MODEL_PATH" --build-rank 1
 ```
 
-The parallel CPU loader looks for packs in `base/.packed-ep2-v2`. If any
-pack file is missing, the rank uses the regular BF16 loader. Rerun both
+The parallel CPU loader looks for packs in `.packed-ep2-v2` next to each
+checkpoint shard (normally `base/.packed-ep2-v2`). If any pack file is
+missing, the rank uses the regular BF16 loader. Rerun both
 commands after changing weights. The key uses local device, inode, file size, mtime
 and ctime, so the filesystem must report reliable change timestamps.
 If verification fails, stop the workers and holder, move the cache directory
@@ -111,18 +115,24 @@ aside and rebuild it.
 
 To keep 648 GiB of verified expert data in RAM between worker restarts,
 run the following in a separate terminal and wait for `READY` before starting
-the server. Allow extra RAM for the workers and other model components.
-The test host had 2 TiB.
+the server. The holder checks for 128 GiB of headroom above the payloads
+under both the host and cgroup memory limits. Reserve enough additional
+RAM for workers and other model components. The test host had 2 TiB.
 
 ```bash
 python -m sglang.multimodal_gen.tools.magi2_ep2_cache --model-path "$MODEL_PATH" --hold
 ```
 
-Workers need access to the holder's file descriptors through Linux procfs.
+Workers need the same procfs PID view and permission to open the holder's
+file descriptors.
 Check for `reused 36/36 expert layers from memfd` on each rank. If the holder
 is unavailable or its manifest is invalid, the loader reads the disk packs.
 Stop the holder with Ctrl+C. Its pages are released once the last worker
 using them also exits.
+
+Updating a shared expert payload creates a private copy of that layer's
+packed bytes. For pinned layers, allow an extra 9 GiB of pin budget per
+rank for the copy while the original storage is still in use.
 
 ## Long clips and references
 

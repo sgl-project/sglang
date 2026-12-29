@@ -903,11 +903,7 @@ class LayerwiseOffloadManager:
     ) -> Tuple[torch.Tensor, bool]:
         """Return a host buffer and whether CPU weights already populate it."""
         nbytes = total_numel * dtype.itemsize
-        if (
-            pin
-            and nbytes >= mapped_weights._REGISTER_MIN_BYTES
-            and all(local.device.type == "cpu" for _, _, local in weights)
-        ):
+        if dtype == torch.uint8 and mapped_weights.prepacked_stores:
             storage = weights[0][2].untyped_storage()
             if (
                 storage in mapped_weights.prepacked_stores
@@ -918,12 +914,16 @@ class LayerwiseOffloadManager:
                     for name, _, t in weights
                 )
             ):
-                buffer = torch.empty(0, dtype=dtype).set_(
+                buffer = torch.empty(0, dtype=dtype, device="cpu").set_(
                     storage, 0, (total_numel,), (1,)
                 )
-                if mapped_weights._pin_in_place(buffer):
-                    logger.info("Reused packed storage in place (%d MiB)", nbytes >> 20)
+                if not pin or mapped_weights._pin_in_place(buffer):
                     return buffer, True
+        if (
+            pin
+            and nbytes >= mapped_weights._REGISTER_MIN_BYTES
+            and all(local.device.type == "cpu" for _, _, local in weights)
+        ):
             storage = mapped_weights._shared_storage(nbytes)
             if storage is not None:
                 buffer = torch.empty(0, dtype=dtype).set_(
@@ -1817,13 +1817,7 @@ class LayerwiseOffloadManager:
                 self._strided_cpu_weights[layer_idx][name].copy_(target_local.cpu())
                 continue
 
-            gpu_weight = target_local.flatten().cpu()
-
-            dtype = meta["dtype"]
-            cpu_buffer = self._consolidated_cpu_weights[layer_idx][dtype]
-            offset = meta["offset"]
-            numel = meta["numel"]
-            cpu_buffer[offset : offset + numel].copy_(gpu_weight)
+            self._write_host_slice(layer_idx, meta, target_local.flatten().cpu())
 
     @torch.compiler.disable
     def sync_all_layers_to_cpu(self) -> None:
@@ -1842,6 +1836,43 @@ class LayerwiseOffloadManager:
         if src.device.type == "cuda" and not src.is_contiguous():
             src = src.contiguous()
         dest.copy_(src)
+
+    def _write_host_slice(self, layer_idx: int, meta: dict, src: torch.Tensor) -> None:
+        buffers = self._consolidated_cpu_weights[layer_idx]
+        dtype = meta["dtype"]
+        buffer = buffers[dtype]
+        offset = meta["offset"]
+        span = slice(offset, offset + meta["numel"])
+        if (
+            dtype == torch.uint8
+            and buffer.untyped_storage() in mapped_weights.readonly_stores
+        ):
+            if src.device.type == "cpu" and torch.equal(buffer[span], src):
+                return
+            buffer = buffers[dtype] = self._copy_readonly_store(layer_idx, buffer)
+        self._issue_host_copy(buffer[span], src)
+
+    def _copy_readonly_store(
+        self, layer_idx: int, buffer: torch.Tensor
+    ) -> torch.Tensor:
+        # CPU writes to a private mapping can leave CUDA reading the registered
+        # old pages. Keep the old lease until the last reader drops its alias.
+        if self._layer_hosting[layer_idx] != "pinned":
+            return buffer.clone()
+        nbytes = buffer.nbytes
+        if not self._pin_budget.request(
+            component_name=self._pin_component_name, weight_bytes=nbytes
+        ):
+            raise MemoryError(
+                f"Host pin budget cannot copy read-only layer {layer_idx} for update"
+            )
+        try:
+            private = mapped_weights._pinned_empty(*buffer.shape, dtype=buffer.dtype)
+        except Exception:
+            self._pin_budget.release(nbytes)
+            raise
+        self._pin_budget.track_storage(private.untyped_storage())
+        return private.copy_(buffer)
 
     @torch.compiler.disable
     def update_cpu_weights(
@@ -1955,12 +1986,7 @@ class LayerwiseOffloadManager:
             elif meta.get("preserve_strides", False):
                 self._issue_host_copy(self._strided_cpu_weights[layer_idx][name], src)
             else:
-                offset = meta["offset"]
-                numel = meta["numel"]
-                cpu_buffer = self._consolidated_cpu_weights[layer_idx][dtype]
-                self._issue_host_copy(
-                    cpu_buffer[offset : offset + numel], src.flatten()
-                )
+                self._write_host_slice(layer_idx, meta, src.flatten())
 
             if layer_idx in self._gpu_layers:
                 target = self.get_target_with_name(name)
@@ -2038,7 +2064,15 @@ class LayerwiseOffloadManager:
             )
 
         consolidated: Dict[torch.dtype, torch.Tensor] = {}
+        packed = None
         for dtype, source in self._consolidated_cpu_weights.get(layer_idx, {}).items():
+            if (
+                pinned
+                and dtype == torch.uint8
+                and source.untyped_storage() in mapped_weights.prepacked_stores
+            ):
+                packed = source
+                continue
             target = (
                 mapped_weights._pinned_empty(*source.shape, dtype=dtype)
                 if pinned
@@ -2064,6 +2098,14 @@ class LayerwiseOffloadManager:
             target.copy_(source)
             strided[name] = target
 
+        # Register last so a failed allocation cannot leave the old tier pinned.
+        # On demotion, aliases retain their registration and budget until released.
+        if packed is not None:
+            if mapped_weights._pin_in_place(packed):
+                consolidated[packed.dtype] = packed
+            else:
+                target = mapped_weights._pinned_empty(*packed.shape, dtype=packed.dtype)
+                consolidated[packed.dtype] = target.copy_(packed)
         self._consolidated_cpu_weights[layer_idx] = consolidated
         self._strided_cpu_weights[layer_idx] = strided
 
@@ -2253,9 +2295,13 @@ class LayerwiseOffloadManager:
         if self._synchronous_mps or not self.has_cpu_weight(name):
             return False
         layer_idx = self._match_layer_idx(name)
-        if not self._weight_metadata[layer_idx][name].get("mapped", False):
-            return True
-        return name in self._owned_mapped_weights.get(layer_idx, ())
+        meta = self._weight_metadata[layer_idx][name]
+        if meta.get("mapped", False):
+            return name in self._owned_mapped_weights.get(layer_idx, ())
+        if meta["dtype"] == torch.uint8 and not meta.get("preserve_strides", False):
+            buffer = self._consolidated_cpu_weights[layer_idx][torch.uint8]
+            return buffer.untyped_storage() not in mapped_weights.readonly_stores
+        return True
 
     def iter_cpu_weights(self):
         """Yield (name, tensor) pairs from consolidated CPU buffers.
