@@ -16,27 +16,25 @@ import { benchmarks } from '/src/snippets/configs/SandAI/magi-2-base-benchmarks.
 
 ## 1. Quick start
 
-Install SGLang directly from [PR #62561](https://github.com/sgl-project/sglang/pull/62561). On Linux, check the [diffusion prerequisites](/docs/sglang-diffusion/installation) and install Git, Rust (Cargo), FFmpeg and jq. Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint) containing `base/`.
+Install SGLang with diffusion support from the upstream `main` branch. On Linux, check the [diffusion prerequisites](/docs/sglang-diffusion/installation) and install Git, Rust (Cargo), FFmpeg and jq. Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint) containing `base/`.
 
 <Tabs>
 <Tab title="NVIDIA CUDA">
 Use `uv` and a driver compatible with CUDA 13.4. The default BF16 configuration on four B300s streams part of the DiT from host memory. Budget about **1 TiB of host RAM**.
 
-```bash Install directly from PR #62561
+```bash Install from source (main)
 uv venv --python 3.12
 source .venv/bin/activate
-uv pip install --prerelease=allow 'sglang[diffusion] @ git+https://github.com/sgl-project/sglang.git@refs/pull/62561/head#subdirectory=python'
+uv pip install --prerelease=allow 'sglang[diffusion] @ git+https://github.com/sgl-project/sglang.git@main#subdirectory=python'
 export MODEL_PATH=/data/MAGI-2
 ```
 </Tab>
 <Tab title="AMD ROCm">
-Start with a [ROCm environment](/docs/hardware-platforms/amd_gpu) with matching PyTorch and AITER builds. Fetch the same PR to build the HIP kernels for MI350X and MI355X.
+Start with a [ROCm environment](/docs/hardware-platforms/amd_gpu) with matching PyTorch and AITER builds. Clone SGLang `main` to build the HIP kernels for MI350X and MI355X.
 
-```bash Build from PR #62561
-git init sglang-magi2
+```bash Build from source (main)
+git clone --depth=1 https://github.com/sgl-project/sglang.git sglang-magi2
 cd sglang-magi2
-git fetch --depth=1 https://github.com/sgl-project/sglang.git refs/pull/62561/head
-git checkout --detach FETCH_HEAD
 python -c 'import torch; assert torch.version.hip, "ROCm PyTorch required"'
 (cd python/sglang/kernels/aot && AMDGPU_TARGET=gfx950 python setup_rocm.py install)
 cp python/pyproject_other.toml python/pyproject.toml
@@ -48,7 +46,7 @@ export MODEL_PATH=/data/MAGI-2
 <Tab title="Ascend 950">
 Set up the [Ascend NPU environment](/docs/hardware-platforms/ascend-npus/getting-started/installation) with compatible versions of PyTorch, `torch_npu`, Triton and `sgl_kernel_npu`. Follow the [MindIE-SD installation guide](https://gitcode.com/Ascend/MindIE-SD) to install the latest version.
 
-Use [PR #62576](https://github.com/sgl-project/sglang/pull/62576) for Ascend. It includes MAGI-2 Base from #62561.
+Ascend NPU support for MAGI-2 is currently in [PR #62576](https://github.com/sgl-project/sglang/pull/62576).
 
 ```bash Use the Ascend checkout in an existing SGLang NPU environment
 git init sglang-magi2-ascend
@@ -705,4 +703,4 @@ The three-image examples use different inputs across machines. On the B300 examp
 
 A separate four-H200 **HTTP** check took 518.56 s with BF16 and 227.28 s with Sol D2 for a first-frame dialogue clip. This measures submission through completion polling and excludes the file download.
 
-See [MAGI-2 optimization](https://github.com/sgl-project/sglang/blob/6a10b48e052d6288810cdd89620b26d1775bc483/docs/docs/sglang-diffusion/magi2-optimization.mdx) for attention, expert kernels, communication and cache schedules.
+See [MAGI-2 optimization](/docs/sglang-diffusion/magi2-optimization) for attention, expert kernels, communication and cache schedules.
