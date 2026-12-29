@@ -14,9 +14,9 @@ from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import (
 )
 from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
 
-# GPU time on MI325X (graph replay, TP1/2/4 head counts, bf16 and fp8 caches): the
-# per-head kernel is faster on small batches, the tiled one from 128 tokens on. Timing
-# eager calls instead hides this, as the launch costs more than either kernel there.
+# GPU time on MI300X (graph replay, bf16 and fp8 caches): the tiled kernel is faster
+# from 128 tokens on at TP1/2/4 head counts and slower at 64; at TP8 the crossover is
+# between 128 and 256. Eager timings hide this: the launch costs more than the kernel.
 _GFX942_TILED_MIN_TOKENS = 128
 
 
@@ -1347,9 +1347,9 @@ def sparse_qk_index_gemma_rmsnorm_rope_cache(
     v_inv_scale = None if nvfp4 else _cache_inv_scale(v_scale, v, v_cache)
     # The tiled kernel is laid out for the MiniMax-M3 head (128 columns, 64 rotary)
     # and measured on gfx950 and gfx942; elsewhere the per-head kernel gives the same
-    # bits.
+    # bits. Its NVFP4 store is gfx950 only.
     use_tiled = is_gfx95_supported() or (
-        is_gfx942_supported() and q.shape[0] >= _GFX942_TILED_MIN_TOKENS
+        is_gfx942_supported() and not nvfp4 and q.shape[0] >= _GFX942_TILED_MIN_TOKENS
     )
     if not (use_tiled and head_dim == 128 and rotary_dim == 64 and is_neox_style):
         assert not nvfp4, "the NVFP4 cache store needs the gfx950 tiled kernel"

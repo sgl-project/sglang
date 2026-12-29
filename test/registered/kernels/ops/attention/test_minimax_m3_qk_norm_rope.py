@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, is_hip
 
 if not is_hip():
     pytest.skip(
@@ -16,11 +16,16 @@ if not is_hip():
 if not torch.cuda.is_available():
     pytest.skip("Requires a GPU.", allow_module_level=True)
 
+import sglang.kernels.ops.attention.minimax_m3_qk_norm_rope as qk_norm_rope  # noqa: E402
 from sglang.kernels.ops.attention.minimax_m3_qk_norm_rope import (  # noqa: E402
+    _GFX942_TILED_MIN_TOKENS,
     _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel,
     qk_gemma_rmsnorm_rope,
     sparse_qk_index_gemma_rmsnorm_rope,
     sparse_qk_index_gemma_rmsnorm_rope_cache,
+)
+from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import (  # noqa: E402
+    Nvfp4Cache,
 )
 from sglang.test.ci.ci_register import register_amd_ci  # noqa: E402
 
@@ -472,13 +477,94 @@ def test_sparse_cache_kernel_matches_the_per_head_kernel_on_a_prefill_chunk(q_he
         assert torch.equal(got_tensor, ref_tensor)
 
 
+def _sparse_cache_args(num_tokens, caches):
+    """A TP4 rank's (16 query heads, 1 KV head) arguments of the fused cache store."""
+    head_dim, rotary_dim = 128, 64
+    widths = [16 * head_dim] + [head_dim] * 4
+    packed = torch.randn(num_tokens, sum(widths), device=DEVICE, dtype=torch.bfloat16)
+    weights = [torch.randn(head_dim, device=DEVICE) for _ in range(4)]
+    positions = torch.randint(0, 512, (num_tokens,), device=DEVICE)
+    cos_sin_cache = torch.randn(512, rotary_dim, device=DEVICE)
+    norm_args = (*weights, positions, cos_sin_cache, EPS, head_dim, rotary_dim, True)
+    loc = torch.arange(1, num_tokens + 1, device=DEVICE)
+    return (*packed.split(widths, dim=-1), *caches, loc, *norm_args), norm_args
+
+
 @pytest.mark.skipif(
-    not is_gfx95_supported(), reason="The tiled cache kernel runs on gfx95 only."
+    not is_gfx942_supported(), reason="The token threshold is for gfx942 only."
+)
+@pytest.mark.parametrize("num_tokens,expected", [(127, "per_head"), (128, "tiled")])
+@torch.inference_mode()
+def test_gfx942_switches_to_the_tiled_cache_kernel_at_128_tokens(
+    num_tokens, expected, monkeypatch
+):
+    """With bf16 caches the per-head kernel runs below 128 tokens and the tiled one from
+    128 on. Both give the same bits, so only the launched kernel shows the switch."""
+    launched = []
+
+    class Recorder:
+        def __init__(self, label, kernel):
+            self.label, self.kernel = label, kernel
+
+        def __getitem__(self, grid):
+            launched.append(self.label)
+            return self.kernel[grid]
+
+    for label, name in (
+        ("per_head", "_sparse_qk_index_gemma_rmsnorm_rope_cache_kernel"),
+        ("tiled", "_sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel"),
+    ):
+        kernel = getattr(qk_norm_rope, name)
+        monkeypatch.setattr(qk_norm_rope, name, Recorder(label, kernel))
+    torch.manual_seed(num_tokens)
+    k_cache, v_cache, idx_k_cache = (
+        torch.zeros(num_tokens + 1, 1, 128, device=DEVICE, dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    args, norm_args = _sparse_cache_args(num_tokens, (k_cache, v_cache, idx_k_cache))
+    q, k, v, idx_q, idx_k = args[:5]
+
+    got = sparse_qk_index_gemma_rmsnorm_rope_cache(*args)
+
+    assert launched == [expected]
+    ref = sparse_qk_index_gemma_rmsnorm_rope(q, k, idx_q, idx_k, *norm_args)
+    for got_tensor, ref_tensor in zip(got, ref):
+        assert torch.equal(got_tensor, ref_tensor)
+    assert torch.equal(k_cache[1:, 0], ref[1])
+    assert torch.equal(v_cache[1:, 0], v)
+    assert torch.equal(idx_k_cache[1:, 0], ref[3])
+
+
+@pytest.mark.skipif(
+    not is_gfx942_supported(), reason="gfx950 stores NVFP4 at every token count."
+)
+@pytest.mark.parametrize("num_tokens", [127, 128])
+@torch.inference_mode()
+def test_gfx942_refuses_the_nvfp4_cache_store(num_tokens):
+    """The NVFP4 store is gfx950 only: gfx942 refuses it on both sides of the
+    tiled kernel's token threshold."""
+    caches = [
+        Nvfp4Cache(
+            payload=torch.zeros(2, *heads, 128, 64, device=DEVICE, dtype=torch.uint8),
+            scales=torch.zeros(2, *heads, 128, 8, device=DEVICE, dtype=torch.uint8),
+        )
+        for heads in ((1,), (1,), ())
+    ]
+    args, _ = _sparse_cache_args(num_tokens, caches)
+    with pytest.raises(AssertionError, match="needs the gfx950 tiled kernel"):
+        sparse_qk_index_gemma_rmsnorm_rope_cache(*args)
+
+
+@pytest.mark.skipif(
+    not (is_gfx95_supported() or is_gfx942_supported()),
+    reason="The tiled cache kernel runs on gfx950 and gfx942 only.",
 )
 @torch.inference_mode()
 def test_sparse_cache_kernel_compiles_once_across_batch_shapes():
     """New token counts and odd slice offsets reuse one compiled variant."""
     torch.manual_seed(6)
+    # gfx942 runs the tiled kernel from its token threshold only.
+    low = 1 if is_gfx95_supported() else _GFX942_TILED_MIN_TOKENS
     # 64 query heads: same num_warps at 17 and 272 tokens.
     q_heads, k_heads, idx_q_heads, head_dim, rotary_dim = 64, 4, 4, 128, 64
     widths = [q_heads * head_dim, k_heads * head_dim, k_heads * head_dim]
@@ -513,11 +599,12 @@ def test_sparse_cache_kernel_compiles_once_across_batch_shapes():
             True,
         )
 
-    launch(17, 0)
+    launch(low + 16, 0)
     kernel = _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel
     kernel_cache = kernel.device_caches[torch.cuda.current_device()][0]
     variants = len(kernel_cache)
-    for num_tokens, offset in ((1, 0), (17, 1), (272, 0), (272, 1)):
+    assert variants > 0
+    for num_tokens, offset in ((low, 0), (low + 16, 1), (272, 0), (272, 1)):
         launch(num_tokens, offset)
     assert len(kernel_cache) == variants
 
