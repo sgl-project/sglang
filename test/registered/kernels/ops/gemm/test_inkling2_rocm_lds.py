@@ -90,6 +90,19 @@ def test_router_tile_overflows_gfx942_at_three_stages(arch):
     assert linear._k_group_partials_stages(block_m, block_n, 256, BF16, DEVICE) == 2
 
 
+def test_fit_num_stages_is_a_noop_off_rocm(monkeypatch):
+    monkeypatch.setattr(triton_lds, "_is_hip", False)
+    assert triton_lds.fit_num_stages(4, 1 << 30, DEVICE) == 4
+
+
+@pytest.mark.parametrize("arch", list(LDS_BYTES), indirect=True)
+def test_one_stage_that_does_not_fit_raises(arch):
+    limit = LDS_BYTES[arch]
+    assert triton_lds.fit_num_stages(3, limit, DEVICE) == (2 if arch == "gfx942" else 1)
+    with pytest.raises(ValueError, match="does not fit"):
+        triton_lds.fit_num_stages(3, limit + 1, DEVICE)
+
+
 # Forcing async copy (or turning it off) changes what the compiler puts in LDS;
 # the fitted stage count must still match what it emits.
 @pytest.mark.parametrize(
@@ -99,7 +112,6 @@ def test_router_tile_overflows_gfx942_at_three_stages(arch):
 )
 def test_fit_follows_forced_async_copy(arch, async_copy, requested, monkeypatch):
     monkeypatch.setenv("TRITON_HIP_USE_ASYNC_COPY", async_copy)
-    monkeypatch.setenv("TRITON_ALWAYS_COMPILE", "1")
     block_m, block_n = linear._k_group_blocks(128, 384)
     stage_bytes = (block_m + block_n) * 256 * BF16
     stages = triton_lds.fit_num_stages(requested, stage_bytes, DEVICE)

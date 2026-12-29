@@ -18,21 +18,23 @@ def lds_layout(device: int) -> tuple[int, str]:
 
 
 def is_async_copy_enabled(arch: str) -> bool:
-    """Whether Triton's AMD pipeliner copies global loads straight into LDS on arch, as
-    Triton 3.8's compiler decides: TRITON_HIP_USE_ASYNC_COPY if set, else gfx950 and
-    gfx1250 only. Without async copy one stage is staged through registers instead."""
-    amd_knobs = getattr(getattr(triton, "knobs", None), "amd", None)
-    forced = getattr(amd_knobs, "use_async_copy", None)
-    return arch in ("gfx950", "gfx1250") if forced is None else forced
+    """Whether Triton copies global loads straight into LDS on arch. Without async
+    copy one stage goes through registers instead."""
+    from triton.backends.amd import compiler
+
+    triton_rule = getattr(compiler, "is_async_copy_enabled", None)
+    if triton_rule is None:  # Triton 3.6 and older: the knob alone decides
+        return bool(triton.knobs.amd.use_async_copy)
+    return bool(triton_rule(arch))
 
 
 def fit_num_stages(num_stages: int, stage_bytes: int, device: torch.device) -> int:
-    """num_stages, lowered on ROCm until the pipelined operand tiles of a plain
-    load-and-dot loop (stage_bytes per stage, padding included) fit in device's LDS.
-    With async copy LDS holds num_stages copies; without it (every arch but gfx950
-    and gfx1250 by default) num_stages - 1, and at least one. The async-copy setting
-    is read here, so set TRITON_HIP_USE_ASYNC_COPY before the first launch: callers
-    cache the result. Raises if even one stage does not fit."""
+    """num_stages, lowered on ROCm until the operand tiles of a plain load-and-dot
+    loop (stage_bytes per stage) fit in device's LDS. With async copy LDS holds
+    num_stages copies, without it num_stages - 1, and at least one. Triton pads the
+    tiles by a few percent on gfx950 and gfx1250: include that in stage_bytes if the
+    fit is tight. Callers cache the result, so set TRITON_HIP_USE_ASYNC_COPY before
+    the first launch. Raises if even one stage does not fit."""
     if not _is_hip:
         return num_stages
     limit, arch = lds_layout(device.index)
