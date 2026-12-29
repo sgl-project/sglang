@@ -2934,9 +2934,8 @@ def mhc_combine(
     h = x_flat.shape[1] // hc
     y = torch.empty((m, h), dtype=out_dtype, device=x_flat.device)
     block_h = 1024
-    # The hc_boundary kernels, which y must match bitwise, are built without FMA contraction.
-    # Gated to gfx1250, the only target where the results are known to differ.
-    fp_fusion = {"enable_fp_fusion": False} if is_gfx1250_supported() else {}
+    # The HIP hc_boundary kernels, which y must match bitwise, are built without FMA contraction.
+    fp_fusion = {"enable_fp_fusion": False} if _is_hip else {}
     _mhc_combine_kernel[(m, triton.cdiv(h, block_h))](
         x_flat,
         pre,
