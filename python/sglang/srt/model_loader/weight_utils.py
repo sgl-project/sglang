@@ -991,14 +991,42 @@ def download_safetensors_index_file_from_hf(
             )
 
 
-def _select_used_safetensors_files(
+def _union_files_across_ranks(
+    files: List[str],
+    kept: List[str],
+    load_group: LoadGroup,
+) -> List[str]:
+    if (
+        load_group is None
+        or not torch.distributed.is_initialized()
+        or torch.distributed.get_world_size() <= 1
+    ):
+        return kept
+    from sglang.srt.distributed.parallel_state import model_parallel_is_initialized
+
+    if load_group is not _DEFAULT_LOAD_GROUP:
+        gathered = load_group.all_gather_object(kept)
+    elif model_parallel_is_initialized():
+        gathered = get_parallel().world_group.all_gather_object(kept)
+    else:
+        gathered = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(gathered, kept)
+    needed = {path for rank_files in gathered for path in rank_files}
+    return [path for path in files if path in needed]
+
+
+def filter_safetensors_files_by_weight_name(
     hf_weights_files: List[str],
-    is_unused_weight: Callable[[str], bool],
+    is_unused_weight: Optional[Callable[[str], bool]],
     *,
     hf_folder: Optional[str] = None,
-    index_file: Optional[str] = None,
+    index_path: Optional[str] = None,
+    sync_load_group: LoadGroup = None,
 ) -> List[str]:
-    """Return shards containing at least one weight required by the model."""
+    """Keep shards containing at least one weight required by the model."""
+    if is_unused_weight is None:
+        return hf_weights_files
+
     from sglang.srt.utils.runai_utils import (
         is_runai_obj_uri,
         read_safetensors_header,
@@ -1009,52 +1037,26 @@ def _select_used_safetensors_files(
         if (hf_folder and is_runai_obj_uri(hf_folder))
         else os.path.abspath
     )
-    indexed_shards: Set[str] = set()
-    used_shards: Set[str] = set()
-    if hf_folder and index_file:
-        index_path = os.path.join(hf_folder, index_file)
-        if os.path.isfile(index_path):
-            with open(index_path) as f:
-                weight_map = json.load(f).get("weight_map") or {}
-            for name, shard in weight_map.items():
-                key = norm(os.path.join(hf_folder, shard))
-                indexed_shards.add(key)
-                if key not in used_shards and not is_unused_weight(name):
-                    used_shards.add(key)
+    shard_used: dict[str, bool] = {}
+    if hf_folder and index_path and os.path.isfile(index_path):
+        with open(index_path) as f:
+            weight_map = json.load(f).get("weight_map") or {}
+        for name, shard in weight_map.items():
+            key = norm(os.path.join(hf_folder, shard))
+            if not shard_used.get(key):
+                shard_used[key] = not is_unused_weight(name)
 
-    kept = []
-    for path in hf_weights_files:
-        if indexed_shards and (key := norm(path)) in indexed_shards:
-            if key in used_shards:
-                kept.append(path)
-            continue
+    def _shard_is_used(path: str) -> bool:
+        if shard_used and (key := norm(path)) in shard_used:
+            return shard_used[key]
         if is_runai_obj_uri(path):
             names = (k for k in read_safetensors_header(path) if k != "__metadata__")
-            if any(not is_unused_weight(name) for name in names):
-                kept.append(path)
-        else:
-            with safetensors.safe_open(path, framework="pt") as weights:
-                if any(not is_unused_weight(name) for name in weights.keys()):
-                    kept.append(path)
-    return kept
+            return any(not is_unused_weight(name) for name in names)
+        with safetensors.safe_open(path, framework="pt") as weights:
+            return any(not is_unused_weight(name) for name in weights.keys())
 
-
-def filter_safetensors_files_by_weight_name(
-    hf_weights_files: List[str],
-    is_unused_weight: Optional[Callable[[str], bool]],
-    *,
-    hf_folder: Optional[str] = None,
-    index_file: Optional[str] = None,
-) -> List[str]:
-    """Keep shards containing at least one weight required by the model."""
-    if is_unused_weight is None:
-        return hf_weights_files
-    kept = _select_used_safetensors_files(
-        hf_weights_files=hf_weights_files,
-        is_unused_weight=is_unused_weight,
-        hf_folder=hf_folder,
-        index_file=index_file,
-    )
+    kept = [path for path in hf_weights_files if _shard_is_used(path)]
+    kept = _union_files_across_ranks(hf_weights_files, kept, sync_load_group)
     # Preserve the model's existing missing-weight validation on empty selection.
     return kept or hf_weights_files
 
@@ -2156,34 +2158,6 @@ def _resolve_runai_is_distributed(
     ):
         return False
     return True
-
-
-def _sync_runai_selected_files(
-    files: List[str],
-    kept: List[str],
-    *,
-    is_distributed: bool,
-    load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
-) -> List[str]:
-    """Align selected shards across ranks whenever RunAI streams distributed."""
-    if (
-        _resolve_runai_is_distributed(is_distributed, load_group)
-        and torch.distributed.is_initialized()
-        and torch.distributed.get_world_size() > 1
-    ):
-        from sglang.srt.distributed.parallel_state import model_parallel_is_initialized
-
-        if load_group is not _DEFAULT_LOAD_GROUP and load_group is not None:
-            gathered = load_group.all_gather_object(kept)
-        elif model_parallel_is_initialized():
-            gathered = get_parallel().world_group.all_gather_object(kept)
-        else:
-            gathered = [None] * torch.distributed.get_world_size()
-            torch.distributed.all_gather_object(gathered, kept)
-        needed = {path for rank_files in gathered for path in rank_files}
-        kept = [path for path in files if path in needed]
-    # Preserve the model's existing missing-weight validation on empty selection.
-    return kept or files
 
 
 def runai_safetensors_weights_iterator(

@@ -137,8 +137,7 @@ from sglang.srt.model_loader.weight_utils import (
     CheckpointFilePrefetchHandle,
     _drop_file_cache_after_load,
     _prefetch_all_checkpoints,
-    _select_used_safetensors_files,
-    _sync_runai_selected_files,
+    _resolve_runai_is_distributed,
     buffered_multi_thread_safetensors_weights_iterator,
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
@@ -4645,8 +4644,8 @@ class RunaiModelStreamerLoader(BaseModelLoader):
             or self.load_config.draft_model_idx is not None
         ):
             return files
-        index_file = source.safetensors_index_file
-        if index_file is not None:
+        index_path = None
+        if source.safetensors_index_file is not None:
             from sglang.srt.utils.runai_utils import (
                 ObjectStorageModel,
                 is_runai_obj_uri,
@@ -4657,18 +4656,22 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                 if is_runai_obj_uri(hf_folder)
                 else hf_folder
             )
-            index_file = os.path.abspath(os.path.join(index_dir, index_file))
-        kept = _select_used_safetensors_files(
+            index_path = os.path.abspath(
+                os.path.join(index_dir, source.safetensors_index_file)
+            )
+        sync_group = (
+            self.load_config.load_group
+            if _resolve_runai_is_distributed(
+                bool(self._is_distributed), self.load_config.load_group
+            )
+            else None
+        )
+        return filter_safetensors_files_by_weight_name(
             hf_weights_files=files,
             is_unused_weight=source.is_unused_weight,
             hf_folder=hf_folder,
-            index_file=index_file,
-        )
-        return _sync_runai_selected_files(
-            files=files,
-            kept=kept,
-            is_distributed=bool(self._is_distributed),
-            load_group=self.load_config.load_group,
+            index_path=index_path,
+            sync_load_group=sync_group,
         )
 
     def _get_weights_iterator(
