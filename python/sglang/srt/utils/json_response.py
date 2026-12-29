@@ -4,7 +4,7 @@ import dataclasses
 import importlib
 import json
 from enum import Enum
-from typing import Any, Union
+from typing import Any, Dict, List, Union
 
 import meteorjson
 import msgspec
@@ -72,6 +72,29 @@ def dumps_json(content: Any) -> bytes:
         return meteorjson.dumps(
             _prepare_bigints(content), option=ORJSON_RESPONSE_OPTIONS
         )
+
+
+class CumulativeRowsEncoder:
+    """Encode each row of one cumulative ``meta_info`` field once per stream.
+
+    Every chunk of a cumulative stream repeats the earlier rows, so later chunks
+    copy a row's JSON instead of formatting its values again.
+    """
+
+    def __init__(self, field: str):
+        self._field = field
+        self._rows: Dict[str, List[meteorjson.Fragment]] = {}
+
+    def encode(self, out: Dict[str, Any]) -> Dict[str, Any]:
+        meta_info = out["meta_info"]
+        rows = meta_info.get(self._field)
+        if rows is None:
+            return out
+        encoded = self._rows.setdefault(meta_info["id"], [])
+        encoded.extend(
+            meteorjson.Fragment(dumps_json(row)) for row in rows[len(encoded) :]
+        )
+        return {**out, "meta_info": {**meta_info, self._field: encoded}}
 
 
 class ORJSONResponse(JSONResponse):
