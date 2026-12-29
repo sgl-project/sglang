@@ -38,6 +38,7 @@ def _reset_sim_prefetch_state(controller) -> None:
     controller.sim_prefetch_buffer = Queue()
     controller.chunked_prefetch_operation = None
     controller.sim_last_prefetch_wall_ts = None
+    controller.sim_last_prefetch_offline_clock = None
 
 
 def _record_req_storage_stat(operator, field_name: str, value: int) -> None:
@@ -50,11 +51,63 @@ def _record_req_storage_stat(operator, field_name: str, value: int) -> None:
 
 def _uses_multi_rank_prefetch_sync(controller, operation) -> bool:
     return (
-        not getattr(operation, "is_pp_broadcast", False)
+        controller is not None
+        and not getattr(operation, "is_pp_broadcast", False)
         and getattr(controller, "ack_prefetch_queue", None) is not None
         and getattr(controller, "prefetch_hit_queue", None) is not None
         and bool(getattr(controller, "prefetch_completion_sync_groups", None))
     )
+
+
+def resolve_multi_rank_prefetch_tokens(controller, operation) -> Optional[int]:
+    if not _uses_multi_rank_prefetch_sync(controller, operation):
+        return None
+    page_size = controller.page_size
+    chunked = getattr(controller, "chunked_prefetch_operation", None)
+    if chunked is not None and chunked["operation"] is operation:
+        return int(chunked["progress_tokens"]) // page_size * page_size
+    ack_queue = getattr(controller, "ack_prefetch_queue", None)
+    if ack_queue is not None:
+        for ack in list(ack_queue.queue):
+            if ack is not None and ack.operation is operation:
+                return int(ack.completed_tokens or 0) // page_size * page_size
+    if any(
+        queued is operation
+        for queue_attr in ("sim_prefetch_buffer", "prefetch_buffer")
+        for queued in list(getattr(getattr(controller, queue_attr, None), "queue", ()))
+    ):
+        return 0
+    return int(getattr(operation, "completed_tokens", 0)) // page_size * page_size
+
+
+def _operation_bytes_per_token(controller, operation, storage_hit_count: int) -> float:
+    host_pool = controller.mem_pool_host
+    bytes_per_token = float(getattr(host_pool, "size_per_token", 0) or 0)
+    pool_transfers = getattr(operation, "pool_transfers", None)
+    entry_map = getattr(host_pool, "entry_map", None)
+    if not pool_transfers or not entry_map or storage_hit_count <= 0:
+        return bytes_per_token
+    from sglang.srt.mem_cache.hicache_storage import PoolName
+
+    extra_bytes = 0.0
+    for transfer in pool_transfers:
+        if (
+            transfer.name == PoolName.KV
+            or transfer.indices_from_pool == PoolName.KV
+            or transfer.host_indices is None
+            or len(transfer.host_indices) == 0
+        ):
+            continue
+        entry = entry_map.get(transfer.name)
+        if entry is None:
+            continue
+        side_pool = entry.host_pool
+        unit_bytes = getattr(side_pool, "size_per_token", None)
+        if not unit_bytes and hasattr(side_pool, "get_size_per_token"):
+            unit_bytes = side_pool.get_size_per_token()
+        if unit_bytes:
+            extra_bytes += float(len(transfer.host_indices)) * float(unit_bytes)
+    return bytes_per_token + extra_bytes / float(storage_hit_count)
 
 
 def _intra_stage_hits_sync_groups(controller) -> list:
@@ -197,8 +250,10 @@ class C_HiCacheController(BaseHook):
 
     @staticmethod
     def calc_prefetch_pages(
-        required_pages: int, page_size_byte: int, max_dur: float, bandwidth: float
+        required_pages: int, page_size_byte: float, max_dur: float, bandwidth: float
     ) -> tuple[float, float]:
+        if page_size_byte <= 0:
+            return required_pages, 0.0
         _prefetch_dur = required_pages * page_size_byte / bandwidth
         if _prefetch_dur > max_dur:
             _completed_pages = max(max_dur * bandwidth / page_size_byte, 1)
@@ -285,6 +340,7 @@ class C_HiCacheController(BaseHook):
                 return
             if not _has_inflight_prefetch(self):
                 self.sim_last_prefetch_wall_ts = None
+                self.sim_last_prefetch_offline_clock = None
                 return
 
             disk_read_bw = (
@@ -310,8 +366,14 @@ class C_HiCacheController(BaseHook):
                 # PP0 owns the OFFLINE virtual clock and gates multi-stage ACK drains.
                 remain_dur = float("inf")
             else:
-                # TODO: Overlap schedule
-                remain_dur = StateManager.get_current_inference_dur()
+                now_clock = StateManager.get_global_clock()
+                prev_clock = self.sim_last_prefetch_offline_clock
+                remain_dur = (
+                    0.0
+                    if prev_clock is None or now_clock < prev_clock
+                    else now_clock - prev_clock
+                )
+                self.sim_last_prefetch_offline_clock = now_clock
 
             # Process all operations in the prefetch_queue: place those meeting
             # the prefetch criteria into the sim_prefetch_buffer, and release the
@@ -400,8 +462,47 @@ class C_HiCacheController(BaseHook):
                     except Empty:
                         break
 
+            def _retire_terminated_head() -> bool:
+                if self.chunked_prefetch_operation is not None:
+                    op = self.chunked_prefetch_operation["operation"]
+                    if not op._terminated_flag:
+                        return False
+                    multi_sync = _uses_multi_rank_prefetch_sync(self, op)
+                    done_tokens = (
+                        int(
+                            self.chunked_prefetch_operation["progress_tokens"]
+                            if multi_sync
+                            else op.completed_tokens
+                        )
+                        // self.page_size
+                        * self.page_size
+                    )
+                    self.chunked_prefetch_operation = None
+                    _publish_prefetch_completion(self, op, done_tokens)
+                    return True
+                if (
+                    not self.sim_prefetch_buffer.empty()
+                    and self.sim_prefetch_buffer.queue[0] is not None
+                    and self.sim_prefetch_buffer.queue[0]._terminated_flag
+                ):
+                    op = self.sim_prefetch_buffer.get(block=False)
+                    multi_sync = _uses_multi_rank_prefetch_sync(self, op)
+                    done_tokens = (
+                        0
+                        if multi_sync
+                        else int(op.completed_tokens) // self.page_size * self.page_size
+                    )
+                    _publish_prefetch_completion(self, op, done_tokens)
+                    return True
+                return False
+
+            while _retire_terminated_head():
+                pass
+
             # Advance in-flight chunked and queued prefetch transfers against remain_dur.
             while remain_dur > 0:
+                if _retire_terminated_head():
+                    continue
                 if self.chunked_prefetch_operation is not None:
                     operation = self.chunked_prefetch_operation["operation"]
                     storage_hit_count = self.chunked_prefetch_operation[
@@ -435,7 +536,7 @@ class C_HiCacheController(BaseHook):
 
                 delta_tokens, prefetch_dur = C_HiCacheController.calc_prefetch_pages(
                     storage_hit_count - progress_tokens,
-                    self.mem_pool_host.size_per_token,
+                    _operation_bytes_per_token(self, operation, storage_hit_count),
                     remain_dur,
                     disk_read_bw,
                 )
@@ -472,8 +573,9 @@ class C_HiCacheController(BaseHook):
                     )
                     remain_dur -= prefetch_dur
 
-            if blocking_mode and not _has_inflight_prefetch(self):
+            if not _has_inflight_prefetch(self):
                 self.sim_last_prefetch_wall_ts = None
+                self.sim_last_prefetch_offline_clock = None
 
         def override_generic_page_set(
             self, hash_values, host_indices, extra_info=None
@@ -532,6 +634,7 @@ class C_HiCacheController(BaseHook):
             return primary
 
         target.sim_last_prefetch_wall_ts = None
+        target.sim_last_prefetch_offline_clock = None
         target.chunked_prefetch_operation = None
         target.__init__ = wrapped_init
         if original_reset is not None:

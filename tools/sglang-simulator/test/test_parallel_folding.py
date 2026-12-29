@@ -816,9 +816,10 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
     # Decode-side "__storage_hit_query__" probes must not create phantom RequestStats,
     # and below-threshold hits still flow through prefetch_hit_queue.
     request_stats_manager.reset()
+    StateManager.reset()
     monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
     monkeypatch.setattr(C_HiCacheController, "DISK_READ_BANDWIDTH_BYTES", 2560.0)
-    monkeypatch.setattr(StateManager, "get_current_inference_dur", lambda: 1.0)
+    StateManager.set_global_clock(0.0)
     probe_op = SimpleNamespace(
         request_id="__storage_hit_query__",
         _terminated_flag=False,
@@ -867,15 +868,50 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
         pool_transfers_done=False,
     )
     chunk_op.mark_terminate = lambda: setattr(chunk_op, "_terminated_flag", True)
+    ctrl.reset()
+    StateManager.set_global_clock(5.0)
     ctrl.prefetch_buffer.put(chunk_op)
+    # Initial OFFLINE arrival tick (and repeated ticks without clock advance) transfers 0 tokens.
+    ctrl.handle_prefetch_operation()
+    assert chunk_op.completed_tokens == 0
+    ctrl.handle_prefetch_operation()
+    assert chunk_op.completed_tokens == 0
+    StateManager.set_global_clock(6.0)
     ctrl.handle_prefetch_operation()
     assert chunk_op.completed_tokens == 16
     chunk_op.mark_terminate()
+    # Terminated chunked operation retires immediately even with 0 elapsed virtual clock.
     ctrl.handle_prefetch_operation()
     assert released[-1][0].tolist() == list(range(16, 64))
     assert released[-1][1] is sidecar
     ctrl.reset()
     assert ctrl.sim_prefetch_buffer.empty() and ctrl.chunked_prefetch_operation is None
+
+    # Logical-only KV anchor (size_per_token == 0) paces L3 prefetches by sidecar pool bytes.
+    ctrl.mem_pool_host = SimpleNamespace(
+        size_per_token=0,
+        entry_map={
+            PoolName.SWA: SimpleNamespace(host_pool=SimpleNamespace(size_per_token=100))
+        },
+    )
+    logical_op = SimpleNamespace(
+        request_id="r_logical",
+        _terminated_flag=False,
+        completed_tokens=0,
+        host_indices=torch.arange(64),
+        hash_value=["h0", "h1", "h2", "h3"],
+        pool_transfers=[PoolTransfer(name=PoolName.SWA, host_indices=torch.arange(64))],
+        pool_transfers_done=False,
+    )
+    logical_op.mark_terminate = lambda: setattr(logical_op, "_terminated_flag", True)
+    StateManager.set_global_clock(10.0)
+    ctrl.prefetch_buffer.put(logical_op)
+    ctrl.handle_prefetch_operation()
+    StateManager.set_global_clock(11.0)
+    ctrl.handle_prefetch_operation()
+    assert logical_op.completed_tokens == 16
+    ctrl.reset()
+    ctrl.mem_pool_host = SimpleNamespace(size_per_token=100)
 
     # BLOCKING mode paces cold-engine L3 prefetches on monotonic wall-clock deltas.
     monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "BLOCKING")
@@ -982,9 +1018,29 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
 
         def __init__(self):
             self._storage_prefetch_wait = {}
+            self.cache_controller = None
+            self.committed_tokens = None
 
         def check_hicache_events(self):
             return None
+
+        def _all_reduce_storage_drain(self, vote):
+            # Simulate PP0 propagating 16 salvaged tokens while PP1 pre-queued 32.
+            vote[0] = 16
+
+        def _handle_prefetch_result(self, operation):
+            self.committed_tokens = operation.completed_tokens
+
+        def _drain_storage_control_queues_impl(
+            self,
+            n_storage_hit=None,
+            n_ack_prefetch=None,
+            n_backup=None,
+            n_release=None,
+            extra_release_counts=None,
+            log_metrics=False,
+        ):
+            return n_storage_hit
 
         def _start_storage_prefetch_wait(self, request, requested_tokens):
             if request not in self._storage_prefetch_wait:
@@ -1006,6 +1062,19 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
 
     C_UnifiedRadixCacheHook.hook(_MiniUnifiedCache)
     ucache = _MiniUnifiedCache()
+    ucache.cache_controller = ctrl
+    ctrl.ack_prefetch_queue.put(pp_ack)
+    ucache._handle_prefetch_result(pp_cache_op)
+    assert ucache.committed_tokens == 16 and pp_cache_op.completed_tokens == 16
+    assert pp_ack.completed_tokens == 16 and pp_ack.pool_hits is None
+    assert pp_cache_op.pool_transfers_done is False
+    ctrl.ack_prefetch_queue.get_nowait()
+
+    hit_op = SimpleNamespace(storage_hit_count=32, hash_value=["h0", "h1"])
+    ctrl.prefetch_hit_queue.put(hit_op)
+    assert ucache._drain_storage_control_queues_impl(n_storage_hit=1) == 1
+    assert hit_op.storage_hit_count == 16 and hit_op.hash_value == ["h0"]
+    ctrl.prefetch_hit_queue.get_nowait()
     StateManager.set_global_clock(0.0)
     ucache._start_storage_prefetch_wait("req_off", 32)
     assert ucache._storage_prefetch_wait["req_off"].timer.started_at == 0.0

@@ -1,5 +1,10 @@
+import torch
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager import Envs, StateManager
+from sglang_simulator.simulation.sglang.cache_controller import (
+    _record_req_storage_stat,
+    resolve_multi_rank_prefetch_tokens,
+)
 
 
 class C_UnifiedRadixCacheHook(BaseHook):
@@ -12,6 +17,12 @@ class C_UnifiedRadixCacheHook(BaseHook):
     @classmethod
     def hook(cls, target):
         original_check_hicache_events = target.check_hicache_events
+        original_drain_queues = getattr(
+            target, "_drain_storage_control_queues_impl", None
+        )
+        original_handle_prefetch_result = getattr(
+            target, "_handle_prefetch_result", None
+        )
         original_start_wait = getattr(target, "_start_storage_prefetch_wait", None)
         original_wait_expired = getattr(target, "_storage_prefetch_wait_expired", None)
 
@@ -35,6 +46,97 @@ class C_UnifiedRadixCacheHook(BaseHook):
             return result
 
         target.check_hicache_events = wrapped_check_hicache_events
+
+        if original_drain_queues is not None:
+
+            def wrapped_drain_storage_control_queues_impl(
+                self,
+                n_storage_hit=None,
+                *args,
+                **kwargs,
+            ):
+                controller = getattr(self, "cache_controller", None)
+                if (
+                    n_storage_hit is not None
+                    and n_storage_hit > 0
+                    and controller is not None
+                    and bool(
+                        getattr(controller, "prefetch_completion_sync_groups", None)
+                    )
+                    and not (
+                        getattr(self, "pp_size", 1) > 1
+                        and getattr(self, "host_memory_mode", "cache") == "buffer_only"
+                    )
+                ):
+                    hit_queue = getattr(controller, "prefetch_hit_queue", None)
+                    if hit_queue is not None:
+                        if len(hit_queue.queue) < n_storage_hit:
+                            handle_pending_operations(controller)
+                        ops = list(hit_queue.queue)[:n_storage_hit]
+                        if len(ops) == n_storage_hit:
+                            votes = torch.tensor(
+                                [int(op.storage_hit_count) for op in ops],
+                                dtype=torch.int64,
+                                device="cpu",
+                            )
+                            self._all_reduce_storage_drain(votes)
+                            for op, agreed in zip(ops, votes.tolist()):
+                                agreed_tokens = (
+                                    min(int(op.storage_hit_count), int(agreed))
+                                    // self.page_size
+                                    * self.page_size
+                                )
+                                if agreed_tokens < op.storage_hit_count:
+                                    op.storage_hit_count = agreed_tokens
+                                    op.hash_value = op.hash_value[
+                                        : agreed_tokens // self.page_size
+                                    ]
+                return original_drain_queues(self, n_storage_hit, *args, **kwargs)
+
+            target._drain_storage_control_queues_impl = (
+                wrapped_drain_storage_control_queues_impl
+            )
+
+        if original_handle_prefetch_result is not None:
+
+            def wrapped_handle_prefetch_result(self, operation, *args, **kwargs):
+                controller = getattr(self, "cache_controller", None)
+                local_tokens = resolve_multi_rank_prefetch_tokens(controller, operation)
+                if local_tokens is not None:
+                    vote = torch.tensor([local_tokens], dtype=torch.int64, device="cpu")
+                    self._all_reduce_storage_drain(vote)
+                    agreed_tokens = min(local_tokens, int(vote[0].item()))
+                    operation.completed_tokens = agreed_tokens
+                    full_kv_tokens = len(operation.hash_value) * self.page_size
+                    matched_ack = None
+                    ack_queue = getattr(controller, "ack_prefetch_queue", None)
+                    if ack_queue is not None:
+                        for ack in list(ack_queue.queue):
+                            if ack is not None and ack.operation is operation:
+                                ack.completed_tokens = agreed_tokens
+                                if agreed_tokens < full_kv_tokens:
+                                    ack.pool_hits = None
+                                matched_ack = ack
+                    if agreed_tokens < full_kv_tokens:
+                        operation.pool_transfers_done = False
+                        pool_res = getattr(operation, "pool_storage_result", None)
+                        if pool_res is not None:
+                            pool_res.extra_pool_hit_pages.clear()
+                    elif (
+                        matched_ack is not None
+                        and matched_ack.pool_hits is not None
+                        and not getattr(operation, "pool_transfers_done", True)
+                    ):
+                        operation.pool_storage_result.update_extra_pool_hit_pages(
+                            matched_ack.pool_hits
+                        )
+                        operation.pool_transfers_done = True
+                    _record_req_storage_stat(
+                        operation, "final_storage_hit_len", agreed_tokens
+                    )
+                return original_handle_prefetch_result(self, operation, *args, **kwargs)
+
+            target._handle_prefetch_result = wrapped_handle_prefetch_result
 
         if original_start_wait is not None and original_wait_expired is not None:
 
