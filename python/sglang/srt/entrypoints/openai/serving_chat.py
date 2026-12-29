@@ -166,6 +166,7 @@ from sglang.srt.parser.jinja_template_utils import (
     MEDIA_URL_PART_TYPES,
     jinja_template_reads_reasoning_content,
     jinja_template_reads_variable,
+    name_tool_results,
     process_content_for_template_format,
 )
 from sglang.srt.parser.python_chat_template import render_chat_segments
@@ -4022,8 +4023,12 @@ class OpenAIServingChat(OpenAIServingBase):
                     self.tokenizer_manager.tokenizer, segments, encode_kwargs
                 )
             else:
-                rendered_prompt = self.tokenizer_manager.tokenizer.apply_chat_template(
-                    messages,
+                tokenizer = self.tokenizer_manager.tokenizer
+                chat_template = template_kwargs.get("chat_template") or getattr(
+                    tokenizer, "chat_template", None
+                )
+                rendered_prompt = tokenizer.apply_chat_template(
+                    name_tool_results(chat_template, messages),
                     tokenize=False,
                     add_generation_prompt=add_generation_prompt,
                     tools=tools,
