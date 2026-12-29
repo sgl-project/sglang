@@ -405,19 +405,20 @@ class LayerwiseHostToDevice:
         if submission is None:
             return
         stop = min(num_layers, self._num_layers)
-        try:
-            with device_module.stream(submission.stream):
-                for layer_id in range(self._next_layer, stop):
-                    self._engine._load_layer(
-                        self._layer_loads, layer_id, self._delay_cycles
-                    )
-                    if self._on_layer_done is not None:
-                        self._on_layer_done(layer_id)
-        except Exception:
-            self._submission = None
-            submission.abort()
-            raise
-        self._next_layer = max(self._next_layer, stop)
+        if stop > self._next_layer:
+            try:
+                with device_module.stream(submission.stream):
+                    for layer_id in range(self._next_layer, stop):
+                        self._engine._load_layer(
+                            self._layer_loads, layer_id, self._delay_cycles
+                        )
+                        if self._on_layer_done is not None:
+                            self._on_layer_done(layer_id)
+            except Exception:
+                self._submission = None
+                submission.abort()
+                raise
+            self._next_layer = stop
         if self._next_layer == self._num_layers:
             self._submission = None
             submission.finish()

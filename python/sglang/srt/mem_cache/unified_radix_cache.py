@@ -5074,6 +5074,8 @@ class UnifiedRadixCache(BasePrefixCache):
     # ---- HiCache: Async Event Management ----
 
     def _count_ready_load_acks(self, cc) -> int:
+        if not cc.ack_load_queue:
+            return 0
         # A load's finish event is recorded only once all its layers are enqueued.
         cc.finish_load_submissions()
         return self._count_ready_acks(cc.ack_load_queue)

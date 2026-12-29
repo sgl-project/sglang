@@ -199,7 +199,7 @@ class TestTransferStreamOrdering(unittest.TestCase):
         host = SimpleNamespace(
             layer_num=num_layers,
             prepare_transfer_indices=lambda host, device, backend: (host, device),
-            load_to_device_per_layer_physical=load,
+            make_host_to_device_layer_loader=lambda: load,
         )
         transfer = L2Transfer(
             host, SimpleNamespace(), torch.arange(2), torch.arange(2, device="cuda")
@@ -217,11 +217,83 @@ class TestTransferStreamOrdering(unittest.TestCase):
         self.assertEqual(output[1].item(), 2)
         self.assertFalse(submission.finished)
 
+        # Repeated reads of the same layer must not switch to the transfer stream.
+        with patch(
+            "sglang.srt.mem_cache.l2_transfer.device_module.stream",
+            side_effect=AssertionError("unexpected transfer-stream switch"),
+        ):
+            event.wait(1)
+
         counter.finish_submissions()
         self.assertEqual(enqueued, list(range(num_layers)))
         self.assertTrue(submission.finished)
         submission.completion.finish_event.synchronize()
         torch.testing.assert_close(output.cpu(), torch.arange(1, num_layers + 1))
+
+    def test_embedding_forward_binds_hicache_consumer_and_enqueues_all_layers(self):
+        """Embedding forwards bind hicache_consumer_index before reading restored KV."""
+        from sglang.srt.managers.cache_controller import LayerDoneCounter
+        from sglang.srt.managers.tp_worker import BaseTpWorker
+
+        window = envs.SGLANG_HICACHE_LOAD_BACK_LAYER_WINDOW.get()
+        num_layers = window + 4
+        engine = L2TransferEngine("kernel")
+        enqueued = []
+        output = torch.zeros(num_layers, dtype=torch.int64, device="cuda")
+
+        def load(pool, host_indices, device_indices, layer, backend, **kwargs):
+            enqueued.append(layer)
+            output[layer] = layer + 1
+
+        host = SimpleNamespace(
+            layer_num=num_layers,
+            prepare_transfer_indices=lambda host, device, backend: (host, device),
+            make_host_to_device_layer_loader=lambda: load,
+        )
+        transfer = L2Transfer(
+            host, SimpleNamespace(), torch.arange(2), torch.arange(2, device="cuda")
+        )
+        counter = LayerDoneCounter(num_layers)
+        producer_id = counter.update_producer()
+        event = counter.events[producer_id]
+        submission = engine.begin_host_to_device(
+            [transfer], transfer_layer_id_max=num_layers, on_layer_done=event.complete
+        )
+        event.attach_submission(submission)
+
+        class _EmbeddingRunner:
+            def forward(self, forward_batch):
+                seen = []
+                for layer_id in range(num_layers):
+                    counter.wait_until(layer_id)
+                    seen.append(output[layer_id].item())
+                return SimpleNamespace(logits_output=seen, can_run_graph=False)
+
+        class _EmbeddingWorker(BaseTpWorker):
+            def __init__(self, runner):
+                self._runner = runner
+
+            @property
+            def model_runner(self):
+                return self._runner
+
+            def forward_batch_generation(self, forward_batch):
+                raise NotImplementedError
+
+        worker = _EmbeddingWorker(_EmbeddingRunner())
+        worker.register_hicache_layer_transfer_counter(counter)
+        batch = SimpleNamespace(hicache_consumer_index=producer_id)
+        with patch(
+            "sglang.srt.managers.tp_worker.ForwardBatch.init_new",
+            return_value=batch,
+        ):
+            seen, _ = worker.forward_batch_embedding(batch)
+
+        self.assertEqual(counter.consumer_index, producer_id)
+        self.assertEqual(enqueued, list(range(num_layers)))
+        self.assertTrue(submission.finished)
+        self.assertEqual(seen, list(range(1, num_layers + 1)))
+        submission.completion.finish_event.synchronize()
 
     def test_pp_follower_enqueues_acked_load_back_before_unlock(self):
         from sglang.srt.managers.cache_controller import HiCacheAck, LayerDoneCounter
@@ -236,7 +308,7 @@ class TestTransferStreamOrdering(unittest.TestCase):
         host = SimpleNamespace(
             layer_num=num_layers,
             prepare_transfer_indices=lambda host, device, backend: (host, device),
-            load_to_device_per_layer_physical=load,
+            make_host_to_device_layer_loader=lambda: load,
         )
         transfer = L2Transfer(
             host, SimpleNamespace(), torch.arange(2), torch.arange(2, device="cuda")
@@ -286,12 +358,14 @@ class TestTransferStreamOrdering(unittest.TestCase):
         num_layers = envs.SGLANG_HICACHE_LOAD_BACK_LAYER_WINDOW.get() + 4
         engine = L2TransferEngine("kernel")
         enqueued = []
+
+        def load(*args, **kwargs):
+            enqueued.append(args[3])
+
         host = SimpleNamespace(
             layer_num=num_layers,
             prepare_transfer_indices=lambda host, device, backend: (host, device),
-            load_to_device_per_layer_physical=lambda *args, **kwargs: enqueued.append(
-                args[3]
-            ),
+            make_host_to_device_layer_loader=lambda: load,
         )
         transfer = L2Transfer(
             host, SimpleNamespace(), torch.arange(2), torch.arange(2, device="cuda")

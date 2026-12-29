@@ -91,6 +91,8 @@ logger = logging.getLogger(__name__)
 
 
 class BaseTpWorker(ABC):
+    hicache_layer_transfer_counter: Optional[LayerDoneCounter] = None
+
     @abstractmethod
     def forward_batch_generation(self, forward_batch: ForwardBatch):
         pass
@@ -297,7 +299,15 @@ class BaseTpWorker(ABC):
         )
         return result
 
+    def register_hicache_layer_transfer_counter(self, counter: LayerDoneCounter):
+        self.hicache_layer_transfer_counter = counter
+
+    def set_hicache_consumer(self, consumer_index: int):
+        if self.hicache_layer_transfer_counter is not None:
+            self.hicache_layer_transfer_counter.set_consumer(consumer_index)
+
     def forward_batch_embedding(self, batch: ScheduleBatch):
+        self.set_hicache_consumer(batch.hicache_consumer_index)
         forward_batch = ForwardBatch.init_new(
             batch,
             self.model_runner,
@@ -580,13 +590,6 @@ class TpModelWorker(BaseTpWorker):
     def weight_update_runners(self) -> List[Tuple[str, ModelRunner]]:
         """(role, runner) pairs weight ops apply to; the target worker owns one."""
         return [("target", self._model_runner)]
-
-    def register_hicache_layer_transfer_counter(self, counter: LayerDoneCounter):
-        self.hicache_layer_transfer_counter = counter
-
-    def set_hicache_consumer(self, consumer_index: int):
-        if self.hicache_layer_transfer_counter is not None:
-            self.hicache_layer_transfer_counter.set_consumer(consumer_index)
 
     def get_worker_info(self):
         # The runner already reports logical DCP capacity.
