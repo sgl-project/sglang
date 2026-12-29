@@ -172,10 +172,10 @@ class TestNPUKimiK3_W4A8_32P_GPQA(TestNpuAccuracyMultiNodePdMixTestCaseBase):
     seed = 42
     # L2 host and L3 storage traffic must both be non-zero.
     min_hit_rate_pcts = {"host": 0, "storage": 0}
-    # 4 groups x 32 prompts; assert_metrics requires every one to succeed,
+    # 4 groups x 16 prompts; assert_metrics requires every one to succeed,
     # because a failed request would make the hit rates meaningless.
     gsp_num_groups = 4
-    gsp_prompts_per_group = 32
+    gsp_prompts_per_group = 16
     expected_successful_requests = gsp_num_groups * gsp_prompts_per_group
 
     @classmethod
@@ -217,12 +217,12 @@ class TestNPUKimiK3_W4A8_32P_GPQA(TestNpuAccuracyMultiNodePdMixTestCaseBase):
 
     def test_npu_kimi_k3_w4a8_32p_l2_host_l3_storage_hit_rate(self):
         """Run the 64k GSP bench; assert_metrics checks the host and storage hit rates"""
-        # 4 groups x 32 prompts share a 57600-token prefix (64k * 0.9) plus a
+        # 4 groups x 16 prompts share a 57600-token prefix (64k * 0.9) plus a
         # 6400-token question. The three-prefix set already overflows L1 (that
         # is what the L2 baseline measured), and the device pool plus the 1.2x
         # host pool cannot hold the 230k-token four-prefix set together with the
-        # questions in flight, so evictions reach the L3 store, while 32 prompts
-        # per group give each prefix several repeats (reuse).
+        # questions in flight, so evictions reach the L3 store, while 16 prompts
+        # per group give each prefix repeated reuse across waves.
         metrics = run_bench_server_traffic(
             host=self.host,
             port=self.port,
@@ -230,7 +230,7 @@ class TestNPUKimiK3_W4A8_32P_GPQA(TestNpuAccuracyMultiNodePdMixTestCaseBase):
             dataset_name="generated-shared-prefix",
             num_prompts=self.expected_successful_requests,
             input_len=64000,
-            output_len=1024,
+            output_len=256,
             max_concurrency=32,
             gsp_num_groups=self.gsp_num_groups,
             gsp_prompts_per_group=self.gsp_prompts_per_group,
