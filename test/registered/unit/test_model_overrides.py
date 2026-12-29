@@ -983,6 +983,52 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                     with self.assertRaisesRegex(ValueError, "dsa"):
                         _deterministic_attention_backend(view)
 
+    def test_deterministic_dsv4_attention_backend(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
+
+        cases = [
+            # (is_cuda, is_hip, is_sm120, dsv4_attn_backend, spec, accepted)
+            (True, False, False, "flashmla", None, True),
+            (True, False, False, "flashmla_mega", None, False),
+            (True, False, False, "trtllm", None, False),
+            (True, False, False, "flashmla", "dspark", False),
+            (True, False, True, "flashmla", None, False),
+            (False, True, False, "flashmla", None, False),
+        ]
+        for is_cuda, is_hip, is_sm120, attn_impl, spec, accepted in cases:
+            platform = SimpleNamespace(
+                is_cuda=is_cuda, is_hip=is_hip, is_sm120=is_sm120
+            )
+            with (
+                self.subTest(
+                    is_cuda=is_cuda,
+                    is_hip=is_hip,
+                    is_sm120=is_sm120,
+                    dsv4_attn_backend=attn_impl,
+                    spec=spec,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.overrides.get_platform",
+                    return_value=platform,
+                ),
+            ):
+                view = ResolvedView(
+                    SimpleNamespace(
+                        enable_deterministic_inference=True,
+                        attention_backend="dsv4",
+                        prefill_attention_backend=None,
+                        decode_attention_backend=None,
+                        dsv4_attn_backend=attn_impl,
+                        speculative_algorithm=spec,
+                    )
+                )
+                if accepted:
+                    self.assertEqual(_deterministic_attention_backend(view), {})
+                else:
+                    with self.assertRaisesRegex(ValueError, "dsv4"):
+                        _deterministic_attention_backend(view)
+
     def test_deterministic_incompatible_phase_backend_raises(self):
         from sglang.srt.arg_groups.model_override_base import ResolvedView
         from sglang.srt.arg_groups.overrides import _deterministic_attention_backend

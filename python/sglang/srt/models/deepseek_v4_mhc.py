@@ -416,8 +416,10 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
     use_bf16_projection = bf16_parts is not None and (
         hopper_medium or bf16_decode_grid or 4096 <= x_flat.shape[0] <= 65536
     )
-    hopper_fused_stats = get_platform().is_sm90 and (
-        x.shape[0] == 1 or (bf16_parts is not None and 32 <= x.shape[0] <= 65536)
+    hopper_fused_stats = (
+        get_platform().is_sm90
+        and not is_batch_invariant_mode_enabled()
+        and (x.shape[0] == 1 or (bf16_parts is not None and 32 <= x.shape[0] <= 65536))
     )
     # gfx950 uses the fused Triton port at every row count (MI350X).
     use_fused_stats = _is_gfx95_supported or (

@@ -81,6 +81,62 @@ def get_mla_metadata(
     )
 
 
+_LEGACY_SPARSE_BLOCK_SIZE_N = 64
+
+
+def _build_legacy_batch_invariant_sched_meta(
+    q: torch.Tensor,
+    indices: torch.Tensor,
+    topk_length: Optional[torch.Tensor],
+    extra_indices: Optional[torch.Tensor],
+    extra_topk_length: Optional[torch.Tensor],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Build a no-split ``FlashMLASchedMeta`` for legacy sparse decode kernels.
+
+    Legacy SM90/SM100 sparse decode does not accept ``enable_batch_invariant=True``
+    directly and otherwise runs an SM-load-balancing split-KV schedule that can
+    split identical queries differently depending on batch size and position.
+    Assigning whole requests to partitions (``num_splits[i+1] - num_splits[i] == 1``)
+    keeps every query's KV reduction order independent of the batch.
+    """
+    b, s_q, h_q = q.shape[0], q.shape[1], q.shape[2]
+    device = q.device
+    if supports_native_heads():
+        num_sm_parts = sparse_decode_num_sm_parts(b, s_q, h_q)
+    else:
+        num_sm_parts = max(
+            torch.cuda.get_device_properties(device).multi_processor_count // s_q, 1
+        )
+
+    if topk_length is not None:
+        cur_s_k = topk_length.to(torch.int32).clamp(min=1)
+    else:
+        cur_s_k = torch.full(
+            (b,), max(indices.shape[-1], 1), dtype=torch.int32, device=device
+        )
+    if extra_indices is not None and extra_indices.shape[-1] > 0:
+        cur_s_k = (
+            (cur_s_k + _LEGACY_SPARSE_BLOCK_SIZE_N - 1) // _LEGACY_SPARSE_BLOCK_SIZE_N
+        ) * _LEGACY_SPARSE_BLOCK_SIZE_N
+        if extra_topk_length is not None:
+            cur_s_k = cur_s_k + extra_topk_length.to(torch.int32)
+        else:
+            cur_s_k = cur_s_k + extra_indices.shape[-1]
+    num_blks = (cur_s_k - 1).clamp(min=0) // _LEGACY_SPARSE_BLOCK_SIZE_N + 1
+
+    meta = torch.zeros((num_sm_parts, 8), dtype=torch.int32, device=device)
+    parts = torch.arange(num_sm_parts, dtype=torch.int32, device=device)
+    req_lo = (parts * b) // num_sm_parts
+    req_hi = ((parts + 1) * b) // num_sm_parts
+    empty = req_lo == req_hi
+    last_req = (req_hi - 1).clamp(min=0)
+    meta[:, 0] = torch.where(empty, b, req_lo)
+    meta[:, 1] = torch.where(empty, b - 1, last_req)
+    meta[:, 3] = torch.where(empty, 0, num_blks[last_req])
+    num_splits = torch.arange(b + 1, dtype=torch.int32, device=device)
+    return meta, num_splits
+
+
 def flash_mla_with_kvcache(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -102,6 +158,7 @@ def flash_mla_with_kvcache(
     extra_topk_length: Optional[torch.Tensor] = None,
     kv_format: Optional[str] = None,
     *,
+    enable_batch_invariant: bool = False,
     use_legacy: bool = True,
     heads_per_group: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -140,6 +197,24 @@ def flash_mla_with_kvcache(
             and k_cache.shape[-1] == _V32_NO_ROPE_BYTES_PER_TOKEN
         ):
             kv_format = "V32_NO_ROPE"
+    flash_mla_enable_bi = False
+    if enable_batch_invariant:
+        if not use_legacy:
+            flash_mla_enable_bi = True
+        elif (
+            indices is not None
+            and q.shape[0] > 0
+            and sched_meta.tile_scheduler_metadata is None
+        ):
+            meta, splits = _build_legacy_batch_invariant_sched_meta(
+                q=q,
+                indices=indices,
+                topk_length=topk_length,
+                extra_indices=extra_indices_in_kvcache,
+                extra_topk_length=extra_topk_length,
+            )
+            sched_meta.tile_scheduler_metadata = meta
+            sched_meta.num_splits = splits
     return flash_mla.flash_mla_with_kvcache(
         q=q,
         k_cache=k_cache,
@@ -156,6 +231,7 @@ def flash_mla_with_kvcache(
         extra_indices_in_kvcache=extra_indices_in_kvcache,
         topk_length=topk_length,
         extra_topk_length=extra_topk_length,
+        enable_batch_invariant=flash_mla_enable_bi,
         use_legacy=use_legacy,
         kv_format=kv_format,
         descale_q=descale_q,

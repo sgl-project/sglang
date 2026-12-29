@@ -1752,6 +1752,13 @@ def _deterministic_attention_backend(view: Any) -> dict:
                 "--dsa-prefill-backend tilelang and --dsa-decode-backend tilelang, "
                 "without speculative decoding."
             )
+    elif view.attention_backend == "dsv4":
+        if not _deterministic_dsv4_accepted(view):
+            raise ValueError(
+                "The dsv4 attention backend is supported for deterministic inference "
+                "only on CUDA (non-SM120) with --dsv4-attn-backend flashmla and "
+                "without speculative decoding."
+            )
     elif view.attention_backend not in DETERMINISTIC_ATTENTION_BACKEND_CHOICES:
         # User explicitly specified an incompatible attention backend
         raise ValueError(
@@ -1759,6 +1766,16 @@ def _deterministic_attention_backend(view: Any) -> dict:
             f"but you explicitly specified '{view.attention_backend}'."
         )
     return {}
+
+
+def _deterministic_dsv4_accepted(view: Any) -> bool:
+    platform = get_platform()
+    if not platform.is_cuda or platform.is_hip or platform.is_sm120:
+        return False
+    return (
+        getattr(view, "dsv4_attn_backend", "flashmla") == "flashmla"
+        and getattr(view, "speculative_algorithm", None) is None
+    )
 
 
 def _deterministic_dsa_accepted(view: Any) -> bool:
