@@ -382,17 +382,8 @@ void tinygemm_kernel(
   // TODO : add intrinsic path
 }
 
-static inline int64_t get_l2_weight_budget_bytes() {
-  static const int64_t budget = []() -> int64_t {
-    long l2 = sysconf(_SC_LEVEL2_CACHE_SIZE);
-    if (l2 > 0) {
-      int64_t b = (static_cast<int64_t>(l2) * 3) / 4;
-      return std::clamp<int64_t>(b, 512 * 1024, 2048 * 1024);
-    }
-    return 1536 * 1024;
-  }();
-  return budget;
-}
+// 75% of 2 MiB per-core L2 cache on Xeon P-core servers
+constexpr int64_t kL2WeightBudgetBytes = 1536 * 1024;
 
 template <typename func_t>
 inline void parallel_2d_balanced(int64_t MB, int64_t NB, const func_t& f, int64_t max_cache_nb = 0) {
@@ -564,7 +555,7 @@ void weight_packed_linear_kernel_impl(
   const bool use_brgemm = can_use_brgemm<scalar_t>(M);
 
   const int64_t fallback_max_cache_nb =
-      std::max<int64_t>(1, get_l2_weight_budget_bytes() / (BLOCK_N * K * static_cast<int64_t>(sizeof(scalar_t))));
+      std::max<int64_t>(1, kL2WeightBudgetBytes / (BLOCK_N * K * static_cast<int64_t>(sizeof(scalar_t))));
 
   // parallel on [MB, NB]
   AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
@@ -573,8 +564,8 @@ void weight_packed_linear_kernel_impl(
         const bool use_nt_store = (M * N * static_cast<int64_t>(sizeof(at::BFloat16))) >= (4 * 1024 * 1024);
         const bool use_k_block = (K > 2048);
         const int64_t BK = use_k_block ? 2048 : K;
-        const int64_t max_cache_nb = std::max<int64_t>(
-            1, get_l2_weight_budget_bytes() / (BLOCK_N * BK * static_cast<int64_t>(sizeof(at::BFloat16))));
+        const int64_t max_cache_nb =
+            std::max<int64_t>(1, kL2WeightBudgetBytes / (BLOCK_N * BK * static_cast<int64_t>(sizeof(at::BFloat16))));
         AT_DISPATCH_BOOL(use_nt_store, use_nt, [&] {
           parallel_2d_balanced(
               MB,
