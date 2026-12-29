@@ -8,6 +8,7 @@ import torch
 
 from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
 from sglang.kernels.ops.attention.verify_mla import verify_shared_kv_fwd
+from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.layers.attention.triton_backend import (
     _should_use_verify_shared_kv,
 )
@@ -23,6 +24,7 @@ BF16_ATOL = 2e-2
 BF16_RTOL = 1e-2
 FP8_ATOL = 8e-2
 FP8_RTOL = 2e-2
+FP8_KV_DTYPE = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
 
 
 def _build_inputs(
@@ -235,7 +237,7 @@ class TestVerifySharedKV(CustomTestCase):
             ((300, 4095), 4095, 32, 2),
             ((300, 4095), 4095, 8, 1),
         ):
-            with self.subTest(window=window, h_q=h_q):
+            with self.subTest(window=window, h_q=h_q, bs=len(prefix_lens)):
                 self._run_parity(
                     head_dim=128,
                     v_head_dim=128,
@@ -246,6 +248,27 @@ class TestVerifySharedKV(CustomTestCase):
                     prefix_lens=prefix_lens,
                     sliding_window_size=window,
                 )
+
+    @unittest.skipIf(
+        get_hip_version()[:2] == (7, 0),
+        "Triton 3.4 on ROCm 7.0 aborts gfx950 fp8 KV tl.dot "
+        "(triton-lang/triton#8278). Remove once the image uses Triton >= 3.6.",
+    )
+    def test_windowed_verify_fp8_kv_cache(self):
+        self._run_parity(
+            head_dim=128,
+            v_head_dim=128,
+            h_q=16,
+            is_causal=False,
+            l_ext=7,
+            prefix_lens=(300, 4095),
+            sliding_window_size=4095,
+            cache_dtype=FP8_KV_DTYPE,
+            k_scale=0.5,
+            v_scale=0.25,
+            atol=FP8_ATOL,
+            rtol=FP8_RTOL,
+        )
 
     def test_strided_draft_rows_match_contiguous_rows(self):
         """K/V rows split out of a packed qkv projection (the attention hands them
@@ -396,20 +419,27 @@ class TestVerifySharedKV(CustomTestCase):
             for is_gfx942, is_m31, config, topk, use_mla, expected in (
                 (True, True, m31_draft, 1, False, True),
                 (True, True, m31_draft, 2, False, False),
+                (True, True, m31_draft, 1, True, False),
                 (True, False, kimi, 1, True, False),
                 (True, False, qwen, 1, False, False),
                 (False, True, m31_draft, 1, False, False),
             ):
                 with (
-                    self.subTest(is_gfx942=is_gfx942, is_m31=is_m31, topk=topk),
+                    self.subTest(
+                        is_gfx942=is_gfx942, is_m31=is_m31, topk=topk, use_mla=use_mla
+                    ),
                     patch(f"{_BACKEND}._is_gfx942", is_gfx942),
+                    # _hip exists only on ROCm builds
                     patch(
-                        f"{_BACKEND}._hip.is_minimax_m31_dspark_draft",
-                        return_value=is_m31,
+                        f"{_BACKEND}._hip",
+                        SimpleNamespace(
+                            is_minimax_m31_dspark_draft=lambda _cfg, r=is_m31: r
+                        ),
+                        create=True,
                     ),
                 ):
                     self.assertEqual(
-                        _should_use_verify_shared_kv(config, topk, use_mla, True),
+                        _should_use_verify_shared_kv(config, topk, use_mla, False),
                         expected,
                     )
 

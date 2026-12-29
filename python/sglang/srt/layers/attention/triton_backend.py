@@ -335,8 +335,8 @@ class TritonAttnBackend(AttentionBackend):
         # verify degrades linearly with prefix length.
         self.use_verify_splitkv = (_is_cuda or is_gfx95_supported()) and self.topk == 1
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
-        # The grouped-head verify kernel is tuned for Kimi-K3 MLA and Qwen3.5
-        # GQA with exactly one TP-local KV head.
+        # The grouped-head verify kernel is tuned for Kimi-K3 MLA, Qwen3.5 GQA with
+        # exactly one TP-local KV head, and DSpark drafts (gfx942: MiniMax-M3.1's only).
         self.use_verify_shared_kv = _should_use_verify_shared_kv(
             model_runner.model_config,
             self.topk,
