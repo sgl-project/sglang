@@ -30,14 +30,29 @@ _ALLOC_CONF_ENVS = (
 )
 
 
+def _get_allocator_settings() -> str:
+    getter = getattr(torch._C, "_accelerator_getAllocatorSettings", None)
+    return getter() if getter is not None else ""
+
+
+def _set_allocator_settings(settings: str) -> None:
+    setter = getattr(torch._C, "_accelerator_setAllocatorSettings", None)
+    if setter is None:
+        cuda_mem = getattr(torch.cuda, "memory", None)
+        setter = getattr(cuda_mem, "_set_allocator_settings", None)
+    if setter is not None:
+        setter(settings)
+
+
 def _expandable_segments_on() -> bool:
-    return "expandable_segments:True" in torch._C._accelerator_getAllocatorSettings()
+    return "expandable_segments:True" in _get_allocator_settings()
 
 
 @unittest.skipUnless(is_hip(), "ROCm only")
 class TestRocmServingExpandableSegments(CustomTestCase):
     def setUp(self):
-        torch._C._accelerator_setAllocatorSettings("expandable_segments:False")
+        self._prev_settings = _get_allocator_settings()
+        _set_allocator_settings("expandable_segments:False")
         self._env = patch.dict(os.environ)
         self._env.start()
         for name in _ALLOC_CONF_ENVS:
@@ -45,7 +60,7 @@ class TestRocmServingExpandableSegments(CustomTestCase):
 
     def tearDown(self):
         self._env.stop()
-        torch._C._accelerator_setAllocatorSettings("expandable_segments:False")
+        _set_allocator_settings(self._prev_settings or "expandable_segments:False")
         torch.cuda.empty_cache()
 
     def test_new_allocations_land_in_expandable_segments(self):
@@ -100,10 +115,22 @@ class TestRocmServingExpandableSegments(CustomTestCase):
 
         enable_serving_expandable_segments()
 
-        settings = torch._C._accelerator_getAllocatorSettings()
+        settings = _get_allocator_settings()
         self.assertIn("expandable_segments:True", settings)
         self.assertIn("garbage_collection_threshold:0.8", settings)
         self.assertIn("max_split_size_mb:512", settings)
+
+    def test_warns_when_setter_leaves_expansion_disabled(self):
+        fake_c = MagicMock()
+        fake_c._accelerator_setAllocatorSettings = MagicMock()
+        fake_c._accelerator_getAllocatorSettings = MagicMock(
+            return_value="expandable_segments:False"
+        )
+        with (
+            patch.object(bootstrap_rocm.torch, "_C", fake_c),
+            self.assertLogs(bootstrap_rocm.logger, level="WARNING"),
+        ):
+            enable_serving_expandable_segments()
 
     def test_falls_back_and_skips_without_accelerator_api(self):
         fallback = MagicMock()

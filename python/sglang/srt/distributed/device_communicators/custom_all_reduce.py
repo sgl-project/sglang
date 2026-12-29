@@ -207,6 +207,12 @@ class CustomAllreduce:
         It records all the buffer addresses used in the CUDA graph.
         """
         try:
+            if (
+                self.enable_register_for_capturing
+                and not self.full_nvlink
+                and _allocator_settings().get("expandable_segments")
+            ):
+                self.enable_register_for_capturing = False
             self._IS_CAPTURING = True
             yield
         finally:

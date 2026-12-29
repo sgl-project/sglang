@@ -69,4 +69,10 @@ def enable_serving_expandable_segments() -> None:
         else "expandable_segments:True"
     )
     setter(settings)
+    getter = getattr(torch._C, "_accelerator_getAllocatorSettings", None)
+    if getter is not None and "expandable_segments:True" not in getter():
+        logger.warning(
+            "PyTorch allocator left expandable_segments disabled; keeping ordinary segments."
+        )
+        return
     logger.info("Serve-time torch allocations now use expandable segments.")
