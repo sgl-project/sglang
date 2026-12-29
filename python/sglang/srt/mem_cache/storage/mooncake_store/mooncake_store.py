@@ -1580,8 +1580,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         for transfer, key_multiplier, start, end in prepared:
             if not restorable:
                 break
-            ex = all_exists[start:end]
-            if key_multiplier > 0:
+            if key_multiplier == 1 and len(all_exists) == len(all_component_keys):
+                page_exists = [r == 1 for r in all_exists[start : start + kv_pages]]
+            elif key_multiplier > 0:
+                ex = all_exists[start:end]
                 page_exists = [
                     all(
                         r == 1
