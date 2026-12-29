@@ -12,12 +12,13 @@ import functools
 import hashlib
 import importlib.metadata
 import json
-import pickle
 import struct
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
+import msgspec
+from msgspec import UNSET, UnsetType
+
 from sglang.srt.environ import envs
-from sglang.srt.utils.serialization import safe_pickle_loads
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -285,7 +286,28 @@ def check_ipc_quant_support(
 
 
 MAX_MSG_SIZE = 256 * 1024 * 1024  # 256 MiB
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
+
+
+class _Message(msgspec.Struct, forbid_unknown_fields=True):
+    type: str | UnsetType = UNSET
+    status: str | UnsetType = UNSET
+    # Let check_protocol_version report missing and malformed versions to the peer.
+    protocol_version: Any = UNSET
+    transport_backend: str | UnsetType = UNSET
+    publication_id: str | None | UnsetType = UNSET
+    message: str | UnsetType = UNSET
+    config: dict[str, str | int | bool | None] | UnsetType = UNSET
+    daemon_config: dict[str, str | int | bool | None] | UnsetType = UNSET
+    entries: dict[str, dict[str, str | int | bool | list[int]]] | UnsetType = UNSET
+    pid: int | UnsetType = UNSET
+    preloaded_weights_bytes: int | UnsetType = UNSET
+    allocation_sizes: list[int] | UnsetType = UNSET
+    version: str | UnsetType = UNSET
+    spec_digest: str | UnsetType = UNSET
+
+
+_decoder = msgspec.msgpack.Decoder(_Message)
 
 
 class ProtocolVersionError(RuntimeError):
@@ -308,9 +330,14 @@ def handshake_with_daemon(
 ) -> Optional[str]:
     """Check the daemon's protocol before any config or weight request."""
     send_msg(sock, {"type": "handshake", "protocol_version": PROTOCOL_VERSION})
-    response = recv_msg(sock)
-    if not isinstance(response, dict):
-        raise RuntimeError("Invalid weight cache handshake response: expected a dict.")
+    try:
+        response = recv_msg(sock)
+    except (ConnectionError, msgspec.DecodeError) as exc:
+        # A pre-v3 daemon closes the socket before it can read our version.
+        raise ProtocolVersionError(
+            "Invalid weight cache handshake. Use compatible SGLang versions for "
+            "the engine and daemon. Stop attached engines before restarting the daemon."
+        ) from exc
     check_protocol_version(response.get("protocol_version"))
     if response.get("status") != "ok":
         raise RuntimeError(
@@ -321,21 +348,16 @@ def handshake_with_daemon(
         and response.get("publication_id") != expected_publication
     ):
         raise RuntimeError("Weight cache daemon changed between lookup and fetch")
-    transport = response.get("transport_backend")
-    if transport is not None and not isinstance(transport, str):
-        raise RuntimeError("Invalid weight cache handshake transport.")
-    return transport
+    return response.get("transport_backend")
 
 
-def send_msg(sock, obj: Any) -> None:
-    """Send a length-prefixed pickled message over a socket."""
-    data = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+def send_msg(sock, obj: dict[str, Any]) -> None:
+    data = msgspec.msgpack.encode(obj)
     header = struct.pack("!I", len(data))
     sock.sendall(header + data)
 
 
-def recv_msg(sock) -> Any:
-    """Receive a length-prefixed pickled message from a socket."""
+def recv_msg(sock) -> dict[str, Any]:
     header = _recv_exact(sock, 4)
     if header is None:
         raise ConnectionError("Connection closed while reading message header")
@@ -345,7 +367,10 @@ def recv_msg(sock) -> Any:
     data = _recv_exact(sock, length)
     if data is None:
         raise ConnectionError("Connection closed while reading message body")
-    return safe_pickle_loads(data)
+    message = _decoder.decode(data)
+    if (message.type is UNSET) == (message.status is UNSET):
+        raise msgspec.ValidationError("Expected a request type or a response status")
+    return {k: v for k, v in msgspec.structs.asdict(message).items() if v is not UNSET}
 
 
 def _recv_exact(sock, n: int) -> Optional[bytes]:
