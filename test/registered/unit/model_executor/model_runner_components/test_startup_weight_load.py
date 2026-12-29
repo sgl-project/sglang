@@ -4,7 +4,7 @@ import contextlib
 import dataclasses
 import re
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import torch
@@ -407,10 +407,15 @@ class TestStartupWeightLoadManager(CustomTestCase):
         class TinyDecodeModel(_TiedWeightModel):
             def __init__(self):
                 super().__init__()
-                self.decode_tp = CpDecodeAttnTpContext.__new__(CpDecodeAttnTpContext)
-                self.decode_tp.decode_tp_rank = 1
-                self.decode_tp.decode_tp_size = 2
-                self.decode_tp._slice_cache = {}
+                with get_parallel().override(
+                    enable_cp_decode_attn_tp=True,
+                    tp_size=2,
+                    tp_rank=1,
+                    attn_cp_size=2,
+                    attn_cp_rank=1,
+                    moe_tp_size=2,
+                ):
+                    self.decode_tp = CpDecodeAttnTpContext()
 
             def forward(self, x):
                 self.decode_tp._activate(self, "weight", dim=1)
@@ -424,12 +429,17 @@ class TestStartupWeightLoadManager(CustomTestCase):
         manager = self._manager(_RecordingLoader(model, trace))
         manager.prepare()
         manager.start_prefetch()
-        mr = ModelRunner.__new__(ModelRunner)
-        mr.startup_weight_load = manager
-        mr.load_group = None
-        mr.model = model
-        mr.model_config = _make_model_config()
-        mr.device = "cuda"
+        mr = SimpleNamespace(
+            startup_weight_load=manager,
+            load_group=None,
+            model=model,
+            model_config=_make_model_config(),
+            device="cuda",
+            is_draft_worker=False,
+        )
+        mr.finalize_startup_weight_load = MethodType(
+            ModelRunner.finalize_startup_weight_load, mr
+        )
         runner = Mock(model_runner=mr)
         runner._autotune_buffers.return_value = object(), 1
         warmed_weights = []
@@ -461,7 +471,6 @@ class TestStartupWeightLoadManager(CustomTestCase):
             return Mock()
 
         runner._flashinfer_autotune.side_effect = autotune
-        mr.is_draft_worker = False
 
         @contextlib.contextmanager
         def record_sync(*, load_group):
@@ -524,10 +533,9 @@ class TestStartupWeightLoadManager(CustomTestCase):
     def test_finalize_without_startup_weights_skips_barrier(self):
         from sglang.srt.model_executor.model_runner import ModelRunner
 
-        runner = ModelRunner.__new__(ModelRunner)
-        runner.startup_weight_load = None
+        runner = SimpleNamespace(startup_weight_load=None)
         with patch("sglang.srt.model_executor.model_runner.sync_after_load") as barrier:
-            runner.finalize_startup_weight_load()
+            ModelRunner.finalize_startup_weight_load(runner)
 
         barrier.assert_not_called()
         self.assertIsNone(runner.startup_weight_load)
