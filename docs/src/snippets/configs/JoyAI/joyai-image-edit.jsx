@@ -24,7 +24,6 @@ export const config = (() => {
   const config = {
     modelName: "JoyAI-Image-Edit",
     supportedHardware: ["h200", "h100", "b200"],
-    groupHardware: false,
     matchDims: [],
     overlayDims: [],
     commandBuilder: {
