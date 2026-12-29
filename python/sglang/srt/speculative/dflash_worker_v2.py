@@ -3883,7 +3883,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 batch_output.logits_output,
                 batch_output.next_token_ids,
             )
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_TARGET, next_token_ids)
+            self._tp_sync.sync_sampled(
+                SpecTpSyncSite.DFLASH_TARGET, next_token_ids, logits_output
+            )
             new_seq_lens = batch.seq_lens
             batch_output.new_seq_lens = new_seq_lens
             if on_publish is not None:

@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.speculative.spec_tp_sync import (
     SpecTpSync,
     SpecTpSyncSite,
@@ -38,6 +39,41 @@ class TestRequiredSpecTpSync(unittest.TestCase):
                     group.broadcast.assert_called_once_with(values, src=0)
                 else:
                     group.broadcast.assert_not_called()
+
+
+class TestSampledTokenSync(unittest.TestCase):
+    def test_a_rank_that_drew_another_token_takes_its_logprobs_too(self):
+        rank0 = [torch.tensor([4, 5]), torch.tensor([-0.5, -0.7]), torch.tensor([-0.3])]
+        for spec, takes_rank0 in (("rng", True), ("init", False)):
+            with self.subTest(spec=spec), envs.SGLANG_SPEC_TP_SYNC.override(spec):
+                sent = iter(rank0)
+                sync = SpecTpSync(
+                    SimpleNamespace(
+                        world_size=2,
+                        rank_in_group=1,
+                        broadcast=lambda values, src: values.copy_(next(sent)),
+                    )
+                )
+                rank1 = [
+                    torch.tensor([4, 6]),
+                    torch.tensor([-0.5, -0.9]),
+                    torch.tensor([-0.4]),
+                ]
+                expected = rank0 if takes_rank0 else [value.clone() for value in rank1]
+                tokens, logprobs, selected_logprobs = rank1
+                sync.sync_sampled(
+                    SpecTpSyncSite.DFLASH_TARGET,
+                    tokens,
+                    LogitsProcessorOutput(
+                        next_token_logits=None,
+                        next_token_logprobs=logprobs,
+                        sampling_mask_output=SimpleNamespace(
+                            selected_logprobs=selected_logprobs
+                        ),
+                    ),
+                )
+                for value, want in zip(rank1, expected, strict=True):
+                    self.assertTrue(torch.equal(value, want))
 
 
 class TestSpecTpSyncGroupAll(unittest.TestCase):
