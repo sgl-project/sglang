@@ -567,7 +567,8 @@ export const config = (() => {
         if (tier && !errors.length) {
           env.push("SGLANG_MAGI2_BASE_TIER=" + tier);
           if (rtx) {
-            env.push("SGLANG_MAGI2_EXPERT_PREFETCH=1");
+            flags.push("--layerwise-prefetch-size experts=1");
+            if (profile === "nvfp4_cost") flags.push('--component-paths.dense "$INT4_DIR/v1/MAGI-2-int4/base"');
             if (quad5090(s)) flags.push("--disable-conditioning-cache");
           }
           if (BLACKWELL.has(s.hw) && isFp8) env.push("SGLANG_MAGI2_SM103_EP_OVERLAP=1");
@@ -607,7 +608,7 @@ export const config = (() => {
           warnings.push("Check for MAGI-2 Sol attention active in the worker log. Short inputs and video references can fall back to FlashAttention.");
           if (rtx) {
             warnings.push("See Multi-GPU RTX recipes for the 5s offline comparison. On a stall, disable expert prefetch.");
-            if (profile === "nvfp4_cost") warnings.push("Export SGLANG_MAGI2_NVFP4_DENSE_DIR before launch to restore BF16 projections for the mixed benchmark.");
+            if (profile === "nvfp4_cost") warnings.push("Set INT4_DIR to the INT4 V1 download directory to restore BF16 projections. Remove --component-paths.dense and its value to use the community checkpoint alone.");
           } else {
             if (s.clip === "low" && s.mode === "text") warnings.push("This 540p clip is too short for sparse attention and runs dense. Use FP8 experts instead.");
             if (s.mode !== "text") warnings.push("Check speech timing and reference identity against FP8 with FlashAttention.");
