@@ -289,14 +289,18 @@ async fn compat_fallback_rejects_unported_roles_and_preserves_sglang_effort_and_
         tok.clone(),
         &Value::Null,
         false,
-        Some("qwen25"),
+        Some("qwen"),
         false,
         false,
     );
     for (body, expected) in [
         (
             json!({"model": "model:adapter", "messages": [], "tools": "not-an-array"}),
-            "tools must be an array",
+            "expected a sequence",
+        ),
+        (
+            json!({"model": "model:adapter", "messages": [], "tools": [{"type": null, "function": {"name": "ping"}}]}),
+            "expected a string",
         ),
         (
             json!({"model": "model:adapter", "messages": [], "continue_final_message": "bogus"}),
@@ -307,7 +311,7 @@ async fn compat_fallback_rejects_unported_roles_and_preserves_sglang_effort_and_
             "invalid reasoning effort",
         ),
         (
-            json!({"model": "model:adapter", "messages": [], "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "bogus"}}}]}),
+            json!({"model": "model:adapter", "messages": [], "tools": [{"function": {"name": "ping", "strict": "true", "parameters": true}}]}),
             "LoRA adapter",
         ),
         (
@@ -336,7 +340,7 @@ async fn compat_fallback_rejects_unported_roles_and_preserves_sglang_effort_and_
             tok.clone(),
             &Value::Null,
             lowering,
-            Some("qwen25"),
+            Some("qwen"),
             false,
             false,
         );

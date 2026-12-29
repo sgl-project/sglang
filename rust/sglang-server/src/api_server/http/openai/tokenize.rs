@@ -835,10 +835,11 @@ mod tests {
         );
 
         // Compat preserves legacy `{"type": "json_schema", "json_schema": null, "schema": ...}`
-        // with `title` -> `name` and popped `properties.strict` when strict Jinja declines on `response_format`.
+        // with `title` -> `name` and popped `properties.strict` (keeping remaining property order)
+        // when strict Jinja declines on `response_format`.
         let rf_fmt = checkpoint_formatter(
             &json!({"model_type": "llama"}),
-            "{% if response_format %}{{ response_format.json_schema.name }}:{% if response_format.json_schema.strict %}true{% else %}false{% endif %}:{{ response_format.json_schema.schema.description }}:{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}",
+            "{% if response_format %}{{ response_format.json_schema.name }}:{% if response_format.json_schema.strict %}true{% else %}false{% endif %}:{% for k in response_format.json_schema.schema.properties %}{{ k }}:{% endfor %}{% endif %}{% for m in messages %}{{ m.content }}{% endfor %}",
         );
         let rf_app = routes().with_state(answering_state(Some((rf_fmt, tokenizer.clone()))));
         let rf_ok = assert_tokenize_ok(
@@ -851,14 +852,20 @@ mod tests {
                     "schema": {
                         "type": "object",
                         "title": "BLUE",
-                        "description": "prefix",
-                        "properties": {"strict": {"type": "boolean", "default": true}},
+                        "properties": {
+                            "strict": {"type": "boolean", "default": true},
+                            "prefix": {"type": "string"},
+                            "suffix": {"type": "string"},
+                        },
                     },
                 },
             }),
         )
         .await;
-        assert_eq!(rf_ok["tokens"], encode("BLUE:true:prefix:red", false));
+        assert_eq!(
+            rf_ok["tokens"],
+            encode("BLUE:true:prefix:suffix:red", false)
+        );
 
         // Compat rejects unknown roles (`INVALID_BODY`) and non-system message-level tools (`BAD_REQUEST`).
         assert_eq!(

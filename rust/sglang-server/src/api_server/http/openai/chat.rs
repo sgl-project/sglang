@@ -205,10 +205,17 @@ fn is_py_falsy(value: &Value) -> bool {
     }
 }
 
-fn is_effort_off(value: &Value) -> bool {
+fn is_effort_off(value: &Value, parse_numeric_str: bool) -> bool {
     match value {
         Value::String(text) => {
-            text.eq_ignore_ascii_case("off") || text.eq_ignore_ascii_case("none")
+            text.eq_ignore_ascii_case("off")
+                || text.eq_ignore_ascii_case("none")
+                || (parse_numeric_str
+                    && text
+                        .trim()
+                        .replace('_', "")
+                        .parse::<f64>()
+                        .is_ok_and(|v| v == 0.0))
         }
         Value::Number(number) => number.as_f64().is_some_and(|v| v == 0.0),
         _ => false,
@@ -224,81 +231,73 @@ fn qwen4_inline_thinking_enabled(body: &Value, defaults: &ChatTemplateKwargs) ->
             return !is_py_falsy(enable);
         }
         if let Some(effort) = ctk.get("reasoning_effort").filter(|v| !v.is_null()) {
-            return !is_effort_off(effort);
+            return !is_effort_off(effort, false);
         }
     }
-    if let Some(thinking) = body.get("thinking").and_then(Value::as_object) {
-        if let Some(kind) = thinking.get("type").and_then(Value::as_str) {
-            return kind != "disabled";
-        }
-        if let Some(effort) = thinking.get("effort").filter(|v| !v.is_null()) {
-            return !is_effort_off(effort);
-        }
-        return true;
-    }
-    if let Some(effort) = body
-        .get("reasoning")
-        .and_then(Value::as_object)
-        .and_then(|r| r.get("effort"))
+    if let Some(kind) = body
+        .get("thinking")
+        .and_then(|thinking| thinking.get("type"))
         .filter(|v| !v.is_null())
     {
-        return !is_effort_off(effort);
+        return kind != "disabled";
     }
-    if let Some(effort) = body.get("reasoning_effort").filter(|v| !v.is_null()) {
-        return !is_effort_off(effort);
+    if let Some(effort) = sglang_processor::requested_effort(body) {
+        return !is_effort_off(effort, true);
+    }
+    if let Some(thinking) = sglang_processor::requested_thinking(body) {
+        return thinking;
     }
     if let Some(enable) = defaults.get("enable_thinking").filter(|v| !v.is_null()) {
         return !is_py_falsy(enable);
     }
     if let Some(effort) = defaults.get("reasoning_effort").filter(|v| !v.is_null()) {
-        return !is_effort_off(effort);
+        return !is_effort_off(effort, false);
     }
     true
 }
 
-/// Lightweight declaration-shape check for `tools` on `messages: []` so
+fn deserialize_opt_pydantic_bool<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    match Option::<Value>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(value) => sglang_processor::pydantic_bool(&value)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+fn default_tool_type() -> String {
+    "function".into()
+}
+
+/// Declarative `protocol.py` `Tool`/`Function` shape for `messages: []` so
 /// malformed `tools` still 400 at deserialization without running Draft 2020-12
 /// schema validation ahead of `model_error` and `"messages cannot be empty"`.
-fn validate_empty_messages_tools(tools: &Value) -> Result<(), String> {
-    let Some(items) = tools.as_array() else {
-        return Err("tools must be an array".into());
-    };
-    for (index, item) in items.iter().enumerate() {
-        let Some(tool) = item.as_object() else {
-            return Err(format!("tools[{index}] must be a JSON object"));
-        };
-        if let Some(kind) = tool.get("type").filter(|v| !v.is_null())
-            && !kind.is_string()
-        {
-            return Err(format!("tools[{index}].type must be a string"));
-        }
-        let Some(function) = tool.get("function").and_then(Value::as_object) else {
-            return Err(format!("tools[{index}].function must be a JSON object"));
-        };
-        if !function.get("name").is_some_and(Value::is_string) {
-            return Err(format!("tools[{index}].function.name must be a string"));
-        }
-        if let Some(desc) = function.get("description").filter(|v| !v.is_null())
-            && !desc.is_string()
-        {
-            return Err(format!(
-                "tools[{index}].function.description must be a string"
-            ));
-        }
-        if let Some(params) = function.get("parameters").filter(|v| !v.is_null())
-            && !params.is_object()
-        {
-            return Err(format!(
-                "tools[{index}].function.parameters must be a JSON object"
-            ));
-        }
-        if let Some(strict) = function.get("strict").filter(|v| !v.is_null())
-            && !strict.is_boolean()
-        {
-            return Err(format!("tools[{index}].function.strict must be a boolean"));
-        }
-    }
-    Ok(())
+#[derive(Deserialize)]
+struct EmptyMessagesFunction {
+    #[allow(dead_code)]
+    name: String,
+    #[allow(dead_code)]
+    description: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "deserialize_opt_pydantic_bool")]
+    strict: Option<bool>,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "deserialize_opt_pydantic_bool")]
+    defer_loading: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct EmptyMessagesTool {
+    #[allow(dead_code)]
+    #[serde(rename = "type", default = "default_tool_type")]
+    kind: String,
+    #[allow(dead_code)]
+    function: EmptyMessagesFunction,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "deserialize_opt_pydantic_bool")]
+    defer_loading: Option<bool>,
 }
 
 /// Normalize SGLang's legacy `{"type": "json_schema", "schema": ...}` alias
@@ -330,7 +329,7 @@ fn deserialize_compat_response_format(value: &Value) -> serde_json::Result<Optio
                 ));
             };
             if props_map.get("strict").is_some_and(Value::is_object) {
-                let item = props_map.remove("strict").expect("checked is_object");
+                let item = props_map.shift_remove("strict").expect("checked is_object");
                 strict = Some(item.get("default").is_some_and(|v| !is_py_falsy(v)));
             }
         }
@@ -368,7 +367,7 @@ impl ChatBody {
             ChatFormatter::validate_chat_effort(&raw).map_err(serde::de::Error::custom)?;
             sglang_processor::continues_final_message(&raw).map_err(serde::de::Error::custom)?;
             if let Some(tools) = raw.get("tools").filter(|value| !value.is_null()) {
-                validate_empty_messages_tools(tools).map_err(serde::de::Error::custom)?;
+                Vec::<EmptyMessagesTool>::deserialize(tools)?;
             }
             let request =
                 deserialize_validated_chat_request(&raw, &empty_messages, &empty_messages)?;
@@ -3075,7 +3074,7 @@ mod tests {
                     "qwen4_input_ids_disabled_literal_think",
                     "qwen4",
                     qwen4.clone(),
-                    serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "Explain <think>"}, {"role": "assistant", "content": "The <think> tag marks reasoning"}], "input_ids": [2, 3], "continue_final_message": true, "chat_template_kwargs": {"enable_thinking": false}}),
+                    serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "Explain <think>"}, {"role": "assistant", "content": "The <think> tag marks reasoning"}], "input_ids": [2, 3], "continue_final_message": true, "thinking": {}, "reasoning": {"reasoning_effort": "0"}}),
                     false,
                     Some("closed"),
                     Some(false),
