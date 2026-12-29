@@ -100,6 +100,7 @@ __all__ = [
     "run_a4w4",
     "run_compact_a4",
     "run_gfx942_w4a16",
+    "gfx942_w4a16_possible",
 ]
 
 
@@ -163,6 +164,20 @@ def _compact_a4_operands(experts):
         w2.view(torch.uint8).view(e, h, i // 2),
         s13.view(torch.uint8).view(e, 2 * i, h // 32),
         s2.view(torch.uint8).view(e, h, i // 32),
+    )
+
+
+def gfx942_w4a16_possible(experts) -> bool:
+    """Whether ``prepare_gfx942_w4a16`` turns its kernel on here for weights it covers; the same on every rank."""
+    from sglang.kernels.ops.moe.muse_w4a16_experts_gfx942 import MAX_EXPERTS
+    from sglang.srt.layers.quantization.mxfp8_input import (
+        batch_invariant_or_deterministic,
+    )
+
+    return (
+        _has_module("flydsl")
+        and experts.num_local_experts <= MAX_EXPERTS
+        and not batch_invariant_or_deterministic()
     )
 
 

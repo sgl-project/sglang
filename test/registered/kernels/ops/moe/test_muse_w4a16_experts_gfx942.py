@@ -229,6 +229,66 @@ def test_cuda_graph_replays_are_bit_identical_to_eager(experts, rows):
         assert torch.equal(out.view(torch.int16), eager.view(torch.int16)), pattern
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_unquantized_experts_keep_the_dtype_of_the_input(dtype):
+    from sglang.srt.rocm_muse_spark.muse_moe_triton import muse_moe_triton
+
+    size, local, rows = 512, 8, 4
+    g = torch.Generator(device="cuda").manual_seed(5)
+    w13, w2, x = (
+        torch.randn(shape, device="cuda", generator=g).to(dtype) / 16
+        for shape in ((local, 2 * size, size), (local, size, size), (rows, size))
+    )
+    ids = torch.arange(TOP_K, dtype=torch.int32, device="cuda").repeat(rows, 1)
+    scores = torch.full((rows, TOP_K), 0.125, device="cuda")
+    out = muse_moe_triton(x, scores, ids, w13, w2, 0, None, has_norm=False)
+    assert out.dtype == dtype
+    gate, up = torch.einsum("enk,mk->emn", w13.double(), x.double()).chunk(2, dim=-1)
+    act = gate * torch.sigmoid(gate) * up
+    want = torch.einsum("enk,emk->mn", w2.double(), act) * 0.125
+    assert (out.double() - want).norm() / want.norm() < 2e-2
+
+
+# A MoE layer as MuseSparkTextForCausalLM._prepare_gfx942_w4a16 reads it. The weights
+# are on the meta device: whether updates are refused must not depend on them.
+@pytest.mark.parametrize("off", [None, "backend", "top_k", "ep", "deterministic"])
+def test_weight_updates_are_refused_where_the_kernel_can_be_on(off, monkeypatch):
+    from sglang.srt.layers.quantization import mxfp8_input
+    from sglang.srt.model_executor.model_runner_components import weight_updater
+    from sglang.srt.rocm_muse_spark.model import (
+        MuseSpark1xMxfp4Experts,
+        MuseSparkTextForCausalLM,
+    )
+
+    monkeypatch.setenv("MUSE_MOE_BACKEND", "triton" if off == "backend" else "auto")
+    monkeypatch.setattr(
+        mxfp8_input, "batch_invariant_or_deterministic", lambda: off == "deterministic"
+    )
+    with torch.device("meta"):
+        experts = MuseSpark1xMxfp4Experts(64, HIDDEN, INTER)
+    moe = SimpleNamespace(
+        experts=experts,
+        num_experts=NUM_EXPERTS,
+        top_k=4 if off == "top_k" else TOP_K,
+        tp_size=8 if off == "ep" else 4,
+        ep_size=4,
+    )
+    MuseSparkTextForCausalLM._prepare_gfx942_w4a16([moe])
+    refusal = weight_updater._unsupported_derived_weight_cache_error(experts)
+    if off is None:
+        assert "MUSE_MOE_BACKEND=triton" in refusal
+    else:
+        assert refusal is None
+
+
+def test_the_kernel_is_not_possible_with_too_many_local_experts():
+    from sglang.srt.rocm_muse_spark import mxfp4_moe
+
+    for local, possible in ((kernel.MAX_EXPERTS, True), (128, False)):
+        experts = SimpleNamespace(num_local_experts=local)
+        assert mxfp4_moe.gfx942_w4a16_possible(experts) == possible
+
+
 @pytest.mark.parametrize(
     "change", ["experts", "shape", "stride", "scale 1", "scale 253"]
 )

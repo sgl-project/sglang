@@ -340,11 +340,12 @@ def finalize_norm_weighted_sum(
     has_norm: bool,
     split_k: int = 1,
     stride_yk: int = 0,
+    dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """Per-expert RMSNorm and routing-weighted sum of the per-slot expert rows, bf16 [M, H]."""
+    """Per-expert RMSNorm and routing-weighted sum of the per-slot expert rows, dtype [M, H]."""
     M, topk = ids.shape
     H = y.shape[-1]
-    out = torch.empty((M, H), dtype=torch.bfloat16, device=y.device)
+    out = torch.empty((M, H), dtype=dtype, device=y.device)
     has_scale = has_norm and post_norm_weight is not None
     w_arg = post_norm_weight if has_scale else out  # dummy pointer when unused
     finalize_norm_weighted_sum_kernel[(M,)](
@@ -978,6 +979,7 @@ def muse_moe_triton(
         has_norm,
         split_k,
         stride_yk,
+        dtype=hidden_states.dtype,
     )
 
 

@@ -2690,6 +2690,12 @@ class MuseSparkTextForCausalLM(nn.Module):
             or os.environ.get("MUSE_MOE_BACKEND", "auto").lower() != "auto"
         ):
             return
+        if mxfp4_moe.gfx942_w4a16_possible(experts[0]):
+            # Set whatever this rank's weights hold, so that every rank refuses alike.
+            experts[0]._derived_weight_cache_error = (
+                "Muse Spark's gfx942 expert kernel covers a range of MXFP4 scales that is checked at load only. "
+                "Restart with MUSE_MOE_BACKEND=triton to update weights."
+            )
         reasons = [mxfp4_moe.prepare_gfx942_w4a16(module) for module in experts]
         logger.info(
             "Muse MXFP4 experts: gfx942 W4A16 kernel up to %d rows on %d of %d layers%s",
