@@ -4583,8 +4583,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             state.input_token_logprobs_idx.extend(
                 recv_obj.input_token_logprobs_idx[recv_obj_index]
             )
+        # In a mixed batch the model may still sample for a zero-budget row,
+        # even though that request emitted no token. Do not expose that
+        # candidate as an output-token logprob.
+        sampling_params = state.obj.sampling_params
+        zero_budget = (
+            isinstance(sampling_params, dict)
+            and sampling_params.get("max_new_tokens") == 0
+            and not state.output_ids
+        )
         if (
-            recv_obj.output_token_logprobs_val is not None
+            not zero_budget
+            and recv_obj.output_token_logprobs_val is not None
             and recv_obj.output_token_logprobs_val[recv_obj_index] is not None
         ):
             state.output_token_logprobs_val.extend(
