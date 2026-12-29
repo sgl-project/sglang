@@ -302,7 +302,6 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.aiter_tuned_tables import install_aiter_tuned_tables
 from sglang.srt.utils.common import ceil_align
-from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.nvtx_pytorch_hooks import PytHooks
 from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -2521,20 +2520,8 @@ class ModelRunner:
                     self.prefill_cuda_graph_runner, forward_batch
                 )
             ):
-                # Prefill cuda graph (piecewise).
                 kwargs = self._extend_forward_kwargs(forward_batch, pp_proxy_tensors)
-                category = (
-                    "target_verify"
-                    if forward_batch.forward_mode.is_target_verify()
-                    else "extend"
-                )
-                # TODO: the timing here is too broad -- it also includes
-                # load_batch time. Move it into the prefill cuda graph runner
-                # to capture only the model.forward part.
-                with device_timer_ctx(self.device_timer, category):
-                    ret = self.prefill_cuda_graph_runner.execute(
-                        forward_batch, **kwargs
-                    )
+                ret = self.prefill_cuda_graph_runner.execute(forward_batch, **kwargs)
                 can_run_graph = True
             else:
                 # Eager: decode / extend / idle dispatched inside the runner.

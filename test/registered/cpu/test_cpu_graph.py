@@ -1122,6 +1122,7 @@ class TestCPUGraph(CustomTestCase):
         runner = _make_cpu_graph_runner()
         runner._prefill_uses_eager_logits_tail = False
         runner.model_runner = SimpleNamespace(
+            device_timer=None,
             attn_backend=SimpleNamespace(init_forward_metadata=lambda fb: None),
         )
         received_kwargs = []

@@ -61,7 +61,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import is_mlu, is_npu
 from sglang.srt.utils.common import ceil_align
-from sglang.srt.utils.device_timer import device_timer_ctx
+from sglang.srt.utils.device_timer import device_timer_ctx, prefill_timer_ctx
 
 logger = logging.getLogger(__name__)
 
@@ -330,13 +330,8 @@ class EagerRunner(BaseRunner):
         if not cp_active:
             forward_batch.attn_cp_metadata = None
 
-        category = (
-            "target_verify"
-            if forward_batch.forward_mode.is_target_verify()
-            else "extend"
-        )
         with (
-            device_timer_ctx(model_runner.device_timer, category),
+            prefill_timer_ctx(model_runner.device_timer, forward_batch.forward_mode),
             get_forward().scoped(forward_batch=forward_batch),
             forward_context(get_forward_context(), forward_batch=forward_batch),
         ):
