@@ -234,6 +234,102 @@ class TestLogitsLayout(CustomTestCase):
         self.assertTrue(torch.isfinite(gathered).all().item())
         self.assertTrue(torch.equal(gathered, torch.cat([s0, s1], dim=1)))
 
+    def test_gather_attn_tp_logits_uses_padded_shard_width(self):
+        # Covers padded divisible vocab (with non-contiguous input), vocab sizes
+        # indivisible by attn_tp_size=2 and 3, zero-row batches, softcap, and the
+        # 3D _casts_gathered_shards path.
+        cases = [
+            (30, 2, 32, 4, torch.bfloat16, None, False, True),
+            (29, 2, 32, 4, torch.bfloat16, None, False, False),
+            (31, 3, 16, 4, torch.bfloat16, None, False, False),
+            (30, 2, 32, 0, torch.bfloat16, None, False, False),
+            (30, 2, 32, 4, torch.bfloat16, 30.0, False, False),
+            (31, 3, 16, 4, torch.bfloat16, None, True, False),
+            (31, 3, 16, 0, torch.bfloat16, None, True, False),
+        ]
+        for (
+            vocab_size,
+            attn_tp_size,
+            shard_width,
+            rows,
+            dtype,
+            softcap,
+            cast_3d,
+            strided,
+        ) in cases:
+            with self.subTest(
+                vocab_size=vocab_size,
+                attn_tp_size=attn_tp_size,
+                rows=rows,
+                softcap=softcap,
+                cast_3d=cast_3d,
+                strided=strided,
+            ):
+                gathered_width = attn_tp_size * shard_width
+                gen = torch.Generator().manual_seed(vocab_size * 17 + attn_tp_size)
+                full_padded = torch.randn(
+                    (rows, gathered_width), generator=gen, dtype=dtype
+                )
+                if gathered_width > vocab_size and rows > 0:
+                    full_padded[:, vocab_size:] = 1e4
+                shards = [
+                    full_padded[:, r * shard_width : (r + 1) * shard_width].contiguous()
+                    for r in range(attn_tp_size)
+                ]
+                local_input = shards[0]
+                if strided:
+                    wide = torch.empty((rows, shard_width * 2), dtype=dtype)
+                    wide[:, ::2] = shards[0]
+                    wide[:, 1::2] = -999.0
+                    local_input = wide[:, ::2]
+                    self.assertFalse(local_input.is_contiguous())
+
+                fake_group = _FakeGroup(shards)
+
+                def fake_all_gather(out: torch.Tensor, local: torch.Tensor):
+                    self.assertEqual(
+                        tuple(out.shape), (attn_tp_size * rows, shard_width)
+                    )
+                    self.assertTrue(local.is_contiguous())
+                    self.assertEqual(tuple(local.shape), (rows, shard_width))
+                    fake_group.all_gather_into_tensor(out, local)
+
+                with published_topology():
+                    cfg = SimpleNamespace(
+                        vocab_size=vocab_size, final_logit_softcapping=softcap
+                    )
+                    lp = LogitsProcessor(cfg)
+                    lp.use_attn_tp_group = True
+                    lp.attn_tp_size = attn_tp_size
+                    lp.do_tensor_parallel_all_gather = True
+                    lp.do_tensor_parallel_all_gather_dp_attn = False
+
+                    meta = LogitsMetadata(forward_mode=ForwardMode.DECODE)
+                    with (
+                        mock.patch(
+                            "sglang.srt.layers.logits_processor.attn_tp_all_gather_into_tensor",
+                            side_effect=fake_all_gather,
+                        ),
+                        mock.patch.object(
+                            lp, "_casts_gathered_shards", return_value=cast_3d
+                        ),
+                        mock.patch(
+                            "sglang.srt.layers.logits_processor.fused_softcap",
+                            side_effect=lambda x, sc: x.div_(sc).tanh_().mul_(sc),
+                        ),
+                    ):
+                        gathered = lp._gather_attn_tp_logits(local_input)
+                        finished = lp._finish_logits(
+                            gathered, meta, use_logits_buffer=False
+                        )
+
+                expected = full_padded[:, :vocab_size].float()
+                if softcap is not None:
+                    expected = softcap * torch.tanh(expected / softcap)
+                self.assertEqual(tuple(finished.shape), (rows, vocab_size))
+                self.assertEqual(finished.dtype, torch.float32)
+                torch.testing.assert_close(finished, expected)
+
 
 class TestDraftVocabLayout(CustomTestCase):
     def test_slices_follow_the_stock_gather_columns(self):

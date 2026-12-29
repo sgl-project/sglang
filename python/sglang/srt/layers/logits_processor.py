@@ -53,7 +53,6 @@ from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStates, pack_aux_hidden_states
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
-    attn_tp_all_gather,
     attn_tp_all_gather_into_tensor,
     dp_gather_replicate,
     dp_scatter,
@@ -2198,31 +2197,17 @@ class LogitsProcessor(nn.Module):
         return hidden_states, hidden_states
 
     def _gather_attn_tp_logits(self, logits: torch.Tensor) -> torch.Tensor:
-        if self.vocab_size % self.attn_tp_size == 0:
-            global_logits = torch.empty(
-                (
-                    self.attn_tp_size,
-                    logits.shape[0],
-                    self.vocab_size // self.attn_tp_size,
-                ),
-                device=logits.device,
-                dtype=logits.dtype,
-            )
-            attn_tp_all_gather_into_tensor(global_logits, logits)
-            global_logits = global_logits.permute(1, 0, 2)
-            if not self._casts_gathered_shards(global_logits):
-                global_logits = global_logits.reshape(logits.shape[0], self.vocab_size)
-        else:
-            global_logits = torch.empty(
-                (self.vocab_size, logits.shape[0]),
-                device=logits.device,
-                dtype=logits.dtype,
-            )
-            global_logits = global_logits.T
-            attn_tp_all_gather(
-                list(global_logits.tensor_split(self.attn_tp_size, dim=-1)),
-                logits,
-            )
+        rows, shard_width = logits.shape
+        gathered_width = self.attn_tp_size * shard_width
+        assert gathered_width >= self.vocab_size, (
+            f"Gathered attn-TP logits width {gathered_width} < "
+            f"vocab_size {self.vocab_size}"
+        )
+        global_logits = logits.new_empty((self.attn_tp_size, rows, shard_width))
+        attn_tp_all_gather_into_tensor(global_logits.flatten(0, 1), logits.contiguous())
+        global_logits = global_logits.permute(1, 0, 2)
+        if not self._casts_gathered_shards(global_logits):
+            global_logits = global_logits.reshape(rows, gathered_width)
         return global_logits
 
     def _casts_gathered_shards(self, logits: torch.Tensor) -> bool:
