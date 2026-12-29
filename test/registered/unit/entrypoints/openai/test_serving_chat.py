@@ -2310,7 +2310,46 @@ class ServingChatTestCase(CustomTestCase):
                         if thinking:
                             self.assertFalse(_is_grammar_accept_string(tag, "plan"))
 
-    def test_flint_required_preserves_full_assistant_grammar(self):
+    def test_flint_parameter_constraint_preserves_default_thinking(self):
+        """Flint must require arguments and preserve thinking unless explicitly disabled."""
+        self.tm._config_overrides.update(
+            {"reasoning_parser": "flint", "tool_call_parser": "flint"}
+        )
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        tool = copy.deepcopy(_WEATHER_TOOL)
+        tool["function"]["parameters"]["required"] = ["city"]
+        call = "<tool_call>get_weather<arg_key>city</arg_key><arg_value>London</arg_value></tool_call>"
+        for enabled in (None, True, False):
+            with (
+                self.subTest(enabled=enabled),
+                envs.SGLANG_TOOL_STRICT_LEVEL.override(2),
+            ):
+                req = _user_request(
+                    input_ids=[1, 2, 3],
+                    tools=[tool],
+                    tool_choice="required",
+                    chat_template_kwargs=(
+                        {} if enabled is None else {"enable_thinking": enabled}
+                    ),
+                )
+                adapted, _ = chat._convert_to_internal_request(
+                    req, self.fastapi_request
+                )
+                params = adapted.sampling_params
+                tag = Grammar.from_structural_tag(params["structural_tag"])
+                prefix = "<think>plan</think>" if enabled is not False else ""
+                self.assertTrue(_is_grammar_accept_string(tag, prefix + call))
+                self.assertFalse(
+                    _is_grammar_accept_string(
+                        tag, prefix + "<tool_call>get_weather</tool_call>"
+                    )
+                )
+                self.assertIs(
+                    get_request_reasoning_in_grammar(params.get("custom_params")),
+                    enabled is not False,
+                )
+
+    def test_flint_default_preserves_full_assistant_grammar(self):
         """Flint's forced calls must stay constrained before reasoning ends."""
         self.tm._config_overrides.update(
             {"reasoning_parser": "flint", "tool_call_parser": "flint"}
@@ -2319,7 +2358,7 @@ class ServingChatTestCase(CustomTestCase):
         req = _user_request(
             "hi", input_ids=[1, 2, 3], tools=[_WEATHER_TOOL], tool_choice="required"
         )
-        with envs.SGLANG_TOOL_STRICT_LEVEL.override(2):
+        with envs.SGLANG_TOOL_STRICT_LEVEL.override(0):
             processed = chat._process_messages(req, is_multimodal=False)
         self.assertEqual(processed.tool_call_constraint[0], "full_assistant_ebnf")
 

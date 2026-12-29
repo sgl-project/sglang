@@ -3368,16 +3368,18 @@ class OpenAIServingChat(OpenAIServingBase):
                         == "xgrammar"
                     )
                     cover_reasoning = False
-                    if parser.uses_full_assistant_constraint():
+                    full_turn = parser.uses_full_assistant_constraint()
+                    constraint_thinking_mode = thinking_mode
+                    if full_turn or parser.tag_inherits_full_turn_thinking:
                         enable_thinking = (request.chat_template_kwargs or {}).get(
                             "enable_thinking"
                         )
                         constraint_thinking_mode = (
                             True if enable_thinking is None else bool(enable_thinking)
                         )
-                    else:
+                    if not full_turn:
                         cover_reasoning = (
-                            thinking_mode
+                            constraint_thinking_mode
                             and use_xgrammar
                             and parser.should_constrain_reasoning_in_tag(
                                 reasoning_parser=self.reasoning_parser,

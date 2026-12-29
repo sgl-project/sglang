@@ -273,8 +273,19 @@ class FunctionCallParser:
             )
 
         self._tag_reasoning_parser: Optional[str] = None
-        if isinstance(detector, Glm47MoeDetector):
-            self._configure_glm47_constraint(detector, tool_call_parser)
+        self.tag_inherits_full_turn_thinking = False
+        if (
+            isinstance(detector, Glm47MoeDetector)
+            and envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get()
+        ):
+            (
+                self._tag_reasoning_parser,
+                self.tag_inherits_full_turn_thinking,
+            ) = detector.configure_assistant_constraint(
+                parser=tool_call_parser,
+                tools=tools,
+                force_strict=self._force_strict_parameters(),
+            )
         if isinstance(tool_choice, dict):
             tool_choice = ToolChoice(function={"name": tool_choice["name"]})
         self._required_tool_parser = detector.get_required_tool_parser(tool_choice)
@@ -571,10 +582,13 @@ class FunctionCallParser:
             at_least_one=at_least_one,
         )
 
+    def _force_strict_parameters(self) -> bool:
+        return bool(self.tools) and self.tool_strict_level >= ToolStrictLevel.PARAMETER
+
     def structural_tag_tools(self) -> List[Tool]:
         """The tools as structural tags constrain them: all strict at the
         PARAMETER strict level."""
-        if self.tool_strict_level < ToolStrictLevel.PARAMETER or not self.tools:
+        if not self._force_strict_parameters():
             return self.tools
         return [
             tool.model_copy(
@@ -589,24 +603,6 @@ class FunctionCallParser:
             any(tool.function.strict for tool in self.tools)
             or self.tool_strict_level >= ToolStrictLevel.FUNCTION
         )
-
-    def _configure_glm47_constraint(
-        self, detector: Glm47MoeDetector, tool_call_parser: str
-    ) -> None:
-        if not envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get():
-            return
-        # Flint shares the call syntax but has its own reasoning parser.
-        is_glm47 = tool_call_parser == "glm47"
-        parameter_strict = (
-            is_glm47
-            and bool(self.tools)
-            and self.tool_strict_level >= ToolStrictLevel.PARAMETER
-        )
-        detector.use_full_assistant_constraint = not parameter_strict and not any(
-            tool.function.strict for tool in self.tools
-        )
-        if is_glm47 and not detector.use_full_assistant_constraint:
-            self._tag_reasoning_parser = "glm45"
 
     def should_constrain_reasoning_in_tag(
         self, *, reasoning_parser: Optional[str], tool_choice: Union[ToolChoice, str]

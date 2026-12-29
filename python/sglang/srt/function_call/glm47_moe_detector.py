@@ -944,6 +944,21 @@ class Glm47MoeDetector(BaseFormatDetector):
 
         return arguments
 
+    def configure_assistant_constraint(
+        self, parser: str, tools: List[Tool], force_strict: bool
+    ) -> Tuple[Optional[str], bool]:
+        """Return the matching tag reasoner and whether to keep full-turn thinking."""
+        explicit = any(tool.function.strict for tool in tools)
+        self.use_full_assistant_constraint = not (force_strict or explicit)
+        if not self.use_full_assistant_constraint:
+            if parser == "glm47":
+                return "glm45", False
+            # Flint has no parser-level thinking default. Only replace the
+            # full-turn prefix for tools made strict by the server.
+            if parser == "flint" and not explicit:
+                return "flint", True
+        return None, False
+
     def parses_required_natively(self) -> bool:
         return self.use_full_assistant_constraint
 
