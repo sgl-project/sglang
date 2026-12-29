@@ -178,10 +178,6 @@ pub fn validate(model: &ModelConfig) -> Result<()> {
             !affinity.stable_pair && affinity.session_affinity_mode == SessionAffinityMode::Bucket,
             "--stable-pair and the global-* session affinity modes require --chat-routing legacy"
         );
-        ensure!(
-            affinity.min_load_choices == 2,
-            "--min-load-choices other than 2 requires --chat-routing legacy"
-        );
     }
     Ok(())
 }
