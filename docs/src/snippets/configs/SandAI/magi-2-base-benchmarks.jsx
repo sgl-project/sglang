@@ -1,6 +1,7 @@
 // Pinned diffusion benchmark & decoupled perceptual quality samples for MAGI-2 (482B).
-// - `entries`: strictly exact-measured latency & VRAM keyed on (hw, gpus_per_node, profile, mode, clip, cache),
-//   matching the tables in docs/cookbook/diffusion/SandAI/MAGI-2.mdx.
+// - `entries`: strictly exact-measured latency & VRAM keyed on
+//   (hw, gpus_per_node, checkpoint, tp_size, profile, quality, mode, clip, cache),
+//   matching the text-to-video tables in docs/cookbook/diffusion/SandAI/MAGI-2.mdx.
 // - `qualitySamples`: decoupled perceptual video/audio samples keyed on (profile, cache) so quality
 //   tradeoffs stay visible on initial page load and across unmeasured clip durations / GPUs.
 // Video/poster assets are served via jsDelivr from an immutable orphan tag on
@@ -21,18 +22,31 @@ export const benchmarks = (() => {
     prompt: SAMPLE_PROMPT,
   });
 
+  const OFFICIAL_BF16 = {
+    checkpoint: "official",
+    tp_size: 1,
+    quality: ["auto", "lossless"],
+    mode: "text",
+  };
+  const OFFICIAL_QUANT = {
+    checkpoint: "official",
+    tp_size: 1,
+    quality: ["auto", "high"],
+    mode: "text",
+  };
+
   return {
     kind: "diffusion",
     hasAudio: true,
     referenceShortLabel: "BF16",
     referenceBadgeLabel: "BF16 Baseline",
-    referenceMatch: { profile: "dense", cache: "off" },
+    referenceMatch: { checkpoint: "official", profile: "dense", cache: "off" },
     sglang_version: "main @ 74f837ad (#62561)",
     weights_revision: "sand-ai/MAGI-2 @ 3cd23d8b",
     workloadDims: ["clip", "cache", "mode"],
-    summaryDims: ["profile", "clip", "cache", "mode"],
+    summaryDims: ["checkpoint", "profile", "clip", "cache", "mode"],
     summaryPrefixes: { cache: "Cache-DiT" },
-    omitSummaryValues: { mode: "text" },
+    omitSummaryValues: { mode: "text", checkpoint: "official" },
     shortOptionLabels: {
       clip: {
         smoke: "2s · 720p",
@@ -79,7 +93,7 @@ export const benchmarks = (() => {
     entries: [
       // ---- 4 x B300 ----
       {
-        match: { hw: "b300", gpus_per_node: 4, profile: "dense", mode: "text", clip: "full", cache: "off" },
+        match: { ...OFFICIAL_BF16, hw: "b300", gpus_per_node: 4, profile: "dense", clip: "full", cache: "off" },
         label: "BF16 · 10s 720p",
         latency_s: 229.79,
         speedup: "1.00×",
@@ -89,7 +103,7 @@ export const benchmarks = (() => {
         notes: "30/40 DiT blocks resident (strided host offload). Baseline for 4× B300 speedups.",
       },
       {
-        match: { hw: "b300", gpus_per_node: 4, profile: "fp8_dense", mode: "text", clip: "full", cache: "s5" },
+        match: { ...OFFICIAL_QUANT, hw: "b300", gpus_per_node: 4, profile: "fp8_dense", clip: "full", cache: "s5" },
         label: "FP8 + W8-S5 · 10s 720p",
         latency_s: 153.47,
         speedup: "1.50×",
@@ -98,7 +112,7 @@ export const benchmarks = (() => {
         notes: "40/40 DiT blocks resident on GPU. High speech waveform fidelity (PCM cos 0.977).",
       },
       {
-        match: { hw: "b300", gpus_per_node: 4, profile: "fp8_sol", mode: "text", clip: "full", cache: "s5" },
+        match: { ...OFFICIAL_QUANT, hw: "b300", gpus_per_node: 4, profile: "fp8_sol", clip: "full", cache: "s5" },
         label: "FP8 + Sol D3 · 10s 720p",
         latency_s: 122.57,
         speedup: "1.87×",
@@ -107,7 +121,7 @@ export const benchmarks = (() => {
         notes: "Warmed repeat (144.47 s first run). D3 keeps steps 0–2 dense to preserve audio waveform.",
       },
       {
-        match: { hw: "b300", gpus_per_node: 4, profile: "dense", mode: "text", clip: "low", cache: "off" },
+        match: { ...OFFICIAL_BF16, hw: "b300", gpus_per_node: 4, profile: "dense", clip: "low", cache: "off" },
         label: "BF16 · 10s 540p",
         latency_s: 40.80,
         speedup: "1.00×",
@@ -117,7 +131,7 @@ export const benchmarks = (() => {
         notes: "Second warmed request at 896×512, 12.5 fps (125 frames).",
       },
       {
-        match: { hw: "b300", gpus_per_node: 4, profile: "fp8_dense", mode: "text", clip: "low", cache: "s5" },
+        match: { ...OFFICIAL_QUANT, hw: "b300", gpus_per_node: 4, profile: "fp8_dense", clip: "low", cache: "s5" },
         label: "FP8 + W8-S5 · 10s 540p",
         latency_s: 19.68,
         speedup: "2.07×",
@@ -125,29 +139,10 @@ export const benchmarks = (() => {
         quality: { psnr_db: 25.28, lpips: 0.1544, pcm_cos: 0.9821 },
         notes: "Second warmed request (33.03 s first run). Below 65,536-token Sol threshold, so FA is optimal.",
       },
-      {
-        match: { hw: "b300", gpus_per_node: 4, profile: "dense", mode: "refs", clip: "full", cache: "off" },
-        label: "BF16 · 3 Refs · 10s 720p",
-        latency_s: 252.26,
-        speedup: "1.00×",
-        peak_vram_gib: null,
-        is_reference: true,
-        quality: { psnr_db: null, lpips: 0, pcm_cos: 1.0 },
-        notes: "Three-image reference conditioning (First frame alone: 230.64 s).",
-      },
-      {
-        match: { hw: "b300", gpus_per_node: 4, profile: "fp8_sol", mode: "refs", clip: "full", cache: "s5" },
-        label: "FP8 + Sol D3 · 3 Refs",
-        latency_s: 158.80,
-        speedup: "1.59×",
-        peak_vram_gib: null,
-        quality: { psnr_db: 19.53, lpips: 0.2083, pcm_cos: 0.5746, audio_warn: true },
-        notes: "Audio similarity dropped on this 3-ref prompt (First frame only: 138.04 s, PSNR 32.54 dB, PCM cos 0.9949). Verify speech on your references.",
-      },
 
       // ---- 4 x H200 ----
       {
-        match: { hw: "h200", gpus_per_node: 4, profile: "dense", mode: "text", clip: "full", cache: "off" },
+        match: { ...OFFICIAL_BF16, hw: "h200", gpus_per_node: 4, profile: "dense", clip: "full", cache: "off" },
         label: "BF16 · 10s 720p",
         latency_s: 518.42,
         speedup: "1.00×",
@@ -157,7 +152,7 @@ export const benchmarks = (() => {
         notes: "12/40 DiT blocks resident (strided offload from ~1 TiB host RAM).",
       },
       {
-        match: { hw: "h200", gpus_per_node: 4, profile: "fp8_dense", mode: "text", clip: "full", cache: "s5" },
+        match: { ...OFFICIAL_QUANT, hw: "h200", gpus_per_node: 4, profile: "fp8_dense", clip: "full", cache: "s5" },
         label: "FP8 + W8-S5 · 10s 720p",
         latency_s: 360.93,
         speedup: "1.44×",
@@ -166,7 +161,7 @@ export const benchmarks = (() => {
         notes: "16/40 DiT blocks resident on 4× H200.",
       },
       {
-        match: { hw: "h200", gpus_per_node: 4, profile: "fp8_sol", mode: "text", clip: "full", cache: "s5" },
+        match: { ...OFFICIAL_QUANT, hw: "h200", gpus_per_node: 4, profile: "fp8_sol", clip: "full", cache: "s5" },
         label: "FP8 + Sol D2 · 10s 720p",
         latency_s: 217.23,
         speedup: "2.39×",
@@ -175,7 +170,7 @@ export const benchmarks = (() => {
         notes: "16/40 DiT blocks resident with Sol D2 (HTTP first-frame dialogue check: 227.28 s).",
       },
       {
-        match: { hw: "h200", gpus_per_node: 4, profile: "dense", mode: "text", clip: "low", cache: "off" },
+        match: { ...OFFICIAL_BF16, hw: "h200", gpus_per_node: 4, profile: "dense", clip: "low", cache: "off" },
         label: "BF16 · 10s 540p",
         latency_s: 60.43,
         speedup: "1.00×",
@@ -184,7 +179,7 @@ export const benchmarks = (() => {
         quality: { psnr_db: null, lpips: 0, pcm_cos: 1.0 },
       },
       {
-        match: { hw: "h200", gpus_per_node: 4, profile: "fp8_dense", mode: "text", clip: "low", cache: "s5" },
+        match: { ...OFFICIAL_QUANT, hw: "h200", gpus_per_node: 4, profile: "fp8_dense", clip: "low", cache: "s5" },
         label: "FP8 + W8-S5 · 10s 540p",
         latency_s: 43.91,
         speedup: "1.38×",
@@ -194,7 +189,7 @@ export const benchmarks = (() => {
 
       // ---- 8 x H200 ----
       {
-        match: { hw: "h200", gpus_per_node: 8, profile: "dense", mode: "text", clip: "full", cache: "off" },
+        match: { ...OFFICIAL_BF16, hw: "h200", gpus_per_node: 8, profile: "dense", clip: "full", cache: "off" },
         label: "BF16 · 10s 720p",
         latency_s: 269.03,
         speedup: "1.00×",
@@ -204,7 +199,7 @@ export const benchmarks = (() => {
         notes: "24/40 DiT blocks resident (strided host offload).",
       },
       {
-        match: { hw: "h200", gpus_per_node: 8, profile: "fp8_dense", mode: "text", clip: "full", cache: "s5" },
+        match: { ...OFFICIAL_QUANT, hw: "h200", gpus_per_node: 8, profile: "fp8_dense", clip: "full", cache: "s5" },
         label: "FP8 + W8-S5 · 10s 720p",
         latency_s: 178.96,
         speedup: "1.50×",
@@ -213,7 +208,7 @@ export const benchmarks = (() => {
         notes: "40/40 DiT blocks resident. Strongest NVIDIA video+audio fidelity (PSNR 22.96 dB, PCM cos 0.995).",
       },
       {
-        match: { hw: "h200", gpus_per_node: 8, profile: "fp8_sol", mode: "text", clip: "full", cache: "s5" },
+        match: { ...OFFICIAL_QUANT, hw: "h200", gpus_per_node: 8, profile: "fp8_sol", clip: "full", cache: "s5" },
         label: "FP8 + Sol D4 · 10s 720p",
         latency_s: 115.54,
         speedup: "2.33×",
@@ -222,7 +217,7 @@ export const benchmarks = (() => {
         notes: "40/40 DiT resident. D4 keeps steps 0–3 dense (LPIPS 0.190 vs 0.274 with D2).",
       },
       {
-        match: { hw: "h200", gpus_per_node: 8, profile: "dense", mode: "text", clip: "low", cache: "off" },
+        match: { ...OFFICIAL_BF16, hw: "h200", gpus_per_node: 8, profile: "dense", clip: "low", cache: "off" },
         label: "BF16 · 10s 540p",
         latency_s: 34.12,
         speedup: "1.00×",
@@ -231,36 +226,17 @@ export const benchmarks = (() => {
         quality: { psnr_db: null, lpips: 0, pcm_cos: 1.0 },
       },
       {
-        match: { hw: "h200", gpus_per_node: 8, profile: "fp8_dense", mode: "text", clip: "low", cache: "s5" },
+        match: { ...OFFICIAL_QUANT, hw: "h200", gpus_per_node: 8, profile: "fp8_dense", clip: "low", cache: "s5" },
         label: "FP8 + W8-S5 · 10s 540p",
         latency_s: 18.43,
         speedup: "1.85×",
         peak_vram_gib: 97.18,
         quality: { psnr_db: 17.60, lpips: 0.3948, pcm_cos: 0.9062 },
       },
-      {
-        match: { hw: "h200", gpus_per_node: 8, profile: "dense", mode: "refs", clip: "full", cache: "off" },
-        label: "BF16 · 3 Refs · 10s 720p",
-        latency_s: 306.06,
-        speedup: "1.00×",
-        peak_vram_gib: null,
-        is_reference: true,
-        quality: { psnr_db: null, lpips: 0, pcm_cos: 1.0 },
-        notes: "Three-image reference conditioning (First frame alone: 269.25 s).",
-      },
-      {
-        match: { hw: "h200", gpus_per_node: 8, profile: "fp8_sol", mode: "refs", clip: "full", cache: "s5" },
-        label: "FP8 + Sol D4 · 3 Refs",
-        latency_s: 139.78,
-        speedup: "2.19×",
-        peak_vram_gib: null,
-        quality: { psnr_db: 20.33, lpips: 0.1936, pcm_cos: 0.9781 },
-        notes: "First frame alone: 121.49 s (PSNR 33.48 dB, LPIPS 0.0105, PCM cos 0.9965).",
-      },
 
       // ---- 8 x MI355X ----
       {
-        match: { hw: "mi355x", gpus_per_node: 8, profile: "dense", mode: "text", clip: "full", cache: "off" },
+        match: { ...OFFICIAL_BF16, hw: "mi355x", gpus_per_node: 8, profile: "dense", clip: "full", cache: "off" },
         label: "BF16 · 10s 720p",
         latency_s: 132.99,
         speedup: "1.00×",
@@ -270,7 +246,7 @@ export const benchmarks = (() => {
         notes: "40/40 DiT blocks resident on 288 GB HBM3e per GPU.",
       },
       {
-        match: { hw: "mi355x", gpus_per_node: 8, profile: "fp8_dense", mode: "text", clip: "full", cache: "s5" },
+        match: { ...OFFICIAL_QUANT, hw: "mi355x", gpus_per_node: 8, profile: "fp8_dense", clip: "full", cache: "s5" },
         label: "FP8 + MXFP8 + W8-S5 · 10s 720p",
         latency_s: 68.50,
         speedup: "1.94×",
@@ -279,7 +255,7 @@ export const benchmarks = (() => {
         notes: "Speech-safe default: keeps attention in BF16 on steps 0–3 and BF16 expert copy for non-video tokens.",
       },
       {
-        match: { hw: "mi355x", gpus_per_node: 8, profile: "a8w4", mode: "text", clip: "full", cache: "s5" },
+        match: { ...OFFICIAL_QUANT, hw: "mi355x", gpus_per_node: 8, profile: "a8w4", clip: "full", cache: "s5" },
         label: "A8W4 + W8-S5 · 10s 720p",
         latency_s: 56.58,
         speedup: "2.35×",
@@ -288,7 +264,7 @@ export const benchmarks = (() => {
         notes: "Cuts VRAM to 88.98 GiB/GPU and saves 11.9 s vs Balanced, but audio PCM cos dropped to 0.413 on this prompt — toggle the audio track below to hear the speech tradeoff.",
       },
       {
-        match: { hw: "mi355x", gpus_per_node: 8, profile: "dense", mode: "text", clip: "low", cache: "off" },
+        match: { ...OFFICIAL_BF16, hw: "mi355x", gpus_per_node: 8, profile: "dense", clip: "low", cache: "off" },
         label: "BF16 · 10s 540p",
         latency_s: 14.84,
         speedup: "1.00×",
@@ -297,7 +273,7 @@ export const benchmarks = (() => {
         quality: { psnr_db: null, lpips: 0, pcm_cos: 1.0 },
       },
       {
-        match: { hw: "mi355x", gpus_per_node: 8, profile: "fp8_dense", mode: "text", clip: "low", cache: "s5" },
+        match: { ...OFFICIAL_QUANT, hw: "mi355x", gpus_per_node: 8, profile: "fp8_dense", clip: "low", cache: "s5" },
         label: "FP8 + MXFP8 + W8-S5 · 10s 540p",
         latency_s: 9.20,
         speedup: "1.61×",
@@ -305,32 +281,12 @@ export const benchmarks = (() => {
         quality: { psnr_db: 18.94, lpips: 0.3955, pcm_cos: 0.9848 },
       },
       {
-        match: { hw: "mi355x", gpus_per_node: 8, profile: "a8w4", mode: "text", clip: "low", cache: "s5" },
+        match: { ...OFFICIAL_QUANT, hw: "mi355x", gpus_per_node: 8, profile: "a8w4", clip: "low", cache: "s5" },
         label: "A8W4 + W8-S5 · 10s 540p",
         latency_s: 8.54,
         speedup: "1.74×",
         peak_vram_gib: 68.07,
         quality: { psnr_db: 17.10, lpips: 0.4246, pcm_cos: 0.9806 },
-      },
-
-      // ---- 8 x Ascend 950 ----
-      {
-        match: { hw: "ascend950", gpus_per_node: 8, profile: "mxfp8", mode: "text", clip: "full", cache: "off" },
-        label: "MXFP8 streamed · 10s 720p",
-        latency_s: 114.65,
-        speedup: null,
-        peak_vram_gib: 87.95,
-        quality: null,
-        notes: "Measured on 8× Ascend 950 with adaptive Cache-DiT and attention sparsity 0.8 (waterfall prompt). Quality metrics vs BF16 pending.",
-      },
-      {
-        match: { hw: "ascend950", gpus_per_node: 8, profile: "mixed", mode: "text", clip: "full", cache: "off" },
-        label: "MXFP8 + MXFP4 ×16 · 10s 720p",
-        latency_s: 106.63,
-        speedup: null,
-        peak_vram_gib: 88.33,
-        quality: null,
-        notes: "40/40 DiT blocks resident (MXFP4 routed experts on blocks 10–25), adaptive Cache-DiT + sparsity 0.8. Quality metrics vs BF16 pending.",
       },
     ],
   };
