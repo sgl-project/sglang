@@ -159,7 +159,6 @@ pub(crate) struct TagConfig {
     pub end: &'static str,
     pub tool_start: Option<&'static str>,
     pub tool_start_at_line_start: bool,
-    pub preserve_tool_literals: bool,
     // Read only by the OpenAI layer.
     #[cfg_attr(not(feature = "openai"), allow(dead_code))]
     pub reasoning_default: ReasoningDefault,
@@ -221,7 +220,7 @@ pub(crate) struct TagDetector {
     previous_content: String,
     buffer: String,
     streamed_reasoning_tail: String,
-    tool_start_tail: Option<String>,
+    tool_start_tail: String,
     stripped_think_start: bool,
     accumulated_reasoning: String,
 }
@@ -246,7 +245,7 @@ impl TagDetector {
             previous_content,
             buffer: String::new(),
             streamed_reasoning_tail: String::new(),
-            tool_start_tail: config.preserve_tool_literals.then(String::new),
+            tool_start_tail: String::new(),
             stripped_think_start: false,
             accumulated_reasoning: String::new(),
         }
@@ -259,7 +258,10 @@ impl TagDetector {
     }
 
     fn parse_impl(&mut self, text: &str) -> (String, String) {
-        let in_reasoning = self.in_reasoning || text.contains(self.start);
+        let in_reasoning = self.in_reasoning
+            || text
+                .split_once(self.start)
+                .is_some_and(|(prefix, _)| self.find_tool_start(prefix, "").is_none());
         if !in_reasoning {
             return (String::new(), text.to_owned());
         }
@@ -298,18 +300,19 @@ impl TagDetector {
     }
 
     fn push_impl(&mut self, text: &str) -> (String, String) {
-        // Glm45Detector: a template-opened reasoning block has no generated
-        // opener. A later literal <think> belongs to the tool arguments.
+        // The template may open reasoning without a generated <think>. Once
+        // a tool starts, a later <think> is part of its arguments.
         if !self.stripped_think_start
-            && let (Some(token), Some(tail)) = (self.tool_start, &mut self.tool_start_tail)
+            && let Some(token) = self.tool_start
         {
-            // The end marker can flush a partial tool marker with normal text.
+            // A reasoning end can flush part of the marker before it is complete.
+            let tail = &mut self.tool_start_tail;
             tail.push_str(text);
             if let Some((prefix, _)) = tail.split_once(token)
                 && !prefix.contains(self.start)
             {
                 self.stripped_think_start = true;
-                self.tool_start_tail = None;
+                self.tool_start_tail = String::new();
             } else if let Some((i, ch)) = tail.char_indices().rev().nth(token.len() - 1) {
                 tail.drain(..i + ch.len_utf8());
             }
