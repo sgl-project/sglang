@@ -22,7 +22,7 @@ src/
     └── mod.rs                # model-specific processor (inkling, dsv41)
 ```
 
-`common::fetch` is the `sglang-media-fetch` crate, shared with
+Media fetch lives in the `sglang-media-fetch` crate, shared with
 `sglang-server`.
 
 ## Python API
