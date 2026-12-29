@@ -8,9 +8,24 @@ use_cases: [robotics]
 
 <div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#action">Action</a><a href="/cookbook/browse/by-modality?tag=vla">VLA</a></div>
 
-## 1. Model Introduction
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/robotics-diffusion-transformer/rdt2-fm.jsx";
+
+## 1. Quick start
+
+Install [SGLang Diffusion from source](/docs/sglang-diffusion/installation). The policy runs on one CUDA GPU. The first start downloads the RDT2-VQ backbone shards it reads, the Qwen2.5-VL processor files, and the UMI action normalizer.
+
+```bash Command
+pip install 'sglang[diffusion] @ git+https://github.com/sgl-project/sglang.git#subdirectory=python'
+```
+
+<Deployment config={config} />
+
+## 2. Model capabilities
 
 [RDT2](https://github.com/thu-ml/RDT2) predicts bimanual robot actions from two wrist-camera images and a language instruction. RDT2-FM pairs the RDT2-VQ vision-language backbone (adapted from Qwen2.5-VL-7B-Instruct) with a 0.49B flow-matching action expert. The expert cross-attends to the keys and values of the backbone's first 14 decoder layers and integrates 5 Euler steps into a `24 × 20` action chunk. SGLang runs the vision tower and those 14 layers only; the rest of the backbone serves token generation and is not loaded.
+
+Use the official checkpoint with UMI-style data: two `384 × 384` wrist-camera frames and a 20-value state in, relative end-effector poses for both arms out. Frames of another size are rejected rather than resized, and converting the poses to robot commands stays on the client. A fine-tune with another camera set, state, or action dimension is served by configuration.
 
 | Component | Checkpoint | License |
 | --- | --- | --- |
@@ -30,15 +45,9 @@ Each returned action is a UMI **relative end-effector** pose for both arms, righ
 
 Converting these relative poses to robot commands, and the official rescaling of the gripper width to `[0, 0.1]`, stay on the client.
 
-## 2. Start the policy server
+## 3. Start the policy server
 
-Install the [SGLang Diffusion runtime](/docs/sglang-diffusion/installation), then start the server. BF16 is the default and matches the official inferencer's default precision.
-
-```bash
-sglang serve robotics-diffusion-transformer/RDT2-FM --host 127.0.0.1 --port 30000
-```
-
-Add `--dit-precision fp32` for FP32 weights and activations. Pass `--revision <tag-or-commit>` to select an expert snapshot. The official inferencer loads its processor from `Qwen/Qwen2.5-VL-7B-Instruct`; SGLang pins a revision of that repository so that tokenization cannot change underneath a deployment.
+BF16 is the default and matches the official inferencer's default precision. Add `--dit-precision fp32` for FP32 weights and activations. Pass `--revision <tag-or-commit>` to select an expert snapshot. The official inferencer loads its processor from `Qwen/Qwen2.5-VL-7B-Instruct`; SGLang pins a revision of that repository so that tokenization cannot change underneath a deployment.
 
 Instructions are limited to 128 tokens and requests to 50 denoising steps; longer inputs are rejected rather than truncated. The default 5 denoising steps run as one CUDA graph per batch size and prompt length, and other step counts run eagerly. To run in eager mode, pass `--pipeline-config-path eager.json` with `{"enable_action_cuda_graph": false}`, or set `runtime.cuda_graph` to `false` in one request.
 
@@ -65,7 +74,7 @@ SGLang recognizes a local checkpoint by the expert `config.json` at its root or 
 
 `normalizer_path` accepts the original `LinearNormalizer` `.pt` file, read with `torch.load(weights_only=True)`, or a JSON file `{"action": {"scale": [...], "offset": [...]}}`. A relative path names a file of the checkpoint, local or on the Hub at `--revision`. Without `normalizer_path`, any 20-d expert uses the UMI statistics, and other experts fail to start. Set `"return_normalized_actions": true` to skip unnormalization. `vlm_path` or `--component-paths.vlm` replaces the backbone.
 
-## 3. Request actions
+## 4. Request actions
 
 Read the running checkpoint's contract before building a request.
 
@@ -75,7 +84,7 @@ curl --fail http://127.0.0.1:30000/v1/actions/metadata
 
 Send the instruction, both frames as `uint8` arrays, and the state to `POST /v1/actions/generations`. The official authors suggest instructions of the form "Pick up the apple.". OpenPI clients can connect to `/openpi/policy`, and `WS /v1/actions/realtime` accepts the same request as the HTTP endpoint. See the [runnable HTTP request](https://github.com/sgl-project/sglang/blob/main/examples/runtime/multimodal/RDT2-FM.md) for a complete example.
 
-## 4. Performance
+## 5. Performance
 
 SGLang builds only the parts of the backbone the expert reads. Measured on one RTX PRO 6000 Blackwell GPU, single requests with new frames each time. The official inferencer ran with its defaults: FlashAttention 2.8.3 for the backbone in BF16 (it has no FP32 kernel, so FP32 used SDPA) and `torch.compile`, which wraps the policy's `forward` and so leaves `predict_action` eager.
 
@@ -88,7 +97,7 @@ SGLang builds only the parts of the backbone the expert reads. Measured on one R
 
 Both times include image preprocessing and action unnormalization. To measure on your hardware, run `python -m sglang.multimodal_gen.benchmarks.bench_openpi_serving --url ws://127.0.0.1:30000` against a running server.
 
-## 5. Validate actions
+## 6. Validate actions
 
 `test/manual/multimodal_gen/check_rdt2_reference.py` records fixed-noise reference tensors with the [official code](https://github.com/thu-ml/RDT2) and compares SGLang against them: processor inputs, backbone keys and values, per-step velocity, and the action chunk.
 
