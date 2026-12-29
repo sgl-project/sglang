@@ -3,7 +3,6 @@ from typing import List, Union
 import torch
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
-from sglang.srt.models.minicpmo import MiniCPMO
 from sglang.srt.models.minicpmv import MiniCPMV
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
@@ -13,9 +12,10 @@ from sglang.srt.multimodal.processors.base_processor import (
 )
 
 
-# Compatible with both 'O' and 'V'
+# MiniCPM-V (2.6/4.0/4.5) plus legacy MiniCPM-o 2.6/4.5; MiniCPM-o 5.5 is
+# routed here by MiniCPMOMultimodalProcessor.__new__.
 class MiniCPMMultimodalProcessor(BaseMultimodalProcessor):
-    models = [MiniCPMV, MiniCPMO]
+    models = [MiniCPMV]
     support_dynamic_frame_expansion = True
     gpu_image_decode = False  # MiniCPM HF processor does not support tensor inputs
 
