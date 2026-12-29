@@ -160,6 +160,38 @@ def test_prefill_fp8_h64_matches_reference(topk, q_dtype, gluon, monkeypatch):
     torch.testing.assert_close(lse[keep], ref_lse[keep], rtol=0, atol=2e-2)
 
 
+@pytest.mark.parametrize("topk", [1024, 2048, 4096])
+@pytest.mark.parametrize("gluon", [True, False], ids=["gluon", "triton"])
+def test_constant_value_does_not_depend_on_key_order(topk, gluon):
+    """64 keys score low and the rest score 4.75 * _SM_SCALE nats higher, and every key
+    holds the same value, so the weighted average is that value in either key order. The
+    high scores all round the same way in fp8: only normalizing by the rounded P that PV
+    multiplies cancels an error so many keys share."""
+    if gluon:
+        _gluon_module()
+    q_nope = torch.zeros(_ROWS, _HEADS, _DV, device="cuda", dtype=torch.bfloat16)
+    q_rope = torch.zeros(_ROWS, _HEADS, _DR, device="cuda", dtype=torch.bfloat16)
+    q_rope[..., :2] = 1
+    kv = torch.zeros(topk, 1, _DV + _DR, device="cuda")
+    kv[..., :_DV] = 0.5
+    kv[64:, 0, _DV : _DV + 2] = torch.tensor([2.5, 2.25], device="cuda")
+    kv = kv.to(torch.float8_e4m3fn)
+    low_first = torch.arange(topk, device="cuda", dtype=torch.int32).repeat(_ROWS, 1)
+
+    for idx in (low_first, low_first.flip(1)):
+        with envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.override(gluon):
+            out, lse = triton_sparse_mla_fwd(
+                q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE, _DV, return_lse=True
+            )
+        ref, ref_lse = _reference(q_nope, q_rope, kv, idx)
+        # the Triton kernel still normalizes by the unrounded P: 0.4% off at top-k 1024
+        atol = 0.0 if gluon else 2.5e-3
+        torch.testing.assert_close(
+            out[0].float(), torch.full_like(ref, 0.5), rtol=0, atol=atol
+        )
+        torch.testing.assert_close(lse, ref_lse, rtol=0, atol=1e-4)
+
+
 def test_gluon_failure_falls_back_to_triton(gluon_state, monkeypatch):
     """A Triton whose Gluon cannot build this kernel only finds out when it compiles,
     so the first failure has to land on the Triton h64 kernel and stay there."""

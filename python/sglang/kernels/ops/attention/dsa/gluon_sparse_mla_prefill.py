@@ -140,9 +140,14 @@ def _qk(kbuf, rbuf, q0, q1, q2, q3, qr, QK: gl.constexpr):
 
 
 @gluon.jit
-def _softmax(S, ids_smem, m_i, l2, qk_scale, QK: gl.constexpr):
-    """Online softmax of one tile's scores. l2 keeps per-key-column partial sums (reduced
-    once at the end), so only the row max crosses warps."""
+def _softmax(
+    S, ids_smem, m_i, l2, e2, qk_scale, STORE_LSE: gl.constexpr, QK: gl.constexpr
+):
+    """Online softmax of one tile's scores. l2 and e2 keep per-key-column partial sums
+    (reduced once at the end), so only the row max crosses warps.
+
+    l2 sums the fp8 P that PV multiplies, so dividing by it cancels a rounding error many
+    keys share; e2 sums the unrounded P, for the LSE only."""
     slot = ids_smem.load(gl.SliceLayout(0, QK))
     bias = gl.where(slot >= 0, 0.0, float("-inf"))
     s = S * qk_scale + bias[None, :]
@@ -151,8 +156,11 @@ def _softmax(S, ids_smem, m_i, l2, qk_scale, QK: gl.constexpr):
     alpha = gl.exp2(m_i - m_new)
     # P comes out pre-scaled into the fp8 range; l carries the same scale
     p = gl.exp2(s - (m_new - LOG2_P_SCALE)[:, None])
-    l2 = l2 * alpha[:, None] + p
-    return p, alpha, m_new, l2
+    if STORE_LSE:
+        e2 = e2 * alpha[:, None] + p
+    p8 = p.to(gl.float8e4nv)
+    l2 = l2 * alpha[:, None] + p8.to(gl.float32)
+    return p8, alpha, m_new, l2, e2
 
 
 @gluon.jit
@@ -173,10 +181,12 @@ def _step(
     qr,
     m_i,
     l2,
+    e2,
     acc,
     qk_scale,
     TILES: gl.constexpr,
     STAGES: gl.constexpr,
+    STORE_LSE: gl.constexpr,
     GATHER_L: gl.constexpr,
     GATHER_ROPE_L: gl.constexpr,
     QK: gl.constexpr,
@@ -208,10 +218,12 @@ def _step(
     pa = p_cur.load(gl.DotOperandLayout(0, PV, 16))
     v = kbuf.index(j % STAGES).load(gl.DotOperandLayout(1, PV, 16))
     acc = gl.amd.cdna4.mfma_scaled(pa, None, "e4m3", v, None, "e4m3", acc)
-    p, alpha, m_i, l2 = _softmax(S, ids.index(j + 1), m_i, l2, qk_scale, QK)
-    p_nxt.store(p.to(gl.float8e4nv))
+    p8, alpha, m_i, l2, e2 = _softmax(
+        S, ids.index(j + 1), m_i, l2, e2, qk_scale, STORE_LSE, QK
+    )
+    p_nxt.store(p8)
     a_nxt.store(alpha)
-    return m_i, l2, acc
+    return m_i, l2, e2, acc
 
 
 @gluon.jit
@@ -287,14 +299,17 @@ def _sparse_mla_prefill_kernel(
     # finite, so an all-masked tile (row max -inf) leaves alpha at 1, not NaN
     m_i = gl.full([64], -1.0e30, gl.float32, gl.SliceLayout(1, QK))
     l2 = gl.zeros([64, BN], gl.float32, QK)
+    e2 = gl.zeros([64, BN], gl.float32, QK)
     acc = gl.zeros([64, D], gl.float32, PV)
     S = _qk(kbuf.index(0), rbuf.index(0), q0, q1, q2, q3, qr, QK)
-    p, alpha, m_i, l2 = _softmax(S, ids.index(0), m_i, l2, qk_scale, QK)
-    p0.store(p.to(fp8))
+    p8, alpha, m_i, l2, e2 = _softmax(
+        S, ids.index(0), m_i, l2, e2, qk_scale, STORE_LSE, QK
+    )
+    p0.store(p8)
     a0.store(alpha)
 
     for j in range(0, TILES - 2, 2):
-        m_i, l2, acc = _step(
+        m_i, l2, e2, acc = _step(
             j,
             kbuf,
             rbuf,
@@ -311,16 +326,18 @@ def _sparse_mla_prefill_kernel(
             qr,
             m_i,
             l2,
+            e2,
             acc,
             qk_scale,
             TILES,
             STAGES,
+            STORE_LSE,
             GATHER_L,
             GATHER_ROPE_L,
             QK,
             PV,
         )
-        m_i, l2, acc = _step(
+        m_i, l2, e2, acc = _step(
             j + 1,
             kbuf,
             rbuf,
@@ -337,16 +354,18 @@ def _sparse_mla_prefill_kernel(
             qr,
             m_i,
             l2,
+            e2,
             acc,
             qk_scale,
             TILES,
             STAGES,
+            STORE_LSE,
             GATHER_L,
             GATHER_ROPE_L,
             QK,
             PV,
         )
-    m_i, l2, acc = _step(
+    m_i, l2, e2, acc = _step(
         TILES - 2,
         kbuf,
         rbuf,
@@ -363,10 +382,12 @@ def _sparse_mla_prefill_kernel(
         qr,
         m_i,
         l2,
+        e2,
         acc,
         qk_scale,
         TILES,
         STAGES,
+        STORE_LSE,
         GATHER_L,
         GATHER_ROPE_L,
         QK,
@@ -388,7 +409,8 @@ def _sparse_mla_prefill_kernel(
     do = gl.arange(0, D, layout=gl.SliceLayout(0, o_l))
     gl.store(out_ptr + t * (64 * D) + ho[:, None] * D + do[None, :], o)
     if STORE_LSE:
-        lse = gl.where(has, (m_i + gl.log2(l_safe) - LOG2_P_SCALE) * LN2, float("-inf"))
+        e_safe = gl.where(has, gl.sum(e2, 1), 1.0)
+        lse = gl.where(has, (m_i + gl.log2(e_safe) - LOG2_P_SCALE) * LN2, float("-inf"))
         gl.store(lse_ptr + t * 64 + gl.arange(0, 64, layout=gl.SliceLayout(1, QK)), lse)
 
 
