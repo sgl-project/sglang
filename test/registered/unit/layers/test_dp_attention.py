@@ -2,12 +2,15 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
+    _dp_gather_fp8_bufs,
     _DpGatheredBufferWrapper,
+    _get_dp_gather_fp8_bufs,
     get_dp_global_num_tokens,
     get_global_dp_buffer_len,
     get_local_dp_buffer_len,
@@ -86,6 +89,69 @@ class TestSetDpBufferLenFromBatch(unittest.TestCase):
         ):
             set_dp_buffer_len_from_batch(batch)
         self.assertEqual(get_local_dp_buffer_len(), 0)
+
+
+class TestDpGatherFp8Bufs(unittest.TestCase):
+    def setUp(self):
+        self._saved_bufs = dict(_dp_gather_fp8_bufs)
+        _dp_gather_fp8_bufs.clear()
+        self.addCleanup(self._restore_bufs)
+
+    def _restore_bufs(self):
+        _dp_gather_fp8_bufs.clear()
+        _dp_gather_fp8_bufs.update(self._saved_bufs)
+
+    def test_capture_bypasses_global_cache(self):
+        real_empty = torch.empty
+        dev = torch.device("cuda:0")
+
+        def _cpu_empty(shape, *, dtype=None, device=None):
+            return real_empty(shape, dtype=dtype, device="cpu")
+
+        # 1) Empty cache: capture must not populate _dp_gather_fp8_bufs.
+        with (
+            patch("torch.cuda.is_current_stream_capturing", return_value=True),
+            patch("torch.empty", side_effect=_cpu_empty),
+        ):
+            gq, gs = _get_dp_gather_fp8_bufs(4, 256, dev)
+        self.assertEqual(gq.shape, (4, 256))
+        self.assertEqual(gq.dtype, torch.uint8)
+        self.assertEqual(gs.shape, (4, 2))
+        self.assertEqual(gs.dtype, torch.float32)
+        self.assertEqual(len(_dp_gather_fp8_bufs), 0)
+
+        # 2) Pre-populated cache: capture must not read or overwrite the cached entry.
+        sentinel = (
+            real_empty((8, 256), dtype=torch.uint8, device="cpu"),
+            real_empty((8, 2), dtype=torch.float32, device="cpu"),
+        )
+        _dp_gather_fp8_bufs[str(dev)] = sentinel
+        with (
+            patch("torch.cuda.is_current_stream_capturing", return_value=True),
+            patch("torch.empty", side_effect=_cpu_empty),
+        ):
+            gq2, gs2 = _get_dp_gather_fp8_bufs(4, 256, dev)
+        self.assertIs(_dp_gather_fp8_bufs[str(dev)], sentinel)
+        self.assertNotEqual(gq2.data_ptr(), sentinel[0].data_ptr())
+        self.assertNotEqual(gs2.data_ptr(), sentinel[1].data_ptr())
+
+    def test_eager_reuses_and_grows_global_cache(self):
+        dev = torch.device("cpu")
+        gq1, gs1 = _get_dp_gather_fp8_bufs(4, 256, dev)
+        self.assertEqual(gq1.shape, (4, 256))
+        self.assertEqual(gs1.shape, (4, 2))
+        self.assertIn(str(dev), _dp_gather_fp8_bufs)
+
+        # Smaller request reuses the same underlying storage.
+        gq2, _ = _get_dp_gather_fp8_bufs(2, 256, dev)
+        self.assertEqual(gq2.shape, (2, 256))
+        self.assertEqual(gq2.data_ptr(), gq1.data_ptr())
+
+        # Larger request grows the cached buffer.
+        gq3, gs3 = _get_dp_gather_fp8_bufs(8, 256, dev)
+        self.assertEqual(gq3.shape, (8, 256))
+        self.assertEqual(gs3.shape, (8, 2))
+        self.assertEqual(_dp_gather_fp8_bufs[str(dev)][0].shape[0], 8)
 
 
 if __name__ == "__main__":
