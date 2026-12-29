@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 
@@ -280,11 +280,6 @@ def collect_moe_layers(model: torch.nn.Module) -> List[Tuple[int, FusedMoE]]:
         if experts is not None:
             moe_layers.append((layer_idx, experts))
     return moe_layers
-
-
-def build_buffer_slots(moe_layer_indices: Iterable[int]) -> Dict[int, int]:
-    # Dense layers do not advance the double buffer.
-    return {layer: position % 2 for position, layer in enumerate(moe_layer_indices)}
 
 
 def build_layer_weight_specs(

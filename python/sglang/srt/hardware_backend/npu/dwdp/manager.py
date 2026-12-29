@@ -88,7 +88,6 @@ class NpuDwdpManager:
         if self._setup_complete:
             return
         from sglang.srt.hardware_backend.npu.dwdp.transport import NpuWeightTransport
-        from sglang.srt.layers.moe.dwdp.layout import build_buffer_slots
         from sglang.srt.model_executor.cuda_graph_config import (
             cuda_graph_fully_disabled,
         )
@@ -101,8 +100,8 @@ class NpuDwdpManager:
             raise ValueError("NPU DWDP requires DCP1")
         layers, specs = self._setup_stage(self._collect_weight_specs, model)
         self._layer_indices = list(layers)
-        self._buffer_slots = build_buffer_slots(self._layer_indices)
         self._positions = {li: i for i, li in enumerate(layers)}
+        self._buffer_slots = {li: i % 2 for li, i in self._positions.items()}
         try:
             transport = self._setup_stage(
                 NpuWeightTransport, self.device, self.dwdp_rank
