@@ -12,6 +12,7 @@ from sglang.srt.managers.scheduler_components.ipc_channels import SchedulerIpcCh
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, stage="nightly", runner_config="cpu-intel-ut")
 
 
 def _make_scheduler_req(http_worker_ipc: str) -> Req:

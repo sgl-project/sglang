@@ -1122,6 +1122,7 @@ class RerunEntry:
 # CPU suite suffix -> (hardware, workflow) for suites rerun-test.yml cannot run.
 _CPU_SUITE_POOLS = {
     "-intel": ("Intel Xeon", "the pr-test-xeon.yml"),
+    "-intel-ut": ("Intel Xeon", "the nightly-test-xeon.yml"),
     "-arm64": ("arm64", "the pr-test-arm64.yml"),
 }
 
@@ -1207,10 +1208,14 @@ def _detect_cuda_or_cpu(full_path, registrations):
 
     cpu = _of_backend(registrations, _ci_register.HWBackend.CPU)
     if cpu:
-        cpu_suites = sorted({r.suite for r in cpu if r.suite})
-        ubuntu_suites = sorted(set(cpu_suites) & _partition.UBUNTU_CPU_SUITES)
-        if cpu_suites and not ubuntu_suites:
-            suite = cpu_suites[0]
+        cpu_suites = {r.effective_suite for r in cpu if r.effective_suite}
+        ubuntu_suites = sorted(cpu_suites & _partition.UBUNTU_CPU_SUITES)
+        if ubuntu_suites:
+            stage = ubuntu_suites[0].split("-test-", 1)[0]
+            return [RerunEntry(mode="cpu", runs_on="ubuntu-latest", stage=stage)]
+        # A dedicated CPU registration must not shadow another backend.
+        if cpu_suites and len(cpu) == len(registrations):
+            suite = min(cpu_suites)
             pool, workflow = next(
                 (v for k, v in _CPU_SUITE_POOLS.items() if suite.endswith(k)),
                 ("a dedicated CPU runner", "its own"),
@@ -1221,14 +1226,6 @@ def _detect_cuda_or_cpu(full_path, registrations):
                 f"for it. Rerun it with /rerun-failed-ci, or dispatch "
                 f"{workflow} workflow manually."
             ]
-        stages = [r.stage for r in cpu if r.stage]
-        if stages:
-            stage = stages[0]
-        elif ubuntu_suites:
-            stage = ubuntu_suites[0].split("-test-", 1)[0]
-        else:
-            stage = None
-        return [RerunEntry(mode="cpu", runs_on="ubuntu-latest", stage=stage)]
 
     legacy_suites = [r.suite for r in cuda if r.suite]
     if legacy_suites:

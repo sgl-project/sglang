@@ -131,6 +131,7 @@ jobs:
               --local-dir /sglang-checkout/olmOCR-bench'
 
       - name: Install nightly visualization test dependency
+        continue-on-error: true
         run: docker exec ci_sglang_${{ matrix.name }} uv pip install --python /opt/.venv/bin/python matplotlib
 
       # Phase 1: balance the PR suites and nightly-only UTs together across both GNRs.
