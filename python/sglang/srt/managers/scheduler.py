@@ -615,6 +615,22 @@ _is_npu = is_npu()
 _is_hip = is_hip()
 
 
+def _is_idle_prefill_batch(scheduler: "Scheduler", last_batch: ScheduleBatch) -> bool:
+    """Plain EXTEND launched right after an idle loop with nothing decoding (ROCm)."""
+    return (
+        scheduler.is_generation
+        and not scheduler.require_mlp_sync
+        and scheduler.disaggregation_mode != DisaggregationMode.DECODE
+        and last_batch.forward_mode == ForwardMode.EXTEND
+        and last_batch.after_idle_gap
+        and last_batch.chunked_req is None
+        and scheduler.running_batch.is_empty()
+        and (
+            any(req.stream for req in last_batch.reqs) or bool(scheduler.waiting_queue)
+        )
+    )
+
+
 class Scheduler(
     SchedulerDisaggregationDecodeMixin,
     SchedulerDisaggregationPrefillMixin,
@@ -2769,7 +2785,12 @@ class Scheduler(
         if decode_tracking_needs_sync(last_batch):
             return True
 
-        if _is_hip and self._is_idle_prefill(last_batch):
+        if (
+            _is_hip
+            and envs.SGLANG_ENABLE_ROCM_EARLY_PREFILL_RESULT_WHEN_IDLE.get()
+            and last_batch.after_idle_gap
+            and _is_idle_prefill_batch(self, last_batch)
+        ):
             return True
 
         # No sampling barrier hands the next sample this result's FSM or tokens.
@@ -2781,25 +2802,7 @@ class Scheduler(
         )
 
     def _is_idle_prefill(self, last_batch: ScheduleBatch) -> bool:
-        """Whether the last batch is a prefill launched right after an idle loop,
-        with nothing decoding (ROCm).
-
-        No decode overlaps its result processing, and the next prefill's
-        host-bound launch would delay its first token. Back-to-back prefills
-        (whose requests may finish at prefill, leaving nothing decoding) and a
-        prefill whose request has more chunks to run keep their overlap. Off
-        under DP attention, where running-batch emptiness differs between ranks.
-        """
-        return (
-            envs.SGLANG_ENABLE_ROCM_EARLY_PREFILL_RESULT_WHEN_IDLE.get()
-            and self.is_generation
-            and not self.require_mlp_sync
-            and self.disaggregation_mode != DisaggregationMode.DECODE
-            and last_batch.forward_mode.is_extend()
-            and last_batch.after_idle_gap
-            and last_batch.chunked_req is None
-            and self.running_batch.is_empty()
-        )
+        return _is_idle_prefill_batch(self, last_batch)
 
     def _sampling_barrier(self) -> Dict[Req, List[int]]:
         """Advance the grammar FSM over the queued results and return each custom

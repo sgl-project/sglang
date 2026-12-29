@@ -16,9 +16,13 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def _batch(
-    forward_mode=ForwardMode.EXTEND, num_reqs=1, chunked_req=None, after_idle_gap=True
+    forward_mode=ForwardMode.EXTEND,
+    num_reqs=1,
+    chunked_req=None,
+    after_idle_gap=True,
+    stream=True,
 ):
-    reqs = [object() for _ in range(num_reqs)]
+    reqs = [SimpleNamespace(stream=stream) for _ in range(num_reqs)]
     return SimpleNamespace(
         forward_mode=forward_mode,
         is_extend_in_batch=forward_mode.is_extend(),
@@ -39,16 +43,16 @@ def _scheduler(
     require_mlp_sync=False,
     disaggregation_mode=DisaggregationMode.NULL,
     is_generation=True,
+    waiting_queue=(),
 ):
-    scheduler = SimpleNamespace(
+    return SimpleNamespace(
         is_generation=is_generation,
         require_mlp_sync=require_mlp_sync,
         disaggregation_mode=disaggregation_mode,
         is_mixed_chunk=False,
+        waiting_queue=list(waiting_queue),
         running_batch=_batch(forward_mode=ForwardMode.DECODE, num_reqs=num_decoding),
     )
-    scheduler._is_idle_prefill = lambda lb: Scheduler._is_idle_prefill(scheduler, lb)
-    return scheduler
 
 
 class TestIdlePrefillOnRocm(CustomTestCase):
@@ -111,6 +115,15 @@ class TestIdlePrefillOnRocm(CustomTestCase):
 
     def test_no_last_batch(self):
         self.assertFalse(self._early(_scheduler(), None))
+
+    def test_mixed_batch_after_idle_gap_keeps_overlap(self):
+        mixed = _batch(forward_mode=ForwardMode.MIXED, after_idle_gap=True)
+        self.assertFalse(self._early(_scheduler(), mixed))
+
+    def test_non_streaming_alone_keeps_overlap_until_waiting_prefill(self):
+        non_stream = _batch(stream=False)
+        self.assertFalse(self._early(_scheduler(waiting_queue=[]), non_stream))
+        self.assertTrue(self._early(_scheduler(waiting_queue=[object()]), non_stream))
 
 
 if __name__ == "__main__":
