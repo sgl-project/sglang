@@ -745,7 +745,7 @@ at::Tensor rmsnorm_cpu(at::Tensor& input, at::Tensor& weight, double eps) {
   NormParams p{input, static_cast<float>(eps)};
   p.weight = weight.data_ptr();
 
-  at::Tensor output = at::empty_like(input);
+  at::Tensor output = at::empty(input.sizes(), input.options());
   AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "rmsnorm_kernel", [&] {
     norm4d_kernel_impl<NormMode::RMSNorm, scalar_t>(output.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(), p);
   });
@@ -781,7 +781,7 @@ at::Tensor gemma3_rmsnorm_cpu(at::Tensor& input, at::Tensor& weight, double eps)
   p.weight = weight.data_ptr();
   p.shift = 1.f;
 
-  at::Tensor output = at::empty_like(input);
+  at::Tensor output = at::empty(input.sizes(), input.options());
   AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "gemma3_rmsnorm_kernel", [&] {
     norm4d_kernel_impl<NormMode::GemmaNorm, scalar_t>(output.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(), p);
   });
@@ -800,7 +800,7 @@ at::Tensor gemma4_rmsnorm_cpu(at::Tensor& input, at::Tensor& weight, double eps,
   p.weight = weight.data_ptr();
   p.shift = static_cast<float>(scale_shift);
 
-  at::Tensor output = at::empty_like(input);
+  at::Tensor output = at::empty(input.sizes(), input.options());
   AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "gemma4_rmsnorm_kernel", [&] {
     if (with_scale) {
       norm4d_kernel_impl<NormMode::GemmaNorm, scalar_t>(output.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(), p);
@@ -838,7 +838,7 @@ layernorm_cpu(const at::Tensor& input, const at::Tensor& weight, const std::opti
   p.weight = weight.data_ptr();
   p.bias = bias.has_value() ? bias.value().data_ptr() : nullptr;
 
-  at::Tensor output = at::empty_like(input);
+  at::Tensor output = at::empty(input.sizes(), input.options());
   CPU_DISPATCH_FLOATING_TYPES_EXT(st, weight.scalar_type(), "layernorm_kernel", [&] {
     AT_DISPATCH_BOOL(bias.has_value(), has_bias, [&] {
       norm4d_kernel_impl<NormMode::LayerNorm, scalar_t, param_t, has_bias>(
@@ -1085,7 +1085,7 @@ at::Tensor fused_add_layernorm_cpu(
   p.weight = weight.data_ptr();
   p.bias = bias.has_value() ? bias.value().data_ptr() : nullptr;
 
-  at::Tensor output = at::empty_like(input);
+  at::Tensor output = at::empty(input.sizes(), input.options());
   AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "fused_add_layernorm_kernel", [&] {
     AT_DISPATCH_BOOL(bias.has_value(), has_bias, [&] {
       fused_add_norm4d_kernel_impl<NormMode::LayerNorm, scalar_t, has_bias>(
