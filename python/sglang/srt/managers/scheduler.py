@@ -689,6 +689,7 @@ class Scheduler(
         # Prefill tokens processed so far; used as the aging axis for the HRRN scheduling policy. Reqs snapshot this at waiting_queue entry.
         self.processed_tokens_counter: int = 0
         self.cur_batch_for_debug: Optional[ScheduleBatch] = None
+        self._run_one_iteration_ready: bool = False
         self.init_soft_watchdog()
 
         # Parse args
@@ -2493,6 +2494,12 @@ class Scheduler(
             dispatch_event_loop(self)
             return
 
+        self._prepare_event_loop()
+        with self.device_module.StreamContext(self.schedule_stream):
+            self.metrics_reporter.start_scheduler_time_accounting()
+            dispatch_event_loop(self)
+
+    def _prepare_event_loop(self) -> None:
         if self.device == "cpu":
             self.schedule_stream.synchronize = lambda: None  # No-op for CPU
         elif (
@@ -2511,9 +2518,48 @@ class Scheduler(
         # on the previous forward's read of the unified memory pool.
         self._war_barrier_enabled = is_war_barrier_enabled()
         freeze_env_reads()
-        with self.device_module.StreamContext(self.schedule_stream):
-            self.metrics_reporter.start_scheduler_time_accounting()
-            dispatch_event_loop(self)
+
+    @DynamicGradMode()
+    def run_one_iteration(self) -> None:
+        """Run one iteration of the overlap event loop without receiving input, for a
+        caller that drives the scheduler in its own process. Every rank calls it, after
+        admitting the same requests in the same order with ``process_input_requests``
+        under ``device_module.StreamContext(schedule_stream)``, as the event loop does
+        (an in-place weight update must be ordered after the launched forward). Do not
+        call ``run_event_loop`` too."""
+        if not self._run_one_iteration_ready:
+            if (
+                not get_schedule().launches_before_result
+                or get_parallel().pp_size > 1
+                or self.disaggregation_mode != DisaggregationMode.NULL
+                or self.server_args.enable_pd_role_switch
+                or self.enable_overlap_mlx
+            ):
+                raise ValueError(
+                    "run_one_iteration supports only the overlap event loop"
+                )
+            self._prepare_event_loop()
+            self.enable_skip_finishing_decode = True
+            # The sockets carry no input for this caller; an idle step must not wait.
+            self.idle_sleeper = None
+            # A hard watchdog timeout signals the parent, here the caller's launcher,
+            # which has no SGLang handler; signal this process instead.
+            self.watchdog.parent_process = psutil.Process()
+            self._run_one_iteration_ready = True
+        # The watchdogs count only inside a call: restore the batch the loop would hold
+        # here (the in-flight one, whose result this call may wait on), restart their
+        # deadline, and clear it on return.
+        self.cur_batch_for_debug = self.last_batch
+        self.feed_watchdog()
+        try:
+            self.increment_scheduler_iterations()
+            if self.pause_state.paused:
+                self._record_scheduler_state_for_paused_engine()
+                return
+            with self.device_module.StreamContext(self.schedule_stream):
+                self._overlap_loop_step()
+        finally:
+            self.cur_batch_for_debug = None
 
     def _next_copy_done_event(self):
         events = self._copy_done_events
@@ -2594,12 +2640,6 @@ class Scheduler(
     def event_loop_overlap(self):
         """A scheduler loop that overlaps the CPU processing and GPU computation."""
         self.enable_skip_finishing_decode = True
-
-        def pop_and_process():
-            # Process the results of the last batch
-            step = self.inflight_steps.popleft()
-            self.process_batch_result(step.batch, step.result)
-
         while True:
             if self.gracefully_exit:
                 break
@@ -2613,58 +2653,66 @@ class Scheduler(
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
-            last_result_pending = bool(self.inflight_steps)
-            process_last_batch_early = (
-                last_result_pending
-                and self.should_process_last_batch_early(self.last_batch)
-            )
-            if process_last_batch_early:
-                pop_and_process()
-                # Opportunistic flush at the early-processing sync boundary:
-                # forward_stream is idle (prev forward drained, next not launched),
-                # so `_flush`'s non-urgent guard compacts freely. Sync-free. A
-                # failure propagates: a move that stopped midway leaves the pool's
-                # page tables and ledger inconsistent.
-                if self.enable_unified_memory:
-                    self.token_to_kv_pool_allocator.flush_opportunistic()
+            self._overlap_loop_step()
 
-            # Get the next batch to run
-            plan = self.get_next_batch_to_run(
-                running_batch=self.running_batch, last_batch=self.last_batch
-            )
-            self.running_batch = plan.running_batch
-            batch = plan.batch_to_run
-            self.cur_batch_for_debug = batch
+    def _pop_and_process(self):
+        # Process the results of the last batch
+        step = self.inflight_steps.popleft()
+        self.process_batch_result(step.batch, step.result)
 
-            # Launch the current batch
-            if batch:
-                batch_result = self.run_batch(batch)
-                # Fence result processing behind this forward's shared reads.
-                self._apply_war_barrier()
-                self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
-            else:
-                self._sched_idled = True
+    def _overlap_loop_step(self):
+        last_result_pending = bool(self.inflight_steps)
+        process_last_batch_early = (
+            last_result_pending
+            and self.should_process_last_batch_early(self.last_batch)
+        )
+        if process_last_batch_early:
+            self._pop_and_process()
+            # Opportunistic flush at the early-processing sync boundary:
+            # forward_stream is idle (prev forward drained, next not launched),
+            # so `_flush`'s non-urgent guard compacts freely. Sync-free. A
+            # failure propagates: a move that stopped midway leaves the pool's
+            # page tables and ledger inconsistent.
+            if self.enable_unified_memory:
+                self.token_to_kv_pool_allocator.flush_opportunistic()
 
-            # Process the last batch
-            if self.last_batch:
-                if last_result_pending and not process_last_batch_early:
-                    pop_and_process()
-            elif batch is None:
-                # When the server is idle, do self-check and re-init some states
-                self.on_idle()
+        # Get the next batch to run
+        plan = self.get_next_batch_to_run(
+            running_batch=self.running_batch, last_batch=self.last_batch
+        )
+        self.running_batch = plan.running_batch
+        batch = plan.batch_to_run
+        self.cur_batch_for_debug = batch
 
-            # Update last_batch
-            self.last_batch = batch
+        # Launch the current batch
+        if batch:
+            batch_result = self.run_batch(batch)
+            # Fence result processing behind this forward's shared reads.
+            self._apply_war_barrier()
+            self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
+        else:
+            self._sched_idled = True
 
-            if get_exec().moe.elastic_ep_backend is not None:
-                live_scale = self.tp_worker.model_runner.live_scale
-                if live_scale is not None and live_scale.agreed_target:
-                    # Preparation votes use WORLD too; queue them behind NIXL work.
-                    self.schedule_stream.wait_stream(self.forward_stream)
-                    live_scale.tick(before_admission=self._drain_overlap_results)
-                    self._maybe_report_active_ranks()
+        # Process the last batch
+        if self.last_batch:
+            if last_result_pending and not process_last_batch_early:
+                self._pop_and_process()
+        elif batch is None:
+            # When the server is idle, do self-check and re-init some states
+            self.on_idle()
 
-            self.invariant_checker.run(CheckPhase.BUSY, batch)
+        # Update last_batch
+        self.last_batch = batch
+
+        if get_exec().moe.elastic_ep_backend is not None:
+            live_scale = self.tp_worker.model_runner.live_scale
+            if live_scale is not None and live_scale.agreed_target:
+                # Preparation votes use WORLD too; queue them behind NIXL work.
+                self.schedule_stream.wait_stream(self.forward_stream)
+                live_scale.tick(before_admission=self._drain_overlap_results)
+                self._maybe_report_active_ranks()
+
+        self.invariant_checker.run(CheckPhase.BUSY, batch)
 
     def _drain_overlap_results(self):
         while self.inflight_steps:
