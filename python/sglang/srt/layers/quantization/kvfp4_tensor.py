@@ -276,6 +276,6 @@ class NVFP4KVQuantizeUtil:
             values = quant_tensor.new_tensor(E2M1_VALUES, dtype=torch.float32)
             float_vals = values[fp4_vals.long()]
             reshaped = float_vals.view(b, m * n // 16, 16)
-            block_scales_float = block_scales.float().unsqueeze(-1)
+            block_scales_float = block_scales.float().reshape(b, m * n // 16, 1)
             scaled = reshaped * block_scales_float
             return (scaled.view(b, m, n) * global_scale).to(dtype)

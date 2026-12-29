@@ -12,6 +12,7 @@ dataclass the Python server runs.
 """
 
 import dataclasses
+import enum
 import json
 import unittest
 from pathlib import Path
@@ -42,52 +43,195 @@ register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 REPO_ROOT = Path(__file__).resolve().parents[5]
 FIXTURES = REPO_ROOT / "rust" / "sglang-api-types" / "testdata" / "json_parity.json"
 
-# `GenerateReqInput` fields with no schema counterpart. Each is either
-# Engine-only (tensors, callbacks), set by the server after admission, or a
-# feature the HTTP contract has not adopted. A new dataclass field must be
-# added to the proto or listed here, so a client-facing field cannot slip
-# into the Python server without the Rust server and the contract seeing it.
-PYTHON_ONLY_REQUEST_FIELDS = frozenset(
-    {
-        "background",
-        "bidir_prefix_len",
-        "conversation_id",
-        "encoder_urls",
-        "external_trace_header",
-        "http_worker_ipc",
-        "image_max_dynamic_patch",
-        "input_embeds",
-        "log_metrics",
-        "lora_id",
-        "max_dynamic_patch",
-        "min_dynamic_patch",
-        "mm_content_hashes",
-        "mm_processor_kwargs",
-        "mm_routing_labels",
-        "multi_item_delimiter_indices",
-        "need_wait_for_mm_inputs",
-        "no_logs",
-        "num_items_assigned",
-        "positional_embed_overrides",
-        "received_time",
-        "return_bytes",
-        "return_entropy",
-        "return_flat_raw_output_top_logprobs",
-        "return_flat_raw_top_logprobs",
-        "return_flat_raw_top_logprobs_b64",
-        "return_flat_raw_sampling_mask",
-        "return_flat_raw_sampling_mask_b64",
-        "return_indexer_topk",
-        "return_routed_experts",
-        "sampling_logprobs_mode",
-        "token_ids_logprob_rows",
-        "token_indices_to_pool",
-        "use_audio_in_video",
-        "video_config",
-        "video_max_dynamic_patch",
-        "watermark",
-    }
+
+class RustServer(enum.Enum):
+    """What the Rust server does with a request field the schema lacks. Its
+    decoder drops unknown keys, so a field it neither reads nor refuses is
+    ignored, and each must say whether that is by design or a known gap."""
+
+    # Read from the raw body before decoding.
+    SUPPORTED = "supported"
+    # A 400 when set (refused).
+    REFUSED = "refused"
+    # Dropped, and no valid value changes what the client gets.
+    IGNORED_BY_DESIGN = "ignored by design"
+    # Dropped, though Python acts on it.
+    KNOWN_GAP = "known gap"
+
+
+_NO_RUST_PIPELINE = (
+    "processor of a multimodal model with no Rust pipeline, which "
+    "Rust-server mode refuses at startup"
 )
+_NOTHING_READS = "Python never forwards it to the scheduler, and nothing else reads it."
+_FLAT_TOP_LOGPROBS = "Read from the raw body by the native /generate handler."
+_FLAT_SAMPLING_MASK = (
+    "Only reshapes the mask `return_sampling_mask` returns, and Rust refuses "
+    "that flag. Known difference: Python 400s it with `stream`, and the b64 "
+    "flag alone; Rust accepts both."
+)
+
+# `GenerateReqInput` fields with no schema counterpart, with what the Rust
+# server does with each and why. A new dataclass field must be added to the
+# proto or classified here, so a client-facing field cannot slip into the
+# Python server without the Rust server and the contract seeing it. (The Rust
+# server classifies the schema fields it drops in `into_requests`.)
+PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
+    "background": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Set by the Responses API, which the Rust server does not serve, to keep "
+        "a request running after its client disconnects.",
+    ),
+    "bidir_prefix_len": (
+        RustServer.REFUSED,
+        "Python runs the prompt up to it with block-bidirectional attention; "
+        "the native /generate handler refuses it on the raw body, reading a "
+        "top-level `null` or `-1` as unset.",
+    ),
+    "conversation_id": (RustServer.IGNORED_BY_DESIGN, _NOTHING_READS),
+    "decision_layout": (
+        RustServer.REFUSED,
+        "Python uses it to set the attention mask for packed Decision reads.",
+    ),
+    "encoder_urls": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Encoder-dispatch state the tokenizer sets; --language-only is refused "
+        "at startup.",
+    ),
+    "external_trace_header": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Engine-API trace context; --enable-trace is refused at startup.",
+    ),
+    "http_worker_ipc": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Set by the multi-tokenizer router to route outputs back to its worker.",
+    ),
+    "image_max_dynamic_patch": (
+        RustServer.IGNORED_BY_DESIGN,
+        f"Read only by the InternVL {_NO_RUST_PIPELINE}.",
+    ),
+    "input_embeds": (
+        RustServer.REFUSED,
+        "A body carrying only embeddings fails the text-or-input_ids check.",
+    ),
+    "log_metrics": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Turns off Python's per-request metrics; the output is the same.",
+    ),
+    "lora_id": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Set at admission from `lora_path`; without one, a client's id only "
+        "namespaces Python's prefix cache. Python applies an adapter by id only "
+        "under --enable-lora, refused at startup.",
+    ),
+    "max_dynamic_patch": (
+        RustServer.IGNORED_BY_DESIGN,
+        f"Read only by the InternVL {_NO_RUST_PIPELINE}.",
+    ),
+    "min_dynamic_patch": (
+        RustServer.IGNORED_BY_DESIGN,
+        "No Python processor reads it from a request.",
+    ),
+    "mm_content_hashes": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Python only verifies the media against them, so no valid value changes "
+        "the answer. Known difference: Python 400s a mismatch; Rust skips the "
+        "check.",
+    ),
+    "mm_processor_kwargs": (
+        RustServer.IGNORED_BY_DESIGN,
+        f"Read only by the MiniCPM-V and Unlimited-OCR {_NO_RUST_PIPELINE}.",
+    ),
+    "mm_routing_labels": (
+        RustServer.KNOWN_GAP,
+        "Python reports them as `mm_routing_spans` in dynamo-format KV events; "
+        "Rust's events carry no spans, so a label-aware router reads those "
+        "tokens as unmapped. Not refused, as the response does not depend on "
+        "them. Known difference: Python 400s labels that do not match the "
+        "media inputs; Rust accepts them.",
+    ),
+    "multi_item_delimiter_indices": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Read only under --enable-mis, refused at startup.",
+    ),
+    "need_wait_for_mm_inputs": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Encoder-dispatch state the tokenizer sets; --language-only is refused "
+        "at startup.",
+    ),
+    "no_logs": (RustServer.IGNORED_BY_DESIGN, _NOTHING_READS),
+    "num_items_assigned": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Encoder-dispatch state the tokenizer sets; --language-only is refused "
+        "at startup.",
+    ),
+    "positional_embed_overrides": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Engine-API tensors, which JSON cannot carry; Python fails on a JSON value.",
+    ),
+    "received_time": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Set by the OpenAI and Anthropic entrypoints from the server's "
+        "monotonic clock, which no client can read; a client's value moves "
+        "only timing fields such as `meta_info.e2e_latency`.",
+    ),
+    "return_bytes": (RustServer.IGNORED_BY_DESIGN, _NOTHING_READS),
+    "return_entropy": (RustServer.IGNORED_BY_DESIGN, _NOTHING_READS),
+    "return_flat_raw_output_top_logprobs": (RustServer.SUPPORTED, _FLAT_TOP_LOGPROBS),
+    "return_flat_raw_sampling_mask": (
+        RustServer.IGNORED_BY_DESIGN,
+        _FLAT_SAMPLING_MASK,
+    ),
+    "return_flat_raw_sampling_mask_b64": (
+        RustServer.IGNORED_BY_DESIGN,
+        _FLAT_SAMPLING_MASK,
+    ),
+    "return_flat_raw_top_logprobs": (RustServer.SUPPORTED, _FLAT_TOP_LOGPROBS),
+    "return_flat_raw_top_logprobs_b64": (RustServer.SUPPORTED, _FLAT_TOP_LOGPROBS),
+    "return_indexer_topk": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Returns `meta_info.indexer_topk` only under "
+        "--enable-return-indexer-topk, refused at startup.",
+    ),
+    "return_routed_experts": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Returns experts only under --enable-return-routed-experts, refused at "
+        "startup. Known difference: Python still 400s a "
+        "`routed_experts_start_len` outside the prompt; Rust accepts it.",
+    ),
+    "sampling_logprobs_mode": (
+        RustServer.REFUSED,
+        "Python 400s it without `return_sampling_mask`, which Rust refuses.",
+    ),
+    "token_ids_logprob_rows": (
+        RustServer.REFUSED,
+        "Python returns the logprobs of a list of token ids per scored prompt "
+        "position.",
+    ),
+    "token_indices_to_pool": (
+        RustServer.REFUSED,
+        "Picks the positions whose label-token logprobs a prefill-only "
+        "/generate request returns.",
+    ),
+    "use_audio_in_video": (
+        RustServer.IGNORED_BY_DESIGN,
+        f"Read only by the Nemotron Nano VL {_NO_RUST_PIPELINE}.",
+    ),
+    "video_config": (
+        RustServer.IGNORED_BY_DESIGN,
+        f"Read only by the DotsNoteOmni {_NO_RUST_PIPELINE}.",
+    ),
+    "video_max_dynamic_patch": (
+        RustServer.IGNORED_BY_DESIGN,
+        f"Read only by the InternVL {_NO_RUST_PIPELINE}.",
+    ),
+    "watermark": (
+        RustServer.REFUSED,
+        "Python moves a top-level watermark into `sampling_params` and, with "
+        "--enable-watermark refused at startup, 400s one that is enabled or "
+        "malformed; Rust reads it only in `sampling_params`.",
+    ),
+}
 
 # `SamplingParams` members that `normalize()` derives; never on the wire.
 DERIVED_SAMPLING_FIELDS = frozenset(
@@ -125,8 +269,9 @@ def codec(type_name):
 
 
 # Schema-only sampling inputs the Rust server lowers before the scheduler
-# (choice -> regex); Python's SamplingParams never receives them.
-SCHEMA_ONLY_SAMPLING_FIELDS = frozenset({"choice"})
+# (choice -> regex, use_remaining_context -> no max_new_tokens); Python's
+# SamplingParams never receives them.
+SCHEMA_ONLY_SAMPLING_FIELDS = frozenset({"choice", "use_remaining_context"})
 
 
 class TestCrossLanguageFixtures(CustomTestCase):
@@ -180,11 +325,23 @@ class TestRequestFieldParity(CustomTestCase):
     def test_schema_request_fields_are_a_subset_of_the_dataclass(self):
         """Every schema field is a `GenerateReqInput` field, so a schema body
         constructs the dataclass as-is, and the dataclass-only fields are
-        exactly the pinned list."""
+        exactly the classified ones."""
         schema = set(GenerateRequest.__struct_fields__)
         dataclass_fields = {f.name for f in dataclasses.fields(GenerateReqInput)}
         self.assertEqual(schema - dataclass_fields, set())
-        self.assertEqual(dataclass_fields - schema, PYTHON_ONLY_REQUEST_FIELDS)
+        self.assertEqual(
+            dataclass_fields - schema,
+            set(PYTHON_ONLY_REQUEST_FIELDS),
+            "Add each new GenerateReqInput field to the proto, or classify it in "
+            "PYTHON_ONLY_REQUEST_FIELDS with what the Rust server does with it; "
+            "drop the entry of a field that is gone or now in the proto.",
+        )
+        unclassified = [
+            name
+            for name, (rust, why) in PYTHON_ONLY_REQUEST_FIELDS.items()
+            if not isinstance(rust, RustServer) or not why.strip()
+        ]
+        self.assertEqual(unclassified, [], "Give each a RustServer class and why.")
 
     def test_schema_sampling_fields_match_the_python_api(self):
         """The schema's SamplingParams is the Python struct minus the fields

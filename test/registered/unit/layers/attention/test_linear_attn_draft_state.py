@@ -1,10 +1,4 @@
-"""A draft's linear-attention facts describe the recurrent state it binds.
-
-A full-attention MTP draft of a GDN model keeps its checkpoint's GDN config,
-whose SSM dtype metadata may differ from the target's; the draft binds the
-target's state, so its kernels are resolved for, and checked against, that.
-Facts are discovered from real configs here, not mocked.
-"""
+"""Draft linear-attention kernels use the target state dtype and reject mismatched pools."""
 
 import unittest
 from types import SimpleNamespace
