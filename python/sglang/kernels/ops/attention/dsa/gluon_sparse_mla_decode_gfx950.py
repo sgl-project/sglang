@@ -415,6 +415,7 @@ def _sparse_mla_split_k_ov_kernel(
     )
     _vb = gl.where(_vi >= 0, 0.0, float("-inf"))
     svv.store(_vb)
+    _cta_barrier()
     if DUP:
         hr = gl.arange(0, BH, layout=gl.SliceLayout(1, at)) % H
         hb = gl.arange(0, BH, layout=gl.SliceLayout(1, blk)) % H
