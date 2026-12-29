@@ -12,9 +12,9 @@ dominate a decode step. Each pair reads its expert's weights on its own, so the
 work grows with the rows, and the caller keeps triton_kernels for larger batches.
 
 Numerics. Products of an MXFP4 weight and a BF16 activation are exact in f32 and
-summed in f32 as triton_kernels does, in another order. The gate/up outputs are
-rounded to x.dtype before SiLU, as on that path; the weighted down outputs are summed
-over the top-k slots in f32 and rounded once. A token's output does not depend on the other rows of the batch.
+summed in f32 as triton_kernels does, in another order. As on that path, the gate/up
+outputs are rounded to x.dtype before SiLU, and the weighted down outputs are summed
+in f32 and rounded once. A token's output does not depend on the batch's other rows.
 """
 
 import math
@@ -26,8 +26,8 @@ import triton.language as tl
 
 __all__ = ["MAX_SCALE_CODE", "can_use_w4a16_small_batch", "w4a16_small_batch"]
 
-# The scale takes the 2^14 that the fp16 decode leaves out: a scale code past
-# MAX_SCALE_CODE would reach the f32 exponent 255, which is inf.
+# 2^14: an fp16 subnormal's exponent offset, added to the scale code. 254 is the
+# largest exponent of a finite f32, so a scale code past this limit reads as inf.
 _FP16_BIAS_SHIFT = tl.constexpr(14)
 MAX_SCALE_CODE = 254 - 14
 

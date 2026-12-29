@@ -8,7 +8,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
+register_amd_ci(est_time=60, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="needs a GPU for the Triton kernels"
@@ -100,23 +100,6 @@ def test_matches_float64_reference(hidden, inter, rows, top_k):
     _assert_close(got, _reference(experts, x, ids, weights, inter))
 
 
-def test_scale_codes_at_both_ends():
-    from sglang.kernels.ops.moe.w4a16_small_batch import MAX_SCALE_CODE
-
-    hidden, inter, num_experts, top_k = 512, 64, 4, 2
-    ids, weights = _route(2, num_experts, top_k, seed=5)
-    for code, x_scale in ((0, 1.0), (MAX_SCALE_CODE, 2.0**-120)):
-        experts = _experts(num_experts, hidden, inter, seed=5)
-        # One group of every w13 row; the other groups stay in the usual range.
-        experts["s13"][:, :, 0] = code
-        x = torch.randn(2, hidden, device="cuda") * 0.5
-        x[:, :32] *= x_scale
-        x = x.to(torch.bfloat16)
-        got = _run(experts, x, ids, weights, inter)
-        assert torch.isfinite(got).all()
-        _assert_close(got, _reference(experts, x, ids, weights, inter))
-
-
 def test_other_rank_and_repeated_experts():
     hidden, inter, num_experts = 512, 160, 8
     experts = _experts(num_experts, hidden, inter, seed=7)
@@ -148,10 +131,7 @@ def test_cuda_graph_replay_is_bit_identical_to_eager():
 
 
 def test_rejects_layouts_it_cannot_read():
-    from sglang.kernels.ops.moe.w4a16_small_batch import (
-        MAX_SCALE_CODE,
-        can_use_w4a16_small_batch,
-    )
+    from sglang.kernels.ops.moe.w4a16_small_batch import can_use_w4a16_small_batch
 
     experts = _experts(4, 512, 160)
     v = _views(experts)
@@ -181,19 +161,29 @@ def test_rejects_layouts_it_cannot_read():
         hidden_size=480,
         intermediate_size=160,
     )
-    # a scale code the fp16 decode cannot carry
-    experts["s2"][0, 0, 0] = MAX_SCALE_CODE + 1
-    assert not can_use_w4a16_small_batch(
-        w13=v["w13"],
-        s13=v["s13"],
-        w2=v["w2"],
-        s2=v["s2"],
-        hidden_size=512,
-        intermediate_size=160,
-    )
 
 
-def _scheme(num_experts, hidden, inter, top_k, num_fused_shared_experts):
+# x keeps the f32 sums and the bf16 activations finite at a scale of 2^113.
+@pytest.mark.parametrize("scales,x_scale", [("s13", 2.0**-60), ("s2", 2.0**-30)])
+def test_largest_scale_code_is_finite_and_the_next_is_rejected(scales, x_scale):
+    from sglang.kernels.ops.moe.w4a16_small_batch import can_use_w4a16_small_batch
+
+    hidden, inter, num_experts, top_k = 512, 160, 8, 4
+    experts = _experts(num_experts, hidden, inter, seed=5)
+    experts[scales].fill_(240)
+    sizes = dict(hidden_size=hidden, intermediate_size=inter)
+    assert can_use_w4a16_small_batch(**_views(experts), **sizes)
+    ids, weights = _route(3, num_experts, top_k, seed=5)
+    x = (torch.randn(3, hidden, device="cuda") * x_scale).to(torch.bfloat16)
+    ref = _reference(experts, x, ids, weights, inter)
+    assert ref.abs().max() > 0 and torch.isfinite(ref.float()).all()
+    _assert_close(_run(experts, x, ids, weights, inter), ref)
+    # 241 + 14 is the f32 exponent of inf.
+    experts[scales][0, 0, 0] = 241
+    assert not can_use_w4a16_small_batch(**_views(experts), **sizes)
+
+
+def _scheme(num_experts, hidden, inter, top_k, **config):
     from sglang.srt.layers.moe import MoeRunnerConfig
     from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
         QuarkW4A4MXFp4MoE,
@@ -215,18 +205,13 @@ def _scheme(num_experts, hidden, inter, top_k, num_fused_shared_experts):
             name, torch.nn.Parameter(experts[key], requires_grad=False)
         )
     scheme.create_moe_runner(
-        layer,
-        MoeRunnerConfig(
-            activation="silu",
-            top_k=top_k,
-            num_fused_shared_experts=num_fused_shared_experts,
-        ),
+        layer, MoeRunnerConfig(activation="silu", top_k=top_k, **config)
     )
     scheme.process_weights_after_loading(layer)
     return scheme, layer
 
 
-def _skip_unless_gfx942():
+def _needs_gfx942_scheme():
     pytest.importorskip("triton_kernels")
     from sglang.kernels.arch import current_arch
 
@@ -242,21 +227,23 @@ def _skip_unless_gfx942():
         (512, 2560, 160, 11, 1, 32),
         (512, 2560, 320, 11, 1, 32),
         # Qwen4-35B-A3B and Qwen3.5-35B-A3B at TP4, TP2 and TP1
-        (256, 2048, 128, 8, 0, 32),
-        (256, 2048, 256, 8, 0, 32),
-        (256, 2048, 512, 8, 0, 16),
+        (256, 2048, 128, 8, None, 32),
+        (256, 2048, 256, 8, None, 32),
+        (256, 2048, 512, 8, None, 16),
     ],
 )
 def test_scheme_serves_small_batches_here(
     routed_experts, hidden, inter, top_k, shared, max_rows
 ):
-    _skip_unless_gfx942()
-    from sglang.kernels.ops.moe import w4a16_small_batch as kernel_module
+    _needs_gfx942_scheme()
+    import sglang.kernels.ops.moe.w4a16_small_batch as kernels
     from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
     from sglang.srt.layers.moe.topk import StandardTopKOutput
 
-    num_experts = routed_experts + shared
-    scheme, layer = _scheme(num_experts, hidden, inter, top_k, shared)
+    num_experts = routed_experts + (shared or 0)
+    scheme, layer = _scheme(
+        num_experts, hidden, inter, top_k, num_fused_shared_experts=shared
+    )
     assert scheme._w4a16_small_batch_rows == max_rows
     # 1, 2, 4 and more rows launch with different block sizes.
     for rows in (1, 2, 4, max_rows, max_rows + 1):
@@ -270,19 +257,35 @@ def test_scheme_serves_small_batches_here(
             ),
         )
         with mock.patch.object(
-            kernel_module, "w4a16_small_batch", wraps=kernel_module.w4a16_small_batch
-        ) as kernel:
+            kernels, "w4a16_small_batch", wraps=kernels.w4a16_small_batch
+        ) as calls:
             got = scheme.apply_weights(layer, dispatch).hidden_states
-        assert kernel.call_count == (rows <= max_rows), rows
+        assert calls.call_count == (rows <= max_rows), rows
         with mock.patch.object(scheme, "_w4a16_small_batch_rows", 0):
             ref = scheme.apply_weights(layer, dispatch).hidden_states
-        err = (got.float() - ref.float()).abs().max() / ref.float().abs().max()
-        assert err < 2e-2, (rows, float(err))
+        if rows <= max_rows:
+            err = (got.float() - ref.float()).abs().max() / ref.float().abs().max()
+            assert err < 2e-2, (rows, float(err))
+        else:
+            assert torch.equal(got, ref)
 
 
-def test_scheme_keeps_unmeasured_expert_counts_on_triton_kernels():
-    _skip_unless_gfx942()
-    scheme, _ = _scheme(16, 2048, 256, 8, 0)
+@pytest.mark.parametrize(
+    "reason", ["another shape", "another expert count", "clamp", "deterministic"]
+)
+def test_scheme_keeps_other_layers_on_triton_kernels(reason):
+    _needs_gfx942_scheme()
+    from sglang.srt.layers.quantization.quark.schemes import quark_w4a4_mxfp4_moe
+
+    clamp = dict(gemm1_alpha=1.702, gemm1_clamp_limit=7.0) if reason == "clamp" else {}
+    with mock.patch.object(
+        quark_w4a4_mxfp4_moe,
+        "batch_invariant_or_deterministic",
+        return_value=reason == "deterministic",
+    ):
+        inter = 640 if reason == "another shape" else 160
+        num_experts = 16 if reason == "another expert count" else 512
+        scheme, _ = _scheme(num_experts, 2560, inter, 10, **clamp)
     assert scheme._w4a16_small_batch_rows == 0
 
 
