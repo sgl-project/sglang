@@ -1,6 +1,5 @@
 """Wan VAE communication must follow the group that shards its activations."""
 
-import argparse
 import os
 import signal
 import subprocess
@@ -29,18 +28,29 @@ from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
 )
 
 
-def _worker(sp_size, tp_size):
+def _worker():
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)
     init_distributed_environment(world_size=4, rank=rank, local_rank=rank)
-    initialize_model_parallel(
-        tensor_parallel_degree=tp_size,
-        sequence_parallel_degree=sp_size,
-        ulysses_degree=sp_size,
-        ring_degree=1,
-    )
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
+    # Reuse torchrun workers, but create fresh model-parallel groups per topology.
+    for sp_size, tp_size in ((1, 4), (2, 2), (4, 1)):
+        if rank == 0:
+            print(f"Checking Wan VAE SP={sp_size} TP={tp_size}", flush=True)
+        initialize_model_parallel(
+            tensor_parallel_degree=tp_size,
+            sequence_parallel_degree=sp_size,
+            ulysses_degree=sp_size,
+            ring_degree=1,
+        )
+        _check_topology(sp_size)
+        torch.distributed.barrier()
+        destroy_model_parallel()
+    torch.distributed.destroy_process_group()
+
+
+def _check_topology(sp_size):
     sp_group = get_sp_group()
     decode_group = get_decode_parallel_group_coordinator()
     assert sp_group.world_size == sp_size
@@ -95,12 +105,9 @@ def _worker(sp_size, tp_size):
     z = torch.randn(1, 2, 1, 8, 4, device="cuda")
     with torch.inference_mode():
         torch.testing.assert_close(parallel(z), reference(z), rtol=1e-4, atol=1e-4)
-    destroy_model_parallel()
-    torch.distributed.destroy_process_group()
 
 
-@pytest.mark.parametrize("sp_size,tp_size", [(1, 4), (2, 2), (4, 1)])
-def test_wan_vae_parallel_groups(sp_size, tp_size):
+def test_wan_vae_parallel_groups():
     if not torch.cuda.is_available() or torch.cuda.device_count() < 4:
         pytest.fail("requires four CUDA GPUs")
     process = subprocess.Popen(
@@ -112,10 +119,6 @@ def test_wan_vae_parallel_groups(sp_size, tp_size):
             "--nproc-per-node=4",
             __file__,
             "--worker",
-            "--sp-size",
-            str(sp_size),
-            "--tp-size",
-            str(tp_size),
         ],
         start_new_session=True,
     )
@@ -135,11 +138,6 @@ def test_wan_vae_parallel_groups(sp_size, tp_size):
 
 if __name__ == "__main__":
     if "--worker" in sys.argv:
-        parser = argparse.ArgumentParser()
-        parser.add_argument("--worker", action="store_true")
-        parser.add_argument("--sp-size", type=int, required=True)
-        parser.add_argument("--tp-size", type=int, required=True)
-        args = parser.parse_args()
-        _worker(args.sp_size, args.tp_size)
+        _worker()
     else:
         sys.exit(pytest.main([__file__, *sys.argv[1:]]))

@@ -83,14 +83,11 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         forward_batch: ForwardBatch,
         *,
         observer: Optional[SamplingObserver],
-        graph_token_ids: Optional[torch.Tensor],
         uncommitted_output_ids: Optional[List[List[int]]] = None,
     ) -> torch.Tensor:
         """Sample the step's next tokens and commit them; logprobs and the
         observer's output land in `logits_output`.
 
-        `graph_token_ids`: tokens a CUDA graph already sampled from these
-        logits; they replace the stages after the watermark.
         `uncommitted_output_ids`: per row, the output ids the queued results have yet to
         append, read by the custom logit processors.
         """
@@ -123,9 +120,6 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
                 sampler_info = _without_request_filters(
                     sampling_info, watermark.request_filtered_rows
                 )
-        if next_token_ids is None:
-            next_token_ids = graph_token_ids
-
         if next_token_ids is None:
             _adjust_after_watermark(
                 logits_output.next_token_logits,
@@ -369,13 +363,19 @@ def _adjust_after_watermark(
 def _without_request_filters(
     sampling_info: SamplingBatchInfo, rows: Optional[torch.Tensor]
 ) -> SamplingBatchInfo:
-    """The sampling info the sampler or the accept draws with when the watermark
-    already ran the request top-p and min-p of `rows` (None: no such rows). The
-    facts stay, so the other rows keep their sampling path."""
     if rows is None:
         return sampling_info
+    all_filtered = rows.numel() == sampling_info.top_ps.shape[0]
     return dataclasses.replace(
         sampling_info,
+        request_filtered_rows=rows,
+        facts=(
+            msgspec.structs.replace(
+                sampling_info.facts, need_top_p=False, need_min_p=False
+            )
+            if all_filtered
+            else sampling_info.facts
+        ),
         top_ps=sampling_info.top_ps.index_fill(0, rows, 1.0),
         min_ps=sampling_info.min_ps.index_fill(0, rows, 0.0),
     )
