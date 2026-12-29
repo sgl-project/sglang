@@ -295,10 +295,8 @@ dev_mps = ["sglang[all_mps]", "sglang[test]"]
 [project.scripts]
 sglang = "sglang.cli.main:main"
 
-# This platform builds no Rust extension, so [build-system] omits setuptools-rust.
-# The empty list covers a --no-build-isolation build in an env that has it.
-# NOTE: setup.py reads this with a line regex, not a TOML parser — keep the
-# assignment on a single line.
+# This platform builds no Rust extension. [build-system] omits setuptools-rust, so
+# setup.py reads this list only when a --no-build-isolation env has it.
 [tool.sglang]
 rust-extensions = []
 

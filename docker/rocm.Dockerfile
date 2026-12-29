@@ -795,8 +795,8 @@ RUN pip install IPython \
     && pip install python-multipart \
     && pip install pybind11
 
-# Rust toolchain for the sgl-router build below, and for CI jobs that reinstall
-# sglang or build sgl-router from their checkout.
+# Rust toolchain for the sgl-router build below and in CI, and for the Rust TreeCore,
+# which compiles on first use.
 ENV PATH="/root/.cargo/bin:${PATH}"
 RUN curl --proto '=https' --tlsv1.2 --retry 5 --retry-delay 3 --retry-all-errors -sSf https://sh.rustup.rs | sh -s -- -y \
     && rustc --version && cargo --version

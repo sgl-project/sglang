@@ -3050,7 +3050,6 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_HIP_FOLD_ENCODER_SWA_REPLAY",
             "SGLANG_HIP_FP4_INDEXER_ROWGROUP",
             "SGLANG_HIP_REQUEST_WINDOW_DIRECT",
-            "SGLANG_INKLING_RS_MM_PREPROCESS",
             "SGLANG_K3_FUSED_FRONT",
             "SGLANG_M3_USE_AITER_FUSED_QKNORM",
             "SGLANG_MINIMAX_NPU_PREFILL_FIA",
@@ -3176,8 +3175,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
         note="A unified-memory page move waits for its transfers' own timeouts; "
         "it has no deadline of its own."
     ),
-    "SGLANG_MM_RS_THREADS": _DeprecatedEnv(
-        note="The Rust image preprocessing extension was removed."
+    **dict.fromkeys(
+        ("SGLANG_INKLING_RS_MM_PREPROCESS", "SGLANG_MM_RS_THREADS"),
+        _DeprecatedEnv(note="The Rust image preprocessing extension was removed."),
     ),
     "SGLANG_UOCR_ASYNC_SHM_MAX_MB": _DeprecatedEnv(
         note="Async SHM materialization was removed; SHM features are always materialized inline."

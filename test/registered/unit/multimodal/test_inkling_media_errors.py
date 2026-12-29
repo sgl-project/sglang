@@ -109,7 +109,7 @@ class TestEncodeImageBytesIsClientError(CustomTestCase):
 
 
 class TestLoadImageBytesIsClientError(CustomTestCase):
-    """_load_image_bytes() (image_processing.py) -- the image decode path's loader."""
+    """_load_image_bytes() (image_processing.py)."""
 
     def test_missing_local_path_raises_value_error(self):
         with self.assertRaises(ValueError) as ctx:

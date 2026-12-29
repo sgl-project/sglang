@@ -53,9 +53,9 @@ fn public_address(ip: IpAddr) -> bool {
 pub const MAX_FETCH_BYTES: u64 = 64 << 20;
 
 /// Per-request media byte bound when `SGLANG_MM_RS_MAX_REQUEST_MB` is unset.
-pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 1280 << 20;
+const DEFAULT_MAX_REQUEST_BYTES: u64 = 1280 << 20;
 
-/// The per-request media byte bound: [`DEFAULT_MAX_REQUEST_BYTES`] unless
+/// The per-request media byte bound: `DEFAULT_MAX_REQUEST_BYTES` unless
 /// `SGLANG_MM_RS_MAX_REQUEST_MB` sets it in MiB, read once per process; `0`
 /// removes it, and a value that is not a whole number is an error.
 pub fn max_request_bytes() -> Result<u64, String> {

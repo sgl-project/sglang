@@ -130,17 +130,11 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         return [self._patchify_image(image) for image in images]
 
     def _patchify_image(self, image):
-        plan = None
-        if self.preprocess_backend == "gpu":
-            patches, plan, lh, lw = prepare_image_gpu(image, self.hf_config)
-            h = plan["height"] // plan["patch_size"]
-            w = plan["width"] // plan["patch_size"]
-        else:
-            patches, h, w, lh, lw = patchify_image(image, self.hf_config)
+        patches, *rest = self._patchify(image)
         if self.keep_mm_features_on_device:
             # Before the next image is prepared, so one host copy is live at a time.
             patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
-        return patches, plan, h, w, lh, lw
+        return patches, *rest
 
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs

@@ -62,7 +62,7 @@ Typical cached tensor sizes per image on `main`:
 
 | Model Family | Example Resolution | Cached Representation | Approximate Size / Image |
 |---|---|---|---|
-| **DeepSeek-V4.1** | 1708 × 961 screenshot | Lossless packed `uint8` patches (Rust/PIL backends; unpacked on GPU via a 256-entry BF16 LUT only on ViT miss) | **~4.7 MiB** (~9.4 MiB unpacked BF16) |
+| **DeepSeek-V4.1** | 1708 × 961 screenshot | Lossless packed `uint8` patches (PIL backend; unpacked on GPU via a 256-entry BF16 LUT only on ViT miss) | **~4.7 MiB** (~9.4 MiB unpacked BF16) |
 | **Qwen-VL family** (`Qwen2.5-VL`, `Qwen3-VL`, `Qwen3.5`, `Qwen3.6`) | 1920 × 1080 screenshot | Model-dtype `pixel_values` (`[8160, 1536]`) | **~24 MiB** (BF16) / **~48 MiB** (FP32) |
 
 Worked examples:

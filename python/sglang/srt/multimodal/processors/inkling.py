@@ -215,9 +215,6 @@ class InklingMultimodalProcessor(SGLangBaseProcessor):
             self.inkling_processor.process_audios(audio_data) if audio_data else None
         )
 
-        # Rust processor returns content_hashes; original processor does not.
-        img_hashes = img_feat.get("content_hashes") if img_feat else None
-
         out_ids: List[int] = []
         image_items: List[Tuple[int, int, torch.Tensor]] = []  # (start, end, feature)
         audio_items: List[Tuple[int, int, torch.Tensor]] = []
@@ -252,13 +249,10 @@ class InklingMultimodalProcessor(SGLangBaseProcessor):
                 out_ids.append(tok)
 
         mm_items: List[MultimodalDataItem] = []
-        for idx, (start, end, feat) in enumerate(image_items):
+        for start, end, feat in image_items:
             mm_items.append(
                 MultimodalDataItem(
-                    modality=Modality.IMAGE,
-                    feature=feat,
-                    offsets=[(start, end)],
-                    hash=img_hashes[idx] if img_hashes else None,
+                    modality=Modality.IMAGE, feature=feat, offsets=[(start, end)]
                 )
             )
         for start, end, feat in audio_items:
