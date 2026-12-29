@@ -43,8 +43,12 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_executor.graph_memory_usage import measure_graph_capture
 from sglang.srt.observability.profile_utils import build_step_span_name
 from sglang.srt.runtime_context import (
+    attention_backends,
     get_device,
+    get_disagg,
+    get_memory,
     get_schedule,
+    get_serving,
     get_spec,
 )
 from sglang.srt.server_args import ServerArgs
@@ -196,6 +200,28 @@ def select_multi_layer_draft_extend_graph_runner_cls(
     return MultiLayerEagleMultiStepDraftExtendCudaGraphRunner
 
 
+def _supports_parallel_mtp_boundary_repair(runner: ModelRunner) -> bool:
+    if runner.model_config.hf_config.architectures[0] not in ("MiMoMTP", "MiMoV2MTP"):
+        return False
+
+    # The stash is seeded by a complete local prefill, and rewrites require private KV.
+    if (
+        not get_memory().disable_radix_cache
+        or get_schedule().chunked_prefill_size > 0
+        or get_serving().enable_streaming_session
+        or get_disagg().disaggregation_mode != "null"
+        or runner.runner_ids.is_fused_draft
+    ):
+        return False
+
+    prefill, decode = attention_backends()
+    backend = runner.draft_attention_backend or (
+        decode if get_spec().speculative_attention_mode == "decode" else prefill
+    )
+    # FA3 and FA4 align widened queries against the real length of paged KV.
+    return backend in ("fa3", "fa4")
+
+
 def compute_boundary_kv_front_tokens(
     *,
     topk: int,
@@ -204,14 +230,9 @@ def compute_boundary_kv_front_tokens(
     target_hidden_size: int,
     draft_hidden_size: int,
     conv_kernel_size: int,
+    parallel_mtp_repair: bool = False,
 ) -> int:
-    if not (
-        topk == 1
-        and num_steps > 1
-        # The fix stashes the mamba/sconv boundary state, so it only applies
-        # to hybrid models; non-hybrid MTP drafts (e.g. MiMoV2) must skip it.
-        and holds_state_slots
-    ):
+    if topk != 1 or num_steps <= 1 or not (holds_state_slots or parallel_mtp_repair):
         return 0
     if draft_hidden_size != target_hidden_size:
         logger.warning(
@@ -393,7 +414,6 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         )
 
     def _init_boundary_kv_fix_state(self):
-        """Boundary-KV fix state: stash + widened draft-extend front. Chain topk=1 only."""
         self.draft_extend_num_front_tokens = 0
         self.draft_extend_num_warmup_tokens = 0
         self.boundary_kv_stash_tokens = None
@@ -420,6 +440,10 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
             target_hidden_size=target_hidden_size,
             draft_hidden_size=draft_hidden_size,
             conv_kernel_size=conv_kernel_size,
+            parallel_mtp_repair=(
+                not holds_state_slots
+                and _supports_parallel_mtp_boundary_repair(draft_model_runner)
+            ),
         )
         if front == 0:
             return
