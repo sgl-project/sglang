@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU H.264/AAC output with bounded parallel frame conversion."""
 
-import os
 import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +12,7 @@ import numpy as np
 
 from sglang.multimodal_gen.runtime.postprocess.video.ffmpeg import X264_PRESET
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils.process import available_cpu_count
 
 try:
     import av
@@ -33,13 +33,9 @@ _frame_state = threading.local()
 
 @lru_cache(maxsize=1)
 def _frame_executor() -> ThreadPoolExecutor:
-    try:
-        cpus = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError) as exc:
-        logger.warning("Cannot read CPU affinity (%s), using os.cpu_count()", exc)
-        cpus = os.cpu_count() or 1
     return ThreadPoolExecutor(
-        max_workers=min(_MAX_CONVERSION_THREADS, cpus), thread_name_prefix="video-yuv"
+        max_workers=min(_MAX_CONVERSION_THREADS, available_cpu_count()),
+        thread_name_prefix="video-yuv",
     )
 
 
