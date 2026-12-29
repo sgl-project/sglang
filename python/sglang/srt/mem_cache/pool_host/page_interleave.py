@@ -75,6 +75,8 @@ class PageInterleaveHostPool:
     def alloc(
         self, need_size: int, start_owner: Optional[int] = None
     ) -> Optional[torch.Tensor]:
+        if need_size == 0:
+            return torch.empty((0,), dtype=torch.int64)
         assert start_owner is not None, (
             "sharded host slots must follow the owners of the device pages "
             "they back up; pass the first page's owner class"

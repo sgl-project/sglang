@@ -1,20 +1,16 @@
 from __future__ import annotations
 
-import logging
-from http import HTTPStatus
 from typing import TYPE_CHECKING, List
 
 import torch
 
-from sglang.srt.disaggregation.utils import pre_alloc_fill_len
 from sglang.srt.managers.overlap_utils import RelayPayload
-from sglang.srt.mem_cache.common import checkpoint_kv_cache
+from sglang.srt.mem_cache.common import checkpoint_prebuilt_kv_cache
+from sglang.srt.mem_cache.decode_prealloc import pre_alloc_fill_len
 from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.utils.device import async_h2d
-
-logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.overlap_utils import FutureMap
@@ -124,33 +120,11 @@ class ScheduleBatchDisaggregationDecodeMixin:
         self: ScheduleBatch,
         future_map: FutureMap,
     ):
-        """Assign the buffered last input id to schedule batch"""
+        """Relay the last committed token, including on repeated admission."""
         last_tokens: List[int] = []
         for req in self.reqs:
             last_tokens.append(req.output_ids[-1])
-            # PREBUILT does not materialize a local SWA branching window.
-            if req.swa_branching_seqlen is not None:
-                req.swa_branching_seqlen = None
-            checkpoint_kv_cache(req, self.tree_cache)
-            if req.grammar is not None:
-                # FIXME: this try-except block is for handling unexpected xgrammar issue.
-                try:
-                    # if it is not None, then the grammar is from a retracted request, and we should not
-                    # accept the token as it's already accepted
-                    if req.grammar.current_token is None:
-                        req.grammar.accept_token(req.output_ids[-1])
-                except ValueError as e:
-                    from sglang.srt.managers.req_types import FINISH_ABORT
-
-                    # Grammar accept_token can raise ValueError if the token is not in the grammar.
-                    # This can happen if the grammar is not set correctly or the token is invalid.
-                    # Use request_finish (not finish_outside_step) so that process_batch_result_prebuilt
-                    # handles the release via update_finish_state -> release_kv_cache in one place.
-                    error_message = f"Grammar accept_token failed for req {req.rid} with token {req.output_ids[-1]}: {e}"
-                    req.request_finish(
-                        FINISH_ABORT(error_message, HTTPStatus.INTERNAL_SERVER_ERROR)
-                    )
-                req.grammar.finished = req.finished()
+            checkpoint_prebuilt_kv_cache(req, self.tree_cache)
         last_tokens_tensor = direct_load_back_ints_to_device(last_tokens, self.device)
 
         spec_info = self.spec_algorithm.build_disagg_draft_input(

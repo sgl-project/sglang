@@ -1473,6 +1473,9 @@ class SamplingParams(msgspec.Struct, kw_only=True, frozen=True):
     beam_width: Optional[int] = None
     watermark: Optional[WatermarkRequestConfig] = None
     choice: List[str] = []
+    use_remaining_context: Optional[bool] = None
+    ignore_stop_in_reasoning: Optional[bool] = False
+    stop_token_ids_only: Optional[bool] = False
 
     @classmethod
     def from_json_value(cls, value: Any) -> "SamplingParams":
@@ -1544,6 +1547,7 @@ class GenerateRequest(msgspec.Struct, kw_only=True, frozen=True):
     return_sampling_mask: Optional[BoolOrList] = None
     modalities: Optional[OptionalStringList] = None
     encoder_handoff: Optional[Any] = None
+    initial_reasoning_state: Optional[str] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GenerateRequest":
@@ -4275,6 +4279,7 @@ class GetServerInfoResponse(msgspec.Struct, kw_only=True, frozen=True):
     skip_tokenizer_init: bool = False
     num_reserved_tokens: int = 0
     instance_id: str = ""
+    proto_version: str = ""
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GetServerInfoResponse":
@@ -4309,6 +4314,7 @@ class DeploymentInfo(msgspec.Struct, kw_only=True, frozen=True):
     hicache_host_total_tokens: Optional[int] = None
     kv_event_sources: List[KvEventSource] = []
     node_listeners: List[NodeRustListener] = []
+    grpc_kv_events_block_size: Optional[int] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "DeploymentInfo":
@@ -6854,7 +6860,7 @@ def encode_FinishReason(v: FinishReason) -> Any:
     raise TypeError(f"FinishReason: unsupported value {type(v).__name__}")
 
 
-_FIELDS_SamplingParams = ("max_new_tokens", "stop", "stop_token_ids", "stop_regex", "temperature", "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty", "repetition_penalty", "min_new_tokens", "n", "json_schema", "regex", "ebnf", "structural_tag", "ignore_eos", "skip_special_tokens", "spaces_between_special_tokens", "no_stop_trim", "stream_interval", "logit_bias", "sampling_seed", "custom_params", "beam_width", "watermark", "choice",)
+_FIELDS_SamplingParams = ("max_new_tokens", "stop", "stop_token_ids", "stop_regex", "temperature", "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty", "repetition_penalty", "min_new_tokens", "n", "json_schema", "regex", "ebnf", "structural_tag", "ignore_eos", "skip_special_tokens", "spaces_between_special_tokens", "no_stop_trim", "stream_interval", "logit_bias", "sampling_seed", "custom_params", "beam_width", "watermark", "choice", "use_remaining_context", "ignore_stop_in_reasoning", "stop_token_ids_only",)
 
 
 def decode_SamplingParams(value: Any) -> SamplingParams:
@@ -6917,6 +6923,12 @@ def decode_SamplingParams(value: Any) -> SamplingParams:
             kw["watermark"] = None if x is None else decode_WatermarkRequestConfig(x)
         elif key == "choice":
             kw["choice"] = [] if x is None else [_expect_str(e, expected="a string") for e in _expect_seq(x, expected="a sequence")]
+        elif key == "use_remaining_context":
+            kw["use_remaining_context"] = None if x is None else _expect_bool(x, expected="a boolean")
+        elif key == "ignore_stop_in_reasoning":
+            kw["ignore_stop_in_reasoning"] = False if x is None else _expect_bool(x, expected="a boolean")
+        elif key == "stop_token_ids_only":
+            kw["stop_token_ids_only"] = False if x is None else _expect_bool(x, expected="a boolean")
         else:
             raise _unknown_field(key, fields=_FIELDS_SamplingParams)
     return SamplingParams(**kw)
@@ -6979,6 +6991,12 @@ def encode_SamplingParams(v: SamplingParams) -> Dict[str, Any]:
         d["watermark"] = encode_WatermarkRequestConfig(v.watermark)
     if v.choice:
         d["choice"] = list(v.choice)
+    if v.use_remaining_context is not None:
+        d["use_remaining_context"] = v.use_remaining_context
+    if v.ignore_stop_in_reasoning is not None:
+        d["ignore_stop_in_reasoning"] = v.ignore_stop_in_reasoning
+    if v.stop_token_ids_only is not None:
+        d["stop_token_ids_only"] = v.stop_token_ids_only
     return d
 
 
@@ -7095,6 +7113,8 @@ def decode_GenerateRequest(value: Any) -> GenerateRequest:
             kw["modalities"] = None if x is None else decode_OptionalStringList(x)
         elif key == "encoder_handoff":
             kw["encoder_handoff"] = x
+        elif key == "initial_reasoning_state":
+            kw["initial_reasoning_state"] = None if x is None else _expect_str(x, expected="a string")
     return GenerateRequest(**kw)
 
 
@@ -7178,6 +7198,8 @@ def encode_GenerateRequest(v: GenerateRequest) -> Dict[str, Any]:
         d["modalities"] = encode_OptionalStringList(v.modalities)
     if v.encoder_handoff is not None:
         d["encoder_handoff"] = v.encoder_handoff
+    if v.initial_reasoning_state is not None:
+        d["initial_reasoning_state"] = v.initial_reasoning_state
     return d
 
 
@@ -12170,6 +12192,8 @@ def decode_GetServerInfoResponse(value: Any) -> GetServerInfoResponse:
             kw["num_reserved_tokens"] = _expect_uint(x, expected="u64")
         elif key == "instance_id":
             kw["instance_id"] = _expect_str(x, expected="a string")
+        elif key == "proto_version":
+            kw["proto_version"] = _expect_str(x, expected="a string")
     return GetServerInfoResponse(**kw)
 
 
@@ -12194,6 +12218,7 @@ def encode_GetServerInfoResponse(v: GetServerInfoResponse) -> Dict[str, Any]:
     d["skip_tokenizer_init"] = v.skip_tokenizer_init
     d["num_reserved_tokens"] = v.num_reserved_tokens
     d["instance_id"] = v.instance_id
+    d["proto_version"] = v.proto_version
     return d
 
 
@@ -12241,6 +12266,8 @@ def decode_DeploymentInfo(value: Any) -> DeploymentInfo:
             kw["kv_event_sources"] = [] if x is None else [decode_KvEventSource(e) for e in _expect_seq(x, expected="a sequence")]
         elif key == "node_listeners":
             kw["node_listeners"] = [] if x is None else [decode_NodeRustListener(e) for e in _expect_seq(x, expected="a sequence")]
+        elif key == "grpc_kv_events_block_size":
+            kw["grpc_kv_events_block_size"] = None if x is None else _expect_uint(x, expected="u32")
     return DeploymentInfo(**kw)
 
 
@@ -12277,6 +12304,8 @@ def encode_DeploymentInfo(v: DeploymentInfo) -> Dict[str, Any]:
         d["kv_event_sources"] = [encode_KvEventSource(e) for e in v.kv_event_sources]
     if v.node_listeners:
         d["node_listeners"] = [encode_NodeRustListener(e) for e in v.node_listeners]
+    if v.grpc_kv_events_block_size is not None:
+        d["grpc_kv_events_block_size"] = v.grpc_kv_events_block_size
     return d
 
 

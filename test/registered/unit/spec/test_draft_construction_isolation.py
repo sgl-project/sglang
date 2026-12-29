@@ -29,14 +29,6 @@ def _draft_build():
     return get_model().override(moe_backends=build_moe_backends(ModelRole.DRAFT))
 
 
-class _AlwaysDisables:
-    """A model class whose checkpoint can never fuse."""
-
-    @staticmethod
-    def shared_experts_fusion_disable_reason(hf_config, quant_config):
-        return "stand-in: this checkpoint cannot fuse."
-
-
 class _NoGate:
     """A model family without an auto-disable gate: it follows the intent."""
 
