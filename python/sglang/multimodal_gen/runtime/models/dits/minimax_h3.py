@@ -1521,6 +1521,7 @@ class MiniMaxH3Attention(nn.Module):
             extra_impl_args["quantize_before_a2a"] = config.get(
                 "quantize_before_a2a", False
             )
+            extra_impl_args["prepared_backend"] = config.get("prepared_backend", "nccl")
         self._attention_impl = impl_cls(
             num_heads=self.num_heads,
             head_size=self.head_dim,

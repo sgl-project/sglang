@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prepared Sage2 QKV exchange and output gather over NCCL.
+"""Prepared Sage2 QKV exchange and output gather over NCCL or PCIe/RDMA.
 
 Attention is a caller-supplied consumer of FlashInfer's UlyssesQKV record.
 This module owns communication workspaces and buffers, without attention
@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 
 class _PreparedSageTransport:
-    def __init__(self, group, query, used):
+    def __init__(self, group, query, used, backend="nccl"):
         import torch.distributed as dist
         from flashinfer.comm import UlyssesCommunicator
 
@@ -32,13 +32,14 @@ class _PreparedSageTransport:
         )
         # 3 * Q bytes conservatively covers the complete combined lowp operand,
         # including the received payload and scales, not just one source shard.
-        # Keep both QKV exchange and output gather on the validated NCCL path.
+        # Explicit PCIe uses the prepared API from FlashInfer PR #9705.
+        # Input and output are registered independently and retired by close().
         self.comm = UlyssesCommunicator(
             group,
             max_bytes=3 * query.numel() * query.element_size(),
             dtype=query.dtype,
             device=query.device,
-            backend="nccl",
+            backend=backend,
         )
         self.workspace = None
         self.encoded = None
@@ -46,9 +47,6 @@ class _PreparedSageTransport:
         try:
             self.workspace = self.comm.prepare_qkv(
                 (1, *query.shape), quantization="sage2", used_sequence=used
-            )
-            self.gathered = torch.empty(
-                (1, *query.shape), dtype=query.dtype, device=query.device
             )
         except BaseException:
             self.close()
@@ -70,6 +68,11 @@ class _PreparedSageTransport:
         return self.encoded
 
     def gather(self, output):
+        # allocate_output handles each backend's allocation/registration. Use
+        # the actual contiguous attention operand, not a separately allocated
+        # shape sample. First use is during eager warmup on every rank.
+        if self.gathered is None:
+            self.gathered = self.comm.allocate_output(output, "gather_heads")
         return self.comm.gather_heads(output, out=self.gathered)
 
     def close(self):
@@ -78,9 +81,9 @@ class _PreparedSageTransport:
             if comm is not None:
                 comm.close()
         finally:
-            # Pure NCCL close is local and owns no prepared buffers. Drop our
-            # references before allocating a replacement geometry. Returned
-            # output views retain their own storage through PyTorch.
+            # Returned output borrows this transport's storage. Consume it
+            # before another gather or a geometry change/close. PCIe/native
+            # NVLink registrations are invalid once the communicator closes.
             self.workspace = None
             self.encoded = None
             self.gathered = None
@@ -106,12 +109,12 @@ def _hardware_supported_by_all_ranks(group, device):
     return _HARDWARE_SUPPORT[key]
 
 
-def _get_transport(group, query, used):
+def _get_transport(group, query, used, backend="nccl"):
     # Serialized inference reuses a geometry across layers and steps. Keep
     # only the current geometry for each group/device, releasing its buffers
     # before preparing a different shape, dtype or live prefix. Request order
     # and geometry must agree on all ranks, as for ordinary Ulysses.
-    key = (group, query.device)
+    key = (group, query.device, backend)
     geometry = (tuple(query.shape), query.dtype, used)
     cached = _TRANSPORTS.get(key)
     if cached is not None:
@@ -122,7 +125,7 @@ def _get_transport(group, query, used):
         transport.close()
     # Publish only a fully initialized transport. A preparation failure leaves
     # no stale entry, so a later call can retry the collective consistently.
-    transport = _PreparedSageTransport(group, query, used)
+    transport = _PreparedSageTransport(group, query, used, backend)
     _TRANSPORTS[key] = (geometry, transport)
     return transport
 
@@ -144,6 +147,7 @@ def prepared_sage_ulysses_forward(
     used_sequence: int,
     attention: Callable[[UlyssesQKV], torch.Tensor],
     transport=None,
+    backend="nccl",
 ) -> torch.Tensor:
     """Exchange QKV, run the supplied attention consumer, and gather output.
 
@@ -154,11 +158,14 @@ def prepared_sage_ulysses_forward(
     BSHD/head-sharded layout matching ``operands.q.shape`` and
     ``operands.input_dtype``, with disposable padding rows cleared.
 
+    The returned tensor borrows a reusable output buffer: consume it before
+    the next gather or geometry change/close; clone explicitly if retaining it.
+
     A compatible dense Sage or sparse CAKE consumer can be supplied. Errors
     after preparation/exchange propagate; no backend fallback occurs here.
     """
     if transport is None:
-        transport = _get_transport(group, query, used_sequence)
+        transport = _get_transport(group, query, used_sequence, backend)
     operands = transport.exchange(query, key, value)
     output = attention(operands)
     return transport.gather(output)[0]
