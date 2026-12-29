@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import math
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional, Union
 
 import numpy as np
@@ -18,6 +19,8 @@ IMAGE_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
 IMAGE_STD = np.array([0.26862954, 0.2613026, 0.2757771], dtype=np.float32)
 PAD_RAW_VALUE = np.float32(-1.0 / 255.0)
 PAD_NORM = (np.full((3,), PAD_RAW_VALUE, dtype=np.float32) - IMAGE_MEAN) / IMAGE_STD
+
+_encode_pool = ThreadPoolExecutor(max_workers=8)
 
 
 def _validate_image_rescale(
@@ -104,7 +107,7 @@ def _load_image_bytes(image) -> bytes:
     return buf.getvalue()
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _fill_patches_numba(
     arr: np.ndarray,
     patch_size: int,
@@ -213,9 +216,9 @@ class InklingImageProcessor(BaseImageProcessor):
         self.rescale_image_frac = rescale_image_frac
         self.rescale_image_max_upscaled_long_edge = rescale_image_max_upscaled_long_edge
 
-    def _encode_one(self, image) -> torch.Tensor:
+    def _encode_one(self, image_bytes: bytes) -> torch.Tensor:
         return _encode_image_bytes(
-            _load_image_bytes(image),
+            image_bytes,
             patch_size=self.patch_size,
             rescale_image_frac=self.rescale_image_frac,
             rescale_image_max_upscaled_long_edge=self.rescale_image_max_upscaled_long_edge,
@@ -234,8 +237,10 @@ class InklingImageProcessor(BaseImageProcessor):
         per_image_patches: List[torch.Tensor] = []
         num_patches: List[int] = []
         num_tokens: List[int] = []
-        for img in images:
-            vp = self._encode_one(img)
+        # Load on this thread: the byte budget is a context variable, and images can
+        # share one lazy PIL decoder.
+        raws = [_load_image_bytes(image) for image in images]
+        for vp in _encode_pool.map(self._encode_one, raws):
             n_patches = int(vp.shape[0])
             per_image_patches.append(vp)
             num_patches.append(n_patches)
