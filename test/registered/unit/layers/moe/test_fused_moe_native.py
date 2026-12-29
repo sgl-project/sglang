@@ -7,6 +7,7 @@ from sglang.srt.layers.moe.fused_moe_native import (
     fused_moe_forward_native,
     moe_forward_native,
 )
+from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -33,12 +34,7 @@ class TestFusedMoeNative(CustomTestCase):
         topk_ids = padded_topk_ids[:, ::2]
         self.assertFalse(topk_ids.is_contiguous())
 
-        config = SimpleNamespace(
-            activation="silu",
-            apply_router_weight_on_input=False,
-            gemm1_alpha=None,
-            gemm1_clamp_limit=None,
-        )
+        config = MoeRunnerConfig(activation="silu")
         output = moe_forward_native(
             layer,
             hidden_states,
@@ -53,6 +49,27 @@ class TestFusedMoeNative(CustomTestCase):
         )
 
         torch.testing.assert_close(output, reference)
+
+    def test_swiglu_limit(self):
+        """Cap the gate only from above before SiLU and bound both signs of up."""
+        config = MoeRunnerConfig(swiglu_limit=10.0)
+        layer = SimpleNamespace(
+            num_experts=1,
+            w13_weight=torch.cat([torch.eye(2), -torch.eye(2)]).unsqueeze(0),
+            w2_weight=torch.eye(2).unsqueeze(0),
+            moe_runner_config=config,
+        )
+        x = torch.tensor([[20.0, -12.0]])
+        topk = (torch.ones(1, 1), torch.zeros(1, 1, dtype=torch.long), None)
+        dispatch = StandardDispatchOutput(
+            hidden_states=x, hidden_states_scale=None, topk_output=topk
+        )
+        gate = torch.tensor([[10.0, -12.0]])
+        expected = torch.nn.functional.silu(gate) * torch.tensor([[-10.0, 10.0]])
+        torch.testing.assert_close(moe_forward_native(layer, x, topk, config), expected)
+        torch.testing.assert_close(
+            fused_moe_forward_native(layer, dispatch).hidden_states, expected
+        )
 
     def test_relu2_non_gated_matches_between_native_paths(self):
         torch.manual_seed(0)

@@ -18,6 +18,12 @@ from sglang.srt.layers.moe.token_dispatcher import (
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 
 
+def _clamp_swiglu_inputs(
+    gate: torch.Tensor, up: torch.Tensor, limit: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return gate.clamp(max=limit), up.clamp(min=-limit, max=limit)
+
+
 def fused_moe_forward_native(
     layer: torch.nn.Module,
     dispatch_output: StandardDispatchOutput,
@@ -40,7 +46,10 @@ def fused_moe_forward_native(
     else:
         w1_weights, w3_weights = torch.chunk(w13_weights, 2, dim=2)
         x1 = torch.einsum("ti,taoi -> tao", x, w1_weights)
+        x3 = torch.einsum("ti, taoi -> tao", x, w3_weights)
         if moe_runner_config.activation == "silu":
+            if moe_runner_config.swiglu_limit is not None:
+                x1, x3 = _clamp_swiglu_inputs(x1, x3, moe_runner_config.swiglu_limit)
             x1 = F.silu(x1)
         elif moe_runner_config.activation == "gelu":
             x1 = F.gelu(x1)
@@ -56,7 +65,6 @@ def fused_moe_forward_native(
             x1 = x1.to(x.dtype)
         else:
             raise ValueError(f"Unsupported activation: {moe_runner_config.activation=}")
-        x3 = torch.einsum("ti, taoi -> tao", x, w3_weights)
         expert_acts = x1 * x3
     expert_outs = torch.einsum("tao, taio -> tai", expert_acts, w2_weights)
     expert_outs = torch.einsum(
@@ -88,7 +96,9 @@ def moe_forward_native(
     sorted_tokens = x[idxs // topk_ids.shape[1]]
     tokens_per_expert = tokens_per_expert.cpu().numpy()
 
+    swiglu_limit = None
     if moe_runner_config.activation == "silu":
+        swiglu_limit = moe_runner_config.swiglu_limit
         act = SiluAndMul()
     elif moe_runner_config.activation in ("gelu", "gelu_tanh"):
         act = GeluAndMul()
@@ -145,6 +155,10 @@ def moe_forward_native(
                 moe_runner_config.gemm1_alpha,
                 moe_runner_config.gemm1_clamp_limit,
             )
+        elif swiglu_limit is not None:
+            gate, up = gate_up.chunk(2, dim=-1)
+            gate, up = _clamp_swiglu_inputs(gate, up, swiglu_limit)
+            gate_up = F.silu(gate) * up
         else:
             gate_up = act(gate_up)
 
