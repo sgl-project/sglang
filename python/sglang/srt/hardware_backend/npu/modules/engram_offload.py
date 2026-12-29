@@ -12,7 +12,8 @@ import atexit
 import ctypes
 import logging
 from dataclasses import dataclass
-from typing import Optional
+from functools import cached_property
+from typing import Callable, Optional
 
 import torch
 from torch import nn
@@ -130,15 +131,34 @@ class EngramOffloadManager:
             + ids % table.rows
         )
 
-    def encode_ids_fused(
-        self, ids: torch.Tensor, table: EngramOffloadTable, buffers: _OffloadForwardBuffers
+    @cached_property
+    def _fused_encode(self) -> Optional[Callable]:
+        try:
+            from sgl_kernel_npu.operators.embedding import engram_offload_encode
+        except ImportError:
+            return None
+        return engram_offload_encode
+
+    def encode_ids_into(
+        self,
+        ids: torch.Tensor,
+        table: EngramOffloadTable,
+        buffers: _OffloadForwardBuffers,
     ) -> None:
-        from sglang.kernels.ops.embeddings.engram_offload_encode import (
-            engram_offload_encode,
-        )
+        if not (
+            envs.SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE.get()
+            and is_npu_arch35()
+            and ids.dtype == torch.int64
+            and self._fused_encode is not None
+        ):
+            # Layer IDs can be a strided [T, L, H] slice.
+            encoded = self.encode_ids(ids, table)
+            buffers.ids[: ids.numel()].view(ids.shape).copy_(encoded)
+            buffers.count.fill_(ids.numel())
+            return
 
         self.prepare_owners(ids.device)
-        engram_offload_encode(
+        self._fused_encode(
             ids,
             self._owners,
             buffers.ids,
@@ -542,6 +562,14 @@ class NpuEngramOffloadBackend:
         )
         return _OffloadForwardBuffers(count, self._table.entry_bytes, device)
 
+    @cached_property
+    def _fused_dequant(self) -> Optional[Callable]:
+        try:
+            from sgl_kernel_npu.operators.embedding import engram_offload_dequant
+        except ImportError:
+            return None
+        return engram_offload_dequant
+
     def gather(self, indices: torch.Tensor) -> torch.Tensor:
         """indices [T, n_hash_cols] -> bf16 [T, n_hash_cols, head_dim]."""
         assert self._finalized, "engram offload rows are not flushed yet"
@@ -578,17 +606,7 @@ class NpuEngramOffloadBackend:
                 ],
                 dim=0,
             )
-        if (
-            envs.SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE.get()
-            and is_npu_arch35()
-            and indices.dtype == torch.int64
-        ):
-            self._manager.encode_ids_fused(indices, self._table, buffers)
-        else:
-            # Layer IDs can be a strided [T, L, H] slice.
-            encoded = self._manager.encode_ids(indices, self._table)
-            buffers.ids[:count].view(indices.shape).copy_(encoded)
-            buffers.count.fill_(count)
+        self._manager.encode_ids_into(indices, self._table, buffers)
         ret = self._manager.entry_gather(
             buffers.staging,
             buffers.ids,
@@ -608,17 +626,14 @@ class NpuEngramOffloadBackend:
             and indices.dtype == torch.int64
             and self._scale is not None
             and self._scale.is_contiguous()
+            and self._fused_dequant is not None
         ):
-            from sglang.kernels.ops.embeddings.engram_offload_dequant import (
-                engram_offload_dequant,
-            )
-
             out = torch.empty(
                 (num_tokens, num_cols, self._dim),
                 dtype=torch.bfloat16,
                 device=indices.device,
             )
-            engram_offload_dequant(
+            self._fused_dequant(
                 staged,
                 self._scale.view(torch.uint8),
                 indices,

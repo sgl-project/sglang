@@ -43,7 +43,8 @@ the runner's admission sends those batches to the eager path.
 from __future__ import annotations
 
 import abc
-from typing import TYPE_CHECKING, Dict, Optional, Self
+from functools import cached_property
+from typing import TYPE_CHECKING, Callable, Dict, Optional, Self
 
 import torch
 
@@ -469,6 +470,14 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         self.index_page_tables = {}
         self.swa_shared_with_full = False
 
+    @cached_property
+    def _fused_window(self) -> Optional[Callable]:
+        try:
+            from sgl_kernel_npu.operators.indexer import fill_window_and_cmp_lengths
+        except ImportError:
+            return None
+        return fill_window_and_cmp_lengths
+
     def _allocate_fields(
         self, *, backend, seed: ForwardMetadata, context_len: int
     ) -> None:
@@ -591,21 +600,18 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             envs.SGLANG_NPU_DSV41_FUSED_PREFILL_WINDOW.get()
             and self.positions_token.device.type == "npu"
             and is_npu_arch35()
+            and self.win_sparse_indices.shape[-1] <= 1024
             and all(ratio in (1, 2) for ratio in self.ratios)
+            and self._fused_window is not None
         ):
-            from sglang.srt.hardware_backend.npu.dsv4.dsv41_pre_layer0_triton import (
-                fill_window_and_cmp_lengths_npu,
-            )
-
-            fill_window_and_cmp_lengths_npu(
+            self._fused_window(
                 positions=self.positions_token,
                 live_mask=self.live_mask,
-                floor=None,
                 win_indices=self.win_sparse_indices,
                 win_lengths=self.win_topk_length,
-                cmp_lengths_by_ratio=self.cmp_topk_length,
+                cmp_c1=self.cmp_topk_length.get(1),
+                cmp_c2=self.cmp_topk_length.get(2),
                 index_topk=int(backend._dsv4_index_topk),
-                emit_unclamped=False,
             )
         else:
             backend._dsv41_fill_window_buffers(
