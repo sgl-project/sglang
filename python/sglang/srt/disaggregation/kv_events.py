@@ -832,6 +832,9 @@ class KVCacheShadow:
         """Remove one block from its run; blocks after it become a new run."""
         run = self._runs[rid]
         hashes, size = run.hashes, run.block_size
+        if len(hashes) == 1:
+            del self._runs[rid]
+            return
         i = len(hashes) - 1 if hashes[-1] == block_hash else hashes.index(block_hash)
         if run.tokens is None:
             run.tokens = self._dec.decode(run.encoded)["token_ids"]
