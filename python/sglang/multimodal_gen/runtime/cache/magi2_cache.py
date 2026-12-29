@@ -484,13 +484,7 @@ class _Magi2AsymCacheController:
         size: int,
         rank: int,
         rope_fn,
-        ring_size: int = 1,
     ) -> None:
-        if int(ring_size) > 1:
-            raise ValueError(
-                "MAGI-2 Cache-DiT audio_never_skip is not supported with "
-                f"ring_degree={int(ring_size)} > 1"
-            )
         active = 0 < video_prefix_len < valid
         self._fwd = {
             "active": active,

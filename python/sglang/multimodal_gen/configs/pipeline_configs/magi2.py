@@ -314,6 +314,24 @@ class Magi2BasePipelineConfig(PipelineConfig):
     def supports_disaggregation(self) -> bool:
         return False
 
+    def ulysses_exchange_over_cuda_ipc(self, server_args) -> bool:
+        from sglang.multimodal_gen import envs
+        from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
+            _AUTO_PLAIN_MIN_BYTES,
+        )
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if not current_platform.is_cuda():
+            return False
+        enabled = envs.SGLANG_DIFFUSION_IPC_A2A_MULTI
+        if enabled is not None:
+            return enabled
+        if server_args.ulysses_degree not in _AUTO_PLAIN_MIN_BYTES:
+            return False
+        # Query via NVML so the launcher parent does not initialize a CUDA context.
+        cap = current_platform.get_device_capability()
+        return cap is not None and cap.major == 10
+
     def validate_server_args(self, server_args) -> None:
         super().validate_server_args(server_args)
         from sglang.multimodal_gen.runtime.platforms import current_platform
@@ -342,7 +360,12 @@ class Magi2BasePipelineConfig(PipelineConfig):
             raise ValueError("MAGI-2 requires DP=1 and no CFG parallelism")
         size = server_args.num_gpus
         tp_size = server_args.tp_size
-        ring_size = getattr(server_args, "ring_degree", None) or 1
+        ring_size = server_args.ring_degree or 1
+        nnodes = server_args.nnodes
+        if nnodes < 1 or size % nnodes:
+            raise ValueError(
+                f"MAGI-2 num_gpus ({size}) must be divisible by nnodes ({nnodes})"
+            )
         if ring_size < 1 or size % ring_size:
             raise ValueError(
                 f"MAGI-2 ring_degree ({ring_size}) must divide num_gpus ({size})"
@@ -365,12 +388,21 @@ class Magi2BasePipelineConfig(PipelineConfig):
             )
         expected_ep = size // ring_size
         expected_ulysses = expected_ep // tp_size
-        ulysses_size = getattr(server_args, "ulysses_degree", None)
+        ulysses_size = server_args.ulysses_degree
         if ulysses_size is not None and ulysses_size != expected_ulysses:
             raise ValueError(
                 "MAGI-2 requires tp_size * ulysses_degree * ring_degree == num_gpus "
                 f"(got tp_size={tp_size}, ulysses_degree={ulysses_size}, "
                 f"ring_degree={ring_size}, num_gpus={size})"
+            )
+        local_gpus = size // nnodes
+        if local_gpus % expected_ep:
+            raise ValueError(
+                "MAGI-2 keeps EP and Qwen TP intra-node: local_gpus "
+                f"({local_gpus} = {size} / {nnodes}) must be divisible by "
+                f"EP=tp_size*ulysses_degree ({expected_ep}, "
+                f"tp_size={tp_size}, ulysses_degree={expected_ulysses}, "
+                f"ring_degree={ring_size})"
             )
         arch = self.dit_config.arch_config
         if self.ep_size not in (None, expected_ep) or any(

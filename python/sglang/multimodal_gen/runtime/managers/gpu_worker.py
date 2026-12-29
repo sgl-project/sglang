@@ -169,6 +169,7 @@ from sglang.multimodal_gen.runtime.server_args.auto_tune import (
 )
 from sglang.multimodal_gen.runtime.utils.common import set_cuda_arch, set_musa_arch
 from sglang.multimodal_gen.runtime.utils.device_errors import (
+    UnsynchronizedDistributedForwardError,
     is_out_of_memory_error,
     is_unrecoverable_device_error,
 )
@@ -1049,16 +1050,22 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 raise _FatalDistributedForward(SDMA_FAILURE_EXIT_CODE) from e
             if (
                 forward_failed
-                and is_out_of_memory_error(e)
+                and (
+                    is_out_of_memory_error(e)
+                    or UnsynchronizedDistributedForwardError.caused(e)
+                )
                 and get_replica_group().world_size > 1
             ):
                 # Other ranks may still be inside this forward's collectives.
                 # Returning a request error would enter the next dispatch on
                 # only this rank, permanently desynchronizing the replica.
                 measure_server_warmup = False
-                raise _FatalDistributedForward(
-                    "Multi-rank forward ran out of memory; restart the server."
-                ) from e
+                reason = (
+                    "Multi-rank forward failed mid-collective; restart the server."
+                    if UnsynchronizedDistributedForwardError.caused(e)
+                    else "Multi-rank forward ran out of memory; restart the server."
+                )
+                raise _FatalDistributedForward(reason) from e
             if is_unrecoverable_device_error(e):
                 # The device can no longer be trusted and even empty_cache() may
                 # fail; exit so the HTTP backend monitor fails pending requests.

@@ -360,6 +360,7 @@ class SdmaA2AState:
         self.plans = {}
         self._send_scratch = None
         self._cus = 0
+        self._ring_agreements: dict[object, object] = {}
 
     def _destroy_signals(self) -> None:
         if self.lib is None:

@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import math
+import weakref
 from collections.abc import Iterable
 from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
 
 import msgspec
 import torch
@@ -1091,6 +1092,95 @@ def _is_exact_quality_request() -> bool:
     return getattr(sp, "quality", None) == "exact"
 
 
+class _RingSdmaAgreement(msgspec.Struct):
+    """Per-Ring-group agreed SDMA buffer capacity and first-sight decisions."""
+
+    ulysses_group: Any = None
+    agreed_send_bytes: int = 0
+    agreed_recv_bytes: int = 0
+    agreed_device: Any = None
+    send_scratch_ref: Any = None
+    recv_ref: Any = None
+    all_failed: bool = False
+    verified: set = msgspec.field(default_factory=set)
+    mismatched: set = msgspec.field(default_factory=set)
+
+    def clear_buffers(self) -> None:
+        self.agreed_send_bytes = 0
+        self.agreed_recv_bytes = 0
+        self.agreed_device = None
+        self.send_scratch_ref = None
+        self.recv_ref = None
+
+    def buffers_cover(
+        self, sdma, send_bytes: int, recv_bytes: int, device: torch.device
+    ) -> bool:
+        if (
+            self.all_failed
+            or not sdma.inited
+            or sdma.failed
+            or sdma.group is not self.ulysses_group
+            or self.agreed_device != device
+            or send_bytes > self.agreed_send_bytes
+            or recv_bytes > self.agreed_recv_bytes
+        ):
+            return False
+        if send_bytes > 0:
+            scratch = sdma._send_scratch
+            if (
+                scratch is None
+                or self.send_scratch_ref is None
+                or self.send_scratch_ref() is not scratch
+                or scratch.numel() < send_bytes
+                or scratch.device != device
+            ):
+                return False
+        if recv_bytes > 0:
+            recv = sdma.recv
+            if (
+                recv is None
+                or self.recv_ref is None
+                or self.recv_ref() is not recv
+                or sdma.capacity < recv_bytes
+            ):
+                return False
+        return True
+
+    def record_buffers(
+        self, sdma, send_bytes: int, recv_bytes: int, device: torch.device
+    ) -> None:
+        scratch = sdma._send_scratch
+        recv = sdma.recv
+        if (
+            not sdma.inited
+            or sdma.failed
+            or (send_bytes > 0 and scratch is None)
+            or (recv_bytes > 0 and recv is None)
+        ):
+            self.clear_buffers()
+            return
+        same_scratch = (
+            self.send_scratch_ref is not None
+            and self.send_scratch_ref() is scratch
+            and self.agreed_device == device
+        )
+        same_recv = (
+            self.recv_ref is not None
+            and self.recv_ref() is recv
+            and self.agreed_device == device
+        )
+        self.ulysses_group = sdma.group
+        self.agreed_send_bytes = max(
+            send_bytes, self.agreed_send_bytes if same_scratch else 0
+        )
+        self.agreed_recv_bytes = max(
+            recv_bytes, self.agreed_recv_bytes if same_recv else 0
+        )
+        self.agreed_device = device
+        self.send_scratch_ref = weakref.ref(scratch) if scratch is not None else None
+        self.recv_ref = weakref.ref(recv) if recv is not None else None
+
+
 class _Attention(nn.Module):
     def __init__(
         self,
@@ -2079,12 +2169,6 @@ class _Attention(nn.Module):
             _a2a_staging_buffer,
         )
 
-        if _is_exact_quality_request():
-            raise ValueError(
-                "MAGI-2 Ring Attention (ring_degree > 1) does not support "
-                "quality='exact'; use quality='lossless' or quality='high'."
-            )
-
         ring_pg = self.ring_group
         ring_size = self.ring_size
         ring_rank = self.ring_rank
@@ -2488,24 +2572,34 @@ class _Attention(nn.Module):
         )
 
     def _ring_all_agree(self, ok: bool, device: torch.device) -> bool:
-        if self.ring_size <= 1:
-            return ok
         vote = torch.tensor([int(ok)], dtype=torch.int32, device=device)
         dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.ring_group)
         return bool(vote.item())
 
-    def _prepare_sdma_buffers(
-        self, plan, dtype: torch.dtype, device: torch.device
-    ) -> bool:
+    def _ring_sdma_agreement(self, sdma) -> _RingSdmaAgreement:
+        state = sdma._ring_agreements.get(self.ring_group)
+        if state is None:
+            state = _RingSdmaAgreement()
+            sdma._ring_agreements[self.ring_group] = state
+        return state
+
+    @staticmethod
+    def _sdma_layout(plan, dtype: torch.dtype):
         from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
-            SDMA_A2A,
             _AttentionLayout,
         )
 
-        if plan is None or SDMA_A2A.failed:
-            return False
         esz = torch.empty((), dtype=dtype).element_size()
-        layout = _AttentionLayout(plan, esz, plan.kv_exchange_groups())
+        return _AttentionLayout(plan, esz, plan.kv_exchange_groups())
+
+    @staticmethod
+    def _prepare_sdma_buffers(layout, device: torch.device) -> bool:
+        from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+            SDMA_A2A,
+        )
+
+        if SDMA_A2A.failed:
+            return False
         return SDMA_A2A._ensure_send_scratch(
             layout.send_bytes, device
         ) and SDMA_A2A._reserve(layout.recv_bytes)
@@ -2517,33 +2611,52 @@ class _Attention(nn.Module):
         dtype: torch.dtype,
         device: torch.device,
         check,
-        extra_ok: bool = True,
+        extra_ok: bool | None = None,
         buffers_ready: bool = False,
     ) -> tuple[bool, bool]:
         """Agree across the Ring on whether an SDMA attempt can run and whether
         its first-sight check is already verified on every node.
 
-        Returns ``(should_run, was_decided)``.
+        Returns ``(should_run, was_decided)``. Reuses agreed buffer and
+        verification state across layers/steps with zero Ring collectives until
+        buffers are released/grown or an unagreed check appears.
         """
         from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
             SDMA_A2A,
         )
 
-        if self.ring_size <= 1:
-            was_decided = (
-                check is None
-                or check in SDMA_A2A.verified
-                or check in SDMA_A2A.mismatched
+        ring_state = self._ring_sdma_agreement(SDMA_A2A)
+        if check is not None and check in ring_state.mismatched:
+            return False, True
+
+        layout = self._sdma_layout(plan, dtype) if plan is not None else None
+        bufs_covered = buffers_ready or (
+            layout is not None
+            and ring_state.buffers_cover(
+                SDMA_A2A, layout.send_bytes, layout.recv_bytes, device
             )
-            return True, was_decided
+        )
+        # Skip the Ring vote only when every condition is already Ring-agreed
+        # (never gate skipping a collective on an unagreed local extra_ok).
+        if (
+            extra_ok is None
+            and bufs_covered
+            and not SDMA_A2A.failed
+            and plan is not None
+            and (
+                check is None
+                or (check in ring_state.verified and check in SDMA_A2A.verified)
+            )
+        ):
+            return True, True
 
         buf_ok = (
             plan is not None and not SDMA_A2A.failed
-            if buffers_ready
-            else self._prepare_sdma_buffers(plan, dtype, device)
+            if bufs_covered
+            else (layout is not None and self._prepare_sdma_buffers(layout, device))
         )
         check_ok = check is None or check not in SDMA_A2A.mismatched
-        eligible = extra_ok and buf_ok and check_ok
+        eligible = (True if extra_ok is None else extra_ok) and buf_ok and check_ok
         verified = check is None or check in SDMA_A2A.verified
         vote = torch.tensor(
             [int(eligible), int(verified), int(check_ok)],
@@ -2555,22 +2668,39 @@ class _Attention(nn.Module):
         if check is not None and not all_check_ok:
             SDMA_A2A.verified.discard(check)
             SDMA_A2A.mismatched.add(check)
+            ring_state.verified.discard(check)
+            ring_state.mismatched.add(check)
         if not all_eligible:
+            if not bufs_covered:
+                ring_state.clear_buffers()
             return False, True
-        if check is not None and not all_verified:
-            SDMA_A2A.verified.discard(check)
+        if not bufs_covered and layout is not None:
+            ring_state.record_buffers(
+                SDMA_A2A, layout.send_bytes, layout.recv_bytes, device
+            )
+        if check is not None:
+            if all_verified:
+                ring_state.verified.add(check)
+            else:
+                SDMA_A2A.verified.discard(check)
+                ring_state.verified.discard(check)
         return True, all_verified
 
     def _sync_ring_sdma_check(self, check, device: torch.device) -> None:
-        if self.ring_size <= 1 or check is None:
+        if check is None:
             return
         from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
             SDMA_A2A,
         )
 
-        if not self._ring_all_agree(check in SDMA_A2A.verified, device):
+        ring_state = self._ring_sdma_agreement(SDMA_A2A)
+        if self._ring_all_agree(check in SDMA_A2A.verified, device):
+            ring_state.verified.add(check)
+        else:
             SDMA_A2A.verified.discard(check)
             SDMA_A2A.mismatched.add(check)
+            ring_state.verified.discard(check)
+            ring_state.mismatched.add(check)
 
     def _can_sdma_pipeline(
         self, x: torch.Tensor, tokens: int, *, dtype: torch.dtype | None = None
@@ -2591,11 +2721,12 @@ class _Attention(nn.Module):
         from sglang.multimodal_gen import envs
 
         groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
-        if groups in (0, 1):
+        if groups in (0, 1) or envs.SGLANG_DIFFUSION_SDMA_A2A is False:
             return False
         if groups < 0 and self.size * tokens < 4096:
             return False
         from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+            SDMA_A2A,
             sdma_a2a_ready,
         )
         from sglang.multimodal_gen.runtime.distributed.parallel_state import (
@@ -2603,14 +2734,41 @@ class _Attention(nn.Module):
         )
 
         ready = sdma_a2a_ready(get_sp_group().ulysses_group, opt_in=True)
-        if self.ring_size > 1:
-            if ready:
-                plan = self._sdma_pipeline_plan(tokens)
-                ready = self._prepare_sdma_buffers(
-                    plan, x.dtype if dtype is None else dtype, x.device
-                )
-            return self._ring_all_agree(ready, x.device)
-        return ready
+        if self.ring_size == 1:
+            return ready
+        ring_state = self._ring_sdma_agreement(SDMA_A2A)
+        if ring_state.all_failed:
+            return False
+        req_dtype = x.dtype if dtype is None else dtype
+        plan = self._sdma_pipeline_plan(tokens) if ready else None
+        layout = self._sdma_layout(plan, req_dtype) if plan is not None else None
+        if layout is not None and ring_state.buffers_cover(
+            SDMA_A2A, layout.send_bytes, layout.recv_bytes, x.device
+        ):
+            return True
+        buf_ok = (
+            ready
+            and layout is not None
+            and self._prepare_sdma_buffers(layout, x.device)
+        )
+        vote = torch.tensor(
+            [int(not SDMA_A2A.failed), int(buf_ok)], dtype=torch.int32, device=x.device
+        )
+        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.ring_group)
+        all_alive, all_ready = (bool(v) for v in vote.tolist())
+        if not all_alive:
+            SDMA_A2A.failed = True
+            ring_state.all_failed = True
+            ring_state.clear_buffers()
+            return False
+        if all_ready:
+            assert layout is not None
+            ring_state.record_buffers(
+                SDMA_A2A, layout.send_bytes, layout.recv_bytes, x.device
+            )
+            return True
+        ring_state.clear_buffers()
+        return False
 
     def _sdma_pipeline_plan(self, tokens: int):
         from sglang.multimodal_gen import envs
@@ -2809,24 +2967,27 @@ class _Attention(nn.Module):
             nv_sig,
             self.ring_size,
         )
-        plan = self._sdma_pipeline_plan(q.size(1)) if self.ring_size > 1 else None
-        check = (
-            None
-            if skip_exact_check or plan is None
-            else (("sdma_pipeline", plan, q.dtype), signature)
-        )
-        stride_ok = all(
-            t.stride(-1) == 1 and t.stride(-2) == self.dim for t in (q, k, v)
-        )
-        should_run, was_decided = self._agree_ring_sdma_attempt(
-            plan=plan,
-            dtype=q.dtype,
-            device=q.device,
-            check=check,
-            extra_ok=stride_ok,
-        )
-        if not should_run:
-            return None
+        ring_check = None
+        was_decided = True
+        if self.ring_size > 1:
+            plan = self._sdma_pipeline_plan(q.size(1))
+            ring_check = (
+                None
+                if skip_exact_check or plan is None
+                else (("sdma_pipeline", plan, q.dtype), signature)
+            )
+            stride_ok = all(
+                t.stride(-1) == 1 and t.stride(-2) == self.dim for t in (q, k, v)
+            )
+            should_run, was_decided = self._agree_ring_sdma_attempt(
+                plan=plan,
+                dtype=q.dtype,
+                device=q.device,
+                check=ring_check,
+                extra_ok=stride_ok,
+            )
+            if not should_run:
+                return None
         out = SDMA_A2A.pipelined_attention(
             q,
             k,
@@ -2837,8 +2998,8 @@ class _Attention(nn.Module):
             signature=signature,
             beside_first=beside_first,
         )
-        if not was_decided and out is not None:
-            self._sync_ring_sdma_check(check, q.device)
+        if self.ring_size > 1 and not was_decided and out is not None:
+            self._sync_ring_sdma_check(ring_check, q.device)
         return out
 
     def _linear_qkv_col_slice(
@@ -2894,7 +3055,6 @@ class _Attention(nn.Module):
         global_unsorted: bool | None = None,
         force_dense_video_ranges: tuple[tuple[int, int], ...] = (),
         has_nonvideo: bool = False,
-        ring_buffers_ready: bool = False,
     ) -> torch.Tensor | None:
         """Zero-copy KV-first SDMA Ulysses GQA pipeline with direct-to/from-SDMA
         Triton kernels and ``linear_g`` hidden behind ``Q_g0`` + ``O_{G-1}`` SDMA."""
@@ -2934,12 +3094,7 @@ class _Attention(nn.Module):
             head_dim=self.dim,
             groups=groups,
         )
-        if self.ring_size > 1 and not ring_buffers_ready:
-            if not self._ring_all_agree(
-                self._prepare_sdma_buffers(plan, x.dtype, x.device), x.device
-            ):
-                return None
-        elif plan is None:
+        if plan is None:
             return None
         attn_fmt, sol_beta, nv_sig, skip_exact_check = self._sdma_attention_settings(
             valid, video_prefix_len, has_nonvideo, nonvideo_span
@@ -3061,16 +3216,19 @@ class _Attention(nn.Module):
                     local_rank=local_rank,
                 )
 
-            check = None if skip_exact_check else verification_key
-            should_run, was_decided = self._agree_ring_sdma_attempt(
-                plan=plan,
-                dtype=x.dtype,
-                device=x.device,
-                check=check,
-                buffers_ready=True,
-            )
-            if not should_run:
-                return None
+            ring_check = None
+            was_decided = True
+            if self.ring_size > 1:
+                ring_check = None if skip_exact_check else verification_key
+                should_run, was_decided = self._agree_ring_sdma_attempt(
+                    plan=plan,
+                    dtype=x.dtype,
+                    device=x.device,
+                    check=ring_check,
+                    buffers_ready=True,
+                )
+                if not should_run:
+                    return None
 
             out = SDMA_A2A.fused_gqa_attention(
                 s_local=tokens,
@@ -3086,8 +3244,8 @@ class _Attention(nn.Module):
                 signature=signature,
                 **callbacks,
             )
-            if not was_decided and out is not None:
-                self._sync_ring_sdma_check(check, x.device)
+            if self.ring_size > 1 and not was_decided and out is not None:
+                self._sync_ring_sdma_check(ring_check, x.device)
             return out
 
         signature_fields = (
@@ -3460,7 +3618,6 @@ class _Attention(nn.Module):
                     inv_perm,
                     ordered=ordered,
                     global_unsorted=global_unsorted,
-                    ring_buffers_ready=self.ring_size > 1,
                     **attn_kwargs,
                 )
                 if gated is not None:
@@ -5118,7 +5275,6 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 size=self.sp_size,
                 rank=self.sp_rank,
                 rope_fn=_rope,
-                ring_size=self.ring_size,
             )
         try:
             for block in self.blocks:

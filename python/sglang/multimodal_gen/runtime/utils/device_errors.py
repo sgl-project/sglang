@@ -8,6 +8,20 @@ class DiffusionRuntimeError(RuntimeError):
     """The inference runtime failed and the generator must be recreated."""
 
 
+class UnsynchronizedDistributedForwardError(RuntimeError):
+    """A multi-rank forward failed after peers may have entered collectives."""
+
+    @classmethod
+    def caused(cls, error: BaseException) -> bool:
+        seen = set()
+        while error is not None and id(error) not in seen:
+            if isinstance(error, cls):
+                return True
+            seen.add(id(error))
+            error = error.__cause__ or error.__context__
+        return False
+
+
 # Non-OOM device errors after which the device context or the caching allocator
 # cannot be trusted, matched in the lowercased message: driver checks and
 # allocator asserts surface as plain RuntimeErrors, and worker errors reach the
