@@ -17,6 +17,8 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReqOutput,
 )
 from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
+from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
 from sglang.srt.runtime_context import get_context, get_exec, get_lora, get_parallel
 from sglang.srt.server_args import compute_world_size, redact_server_args_secrets
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
@@ -54,6 +56,7 @@ class SchedulerInternalStateController:
         state = redact_server_args_secrets(get_context().resolved_server_args_dict())
         for contribute in (
             self._add_topology,
+            self._add_mamba_capacity,
             self._add_memory_usage,
             self._add_disaggregation,
             self._add_elastic_ep,
@@ -79,6 +82,16 @@ class SchedulerInternalStateController:
         state["startup_time"] = scheduler.startup_time
         state["effective_max_running_requests_per_dp"] = scheduler.max_running_requests
         state["last_gen_throughput"] = scheduler.metrics_reporter.last_gen_throughput
+
+    def _add_mamba_capacity(self, state: Dict[str, Any]) -> None:
+        if not isinstance(self.scheduler.req_to_token_pool, HybridReqToTokenPool):
+            return
+        slots, ratio, cap = KVCacheConfigurator.mamba_capacity()
+        state["mamba_capacity"] = {
+            "state_slots": slots,
+            "slots_per_request": ratio,
+            "max_running_requests": cap,
+        }
 
     def _add_memory_usage(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler

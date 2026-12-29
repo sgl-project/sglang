@@ -3926,7 +3926,15 @@ class KVCacheConfigurator:
         )
         return requests * self._calculate_mamba_ratio()
 
-    def _calculate_mamba_ratio(self) -> int:
+    @classmethod
+    def mamba_capacity(cls) -> tuple[int, int, int]:
+        # The per-worker budget excludes extra slots for in-flight PD transfers.
+        slots = get_schedule().max_mamba_cache_size
+        ratio = cls._calculate_mamba_ratio()
+        return slots, ratio, slots // ratio
+
+    @staticmethod
+    def _calculate_mamba_ratio() -> int:
         if get_memory().disable_radix_cache or get_exec().mamba.decode_state_free_radix:
             return 1
 
@@ -4032,8 +4040,7 @@ class KVCacheConfigurator:
 
         capped_by_mamba = False
         if self.mambaish_config is not None:
-            ratio = self._calculate_mamba_ratio()
-            mamba_cap = get_schedule().max_mamba_cache_size // ratio
+            slots, ratio, mamba_cap = self.mamba_capacity()
             if mamba_cap < max_num_reqs:
                 capped_by_mamba = True
                 logger.warning(
@@ -4043,7 +4050,7 @@ class KVCacheConfigurator:
                     "or --max-mamba-cache-size, or halve the state size with "
                     "--mamba-ssm-dtype bfloat16.",
                     mamba_cap,
-                    get_schedule().max_mamba_cache_size,
+                    slots,
                     ratio,
                 )
             max_num_reqs = min(max_num_reqs, mamba_cap)
@@ -4051,7 +4058,7 @@ class KVCacheConfigurator:
             if max_num_reqs <= 0:
                 raise RuntimeError(
                     f"Hybrid (mamba/linear-attention) state cache is too small to serve "
-                    f"any requests. max_mamba_cache_size={get_schedule().max_mamba_cache_size}, "
+                    f"any requests. max_mamba_cache_size={slots}, "
                     f"mamba_ratio={ratio}, resulting max_num_reqs={max_num_reqs}. "
                     f"Try: (1) reduce --max-running-requests, "
                     f"(2) increase --mem-fraction-static, or "
