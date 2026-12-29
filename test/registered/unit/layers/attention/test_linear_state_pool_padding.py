@@ -301,6 +301,7 @@ class TestLinearStatePoolPadding(CustomTestCase):
 
         backend = SimpleNamespace(
             _translate_mamba_indices=lambda x: x,
+            _fold_decode_ring_before_extend=lambda forward_batch: None,
             req_to_token_pool=SimpleNamespace(
                 get_mamba_indices=lambda req_pool_indices: req_pool_indices.to(
                     torch.int32

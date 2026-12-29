@@ -42,7 +42,7 @@ from sglang.multimodal_gen.runtime.loader.utils import BYTES_PER_GB
 from sglang.multimodal_gen.runtime.loader.weights.source import (
     is_explicit_weight_file_reference,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     LAYERWISE_OFFLOAD_ALL_COMPONENTS,
     LAYERWISE_OFFLOAD_DIT_GROUP,
     LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP,
@@ -66,6 +66,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
+    COMPONENT_RESIDENCY_MODES,
     LAYERWISE_OFFLOAD,
     RESIDENT,
     SNAPSHOT_OFFLOAD,
@@ -470,6 +471,12 @@ class ServerArgs(DisaggServerArgsMixin):
     # runtime placement chosen by auto residency, kept apart from the
     # configured placement so it can be undone without touching CLI choices
     _auto_residency_modes: dict[str, str] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    # startup placement chosen by ServerArgsAutoTuner when a component should
+    # use a specific strategy (such as snapshot-offload) without shadowing
+    # explicit user flags or mutating auto_residency_modes.
+    _default_residency_modes: dict[str, str] = field(
         default_factory=dict, init=False, repr=False
     )
     _fsdp_disabled_components: set[str] = field(
@@ -2049,6 +2056,12 @@ class ServerArgs(DisaggServerArgsMixin):
         if explicit_mode is not None:
             return explicit_mode
 
+        default_mode = self.__dict__.get("_default_residency_modes", {}).get(
+            component_name
+        )
+        if default_mode is not None:
+            return default_mode
+
         component_names = normalize_layerwise_offload_components(
             self.layerwise_offload_components
         )
@@ -2100,6 +2113,11 @@ class ServerArgs(DisaggServerArgsMixin):
 
     def clear_auto_residency_mode(self, component_name: str) -> None:
         self.__dict__.get("_auto_residency_modes", {}).pop(component_name, None)
+
+    def set_default_residency_mode(self, component_name: str, mode: str) -> None:
+        if mode not in COMPONENT_RESIDENCY_MODES:
+            raise ValueError(f"invalid default residency mode {mode!r}")
+        self.__dict__.setdefault("_default_residency_modes", {})[component_name] = mode
 
     def host_pin_budget(self) -> "HostPinBudget":
         """This worker's HostPin ledger, shared by every pinned-host spender.
@@ -3778,14 +3796,9 @@ class ServerArgs(DisaggServerArgsMixin):
     def scheduler_endpoint_for(self, replica: int) -> str:
         """Ingress endpoint of one DP replica's driver rank.
 
-        The scheduler ingress is an unauthenticated pickle-RPC endpoint
-        (``managers/scheduler.py`` ``recv_reqs`` deserializes client bytes
-        with ``pickle.loads``), so it must never be derived from the public
-        ``--host``: binding it to ``0.0.0.0`` would expose unsafe
-        deserialization to the network (CVE-2026-3059 family). Wildcard hosts
-        are pinned to loopback; IPv6 hosts also use IPv4 loopback for internal
-        ZMQ compatibility. Explicit non-wildcard IPv4 hosts and hostnames
-        (used for intentional cross-machine deployments) are honored.
+        The scheduler RPC socket carries privileged control messages. Keep it
+        on loopback for wildcard and IPv6 public hosts. Explicit concrete IPv4
+        hosts and hostnames support intentional multi-host deployments.
         """
         scheduler_host = self.host
         if (
@@ -3862,6 +3875,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 and alias_suffix is not None
                 and key_part.startswith("--")
                 and key_part.endswith(alias_suffix)
+                # The retired sampling flag must not become a component path.
+                and key_part != "--moba-config-path"
             ):
                 component = key_part[2 : -len(alias_suffix)].replace("-", "_")
 

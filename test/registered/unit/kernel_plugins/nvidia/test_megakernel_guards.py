@@ -1,4 +1,4 @@
-"""CPU checks of --enable-nvidia-megakernel's startup resolution."""
+"""CPU checks of --enable-megakernel's startup resolution."""
 
 import os
 import pickle
@@ -24,13 +24,21 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _fakes import ARCH, ISA, REPLICATION, SPEC, server_args  # noqa: E402
+from _fakes import (  # noqa: E402
+    ARCH,
+    ISA,
+    REPLICATION,
+    SPEC,
+    server_args,
+    use_cuda_binding,
+)
 
 register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
 
 class TestMegakernelGuards(CustomTestCase):
     def setUp(self):
+        use_cuda_binding(self)
         registry_patch = patch.dict(registry._REGISTRY, clear=True)
         registry_patch.start()
         self.addCleanup(registry_patch.stop)
@@ -48,7 +56,7 @@ class TestMegakernelGuards(CustomTestCase):
 
     def test_launch_checks_use_resolved_settings_and_provider_support(self):
         registry.register(architecture=ARCH, path="_fakes:SPEC")
-        args = server_args(enable_nvidia_megakernel=True, speculative_algorithm=None)
+        args = server_args(enable_megakernel=True, speculative_algorithm=None)
         declare_resolution(
             args, "test", pp_size=2, enable_lora=True, speculative_algorithm="DSPARK"
         )
@@ -128,6 +136,7 @@ class TestFlagSetsEnv(CustomTestCase):
     the user left unset is set to the spec's value; a set value is kept."""
 
     def setUp(self):
+        use_cuda_binding(self)
         for patcher in (
             patch.dict(registry._REGISTRY, clear=True),
             patch.dict(os.environ),
@@ -147,7 +156,7 @@ class TestFlagSetsEnv(CustomTestCase):
             patch.object(binding, "model_config_of", return_value=model_config),
         ):
             binding.handle_nvidia_megakernel(
-                server_args(**{"enable_nvidia_megakernel": True, **kw})
+                server_args(**{"enable_megakernel": True, **kw})
             )
 
     def test_an_unset_variable_is_set_and_logged(self):
@@ -161,7 +170,7 @@ class TestFlagSetsEnv(CustomTestCase):
         registry.register(architecture=ARCH, target=ISA, path="_fakes:REPLICATED")
         hf_config = SimpleNamespace(architectures=[ARCH])
         model_config = SimpleNamespace(hf_config=hf_config, dtype="bfloat16")
-        args = server_args(enable_nvidia_megakernel=True, base_gpu_id=1)
+        args = server_args(enable_megakernel=True, base_gpu_id=1)
 
         def device_target(gpu_id=None):
             return ISA if gpu_id == 1 else "sm_100"
@@ -207,7 +216,7 @@ class TestFlagSetsEnv(CustomTestCase):
         self.assertEqual(os.environ[REPLICATION], "0")
 
     def test_without_the_flag_nothing_is_set(self):
-        self.resolve(enable_nvidia_megakernel=False)
+        self.resolve(enable_megakernel=False)
         self.assertNotIn(REPLICATION, os.environ)
 
     def test_a_spec_that_does_not_require_it_leaves_it_unset(self):
