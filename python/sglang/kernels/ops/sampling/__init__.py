@@ -75,6 +75,19 @@ def softmax(
     """
     import torch
 
+    if (
+        logits.is_cpu
+        and out is logits
+        and rows_per_request == 1
+        and temperatures is not None
+        and temperatures.dtype == logits.dtype == torch.float32
+        and not torch.is_grad_enabled()
+    ):
+        # Keep both passes in the sampler's buffer. Mixed dtypes need the
+        # promoted quotient until after softmax.
+        logits.div_(temperatures)
+        return torch.softmax(logits, dim=-1, out=logits)
+
     if logits.is_cuda and _use_jit_softmax():
         from sglang.kernels.ops.sampling import softmax_jit
 
