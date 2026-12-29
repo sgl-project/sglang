@@ -110,11 +110,16 @@ def _run_llm(request: ServeRequest) -> None:
         _print_llm_help(request)
         return
 
+    if "--enable-live-update" in request.argv:
+        from sglang.srt.live_update import launch_from_copy
+
+        launch_from_copy(list(request.argv))
+
     from sglang.launch_server import run_server
     from sglang.srt.server_args import prepare_server_args
 
     server_args = prepare_server_args(list(request.argv))
-    run_server(server_args)
+    run_server(server_args, launch_argv=list(request.argv))
 
 
 @defer_full_gc_for_imports()
