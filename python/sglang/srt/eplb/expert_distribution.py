@@ -114,7 +114,7 @@ def _is_model_capture_mode() -> bool:
 
 # --------------------------------------- Entrypoint -----------------------------------------
 
-_OutputMode = Literal["file", "object"]
+_OutputMode = Literal["file", "object", "window_sum"]
 EPLB_BALANCEDNESS_WINDOW_SIZES = (10, 100, 1000)
 
 
@@ -1019,8 +1019,13 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
         self._global_physical_count_of_buffered_step.reset()
 
     def dump(self, output_mode: _OutputMode):
+        physical_count = self._global_physical_count_of_buffered_step.get_all()
+        if output_mode == "window_sum":
+            # All steps use the same replica map. Sum locally before folding
+            # replicas and communicating, keeping the planner's step dimension.
+            physical_count = physical_count.sum(dim=0, keepdim=True, dtype=torch.int64)
         logical_count_of_buffered_step = _convert_global_physical_count_to_logical_count(
-            self._global_physical_count_of_buffered_step.get_all(),
+            physical_count,
             num_layers=self._expert_location_metadata.num_layers,
             num_logical_experts=self._expert_location_metadata.num_logical_experts,
             physical_to_logical_map=self._expert_location_metadata.physical_to_logical_map,
@@ -1045,7 +1050,7 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
         if output_mode == "file":
             if self._rank == 0:
                 _dump_to_file(f"expert_distribution_recorder_{time.time()}.pt", output)
-        elif output_mode == "object":
+        elif output_mode in ("object", "window_sum"):
             return output
         else:
             raise NotImplementedError

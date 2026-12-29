@@ -130,8 +130,22 @@ class EPLBManager:
             torch.get_device_module().synchronize()
             time_start = time.time()
 
+        # The scalar planners only use window totals. Vector planners need
+        # individual steps to score replicas. Two int32 steps cost one int64 sum.
+        moe = get_exec().moe
+        use_totals = (
+            moe.expert_distribution_recorder_buffer_size > 2
+            and moe.eplb_algorithm
+            in (
+                "auto",
+                "deepseek",
+                "deepseek_hierarchical",
+                "elasticity_aware",
+                "elasticity_aware_hierarchical",
+            )
+        )
         dump_record_output = get_global_expert_distribution_recorder().dump_record(
-            output_mode="object"
+            output_mode="window_sum" if use_totals else "object"
         )
         logical_count = dump_record_output["logical_count"]
         average_utilization_rate_over_window = dump_record_output[
