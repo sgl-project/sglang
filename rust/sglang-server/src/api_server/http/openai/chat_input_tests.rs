@@ -307,6 +307,18 @@ async fn compat_fallback_rejects_unported_roles_and_preserves_sglang_effort_and_
             ]}),
             "non-system message-level tools",
         ),
+        (
+            json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "return_meta_info": true, "return_sampling_logprobs": true}),
+            "return_sampling_logprobs is not supported",
+        ),
+        (
+            json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "return_meta_info": true, "return_sampling_mask": "yes"}),
+            "return_sampling_mask is not supported",
+        ),
+        (
+            json!({"model": "model", "messages": [{"role": "user", "content": "red"}], "sampling_logprobs_mode": "support"}),
+            "sampling_logprobs_mode was removed",
+        ),
     ] {
         assert_chat_400(compat_app.clone(), body, expected, &compat_intake).await;
     }

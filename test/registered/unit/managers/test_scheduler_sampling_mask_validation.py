@@ -5,6 +5,8 @@ from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import torch
+
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
     CustomTestCase,
@@ -25,6 +27,7 @@ from sglang.srt.managers.scheduler_components.internal_state import (
     SchedulerInternalStateController,
     UpdateRejected,
 )
+from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.runtime_context import get_disagg
 from sglang.srt.sampling.sampling_mask import returns_sampling_output
 from sglang.srt.sampling.sampling_mask_validation import validate_sampling_mask_request
@@ -253,9 +256,13 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         self.assertFalse(req.captures_sampling)
 
     def test_decode_clamped_to_no_output_drops_its_capture(self):
-        """Prefill captured a row for the budget the client asked for; decode's own
-        context limit can leave none."""
+        """Prefill captured a row for the budget the client asked for; the pages
+        decode's KV pool reserves can leave none."""
         enter_scope(self, published_topology())
+        allocator = TokenToKVPoolAllocator(
+            size=128, dtype=torch.int64, device="cpu", kvcache=None, need_sort=False
+        )
+        allocator.page_size = 64
         req = _sampling_req(
             {"max_new_tokens": 8, "top_k": 64},
             logprobs=True,
@@ -268,18 +275,18 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 DisaggregationMode.DECODE,
                 req,
                 max_new_tokens_limit=None,
-                max_req_len=len(req.origin_input_ids),
+                max_req_len=128,
+                max_req_input_len=122,
                 max_total_num_tokens=128,
                 kv_shard_widening=1,
-                page_size=1,
+                page_size=64,
                 sliding_window_size=None,
                 chunked_prefill_size=None,
                 truncation_align_size=None,
-                token_to_kv_pool_allocator=SimpleNamespace(
-                    max_new_tokens_for_memory=lambda max_new_tokens, **_: max_new_tokens
-                ),
+                token_to_kv_pool_allocator=allocator,
             )
         add_to_queue.assert_called_once()
+        self.assertIsNone(req.to_finish)
         self.assertEqual(req.sampling_params.max_new_tokens, 0)
         self.assertFalse(returns_sampling_output(req))
         self.assertFalse(req.captures_sampling)
