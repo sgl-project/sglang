@@ -781,22 +781,6 @@ class Hunyuan3DPaintPostprocessStage(PipelineStage):
     def parallelism_type(self) -> StageParallelismType:
         return StageParallelismType.MAIN_RANK_ONLY
 
-    @staticmethod
-    def _cleanup_obj_artifacts(obj_path: str, files_before_export: set[str]) -> None:
-        obj_dir = os.path.dirname(obj_path) or "."
-        generated_files = set(os.listdir(obj_dir)) - files_before_export
-        cleanup_paths = {obj_path}
-        cleanup_paths.update(
-            os.path.join(obj_dir, filename)
-            for filename in generated_files
-            if filename.endswith(".mtl") or filename.endswith(".png")
-        )
-        for path in cleanup_paths:
-            try:
-                os.remove(path)
-            except FileNotFoundError:
-                continue
-
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
         del server_args
         if batch.is_warmup:
@@ -827,12 +811,9 @@ class Hunyuan3DPaintPostprocessStage(PipelineStage):
 
         obj_path = batch.extra["shape_obj_path"]
         return_path = batch.extra["shape_return_path"]
-        obj_dir = os.path.dirname(obj_path) or "."
-        files_before_export = set(os.listdir(obj_dir))
         if self.config.paint_save_glb:
             return_path = os.path.splitext(obj_path)[0] + ".glb"
             textured_mesh.export(return_path)
-            self._cleanup_obj_artifacts(obj_path, files_before_export)
         else:
             textured_mesh.export(obj_path)
 
