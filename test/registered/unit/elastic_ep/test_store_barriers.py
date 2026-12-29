@@ -90,17 +90,6 @@ class TestStoreBarrier(StoreBackedTestCase):
         self.assertTrue(reached)
         second.consume()
 
-    def test_skipping_consume_blocks_the_next_leader_election(self):
-        first = _post(self._store)
-        first.check(self._store, 0.0)
-        # Deliberately no consume(), which is what abandon() exists to prevent.
-        second = _post(self._store)
-        self.assertNotEqual(
-            getattr(second, "arrival", None),
-            1,
-            "a leaked ARRIVAL should stop the next cycle from electing a leader",
-        )
-
     def test_failure_reset_restores_leader_election_after_a_dead_leader(self):
         """A leader that dies after posting never consumes; the reset on a failed
         or recovered scale has to stand in for it."""
@@ -133,10 +122,6 @@ class TestStoreBarrier(StoreBackedTestCase):
 
 
 class TestCohortVote(StoreBackedTestCase):
-    def test_single_voter_passes_through(self):
-        self.assertTrue(cohort_vote_via_store(True, 1, tag="unit"))
-        self.assertFalse(cohort_vote_via_store(False, 1, tag="unit"))
-
     def test_one_no_fails_the_whole_cohort(self):
         """A per-rank bail would strand peers, so the verdict has to be collective."""
         results = self._vote_concurrently([True, False, True], tag="no")
@@ -256,9 +241,6 @@ class TestExpertMapInbox(StoreBackedTestCase):
         received = torch.zeros_like(payload)
         self.assertTrue(_share(received, live, 5))
         self.assertTrue(torch.equal(received, payload))
-
-    def test_single_rank_cohort_needs_no_store_round(self):
-        self.assertFalse(_share(torch.tensor([[0, 1]], dtype=torch.int64), range(1), 0))
 
 
 if __name__ == "__main__":

@@ -38,8 +38,8 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     MiniMaxH3DenoisingStage,
     _record_adaln_cache_stats,
 )
-from sglang.multimodal_gen.runtime.utils import perf_logger
-from sglang.multimodal_gen.runtime.utils.perf_logger import (
+from sglang.multimodal_gen.runtime.observability import perf_logger
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
     PerformanceLogger,
     RequestMetrics,
     RequestPerfRecord,

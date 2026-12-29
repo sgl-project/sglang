@@ -1,6 +1,7 @@
 import collections
 import gc
 import logging
+import threading
 import time
 import types
 from typing import Optional, Sequence
@@ -46,12 +47,15 @@ def configure_gc_logging(process_name: str) -> None:
                 f"{' (LONG GC)' if duration > 0.1 else ''}"
             )
         if 0 < warning_threshold_secs < duration:
-            g0, g1, g2 = gc_object_counts()
+            # Runs while the interpreter is still paused for this collection, so
+            # only O(1) stats here: gc_object_counts() would walk the whole heap.
             logger.warning(
                 f"LONG GARBAGE COLLECTION DETECTED | {process_name} | Generation {gen} | "
-                f"Duration: {duration:.4f}s | # Objects: gen0={g0}, gen1={g1}, gen2={g2} | "
+                f"Duration: {duration:.4f}s | Collected: {info['collected']} | "
+                f"Thread: {threading.current_thread().name} | "
                 f"This may cause latency jitter. Long-lived objects keep each full pass slow; "
-                f"in the scheduler, --gc-freeze-on-idle-secs freezes them."
+                f"in the scheduler, --gc-freeze-on-idle-secs (idle) or "
+                f"--gc-freeze-after-batches (busy) freezes them."
             )
 
     gc.callbacks.append(gc_callback)
@@ -77,7 +81,10 @@ def freeze_gc(context: str, gc_threshold: Optional[Sequence[int]] = None):
 
 
 def _describe(obj) -> str:
-    if isinstance(obj, types.FunctionType):
+    # Avoid isinstance(): a dead weakref.proxy in gc.garbage dereferences its
+    # referent on __class__ lookup and raises ReferenceError. FunctionType is
+    # not subclassable, so exact type comparison is equivalent and safe.
+    if type(obj) is types.FunctionType:
         return f"function {obj.__module__}.{obj.__qualname__}"
     return type(obj).__qualname__
 
@@ -91,10 +98,12 @@ def refreeze_gc(context: str) -> collections.Counter:
     debug = gc.get_debug()
     gc.set_debug(debug | gc.DEBUG_SAVEALL)
     try:
-        gc.collect()
+        try:
+            gc.collect()
+        finally:
+            gc.set_debug(debug)
+        frozen_garbage = collections.Counter(map(_describe, gc.garbage[saved:]))
     finally:
-        gc.set_debug(debug)
-    frozen_garbage = collections.Counter(map(_describe, gc.garbage[saved:]))
-    del gc.garbage[saved:]
+        del gc.garbage[saved:]
     freeze_gc(context)
     return frozen_garbage
