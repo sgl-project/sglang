@@ -769,6 +769,17 @@ def _scale_routed_and_add_shared(
 _DEFERRED_SHARED_OVERLAP_MAX_TOKENS = 512
 
 
+def is_dsv4_fhmoe_candidate(config, quant_config) -> bool:
+    """Only the ROCm V4-Pro TP layout replaces ordinary shared-slot fusion."""
+    return (
+        _is_hip
+        and getattr(config, "model_type", None) != "deepseek_v41"
+        and getattr(config, "n_routed_experts", None) == 384
+        and getattr(quant_config, "is_fp4_experts", False)
+        and get_parallel().moe_ep_size == 1
+    )
+
+
 class DeepseekV2MoE(nn.Module):
     def __init__(
         self,
@@ -858,6 +869,19 @@ class DeepseekV2MoE(nn.Module):
             is_deepseek_v4=is_deepseek_v4,
             vl_correction_bias=vl_correction_bias,
         )
+        use_aiter_fhmoe = (
+            is_deepseek_v4
+            and self.num_fused_shared_experts == 1
+            and is_dsv4_fhmoe_candidate(config, quant_config)
+        )
+        if use_aiter_fhmoe and self.gate.e_score_correction_bias is not None:
+            # The fused top-k path used to append semantic expert 384 requires
+            # float32 correction bias. Keep the parameter itself in fp32 so the
+            # checkpoint loader writes converted values into the tensor TopK
+            # already references.
+            self.gate.e_score_correction_bias.data = (
+                self.gate.e_score_correction_bias.data.float()
+            )
 
         # scaling factor for fused shared experts on AMD-platform.
         # DeepEP/MegaMOE doesn't need this: shared expert is only computed on home rank
@@ -896,6 +920,11 @@ class DeepseekV2MoE(nn.Module):
             # Mistral Large 4 can use the Qwen3.5 block-FP8 finalize path.
             enable_qwen35_fp8_deferred_finalize=self.is_mistral_large_4,
         )
+        if use_aiter_fhmoe:
+            # DeepSeek-V4's shared expert remains native FP8. Its checkpoint
+            # tensors are intercepted by FusedMoE and passed separately to
+            # AITER FHMoE instead of being requantized into the MXFP4 row.
+            self.experts.use_aiter_fhmoe = True
 
         if self.is_hash and not (is_nextn and is_deepseek_v4):
             self.topk = HashTopK(

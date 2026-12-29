@@ -1,4 +1,5 @@
 import unittest
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -8,6 +9,7 @@ from torch import nn
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.moe import MoeA2ABackend
+from sglang.srt.layers.moe.utils import resolve_shared_experts_config
 from sglang.srt.models import deepseek_v4
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
@@ -38,6 +40,72 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
         )
         override.install()
         self.addCleanup(override.restore)
+
+    def _valid_config(self):
+        return SimpleNamespace(
+            n_shared_experts=1,
+            n_routed_experts=384,
+            num_experts_per_tok=6,
+            hidden_size=7168,
+            moe_intermediate_size=3072,
+            hidden_act="silu",
+            dtype=torch.bfloat16,
+        )
+
+    def _valid_quant_config(self):
+        return SimpleNamespace(
+            is_fp4_experts=True,
+            is_checkpoint_fp8_serialized=True,
+            weight_block_size=[128, 128],
+            ignored_layers=[],
+            can_fuse_shared_expert=lambda: False,
+        )
+
+    def _fhmoe_environment(self):
+        stack = ExitStack()
+        stack.enter_context(patch.object(deepseek_v4.deepseek_v2, "_is_hip", True))
+        stack.enter_context(patch.object(deepseek_v4, "_use_aiter", True))
+        stack.enter_context(
+            patch.object(deepseek_v4, "is_gfx95_supported", return_value=True)
+        )
+        stack.enter_context(
+            patch.object(
+                deepseek_v4,
+                "aiter_fused_moe_supports_heterogeneous_shared_expert",
+                return_value=True,
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                deepseek_v4,
+                "get_moe_runner_backend",
+                return_value=SimpleNamespace(
+                    is_auto=lambda: True, is_aiter=lambda: False
+                ),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                deepseek_v4,
+                "get_moe_a2a_backend",
+                return_value=SimpleNamespace(is_none=lambda: True),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                deepseek_v4,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_size=8, moe_tp_size=8, moe_ep_size=1),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                deepseek_v4.envs.SGLANG_USE_AITER_MOE_GU_ITLV,
+                "get",
+                return_value=True,
+            )
+        )
+        return stack
 
     def _make_dspark_config(self):
         return DeepSeekV4Config(
@@ -121,10 +189,30 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
                         with self.assertRaisesRegex(ValueError, "V4.1 vision"):
                             DeepseekV4ForCausalLM(config)
 
+    def test_falls_back_when_aiter_fhmoe_abi_is_missing(self):
+        self._publish(enforce=True)
+        with (
+            self._fhmoe_environment(),
+            patch.object(
+                deepseek_v4,
+                "aiter_fused_moe_supports_heterogeneous_shared_expert",
+                return_value=False,
+            ),
+        ):
+            reason = DeepseekV4ForCausalLM.shared_experts_fusion_disable_reason(
+                self._valid_config(), self._valid_quant_config()
+            )
+        self.assertIn("does not expose", reason)
+
+    def test_enforcing_with_more_than_one_shared_expert_is_rejected(self):
+        self._publish(enforce=True)
+        with self.assertRaisesRegex(ValueError, "exactly one shared"):
+            DeepseekV4ForCausalLM.shared_experts_fusion_disable_reason(
+                SimpleNamespace(n_shared_experts=2), None
+            )
+
     def test_mixed_precision_quant_vetoes_even_when_enforced(self):
-        """A precision mismatch causes crash when shared expert fusion is enabled,
-        so --enforce-shared-experts-fusion must not override it. Guards the gap
-        where the enforce early-return skipped the quant check entirely."""
+        """Ordinary fusion keeps the generic precision-mismatch veto."""
         self._publish(enforce=True)
         mixed = SimpleNamespace(
             get_name=lambda: "quark", can_fuse_shared_expert=lambda: False
@@ -143,6 +231,74 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
                 SimpleNamespace(n_shared_experts=1), matched
             )
         )
+
+    def test_enables_shared_fusion_when_enforced(self):
+        self._publish(enforce=True)
+        with self._fhmoe_environment():
+            self.assertIsNone(
+                DeepseekV4ForCausalLM.shared_experts_fusion_disable_reason(
+                    self._valid_config(), self._valid_quant_config()
+                )
+            )
+
+    def test_fhmoe_falls_back_for_deterministic_inference(self):
+        self._publish(enforce=True)
+        with (
+            self._fhmoe_environment(),
+            deepseek_v4.get_exec().deterministic.override(
+                enable_deterministic_inference=True
+            ),
+        ):
+            reason = DeepseekV4ForCausalLM.shared_experts_fusion_disable_reason(
+                self._valid_config(), self._valid_quant_config()
+            )
+        self.assertIn("deterministic", reason)
+
+    def test_dspark_entry_class_uses_the_v4_gate(self):
+        """A DSV4 DSpark draft must inherit the target's default fusion policy."""
+        self._publish(enforce=False)
+
+        layout = resolve_shared_experts_config(
+            DeepseekV4ForCausalLMDSpark, self._valid_config(), None
+        )
+        self.assertTrue(layout.fusion_disabled)
+
+    def test_dspark_records_explicitly_forced_fusion(self):
+        """A forced DSpark build must retain its fused shared-expert count."""
+        self._publish(enforce=True)
+        with self._fhmoe_environment():
+            layout = resolve_shared_experts_config(
+                DeepseekV4ForCausalLMDSpark,
+                hf_config=self._valid_config(),
+                quant_config=self._valid_quant_config(),
+            )
+
+        class Stage(nn.Module):
+            def __init__(self, **_kwargs):
+                super().__init__()
+
+        class MarkovHead(nn.Module):
+            def __init__(self, **_kwargs):
+                super().__init__()
+
+        with (
+            get_model().override(shared_experts=layout),
+            patch(
+                "sglang.srt.models.deepseek_v4_dspark.DSparkV4Stage",
+                Stage,
+            ),
+            patch(
+                "sglang.srt.models.deepseek_v4_dspark.DSparkV4MarkovHead",
+                MarkovHead,
+            ),
+            patch(
+                "sglang.srt.models.deepseek_v4_dspark.build_dspark_v4_confidence_head",
+                return_value=None,
+            ),
+        ):
+            model = DeepseekV4ForCausalLMDSpark(self._make_dspark_config())
+
+        self.assertEqual(model.num_fused_shared_experts, 1)
 
     def test_dspark_loads_forced_shared_expert_into_fused_slot(self):
         """Forced DSpark shared tensors must load instead of being skipped."""
