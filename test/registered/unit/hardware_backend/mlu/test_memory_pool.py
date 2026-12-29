@@ -17,9 +17,9 @@ from sglang.srt.mem_cache.kv_cache_configurator import create_memory_pool_config
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.mem_cache.static_kv_storage import has_per_token_kv_scales
 from sglang.srt.platforms.mlu import MluSRTPlatform
-from sglang.srt.runtime_context import get_context, get_parallel, get_spec
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_mlu_ci
-from sglang.test.pool_configurator_fixtures import make_model_runner
+from sglang.test.pool_configurator_fixtures import make_draft_runner, make_model_runner
 from sglang.test.test_utils import CustomTestCase
 
 register_mlu_ci(est_time=60, suite="extra-test-1-mlu")
@@ -451,11 +451,11 @@ class TestMLUInt8PoolConfigurator(CustomTestCase):
         )
         mr.spec_algorithm.is_standalone.return_value = True
         mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = 12
         mr.draft_attn_tp_size = 2
-        mr.spec_aux_config.draft_model_config = SimpleNamespace(
+        draft_mc = SimpleNamespace(
             attention_arch=AttentionArch.MHA,
             dtype=torch.bfloat16,
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
             get_num_kv_heads=lambda tp: 12 // tp,
             head_dim=128,
             v_head_dim=128,
@@ -463,14 +463,21 @@ class TestMLUInt8PoolConfigurator(CustomTestCase):
 
         available = 8 << 30
         target = 28 * 8 * 2 * (128 + 4) + 8 * 2 * 128 * 2
-        for flag, draft in (
-            ("bf16", 12 * 6 * 2 * 128 * 2),
-            (None, 12 * 6 * 2 * (128 + 4) + 6 * 2 * 128 * 2),
+        for dtype, dtype_str, draft in (
+            (torch.bfloat16, "bfloat16", 12 * 6 * 2 * 128 * 2),
+            (torch.int8, "int8", 12 * 6 * 2 * (128 + 4) + 6 * 2 * 128 * 2),
         ):
-            with (
-                self.subTest(draft_dtype=flag),
-                get_spec().override(speculative_draft_kv_cache_dtype=flag),
-            ):
+            with self.subTest(draft_dtype=dtype_str):
+                mr.draft_runners = (
+                    make_draft_runner(
+                        mr,
+                        num_layers=12,
+                        model_config=draft_mc,
+                        kv_cache_dtype=dtype,
+                        kv_cache_dtype_str=dtype_str,
+                        use_mla_backend=False,
+                    ),
+                )
                 cfg = create_memory_pool_configurator(mr)
                 config = cfg.calculate_pool_sizes(available, page_size=16)
                 self.assertEqual(
@@ -484,7 +491,15 @@ class TestMLUInt8PoolConfigurator(CustomTestCase):
         mr.model_dtype = torch.float16
         mr.spec_algorithm.is_eagle.return_value = True
         mr.spec_algorithm.is_none.return_value = False
-        mr.spec_aux_config.eagle_draft_num_layers = 1
+        mr.draft_runners = (
+            make_draft_runner(
+                mr,
+                num_layers=1,
+                kv_cache_dtype=torch.int8,
+                kv_cache_dtype_str="int8",
+                use_mla_backend=True,
+            ),
+        )
 
         cfg = create_memory_pool_configurator(mr)
 
