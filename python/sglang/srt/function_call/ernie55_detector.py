@@ -217,8 +217,8 @@ class Ernie5_5Detector(InvokeFormatDetector):
         if self._tool_indices is None:
             self._tool_indices = self._get_tool_indices(tools)
         self._buf += new_text
-        normal = ""
-        calls: List[ToolCallItem] = []
+        output = StreamingParseResult()
+        calls = output.calls
         try:
             while self._buf:
                 if not self._in_tool_call:
@@ -229,9 +229,10 @@ class Ernie5_5Detector(InvokeFormatDetector):
                             self._buf, self.tool_call_start_token
                         )
                         cut = len(self._buf) - keep
-                        normal, self._buf = normal + self._buf[:cut], self._buf[cut:]
+                        output.append_text(self._buf[:cut])
+                        self._buf = self._buf[cut:]
                         break
-                    normal += self._buf[:start]
+                    output.append_text(self._buf[:start])
                     self._buf = self._buf[start + len(self.tool_call_start_token) :]
                     self._in_tool_call = True
                 elif self._param is not None:
@@ -244,7 +245,7 @@ class Ernie5_5Detector(InvokeFormatDetector):
                     break
         except Exception as e:
             logger.error(f"Error in parse_streaming_increment: {e}")
-        return StreamingParseResult(normal_text=normal, calls=calls)
+        return output
 
     def _advance_block(self, calls: List[ToolCallItem]) -> bool:
         """Between calls: open the next one or close the block; False to wait."""

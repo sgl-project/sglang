@@ -269,8 +269,8 @@ class GraniteToolCallDetector(BaseFormatDetector):
         if not self._buffer:
             return StreamingParseResult()
 
-        calls: List[ToolCallItem] = []
-        content: List[str] = []
+        output = StreamingParseResult()
+        calls = output.calls
         known_tags = (
             self.call_open,
             self.call_close,
@@ -384,24 +384,24 @@ class GraniteToolCallDetector(BaseFormatDetector):
             lt = rest.find("<")
             if lt == -1:
                 if not self._in_call:
-                    content.append(rest)
+                    output.append_text(rest)
                 self._cursor += len(rest)
             elif lt == 0:
                 if any(tag.startswith(rest) for tag in known_tags):
                     break  # possibly a split tag, wait for more input
                 if not self._in_call:
-                    content.append("<")
+                    output.append_text("<")
                 self._cursor += 1
             else:
                 if not self._in_call:
-                    content.append(rest[:lt])
+                    output.append_text(rest[:lt])
                 self._cursor += lt
 
         if self._cursor > 0:
             self._buffer = self._buffer[self._cursor :]
             self._cursor = 0
 
-        return StreamingParseResult(calls=calls, normal_text="".join(content))
+        return output
 
     # ------------------------------------------------------------------
     # Structural tag (xgrammar ships the same XML format under this name)

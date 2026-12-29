@@ -257,6 +257,16 @@ class TestGemma4ResponseTemplateParity(CustomTestCase):
         self.assertEqual(parsed.normal_text, " between calls ")
         self.assertEqual(len(parsed.calls), 2)
 
+        segments = detector.parse_streaming_segments(
+            TOOL_CALL + " between calls " + TOOL_CALL, [_tool()]
+        )
+        events = []
+        for segment in segments:
+            if segment.normal_text:
+                events.append(segment.normal_text)
+            events.extend(call.name for call in segment.calls if call.name)
+        self.assertEqual(events, ["get_weather", " between calls ", "get_weather"])
+
     def test_malformed_tool_body_does_not_expose_reasoning(self):
         malformed = TOOL_CALL.replace("<tool_call|>", "unexpected<tool_call|>")
         parsed = _gemma_reasoning().detect_and_parse(THINKING + malformed)
@@ -1085,6 +1095,20 @@ class TestResponseTemplateAdapters(CustomTestCase):
             {"location": "Paris"},
         )
         self.assertEqual(streaming.detector.incomplete_tool_call_indices, set())
+
+    def test_dollar_closer_waits_past_chunk_final_newline(self):
+        """A newline at a chunk boundary must not end a call closed by `$`."""
+        template = copy.deepcopy(XML_TOOL_TEMPLATE)
+        field = template["fields"]["tool_calls"]
+        del field["close"]
+        field["close_pattern"] = "$"
+        parser = _template_parser(template)
+        segments = parser.parse_stream_segments(
+            "<call:get_weather><arg:location>Paris</arg>\n"
+        )
+        segments += parser.parse_stream_segments("<arg:days>3</arg>", finished=True)
+        args = "".join(c.parameters for _, calls in segments for c in calls)
+        self.assertEqual(json.loads(args), {"location": "Paris", "days": 3})
 
     def test_streamed_call_without_closer_stays_incomplete(self):
         for template, first_call, cut_call in (

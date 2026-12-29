@@ -265,8 +265,8 @@ class PoolsideV1Detector(BaseFormatDetector):
             return StreamingParseResult()
 
         tool_indices = self._get_tool_indices(tools)
-        calls: List[ToolCallItem] = []
-        normal_text_chunks: List[str] = []
+        output = StreamingParseResult()
+        calls = output.calls
 
         # No try/except: the FSM's invariants make the prior masked-IndexError
         # class unreachable, and TypeError from json.dumps is prevented at the
@@ -287,12 +287,12 @@ class PoolsideV1Detector(BaseFormatDetector):
                 if slice_.startswith("<"):
                     if self._is_partial_tag(slice_):
                         break  # could be a partial <tool_call>
-                    normal_text_chunks.append("<")
+                    output.append_text("<")
                     self.parsed_pos += 1
                     continue
                 next_lt = slice_.find("<")
                 segment = slice_ if next_lt == -1 else slice_[:next_lt]
-                normal_text_chunks.append(segment)
+                output.append_text(segment)
                 self.parsed_pos += len(segment)
                 continue
 
@@ -437,10 +437,7 @@ class PoolsideV1Detector(BaseFormatDetector):
             self._buffer = self._buffer[self.parsed_pos :]
             self.parsed_pos = 0
 
-        return StreamingParseResult(
-            calls=calls,
-            normal_text="".join(normal_text_chunks),
-        )
+        return output
 
     # ---------- Constrained generation ----------
 

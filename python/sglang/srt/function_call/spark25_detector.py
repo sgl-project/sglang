@@ -195,23 +195,23 @@ class Spark25Detector(BaseFormatDetector):
         self, new_text: str, tools: list[Tool]
     ) -> StreamingParseResult:
         self._buffer += new_text
-        calls: list[ToolCallItem] = []
-        normal_parts: list[str] = []
+        output = StreamingParseResult()
+        calls = output.calls
 
         while self._buffer:
             start = self._buffer.find(TOOL_CALL_BEGIN)
             if start < 0:
                 keep = _partial_marker_suffix_length(self._buffer, TOOL_CALL_BEGIN)
                 if keep:
-                    normal_parts.append(self._buffer[:-keep])
+                    output.append_text(self._buffer[:-keep])
                     self._buffer = self._buffer[-keep:]
                 else:
-                    normal_parts.append(self._buffer)
+                    output.append_text(self._buffer)
                     self._buffer = ""
                 break
 
             if start > 0:
-                normal_parts.append(self._buffer[:start])
+                output.append_text(self._buffer[:start])
                 self._buffer = self._buffer[start:]
 
             end = self._buffer.find(TOOL_CALL_END, len(TOOL_CALL_BEGIN))
@@ -223,7 +223,7 @@ class Spark25Detector(BaseFormatDetector):
             self._buffer = self._buffer[end:]
             parsed = _parse_tool_call_xml(raw_tool_call, tools)
             if parsed is None:
-                normal_parts.append(raw_tool_call)
+                output.append_text(raw_tool_call)
                 continue
 
             item = self._build_item(parsed, tools, self.current_tool_id + 1)
@@ -232,10 +232,7 @@ class Spark25Detector(BaseFormatDetector):
                 self._record_streamed_item(parsed, item)
                 calls.append(item)
 
-        return StreamingParseResult(
-            normal_text="".join(normal_parts),
-            calls=calls,
-        )
+        return output
 
     def finish(self, tools: list[Tool]) -> StreamingParseResult:
         del tools

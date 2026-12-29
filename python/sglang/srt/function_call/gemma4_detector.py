@@ -352,8 +352,8 @@ class Gemma4Detector(BaseFormatDetector):
         if not self._buffer:
             return StreamingParseResult()
 
-        calls = []
-        normal_text_chunks = []
+        output = StreamingParseResult()
+        calls = output.calls
 
         try:
             while True:
@@ -372,11 +372,11 @@ class Gemma4Detector(BaseFormatDetector):
                         if partial_len > 0:
                             text_to_append = current_slice[:-partial_len]
                             if text_to_append:
-                                normal_text_chunks.append(text_to_append)
+                                output.append_text(text_to_append)
                             self.parsed_pos += len(text_to_append)
                             break
                         else:
-                            normal_text_chunks.append(current_slice)
+                            output.append_text(current_slice)
                             self.parsed_pos += len(current_slice)
                             continue
                     elif next_start == 0:
@@ -385,7 +385,7 @@ class Gemma4Detector(BaseFormatDetector):
                         self.call_parsed_in_block = False
                         continue
                     else:
-                        normal_text_chunks.append(current_slice[:next_start])
+                        output.append_text(current_slice[:next_start])
                         self.parsed_pos += next_start
                         continue
                 else:
@@ -407,7 +407,7 @@ class Gemma4Detector(BaseFormatDetector):
                         if not body:
                             break
                         if body.startswith(self.tool_call_end_token):
-                            normal_text_chunks.append(TOOL_CALL_START)
+                            output.append_text(TOOL_CALL_START)
                             self.is_inside_tool_call = False
                             continue
                         if body.startswith("call:"):
@@ -434,7 +434,7 @@ class Gemma4Detector(BaseFormatDetector):
                             body
                         ) or self.tool_call_end_token.startswith(body):
                             break
-                        normal_text_chunks.append(TOOL_CALL_START)
+                        output.append_text(TOOL_CALL_START)
                         self.is_inside_tool_call = False
                         continue
                     elif not self.current_func_name:
@@ -510,8 +510,7 @@ class Gemma4Detector(BaseFormatDetector):
             self._buffer = self._buffer[self.parsed_pos :]
             self.parsed_pos = 0
 
-        normal_text = "".join(normal_text_chunks) if normal_text_chunks else ""
-        return StreamingParseResult(calls=calls, normal_text=normal_text)
+        return output
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         """Release text held while waiting for a possible opening marker."""

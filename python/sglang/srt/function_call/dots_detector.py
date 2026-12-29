@@ -216,8 +216,8 @@ class DotsToolDetector(BaseFormatDetector):
     ) -> StreamingParseResult:
         """Buffer incomplete XML and emit every complete call in the new data."""
         self._buffer += new_text
-        normal_parts: list[str] = []
-        calls: list[ToolCallItem] = []
+        output = StreamingParseResult()
+        calls = output.calls
 
         while self._buffer:
             marker_index = self._buffer.find(self.bot_token)
@@ -226,18 +226,17 @@ class DotsToolDetector(BaseFormatDetector):
                     self._buffer, self.bot_token
                 )
                 if partial_len:
-                    normal_parts.append(self._buffer[:-partial_len])
+                    output.append_text(
+                        self._buffer[:-partial_len].replace(self.eot_token, "")
+                    )
                     self._buffer = self._buffer[-partial_len:]
                 else:
-                    normal_parts.append(self._buffer)
+                    output.append_text(self._buffer.replace(self.eot_token, ""))
                     self._buffer = ""
-                normal_parts = [
-                    part.replace(self.eot_token, "") for part in normal_parts
-                ]
                 break
 
             if marker_index > 0:
-                normal_parts.append(self._buffer[:marker_index])
+                output.append_text(self._buffer[:marker_index])
                 self._buffer = self._buffer[marker_index:]
 
             end_index = self._buffer.find(self.eot_token, len(self.bot_token))
@@ -276,14 +275,14 @@ class DotsToolDetector(BaseFormatDetector):
                 if block_calls:
                     calls.extend(block_calls)
                 elif not self.current_tool_name_sent:
-                    normal_parts.append(content.strip())
+                    output.append_text(content.strip())
             except (json.JSONDecodeError, ValueError, TypeError) as exc:
                 logger.warning("Failed to parse streamed dots tool call: %s", exc)
-                normal_parts.append(content.strip())
+                output.append_text(content.strip())
 
             self.current_tool_name_sent = False
 
-        return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
+        return output
 
     def _stream_complete_json_body(
         self, tools: list[Tool], calls: list[ToolCallItem]

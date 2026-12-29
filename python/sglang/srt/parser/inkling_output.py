@@ -35,12 +35,14 @@ class InklingOutputDelta(msgspec.Struct, frozen=True):
     reasoning: str = ""
     content: str = ""
     tool_calls: tuple[InklingToolCall, ...] = ()
+    segments: tuple[tuple[str, str | InklingToolCall], ...] = ()
 
     def merge(self, other: InklingOutputDelta) -> InklingOutputDelta:
         return InklingOutputDelta(
             reasoning=self.reasoning + other.reasoning,
             content=self.content + other.content,
             tool_calls=self.tool_calls + other.tool_calls,
+            segments=self.segments + other.segments,
         )
 
 
@@ -247,8 +249,9 @@ class InklingOutputParser:
             self._prefill_started = True
             self.incomplete_tool_call_indices.add(self._num_tool_calls)
             arguments = self._prefill.arguments
-            delta.tool_calls.append(
-                InklingToolCall(self._num_tool_calls, self._prefill.name, arguments)
+            delta.append(
+                "tool_call",
+                InklingToolCall(self._num_tool_calls, self._prefill.name, arguments),
             )
             self._sent_chars = len(arguments)
         piece = self._decoder.decode(self._tml.tokenizer.decode_bytes([token_id]))
@@ -266,8 +269,8 @@ class InklingOutputParser:
                 break
         if end:
             self._sent_chars += end
-            delta.tool_calls.append(
-                InklingToolCall(self._num_tool_calls, None, piece[:end])
+            delta.append(
+                "tool_call", InklingToolCall(self._num_tool_calls, None, piece[:end])
             )
 
     def _parse(
@@ -334,25 +337,25 @@ class InklingOutputParser:
                 )
             self._release_held_reasoning(delta)
         elif isinstance(content, chat.ToolError):
-            delta.content.append(content.text)
+            delta.append("content", content.text)
         elif isinstance(content, chat.InvokeTool):
             if self._parse_tool_calls and content.text is None:
-                delta.tool_calls.append(self._tool_call(message))
+                delta.append("tool_call", self._tool_call(message))
                 self._num_tool_calls += 1
             else:
-                delta.content.append(self._payload_text())
+                delta.append("content", self._payload_text())
 
     def _emit_text(self, *, text: str, delta: _DeltaBuilder, thinking: bool) -> None:
         if not (self._separate_reasoning and thinking):
-            delta.content.append(text)
+            delta.append("content", text)
         elif self._hold_reasoning:
             self._held_reasoning += text
         else:
-            delta.reasoning.append(text)
+            delta.append("reasoning", text)
 
     def _release_held_reasoning(self, delta: _DeltaBuilder) -> None:
         if self._held_reasoning:
-            delta.reasoning.append(self._held_reasoning)
+            delta.append("reasoning", self._held_reasoning)
             self._held_reasoning = ""
         self._held_recovered = ""
 
@@ -416,7 +419,7 @@ class InklingOutputParser:
         else:
             emitted = "" if self._held_reasoning else self._streamed
             if text.startswith(emitted):
-                delta.content.append(text[len(emitted) :])
+                delta.append("content", text[len(emitted) :])
             self._held_reasoning = ""
             self._held_recovered = ""
         self._stream = self._parser.parse_stream()
@@ -470,13 +473,31 @@ def native_byte_ids(spec: str = "inkling") -> tuple[int, ...]:
 
 class _DeltaBuilder:
     def __init__(self):
-        self.reasoning: list[str] = []
-        self.content: list[str] = []
-        self.tool_calls: list[InklingToolCall] = []
+        self.segments: list[tuple[str, str | InklingToolCall]] = []
+        self._text: list[str] = []
+        self._kind = ""
+
+    def append(self, kind: str, value: str | InklingToolCall) -> None:
+        if not value:
+            return
+        if kind != self._kind:
+            self._flush_text()
+            self._kind = kind
+        if isinstance(value, InklingToolCall):
+            self.segments.append((kind, value))
+        else:
+            self._text.append(value)
+
+    def _flush_text(self) -> None:
+        if self._text:
+            self.segments.append((self._kind, "".join(self._text)))
+            self._text.clear()
 
     def build(self) -> InklingOutputDelta:
+        self._flush_text()
         return InklingOutputDelta(
-            reasoning="".join(self.reasoning),
-            content="".join(self.content),
-            tool_calls=tuple(self.tool_calls),
+            reasoning="".join(v for k, v in self.segments if k == "reasoning"),
+            content="".join(v for k, v in self.segments if k == "content"),
+            tool_calls=tuple(v for k, v in self.segments if k == "tool_call"),
+            segments=tuple(self.segments),
         )

@@ -490,6 +490,42 @@ def test_held_reasoning_streams_only_at_the_thinking_boundary(
     assert per_chunk == [("", ""), ("", ""), ("left�mid��right", ""), ("", "A")]
 
 
+def test_chat_call_precedes_trailing_text(serving_context, served):
+    """A tool call reaches the client before text from the same token batch."""
+    from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+    adapter = _inkling2_serving(served)._encoding_adapter
+    ids = _ids(*_THINKING_CALL_OUTPUT[4:9], *_message("text", "Done."))
+    lines = adapter.stream_chat_chunks(
+        content={
+            "output_ids": ids,
+            "meta_info": {
+                "id": "chatcmpl-1",
+                "completion_tokens": len(ids),
+                "finish_reason": {"type": "stop"},
+            },
+        },
+        index=0,
+        request=ChatCompletionRequest(
+            model="m",
+            messages=[{"role": "user", "content": "weather?"}],
+            tools=[_WEATHER_TOOL],
+            stream=True,
+        ),
+        created=0,
+        parser_dict={},
+        has_tool_calls={},
+        choice_logprobs=None,
+        finish_reason_type="stop",
+        usage=None,
+    )
+    call, text = [
+        json.loads(line.removeprefix("data: "))["choices"][0]["delta"] for line in lines
+    ]
+    assert json.loads(call["tool_calls"][0]["function"]["arguments"]) == {"city": "SF"}
+    assert text["content"] == "Done."
+
+
 @pytest.mark.parametrize("incremental", [False, True])
 def test_abort_never_completes_an_open_tool_call(serving_context, served, incremental):
     """Bug regression: an abort while a call with complete JSON was still open

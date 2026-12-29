@@ -6114,7 +6114,7 @@ class TestMuseSparkFunctionCallParser(CustomTestCase):
                 )
 
 
-class TestStreamChunkOrder(unittest.TestCase):
+class TestStreamChunkOrder(CustomTestCase):
     """Text and calls streamed in one chunk keep their generation order."""
 
     def setUp(self):
@@ -6144,6 +6144,29 @@ class TestStreamChunkOrder(unittest.TestCase):
             )
             for text, calls in self.parser.parse_stream_segments(chunk)
         ]
+
+    def test_call_closes_before_intervening_text(self):
+        """Text arrives after the first complete arguments and before the next call."""
+        parser = FunctionCallParser(
+            tools=self.parser.tools, tool_call_parser="qwen3_coder"
+        )
+        first = "<tool_call><function=get_weather><parameter=city>Paris</parameter>"
+        close = "</function></tool_call>"
+        segments = parser.parse_stream_segments(first)
+        segments += parser.parse_stream_segments(
+            close + "Next." + first.replace("Paris", "Rome") + close, finished=True
+        )
+        args = ["", ""]
+        events = []
+        for text, calls in segments:
+            if text:
+                events.append((text, json.loads(args[0])))
+            for call in calls:
+                if call.name:
+                    events.append(call.tool_index)
+                args[call.tool_index] += call.parameters
+        self.assertEqual(events, [0, ("Next.", {"city": "Paris"}), 1])
+        self.assertEqual(json.loads(args[1]), {"city": "Rome"})
 
     def test_calls_split_by_text_all_come_in_their_chunk(self):
         chunk = "Sure." + self._call("Paris") + " Mid " + self._call("Rome") + " End"

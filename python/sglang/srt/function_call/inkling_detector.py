@@ -162,13 +162,13 @@ class InklingDetector(BaseFormatDetector):
             self._buffer = ""
             return StreamingParseResult(normal_text=out)
 
-        normal_parts: list[str] = []
-        calls: list[ToolCallItem] = []
+        output = StreamingParseResult()
+        calls = output.calls
         while self._buffer:
             marker_pos, marker_token, is_json = self._next_tool_marker(self._buffer, 0)
             if marker_pos is None:
                 safe, hold = self._split_safe_text(self._buffer)
-                normal_parts.append(self._clean_normal_text(safe))
+                output.append_text(self._clean_normal_text(safe))
                 self._buffer = hold
                 break
 
@@ -178,7 +178,7 @@ class InklingDetector(BaseFormatDetector):
             if eot == -1:
                 # Region incomplete — emit only the text before it and hold the
                 # marker + partial body so name/args stay atomic until the close.
-                normal_parts.append(self._clean_normal_text(prefix))
+                output.append_text(self._clean_normal_text(prefix))
                 self._buffer = self._buffer[marker_pos:]
                 break
 
@@ -189,12 +189,12 @@ class InklingDetector(BaseFormatDetector):
                     return self._stream_recover_or_fallback(tools)
             else:
                 call = self._text_tool_call(body, self._stream_call_index)
-            normal_parts.append(self._clean_normal_text(prefix))
+            output.append_text(self._clean_normal_text(prefix))
             calls.append(call)
             self._stream_call_index += 1
             self._buffer = self._buffer[eot + len(self.eot_token) :]
 
-        return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
+        return output
 
     def _stream_recover_or_fallback(self, tools: List[Tool]) -> StreamingParseResult:
         # A call failed to frame: recover one call from the last marker, then

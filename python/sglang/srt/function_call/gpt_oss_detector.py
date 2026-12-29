@@ -142,8 +142,8 @@ class GptOssDetector(BaseFormatDetector):
         if not hasattr(self, "_tool_indices"):
             self._tool_indices = self._get_tool_indices(tools)
 
-        calls = []
-        normal_text = ""
+        output = StreamingParseResult()
+        calls = output.calls
 
         for event in events:
             if event.event_type == "tool_call":
@@ -187,12 +187,12 @@ class GptOssDetector(BaseFormatDetector):
                     self.current_tool_name_sent = False
 
             elif event.event_type == "normal":
-                normal_text += event.content
+                output.append_text(event.content)
 
         # Clear buffer since HarmonyParser handles buffering
         self._buffer = ""
 
-        return StreamingParseResult(normal_text=normal_text, calls=calls)
+        return output
 
     def _extract_tool_call_from_event(
         self, content: str, tool_indices: dict, tool_index: int

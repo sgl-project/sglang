@@ -242,20 +242,27 @@ class InklingChatEncodingAdapter:
         history_tool_calls_cnt = self._hooks.history_tool_calls_count(request)
         if delta.tool_calls:
             has_tool_calls[index] = True
-        return token_output_sse_chunks(
-            chunk_id=content["meta_info"]["id"],
-            created=created,
-            model=request.model,
-            index=index,
-            usage=usage,
-            logprobs=choice_logprobs,
-            reasoning=delta.reasoning,
-            content=delta.content,
-            tool_calls=[
-                self._tool_call(call, history_tool_calls_cnt)
-                for call in delta.tool_calls
-            ],
-        )
+        chunks = []
+        for kind, value in delta.segments or (("", ""),):
+            chunks.extend(
+                token_output_sse_chunks(
+                    chunk_id=content["meta_info"]["id"],
+                    created=created,
+                    model=request.model,
+                    index=index,
+                    usage=usage,
+                    logprobs=choice_logprobs,
+                    reasoning=value if kind == "reasoning" else "",
+                    content=value if kind == "content" else "",
+                    tool_calls=(
+                        [self._tool_call(value, history_tool_calls_cnt)]
+                        if kind == "tool_call"
+                        else []
+                    ),
+                )
+            )
+            choice_logprobs = None
+        return chunks
 
     def parse_responses_output(
         self,
@@ -316,9 +323,7 @@ class InklingChatEncodingAdapter:
             return ToolCall(
                 index=call.index, function=FunctionResponse(arguments=call.arguments)
             )
-        call_item = ToolCallItem(
-            tool_index=call.index, name=call.name, parameters=call.arguments
-        )
+        call_item = _tool_item(call)
         return ToolCall(
             id=self._hooks.tool_call_id(call_item, history_tool_calls_cnt),
             index=call.index,
@@ -341,9 +346,9 @@ class InklingResponsesStream:
         )
         self._incremental = get_serving().incremental_streaming_output
 
-    def step(
+    def _step_delta(
         self, chunk: dict[str, Any], finish_reason: dict[str, Any] | None
-    ) -> tuple[str, str, list[ToolCallItem]]:
+    ) -> InklingOutputDelta:
         new_output_ids = select_new_output_ids(
             output_ids=chunk.get("output_ids") or [],
             num_consumed_tokens=self._parser.num_consumed_tokens,
@@ -360,7 +365,22 @@ class InklingResponsesStream:
                 finish_reason=finish_reason,
                 keep_matched_stop=False,
             )
+        return delta
+
+    def step(
+        self, chunk: dict[str, Any], finish_reason: dict[str, Any] | None
+    ) -> tuple[str, str, list[ToolCallItem]]:
+        delta = self._step_delta(chunk, finish_reason)
         return delta.reasoning, delta.content, _tool_call_items(delta)
+
+    def step_segments(
+        self, chunk: dict[str, Any], finish_reason: dict[str, Any] | None
+    ) -> tuple[tuple[str, str | ToolCallItem], ...]:
+        delta = self._step_delta(chunk, finish_reason)
+        return tuple(
+            (kind, _tool_item(value) if kind == "tool_call" else value)
+            for kind, value in delta.segments
+        )
 
 
 def _finish(
@@ -380,11 +400,14 @@ def _finish(
     )
 
 
+def _tool_item(call: InklingToolCall) -> ToolCallItem:
+    return ToolCallItem(
+        tool_index=call.index, name=call.name, parameters=call.arguments
+    )
+
+
 def _tool_call_items(delta: InklingOutputDelta) -> list[ToolCallItem]:
-    return [
-        ToolCallItem(tool_index=call.index, name=call.name, parameters=call.arguments)
-        for call in delta.tool_calls
-    ]
+    return [_tool_item(call) for call in delta.tool_calls]
 
 
 def _pop_assistant_prefix(

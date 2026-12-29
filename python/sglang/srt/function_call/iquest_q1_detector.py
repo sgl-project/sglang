@@ -60,17 +60,18 @@ class IQuestQ1Detector(Glm47MoeDetector):
 
     def parse_streaming_increment(self, new_text, tools):
         self._buffer += new_text
-        normal, calls = [], []
+        output = StreamingParseResult()
+        calls = output.calls
         while True:
             if not self._inside_call:
                 start = self._buffer.find(self.bot_token)
                 if start < 0:
                     keep = self._ends_with_partial_token(self._buffer, self.bot_token)
                     end = len(self._buffer) - keep
-                    normal.append(self._buffer[:end])
+                    output.append_text(self._buffer[:end])
                     self._buffer = self._buffer[end:]
                     break
-                normal.append(self._buffer[:start])
+                output.append_text(self._buffer[:start])
                 self._buffer = self._buffer[start + len(self.bot_token) :]
                 self._inside_call = True
             end = self._buffer.find(self.eot_token)
@@ -81,7 +82,7 @@ class IQuestQ1Detector(Glm47MoeDetector):
             self._inside_call = False
             action = self._parse_body(body, tools)
             if action is None:
-                normal.append(self.bot_token + body + self.eot_token)
+                output.append_text(self.bot_token + body + self.eot_token)
                 continue
             for call in self.parse_base_json(action, tools):
                 call.tool_index = len(self.prev_tool_call_arr)
@@ -90,7 +91,7 @@ class IQuestQ1Detector(Glm47MoeDetector):
                 self.streamed_args_for_tool.append(call.parameters)
                 self.current_tool_id = call.tool_index
                 self.current_tool_name_sent = True
-        return StreamingParseResult(normal_text="".join(normal), calls=calls)
+        return output
 
     def finish(self, tools):
         text = (self.bot_token if self._inside_call else "") + self._buffer

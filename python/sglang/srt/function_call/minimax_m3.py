@@ -165,8 +165,8 @@ class MinimaxM3Detector(BaseFormatDetector):
     ) -> StreamingParseResult:
         self._buffer += new_text
         self._buffer = self._normalize_tag_spacing(self._buffer)
-        normal_text = ""
-        calls: List[ToolCallItem] = []
+        output = StreamingParseResult()
+        calls = output.calls
 
         while True:
             if not self._in_tool_call:
@@ -175,11 +175,11 @@ class MinimaxM3Detector(BaseFormatDetector):
                     flush_length = self._flushable_prefix_length(
                         self._buffer, self.TOOL_CALL_START
                     )
-                    normal_text += self._buffer[:flush_length]
+                    output.append_text(self._buffer[:flush_length])
                     self._buffer = self._buffer[flush_length:]
                     break
 
-                normal_text += self._buffer[:start]
+                output.append_text(self._buffer[:start])
                 self._buffer = self._buffer[start + len(self.TOOL_CALL_START) :]
                 self._in_tool_call = True
                 self._current_function_name = None
@@ -205,7 +205,7 @@ class MinimaxM3Detector(BaseFormatDetector):
             elif not self._consume_scalar_param(calls):
                 break
 
-        return StreamingParseResult(normal_text=normal_text, calls=calls)
+        return output
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         # Outside a tool call the buffer only holds a possible marker prefix
