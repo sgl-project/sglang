@@ -81,6 +81,9 @@ LOAD_JOIN_TIMEOUT_SECONDS = 60.0
 MATCH_FRACTION_WARN = 0.9
 MATCH_FRACTION_ERROR = 0.5
 PROFILE_SEED = 42
+# Relative to one cell's residual: low enough to keep a measured bend, high enough
+# to bridge probes that no cell sits next to.
+THETA_BEND_WEIGHT = 0.3
 REQUIRED_SIMULATE_ACC_LEN = 1.0
 RANDOM_TOKEN_LOW = 1000
 RANDOM_TOKEN_HIGH_MARGIN = 1000
@@ -1192,9 +1195,21 @@ def build_additive_table_from_cells(*, cells: list[dict]) -> SpsAdditiveCostTabl
         raise RuntimeError(
             f"Off-diagonal fit needs at least 4 cells, got {len(cells)}."
         )
-    bias, alpha, theta, _rel, _stats = ols_resid_backfit(cells)
+    bias, alpha, theta, _rel, stats = ols_resid_backfit(cells)
     bs_probes = sorted(alpha)
     m_probes = sorted(theta)
+    if len({(c["bs"], c["M"]) for c in cells}) == len(bs_probes):
+        logger.warning(
+            "Every batch size was measured at one verify length, so the fit cannot "
+            "separate the verify cost from the batch cost; sweep two or more --fracs."
+        )
+    logger.info(
+        "Verify cost is linear between %s probes over M=%s..%s; residual %.3f ms RMS.",
+        len(m_probes),
+        m_probes[0],
+        m_probes[-1],
+        stats["rms_ms"],
+    )
     return SpsAdditiveCostTable(
         bias_seconds=bias,
         bs_probes=bs_probes,
@@ -1204,59 +1219,46 @@ def build_additive_table_from_cells(*, cells: list[dict]) -> SpsAdditiveCostTabl
     )
 
 
-def ols_resid_backfit(cells: list, mbin_w: int = 64):
-    def mbin(m):
-        return round(m / mbin_w) * mbin_w
+def _interp_weights(xs: np.ndarray, probes: list[int]) -> np.ndarray:
+    """Weights W such that W @ values == np.interp(xs, probes, values)."""
+    return np.stack([np.interp(xs, probes, unit) for unit in np.eye(len(probes))], 1)
 
-    def m_weights(m):
-        """Each M probe's share of theta(m)."""
-        if not fit_slope:
-            return {mbin(m): 1.0}
-        low, high = mbins
-        share = (m - low) / (high - low)
-        return {low: 1.0 - share, high: share}
 
+def ols_resid_backfit(cells: list, probe_spacing: int = 32):
+    """Fit T = bias + alpha[bs] + theta(M), with theta linear between M probes.
+
+    SpsAdditiveCostTable.step_time interpolates theta the same way.
+    """
     bslist = sorted({c["bs"] for c in cells})
-    mbins = sorted({mbin(c["M"]) for c in cells})
-    # One bin prices every verify budget the same. A bin per M has more unknowns
-    # than cells, since M differs in nearly every cell, so fit one slope instead.
-    # Batch sizes with a single M each cannot separate it from alpha.
-    fit_slope = len(mbins) == 1 and len({(c["bs"], c["M"]) for c in cells}) > len(
-        bslist
+    lengths = np.array([c["M"] for c in cells], dtype=float)
+    low, high = int(lengths.min()), int(lengths.max())
+    inner_probes = range(
+        (low // probe_spacing + 1) * probe_spacing, high, probe_spacing
     )
-    if fit_slope:
-        lengths = [c["M"] for c in cells]
-        mbins = [min(lengths), max(lengths)]
-    bs_col = {b: i for i, b in enumerate(bslist[1:])}
-    m_col = {m: i for i, m in enumerate(mbins[1:])}
-    num_cols = 1 + len(bs_col) + len(m_col)
+    m_probes = sorted({low, *inner_probes, high})
 
-    design = np.zeros((len(cells), num_cols))
+    # Column 0 is the bias. alpha and theta are zero at their first probe.
+    bs_design = np.array([[c["bs"] == b for b in bslist[1:]] for c in cells])
+    m_design = _interp_weights(lengths, m_probes)[:, 1:]
+    design = np.hstack([np.ones((len(cells), 1)), bs_design, m_design])
     target = np.array([c["T"] for c in cells], dtype=float)
-    for row, c in enumerate(cells):
-        design[row, 0] = 1.0
-        if c["bs"] in bs_col:
-            design[row, 1 + bs_col[c["bs"]]] = 1.0
-        for m, weight in m_weights(c["M"]).items():
-            if m in m_col:
-                design[row, 1 + len(bs_col) + m_col[m]] = weight
 
-    beta, _, _, _ = np.linalg.lstsq(design, target, rcond=None)
+    # A wide sweep has more probes than cells. Penalizing slope changes between
+    # neighboring probes fills the gaps with a straight line.
+    slopes = np.diff(np.eye(len(m_probes)), axis=0) / np.diff(m_probes)[:, None]
+    bends = np.diff(slopes, axis=0)[:, 1:] * probe_spacing * THETA_BEND_WEIGHT
+    penalty = np.hstack([np.zeros((len(bends), len(bslist))), bends])
+
+    beta, _, _, _ = np.linalg.lstsq(
+        np.vstack([design, penalty]),
+        np.concatenate([target, np.zeros(len(penalty))]),
+        rcond=None,
+    )
     bias = float(beta[0])
-    alpha = {bslist[0]: 0.0}
-    for b in bslist[1:]:
-        alpha[b] = float(beta[1 + bs_col[b]])
-    theta = {mbins[0]: 0.0}
-    for m in mbins[1:]:
-        theta[m] = float(beta[1 + len(bs_col) + m_col[m]])
+    alpha = dict(zip(bslist, [0.0, *beta[1 : len(bslist)].tolist()]))
+    theta = dict(zip(m_probes, [0.0, *beta[len(bslist) :].tolist()]))
 
-    resid = [
-        c["T"]
-        - bias
-        - alpha[c["bs"]]
-        - sum(theta[m] * weight for m, weight in m_weights(c["M"]).items())
-        for c in cells
-    ]
+    resid = (target - design @ beta).tolist()
     rel = [abs(r) / c["T"] * 100 for r, c in zip(resid, cells)]
     rms = (sum(r * r for r in resid) / len(resid)) ** 0.5
     tbar = statistics.fmean(c["T"] for c in cells)
@@ -1275,7 +1277,7 @@ def ols_resid_backfit(cells: list, mbin_w: int = 64):
         "r2": r2,
         "n": len(cells),
         "alpha_se": probe_se(lambda c: c["bs"]),
-        "theta_se": probe_se(lambda c: mbin(c["M"])),
+        "theta_se": probe_se(lambda c: min(m_probes, key=lambda m: abs(m - c["M"]))),
     }
     return bias, alpha, theta, rel, stats
 
