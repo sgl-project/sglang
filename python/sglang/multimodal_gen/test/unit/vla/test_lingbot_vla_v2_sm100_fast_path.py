@@ -23,7 +23,7 @@ from sglang.multimodal_gen.runtime.models.vlas.lingbot_vla_v2_core import (
     _attention,
     _pack_linears_zero_copy,
     _PackedKVCache,
-    can_use_lingbot_vla_sm100_fast_path,
+    can_use_lingbot_vla_fast_path,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -35,11 +35,27 @@ requires_cuda = pytest.mark.skipif(
 )
 
 
-def test_sm100_dispatch_on_current_device() -> None:
+def test_fast_path_dispatch_on_current_device(monkeypatch) -> None:
+    flag = "SGLANG_DIFFUSION_LINGBOT_VLA_SM90_FAST_PATH"
     sm = torch.cuda.get_device_capability()
-    expected = torch.version.cuda is not None and sm in ((10, 0), (10, 3))
-    enabled = can_use_lingbot_vla_sm100_fast_path("cuda", torch.bfloat16, "lossless")
-    assert enabled == expected
+    cuda = torch.version.cuda is not None
+    dispatch = can_use_lingbot_vla_fast_path
+
+    monkeypatch.delenv(flag, raising=False)
+    for quality in ("lossless", "high"):
+        assert dispatch("cuda", torch.bfloat16, quality) == (
+            cuda and sm in ((10, 0), (10, 3))
+        )
+
+    monkeypatch.setenv(flag, "1")
+    for quality in ("lossless", "high"):
+        assert dispatch("cuda", torch.bfloat16, quality) == (
+            cuda and (sm in ((10, 0), (10, 3)) or (sm == (9, 0) and quality == "high"))
+        )
+    assert not dispatch("cuda", torch.bfloat16, "exact")
+    assert not dispatch("cuda", torch.bfloat16, "lossless", is_robotwin=True)
+    assert not dispatch("cuda", torch.float16, "lossless")
+    assert not dispatch("cpu", torch.bfloat16, "lossless")
 
 
 def _rmsnorm_fp64(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:

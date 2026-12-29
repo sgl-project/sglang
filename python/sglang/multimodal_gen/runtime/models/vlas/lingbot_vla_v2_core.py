@@ -24,6 +24,7 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 )
 from transformers.vision_utils import get_vision_position_ids
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 
 _prefix_runtime_ctx: ContextVar[tuple[Any, tuple[int, ...] | None]] = ContextVar(
@@ -42,17 +43,19 @@ def lingbot_vla_prefix_runtime(
         _prefix_runtime_ctx.reset(token)
 
 
-def is_sm100_or_sm103_device(device: torch.device | str | None) -> bool:
-    if device is None:
+def is_lingbot_vla_fast_device(device: torch.device | str | None) -> bool:
+    if device is None or torch.version.cuda is None:
         return False
     dev = torch.device(device)
     if dev.type != "cuda" or not torch.cuda.is_available():
         return False
-    major, minor = torch.cuda.get_device_capability(dev)
-    return major == 10 and minor in (0, 3)
+    sm = torch.cuda.get_device_capability(dev)
+    return sm in ((10, 0), (10, 3)) or (
+        sm == (9, 0) and envs.SGLANG_DIFFUSION_LINGBOT_VLA_SM90_FAST_PATH
+    )
 
 
-def can_use_lingbot_vla_sm100_fast_path(
+def can_use_lingbot_vla_fast_path(
     device: torch.device | str | None,
     dtype: torch.dtype,
     quality: str,
@@ -63,7 +66,17 @@ def can_use_lingbot_vla_sm100_fast_path(
         not is_robotwin
         and quality in ("lossless", "high")
         and dtype == torch.bfloat16
-        and is_sm100_or_sm103_device(device)
+        and is_lingbot_vla_fast_device(device)
+        and (quality == "high" or torch.cuda.get_device_capability(device) != (9, 0))
+    )
+
+
+def _supports_sm90_layout(expert, heads, kv_heads):
+    return (
+        (heads, kv_heads, expert.width, expert.experts, expert.top_k)
+        == (32, 8, 768, 32, 4)
+        and expert.release_cuda_norm
+        and expert.release_cuda_experts
     )
 
 
@@ -535,7 +548,7 @@ class PrefixModel(nn.Module):
         quality: str = "lossless",
     ):
         if (
-            can_use_lingbot_vla_sm100_fast_path(
+            can_use_lingbot_vla_fast_path(
                 images.device,
                 images.dtype,
                 quality,
@@ -543,6 +556,14 @@ class PrefixModel(nn.Module):
             )
             and self.qwen.config.text_config.head_dim == 128
             and self.qwen.config.vision_config.num_heads > 0
+            and (
+                torch.cuda.get_device_capability(images.device) != (9, 0)
+                or _supports_sm90_layout(
+                    self._expert_config,
+                    self.qwen.config.text_config.num_attention_heads,
+                    self.qwen.config.text_config.num_key_value_heads,
+                )
+            )
         ):
             prefix_graph, grid_thw_key = _prefix_runtime_ctx.get()
             grids = image_grid_thw.reshape(-1, 3)
@@ -1050,7 +1071,7 @@ class ActionModel(nn.Module):
     def forward(self, state, noise, prefix, num_steps, quality: str):
         kv, valid, offset = prefix
         if (
-            can_use_lingbot_vla_sm100_fast_path(
+            can_use_lingbot_vla_fast_path(
                 noise.device,
                 noise.dtype,
                 quality,
@@ -1059,6 +1080,12 @@ class ActionModel(nn.Module):
             and self._expert_config.release_cuda_experts
             and self._expert_config.top_k == 4
             and self._head_dim == 128
+            and (
+                torch.cuda.get_device_capability(noise.device) != (9, 0)
+                or _supports_sm90_layout(
+                    self._expert_config, self._num_heads, self._num_kv_heads
+                )
+            )
         ):
             if isinstance(kv, _PackedKVCache):
                 return self._forward_sm100(

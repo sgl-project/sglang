@@ -970,6 +970,7 @@ def _lingbot_vla_sum_topk4_add_shared_res_norm_kernel(
     HAS_SHARED: tl.constexpr,
     HAS_RES: tl.constexpr,
     HAS_NEXT_NORM: tl.constexpr,
+    SEQUENTIAL_SUM: tl.constexpr,
     K: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
@@ -985,7 +986,12 @@ def _lingbot_vla_sum_topk4_add_shared_res_norm_kernel(
     p2 = tl.load(partial_ptr + b + 2 * K + cols, mask=mask, other=0.0)
     p3 = tl.load(partial_ptr + b + 3 * K + cols, mask=mask, other=0.0)
     out_ty = out_ptr.dtype.element_ty
-    val = ((p0 + p1) + (p2 + p3)).to(out_ty).to(tl.float32)
+    # Match the reference MoE reduction on Hopper without changing Blackwell.
+    if SEQUENTIAL_SUM:
+        val = ((p0 + p1) + p2) + p3
+    else:
+        val = (p0 + p1) + (p2 + p3)
+    val = val.to(out_ty).to(tl.float32)
     if HAS_SHARED:
         sh = tl.load(shared_ptr + row64 * K + cols, mask=mask, other=0.0).to(tl.float32)
         val = (val + sh).to(out_ty).to(tl.float32)
@@ -1098,6 +1104,7 @@ def lingbot_vla_routed_experts_sm100(
             HAS_SHARED=shared_out is not None,
             HAS_RES=residual is not None,
             HAS_NEXT_NORM=has_next,
+            SEQUENTIAL_SUM=torch.cuda.get_device_capability(hidden.device) == (9, 0),
             K=width,
             BLOCK_K=block_k,
             num_warps=4,

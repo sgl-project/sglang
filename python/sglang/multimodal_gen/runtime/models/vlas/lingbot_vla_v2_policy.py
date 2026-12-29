@@ -33,7 +33,7 @@ from sglang.multimodal_gen.runtime.models.vlas.lingbot_vla_v2_core import (
     ExpertConfig,
     PrefixModel,
     _PackedKVCache,
-    is_sm100_or_sm103_device,
+    is_lingbot_vla_fast_device,
     lingbot_vla_prefix_runtime,
 )
 
@@ -244,7 +244,7 @@ class LingbotVlaV2Policy(nn.Module):
                 if (
                     not robotwin
                     and dtype == torch.bfloat16
-                    and is_sm100_or_sm103_device(device)
+                    and is_lingbot_vla_fast_device(device)
                 ):
                     model.prefix_graph = VLATensorGraphRunner(
                         "LingBot prefix", enabled=True, max_entries=1

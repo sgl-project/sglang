@@ -210,12 +210,14 @@ def test_rejects_incomplete_and_incompatible_shards(tmp_path, bad_input, error):
 
 @pytest.mark.parametrize("robotwin", [False, True])
 @pytest.mark.parametrize(
-    "arch", [None, (7, 5), (8, 0), (8, 9), (9, 0), (10, 0), (12, 0)]
+    "arch", [None, (7, 5), (8, 0), (8, 9), (9, 0), (10, 0), (10, 3), (12, 0)]
 )
 def test_loader_selects_cuda_experts_and_graph(tmp_path, monkeypatch, arch, robotwin):
     # An empty module exercises the CUDA loader settings on CPU-only machines.
     model = nn.Module()
     model.action_graph = None
+    model.prefix_graph = model.grouped_prefix_graph = None
+    monkeypatch.setenv("SGLANG_DIFFUSION_LINGBOT_VLA_SM90_FAST_PATH", "1")
     if robotwin:
         monkeypatch.setattr(
             lingbot_vla_v2_policy, "_release_path", lambda *_: (tmp_path, tmp_path)
@@ -255,6 +257,13 @@ def test_loader_selects_cuda_experts_and_graph(tmp_path, monkeypatch, arch, robo
         assert (model.action_graph is not None) == (
             arch is not None and (robotwin or arch >= (8, 0))
         )
+        expect_prefix = (
+            torch.cuda.is_available()
+            and not robotwin
+            and arch in ((9, 0), (10, 0), (10, 3))
+        )
+        assert (model.prefix_graph is not None) == expect_prefix
+        assert (model.grouped_prefix_graph is not None) == expect_prefix
         assert cudnn.allow_tf32
         assert matmul.allow_tf32
     finally:
