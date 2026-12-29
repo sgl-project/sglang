@@ -53,7 +53,7 @@ def _zeros(*shape, dtype=torch.int32):
     return torch.zeros(shape, dtype=dtype, device="npu")
 
 
-def _plan(*, sparse_width=_SPARSE_WIDTH, **optional):
+def _plan(*, sparse_width=_SPARSE_WIDTH):
     return DraftMetadataPlan(
         start_pos=_zeros(_BS),
         seqused=_zeros(_BS),
@@ -64,10 +64,8 @@ def _plan(*, sparse_width=_SPARSE_WIDTH, **optional):
         page_table=_zeros(_BS, _PAGES),
         window=_WINDOW,
         draft_width=_BLOCK,
-        index_topk=16,
         ring=_RING,
         page_size=_PAGE_SIZE,
-        **optional,
     )
 
 
@@ -109,47 +107,16 @@ def _check_swa(
 
 @unittest.skipUnless(_HAS_NPU, "NPU required")
 class TestDraftMetadataGlueNpu(CustomTestCase):
-    def test_matches_torch_reference_full(self):
+    def test_swa_partial_batch_unaligned_width(self):
         inputs = _inputs(
             seq_lens=[12, 70, 5, 0],
             req_pool=[3, 1, 0, 2],
             valid_from=[2, 66, 0, 6],
             num_reqs=3,
         )
-        floor = torch.tensor([0, 68, 3, 0], dtype=torch.int32).repeat_interleave(_BLOCK)
-        ratios = (1, 2)
-
-        plan = _plan(
-            sparse_width=_WINDOW + _BLOCK,
-            cycle_state=_zeros(_BS),
-            live_mask=_zeros(_TOKENS, dtype=torch.bool),
-            win_indices=_zeros(_TOKENS, 1, _WINDOW),
-            win_lengths=_zeros(_TOKENS, 1),
-            cmp_lengths=tuple(_zeros(_TOKENS, 1) for _ in ratios),
-            ratios=ratios,
-        )
-        build_draft_metadata(plan=plan, **inputs, floor=floor.to("npu"))
+        plan = _plan(sparse_width=_WINDOW + _BLOCK)
+        build_draft_metadata(plan=plan, **inputs)
         _check_swa(plan, **inputs)
-
-        pos = inputs["positions"].cpu()
-        live = (inputs["final_lens"].cpu() > _BLOCK).repeat_interleave(_BLOCK)
-        torch.testing.assert_close(plan.live_mask.cpu(), live)
-        torch.testing.assert_close(
-            plan.cycle_state.cpu(), inputs["req_pool"].cpu().int()
-        )
-        start = torch.maximum(pos + 1 - _WINDOW, floor)
-        window = start[:, None] + torch.arange(_WINDOW)
-        valid = live[:, None] & (window <= pos[:, None])
-        torch.testing.assert_close(
-            plan.win_indices.cpu(), window.masked_fill(~valid, -1).int()[:, None]
-        )
-        torch.testing.assert_close(
-            plan.win_lengths.cpu(), valid.sum(1, keepdim=True).int()
-        )
-
-        for ratio, lengths in zip(ratios, plan.cmp_lengths):
-            count = ((pos + 1) // ratio).clamp_max(plan.index_topk)
-            torch.testing.assert_close(lengths.cpu(), (count * live).int()[:, None])
 
     def test_matches_torch_reference_swa_only_and_npu_graph_replay(self):
         inputs = _inputs(

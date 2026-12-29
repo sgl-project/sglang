@@ -1567,10 +1567,8 @@ class Envs:
     # Enable only on CANN 9.2.x with an sgl-kernel-npu build that provides
     # flash_attn and flash_attn_metadata. Leave disabled on other CANN versions.
     SGLANG_NPU_USE_CANN_FLASH_ATTN = EnvBool(False)
-    # DeepSeek-V4.1 DSpark draft metadata glue: build the draft replay metadata
-    # (window/compressed lengths, ring-wrapped draft sparse positions, ring SWA
-    # slots, page table, and shared seq scalars) in one graph-capturable Triton
-    # launch instead of the per-replay PyTorch op chain.
+    # DeepSeek-V4.1 DSpark draft metadata glue: build SWA-ring replay metadata
+    # in one graph-capturable Triton launch instead of the PyTorch op chain.
     SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED = EnvBool(False)
 
     # ===================================================================

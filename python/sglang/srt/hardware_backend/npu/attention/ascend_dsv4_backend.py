@@ -83,9 +83,7 @@ logger = logging.getLogger(__name__)
 
 
 def _dsv41_is_capturing() -> bool:
-    """Whether the current stream is inside a graph capture (CUDA or NPU)."""
-    if torch.cuda.is_available():
-        return torch.cuda.is_current_stream_capturing()
+    """Whether the current NPU stream is inside a graph capture."""
     if hasattr(torch, "npu") and torch.npu.is_available():
         try:
             return torch.npu.is_current_stream_capturing()
@@ -4370,7 +4368,6 @@ class DeepseekV4AscendAttnBackend(
             )
             return None
 
-        ratios = tuple(int(r) for r in self._dsv41_low_ratios())
         return DraftMetadataPlan(
             start_pos=metadata.start_pos,
             seqused=metadata.seqused,
@@ -4381,17 +4378,8 @@ class DeepseekV4AscendAttnBackend(
             page_table=self.graph_metadata["swa_page_table"],
             window=int(self._dsv4_sliding_window_size),
             draft_width=int(draft_width),
-            index_topk=int(self._dsv4_index_topk),
             ring=int(self._draft_swa_ring_size),
             page_size=int(self.page_size),
-            cycle_state=getattr(metadata, "dsv4_cycle_state_block_table", None),
-            live_mask=getattr(metadata, "dsv41_live_mask_buf", None),
-            win_indices=getattr(metadata, "dsv41_win_sparse_indices", None),
-            win_lengths=getattr(metadata, "dsv41_win_topk_length", None),
-            cmp_lengths=tuple(
-                getattr(metadata, f"dsv41_cmp_topk_length_c{ratio}") for ratio in ratios
-            ),
-            ratios=ratios,
         )
 
     def _copy_page_table_into_graph(self, key: str, src: torch.Tensor) -> None:
@@ -5256,10 +5244,7 @@ class DeepseekV4AscendAttnBackend(
             return False
 
         positions = ctx.forward_batch.positions
-        return (
-            positions is not None
-            and positions.numel() == ctx.bs * ctx.tokens_per_bs
-        )
+        return positions is not None and positions.numel() == ctx.bs * ctx.tokens_per_bs
 
     def _refresh_draft_metadata_glue(self, ctx) -> bool:
         """One fused launch for the draft replay metadata."""
@@ -5283,7 +5268,6 @@ class DeepseekV4AscendAttnBackend(
                 req_pool=fb.req_pool_indices.reshape(-1),
                 num_reqs=num_reqs,
                 valid_from=getattr(self.token_to_kv_pool, "swa_valid_from", None),
-                floor=getattr(fm, "dsv41_win_floor", None),
             )
         except Exception:
             if _dsv41_is_capturing():
@@ -5296,8 +5280,6 @@ class DeepseekV4AscendAttnBackend(
             )
             return False
 
-        if self._dsv4_has_low_ratio:
-            self._refresh_graph_dsv41_index_page_tables(fm)
         self._refresh_graph_explicit_state_block_tables(ctx)
         self._refresh_graph_kernel_metadata(ctx)
         self.forward_metadata = fm
