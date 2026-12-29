@@ -1,5 +1,9 @@
 """Fixed-capacity FlashInfer KDA plans for breakable prefill graphs."""
 
+from __future__ import annotations
+
+from typing import Optional
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -31,36 +35,55 @@ class FlashInferKDAPrefillGraph:
             self.checkpoint_indices = torch.full(
                 (num_tokens // 64,), -1, dtype=torch.int32, device=device
             )
+        self._cu_seqlens_key: Optional[tuple[int, ...]] = None
+        self._last_track_key: Optional[
+            tuple[tuple[int, ...], tuple[tuple[int, int], ...]]
+        ] = None
+        self._planned_keys: dict[int, Optional[tuple[int, ...]]] = {}
 
     def fill(self, meta, extend_seq_lens, track_rows):
-        self.cu_seqlens[: meta.max_seqs + 1].copy_(meta.cu_seqlens)
-        if self.route_seqs > meta.max_seqs:
-            self.cu_seqlens[meta.max_seqs + 1 :].copy_(meta.cu_seqlens[-1:])
+        plan_key = tuple(extend_seq_lens)
+        if plan_key != self._cu_seqlens_key:
+            self._cu_seqlens_key = None
+            self.cu_seqlens[: meta.max_seqs + 1].copy_(meta.cu_seqlens)
+            if self.route_seqs > meta.max_seqs:
+                self.cu_seqlens[meta.max_seqs + 1 :].copy_(meta.cu_seqlens[-1:])
+            self._cu_seqlens_key = plan_key
         # Empty rows may read and write slot 0, SGLang's reserved dummy write
         # sink. FlashInfer does not accept Triton's negative state-slot sentinel.
         self.cache_indices[: meta.max_seqs].copy_(meta.cache_indices.clamp_min(0))
         if self.route_seqs > meta.max_seqs:
             self.cache_indices[meta.max_seqs :].zero_()
         if self.track:
-            counts = np.asarray(extend_seq_lens, dtype=np.int64) // 64
-            starts = np.empty(self.cu_seqlens.numel(), dtype=np.int64)
-            starts[0] = 0
-            np.cumsum(counts, out=starts[1 : len(counts) + 1])
-            starts[len(counts) + 1 :] = starts[len(counts)]
-            indices = np.full(self.checkpoint_indices.numel(), -1, dtype=np.int32)
-            if track_rows is not None:
-                for row, chunk in track_rows.chunk_rows:
-                    # Triton names the state before chunk; FlashInfer snapshots
-                    # after each interval. Write that snapshot directly to row.
-                    indices[starts[row] + chunk - 1] = row
-            self.checkpoint_cu_starts.copy_(
-                torch.from_numpy(starts).pin_memory(), non_blocking=True
+            track_key = (
+                plan_key,
+                tuple(track_rows.chunk_rows) if track_rows is not None else (),
             )
-            self.checkpoint_indices.copy_(
-                torch.from_numpy(indices).pin_memory(), non_blocking=True
-            )
-        for wrapper in self.wrappers.values():
-            wrapper.plan(self.cu_seqlens)
+            if track_key != self._last_track_key:
+                self._last_track_key = None
+                counts = np.asarray(extend_seq_lens, dtype=np.int64) // 64
+                starts = np.empty(self.cu_seqlens.numel(), dtype=np.int64)
+                starts[0] = 0
+                np.cumsum(counts, out=starts[1 : len(counts) + 1])
+                starts[len(counts) + 1 :] = starts[len(counts)]
+                indices = np.full(self.checkpoint_indices.numel(), -1, dtype=np.int32)
+                if track_rows is not None:
+                    for row, chunk in track_rows.chunk_rows:
+                        # Triton names the state before chunk; FlashInfer snapshots
+                        # after each interval. Write that snapshot directly to row.
+                        indices[starts[row] + chunk - 1] = row
+                self.checkpoint_cu_starts.copy_(
+                    torch.from_numpy(starts).pin_memory(), non_blocking=True
+                )
+                self.checkpoint_indices.copy_(
+                    torch.from_numpy(indices).pin_memory(), non_blocking=True
+                )
+                self._last_track_key = track_key
+        for layer_id, wrapper in self.wrappers.items():
+            if self._planned_keys.get(layer_id) != plan_key:
+                self._planned_keys[layer_id] = None
+                wrapper.plan(self.cu_seqlens)
+                self._planned_keys[layer_id] = plan_key
 
     def run(self, *, layer, q, k, v, g, beta, ssm_states, h_track):
         num_tokens = q.shape[1]
@@ -75,6 +98,7 @@ class FlashInferKDAPrefillGraph:
             wrapper = self.wrapper_cls(q.device)
             wrapper.plan(self.cu_seqlens)
             self.wrappers[layer.layer_id] = wrapper
+            self._planned_keys[layer.layer_id] = self._cu_seqlens_key
         checkpoints = {}
         if self.track:
             checkpoints = dict(

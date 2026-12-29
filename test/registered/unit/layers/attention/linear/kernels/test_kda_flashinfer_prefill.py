@@ -1,18 +1,22 @@
-"""Unit tests for the FlashInfer KDA prefill kernel wrapper and its dispatch.
+"""Unit tests for the FlashInfer KDA prefill kernel wrapper, dispatch, and graph cache.
 
-Both cases are regressions from serving Kimi-K3 with the radix cache on
-SM103. FlashInfer's ``recurrent_kda`` runs one of two kernels for a packed
-prefill: the flash prefill kernel when some sequence extends more than one
-token, and the grouped recurrent kernel otherwise. The grouped kernel binds
-``dt_bias`` with a unit leading stride and reads the state pool as bf16.
+Includes regressions from serving Kimi-K3 with the radix cache on SM103.
+FlashInfer's ``recurrent_kda`` runs one of two kernels for a packed prefill:
+the flash prefill kernel when some sequence extends more than one token, and
+the grouped recurrent kernel otherwise. The grouped kernel binds ``dt_bias``
+with a unit leading stride and reads the state pool as bf16.
 """
 
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import torch
 
 from sglang.srt.layers.attention.linear.kda_backend import KDAKernelDispatcher
+from sglang.srt.layers.attention.linear.kda_flashinfer_prefill_graph import (
+    FlashInferKDAPrefillGraph,
+)
 from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill import (
     FlashInferKDAPrefillKernel,
 )
@@ -174,6 +178,120 @@ class TestFlashInferKDAPrefillDispatch(CustomTestCase):
 
         self.assertEqual(flashinfer_kernel.calls, 1)
         self.assertEqual(triton_kernel.calls, 0)
+
+
+class _RecordingPlanWrapper:
+    def __init__(self, device):
+        self.plans = []
+        self.fail_next = False
+
+    def plan(self, cu_seqlens):
+        if self.fail_next:
+            self.fail_next = False
+            raise RuntimeError("simulated plan failure")
+        self.plans.append(cu_seqlens.tolist())
+
+    def run(self, *, q, **kwargs):
+        return (torch.zeros_like(q),)
+
+
+class TestFlashInferKDAPrefillGraphCache(CustomTestCase):
+    def _make_graph(self):
+        with patch(
+            "sglang.srt.layers.attention.linear.kda_flashinfer_prefill_graph"
+            ".flashinfer_kda_min_engine_seqs",
+            return_value=1,
+        ):
+            return FlashInferKDAPrefillGraph(
+                wrapper_cls=_RecordingPlanWrapper,
+                num_tokens=16,
+                max_seqs=2,
+                num_heads=H,
+                track=False,
+                device=torch.device("cpu"),
+            )
+
+    def _make_layer(self, layer_id=0):
+        return SimpleNamespace(
+            layer_id=layer_id,
+            A_log=torch.zeros(H, dtype=torch.float32),
+            dt_bias=torch.zeros(H, K, dtype=torch.float32),
+            lower_bound=-5.0,
+        )
+
+    def _run_layer(self, graph, layer_id):
+        inputs = _make_inputs(num_tokens=16, seq_lens=[8])
+        graph.run(
+            layer=self._make_layer(layer_id),
+            q=inputs["q"],
+            k=inputs["k"],
+            v=inputs["v"],
+            g=inputs["g"],
+            beta=inputs["beta"],
+            ssm_states=inputs["ssm_states"],
+            h_track=None,
+        )
+
+    def test_prefill_graph_deduplicates_wrapper_plan_while_refreshing_slots(self):
+        graph = self._make_graph()
+
+        meta_a = SimpleNamespace(
+            max_seqs=2,
+            cu_seqlens=torch.tensor([0, 8, 8], dtype=torch.int32),
+            cache_indices=torch.tensor([3, -1], dtype=torch.int32),
+        )
+        graph.fill(meta_a, [8], None)
+        self._run_layer(graph, layer_id=0)
+        wrapper = graph.wrappers[0]
+        self.assertEqual(wrapper.plans, [[0, 8, 8]])
+
+        # Identical extend_seq_lens with new cache_indices skips wrapper.plan
+        # but refreshes cache_indices on every replay.
+        meta_a2 = SimpleNamespace(
+            max_seqs=2,
+            cu_seqlens=torch.tensor([0, 8, 8], dtype=torch.int32),
+            cache_indices=torch.tensor([5, -1], dtype=torch.int32),
+        )
+        graph.fill(meta_a2, [8], None)
+        self.assertEqual(len(wrapper.plans), 1)
+        self.assertEqual(graph.cache_indices.tolist(), [5, 0])
+
+        # Changing extend_seq_lens updates cu_seqlens and re-plans the wrapper.
+        meta_b = SimpleNamespace(
+            max_seqs=2,
+            cu_seqlens=torch.tensor([0, 4, 8], dtype=torch.int32),
+            cache_indices=torch.tensor([2, 7], dtype=torch.int32),
+        )
+        graph.fill(meta_b, [4, 4], None)
+        self.assertEqual(wrapper.plans, [[0, 8, 8], [0, 4, 8]])
+        self.assertEqual(graph.cache_indices.tolist(), [2, 7])
+
+    def test_prefill_graph_recovers_after_failed_plan(self):
+        graph = self._make_graph()
+        meta_a = SimpleNamespace(
+            max_seqs=2,
+            cu_seqlens=torch.tensor([0, 8, 8], dtype=torch.int32),
+            cache_indices=torch.tensor([3, -1], dtype=torch.int32),
+        )
+        meta_b = SimpleNamespace(
+            max_seqs=2,
+            cu_seqlens=torch.tensor([0, 4, 8], dtype=torch.int32),
+            cache_indices=torch.tensor([2, 7], dtype=torch.int32),
+        )
+        graph.fill(meta_a, [8], None)
+        self._run_layer(graph, layer_id=0)
+        self._run_layer(graph, layer_id=1)
+
+        graph.wrappers[1].fail_next = True
+        with self.assertRaises(RuntimeError):
+            graph.fill(meta_b, [4, 4], None)
+
+        # Returning to the previous sequence lengths must restore cu_seqlens
+        # and re-plan both layer 0 (planned for B) and layer 1 (failed mid-plan).
+        graph.fill(meta_a, [8], None)
+        self.assertEqual(graph.cu_seqlens.tolist(), [0, 8, 8])
+        self.assertEqual(graph.wrappers[0].plans, [[0, 8, 8], [0, 4, 8], [0, 8, 8]])
+        self.assertEqual(graph.wrappers[1].plans, [[0, 8, 8], [0, 8, 8]])
 
 
 if __name__ == "__main__":
