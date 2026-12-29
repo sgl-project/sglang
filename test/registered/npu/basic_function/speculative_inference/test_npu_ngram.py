@@ -20,11 +20,13 @@ PROMPTS = [
 
 class TestNpuNgram(unittest.TestCase):
     prompts = PROMPTS
+    enable_tokenizer_batch_encode = False
 
     def generate(self, **options):
         import sglang as sgl
 
         engine_options = dict(
+            enable_tokenizer_batch_encode=self.enable_tokenizer_batch_encode,
             model_path=os.environ.get(
                 "SGLANG_TEST_NGRAM_MODEL", QWEN3_0_6B_WEIGHTS_PATH
             ),

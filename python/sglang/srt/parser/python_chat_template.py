@@ -20,6 +20,14 @@ from sglang.srt.parser.glm53_chat_template import (
     render_glm53_flash_segments,
     render_glm53_segments,
 )
+from sglang.srt.parser.minimax_m3_chat_template import (
+    is_minimax_m31_template,
+    render_minimax_m31_segments,
+)
+from sglang.srt.parser.muse_spark_chat_template import (
+    is_muse_spark_template,
+    render_muse_spark_segments,
+)
 from sglang.srt.parser.nemotron_parse_chat_template import (
     render_nemotron_parse_segments,
 )
@@ -80,14 +88,38 @@ NEMOTRON_PARSE = PythonChatTemplate(
     supports_inline_system=False,
 )
 
+# Matching what template detection derives from the checkpoint's Jinja source.
+MUSE_SPARK = PythonChatTemplate(
+    name="muse-spark",
+    render_segments=render_muse_spark_segments,
+    content_format="openai",
+    reasoning_config=None,
+    may_reorder_tool_results=True,
+    supports_inline_system=False,
+)
+
+MINIMAX_M31 = PythonChatTemplate(
+    name="minimax-m3.1",
+    render_segments=render_minimax_m31_segments,
+    content_format="openai",
+    reasoning_config=None,
+    may_reorder_tool_results=False,
+    supports_inline_system=True,
+    reasoning_parser="minimax-m3",
+    tool_call_parser="minimax-m3",
+)
+
 PYTHON_CHAT_TEMPLATES: Dict[str, PythonChatTemplate] = {
-    template.name: template for template in (GLM53, GLM53_FLASH, NEMOTRON_PARSE)
+    template.name: template
+    for template in (GLM53, GLM53_FLASH, NEMOTRON_PARSE, MUSE_SPARK, MINIMAX_M31)
 }
 
 _GLM53_TEMPLATES_BY_ARCH = {
     "GlmMoeDsaForCausalLM": GLM53,
     "Glm5NextForConditionalGeneration": GLM53_FLASH,
 }
+_MUSE_SPARK_ARCH = "MuseSparkForConditionalGeneration"
+_MINIMAX_M3_ARCH = "MiniMaxM3SparseForConditionalGeneration"
 
 
 def get_python_chat_template(name: str) -> Optional[PythonChatTemplate]:
@@ -120,13 +152,32 @@ def resolve_python_chat_template(
         ):
             # The published text-only template otherwise drops image attachments.
             return NEMOTRON_PARSE
-        return None
+        return resolve_exact_python_chat_template(
+            hf_config=hf_config, chat_template=hf_chat_template
+        )
     if not may_replace_jinja_template(hf_chat_template):
         return None
     multimodal = "<|begin_of_image|>" in hf_chat_template
     if multimodal != (template is GLM53_FLASH):
         return None
     return template
+
+
+def resolve_exact_python_chat_template(
+    hf_config: Any, chat_template: Optional[str]
+) -> Optional[PythonChatTemplate]:
+    # Matched on the template text,
+    # so a --chat-template file with the same text counts too.
+    if is_muse_spark_template(chat_template):
+        architecture, template = _MUSE_SPARK_ARCH, MUSE_SPARK
+    elif is_minimax_m31_template(chat_template):
+        architecture, template = _MINIMAX_M3_ARCH, MINIMAX_M31
+    else:
+        return None
+    architectures = hf_config.architectures or []
+    if architectures and architectures[0] == architecture:
+        return template
+    return None
 
 
 def _tool_schemas(tools):

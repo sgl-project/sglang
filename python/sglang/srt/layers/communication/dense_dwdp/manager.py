@@ -32,8 +32,11 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakab
     eager_on_graph,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
+
+_is_npu = is_npu()
 
 # The running layer's slot and the next sharded layer's, gathered while it runs.
 NUM_SLOTS = 2
@@ -536,7 +539,12 @@ class DwdpWeights:
         u = self._unit_index[layer_idx]
         first_w = entries[0][1].weight
         if self._store is None:
-            self._store = ShardStore(
+            store_type = ShardStore
+            if _is_npu:
+                from sglang.srt.hardware_backend.npu.kda_vmm import NpuVmmShardStore
+
+                store_type = NpuVmmShardStore
+            self._store = store_type(
                 unit_layers=self.layers,
                 slot_numel=slot_numel,
                 num_slots=NUM_SLOTS,
@@ -881,7 +889,10 @@ class DenseDwdp:
             w.commit_registered()
         self._families = [w for w in self._families if w.is_bound]
         self._families_by_name = {w.name: w for w in self._families}
-        if torch.cuda.is_available() and any(
+        if _is_npu and self._families:
+            # CANN VMM cannot reuse blocks cached by the torch_npu allocator.
+            torch.npu.empty_cache()
+        elif torch.cuda.is_available() and any(
             w._device.type == "cuda" for w in self._families
         ):
             # Rebinding dense parameters frees their storage into PyTorch's
