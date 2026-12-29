@@ -601,6 +601,12 @@ def maybe_fuse_routed_scale_and_shared_add(
             return routed
         return routed.mul_(routed_scaling_factor)
     if shared is not None:
+        if get_platform().is_gfx95:
+            from sglang.srt.layers.dp_attention_hip import dp_reduce_scatter_pool_view
+
+            out = dp_reduce_scatter_pool_view(routed, shared)
+            if out is not None:
+                return torch.add(routed, shared, out=out)
         routed += shared
     return routed
 
