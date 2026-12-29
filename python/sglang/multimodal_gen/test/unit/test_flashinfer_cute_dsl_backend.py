@@ -5,6 +5,7 @@ plan caching, packed-varlen padding, hybrid routing, and Ulysses verification.""
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
@@ -12,7 +13,6 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.replay_token import (
     replay_token_scope,
 )
@@ -662,7 +662,7 @@ def test_dynamic_cudnn_sdpa_hybrid_routing_sm100_quality_and_arch_isolation():
     assert not b200._use_flashinfer_cute_dsl(*_fake_cuda_qkv(37760, 37760, 56))
 
     with (
-        patch.object(envs, "SGLANG_DIFFUSION_SM100_FLASHINFER_CUTE_DSL", False),
+        patch.dict(os.environ, {"SGLANG_DIFFUSION_SM100_FLASHINFER_CUTE_DSL": "0"}),
         set_forward_context(0, None, quality="lossless"),
     ):
         assert not b200._use_flashinfer_cute_dsl(*_fake_cuda_qkv(37760, 37760, 56))
@@ -692,7 +692,7 @@ def _patch_h3_pipeline_env(monkeypatch, transport, state=None):
     if state is not None:
         monkeypatch.setattr(ipc_a2a_multi, "IPC_A2A_MULTI", state)
     monkeypatch.setattr(h3, "get_ulysses_ctx", lambda: (4, 0))
-    monkeypatch.setattr(h3.envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", -1)
+    monkeypatch.setenv("SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", "-1")
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
     monkeypatch.setattr(
         h3.torch, "empty_like", lambda t: torch.empty(t.shape, dtype=t.dtype)
@@ -933,7 +933,7 @@ def test_masked_and_varlen_usp_pipelines_ignore_flashinfer_routing(monkeypatch):
         )
         return "ok"
 
-    monkeypatch.setattr(layer_mod.envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", -1)
+    monkeypatch.setenv("SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", "-1")
     monkeypatch.setattr(layer_mod, "get_ulysses_parallel_world_size", lambda: 4)
     monkeypatch.setattr(layer_mod, "get_ring_parallel_world_size", lambda: 1)
     monkeypatch.setattr(layer_mod, "get_request_skip_softmax_params", lambda: None)
@@ -1147,3 +1147,263 @@ def test_memory_occupation_sleep_clears_and_wake_replans_flashinfer_cache(monkey
         assert torch.equal(out_after, out_before)
         assert pool._workspaces and pool._planned
         assert len(_FakeRaggedWrapper.instances) == wrappers_before + 1
+
+
+def test_cute_dsl_workspace_is_zero_bytes_while_non_cute_keeps_default():
+    pool = fi_mod._WrapperPool()
+    ws_cute = pool._workspace(torch.device("cpu"), "cute-dsl")
+    ws_other = pool._workspace(torch.device("cpu"), "fa2")
+    assert ws_cute.numel() == 0
+    assert ws_other.numel() == fi_mod._DEFAULT_WORKSPACE_BYTES
+    assert len(pool._workspaces) == 2
+
+
+def test_flashinfer_cute_dsl_forward_into_and_dynamic_varlen_trailing_padding():
+    torch.manual_seed(7)
+    _FakeRaggedWrapper.instances.clear()
+    with patch.dict(sys.modules, _fake_flashinfer_modules()):
+        impl = FlashInferCuteDSLImpl(
+            num_heads=4,
+            head_size=128,
+            causal=False,
+            softmax_scale=128**-0.5,
+            enforce_sm100_guards=False,
+            check_cuda_graph_capture=False,
+        )
+        q, k, v = (torch.randn(1, 32, 4, 128, dtype=torch.bfloat16) for _ in range(3))
+        ref = impl.forward(q, k, v, None)
+        out = torch.empty_like(q)
+        assert impl.forward_into(q, k, v, out, None) is True
+        assert torch.equal(out, ref)
+        assert _FakeRaggedWrapper.instances[-1].run_calls[-1]["has_out"] is True
+        # Rejects None and non-contiguous destination buffers cleanly.
+        assert impl.forward_into(q, k, v, None, None) is False
+        assert impl.forward_into(q, k, v, out.transpose(1, 2), None) is False
+
+    # DynamicCudnnSDPAImpl routes forward_into and trailing-padding forward_varlen
+    # directly into FlashInfer CuTe-DSL without running attention on padding rows.
+    b200 = _make_dynamic_impl(num_heads=56, head_size=128)
+    b200.packed_trailing_padding = True
+    into_calls: list[tuple[tuple[int, ...], bool]] = []
+
+    def _fake_forward_into(q4, k4, v4, dst, _meta):
+        into_calls.append((tuple(q4.shape), dst is not None and dst.is_contiguous()))
+        dst.fill_(3.0)
+        return True
+
+    b200.flashinfer_cute_dsl_impl.forward_into = _fake_forward_into
+    b200.cudnn_impl.forward = lambda *_a: (_ for _ in ()).throw(
+        AssertionError("cuDNN fallback must not run on padded live segment")
+    )
+    b200.fa_impl.forward = lambda *_a: (_ for _ in ()).throw(
+        AssertionError("FA fallback must not run on trailing padding rows")
+    )
+
+    q3 = _FakeCuda3D((1056, 56, 128))
+    k3 = _FakeCuda3D((1056, 56, 128))
+    v3 = _FakeCuda3D((1056, 56, 128))
+    # Give _FakeCuda3D new_empty + slice indexing for CPU varlen test.
+    real_out = torch.full((1056, 56, 128), 7.0, dtype=torch.bfloat16)
+    q3.new_empty = lambda *shape: real_out
+    cu = torch.tensor([0, 1024, 1056], dtype=torch.int32)
+    with set_forward_context(0, None, quality="lossless"):
+        out_varlen = b200.forward_varlen(
+            q3, k3, v3, cu_seqlens=cu, max_seqlen=1024, cu_seqlens_host=(0, 1024, 1056)
+        )
+    assert out_varlen is real_out
+    assert into_calls == [((1, 1024, 56, 128), True)]
+    assert torch.all(out_varlen[:1024] == 3.0)
+    assert torch.all(out_varlen[1024:] == 0.0)
+
+    # Probe with out=None must still delegate to fa_impl (e.g. FA4 Ulysses into=True)
+    # when neither FlashInfer CuTe-DSL nor cuDNN is selected, while returning False
+    # when CuTe-DSL is selected (since CuTe-DSL requires a contiguous destination).
+    fa_probes: list[bool] = []
+    q4_probe = _fake_cuda_qkv(1024, 1024, 56)
+    b200_fa = _make_dynamic_impl(num_heads=56, head_size=128)
+    b200_fa._use_flashinfer_cute_dsl = lambda *_a: False
+    b200_fa._use_cudnn_sdpa = lambda *_a: False
+    b200_fa.fa_impl.forward_into = lambda _q, _k, _v, out, _m: (
+        fa_probes.append(out is None) or True
+    )
+    assert b200_fa.forward_into(*q4_probe, None, None) is True
+    assert fa_probes == [True]
+
+    b200_fi = _make_dynamic_impl(num_heads=56, head_size=128)
+    b200_fi.fa_impl.forward_into = lambda *_a: (_ for _ in ()).throw(
+        AssertionError("fa_impl.forward_into must not run on CuTe-DSL probe")
+    )
+    with set_forward_context(0, None, quality="lossless"):
+        assert b200_fi.forward_into(*q4_probe, None, None) is False
+
+
+def test_minimax_h3_1gpu_fused_qknorm_rope_qkv_fast_path_and_fallback(monkeypatch):
+    """MiniMaxH3Attention._attend uses single-launch out-of-place QKNorm+RoPE+V
+    and forward_into on 1-GPU strided QKV when CuTe-DSL is active, and falls back
+    cleanly when the backend does not prefer dense QKV."""
+    attn = object.__new__(h3.MiniMaxH3Attention)
+    torch.nn.Module.__init__(attn)
+    attn.num_heads = 4
+    attn.head_dim = 128
+    attn.prefix = "blocks.0.attn"
+    attn.bcg_breakpoint = False
+    attn._use_fused_qknorm_rope = True
+    attn.to_gate_compress = None
+    attn.q_norm = torch.nn.RMSNorm(128, eps=1e-5, dtype=torch.bfloat16)
+    attn.k_norm = torch.nn.RMSNorm(128, eps=1e-5, dtype=torch.bfloat16)
+
+    oop_qkv_calls: list[tuple[int, bool, bool, bool]] = []
+    inplace_calls: list[int] = []
+    into_calls: list[tuple[int, bool]] = []
+
+    def _fake_oop_qkv(q, k, v, qo, ko, vo, *args, **kwargs):
+        oop_qkv_calls.append(
+            (q.shape[0], qo.is_contiguous(), ko.is_contiguous(), vo.is_contiguous())
+        )
+        qo.copy_(q)
+        ko.copy_(k)
+        vo.copy_(v)
+
+    def _fake_inplace(q, k, *args, **kwargs):
+        inplace_calls.append(q.shape[0])
+
+    class _FakeDenseBackend:
+        packed_trailing_padding = True
+
+        def __init__(self, prefer: bool):
+            self._prefer = prefer
+
+        def prefers_dense_qkv(self, q, k, v):
+            return self._prefer
+
+        def forward_into(self, q, k, v, dst, _meta):
+            into_calls.append((q.shape[1], dst.is_contiguous()))
+            dst.copy_(q)
+            return True
+
+        def forward_varlen(self, q, k, v, **_kw):
+            return q.contiguous()
+
+    monkeypatch.setattr(h3, "fused_qknorm_rope_out_of_place_qkv", _fake_oop_qkv)
+    monkeypatch.setattr(h3, "fused_inplace_qknorm_rope", _fake_inplace)
+
+    total, used = 1056, 1024
+    x = torch.randn(total, 512, dtype=torch.bfloat16)
+    qkv = torch.randn(total, 3 * 4 * 128, dtype=torch.bfloat16)
+    q, k, v = (t.view(total, 4, 128) for t in qkv.split(4 * 128, dim=-1))
+    cos_sin = torch.randn(total, 96, dtype=torch.bfloat16)
+    pos = torch.arange(total, dtype=torch.long)
+    cu = torch.tensor([0, used, total], dtype=torch.int32)
+
+    # Fast path active on strided QKV with trailing padding.
+    attn._attention_impl = _FakeDenseBackend(prefer=True)
+    attn._attention_backend_enum = AttentionBackendEnum.DYNAMIC_CUDNN_SDPA
+    out = attn._attend(
+        x,
+        q,
+        k,
+        v,
+        rope_cache=(cos_sin, pos),
+        cu_seqlens=cu,
+        cu_seqlens_host=(0, used, total),
+        max_seqlen=used,
+        subblock_sparse_query_block_mask=None,
+        ulysses_active=False,
+        ring_active=False,
+    )
+    assert out.shape == (total, 512)
+    assert oop_qkv_calls == [(used, True, True, True)]
+    assert into_calls == [(used, True)]
+    assert inplace_calls == []
+    assert torch.all(out[used:] == 0)
+
+    # Fallback when backend declines dense QKV (e.g., quality="exact" or cuDNN).
+    attn._attention_impl = _FakeDenseBackend(prefer=False)
+    out_fb = attn._attend(
+        x,
+        q,
+        k,
+        v,
+        rope_cache=(cos_sin, pos),
+        cu_seqlens=cu,
+        cu_seqlens_host=(0, used, total),
+        max_seqlen=used,
+        subblock_sparse_query_block_mask=None,
+        ulysses_active=False,
+        ring_active=False,
+    )
+    assert out_fb.shape == (total, 512)
+    assert inplace_calls == [total]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "tokens,hq,hk,head_dim,rope_dim,dtype,pos_dtype",
+    [
+        (2048, 56, 56, 128, 96, torch.bfloat16, torch.int64),
+        (17, 7, 7, 128, 96, torch.bfloat16, torch.int32),
+        (256, 32, 8, 128, 96, torch.float16, torch.int64),
+        (512, 16, 16, 64, 48, torch.bfloat16, torch.int64),
+    ],
+)
+def test_fused_qknorm_rope_out_of_place_qkv_bit_exact_cuda(
+    tokens, hq, hk, head_dim, rope_dim, dtype, pos_dtype
+):
+    from sglang.kernels.ops.diffusion import (
+        fused_inplace_qknorm_rope,
+        fused_qknorm_rope_out_of_place_qkv,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(13)
+    qkv = torch.randn(tokens, (hq + 2 * hk) * head_dim, device=device, dtype=dtype)
+    q, k, v = qkv.split([hq * head_dim, hk * head_dim, hk * head_dim], dim=-1)
+    q, k, v = (
+        q.view(tokens, hq, head_dim),
+        k.view(tokens, hk, head_dim),
+        v.view(tokens, hk, head_dim),
+    )
+    qw = torch.randn(head_dim, device=device, dtype=dtype)
+    kw = torch.randn(head_dim, device=device, dtype=dtype)
+    cache = torch.randn(tokens, rope_dim, device=device, dtype=dtype)
+    pos = torch.arange(tokens, device=device, dtype=pos_dtype)
+
+    q_ref, k_ref = q.clone(), k.clone()
+    fused_inplace_qknorm_rope(
+        q_ref,
+        k_ref,
+        qw,
+        kw,
+        cache,
+        pos,
+        is_neox=True,
+        eps=1e-5,
+        head_dim=head_dim,
+        rope_dim=rope_dim,
+        round_norm_before_rope=True,
+    )
+    v_ref = v.contiguous()
+
+    qo = torch.empty(tokens, hq, head_dim, device=device, dtype=dtype)
+    ko = torch.empty(tokens, hk, head_dim, device=device, dtype=dtype)
+    vo = torch.empty(tokens, hk, head_dim, device=device, dtype=dtype)
+    fused_qknorm_rope_out_of_place_qkv(
+        q,
+        k,
+        v,
+        qo,
+        ko,
+        vo,
+        qw,
+        kw,
+        cache,
+        pos,
+        is_neox=True,
+        eps=1e-5,
+        head_dim=head_dim,
+        rope_dim=rope_dim,
+        round_norm_before_rope=True,
+    )
+    assert torch.equal(qo, q_ref)
+    assert torch.equal(ko, k_ref)
+    assert torch.equal(vo, v_ref)
