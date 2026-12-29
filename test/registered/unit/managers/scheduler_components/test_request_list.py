@@ -17,6 +17,7 @@ from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeTransfer
 from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
 from sglang.srt.dllm.mixin.scheduler import DllmManager
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
+from sglang.srt.managers.io_struct import AbortReq
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -215,6 +216,23 @@ class TestMove(CustomTestCase):
 
         self.assertEqual(list(queue), [b, a])
         self.assertEqual(len(queue), 2)
+
+    def test_abort_targets_follow_live_queue_order(self):
+        """Exact and prefix aborts must agree with the live queue after moves."""
+        queue = IndexedReqList(ListKind.WAITING)
+        a, b, c, d = _reqs(["id", "id-1", "id", "other"])
+        move([a, b, c, d], queue)
+        prefix = AbortReq(rid="id")
+        exact = AbortReq(rid="id", exact_match=True)
+        self.assertEqual(queue.matching_abort(prefix), [a, b, c])
+        self.assertEqual(queue.matching_abort(exact), [a, c])
+        queue._leave([a])
+        self.assertEqual(queue.matching_abort(prefix), [b, c])
+        move([a], queue)
+        self.assertEqual(queue.matching_abort(exact), [c, a])
+        self.assertEqual(queue.matching_abort(prefix), [b, c, a])
+        queue.reorder([a, d, c, b])
+        self.assertEqual(queue.matching_abort(prefix), [a, c, b])
 
     def test_a_reorder_keeps_the_same_requests(self):
         a, b, c = _reqs("abc")

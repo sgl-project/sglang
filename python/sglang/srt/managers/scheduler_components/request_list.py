@@ -159,6 +159,8 @@ class IndexedReqList(ReqList):
         self._on_leave = on_leave
         self._track_predicate = track_predicate
         self._tracked: set[Req] = set()
+        self._abort_width = 0
+        self._abort_index: Optional[Dict[str, List[Req]]] = None
         # May still hold items whose request left: a leave only clears the
         # owner; the next iteration, index, join or reorder drops them in one
         # pass.
@@ -174,6 +176,7 @@ class IndexedReqList(ReqList):
 
     def _compact(self) -> None:
         if self._num_left:
+            self._abort_index = None
             self._items = [
                 item for item in self._items if self._req_of(item).owner_list is self
             ]
@@ -184,6 +187,8 @@ class IndexedReqList(ReqList):
         items = list(items)
         # Before the adopt: a request rejoining would keep its old item.
         self._compact()
+        self._abort_width = 0
+        self._abort_index = None
         adopted = [self._req_of(item) for item in items]
         self._adopt(adopted)
         if self._track_predicate is not None:
@@ -198,6 +203,7 @@ class IndexedReqList(ReqList):
     def reorder(self, items: Iterable) -> None:
         """Hold the same items in the order given."""
         items = list(items)
+        self._abort_index = None
         self._compact()
         if len(items) != len(self._items) or {
             id(self._req_of(item)) for item in items
@@ -220,6 +226,30 @@ class IndexedReqList(ReqList):
     def abort(self, recv_req: AbortReq) -> None:
         if self._abort is not None:
             self._abort(recv_req)
+
+    def matching_abort(self, abort: AbortReq) -> List[Req]:
+        """Return targets in queue order, before retirement changes their owners."""
+        # A single abort needs only a scan. Bursts of timeouts usually have
+        # equal-length IDs, but even a full ID can name a group by prefix.
+        width = 0 if abort.abort_all else len(abort.rid)
+        if not width or width != self._abort_width:
+            self._abort_width = width
+            self._abort_index = None
+            return [r for r in self if abort.matches(r.rid)]
+
+        if self._abort_index is None:
+            index = {}
+            for r in self:
+                index.setdefault(r.rid[:width], []).append(r)
+            self._abort_index = index
+
+        # Departures leave tombstones until compaction. A join or reorder
+        # invalidates the buckets before a request can return or move.
+        return [
+            r
+            for r in self._abort_index.get(abort.rid, ())
+            if r.owner_list is self and abort.matches(r.rid)
+        ]
 
     def req_of(self, item) -> Req:
         return self._req_of(item)
