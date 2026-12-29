@@ -568,7 +568,7 @@ _register("rmsnorm_scale", KernelBackend.TRITON)
 _register("rmsnorm_tanh_residual", KernelBackend.TRITON)
 _register("modulate_scale_shift", KernelBackend.JIT)
 _register("residual_gate_add", KernelBackend.KDA)
-_register("residual_gate_add2", KernelBackend.JIT)
+_register("residual_gate_add2", KernelBackend.JIT, spec.CUDA_OR_HIP)
 for _op, _symbol in (
     ("flux3_fp8_linear", "flux3_clustered_fp8_linear"),
     ("flux3_fp8_linear_swiglu", "flux3_fused_mlp_up"),

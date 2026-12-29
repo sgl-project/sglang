@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING
 
 import torch
@@ -14,13 +13,10 @@ if TYPE_CHECKING:
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _BIT_EXACT_DTYPES = (torch.float16, torch.bfloat16)
-_FAILED_RUNTIME_KEYS: set[tuple[int | None, torch.dtype]] = set()
 # Below this the pass is launch-bound and the custom-op dispatch costs more
 # than the saved pass: on GB10 at 320x3072 bf16 the fused call is 15 us vs
 # 13 us eager, while at 27280x3072 it is 2.92 ms vs 4.52 ms.
 _MIN_FUSED_NUMEL = 4 << 20
-
-logger = logging.getLogger(__name__)
 
 
 @cache_once
@@ -122,29 +118,15 @@ def residual_gate_add2(
 ) -> torch.Tensor:
     """``residual + gate * (update_a + update_b)`` in one pass.
 
-    Bit-identical to ``torch.addcmul(residual, gate, update_a + update_b)``: the
-    branch sum rounds to the tensor dtype and the gated product stays in fp32.
-    Falls back to eager on unsupported inputs or a JIT build failure, cached per
-    device and dtype like the single-update kernel.
+    Bit-identical to ``torch.addcmul(residual, gate, update_a + update_b)`` on
+    CUDA: the branch sum rounds to the tensor dtype and the gated product stays
+    in fp32. Falls back to eager when inputs are below the launch-overhead
+    threshold or use an unsupported dtype, device, or layout.
     """
-    runtime_key = (residual.device.index, residual.dtype)
-    if (
-        residual.dtype in _BIT_EXACT_DTYPES
-        and runtime_key not in _FAILED_RUNTIME_KEYS
-        and can_use_residual_gate_add2_cuda(residual, update_a, update_b, gate)
+    if residual.dtype in _BIT_EXACT_DTYPES and can_use_residual_gate_add2_cuda(
+        residual, update_a, update_b, gate
     ):
-        try:
-            return _residual_gate_add2_custom_op(residual, update_a, update_b, gate)
-        except Exception as exc:
-            if torch.compiler.is_compiling():
-                raise
-            _FAILED_RUNTIME_KEYS.add(runtime_key)
-            logger.warning(
-                "Disabling diffusion residual-gate2 CUDA fast path on %s/%s: %s",
-                residual.device,
-                residual.dtype,
-                exc,
-            )
+        return _residual_gate_add2_custom_op(residual, update_a, update_b, gate)
     return torch.addcmul(residual, gate, update_a + update_b)
 
 
