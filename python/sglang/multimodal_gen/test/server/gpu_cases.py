@@ -856,7 +856,7 @@ else:
             # Consistency: no golden file at the pinned ci-data-diffusion revision yet.
             run_consistency_check=False,
             min_input_first_frame_psnr=18.0,
-            skip_reason="Skipped from CI runs to save compute resources",
+            disabled="reducing CI load",
         ),
     ]
 
