@@ -53,12 +53,11 @@ fn public_address(ip: IpAddr) -> bool {
 pub const MAX_FETCH_BYTES: u64 = 64 << 20;
 
 /// Per-request media byte bound when `SGLANG_MM_RS_MAX_REQUEST_MB` is unset.
-/// [`MediaPolicy::max_file_bytes`] also caps each file or stream.
 pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 1280 << 20;
 
 /// The per-request media byte bound: [`DEFAULT_MAX_REQUEST_BYTES`] unless
 /// `SGLANG_MM_RS_MAX_REQUEST_MB` sets it in MiB, read once per process; `0`
-/// removes it. A value that is not a whole number of MiB is an error.
+/// removes it.
 pub fn max_request_bytes() -> Result<u64, String> {
     static BYTES: std::sync::OnceLock<Result<u64, String>> = std::sync::OnceLock::new();
     BYTES
@@ -463,7 +462,6 @@ mod tests {
         assert!(err.contains("request media byte budget"), "{err}");
     }
 
-    /// A malformed value is an error, not a silent fallback to the default.
     #[test]
     fn request_bound_env_rejects_values_that_are_not_mib() {
         for value in ["-1", "1_280", "1.5", "lots"] {

@@ -86,8 +86,6 @@ pub fn patchify_alloc(arr: &[u8], h: usize, w: usize, ps: usize) -> Vec<u16> {
     out
 }
 
-// --- Python bindings (feature-gated: absent from the default build) ---
-
 #[cfg(feature = "python")]
 mod python {
     use numpy::{IntoPyArray, PyArray1, PyReadonlyArray3, PyUntypedArrayMethods};

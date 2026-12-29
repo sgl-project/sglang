@@ -71,8 +71,6 @@ pub fn decode_rescale(
     Ok((resize::resize_lanczos_rgb(&rgb, h, w, th, tw), th, tw))
 }
 
-// --- Python bindings (feature-gated: absent from the default build) ---
-
 #[cfg(feature = "python")]
 mod python {
     use numpy::{IntoPyArray, PyArray1, PyReadonlyArray3, PyUntypedArrayMethods};
