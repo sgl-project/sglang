@@ -8576,6 +8576,7 @@ details.accordion[open] > summary:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 6px;
   min-height: 28px;
   padding: 0 12px;
   border-radius: var(--sg-radius-control);
@@ -8585,6 +8586,53 @@ details.accordion[open] > summary:focus-visible {
   font-size: var(--sg-text-sm);
   font-weight: 600;
   cursor: pointer;
+}
+
+@keyframes sgd-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.sgd-spinner {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #ffffff;
+  animation: sgd-spin 700ms linear infinite;
+  flex-shrink: 0;
+}
+
+.sgd-stage-loading {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 7;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(23, 23, 23, 0.82);
+  backdrop-filter: blur(6px);
+  color: #ffffff;
+  font-size: var(--sg-text-sm);
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.sgd-sbs-error {
+  padding: 7px 10px;
+  border-radius: var(--sg-radius-control);
+  border: 1px solid var(--sg-warn-border);
+  background: var(--sg-warn-bg);
+  color: var(--sg-warn-ink);
+  font-size: var(--sg-text-sm);
+  line-height: 1.4;
 }
 
 .sgd-sbs-scrubber-wrap {

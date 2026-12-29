@@ -914,7 +914,8 @@ test("diffusion benchmark & quality card stays config-driven and validates MAGI-
   // Shared renderer must remain model-agnostic (zero hardcoded model profile/cache IDs).
   assert.doesNotMatch(diffBenchSrc, /sel\.profile\s*===|sel\.cache\s*===|"a8w4"|"fp8_dense"|"fp8_sol"/);
   assert.match(diffBenchSrc, /benchmarks\.referenceMatch/);
-  assert.match(diffBenchSrc, /waitUntilCanPlay/);
+  assert.match(diffBenchSrc, /sgd-spinner/);
+  assert.match(diffBenchSrc, /NotAllowedError/);
 
   const magiCfg = get("SandAI/MAGI-2.mdx");
   const benchSrc = readFileSync(join(docs, "src/snippets/configs/SandAI/magi-2-base-benchmarks.jsx"), "utf8");

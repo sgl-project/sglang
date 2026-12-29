@@ -3,10 +3,11 @@
 //   matching the tables in docs/cookbook/diffusion/SandAI/MAGI-2.mdx.
 // - `qualitySamples`: decoupled perceptual video/audio samples keyed on (profile, cache) so quality
 //   tradeoffs stay visible on initial page load and across unmeasured clip durations / GPUs.
-// Video/poster assets are hosted in GitHub Releases so MP4 binaries never enter git history.
+// Video/poster assets are served via jsDelivr from an immutable orphan tag on
+// sgl-project/ci-data-diffusion (true `video/mp4` + Range 206 for Safari/Chrome, zero git bloat in sglang).
 export const benchmarks = (() => {
   const RELEASE_BASE =
-    "https://github.com/sgl-project/ci-data-diffusion/releases/download/cookbook-media-magi2-v1";
+    "https://cdn.jsdelivr.net/gh/sgl-project/ci-data-diffusion@media-cookbook-magi2-v1";
   const SAMPLE_PROMPT =
     "\"Close-up film portrait of a young woman in a warm dimly lit coffee shop speaking calmly to the camera: 'The rain finally stopped outside, let us go for a walk.' Soft jazz piano and quiet cafe ambience\" (5s · 720p · 25 fps · 44.1 kHz stereo · 16 Euler steps · seed 42)";
 

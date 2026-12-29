@@ -1726,57 +1726,97 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       syncVideoAudio(source);
     };
 
-    const waitUntilCanPlay = (el) =>
-      new Promise((resolve) => {
-        if (!el || el.readyState >= 2) {
-          resolve();
-          return;
-        }
-        let settled = false;
-        const done = () => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          el.removeEventListener("canplay", done);
-          el.removeEventListener("loadeddata", done);
-          el.removeEventListener("error", done);
-          resolve();
-        };
-        const timer = setTimeout(done, 6000);
-        el.addEventListener("canplay", done, { once: true });
-        el.addEventListener("loadeddata", done, { once: true });
-        el.addEventListener("error", done, { once: true });
-        if (el.preload !== "auto") el.preload = "auto";
-        if (el.readyState < 2) {
-          try { el.load(); } catch {}
-        }
-      });
-
     const startSyncedPlay = (refEl, candEl) => {
       if (!refEl) return;
       const token = ++diffPlayTokenRef.current;
-      const needLoad = refEl.readyState < 2 || (candEl && candEl.readyState < 2);
-      const playBoth = () => {
-        if (diffPlayTokenRef.current !== token) return;
-        setDiffLoading(false);
-        syncVideoAudio(activeAudio);
-        if (candEl && Math.abs(candEl.currentTime - refEl.currentTime) > 0.04) {
-          try { candEl.currentTime = refEl.currentTime; } catch {}
-        }
-        const p1 = refEl.play();
-        if (p1 && typeof p1.catch === "function") p1.catch(() => {});
-        if (candEl) {
-          const p2 = candEl.play();
-          if (p2 && typeof p2.catch === "function") p2.catch(() => {});
-        }
-        setDiffPlaying(true);
-      };
-      if (needLoad) {
-        setDiffLoading(true);
-        Promise.all([waitUntilCanPlay(refEl), waitUntilCanPlay(candEl)]).then(playBoth);
-      } else {
-        playBoth();
+      setDiffError(null);
+      setDiffMediaRequested(true);
+      if (refEl.preload !== "auto") refEl.preload = "auto";
+      if (candEl && candEl.preload !== "auto") candEl.preload = "auto";
+      const needBuffer = refEl.readyState < 3 || (candEl && candEl.readyState < 3);
+      if (needBuffer) setDiffLoading(true);
+      syncVideoAudio(activeAudio);
+      if (candEl && Math.abs(candEl.currentTime - refEl.currentTime) > 0.04) {
+        try { candEl.currentTime = refEl.currentTime; } catch {}
       }
+
+      // Invoke .play() synchronously inside the click gesture so Safari/iOS/Chrome
+      // unlock unmuted audio playback before network buffering completes.
+      const safePlay = (el) => {
+        if (!el) return Promise.resolve();
+        try {
+          const p = el.play();
+          return p && typeof p.then === "function" ? p : Promise.resolve();
+        } catch (err) {
+          return Promise.reject(err);
+        }
+      };
+
+      const startedNearZero = (refEl.currentTime || 0) < 0.08;
+      const p1 = safePlay(refEl);
+      const p2 = safePlay(candEl);
+      Promise.all([p1, p2]).then(
+        () => {
+          if (diffPlayTokenRef.current !== token) {
+            refEl.pause();
+            if (candEl) candEl.pause();
+            return;
+          }
+          if (startedNearZero && refEl.currentTime > 0.15) {
+            try { refEl.currentTime = 0; } catch {}
+            if (candEl) {
+              try { candEl.currentTime = 0; } catch {}
+            }
+          } else if (candEl && Math.abs(candEl.currentTime - refEl.currentTime) > 0.04) {
+            try { candEl.currentTime = refEl.currentTime; } catch {}
+          }
+          setDiffLoading(false);
+          setDiffPlaying(true);
+        },
+        (err) => {
+          if (diffPlayTokenRef.current !== token) return;
+          if (err && err.name === "AbortError") {
+            setDiffLoading(false);
+            return;
+          }
+          // Fallback: if browser autoplay policy blocked unmuted playback, retry muted.
+          if (err && err.name === "NotAllowedError" && hasAudio) {
+            refEl.muted = true;
+            if (candEl) candEl.muted = true;
+            Promise.all([safePlay(refEl), safePlay(candEl)]).then(
+              () => {
+                if (diffPlayTokenRef.current !== token) return;
+                setDiffLoading(false);
+                setDiffPlaying(true);
+                setDiffError("Started muted due to browser autoplay policy — click an Audio button to unmute.");
+              },
+              () => {
+                if (diffPlayTokenRef.current !== token) return;
+                refEl.pause();
+                if (candEl) candEl.pause();
+                setDiffLoading(false);
+                setDiffPlaying(false);
+                setDiffError("Could not start playback. Check network access and try again.");
+              },
+            );
+            return;
+          }
+          refEl.pause();
+          if (candEl) candEl.pause();
+          setDiffLoading(false);
+          setDiffPlaying(false);
+          setDiffError("Could not load comparison video — check network access and click Play to retry.");
+        },
+      );
+    };
+
+    const onVideoError = () => {
+      diffPlayTokenRef.current += 1;
+      if (diffRefVideoRef.current) diffRefVideoRef.current.pause();
+      if (diffCandVideoRef.current) diffCandVideoRef.current.pause();
+      setDiffLoading(false);
+      setDiffPlaying(false);
+      setDiffError("Could not load comparison video — check network access and click Play to retry.");
     };
 
     const toggleDiffPlay = () => {
@@ -1797,12 +1837,15 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const seekDiffVideos = (nextTime) => {
       const t = Number(nextTime);
       if (!Number.isFinite(t)) return;
+      setDiffMediaRequested(true);
       const refEl = diffRefVideoRef.current;
       const candEl = diffCandVideoRef.current;
       if (refEl) {
+        if (refEl.preload !== "auto") refEl.preload = "auto";
         try { refEl.currentTime = t; } catch {}
       }
       if (candEl) {
+        if (candEl.preload !== "auto") candEl.preload = "auto";
         try { candEl.currentTime = t; } catch {}
       }
       setDiffTime(t);
@@ -2122,8 +2165,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     type="button"
                     className="sgd-sbs-play-btn"
                     onClick={toggleDiffPlay}
-                    aria-label={diffPlaying ? "Pause comparison" : "Play synchronized comparison"}
+                    aria-label={diffLoading ? "Loading comparison" : diffPlaying ? "Pause comparison" : "Play synchronized comparison"}
                   >
+                    {diffLoading && <span className="sgd-spinner" aria-hidden="true" />}
                     <span>{playBtnLabel}</span>
                   </button>
 
@@ -2205,9 +2249,10 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                         ref={diffCandVideoRef}
                         src={cmp.candVideo}
                         poster={cmp.candPoster}
-                        preload="none"
+                        preload={diffMediaRequested ? "auto" : "none"}
                         playsInline
                         muted={!hasAudio || activeAudio !== "cand"}
+                        onError={onVideoError}
                         className="sgd-slider-video"
                       />
                       <video
@@ -2215,10 +2260,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                         ref={diffRefVideoRef}
                         src={cmp.refVideo}
                         poster={cmp.refPoster}
-                        preload="none"
+                        preload={diffMediaRequested ? "auto" : "none"}
                         playsInline
                         muted={!hasAudio || activeAudio !== "ref"}
                         onTimeUpdate={onRefTimeUpdate}
+                        onWaiting={() => { if (diffPlaying) setDiffLoading(true); }}
+                        onPlaying={() => setDiffLoading(false)}
+                        onError={onVideoError}
                         onLoadedMetadata={(e) => {
                           if (Number.isFinite(e.currentTarget.duration)) {
                             setDiffDuration(e.currentTarget.duration);
@@ -2289,6 +2337,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                         </div>
                       </div>
 
+                      {diffLoading && (
+                        <div className="sgd-stage-loading" role="status" aria-live="polite">
+                          <span className="sgd-spinner" aria-hidden="true" />
+                          <span>Loading synced clips…</span>
+                        </div>
+                      )}
+
                       {!diffPlaying && !diffLoading && diffTime < 0.05 && (
                         <button
                           type="button"
@@ -2329,10 +2384,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                           ref={diffRefVideoRef}
                           src={cmp.refVideo}
                           poster={cmp.refPoster}
-                          preload="none"
+                          preload={diffMediaRequested ? "auto" : "none"}
                           playsInline
                           muted={!hasAudio || activeAudio !== "ref"}
                           onTimeUpdate={onRefTimeUpdate}
+                          onWaiting={() => { if (diffPlaying) setDiffLoading(true); }}
+                          onPlaying={() => setDiffLoading(false)}
+                          onError={onVideoError}
                           onLoadedMetadata={(e) => {
                             if (Number.isFinite(e.currentTarget.duration)) {
                               setDiffDuration(e.currentTarget.duration);
@@ -2341,6 +2399,12 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                           onEnded={onRefEnded}
                           className="sgd-sbs-video"
                         />
+                        {diffLoading && (
+                          <div className="sgd-stage-loading" role="status" aria-live="polite">
+                            <span className="sgd-spinner" aria-hidden="true" />
+                            <span>Loading…</span>
+                          </div>
+                        )}
                       </div>
                     </div>
 
@@ -2372,13 +2436,26 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                           ref={diffCandVideoRef}
                           src={cmp.candVideo}
                           poster={cmp.candPoster}
-                          preload="none"
+                          preload={diffMediaRequested ? "auto" : "none"}
                           playsInline
                           muted={!hasAudio || activeAudio !== "cand"}
+                          onError={onVideoError}
                           className="sgd-sbs-video"
                         />
+                        {diffLoading && (
+                          <div className="sgd-stage-loading" role="status" aria-live="polite">
+                            <span className="sgd-spinner" aria-hidden="true" />
+                            <span>Loading…</span>
+                          </div>
+                        )}
                       </div>
                     </div>
+                  </div>
+                )}
+
+                {diffError && (
+                  <div className="sgd-sbs-error" role="status">
+                    <span>{diffError}</span>
                   </div>
                 )}
 
@@ -2740,6 +2817,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const [diffAudioSource, setDiffAudioSource] = useState("cand"); // 'ref' | 'cand'
   const [diffPlaying, setDiffPlaying] = useState(false);
   const [diffLoading, setDiffLoading] = useState(false);
+  const [diffMediaRequested, setDiffMediaRequested] = useState(false);
+  const [diffError, setDiffError] = useState(null);
   const [diffLoop, setDiffLoop] = useState(true);
   const [diffTime, setDiffTime] = useState(0);
   const [diffDuration, setDiffDuration] = useState(0);
@@ -2755,6 +2834,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     if (diffCandVideoRef.current) diffCandVideoRef.current.pause();
     setDiffPlaying(false);
     setDiffLoading(false);
+    setDiffMediaRequested(false);
+    setDiffError(null);
     setDiffTime(0);
     setDiffDuration(0);
   }, [sel, diffCompareLayout, diffSamplePick, diffCompareOpen]);
