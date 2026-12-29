@@ -70,6 +70,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var
+from sglang.srt.utils.log_utils import print_info_once
 
 # Serialized MXFP4 scales use raw UE8M0 bytes. Keep fresh parameters valid for
 # post-load transforms and dummy initialization; 127 is the neutral scale (1.0).
@@ -418,6 +419,14 @@ class Mxfp4Config(QuantizationConfig):
             ):
                 return UnquantizedLinearMethod()
             elif _is_hip:
+                return UnquantizedLinearMethod()
+            elif _is_xpu and not self.is_checkpoint_mxfp4_serialized:
+                # No dense MXFP4 GEMM on XPU: online MXFP4 quantizes the MoE
+                # experts only.
+                print_info_once(
+                    "Online MXFP4 on XPU quantizes MoE experts only; "
+                    "dense linear layers stay in the checkpoint dtype."
+                )
                 return UnquantizedLinearMethod()
             else:
                 raise NotImplementedError
