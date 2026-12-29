@@ -209,7 +209,7 @@ class _DecodeRetire:
         metrics_reporter.num_generated_tokens = 0
         metrics_reporter.forward_ct_decode = 0
         retirer = release_only_retirer(tree_cache=tree_cache)
-        retirer.release_observer = self.released.append
+        retirer.add_release_observer(self.released.append)
         self.processor = replace(
             _make_processor(),
             token_to_kv_pool_allocator=Mock(),

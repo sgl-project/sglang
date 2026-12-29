@@ -304,6 +304,7 @@ from sglang.srt.managers.scheduler_components.checkpoint_manager import (
     SchedulerCheckpointManager,
 )
 from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    AdaptiveDecodeTokenEstimator,
     DecodeTokenEstimator,
 )
 from sglang.srt.managers.scheduler_components.deferred_responses import (
@@ -833,6 +834,7 @@ class Scheduler(
         self.init_request_retirer()
 
         self.maybe_wire_uniboost_gamma_ada()
+        self.maybe_wire_decode_token_estimator()
 
         # Init PD disaggregation; its queues take the request retirer.
         self.init_disaggregation()
@@ -3767,8 +3769,14 @@ class Scheduler(
     def maybe_wire_uniboost_gamma_ada(self) -> None:
         # gamma-Ada records the latency of every request that ends.
         if self.schedule_planner.uniboost_gamma_ada is not None:
-            self.request_retirer.release_observer = (
+            self.request_retirer.add_release_observer(
                 self.schedule_planner.uniboost_gamma_ada.record_finish
+            )
+
+    def maybe_wire_decode_token_estimator(self) -> None:
+        if isinstance(self.decode_token_estimator, AdaptiveDecodeTokenEstimator):
+            self.request_retirer.add_release_observer(
+                self.decode_token_estimator.on_finish
             )
 
     def maybe_init_decode_offload_manager(self) -> None:
@@ -6724,6 +6732,19 @@ class Scheduler(
                 self.decode_offload_manager.require_no_pending_offload()
             old_available_tokens = self.token_to_kv_pool_allocator.available_size()
             old_ratio = self.decode_token_estimator.new_token_ratio
+            adaptive = isinstance(
+                self.decode_token_estimator, AdaptiveDecodeTokenEstimator
+            )
+            retract_pool_kind = "full"
+            if adaptive and self.pool_stats_observer is not None:
+                ps = self.pool_stats_observer.get_pool_stats()
+                if (
+                    ps.total_kv_bytes_usage is None
+                    and ps.windows
+                    and min(w.available_size for w in ps.windows)
+                    < ps.full_available_size
+                ):
+                    retract_pool_kind = "swa"
             mamba_allocator = self.tree_cache.token_to_kv_pool_allocator.state_slots
             old_mamba_available = (
                 mamba_allocator.available_size()
@@ -6744,7 +6765,11 @@ class Scheduler(
             self.metrics_reporter.record_retractions(
                 retracted_reqs, aborted=reqs_to_abort
             )
-            self.decode_token_estimator.on_retract(batch.reqs)
+            self.decode_token_estimator.on_retract(
+                batch.reqs,
+                retracted_reqs=retracted_reqs,
+                pool_kind=retract_pool_kind,
+            )
             for req in reqs_to_abort:
                 # retract_decode recorded the reason and freed any member rows.
                 self.request_retirer.abort_retracted(req, reason=req.to_finish)
@@ -6767,7 +6792,30 @@ class Scheduler(
             for req in retracted_reqs:
                 self._add_request_to_queue(req, is_retracted=True)
         else:
-            self.decode_token_estimator.on_decode_step()
+            if isinstance(self.decode_token_estimator, AdaptiveDecodeTokenEstimator):
+                ps = (
+                    self.pool_stats_observer.get_pool_stats()
+                    if self.pool_stats_observer is not None
+                    else None
+                )
+                max_run = self.get_max_running_requests()
+                at_req_cap = max_run is not None and batch.batch_size() >= max_run
+                mamba_capped = (
+                    ps is not None
+                    and ps.mamba_available_size is not None
+                    and ps.mamba_evictable_size is not None
+                    and (ps.mamba_available_size + ps.mamba_evictable_size) == 0
+                )
+                blocked_by_kv = (
+                    bool(self.waiting_queue) and not at_req_cap and not mamba_capped
+                )
+                self.decode_token_estimator.on_decode_step(
+                    pool_stats=ps,
+                    blocked_by_kv=blocked_by_kv,
+                    running_reqs=batch.reqs,
+                )
+            else:
+                self.decode_token_estimator.on_decode_step()
 
         if batch.batch_size() < initial_bs:
             batch.batch_is_full = False

@@ -764,6 +764,9 @@ class Envs:
     SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS = EnvInt(600)
     SGLANG_RETRACT_DECODE_STEPS = EnvInt(20)
     SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION = EnvInt(4096)
+    # Opt-in adaptive decode-token estimator (online conditional remaining-length
+    # survival model + retraction-budget closed-loop controller).
+    SGLANG_ENABLE_ADAPTIVE_DECODE_ESTIMATOR = EnvBool(False)
     # Scales the projected decode peak that admits an ignore_eos request; values
     # below 1 count as 1, which admits by the projection as is.
     SGLANG_DECODE_PROJECTION_HEADROOM = EnvFloat(1.0)

@@ -59,8 +59,11 @@ class RequestRetirer:
         self.sampling_params_pool = sampling_params_pool
         self.send_abort_output = send_abort_output
         self.stream_output = stream_output
-        # Called once per ended request; gamma-Ada records its latency.
-        self.release_observer: Optional[Callable[[Req], None]] = None
+        # Called once per ended request.
+        self.release_observers: List[Callable[[Req], None]] = []
+
+    def add_release_observer(self, observer: Callable[[Req], None]) -> None:
+        self.release_observers.append(observer)
 
     def abort(
         self,
@@ -99,8 +102,8 @@ class RequestRetirer:
         """Give back what an ended request holds; the caller finishes and streams it."""
         _leave_owner_list(req)
         record_exit(req, "release")
-        if self.release_observer is not None:
-            self.release_observer(req)
+        for observer in self.release_observers:
+            observer(req)
         self.sampling_params_pool.release(req)
         if isinstance(req.finished_reason, FINISH_ABORT):
             self._detach(req)
