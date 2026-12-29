@@ -163,11 +163,11 @@ _W4A16_W13_ROWS = "gate rows first"
 # (num_experts, hidden_size, per-rank intermediate_size) and then by a token bucket.
 # triton_kernels' default picks num_warps=2 and block_k=128 for small decode batches,
 # which leaves most of the CUs idle on gfx942. Swept on MI325X for
-# MiniMax-M3.1-Flash at TP2 (intermediate 1536) and TP4 (768), and for
-# GLM-5.3-Flash at TP2 (1024), TP4 (512) and TP8 (256), whose 288 routed experts use
-# the no-alpha clamped SiLU; each entry matches the default output. Prefill buckets
-# (> 512 tokens) keep block_k <= 128 at the default block_m=128, since block_k=256
-# there exceeds gfx942's 64 KiB LDS.
+# MiniMax-M3.1-Flash at TP2 (intermediate 1536) and TP4 (768), and for GLM-5.3-Flash
+# (288 routed experts) on MI300X at TP2 (1024) and TP4 (512) and on MI325X at TP8
+# (256). Each entry matches the default output. Prefill buckets (> 512 tokens) keep
+# block_k <= 128 at the default block_m=128, since block_k=256 there exceeds gfx942's
+# 64 KiB LDS.
 _GFX942_W4A16_OPT_FLAGS = {
     (128, 6144, 1536): {
         "w13": {
@@ -221,56 +221,56 @@ _GFX942_W4A16_OPT_FLAGS = {
             16384: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
         },
     },
-    (288, 4096, 512): {
-        "w13": {
-            1: dict(block_m=32, block_n=64, block_k=256, num_warps=8, split_k=1),
-            8: {},
-            32: dict(block_m=16, block_n=128, block_k=256, num_warps=8, split_k=1),
-            128: dict(block_m=16, block_n=128, block_k=256, num_warps=8, split_k=1),
-            512: dict(block_m=16, block_n=128, block_k=256, num_warps=8, split_k=1),
-            1024: dict(block_m=64, block_n=128, block_k=128, num_warps=8, split_k=1),
-            2048: dict(block_m=64, block_n=128, block_k=128, num_warps=4, split_k=1),
-            4096: dict(block_m=64, block_n=128, block_k=128, num_warps=4, split_k=1),
-            8192: dict(block_m=64, block_n=128, block_k=128, num_warps=4, split_k=1),
-            16384: {},
-        },
-        "w2": {
-            1: dict(block_m=64, block_n=64, block_k=256, num_warps=8, split_k=1),
-            8: {},
-            32: dict(block_m=64, block_n=128, block_k=64, num_warps=8, split_k=1),
-            128: dict(block_m=16, block_n=64, block_k=64, num_warps=4, split_k=1),
-            512: dict(block_m=16, block_n=128, block_k=128, num_warps=4, split_k=1),
-            1024: dict(block_m=32, block_n=128, block_k=64, num_warps=4, split_k=1),
-            2048: dict(block_m=32, block_n=64, block_k=128, num_warps=4, split_k=1),
-            4096: dict(block_m=64, block_n=128, block_k=64, num_warps=4, split_k=1),
-            8192: dict(block_m=64, block_n=128, block_k=64, num_warps=4, split_k=1),
-            16384: dict(block_m=64, block_n=128, block_k=64, num_warps=4, split_k=1),
-        },
-    },
     (288, 4096, 1024): {
         "w13": {
-            1: dict(block_m=16, block_n=64, block_k=64, num_warps=8, split_k=1),
-            8: dict(block_m=32, block_n=128, block_k=128, num_warps=4, split_k=1),
-            32: dict(block_m=16, block_n=128, block_k=256, num_warps=4, split_k=1),
+            1: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            8: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            32: dict(block_m=16, block_n=128, block_k=256, split_k=1),
             128: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
-            512: dict(block_m=16, block_n=128, block_k=256, num_warps=4, split_k=1),
-            1024: dict(block_m=64, block_n=128, block_k=128, num_warps=4, split_k=1),
-            2048: {},
-            4096: {},
-            8192: {},
-            16384: {},
+            512: dict(block_m=16, block_n=128, block_k=256, split_k=1),
+            1024: dict(block_n=128, num_warps=4),
+            2048: dict(block_n=128, block_k=128, num_warps=4, split_k=1),
+            4096: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
+            8192: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
+            16384: dict(block_m=128, block_k=64, split_k=1),
         },
         "w2": {
-            1: dict(block_m=16, block_n=128, block_k=256, num_warps=4, split_k=1),
-            8: dict(block_m=16, block_n=128, block_k=128, num_warps=4, split_k=1),
-            32: {},
-            128: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
-            512: dict(block_m=32, block_n=128, block_k=128, num_warps=8, split_k=1),
-            1024: dict(block_m=64, block_n=128, block_k=64, num_warps=4, split_k=1),
-            2048: dict(block_m=64, block_n=64, block_k=64, num_warps=4, split_k=1),
-            4096: dict(block_m=64, block_n=128, block_k=64, num_warps=4, split_k=1),
-            8192: dict(block_m=64, block_n=128, block_k=64, num_warps=4, split_k=1),
-            16384: dict(block_m=64, block_n=128, block_k=64, num_warps=4, split_k=1),
+            1: dict(block_m=16, block_n=128, block_k=256, num_warps=8),
+            8: dict(block_m=16, block_n=128, block_k=256, num_warps=8),
+            32: dict(block_m=16, block_n=128, block_k=256, num_warps=8, split_k=1),
+            128: dict(block_m=16, block_n=128, block_k=256, split_k=1),
+            512: dict(block_m=16, block_n=128, block_k=256, num_warps=8, split_k=1),
+            1024: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
+            2048: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+            4096: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
+            8192: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
+            16384: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
+        },
+    },
+    (288, 4096, 512): {
+        "w13": {
+            1: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            8: dict(block_m=16, block_n=128, block_k=256, num_warps=8),
+            32: dict(block_m=16, block_n=128, block_k=256, num_warps=8),
+            128: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            512: dict(block_m=16, block_n=128, block_k=256),
+            1024: dict(block_n=128, num_warps=4),
+            2048: dict(block_n=128, num_warps=4, split_k=1),
+            4096: dict(block_m=128, block_n=128, block_k=64, split_k=1),
+            8192: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
+            16384: dict(block_m=128, block_k=64, num_warps=8, split_k=1),
+        },
+        "w2": {
+            1: dict(block_m=16, block_n=64, block_k=128, num_warps=4),
+            8: dict(block_m=16, block_n=64, num_warps=4),
+            32: dict(block_m=16, block_n=128, block_k=256, split_k=1),
+            128: dict(block_m=16, block_n=128, block_k=256, num_warps=4, split_k=1),
+            512: dict(block_m=16, block_n=128, block_k=256),
+            1024: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
+            2048: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+            4096: dict(block_n=128, block_k=64, num_warps=4),
+            8192: {},
+            16384: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
         },
     },
     (288, 4096, 256): {
@@ -280,7 +280,7 @@ _GFX942_W4A16_OPT_FLAGS = {
             32: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
             128: dict(block_m=16, block_n=128, block_k=256),
             512: dict(block_m=16, block_n=128, block_k=256, split_k=1),
-            1024: dict(block_m=32, block_n=128, num_warps=4),
+            1024: dict(block_n=128, num_warps=4),
             2048: dict(block_m=64, block_n=128, num_warps=4),
             4096: dict(block_n=128, block_k=128, num_warps=4),
             8192: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
