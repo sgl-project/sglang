@@ -1029,6 +1029,14 @@ def validate_host_allocator(
             f"host index hooks of {type(allocator).__name__} would not run. "
             "This host pool does not support that allocator."
         )
+    if pool.dcp_size > 1:
+        raise ValueError(
+            f"With --dcp-size {pool.dcp_size}, {cls.__name__} passes the host "
+            f"index hooks of {type(allocator).__name__} logical slots, and the "
+            "transfer kernel maps their translation back to rows by dividing by "
+            "the DCP size, so translated rows would be wrong. Use that allocator "
+            "with --dcp-size 1."
+        )
     if receives_from_peers():
         raise ValueError(
             "Decode host receive (--disaggregation-decode-host-receive-threshold "

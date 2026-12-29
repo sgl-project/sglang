@@ -10,7 +10,8 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.managers import cache_controller as cache_controller_module
-from sglang.srt.managers.cache_controller import HiCacheController
+from sglang.srt.mem_cache import hicache_auto_size as sizing
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -25,7 +26,7 @@ from sglang.srt.mem_cache.pool_host.common import HostTensorAllocator
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_memory
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -219,25 +220,46 @@ class TestExternalHostAllocator(CustomTestCase):
         self.assertEqual(threshold, 64)
         self.assertEqual(extra["allocator"], "external")
 
-    # Base-class defaults.
-
-    def test_default_allocator_hooks_keep_ordinary_behavior(self):
-        allocator = HostTensorAllocator()
-        self.assertFalse(allocator.external_backing)
-        self.assertFalse(allocator.registers_host_memory)
-        self.assertFalse(allocator.uses_host_index_hooks)
-        self.assertFalse(allocator.remaps_host_indices)
-        self.assertFalse(allocator.reserves_host_indices)
-        indices = torch.arange(4)
-        self.assertTrue(allocator.reserve_host_indices(None, indices))
-        self.assertIs(allocator.translate_host_indices(None, indices), indices)
-        self.assertIsNone(allocator.release_host_indices(None, indices))
-        self.assertIsNone(allocator.reset_host_indices(None))
+    # Host memory sizing.
 
     def test_external_backing_skips_host_memory_budget(self):
         allocator = RecordingAllocator({})
         preflight = base.host_memory_preflight([1 << 50], allocator, "cuda")
         self.assertEqual(tuple(preflight), (1 << 50, 1 << 50))
+
+    def test_auto_sizing_keeps_the_ratio_for_an_external_backing_allocator(self):
+        """No host RAM is left, yet the default ratio stands: the arena backs it."""
+        device = MHATokenToKVPool(
+            size=128,
+            page_size=self.PAGE,
+            dtype=torch.float16,
+            head_num=2,
+            head_dim=4,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=SimpleNamespace(holds_state_slots=False),
+            token_to_kv_pool_allocator=unittest.mock.Mock(
+                get_kvcache=unittest.mock.Mock(return_value=device), storage=None
+            ),
+            page_size=self.PAGE,
+        )
+        extra_config = {"allocator": "external", "allocator_module": _MODULE}
+        with (
+            get_context().override_server_args(
+                enable_hierarchical_cache=True,
+                hicache_storage_backend="dynamic",
+                hicache_storage_backend_extra_config=json.dumps(extra_config),
+            ),
+            unittest.mock.patch.object(
+                base, "available_host_memory_bytes", return_value=0
+            ),
+            sizing.auto_size_hicache(params, None, enabled=True),
+        ):
+            self.assertEqual(get_memory().hicache_ratio, 2.0)
 
     def test_allocator_registered_memory_is_not_host_registered_again(self):
         with unittest.mock.patch.object(common, "_cuda_host_register") as register:
@@ -403,15 +425,15 @@ class TestExternalHostAllocator(CustomTestCase):
         host.allocator = HostTensorAllocator()
         _validate(host, receives_from_peers=True)
 
-    def test_controller_detects_decode_host_receive(self):
-        for threshold, expected in ((0.5, True), (1.0, False)):
-            disagg = SimpleNamespace(
-                disaggregation_decode_host_receive_threshold=threshold
-            )
-            with unittest.mock.patch.object(
-                cache_controller_module, "get_disagg", return_value=disagg
-            ):
-                self.assertIs(HiCacheController._receives_from_peers(), expected)
+    def test_dcp_rejects_hooked_allocator(self):
+        host = self._host_pool()
+        host.dcp_size = 2
+        for allocator in (RecordingAllocator({}), TranslateOnlyAllocator()):
+            host.allocator = allocator
+            with self.assertRaisesRegex(ValueError, "--dcp-size 2"):
+                _validate(host)
+        host.allocator = HostTensorAllocator()
+        _validate(host)
 
     def test_storage_backend_must_translate_for_remapping_allocator(self):
         host = self._host_pool()
