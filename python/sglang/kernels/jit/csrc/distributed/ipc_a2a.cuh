@@ -2,6 +2,7 @@
 #pragma once
 
 #include <sgl_kernel/tensor.h>
+#include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/utils.cuh>
 
@@ -51,8 +52,14 @@ inline void spin_wait(
   using namespace host;
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
-  TensorMatcher({1}).with_dtype<int32_t>().with_device(device).verify(flag).verify(target).verify(timed_out).verify(
-      peer_timed_out);
+  TensorMatcher({1})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(flag)
+      .verify(target)
+      .verify(timed_out)
+      .verify(peer_timed_out);
+  CHECK_HOST(budget_ns >= 0) << budget_ns;
   LaunchKernel(1, 1, device.unwrap())(
       spin_wait_kernel,
       static_cast<int*>(flag.data_ptr()),
@@ -107,26 +114,31 @@ __global__ void wait_peers_kernel(
 
 inline void wait_peers(
     tvm::ffi::TensorView timed_out,
-    int64_t flags,
-    int64_t rows,
-    int64_t world,
-    int64_t rank,
-    int64_t target,
-    int64_t code,
+    uintptr_t flags,
+    int32_t rows,
+    int32_t world,
+    int32_t rank,
+    int32_t target,
+    int32_t code,
     int64_t budget_ns) {
   using namespace host;
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
   TensorMatcher({1}).with_dtype<int32_t>().with_device(device).verify(timed_out);
+  CHECK_HOST(flags != 0 && flags % alignof(int32_t) == 0) << flags;
+  CHECK_HOST(rows > 0) << rows;
+  CHECK_HOST(rank >= 0 && rank < world) << rank << ' ' << world;
+  CHECK_HOST(code > 0) << code;
+  CHECK_HOST(budget_ns >= 0) << budget_ns;
   LaunchKernel(1, 1, device.unwrap())(
       wait_peers_kernel,
-      flags,
+      static_cast<int64_t>(flags),
       static_cast<int*>(timed_out.data_ptr()),
-      static_cast<int>(rows),
-      static_cast<int>(world),
-      static_cast<int>(rank),
-      static_cast<int>(target),
-      static_cast<int>(code),
+      rows,
+      world,
+      rank,
+      target,
+      code,
       static_cast<unsigned long long>(budget_ns));
 }
 
