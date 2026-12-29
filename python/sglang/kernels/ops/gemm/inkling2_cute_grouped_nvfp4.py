@@ -56,6 +56,8 @@ from cutlass.cutlass_dsl import (
 )
 from cutlass.utils.static_persistent_tile_scheduler import WorkTileInfo
 
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache
+
 
 class MaskedSchedulerParams:
     def __init__(
@@ -1866,6 +1868,23 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         return tile_sched_params, grid
 
 
+def _resolve_max_active_clusters(
+    cluster_shape_mn: Tuple[int, int],
+    device: int | None = None,
+) -> int:
+    cluster_size = cluster_shape_mn[0] * cluster_shape_mn[1]
+    current = torch.cuda.current_device()
+    dev = current if device is None else device
+    if cluster_size == 1:
+        return torch.cuda.get_device_properties(dev).multi_processor_count
+    from sglang.kernels.jit.utils.occupancy import get_max_active_clusters
+
+    if dev != current:
+        with torch.cuda.device(dev):
+            return get_max_active_clusters(cluster_size, 1)
+    return get_max_active_clusters(cluster_size, 1)
+
+
 class _RoutedSwapGemm:
     def __init__(
         self,
@@ -1875,6 +1894,7 @@ class _RoutedSwapGemm:
         sm_version: str,
         token_tile: int = 128,
         fused_scale: bool = False,
+        max_active_clusters: int | None = None,
     ):
         if token_tile not in (32, 64, 128):
             raise ValueError("token_tile must be 32, 64, or 128")
@@ -1890,8 +1910,10 @@ class _RoutedSwapGemm:
             sm_version=sm_version,
             fused_scale=fused_scale,
         )
-        self.max_active_clusters = utils.HardwareInfo().get_max_active_clusters(
-            cluster_shape_mn[0] * cluster_shape_mn[1]
+        self.max_active_clusters = (
+            _resolve_max_active_clusters(cluster_shape_mn)
+            if max_active_clusters is None
+            else max_active_clusters
         )
 
     def _run(
@@ -1972,8 +1994,17 @@ class _RoutedSwapScaledGemm(_RoutedSwapGemm):
         k: int,
         sm_version: str,
         token_tile: int = 128,
+        max_active_clusters: int | None = None,
     ):
-        super().__init__(experts, n, k, sm_version, token_tile, fused_scale=True)
+        super().__init__(
+            experts,
+            n,
+            k,
+            sm_version,
+            token_tile,
+            fused_scale=True,
+            max_active_clusters=max_active_clusters,
+        )
 
     @cute.jit
     def __call__(
@@ -2013,6 +2044,15 @@ _TORCH_TO_CUTLASS_OUT_DTYPE = {
 }
 
 
+@functools.lru_cache(maxsize=None)
+def _get_grouped_nvfp4_aot_cache():
+    return get_jit_cache(
+        "inkling2_cute_grouped_nvfp4",
+        source_paths=(__file__,),
+        enable_tvm_ffi=True,
+    )
+
+
 @functools.cache
 def _compile(
     experts: int,
@@ -2025,7 +2065,25 @@ def _compile(
     c_dtype = _TORCH_TO_CUTLASS_OUT_DTYPE.get(out_dtype)
     if c_dtype is None:
         raise ValueError(f"Unsupported routed_swap_matmul output dtype: {out_dtype}")
-    major, minor = torch.cuda.get_device_capability()
+    device = torch.cuda.current_device()
+    major, minor = torch.cuda.get_device_capability(device)
+    use_2cta = n >= 256 and n % 256 == 0
+    cluster_shape_mn = (2, 1) if use_2cta else (1, 1)
+    max_active_clusters = _resolve_max_active_clusters(cluster_shape_mn, device)
+    aot_cache = _get_grouped_nvfp4_aot_cache()
+    disk_key = (
+        experts,
+        n,
+        k,
+        token_tile,
+        str(out_dtype),
+        fused_scale,
+        major,
+        minor,
+        max_active_clusters,
+    )
+    if disk_key in aot_cache:
+        return aot_cache[disk_key]
     rows, scale_rows, out_rows = cute.sym_int64(), cute.sym_int64(), cute.sym_int64()
     blocks = cute.sym_int64()
 
@@ -2056,16 +2114,30 @@ def _compile(
             ]
         )
         gemm_obj = _RoutedSwapScaledGemm(
-            experts, n, k, f"sm_{major}{minor}", token_tile
+            experts,
+            n,
+            k,
+            f"sm_{major}{minor}",
+            token_tile,
+            max_active_clusters=max_active_clusters,
         )
     else:
-        gemm_obj = _RoutedSwapGemm(experts, n, k, f"sm_{major}{minor}", token_tile)
-    return cute.compile(
+        gemm_obj = _RoutedSwapGemm(
+            experts,
+            n,
+            k,
+            f"sm_{major}{minor}",
+            token_tile,
+            max_active_clusters=max_active_clusters,
+        )
+    compiled = cute.compile(
         gemm_obj,
         *args,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
+    aot_cache[disk_key] = compiled
+    return compiled
 
 
 def routed_swap_matmul(
