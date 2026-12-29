@@ -1142,6 +1142,7 @@ class ToolArgCoercionTest(unittest.TestCase):
         self.assertEqual(_coerce("3.0", ("integer",)), 3)
         self.assertEqual(_coerce("3.5", ("integer",)), "3.5")
         self.assertEqual(_coerce("nan", ("integer",)), "nan")
+        self.assertEqual(_coerce("1e100000000", ("integer",)), "1e100000000")
 
 
 
