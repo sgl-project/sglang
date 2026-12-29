@@ -114,13 +114,12 @@ def _glm_loop_overrides(server_args: Any, hf_config: Any) -> dict:
     if kv_cache_dtype == "auto":
         kv_cache_dtype = _default_kv_cache_dtype(cfg)
         overrides["kv_cache_dtype"] = kv_cache_dtype
-    backend = (
-        "trtllm"
-        if kv_cache_dtype == "fp8_e4m3" and not _is_hopper_sm90()
-        else "flashmla_sparse"
-    )
     if get_platform().is_hip:
         backend = "triton"
+    elif kv_cache_dtype == "fp8_e4m3" and not _is_hopper_sm90():
+        backend = "trtllm"
+    else:
+        backend = "flashmla_sparse"
     prefill_backend = (
         "prims_ts"
         if cfg.dsa_prefill_backend is None

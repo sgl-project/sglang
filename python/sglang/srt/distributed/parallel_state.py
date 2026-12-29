@@ -92,13 +92,6 @@ _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _is_musa = is_musa()
 _is_mlu = is_mlu()
-_is_gfx95 = is_gfx95_supported()
-
-if _is_gfx95:
-    from sglang.srt.distributed.parallel_state_rocm import (
-        is_aiter_input_pool,
-        maybe_lamport_fused_allreduce_rmsnorm,
-    )
 
 if _is_npu:
     from sglang.srt.hardware_backend.npu.collectives import reduce_scatter_as_all_reduce
@@ -306,16 +299,6 @@ def _aiter_capture_registered(ca_comm) -> bool:
         ca_comm.enable_register_for_capturing
         and not envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
         and not envs.SGLANG_AITER_CAPTURE_COPY_IN.get()
-    )
-
-
-def _in_aiter_graph_warmup(ca_comm) -> bool:
-    # CUDA graph warmup outside capture: a collective here would not match the
-    # replayed one, so callers write zeros instead.
-    return (
-        getattr(ca_comm, "_IS_CAPTURING", False)
-        and not torch.cuda.is_current_stream_capturing()
-        and not is_in_tc_piecewise_cuda_graph()
     )
 
 
@@ -1026,13 +1009,6 @@ class GroupCoordinator:
         if not hasattr(ca_comm, "custom_fused_ar_rms"):
             return None
 
-        if _is_gfx95:
-            fused_outputs = maybe_lamport_fused_allreduce_rmsnorm(
-                ca_comm, input_, residual_inp_, weight_, eps
-            )
-            if fused_outputs is not None:
-                return fused_outputs
-
         # AITER's C++ dispatch further limits 1-stage to the hidden_dims it supports.
         if envs.SGLANG_USE_1STAGE_ALLREDUCE.is_set():
             use_1stage_ar = envs.SGLANG_USE_1STAGE_ALLREDUCE.get()
@@ -1417,14 +1393,6 @@ class GroupCoordinator:
         # matching the per-rank output rows.
         if input.shape[0] != output.shape[0] * self.world_size:
             return False
-        if _is_gfx95 and is_aiter_input_pool(ca_comm, input):
-            # Already in the registered pool (aiter_input_pool_view), whose address
-            # is the same on every rank, so DP lanes may replay different graphs.
-            if _in_aiter_graph_warmup(ca_comm):
-                output.zero_()
-            else:
-                ca_comm.reduce_scatter(input, output, registered=True)
-            return True
         if getattr(ca_comm, "_IS_CAPTURING", False):
             if torch.cuda.is_current_stream_capturing():
                 ca_comm.reduce_scatter(
@@ -1580,13 +1548,6 @@ class GroupCoordinator:
             and input.dtype in (torch.float32, torch.float16, torch.bfloat16)
             and ca_comm.should_custom_ag(input)
         ):
-            if _is_gfx95 and is_aiter_input_pool(ca_comm, input):
-                # already in the registered pool (aiter_input_pool_view): no copy-in
-                if _in_aiter_graph_warmup(ca_comm):
-                    output.zero_()
-                else:
-                    ca_comm.all_gather_reg(input, out=output, dim=0)
-                return
             if getattr(ca_comm, "_IS_CAPTURING", False):
                 if torch.cuda.is_current_stream_capturing():
                     if _aiter_capture_registered(ca_comm):

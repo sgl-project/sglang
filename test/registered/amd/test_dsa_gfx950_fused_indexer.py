@@ -70,61 +70,6 @@ class TestGfx950FusedIndexerKernels(unittest.TestCase):
         cls.dev = torch.device("cuda", 0)
         torch.manual_seed(0)
 
-    # -- node 2, MRoPE rows ---------------------------------------------------
-    def test_qk_kernel_reads_mrope_rows(self):
-        """With per-token fp32 [cos | sin] rows from MRotaryEmbedding.cos_sin_rows
-        (distinct T / H / W positions, as image tokens have), the qk kernel's q
-        matches Triton MRoPE + 128-point Hadamard + ue8m0 fp8 quant code for code,
-        and a reference that uses only the T positions does not."""
-        from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
-
-        rope = MRotaryEmbedding(
-            64, 64, 262144, 1000000, False, torch.bfloat16,
-            mrope_section=[8, 12, 12], mrope_interleaved=True,
-            mrope_interleaved_glm=True,
-        ).to(self.dev)  # fmt: skip
-        tokens = 16
-        q = torch.randn(
-            tokens, N_HEADS, HEAD_DIM, device=self.dev, dtype=torch.bfloat16
-        )
-        k = torch.randn(tokens, HEAD_DIM, device=self.dev, dtype=torch.bfloat16)
-        w = torch.randn(tokens, N_HEADS, device=self.dev, dtype=torch.bfloat16)
-        pos = torch.randint(0, 50000, (3, tokens), device=self.dev)
-        pos[1] += 777
-        pos[2] += 31337
-        q_fp8 = torch.empty(tokens, N_HEADS, HEAD_DIM, device=self.dev, dtype=FP8)
-        gate = torch.empty(tokens, N_HEADS, device=self.dev, dtype=torch.float32)
-        cache = torch.zeros(1, PAGE_SIZE, 132, device=self.dev, dtype=FP8)
-        loc = torch.arange(tokens, device=self.dev, dtype=torch.int64)
-        rows = rope.cos_sin_rows(pos)
-        self.qk.indexer_qk_rope_hadamard_quant_and_cache(
-            q, q_fp8, w, gate, k, cache, loc,
-            torch.ones(HEAD_DIM, device=self.dev),
-            torch.zeros(HEAD_DIM, device=self.dev),
-            torch.arange(tokens, device=self.dev), rows[:, :32], rows[:, 32:],
-            1e-6, 1.0,
-        )  # fmt: skip
-        had = torch.ones(1, 1, device=self.dev)
-        while had.shape[0] < HEAD_DIM:
-            had = torch.cat([torch.cat([had, had], 1), torch.cat([had, -had], 1)], 0)
-        had = had / HEAD_DIM**0.5
-
-        def reference(p):
-            qq = q.clone()
-            rotated, _ = rope(p, qq[..., :64], k[..., :64].clone())
-            qq[..., :64].copy_(rotated)
-            x = (qq.float() @ had).bfloat16().float()
-            amax = x.abs().amax(-1, keepdim=True).clamp(min=1e-10)
-            scale = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
-            return (x / scale).to(FP8).float(), scale
-
-        codes, _ = reference(pos)
-        self.assertGreater((q_fp8.float() == codes).float().mean().item(), 0.999)
-        t_only = pos.clone()
-        t_only[1:] = pos[0]
-        wrong, _ = reference(t_only)
-        self.assertLess((q_fp8.float() == wrong).float().mean().item(), 0.9)
-
     # -- node 1 --------------------------------------------------------------
     def test_dual_gemv_matches_torch_mm(self):
         """One launch, two independent projections; torch.mm on the same operands is

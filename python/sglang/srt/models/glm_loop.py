@@ -55,10 +55,6 @@ from sglang.srt.models.glm5_next import (
 )
 from sglang.srt.runtime_context import get_parallel, get_platform
 
-_is_gfx95 = get_platform().is_gfx95
-if _is_gfx95:
-    from sglang.srt.models.deepseek_common.amd.glm_loop_hip import try_enter_region
-
 logger = logging.getLogger(__name__)
 
 # `loop_region_gate_<region>_<cycle>`: region 1 is the single loop region of
@@ -571,11 +567,6 @@ class GlmLoopDecoderLayer(Glm5NextDecoderLayer):
             hidden_states = stream.write(exported_hidden)
         else:
             hidden_states = residual_batch.fold(hidden_states, forward_batch)
-
-        if _is_gfx95:
-            fused = try_enter_region(self, hidden_states)
-            if fused is not None:
-                return residual_batch.set_written(fused, forward_batch)
 
         if self.layer_id != layout.first_cycle_start:
             hidden_states = blend_cycle_output(

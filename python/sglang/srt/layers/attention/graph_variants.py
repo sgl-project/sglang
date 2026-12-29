@@ -85,7 +85,9 @@ def create_attention_graph_variants(
     from sglang.srt.utils import is_hip
 
     if is_hip() and is_deepseek_dsa(hf_config):
+        from sglang.srt.configs.glm_loop import is_glm_loop_config
         from sglang.srt.layers.dcp.layout import dsa_shards_index_k
+        from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 
         # Skip dual capture whenever dense-skip is inactive; both graphs would match.
         if (
@@ -93,13 +95,9 @@ def create_attention_graph_variants(
             or decode_graph_backend == Backend.BREAKABLE
             or dsa_shards_index_k()
             or get_dsa_index_kpool(hf_config) > 1
+            # Keep DP ranks on the same graph across shared MoE collectives.
+            or (is_glm_loop_config(hf_config) and is_dp_attention_enabled())
         ):
-            return None
-        # DP ranks would pick variants from their own batches and replay different
-        # graphs around the shared MoE collectives; the sparse one serves any length.
-        from sglang.srt.layers.dp_attention import is_dp_attention_enabled
-
-        if is_dp_attention_enabled():
             return None
 
         index_topk = get_dsa_index_topk(hf_config)

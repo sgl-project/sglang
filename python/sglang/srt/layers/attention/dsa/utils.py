@@ -270,6 +270,8 @@ def is_dsa_enable_prefill_cp():
     from sglang.srt.configs.model_config import is_deepseek_dsa, is_deepseek_v4
 
     hf_config = process_model_config().hf_config
+    if is_hip():
+        return is_deepseek_v4(hf_config)
     return is_deepseek_dsa(hf_config) or is_deepseek_v4(hf_config)
 
 

@@ -172,9 +172,9 @@ def _fp8_64h_decode_inputs(seq, tail_invalid):
 @pytest.mark.parametrize("tail_invalid", [False, True])
 def test_gfx950_fp8_64h_decode_plan_matches_reference(seq, tail_invalid, monkeypatch):
     """GLM-5.2 decode / MTP-verify shape (64 heads, fp8 cache, topk 2048): the
-    BLOCK_H == H split-K plan serves every row count above 8 and those that get
-    2..16 KV splits, and every row count stays within fp8 tolerance of an fp32
-    reference, with and without a -1 tail on the index rows."""
+    BLOCK_H == H split-K plan serves exactly the rows that get 2..16 KV splits
+    (16..128 rows on 256 CUs), and every row count stays within fp8 tolerance
+    of an fp32 reference, with and without a -1 tail on the index rows."""
     launches = []
     splitk = tsm._triton_sparse_mla_fwd_splitk
 
@@ -183,14 +183,10 @@ def test_gfx950_fp8_64h_decode_plan_matches_reference(seq, tail_invalid, monkeyp
         return splitk(*args, **kwargs)
 
     monkeypatch.setattr(tsm, "_triton_sparse_mla_fwd_splitk", spy)
-    # above 8 rows the entry delegates to the decode launcher's tuned plan
-    from sglang.kernels.ops.attention.dsa import triton_sparse_mla_decode as tsd
-
-    monkeypatch.setattr(tsd, "_triton_sparse_mla_fwd_splitk", spy)
     q_nope, q_rope, kv, indices = _fp8_64h_decode_inputs(seq, tail_invalid)
     out = triton_sparse_mla_fwd(q_nope, q_rope, kv, indices, 0.0625, 512)
     splits = _cu_count(q_nope.device) // seq
-    assert any(launches) == (seq > 8 or 2 <= splits <= 16)
+    assert any(launches) == (2 <= splits <= 16)
     q = torch.cat([q_nope, q_rope], dim=-1)
     ref, _ = _sparse_mla_reference(q, kv, indices[:, 0], 0.0625, 512)
     assert _snr_db(ref, out.reshape(ref.shape)) > 35.0
@@ -209,77 +205,6 @@ def test_gfx950_fp8_64h_return_lse_matches_reference(seq):
     ref, ref_lse = _sparse_mla_reference(q, kv, indices[:, 0], 0.0625, 512)
     assert _snr_db(ref, out.reshape(ref.shape)) > 35.0
     torch.testing.assert_close(lse, ref_lse * math.log(2), rtol=0, atol=1e-2)
-
-
-@pytest.mark.skipif(not _IS_GFX950, reason="decode plan is gfx950-only")
-@pytest.mark.parametrize("seq", [8, 12, 16, 32, 64])
-@pytest.mark.parametrize("natural_lse", [False, True])
-def test_decode_splitk_h64_plan_with_lse(seq, natural_lse, monkeypatch):
-    """triton_sparse_mla_decode_splitk on the GLM LoopLM DP-attention shape (bf16 q,
-    64 heads, raw fp8 cache): above 8 rows it takes the BLOCK_H == H plan, whose
-    PARTIAL_DQ reduce returns the LSE (both bases), and an all -1 padding row comes
-    back as zeros."""
-    from sglang.kernels.ops.attention.dsa import triton_sparse_mla_decode as tsd
-
-    launches = []
-    splitk = tsd._triton_sparse_mla_fwd_splitk
-
-    def spy(*args, **kwargs):
-        launches.append(kwargs.get("decode_tuned", False))
-        return splitk(*args, **kwargs)
-
-    monkeypatch.setattr(tsd, "_triton_sparse_mla_fwd_splitk", spy)
-    q_nope, q_rope, kv, indices = _fp8_64h_decode_inputs(seq, tail_invalid=True)
-    q_nope, q_rope = q_nope.to(torch.bfloat16), q_rope.to(torch.bfloat16)
-    indices[-1] = -1
-    out, lse = tsd.triton_sparse_mla_decode_splitk(
-        q_nope,
-        q_rope,
-        kv,
-        indices,
-        0.0625,
-        return_lse=True,
-        natural_lse=natural_lse,
-    )
-    assert launches == ([True] if seq > 8 else [])
-    q = torch.cat([q_nope, q_rope], dim=-1)
-    ref, ref_lse = _sparse_mla_reference(q[:-1], kv, indices[:-1, 0], 0.0625, 512)
-    out = out.reshape(seq, 64, 512)
-    assert _snr_db(ref, out[:-1]) > 28.0
-    assert not out[-1].any()
-    scale = math.log(2) if natural_lse else 1.0
-    torch.testing.assert_close(lse[:-1], ref_lse * scale, rtol=0, atol=2e-2)
-    if natural_lse:
-        assert torch.isneginf(lse[-1]).all()
-
-
-@pytest.mark.skipif(not _IS_GFX950, reason="decode plan is gfx950-only")
-@pytest.mark.parametrize("seq", [1, 4, 12, 32, 64])
-def test_decode_splitk_two_banks_one_launch(seq):
-    """A second KV bank (GLM LoopLM window) in the same split launch and reduce:
-    one softmax over the concatenated banks, padding rows zeroed by valid_rows."""
-    from sglang.kernels.ops.attention.dsa import triton_sparse_mla_decode as tsd
-
-    q_nope, q_rope, kv, indices = _fp8_64h_decode_inputs(seq, tail_invalid=True)
-    q_nope, q_rope = q_nope.to(torch.bfloat16), q_rope.to(torch.bfloat16)
-    kv_b = torch.randn(4096, 1, 576, device="cuda").clamp_(-4, 4).to(kv.dtype)
-    idx_b = torch.randint(0, 4096, (seq, 128), device="cuda", dtype=torch.int32)
-    idx_b[:, :7] = -1
-    valid = torch.ones(seq, dtype=torch.bool, device="cuda")
-    valid[-1] = seq == 1
-    out = tsd.triton_sparse_mla_decode_splitk(
-        q_nope, q_rope, kv, indices, 0.0625, kv_b=kv_b, indices_b=idx_b,
-        valid_rows=valid,
-    ).reshape(seq, 64, 512)  # fmt: skip
-    kv_cat = torch.cat([kv, kv_b])
-    idx_cat = torch.cat(
-        [indices[:, 0], torch.where(idx_b >= 0, idx_b + kv.shape[0], -1)], dim=1
-    )
-    q = torch.cat([q_nope, q_rope], dim=-1)
-    ref, _ = _sparse_mla_reference(q, kv_cat, idx_cat, 0.0625, 512)
-    keep = valid.nonzero().flatten()
-    assert _snr_db(ref[keep], out[keep]) > 28.0
-    assert not out[~valid].any()
 
 
 def test_decode_plan_leaves_few_rows_to_the_block_h16_path():

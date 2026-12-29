@@ -137,7 +137,6 @@ class TestDPBalanceStats(CustomTestCase):
             peer[0] = peer[1] = peer_tokens  # num_tokens, num_tokens_for_logprob
             peer[9] = int(peer_health_check)
             peer[16] = peer_extension_word
-            peer[17] = peer_tokens  # One request per token in the decode fixture.
             # attention_pairs; one-token rows unless the test says otherwise.
             peer[10] = (
                 peer_tokens if peer_attention_pairs is None else peer_attention_pairs
@@ -221,7 +220,6 @@ class TestDPBalanceStats(CustomTestCase):
         self.assertEqual(word.own_dp_rank, 0)
         self.assertIs(word.batch, batch)
         self.assertEqual(batch.global_num_tokens, [2, 0])
-        self.assertEqual(batch.global_batch_size, [2, 0])
 
     def test_extension_word_defaults_to_zero(self):
         info = dp_attn.MLPSyncBatchInfo(

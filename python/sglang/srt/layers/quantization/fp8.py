@@ -3406,8 +3406,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         if (
             _is_hip
             and _is_gfx95_supported
-            and self.runner is not None
-            and self.runner.runner_backend.is_aiter()
+            and (self.get_moe_runner_backend(layer) or runner_backend).is_aiter()
         ):
             from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
             from aiter.utility import fp4_utils

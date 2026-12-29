@@ -708,10 +708,11 @@ def resolve_aiter_dispatch_format(
     if runner_config.activation == "situ":
         interleave = False
 
-    activation = _aiter_activation(runner_config)
     if use_mxfp8 and is_gfx95_supported():
         activation = aiter_mxfp8_activation(runner_config)
         interleave = True
+    else:
+        activation = _aiter_activation(runner_config)
 
     q_dtype_a = resolve_activation_dtype(
         _aiter_quant_type(quant_type),

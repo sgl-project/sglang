@@ -71,7 +71,6 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_lora,
     get_parallel,
-    get_platform,
 )
 
 
@@ -90,23 +89,18 @@ def select_dp_return(
     takes it too, as that gather's inverse, when ``may_reduce_scatterv``.
     Whether the reduce-scatter is usable follows the DP group, which an
     elastic scale-up changes, so it is read for each batch."""
-    if reduce_scatterv and not get_platform().is_gfx95:
-        return dp_reduce_scatterv
-    if may_reduce_scatterv and dp_gather_is_variable(forward_batch):
+    if reduce_scatterv or (
+        may_reduce_scatterv and dp_gather_is_variable(forward_batch)
+    ):
         return dp_reduce_scatterv
     padding = forward_batch.dp_padding_mode
-    equal_chunks = (
+    if (
         may_reduce_scatter
         and padding is not None
         and padding.is_max_len()
         and can_use_dp_reduce_scatter()
-    )
-    # ROCm's dp_reduce_scatterv is RCCL (~50 us per decode layer on MI355X), so a
-    # padded batch takes aiter's custom reduce-scatter
-    if equal_chunks:
+    ):
         return dp_reduce_scatter
-    if reduce_scatterv:
-        return dp_reduce_scatterv
     return None
 
 

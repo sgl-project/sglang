@@ -8,7 +8,6 @@ import torch
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
     draft_topk1_commit_tokens,
-    draft_topk1_finalize_keys,
     draft_topk1_postprocess,
 )
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
@@ -139,7 +138,6 @@ from sglang.srt.utils.device import (
     get_available_gpu_memory,
     is_cpu,
     is_cuda,
-    is_gfx95_supported,
     is_hip,
     is_mlu,
     is_musa,
@@ -155,15 +153,6 @@ _is_cuda = is_cuda()
 _is_musa = is_musa()
 _is_hip = is_hip()
 _is_mlu = is_mlu()
-_is_gfx95 = is_gfx95_supported()
-if _is_gfx95:
-    from sglang.srt.speculative.sharded_verify_hip import (
-        gather_sharded_draft_keys,
-        sharded_draft_tokens,
-    )
-else:
-    sharded_draft_tokens = sharded_target_tokens
-
 _is_xpu = is_xpu()
 
 
@@ -1005,7 +994,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 mrope_commit = mrope_candidate
                 if fold is not None:
                     mrope = mrope_candidate
-        fused_mrope = mrope_commit if _is_gfx95 else None
 
         # Forward multiple steps
         scores = None
@@ -1084,22 +1072,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             mrope,
                         )
                         mrope_updated = mrope is not None
-                    elif _is_gfx95 and vocab_shard is not None:
-                        gathered, world, splits = gather_sharded_draft_keys(
-                            logits_output.next_token_logits,
-                            vocab_shard,
-                            get_parallel().tp_group,
-                        )
-                        topk_p, topk_index = draft_topk1_finalize_keys(
-                            gathered,
-                            world,
-                            splits,
-                            forward_batch.positions,
-                            draft_tokens_topk1,
-                            i + 1,
-                            fused_mrope,
-                        )
-                        mrope_updated = fused_mrope is not None
                     elif (_is_cuda or _is_hip) and vocab_shard is not None:
                         tokens = sharded_target_tokens(
                             logits_output.next_token_logits,
@@ -1120,9 +1092,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                             forward_batch.positions,
                             draft_tokens_topk1,
                             i + 1,
-                            mrope_positions=fused_mrope,
                         )
-                        mrope_updated = fused_mrope is not None
                     else:
                         topk_index = torch.argmax(
                             logits_output.next_token_logits, dim=-1, keepdim=True
@@ -1723,7 +1693,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     else None
                 )
                 if sharded_argmax is None and extend_vocab_shard is not None:
-                    sharded_argmax = sharded_draft_tokens(
+                    sharded_argmax = sharded_target_tokens(
                         draft_logits_output.next_token_logits,
                         extend_vocab_shard,
                         get_parallel().tp_group,

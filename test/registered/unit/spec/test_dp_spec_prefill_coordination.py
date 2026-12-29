@@ -35,7 +35,6 @@ def make_plan():
 
 def make_batch(counts, logprobs):
     return SimpleNamespace(
-        dp_all_num_tokens=list(counts),
         global_num_tokens=list(counts),
         global_num_tokens_for_logprob=list(logprobs),
         draft_global_num_tokens=None,
@@ -116,8 +115,6 @@ class TestDPSpecPrefillCoordinationPlan(CustomTestCase):
                     num_tokens_for_logprob=32,
                     global_num_tokens=[32, 7],
                     global_num_tokens_for_logprob=[32, 7],
-                    batch_size=32,
-                    global_batch_size=[32, 7],
                     tp0_info_cpu=torch.tensor([[32, 32, 1, 0], [7, 7, 1, 0]]),
                     is_extend_in_batch=False,
                     tbo_split_seq_index=None,

@@ -718,19 +718,14 @@ class LogitsProcessor(nn.Module):
         # lm_head itself: hidden -> this rank's vocab-shard logits, or None (SGLang's runs).
         self.verify_lm_head = None
         self.defer_plain_gather = envs.SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER.get()
-        can_shard_vocab = (
-            self.do_tensor_parallel_all_gather
+        self._sharded_verify_eligible = (
+            _runtime_optimized_vocab_shards_enabled()
+            and self.do_tensor_parallel_all_gather
             and not self.use_attn_tp_group
             and not self.do_tensor_parallel_all_gather_dp_attn
             and not self.use_tp_lm_head_all_to_all
             and not return_full_logits
             and self._lm_head_vp_group is None
-        )
-        self._sharded_verify_eligible = (
-            can_shard_vocab and _runtime_optimized_vocab_shards_enabled()
-        )
-        self._sharded_draft_eligible = (
-            can_shard_vocab if is_gfx95_supported() else self._sharded_verify_eligible
         )
         # A speculative worker must explicitly opt in after establishing that
         # its verify consumer understands ``next_token_logits_layout``.
@@ -801,7 +796,7 @@ class LogitsProcessor(nn.Module):
         self._sharded_verify_temperature_keys = temperature_keys
 
     def enable_sharded_draft_topk1(self) -> None:
-        self.sharded_draft_topk1 = self._sharded_draft_eligible
+        self.sharded_draft_topk1 = self._sharded_verify_eligible
 
     def _batch_draft_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         return (

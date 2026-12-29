@@ -270,6 +270,9 @@ if _use_aiter_gfx95:
         get_dsv3_gemm_output_zero_allocator_size,
     )
 
+if _use_aiter:
+    pass
+
 if _is_hip:
     from sglang.srt.models.deepseek_common.amd import deepseek_v2_hip_act as _hip_act
     from sglang.srt.models.deepseek_common.amd import deepseek_v2_hip_moe as _hip_moe
@@ -560,12 +563,7 @@ class DeepseekV2MLP(nn.Module):
             and self._hip_act_fp8_grid
         ):
             x = _hip_act.silu_and_mul_clamp(self, gate_up)
-        elif self.use_fused_clamp_act_mul and (
-            self.swiglu_limit is not None
-            or (self._fused_clamp_use_fp8 and _use_aiter_gfx95)
-        ):
-            # Without swiglu_limit the clamp is
-            # off (limit 0) and only the silu-and-mul + 1x128 fp8 quant remain.
+        elif self.use_fused_clamp_act_mul and self.swiglu_limit is not None:
             from aiter.ops.triton.fusions.fused_clamp_act_mul import (
                 fused_clamp_act_mul,
             )
@@ -578,7 +576,7 @@ class DeepseekV2MLP(nn.Module):
                 )
                 x_fp8, x_scale = fused_clamp_act_mul(
                     gate_up,
-                    swiglu_limit=self.swiglu_limit or 0,
+                    swiglu_limit=self.swiglu_limit,
                     activation="silu",
                     dtype_quant=dtypes.fp8,
                     transpose_scale=_emit_bpre,
@@ -972,8 +970,7 @@ class DeepseekV2MoE(nn.Module):
                 routed_scaling_factor=self.routed_scaling_factor,
                 apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
                 fused_shared_experts_scaling_factor=fused_shared_experts_scaling_factor,
-                # The AOT gate is sgl-kernel's CUDA moe_fused_gate; other
-                # platforms route the same single-group biased sigmoid top-k.
+                # The AOT gate dispatches to the CUDA-only moe_fused_gate.
                 aot_gate_numerics=_is_cuda
                 and getattr(config, "router_aot_gate_numerics", False),
                 # Some Fp4 MoE backends require the output format to be bypassed but the MTP layers are unquantized
