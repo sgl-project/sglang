@@ -1367,15 +1367,7 @@ class SchedulerPPMixin:
                 device=device,
                 forward_stream=model_runner.forward_stream,
             )
-        if refusal is None:
-            logger.info(
-                "PP transport: copy_engine, %.1f MiB of staging",
-                staging_bytes / (1 << 20),
-            )
-        elif parallel.pp_transport_backend == "copy_engine":
-            logger.warning("PP transport: nccl (%s)", refusal)
-        else:
-            logger.info("PP transport: nccl")
+        requested = parallel.pp_transport_backend
         # Readers of the setting see the transport in use.
         get_context().override(
             "pp_transport",
@@ -1383,6 +1375,15 @@ class SchedulerPPMixin:
             if self.pp_copy_engine is None
             else "copy_engine",
         )
+        if refusal is None:
+            logger.info(
+                "PP transport: copy_engine, %.1f MiB of staging",
+                staging_bytes / (1 << 20),
+            )
+        elif requested == "copy_engine":
+            logger.warning("PP transport: nccl (%s)", refusal)
+        else:
+            logger.info("PP transport: nccl")
 
     def _pp_copy_engine_staging_bytes(self: Scheduler, model_runner) -> int:
         """Bytes of the largest proxy this stage receives: one prefill forward of
