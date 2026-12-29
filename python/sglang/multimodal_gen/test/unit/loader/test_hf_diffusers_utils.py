@@ -440,6 +440,7 @@ def test_pipeline_load_repairs_only_its_requested_cached_subfolder(
     pipeline = SimpleNamespace(
         model_path="org/repo",
         resolve_model_subfolder=lambda server_args, model_path: "Ref2VA",
+        _preflight_model_config=lambda model_subfolder: None,
         server_args=SimpleNamespace(model_subfolder=None, revision="a" * 40),
     )
 
