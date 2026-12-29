@@ -82,6 +82,10 @@ def quack_swiglu_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 # B200 / B300 sweep, quack's default SM10x config: batches whose cluster tiles fill
 # less than 3/4 of the waves they take lose 8-40 % to cuBLAS + silu_and_mul.
 _MIN_PREFILL_WAVE_EFFICIENCY = 0.75
+# A last wave under 1/10 full still costs a whole wave. QuACK's ~1/8 lead per full
+# wave only absorbs that over 8+ waves; below that such batches lose 2-20 %.
+_MIN_PREFILL_LAST_WAVE_FILL = 0.1
+_MIN_PREFILL_WAVES_FOR_SHORT_LAST_WAVE = 8
 
 
 @cache_once
@@ -104,7 +108,13 @@ def quack_swiglu_gemm_prefill_fills_waves(
     tile_m, tile_n, clusters = _prefill_tiling(x.device.index)
     tiles = ceil_div(x.shape[0], tile_m) * ceil_div(weight.shape[0], tile_n)
     waves = ceil_div(tiles, clusters)
-    return tiles >= _MIN_PREFILL_WAVE_EFFICIENCY * waves * clusters
+    if tiles < _MIN_PREFILL_WAVE_EFFICIENCY * waves * clusters:
+        return False
+    last_wave_tiles = tiles - (waves - 1) * clusters
+    return (
+        last_wave_tiles >= _MIN_PREFILL_LAST_WAVE_FILL * clusters
+        or waves >= _MIN_PREFILL_WAVES_FOR_SHORT_LAST_WAVE
+    )
 
 
 def quack_swiglu_gemm_prefill(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
