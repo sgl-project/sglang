@@ -306,7 +306,7 @@ export const agentx = {
         ["--context-length", "1048576"],
         ["--cuda-graph-max-bs-decode", "48"],
         ["--dsa-decode-backend", "trtllm"],
-        ["--dsa-paged-mqa-logits-backend", "cutedsl"],
+        ["--dsa-paged-mqa-logits-backend", "flashinfer"],
         ["--enable-nvidia-megakernel"],
         ["--ep-num-redundant-experts", "0"],
         ["--expert-parallel-size", "1"],

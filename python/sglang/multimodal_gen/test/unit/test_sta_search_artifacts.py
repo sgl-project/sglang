@@ -1,6 +1,5 @@
 import json
 import os
-import pickle
 import stat
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,8 +9,9 @@ import pytest
 
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
-    RequestUnpickler,
-    request_pickle_globals,
+    decode_single,
+    encode_message,
+    request_types,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.layers.attention.STA_configuration import (
@@ -28,9 +28,7 @@ def test_search_ids_are_per_submission_not_per_prompt_or_worker():
     request = prepare_request(args, params)
     key = request.extra["sta_search_artifact_id"]
     assert UUID(key).version == 4
-    restored = RequestUnpickler(
-        pickle.dumps(request), request_pickle_globals(SamplingParams)
-    ).load()
+    restored = decode_single(encode_message([request]), request_types(SamplingParams))
     assert restored.extra["sta_search_artifact_id"] == key
     assert prepare_request(args, params).extra["sta_search_artifact_id"] != key
 
