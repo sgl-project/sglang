@@ -23,6 +23,7 @@ kernel module imports upward.
 
 from __future__ import annotations
 
+import functools
 from typing import Callable, TypeVar
 
 F = TypeVar("F", bound=Callable)
@@ -68,6 +69,77 @@ def is_xpu() -> bool:
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
     return current_platform.is_xpu()
+
+
+def cuda_device_capability(device=None) -> tuple[int, int] | None:
+    """Return ``(major, minor)`` ONLY on NVIDIA CUDA devices; ``None`` on ROCm/CPU/etc.
+
+    ROCm exposes GCN arch versions through ``torch.cuda.get_device_capability``
+    (for example MI355X ``gfx950`` reports ``(9, 5)`` and RDNA4 ``gfx1250``
+    reports ``(12, 5)``), which collide with NVIDIA Hopper (SM90) and Blackwell
+    (SM100+/SM120) capability checks unless HIP is explicitly excluded.
+    """
+    import torch
+
+    if (
+        is_hip()
+        or getattr(torch.version, "hip", None) is not None
+        or not torch.cuda.is_available()
+    ):
+        return None
+    if (
+        device is not None
+        and not isinstance(device, int)
+        and torch.device(device).type != "cuda"
+    ):
+        return None
+    major, minor = torch.cuda.get_device_capability(device)
+    return (int(major), int(minor))
+
+
+def is_cuda_sm(major: int, device=None) -> bool:
+    """True iff ``device`` is an NVIDIA CUDA GPU with compute capability major == ``major``."""
+    cap = cuda_device_capability(device)
+    return cap is not None and cap[0] == major
+
+
+def is_cuda_sm_at_least(major: int, device=None) -> bool:
+    """True iff ``device`` is an NVIDIA CUDA GPU with compute capability major >= ``major``."""
+    cap = cuda_device_capability(device)
+    return cap is not None and cap[0] >= major
+
+
+def is_cuda_cap(major: int, minor: int, device=None) -> bool:
+    """True iff ``device`` is an NVIDIA CUDA GPU with exact capability ``(major, minor)``."""
+    return cuda_device_capability(device) == (major, minor)
+
+
+@functools.lru_cache(maxsize=None)
+def _gcn_arch_base(index: int) -> str:
+    import torch
+
+    return torch.cuda.get_device_properties(index).gcnArchName.partition(":")[0]
+
+
+def _gcn_arch(device) -> str:
+    import torch
+
+    if torch.version.hip is None or (device is not None and device.type != "cuda"):
+        return ""
+    if not torch.cuda.is_available():
+        return ""
+    index = None if device is None else device.index
+    if index is None:
+        index = torch.cuda.current_device()
+    return _gcn_arch_base(index)
+
+
+def is_gfx95_device(device) -> bool:
+    return _gcn_arch(device).startswith("gfx95")
+
+
+def is_gfx950_device(device=None) -> bool:
+    return _gcn_arch(device) == "gfx950"
 
 
 def lazy_fallback(kind: str, name: str) -> Callable:

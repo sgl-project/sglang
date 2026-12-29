@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar
 
+import msgspec
+
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.post_training import RLRolloutArgs
 from sglang.multimodal_gen.configs.sample.lora import (
@@ -33,6 +35,26 @@ if TYPE_CHECKING:
 
 def generate_request_id() -> str:
     return str(uuid.uuid4())
+
+
+class MediaFieldSpec(msgspec.Struct, frozen=True):
+    """Admission and localization contract for a client-supplied media field."""
+
+    keys: frozenset[str] | None = None
+    localize: bool = False
+
+
+_DEFAULT_REQUEST_MEDIA_FIELDS: dict[str, MediaFieldSpec] = {
+    "image_path": MediaFieldSpec(),
+    "video_path": MediaFieldSpec(),
+    "audio_path": MediaFieldSpec(),
+    "pose_video_path": MediaFieldSpec(),
+    "reference_images": MediaFieldSpec(),
+    "control_path": MediaFieldSpec(),
+    "condition_inputs": MediaFieldSpec(
+        keys=frozenset({"camera_path", "intrinsics_path"})
+    ),
+}
 
 
 # Request-level quality levels, ordered from the strictest numerical contract to
@@ -496,6 +518,9 @@ class SamplingParams:
         False  # Whether to round down num_frames if it's not divisible by num_gpus
     )
 
+    # Model-owned records that may appear in Req.extra on the worker wire.
+    request_extra_types: ClassVar[tuple[type, ...]] = ()
+
     # Subclasses can set these to provide model-specific default resolutions.
     # The base __post_init__ will apply them when height/width are not provided.
     _default_height: ClassVar[int | None] = None
@@ -726,6 +751,18 @@ class SamplingParams:
 
         return frozenset()
 
+    @classmethod
+    def request_media_fields(cls) -> dict[str, MediaFieldSpec]:
+        """Declare request fields carrying client-supplied media sources.
+
+        Entry points validate remote URLs, enforce local-media admission, and
+        resolve multipart ``upload://`` references using this mapping. Setting
+        ``localize=True`` materializes accepted remote/base64 sources into
+        request-owned local files before a video job is queued.
+        """
+
+        return dict(_DEFAULT_REQUEST_MEDIA_FIELDS)
+
     @property
     def num_samples_per_request(self) -> int:
         """Number of final samples produced by one expanded scheduler request."""
@@ -773,7 +810,18 @@ class SamplingParams:
 
     def prepare_video_request_for_queue(self, req: Any) -> None:
         """Resolve model-specific admission facts before a video job is queued."""
-        del req
+        localize_specs = {
+            name: spec
+            for name, spec in type(self).request_media_fields().items()
+            if spec.localize
+        }
+        if not localize_specs:
+            return
+        from sglang.multimodal_gen.runtime.entrypoints.local_media import (
+            localize_request_media_fields,
+        )
+
+        localize_request_media_fields(self, req, localize_specs)
 
     def expand_video_request_outputs_for_queue(self, req: Any) -> list[Any] | None:
         """Return per-output requests when a model owns grouped execution.
@@ -849,7 +897,11 @@ class SamplingParams:
 
     def cleanup_video_request(self, req: Any) -> None:
         """Release request-scoped resources owned by the model integration."""
-        del req
+        from sglang.multimodal_gen.runtime.entrypoints.local_media import (
+            cleanup_request_media_fields,
+        )
+
+        cleanup_request_media_fields(req)
 
     def refresh_request_extra_after_output_expansion(self, req: Any) -> None:
         """Refresh request identity after assigning a per-output seed."""
