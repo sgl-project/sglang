@@ -222,7 +222,37 @@ def __convert_to_perfetto_span(span, rid, bootstrap_room, pid, host_id):
         __convert_to_perfetto_span(child_span, rid, bootstrap_room, pid, host_id)
 
 
+def _track_pids(engine_root_spans):
+    hosts_by_pid = defaultdict(set)
+    for root in engine_root_spans:
+        for thread in root["child"]:
+            attrs = thread["attributes"]
+            hosts_by_pid[int(attrs["pid"])].add(attrs["host_id"])
+
+    reserved = set(hosts_by_pid)
+    if perfetto_data and any(len(hosts) > 1 for hosts in hosts_by_pid.values()):
+        for event in perfetto_data["traceEvents"]:
+            pid = event.get("pid")
+            if isinstance(pid, (int, float)):
+                reserved.add(pid)
+            elif isinstance(pid, str) and pid.isdecimal():
+                reserved.add(int(pid))
+
+    tracks = {}
+    next_pid = 1
+    for pid, hosts in sorted(hosts_by_pid.items()):
+        first, *others = sorted(hosts)
+        tracks[pid, first] = pid
+        for host_id in others:
+            while next_pid in reserved:
+                next_pid += 1
+            tracks[pid, host_id] = next_pid
+            next_pid += 1
+    return tracks
+
+
 def generate_perfetto_span(engine_root_spans, thread_meta_data):
+    tracks = _track_pids(engine_root_spans)
     for root_span in engine_root_spans:
         root_span["spans"] = []
 
@@ -230,8 +260,8 @@ def generate_perfetto_span(engine_root_spans, thread_meta_data):
         bootstrap_room = root_span["attributes"].get("bootstrap_room", "")
 
         for thread_span in root_span["child"]:
-            pid = int(thread_span["attributes"]["pid"])
             host_id = thread_span["attributes"]["host_id"]
+            pid = tracks[int(thread_span["attributes"]["pid"]), host_id]
             thread_name = f"{thread_span['attributes']['host_id'][:8]}:{thread_span['attributes']['thread_label']}"
             if "pp_rank" in thread_span["attributes"]:
                 thread_name += f"-PP{thread_span['attributes']['pp_rank']}"
