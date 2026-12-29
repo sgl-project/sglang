@@ -146,7 +146,9 @@ def fused_experts_none_to_marlin(
         # SiTU reads gemm1_clamp_limit as its linear beta, not a SwiGLU clamp.
         clamp_limit = gemm1_clamp_limit
         silu_clamp_limit = None
-    elif runner_config.gemm1_alpha is not None:
+    elif runner_config.gemm1_alpha is not None or (
+        runner_config.activation == "relu2" and not runner_config.is_gated
+    ):
         clamp_limit = gemm1_clamp_limit
         silu_clamp_limit = None
     elif gemm1_clamp_limit is not None and runner_config.swiglu_limit is None:

@@ -752,7 +752,13 @@ def fused_marlin_moe(
     elif activation == "silu" and not is_gated:
         intermediate_cache2 = F.silu(intermediate_cache1.view(-1, N))
     elif activation == "relu2" and not is_gated:
-        intermediate_cache2 = torch.square(F.relu(intermediate_cache1.view(-1, N)))
+        x = intermediate_cache1.view(-1, N)
+        if clamp_limit is None:
+            intermediate_cache2 = torch.square(F.relu(x))
+        else:
+            from sglang.kernels.ops.moe.shortcut import fused_clamped_relu2
+
+            intermediate_cache2 = fused_clamped_relu2(x, clamp_limit)
     else:
         raise ValueError(f"Unsupported activation: {activation=}, with {is_gated=}")
 
