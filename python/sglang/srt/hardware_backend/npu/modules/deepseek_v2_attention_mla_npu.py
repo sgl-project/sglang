@@ -41,9 +41,6 @@ from sglang.srt.hardware_backend.npu.qb_wkc_stream import (
     get_qb_wkc_prefetcher,
     qb_wkc_stream_enabled,
 )
-from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
-    _npu_w8a8_mxfp8_quant_matmul,
-)
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import scattered_to_tp_attn_full
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_gather_tokens,
@@ -533,6 +530,10 @@ def forward_dsa_prepare_npu(
                 if s_qb is not None:
                     # MXFP8: quantize the local query rows and run the full-head
                     # quantized matmul on the gathered native-layout weight.
+                    from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                        _npu_w8a8_mxfp8_quant_matmul,
+                    )
+
                     qx, input_scale = npu_quant_ops.dynamic_mx_quant(
                         q_in.reshape(-1, q_in.shape[-1]),
                         dst_type=torch.float8_e4m3fn,
