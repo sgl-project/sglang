@@ -63,6 +63,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.buffers import allocate_pp_proxy_tensors
 from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.runtime_context import (
+    get_context,
     get_disagg,
     get_exec,
     get_parallel,
@@ -1383,6 +1384,13 @@ class SchedulerPPMixin:
             logger.warning("PP transport: nccl (%s)", refusal)
         else:
             logger.info("PP transport: nccl")
+        # Readers of the setting see the transport in use.
+        get_context().override(
+            "pp_transport",
+            pp_transport_backend="nccl"
+            if self.pp_copy_engine is None
+            else "copy_engine",
+        )
 
     def _pp_copy_engine_staging_bytes(self: Scheduler, model_runner) -> int:
         """Bytes of the largest proxy this stage receives: one prefill forward of
