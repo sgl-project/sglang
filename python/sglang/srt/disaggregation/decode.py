@@ -1851,18 +1851,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
             return resume.unit_ids.cpu().numpy()
 
-        def _full_kv_pages_payload():
-            kv_indices_full = self.req_to_token_pool.req_to_token[
-                req.kv.req_pool_idx, :seq_len
-            ]
+        def _kv_page_suffix_payload():
+            # Mirror of prefill's _kv_page_suffix_payload. Block scales and the
+            # page-addressed QSA/MiniMax states follow the KV pages they
+            # describe, so the cached prefix keeps its own, and the rows of a
+            # prefix still being restored by HiCache hold pages this request
+            # does not own yet: send only the pages past decode_prefix_len,
+            # as _minimax_payload already does.
             # Indexer lives on device pool; always use device page_size
-            device_page_size = self.token_to_kv_pool.page_size
-            return kv_to_page_indices(kv_indices_full, device_page_size)
-
-        def _block_scale_suffix_payload():
-            # Mirror of prefill's _block_scale_suffix_payload: the cached prefix
-            # keeps the block scales of its own pages; only the pages past
-            # decode_prefix_len receive scales.
             return suffix_page_indices(
                 self.req_to_token_pool.req_to_token,
                 req.kv.req_pool_idx,
@@ -1934,18 +1930,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         payloads = {
             StateType.MAMBA: _mamba_payload,
             StateType.QSA_PENDING: _qsa_pending_payload,
-            StateType.QSA_COMPRESSED: _full_kv_pages_payload,
+            StateType.QSA_COMPRESSED: _kv_page_suffix_payload,
             StateType.SWA: _swa_payload,
             StateType.DSA: _dsa_pages_payload,
             StateType.DSA_TAIL: _dsa_tail_payload,
             StateType.MINIMAX_INDEX_K: _minimax_payload,
-            StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
+            StateType.MINIMAX_DENSE_KV: _kv_page_suffix_payload,
             StateType.SWA_RING: _swa_ring_payload,
             StateType.DRAFT_RING: _draft_ring_payload,
             StateType.CORRECTOR_RING: _corrector_ring_payload,
             StateType.DSV4_REQUEST_STATE: _request_state_payload,
             StateType.REQUEST_ROW: _request_row_payload,
-            StateType.BLOCK_SCALE: _block_scale_suffix_payload,
+            StateType.BLOCK_SCALE: _kv_page_suffix_payload,
             StateType.BLOCK_SCALE_SWA: _swa_payload,
         }
         if _is_npu and isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool):
