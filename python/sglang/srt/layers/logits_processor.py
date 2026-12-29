@@ -35,7 +35,7 @@ from sglang.kernels.ops.activation.softcap import (
 from sglang.kernels.ops.activation.softcap import (
     softcap_to_float32_logits,
 )
-from sglang.kernels.ops.gemm.bf16_fp32 import uses_triton_bf16_fp32
+from sglang.kernels.ops.gemm import bf16_fp32
 from sglang.kernels.ops.sampling.softcap_row_argmax import (
     merge_row_argmax_shards,
     softcap_row_argmax,
@@ -2057,14 +2057,25 @@ class LogitsProcessor(nn.Module):
         if _lm_head_uses_mm_out_dtype(hidden_states, weight) and (
             self.use_fp32_lm_head or self.use_fp32_lm_head_output
         ):
-            if uses_triton_bf16_fp32(hidden_states, weight):
+            if bf16_fp32.TRITON_SELECTED and bf16_fp32.uses_triton_bf16_fp32(
+                hidden_states, weight
+            ):
                 from sglang.kernels.ops.gemm.bf16_fp32_triton import (
                     split_partials_bytes,
                 )
 
-                # Logprob chunks are at most this many rows, the last one shorter.
+                # The logprob chunks: full ones and a shorter last one.
                 rows = hidden_states.shape[0]
-                return split_partials_bytes(rows, *weight.shape), 0
+                chunk_size = self.input_logprob_processor.logprobs_chunk_size
+                if not 0 < chunk_size < rows:
+                    chunk_size = max(rows, 1)
+                return (
+                    max(
+                        split_partials_bytes(chunk_size, *weight.shape),
+                        split_partials_bytes(rows % chunk_size, *weight.shape),
+                    ),
+                    0,
+                )
             return mm_dtype_copy, 0
         if self.use_fp32_lm_head:
             cast_dtype = torch.float32
@@ -2116,7 +2127,10 @@ class LogitsProcessor(nn.Module):
 
                 if sm12x_fp32_lm_head_applies(hidden_states, lm_head.weight, out):
                     logits = sm12x_fp32_lm_head(hidden_states, lm_head.weight, out)
-                elif uses_triton_bf16_fp32(hidden_states, lm_head.weight):
+                elif (
+                    bf16_fp32.TRITON_SELECTED
+                    and bf16_fp32.uses_triton_bf16_fp32(hidden_states, lm_head.weight)
+                ):
                     # Same backend choice as linear_bf16_fp32 (see bf16_fp32_triton.py).
                     from sglang.kernels.ops.gemm.bf16_fp32_triton import (
                         linear_bf16_fp32_triton,

@@ -114,7 +114,7 @@ class TestLinearBf16Fp32Triton(CustomTestCase):
             )
 
 
-@patch.object(bf16_fp32, "_linear_bf16_fp32_algo", "triton")
+@patch.object(bf16_fp32, "TRITON_SELECTED", True)
 class TestTritonDispatch(CustomTestCase):
     def setUp(self):
         super().setUp()
@@ -154,26 +154,33 @@ class TestTritonDispatch(CustomTestCase):
                 self.assertTrue(torch.equal(one, many[:1]))
 
     def test_lm_head_reports_its_split_workspace(self):
-        """lm_head_scratch_bytes covers what the Triton LM head allocates beside its
-        logits, for the full chunk and for any shorter last chunk."""
-        for vocab, splits in ((2048, True), (32320, False)):
-            processor = self._fp32_output_head(vocab)
-            states, weight = _operands(1500, vocab, 4096)
-            lm_head = SimpleNamespace(weight=weight)
-            reserved, per_row = processor.lm_head_scratch_bytes(states, lm_head)
-            self.assertEqual(per_row, 0)
-            self.assertEqual(reserved > 0, splits)
-            for rows in (16, 48, 96, 256, 1024, 1500):
-                with self.subTest(vocab=vocab, rows=rows):
-                    out = torch.empty(rows, vocab, device="cuda")
+        """lm_head_scratch_bytes is what the Triton LM head allocates beside its logits
+        for the planned logprob chunks, and nothing for row counts that never run."""
+        for vocab, total, chunk_size, splits in (
+            (2048, 1024, 0, True),
+            (2048, 1500, 0, False),
+            (2048, 2500, 2048, True),  # only the last chunk splits
+            (2048, 2500, 1000, True),
+            (4000, 2048, 2048, False),  # TP8 shard of a 32000-wide vocabulary
+            (32320, 256, 0, False),
+        ):
+            with self.subTest(vocab=vocab, total=total, chunk_size=chunk_size):
+                processor = self._fp32_output_head(vocab)
+                processor.input_logprob_processor.logprobs_chunk_size = chunk_size
+                states, weight = _operands(total, vocab, 4096)
+                lm_head = SimpleNamespace(weight=weight)
+                reserved, per_row = processor.lm_head_scratch_bytes(states, lm_head)
+                self.assertEqual(per_row, 0)
+                self.assertEqual(reserved > 0, splits)
+                peaks = []
+                for chunk in states.split(chunk_size or total):
+                    out = torch.empty(len(chunk), vocab, device="cuda")
                     torch.cuda.empty_cache()
                     torch.cuda.reset_peak_memory_stats()
                     before = torch.cuda.memory_allocated()
-                    processor._compute_lm_head(states[:rows], lm_head, out=out)
-                    peak = torch.cuda.max_memory_allocated() - before
-                    self.assertLessEqual(peak, reserved)
-                    if splits and rows == 1024:
-                        self.assertEqual(peak, reserved)
+                    processor._compute_lm_head(chunk, lm_head, out=out)
+                    peaks.append(torch.cuda.max_memory_allocated() - before)
+                self.assertEqual(max(peaks), reserved)
 
 
 if __name__ == "__main__":

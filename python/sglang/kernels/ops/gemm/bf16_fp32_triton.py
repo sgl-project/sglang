@@ -49,16 +49,10 @@ def _config(rows: int, columns: int, k_size: int) -> tuple[int, int, int, int]:
     return 128, 64, 64, 1
 
 
-def split_partials_bytes(max_rows: int, columns: int, k_size: int) -> int:
-    """Largest FP32 split-K workspace of any call with at most ``max_rows`` rows."""
-    # The split only changes at these row counts, so the workspace peaks at one.
-    steps = [r for r in (16, 48, 64, 96, 256, 1024) if r < max_rows] + [max_rows]
-    peak = 0
-    for rows in steps:
-        split = _config(rows, columns, k_size)[3]
-        if split > 1:
-            peak = max(peak, split * rows * columns * 4)
-    return peak
+def split_partials_bytes(rows: int, columns: int, k_size: int) -> int:
+    """FP32 split-K workspace of a call with ``rows`` rows."""
+    split = _config(rows, columns, k_size)[3]
+    return split * rows * columns * 4 if split > 1 else 0
 
 
 @triton.jit
