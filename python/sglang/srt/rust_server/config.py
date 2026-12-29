@@ -331,7 +331,11 @@ def _build_server_args(
         deployment_info=json.dumps(deployment_info),
         launch_server_info=_launch_server_info(scheduler),
         launch_model_info=json.dumps(
-            msgspec_to_builtins(build_model_info_fields(mc, scheduler.server_args)),
+            msgspec_to_builtins(
+                build_model_info_fields(
+                    mc, scheduler.server_args, mm_processor=scheduler._mm_processor
+                )
+            ),
             default=str,
         ),
         load_snapshot_path=shm_writer.path if shm_writer else None,
