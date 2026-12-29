@@ -157,6 +157,7 @@ for _mod, _fn in (
     ("dsa.transform_index", "transform_index_page_table_prefill"),
     ("dsa.transform_index", "transform_index_page_table_decode"),
     ("dsa.transform_index", "prepare_trtllm_nope_sparse_metadata"),
+    ("dsa.transform_index", "pad_trtllm_nope_sparse_page_table"),
     ("dsa.transform_index", "transform_index_page_table_dcp"),
     ("dsa.cp_split", "dsa_cp_interleave_q_seqs"),
     ("dsa.shard_q_layout", "swap_leading_dims"),
@@ -625,7 +626,11 @@ register_op(
     spec.CUDA_SM100_PLUS,
     module="postmix_fp8_wo_a",
 )
-for _op in ("attention.indexer_q_quant_head_gate", "attention.indexer_head_gate"):
+for _op in (
+    "attention.indexer_q_quant_head_gate",
+    "attention.indexer_head_gate",
+    "attention.indexer_head_gate_proj",
+):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_SM89_PLUS, module="dsa.head_gate")
 del _op
 register_op(

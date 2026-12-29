@@ -2656,6 +2656,30 @@ class Envs:
     SGLANG_OPT_Q8KV8_QPREP_VARIANT = EnvStr("auto")
 
     # ===================================================================
+    # DSA indexer and absorb scheduling (MTP decode / verify graphs)
+    # ===================================================================
+    # Indexer head-gate projection weights_proj(x.float()) * heads**-0.5 for
+    # M <= 16 rows in one Triton launch (fp32 FMAs, summation order differs
+    # from the cuBLAS sgemm).
+    SGLANG_OPT_INDEXER_HEAD_GATE_FUSED = EnvBool(False)
+    # Captured verify / draft-extend k-pool indexer: Hadamard + act_quant +
+    # head-gate scaling of the query in one launch (bit-exact).
+    SGLANG_OPT_INDEXER_QPATH_FUSED = EnvBool(False)
+    # Same graphs: the head gate runs on the compress-gate stream, off the q chain.
+    SGLANG_OPT_INDEXER_HEAD_GATE_SIDE = EnvBool(False)
+    # GLM-5 target DSA layers: q_b, the absorbed w_kc bmm and the no-RoPE KV
+    # write run on alt_stream under the indexer in captured decode / verify.
+    SGLANG_OPT_DSA_ABSORB_UNDER_INDEXER = EnvBool(False)
+    # The same for the GLM-5 NextN draft layer, draft extend included.
+    SGLANG_OPT_DSA_ABSORB_DRAFT = EnvBool(False)
+    # On that path a no-RoPE FP8-KV layer also casts the absorbed q to FP8 on
+    # alt_stream; the trtllm sparse MLA takes it as is.
+    SGLANG_OPT_DSA_QFP8_ON_ALT = EnvBool(False)
+    # trtllm no-RoPE sparse MLA: pad the top-k page table to a multiple of 4
+    # and build its per-row lengths in one launch.
+    SGLANG_OPT_DSA_NOPE_PT_FUSED = EnvBool(False)
+
+    # ===================================================================
     # Muse Spark
     # ===================================================================
     # Muse Spark Hopper (SM90) kernels; off: the stock paths.

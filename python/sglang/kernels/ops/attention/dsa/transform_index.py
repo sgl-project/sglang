@@ -107,6 +107,62 @@ def prepare_trtllm_nope_sparse_metadata(
     return topk_lens
 
 
+@triton.jit
+def pad_trtllm_nope_sparse_page_table_kernel(
+    page_table_ptr,
+    out_ptr,
+    topk_lens_ptr,
+    in_row_stride,
+    TOPK: tl.constexpr,
+    PADDED_TOPK: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offsets = tl.arange(0, BLOCK_TOPK)
+    valid = offsets < TOPK
+    indices = tl.load(
+        page_table_ptr + row * in_row_stride + offsets, mask=valid, other=-1
+    )
+    topk_len = tl.sum((valid & (indices >= 0)).to(tl.int32), axis=0)
+    # The empty-row fix of prepare_trtllm_nope_sparse_metadata_kernel.
+    indices = tl.where((offsets == 0) & (topk_len == 0), 0, indices)
+    tl.store(out_ptr + row * PADDED_TOPK + offsets, indices, mask=offsets < PADDED_TOPK)
+    tl.store(topk_lens_ptr + row, tl.maximum(topk_len, 1))
+
+
+def pad_trtllm_nope_sparse_page_table(
+    page_table: torch.Tensor, padded_topk: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pad ``page_table`` [rows, topk] int32 with -1 to ``padded_topk`` columns and
+    build its per-row lengths, in one launch.
+
+    Same padded table and lengths, bit for bit, as ``torch.cat`` with a -1 fill
+    followed by :func:`prepare_trtllm_nope_sparse_metadata`; the input is not
+    modified.
+    """
+    assert page_table.ndim == 2 and page_table.dtype == torch.int32
+    assert page_table.stride(1) == 1
+    num_rows, topk = page_table.shape
+    assert padded_topk >= topk
+    out = torch.empty(
+        (num_rows, padded_topk), dtype=torch.int32, device=page_table.device
+    )
+    topk_lens = torch.empty(num_rows, dtype=torch.int32, device=page_table.device)
+    if num_rows == 0:
+        return out, topk_lens
+    pad_trtllm_nope_sparse_page_table_kernel[(num_rows,)](
+        page_table,
+        out,
+        topk_lens,
+        page_table.stride(0),
+        TOPK=topk,
+        PADDED_TOPK=padded_topk,
+        BLOCK_TOPK=triton.next_power_of_2(padded_topk),
+        num_warps=8,
+    )
+    return out, topk_lens
+
+
 def _allocate_prefill_result(
     topk_indices: torch.Tensor,
     real_num_tokens: int,
