@@ -5704,24 +5704,28 @@ class Scheduler(
         admitted_reqs: Sequence[Req] = (),
     ) -> int:
         slot_budget = self.get_admission_cap() - running_bs
-        # Rows the counted requests may occupy: the free rows, plus the rows that
-        # counted requests already hold (a continuing chunk, a session borrow),
-        # minus the rows promised to beam members, both of running groups and of
-        # leaders already admitted to the prefill being built.
+        # num_held_rows credits the candidate (or waiting queue at pass start).
+        # Account for admitted rows below, after reserving beam member rows
+        # for both running groups and leaders admitted in this pass.
         active_batch = running_batch or self.running_batch
-        row_budget = max(
+        row_budget = (
             self.req_to_token_pool.available_size()
             + num_held_rows
             - self.beam_coordinator.pending_member_rows(active_batch)
-            - self.beam_coordinator.pending_member_rows_of(admitted_reqs),
-            0,
+            - self.beam_coordinator.pending_member_rows_of(admitted_reqs)
         )
-        res = min(slot_budget, row_budget)
-        if beam_width is not None:
-            # A beam candidate owns beam_width rows once decoding.
-            res = min(res, row_budget // beam_width)
+        # A beam candidate owns beam_width rows once decoding. Once we can
+        # fill every remaining slot, crediting more held rows cannot help.
+        width = beam_width if beam_width is not None else 1
+        rows_needed = slot_budget * width
+        if row_budget < rows_needed:
+            for admitted in admitted_reqs:
+                if admitted.kv.holds_kv:
+                    row_budget += 1
+                    if row_budget >= rows_needed:
+                        break
 
-        return res
+        return min(slot_budget, max(row_budget, 0) // width)
 
     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
         prefill_delayer_single_pass = None
@@ -6292,13 +6296,11 @@ class Scheduler(
             req.beam_group.beam_width if req.beam_group is not None else None
         )
         counted_reqs = adder.counted_reqs
-        num_held_rows = sum(r.kv.holds_kv for r in counted_reqs)
-        num_held_rows += self._holds_or_borrows_req_row(req)
         return len(counted_reqs) < self.get_num_allocatable_reqs(
             running_bs,
             candidate_beam_width,
             running_batch=running_batch,
-            num_held_rows=num_held_rows,
+            num_held_rows=self._holds_or_borrows_req_row(req),
             admitted_reqs=counted_reqs,
         )
 
