@@ -258,21 +258,29 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
             "the loop slots run DSA sparse attention",
         )
     two_bank_backends = ("flashmla_sparse", "trtllm", "prims_ts")
-    for flag, backend in (
-        ("--dsa-prefill-backend", cfg.dsa_prefill_backend),
-        ("--dsa-decode-backend", cfg.dsa_decode_backend),
+    for flag, backend, allowed in (
+        (
+            "--dsa-prefill-backend",
+            cfg.dsa_prefill_backend,
+            (*two_bank_backends, "flashmla_sparse_q8"),
+        ),
+        ("--dsa-decode-backend", cfg.dsa_decode_backend, two_bank_backends),
     ):
-        if backend not in two_bank_backends:
+        if backend not in allowed:
             reject(
                 flag,
                 backend,
                 "a later cycle merges two sparse banks, which is implemented "
-                "for flashmla_sparse, trtllm and prims_ts",
+                "for flashmla_sparse, flashmla_sparse_q8 prefill, trtllm and prims_ts",
             )
     backends = {cfg.dsa_prefill_backend, cfg.dsa_decode_backend}
     fp8 = cfg.kv_cache_dtype == "fp8_e4m3"
     fp8_on_raw = fp8 and backends <= {"trtllm", "prims_ts"}
-    fp8_packed = fp8 and backends == {"flashmla_sparse"}
+    fp8_packed = (
+        fp8
+        and cfg.dsa_prefill_backend in ("flashmla_sparse", "flashmla_sparse_q8")
+        and cfg.dsa_decode_backend == "flashmla_sparse"
+    )
     if cfg.kv_cache_dtype not in ("bf16", "bfloat16") and not (
         fp8_on_raw or fp8_packed
     ):

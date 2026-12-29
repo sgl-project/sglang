@@ -509,6 +509,64 @@ def _ragged_banks(
     )
 
 
+def forward_dual_bank_q8(
+    backend,
+    *,
+    layer: RadixAttention,
+    forward_batch: ForwardBatch,
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    prefix_slots: torch.Tensor,
+    sm_scale: float,
+    v_head_dim: int,
+) -> torch.Tensor:
+    """SM90 prefill: gather both banks and run one native Q8KV8 softmax.
+
+    The prefix Top-K already indexes the batch's request-by-request ragged
+    token order. Build the causal current window in that same order, while
+    gathering current KV through its independently translated SWA pool ids.
+    Packed pools use the Q8 helper's fused dequantize/requantize gather.
+    """
+    num_rows = q_nope.shape[0]
+    if num_rows == 0:
+        return q_nope.new_empty((0, layer.tp_q_head_num, v_head_dim))
+    full_ids = _ragged_token_ids(backend)
+    current_ids = _window_slot_ids(
+        backend, full_ids, in_window=_in_window_pool(backend, layer)
+    ).clamp_min(0)
+    valid_rows = valid_query_rows(forward_batch, num_rows)
+    positions = _padded_positions(
+        local_query_rows(forward_batch, forward_batch.positions), num_rows
+    )
+    bases = _padded_positions(backend.forward_metadata.topk_indices_offset, num_rows)
+    logical = (
+        positions[:, None]
+        + backend.loop_window_offsets(layer.loop_window, leading_in_range=False)[
+            None, :
+        ]
+    )
+    current_slots = torch.where(logical >= 0, logical + bases[:, None], -1)
+    current_slots = torch.where(valid_rows[:, None], current_slots, -1).to(torch.int32)
+    prefix_slots = torch.where(valid_rows[:, None], prefix_slots, -1)
+    out = backend._forward_flashmla_sparse_q8kv8(
+        q_nope=q_nope,
+        q_rope=q_rope,
+        kv_bf16=None,
+        paged_kv_cache=backend.kv_layers.read(layer.loop_prefix_layer_id).key(),
+        page_table_1_flattened=full_ids,
+        page_table_1=prefix_slots,
+        sm_scale=sm_scale,
+        v_head_dim=v_head_dim,
+        layer_id=layer.layer_id,
+        extra_bank=(
+            backend.kv_layers.read(layer.layer_id).key(),
+            current_ids,
+            current_slots,
+        ),
+    )
+    return torch.where(valid_rows[:, None, None], out, 0)
+
+
 def forward_dual_bank(
     backend,
     *,
@@ -820,16 +878,25 @@ def check_dual_bank_supported(
     """Reject the routes whose index space the two banks cannot share.
 
     A RAGGED transform hands back rows of the batch's gathered KV. Both banks
-    follow it only over a packed cache, which flashmla_sparse dequantizes
-    in that same row order (``_ragged_banks``).
+    follow it on flashmla_sparse_q8, or over a packed cache which
+    flashmla_sparse dequantizes in that same row order (``_ragged_banks``).
     """
-    if dsa_impl not in ("flashmla_sparse", "trtllm", "prims_ts"):
+    if dsa_impl not in (
+        "flashmla_sparse",
+        "flashmla_sparse_q8",
+        "trtllm",
+        "prims_ts",
+    ):
         raise NotImplementedError(
-            "GLM LoopLM later cycles run on flashmla_sparse, trtllm or prims_ts; "
+            "GLM LoopLM later cycles run on flashmla_sparse, flashmla_sparse_q8 "
+            "prefill, trtllm or prims_ts; "
             f"got {dsa_impl!r} for layer {layer.layer_id}"
         )
-    if fused_topk_is_ragged and not (packed_kv and dsa_impl == "flashmla_sparse"):
+    if fused_topk_is_ragged and not (
+        dsa_impl == "flashmla_sparse_q8"
+        or (packed_kv and dsa_impl == "flashmla_sparse")
+    ):
         raise NotImplementedError(
             "GLM LoopLM later cycles need physical Top-K slots; the RAGGED "
-            "transform is selected by flashmla_sparse_q8"
+            "transform requires flashmla_sparse_q8 or packed flashmla_sparse"
         )

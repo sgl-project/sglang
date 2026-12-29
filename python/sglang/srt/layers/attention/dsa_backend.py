@@ -3692,6 +3692,17 @@ class DeepseekSparseAttnBackend(
                 # cache. The helper fuses the q concat with the bf16->fp8 cast; prefix
                 # batches hand over the paged cache as-is, others pass fresh bf16 KV.
                 if dsa_impl == "flashmla_sparse_q8":
+                    if layer.loop_prefix_layer_id is not None:
+                        return dsa_loop.forward_dual_bank_q8(
+                            self,
+                            layer=layer,
+                            forward_batch=forward_batch,
+                            q_nope=q_nope,
+                            q_rope=q_rope,
+                            prefix_slots=page_table_1,
+                            sm_scale=layer.scaling,
+                            v_head_dim=layer.v_head_dim,
+                        )
                     if _has_prefix:
                         assert page_table_1_flattened is not None
                         return self._forward_flashmla_sparse_q8kv8(
@@ -4462,6 +4473,7 @@ class DeepseekSparseAttnBackend(
         layer_id: Optional[int] = None,
         kv_k: Optional[torch.Tensor] = None,
         kv_k_rope: Optional[torch.Tensor] = None,
+        extra_bank: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         """Native FP8 (q8 x kv8) sparse-prefill attention (SM90 JIT kernel).
 
@@ -4488,6 +4500,12 @@ class DeepseekSparseAttnBackend(
             store-casting bf16 or copying raw fp8 without scale conversion.
         The top-k width is -1 padded to a multiple of 128 before the pad band
         is sized (kpool rows are index_topk + index_kpool - 1 wide).
+
+        ``extra_bank=(paged_cache, gather_ids, ragged_indices)`` appends a
+        second bank to the same FP8 workspace and index row. Valid second-bank
+        indices are offset by the first bank's row count; -1 remains masked.
+        One kernel then computes a single softmax over both banks, including
+        tokens appearing in both banks as distinct keys.
         """
         from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
             sparse_mla_q8kv8_prefill_fwd,
@@ -4586,6 +4604,18 @@ class DeepseekSparseAttnBackend(
         # left real KV data there.  The gather kernel fuses the pad-row
         # zeroing; the bf16 path zeroes the tail explicitly.
         # The kernel walks top-k in pairs of 64-wide blocks (topk % 128 == 0).
+        if extra_bank is not None:
+            if paged_kv_cache is None or page_table_1_flattened is None:
+                raise ValueError("dual-bank Q8KV8 requires a paged prefix bank")
+            extra_cache, extra_ids, extra_indices = extra_bank
+            prefix_rows = page_table_1_flattened.shape[0]
+            page_table_1 = torch.cat(
+                (
+                    page_table_1,
+                    torch.where(extra_indices >= 0, extra_indices + prefix_rows, -1),
+                ),
+                dim=-1,
+            )
         page_table_1 = self._pad_topk_width_buffered(page_table_1, multiple=128)
         topk = page_table_1.shape[-1]
         if paged_kv_cache is not None:
@@ -4594,6 +4624,9 @@ class DeepseekSparseAttnBackend(
             num_kv_tokens = kv_k.shape[0]
         else:
             num_kv_tokens = kv_bf16.shape[0]
+        prefix_kv_rows = num_kv_tokens
+        if extra_bank is not None:
+            num_kv_tokens += extra_ids.shape[0]
         total_kv_rows = num_kv_tokens + topk
         kv_buf = self._q8kv8_kv_buf
         if kv_buf is None or kv_buf.shape[0] < total_kv_rows:
@@ -4603,16 +4636,17 @@ class DeepseekSparseAttnBackend(
                 device=dev,
             )
             self._q8kv8_kv_buf = kv_buf
+        prefix_end = prefix_kv_rows if extra_bank is not None else total_kv_rows
         if paged_kv_cache is not None and self.dsa_kv_cache_store_fp8:
             kv_padded = gather_dequant_requant_fp8_paged_dsa(
                 paged_kv_cache,
                 page_table_1_flattened,
-                extra_rows=topk,
-                out=kv_buf[:total_kv_rows],
+                extra_rows=0 if extra_bank is not None else topk,
+                out=kv_buf[:prefix_end],
             ).view(-1, 1, head_dim)
         elif paged_kv_cache is not None:
             kv_padded = gather_cast_kv_fp8_pad_paged(
-                out=kv_buf[:total_kv_rows],
+                out=kv_buf[:prefix_end],
                 kv_cache=paged_kv_cache,
                 page_table_1_flattened=page_table_1_flattened,
                 nope_dim=self.kv_lora_rank,
@@ -4633,6 +4667,21 @@ class DeepseekSparseAttnBackend(
             kv_padded[:num_kv_tokens].copy_(kv_bf16.view(num_kv_tokens, head_dim))
             kv_padded[num_kv_tokens:].zero_()
             kv_padded = kv_padded.view(-1, 1, head_dim)
+
+        if extra_bank is not None:
+            extra_out = kv_buf[prefix_kv_rows:total_kv_rows]
+            if self.dsa_kv_cache_store_fp8:
+                gather_dequant_requant_fp8_paged_dsa(
+                    extra_cache, extra_ids, extra_rows=topk, out=extra_out
+                )
+            else:
+                gather_cast_kv_fp8_pad_paged(
+                    out=extra_out,
+                    kv_cache=extra_cache,
+                    page_table_1_flattened=extra_ids,
+                    nope_dim=self.kv_lora_rank,
+                )
+            kv_padded = kv_buf[:total_kv_rows].view(-1, 1, head_dim)
 
         # Per-row valid-topk count = last non-pad position + 1.  Bit-exact
         # vs topk_length=None: the skipped tail blocks contain only -1 pads
