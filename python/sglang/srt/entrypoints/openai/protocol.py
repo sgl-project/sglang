@@ -2227,6 +2227,9 @@ class ResponsesRequest(PDRoutingFields):
     _answer_or_tools_constrained: bool = PrivateAttr(default=False)
     _enable_thinking_from_effort: bool = PrivateAttr(default=False)
     _inline_reasoning_open: bool = PrivateAttr(default=False)
+    # A turn of the server's web tool loop, whose WebToolBudget reports the calls
+    # parallel_tool_calls=False refuses, so the parser must not drop them.
+    _is_web_tool_turn: bool = PrivateAttr(default=False)
 
     # Core OpenAI API fields (ordered by official documentation)
     background: Optional[bool] = False

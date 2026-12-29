@@ -169,6 +169,19 @@ class _KimiAnswerFramingTrimmer:
         return text
 
 
+# These return a call to an undeclared tool from detect_and_parse whatever
+# SGLANG_FORWARD_UNKNOWN_TOOLS says; the other detectors drop it.
+_UNDECLARED_CALL_DETECTORS = (
+    Gemma4Detector,
+    GraniteToolCallDetector,
+    InklingDetector,
+    KimiK2Detector,
+    KimiK3Detector,
+    Qwen3CoderDetector,
+    Qwen4Detector,
+)
+
+
 class FunctionCallParser:
     """
     Parser for function/tool calls in model outputs.
@@ -243,6 +256,7 @@ class FunctionCallParser:
         constrained: bool = False,
         answer_or_tools: bool = False,
         strip_answer_framing: bool = True,
+        parallel_tool_calls: bool = True,
     ):
         self.tools = tools
         self.tool_strict_level = envs.SGLANG_TOOL_STRICT_LEVEL.get()
@@ -252,6 +266,14 @@ class FunctionCallParser:
         self._answer_branch_buf = ""
         self._strip_answer_framing = strip_answer_framing
         self._kimi_answer_trimmer: Optional[_KimiAnswerFramingTrimmer] = None
+        # Grammar constraints cap a turn at one call only for required/named
+        # tool_choice and strict tools; plain auto output is unconstrained, so
+        # parallel_tool_calls=False is also enforced on the parsed result.
+        self.parallel_tool_calls = parallel_tool_calls
+        # Detector index of the one call kept, and whether the items now
+        # streaming belong to it.
+        self._kept_call_index: Optional[int] = None
+        self._in_kept_call = False
         detector_class = self.ToolCallParserEnum.get(tool_call_parser)
         if detector_class:
             kwargs = {}
@@ -281,6 +303,18 @@ class FunctionCallParser:
             tool_choice = ToolChoice(function={"name": tool_choice["name"]})
         self._required_tool_parser = detector.get_required_tool_parser(tool_choice)
         self.detector = self._required_tool_parser or detector
+        # Several detectors stream a call to an undeclared tool that their
+        # detect_and_parse drops. None: any name may be kept.
+        self._keepable_names: Optional[frozenset[str]] = None
+        if (
+            tools
+            and not parallel_tool_calls
+            and not isinstance(self.detector, _UNDECLARED_CALL_DETECTORS)
+            and not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
+        ):
+            self._keepable_names = frozenset(
+                tool.function.name for tool in tools if tool.function.name
+            )
 
     def owns_tool_format(self) -> bool:
         return (
@@ -402,6 +436,8 @@ class FunctionCallParser:
         has_tool_call = self.detector.has_tool_call(full_text)
         parsed_result = self.detector.detect_and_parse(full_text, self.tools)
         tool_call_list = parsed_result.calls
+        if not self.parallel_tool_calls:
+            tool_call_list = tool_call_list[:1]
         if tool_call_list or has_tool_call:
             return parsed_result.normal_text, tool_call_list
         else:
@@ -454,7 +490,12 @@ class FunctionCallParser:
                 self.raise_for_unparsed_call(
                     finish_reason, stop_token_ids=stop_token_ids
                 )
-        return [(result.normal_text, result.calls) for result in results]
+        if self.parallel_tool_calls:
+            return [(result.normal_text, result.calls) for result in results]
+        return [
+            (result.normal_text, self._keep_first_call(result.calls))
+            for result in results
+        ]
 
     def parse_stream_chunk(self, chunk_text: str) -> Tuple[str, list[ToolCallItem]]:
         """
@@ -477,6 +518,43 @@ class FunctionCallParser:
             calls.extend(segment_calls)
         return normal_text, calls
 
+    def _keep_first_call(self, calls: list[ToolCallItem]) -> list[ToolCallItem]:
+        """The items of the first call that may be kept, sent as call 0.
+
+        A name opens a call and its argument deltas follow without one, at the
+        same index. The index alone cannot tell calls apart: pythonic restarts
+        it for every list.
+        """
+        kept = []
+        for call in calls:
+            if call.name is not None:
+                self._in_kept_call = self._kept_call_index is None and (
+                    self._keepable_names is None or call.name in self._keepable_names
+                )
+                if self._in_kept_call:
+                    self._kept_call_index = call.tool_index
+            # cohere_command4 can forward a call without a name, at its own index.
+            if self._in_kept_call and call.tool_index == self._kept_call_index:
+                kept.append(
+                    call.model_copy(update={"tool_index": 0})
+                    if call.tool_index
+                    else call
+                )
+        return kept
+
+    def sent_tool_index(self, tool_index: int) -> Optional[int]:
+        """The index the client got for the detector's streamed call, or None
+        if parallel_tool_calls=False dropped it."""
+        if self.parallel_tool_calls:
+            return tool_index
+        return 0 if tool_index == self._kept_call_index else None
+
+    def last_streamed_call_dropped(self) -> bool:
+        """Whether parallel_tool_calls=False dropped the call streamed last. It
+        can sit at the kept call's index: hermes restarts the index after an
+        unknown name."""
+        return not self.parallel_tool_calls and not self._in_kept_call
+
     def parse_stream_end(self) -> Tuple[str, list[ToolCallItem]]:
         """Flush detector state once the stream ends.
 
@@ -493,7 +571,9 @@ class FunctionCallParser:
             self._answer_branch_state = "answer"
             return self.strip_answer_outer_markers(flushed), []
         sp_result = self.detector.finish(self.tools)
-        return sp_result.normal_text, sp_result.calls
+        if self.parallel_tool_calls:
+            return sp_result.normal_text, sp_result.calls
+        return sp_result.normal_text, self._keep_first_call(sp_result.calls)
 
     def raise_for_unparsed_call(
         self,

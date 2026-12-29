@@ -115,6 +115,7 @@ from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAda
 from sglang.srt.entrypoints.openai.serving_base import request_chat_template_error
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
+    _incomplete_streamed_call_indices,
     _incomplete_tool_call_indices,
     _InlineThinkSplitter,
 )
@@ -1784,6 +1785,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ),
                 answer_or_tools=request._answer_or_tools_constrained,
                 strip_answer_framing=self.reasoning_parser != "kimi_k3",
+                parallel_tool_calls=request.parallel_tool_calls is not False
+                or request._is_web_tool_turn,
             )
             detector_owns_format = self._tool_parser_owns_format(parser)
             should_try_native = not is_required or detector_owns_format
@@ -3313,6 +3316,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ),
                 answer_or_tools=request._answer_or_tools_constrained,
                 strip_answer_framing=self.reasoning_parser != "kimi_k3",
+                parallel_tool_calls=request.parallel_tool_calls is not False,
             )
         reasoning_parser_obj: Optional[ReasoningParser] = None
         if token_stream is None and self.reasoning_parser:
@@ -3590,7 +3594,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             else:
                 item_status = (
                     "incomplete"
-                    if tool_index in _incomplete_tool_call_indices(tool_parser)
+                    if tool_index in _incomplete_streamed_call_indices(tool_parser)
                     or not _complete_function_arguments(arguments)
                     else "completed"
                 )
@@ -4445,6 +4449,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 remaining_tokens -= turn_tokens
 
             web_calls, visible = [], []
+            has_client_call = False
             for item in items:
                 is_builtin = (
                     isinstance(item, ResponseFunctionToolCall)
@@ -4453,7 +4458,16 @@ class OpenAIServingResponses(OpenAIServingChat):
                     # server's own un-namespaced call is its to run.
                     and "namespace" not in (item.model_extra or {})
                 )
-                (web_calls if is_builtin else visible).append(item)
+                if is_builtin:
+                    web_calls.append(item)
+                    continue
+                if item.type in CLIENT_CALL_ITEMS:
+                    # The parser keeps every call of a web tool turn, so the
+                    # client's share of parallel_tool_calls=False is cut here.
+                    if has_client_call and request.parallel_tool_calls is False:
+                        continue
+                    has_client_call = True
+                visible.append(item)
             for item in visible:
                 yield item
 
@@ -4535,6 +4549,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         prepared: Optional[tuple[list, MessageProcessingResult]] = None,
     ) -> tuple[list, int]:
         """Generate one turn, returning its output items and the tokens it took."""
+        turn_request._is_web_tool_turn = True
         tokenizer = self.tokenizer_manager.tokenizer
         if prepared is None:
             _, _, engine_prompts, processed_messages = await self._make_request(
