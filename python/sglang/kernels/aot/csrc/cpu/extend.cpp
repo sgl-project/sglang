@@ -1,9 +1,6 @@
 #include "common.h"
 #include "flash_attn.h"
 #include "gemm.h"
-#if defined(_OPENMP)
-#include <omp.h>
-#endif
 
 namespace {
 
@@ -90,16 +87,9 @@ void extend_attention_kernel_impl(
   // batches * num_heads * MB (e.g. 42 vs 43 cores on SNC3) and balances causal M-blocks.
   const int total_work = batches * num_heads * MB;
   const int bh_stride = batches * num_heads;
-  const int nthreads = at::get_num_threads();
-#if defined(_OPENMP)
-#pragma omp parallel num_threads(nthreads)
-#endif
+#pragma omp parallel
   {
-#if defined(_OPENMP)
-    int tid = omp_get_thread_num();
-#else
-    int tid = 0;
-#endif
+    int tid = get_thread_num();
     // s_i: [BLOCK_M, BLOCK_N]
     float* __restrict__ s_i = reinterpret_cast<float*>((char*)(buffer) + tid * buffer_size_per_thread);
 
@@ -119,9 +109,7 @@ void extend_attention_kernel_impl(
     alignas(64) float s_prime[BLOCK_M];
     alignas(64) float m_prime[BLOCK_M];
 
-#if defined(_OPENMP)
 #pragma omp for schedule(dynamic, 1)
-#endif
     for (int i = 0; i < total_work; ++i) {
       int mb_rev = i / bh_stride;
       int rem = i % bh_stride;

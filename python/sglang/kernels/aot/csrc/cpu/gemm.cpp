@@ -1,14 +1,10 @@
 #include "gemm.h"
 
+#include <sys/syscall.h>
+#include <unistd.h>
+
 #include "common.h"
 #include "vec.h"
-#if defined(__linux__)
-#include <unistd.h>
-#endif
-#if defined(__AMX_TILE__) && defined(__AMX_BF16__) && defined(__AVX512BF16__) && defined(__linux__)
-#include <sys/syscall.h>
-#define SGL_HAS_DIRECT_AMX_BF16 1
-#endif
 
 namespace {
 
@@ -388,13 +384,11 @@ void tinygemm_kernel(
 
 static inline int64_t get_l2_weight_budget_bytes() {
   static const int64_t budget = []() -> int64_t {
-#if defined(__linux__) && defined(_SC_LEVEL2_CACHE_SIZE)
     long l2 = sysconf(_SC_LEVEL2_CACHE_SIZE);
     if (l2 > 0) {
       int64_t b = (static_cast<int64_t>(l2) * 3) / 4;
       return std::clamp<int64_t>(b, 512 * 1024, 2048 * 1024);
     }
-#endif
     return 1536 * 1024;
   }();
   return budget;
@@ -441,10 +435,9 @@ inline void parallel_2d_balanced(int64_t MB, int64_t NB, const func_t& f, int64_
     }
   }
 
-#if defined(_OPENMP)
-#pragma omp parallel num_threads(actual_nth)
+#pragma omp parallel
   {
-    int ith = omp_get_thread_num();
+    int ith = get_thread_num();
     int base_n = actual_nth / best_nm;
     int rem_n = actual_nth % best_nm;
     int big_threads = rem_n * (base_n + 1);
@@ -476,12 +469,8 @@ inline void parallel_2d_balanced(int64_t MB, int64_t NB, const func_t& f, int64_
       f(mb0, mb1, nb0, nb1);
     }
   }
-#else
-  f(0, MB, 0, NB);
-#endif
 }
 
-#if defined(SGL_HAS_DIRECT_AMX_BF16)
 struct alignas(64) amx_tileconfig_t {
   uint8_t palette_id;
   uint8_t start_row;
@@ -555,7 +544,6 @@ static inline void amx_bf16_32x32_kloop(
   _tile_dpbf16ps(1, 4, 7);
   _tile_dpbf16ps(3, 5, 7);
 }
-#endif
 
 template <typename scalar_t>
 void weight_packed_linear_kernel_impl(
@@ -580,7 +568,6 @@ void weight_packed_linear_kernel_impl(
 
   // parallel on [MB, NB]
   AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
-#if defined(SGL_HAS_DIRECT_AMX_BF16)
     if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
       if (use_brgemm && M >= BLOCK_M && N >= BLOCK_N && K >= 32 && (K % 32 == 0)) {
         const bool use_nt_store = (M * N * static_cast<int64_t>(sizeof(at::BFloat16))) >= (4 * 1024 * 1024);
@@ -756,7 +743,6 @@ void weight_packed_linear_kernel_impl(
         return;
       }
     }
-#endif
     parallel_2d_balanced(
         MB,
         NB,
