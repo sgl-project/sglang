@@ -32,47 +32,11 @@ if TYPE_CHECKING:
 
 
 class NPUMXFP8OnlineMoEMethod(UnquantizedFusedMoEMethod):
-    """Load serialized MXFP8 experts or quantize BF16 experts after loading."""
+    """Quantize BF16 experts to MXFP8 after loading."""
 
     def __init__(self, quant_config: Optional["QuantizationConfig"] = None):
         super().__init__()
         self.quant_config = quant_config
-
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        num_experts: int,
-        hidden_size: int,
-        intermediate_size_per_partition: int,
-        params_dtype: torch.dtype,
-        with_bias: bool = False,
-        **extra_weight_attrs,
-    ):
-        attrs = dict(
-            layer=layer,
-            num_experts=num_experts,
-            hidden_size=hidden_size,
-            intermediate_size_per_partition=intermediate_size_per_partition,
-            params_dtype=params_dtype,
-            with_bias=with_bias,
-            **extra_weight_attrs,
-        )
-        if (
-            self.quant_config is None
-            or not self.quant_config.is_checkpoint_fp8_serialized
-        ):
-            return super().create_weights(**attrs)
-
-        from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
-
-        Fp8MoEMethod.create_fp8_moe_weight_(
-            block_quant=True,
-            quant_config=self.quant_config,
-            use_mxfp8=True,
-            is_checkpoint_fp8_serialized=True,
-            is_fp4_expert=False,
-            **attrs,
-        )
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: "MoeRunnerConfig"
@@ -99,6 +63,48 @@ class NPUMXFP8OnlineMoEMethod(UnquantizedFusedMoEMethod):
         )
         # Inherited apply() consults this; aiter is CUDA/ROCm-only.
         self._aiter_runner = None
+
+
+class NPUMXFP8SerializedMoEMethod(NPUMXFP8OnlineMoEMethod):
+    """Load E4M3 experts and their per-block E8M0 scales directly."""
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        with_bias: bool = False,
+        **extra_weight_attrs,
+    ):
+        from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+
+        Fp8MoEMethod.create_fp8_moe_weight_(
+            block_quant=True,
+            quant_config=self.quant_config,
+            use_mxfp8=True,
+            is_checkpoint_fp8_serialized=True,
+            is_fp4_expert=False,
+            layer=layer,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size_per_partition=intermediate_size_per_partition,
+            params_dtype=params_dtype,
+            with_bias=with_bias,
+            **extra_weight_attrs,
+        )
+        layer._derived_weight_cache_error = (
+            "Online weight updates are not supported for packed Ascend MXFP8 "
+            "experts. Restart the server with the new checkpoint."
+        )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # The shared NPU kernels consume ModelSlim scale names.
+        layer.w13_weight_scale = layer.w13_weight_scale_inv
+        layer.w2_weight_scale = layer.w2_weight_scale_inv
+        del layer.w13_weight_scale_inv, layer.w2_weight_scale_inv
+        super().process_weights_after_loading(layer)
 
 
 class _NPUOnlineMXFP4MoEMethodBase(UnquantizedFusedMoEMethod):

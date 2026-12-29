@@ -1273,6 +1273,16 @@ class TestAscendKPoolPrefillCP(CustomTestCase):
 
 
 class TestMiniMaxPagedCache(CustomTestCase):
+    def test_rejects_mismatched_kv_heads(self):
+        from sglang.srt.layers.attention.minimax_sparse.npu_backend import (
+            _kv_cache_to_bnsd,
+        )
+
+        k = torch.empty(384, 1, 4, 16)
+        v = torch.empty(384, 1, 3, 16)
+        with self.assertRaisesRegex(ValueError, "KV heads"):
+            _kv_cache_to_bnsd(k, v, 128)
+
     def test_fia_slots_share_page_offsets_with_indexer(self):
         """Physical page IDs must address the same slots in both caches."""
         from sglang.srt.layers.attention.minimax_sparse.npu_backend import (

@@ -58,8 +58,10 @@ def _kv_cache_to_bnsd(
 ) -> Tuple[torch.Tensor, torch.Tensor, int, int, int]:
     k = _paged_cache(k_cache, page_size)
     v = _paged_cache(v_cache, page_size)
-    if k.shape[0] != v.shape[0]:
-        raise ValueError("K and V caches must have the same page count")
+    if k.shape[0] != v.shape[0] or k.shape[2] != v.shape[2]:
+        raise ValueError(
+            f"K and V caches must match in page count and KV heads, got {k.shape} and {v.shape}"
+        )
     num_pages, _, num_heads, head_dim = k.shape
     return k, v, num_pages, num_heads, head_dim
 

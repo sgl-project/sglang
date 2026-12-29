@@ -78,7 +78,13 @@ def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
     if config.activation == "situ":
         return False
     if isinstance(kernel, NPUMXFP8MoEMethod):
-        return not _uses_split_swiglu_oai(config)
+        return (
+            config.activation == "silu"
+            and config.is_gated
+            and config.gemm1_alpha is None
+            and config.gemm1_beta is None
+            and config.gemm1_clamp_limit is None
+        )
     if isinstance(kernel, NPUW4A4MXFP4MoEMethod):
         # Only opt in to plain, bias-free SiLU on the no-A2A path. The fused
         # operator cannot preserve expert bias or custom activation parameters.

@@ -491,8 +491,11 @@ class Fp8Config(QuantizationConfig):
             if is_npu() and self.use_mxfp8:
                 from sglang.srt.hardware_backend.npu.quantization.online_moe_methods import (
                     NPUMXFP8OnlineMoEMethod,
+                    NPUMXFP8SerializedMoEMethod,
                 )
 
+                if self.is_checkpoint_fp8_serialized:
+                    return NPUMXFP8SerializedMoEMethod(self)
                 return NPUMXFP8OnlineMoEMethod(self)
 
             if (

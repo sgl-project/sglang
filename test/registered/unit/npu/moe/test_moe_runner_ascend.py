@@ -31,11 +31,71 @@ def _ns(**attrs: Any) -> Any:
     return SimpleNamespace(**attrs)
 
 
+class TestSerializedMXFP8MoE(CustomTestCase):
+    def test_serialized_expert_scale_loading(self):
+        """Gate, up and down scales must retain their expert and block order."""
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.layers.quantization.fp8 import Fp8Config
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _unsupported_derived_weight_cache_error,
+        )
+        from sglang.srt.runtime_context import SpawnRanks, create_context, use_context
+        from sglang.srt.server_args import ServerArgs
+
+        args = ServerArgs(model_path="dummy", device="npu", moe_runner_backend="ascend")
+        ctx = create_context(args, role="test", ranks=SpawnRanks(world_rank=0))
+        with use_context(ctx):
+            layer = FusedMoE(
+                num_experts=2,
+                hidden_size=128,
+                intermediate_size=64,
+                layer_id=0,
+                top_k=1,
+                params_dtype=torch.bfloat16,
+                quant_config=Fp8Config.from_config(
+                    {"quant_method": "mxfp8", "activation_scheme": "dynamic"}
+                ),
+            )
+            gate = (torch.arange(512) % 127).reshape(2, 64, 4).to(torch.uint8)
+            up = gate + 31
+            down = gate.reshape(2, 128, 2) + 67
+            for expert in (1, 0):
+                for shard, name, values in (
+                    ("w1", "w13_weight_scale_inv", gate),
+                    ("w3", "w13_weight_scale_inv", up),
+                    ("w2", "w2_weight_scale_inv", down),
+                ):
+                    param = layer.get_parameter(name)
+                    param.weight_loader(param, values[expert], name, shard, expert)
+            layer.quant_method.process_weights_after_loading(layer)
+
+            expected = torch.cat((gate, up), dim=1)
+            torch.testing.assert_close(layer.w13_weight_scale[:, 0], expected[:, :, :2])
+            torch.testing.assert_close(layer.w13_weight_scale[:, 1], expected[:, :, 2:])
+            torch.testing.assert_close(layer.w2_weight_scale[:, 0], down)
+            self.assertIn(
+                "packed Ascend MXFP8", _unsupported_derived_weight_cache_error(layer)
+            )
+
+
 class TestMXFP8Activation(CustomTestCase):
+    def test_fused_gmm1_requires_plain_gated_silu(self):
+        kernel = ma.NPUMXFP8MoEMethod("w13")
+        self.assertTrue(ma._uses_fused_gmm1(kernel, ma.MoeRunnerConfig()))
+        for overrides in (
+            {"activation": "gelu"},
+            {"is_gated": False},
+            {"gemm1_alpha": 1.702},
+            {"gemm1_beta": 1.0},
+            {"gemm1_clamp_limit": 7.0},
+        ):
+            with self.subTest(**overrides):
+                config = ma.MoeRunnerConfig(**overrides)
+                self.assertFalse(ma._uses_fused_gmm1(kernel, config))
+
     def test_split_swiglu_oai_keeps_alpha_and_clamp(self):
         """The plain fused SwiGLU would discard MiniMax's alpha and clamp."""
         kernel = ma.NPUMXFP8MoEMethod("w13")
-        self.assertTrue(ma._uses_fused_gmm1(kernel, ma.MoeRunnerConfig()))
         config = ma.MoeRunnerConfig(
             layer=_ns(w13_kernel=kernel, w2_kernel=ma.NPUMXFP8MoEMethod("w2")),
             gemm1_alpha=1.702,
@@ -52,6 +112,7 @@ class TestMXFP8Activation(CustomTestCase):
         self.assertFalse(activation.need_quant)
 
     def test_w2_quantizes_bf16_and_pairs_odd_scales_per_token(self):
+        from sglang.srt.hardware_backend.npu.moe.routing import normalize_mxfp_scale
         from sglang.srt.hardware_backend.npu.quantization import moe_methods
 
         kernel = ma.NPUMXFP8MoEMethod("w2")
@@ -73,6 +134,7 @@ class TestMXFP8Activation(CustomTestCase):
         ):
             packed = kernel.apply(_ns(), x, torch.tensor([2]), None, x.dtype, "w2", 0)
         expected = torch.tensor([[[1, 2], [3, 0]], [[4, 5], [6, 0]]], dtype=torch.uint8)
+        torch.testing.assert_close(normalize_mxfp_scale(scales), expected)
         torch.testing.assert_close(packed, expected)
 
 

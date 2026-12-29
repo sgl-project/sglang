@@ -24,6 +24,7 @@ from sglang.srt.hardware_backend.npu.moe.mega_moe import (
     release_mega_moe_stacked_weight,
 )
 from sglang.srt.hardware_backend.npu.moe.quant import HiddenStatesDynamicQuant
+from sglang.srt.hardware_backend.npu.moe.routing import normalize_mxfp_scale
 from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
     _get_float4_e2m1fn_x2_dtype,
     _require_e8m0_dtype,
@@ -1415,14 +1416,7 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
 
         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight").data
         if weight.dtype == torch.float8_e4m3fn:
-            # Official MXFP8 uses scale_inv, ModelSlim already uses scale.
-            scale_name = f"{weight_prefix}_weight_scale"
-            inv_name = f"{scale_name}_inv"
-            if inv_name in layer._parameters:
-                scale = getattr(layer, inv_name).data
-                delattr(layer, inv_name)
-            else:
-                scale = getattr(layer, scale_name).data
+            scale = getattr(layer, f"{weight_prefix}_weight_scale").data
             if scale.shape[-1] % 2:
                 scale = torch.nn.functional.pad(scale, (0, 1))
             scale = scale.reshape(scale.shape[0], -1, scale.shape[-1] // 2, 2)
@@ -1527,9 +1521,7 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
             hidden_states, pertoken_scale = npu_quant_ops.dynamic_mx_quant(
                 hidden_states, dst_type=torch.float8_e4m3fn
             )
-        if pertoken_scale.ndim == 2 and pertoken_scale.shape[-1] % 2:
-            pertoken_scale = torch.nn.functional.pad(pertoken_scale, (0, 1))
-        pertoken_scale = _pair_pack_mxfp_act_scale(pertoken_scale)
+        pertoken_scale = normalize_mxfp_scale(pertoken_scale)
 
         e8m0_dtype = _require_e8m0_dtype()
         scale_args: Dict[str, Any] = {
