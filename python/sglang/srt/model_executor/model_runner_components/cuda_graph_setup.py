@@ -502,7 +502,6 @@ def capture_cuda_graphs(
     decode_phase = "draft_decode" if model_runner.is_draft_worker else "decode"
     decode_runner: Optional[BaseRunner] = None
     if capture_decode_cuda_graph:
-        model_runner.maybe_init_uocr_greedy_graph()
         if current_platform.capabilities.graph_capture:
             with flashinfer_replay_coverage_context(
                 model_runner, phase=decode_phase
