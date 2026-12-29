@@ -437,7 +437,7 @@ A filtered `return_sampling_mask` request must limit its candidates in one of tw
 - **Top-k:** `1 <= top_k <= --sampling-mask-max-tokens` (default 4096).
 - **Top-p only:** `top_p < 1`, `min_p = 0`, and `top_k: -1`. Set `top_k` explicitly, because an omitted value may come from the model's `generation_config.json`.
 
-If a token has more candidates than `--sampling-mask-max-tokens`, the request aborts with HTTP 400. Lower `top_p` or `top_k`, or raise the limit.
+If a token of a `return_sampling_mask` request has more candidates than `--sampling-mask-max-tokens`, the request aborts with HTTP 400. Lower `top_p` or `top_k`, or raise the limit.
 
 With speculative decoding, only DFlash and DSpark support these flags, filtered or not, and a filtered `return_sampling_mask` request requires a finite `top_k`. The MLX backend refuses either flag. With prefill/decode disaggregation, set `SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1` on both servers, and start them with the same `--preferred-sampling-params` and `--sampling-defaults`: when they disagree on whether a request filters, decode aborts it.
 
