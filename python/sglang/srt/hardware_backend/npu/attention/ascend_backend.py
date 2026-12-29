@@ -2303,8 +2303,11 @@ class AscendAttnBackend(AttentionBackend):
             query = query[:num_query_tokens]
 
         if pad_to_num_tokens is not None and query.shape[0] == 0:
+            # Quant flash attn returns BF16; plain CANN flash attn keeps the
+            # query dtype (FP16 or BF16).
+            out_dtype = torch.bfloat16 if self.use_quant_flash_attn else query.dtype
             attn_output = query.new_empty(
-                (0, layer.tp_q_head_num, layer.v_head_dim), dtype=torch.bfloat16
+                (0, layer.tp_q_head_num, layer.v_head_dim), dtype=out_dtype
             )
         else:
             key = k_cache.view(

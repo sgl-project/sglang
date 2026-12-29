@@ -584,9 +584,18 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             is_multi_layer_draft_extend = isinstance(
                 runner, multi_layer.MultiLayerEagleDraftExtendCudaGraphRunner
             )
+            hf_config = runner.model_runner.model_config.hf_config
+            attn_backend = getattr(runner, "attn_backend", None)
+            full_attn_backend = getattr(attn_backend, "full_attn_backend", attn_backend)
+            # CANN flash attn (plain or quant) updates seqused_kv on device,
+            # so replay needs neither CPU lengths nor FIA host rebinding.
+            uses_device_flash_attn = getattr(
+                full_attn_backend, "use_quant_flash_attn", False
+            ) or getattr(full_attn_backend, "use_flash_attn", False)
             if (
                 is_multi_layer_draft_extend
                 and static_forward_batch.seq_lens_cpu is None
+                and not uses_device_flash_attn
             ):
                 # The shared runner propagates a missing live mirror as None.
                 # Its device buffer may include stale rows beyond this bucket.
@@ -594,16 +603,12 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                     "Multi-layer draft-extend NPU graph replay requires current "
                     "CPU sequence lengths."
                 )
-            hf_config = runner.model_runner.model_config.hf_config
-            attn_backend = getattr(runner, "attn_backend", None)
-            full_attn_backend = getattr(attn_backend, "full_attn_backend", attn_backend)
             needs_cpu_seq_lens = getattr(attn_backend, "needs_cpu_seq_lens", True)
-            # QFA needs no FIA host rebinding even when GDN needs CPU lengths.
-            if getattr(full_attn_backend, "use_quant_flash_attn", False):
+            if uses_device_flash_attn:
                 needs_cpu_seq_lens = False
             # The old multi-layer runner always updated Host lengths. Preserve
             # that contract independently of the generic DSA/V4 opt-out.
-            if is_multi_layer_draft_extend or (
+            if (is_multi_layer_draft_extend and not uses_device_flash_attn) or (
                 needs_cpu_seq_lens
                 and not (is_deepseek_dsa(hf_config) or is_deepseek_v4(hf_config))
             ):
