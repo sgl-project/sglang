@@ -2705,7 +2705,8 @@ class Envs:
     SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT = EnvBool(False)
     # Target-verify rows counted before the re-placement on the verify load.
     SGLANG_ROCM_MUSE_GFX950_EXPERT_PLACEMENT_VERIFY_ROWS = EnvInt(262144)
-    # gfx942, TP = EP: the same re-placement of the MXFP4 experts, once, from the sequence-parallel prefill rows alone.
+    # gfx942, TP = EP: the same for the MXFP4 experts, from the sequence-parallel prefill rows and then once more with
+    # the rows of all other batches. Needs SGLANG_ROCM_MUSE_PREFILL_SP, the Triton experts and no attention DP.
     SGLANG_ROCM_MUSE_GFX942_EXPERT_PLACEMENT = EnvBool(False)
     SGLANG_USE_CUSTOM_ROUTER_SUM = EnvBool(False)
 

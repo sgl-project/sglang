@@ -26,7 +26,8 @@ are any; those are counted up to the first placement only and then follow their 
 gfx942 (``local_rows``; MXFP4 experts at TP = EP, off by default): the first placement is the one above. Every batch
 outside SP prefill (decode, verify, short prefill) adds its routed rows to ``expert_load_verify`` in the finalize
 kernel, each rank its own experts, and after ``MIN_VERIFY_ROWS`` of them comes the joint re-placement, whether or not
-an SP prefill ran. The prefill counts follow their experts from the first placement to the second.
+an SP prefill ran. The prefill counts follow their experts from the first placement to the second. The padding rows of
+a captured graph are counted too, so batches smaller than their graph weigh the padding token's experts higher.
 """
 
 from __future__ import annotations
@@ -397,7 +398,7 @@ class ExpertPlacement:
         loads = torch.stack(
             [torch.stack([p, v]) for p, v in zip(self._prefill, verify)]
         ).to(torch.int64)
-        if self.local_rows:
+        if self.local_rows and joint:
             rows = loads[:, 1].contiguous()
             dist.all_reduce(rows, group=group.device_group)
             loads[:, 1] = rows

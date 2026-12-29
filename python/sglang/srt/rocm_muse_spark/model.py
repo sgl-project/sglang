@@ -281,7 +281,7 @@ def _run_fused_moe(
     if w13_scale is not None or w2_scale is not None:
         kwargs["w13_scale"] = w13_scale
         kwargs["w2_scale"] = w2_scale
-    if load is not None and _moe_backend() not in {"flydsl", "tlx"}:
+    if load is not None:
         kwargs["load"] = load
     return fused_moe(
         hidden_states,
@@ -1403,7 +1403,7 @@ class MuseSpark1xMoE(nn.Module):
             routed_mx,
             push,
             load=self.expert_load_verify
-            if sp is None and self.counts_local_load
+            if self.counts_local_load and (sp is None or sp.verify)
             else None,
         )
         if push is not None and mxfp4_moe.finalize_pushed():
@@ -2742,7 +2742,14 @@ class MuseSparkTextForCausalLM(nn.Module):
                         "Muse MXFP4 experts: gfx950 expert placement on (%d layers)",
                         len(placed),
                     )
-        elif _GFX942_EXPERT_PLACEMENT and is_gfx942_supported():
+        elif (
+            _GFX942_EXPERT_PLACEMENT
+            and is_gfx942_supported()
+            # Only the Triton finalize kernel counts the rows.
+            and _moe_backend() == "triton"
+            # Attention-DP ranks run different batches, so they would not re-place at the same forward.
+            and get_parallel().attn_dp_size == 1
+        ):
             placed = [
                 moe
                 for moe in moe_layers
@@ -2754,7 +2761,10 @@ class MuseSparkTextForCausalLM(nn.Module):
                 moe.expert_load = torch.zeros(
                     moe.num_experts, dtype=torch.int32, device=moe.expert_bias.device
                 )
-                moe.expert_load_verify = torch.zeros_like(moe.expert_load)
+                if moe.expert_load_verify is None:
+                    moe.expert_load_verify = torch.zeros_like(moe.expert_load)
+                else:  # weights reloaded: captured graphs keep adding to this buffer
+                    moe.expert_load_verify.zero_()
                 moe.counts_local_load = True
             if placed:
                 self.expert_placement = ExpertPlacement(placed, local_rows=True)

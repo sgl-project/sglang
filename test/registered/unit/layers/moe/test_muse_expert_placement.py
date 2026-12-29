@@ -10,10 +10,10 @@ import torch.distributed as dist
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.rocm_muse_spark import expert_placement as ep
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase, fork_ranks
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 EXPERTS, RANKS, HIDDEN, TOPK = 16, 2, 8, 2
 
@@ -25,17 +25,24 @@ def _moe(rank: int, preshuffled: bool):
     w13 = torch.randint(0, 255, (EXPERTS, 4, HIDDEN), generator=gen).to(torch.uint8)
     w2 = torch.randint(0, 255, (EXPERTS, 2, HIDDEN), generator=gen).to(torch.uint8)
     local = slice(rank * n, (rank + 1) * n)
+    scale = torch.randint(0, 255, (2, EXPERTS, 4), generator=gen).to(torch.uint8)
     w13, w2 = w13[local].clone(), w2[local].clone()
+    w13_scale, w2_scale = (s[local].clone() for s in scale)
     empty = torch.empty(0, dtype=torch.uint8)
     if preshuffled:
         experts = SimpleNamespace(
-            a4w4_weights=(w13, w2),
+            a4w4_weights=(w13, w2, w13_scale, w2_scale),
             native_dropped=True,
             w13_weight=empty,
             w2_weight=empty,
         )
     else:
-        experts = SimpleNamespace(w13_weight=w13, w2_weight=w2)
+        experts = SimpleNamespace(
+            w13_weight=w13,
+            w2_weight=w2,
+            w13_weight_scale=w13_scale,
+            w2_weight_scale=w2_scale,
+        )
     router = torch.randn(HIDDEN, EXPERTS, generator=gen)
     # The first rank's experts draw most of the rows.
     bias = torch.linspace(4.0, -4.0, EXPERTS)
@@ -62,6 +69,8 @@ def _forward(moe, rank: int, x: torch.Tensor, prefill: bool = True) -> torch.Ten
     weights = getattr(moe.experts, "a4w4_weights", None) or (
         moe.experts.w13_weight,
         moe.experts.w2_weight,
+        moe.experts.w13_weight_scale,
+        moe.experts.w2_weight_scale,
     )
     out = torch.zeros(x.shape[0], dtype=torch.int64)
     for row, routed in enumerate(ids.tolist()):

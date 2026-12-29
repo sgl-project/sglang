@@ -821,6 +821,9 @@ def muse_moe_triton(
     assert topk_ids.shape[0] == M and topk_scores.shape == topk_ids.shape, (
         f"routing/hidden shape mismatch: hidden {tuple(hidden_states.shape)} ids {tuple(topk_ids.shape)} scores {tuple(topk_scores.shape)}"
     )
+    assert load is None or (
+        load.dtype == torch.int32 and load.numel() >= local_expert_start + E
+    ), "load must be int32 with one slot per expert"
     if not hidden_states.is_contiguous():
         hidden_states = hidden_states.contiguous()
     ids32 = topk_ids.to(torch.int32).contiguous()
