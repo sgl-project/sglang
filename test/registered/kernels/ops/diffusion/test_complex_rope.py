@@ -10,7 +10,6 @@ from sglang.kernels.ops.diffusion import (
     qknorm_complex_rope_cuda,
     qknorm_complex_rope_pack_,
 )
-from sglang.multimodal_gen.runtime.models.dits import qwen_image21
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -59,6 +58,8 @@ def test_complex_rope_compile_and_graph_replay():
 
 
 def test_qwen21_rope_first_sight_verification(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.dits import qwen_image21
+
     x, rope = inputs((1, 257, 8, 128), torch.bfloat16)
     gate = BitExactFusionGate("test complex RoPE")
     monkeypatch.setattr(qwen_image21, "_ROPE_FUSION", gate)
@@ -300,6 +301,8 @@ def test_pack_graph_capture_and_replay():
 def test_model_qknorm_rope_accepts_packed_projection_views(
     monkeypatch, cuda_disabled, triton_disabled
 ):
+    from sglang.multimodal_gen.runtime.models.dits import qwen_image21
+
     packed = torch.randn(2, 17, 3, 4, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
     x = packed.unbind(2)[0]
     assert not x.is_contiguous()
@@ -321,6 +324,8 @@ def test_model_qknorm_rope_accepts_packed_projection_views(
 @torch.no_grad()
 def test_model_pack_verifies_strided_projection_views(monkeypatch):
     from types import SimpleNamespace
+
+    from sglang.multimodal_gen.runtime.models.dits import qwen_image21
 
     batch, seq, prefix, heads = 1, 17, 3, 4
     packed = torch.randn(
@@ -359,6 +364,49 @@ def test_compiled_native_norm_rope_preserves_output_layout():
     actual = compiled(x, norm.weight, rope, EPS)
     assert torch.equal(actual, reference(norm(x), rope))
     assert actual.is_contiguous()
+
+
+@torch.no_grad()
+def test_pack_empty_seq_copies_prefix_and_size1_dummy_stride():
+    # Regression: seq==0 with prefix>0 must still copy prefix K/V into k_out/v_out,
+    # and size-1 dims with dummy stride 1 must be accepted.
+    batch, prefix, heads = 2, 5, 4
+    q_empty = torch.empty(
+        batch, 0, heads, HEAD_DIM, device="cuda", dtype=torch.bfloat16
+    )
+    kp = torch.randn(
+        batch, prefix, heads, HEAD_DIM, device="cuda", dtype=torch.bfloat16
+    )
+    vp = torch.randn_like(kp)
+    k_out = torch.zeros_like(kp)
+    v_out = torch.zeros_like(vp)
+    rope_empty = make_rope(0)
+    norm_q, norm_k = make_norm(), make_norm()
+    qknorm_complex_rope_pack_(
+        q_empty,
+        k_out,
+        v_out,
+        norm_q.weight,
+        norm_k.weight,
+        rope_empty,
+        kp,
+        vp,
+        None,
+        None,
+        EPS,
+    )
+    assert_bits_equal(k_out, kp)
+    assert_bits_equal(v_out, vp)
+
+    # Size-1 batch/seq with dummy stride 1 on input is valid.
+    x1 = torch.randn(heads, HEAD_DIM, device="cuda", dtype=torch.bfloat16).as_strided(
+        (1, 1, heads, HEAD_DIM), (1, 1, HEAD_DIM, 1)
+    )
+    rope1 = make_rope(1)
+    assert_bits_equal(
+        qknorm_complex_rope_cuda(x1, norm_q.weight, rope1, EPS),
+        eager_norm_rope(x1, norm_q, rope1),
+    )
 
 
 if __name__ == "__main__":

@@ -75,22 +75,38 @@ struct Kernel {
       int64_t channels,
       int64_t spatial) {
     using namespace host;
-    constexpr int64_t kAlign = kVec * static_cast<int64_t>(sizeof(bf16_t));
+    constexpr int64_t kAlign = kVec * sizeof(bf16_t);
+    CHECK_HOST(channels > 0) << channels;
     auto N = SymbolicSize{"numel"};
-    auto C = SymbolicSize{"channels"};
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
-    TensorMatcher({N}).with_dtype<bf16_t>().with_device(device).ensure_alignment(kAlign).verify(out).verify(y).verify(
-        h);
-    TensorMatcher({C}).with_dtype<bf16_t>().with_device(device).ensure_alignment(kAlign).verify(bias);
-    const int64_t numel = N.unwrap();
-    CHECK_HOST(C.unwrap() == channels) << "bias has " << C.unwrap() << " entries, expected " << channels;
-    CHECK_HOST(numel % kVec == 0) << "numel must be a multiple of " << kVec;
+    TensorMatcher({N})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kAlign)
+        .verify(out)
+        .verify(y)
+        .verify(h);
     if constexpr (kChannelsInner) {
-      CHECK_HOST(channels % kVec == 0 && numel % channels == 0) << "channels must be a multiple of " << kVec;
+      TensorMatcher({channels})  //
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(kAlign)
+          .verify(bias);
     } else {
-      CHECK_HOST(spatial % kVec == 0 && numel % (channels * spatial) == 0)
-          << "spatial must be a multiple of " << kVec << " and divide numel";
+      TensorMatcher({channels})  //
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .verify(bias);
+    }
+    const auto numel = N.unwrap();
+    CHECK_HOST(numel % kVec == 0) << numel;
+    if constexpr (kChannelsInner) {
+      CHECK_HOST(channels % kVec == 0 && numel % channels == 0) << channels << ' ' << numel;
+    } else {
+      CHECK_HOST(spatial > 0 && spatial % kVec == 0) << spatial;
+      CHECK_HOST(numel % spatial == 0 && (numel / spatial) % channels == 0)
+          << channels << ' ' << spatial << ' ' << numel;
     }
     if (numel == 0) return;
     const auto params = Params{

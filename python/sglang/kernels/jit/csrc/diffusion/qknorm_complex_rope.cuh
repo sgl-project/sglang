@@ -26,6 +26,7 @@
 #include <sgl_kernel/vec.cuh>
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 
 namespace sglang {
@@ -282,7 +283,7 @@ struct Kernel {
       tvm::ffi::TensorView out,
       tvm::ffi::TensorView weight,
       tvm::ffi::TensorView rope,
-      double eps) {
+      float eps) {
     using namespace host;
     auto B = SymbolicSize{"batch"};
     auto S = SymbolicSize{"seq"};
@@ -291,24 +292,28 @@ struct Kernel {
     device.set_options<kDLGPU>();
     auto Bx = SymbolicSize{"input_batch_stride"};
     auto Tx = SymbolicSize{"input_token_stride"};
-    TensorMatcher({B, S, H, kHeadDim})
+    TensorMatcher({B, S, H, kHeadDim})  //
         .with_strides({Bx, Tx, kHeadDim, 1})
         .with_dtype<bf16_t>()
         .with_device(device)
         .ensure_alignment(kVecAlignBytes)
         .verify(x);
-    TensorMatcher({B, S, H, kHeadDim})
+    TensorMatcher({B, S, H, kHeadDim})  //
         .with_dtype<bf16_t>()
         .with_device(device)
         .ensure_alignment(kVecAlignBytes)
         .verify(out);
-    TensorMatcher({kHeadDim}).with_dtype<bf16_t>().with_device(device).verify(weight);
-    TensorMatcher({S, kHeadDim / 2, 2}).with_dtype<fp32_t>().with_device(device).verify(rope);
+    TensorMatcher({kHeadDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kVecAlignBytes)
+        .verify(weight);
+    TensorMatcher({S, kHeadDim / 2, 2})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .verify(rope);
     // float4 loads span two complex pairs; only the token rows need 16-byte alignment.
-    CHECK_HOST(reinterpret_cast<uintptr_t>(rope.data_ptr()) % 16 == 0) << "RoPE cache must be 16-byte aligned";
-    CHECK_HOST(
-        Bx.unwrap() % (kVecAlignBytes / sizeof(bf16_t)) == 0 && Tx.unwrap() % (kVecAlignBytes / sizeof(bf16_t)) == 0)
-        << "input batch/token strides must preserve vector alignment";
+    CHECK_HOST(std::bit_cast<uintptr_t>(rope.data_ptr()) % kVecAlignBytes == 0);
     const int64_t batch = B.unwrap(), seq = S.unwrap(), heads = H.unwrap();
     if (batch == 0 || seq == 0 || heads == 0) return;
     const int64_t token_stride = heads * kHeadDim;
@@ -323,7 +328,7 @@ struct Kernel {
     params.heads = static_cast<uint32_t>(heads);
     params.prefix = 0;
     params.k_rows_enabled = 0;
-    params.eps = static_cast<float>(eps);
+    params.eps = eps;
     launch(params, batch * seq * heads, device.unwrap());
   }
 
@@ -336,11 +341,11 @@ struct Kernel {
       tvm::ffi::TensorView k_out,
       tvm::ffi::TensorView k_weight,
       tvm::ffi::TensorView v_out,
-      tvm::ffi::TensorView v_src,
+      tvm::ffi::Optional<tvm::ffi::TensorView> v_src,
       tvm::ffi::TensorView rope,
       tvm::ffi::TensorView k_prefix,
       tvm::ffi::TensorView v_prefix,
-      double eps) {
+      float eps) {
     using namespace host;
     auto B = SymbolicSize{"batch"};
     auto S = SymbolicSize{"seq"};
@@ -357,7 +362,7 @@ struct Kernel {
     // TensorMatcher is not copyable, so verify inside the lambda; the member
     // template call on a dependent expression needs `template`.
     const auto verify_rows = [&](const tvm::ffi::TensorView& t, auto& rows, auto& batch_stride, auto& token_stride) {
-      TensorMatcher({B, rows, H, kHeadDim})
+      TensorMatcher({B, rows, H, kHeadDim})  //
           .with_strides({batch_stride, token_stride, kHeadDim, 1})
           .template with_dtype<bf16_t>()
           .with_device(device)
@@ -369,21 +374,30 @@ struct Kernel {
     verify_rows(k_out, PS, Bko, Tko);
     verify_rows(v_out, PS, Bvo, Tvo);
     if constexpr (kCopyV) {
-      verify_rows(v_src, S, Bv, Tv);
+      CHECK_HOST(v_src.has_value());
+      verify_rows(v_src.value(), S, Bv, Tv);
     }
-    TensorMatcher({B, P, H, kHeadDim})
+    TensorMatcher({B, P, H, kHeadDim})  //
         .with_dtype<bf16_t>()
         .with_device(device)
         .ensure_alignment(kVecAlignBytes)
         .verify(k_prefix)
         .verify(v_prefix);
-    TensorMatcher({kHeadDim}).with_dtype<bf16_t>().with_device(device).verify(q_weight).verify(k_weight);
-    TensorMatcher({S, kHeadDim / 2, 2}).with_dtype<fp32_t>().with_device(device).verify(rope);
+    TensorMatcher({kHeadDim})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(kVecAlignBytes)
+        .verify(q_weight)
+        .verify(k_weight);
+    TensorMatcher({S, kHeadDim / 2, 2})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .verify(rope);
     // float4 loads span two complex pairs; only the token rows need 16-byte alignment.
-    CHECK_HOST(reinterpret_cast<uintptr_t>(rope.data_ptr()) % 16 == 0) << "RoPE cache must be 16-byte aligned";
+    CHECK_HOST(std::bit_cast<uintptr_t>(rope.data_ptr()) % kVecAlignBytes == 0);
     const int64_t batch = B.unwrap(), seq = S.unwrap(), heads = H.unwrap(), prefix = P.unwrap();
-    CHECK_HOST(PS.unwrap() == prefix + seq) << "k_out/v_out must hold prefix + seq tokens";
-    if (batch == 0 || seq == 0 || heads == 0) return;
+    CHECK_HOST(PS.unwrap() == prefix + seq) << PS.unwrap() << ' ' << prefix << ' ' << seq;
+    if (batch == 0 || heads == 0 || (seq == 0 && prefix == 0)) return;
 
     Params params{};
     params.q_src = Rows{static_cast<const bf16_t*>(q.data_ptr()), Bq.unwrap(), Tq.unwrap()};
@@ -392,7 +406,7 @@ struct Kernel {
     params.k_dst = MutableRows{static_cast<bf16_t*>(k_out.data_ptr()), Bko.unwrap(), Tko.unwrap()};
     params.v_dst = MutableRows{static_cast<bf16_t*>(v_out.data_ptr()), Bvo.unwrap(), Tvo.unwrap()};
     if constexpr (kCopyV) {
-      params.v_src = Rows{static_cast<const bf16_t*>(v_src.data_ptr()), Bv.unwrap(), Tv.unwrap()};
+      params.v_src = Rows{static_cast<const bf16_t*>(v_src.value().data_ptr()), Bv.unwrap(), Tv.unwrap()};
     }
     params.q_weight = static_cast<const bf16_t*>(q_weight.data_ptr());
     params.k_weight = static_cast<const bf16_t*>(k_weight.data_ptr());
@@ -404,7 +418,7 @@ struct Kernel {
     params.heads = static_cast<uint32_t>(heads);
     params.prefix = static_cast<uint32_t>(prefix);
     params.k_rows_enabled = 1;
-    params.eps = static_cast<float>(eps);
+    params.eps = eps;
     const int64_t rows = batch * heads * (2 * seq + 2 * prefix + (kCopyV ? seq : 0));
     launch(params, rows, device.unwrap());
   }

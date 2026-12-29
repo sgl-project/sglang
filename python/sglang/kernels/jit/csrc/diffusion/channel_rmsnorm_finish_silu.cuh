@@ -93,7 +93,7 @@ struct Kernel {
       tvm::ffi::TensorView x,
       tvm::ffi::TensorView norm,
       tvm::ffi::TensorView gamma,
-      double scale) {
+      float scale) {
     using namespace host;
     auto N = SymbolicSize{"batch"};
     auto C = SymbolicSize{"channels"};
@@ -104,9 +104,9 @@ struct Kernel {
     TensorMatcher({N, S}).with_dtype<fp32_t>().with_device(device).ensure_alignment(16).verify(norm);
     TensorMatcher({C}).with_dtype<bf16_t>().with_device(device).verify(gamma);
     const int64_t batch = N.unwrap(), channels = C.unwrap(), spatial = S.unwrap();
-    CHECK_HOST(spatial % kVecElems == 0) << "spatial size must be a multiple of " << kVecElems << ", got " << spatial;
+    CHECK_HOST(spatial % kVecElems == 0) << spatial;
     if (batch == 0 || channels == 0 || spatial == 0) return;
-    const int64_t num_vectors = batch * channels * spatial / kVecElems;
+    const auto num_vectors = batch * channels * (spatial / kVecElems);
     const auto params = Params{
         .out = static_cast<bf16_t*>(out.data_ptr()),
         .x = static_cast<const bf16_t*>(x.data_ptr()),
@@ -115,7 +115,7 @@ struct Kernel {
         .channels = channels,
         .spatial = spatial,
         .num_vectors = num_vectors,
-        .scale = static_cast<float>(scale),
+        .scale = scale,
     };
     const auto blocks =
         static_cast<uint32_t>(std::min<int64_t>(div_ceil(num_vectors, static_cast<int64_t>(kThreads)), kMaxBlocks));

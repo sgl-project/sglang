@@ -132,13 +132,13 @@ __global__ void kernel(const Params __grid_constant__ params) {
 template <int kVec, int kLanesPerRow, int kUnitsPerLane, bool kHasBias>
 struct Kernel {
   /// \brief out[rows, C] = silu(rmsnorm(x[rows, C] (+ bias))) over channels-last pixel rows.
-  /// \param bias per-channel bias [C]; validated but ignored unless kHasBias.
+  /// \param bias per-channel bias [C]; required when kHasBias, ignored otherwise.
   static void
   run(tvm::ffi::TensorView out,
       tvm::ffi::TensorView x,
       tvm::ffi::TensorView gamma,
-      tvm::ffi::TensorView bias,
-      double scale) {
+      tvm::ffi::Optional<tvm::ffi::TensorView> bias,
+      float scale) {
     using namespace host;
     constexpr int64_t kAlign = kVec * static_cast<int64_t>(sizeof(bf16_t));
     auto R = SymbolicSize{"rows"};
@@ -146,20 +146,25 @@ struct Kernel {
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
     TensorMatcher({R, C}).with_dtype<bf16_t>().with_device(device).ensure_alignment(kAlign).verify(out).verify(x);
-    TensorMatcher({C}).with_dtype<bf16_t>().with_device(device).ensure_alignment(kAlign).verify(gamma).verify(bias);
+    TensorMatcher({C}).with_dtype<bf16_t>().with_device(device).ensure_alignment(kAlign).verify(gamma);
+    const bf16_t* bias_ptr = nullptr;
+    if constexpr (kHasBias) {
+      CHECK_HOST(bias.has_value());
+      TensorMatcher({C}).with_dtype<bf16_t>().with_device(device).ensure_alignment(kAlign).verify(bias.value());
+      bias_ptr = static_cast<const bf16_t*>(bias.value().data_ptr());
+    }
     const int64_t rows = R.unwrap(), channels = C.unwrap();
-    CHECK_HOST(channels % kVec == 0) << "channels must be a multiple of " << kVec << ", got " << channels;
-    CHECK_HOST(div_ceil(channels / kVec, static_cast<int64_t>(kLanesPerRow)) <= kUnitsPerLane)
-        << "channels " << channels << " need more than " << kUnitsPerLane << " loads per lane";
+    CHECK_HOST(channels % kVec == 0) << channels;
+    CHECK_HOST(div_ceil(channels / kVec, kLanesPerRow) <= kUnitsPerLane) << channels;
     if (rows == 0 || channels == 0) return;
     const auto params = Params{
         .out = static_cast<bf16_t*>(out.data_ptr()),
         .x = static_cast<const bf16_t*>(x.data_ptr()),
         .gamma = static_cast<const bf16_t*>(gamma.data_ptr()),
-        .bias = static_cast<const bf16_t*>(bias.data_ptr()),
+        .bias = bias_ptr,
         .rows = rows,
         .channels = channels,
-        .scale = static_cast<float>(scale),
+        .scale = scale,
     };
     constexpr int64_t kRowsPerBlock = static_cast<int64_t>(kWarpsPerBlock) * (device::kWarpThreads / kLanesPerRow);
     const auto blocks = static_cast<uint32_t>(std::min<int64_t>(div_ceil(rows, kRowsPerBlock), kMaxBlocks));

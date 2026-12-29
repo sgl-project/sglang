@@ -25,7 +25,8 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, device_guard, load_jit, make_cpp_args
+from sglang.kernels.arch import current_arch
+from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.ops.diffusion.rope.complex_rope_triton import _fuse_real_sin
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -53,7 +54,11 @@ def _jit_module(fuse_real_sin: bool, copy_v: bool) -> Module:
 @cache_once
 def can_use_qknorm_complex_rope_cuda(dtype: torch.dtype, head_dim: int) -> bool:
     """The CUDA reduction is specialized to BF16, 128-wide heads."""
-    return dtype is torch.bfloat16 and head_dim == _HEAD_DIM
+    return (
+        current_arch().cuda is not None
+        and dtype is torch.bfloat16
+        and head_dim == _HEAD_DIM
+    )
 
 
 def _rope_real(rope: torch.Tensor) -> torch.Tensor:
@@ -75,8 +80,7 @@ def qknorm_complex_rope_cuda(
     """``rope(rmsnorm(x))`` for one ``[B, S, H, 128]`` tensor with packed head rows, out of place."""
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     module = _jit_module(_fuse_real_sin(x.device), False)
-    with device_guard(x):
-        module.norm_rope(x, out, weight, _rope_real(rope), float(eps))
+    module.norm_rope(x, out, weight, _rope_real(rope), eps)
     return out
 
 
@@ -104,23 +108,21 @@ def qknorm_complex_rope_pack_(
     projection wrote V there); otherwise ``v_src`` is copied into it.
     """
     prefix = k_prefix.shape[1]
-    token_rows = k_out[:, prefix:]
     copy_v = v_src is not None
     module = _jit_module(_fuse_real_sin(q.device), copy_v)
-    with device_guard(q):
-        module.norm_rope_pack(
-            q,
-            q_weight,
-            token_rows if k_src is None else k_src,
-            k_out,
-            k_weight,
-            v_out,
-            v_src if copy_v else token_rows,
-            _rope_real(rope),
-            k_prefix,
-            v_prefix,
-            float(eps),
-        )
+    module.norm_rope_pack(
+        q,
+        q_weight,
+        k_out[:, prefix:] if k_src is None else k_src,
+        k_out,
+        k_weight,
+        v_out,
+        v_src,
+        _rope_real(rope),
+        k_prefix,
+        v_prefix,
+        eps,
+    )
 
 
 __all__ = [

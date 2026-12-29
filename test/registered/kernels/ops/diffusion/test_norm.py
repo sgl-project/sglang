@@ -777,6 +777,22 @@ def test_bias_residual_add_predicates():
     assert not can_use_bias_residual_add(narrow, bias, torch.randn_like(narrow))
 
 
+@torch.no_grad()
+def test_bias_residual_add_2b_aligned_bias_nchw():
+    """2B-aligned bias is accepted in NCHW (!kChannelsInner) and rejected by the NHWC predicate."""
+    y = torch.randn(1, 16, 1, 8, 8, device="cuda", dtype=torch.bfloat16)
+    h = torch.randn_like(y)
+    bias_2b = torch.randn(17, device="cuda", dtype=torch.bfloat16)[1:]
+    assert bias_2b.data_ptr() % 16 == 2
+    assert can_use_bias_residual_add(y, bias_2b, h)
+    assert torch.equal(
+        bias_residual_add(y, bias_2b, h), bias_residual_reference(y, bias_2b, h)
+    )
+    yl = y.contiguous(memory_format=torch.channels_last_3d)
+    hl = h.contiguous(memory_format=torch.channels_last_3d)
+    assert not can_use_bias_residual_add(yl, bias_2b, hl)
+
+
 # MOSSImage and Ming-Image keep the ATen FP32 mean and round before gamma.
 @torch.no_grad()
 @pytest.mark.parametrize(
