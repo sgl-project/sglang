@@ -13,8 +13,8 @@
 """Mistral 5 checkpoint quantization: MXFP4 routed experts and MXFP8 trunk.
 
 Routed experts are packed MXFP4 (UE8M0 block-32 scales) served by CuTe-DSL MoE
-in W4A8 mode; trunk modules in ``mxfp8_modules`` quantize BF16 + block-32 pow2
-scales to MXFP8 at load, and remaining linears stay BF16.
+in W4A8 mode or Marlin W4A16 on SM12x. Trunk modules in ``mxfp8_modules``
+quantize BF16 + block-32 pow2 scales to MXFP8 at load. Other linears stay BF16.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.runtime_context import get_platform
 
 _MX_BLOCK = 32
 _UE8M0_ONE = 127
@@ -76,6 +77,10 @@ class Mistral5MxConfig(QuantizationConfig):
             f"{parent}.{name}" in self.mxfp8_modules for name in _FUSED_QKV
         )
 
+    @staticmethod
+    def use_marlin() -> bool:
+        return get_moe_runner_backend().is_marlin() and get_platform().is_sm120
+
     def get_quant_method(
         self, layer: Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:
@@ -87,18 +92,20 @@ class Mistral5MxConfig(QuantizationConfig):
                 return Fp8LinearMethod(self.mxfp8_config)
             return UnquantizedLinearMethod()
         if isinstance(layer, FusedMoE):
-            if not get_moe_runner_backend().is_flashinfer_cutedsl():
+            if not (
+                get_moe_runner_backend().is_flashinfer_cutedsl() or self.use_marlin()
+            ):
                 raise NotImplementedError(
-                    "Mistral 5 MXFP4 experts require flashinfer_cutedsl."
+                    "Mistral 5 MXFP4 experts require flashinfer_cutedsl or marlin on SM12x."
                 )
-            return Mxfp4W4A8CuteDslMoEMethod(prefix)
+            return Mistral5Mxfp4MoEMethod(prefix)
         return None
 
     def get_scaled_act_names(self) -> List[str]:
         return []
 
 
-class Mxfp4W4A8CuteDslMoEMethod(Mxfp4MoEMethod):
+class Mistral5Mxfp4MoEMethod(Mxfp4MoEMethod):
     """Allocate only the bias-free tensors present in Mistral 5 checkpoints."""
 
     def create_weights(
@@ -116,6 +123,10 @@ class Mxfp4W4A8CuteDslMoEMethod(Mxfp4MoEMethod):
                 f"intermediate ({intermediate_size_per_partition}) sizes that are "
                 f"multiples of {_MX_BLOCK}."
             )
+        # Marlin pads the intermediate width during repacking. The latent
+        # input keeps its checkpoint width, without synthetic expert biases.
+        self.hidden_size = hidden_size
+        self.hidden_pad = 0
         extra_weight_attrs.pop("with_bias", None)
         shapes = {
             "w13": (num_experts, intermediate_size_per_partition, hidden_size),
