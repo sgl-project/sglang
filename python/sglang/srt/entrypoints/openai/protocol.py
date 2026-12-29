@@ -1021,6 +1021,9 @@ class ChatCompletionRequest(PDRoutingFields):
     _format_add_special_tokens: bool = PrivateAttr(default=False)
     _continuation_prefix: Optional[str] = PrivateAttr(default=None)
     _enable_thinking_from_effort: bool = PrivateAttr(default=False)
+    # Set once DeepSeek-V4's thinking aliases are folded into `thinking`, so a
+    # repeated _apply_request_defaults leaves merged server defaults alone.
+    _thinking_aliases_folded: bool = PrivateAttr(default=False)
     # Set once per request when web_search_options enables the built-in web
     # tools; the chat handlers run the server-side tool loop off it.
     _web_tools: Optional[WebToolSession] = PrivateAttr(default=None)

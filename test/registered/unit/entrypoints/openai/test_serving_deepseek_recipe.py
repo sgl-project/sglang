@@ -286,6 +286,60 @@ class TestHandlerRequestSemantics(CustomTestCase):
                     self.assertNotEqual(processed.prompt_ids[-1], think_start)
                     self.assertFalse(processed.require_reasoning)
 
+    def test_repeated_request_defaults_keep_prompt_and_parser_agreeing(self):
+        """The native Responses and Messages path settles a request twice: the
+        prompt renders after the first call, the parser reads the second. A
+        server-default alias must give the same thinking both times."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        cases = [
+            (False, {"enable_thinking": True}, {}, True),
+            (True, {"thinking_mode": "chat"}, {}, False),
+            (True, {"enable_thinking": False}, {"thinking": True}, True),
+            (False, {"reasoning_effort": "none"}, {"thinking": True}, True),
+            (False, {"enable_thinking": True}, {"thinking_mode": "chat"}, False),
+        ]
+        for default_thinking, defaults, kwargs, thinking in cases:
+            with self.subTest(defaults=defaults, chat_template_kwargs=kwargs):
+                with envs.SGLANG_DEFAULT_THINKING.override(default_thinking):
+                    chat = _serving(
+                        self, self.tokenizer, default_chat_template_kwargs=defaults
+                    )
+                    request = ChatCompletionRequest(
+                        messages=[{"role": "user", "content": "hi"}],
+                        chat_template_kwargs=dict(kwargs),
+                    )
+                    chat._apply_request_defaults(request)
+                    prompt_thinking = chat._get_reasoning_from_request(request)
+                    settled = dict(request.chat_template_kwargs)
+                    chat._apply_request_defaults(request)
+                    self.assertEqual(request.chat_template_kwargs, settled)
+                    self.assertEqual(prompt_thinking, thinking)
+                    self.assertEqual(
+                        chat._get_reasoning_from_request(request), thinking
+                    )
+
+    def test_thinking_aliases_leave_ergo_alone(self):
+        """The aliases are the DeepSeek-V4 template's; Ergo reads `thinking` alone
+        and has no `reasoning_effort` control, so its kwargs pass through."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(self, self.tokenizer)
+        chat.chat_encoding_spec = "ergo"
+        for kwargs in (
+            {"thinking": True, "reasoning_effort": "none"},
+            {"enable_thinking": False},
+            {"thinking_mode": "chat"},
+        ):
+            with self.subTest(**kwargs):
+                request = ChatCompletionRequest(
+                    messages=[{"role": "user", "content": "hi"}],
+                    chat_template_kwargs=dict(kwargs),
+                )
+                chat._apply_request_defaults(request)
+                self.assertEqual(request.chat_template_kwargs, kwargs)
+
     def test_disabled_tools_do_not_leak_dsml(self):
         """A generated call under tool_choice=none never becomes assistant text."""
         from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest

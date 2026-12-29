@@ -1464,6 +1464,16 @@ class OpenAIServingChat(OpenAIServingBase):
         # Which Python-based chat encoder (if any) bypasses apply_chat_template.
         # Values: "dsv32", "dsv4", or custom values set by subclass. None for default.
         self.chat_encoding_spec = self._resolve_chat_encoding_spec()
+        if self.chat_encoding_spec in ("dsv4", "dsv41"):
+            from sglang.srt.entrypoints.openai.serving_deepseek_recipe import (
+                thinking_kwargs_as_thinking,
+            )
+
+            # A server-default alias resolves as a request one does; merging the
+            # folded copy keeps a request's own `thinking` ahead of it.
+            self.default_chat_template_kwargs = (
+                thinking_kwargs_as_thinking(self.default_chat_template_kwargs) or {}
+            )
         self.supports_inline_system = self._resolve_inline_system_support()
         self._encoding_adapter = self._build_chat_encoding_adapter()
 
@@ -3563,15 +3573,21 @@ class OpenAIServingChat(OpenAIServingBase):
             # Settle the request's own thinking and effort first; server defaults
             # only fill what it left unset.
             _normalize_minimax_m3_request(request)
-        if self.chat_encoding_spec in chat_encoding_adapters.ADAPTER_OUTPUT_PARSERS:
+        if (
+            self.chat_encoding_spec in ("dsv4", "dsv41")
+            and not request._thinking_aliases_folded
+        ):
             from sglang.srt.entrypoints.openai.serving_deepseek_recipe import (
                 thinking_kwargs_as_thinking,
             )
 
-            # Before the server defaults, so a request alias outranks them.
+            # Before the server defaults, so a request alias outranks them; only
+            # once, since a later call would read the merged defaults as the
+            # request's own.
             request.chat_template_kwargs = thinking_kwargs_as_thinking(
                 request.chat_template_kwargs, request.reasoning_effort
             )
+            request._thinking_aliases_folded = True
         if self.uses_qwen4_thinking_kwargs:
             # As for M3: the request's own inputs settle before defaults merge in.
             _normalize_qwen4_request(request, self.default_chat_template_kwargs)
