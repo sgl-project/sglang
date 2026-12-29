@@ -144,23 +144,6 @@ def _build_runner(model_dir: str):
     return runner
 
 
-def _draft_worker(runner):
-    from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
-    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-
-    worker = EAGLEWorkerV2.__new__(EAGLEWorkerV2)
-    worker.draft_runner = runner
-    # The split condition reads the target's prefill graphs; this runner
-    # captured none, so the target does not bound the split.
-    worker._target_worker = SimpleNamespace(model_runner=runner)
-    worker.speculative_algorithm = SpeculativeAlgorithm.EAGLE
-    worker.topk = 1
-    worker.seed_dsa_topk_from_draft_extend = False
-    worker.dsa_extend_topk_buf = None
-    worker.can_split_prefill_draft_extend = worker._can_split_prefill_draft_extend()
-    return worker
-
-
 def _prefill_batch(runner, extend_lens):
     from sglang.benchmark.model_batch import TreeCacheNamespace
     from sglang.srt.managers.req import Req
@@ -265,6 +248,12 @@ class _DraftKV:
 def _compare_split(hf_config: dict) -> dict:
     from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
     from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+    from sglang.srt.speculative.eagle_draft_extend import (
+        can_split_prefill_draft_extend,
+        draft_extend_for_prefill,
+    )
+    from sglang.srt.speculative.eagle_megakernel import STOCK_EAGLE_DRAFT_RUNTIME
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
     with tempfile.TemporaryDirectory() as model_dir:
         with open(os.path.join(model_dir, "config.json"), "w") as f:
@@ -272,8 +261,10 @@ def _compare_split(hf_config: dict) -> dict:
         runner = _build_runner(model_dir)
         # The draft resolves its server arguments as a DSA target does.
         assert isinstance(runner.attn_backend, DeepseekSparseAttnBackend)
-        worker = _draft_worker(runner)
-        assert worker.can_split_prefill_draft_extend
+        assert can_split_prefill_draft_extend(runner)
+        # The split condition reads the target's prefill graphs; this runner
+        # captured none, so the target does not bound the split.
+        target_worker = SimpleNamespace(model_runner=runner)
         batch = _prefill_batch(runner, _EXTEND_LENS)
         plan = runner.runner_ids.own_plan(batch)
         hidden_size = runner.model_config.hidden_size
@@ -294,15 +285,20 @@ def _compare_split(hf_config: dict) -> dict:
         with set_batch_invariant_mode(True), torch.no_grad():
             for split in (False, True):
                 kv.reset()
-                worker.can_split_prefill_draft_extend = split
                 with mock.patch.object(
                     model, "forward_kv_only", wraps=model.forward_kv_only
                 ) as kv_only:
-                    worker._draft_extend_for_prefill(
+                    draft_extend_for_prefill(
                         copy.copy(batch),
-                        target_hidden,
-                        next_token_ids,
-                        None,
+                        draft_runner=runner,
+                        target_worker=target_worker,
+                        target_hidden_states=target_hidden,
+                        next_token_ids=next_token_ids,
+                        speculative_algorithm=SpeculativeAlgorithm.EAGLE,
+                        topk=1,
+                        use_fused_draft_sample=False,
+                        draft_runtime=STOCK_EAGLE_DRAFT_RUNTIME,
+                        can_split_prefill=split,
                         iteration_ids=plan,
                     )
                 kv_only_calls.append(kv_only.call_count)
