@@ -56,7 +56,7 @@ description: "Configure SGLang diffusion behavior with environment variables."
 
 | Environment Variable | Default | Description |
 | --- | --- | --- |
-| `SGLANG_DIFFUSION_ASCEND_FIA_MASKED_MIN_SEQ_LEN` | 1100 | Shortest query sequence that routes a masked attention call to the Ascend fused operator instead of SDPA; `0` always routes. The gain is the grouped-query head expansion SDPA materialises, so shorter sequences do not cover the mask conversion, and a model with one KV head per query head never routes. The default is the break-even point measured on A3 with bf16; retune per device. |
+| `SGLANG_DIFFUSION_ASCEND_FIA_MASKED_MIN_SEQ_LEN` | 1100 | Shortest query sequence that routes a masked attention call to the Ascend fused operator instead of SDPA; `0` always routes. The operator wins on the long queries of a prefix pass and loses on the short ones a denoise step issues, and a model with one KV head per query head never routes. The default is the break-even point measured on A3 with bf16 against the boolean-mask SDPA fallback; retune per device. |
 
 ### Quantization
 

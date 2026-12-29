@@ -365,10 +365,10 @@ class AscendFAImpl(AttentionImpl):
         if self._get_sd_executor(self._resolve_metadata(attn_metadata)) is not None:
             return None
 
-        # The gain is the grouped-query head expansion SDPA has to materialise,
-        # not the operator: measured on A3 / bf16, one KV head per query head
-        # loses at every shape tried, and a short sequence does not cover the
-        # mask conversion either.
+        # Measured on A3 / bf16 against the boolean-mask SDPA fallback, the
+        # operator loses with one KV head per query head at every shape tried,
+        # and loses on the short queries a denoise step issues against a cached
+        # prefix. It wins on the long queries of a prefix pass.
         num_heads, num_key_value_heads = query.shape[2], key.shape[2]
         if num_heads == num_key_value_heads:
             return None

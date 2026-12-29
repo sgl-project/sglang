@@ -106,13 +106,13 @@ Requests that arrive while the GPU is busy share one prefix pass and one action 
 
 ### 3.3 Ascend NPU Attention
 
-Pi0.5's attention mask is a prefix-LM block mask rather than a causal one, so on Ascend the masked path falls back to `torch.nn.functional.scaled_dot_product_attention` instead of reaching the fused operator. SDPA takes no grouped-query head counts here, so that fallback first expands the single KV head to all eight query heads.
+Pi0.5's attention mask is a prefix-LM block mask rather than a causal one, so on Ascend the masked path falls back to `torch.nn.functional.scaled_dot_product_attention` instead of reaching the fused operator.
 
-Sending the call to `npu_fused_infer_attention_score` with the mask attached skips that expansion, and the expansion — not the operator itself — is where the time goes. The saving only covers the mask conversion once the sequence is long enough, so the route is guarded by `SGLANG_DIFFUSION_ASCEND_FIA_MASKED_MIN_SEQ_LEN` (default `1100`; `0` always routes). Shorter sequences, and any model with one KV head per query head, keep the SDPA fallback.
+That fallback is handed a boolean mask rather than the additive float one Pi0.5 builds, because SDPA is several times slower given a float mask at the same shape. Long queries are then sent on to `npu_fused_infer_attention_score` with the mask attached, which is worth a further 1.1-1.35x. That second step is guarded by `SGLANG_DIFFUSION_ASCEND_FIA_MASKED_MIN_SEQ_LEN` (default `1100`; `0` always routes).
 
-Ratio of SDPA to fused time on A3, bf16, 8 heads over 1 KV head, head dim 256:
+Ratio of the boolean-mask SDPA fallback to fused time on A3, bf16, 8 heads over 1 KV head, head dim 256:
 
-| Sequence | Batch 1 | Batch 2 |
+| Query length | Batch 1 | Batch 2 |
 | ---: | ---: | ---: |
 | 900 | 1.04 | 0.89 |
 | 1000 | 1.09 | 0.93 |
@@ -120,7 +120,7 @@ Ratio of SDPA to fused time on A3, bf16, 8 heads over 1 KV head, head dim 256:
 | 1200 | 1.35 | 1.26 |
 | 1400 | 1.28 | 1.34 |
 
-Three camera views put Pi0.5 near 1018 tokens, which is where the two paths meet, so the default threshold sits just above the stock three-view configuration. A multi-head control with 8 KV heads was slower on the fused path at every length, which is why the guard checks the head ratio as well.
+The prefix pass issues one query per prefix token, which is where the fused operator wins; each denoise step afterwards queries only the 50 action tokens against the cached prefix, and the operator is marginally slower there, so the threshold keeps those on SDPA. A multi-head control with 8 KV heads was slower on the fused path at every length, which is why the guard checks the head ratio as well.
 
 These are operator-level figures from one device generation. Attention is a fraction of each denoise step, so the end-to-end effect is smaller; retune the threshold for your hardware.
 

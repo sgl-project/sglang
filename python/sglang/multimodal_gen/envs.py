@@ -317,10 +317,10 @@ _register_bool("SGLANG_DIFFUSION_COSMOS3_LIDAR_USE_NATTEN")
 # scales, dequantized one block at a time into the attention buffer.
 _register_bool("SGLANG_DIFFUSION_WAN_ANIMATE_2_FP8_REFERENCE_KV")
 # Shortest query sequence that routes a masked attention call to the Ascend
-# fused operator instead of SDPA; 0 always routes. The gain is the
-# grouped-query head expansion SDPA materialises, so a short sequence does not
-# cover the mask conversion. Measured on A3 / bf16 with 8 heads over 1 KV head:
-# break-even near 1000, a stable 1.1-1.3x from 1100 up. Retune per device.
+# fused operator instead of SDPA; 0 always routes. Measured on A3 / bf16 with
+# 8 heads over 1 KV head, against the boolean-mask SDPA fallback: break-even
+# near 1000 and a stable 1.1-1.3x from 1100 up, while the short queries of a
+# denoise step lose. Retune per device.
 _register_number("SGLANG_DIFFUSION_ASCEND_FIA_MASKED_MIN_SEQ_LEN", int, 1100)
 # Breakable CUDA graph limits per runner; 0 lifts the limit. Past the entry
 # limit the oldest captured graph is evicted.
