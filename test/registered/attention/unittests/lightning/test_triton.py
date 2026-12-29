@@ -101,6 +101,61 @@ class TestTritonLightningBackendCorrectness(CustomTestCase):
                 with self.subTest(case=case.name, layout=layout):
                     run_lightning_attention_case(self, case, loc_layout=layout)
 
+    def test_batch_track_metadata(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from sglang.srt.layers.attention.linear import lightning_backend as la
+        from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+
+        backend = la.LightningAttentionBackend
+
+        class MetadataBackend:
+            init_forward_metadata = backend.init_forward_metadata
+            init_forward_metadata_out_graph = backend.init_forward_metadata_out_graph
+            _carry_request_source = backend._carry_request_source
+            _prepare_seg_la_track_store = backend._prepare_seg_la_track_store
+
+        obj = MetadataBackend()
+        obj.linear_backend = "seg_la"
+        obj._graph_q_lengths = {}
+        src = ForwardMetadata(
+            query_start_loc=torch.tensor([0, 5, 6]),
+            mamba_cache_indices=torch.tensor([0, 1]),
+            has_mamba_track_mask=True,
+            track_ssm_h_dst=torch.tensor([3]),
+        )
+        obj._forward_metadata = lambda batch: src
+        obj._replay_metadata = lambda *args, **kwargs: src
+        batch = SimpleNamespace(
+            batch_size=2,
+            seq_lens=torch.tensor([5, 1]),
+            extend_seq_lens=torch.tensor([5]),
+            extend_prefix_lens=torch.tensor([0]),
+            extend_num_tokens=5,
+            mamba_track_mask=torch.tensor([True, False]),
+            mamba_track_seqlens=torch.tensor([4, 0]),
+            forward_mode=ForwardMode.MIXED,
+            req_pool_indices=None,
+            spec_info=None,
+            seq_lens_cpu=None,
+            ragged_verify_layout=None,
+        )
+        with patch.object(la, "mamba_cache_chunk_size", return_value=4):
+            obj.init_forward_metadata(batch)
+        md = obj.forward_metadata
+        self.assertEqual(md.q_lengths.tolist(), [5])
+        self.assertEqual(md.track_lens.tolist(), [4, 0])
+        batch.forward_mode = ForwardMode.TARGET_VERIFY
+        obj.init_forward_metadata(batch)
+        self.assertIsNone(obj.forward_metadata.track_lens)
+        obj.init_forward_metadata_out_graph(batch, in_capture=True)
+        captured = obj.forward_metadata.q_lengths
+        src.query_start_loc = torch.tensor([0, 3, 3])
+        obj.init_forward_metadata_out_graph(batch)
+        self.assertIs(obj.forward_metadata.q_lengths, captured)
+        self.assertEqual(captured.tolist(), [3, 0])
+
     def test_seg_la_prefill_tracks_extra_buffer_state(self):
         torch.manual_seed(20260703)
         device = "cuda"
