@@ -77,7 +77,7 @@ from sglang.srt.mem_cache.allocator import (
     TokenToKVPoolAllocator,
 )
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
-from sglang.srt.mem_cache.capacity import capacity_decision, tokens_fit
+from sglang.srt.mem_cache.capacity import capacity_decision
 from sglang.srt.mem_cache.decode_tracking import (
     DecodeTracking,
     prepare_decode_tracking,
@@ -1312,14 +1312,23 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if type(allocator) not in (TokenToKVPoolAllocator, PagedTokenToKVPoolAllocator):
             return False
         page_size = allocator.page_size
-        # On a tight pool, defer before scanning for beam members.
-        if not tokens_fit(allocator, len(self.reqs) * page_size):
+        available = allocator.available_size()
+        rows = len(self.reqs)
+        # Defer before computing speculative lookahead on a tight pool.
+        if available < rows * page_size:
             return False
-        # Committed KV never exceeds allocated KV. Even a row exactly on a
-        # page boundary needs at most the rounded lookahead in new pages.
+        # Committed KV never exceeds allocated KV. Each leader needs at most
+        # the rounded lookahead, even when it starts on a page boundary.
         per_row = ceil_align(get_decode_ahead(), page_size)
-        upper = len(self.reqs) * per_row + num_beam_member_rows(self.reqs)
-        return tokens_fit(allocator, upper)
+        spare = available - rows * per_row
+        if spare < 0:
+            return False
+        # Each additional beam row owns a distinct request slot and needs one
+        # token. Count them only when the whole pool would not fit.
+        pool = self.req_to_token_pool
+        if pool is not None and spare >= pool.size:
+            return True
+        return spare >= num_beam_member_rows(self.reqs)
 
     @capacity_decision
     def check_decode_mem(self, selected_indices: Optional[List[int]] = None):
