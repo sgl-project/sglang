@@ -1173,6 +1173,28 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(adder.preempt_list, [running[0]])
         self.assertEqual(adder.memory_budget.total_offset, before)
 
+    def test_preemption_rechecks_priority_within_a_pass(self):
+        """A tighter cutoff must protect ties, and a refused attempt
+        must leave the same victims available to a higher priority."""
+        adder, running = self._preemption_adder(
+            [("a", 0, 50), ("b", 1, 75), ("c", 2, 100), ("d", 3, 100)],
+            low_values_first=False,
+        )
+        retirer = MagicMock()
+        first = self.create_mock_req("first", priority=3, max_new_tokens=50)
+        self.assertTrue(adder.preempt_to_schedule(first, retirer))
+        self.assertEqual(adder.preempt_list, running[:1])
+
+        # Only b is eligible, one token short even with the 50 just freed.
+        tight = self.create_mock_req("tight", priority=2, max_new_tokens=126)
+        self.assertFalse(adder.preempt_to_schedule(tight, retirer))
+        self.assertEqual(adder.preempt_list, running[:1])
+
+        # A higher priority also makes d eligible.
+        wide = self.create_mock_req("wide", priority=4, max_new_tokens=226)
+        self.assertTrue(adder.preempt_to_schedule(wide, retirer))
+        self.assertEqual(adder.preempt_list, running)
+
     def test_mixed_chunk_prefill_budgets(self):
         """Mixed decode rows share the chunk with the prefill: the verdict says
         CONTINUE while chunk budget remains and OTHER once it is spent."""
