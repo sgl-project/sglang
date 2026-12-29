@@ -170,6 +170,19 @@ class BailingHybridConfig(PretrainedConfig):
             **kwargs,
         )
 
+    def update(self, config_dict):
+        # Partial nested VL overrides must retain the checkpoint's RoPE defaults.
+        if getattr(self, "index_compress_ratio", 1) > 1 and "mrope_section" in (
+            self.rope_parameters or {}
+        ):
+            for key in ("rope_scaling", "rope_parameters"):
+                if isinstance(config_dict.get(key), dict):
+                    config_dict = {
+                        **config_dict,
+                        key: {**self.rope_parameters, **config_dict[key]},
+                    }
+        super().update(config_dict)
+
     @property
     def layers_block_type(self):
         if self.for_nextn_model:
@@ -263,21 +276,19 @@ def _reconcile_vl_rope(text, wrapper, sections, *, require_explicit):
         modes.add("video_rope" if convert(rope["video_rope"], bool) else "mrope")
     if not modes and not require_explicit:
         modes.add("video_rope")
-    if modes not in ({"mrope"}, {"video_rope"}):
-        raise ValueError("Expected an unambiguous mrope or video_rope layout")
-    video = "video_rope" in modes
+    if modes != {"video_rope"}:
+        raise ValueError("CSA VL requires VideoRoPE for MLA queries and keys")
     axes = convert(sections, tuple[int, int, int])
     valid_width = 2 * sum(axes) == text.qk_rope_head_dim
-    if min(axes) < 0 or not valid_width or (video and axes[1] != axes[2]):
+    if min(axes) < 0 or not valid_width or axes[1] != axes[2]:
         raise ValueError(f"Invalid VL mrope_section: {sections!r}")
     if kind in ("yarn", "deepseek_yarn") and (
-        not video
-        or getattr(text, "full_attention_type", "mla") != "mla"
+        getattr(text, "full_attention_type", "mla") != "mla"
         or not 0 < convert(rope.get("factor"), float) < float("inf")
     ):
         raise ValueError("YaRN requires MLA VideoRoPE with a scaling factor")
     text.rope_parameters = prepare_ling_rope_scaling(
-        dict(rope, mrope_section=sections, video_rope=video)
+        dict(rope, mrope_section=sections, video_rope=True)
     )
     return sections
 
@@ -360,8 +371,10 @@ class BailingMoeV3VLConfig(PretrainedConfig):
         if not isinstance(text, PretrainedConfig):
             raise ValueError("VL text_config must be a config object")
         if getattr(text, "index_compress_ratio", 1) > 1:
-            self.mrope_section = _reconcile_vl_rope(
-                text, overrides, overrides.get("mrope_section"), require_explicit=True
+            nested = overrides.get("text_config", overrides.get("llm_config", {}))
+            sections = overrides.get("mrope_section", nested.get("mrope_section"))
+            self.mrope_section = text.mrope_section = _reconcile_vl_rope(
+                text, overrides, sections, require_explicit=True
             )
 
     def get_nextn_config(self):

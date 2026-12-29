@@ -30,8 +30,8 @@ register_dspark_dp_a2a_backends(
 def _bailing_moe_v3_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     model_config = model_config_of(server_args)
-    if model_config.ling_sparse_config is not None:
-        return _ling_csa_overrides(cfg, model_config)
+    if sparse := getattr(model_config, "ling_sparse_config", None):
+        return _ling_csa_overrides(cfg, model_config.dtype, sparse)
     if (
         cfg.moe_runner_backend != "auto"
         or cfg.device != "cuda"
@@ -77,16 +77,16 @@ def _bailing_moe_v3_vl_nextn_overrides(server_args: Any, hf_config: Any) -> dict
     return {"speculative_draft_attention_backend": "trtllm_mla", "page_size": 64}
 
 
-def _ling_csa_overrides(cfg, mc):
+def _ling_csa_overrides(cfg, dtype, sparse):
     from torch import bfloat16
 
-    if cfg.device != "cuda" or get_platform().is_hip:
-        raise ValueError("CSA requires CUDA")
+    if cfg.device != "cuda" or get_platform().is_hip or get_platform().device_sm < 90:
+        raise ValueError("CSA requires CUDA SM90 or newer")
     if set(attention_backends_of(cfg)) - {None, "dsa"}:
         raise ValueError("CSA requires DSA for both prefill and decode")
-    if mc.dtype != bfloat16 or cfg.kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+    if dtype != bfloat16 or cfg.kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
         raise ValueError("CSA requires BF16 activations and KV")
-    if cfg.page_size not in (None, 64) or mc.ling_sparse_config.compress_ratio != 4:
+    if cfg.page_size not in (None, 64) or sparse.compress_ratio != 4:
         raise ValueError("CSA requires 16 index keys per 64-token page")
     cp = cfg.enable_prefill_cp or cfg.dcp_size != 1 or cfg.attn_cp_size != 1
     if cfg.enable_mixed_chunk or cp:

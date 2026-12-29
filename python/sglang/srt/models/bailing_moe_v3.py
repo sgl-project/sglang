@@ -106,6 +106,9 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    is_partial_weight_update,
+)
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -3058,7 +3061,7 @@ class BailingMoeV3ForCausalLM(nn.Module):
                         continue
 
                     if fuse_qkv_a_proj and (
-                        "q_a_proj" in name or "kv_a_proj_with_mqa" in name
+                        ".q_a_proj." in name or ".kv_a_proj_with_mqa." in name
                     ):
                         cached_a_proj[name] = loaded_weight
                         q_a_proj_name = (
@@ -3104,6 +3107,7 @@ class BailingMoeV3ForCausalLM(nn.Module):
                             )
 
                             weight_loader(param, fused_weight)
+                            loaded_params.add(param_name)
                             cached_a_proj.pop(q_a_proj_name)
                             cached_a_proj.pop(kv_a_proj_name)
                     else:
@@ -3129,14 +3133,20 @@ class BailingMoeV3ForCausalLM(nn.Module):
                         weight_loader(param, loaded_weight)
             loaded_params.add(name)
         if use_csa:
-            missing = {
-                key
-                for key in params_dict.keys() - loaded_params
-                if ".attention.indexer." in key
-                or key.endswith(".attention.kv_b_proj.weight")
-            }
-            missing.update(split_kv)
-            missing.update(cached_a_proj or {})
+            missing = set(split_kv).union(cached_a_proj or ())
+            if not is_partial_weight_update():
+                projections = (
+                    ".attention.kv_b_proj.weight",
+                    ".attention.fused_qkv_a_proj_with_mqa.weight",
+                    ".attention.q_b_proj.weight",
+                    ".attention.q_proj.weight",
+                    ".attention.kv_a_proj_with_mqa.weight",
+                )
+                missing.update(
+                    key
+                    for key in params_dict.keys() - loaded_params
+                    if ".attention.indexer." in key or key.endswith(projections)
+                )
             if missing:
                 raise ValueError(f"Incomplete CSA/MLA weights: {sorted(missing)}")
         # DefaultModelLoader invokes each quant method immediately after this

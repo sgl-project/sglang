@@ -21,6 +21,7 @@ from sglang.srt.configs.hybrid_arch import (
     hybrid_kda_config,
     mambaish_config,
 )
+from sglang.srt.configs.ling import ling_sparse_config_of
 from sglang.srt.configs.model_config import (
     AttentionArch,
     ModelConfig,
@@ -3244,7 +3245,7 @@ class KVCacheConfigurator:
                         tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
                         max_running_requests=(req_to_token_pool.req_to_token.shape[0]),
                     )
-            elif (sparse := self.model_config.ling_sparse_config) is not None:
+            elif sparse := ling_sparse_config_of(self.model_config):
                 extra_args.update(
                     use_dsa=True,
                     index_head_dim=sparse.index_head_dim,
@@ -3493,9 +3494,9 @@ class KVCacheConfigurator:
             )
 
             return NPUMHATokenToKVPool
-        if self.use_mla_backend and self.model_config.ling_sparse_config is not None:
-            return dsa_pool_class
         if self.use_mla_backend:
+            if ling_sparse_config_of(self.model_config) is not None:
+                return dsa_pool_class
             return mla_pool_class
         # MXFP8 KV cache needs the block-scaled pool (data + UE8M0 scale
         # buffers) for the full-attention layers, same as the SWA branch.

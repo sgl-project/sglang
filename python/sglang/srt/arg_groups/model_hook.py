@@ -290,7 +290,7 @@ def handle_model_specific_adjustments(server_args: Any):
         )
 
     if nemotron_decision or ling_sparse_config_of(model_config) is not None:
-        # Decision requests finish in prefill. CSA needs eager prefill.
+        # Decision requests finish in prefill and never enter decode.
         phase = Phase.DECODE if nemotron_decision else Phase.PREFILL
         declare_resolution(
             server_args,
