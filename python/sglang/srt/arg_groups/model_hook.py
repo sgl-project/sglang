@@ -995,6 +995,38 @@ def handle_model_capability_adjustments(server_args: Any):
         tp_reason = ", since the joint schema head reads full LM head rows"
     elif model_config.pointer_head is not None:
         name, head, tp_reason = "Kev", "pointer head", ""
+    elif model_config.sensenova_decision_config is not None:
+        from sglang.srt.configs.sensenova_decision import resolve_sensenova_native_dir
+
+        if cfg.tokenizer_path in (None, cfg.model_path):
+            native_dir = resolve_sensenova_native_dir(cfg.model_path, cfg.revision)
+            if native_dir is not None:
+                declare_resolution(
+                    server_args,
+                    "_handle_model_capability_adjustments",
+                    tokenizer_path=native_dir,
+                )
+        for key, value in (
+            ("is_embedding", True),
+            ("disable_radix_cache", True),
+            ("chunked_prefill_size", -1),
+        ):
+            declare_resolution(
+                server_args, "_handle_model_capability_adjustments", **{key: value}
+            )
+        for phase in (Phase.DECODE, Phase.PREFILL):
+            declare_resolution(
+                server_args,
+                "_handle_model_capability_adjustments",
+                cuda_graph_config=with_phase(
+                    cfg.cuda_graph_config, phase, backend=Backend.DISABLED
+                ),
+            )
+        logger.info(
+            "SenseNova-Decision detected: serving /v1/systemone decisions in "
+            "embedding mode without radix cache, chunked prefill, or CUDA graphs."
+        )
+        name = None
     else:
         name = None
     if name is not None:

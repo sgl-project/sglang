@@ -1642,6 +1642,12 @@
                     ]
                   },
                   {
+                    "group": "SenseNova",
+                    "pages": [
+                      "cookbook/autoregressive/SenseNova/SenseNova-Decision-4B"
+                    ]
+                  },
+                  {
                     "group": "StepFun",
                     "pages": [
                       "cookbook/autoregressive/StepFun/Step-5-Preview",

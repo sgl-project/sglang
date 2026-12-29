@@ -1,0 +1,3 @@
+[
+  {"hw":"h200","mode":"balanced","verified":"verified","gpus":1,"env":{},"url":"https://docs.sglang.io/cookbook/autoregressive/SenseNova/SenseNova-Decision-4B#hw=h200&variant=4b&quant=bf16&strategy=balanced&nodes=single","command":"sglang serve \\\n  --model-path sensenova/SenseNova-Decision-4B \\\n  --host 0.0.0.0 \\\n  --port 30000"}
+]

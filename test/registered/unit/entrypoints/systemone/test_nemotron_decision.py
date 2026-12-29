@@ -432,7 +432,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             handler.question_encoder = self.encoder
             handler.joint_head_config = handler.pointer_head = (
                 handler.decision_config
-            ) = None
+            ) = handler.sensenova_decision_config = None
             handler.prompt_format_version = self.encoder.prompt_format_version
             handler._validate_server = lambda model: None
             handler._validate_images = lambda images: None
@@ -586,7 +586,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             handler.question_encoder = encoder
             handler.decision_config = handler.joint_head_config = (
                 handler.pointer_head
-            ) = None
+            ) = handler.sensenova_decision_config = None
             handler.default_chat_template_kwargs = {}
             handler.tokenizer_manager = SimpleNamespace(
                 score_prompts=AsyncMock(return_value="separate")
@@ -797,7 +797,10 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             tokenizer_manager=SimpleNamespace(
                 server_args=None,
                 model_config=SimpleNamespace(
-                    decision_config=None, joint_head_config=None, pointer_head=None
+                    decision_config=None,
+                    joint_head_config=None,
+                    pointer_head=None,
+                    sensenova_decision_config=None,
                 ),
                 tokenizer=self.tokenizer,
                 max_req_input_len=4096,
@@ -857,6 +860,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         handler.joint_head_config = None
         handler.pointer_head = None
         handler.decision_config = None
+        handler.sensenova_decision_config = None
         handler.question_encoder = self.encoder
         handler.default_chat_template_kwargs = {}
         handler.tokenizer_manager = SimpleNamespace(
@@ -947,6 +951,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         handler.default_chat_template_kwargs = {}
         handler.question_encoder = self.encoder
         handler.decision_config = None
+        handler.sensenova_decision_config = None
         handler.prompt_format_version = self.encoder.prompt_format_version
         handler._validate_server = lambda model: None
         handler._validate_images = lambda images: None
@@ -1073,7 +1078,9 @@ class TestNemotronDecisionEncoding(CustomTestCase):
                 RequestValidationError, validation_exception_handler
             )
             serving = SimpleNamespace(
-                question_encoder=self.encoder if native else None, handle_request=handle
+                question_encoder=self.encoder if native else None,
+                sensenova_decision_config=None,
+                handle_request=handle,
             )
             app.state.systemone_serving = serving
             app.state.openai_serving_decisions = serving

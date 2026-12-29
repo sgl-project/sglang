@@ -148,6 +148,7 @@ class TestEmbeddingTruncationManager(unittest.IsolatedAsyncioTestCase):
         self.manager.model_config = SimpleNamespace(
             joint_head_config=None,
             pointer_head=None,
+            sensenova_decision_config=None,
             hf_config=SimpleNamespace(architectures=[]),
             is_embedding_gemma=False,
         )

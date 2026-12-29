@@ -130,6 +130,7 @@ class HeadManager:
             decision_config=None,
             joint_head_config={"hidden_size": 4096},
             pointer_head=None,
+            sensenova_decision_config=None,
         )
         self.is_generation = False
         self.allow_auto_truncate = False

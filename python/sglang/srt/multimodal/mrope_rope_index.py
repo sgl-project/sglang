@@ -204,6 +204,7 @@ def get_rope_index(
                     "qwen3_vl_moe",
                     "qwen3_5",
                     "qwen3_5_moe",
+                    "sensenova_decision",
                     "qwen4_exp",
                     "intern_s2_preview",
                     "interns2_mobius",

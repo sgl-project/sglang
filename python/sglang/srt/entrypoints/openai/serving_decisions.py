@@ -88,6 +88,9 @@ class OpenAIServingDecisions(OpenAIServingBase):
         self.decision_config = self.tokenizer_manager.model_config.decision_config
         self.joint_head_config = self.tokenizer_manager.model_config.joint_head_config
         self.pointer_head = self.tokenizer_manager.model_config.pointer_head
+        self.sensenova_decision_config = (
+            self.tokenizer_manager.model_config.sensenova_decision_config
+        )
         tokenizer = self.tokenizer_manager.tokenizer
         self.question_encoder = (
             create_decision_encoder(
@@ -148,6 +151,11 @@ class OpenAIServingDecisions(OpenAIServingBase):
         return "decision-"
 
     def _validate_request(self, request: DecisionRequest) -> Optional[str]:
+        if self.sensenova_decision_config is not None:
+            return (
+                f"{self.route} does not serve SenseNova-Decision checkpoints, "
+                "use /v1/systemone"
+            )
         error = self._validate_read_kwargs(request.read_kwargs)
         if error is not None:
             return error

@@ -31,6 +31,7 @@ from sglang.srt.models.qwen3_omni_moe import Qwen3OmniMoeForConditionalGeneratio
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
 from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+from sglang.srt.models.sensenova_decision import SenseNovaDecisionModel
 from sglang.srt.multimodal.cache.identity import (
     next_uncached_identity,
     resolve_multimodal_item_hashes,
@@ -321,6 +322,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         Qwen3_5ForConditionalGeneration,
         Qwen3_5MoeForConditionalGeneration,
         Qwen3_5ForCausalLMMTP,
+        SenseNovaDecisionModel,
         InternS2PreviewForConditionalGeneration,
         InternS2MobiusForConditionalGeneration,
         Qwen3OmniMoeForConditionalGeneration,
@@ -347,6 +349,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             "qwen3_vl_moe",
             "qwen3_5",
             "qwen3_5_moe",
+            "sensenova_decision",
             "qwen4_exp",
             "intern_s2_preview",
             "interns2_mobius",
@@ -574,6 +577,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             "qwen3_vl_moe",
             "qwen3_5",
             "qwen3_5_moe",
+            "sensenova_decision",
             "qwen4_exp",
             "intern_s2_preview",
             "interns2_mobius",

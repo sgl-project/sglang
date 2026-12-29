@@ -8,7 +8,7 @@ import json
 import math
 import string
 from io import BytesIO
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
 import pybase64
@@ -16,6 +16,7 @@ from fastapi import Request
 from PIL import Image
 
 from sglang.srt.entrypoints.openai.serving_decisions import (
+    _UNSET,
     EncodedQuestion,
     OpenAIServingDecisions,
     QuestionView,
@@ -51,8 +52,14 @@ from sglang.srt.multimodal.media_io import (
     ImageData,
     get_image_bytes,
 )
-from sglang.srt.runtime_context import get_schedule
+from sglang.srt.runtime_context import get_mm, get_schedule
 from sglang.srt.utils.json_response import ORJSONResponse
+
+if TYPE_CHECKING:
+    from sglang.srt.entrypoints.systemone.sensenova_decision import (
+        SenseNovaDecisionEncoder,
+        SenseNovaDecisionRequest,
+    )
 
 # Beyond A to Z, every option gets a two-letter label, in this fixed order.
 _PAIR_LABELS = [a + b for a in string.ascii_uppercase for b in string.ascii_uppercase]
@@ -77,6 +84,26 @@ class SystemOneServing(OpenAIServingDecisions):
 
     route = "/v1/systemone"
 
+    def __init__(self, chat_serving, question_encoder: Any = _UNSET):
+        super().__init__(chat_serving, question_encoder=question_encoder)
+        self.sensenova_encoder: Optional[SenseNovaDecisionEncoder] = None
+        if (
+            self.sensenova_decision_config is not None
+            and self.tokenizer_manager.tokenizer is not None
+        ):
+            from sglang.srt.entrypoints.systemone.sensenova_decision import (
+                SenseNovaDecisionEncoder,
+            )
+
+            mm_processor = self.tokenizer_manager.mm_processor
+            hf_processor = mm_processor._processor if mm_processor is not None else None
+            self.sensenova_encoder = SenseNovaDecisionEncoder(
+                hf_config=self.tokenizer_manager.model_config.hf_config,
+                sidecar_config=self.sensenova_decision_config,
+                tokenizer=self.tokenizer_manager.tokenizer,
+                hf_processor=hf_processor,
+            )
+
     def _request_id_prefix(self) -> str:
         return "systemone-"
 
@@ -84,6 +111,8 @@ class SystemOneServing(OpenAIServingDecisions):
         error = self._validate_read_kwargs(request.read_kwargs)
         if error is not None:
             return error
+        if self.sensenova_decision_config is not None:
+            return self._validate_sensenova_request(request)
         if self.joint_head_config is not None or self.pointer_head is not None:
             return self._validate_joint_schema_request(request)
         if self.question_encoder is not None:
@@ -128,6 +157,34 @@ class SystemOneServing(OpenAIServingDecisions):
             )
         return None
 
+    def _validate_sensenova_request(
+        self, request: SenseNovaDecisionRequest
+    ) -> Optional[str]:
+        route = self.route
+        if self.tokenizer_manager.tokenizer is None or self.sensenova_encoder is None:
+            return f"{route} requires the server tokenizer"
+        if request.model is not None:
+            _, adapter = self._parse_model_parameter(request.model)
+            if adapter is not None:
+                return (
+                    f"model names the LoRA adapter {adapter!r}, which {route} "
+                    "does not support"
+                )
+        if request.chat_template_kwargs:
+            return (
+                f"{route} renders the prompt SenseNova-Decision was trained with, "
+                "which takes no chat_template_kwargs"
+            )
+        if request.images and request.videos:
+            return "Use an array of images or a single video per request"
+        if len(request.videos) > 1:
+            return "Only a single video per request is supported"
+        if (
+            request.images or request.videos or request.assets
+        ) and self.tokenizer_manager.mm_processor is None:
+            return f"{route} media inputs require a model served with multimodal input"
+        return None
+
     def _convert_to_internal_request(
         self,
         request: SystemOneRequest,
@@ -136,6 +193,8 @@ class SystemOneServing(OpenAIServingDecisions):
         Iterator[EncodedQuestion],
         Tuple[SystemOneRequest, List[QuestionView]],
     ]:
+        if self.sensenova_decision_config is not None:
+            return request, (request, [])
         views = [_view(question) for question in request.questions.values()]
         if self.joint_head_config is not None:
             return self._joint_schema_request(request, views), (request, views)
@@ -185,6 +244,86 @@ class SystemOneServing(OpenAIServingDecisions):
         return EmbeddingReqInput(
             input_ids=[input_ids for input_ids, _ in rows],
             decision_layout=[layout for _, layout in rows],
+        )
+
+    async def _answer_sensenova(
+        self,
+        request: SenseNovaDecisionRequest,
+        raw_request: Request,
+    ) -> ORJSONResponse:
+        raw_payload: Dict[str, Any] = {
+            "state": request.state,
+            "questions": {
+                qid: question.model_dump(exclude_unset=True)
+                for qid, question in request.questions.items()
+            },
+        }
+        if request.images:
+            raw_payload["images"] = request.images
+        if request.videos:
+            raw_payload["videos"] = request.videos
+        if request.assets is not None:
+            raw_payload["assets"] = request.assets
+        server_limit = max_joint_prompt_tokens(
+            max_req_input_len=self.tokenizer_manager.max_req_input_len,
+            max_prefill_tokens=get_schedule().max_prefill_tokens,
+        )
+        mm_limits = get_mm().limit_mm_data_per_request
+        try:
+            encoded_rows, structured = await asyncio.to_thread(
+                self.sensenova_encoder.encode_payload,
+                raw_payload,
+                server_max_tokens=server_limit,
+                mm_limits=mm_limits,
+            )
+        except (*CLIENT_MEDIA_EXCEPTIONS, TypeError, ValueError) as exc:
+            return self.create_error_response(str(exc))
+
+        async def _run_row(row):
+            req = EmbeddingReqInput(
+                input_ids=row.input_ids,
+                decision_layout=row.decision_layout,
+                image_data=row.image_data,
+                video_data=row.video_data,
+            )
+            return await self.tokenizer_manager.generate_request(
+                req, raw_request
+            ).__anext__()
+
+        from sglang.srt.entrypoints.systemone.sensenova_decision import (
+            format_classification_answer,
+            format_localization_answer,
+            format_structured_response,
+        )
+
+        rets = await asyncio.gather(*(_run_row(row) for row in encoded_rows))
+        answers: Dict[str, Dict[str, Any]] = {}
+        input_tokens = 0
+        for row, ret in zip(encoded_rows, rets, strict=True):
+            raw_out = ret["embedding"]
+            input_tokens += int(ret["meta_info"]["prompt_tokens"])
+            if row.kind in ("bbox", "temporal_grounding"):
+                answers[row.question_id] = format_localization_answer(
+                    raw_out,
+                    None if row.kind == "bbox" else row.duration,
+                )
+            else:
+                answers[row.question_id] = format_classification_answer(
+                    row.kind, row.keys, raw_out, row.criteria
+                )
+
+        answers = format_structured_response(
+            raw_payload, answers, structured=structured
+        )
+        return ORJSONResponse(
+            content={
+                "model": self.tokenizer_manager.served_model_name,
+                "answers": answers,
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "output_tokens": 0,
+                },
+            }
         )
 
     async def _answer_pointer(
@@ -439,6 +578,8 @@ class SystemOneServing(OpenAIServingDecisions):
         raw_request: Request,
     ) -> ORJSONResponse:
         request, views = processed
+        if self.sensenova_decision_config is not None:
+            return await self._answer_sensenova(request, raw_request)
         if self.joint_head_config is not None:
             return await self._answer_joint_schema(
                 adapted_request, request, views, raw_request

@@ -1,0 +1,212 @@
+---
+title: SenseNova-Decision-4B
+description: "Deploy SenseNova-Decision-4B, a multimodal text, image, and video decision model, with SGLang on one NVIDIA H200."
+tag: NEW
+modalities: [text]
+use_cases: [decision-making]
+capabilities: [vlm, video-understanding]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a><a href="/cookbook/browse/by-modality?tag=decision-making">Decision Scoring</a></div>
+
+import { Deployment } from "/src/snippets/_deployment.jsx"
+import { config } from "/src/snippets/configs/SenseNova/sensenova-decision-4b.jsx"
+
+## Deployment
+
+[Install SGLang](/docs/get-started/install), then pick your hardware to generate the BF16 launch command. The [model card](https://huggingface.co/sensenova/SenseNova-Decision-4B) holds checkpoint details and the Apache-2.0 license.
+
+<Deployment config={config} />
+
+SGLang resolves the checkpoint's `native/` tokenizer and processor automatically, sets bidirectional full-attention prefill in embedding mode, and disables radix caching, chunked prefill, and CUDA graphs. Send `/v1/systemone` requests for `choice`, `noul`, `score`, `bbox` (with `images`), `box` (with structured JSON `assets`), and `temporal_grounding`. See [Decision models](/docs/supported-models/decision_models#system-one-compatible-api).
+
+## Benchmarks
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "34%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "15%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Workload</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Concurrent</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>P50</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>P95</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Req/s</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Prompt tok/s</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Text, 3 questions (609 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>1</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>81.9 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>83.3 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>12.2</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>7,412</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Text, 3 questions (609 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>8</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>113.8 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>116.3 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>69.6</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>42,361</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Text, 3 questions (609 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>16</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>184.3 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>189.0 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>85.9</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>52,298</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>512x512 image bbox (317 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>1</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>46.7 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>49.6 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>20.9</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>6,635</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>512x512 image bbox (317 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>8</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>102.9 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>105.2 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>76.7</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>24,308</td>
+    </tr>
+  </tbody>
+</table>
+
+Measured on 1 NVIDIA H200 in BF16 with the default zero-flag Python launch (78.9 s cold startup, 0 output tokens, middle of 3 runs by throughput per cell, 20 to 96 requests per run, 0 errors).
+
+## Request examples
+
+<Accordion title="Text decisions (Python)">
+
+```python Example
+import requests
+
+response = requests.post(
+    "http://localhost:30000/v1/systemone",
+    json={
+        "model": "sensenova/SenseNova-Decision-4B",
+        "state": "I was charged twice for order 1182. Please refund one charge.",
+        "questions": {
+            "team": {
+                "type": "choice",
+                "instructions": "Which team should handle this ticket?",
+                "criteria": {
+                    "billing": "Charges and refunds",
+                    "technical": "Integration errors",
+                    "sales": "Pricing questions",
+                },
+            },
+            "urgent": {"type": "noul", "instructions": "Does this need urgent attention?"},
+            "severity": {
+                "type": "score",
+                "instructions": "How severe is the issue?",
+                "criteria": ["Low", "Medium", "High"],
+            },
+        },
+    },
+    timeout=60,
+)
+response.raise_for_status()
+print(response.json())
+```
+
+</Accordion>
+
+<Accordion title="Structured image bounding box (Python)">
+
+```python Example
+import base64
+from pathlib import Path
+from huggingface_hub import hf_hub_download
+import requests
+
+parcels_path = hf_hub_download(
+    "sensenova/SenseNova-Decision-4B", "examples/assets/parcels.jpg"
+)
+image_b64 = base64.b64encode(Path(parcels_path).read_bytes()).decode("ascii")
+response = requests.post(
+    "http://localhost:30000/v1/systemone",
+    json={
+        "model": "sensenova/SenseNova-Decision-4B",
+        "state": {"photo": "IMG_1"},
+        "assets": {
+            "IMG_1": {"type": "image", "format": "jpeg", "data_base64": image_b64}
+        },
+        "questions": {
+            "locate": {
+                "type": "box",
+                "instructions": "Locate the red parcel.",
+            }
+        },
+    },
+    timeout=60,
+)
+response.raise_for_status()
+print(response.json()["answers"]["locate"])
+```
+
+</Accordion>
+
+<Accordion title="Example Output">
+
+```json Output
+{
+  "type": "box",
+  "box": {
+    "top": 0.15625,
+    "bottom": 0.6328125,
+    "left": 0.0771484375,
+    "right": 0.341796875
+  },
+  "confidence": 0.907312273979187
+}
+```
+
+</Accordion>
+
+<Accordion title="Video temporal grounding (Python)">
+
+```python Example
+import requests
+
+response = requests.post(
+    "http://localhost:30000/v1/systemone",
+    json={
+        "model": "sensenova/SenseNova-Decision-4B",
+        "state": "Security camera recording of a warehouse aisle.",
+        "videos": [{"url": "https://example.com/clip.mp4"}],
+        "questions": {
+            "event": {
+                "type": "temporal_grounding",
+                "instructions": "When does the forklift cross the aisle?",
+            }
+        },
+    },
+    timeout=60,
+)
+response.raise_for_status()
+print(response.json()["answers"]["event"])
+```
+
+</Accordion>
+
+## Limitations
+
+- Route requests strictly to `/v1/systemone`. The server refuses `/v1/decisions`, `/encode`, `/v1/embeddings`, `/generate`, and `/v1/chat/completions`.
+- Keep `--pp-size 1`, avoid `--speculative-algorithm`, `--dllm-algorithm`, `--attn-cp-size > 1`, and `--dcp-size > 1`, and run on NVIDIA CUDA because ROCm attention backends run causal prefill unconditionally.
+- Send either `images` or a single entry in `videos` per request. Local media paths are readable by default, so restrict directories with `--allowed-local-media-paths` or disable local reads with `--no-allow-local-media-files`.
+- Prompts run unchunked in one prefill and must fit the smaller of the checkpoint task limit, `--context-length`, and `--max-prefill-tokens` (default `16,384` tokens, accepting `640x360` or larger videos up to roughly `360 s`). Oversized prompts return HTTP 400 without truncation, and raising `--max-prefill-tokens` above `16,384` is untested and reserves no extra memory.
+- LoRA adapters (`model` with `base:adapter`) and nonempty `chat_template_kwargs` are refused.
