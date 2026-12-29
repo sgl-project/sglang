@@ -38,6 +38,7 @@ from sglang.kernels.ops.sampling.int_exact_sampling import (
     int_exact_log_softmax,
     int_exact_sample,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import (
     LinearMethodBase,
     QuantizationConfig,
@@ -53,11 +54,16 @@ _NORM_CODES_MIN_WIDTH = 257
 
 
 def _remember_codes(y: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor) -> None:
-    # Stale once y is changed in place: the version counter tells.
+    # Stale once y is changed in place: the version counter tells. Inference tensors keep
+    # no version counter; the next layer quantizes them again (the same bits).
+    if y.is_inference():
+        return
     y._int_exact_codes = (codes, scales, y._version)
 
 
 def _codes_of(x: torch.Tensor) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    if x.is_inference():
+        return None
     codes = x.__dict__.get("_int_exact_codes")
     if codes is not None and codes[2] == x._version:
         return codes[0], codes[1]
@@ -488,9 +494,9 @@ def sampler_forward(
         for i in range(0, B, _SAMPLER_ROWS):
             rows = slice(i, i + _SAMPLER_ROWS)
             temperatures = None
-            if (
-                not greedy
-            ):  # greedy rows report unscaled logprobs, as an all-greedy batch does
+            # greedy rows report unscaled logprobs, as an all-greedy batch does; with
+            # SGLANG_RETURN_ORIGINAL_LOGPROB every row does, as in the float sampler
+            if not greedy and not envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get():
                 t = sampling_info.temperatures[rows]
                 temperatures = torch.where(
                     greedy_rows(sampling_info.top_ks[rows]).reshape(t.shape),
