@@ -191,6 +191,7 @@ class TestDPBalanceStats(CustomTestCase):
             return dp_attn.prepare_mlp_sync_batch_raw(
                 batch if forward_mode is not None else None,
                 model_runner=SimpleNamespace(
+                    live_scale=None,
                     prefill_cuda_graph_runner=None,
                     spec_algorithm=SpeculativeAlgorithm.NONE,
                     model_config=object(),
@@ -686,6 +687,7 @@ class TestDPStepCounter(CustomTestCase):
     def _adapter(last_step_id: int = 0, **callbacks):
         adapter = dp_attn.SchedulerDPAttnAdapter(
             model_runner=SimpleNamespace(
+                live_scale=None,
                 prefill_cuda_graph_runner=None,
                 spec_algorithm=SpeculativeAlgorithm.NONE,
                 model_config=object(),
