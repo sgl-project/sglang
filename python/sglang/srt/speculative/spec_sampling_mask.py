@@ -84,7 +84,7 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
         greedy_mask: torch.Tensor | None = None,
     ) -> SpeculativeSamplingMaskCapture | None:
         """Rebuild the verified target policy after acceptance; returns None
-        when no request in the batch asked for sampling masks."""
+        when no request in the batch captures sampling output."""
         if sampling_info.sampling_mask_batch_indices is None:
             return None
         target_probs = None
