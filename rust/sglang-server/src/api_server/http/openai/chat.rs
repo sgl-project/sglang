@@ -3297,12 +3297,6 @@ mod tests {
             .expect("the request reached the MM worker")
     }
 
-    fn sources(urls: &[&str]) -> Vec<MmItem> {
-        (urls.iter())
-            .map(|url| MmItem::Source(url.to_string()))
-            .collect()
-    }
-
     /// A DeepSeek-V4.1 image chat on a multimodal server renders through recipe, as Python's
     /// does: one image token per image for the MM worker to expand, in recipe's image order.
     #[tokio::test]
@@ -3311,7 +3305,7 @@ mod tests {
             return;
         };
         let (images, _, chat) = media_chat(formatter, None, look_and()).await;
-        assert_eq!(images, sources(&[A, B]));
+        assert_eq!(images, [A, B].map(|url| MmItem::Source(url.into())));
         let prompt = "<｜begin▁of▁sentence｜><｜User｜>look\n\n<｜deepseek_image｜>\n\nand\n\n\
             <｜deepseek_image｜><｜Assistant｜></think>";
         assert_eq!(chat.prompt.as_str(), prompt);
@@ -3327,7 +3321,7 @@ mod tests {
         let mut content = look_and();
         content[0]["text"] = "look<|content_image|>".into();
         let (images, _, chat) = media_chat(inkling(), Some("inkling_mm_model"), content).await;
-        assert_eq!(images, sources(&[A, B]));
+        assert_eq!(images, [A, B].map(|url| MmItem::Source(url.into())));
         let pieces = [
             "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>\
              <|message_user|><|content_text|>look<|content_image|><|end_message|>\

@@ -105,7 +105,6 @@ MODEL_DIR_FAMILIES = {
             img_start_token="<img>",
             img_end_token="</img>",
             video_target_num_patches=0,
-            dynamic_resolution=True,
             video_pruning_rate=0.7,
             patch_size=16,
             downsample_ratio=0.5,
@@ -241,6 +240,7 @@ class TestRustMmGate(CustomTestCase):
             ("glm5_next", override, '{"image_token_id": 5}', True),
             ("glm5_next", override, '{"model_type": "glm4v"}', True),
             ("nemotron_vl", override, '{"patch_size": 14}', True),
+            ("nemotron_vl", override, '{"dynamic_resolution": false}', True),
             # Rust takes the EVS pruning rate from Python.
             ("nemotron_vl", override, '{"video_pruning_rate": 0.0}', False),
             ("deepseek_v41", override, '{"vision_max_n_token": 64}', True),
@@ -249,7 +249,6 @@ class TestRustMmGate(CustomTestCase):
             # Neither side reads config.json's image_token_id: both take <|patch|>.
             ("muse_spark", override, '{"image_token_id": 5}', False),
             ("kimi_k25", override, '{"media_placeholder_token_id": 5}', True),
-            # Both names set the one id.
             ("llama4", override, '{"image_token_id": 5}', True),
         )
         for family, name, value, refused in cases:
@@ -301,16 +300,12 @@ class TestRustMmGate(CustomTestCase):
                 )
 
     def test_python_only_paths_take_no_rust_pipeline(self):
-        """Rust serves neither Nemotron's tile path nor an Inkling checkpoint without a
-        vision tower."""
-        for family, config in (
-            ("nemotron_vl", dict(dynamic_resolution=False)),
-            ("inkling", dict(vision_config=SimpleNamespace(decoder_dmodel=None))),
-        ):
+        """Rust serves no Inkling checkpoint without a vision tower, and Muse Spark audio
+        is opt-in."""
+        no_vision = dict(vision_config=SimpleNamespace(decoder_dmodel=None))
+        for family, config in (("inkling", no_vision), ("muse_spark", {})):
             with self.subTest(family=family):
                 self.assertIsNone(model_dir_host(family, config=config).resolve_spec())
-        # Its tokenizer has the audio delimiters, and Rust audio is opt-in.
-        self.assertIsNone(model_dir_host("muse_spark").resolve_spec())
 
     def test_nemotron_spec_takes_the_python_processor_values(self):
         """Unset, --context-length is 8192 and hf_config samples 2 fps and 128 frames; the

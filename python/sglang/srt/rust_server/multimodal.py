@@ -295,17 +295,13 @@ def _resolve_qwen3_asr_spec(
 def _resolve_nemotron_vl_fields(
     *, processor: Any, hf_config: Any
 ) -> Optional[Dict[str, Any]]:
+    from sglang.srt.hf_transformers import get_tokenizer_from_processor
     from sglang.srt.multimodal.processors.nano_nemotron_vl import (
         _resolve_video_sampling,
         _resolve_video_sizing,
     )
 
-    if not hf_config.dynamic_resolution:
-        # ``--json-model-override-args`` can select Python's tile path; the
-        # checkpoint files Rust reads still say dynamic resolution.
-        logger.warning("rust server: nemotron_vl serves dynamic resolution only")
-        return None
-    tokenizer = processor.tokenizer
+    tokenizer = get_tokenizer_from_processor(processor)
     image_token_id = tokenizer.convert_tokens_to_ids(hf_config.img_context_token)
     video_target_num_patches, video_maintain_aspect_ratio = _resolve_video_sizing(
         hf_config=hf_config, hf_processor=processor
@@ -451,6 +447,7 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
                 "norm_std",
                 "min_num_patches",
                 "max_num_patches",
+                "dynamic_resolution",
                 "video_temporal_patch_size",
                 "img_context_token",
                 "img_start_token",
@@ -772,7 +769,7 @@ class RustMmProcessor:
         if family.image_processors and resample is None:
             return None
         if family.model_dir_resolver is not None:
-            return self._resolve_model_dir_spec(family, hf_config)
+            return self._resolve_model_dir_spec(family=family, hf_config=hf_config)
         # The Rust pipeline always resizes, rescales by 1/255 and normalizes;
         # Rust's fused normalize constants assume that factor. Anything else
         # would silently produce different features.

@@ -10,8 +10,8 @@ use dynamo_multimodal::image::decode::{DecodeLimits, decode_rgb_exif_transposed}
 use dynamo_multimodal::image::resize::Resample;
 use dynamo_multimodal::models::nemotron_vl::NemotronVlSpec;
 use dynamo_multimodal::processor::{
-    DecodedMedia, Geometry, MmFamilyProcessor, Modality, NamedTensors, PositionOutput, Tensor,
-    TensorData, TextEncoder,
+    DecodedMedia, MmFamilyProcessor, Modality, NamedTensors, PositionOutput, Tensor, TensorData,
+    TextEncoder,
 };
 use dynamo_multimodal::registry::{ProcessorSpec, build_processor};
 use dynamo_multimodal::video_decode::{Fit, FrameResize, RgbConversion, Video, VideoDecodeLimits};
@@ -266,16 +266,6 @@ impl MmProcessor {
             if let Some((name, _)) = aux.iter_mut().find(|(name, _)| name == "grid_thws") {
                 *name = "image_grid_thw".into();
             }
-            if self.nemotron.is_some()
-                && let Some(Geometry::FrameGroups { tokens, .. }) = &item.geometry
-            {
-                let count = |n: usize| Tensor {
-                    shape: vec![1],
-                    data: TensorData::I64(vec![n as i64]),
-                };
-                aux.push(("frames_per_video".into(), count(item.feature.shape[0])));
-                aux.push(("frame_groups".into(), count(tokens.len())));
-            }
             outputs[slot] = Some(MmOutputItem {
                 modality: item.modality,
                 feature: item.feature,
@@ -327,9 +317,13 @@ impl MmProcessor {
         let sampling = match policy {
             VideoPolicy::Qwen(sampling) => sampling,
             VideoPolicy::AtSource(frames) => {
-                limits.max_output_bytes = MAX_DECODED_BYTES;
                 let indices = (frames.select(&video.hints, info.frame_count, info.average_fps))
                     .map_err(mm_error)?;
+                limits.max_output_bytes = match frames {
+                    // `muse_spark_omni.py` reads, and checks, one frame at a time.
+                    SourceFrames::Muse(_) => MAX_DECODED_BYTES.saturating_mul(indices.len()),
+                    _ => MAX_DECODED_BYTES,
+                };
                 return decode_frames(source, video.bytes, indices, None, &limits);
             }
         };
@@ -443,9 +437,7 @@ fn decode_audio(bytes: &[u8]) -> Result<MmDecoded, ProcessorError> {
     // Python decodes other containers through FFmpeg; only WAV and FLAC have parity fixtures.
     let wav = bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE".as_slice());
     if !wav && !bytes.starts_with(b"fLaC") {
-        return Err(ProcessorError::InvalidRequest(
-            "audio: only WAV and FLAC input is supported".into(),
-        ));
+        return Err("audio: only WAV and FLAC input is supported".into());
     }
     let DecodedMedia::Audio {
         samples,
@@ -506,26 +498,29 @@ fn merge_videos(videos: Vec<MmOutputItem>) -> Option<MmOutputItem> {
     let hashes: Vec<u8> = (videos.iter())
         .flat_map(|video| video.hash.to_le_bytes())
         .collect();
+    let counts = |count: fn(&MmOutputItem) -> usize| Tensor {
+        shape: vec![videos.len()],
+        data: TensorData::I64(videos.iter().map(|video| count(video) as i64).collect()),
+    };
+    let aux = vec![
+        (
+            "frames_per_video".into(),
+            counts(|video| video.feature.shape[0]),
+        ),
+        ("frame_groups".into(), counts(|video| video.offsets.len())),
+    ];
     let mut merged = videos.into_iter().reduce(|mut merged, video| {
-        join(&mut merged.feature, video.feature);
-        for ((_, counts), (_, count)) in merged.aux.iter_mut().zip(video.aux) {
-            join(counts, count);
+        merged.feature.shape[0] += video.feature.shape[0];
+        match (&mut merged.feature.data, video.feature.data) {
+            (TensorData::Bf16(values), TensorData::Bf16(next)) => values.extend(next),
+            _ => unreachable!("Nemotron's features are bfloat16"),
         }
         merged.offsets.extend(video.offsets);
         merged
     })?;
+    merged.aux = aux;
     merged.hash = content_hash_bytes(&hashes);
     Some(merged)
-}
-
-/// Appends `next` to `tensor` along the first dimension.
-fn join(tensor: &mut Tensor, next: Tensor) {
-    tensor.shape[0] += next.shape[0];
-    match (&mut tensor.data, next.data) {
-        (TensorData::Bf16(values), TensorData::Bf16(next)) => values.extend(next),
-        (TensorData::I64(values), TensorData::I64(next)) => values.extend(next),
-        _ => unreachable!("Nemotron's features are bfloat16 and its counts int64"),
-    }
 }
 
 /// Counts per modality, as `1 image, 2 video`.
