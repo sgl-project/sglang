@@ -4051,8 +4051,9 @@ pub struct MediaSettings {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ModalitySettings {
-    /// Name of a file under `tokenizer_path` to a JSON merge patch (RFC 7396) on it.
-    /// The patch is for this modality only, although another can read the same file.
+    /// A JSON object: the name of each file under `tokenizer_path` to patch, and its
+    /// JSON merge patch (RFC 7396). The patches are for this modality only, although
+    /// another can read the same file.
     #[prost(string, optional, tag = "1")]
     pub config_patches: ::core::option::Option<::prost::alloc::string::String>,
     /// The stages that the engine runs and the checkpoint's processor does not,
@@ -4077,7 +4078,12 @@ pub struct MediaStage {
     /// * reduce: the tokens that the engine drops after the processor.
     #[prost(string, tag = "1")]
     pub kind: ::prost::alloc::string::String,
-    /// The behavior that the stage runs, such as `uniform`.
+    /// The behavior that the stage runs, by the engine code that defines it:
+    ///
+    /// * uniform: `smart_nframes`, then evenly spaced frames.
+    /// * rate_walk: `glm_sample_frame_indices`.
+    /// * clip_pixel_budget: the frame resize of `preprocess_video_sync`.
+    /// * token_pruning: EVS.
     #[prost(string, tag = "2")]
     pub rule: ::prost::alloc::string::String,
     #[prost(string, optional, tag = "3")]

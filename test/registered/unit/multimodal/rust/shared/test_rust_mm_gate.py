@@ -15,11 +15,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from transformers import (
-    Qwen2VLImageProcessor,
-    Qwen2VLVideoProcessor,
-    Qwen3VLVideoProcessor,
-)
+from transformers import Qwen2VLImageProcessor, Qwen3VLVideoProcessor
+from transformers.models.qwen2_vl import Qwen2VLVideoProcessor
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -201,10 +198,15 @@ def qwen_video(select=(), fit=()):
     return {"stages": stages, "inexact": False}
 
 
+def qwen_processor(tokenizer_options=(), **processors):
+    tokenizer = Mock(init_kwargs=dict(tokenizer_options))
+    return Mock(tokenizer=tokenizer, **processors)
+
+
 def resolve(
     arch="Qwen3VLForConditionalGeneration",
     *,
-    processor=Mock(video_processor=Qwen3VLVideoProcessor()),
+    processor=qwen_processor(video_processor=Qwen3VLVideoProcessor()),
     files=None,
     config=None,
     mm_spec=None,
@@ -213,6 +215,7 @@ def resolve(
     **fields,
 ):
     hf_config = SimpleNamespace(architectures=[arch], model_type=model_type, **fields)
+    model_config = SimpleNamespace(hf_config=hf_config)
     with tempfile.TemporaryDirectory() as path:
         for name, body in (files or {}).items():
             Path(path, name).write_text(json.dumps(body))
@@ -225,9 +228,7 @@ def resolve(
         )
         publish(args, role="tokenizer")
         settings = resolve_media_settings(
-            model_config=SimpleNamespace(hf_config=hf_config),
-            processor=processor,
-            mm_spec=mm_spec,
+            model_config=model_config, processor=processor, mm_spec=mm_spec
         )
     settings = json.loads(settings)
     assert settings.pop("audio") == INEXACT
@@ -255,11 +256,10 @@ class TestResolveMediaSettings(CustomTestCase):
             ({**flat, video_file: {}}, flat_image, {video_file: video}),
             (flat, flat_image, {"preprocessor_config.json": video}),
         ]
+        config = {"image": image}
         for files, image_patch, video_patch in cases:
             with self.subTest(files=files):
-                settings = resolve(
-                    files=files, config={"image": image}, token_space=True
-                )
+                settings = resolve(files=files, config=config, token_space=True)
                 expected = {"config_patches": image_patch, "inexact": False}
                 self.assertEqual(settings["image"], expected)
                 self.assertEqual(settings["video"]["config_patches"], video_patch)
@@ -270,7 +270,7 @@ class TestResolveMediaSettings(CustomTestCase):
         settings = resolve(
             "Qwen2VLForConditionalGeneration",
             model_type="qwen2_vl",
-            processor=SimpleNamespace(
+            processor=qwen_processor(
                 image_processor=Qwen2VLImageProcessor(size=image_size),
                 video_processor=Qwen2VLVideoProcessor(size=video_size),
             ),
@@ -304,6 +304,7 @@ class TestResolveMediaSettings(CustomTestCase):
             ({}, {"max_pixels": 0.5}, INEXACT),
             ({}, {"fps": float("inf")}, INEXACT),
             ({"mm_spec": Mock(spec=RustMmSpec, video=None)}, {}, INEXACT),
+            ({"processor": qwen_processor({"max_pixels": 401408})}, {}, INEXACT),
         ]
         for model, config, video in cases:
             with self.subTest(model=model, config=config):
@@ -313,8 +314,8 @@ class TestResolveMediaSettings(CustomTestCase):
     def test_glm_video(self):
         params = {"fps": 2, "max_frames": 640, "step_divisor": 1, "sparse_clip": "walk"}
         walk = {"kind": "select", "rule": "rate_walk", "params": params}
-        sampling = {"do_sample_frames": True, "fps": 1}
-        patches = {"preprocessor_config.json": sampling}
+        patches = {"preprocessor_config.json": {"do_sample_frames": True, "fps": 1}}
+        arch = "Glm4vForConditionalGeneration"
         cases = [
             ({"max_frames": 640}, {}, {"stages": [walk], "inexact": False}),
             ({}, {"fps": 1}, {"config_patches": patches, "inexact": False}),
@@ -323,12 +324,8 @@ class TestResolveMediaSettings(CustomTestCase):
         ]
         for checkpoint, config, video in cases:
             with self.subTest(checkpoint=checkpoint, config=config):
-                video_processor = SimpleNamespace(fps=2, **checkpoint)
-                settings = resolve(
-                    "Glm4vForConditionalGeneration",
-                    processor=SimpleNamespace(video_processor=video_processor),
-                    config={"video": config},
-                )
+                processor = Mock(video_processor=SimpleNamespace(fps=2, **checkpoint))
+                settings = resolve(arch, processor=processor, config={"video": config})
                 expected = {"image": {"inexact": False}, "video": video}
                 self.assertEqual(settings, expected)
 

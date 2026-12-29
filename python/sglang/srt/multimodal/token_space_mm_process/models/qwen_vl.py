@@ -14,6 +14,7 @@ from sglang.srt.multimodal.mrope_rope_index import (
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     FPS_MAX_FRAMES,
+    PRE_QWEN3_VL_MODEL_TYPES,
     QWEN_VIDEO_PREPROCESS_CONFIG_KEYS,
     VIDEO_MAX_PIXELS,
     VIDEO_MIN_PIXELS,
@@ -36,9 +37,6 @@ from sglang.srt.multimodal.token_space_mm_process.serving_spec import (
 )
 from sglang.srt.multimodal.transport.host_copy import copy_to_host
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
-
-# The model types older than Qwen3-VL; the others have HF's Qwen3VLVideoProcessor.
-PRE_QWEN3_VL_MODEL_TYPES = frozenset(("qwen2_vl", "qwen2_5_vl", "qwen3_omni_moe"))
 
 _ITEM_VIDEO_LAYOUT_KEYS = frozenset(
     {

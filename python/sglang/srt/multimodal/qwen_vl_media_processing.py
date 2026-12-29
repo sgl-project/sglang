@@ -42,6 +42,9 @@ FPS = 2.0
 FPS_MIN_FRAMES = 4
 FPS_MAX_FRAMES = 768
 
+# The model types older than Qwen3-VL; the others have HF's Qwen3VLVideoProcessor.
+PRE_QWEN3_VL_MODEL_TYPES = frozenset(("qwen2_vl", "qwen2_5_vl", "qwen3_omni_moe"))
+
 QWEN_VIDEO_PREPROCESS_CONFIG_KEYS = frozenset(
     {
         "fps",
