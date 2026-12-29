@@ -3,7 +3,6 @@
 
 import ctypes
 import queue
-import sys
 import threading
 import unittest
 from collections import namedtuple
@@ -17,6 +16,8 @@ from sglang.srt.managers.cache_controller import HiCacheController, StorageOpera
 from sglang.srt.mem_cache.hicache_storage import (
     STORAGE_BATCH_SIZE,
     HiCacheStorageConfig,
+    PoolName,
+    PoolTransfer,
 )
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -38,11 +39,17 @@ class TestPiecePut(CustomTestCase):
         self.store = Mock()
         self.store.setup.return_value = self.store.register_buffer.return_value = 0
         bindings = SimpleNamespace(
-            MooncakeDistributedStore=lambda: self.store,
             PieceTarget=namedtuple("PieceTarget", "offset total_size write_id"),
             PutItem=namedtuple("PutItem", "key ptrs size target"),
         )
-        self.enterContext(patch.dict(sys.modules, {"mooncake.store": bindings}))
+        self.enterContext(
+            patch.object(pieceput, "import_module", return_value=bindings)
+        )
+        self.enterContext(
+            patch.object(
+                MooncakeStore, "_import_mooncake_store", return_value=lambda: self.store
+            )
+        )
         self.hf = PretrainedConfig()
         self.hf.rope_parameters = {"rope_theta": 10000.0}
         model = SimpleNamespace(
@@ -213,23 +220,48 @@ class TestPiecePut(CustomTestCase):
             self.assertIsNone(self.backend.begin_shared_backup)
             self.store.batch_piece_put.assert_called_once()
 
+    def _backup_controller(self, cls):
+        class BackupController(cls):
+            def __init__(self, backend):
+                self.storage_backend = backend
+                self.storage_config = backend.storage_config
+                self.page_size = backend.mem_pool_host.page_size
+                self.storage_stop_event = threading.Event()
+                self.backup_queue = queue.SimpleQueue()
+                self.page_set_func = self._page_set_zero_copy
+
+        self.backend.pieceput = pieceput.PiecePutPages(self.backend)
+        self.backend.pieceput.epoch = "tp"
+        return BackupController(self.backend)
+
+    def test_sidecar_failure_keeps_primary_write_but_not_ack(self):
+        """A failed Mamba backup must not strand the other ranks' KV pieces."""
+        cc = self._backup_controller(HybridCacheController)
+        self.store.batch_piece_put.return_value = [0, 0]
+        for outcome, expected in [
+            (RuntimeError("sidecar"), 0),
+            ({PoolName.MAMBA: [False]}, 0),
+            ({PoolName.MAMBA: [True]}, 4),
+        ]:
+            self.store.batch_piece_put.reset_mock()
+            extra = PoolTransfer(name=PoolName.MAMBA, keys=["b"])
+            cc.write_storage(self.slots, [], ["a", "b"], extra_pools=[extra])
+            op = cc.backup_queue.get()
+            with patch.object(self.backend, "batch_set_v2", side_effect=[outcome]):
+                cc._page_backup_with_stable_layout(op)
+            self.store.batch_piece_put.assert_called_once()
+            self.assertEqual(op.completed_tokens, expected)
+
     def test_failed_batch_does_not_strand_the_suffix(self):
         keys = [str(i) for i in range(2 * STORAGE_BATCH_SIZE + 1)]
         for cls, write in [
             (HiCacheController, HiCacheController._page_backup),
-            (HybridCacheController, HybridCacheController._page_backup_kv_with_trace),
+            (
+                HybridCacheController,
+                HybridCacheController._page_backup_with_stable_layout,
+            ),
         ]:
-
-            class _BackupController(cls):
-                def __init__(self, backend):
-                    self.storage_backend = backend
-                    self.page_size = backend.mem_pool_host.page_size
-                    self.storage_stop_event = threading.Event()
-                    self.backup_queue = queue.SimpleQueue()
-
-            cc = _BackupController(self.backend)
-            self.backend.pieceput = pieceput.PiecePutPages(self.backend)
-            self.backend.pieceput.epoch = "tp"
+            cc = self._backup_controller(cls)
             for seq, failure in enumerate((False, RuntimeError())):
                 StorageOperation(None, [])
                 cc.write_storage(torch.arange(2 * len(keys)), [], keys)

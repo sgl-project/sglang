@@ -10,6 +10,8 @@ import mmap
 import re
 import time
 import uuid
+from collections import Counter
+from importlib import import_module
 from pathlib import Path
 
 import torch
@@ -38,6 +40,8 @@ def _model_identity():
     if (
         args.load_format == "dummy"
         or args.custom_weight_loader
+        or args.modelopt_quant
+        or args.rl_quant_profile
         or model.pointer_head is not None
     ):
         raise ValueError("weights are not identified by the checkpoint")
@@ -100,8 +104,6 @@ class PiecePutPages:
     """Rank-major layout. Build once, after registering all host pools."""
 
     def __init__(self, backend):
-        from mooncake.store import PieceTarget, PutItem
-
         cfg, pool, options = (
             backend.storage_config,
             backend.mem_pool_host,
@@ -149,7 +151,8 @@ class PiecePutPages:
             if not callable(getattr(self.store, name, None)):
                 raise ValueError(f"Mooncake binding lacks {name}")
         self.pool = pool
-        self.PutItem, self.PieceTarget = PutItem, PieceTarget
+        sdk = import_module("mooncake.store")
+        self.PutItem, self.PieceTarget = sdk.PutItem, sdk.PieceTarget
         self.k_bytes = pool.layout_dim * pool.page_size
         self.rank_bytes = 2 * self.k_bytes
         self.total_bytes = cfg.tp_size * self.rank_bytes
@@ -215,6 +218,14 @@ class PiecePutPages:
         ok = [code in (0, _OBJECT_ALREADY_EXISTS) for code in results]
         if not all(ok):
             self._check_conflicts(keys, results, ok)
+            failures = Counter(code for code, done in zip(results, ok) if not done)
+            if failures:
+                logger.warning(
+                    "Mooncake PiecePut failed for %d/%d pages (error counts: %s)",
+                    failures.total(),
+                    len(keys),
+                    dict(failures),
+                )
         return ok, written, elapsed
 
     def _check_conflicts(self, keys, results, ok):
@@ -363,9 +374,17 @@ def select_tp_pages(backend, group):
     pages = None
     offer = None
     try:
-        if (
-            (cfg.extra_config or {}).get("enable_pieceput", True) is True
-            and cfg.pp_size == 1
+        enabled = (cfg.extra_config or {}).get("enable_pieceput", True)
+        if not isinstance(enabled, bool):
+            logger.warning(
+                "Mooncake primary KV route=native reason=enable_pieceput must be a boolean"
+            )
+        elif not enabled:
+            logger.info(
+                "Mooncake primary KV route=native reason=enable_pieceput is false"
+            )
+        elif (
+            cfg.pp_size == 1
             and cfg.tp_size == size
             and cfg.tp_rank == dist.get_rank(group)
         ):

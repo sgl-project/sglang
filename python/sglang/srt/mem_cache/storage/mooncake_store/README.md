@@ -134,7 +134,10 @@ Each TP group selects the layout at attach time after checking for matching
 keys and probing registered writes and reads. Prefill and decode offload
 derive the same keys from the checkpoint revision, resolved model settings
 (including RoPE), logical KV dtype and page format. Compatible Hub and local
-snapshot paths can share pages.
+snapshot paths can share pages. For local weights, use an HF
+`snapshots/<40-hex-commit>` directory or pass the matching 40-character
+commit SHA with `--revision`. Without a verified revision, or with
+`--modelopt-quant` or `--rl-quant-profile`, the backend uses native keys.
 
 PiecePut keys use `sglang-piece-v1:<digest>:<page_hash>`. Setting
 `extra_backend_tag` to `team-a` adds a visible `team-a_` prefix for filtering
