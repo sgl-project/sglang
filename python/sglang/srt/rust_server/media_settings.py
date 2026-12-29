@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence
+from typing import TYPE_CHECKING, Any, List, Optional
 
 from sglang.api.v1 import api_types as api
 from sglang.srt.hf_transformers.common import (
@@ -53,23 +53,30 @@ def resolve_media_settings(
         # HF merges media options in tokenizer_config.json into only some calls.
         options = {"fps", "min_pixels", "max_pixels"}
         merged = processor.tokenizer.init_kwargs.keys() & options
+        loaded = {}
+        if hf_config.model_type == "qwen2_vl":
+            # get_processor replaces the size, and HF uses the image size for video too.
+            size = processor.image_processor.size
+            loaded = {
+                "size": None,
+                "min_pixels": size["shortest_edge"],
+                "max_pixels": size["longest_edge"],
+            }
         if not merged and _sets_only(image_config, "min_pixels", "max_pixels"):
-            size = _loaded_size(
-                model_type=hf_config.model_type, processor=processor.image_processor
-            )
-            image = _patched(modality="image", config={**size, **image_config})
+            config = {**loaded, **image_config}
+            image = _patched(modality="image", config=config, stages=[])
         # A Rust pipeline without a video spec refuses video.
         refused = isinstance(mm_spec, RustMmSpec) and mm_spec.video is None
         if not merged and not refused:
             video = _qwen_video(
                 model_type=hf_config.model_type,
+                config=loaded,
                 video_processor=processor.video_processor,
                 video_config=video_config,
                 token_space=name == _QWEN_TOKEN_SPACE_STRATEGY,
             )
     elif name == _GLM_PROCESSOR:
-        if not image_config:
-            image = api.ModalitySettings()
+        image = _INEXACT if image_config else api.ModalitySettings()
         video = _glm_video(
             video_processor=processor.video_processor, video_config=video_config
         )
@@ -82,7 +89,7 @@ def resolve_media_settings(
     return json.dumps(settings.to_json_value())
 
 
-def _sets_only(config: Dict[str, Any], *keys: str) -> bool:
+def _sets_only(config: dict, *keys: str) -> bool:
     """Whether ``config`` holds only ``keys``, as whole numbers or a decimal ``fps``."""
     # JSON readers keep a number exact up to 2**53; an infinity is above it.
     return config.keys() <= set(keys) and all(
@@ -91,15 +98,8 @@ def _sets_only(config: Dict[str, Any], *keys: str) -> bool:
     )
 
 
-def _loaded_size(*, model_type: str, processor: Any) -> Dict[str, Any]:
-    if model_type != "qwen2_vl":
-        return {}
-    # get_processor replaces the size. The file's min_pixels and max_pixels would win.
-    return {"min_pixels": None, "max_pixels": None, "size": dict(processor.size)}
-
-
 def _patched(
-    *, modality: str, config: Dict[str, Any], stages: Sequence[api.MediaStage] = ()
+    *, modality: str, config: dict, stages: List[api.MediaStage]
 ) -> api.ModalitySettings:
     """Settings with ``config`` as a patch on the file that transformers loads it from."""
     if not config:
@@ -121,8 +121,9 @@ def _patched(
 def _qwen_video(
     *,
     model_type: str,
+    config: dict,
     video_processor: Any,
-    video_config: Dict[str, Any],
+    video_config: dict,
     token_space: bool,
 ) -> api.ModalitySettings:
     from sglang.srt.multimodal import qwen_vl_media_processing as media
@@ -135,12 +136,14 @@ def _qwen_video(
     }
     if not _sets_only(video_config, "fps", "min_frames", "max_frames", *limits):
         return _INEXACT
-    config = _loaded_size(model_type=model_type, processor=video_processor)
     is_qwen3 = model_type not in media.PRE_QWEN3_VL_MODEL_TYPES
+    if not is_qwen3 and video_processor.do_sample_frames:
+        # HF samples the selected frames again.
+        return _INEXACT
     qwen3_token_space = token_space and is_qwen3
     if qwen3_token_space:
         # The engine turns off the HF processor's own resize.
-        config["do_resize"] = False
+        config = {"do_resize": False}
         factor = video_processor.patch_size * video_processor.merge_size
         limits = media.qwen3_vl_video_pixel_limits(factor)
     budget = {key: video_config.get(key, value) for key, value in limits.items()}
@@ -161,9 +164,7 @@ def _qwen_video(
     return _patched(modality="video", config=config, stages=[select, fit])
 
 
-def _glm_video(
-    *, video_processor: Any, video_config: Dict[str, Any]
-) -> api.ModalitySettings:
+def _glm_video(*, video_processor: Any, video_config: dict) -> api.ModalitySettings:
     from sglang.srt.multimodal.processors import glm4v
 
     checkpoint = glm4v.glm_processor_video_config(video_processor)
@@ -176,7 +177,7 @@ def _glm_video(
     if "max_frames" not in merged:
         # The engine calls the checkpoint's sample_frames for every video.
         sampling = {"do_sample_frames": True, **video_config}
-        return _patched(modality="video", config=sampling)
+        return _patched(modality="video", config=sampling, stages=[])
     # glm_sample_frame_indices has no keep-every-frame branch for a short clip.
     params = {**merged, "step_divisor": 1, "sparse_clip": "walk"}
     walk = api.MediaStage(kind="select", rule="rate_walk", params=params)

@@ -259,7 +259,7 @@ message GetModelInfoResponse {
   // The HF config's `model_type` and `architectures`.
   optional string model_type = 10 [(sglang.json.v1.field_json).emit_null_when_absent = true];
   repeated string architectures = 11;
-  // Unset when this server processes no media.
+  // Unset when no media processor of SGLang runs in this server.
   MediaSettings media_settings = 12;
 }
 

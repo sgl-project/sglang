@@ -4032,7 +4032,7 @@ pub struct GetModelInfoResponse {
     pub model_type: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, repeated, tag = "11")]
     pub architectures: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// Unset when this server processes no media.
+    /// Unset when no media processor of SGLang runs in this server.
     #[prost(message, optional, tag = "12")]
     pub media_settings: ::core::option::Option<MediaSettings>,
 }
