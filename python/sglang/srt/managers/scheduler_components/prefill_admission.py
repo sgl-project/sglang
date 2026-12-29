@@ -48,12 +48,14 @@ from typing import (
     Union,
 )
 
-from sglang.srt.beam_search.batch_tail import beam_decode_budget
 from sglang.srt.managers.req import Req, RetractionAction
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
     retract_victim,
     split_cached_prefix_by_tier,
+)
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
 )
 from sglang.srt.mem_cache.allocator.base import scala_ledger_of
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
@@ -77,12 +79,6 @@ if TYPE_CHECKING:
     )
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.scala.prefill_budget import ScalaPrefillGraph
-
-# Clip the estimation of max_new_tokens for the request whose max_new_tokens is very large.
-# This can prevent the server from being too conservative.
-# Note that this only clips the estimation in the scheduler but does not change the stop
-# condition. The request can still generate tokens until it hits the unclipped max_new_tokens.
-CLIP_MAX_NEW_TOKENS = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
 
 
 @lru_cache(maxsize=1)
@@ -253,7 +249,7 @@ class PrefillAdder:
         self.running_batch = running_batch
         # Finished prefills hold KV until decode pulls it (PD prefill).
         self.kv_awaiting_transfer = kv_awaiting_transfer
-        self.new_token_ratio = new_token_ratio
+        self.estimator = DecodeTokenEstimator(new_token_ratio=new_token_ratio)
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
 
@@ -292,13 +288,10 @@ class PrefillAdder:
         self.reprocessed_log_input_tokens = 0
 
         if running_batch is not None:
-            # Estimate the offset in the remaining token space
             running_new_tokens = [
-                self._get_running_request_total_token_offset(r)
-                for r in running_batch.reqs
+                self.estimator.running_decode(r) for r in running_batch.reqs
             ]
-            self.memory_budget.total_offset += sum(running_new_tokens)
-            self.memory_budget.reserve_running_windows(
+            self.memory_budget.reserve_running_requests(
                 running_batch.reqs, max_new_tokens=running_new_tokens
             )
 
@@ -362,26 +355,6 @@ class PrefillAdder:
 
         return AddReqResult.OTHER
 
-    def _get_running_request_total_token_offset(self, req: Req) -> int:
-        # Fixed-length requests cannot benefit from the early-EOS estimate.
-        ratio = 1.0 if req.sampling_params.ignore_eos else self.new_token_ratio
-        return beam_decode_budget(
-            req,
-            min(
-                (req.sampling_params.max_new_tokens - len(req.output_ids)),
-                CLIP_MAX_NEW_TOKENS,
-            )
-            * ratio,
-        )
-
-    def _admitted_decode_tokens(self, req: Req) -> int:
-        """The decode the total budget charges a request admitted whole, or a
-        chunked one once its rest is committed: clipped, or a beam group's
-        slots."""
-        return beam_decode_budget(
-            req, min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
-        )
-
     def mm_patches_fit(
         self, req: Req, start: int = 0, end: Optional[int] = None
     ) -> bool:
@@ -428,25 +401,15 @@ class PrefillAdder:
     def cur_rem_tokens(self):
         return self.memory_budget.remaining_current
 
-    def _remaining_decode_tokens(self, req: Req) -> int:
-        """Tokens a request may still decode, for capacity checks.
-        Remaining, then clipped: clip-then-subtract would zero out a request
-        that has already generated >= CLIP tokens but still has a long decode
-        ahead, under-reserving its remaining decode."""
-        return beam_decode_budget(
-            req,
-            min(
-                max(req.sampling_params.max_new_tokens - len(req.output_ids), 0),
-                CLIP_MAX_NEW_TOKENS,
-            ),
-        )
-
     def _prefill_lengths(
         self, req: Req, block: Optional[BlockConstraint]
     ) -> tuple[int, int]:
         if block is not None:
             return block.input_tokens, block.output_tokens
-        return len(req.full_untruncated_fill_ids), self._remaining_decode_tokens(req)
+        return (
+            len(req.full_untruncated_fill_ids),
+            self.estimator.admitted_decode(req),
+        )
 
     def _check_prefill_budget(
         self,
@@ -571,13 +534,10 @@ class PrefillAdder:
                 - extend_len
                 if is_chunked
                 else 0,
-                deferred_max_new_tokens=self._admitted_decode_tokens(req)
+                deferred_max_new_tokens=self.estimator.admitted_decode(req)
                 if is_chunked
                 else 0,
                 commit_unfinished=commit_unfinished,
-                decode_check_override=0
-                if is_chunked
-                else self._remaining_decode_tokens(req),
                 checked_input_tokens=(
                     self.ceil_paged_tokens(host_hit_tokens + extend_len)
                     + self.per_req_token_overhead
@@ -912,7 +872,7 @@ class PrefillAdder:
             slot_reserve=slot_reserve,
             prefix_len=req.prefix_len,
             extend_len=new_len,
-            max_new_tokens=0 if rest else self._admitted_decode_tokens(req),
+            max_new_tokens=0 if rest else self.estimator.admitted_decode(req),
             state_slots=self.memory_budget.request_state_slots(req),
             chunk_limit=chunk_limit,
             is_chunked=bool(rest),
@@ -1019,7 +979,7 @@ class PrefillAdder:
             req,
             state_slots=self.memory_budget.request_state_slots(req),
             extend_input_len=cand_extend_input_len,
-            max_new_tokens=self._remaining_decode_tokens(req),
+            max_new_tokens=self.estimator.admitted_decode(req),
             chunk_limit=limit,
             chunk_align=self.cuts.grid if self.cuts.grid > 1 else None,
         )
@@ -1032,18 +992,28 @@ class PrefillAdder:
         return new_len, _rem_tokens
 
     @contextmanager
-    def _lock_node(self, last_node: TreeNode, *, lock_host: bool = False):
+    def _lock_node(
+        self,
+        last_node: TreeNode,
+        *,
+        lock_host: bool = False,
+        track_window_lock: bool = False,
+    ):
         host_lock_params = (
             self.tree_cache.inc_host_lock_ref(last_node).to_dec_params()
             if lock_host
             else None
         )
         try:
-            lock = self.tree_cache.lock(last_node)
-            try:
-                yield None
-            finally:
-                self.tree_cache.unlock(lock)
+            if track_window_lock and hasattr(self.memory_budget, "lock_prefix"):
+                with self.memory_budget.lock_prefix(last_node):
+                    yield None
+            else:
+                lock = self.tree_cache.lock(last_node)
+                try:
+                    yield None
+                finally:
+                    self.tree_cache.unlock(lock)
         finally:
             if host_lock_params is not None:
                 self.tree_cache.dec_host_lock_ref(last_node, host_lock_params)
@@ -1132,9 +1102,9 @@ class PrefillAdder:
         them: a running request at the decode ratio, an admitted one whole."""
         return sum(
             (
-                self._get_running_request_total_token_offset(r)
+                self.estimator.running_decode(r)
                 if running
-                else self._admitted_decode_tokens(r)
+                else self.estimator.admitted_decode(r)
             )
             for r in reqs
             if not self._exact_length(r)
@@ -1216,7 +1186,7 @@ class PrefillAdder:
 
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
-        with self._lock_node(req.last_node):
+        with self._lock_node(req.last_node, track_window_lock=req.prefix_len > 0):
             admission = self._select_prefill_admission(
                 req,
                 block=block,
@@ -1271,7 +1241,7 @@ class PrefillAdder:
                 return _REJECTED[AddReqResult.OTHER]
 
             if req.needs_host_load_back():
-                load_max_new = min(max_new, admission.max_new_tokens)
+                load_max_new = admission.max_new_tokens
                 # Reclaim can write back device victims and evict host leaves.
                 # Pin the selected host/aux match until load-back owns its locks.
                 with (
@@ -1332,9 +1302,7 @@ class PrefillAdder:
                     )
                     max_new_tokens = admission.max_new_tokens
                     if admission.is_chunked and not is_chunked:
-                        max_new_tokens = min(
-                            req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS
-                        )
+                        max_new_tokens = self.estimator.admitted_decode(req)
                     admission = msgspec.structs.replace(
                         admission,
                         prefix_len=prefix_len,
@@ -1368,9 +1336,7 @@ class PrefillAdder:
                         req,
                         prefix_len=admission.prefix_len,
                         extend_len=admission.extend_len,
-                        max_new_tokens=0
-                        if admission.is_chunked
-                        else beam_decode_budget(req, admission.max_new_tokens),
+                        max_new_tokens=admission.max_new_tokens,
                         state_slots=state_slots,
                         chunk_limit=admission.chunk_limit,
                         is_chunked=admission.is_chunked,
@@ -1496,7 +1462,6 @@ class PrefillAdder:
             return AddReqResult.OTHER
 
         is_chunked = False
-        max_new_tokens = min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
         tile_tokens = input_tokens
         if block is not None:
             assert truncation_align_size is None, (
@@ -1530,12 +1495,14 @@ class PrefillAdder:
             is_chunked = True
             max_new_tokens = 0
             tile_tokens = extend_len
+        else:
+            max_new_tokens = self.estimator.admitted_decode(req)
 
         cost = self._price_prefill(
             req,
             prefix_len=prefix_len,
             extend_len=extend_len,
-            max_new_tokens=0 if is_chunked else beam_decode_budget(req, max_new_tokens),
+            max_new_tokens=max_new_tokens,
             state_slots=state_slots,
             chunk_limit=chunk_tokens_limit,
             is_chunked=is_chunked,
@@ -1612,10 +1579,11 @@ class PrefillAdder:
         )
 
         preemptible_reqs = []
+        preemptible_tokens = []
         min_tokens_to_remove = (
             len(req.full_untruncated_fill_ids)
             - req.prefix_len
-            + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+            + self.estimator.admitted_decode(req)
             - self.memory_budget.remaining_for_preemption(req)
         )
         for running_req in sorted_valid_running_reqs:
@@ -1623,10 +1591,10 @@ class PrefillAdder:
             priority_diff = (req.priority - running_req.priority) * (-priority_sign)
 
             if priority_diff > self.priority_scheduling_preemption_threshold:
+                victim_tokens = self.estimator.running_decode(running_req)
                 preemptible_reqs.append(running_req)
-                min_tokens_to_remove -= self._get_running_request_total_token_offset(
-                    running_req
-                )
+                preemptible_tokens.append(victim_tokens)
+                min_tokens_to_remove -= victim_tokens
                 if min_tokens_to_remove <= 0:
                     break
             else:
@@ -1636,16 +1604,16 @@ class PrefillAdder:
         if len(preemptible_reqs) == 0 or min_tokens_to_remove > 0:
             return False
 
-        # Preempt running requests. Release allocated resources for immediate usage.
+        # Release budget headroom before retract_victim resets KV cursors.
+        self.memory_budget.release_running_requests(
+            preemptible_reqs, max_new_tokens=preemptible_tokens
+        )
         preemptible_reqs = set(preemptible_reqs)
         keep_indices = []
         refused = []
         release_counter = 0
         for i, running_req in enumerate(self.running_batch.reqs):
             if running_req in preemptible_reqs:
-                self.memory_budget.total_offset -= (
-                    self._get_running_request_total_token_offset(running_req)
-                )
                 release_counter += 1
                 if retract_victim(
                     running_req,

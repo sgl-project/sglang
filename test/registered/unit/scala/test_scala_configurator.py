@@ -392,7 +392,6 @@ def make_configurator(
         spec_algorithm=SpeculativeAlgorithm.NONE,
         is_draft_worker=is_draft_worker,
         post_capture_kv_active=False,
-        spec_aux_config=None,
         is_hybrid_swa=False,
         is_hybrid_swa_compress=False,
         use_mla_backend=use_mla_backend,

@@ -927,8 +927,28 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 and not get_platform().is_sm120
             ):
                 raise RuntimeError("MXFP4 Marlin requires SM90+.")
-            # On CUDA, create_weights always registers a w13 bias (zeros when
-            # the checkpoint has none), and the Marlin path passes it on.
+            if self.use_marlin and not self.use_deepgemm_mxfp4_w4a16_valu:
+                # Drop bias placeholders when unrequested or all zero so Marlin/Humming skip bias ops.
+                for bias_name in ("w13_weight_bias", "w2_weight_bias"):
+                    bias = getattr(layer, bias_name, None)
+                    if bias is not None and (
+                        not self.with_bias or not bias.any().item()
+                    ):
+                        delattr(layer, bias_name)
+
+                if get_platform().is_sm90:
+                    from sglang.srt.layers.quantization.mxfp4_humming_sm90_moe import (
+                        is_humming_mxfp4_sm90_supported,
+                        prepare_mxfp4_layer_for_humming,
+                    )
+
+                    if is_humming_mxfp4_sm90_supported(layer, self):
+                        prepare_mxfp4_layer_for_humming(
+                            layer,
+                            self.hidden_size,
+                            self.intermediate_size_per_partition,
+                        )
+                        return
             if not check_moe_marlin_supports_layer(
                 layer, 32, allow_tile_padding=True, has_w13_bias=True
             ):
@@ -1336,7 +1356,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 cuda_mxfp4_prefill_moe_supported,
             )
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
-                reserve_trtllm_mxfp4_moe_workspace,
+                reserve_trtllm_moe_workspace,
             )
 
             is_gated = getattr(runner_config, "is_gated", True)
@@ -1364,11 +1384,17 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 )
             )
             if not layer.use_cuda_mxfp4_prefill_moe:
-                reserve_trtllm_mxfp4_moe_workspace(
+                reserve_trtllm_moe_workspace(
                     layer=layer,
                     hidden_size=self.hidden_size,
                     intermediate_size=self.intermediate_size_per_partition,
-                    precision=self.flashinfer_mxfp4_moe_precision,
+                    quant_mode=(
+                        "mxfp4_mxfp8"
+                        if self.flashinfer_mxfp4_moe_precision == "default"
+                        else "mxfp4_bf16"
+                    ),
+                    weight_scale_1=layer.w13_weight_scale,
+                    weight_scale_2=layer.w2_weight_scale,
                 )
             return
         if self.use_aiter_moe:
@@ -2039,11 +2065,22 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         return self.runner.run(dispatch_output, quant_info)
 
     def _apply_marlin(self, layer, dispatch_output):
-        """MXFP4 x BF16 MoE via the Marlin runner. The quant_info (incl. the
-        dispatcher's EP mapping) is shared with
+        """MXFP4 x BF16 MoE via Humming SM90 W4A16 (when supported) or the Marlin runner.
+
+        The quant_info (incl. the dispatcher's EP mapping) is shared with
         :class:`~sglang.srt.layers.quantization.mxfp4_marlin_moe.Mxfp4MarlinMoEMethod`;
         only the input padding is local (``hidden_size`` is pre-rounded to the
-        Marlin-padded width at create_weights)."""
+        Marlin-padded width at create_weights).
+        """
+        if getattr(layer, "_use_humming_mxfp4", False):
+            from sglang.srt.layers.quantization.mxfp4_humming_sm90_moe import (
+                apply_humming_mxfp4_moe,
+            )
+
+            return apply_humming_mxfp4_moe(
+                layer, dispatch_output, self.hidden_size, self.hidden_pad
+            )
+
         from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
             build_marlin_moe_quant_info,
         )

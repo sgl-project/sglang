@@ -10,6 +10,14 @@
   },
   "redirects": [
     {
+      "source": "/cookbook/autoregressive/overview",
+      "destination": "/cookbook/autoregressive/intro"
+    },
+    {
+      "source": "/cookbook/diffusion/overview",
+      "destination": "/cookbook/diffusion/intro"
+    },
+    {
       "source": "/cookbook/use-cases/robotics-physical-ai",
       "destination": "/cookbook/browse/by-use-case#robotics"
     },
@@ -916,6 +924,14 @@
     {
       "source": "/diffusion.html",
       "destination": "/docs/sglang-diffusion/index"
+    },
+    {
+      "source": "/cookbook/diffusion/MAGI/MAGI-2",
+      "destination": "/cookbook/diffusion/SandAI/MAGI-2-preview"
+    },
+    {
+      "source": "/cookbook/diffusion/MAGI/MAGI-2-Base",
+      "destination": "/cookbook/diffusion/SandAI/MAGI-2"
     }
   ],
   "colors": {
@@ -1756,13 +1772,6 @@
                     ]
                   },
                   {
-                    "group": "MAGI",
-                    "tag": "NEW",
-                    "pages": [
-                      "cookbook/diffusion/MAGI/MAGI-2"
-                    ]
-                  },
-                  {
                     "group": "Meituan",
                     "pages": [
                       "cookbook/diffusion/LongCat/LongCat-Image"
@@ -1820,6 +1829,14 @@
                     "tag": "NEW",
                     "pages": [
                       "cookbook/diffusion/Runway/Praxis-1"
+                    ]
+                  },
+                  {
+                    "group": "Sand.ai",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/diffusion/SandAI/MAGI-2",
+                      "cookbook/diffusion/SandAI/MAGI-2-preview"
                     ]
                   },
                   {

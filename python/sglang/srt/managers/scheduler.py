@@ -1329,7 +1329,7 @@ class Scheduler(
         tic = time.perf_counter()
         allocate_target_memory_pool(
             tp_worker=self.tp_worker,
-            draft_worker=self.spec_worker,
+            spec_worker=self.spec_worker,
         )
         # Lands the retraction backend on the disagg bag before the draft
         # worker's HiCache plan and CPU-retraction registration read it.
@@ -1400,7 +1400,7 @@ class Scheduler(
                 measure_post_capture_transient(self)
         self.kv_cache_allocation_time += finalize_post_capture_kv(
             tp_worker=self.tp_worker,
-            draft_worker=self.spec_worker,
+            spec_worker=self.spec_worker,
         )
         agree_on_stage_request_capacity(tp_worker=self.tp_worker)
 
