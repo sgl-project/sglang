@@ -629,10 +629,16 @@ def _mx_exchange(x, exchange):
     ).flatten(-2)
 
 
-def _pre_norm(norm, x, ids):
+def _consume_fused_pre_norm(norm, x) -> bool:
     fused = _FUSED_PRE_NORM.get()
     if fused is not None and fused[0] is norm and fused[1] is x:
         _FUSED_PRE_NORM.set(None)
+        return True
+    return False
+
+
+def _pre_norm(norm, x, ids):
+    if _consume_fused_pre_norm(norm, x):
         return x
     if (
         x.shape[1] == 6144
@@ -2940,15 +2946,20 @@ class _Dense(nn.Module):
 
     def forward(self, x, ids):
         if not self.chunk_rows or len(x) <= self.chunk_rows:
-            return self._forward_dense(x, ids)
+            return self._forward_dense(_pre_norm(self.pre_norm, x, ids), ids)
+        # _FUSED_PRE_NORM matches whole-tensor identity, which x[sl] breaks.
+        normed = _consume_fused_pre_norm(self.pre_norm, x)
         out = torch.empty_like(x)
         for start in range(0, len(x), self.chunk_rows):
             sl = slice(start, start + self.chunk_rows)
-            out[sl] = self._forward_dense(x[sl], ids[sl] if ids.numel() > 1 else ids)
+            chunk_ids = ids[sl] if ids.numel() > 1 else ids
+            out[sl] = self._forward_dense(
+                x[sl] if normed else _pre_norm(self.pre_norm, x[sl], chunk_ids),
+                chunk_ids,
+            )
         return out
 
     def _forward_dense(self, x, ids):
-        x = _pre_norm(self.pre_norm, x, ids)
         out = _swiglu_linear(self.down_proj, self.gate_up_proj(x, ids), ids)
         return self.tp_group.all_reduce(out) if self.tp_size > 1 else out
 
