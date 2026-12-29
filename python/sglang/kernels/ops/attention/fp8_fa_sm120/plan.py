@@ -2,7 +2,9 @@
 """FP8 attention on SGLang's [S, H, 128] strided BF16 views.
 
 fp8_attention() quantizes Q/K/V per head with the fused Triton passes, runs the CuTe-DSL
-kernel and returns (output [S, H, 128] BF16, lse [H, S] FP32). The compiled kernel is
+kernel and returns (output [S, H, 128] BF16, lse [H, S] FP32). fp8_attention_quantized()
+runs the same kernel on operands already quantized by the same recipe (a Ulysses exchange
+in the kernel's format) and returns the same bytes. The compiled kernel is
 cached per (sequence, heads, device); the E4M3, scale, output and LSE buffers come from
 the caching allocator on every call and belong to the caller, nothing is retained
 between calls.
@@ -18,7 +20,10 @@ import msgspec
 import torch
 from cutlass.cute.runtime import from_dlpack
 
-from sglang.kernels.ops.attention.fp8_fa_sm120.fused_prep import fused_prepare
+from sglang.kernels.ops.attention.fp8_fa_sm120.fused_prep import (
+    fused_prepare,
+    pack_quantized,
+)
 from sglang.kernels.ops.attention.fp8_fa_sm120.kernel import fp8_attention_host
 
 logger = logging.getLogger(__name__)
@@ -59,6 +64,39 @@ def validate_inputs(q, k, v, softmax_scale):
             raise ValueError("Token rows must be aligned to 16 bytes")
         if tensor.stride() != q.stride():
             raise ValueError("Q/K/V must share strides")
+    scale = HEAD_DIM**-0.5 if softmax_scale is None else float(softmax_scale)
+    if not math.isfinite(scale):
+        raise ValueError("Softmax scale must be finite")
+    return scale
+
+
+def _validate_quantized(q, k, v, scales, softmax_scale):
+    """Strided [S, H, 128] E4M3 views sharing strides, scales [3, H] FP32."""
+    if (
+        q.ndim != 3
+        or q.shape[-1] != HEAD_DIM
+        or q.shape != k.shape
+        or q.shape != v.shape
+        or min(q.shape[:2]) < 1
+    ):
+        raise ValueError("Q/K/V must have equal shape [sequence, heads, 128]")
+    for tensor in (q, k, v):
+        if (
+            not tensor.is_cuda
+            or tensor.device != q.device
+            or tensor.dtype != torch.float8_e4m3fn
+            or tensor.stride(-1) != 1
+            or tensor.stride() != q.stride()
+        ):
+            raise ValueError(
+                "Q/K/V must be E4M3 views on one CUDA device with one stride set"
+            )
+    if (
+        scales.shape != (3, q.shape[1])
+        or scales.dtype != torch.float32
+        or scales.device != q.device
+    ):
+        raise ValueError("scales must be FP32 [3, heads] on the operands' device")
     scale = HEAD_DIM**-0.5 if softmax_scale is None else float(softmax_scale)
     if not math.isfinite(scale):
         raise ValueError("Softmax scale must be finite")
@@ -124,9 +162,38 @@ def fp8_attention(q, k, v, softmax_scale=None):
     return _fp8_attention(q, k, v, softmax_scale, block_scaled_mma=True)
 
 
+def fp8_attention_quantized(q, k, v, scales, softmax_scale=None):
+    """fp8_attention() on [S, H, 128] E4M3 views and their per-head scales [3, H].
+
+    The operands must carry fused_prepare()'s bytes for the same BF16 inputs, such as
+    quantize_heads_destination_major() records after the exchange; the output is then
+    bit-equal to fp8_attention() on those inputs.
+    """
+    scale = _validate_quantized(q, k, v, scales, softmax_scale)
+
+    def prepare(workspace):
+        workspace.scales.copy_(scales)
+        pack_quantized(
+            q.permute(1, 0, 2), k.permute(1, 0, 2), v.permute(1, 0, 2), workspace
+        )
+
+    return _run(q, scale, prepare, block_scaled_mma=True)
+
+
 def _fp8_attention(q, k, v, softmax_scale, block_scaled_mma):
     # block_scaled_mma is not a user option: the output is bit-equal either way.
-    scale = validate_inputs(q, k, v, softmax_scale)
+    def prepare(workspace):
+        fused_prepare(
+            q=q.permute(1, 0, 2),
+            k=k.permute(1, 0, 2),
+            v=v.permute(1, 0, 2),
+            workspace=workspace,
+        )
+
+    return _run(q, validate_inputs(q, k, v, softmax_scale), prepare, block_scaled_mma)
+
+
+def _run(q, scale, prepare, block_scaled_mma):
     kernel_scale = cutlass.Float32(scale)
     key = (*kernel_key(q), block_scaled_mma)
 
@@ -151,11 +218,6 @@ def _fp8_attention(q, k, v, softmax_scale, block_scaled_mma):
             )
             _KERNEL_CACHE[key] = compiled
 
-        fused_prepare(
-            q=q.permute(1, 0, 2),
-            k=k.permute(1, 0, 2),
-            v=v.permute(1, 0, 2),
-            workspace=workspace,
-        )
+        prepare(workspace)
         compiled(*views, kernel_scale, stream)
     return workspace.output, workspace.lse

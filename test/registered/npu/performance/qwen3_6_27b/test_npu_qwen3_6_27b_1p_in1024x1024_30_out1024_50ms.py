@@ -8,7 +8,7 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
 )
 from sglang.test.ci.ci_register import register_npu_ci
 
-register_npu_ci(est_time=3600, suite="extra-c-perf-test-2-npu-a3")
+register_npu_ci(est_time=3600, suite="extra-c-perf-test-2-npu-a3", nightly=True)
 register_npu_ci(est_time=3600, suite="nightly-perf-test-2-npu-a3", nightly=True)
 
 QWEN3_6_27B_1024_ENVS = {
@@ -19,8 +19,6 @@ QWEN3_6_27B_1024_ENVS = {
     "HCCL_OP_EXPANSION_MODE": "AIV",
     "SGLANG_SET_CPU_AFFINITY": "1",
     "SGLANG_VIT_ENABLE_CUDA_GRAPH": "1",
-    "SGLANG_NPU_PROFILING": "1",
-    "SGLANG_NPU_PROFILING_STAGE": "prefill",
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE": "128",
     "ASCEND_USE_FIA": "1",
