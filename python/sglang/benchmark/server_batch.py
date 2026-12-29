@@ -1053,7 +1053,7 @@ def should_skip_due_to_max_running_requests(
 def get_report_summary(
     results: List[ServerBatchResult],
     bench_args: ServerBatchArgs,
-    server_args: ServerArgs,
+    world_size: Optional[int],
 ):
     summary = (
         f"\nInput lens: {bench_args.input_len}. Output lens: {bench_args.output_len}."
@@ -1066,6 +1066,9 @@ def get_report_summary(
         hourly_cost_per_gpu = 4  # $4/hour for one B200
     else:
         hourly_cost_per_gpu = 2  # $2/hour for one H100
+    # A worker reports the full DP x TP x PP world, including all replicas.
+    # A router without worker state cannot supply a deployment-wide count.
+    hourly_cost = hourly_cost_per_gpu * world_size if world_size else None
     input_util = 0.7
 
     # sort result by input_len
@@ -1093,15 +1096,19 @@ def get_report_summary(
         headers.append("profile")
 
     for res in results:
-        hourly_cost = hourly_cost_per_gpu * server_args.tp_size
         accept_length = f"{res.acc_length:.2f}" if res.acc_length > 0 else "n/a"
         # 0 when every request's first chunk is also its finish chunk.
         if res.output_throughput > 0:
             itl_ms = f"{1000 * res.batch_size / res.output_throughput:.2f}"
-            output_cost = f"{1e6 / res.output_throughput / 3600 * hourly_cost:.2f}"
         else:
-            itl_ms = output_cost = "n/a"
-        input_cost = 1e6 / (res.input_throughput * input_util) / 3600 * hourly_cost
+            itl_ms = "n/a"
+        input_cost = output_cost = "n/a"
+        if hourly_cost is not None:
+            input_cost = (
+                f"{1e6 / (res.input_throughput * input_util) / 3600 * hourly_cost:.2f}"
+            )
+            if res.output_throughput > 0:
+                output_cost = f"{1e6 / res.output_throughput / 3600 * hourly_cost:.2f}"
         cache_hit_rate = (
             f"{res.cache_hit_rate:.4f}" if res.cache_hit_rate is not None else "n/a"
         )
@@ -1114,7 +1121,7 @@ def get_report_summary(
             f"{res.output_throughput:.2f}",
             accept_length,
             itl_ms,
-            f"{input_cost:.2f}",
+            input_cost,
             output_cost,
             cache_hit_rate,
         ]
@@ -1418,7 +1425,7 @@ def run_benchmark_internal(server_args: ServerArgs, bench_args: ServerBatchArgs)
         return results, server_info
 
     # Print summary
-    summary = get_report_summary(results, bench_args, server_args)
+    summary = get_report_summary(results, bench_args, internal_state.get("world_size"))
     print(summary)
 
     if is_in_ci() and bench_args.append_to_github_summary:
