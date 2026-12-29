@@ -1701,7 +1701,7 @@ class FlashInferAttnBackend(AttentionBackend):
 
         # We perform dequant for chunk prefill/cache reuse.
         pool = self.token_to_kv_pool
-        if getattr(self.forward_metadata, "direct_mis_kv", False):
+        if self.forward_metadata.direct_mis_kv:
             # FA2 accepts the packed projection's row strides. Only add the
             # singleton page-size dimension; do not retain K/V across layers.
             assert k is not None and v is not None

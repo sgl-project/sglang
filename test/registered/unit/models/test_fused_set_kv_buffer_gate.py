@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.layers import radix_attention
 from sglang.srt.layers.attention import fused_set_kv_buffer
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -68,35 +69,32 @@ class TestRadixAttentionRopeStore(CustomTestCase):
             dtype=torch.bfloat16,
             layer_router=SimpleNamespace(sub_pool=lambda _kind: None),
         )
-        batch = SimpleNamespace(dcp_kv_mask=None)
         cases = [
-            (False, False, True),
-            (True, False, True),
-            (True, True, False),
+            (False, None, True),
+            (True, SimpleNamespace(direct_mis_kv=False), True),
+            (True, SimpleNamespace(direct_mis_kv=True), False),
         ]
-        for has_ctx, direct_mis_kv, expected in cases:
+        for is_prefill_only, forward_metadata, expected in cases:
+            batch = SimpleNamespace(
+                is_prefill_only=is_prefill_only,
+                dcp_kv_mask=None,
+            )
             backend = SimpleNamespace(
-                forward_metadata=SimpleNamespace(direct_mis_kv=direct_mis_kv)
+                token_to_kv_pool=pool,
+                forward_metadata=forward_metadata,
             )
             with (
-                self.subTest(has_ctx=has_ctx, direct_mis_kv=direct_mis_kv),
+                self.subTest(
+                    is_prefill_only=is_prefill_only,
+                    direct_mis_kv=getattr(forward_metadata, "direct_mis_kv", None),
+                ),
+                forward_context(ForwardContext(attn_backend=backend)),
                 patch.object(fused_set_kv_buffer, "_is_cuda", True),
                 patch.object(fused_set_kv_buffer, "_is_hip", False),
                 patch.object(
                     fused_set_kv_buffer,
                     "get_parallel",
                     return_value=SimpleNamespace(dcp_enabled=False),
-                ),
-                patch.object(
-                    fused_set_kv_buffer,
-                    "has_forward_context",
-                    return_value=has_ctx,
-                ),
-                patch.object(
-                    fused_set_kv_buffer, "get_attn_backend", return_value=backend
-                ),
-                patch.object(
-                    fused_set_kv_buffer, "get_token_to_kv_pool", return_value=pool
                 ),
                 patch.object(fused_set_kv_buffer, "is_cp_active", return_value=False),
             ):
