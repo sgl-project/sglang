@@ -1,7 +1,6 @@
 ---
 title: "Pipeline Parallelism for Long Context"
-metatags:
-    description: "SGLang pipeline parallelism: reduce TTFT for ultra-long sequences, dynamic chunking, async P2P communication, multi-node deployment."
+description: "SGLang pipeline parallelism: reduce TTFT for ultra-long sequences, dynamic chunking, async P2P communication, multi-node deployment."
 ---
 ## Why Pipeline Parallelism?
 
@@ -21,6 +20,70 @@ The key mechanisms of the implementation include:
 * **Dedicated PP Communication Stream (opt-in):** With `SGLANG_PP_COMM_OVERLAP=1`, PP tensor sends and receives run on their own stream, so an asynchronous send does not hold back the next forward through the scheduler stream. It is available on CUDA, ROCm and Intel XPU. The server logs `PP tensor communication overlap enabled on a dedicated <device> stream` when it is active.
 
 ## Guidance about Dynamic Chunking
+
+### Offline decoder block cost estimates
+
+For experiments with balanced PP, export calibrated decoder costs on CPU with the offline CLI below.
+
+The estimator supports `glm_moe_dsa`, `deepseek_v41_text`, and `qwen4_exp_text`.
+It computes main matrix/core work from the HF text config and explicit execution
+assumptions, then applies one offline coefficient per module/path:
+
+```text
+module_ms = module_GFLOPs * coefficient_ms_per_GFLOP
+block_ms = sum(module_ms) + fixed_shape_auxiliary_ms
+```
+
+The profile must contain:
+
+- `schema_version: 1` and `formula_version: "main-work-v1"`.
+- `model_signature`, computed by `block_cost_estimator.model_signature(config)`.
+- `workload`: `mode: "extend"`, `batch_size`, `cached_tokens` per request, and
+  `new_tokens` per request. These describe a target microbatch, not deployment
+  concurrency. The estimator requires an explicit target workload.
+- `topology`: `attention_tp`, `expert_ep`, and `expert_tp`.
+- `runtime`: `gpu`, `dtype`, `quantization`, the checkpoint's
+  `quantization_config`, `kv_cache_dtype`, `attention_backend`,
+  `linear_attention_backend`, `moe_backend`, and `moe_a2a_backend`. Names must
+  match the resolved runtime; use `null` for absent values.
+- `execution`: explicit backend execution heads and executed KV tile capacity.
+  GLM/Qwen use integer `attention_heads` and `attention_kv_tiles`. DSV uses
+  `attention_kv_tiles` keyed by compression ratio (`"0"`, `"1"`, `"2"`) and a
+  `compression_ratios` array for decoder layers only.
+- `coefficients`: records with `module`, `path`, `coefficient`, and `unit`
+  (`"ms/GFLOP"` or `"ms/token"`). DSV's separate norm/residual activity and
+  Qwen's PLE prefetch use the fixed shape token unit.
+- `calibration`: provenance, training scope, and software/backend details.
+
+All active module/path coefficients are required, including MoE. Invalid profiles
+and runtime mismatches raise an error. There are no built-in hardware efficiency defaults. Estimate coefficients
+offline from module activity at the target shape, for example
+`median(module_ms / module_GFLOPs)`, and retain a separate capture for validation.
+Changing kernels, fusion, software, hardware, workload, or parallel widths requires
+rechecking calibration. The declared metadata does not identify every kernel option.
+
+Export a table directly without importing model or GPU code:
+
+```bash
+python python/sglang/srt/model_executor/block_cost_estimator.py \
+  --config MODEL_CONFIG_JSON --profile CALIBRATION_JSON \
+  --runtime RUNTIME_METADATA_JSON \
+  --batch-size 2 --cached-tokens 130560 --new-tokens 512 \
+  --attention-tp 4 --expert-ep 4 --expert-tp 1 \
+  --output BLOCK_COSTS_JSON
+```
+
+The output includes `costs_ms` and `normalized_costs` in execution order, with
+mean normalized cost 1, plus per-layer FLOPs and module estimates.
+`execution_slot`, `checkpoint_layer_id`, `lap`, and Top-K/ownership metadata are
+separate fields. This version supports one pass through decoder layers;
+looped execution needs a dedicated slot adapter.
+
+These costs estimate the sum of noncollective per-rank module activity. They
+include uniform expected local MoE assignments but do not model routing imbalance
+or expert padding. They do not estimate block wall time, KV/state memory, stage
+endpoint overhead, communication, or PP throughput. The estimator exports costs
+for a splitter to consume; it does not select a partition.
 
 ### Why Dynamic Chunking
 Chunked prefill with a fixed size can cause bubbles in the pipeline, especially when the pp size is large. The main reason behind this phenomenon is that the model has a non-uniform running time, even though each chunk size is identical (brought by the Transformer structure). The larger the prefix sequence length, the longer the running time of the chunk. And these bubbles will be propagated to the next stage, and will significantly degrade the scale efficiency of larger pp ranks.
