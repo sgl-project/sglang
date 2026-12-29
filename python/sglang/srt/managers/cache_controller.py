@@ -1347,6 +1347,9 @@ class HiCacheController:
     def num_unreaped_load_bursts(self) -> int:
         """Load bursts started and not yet popped from ack_load_queue; counts
         only scheduler-thread actions, so every rank agrees on it."""
+        if self.load_enqueue_thread is None:
+            # No loader thread: both fields change on the caller's thread only.
+            return len(self.ack_load_queue) + self._queued_load_bursts
         with self._load_ack_lock:
             return len(self.ack_load_queue) + self._queued_load_bursts
 

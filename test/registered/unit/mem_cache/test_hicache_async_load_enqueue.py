@@ -323,6 +323,8 @@ class TestInlinePath(AsyncLoadEnqueueTestBase):
         self.assertEqual(self.log, expected)
         self.assertEqual(ack.node_ids, [11])
         self.assertEqual(ack.num_tokens, 2)
+        # No loader thread: the unreaped count reads without the ack lock.
+        self.assertEqual(controller.num_unreaped_load_bursts(), 1)
 
     def test_unified_storage_keeps_the_inline_path(self):
         # Its page moves are ordered against a load only on the scheduler thread.
