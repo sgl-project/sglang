@@ -962,6 +962,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     forward_batch.positions.add_(1)
                     if draft_tokens_topk1 is not None:
                         draft_tokens_topk1[:, i + 1 : i + 2].copy_(topk_index)
+                    if mrope_commit is not None:
+                        mrope_commit.add_(1)
+                        mrope_updated = True
                 elif needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
