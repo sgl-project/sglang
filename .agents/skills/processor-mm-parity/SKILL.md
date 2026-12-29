@@ -43,8 +43,8 @@ that cannot match is a known gap, not an exception.
 Python itself takes different paths on different hosts. The reference is the
 **CPU** path, which every fixture records:
 - PIL decode (`utils/common.py::_load_image`), then `convert("RGB")` in
-  `base_processor._load_single_item`. There is no EXIF transpose unless the
-  processor sets `smart_rgb_conversion`.
+  `base_processor._load_single_item`. The EXIF orientation is applied unless the
+  processor sets `apply_exif_orientation = False`.
 - The HF image processor's CPU kernels: torchvision on a uint8 tensor (the
   default backend), or PIL with `--image-processor-backend pil`.
 

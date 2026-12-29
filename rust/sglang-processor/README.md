@@ -362,7 +362,7 @@ which applies `--image-processor-backend` and `--mm-process-config`). An error
 means Dynamo cannot serve that spec, and the host should refuse to start.
 
 `process` (`mod.rs`) is Dynamo's pipeline in order: the content hash of the
-encoded bytes, `decode_rgb`, `process_item`, `layout`, `apply_layout` and
+encoded bytes, the decode, `process_item`, `layout`, `apply_layout` and
 `positions`. It returns the placeholder-expanded ids, one feature tensor and its
 named aux tensors per image, the inclusive item offsets, and the positions. It
 takes prompt ids, not text, and it fetches nothing: tokenizing, fetching and the
@@ -370,9 +370,10 @@ prompt length ceiling stay with the host. Dynamo is built without its `parallel`
 and `fetch` features, so `process` spawns no threads
 (`tests/mm_single_thread.rs`).
 
-Families: Qwen-VL (Qwen2-VL, Qwen2.5-VL, Qwen3-VL (+MoE), Qwen3.5 (+MoE)).
-The only SGLang step is in `mod.rs`, mirroring `utils/common.py::_load_image`:
-decode without an EXIF transpose, under PIL's decompression-bomb limit.
+Families: Qwen-VL (Qwen2-VL, Qwen2.5-VL, Qwen3-VL (+MoE), Qwen3.5 (+MoE)), and
+those in `mm/spec.rs`, whose spec comes from the checkpoint directory. Images
+decode under PIL's decompression-bomb limit, and take their EXIF orientation
+where the family's Python processor applies it.
 
 To add a family, Dynamo implements its `process_item` and `ProcessorSpec` arm,
 SGLang's Python gate resolves its spec, and a parity fixture checks it.
