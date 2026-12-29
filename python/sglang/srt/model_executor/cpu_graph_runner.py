@@ -1143,6 +1143,9 @@ def register_fake_ops(tp_size: int):
         initial_state_indices,
         eps=1e-6,
         out=None,
+        A_log=None,
+        dt_bias=None,
+        beta_is_raw=False,
     ):
         output = out if out is not None else torch.empty_like(value)
         assert initial_state is not None
