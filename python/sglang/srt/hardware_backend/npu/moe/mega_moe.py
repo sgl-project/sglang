@@ -725,30 +725,31 @@ def run_mega_moe(
     )
     compact_index = False
     if _can_fast_prepare(x, state, config, is_arch35, num_token_non_padded):
-        batched = _uses_batched_dispatch(
-            x.shape[1],
-            config.intermediate_size_per_partition,
-            config.num_experts,
-            topk,
-            state.ep_size,
-        )
-        compact_index = _supports_compact_index_rows(
-            state,
-            config.num_experts,
-            topk,
-            valid_soc=valid_compact_index_soc,
-            batched=batched,
-            quantized=quantized,
-            int4=int4,
-        ) and _compact_index_window_fits(
-            sym_buffer,
-            max_tokens=state.buffer_capacity,
-            hidden=x.shape[1],
-            num_experts=config.num_experts,
-            topk=topk,
-            ep_size=state.ep_size,
-            batched=batched,
-        )
+        if not is_arch35 and valid_compact_index_soc:
+            batched = _uses_batched_dispatch(
+                x.shape[1],
+                config.intermediate_size_per_partition,
+                config.num_experts,
+                topk,
+                state.ep_size,
+            )
+            compact_index = _supports_compact_index_rows(
+                state,
+                config.num_experts,
+                topk,
+                valid_soc=valid_compact_index_soc,
+                batched=batched,
+                quantized=quantized,
+                int4=int4,
+            ) and _compact_index_window_fits(
+                sym_buffer,
+                max_tokens=state.buffer_capacity,
+                hidden=x.shape[1],
+                num_experts=config.num_experts,
+                topk=topk,
+                ep_size=state.ep_size,
+                batched=batched,
+            )
         x, ids, weights, mask = _prepare_inputs_fast(
             x,
             state,
