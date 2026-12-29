@@ -142,6 +142,109 @@ def test_sparse_kv_offload_mode(monkeypatch, offload, fused, draft, expected_mod
         assert config.is_sparsity_driven_kv_offload_enabled(**args) == offload
 
 
+@pytest.fixture
+def pd_budget(monkeypatch):
+    schedule = SimpleNamespace(
+        page_size=128,
+        max_running_requests=40,
+        max_total_tokens=750080,
+        prefill_max_requests=1,
+    )
+    disagg = SimpleNamespace(
+        disaggregation_mode="decode",
+        disaggregation_decode_extra_slots=0,
+        num_reserved_decode_tokens=512,
+    )
+    monkeypatch.setattr(config, "get_schedule", lambda: schedule)
+    monkeypatch.setattr(config, "get_disagg", lambda: disagg)
+    monkeypatch.setattr(config, "get_parallel", lambda: SimpleNamespace(attn_tp_size=1))
+    monkeypatch.setattr(
+        config, "get_spec", lambda: SimpleNamespace(speculative_num_draft_tokens=4)
+    )
+
+    def make_plan(available_bytes=1 << 34):
+        return config.get_sparse_kv_budget(
+            model_config=MODEL_CONFIG,
+            available_bytes=available_bytes,
+            index_k_and_draft_bytes_per_token=512,
+            context_len=2**20 + 135,
+            num_layers=2,
+            top_k=2048,
+            kv_bytes_per_token=1152,
+            attn_dp_size=8,
+        )
+
+    with envs.SGLANG_NPU_SPARSE_KV_CACHE_SIZE.override(0):
+        yield schedule, disagg, make_plan
+
+
+def test_pd_shared_budget_keeps_full_width_rows_below_context(pd_budget):
+    schedule, disagg, make_plan = pd_budget
+    plan = make_plan()
+    assert plan.resident_rows == plan.request_rows == 6
+    assert plan.adapter_buffers["block_table"].shape == (6, 8194)
+    assert plan.resident_buffers["device_slot_map"].shape == (7, 1048832)
+    disagg.disaggregation_decode_extra_slots = 2
+    plan = make_plan()
+    assert (plan.request_rows, plan.resident_rows) == (8, 6)
+    schedule.max_total_tokens = 1318400
+    assert make_plan().resident_rows == 6
+
+
+def test_shared_budget_is_decode_only(pd_budget):
+    schedule, disagg, make_plan = pd_budget
+    disagg.disaggregation_mode = "null"
+    with pytest.raises(RuntimeError, match="Cannot fit one sparse KV"):
+        make_plan()
+    schedule.max_total_tokens = 1318400
+    assert make_plan().resident_rows == 2
+
+
+@pytest.mark.parametrize("reserve,minimum", [(0, 128), (512, 640), (513, 768)])
+def test_pd_shared_budget_requires_one_page_and_reserve(pd_budget, reserve, minimum):
+    schedule, disagg, make_plan = pd_budget
+    disagg.num_reserved_decode_tokens = reserve
+    schedule.max_total_tokens = minimum
+    assert make_plan().resident_rows == 6
+    schedule.max_total_tokens -= 1
+    with pytest.raises(ValueError, match="one page"):
+        make_plan()
+
+
+def test_pd_shared_budget_includes_metadata_and_pool_padding(pd_budget):
+    schedule, disagg, make_plan = pd_budget
+    disagg.disaggregation_decode_extra_slots = 2
+    plan = make_plan()
+    required = (
+        sum(
+            spec.nbytes
+            for buffers in (
+                plan.resident_buffers,
+                plan.manager_buffers,
+                plan.adapter_buffers,
+            )
+            for spec in buffers.values()
+        )
+        + (schedule.max_total_tokens + schedule.page_size) * 512
+    )
+    assert make_plan(available_bytes=required).resident_rows == 6
+    with pytest.raises(RuntimeError, match="Not enough HBM"):
+        make_plan(available_bytes=required - 1)
+
+
+def test_pd_shared_budget_auto_tokens_and_request_limit(pd_budget):
+    schedule, disagg, make_plan = pd_budget
+    disagg.num_reserved_decode_tokens = -1
+    with pytest.raises(ValueError, match="num_reserved_decode_tokens"):
+        make_plan()
+    disagg.num_reserved_decode_tokens = 512
+    schedule.max_total_tokens = None
+    assert make_plan().resident_rows == 6
+    schedule.max_running_requests = None
+    with pytest.raises(ValueError, match="max_running_requests"):
+        make_plan()
+
+
 def test_fused_draft_bypasses_target_validation(monkeypatch):
     def fail_if_target_validation_runs():
         raise AssertionError("draft worker must bypass target validation")

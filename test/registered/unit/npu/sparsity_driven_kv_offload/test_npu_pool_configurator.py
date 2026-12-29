@@ -429,8 +429,37 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
 
                     mock_sparse_budget.assert_called_once()
 
-    def test_pd_sparse_best_effort_sets_the_running_limit(self):
+    def test_pd_sparse_requests_share_the_token_pool(self):
         self._check_sparse_running_limit("decode", 3)
+
+    def test_pd_sparse_prompt_limit_reserves_receive_pages(self):
+        from sglang.srt.managers.tp_worker import TpModelWorker
+        from sglang.srt.managers.utils import get_input_length_error
+
+        runner = _make_model_runner(self, num_layers=4, use_mla_backend=True)
+        _configure_dsa_model(runner)
+        runner.model_config.context_len = 1 << 20
+        runner.logical_max_total_num_tokens = 750080
+        runner.effective_logical_max_total_num_tokens = 750080
+        runner.token_to_kv_pool.sparse_kv_budget_plan = object()
+        worker = SimpleNamespace(
+            model_runner=runner,
+            model_config=runner.model_config,
+            device="npu",
+            random_seed=42,
+            dllm_algorithm=None,
+        )
+        with get_context().override_server_args(
+            disaggregation_mode="decode", num_reserved_decode_tokens=513, page_size=128
+        ):
+            limit = TpModelWorker.get_worker_info(worker)[5]
+            self.assertEqual(limit, 749440)
+            self.assertIsNone(get_input_length_error(limit, limit, is_multimodal=False))
+            self.assertIsNotNone(
+                get_input_length_error(limit + 1, limit, is_multimodal=False)
+            )
+            runner.token_to_kv_pool.sparse_kv_budget_plan = None
+            self.assertGreater(TpModelWorker.get_worker_info(worker)[5], limit)
 
     def test_mixed_sparse_best_effort_sets_the_running_limit(self):
         self._check_sparse_running_limit("null", 0)
@@ -527,7 +556,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
             )
 
             # The tightest of HBM, complete contexts and the per-rank request limit wins.
-            for available, cap, bs in (
+            mixed_cases = (
                 (2 * request_bytes + fixed_slot_map_bytes - 1, None, 1),
                 (2 * request_bytes + fixed_slot_map_bytes, None, 2),
                 (5 * request_bytes + fixed_slot_map_bytes, 3 * aligned_context_len, 3),
@@ -538,7 +567,15 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
                 ),
                 (2 * request_bytes + fixed_slot_map_bytes, 5 * aligned_context_len, 2),
                 (5 * request_bytes + fixed_slot_map_bytes, None, 4),
-            ):
+            )
+            # PD keeps four resident slots even with only one window of tokens.
+            pd_available = 6 * request_bytes + fixed_slot_map_bytes
+            pd_cases = (
+                (pd_available, None, 4),
+                (pd_available, aligned_context_len, 4),
+                (pd_available, 3 * aligned_context_len - 1, 4),
+            )
+            for available, cap, bs in pd_cases if mode == "decode" else mixed_cases:
                 with self.subTest(available=available, cap=cap):
                     mr.sparse_kv_budget_plan = None
                     mr._profile_available_bytes.return_value = available
@@ -588,7 +625,7 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
                         plan.resident_buffers["last_prefix"].shape[0], bs + 2
                     )
 
-            for available, cap, error in (
+            mixed_errors = (
                 (
                     5 * request_bytes + fixed_slot_map_bytes,
                     aligned_context_len - 1,
@@ -600,6 +637,13 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
                     "one sparse KV resident row",
                 ),
                 (request_bytes + fixed_slot_map_bytes, None, "Not enough memory"),
+            )
+            pd_errors = (
+                (request_bytes, None, "Not enough HBM"),
+                (pd_available, 10 * aligned_context_len, "Not enough HBM"),
+            )
+            for available, cap, error in (
+                pd_errors if mode == "decode" else mixed_errors
             ):
                 with self.subTest(available=available, cap=cap):
                     mr.sparse_kv_budget_plan = None

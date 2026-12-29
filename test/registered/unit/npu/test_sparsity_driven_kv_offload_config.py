@@ -294,6 +294,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                     return_value=SimpleNamespace(
                         disaggregation_mode=mode,
                         disaggregation_decode_extra_slots=3,
+                        num_reserved_decode_tokens=512,
                     ),
                 ),
                 patch(
@@ -301,7 +302,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                     return_value=SimpleNamespace(
                         page_size=128,
                         prefill_max_requests=cap,
-                        max_running_requests=None,
+                        max_running_requests=2,
                         max_total_tokens=None,
                     ),
                 ),
@@ -319,7 +320,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                         index_head_dim=128,
                         hf_config=SimpleNamespace(index_n_heads=64, index_topk=2048),
                     ),
-                    available_bytes=2 * (2048 * 1152 + 256 * (256 + 4)) + 2 * 256 * 4,
+                    available_bytes=1 << 30,
                     index_k_and_draft_bytes_per_token=256,
                     context_len=129,
                     num_layers=1,

@@ -202,6 +202,7 @@ class BudgetPlan:
         self.adapter_bytes = sum(s.nbytes for s in self.adapter_buffers.values())
         self.host_token_capacity = None
         self.host_kv_spec = None
+        self.decode_overhead_bytes = 0
 
     def validate_batch_size(self, batch_size: int, mode: str) -> None:
         if batch_size > self.resident_rows:
@@ -219,7 +220,54 @@ class BudgetPlan:
             + self.prefill_workspace_bytes
             + self.adapter_bytes
             + self.resident_buffers["last_prefix"].nbytes
+            + self.decode_overhead_bytes
         )
+
+    def reserve_decode_pool(
+        self,
+        *,
+        available_bytes: int,
+        max_total_tokens: int | None,
+        num_reserved_decode_tokens: int,
+        index_k_and_draft_bytes_per_token: int,
+    ) -> None:
+        """Check the physical PD pool independently of the logical row width."""
+        if num_reserved_decode_tokens < 0:
+            raise ValueError("num_reserved_decode_tokens must be nonnegative.")
+        # A fresh receive needs one uncached page plus the decode reserve.
+        minimum = (
+            1 + ceil_div(num_reserved_decode_tokens, self.page_size)
+        ) * self.page_size
+        tokens = minimum
+        if max_total_tokens is not None:
+            tokens = max_total_tokens // self.page_size * self.page_size
+        if tokens < minimum:
+            raise ValueError(
+                f"A shared sparse KV budget must fit one page ({self.page_size}) "
+                f"plus {num_reserved_decode_tokens} reserved decode tokens "
+                f"after page alignment ({max_total_tokens=})."
+            )
+        # Deduct metadata and one Indexer K/draft padding page before the
+        # generic pool sizer converts the remaining HBM to shared tokens.
+        self.decode_overhead_bytes = (
+            self.resident_buffers["short_resident_end"].nbytes
+            + self.manager_buffers["planner_hbm_block_table"].nbytes
+            + self.page_size * index_k_and_draft_bytes_per_token
+        )
+        if "request_to_resident" in self.resident_buffers:
+            self.decode_overhead_bytes += self.resident_buffers[
+                "request_to_resident"
+            ].nbytes
+        required_bytes = (
+            self.managed_hbm_bytes + tokens * index_k_and_draft_bytes_per_token
+        )
+        if required_bytes > available_bytes:
+            raise RuntimeError(
+                f"Not enough HBM for the shared sparse KV budget: "
+                f"{self.resident_rows - 1} running requests and {tokens} tokens "
+                f"per attention DP rank need {required_bytes} bytes, "
+                f"have {available_bytes}."
+            )
 
     def full_context_bytes_per_request(
         self, index_k_and_draft_bytes_per_token: int
