@@ -1873,6 +1873,28 @@ def _checkpoint_shard_rank() -> int:
     return parallel.pp_rank * parallel.tp_size + parallel.tp_rank
 
 
+def _aiter_moe_prefixes(model: nn.Module) -> tuple[str, ...]:
+    """Name prefixes of the layers with an ``intermediate_pad``: they hold processed
+    MoE weights at a width that can depend on the launch."""
+    return tuple(
+        f"{name}."
+        for name, module in model.named_modules()
+        if getattr(module, "intermediate_pad", None) is not None
+    )
+
+
+def _check_aiter_moe_shape(
+    key: str, saved: torch.Tensor, param: torch.Tensor, prefixes: tuple[str, ...]
+) -> None:
+    """Refuse processed MoE weights of another width: copied into a narrowed view,
+    the up projection would start at the wrong row."""
+    if saved.shape != param.shape and key.startswith(prefixes):
+        raise ValueError(
+            f"'{key}' was saved with shape {tuple(saved.shape)}, but this launch uses "
+            f"{tuple(param.shape)}. Save the processed weights again for this launch."
+        )
+
+
 class ShardedStateLoader(BaseModelLoader):
     """
     Model loader that directly loads each worker's model state dict, which
@@ -2041,13 +2063,7 @@ class ShardedStateLoader(BaseModelLoader):
         skipped_vision_prefixes = _skipped_vision_weight_prefixes(
             model, model_config, state_dict
         )
-        # These MoE layers store shuffled weights at a width the launch chooses, so
-        # a shard of another shape cannot be copied into them.
-        aiter_moe_prefixes = tuple(
-            f"{name}."
-            for name, module in model.named_modules()
-            if getattr(module, "intermediate_pad", None) is not None
-        )
+        aiter_moe_prefixes = _aiter_moe_prefixes(model)
         for path in filepaths:
             with safe_open(path, framework="pt") as f:
                 for key in f.keys():  # noqa: SIM118
@@ -2056,15 +2072,9 @@ class ShardedStateLoader(BaseModelLoader):
                     ):
                         continue
                     tensor = f.get_tensor(key)
-                    if tensor.shape != state_dict[key].shape and key.startswith(
-                        aiter_moe_prefixes
-                    ):
-                        raise ValueError(
-                            f"'{key}' has shape {tuple(tensor.shape)} in the sharded "
-                            f"checkpoint and {tuple(state_dict[key].shape)} in this "
-                            "launch. Save the sharded checkpoint again for this "
-                            "launch."
-                        )
+                    _check_aiter_moe_shape(
+                        key, tensor, state_dict[key], aiter_moe_prefixes
+                    )
                     if key in padded_weights and tensor.shape != state_dict[key].shape:
                         original_shape, split_dim, num_parts = padded_weights[key]
                         self._copy_padded_shard(
@@ -2908,6 +2918,7 @@ class PreshardedModelLoader(DefaultModelLoader):
             for r in items:
                 verify_hashes.append((r["name"], key_to_hash[r["stored_key"]]))
 
+        aiter_moe_prefixes = _aiter_moe_prefixes(model)
         for r in items:
             tensor = cached[r["stored_key"]]
             if r.get("is_extra"):
@@ -2922,6 +2933,9 @@ class PreshardedModelLoader(DefaultModelLoader):
                 continue
             if r["name"] not in state_dict:
                 continue
+            _check_aiter_moe_shape(
+                r["name"], tensor, state_dict[r["name"]], aiter_moe_prefixes
+            )
             param_data = state_dict[r["name"]].data
             param_shape = state_dict[r["name"]].shape
             for dim, size in enumerate(tensor.shape):
@@ -3718,6 +3732,17 @@ class RemoteInstanceModelLoader(BaseModelLoader):
 
             bind_swizzled_blockscales_on_receiver(model)
 
+        # ModelExpress post-processes the model itself.
+        if (
+            load_config.remote_instance_weight_loader_backend
+            != RemoteInstanceWeightLoaderBackend.MODELEXPRESS
+        ):
+            for module in model.modules():
+                quant_method = getattr(module, "quant_method", None)
+                prepare = getattr(quant_method, "prepare_weights_on_receiver", None)
+                if prepare is not None:
+                    prepare(module)
+
         if (
             load_config.remote_instance_weight_loader_backend
             == RemoteInstanceWeightLoaderBackend.NCCL
@@ -3998,12 +4023,14 @@ class RemoteModelLoader(BaseModelLoader):
                 quant_method.process_weights_after_loading(module)
         weights_iterator = self._get_weights_iterator_kv(client)
         state_dict = ShardedStateLoader._filter_subtensors(model.state_dict())
+        aiter_moe_prefixes = _aiter_moe_prefixes(model)
         skipped_vision_prefixes = _skipped_vision_weight_prefixes(
             model, model_config, state_dict
         )
         for key, tensor in weights_iterator:
             if skipped_vision_prefixes and key.startswith(skipped_vision_prefixes):
                 continue
+            _check_aiter_moe_shape(key, tensor, state_dict[key], aiter_moe_prefixes)
             # If loading with LoRA enabled, additional padding may
             # be added to certain parameters. We only load into a
             # narrowed view of the parameter data.

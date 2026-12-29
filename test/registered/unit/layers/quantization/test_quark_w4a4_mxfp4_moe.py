@@ -11,6 +11,7 @@ import torch
 
 from sglang.kernels.ops.moe import smallm_moe_gfx950
 from sglang.srt.layers.moe import MoeRunnerConfig
+from sglang.srt.layers.quantization.quark.quark import QuarkFusedMoEMethod
 from sglang.srt.layers.quantization.quark.schemes import (
     quark_w4a4_mxfp4_moe as quark_moe,
 )
@@ -253,6 +254,8 @@ class TestQuarkMxfp4MoEFlydslPadding(CustomTestCase):
         intermediate_size=320,
         moe_ep_size=1,
         smallm=False,
+        published=True,
+        k3_opt=False,
     ):
         layer = torch.nn.Module()
         layer.moe_runner_config = MoeRunnerConfig(**(runner or {}))
@@ -260,16 +263,25 @@ class TestQuarkMxfp4MoEFlydslPadding(CustomTestCase):
         layer.moe_tp_size = 2
         layer.moe_ep_size = moe_ep_size
         kernel = SimpleNamespace(enable_amd_monokernel=monokernel)
+        context = SimpleNamespace(is_config_namespace_published=lambda _: published)
+        # The caller's own setting must not decide the cases; None unsets a variable.
+        env = {"AITER_FLYDSL_FORCE": "1", **(env or {})}
+        kept = {k: v for k, v in os.environ.items() if k not in env}
+        kept.update({k: v for k, v in env.items() if v is not None})
         with (
-            patch.dict(os.environ, env or {}),
+            patch.dict(os.environ, kept, clear=True),
+            patch.object(quark_moe, "get_context", return_value=context),
             # The constructor checks gfx95 for online quantization.
             patch.object(quark_moe, "is_gfx95_supported", return_value=gfx95),
             patch.object(quark_moe, "_use_aiter_moe_layout", True),
             patch.object(quark_moe, "_is_gfx95", gfx95),
-            patch.object(quark_moe, "_aiter_k3_opt", False),
+            patch.object(quark_moe, "_aiter_k3_opt", k3_opt),
             patch.object(quark_moe, "_use_triton_w4a16", False),
             patch.object(
-                quark_moe, "get_exec", return_value=SimpleNamespace(kernel=kernel)
+                quark_moe,
+                "get_exec",
+                return_value=SimpleNamespace(kernel=kernel),
+                side_effect=None if published else ValueError("not published"),
             ),
             patch(
                 "sglang.srt.layers.moe.moe_runner.aiter.deterministic_inference_enabled",
@@ -290,15 +302,71 @@ class TestQuarkMxfp4MoEFlydslPadding(CustomTestCase):
                 intermediate_size_per_partition=intermediate_size,
                 params_dtype=torch.bfloat16,
             )
+        layer.scheme = scheme
         return layer
 
     def test_flydsl_pads_to_a_multiple_of_128_columns(self):
-        layer = self._create_weights()
+        for force in ("1", None):
+            with self.subTest(AITER_FLYDSL_FORCE=force):
+                layer = self._create_weights(env={"AITER_FLYDSL_FORCE": force})
 
-        self.assertEqual(layer.intermediate_pad, 64)
-        self.assertEqual(tuple(layer.w13_weight.shape), (2, 768, 32))
-        self.assertEqual(tuple(layer.w2_weight.shape), (2, 64, 192))
-        self.assertEqual(tuple(layer.w2_weight_scale.shape), (2, 64, 12))
+                self.assertEqual(layer.intermediate_pad, 64)
+                self.assertEqual(tuple(layer.w13_weight.shape), (2, 768, 32))
+                self.assertEqual(tuple(layer.w2_weight.shape), (2, 64, 192))
+                self.assertEqual(tuple(layer.w2_weight_scale.shape), (2, 64, 12))
+
+    def test_a_receiver_gets_the_shapes_and_flags_of_a_processed_seed(self):
+        # A remote_instance receiver skips the preshuffle, which rounds W2's scale
+        # columns up to a multiple of 8: 12 to 16 at 384 columns, 20 to 24 at 640.
+        for intermediate_size, scale_columns in ((320, 16), (640, 24)):
+            with self.subTest(intermediate_size=intermediate_size):
+                seed, receiver = (
+                    self._create_weights(
+                        hidden_size=256, intermediate_size=intermediate_size
+                    )
+                    for _ in range(2)
+                )
+                with (
+                    patch.object(quark_moe, "_use_aiter_moe_layout", True),
+                    patch.object(quark_moe, "_use_triton_w4a16", False),
+                    patch.object(quark_moe, "_is_shuffle_moe_mxfp4", True),
+                    patch.object(
+                        QuarkW4A4MXFp4MoE,
+                        "_runs_aiter_deterministic_moe",
+                        return_value=False,
+                    ),
+                ):
+                    for layer in (seed, receiver):
+                        layer.scheme._owns_moe_runner = True
+                        layer.scheme._owns_moe_weight_layout = True
+                    seed.scheme.process_weights_after_loading(seed)
+                    QuarkFusedMoEMethod(None).prepare_weights_on_receiver(receiver)
+
+                def layout(layer):
+                    return {
+                        name: (p.shape, p.dtype, getattr(p, "is_shuffled", False))
+                        for name, p in layer.named_parameters()
+                    }
+
+                self.assertEqual(layout(receiver), layout(seed))
+                self.assertEqual(seed.w2_weight_scale.shape[-1], scale_columns)
+
+    def test_a_receiver_is_prepared_only_for_serialized_weights_on_aiter(self):
+        for owns_runner, serialized in ((True, True), (False, True), (True, False)):
+            with self.subTest(owns_runner=owns_runner, serialized=serialized):
+                layer = self._create_weights(serialized=serialized)
+                layer.scheme._owns_moe_runner = owns_runner
+                with patch.object(
+                    layer.scheme, "process_weights_after_loading"
+                ) as process:
+                    QuarkFusedMoEMethod(None).prepare_weights_on_receiver(layer)
+                self.assertEqual(process.called, owns_runner and serialized)
+
+    def test_no_flydsl_probe_without_aiter_padding(self):
+        with patch.object(quark_moe, "_pads_for_flydsl_mxfp4") as probe:
+            layer = self._create_weights(k3_opt=True)
+        probe.assert_not_called()
+        self.assertEqual(layer.intermediate_pad, 0)
 
     def test_other_paths_keep_the_generic_alignment(self):
         cases = {
@@ -313,6 +381,7 @@ class TestQuarkMxfp4MoEFlydslPadding(CustomTestCase):
             "flydsl_not_importable": {"flydsl": False},
             "not_gfx95": {"gfx95": False},
             "online_quantization": {"serialized": False},
+            "no_published_server_config": {"published": False},
         }
         for case, kwargs in cases.items():
             with self.subTest(case=case):

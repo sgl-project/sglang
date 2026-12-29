@@ -1,8 +1,9 @@
 """Unit tests for RemoteInstanceModelLoader construction - no server, no weights."""
 
+import sys
 import unittest
 from types import SimpleNamespace as NS
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import requests
 import torch
@@ -83,6 +84,79 @@ class TestRemoteInstanceModelLoaderExtraConfig(CustomTestCase):
                         _load_config(backend, EXTRA_CONFIG)
                     )
 
+    def test_receiver_weights_are_prepared_before_they_are_registered(self):
+        def prepare(layer):
+            layer.w.data = torch.zeros(4)
+
+        seen = []
+
+        class MxModelLoader:
+            def __init__(self, _):
+                pass
+
+            def load_model(self, model, **_):
+                seen.append(model.experts.w.numel())
+                return model
+
+        # ModelExpress post-processes the model itself, so it gets it as built.
+        for backend, numel in (
+            ("nccl", 4),
+            ("transfer_engine", 4),
+            ("modelexpress", 1),
+        ):
+            with self.subTest(backend=backend):
+                model = _mdl("experts.w")
+                model.experts.quant_method = NS(prepare_weights_on_receiver=prepare)
+                seen.clear()
+                self._load(backend, model, seen, MxModelLoader)
+                self.assertEqual(seen, [numel])
+
+    @staticmethod
+    def _load(backend, model, seen, mx_loader):
+        cfg = _load_config(backend)
+        cfg.remote_instance_weight_loader_transfer_engine = object()
+        cfg.remote_instance_weight_loader_seed_instance_ip = "127.0.0.1"
+        cfg.remote_instance_weight_loader_send_weights_group_ports = [29500]
+        cfg.tp_rank = 0
+        loader = loader_mod.RemoteInstanceModelLoader(cfg)
+        record = lambda m, *_: seen.append(m.experts.w.numel())
+        mx = {
+            name: NS(MxModelLoader=mx_loader)
+            for name in (
+                "modelexpress",
+                "modelexpress.engines",
+                "modelexpress.engines.sglang",
+                "modelexpress.engines.sglang.loader",
+            )
+        }
+        with (
+            patch.dict(sys.modules, mx),
+            patch.object(loader_mod, "_get_quantization_config", return_value=None),
+            patch.object(loader_mod, "_initialize_model", return_value=model),
+            patch.object(
+                loader_mod,
+                "register_memory_region",
+                side_effect=record,
+            ),
+            patch.object(loader_mod, "create_remote_connector", MagicMock()),
+            patch.object(
+                loader_mod,
+                "get_connector_type",
+                return_value=loader_mod.ConnectorType.INSTANCE,
+            ),
+            patch.object(
+                loader, "load_model_from_remote_instance_by_nccl", side_effect=record
+            ),
+            patch.object(
+                loader,
+                "load_model_from_remote_instance_by_transfer_engine",
+                return_value=True,
+            ),
+        ):
+            loader.load_model(
+                model_config=NS(dtype=torch.float32), device_config=NS(device="cpu")
+            )
+
     def _precheck(self, model, resp=None, *, status=200, err=None, tp_rank=0):
         cfg = _load_config("nccl")
         cfg.remote_instance_weight_loader_seed_instance_ip = "127.0.0.1"
@@ -113,6 +187,9 @@ class TestRemoteInstanceModelLoaderExtraConfig(CustomTestCase):
         self.assertEqual({d0}, {fn(lora), fn(kvqr)})
         self.assertNotEqual(d0, fn(_mdl("w", "a.attn.kvqr.weight", "b.attn.kvqr.bias")))
         self.assertNotEqual(d0, fn(_mdl("w", "b.attn.qkvr.bias", "a.attn.qkvr.weight")))
+        wider = _mdl("w", "a.attn.qkvr.weight", "b.attn.qkvr.bias")
+        wider.w.data = torch.zeros(2)
+        self.assertNotEqual(d0, fn(wider))
         self.assertEqual(AUTH_LEVELS["/weights_checker"], AuthLevel.ADMIN_FORCE)
         self.enterContext(published_topology(api_key="u", admin_api_key="k"))
         chk = wc_mod.WeightChecker(get_model=lambda: plain)

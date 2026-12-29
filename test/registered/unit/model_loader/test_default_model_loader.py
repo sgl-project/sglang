@@ -650,21 +650,49 @@ class TestModelOptFp8ProcessedShards(CustomTestCase):
                             value.float(), state[name].float(), rtol=0, atol=0
                         )
 
-    def test_aiter_moe_shard_of_another_width_is_rejected(self):
-        # A narrower shard would leave part of the padded weight uninitialized.
-        for saved, launched in ((384, 512), (512, 384)):
-            with self.subTest(saved=saved, launched=launched):
-                model = torch.nn.Module()
-                model.experts = torch.nn.Module()
-                model.experts.intermediate_pad = launched - 320
-                model.experts.w2_weight = torch.nn.Parameter(
-                    torch.zeros(2, 16, launched // 2), requires_grad=False
+    def test_processed_aiter_moe_weights_of_another_width_are_rejected(self):
+        # Copied into a narrowed view, the up projection would start at the wrong row.
+        key = "experts.w13_weight"
+
+        def presharded(model, state):
+            loader = loader_mod.PreshardedModelLoader(
+                LoadConfig(load_format=LoadFormat.PRESHARDED)
+            )
+            loader._apply_presharded_file(
+                items=[{"stored_key": name, "name": name} for name in state],
+                cached=state,
+                model=model,
+                state_dict=dict(model.state_dict()),
+                target_device=torch.device("cpu"),
+                loaded_param_keys=set(),
+                verify_hashes=[],
+            )
+
+        def remote_kv(model, state):
+            loader = loader_mod.RemoteModelLoader(LoadConfig(load_format="remote"))
+            with patch.object(
+                loader, "_get_weights_iterator_kv", return_value=iter(state.items())
+            ):
+                loader._load_model_from_remote_kv(
+                    model, SimpleNamespace(is_lm_only=False), client=None
                 )
-                shard = {"experts.w2_weight": torch.ones(2, 16, saved // 2)}
-                with self.assertRaisesRegex(
-                    ValueError, "Save the sharded checkpoint again"
-                ):
-                    self._load(model, shard)
+
+        for load in (self._load, presharded, remote_kv):
+            for saved, launched in ((384, 512), (512, 384), (384, 384)):
+                with self.subTest(load=load.__name__, saved=saved, launched=launched):
+                    model = torch.nn.Module()
+                    model.experts = torch.nn.Module()
+                    model.experts.intermediate_pad = launched - 320
+                    model.experts.w13_weight = torch.nn.Parameter(
+                        torch.zeros(2, 2 * launched, 8), requires_grad=False
+                    )
+                    source = torch.arange(2.0 * 2 * saved * 8).reshape(2, -1, 8)
+                    if saved == launched:
+                        load(model, {key: source})
+                        torch.testing.assert_close(model.state_dict()[key], source)
+                        continue
+                    with self.assertRaisesRegex(ValueError, "Save the processed"):
+                        load(model, {key: source})
 
     def test_unrelated_w13_keeps_existing_copy_behavior(self):
         # The same names and shapes on a non-ModelOpt layer must not trigger

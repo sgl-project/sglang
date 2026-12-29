@@ -27,7 +27,7 @@ from sglang.srt.layers.quantization.online_quantization import CopyNumelCounter
 from sglang.srt.layers.quantization.quark.schemes import QuarkMoEScheme
 from sglang.srt.layers.quantization.quark.utils import Nvfp4SourceConfig
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_context, get_exec
 from sglang.srt.utils import (
     get_bool_env_var,
     is_gfx95_supported,
@@ -294,6 +294,9 @@ FLYDSL_MXFP4_PADDING_SIZE = 64
 def _pads_for_flydsl_mxfp4(layer: torch.nn.Module) -> bool:
     from sglang.srt.layers.moe.moe_runner.aiter import deterministic_inference_enabled
 
+    # Without a server configuration the kernels that will read the weights are unknown.
+    if not get_context().is_config_namespace_published("exec"):
+        return False
     cfg = layer.moe_runner_config
     return (
         _is_gfx95
@@ -529,7 +532,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             is_packed=True,
             aiter_padding_size=(
                 FLYDSL_MXFP4_PADDING_SIZE
-                if self.is_checkpoint_mxfp4_serialized
+                if pad_for_aiter
+                and self.is_checkpoint_mxfp4_serialized
                 and _pads_for_flydsl_mxfp4(layer)
                 and not _smallm_takes_only_the_generic_width(
                     layer, hidden_size, intermediate_size_per_partition
@@ -1418,6 +1422,18 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         from sglang.srt.layers.moe.gluon_backend import prepare_gluon_moe_weights
 
         prepare_gluon_moe_weights(layer)
+
+    def prepare_weights_on_receiver(self, layer: torch.nn.Module) -> None:
+        """A remote_instance receiver copies its seed's processed parameters: give
+        its own the shapes and layout flags that processing set on the seed."""
+        # Other runners also derive private copies, which the transfer would not fill,
+        # and weights that are quantized while loading are not allocated yet.
+        if (
+            self._owns_moe_runner
+            and self.is_checkpoint_mxfp4_serialized
+            and self.dequantization_config is None
+        ):
+            self.process_weights_after_loading(layer)
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig

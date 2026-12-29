@@ -1376,6 +1376,11 @@ class QuarkFusedMoEMethod(FusedMoEMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.scheme.process_weights_after_loading(layer)
 
+    def prepare_weights_on_receiver(self, layer: torch.nn.Module) -> None:
+        prepare = getattr(layer.scheme, "prepare_weights_on_receiver", None)
+        if prepare is not None:
+            prepare(layer)
+
     def create_weights(
         self,
         layer: torch.nn.Module,
