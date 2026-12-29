@@ -6,6 +6,7 @@ with a TP group simulated by one thread per rank (the real ``sp_shard`` / ``sp_g
 import threading
 import types
 import unittest
+from contextlib import ExitStack
 from unittest import mock
 
 import torch
@@ -180,7 +181,9 @@ def _bits(t):
 
 class TestMuseSpAuxPack(unittest.TestCase):
     def setUp(self):
-        self.enterContext(published_topology())
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(published_topology())
 
     def test_packed_gather_is_byte_identical_to_the_unsharded_captures(self):
         for world_size, tokens in [(4, 64), (4, 61), (8, 61), (4, 3), (2, 37)]:
