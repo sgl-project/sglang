@@ -55,10 +55,6 @@ _EXPORTS: dict[str, str] = {
     "flux2_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
     "qwen21_gated_resnorm_output_only_raw": "norm.flux2_gated_resnorm_jit",
     "qwen21_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
-    "can_defer_moss_gated_residual": "norm.moss_image_fusions_jit",
-    "can_use_moss_gated_resnorm": "norm.moss_image_fusions_jit",
-    "can_use_moss_norm_modulate": "norm.moss_image_fusions_jit",
-    "can_use_moss_qk_rmsnorm_rope": "norm.moss_image_fusions_jit",
     "moss_gated_resnorm_modulate_raw": "norm.moss_image_fusions_jit",
     "moss_norm_modulate_raw": "norm.moss_image_fusions_jit",
     "moss_qk_rmsnorm_rope_raw": "norm.moss_image_fusions_jit",
@@ -718,7 +714,11 @@ _register(
 _register("moss_norm_modulate_raw", KernelBackend.JIT, op="moss_norm_modulate")
 _register("moss_qk_rmsnorm_rope_raw", KernelBackend.JIT, op="moss_qk_rmsnorm_rope")
 _register("pixel_norm_silu", KernelBackend.TRITON)
-_register("vdn_delta_factors", KernelBackend.JIT)
+_register(
+    "vdn_delta_factors",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+)
 for _symbol in (
     "vdn_temporal_conv_act",
     "vdn_silu_l2norm",

@@ -6,11 +6,17 @@ import sys
 import pytest
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion import vdn_delta_factors
 from sglang.multimodal_gen.runtime.models.dits import minimax_h3_vdn as vdn
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+
+pytestmark = pytest.mark.skipif(
+    not current_arch().is_sm_at_least(8, 0),
+    reason="vdn_delta_factors requires NVIDIA CUDA SM80+",
+)
 
 HEAD_DIM = 128
 

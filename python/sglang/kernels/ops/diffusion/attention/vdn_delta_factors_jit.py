@@ -24,10 +24,9 @@ _FLOAT4_BYTES = 16
 
 @cache_once
 def _jit_vdn_delta_factors_module() -> Module:
-    cuda = current_arch().cuda
-    if cuda is not None and cuda.major < 8:
+    if not current_arch().is_sm_at_least(8, 0):
         raise RuntimeError(
-            "vdn_delta_factors needs SM80 or later (2 x 70 KB shared memory per SM)"
+            "vdn_delta_factors requires NVIDIA CUDA SM80+ (68 KB shared memory per CTA)"
         )
     return load_jit(
         "diffusion_vdn_delta_factors",
@@ -63,26 +62,24 @@ def vdn_delta_factors(
     ``B`` has the shape of ``A``; ``alpha`` is ``[..., 128]``.  Same accuracy as the eager
     cholesky path (both are dominated by cond(I + A) in fp32).
     """
+    module = _jit_vdn_delta_factors_module()
     A, B, alpha = _aligned(A), _aligned(B), _aligned(alpha)
     transition = torch.empty_like(A)
     injection = torch.empty_like(B)
-    module = _jit_vdn_delta_factors_module()
     module.vdn_delta_factors(transition, injection, A, B, alpha)
     return transition, injection
 
 
 @torch.compiler.assume_constant_result
-@cache_once
 def can_use_vdn_delta_factors(
     device: torch.device, dtype: torch.dtype, head_dim: int
 ) -> bool:
     """The register inverse is specialized to FP32, 128-wide heads on SM80+."""
     return (
         device.type == "cuda"
-        and not torch.version.hip
         and dtype is torch.float32
         and head_dim == HEAD_DIM
-        and current_arch().is_sm_at_least(8)
+        and current_arch().is_sm_at_least(8, 0)
     )
 
 

@@ -1292,10 +1292,6 @@ def test_cuda_moss_fusions_bit_exact_and_unsupported_fallback():
     from unittest.mock import patch
 
     from sglang.kernels.ops.diffusion import (
-        can_defer_moss_gated_residual,
-        can_use_moss_gated_resnorm,
-        can_use_moss_norm_modulate,
-        can_use_moss_qk_rmsnorm_rope,
         modulate_scale_shift,
         moss_gated_resnorm_modulate_raw,
         moss_norm_modulate_raw,
@@ -1303,6 +1299,7 @@ def test_cuda_moss_fusions_bit_exact_and_unsupported_fallback():
         residual_gate_add,
     )
     from sglang.multimodal_gen.runtime.models.dits.moss_image import (
+        _can_use_cuda_resnorm,
         _RMSNorm,
         _rotate_native,
     )
@@ -1321,10 +1318,6 @@ def test_cuda_moss_fusions_bit_exact_and_unsupported_fallback():
         mod = torch.randn(batch, 6, 3072, device="cuda", dtype=torch.bfloat16)
         shift, scale, gate, _, _, _ = mod.unbind(1)
 
-        assert can_defer_moss_gated_residual(res, upd, gate)
-        assert can_use_moss_gated_resnorm(res, upd, gate, norm.weight, scale, shift)
-        assert can_use_moss_norm_modulate(res, norm.weight, scale, shift)
-
         ref_res = residual_gate_add(res, upd, gate[:, None])
         ref_out = modulate_scale_shift(norm.forward_native(ref_res), scale, shift)
         act_out, act_res = moss_gated_resnorm_modulate_raw(
@@ -1342,9 +1335,6 @@ def test_cuda_moss_fusions_bit_exact_and_unsupported_fallback():
         q4, k4 = q.unflatten(-1, (24, 128)), k.unflatten(-1, (24, 128))
         sin = torch.randn(batch, seq, 128, device="cuda", dtype=torch.bfloat16)
         cos = torch.randn(batch, seq, 128, device="cuda", dtype=torch.bfloat16)
-        assert can_use_moss_qk_rmsnorm_rope(
-            q4, k4, q_norm.weight, k_norm.weight, cos.flatten(0, 1), sin.flatten(0, 1)
-        )
         ref_q = _rotate_native(q_norm.forward_native(q4), (sin, cos))
         ref_k = _rotate_native(k_norm.forward_native(k4), (sin, cos))
         act_q, act_k = moss_qk_rmsnorm_rope_raw(
@@ -1357,14 +1347,14 @@ def test_cuda_moss_fusions_bit_exact_and_unsupported_fallback():
     res = torch.randn(1, 16, 3072, device="cuda", dtype=torch.bfloat16)
     upd = torch.randn_like(res)
     gate = torch.randn(1, 3072, device="cuda", dtype=torch.bfloat16)
-    assert not can_defer_moss_gated_residual(res.half(), upd.half(), gate.half())
-    assert not can_defer_moss_gated_residual(
+    assert not _can_use_cuda_resnorm(res.half(), upd.half(), gate.half())
+    assert not _can_use_cuda_resnorm(
         res[:, :, :1024].contiguous(),
         upd[:, :, :1024].contiguous(),
         gate[:, :1024].contiguous(),
     )
     with patch("torch.compiler.is_compiling", return_value=True):
-        assert not can_defer_moss_gated_residual(res, upd, gate)
+        assert not _can_use_cuda_resnorm(res, upd, gate)
 
 
 @pytest.mark.skipif(
