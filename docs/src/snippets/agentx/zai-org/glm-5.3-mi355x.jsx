@@ -56,7 +56,7 @@ export const agentxMi355x = {
         pr: "5381",
         run: null,
         status: "in-progress",
-        goldenAL: "2.99",
+        goldenAL: "2.94",
       },
       points: [
         { concs: [4], override: "override_tp4_c4_hicache", kv: "hicache" },
@@ -182,7 +182,7 @@ export const agentxMi355x = {
         pr: "5381",
         run: null,
         status: "in-progress",
-        goldenAL: "3.61",
+        goldenAL: "3.48",
       },
       points: [
         { concs: [14], override: "override_tp4_c14_hicache", kv: "hicache" },
@@ -282,7 +282,7 @@ export const agentxMi355x = {
         pr: "5381",
         run: null,
         status: "in-progress",
-        goldenAL: "2.99",
+        goldenAL: "2.94",
       },
       points: [
         { concs: [1], override: "override_tp8_c1", kv: "none" },
