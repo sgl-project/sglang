@@ -37,8 +37,21 @@ from typing import List, Optional, Tuple, Union
 import msgspec
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_config
+
 GLM_LOOP_ARCHITECTURE = "GlmLoopForConditionalGeneration"
 GLM_LOOP_NEXTN_ARCHITECTURE = "GlmLoopForConditionalGenerationNextN"
+
+
+def _configure_glm_loop_draft(model_config) -> None:
+    model_config.hf_config.architectures[0] = GLM_LOOP_NEXTN_ARCHITECTURE
+    model_config.hf_text_config.architectures = list(
+        model_config.hf_config.architectures
+    )
+    model_config.hf_text_config.num_nextn_predict_layers = 1
+
+
+register_draft_model_config(GLM_LOOP_ARCHITECTURE, _configure_glm_loop_draft)
 
 _LOOP_LAYOUT_FIELDS = (
     "loop_prelude_layers",

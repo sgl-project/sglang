@@ -52,6 +52,7 @@ from sglang.srt.utils import (
     is_hip,
     is_npu,
     is_xpu,
+    print_warning_once,
 )
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
@@ -791,6 +792,17 @@ def _apply_joint_top_k_top_p(
     inplace: bool = False,
 ) -> torch.Tensor:
     """Apply top-p to the original distribution before top-k renormalization."""
+    probs = _apply_top_p(
+        probs, sampling_info, draft_token_num, top_p_renorm_prob, inplace=inplace
+    )
+    return _apply_top_k(
+        probs, sampling_info, draft_token_num, top_k_renorm_prob, inplace=inplace
+    )
+
+
+def _apply_top_p(
+    probs, sampling_info, draft_token_num, top_p_renorm_prob, *, inplace=False
+):
     if sampling_info.facts.need_top_p:
         top_ps = torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0)
         has_filtered_rows = (
@@ -806,6 +818,12 @@ def _apply_joint_top_k_top_p(
                 top_p_renorm_prob,
             )
         maybe_detect_nan(probs, "verify: target_probs after top_p_renorm")
+    return probs
+
+
+def _apply_top_k(
+    probs, sampling_info, draft_token_num, top_k_renorm_prob, *, inplace=False
+):
     if sampling_info.facts.need_top_k:
         top_ks = torch.repeat_interleave(sampling_info.top_ks, draft_token_num, dim=0)
         if inplace:
@@ -1077,6 +1095,12 @@ def _tree_accept(
     target_predict = None
     accept_lens = None
     if greedy:
+        if not sampling_info.facts.all_greedy:
+            print_warning_once(
+                "Speculative verify falls back to the target argmax on this device: "
+                "temperature, top_p, top_k and min_p are ignored while speculative "
+                "decoding is on."
+            )
         target_predict = (
             sampling_argmax(next_token_logits)
             if sharded_predict is None
@@ -1252,12 +1276,19 @@ def _tree_accept(
                 if not needs_logits_after_sample:
                     next_token_logits = None
                 maybe_detect_nan(target_probs, "v2 verify: target_probs after softmax")
-                target_probs = _apply_joint_top_k_top_p(
+                # two steps, so the softmax is freed before the top-k renorm allocates
+                target_probs = _apply_top_p(
+                    target_probs,
+                    sampling_info,
+                    verify_input.draft_token_num,
+                    top_p_renorm_prob,
+                    inplace=True,
+                )
+                target_probs = _apply_top_k(
                     target_probs,
                     sampling_info,
                     verify_input.draft_token_num,
                     top_k_renorm_prob,
-                    top_p_renorm_prob,
                     inplace=True,
                 )
                 if sampling_info.facts.need_min_p:
