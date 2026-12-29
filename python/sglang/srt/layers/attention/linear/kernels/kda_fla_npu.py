@@ -90,7 +90,8 @@ class FLANpuKDAKernel(LinearAttnKernelBase):
 
     supports_safe_gate: bool = True
     supports_safe_gate_decode: bool = True
-    wants_int64_query_start_loc: bool = True
+    wants_int64_query_start_loc: bool = False
+    wants_host_cu_seqlens: bool = True
     supports_track_state_snapshot: bool = False
 
     def __init__(self, fallback_extend_kernel: Optional[LinearAttnKernelBase] = None):
@@ -226,6 +227,7 @@ class FLANpuKDAKernel(LinearAttnKernelBase):
         return_intermediate_states: bool = False,
         extend_seq_lens_cpu: Optional[Sequence[int]] = None,
         query_start_loc_i64: Optional[torch.Tensor] = None,
+        forward_metadata=None,
         **kwargs,
     ):
         if not self.can_run_fused_extend(
@@ -279,17 +281,26 @@ class FLANpuKDAKernel(LinearAttnKernelBase):
         # chunk_kda_fwd accepts one initial state per logical sequence, while
         # SGLang owns a slot-indexed persistent pool. Gather active slots via
         # tensor indexing (avoiding aclnnIndexSelect on non-zero storage offsets
-        # on A5) and scatter valid final states back.
+        # on A5) and scatter valid final states back with fixed-shape masking.
         num_sequences = query_start_loc.shape[0] - 1
         source_indices = cache_indices[:num_sequences].to(torch.long)
-        valid_state_mask = source_indices >= 0
         gather_indices = source_indices.clamp_min(0)
         initial_state = ssm_states[gather_indices].to(dtype=torch.float32).contiguous()
 
-        # fla_npu.chunk_kda_fwd normalizes cu_seqlens on host; building it from
-        # extend_seq_lens_cpu avoids a per-layer D2H sync and stays ACLGraph-safe.
-        if extend_seq_lens_cpu is not None:
-            cu_seqlens_arg = list(accumulate((int(x) for x in extend_seq_lens_cpu), initial=0))
+        # fla_npu.chunk_kda_fwd normalizes cu_seqlens on host. Prefer the list
+        # precomputed once per forward in forward_metadata to avoid per-layer
+        # Python accumulation and device-side int64 casts.
+        cu_seqlens_cpu = (
+            getattr(forward_metadata, "cu_seqlens_cpu", None)
+            if forward_metadata is not None
+            else None
+        )
+        if cu_seqlens_cpu is not None:
+            cu_seqlens_arg = cu_seqlens_cpu
+        elif extend_seq_lens_cpu is not None:
+            cu_seqlens_arg = list(
+                accumulate((int(x) for x in extend_seq_lens_cpu), initial=0)
+            )
         else:
             cu_seqlens_arg = (
                 query_start_loc_i64
@@ -323,10 +334,18 @@ class FLANpuKDAKernel(LinearAttnKernelBase):
             state_v_first=True,
         )
         out, final_state = outputs[0], outputs[1]
-        valid_positions = valid_state_mask.nonzero(as_tuple=False).flatten()
-        ssm_states.index_copy_(
-            0,
-            source_indices.index_select(0, valid_positions),
-            final_state.index_select(0, valid_positions).to(dtype=ssm_states.dtype),
-        )
+        # Fixed-shape, zero-D2H-sync state writeback: avoids aclnnNonzero's
+        # host-device sync on Ascend so fused extend stays ACLGraph-capturable.
+        # Padded slots (-1) clamp to slot 0 during index_copy_; snapshot slot 0
+        # first and restore it unless a real sequence maps to slot 0.
+        slot0_prev = ssm_states[0].clone()
+        final_cast = final_state.to(dtype=ssm_states.dtype)
+        ssm_states.index_copy_(0, gather_indices, final_cast)
+        is_valid_slot0 = source_indices == 0
+        has_valid_slot0 = is_valid_slot0.any()
+        zero_scalar = final_cast.new_zeros(())
+        valid_slot0_val = torch.where(
+            is_valid_slot0.view(-1, 1, 1, 1), final_cast, zero_scalar
+        ).sum(dim=0, dtype=final_cast.dtype)
+        ssm_states[0].copy_(torch.where(has_valid_slot0, valid_slot0_val, slot0_prev))
         return out

@@ -19,6 +19,9 @@ class LinearAttnKernelBase(ABC):
     request_scratch_out_of_scope: bool = False
     # extend() reads query_start_loc_i64, an int64 copy built once per forward.
     wants_int64_query_start_loc: bool = False
+    # extend() prefers host-side cu_seqlens_cpu built once per forward (falls back
+    # to query_start_loc_i64 only when host extend_seq_lens_cpu is unavailable).
+    wants_host_cu_seqlens: bool = False
     supports_fused_chain_verify: bool = False
     # Opt in only when target-verify kernels honor non-unit token strides.
     supports_strided_target_verify_qkv: bool = False

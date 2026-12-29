@@ -29,6 +29,7 @@ if _NPU_AVAILABLE:
         is_fla_npu_kda_available,
     )
     from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKernel
+    from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
     from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 
     _FLA_NPU_AVAILABLE = is_fla_npu_kda_available()
@@ -441,6 +442,147 @@ class TestFLANpuKDAKernel(CustomTestCase):
 
         torch.testing.assert_close(graph_out, eager_out, atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(st_graph, st_eager, atol=1e-4, rtol=1e-4)
+
+    @unittest.skipUnless(_IS_ARCH35, "Fused chunk_size=32 KDA prefill requires Ascend 950 (arch35).")
+    def test_extend_fused_c32_aclgraph_capture_and_masked_writeback(self):
+        torch.manual_seed(77)
+        fla = FLANpuKDAKernel()
+        self.assertTrue(fla.wants_host_cu_seqlens)
+        self.assertFalse(fla.wants_int64_query_start_loc)
+
+        seqlens = [64, 96, 32]
+        T = sum(seqlens)
+        cu_list = [0, 64, 160, T]
+        cu = torch.tensor(cu_list, device="npu", dtype=torch.int32)
+
+        q = (torch.randn(1, T, H, K, device="npu", dtype=torch.bfloat16) * 0.5).contiguous()
+        k = (torch.randn(1, T, H, K, device="npu", dtype=torch.bfloat16) * 0.5).contiguous()
+        v = (torch.randn(1, T, HV, V, device="npu", dtype=torch.bfloat16) * 0.5).contiguous()
+        g = (torch.randn(1, T, HV * K, device="npu", dtype=torch.bfloat16) * 0.5).contiguous()
+        beta = (torch.randn(1, T, HV, device="npu", dtype=torch.bfloat16) * 0.5).contiguous()
+        A_log = torch.randn(HV, device="npu", dtype=torch.float32) * 0.2
+        dt_bias = torch.randn(HV * K, device="npu", dtype=torch.float32) * 0.1
+
+        # 1. Verify zero torch.Tensor.nonzero() calls and exact slot-0 semantics across
+        #    all valid/padded index orderings: [5, 2, -1], [0, 2, -1], [-1, 0, 2].
+        for indices_list, slot0_should_change in [
+            ([5, 2, -1], False),
+            ([0, 2, -1], True),
+            ([-1, 0, 2], True),
+        ]:
+            cache_indices = torch.tensor(indices_list, device="npu", dtype=torch.int32)
+            pool = torch.randn(2, 8, HV, V, K, device="npu", dtype=torch.float32) * 0.05
+            slot0_sentinel = torch.full((HV, V, K), 1.25, device="npu", dtype=torch.float32)
+            pool[1, 0].copy_(slot0_sentinel)
+            fwd_meta = ForwardMetadata(
+                query_start_loc=cu,
+                mamba_cache_indices=cache_indices,
+                cu_seqlens_cpu=cu_list,
+            )
+
+            with patch.object(
+                torch.Tensor,
+                "nonzero",
+                side_effect=AssertionError("nonzero() triggers D2H sync on Ascend"),
+            ):
+                out_eager = fla.extend(
+                    q,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    ssm_states=pool[1],
+                    cache_indices=cache_indices,
+                    query_start_loc=cu,
+                    forward_metadata=fwd_meta,
+                    A_log=A_log,
+                    dt_bias=dt_bias,
+                    lower_bound=-5.0,
+                    beta_is_raw=True,
+                )
+            torch.npu.synchronize()
+            self.assertTrue(torch.isfinite(out_eager).all())
+            if not slot0_should_change:
+                torch.testing.assert_close(pool[1, 0], slot0_sentinel, atol=0.0, rtol=0.0)
+            else:
+                self.assertGreater(
+                    (pool[1, 0] - slot0_sentinel).abs().max().item(), 1e-3
+                )
+
+        # 2. Verify fused extend ACLGraph capture & replay with precomputed host cu_seqlens.
+        cache_indices = torch.tensor([5, 2, -1], device="npu", dtype=torch.int32)
+        fwd_meta = ForwardMetadata(
+            query_start_loc=cu,
+            mamba_cache_indices=cache_indices,
+            cu_seqlens_cpu=cu_list,
+        )
+        pool_init = torch.randn(2, 8, HV, V, K, device="npu", dtype=torch.float32) * 0.05
+        pool_init[1, 0].fill_(2.5)
+        pool_eager = pool_init.clone()
+        pool_warm = pool_init.clone()
+        pool_graph = pool_init.clone()
+
+        eager_out = fla.extend(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            ssm_states=pool_eager[1],
+            cache_indices=cache_indices,
+            query_start_loc=cu,
+            forward_metadata=fwd_meta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            lower_bound=-5.0,
+            beta_is_raw=True,
+        )
+        torch.npu.synchronize()
+
+        fla.extend(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            ssm_states=pool_warm[1],
+            cache_indices=cache_indices,
+            query_start_loc=cu,
+            forward_metadata=fwd_meta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            lower_bound=-5.0,
+            beta_is_raw=True,
+        )
+        torch.npu.synchronize()
+
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            graph_out = fla.extend(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states=pool_graph[1],
+                cache_indices=cache_indices,
+                query_start_loc=cu,
+                forward_metadata=fwd_meta,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                lower_bound=-5.0,
+                beta_is_raw=True,
+            )
+        pool_graph.copy_(pool_init)
+        graph.replay()
+        torch.npu.synchronize()
+
+        torch.testing.assert_close(graph_out, eager_out, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(pool_graph[1], pool_eager[1], atol=1e-4, rtol=1e-4)
+        # Padded slot (-1) must preserve slot 0 sentinel across graph replay too.
+        torch.testing.assert_close(
+            pool_graph[1, 0], pool_init[1, 0], atol=0.0, rtol=0.0
+        )
 
 
 if __name__ == "__main__":

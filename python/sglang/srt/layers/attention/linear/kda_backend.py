@@ -1,5 +1,6 @@
 import importlib.util
 from functools import cached_property
+from itertools import accumulate
 from typing import Optional, Tuple, Union
 
 import torch
@@ -1052,13 +1053,25 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # An eager forward never runs on a graph bucket's tables.
         self.prefill_graph_metadata = None
         super().init_forward_metadata(forward_batch)
-        if (
-            self.kernel_dispatcher.extend_kernel.wants_int64_query_start_loc
-            and forward_batch.forward_mode.is_extend_without_speculative()
-        ):
-            self.forward_metadata.query_start_loc_i64 = (
-                self.forward_metadata.query_start_loc.to(torch.int64)
-            )
+        if forward_batch.forward_mode.is_extend_without_speculative():
+            extend_kernel = self.kernel_dispatcher.extend_kernel
+            if (
+                extend_kernel.wants_host_cu_seqlens
+                and forward_batch.extend_seq_lens_cpu is not None
+            ):
+                self.forward_metadata.cu_seqlens_cpu = list(
+                    accumulate(
+                        (int(x) for x in forward_batch.extend_seq_lens_cpu),
+                        initial=0,
+                    )
+                )
+            elif (
+                extend_kernel.wants_int64_query_start_loc
+                or extend_kernel.wants_host_cu_seqlens
+            ):
+                self.forward_metadata.query_start_loc_i64 = (
+                    self.forward_metadata.query_start_loc.to(torch.int64)
+                )
         if self.forward_metadata.has_mamba_track_mask:
             if self.forward_metadata.mamba_track_mask_indices is None:
                 self.forward_metadata.mamba_track_mask_indices = (
