@@ -129,6 +129,7 @@ pub(super) fn server_info(info: ServerInfo) -> Result<api::GetServerInfoResponse
                 .kv_event_relay
                 .as_ref()
                 .map(|relay| relay.block_size),
+            kv_cache_bigram_keys: deployment_info.kv_cache_bigram_keys,
             node_listeners: deployment_info
                 .node_listeners
                 .into_iter()
@@ -196,5 +197,18 @@ mod tests {
 
         let reported = server_info_with(DeploymentInfo::default());
         assert_eq!(reported.grpc_kv_events_block_size, None);
+    }
+
+    /// A false key mode must survive the trip: a hybrid model under EAGLE
+    /// reports unigram keys, which a missing value would leave a client to guess.
+    #[test]
+    fn the_key_mode_python_sent_reaches_grpc() {
+        let unigram: DeploymentInfo =
+            serde_json::from_value(serde_json::json!({"kv_cache_bigram_keys": false})).unwrap();
+        assert_eq!(server_info_with(unigram).kv_cache_bigram_keys, Some(false));
+
+        let unknown: DeploymentInfo =
+            serde_json::from_value(serde_json::json!({"kv_cache_bigram_keys": null})).unwrap();
+        assert_eq!(server_info_with(unknown).kv_cache_bigram_keys, None);
     }
 }
