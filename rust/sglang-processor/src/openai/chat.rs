@@ -444,6 +444,10 @@ pub fn lower_chat(
     }
     let original: Value =
         serde_json::from_slice(body).map_err(|_| Unsupported("unparsed_request"))?;
+    // Continuation handling can remove the final tool call before rendering.
+    if has_bigint_tool_arguments(&original) {
+        return Err(Unsupported("integer_beyond_64_bits"));
+    }
     lower_chat_value(&original, headers, settings, model, render, tokenizer)
 }
 
@@ -2112,6 +2116,10 @@ mod tests {
             None,
         );
         assert!(matches!(result, Err(Unsupported("integer_beyond_64_bits"))));
+        let messages = json!([{"role":"assistant","content":"prefix","tool_calls":[{
+            "type":"function","id":"a","function":{"name":"f","arguments":r#"{"n":18446744073709551617}"#}
+        }]}]);
+        assert_eq!(unsupported(messages), Some("integer_beyond_64_bits"));
     }
 
     #[test]
