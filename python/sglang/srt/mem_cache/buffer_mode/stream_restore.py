@@ -724,7 +724,9 @@ class BufferStreamRestore:
                 media_identity=pending.media_identity,
             ),
         )
-        cc.start_loading()
+        if cc.start_loading() >= 0:
+            # Intermediate chunks have no forward consumer to advance layers.
+            cc.finish_load_submissions()
         return True
 
     def flush_pending_loads(self) -> None:

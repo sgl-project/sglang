@@ -95,7 +95,11 @@ class LayerLoadingEvent:
     def __init__(self, num_layers: int):
         self._num_layers = num_layers
         self._layer_window = envs.SGLANG_HICACHE_LOAD_BACK_LAYER_WINDOW.get()
-        assert self._layer_window >= 0, "load-back layer window must be >= 0"
+        if self._layer_window is not None and self._layer_window < 0:
+            raise ValueError(
+                "SGLANG_HICACHE_LOAD_BACK_LAYER_WINDOW must be >= 0, "
+                f"got {self._layer_window}"
+            )
         self._load_events = [device_module.Event() for _ in range(num_layers)]
         self.start_event = device_module.Event()  # start event on controller stream
         self._submission: Optional[LayerwiseHostToDevice] = None
@@ -105,22 +109,30 @@ class LayerLoadingEvent:
         self._load_events[layer_index].record()
 
     def attach_submission(self, submission: LayerwiseHostToDevice):
+        if self._layer_window is None:
+            submission.finish()
+            self._submission = None
+            return
         submission.advance(self._layer_window)
         self._submission = None if submission.finished else submission
 
     def finish_submission(self):
         """Enqueue all remaining layers."""
-        if self._submission is not None:
-            self._submission.finish()
+        submission = self._submission
+        if submission is not None:
             self._submission = None
+            submission.finish()
 
     def wait(self, layer_index: int):
-        if self._submission is not None:
+        submission = self._submission
+        if submission is not None:
             # A wait on an event not yet recorded this round passes on its
             # previous record and reads stale KV: enqueue the layer first.
-            self._submission.advance(layer_index + 1 + self._layer_window)
-            if self._submission.finished:
-                self._submission = None
+            try:
+                submission.advance(layer_index + 1 + self._layer_window)
+            finally:
+                if submission.finished:
+                    self._submission = None
         device_module.current_stream().wait_event(self._load_events[layer_index])
 
     @property
@@ -164,6 +176,7 @@ class LayerDoneCounter:
         self.events[self.consumer_index].wait(threshold)
 
     def reset(self):
+        self.finish_submissions()
         self.producer_index = -1
         self.consumer_index = -1
 

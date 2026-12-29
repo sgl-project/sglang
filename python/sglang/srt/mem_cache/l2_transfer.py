@@ -232,12 +232,16 @@ class L2TransferEngine:
         submission = _TransferSubmission(
             self, transfers, stream, "host_to_device", start_event
         )
-        transfer = LayerwiseHostToDevice(
-            self,
-            submission,
-            num_layers=transfer_layer_id_max,
-            on_layer_done=on_layer_done,
-        )
+        try:
+            transfer = LayerwiseHostToDevice(
+                self,
+                submission,
+                num_layers=transfer_layer_id_max,
+                on_layer_done=on_layer_done,
+            )
+        except Exception:
+            submission.abort()
+            raise
         # A held layout lease makes a same-thread compaction raise, so shared
         # host pools hand it to the finish event right away.
         if submission.holds_shared_layout:
@@ -359,9 +363,11 @@ class _TransferSubmission:
             self._release(finish_event if recorded else None)
 
     def abort(self) -> None:
-        self._index_stream.synchronize()
-        self.stream.synchronize()
-        self._release(None)
+        try:
+            self._index_stream.synchronize()
+            self.stream.synchronize()
+        finally:
+            self._release(None)
 
     def _release(self, finish_event) -> None:
         for domain in reversed(self._domains):
