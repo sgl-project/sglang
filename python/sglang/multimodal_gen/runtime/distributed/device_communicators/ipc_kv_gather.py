@@ -57,11 +57,10 @@ _CHECK = envs.SGLANG_DIFFUSION_IPC_KV_GATHER_CHECK
 
 # hipDeviceMallocUncached. A torch.zeros block is coarse-grained and stays in
 # L2, so the peer's load through the IPC mapping can see a stale line after the
-# token barrier. hipIpcGetMemHandle also rejects an uncached allocation smaller
-# than a page, so the backing store is padded up to this size.
+# token barrier. hipIpcGetMemHandle requires whole pages for uncached allocations.
 _HIP_DEVICE_MALLOC_UNCACHED = 0x3
 _HIP_IPC_LAZY_ENABLE_PEER_ACCESS = 0x1
-_HIP_IPC_MIN_BYTES = 4096
+_HIP_IPC_PAGE_BYTES = 4096
 
 _HIP = None
 _TYPESTR = {}
@@ -140,6 +139,8 @@ def _hip():
         lib.hipIpcCloseMemHandle.restype = ctypes.c_int
         lib.hipGetErrorString.argtypes = [ctypes.c_int]
         lib.hipGetErrorString.restype = ctypes.c_char_p
+        lib.hipGetLastError.argtypes = []
+        lib.hipGetLastError.restype = ctypes.c_int
         _HIP = lib
         return lib
     raise RuntimeError(f"libamdhip64 is not loadable ({last})")
@@ -148,6 +149,8 @@ def _hip():
 def _hip_check(err, what):
     if err == 0:
         return
+    # Do not leak a handled IPC error into the fallback RCCL collective.
+    _hip().hipGetLastError()
     text = _hip().hipGetErrorString(err)
     if isinstance(text, bytes):
         text = text.decode()
@@ -199,7 +202,8 @@ def _alloc_staging(k):
     numel = 1
     for dim in shape:
         numel *= int(dim)
-    nbytes = max(numel * k.element_size(), _HIP_IPC_MIN_BYTES)
+    page = _HIP_IPC_PAGE_BYTES
+    nbytes = max(1, (numel * k.element_size() + page - 1) // page) * page
     with torch.cuda.device(k.device):
         _hip_check(lib.hipSetDevice(k.device.index), "hipSetDevice")
         ptr = ctypes.c_void_p()
@@ -255,7 +259,9 @@ def _import_ipc(raw, shape, dtype, device):
     return _wrap_device_ptr(opened.value, shape, dtype, device, close)
 
 
-class _State:
+class TwoRankIpc:
+    """Uncached HIP mappings and collective agreement for a two-rank SP group."""
+
     def __init__(self):
         self.failed = False
         self.inited = False
@@ -264,12 +270,6 @@ class _State:
         self.cpu_group = None
         self.token = None
         self.token_out = None
-        # insertion-ordered so eviction picks the same key on every rank (all
-        # ranks create and touch the same keys in the same order)
-        self.staging = OrderedDict()
-        self.calls = 0
-        self.checked = 0
-        self.bad = None
 
     def _agree(self, ok):
         """True only when every rank's ``ok`` is true.
@@ -354,6 +354,63 @@ class _State:
         self.token = torch.zeros(1, dtype=torch.int32, device=device)
         self.token_out = torch.zeros(2, dtype=torch.int32, device=device)
 
+    def init_peer(self, device):
+        try:
+            self._init_peer(device)
+            ok = True
+        except Exception as e:  # noqa: BLE001
+            logger.warning("SP IPC unavailable (%s); using NCCL", e)
+            ok = False
+        self.inited = self._agree(ok)
+        self.failed = not self.inited
+
+    def allocate_pair(self, k):
+        """Exchange uncached buffers of four times k's size, or decline together."""
+        local = None
+        handle = None
+        try:
+            local = _alloc_staging(k)
+            # Export before the broadcast. A failure here is still local, so
+            # the MIN below keeps the peer out of broadcast_object_list.
+            if k.is_cuda:
+                handle = _export_ipc(local)
+            ready = True
+        except Exception as e:  # noqa: BLE001
+            logger.warning("SP IPC staging allocation failed (%s)", e)
+            ready = False
+        if not self._agree(ready):
+            self.failed = True
+            return None
+        try:
+            peer = self._share(local, handle)
+            shared = True
+        except Exception as e:  # noqa: BLE001
+            logger.warning("SP IPC handle exchange failed (%s)", e)
+            shared = False
+            peer = None
+        if not self._agree(shared):
+            # Close a successful mapping before the other rank frees its buffer.
+            if k.is_cuda:
+                del peer
+                dist.barrier(group=self.cpu_group)
+            self.failed = True
+            return None
+        return local, peer
+
+    def fence(self):
+        dist.all_gather_into_tensor(self.token_out, self.token, group=self.group)
+
+
+class _State(TwoRankIpc):
+    def __init__(self):
+        super().__init__()
+        # insertion-ordered so eviction picks the same key on every rank (all
+        # ranks create and touch the same keys in the same order)
+        self.staging = OrderedDict()
+        self.calls = 0
+        self.checked = 0
+        self.bad = None
+
     def _nccl(self, k, v):
         """The transport this replaces; also the fallback, so both produce the
         same [2, 1, 2*S, ...] stack of gathered K and V."""
@@ -383,35 +440,9 @@ class _State:
             return pair
         if k.is_cuda and torch.cuda.is_current_stream_capturing():
             return None
-        local = None
-        handle = None
-        try:
-            local = _alloc_staging(k)
-            # Export before the broadcast. A failure here is still local, so
-            # the MIN below keeps the peer out of broadcast_object_list.
-            if k.is_cuda:
-                handle = _export_ipc(local)
-            ready = True
-        except Exception as e:  # noqa: BLE001
-            logger.warning("IPC K/V gather staging allocation failed (%s)", e)
-            ready = False
-        if not self._agree(ready):
-            self.failed = True
+        pair = self.allocate_pair(k)
+        if pair is None:
             return None
-        try:
-            peer = self._share(local, handle)
-            shared = True
-        except Exception as e:  # noqa: BLE001
-            logger.warning("IPC K/V gather handle exchange failed (%s)", e)
-            shared = False
-            peer = None
-        if not self._agree(shared):
-            # Local success with a peer failure still has to leave the NCCL
-            # group. Drop the buffer either way; the peer must not be left
-            # posting the token gather while this rank posts the 25 MB one.
-            self.failed = True
-            return None
-        pair = (local, peer)
         max_buffers = envs.SGLANG_DIFFUSION_IPC_KV_GATHER_MAX_BUFFERS
         if len(self.staging) >= max_buffers:
             # Evicting drops my buffer while the peer still maps it, so both
@@ -430,20 +461,7 @@ class _State:
                 logger.warning("IPC K/V gather unavailable (%s); using NCCL", e)
                 self.failed = True
             if not self.failed:
-                ok = False
-                try:
-                    self._init_peer(k.device)
-                    ok = True
-                except Exception as e:  # noqa: BLE001
-                    logger.warning("IPC K/V gather unavailable (%s); using NCCL", e)
-                if not self._agree(ok):
-                    if ok:
-                        logger.warning(
-                            "IPC K/V gather declined by the peer; using NCCL"
-                        )
-                    self.failed = True
-                else:
-                    self.inited = True
+                self.init_peer(k.device)
         if self.failed:
             return self._nccl(k, v)
         pair = self._get_staging(k)
@@ -456,7 +474,7 @@ class _State:
         mine[0].copy_(k)
         mine[1].copy_(v)
         # Orders my read of the peer mapping behind the peer's staging write.
-        dist.all_gather_into_tensor(self.token_out, self.token, group=self.group)
+        self.fence()
         s = k.shape[1]
         out = torch.empty(
             (2, k.shape[0], 2 * s, *k.shape[2:]), dtype=k.dtype, device=k.device

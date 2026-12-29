@@ -69,6 +69,8 @@ if TYPE_CHECKING:
     # picks it where it measured faster than NCCL (see plain_exchange_ready),
     # 1 forces it for every exchange, 0 keeps NCCL
     SGLANG_DIFFUSION_IPC_A2A_MULTI: bool | None
+    # Use direct peer stores for two-rank BF16 Ulysses on ROCm.
+    SGLANG_DIFFUSION_ROCM_PEER_STORE: bool
     # Ulysses Q/K/V exchange in the attention backend's own operand format when
     # the backend offers one (UlyssesQKVFormat): the same output bytes, fewer
     # bytes on the wire. Set 0 to exchange BF16.
@@ -448,6 +450,7 @@ _register_bool("SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT", "true")
 _register_bool("SGLANG_DIFFUSION_FLASHINFER_ULYSSES")
 _register_str("SGLANG_DIFFUSION_FLASHINFER_ULYSSES_BACKEND", "auto")
 _register_bool("SGLANG_DIFFUSION_IPC_A2A_MULTI", None)
+_register_bool("SGLANG_DIFFUSION_ROCM_PEER_STORE")
 _register_bool("SGLANG_DIFFUSION_SDMA_A2A", None)
 _register_number("SGLANG_DIFFUSION_SDMA_ENGINES_PER_PEER", int, 1)
 _register_str("SGLANG_DIFFUSION_SDMA_STRIPE_PAIRING", "strided")

@@ -1010,6 +1010,12 @@ def destroy_model_parallel() -> None:
     if sdma_mod is not None:
         sdma_mod.SDMA_A2A.reset()
 
+    peer_store = sys.modules.get(
+        "sglang.multimodal_gen.runtime.distributed.device_communicators.ulysses_peer_store"
+    )
+    if peer_store is not None:
+        peer_store.PEER_STORE.reset()
+
     prepared_sage = sys.modules.get(
         "sglang.multimodal_gen.runtime.distributed.device_communicators.sage_ulysses"
     )
