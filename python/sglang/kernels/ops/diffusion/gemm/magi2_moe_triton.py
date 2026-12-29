@@ -167,6 +167,7 @@ def _up_swiglu_bf16_ws_kernel(
     BASE: tl.constexpr = False,
     FAST_RCP: tl.constexpr = False,
     BASE_SM10X: tl.constexpr = False,
+    WS: tl.constexpr = True,
 ):
     start = tl.program_id(0)
     NT: tl.constexpr = N2 // BN
@@ -180,7 +181,7 @@ def _up_swiglu_bf16_ws_kernel(
     hd = tl.make_tensor_descriptor(
         h_ptr, shape=[m_max, N2 // 2], strides=[N2 // 2, 1], block_shape=[BM, BN // 2]
     )
-    for tile in tl.range(start, tiles, NUM_SMS, flatten=True, warp_specialize=True):
+    for tile in tl.range(start, tiles, NUM_SMS, flatten=True, warp_specialize=WS):
         pm = tile // NT
         pn = tile % NT
         e = tl.maximum(tl.load(blk_e_ptr + pm), 0)
@@ -2004,6 +2005,9 @@ def _grouped_experts(
         )
     dev = a.device
     h = _bf16_scratch(workspace, "hidden", m_max, inter, dev)
+    sm120 = (
+        base and d == 512 and inter == 2048 and cuda_device_capability(dev) == (12, 0)
+    )
     if is_cuda_sm(9, dev) and _gluon_up_ok(a, w13, bm):
         _gluon_up(a, w13.contiguous(), blk_e, npp, h, alpha, limit, bm, base=base)
         if _gluon_dn_ok(h, w2, bm):
@@ -2055,7 +2059,7 @@ def _grouped_experts(
         and limit == 7.0
     ):
         _gluon_sm10x_2cta_bf16(a, blk_e, npp, h, y, w13, w2, alpha, limit)
-    elif is_cuda_sm(10, dev) or (is_cuda_sm(9, dev) and d == 512):
+    elif sm120 or is_cuda_sm(10, dev) or (is_cuda_sm(9, dev) and d == 512):
         # Tuned on B200 at the preview's shapes (4 warps; 4 and 3 stages). Hopper
         # needs 8 warps for 256-wide tiles: 4 run at a sixth of the speed.
         warps = 4 if is_cuda_sm(10, dev) else 8
@@ -2082,7 +2086,9 @@ def _grouped_experts(
             N2=n2,
             BM=bm,
             BN=256,
-            BK=min(64, d),
+            # SM120 has a smaller SMEM budget and no warp-group MMA.
+            BK=32 if sm120 else min(64, d),
+            WS=not sm120,
             TANH=not base,
             BASE=base,
             FAST_RCP=base_sm10x or is_cuda_sm(9, dev),
@@ -2091,11 +2097,12 @@ def _grouped_experts(
             # also benefit from eight warps on Blackwell. SM100 (B200) prefers
             # 4 pipeline stages (+5-8% lossless over 3), while SM103 keeps 3.
             num_warps=8 if base else warps,
-            num_stages=3
-            if (base_sm10x and cuda_device_capability(dev) == (10, 3))
-            else 4,
+            num_stages=2
+            if sm120
+            else (3 if base_sm10x and cuda_device_capability(dev) == (10, 3) else 4),
         )
-        _down_bf16_ws_kernel[(_NUM_SMS,)](
+        down = _down_bf16_kernel if sm120 else _down_bf16_ws_kernel
+        down[(_NUM_SMS,)](
             h,
             w2,
             blk_e,
@@ -2107,14 +2114,14 @@ def _grouped_experts(
             K=inter,
             N=d,
             BM=bm,
-            BN=eff_dn_bn,
-            BK=dn_bk,
+            BN=128 if sm120 else eff_dn_bn,
+            BK=32 if sm120 else dn_bk,
             num_warps=warps,
-            num_stages=3,
+            num_stages=2 if sm120 else 3,
         )
     else:
         raise ValueError(
-            "magi2_moe_bf16_ranked runs on sm90 with Gluon, sm100, or ROCm HIP; "
+            "magi2_moe_bf16_ranked runs on sm90, sm100, SM120 Base or ROCm HIP; "
             "check magi2_moe_ranked_supported first"
         )
     return h

@@ -339,17 +339,24 @@ class Magi2BasePipelineConfig(PipelineConfig):
                 "MAGI-2 requires FlashAttention (CUDA), opt-in sol_attn (CUDA), AITer (ROCm) or ascend_sparse_attn (Ascend) with sink support"
             )
         if server_args.enable_cfg_parallel or any(
-            n != 1
-            for n in (server_args.dp_size, server_args.tp_size, server_args.ring_degree)
+            n != 1 for n in (server_args.dp_size, server_args.ring_degree)
         ):
-            raise ValueError("MAGI-2 requires DP=TP=Ring=1 and no CFG parallelism")
+            raise ValueError("MAGI-2 requires DP=Ring=1 and no CFG parallelism")
+        if server_args.tp_size > 1 and (
+            not current_platform.is_cuda()
+            or server_args.attention_backend not in (None, "fa")
+            or (server_args.component_attention_backends or {}).get("transformer")
+            not in (None, "fa")
+            or server_args.tp_size * server_args.ulysses_degree != server_args.num_gpus
+        ):
+            raise ValueError("MAGI-2 TP requires CUDA FA and TP x Ulysses = num_gpus")
         size = server_args.num_gpus
         arch = self.dit_config.arch_config
         if self.ep_size not in (None, size) or any(
             n % size for n in (arch.num_query_groups, arch.moe_num_heads)
         ):
             raise ValueError(
-                "MAGI-2 requires EP=Ulysses=num_gpus dividing KV and MoE heads"
+                "MAGI-2 requires EP=TP x Ulysses=num_gpus dividing KV and MoE heads"
             )
 
 
