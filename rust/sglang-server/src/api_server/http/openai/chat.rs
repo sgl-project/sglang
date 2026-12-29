@@ -497,9 +497,6 @@ pub(crate) fn prepare_chat_prompt(
         .map_err(|error| format!("chat template render failed: {error}"))
 }
 
-/// Python `_validate_media_content`'s test for a text-only model: a message
-/// content part of a media type, counting `input_audio`, which Python's
-/// request model turns into an `audio_url` part.
 /// Whether a sampling flag asks for output: anything but `null` or a value
 /// Python's request model reads as false (pydantic's lax booleans).
 fn requests_sampling_output(value: &Value) -> bool {
@@ -515,6 +512,9 @@ fn requests_sampling_output(value: &Value) -> bool {
     }
 }
 
+/// Python `_validate_media_content`'s test for a text-only model: a message
+/// content part of a media type, counting `input_audio`, which Python's
+/// request model turns into an `audio_url` part.
 fn has_media_part(messages: &Value) -> bool {
     messages.as_array().is_some_and(|messages| {
         messages.iter().any(|message| {
