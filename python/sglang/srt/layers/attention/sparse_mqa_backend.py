@@ -747,7 +747,28 @@ class SparseMqaAttnBackend(AttentionBackend):
                 )
             del scores
         if sizes is not None:
-            tp_group.all_gatherv(local_slots, sizes=sizes, output=slots)
+            # Use padded equal-size all_gather_into_tensor so eager BCG breaks
+            # stay off pynccl_comm's graph-captured ncclComm_t (all_gatherv).
+            per_rank = max(sizes)
+            if all(s == per_rank for s in sizes):
+                tp_group.all_gather_into_tensor(slots, local_slots)
+            else:
+                local_n = row_hi - row_lo
+                if local_n == per_rank:
+                    padded_local = local_slots
+                else:
+                    padded_local = local_slots.new_empty((per_rank, self.index_topk))
+                    padded_local[:local_n].copy_(local_slots)
+                gathered = local_slots.new_empty(
+                    (len(sizes) * per_rank, self.index_topk)
+                )
+                tp_group.all_gather_into_tensor(gathered, padded_local)
+                offset = 0
+                for r, n in enumerate(sizes):
+                    slots[offset : offset + n].copy_(
+                        gathered[r * per_rank : r * per_rank + n]
+                    )
+                    offset += n
         if fmha and not self.ordered:
             # Single-request FMHA uses identical logical offsets for K and V.
             return torch.stack((slots, slots), dim=1)

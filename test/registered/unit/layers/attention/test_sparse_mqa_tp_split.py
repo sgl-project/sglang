@@ -63,7 +63,7 @@ class _StubSparseMqaPool(SparseMqaTokenToKVPool):
 
 
 class _FakeTpGroup:
-    """In-memory communicator recording sizes and simulating all_gatherv."""
+    """In-memory communicator recording sizes and simulating all_gather_into_tensor."""
 
     def __init__(
         self,
@@ -79,21 +79,18 @@ class _FakeTpGroup:
         self.cpu_group = cpu_group
         self._pynccl_comm = object() if pynccl_available else None
         self.gathered_store = gathered_store if gathered_store is not None else {}
-        self.calls: list[tuple[list[int] | None, tuple[int, ...], torch.dtype]] = []
+        self.calls: list[tuple[tuple[int, ...], tuple[int, ...], torch.dtype]] = []
 
     def get_available_pynccl_comm(self):
         return self._pynccl_comm
 
-    def all_gatherv(self, input_: torch.Tensor, sizes=None, output=None):
-        assert sizes is not None
-        assert len(sizes) == self.world_size
+    def all_gather_into_tensor(self, output: torch.Tensor, input_: torch.Tensor):
         assert input_.is_contiguous()
-        assert input_.shape[0] == sizes[self.rank_in_group]
-        assert output is not None
-        assert output.shape[0] == sum(sizes)
+        assert output.is_contiguous()
+        assert output.shape[0] == input_.shape[0] * self.world_size
         assert output.shape[1:] == input_.shape[1:]
         assert output.dtype == input_.dtype
-        self.calls.append((list(sizes), tuple(input_.shape), input_.dtype))
+        self.calls.append((tuple(output.shape), tuple(input_.shape), input_.dtype))
         self.gathered_store[self.rank_in_group] = input_.clone()
         if len(self.gathered_store) == self.world_size:
             torch.cat(
@@ -101,7 +98,6 @@ class _FakeTpGroup:
                 dim=0,
                 out=output,
             )
-        return [output]
 
 
 def _make_text_config(
@@ -482,9 +478,10 @@ class TestSparseMqaTpSplit(CustomTestCase):
                     )
                     outputs.append(out)
                     self.assertEqual(len(groups[rank].calls), 1)
-                    sizes, shape, dtype = groups[rank].calls[0]
-                    self.assertEqual(sizes, expected_sizes)
-                    self.assertEqual(shape, (expected_sizes[rank], index_topk))
+                    output_shape, input_shape, dtype = groups[rank].calls[0]
+                    per_rank = max(expected_sizes)
+                    self.assertEqual(output_shape, (tp_size * per_rank, index_topk))
+                    self.assertEqual(input_shape, (per_rank, index_topk))
                     self.assertEqual(dtype, torch.int32)
                 # Final rank populates the shared gathered output tensor.
                 self.assertTrue(torch.equal(outputs[-1], ref_slots))
