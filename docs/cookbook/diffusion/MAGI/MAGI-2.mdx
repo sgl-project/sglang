@@ -451,7 +451,7 @@ Both guidance branches use dense attention for the first ten denoising steps.
 On subsequent steps SSA2 fits a shared pair of Ritz projections for each local
 head, then sorts individual queries and keys within windows of 512 video tokens.
 Each query block of 64 scores key blocks of 64 using four groups of 16 on each
-side. Up to twelve temporal neighbors have priority within the block budget.
+side. Blocks are selected by score alone, with ties resolved by lower block index.
 At 57,344 video tokens and 75% sparsity, each query block selects 224 of 896
 key blocks for token-level attention.
 

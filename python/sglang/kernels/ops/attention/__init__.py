@@ -675,9 +675,11 @@ register_op(
 )
 
 
-def ssa2_prepare(qkv: torch.Tensor, keep: int):
+def ssa2_prepare(qkv: torch.Tensor, keep: int, *, frame_tokens: int | None = None):
     """Build the windowed SSA2 routing plan and omitted-block contribution."""
-    return get_kernel("attention.ssa2_prepare", KernelBackend.KDA)(qkv, keep)
+    return get_kernel("attention.ssa2_prepare", KernelBackend.KDA)(
+        qkv, keep, frame_tokens=frame_tokens
+    )
 
 
 __all__.append("ssa2_prepare")

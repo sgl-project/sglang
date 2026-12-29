@@ -46,14 +46,14 @@ class _DeviceState:
         self.basis = (basis / basis.norm(dim=0, keepdim=True)).to(device)
         self.ready = self.stream.record_event()
 
-    def prepare(self, qkv, keep, outputs):
+    def prepare(self, qkv, keep, outputs, frame_tokens):
         # The solver and its workspace cannot be used by concurrent launches.
         # Order only stream changes. Never synchronize the CPU on a CUDA event.
         stream = torch.cuda.current_stream(qkv.device)
         with self.lock:
             if stream != self.stream:
                 stream.wait_event(self.ready)
-            self.runner.run(qkv, self.basis, keep, *outputs)
+            self.runner.run(qkv, self.basis, keep, *outputs, frame_tokens)
             self.ready.record(stream)
             self.stream = stream
 
@@ -63,32 +63,45 @@ def _state(device: torch.device):
     return _DeviceState(device)
 
 
-def ssa2_prepare(qkv: torch.Tensor, keep: int) -> SSA2Plan:
-    """Sort video tokens within 512-token windows and plan Q64 x K64 attention.
+def ssa2_prepare(
+    qkv: torch.Tensor,
+    keep: int,
+    *,
+    frame_tokens: int | None = None,
+) -> SSA2Plan:
+    """Sort within 512-token windows and plan Q64 x K64 attention.
 
-    Input is BF16 [frames,height,width,heads,3,128]. Each frame must contain
-    whole groups of 16 tokens and the video must contain whole blocks of 64.
-    Up to twelve temporal anchors are reserved in each query block. There
-    must be at least one omitted block for the compensation softmax.
+    Accept [T,Y,X,H,3,128] or a block-aligned [N,H,3,128] prefix with
+    frame_tokens=Y*X. F sampling uses the original frame stride in both
+    layouts, including the last partial frame. Blocks are selected by descending
+    score with ties resolved by ascending block ID.
     """
+    if qkv.ndim == 6 and frame_tokens is None and qkv.is_contiguous():
+        frame_tokens = qkv.shape[1] * qkv.shape[2]
+        qkv = qkv.view(-1, *qkv.shape[3:])
     if (
-        qkv.ndim != 6
+        qkv.ndim != 4
         or qkv.shape[-2:] != (3, 128)
         or not qkv.is_cuda
         or qkv.dtype != torch.bfloat16
         or not qkv.is_contiguous()
         or qkv.data_ptr() % 16
     ):
-        raise ValueError("SSA2 requires aligned contiguous CUDA BF16 [T,Y,X,H,3,128]")
-    frames, height, width, heads = qkv.shape[:4]
-    tokens = frames * height * width
-    if min(frames, height, width, heads) < 1 or height * width % 16 or tokens % 64:
+        raise ValueError("SSA2 requires aligned contiguous CUDA BF16 packed QKV")
+    tokens, heads = qkv.shape[:2]
+    if (
+        type(frame_tokens) is not int
+        or frame_tokens <= 0
+        or frame_tokens % 16
+        or tokens % 64
+        or min(tokens, heads) < 1
+    ):
         raise ValueError(
             "SSA2 requires whole 16-token groups per frame and 64-token blocks"
         )
     blocks = tokens // 64
     if type(keep) is not int or not 12 <= keep < blocks:
-        raise ValueError("SSA2 needs 12 anchor slots and at least one omitted block")
+        raise ValueError("SSA2 requires 12 <= keep < number of key blocks")
     # SM103 widens QKV offsets independently of the score workspace.
     wide_input = torch.cuda.get_device_capability(qkv.device) == (10, 3)
     if heads * blocks * blocks >= 2**31 or (not wide_input and qkv.numel() >= 2**31):
@@ -114,5 +127,5 @@ def ssa2_prepare(qkv: torch.Tensor, keep: int) -> SSA2Plan:
             rows(),
             torch.empty((heads, tokens), device=device, dtype=torch.float32),
         )
-        _state(device).prepare(qkv, keep, outputs)
+        _state(device).prepare(qkv, keep, outputs, frame_tokens)
     return outputs

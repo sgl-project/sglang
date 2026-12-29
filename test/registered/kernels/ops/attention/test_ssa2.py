@@ -36,9 +36,14 @@ class TestSSA2(CustomTestCase):
             generator=self.generator,
         )
 
-    def _check(self, qkv, keep):
-        expected = ssa2_reference(qkv, keep)
-        plan = ssa2_prepare(qkv, keep)
+    def _check(self, qkv, keep, *, frame_tokens=None):
+        expected = ssa2_reference(qkv, keep, frame_tokens=frame_tokens)
+        plan = ssa2_prepare(qkv, keep, frame_tokens=frame_tokens)
+        # A block may select distant keys, but a sort may never move a
+        # query or key across its original 512-token window boundary.
+        for order in (plan.q_order, plan.k_order):
+            window = torch.arange(order.shape[1], device=qkv.device) // 512
+            self.assertTrue(torch.equal(order // 512, window.expand_as(order)))
         for actual, ref in zip(plan[:6], expected[:6]):
             torch.testing.assert_close(actual, ref, atol=0, rtol=0)
         torch.testing.assert_close(plan.missed, expected[6], atol=0.004, rtol=0.008)
@@ -58,6 +63,12 @@ class TestSSA2(CustomTestCase):
             with self.subTest(shape=shape):
                 self._check(self._video(*shape), keep)
 
+    def test_h3_video_prefix(self):
+        # The final 48 tokens remain dense. The F sample stride must still
+        # use the original 24 x 42 grid, even in the last partial window.
+        qkv = self._video(37, 24, 42, 7).flatten(0, 2)[:-48]
+        self._check(qkv, 146, frame_tokens=24 * 42)
+
     def test_six_head_projection(self):
         """Q and K must use the same unmodified Ritz axes on cold and cached launches."""
         if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
@@ -76,7 +87,13 @@ class TestSSA2(CustomTestCase):
         expected = torch.arange(4097 * 64, dtype=torch.int32, device="cuda")[None]
         self.assertTrue(torch.equal(plan.q_order, expected))
         self.assertTrue(torch.equal(plan.k_order, expected))
-        self.assertIn(4096, plan.indices[0, -1].tolist())
+        # Score ties choose low block IDs, including for the last query.
+        self.assertEqual(plan.indices[0, -1].tolist(), list(range(615)))
+        # Make the last block the unique top scorer for every query.
+        z[..., 0, 0] = 1
+        z.view(-1, 3, 128)[-64:, 1, 0] = 1
+        top = ssa2_prepare(z, 615)
+        self.assertEqual(top.indices[0, 0].tolist(), [*range(614), 4096])
 
     def test_orthogonal_and_mixed_norms(self):
         # Large norms and zero QK logits must not underflow the omitted mass.
