@@ -303,12 +303,8 @@ class DotsVisionTransformer(PreTrainedModel):
         return rotary_pos_emb
 
     def calc_cos_sin(self, rotary_pos_emb):
-        cos = rotary_pos_emb.cos()
-        sin = rotary_pos_emb.sin()
-        cos = cos.unsqueeze(1).repeat(1, 1, 2).unsqueeze(0).float()
-        sin = sin.unsqueeze(1).repeat(1, 1, 2).unsqueeze(0).float()
-        rotary_pos_emb = (cos, sin)
-        return rotary_pos_emb
+        emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1)
+        return emb.cos(), emb.sin()
 
     def forward(
         self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, bf16=True

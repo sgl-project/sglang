@@ -93,7 +93,7 @@ def compute_row_log_normalizer(
     shift-invariant order as log-softmax; a single absolute normalizer would
     round the log_sum term away for rows with a large common offset.
     """
-    if logits.is_cuda:
+    if logits.device.type == "cuda":
         from sglang.srt.layers.logsumexp import row_logsumexp
 
         return row_logsumexp(logits)
