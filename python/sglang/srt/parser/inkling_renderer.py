@@ -3,6 +3,7 @@ from __future__ import annotations
 import functools
 import json
 import math
+import re
 import uuid
 from collections.abc import Mapping, Sequence
 from types import SimpleNamespace
@@ -223,6 +224,49 @@ def render_inkling_assistant_prefix(prefix: str, *, spec: str = "inkling") -> li
         tokenizer.encode_special(_special_name(CONTENT_TEXT)),
         *tokenizer.encode_ordinary(prefix),
     ]
+
+
+_TOOL_PREFILL = re.compile(
+    r"(?:<\|message_model\|><\|content_thinking\|>(?P<thinking>(?:(?!<\|).)*)<\|end_message\|>)?"
+    r"<\|message_model\|>(?P<header>[\w.-]+)<\|content_invoke_tool_json\|>"
+    r'(?P<payload>\s*\{\s*"name"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*"args"\s*:\s*'
+    r'\{\s*"(?:[^"\\]|\\.)+"\s*:\s*")',
+    re.DOTALL,
+)
+
+
+def parse_inkling_tool_prefill(
+    prefix: str, names: set[str], *, spec: str
+) -> tuple[list[int], list[int]] | None:
+    """Encode optional thinking and an offered call open at its first string value.
+
+    Only the call needs to be replayed to parse the generated continuation.
+    """
+    match = _TOOL_PREFILL.fullmatch(prefix)
+    if match is None or match["header"] not in names:
+        return None
+    try:
+        payload = json.loads(match["payload"] + '"}}')
+    except ValueError:
+        return None
+    if payload["name"] != match["header"]:
+        return None
+    tokenizer = load_tml_renderers(spec).tokenizer
+    thinking_ids = []
+    if match["thinking"] is not None:
+        thinking_ids = [
+            tokenizer.encode_special("message_model"),
+            tokenizer.encode_special("content_thinking"),
+            *tokenizer.encode_ordinary(match["thinking"]),
+            tokenizer.encode_special("end_message"),
+        ]
+    call_ids = [
+        tokenizer.encode_special("message_model"),
+        *tokenizer.encode_ordinary(match["header"]),
+        tokenizer.encode_special("content_invoke_tool_json"),
+        *tokenizer.encode_ordinary(match["payload"]),
+    ]
+    return thinking_ids, call_ids
 
 
 def _to_chat_messages(
