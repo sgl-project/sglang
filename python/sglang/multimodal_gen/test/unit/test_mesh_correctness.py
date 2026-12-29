@@ -71,7 +71,9 @@ class TestMeshCorrectness(CustomTestCase):
 
     def test_missing_performance_baseline_does_not_hide_mesh_result(self):
         """A missing perf reference used to abort before validating real geometry."""
-        from sglang.multimodal_gen.runtime.observability.perf_logger import RequestPerfRecord
+        from sglang.multimodal_gen.runtime.observability.perf_logger import (
+            RequestPerfRecord,
+        )
         from sglang.multimodal_gen.test.runner.pytest_runner import (
             _is_retryable_failure,
         )
@@ -120,9 +122,13 @@ class TestMeshCorrectness(CustomTestCase):
                 with self.subTest(bad_geometry=bad_geometry):
                     self.save_pair(offset=10 if bad_geometry else 0)
                     mesh_utils.MESH_OUTPUT_PATHS[case.id] = str(self.generated)
-                    with self.assertRaises(
-                        common.PerformanceValidationError
-                    ) as failure:
+                    # A wrong mesh must not surface as a retryable timing failure.
+                    expected = (
+                        pytest.fail.Exception
+                        if bad_geometry
+                        else common.PerformanceValidationError
+                    )
+                    with self.assertRaises(expected) as failure:
                         runner._test_diffusion_request(
                             case, SimpleNamespace(load_time_ms=100), 1
                         )
