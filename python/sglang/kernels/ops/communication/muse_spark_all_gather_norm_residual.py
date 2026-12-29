@@ -14,6 +14,7 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+    is_hidden_size_supported,
     norm_residual_launch_config,
 )
 
@@ -41,6 +42,8 @@ def _jit_module(
     has_post_weight: bool,
     has_gate: bool,
 ) -> Module:
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("muse_spark_all_gather_norm_residual requires CUDA SM90+")
     cluster_size, num_threads, prefetch_weights = config
     args = make_cpp_args(
         hidden_size,
@@ -58,7 +61,6 @@ def _jit_module(
         *args,
         cuda_files=["muse_spark/all_gather_norm_residual.cuh"],
         cuda_wrappers=[("run", f"MuseSparkAllGatherNormResidual<{args}>::run")],
-        extra_cuda_cflags=["-O3"],
     )
 
 
@@ -81,25 +83,17 @@ def all_gather_norm_residual_launch_config(
 def all_gather_norm_residual_supported(
     comm: Optional[WorkspaceLease], num_tokens: int, hidden_size: int
 ) -> bool:
-    if (
-        comm is None
-        or not comm.has_multicast
-        or comm.world_size < 2
-        or num_tokens <= 0
-        or hidden_size % (comm.world_size * _VEC)
-        or num_tokens * hidden_size * 2 > comm.request.push_slot_bytes
-    ):
-        return False
-    # SM90 runs the one-CTA row kernel (no clusters), SM100+ the cluster kernel too.
-    if not current_arch().is_sm_at_least(9):
-        return False
-    try:
-        all_gather_norm_residual_launch_config(
-            hidden_size=hidden_size, num_tokens=num_tokens
-        )
-    except RuntimeError:
-        return False
-    return True
+    return (
+        comm is not None
+        and comm.has_multicast
+        and comm.world_size >= 2
+        and num_tokens > 0
+        and is_hidden_size_supported(hidden_size)
+        and hidden_size % (comm.world_size * _VEC) == 0
+        and num_tokens * hidden_size * 2 <= comm.request.push_slot_bytes
+        # SM90 runs the one-CTA row kernel (no clusters), SM100+ the cluster kernel too.
+        and current_arch().is_sm_at_least(9)
+    )
 
 
 def all_gather_norm_residual(
@@ -135,7 +129,7 @@ def all_gather_norm_residual(
     )
     module.run(
         comm.get_communicator(),
-        local.contiguous(),
+        local,
         stream,
         output,
         new_stream,

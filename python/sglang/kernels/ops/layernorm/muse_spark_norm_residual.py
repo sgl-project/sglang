@@ -45,13 +45,11 @@ def _fused_norm_residual_config(
 
 
 def _jit_launch_config_ok(hidden_size: int) -> bool:
-    from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import _launch_config
+    from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+        is_hidden_size_supported,
+    )
 
-    try:
-        _launch_config(hidden_size, 1)
-    except RuntimeError:
-        return False
-    return True
+    return is_hidden_size_supported(hidden_size)
 
 
 @triton.jit
@@ -178,6 +176,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         *,
         post_norm_is_input_scale: bool,
         use_residual_gate: bool,
+        hopper_tuned: bool = True,
     ):
         """``post_norm_is_input_scale``: the post-norm scales its input by the
         weight before normalizing. ``use_residual_gate``: ``residual_add`` is the
@@ -192,6 +191,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         self._post_norm_is_input_scale = post_norm_is_input_scale
         self._use_residual_gate = use_residual_gate
         self._hidden_size = post_norm.hidden_size
+        self._hopper_tuned = hopper_tuned
 
     def backend_eligible(
         self,
@@ -462,6 +462,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             want_router=router_dtype is not None,
             pre_norm_bf16=pre_norm_dtype is torch.bfloat16,
             stream_ready=stream_ready,
+            hopper_tuned=self._hopper_tuned,
         )
 
     def jit_kernel_kwargs(self, branch_dtype: torch.dtype = torch.bfloat16) -> dict:

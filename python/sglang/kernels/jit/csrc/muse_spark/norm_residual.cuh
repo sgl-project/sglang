@@ -1,3 +1,5 @@
+#pragma once
+
 /**
  * \brief Fused post-norm + gated residual + pre-norm for the MuseSpark v1.2 layer boundary.
  *
@@ -677,6 +679,25 @@ __global__ void __launch_bounds__(kNumThreads)
   }
 }
 
+namespace host::norm_residual_cluster {
+
+template <auto kKernel, int kClusterSize, int kNumThreads>
+inline void configure_per_device(DLDevice device) {
+  runtime::init_per_device(device, [] {
+    if constexpr (kClusterSize > 8) {
+      CHECK_CUDA(cudaFuncSetAttribute(kKernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+    }
+    cudaLaunchConfig_t occupancy_config{};
+    occupancy_config.gridDim = dim3(kClusterSize);
+    occupancy_config.blockDim = dim3(kNumThreads);
+    int max_cluster_size = 0;
+    CHECK_CUDA(cudaOccupancyMaxPotentialClusterSize(&max_cluster_size, kKernel, &occupancy_config));
+    CHECK_HOST(max_cluster_size >= kClusterSize) << kClusterSize << ' ' << max_cluster_size;
+  });
+}
+
+}  // namespace host::norm_residual_cluster
+
 template <
     int64_t kHidden,
     int kNumThreads,
@@ -689,6 +710,9 @@ template <
 struct MuseSparkNormResidual {
   static_assert(kClusterSize == 1 || kClusterSize == 2 || kClusterSize == 4 || kClusterSize == 8 || kClusterSize == 16);
   static_assert(kGroup == 8 || (kGroup == 4 && kClusterSize == 1));
+  static constexpr int64_t kBF16Align = kGroup * sizeof(bf16_t);
+  static constexpr int64_t kF32Align =
+      kGroup * sizeof(fp32_t) < device::kMaxVecBytes ? kGroup * sizeof(fp32_t) : device::kMaxVecBytes;
 
   static void
   run(const tvm::ffi::TensorView branch,
@@ -700,8 +724,8 @@ struct MuseSparkNormResidual {
       const tvm::ffi::Optional<tvm::ffi::TensorView> pre_weight,
       const tvm::ffi::Optional<tvm::ffi::TensorView> alpha,
       const tvm::ffi::Optional<tvm::ffi::TensorView> beta,
-      double post_eps,
-      double pre_eps,
+      float post_eps,
+      float pre_eps,
       bool pre_norm_bf16,
       bool stream_ready) {
     using namespace host;
@@ -713,31 +737,57 @@ struct MuseSparkNormResidual {
     H.set_value(kHidden);
     device_.set_options<kDLCUDA>();
 
-    TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device_).verify(branch);
-    TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(stream);
-    TensorMatcher({M, H}).with_dtype<bf16_t>().with_device(device_).verify(output);
-    TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(new_stream);
-    RuntimeCheck(router_out.has_value() == kHasRouter, "router_out presence must match the kHasRouter instantiation");
+    TensorMatcher({M, H})  //
+        .with_dtype<bf16_t>()
+        .with_device(device_)
+        .ensure_alignment(kBF16Align)
+        .verify(branch)
+        .verify(output);
+    TensorMatcher({M, H})  //
+        .with_dtype<fp32_t>()
+        .with_device(device_)
+        .ensure_alignment(kF32Align)
+        .verify(stream)
+        .verify(new_stream);
+    CHECK_HOST(router_out.has_value() == kHasRouter);
     if constexpr (kHasRouter) {
-      TensorMatcher({M, H}).with_dtype<fp32_t>().with_device(device_).verify(router_out.value());
+      TensorMatcher({M, H})  //
+          .with_dtype<fp32_t>()
+          .with_device(device_)
+          .ensure_alignment(kF32Align)
+          .verify(router_out.value());
     }
     if (post_weight.has_value()) {
-      TensorMatcher({H}).with_dtype<bf16_t>().with_device(device_).verify(post_weight.value());
+      TensorMatcher({H})  //
+          .with_dtype<bf16_t>()
+          .with_device(device_)
+          .ensure_alignment(kBF16Align)
+          .verify(post_weight.value());
     }
     if (pre_weight.has_value()) {
-      TensorMatcher({H}).with_dtype<bf16_t>().with_device(device_).verify(pre_weight.value());
+      TensorMatcher({H})  //
+          .with_dtype<bf16_t>()
+          .with_device(device_)
+          .ensure_alignment(kBF16Align)
+          .verify(pre_weight.value());
     }
 
-    const bool gate = alpha.has_value();
-    RuntimeCheck(gate == beta.has_value(), "alpha and beta must both be present or both absent");
+    const auto gate = alpha.has_value();
+    CHECK_HOST(gate == beta.has_value());
     bool gate_channel_wise = false;
     if (gate) {
-      TensorMatcher({G}).with_dtype<fp32_t>().with_device(device_).verify(alpha.value());
-      TensorMatcher({G}).with_dtype<fp32_t>().with_device(device_).verify(beta.value());
-      const auto n = G.unwrap();
-      RuntimeCheck(n == 1 || n == kHidden, "alpha/beta must have 1 or hidden_size elements");
-      gate_channel_wise = (n == kHidden);
+      gate_channel_wise = alpha.value().dim() == 1 && alpha.value().size(0) == kHidden;
+      TensorMatcher({G})  //
+          .with_dtype<fp32_t>()
+          .with_device(device_)
+          .ensure_alignment(gate_channel_wise ? kF32Align : 1)
+          .verify(alpha.value())
+          .verify(beta.value());
+      const auto gate_dim = G.unwrap();
+      CHECK_HOST(gate_dim == 1 || gate_dim == kHidden) << gate_dim;
     }
+
+    if constexpr (kClusterSize > 1) CHECK_HOST(!pre_norm_bf16);
 
     const auto num_rows = static_cast<int>(M.unwrap());
     if (num_rows == 0) return;
@@ -752,16 +802,14 @@ struct MuseSparkNormResidual {
         .pre_weight = pre_weight.has_value() ? pre_weight.value().data_ptr() : nullptr,
         .alpha = gate ? alpha.value().data_ptr() : nullptr,
         .beta = gate ? beta.value().data_ptr() : nullptr,
-        .post_eps = static_cast<float>(post_eps),
-        .pre_eps = static_cast<float>(pre_eps),
+        .post_eps = post_eps,
+        .pre_eps = pre_eps,
         .num_rows = num_rows,
         .gate_channel_wise = gate_channel_wise,
         .has_pre_weight = pre_weight.has_value(),
         .pre_norm_bf16 = pre_norm_bf16,
     };
     const auto device = device_.unwrap();
-
-    if constexpr (kClusterSize > 1) RuntimeCheck(!pre_norm_bf16, "Cluster path requires FP32 pre-norm input");
 
     const auto launch = [&]<bool kHasPostWeight, bool kHasGate, bool kStreamReady>() {
       if constexpr (kClusterSize == 1) {
@@ -805,23 +853,7 @@ struct MuseSparkNormResidual {
             kHasPostWeight,
             kHasGate,
             kStreamReady>;
-        [[maybe_unused]] static const bool cluster_configured = [kernel] {
-          if constexpr (kClusterSize > 8) {
-            RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-          }
-          cudaLaunchConfig_t occupancy_config{};
-          occupancy_config.gridDim = dim3(kClusterSize);
-          occupancy_config.blockDim = dim3(kNumThreads);
-          int max_cluster_size = 0;
-          RuntimeDeviceCheck(cudaOccupancyMaxPotentialClusterSize(&max_cluster_size, kernel, &occupancy_config));
-          RuntimeCheck(
-              max_cluster_size >= kClusterSize,
-              "Requested cluster size ",
-              kClusterSize,
-              " exceeds this kernel/device limit ",
-              max_cluster_size);
-          return true;
-        }();
+        norm_residual_cluster::configure_per_device<kernel, kClusterSize, kNumThreads>(device);
         LaunchKernel(num_rows * kClusterSize, kNumThreads, device)
             .config({
                 .use_pdl = kUsePDL,

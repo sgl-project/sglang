@@ -23,7 +23,6 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -40,13 +39,14 @@ _VEC = 8
 
 @cache_once
 def _jit_module(n: int, world_size: int) -> Module:
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("muse_spark_all_gather requires CUDA SM90+")
     args = make_cpp_args(n, world_size, is_arch_support_pdl())
     return load_jit(
         "muse_spark_all_gather",
         *args,
         cuda_files=["muse_spark/all_gather.cuh"],
         cuda_wrappers=[("run", f"MuseSparkAllGather<{args}>::run")],
-        extra_cuda_cflags=["-O3"],
     )
 
 
@@ -64,6 +64,7 @@ def gemm_ag_supported(
     x: torch.Tensor,
     weight: torch.Tensor,
     pooler: bool = False,
+    hopper_kernels: bool = True,
 ) -> bool:
     """``pooler`` selects the pre-expert projection's rule across SM100/103/107, where TP4
     gathers up to TP4_MAX_TOKENS. The unpooler covers SM103, SM107 TP8, and SM100 TP8."""
@@ -98,13 +99,13 @@ def gemm_ag_supported(
                 comm.world_size in (4, 8)
                 and n in (2048, 4096, 8192)
                 and current_arch().is_sm(9, 0)
-                and envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.get()
+                and hopper_kernels
             )
             or (
                 comm.world_size == 8
                 and n in (4096, 8192)
                 and m <= B200_PROJECTION_MAX_TOKENS
-                and torch.cuda.get_device_capability(x.device) == (10, 0)
+                and current_arch().is_sm(10, 0)
             )
         )
         and weight.shape[1] == k
@@ -137,6 +138,6 @@ def all_gather(
 ) -> torch.Tensor:
     """``out[:, rank slice] = local`` gathered from every rank, (+ b) (+ c)."""
     _jit_module(out.shape[1], comm.world_size).run(
-        comm.get_communicator(), local.contiguous(), b, c, out
+        comm.get_communicator(), local, b, c, out
     )
     return out

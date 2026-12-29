@@ -101,7 +101,7 @@ register_op(
 register_op(
     "communication.muse_spark_all_gather_norm_residual",
     KernelBackend.JIT,
-    spec.CUDA_SM100_PLUS,
+    spec.CUDA_SM90_PLUS,
     target="sglang.kernels.ops.communication.muse_spark_all_gather_norm_residual:all_gather_norm_residual",
 )
 register_cuda_fused_op(

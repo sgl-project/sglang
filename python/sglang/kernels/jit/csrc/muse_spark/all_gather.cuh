@@ -1,3 +1,5 @@
+#pragma once
+
 // bf16 all-gather of a [M, N / world] column slice into [M, N] (+ b) (+ c),
 // through the CustomAllReduceV2 push workspace (same phase / Lamport protocol
 // as all_reduce_1shot_push). Each rank multicast-stores its slice into every
@@ -104,6 +106,7 @@ template <uint32_t N, uint32_t kWorld, bool kUsePDL>
 struct MuseSparkAllGather {
   using TensorView = tvm::ffi::TensorView;
   static constexpr uint32_t kNLocal = N / kWorld;
+  static_assert(N % kWorld == 0);
 
   template <bool kHasB, bool kHasC>
   static constexpr auto kernel = muse_all_gather::all_gather_kernel<N, kWorld, kHasB, kHasC, kUsePDL>;
@@ -116,16 +119,35 @@ struct MuseSparkAllGather {
     auto M = SymbolicSize{"num_tokens"};
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
-    TensorMatcher({M, kNLocal}).with_dtype<bf16_t>().with_device(device).verify(local);
-    if (b.has_value()) TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(b.value());
-    if (c.has_value()) TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(c.value());
-    TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(out);
-    const auto num_tokens = static_cast<uint32_t>(M.unwrap());
-    CHECK_HOST(num_tokens >= 1);
-    CHECK_HOST(push.world_size == kWorld) << "the kernel is compiled for TP" << kWorld;
-    CHECK_HOST(int64_t(num_tokens) * N * 2 <= push.slot_bytes)
-        << "gathered rows exceed the push slot size " << push.slot_bytes;
-    CHECK_HOST(push.mc_workspace != nullptr) << "requires a multicast-capable push plane";
+    TensorMatcher({M, kNLocal})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(local);
+    if (b.has_value()) {
+      TensorMatcher({M, N})  //
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(b.value());
+    }
+    if (c.has_value()) {
+      TensorMatcher({M, N})  //
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(c.value());
+    }
+    TensorMatcher({M, N})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(out);
+    const auto num_rows = M.unwrap();
+    CHECK_HOST(num_rows >= 1) << num_rows;
+    CHECK_HOST(push.world_size == kWorld) << push.world_size << ' ' << kWorld;
+    CHECK_HOST(push.mc_workspace != nullptr);
+    CHECK_HOST(num_rows * N * 2 <= push.slot_bytes) << num_rows << ' ' << push.slot_bytes;
 
     muse_all_gather::Params<kWorld> params{
         .ws_local = push.workspaces[push.rank],
@@ -137,9 +159,9 @@ struct MuseSparkAllGather {
         .b = b.has_value() ? static_cast<const bf16_t*>(b.value().data_ptr()) : nullptr,
         .c = c.has_value() ? static_cast<const bf16_t*>(c.value().data_ptr()) : nullptr,
         .out = static_cast<bf16_t*>(out.data_ptr()),
-        .num_rows = num_tokens,
+        .num_rows = static_cast<uint32_t>(num_rows),
     };
-    const auto num_vecs = num_tokens * N / muse_all_gather::kVec;
+    const auto num_vecs = params.num_rows * N / muse_all_gather::kVec;
     const auto num_blocks = std::min(host::div_ceil(num_vecs, muse_all_gather::kBlock), push.default_blocks);
     const auto fn =
         b.has_value() ? (c.has_value() ? kernel<1, 1> : kernel<1, 0>) : (c.has_value() ? kernel<0, 1> : kernel<0, 0>);
