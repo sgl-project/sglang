@@ -60,6 +60,7 @@ pre-sync copy below.
 | `flash_fwd_sm90.py`, `flash_fwd.py`, `pack_gqa.py`, `config.py`, `interface.py` | SM90 split-KV: per-split block range, FP32 partials (`PackGQA.store_O_splitkv` for packed GQA) merged by the combine kernel; explicit splits with block sparsity, `seqlen_k_per_split` or caller-built scheduler metadata are rejected | Upstream SM90 has one split |
 | `flash_fwd_sm90.py`, `config.py`, `interface.py` | SM90 head_dim 512 (two MMA warpgroups along N, 64x64 tile, one K/V stage); automatic split count with a conservative decode policy | Upstream SM90 stops at head_dim 256 and keeps one split |
 | `flash_fwd_sm90.py`, `flash_fwd.py`, `named_barrier.py`, `utils.py`, `interface.py` | SM90 FP8 e4m3 K/V with FP16 / BF16 Q at head_dim 256 / 512: tiles staged in FP8 and cast to FP16 in the kernel | Upstream needs one dtype for q, k, v; SM90 has no FP8 MMA path here |
+| `config.py` | SM90 short packed-query tile selection (`tile_m=64`, 1 MMA warpgroup) when `packed_max_seqlen_q <= 64`, `head_dim <= 128`, `head_dim_v <= 128`, and block sparsity is off | Avoids idle MMA warpgroups on SM90 decode and speculative-decoding verify |
 
 ### Batch-invariant mode
 
@@ -186,7 +187,7 @@ sed -E 's/^(\s*)(from|import) sglang\.kernels\.ops\.attention\.flash_attn\.cute\
 | `interface.py` | 170 / 39 |
 | `flash_fwd_sm90.py` | 842 / 100 |
 | `flash_fwd.py` | 76 / 26 |
-| `config.py` | 63 / 7 |
+| `config.py` | 85 / 8 |
 | `block_sparse_utils.py` | 34 / 2 |
 | `flash_fwd_mla_sm100.py` | 34 / 6 |
 | `pack_gqa.py` | 30 / 0 |

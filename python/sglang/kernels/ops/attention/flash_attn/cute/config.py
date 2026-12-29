@@ -275,18 +275,33 @@ def select_sm90_tile(
     is_causal: bool,
     is_local: bool,
     sparse_block_size_q: int | None,
+    packed_max_seqlen_q: int | None = None,
+    use_block_sparsity: bool = False,
 ) -> tuple[int, int, bool, bool]:
     """Return (tile_m, tile_n, mma_pv_is_rs, intra_wg_overlap) for SM90 forward.
 
     Tile sizes and flags based on tile_size_fwd_sm90 in hopper/tile_size.h, adjusted
     for the Python kernel's different register/smem tradeoffs (benchmarked on H100 SXM).
 
+    When packed_max_seqlen_q <= 64 (decode / speculative-decoding verification) with
+    head_dim, head_dim_v <= 128 and no block sparsity, a single MMA warp group
+    (tile_m=64) avoids running 1-2 padded idle warp groups without increasing M-tile
+    count or KV memory traffic, and raises the MMA register budget to 256/thread.
+
     When sparse_block_size_q is set, tile_m must divide it. For head_dim <= 96 the
     optimal tile_m=192 is used when compatible, otherwise we fall back to 128.
     """
+    small_q = (
+        not use_block_sparsity
+        and head_dim_v <= 128
+        and packed_max_seqlen_q is not None
+        and packed_max_seqlen_q <= 64
+    )
     if head_dim <= 64:
         # C++: 192×192 non-causal, 192×128 causal/local.
         # Python: 192×128 RS+OL is consistently best across seqlens.
+        if small_q:
+            return 64, 128, True, True
         if sparse_block_size_q is not None and sparse_block_size_q % 192 != 0:
             return 128, 128, True, True
         return 192, 128, True, True
@@ -294,6 +309,10 @@ def select_sm90_tile(
         # C++: 192×144 noRS+OL for all cases.
         # Python: RS is catastrophic with 192× tiles (~300 vs ~600 TFLOPS).
         # noRS+OL is always required. Causal: 192×128 slightly better short seqlen.
+        # With 1 MMA WG (tile_m=64), 256 regs/thread comfortably fits RS+OL.
+        if small_q:
+            tile_n = 128 if (is_causal or is_local) else 144
+            return 64, tile_n, True, True
         if sparse_block_size_q is not None and sparse_block_size_q % 192 != 0:
             return 128, 128, False, True
         if is_causal or is_local:
@@ -301,7 +320,7 @@ def select_sm90_tile(
         else:
             return 192, 144, False, True
     elif head_dim <= 128:
-        return 128, 128, True, True
+        return 64 if small_q else 128, 128, True, True
     elif head_dim <= 192:
         tile_n = 96 if is_local else (128 if head_dim_v <= 128 else 112)
         return 128, tile_n, True, True
@@ -843,6 +862,8 @@ def select_initial_fwd_tile(inputs: FwdHeuristicInputs) -> tuple[int, int, bool,
                 inputs.causal,
                 inputs.local,
                 inputs.sparse_q_block_size,
+                inputs.packed_max_seqlen_q,
+                inputs.use_block_sparsity,
             )
         case 12:
             tile_n = 64 if inputs.head_dim > 64 else 128
