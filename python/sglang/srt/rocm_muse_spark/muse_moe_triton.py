@@ -574,8 +574,8 @@ def _align_scatter_kernel(
 ):
     # counts_ptr: [E] local slot counts (from _align_count_kernel), then [E] zeroed cursors. Each local slot takes
     # the next free position of its expert's BLOCK_M-padded segment (any order within the segment: the GEMM's rows
-    # are independent and land at their token slot). Program 0 also pads the segments; every program labels the next
-    # NB_BLOCK blocks.
+    # are independent and land at their token slot). Program 0 also pads the segments; program i labels blocks
+    # [i * NB_BLOCK, (i + 1) * NB_BLOCK).
     e_offs = tl.arange(0, E)
     counts = tl.load(counts_ptr + e_offs)
     padded = (counts + BLOCK_M - 1) // BLOCK_M * BLOCK_M
