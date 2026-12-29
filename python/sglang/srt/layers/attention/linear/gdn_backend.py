@@ -1100,6 +1100,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # An eager forward never runs on a graph bucket's tables.
         self.prefill_graph_metadata = None
         super().init_forward_metadata(forward_batch)
+        if (
+            envs.SGLANG_ENABLE_AITER_GDN_FUSED_DECODE.get()
+            and forward_batch.forward_mode.is_decode()
+        ):
+            # AITER's kernel takes a state slot in one row only. Rows padded for DP
+            # attention hold the reserved request row 0, so they all map to slot 0.
+            metadata = self.forward_metadata
+            metadata.aiter_fused_decode_slots = (
+                metadata.mamba_cache_indices.masked_fill(
+                    forward_batch.req_pool_indices == 0, self.pad_slot_id
+                )
+            )
         self._fold_decode_ring_before_extend(forward_batch)
         self._init_target_verify_qkv_routing(forward_batch)
         self.mis_metadata = None
@@ -1421,6 +1433,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # A Qwen3.5-family layer offering its packed projections to AITER's
             # fused decode: consumed whole, or handed back before any state write.
             projected_qkvz, projected_ba = mixed_qkv
+            fused_slots = self.forward_metadata.aiter_fused_decode_slots
             return self._forward_decode_aiter_fused(
                 layer,
                 forward_batch,
@@ -1428,7 +1441,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 projected_ba,
                 conv_states,
                 ssm_states,
-                cache_indices,
+                cache_indices if fused_slots is None else fused_slots,
                 replayssm_write_pos,
             )
 

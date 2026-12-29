@@ -416,7 +416,12 @@ class WeightCacheModelLoader(BaseModelLoader):
                 del obj._parameters[leaf_name]
             elif hasattr(obj, leaf_name) and leaf_name not in obj._buffers:
                 delattr(obj, leaf_name)
-            obj.register_buffer(leaf_name, tensor)
+            # A replaced buffer stays out of the state dict if it was.
+            obj.register_buffer(
+                leaf_name,
+                tensor,
+                persistent=leaf_name not in obj._non_persistent_buffers_set,
+            )
 
     def _bind_entries(self, model: nn.Module, entries) -> nn.Module:
         """Bind the daemon's tensors to a meta model and check every parameter and buffer."""

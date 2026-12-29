@@ -25,6 +25,7 @@ from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormG
 from sglang.kernels.ops.attention.linear import gdn_fused_decode_aiter_hip as adapter
 from sglang.kernels.ops.mamba.causal_conv1d_triton import PAD_SLOT_ID
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNAttnBackend,
     GDNKernelDispatcher,
@@ -172,7 +173,50 @@ def _rel_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
     )
 
 
-def _gdn_backend(conv_pool, ssm_pool, indices, *, replayssm_write_pos=None, **attrs):
+def _slot_metadata(indices, *, replayssm_write_pos=None):
+    """The metadata of a decode step whose rows hold these state slots."""
+    return ForwardMetadata(
+        query_start_loc=torch.arange(
+            indices.shape[0] + 1, dtype=torch.int32, device=indices.device
+        ),
+        mamba_cache_indices=indices,
+        replayssm_write_pos=replayssm_write_pos,
+    )
+
+
+def _eager_metadata(
+    req_pool_indices, slot_of_request, *, enabled=True, forward_mode=ForwardMode.DECODE
+):
+    """What GDNAttnBackend prepares for an eager step of these request-table
+    rows, whose state slots are ``slot_of_request[row]``."""
+    backend = object.__new__(GDNAttnBackend)
+    backend.device = req_pool_indices.device
+    backend.pad_slot_id = PAD_SLOT_ID
+    backend.kernel_dispatcher = types.SimpleNamespace(extend_kernel=None)
+    batch = types.SimpleNamespace(
+        forward_mode=forward_mode,
+        logical_forward_mode=forward_mode,
+        req_pool_indices=req_pool_indices,
+        multi_item_delimiter_indices=None,
+        mamba_track_mask=None,
+    )
+
+    def prepare(self, forward_batch):
+        self.forward_metadata = _slot_metadata(
+            slot_of_request[forward_batch.req_pool_indices]
+        )
+
+    with (
+        envs.SGLANG_ENABLE_AITER_GDN_FUSED_DECODE.override(enabled),
+        mock.patch.object(MambaAttnBackendBase, "init_forward_metadata", prepare),
+        mock.patch.object(GDNAttnBackend, "_fold_decode_ring_before_extend"),
+        mock.patch.object(GDNAttnBackend, "_init_target_verify_qkv_routing"),
+    ):
+        backend.init_forward_metadata(batch)
+    return backend.forward_metadata
+
+
+def _gdn_backend(conv_pool, ssm_pool, metadata, **attrs):
     """GDNAttnBackend's decode methods over these pools, with no model runner."""
     cache = types.SimpleNamespace(
         conv=[conv_pool],
@@ -183,13 +227,7 @@ def _gdn_backend(conv_pool, ssm_pool, indices, *, replayssm_write_pos=None, **at
     )
     backend = types.SimpleNamespace(
         pad_slot_id=PAD_SLOT_ID,
-        forward_metadata=ForwardMetadata(
-            query_start_loc=torch.arange(
-                indices.shape[0] + 1, dtype=torch.int32, device=indices.device
-            ),
-            mamba_cache_indices=indices,
-            replayssm_write_pos=replayssm_write_pos,
-        ),
+        forward_metadata=metadata,
         state_layer_cache=lambda _layer_id: cache,
         track_mamba_state_decode=mock.Mock(),
         **attrs,
@@ -265,12 +303,34 @@ class _Layer:
             LinearAttnKernelBackend.TRITON,
         )
 
-    def run(self, *, armed: bool):
+    def aiter_takes_fp32_states_only(self) -> bool:
+        """Whether this AITER predates ROCm/aiter#6884, by its predicate's own
+        reason, asked without SGLang's adapter in between."""
+        op, _ = adapter._load()
+        weight = self.attn.conv_weights
+        _, reason = op.supported(
+            *self.steps[0],
+            self.conv_pool,
+            self.ssm_pool,
+            self.indices,
+            weight,
+            weight.new_zeros(weight.shape[0]),
+            self.attn.A_log,
+            self.attn.dt_bias,
+            self.norm.weight,
+            qkvz_layout="flat",
+        )
+        return "ssm_state must be fp32, got" in reason
+
+    def run(self, *, armed: bool, metadata=None):
         """Decode every step in place on copies of the pools; returns the
         per-step outputs, the final pools and the steps the kernel consumed."""
         conv_pool, ssm_pool = self.conv_pool.clone(), self.ssm_pool.clone()
+        if metadata is None:
+            metadata = _slot_metadata(self.indices)
+        rows = metadata.mamba_cache_indices.shape[0]
         backend = _gdn_backend(
-            conv_pool, ssm_pool, self.indices, kernel_dispatcher=self.dispatcher
+            conv_pool, ssm_pool, metadata, kernel_dispatcher=self.dispatcher
         )
         shim = types.SimpleNamespace(
             forward=lambda layer, forward_batch, mixed_qkv, a, b: (
@@ -304,7 +364,7 @@ class _Layer:
         batch = types.SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
             logical_forward_mode=ForwardMode.DECODE,
-            batch_size=_BATCH,
+            batch_size=rows,
         )
 
         outputs = []
@@ -317,9 +377,9 @@ class _Layer:
             _uninitialized_memory_is_nan(),
         ):
             for qkvz, ba in self.steps:
-                module._forward_input_proj = lambda _h, p=(qkvz, ba): p
+                module._forward_input_proj = lambda _h, p=(qkvz[:rows], ba[:rows]): p
                 out = qwen3_5.Qwen3_5GatedDeltaNet.forward(module, None, batch)
-                outputs.append(out.reshape(_BATCH, self.v_heads, self.head_dim))
+                outputs.append(out.reshape(rows, self.v_heads, self.head_dim))
         torch.cuda.synchronize()
         return outputs, conv_pool, ssm_pool, fused.call_count
 
@@ -372,8 +432,16 @@ class TestAiterFusedDecodeAgainstUnfusedChain(CustomTestCase):
                         seed=seed,
                         gate=gate,
                     )
-                    ref_out, ref_conv, ref_ssm, ref_calls = layer.run(armed=False)
-                    out, conv, ssm, calls = layer.run(armed=True)
+                    reference, fused = layer.run(armed=False), layer.run(armed=True)
+                    ref_out, ref_conv, ref_ssm, ref_calls = reference
+                    out, conv, ssm, calls = fused
+                    if (
+                        state_dtype is torch.bfloat16
+                        and layer.aiter_takes_fp32_states_only()
+                    ):
+                        self.assertEqual(calls, 0)
+                        self._assert_same_bits(fused, reference)
+                        continue
                     self.assertEqual((ref_calls, calls), (0, _STEPS))
 
                     live = torch.ones(_BATCH, dtype=torch.bool, device="cuda")
@@ -398,6 +466,28 @@ class TestAiterFusedDecodeAgainstUnfusedChain(CustomTestCase):
                         ssm[untouched], layer.ssm_pool[untouched], rtol=0, atol=0
                     )
 
+    def _assert_same_bits(self, actual, expected):
+        """Equal outputs and equal final states in both pools."""
+        for a, b in zip([*actual[0], *actual[1:3]], [*expected[0], *expected[1:3]]):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+    def test_dp_padding_rows_touch_no_slot(self):
+        """An eager step padded for DP attention: two requests, two padding rows."""
+        slot_of_request = torch.tensor([0, 7, 13], dtype=torch.int32, device="cuda")
+        requests = torch.tensor([1, 2, 0, 0], device="cuda")
+        layer = _Layer(
+            k_heads=16, v_heads=48, head_dim=_HEAD, state_dtype=torch.float32, seed=0
+        )
+        padded, unpadded = (
+            layer.run(armed=True, metadata=_eager_metadata(rows, slot_of_request))
+            for rows in (requests, requests[:2])
+        )
+        self.assertEqual((padded[3], unpadded[3]), (_STEPS, _STEPS))
+        for out in padded[0]:
+            self.assertEqual(int(torch.count_nonzero(out[2:])), 0)
+        # Slot 0 of an unpadded run is as built, so equal pools leave it alone.
+        self._assert_same_bits(([out[:2] for out in padded[0]], *padded[1:]), unpadded)
+
     def test_declined_step_is_the_unfused_chain(self):
         for k_heads, v_heads, head_dim in self.DECLINED:
             with self.subTest(k_heads=k_heads, v_heads=v_heads, head_dim=head_dim):
@@ -408,13 +498,9 @@ class TestAiterFusedDecodeAgainstUnfusedChain(CustomTestCase):
                     state_dtype=torch.bfloat16,
                     seed=0,
                 )
-                ref_out, ref_conv, ref_ssm, _ = layer.run(armed=False)
-                out, conv, ssm, calls = layer.run(armed=True)
-                self.assertEqual(calls, 0)
-                for actual, expected in zip(out, ref_out):
-                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-                torch.testing.assert_close(conv, ref_conv, rtol=0, atol=0)
-                torch.testing.assert_close(ssm, ref_ssm, rtol=0, atol=0)
+                declined = layer.run(armed=True)
+                self.assertEqual(declined[3], 0)
+                self._assert_same_bits(declined, layer.run(armed=False))
 
 
 class TestAiterFusedDecodeArming(CustomTestCase):
@@ -523,7 +609,8 @@ class TestAiterFusedDecodeArming(CustomTestCase):
     def test_offer_passes_the_tensors_a_loader_installed(self):
         """The IPC weight cache builds the model on the meta device, then
         replaces each parameter and buffer object with the daemon's. An offer
-        passes the layer's tensors at that step, not those of the build."""
+        passes the layer's tensors at that step, not those of the build, and a
+        shard saved from the layer restores into one built the same way."""
         from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
 
         for name, is_param, index in (
@@ -543,6 +630,19 @@ class TestAiterFusedDecodeArming(CustomTestCase):
                 )
                 self.assertIsNot(installed, built)
                 self.assertIs(self._offer(layer)[index], installed)
+                self._arm_layer(_AITER_FLAT)[0].load_state_dict(layer.state_dict())
+
+    def test_a_loader_keeps_new_and_converted_buffers_in_the_state_dict(self):
+        """Only a buffer built as non-persistent stays out: the IPC loader also
+        installs buffers the model lacks and buffers that replace a parameter."""
+        from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
+
+        layer = nn.Linear(2, 2)
+        for name in ("scale", "weight"):
+            WeightCacheModelLoader._set_module_tensor(
+                layer, name, torch.zeros(2), is_param=False
+            )
+        self.assertEqual(set(layer.state_dict()), {"scale", "weight", "bias"})
 
     def test_which_layers_arm(self):
         # Qwen4-Exp checkpoints such as Qwen3.8-Flash-Next and Qwen4-35B-A3B set
@@ -745,8 +845,10 @@ class TestAiterFusedDecodeBackendHandoff(CustomTestCase):
         backend = _gdn_backend(
             self.conv_pool,
             self.ssm_pool,
-            torch.tensor([1, 2], dtype=torch.int32),
-            replayssm_write_pos=replayssm_write_pos,
+            _slot_metadata(
+                torch.tensor([1, 2], dtype=torch.int32),
+                replayssm_write_pos=replayssm_write_pos,
+            ),
         )
         projections = (torch.ones(2, 8), torch.ones(2, 4))
         batch = types.SimpleNamespace(forward_mode=ForwardMode.DECODE)
@@ -789,6 +891,22 @@ class TestAiterFusedDecodeBackendHandoff(CustomTestCase):
         self.assertEqual(track.call_args.args[-1], self.layer.layer_id)
         # Tracking copies the states the launch has just written.
         self.assertEqual([c[0] for c in self.calls.mock_calls], ["run", "track"])
+
+    def test_padding_rows_of_an_eager_decode_hold_the_pad_slot_id(self):
+        """AITER's kernel takes a state slot in one row only, while every row
+        that DP attention pads maps to the reserved slot 0. The other decode
+        kernels keep the slots they had."""
+        requests, slots = torch.tensor([2, 1, 0, 0]), torch.tensor([0, 7, 13])
+        metadata = _eager_metadata(requests, slots)
+        self.assertEqual(
+            metadata.aiter_fused_decode_slots.tolist(),
+            [13, 7, PAD_SLOT_ID, PAD_SLOT_ID],
+        )
+        self.assertEqual(metadata.mamba_cache_indices.tolist(), [13, 7, 0, 0])
+        for kwargs in ({"enabled": False}, {"forward_mode": ForwardMode.EXTEND}):
+            with self.subTest(**kwargs):
+                metadata = _eager_metadata(requests, slots, **kwargs)
+                self.assertIsNone(metadata.aiter_fused_decode_slots)
 
     def test_model_refuses_a_backend_that_ignores_the_offer(self):
         """A backend that runs the projections without consuming the offer has
