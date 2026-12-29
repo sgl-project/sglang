@@ -879,6 +879,13 @@ class LlamaForCausalLM(nn.Module):
         return self.model.embed_tokens.weight, self.lm_head.weight
 
     def set_embed_and_head(self, embed, head):
+        if self.lm_head is self.model.embed_tokens:
+            if head is not None and head is not embed:
+                raise ValueError(
+                    "Cannot bind distinct embed and lm_head weights to tied modules."
+                )
+            self.set_embed(embed)
+            return
         del self.model.embed_tokens.weight
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
