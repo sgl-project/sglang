@@ -5559,6 +5559,7 @@ class TestTwoBatchOverlapBackend(CustomTestCase):
             ),
             (dict(attn_cp_size=2, enable_prefill_cp=True), "--attn-cp-size"),
             (dict(tp_size=2, moe_dense_tp_size=1), "--moe-dense-tp-size"),
+            (dict(enable_lora=True), "--enable-lora"),
         ):
             with (
                 self.subTest(options=options),

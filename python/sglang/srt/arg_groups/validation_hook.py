@@ -1296,6 +1296,10 @@ def check_two_batch_overlap(server_args: Any):
     ):
         architectures = _model_architectures(model_config_of(server_args))
         if cfg.pp_size == 1 and "Qwen3MoeForCausalLM" in architectures:
+            if cfg.enable_lora:
+                raise ValueError(
+                    "Plain TP two-batch overlap does not support --enable-lora."
+                )
             if cfg.enable_return_aux_hidden_states:
                 raise ValueError(
                     "Plain TP two-batch overlap does not support "

@@ -877,9 +877,9 @@ The Python frontend keeps its legacy behavior for now: `--ssl-certfile` and `--s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--pp-transport-backend`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code> sends each stage's hidden states to the next with copy engines on a PD prefill server on NVIDIA CUDA with attention TP size 1 when every pipeline rank reaches the others over NVLink, and with NCCL otherwise. The copy engine takes a staging buffer the size of the largest prefill chunk's stage message on every rank, before the KV cache is sized. <code>nccl</code> turns it off.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>How a pipeline stage sends its hidden states to the next. <code>auto</code> is currently <code>nccl</code>. <code>copy_engine</code> uses copy engines on a PD prefill server on NVIDIA CUDA with attention TP size 1 when every pipeline rank reaches the others over NVLink, and NCCL otherwise. It takes a staging buffer the size of the largest prefill chunk's stage message on every rank, before the KV cache is sized, so the KV cache is slightly smaller. It can raise prefill throughput on long prompts and lower it on short ones, so measure it on your workload.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code>, <code>nccl</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code>, <code>nccl</code>, <code>copy_engine</code></td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--stream-interval`</td>
@@ -2498,6 +2498,12 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>layer_first</code>, <code>page_first</code>, <code>page_first_direct</code>, <code>page_first_kv_split</code>, <code>layer_first_kv_split</code>, <code>page_head</code>, <code>page_unified</code></td>
     </tr>
         <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-mamba-dtype`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Storage dtype for Mamba/GDN temporal state in HiCache host memory and L3 storage. 'auto' keeps the active device dtype; 'int8' applies per-(head, k-channel) symmetric int8 quantization (~3.6x smaller for FP32 GDN states) on D2H and dequantizes back on H2D.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code>, <code>int8</code></td>
+    </tr>
+        <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-storage-backend`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The storage backend for hierarchical KV cache. Built-in backends: file, fast_file, mooncake, npu_memcache, hf3fs, nixl, aibrix, tensorcast, seaweedfs. For dynamic backend, use `--hicache-storage-backend-extra-config` to specify: backend_name (custom name), module_path (Python module path), class_name (backend class name).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
@@ -3102,7 +3108,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--tbo-min-extend-tokens`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>On plain TP for Qwen3-MoE, two-batch overlap splits eager extend and mixed batches of at least this many tokens. Decode and verify batches run whole. Use PP and attention CP sizes of 1. Leave `--moe-dense-tp-size` unset to avoid attention TP gather. Returning auxiliary hidden states is unsupported.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>On plain TP for Qwen3-MoE, two-batch overlap splits eager extend and mixed batches of at least this many tokens. Decode and verify batches run whole. Use PP and attention CP sizes of 1. Leave `--moe-dense-tp-size` unset to avoid attention TP gather. This mode does not support LoRA or returning auxiliary hidden states.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`2048`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
