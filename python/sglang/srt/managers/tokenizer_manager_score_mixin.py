@@ -956,10 +956,12 @@ class TokenizerManagerScoreMixin:
             if isinstance(label_token_ids[0], list):
                 if len(label_token_ids) != num_items:
                     raise ValueError("label_token_ids must have one list per item")
+                candidate_rows = label_token_ids
             else:
-                label_token_ids = [label_token_ids] * num_items
+                candidate_rows = [label_token_ids]
+                label_token_ids = candidate_rows * num_items
             vocab_size = self.model_config.token_id_vocab_size
-            for labels in label_token_ids:
+            for labels in candidate_rows:
                 if not isinstance(labels, list) or not labels:
                     raise ValueError("each item must have a nonempty candidate list")
                 if any(type(token) is not int or token < 0 for token in labels):
@@ -1177,7 +1179,7 @@ class TokenizerManagerScoreMixin:
             request_labels = (
                 list(
                     dict.fromkeys(
-                        token for labels in label_token_ids for token in labels
+                        token for labels in candidate_rows for token in labels
                     )
                 )
                 if use_multi_item_scoring
