@@ -212,6 +212,9 @@ class QuantizationConfig(ABC):
     # absorption in ``load_weights`` / ``post_load_weights``), so a method may
     # quantize each weight as soon as it is loaded.
     model_quantize_while_loading: bool = False
+    # Why a model built with this config rejects online weight updates; None
+    # means it accepts them.
+    derived_weight_cache_error: Optional[str] = None
 
     def __init__(self):
         super().__init__()
