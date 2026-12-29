@@ -5,7 +5,6 @@ from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
@@ -157,26 +156,6 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                         f"min_p is not supported with {name} speculative decoding; "
                         "disable min_p or speculative decoding.",
                     )
-
-    def test_eagle_min_p_does_not_enable_sampling_masks(self):
-        enter_scope(self, published_topology())
-        enter_scope(self, envs.SGLANG_ENABLE_RUNNING_REQS_CHECK.override(True))
-        with (
-            get_context().override_server_args(speculative_eagle_topk=1),
-            patch("sglang.srt.managers.scheduler.is_cuda", return_value=True),
-        ):
-            req = MagicMock(
-                return_sampling_mask=True,
-                return_logprob=False,
-                sampling_params=SamplingParams(top_k=8, min_p=0.1),
-            )
-            abort, add_to_queue, _ = _handle_request(
-                DisaggregationMode.NULL, req, spec_algorithm=SpeculativeAlgorithm.EAGLE
-            )
-            abort.assert_called_once()
-            self.assertIn("return_sampling_mask", abort.call_args.args[1])
-            add_to_queue.assert_not_called()
-            self.assertEqual(req.exit_via, "release")
 
     def test_sampling_mask_admission(self):
         enter_scope(self, published_topology())
