@@ -44,6 +44,18 @@ make build MAX_JOBS=2
 make build MAX_JOBS=2 CMAKE_ARGS="-DSGL_KERNEL_COMPILE_THREADS=1"
 ```
 
+### Build for specific GPU architectures
+
+By default the build compiles every supported CUDA architecture. To build only for the GPUs you run on, pass a list of architectures; it replaces the default set:
+
+```bash
+# A100 (SM80) only
+make build CMAKE_ARGS="-DSGL_KERNEL_CUDA_ARCHS=80"
+
+# L40S (SM89) and H100 (SM90a)
+make build CMAKE_ARGS="-DSGL_KERNEL_CUDA_ARCHS=89;90a"
+```
+
 ## Contribution
 
 ### Steps to add a new kernel:
