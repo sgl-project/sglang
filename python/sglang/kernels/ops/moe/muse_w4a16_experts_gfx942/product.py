@@ -18,6 +18,8 @@ of the same K, or 16 rows in a row of W2. Wave ``w`` of workgroup ``b`` takes ta
 * More pairs: 16 rows x up to 16 columns, the lanes ``(row % 16, K / 32 % 4)`` reading
   the rows' bytes front to back (16 rows x 64 bytes a 128-K step).
 
+Preshuffled weights are read in the second form whatever the pairs.
+
 The MXFP4 decode, the grid and the slot table are ``w4a16_experts_gfx942``'s.
 """
 
@@ -313,7 +315,8 @@ def build_product(*, down: bool, preshuffled: bool = False):
         a["n_rows"], a["tasks"] = rows, rows // 16
         a["gap"], a["row_step"] = (8, 16) if down else (INTER, 8)
         a["per_x"] = 1 if down else TOP_K  # pairs that share a row of x
-        a["slds"] = _scale_lds()
+        # Only the one-pair form, which reads the stored layout alone, stages scales.
+        a["slds"] = None if preshuffled else _scale_lds()
         a["wave"] = uniform(fx.thread_idx.x // 64)
         _run(a, fx.block_idx.x, fx.thread_idx.x)
 

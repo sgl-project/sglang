@@ -163,8 +163,9 @@ def test_the_preshuffled_layout_gives_the_same_values(
     start = experts.num_local_experts
     ids = _route(rows, pattern, experts.num_local_experts, start, seed=rows)
     x = _x(rows, seed=100 + rows)
+    w13, w2, s13, s2 = preshuffled.a4w4_weights
     y = kernel.muse_w4a16_experts_gfx942(
-        x, ids, start, *preshuffled.a4w4_weights, preshuffled=True
+        x, ids, start, w13, s13, w2, s2, preshuffled=True
     )
     for pair, row in _reference(experts, x, ids, start).items():
         assert (y[pair].double() - row).norm() / row.norm() < 4e-3, pair
@@ -291,7 +292,7 @@ def test_layer_output_matches_the_triton_path(experts, layer, rows):
     assert (got - want).norm() / want.norm() < 6e-3
 
 
-@pytest.mark.parametrize("rows", [1, 8, 64, 200])
+@pytest.mark.parametrize("rows", [1, 8, 64, 200, 300])
 def test_cuda_graph_replays_are_bit_identical_to_eager(layer, rows):
     # Routing that changes between replays catches a table baked in at capture.
     local, start = layer.num_local_experts, layer.num_local_experts
@@ -352,6 +353,107 @@ def test_deterministic_inference_keeps_triton(monkeypatch):
     layer.gfx942_w4a16 = True  # as an earlier load left it
     assert mxfp4_moe.prepare_gfx942_w4a16(layer) == "deterministic inference"
     assert not layer.gfx942_w4a16 and not layer.native_dropped
+
+
+def test_preparing_again_keeps_the_preshuffled_copy(preshuffled):
+    from sglang.srt.rocm_muse_spark import mxfp4_moe
+
+    weights = preshuffled.a4w4_weights
+    assert mxfp4_moe.prepare_gfx942_w4a16(preshuffled) is None
+    assert preshuffled.a4w4_weights is weights
+    assert mxfp4_moe.gfx942_w4a16_applies(preshuffled, 4096)
+
+
+# A MoE layer as MuseSparkTextForCausalLM._prepare_gfx942_w4a16 reads it.
+def _moe(num_experts: int = NUM_EXPERTS) -> SimpleNamespace:
+    from sglang.srt.rocm_muse_spark.model import MuseSpark1xMxfp4Experts
+
+    stored = _experts(local=2, scale_codes=(120,))
+    with torch.device("meta"):
+        experts = MuseSpark1xMxfp4Experts(2, HIDDEN, INTER)
+    for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+        setattr(experts, name, torch.nn.Parameter(getattr(stored, name), False))
+    return SimpleNamespace(
+        experts=experts, num_experts=num_experts, top_k=TOP_K, tp_size=4, ep_size=4
+    )
+
+
+def test_updates_and_exports_are_refused_once_the_stored_copy_is_gone(monkeypatch):
+    from sglang.srt.model_executor.model_runner_components import weight_updater
+    from sglang.srt.model_executor.model_runner_components.weight_exporter import (
+        WeightExporter,
+    )
+    from sglang.srt.rocm_muse_spark import mxfp4_moe
+    from sglang.srt.rocm_muse_spark.model import MuseSparkTextForCausalLM
+
+    if not mxfp4_moe._has_a16w4_grouped_gemms():
+        pytest.skip("this AITER has no BF16 x MXFP4 grouped GEMMs")
+    monkeypatch.delenv("MUSE_MOE_BACKEND", raising=False)
+    moe = _moe()
+    MuseSparkTextForCausalLM._prepare_gfx942_w4a16([moe])
+    assert moe.experts.native_dropped
+    refusal = weight_updater._unsupported_derived_weight_cache_error(moe.experts)
+    assert "MUSE_MOE_BACKEND=triton" in refusal
+    exporter = WeightExporter(
+        tp_rank=0,
+        tp_size=1,
+        gpu_id=0,
+        get_model_path=lambda: "",
+        get_model=lambda: moe.experts,
+    )
+    assert exporter._weight_export_unsupported_reason() == refusal
+
+
+def test_a_model_without_256_experts_keeps_triton(monkeypatch):
+    from sglang.srt.rocm_muse_spark.model import MuseSparkTextForCausalLM
+
+    monkeypatch.delenv("MUSE_MOE_BACKEND", raising=False)
+    moe = _moe(num_experts=512)
+    MuseSparkTextForCausalLM._prepare_gfx942_w4a16([moe])
+    assert not moe.experts.gfx942_w4a16 and moe.experts.w13_weight.numel()
+
+
+def test_grouped_gemms_that_do_not_build_leave_the_stored_layout(monkeypatch):
+    from sglang.srt.rocm_muse_spark import mxfp4_moe
+
+    builds = []
+
+    def broken_build(experts):
+        builds.append(experts)
+        raise RuntimeError("no compiler")
+
+    monkeypatch.setattr(mxfp4_moe, "_has_a16w4_grouped_gemms", lambda: True)
+    monkeypatch.setattr(mxfp4_moe, "_a16w4_gemms_built", {})
+    monkeypatch.setattr(mxfp4_moe, "build_a16w4_gemms", broken_build)
+    for _ in range(2):
+        layer = _experts(local=2, scale_codes=(120,))
+        assert mxfp4_moe.prepare_gfx942_w4a16(layer) is None
+        assert layer.w13_weight.numel() and layer.a4w4_weights is None
+        assert not layer.native_dropped
+        assert mxfp4_moe.gfx942_w4a16_applies(layer, 1)
+    assert len(builds) == 1
+
+
+def test_batches_over_the_gemms_row_limit_run_in_parts(preshuffled, monkeypatch):
+    from sglang.srt.rocm_muse_spark import mxfp4_moe
+
+    monkeypatch.setattr(mxfp4_moe, "_A16W4_MAX_ROWS", 256)
+    start, rows = preshuffled.num_local_experts, 600
+    x = _x(rows, seed=60)
+    ids = _route(rows, "rand", preshuffled.num_local_experts, start, seed=60)
+    scores = torch.rand((rows, TOP_K), device="cuda") + 0.05
+    out = _run_entry(preshuffled, x, scores, ids, start)
+    parts = [slice(0, 256), slice(256, 512), slice(512, rows)]
+    want = [_run_entry(preshuffled, x[p], scores[p], ids[p], start) for p in parts]
+    assert torch.equal(out, torch.cat(want))
+
+
+def test_the_grouped_gemms_reject_other_dtypes(preshuffled):
+    start = preshuffled.num_local_experts
+    ids = _route(64, "rand", preshuffled.num_local_experts, start, seed=61)
+    scores = torch.rand((64, TOP_K), device="cuda")
+    with pytest.raises(ValueError, match="only BF16"):
+        _run_entry(preshuffled, _x(64, seed=61).float(), scores, ids, start)
 
 
 def test_without_the_grouped_gemms_the_stored_layout_stays(monkeypatch):

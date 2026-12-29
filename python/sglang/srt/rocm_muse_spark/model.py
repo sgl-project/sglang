@@ -1049,7 +1049,8 @@ class MuseSpark1xMxfp4Experts(nn.Module):
         self.num_local_experts = num_local_experts
         self.expert_hidden_size = expert_hidden_size
         self.intermediate_size = intermediate_size
-        # Set by mxfp4_moe.prepare_a4w4_weights; native_dropped means only the preshuffled copy is left.
+        # (w13, w2, s13, s2) in the layout of mxfp4_moe.prepare_a4w4_weights (gfx950) or prepare_gfx942_w4a16;
+        # native_dropped means only this copy is left.
         self.a4w4_weights = None
         self.native_dropped = False
         # Set by mxfp4_moe.prepare_gfx942_w4a16.
@@ -2678,6 +2679,7 @@ class MuseSparkTextForCausalLM(nn.Module):
             moe.experts
             for moe in moe_layers
             if isinstance(moe.experts, MuseSpark1xMxfp4Experts)
+            and moe.num_experts == 256
             and moe.top_k == 8
             and moe.tp_size == moe.ep_size
         ]
@@ -2688,10 +2690,15 @@ class MuseSparkTextForCausalLM(nn.Module):
         ):
             return
         reasons = [mxfp4_moe.prepare_gfx942_w4a16(module) for module in experts]
-        # The layers have the same shapes: one builds the kernels of all.
-        preshuffled = [module for module in experts if module.native_dropped]
-        if preshuffled:
-            mxfp4_moe.build_a16w4_gemms(preshuffled[0])
+        preshuffled = any(module.native_dropped for module in experts)
+        if mxfp4_moe.gfx942_drops_stored_weights():
+            # Set on every rank alike, also on one whose layers all kept the stored copy.
+            reason = (
+                "Muse Spark's gfx942 kernels keep only a preshuffled copy of the MXFP4 experts. "
+                "Restart with MUSE_MOE_BACKEND=triton to update or export weights."
+            )
+            experts[0]._derived_weight_cache_error = reason
+            experts[0]._weight_export_error = reason
         logger.info(
             "Muse MXFP4 experts: gfx942 W4A16 kernels (%s) on %d of %d layers%s",
             (
