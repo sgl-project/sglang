@@ -1,7 +1,6 @@
 {
   "model_type": "nemotron_h_omni",
   "downsample_ratio": 0.5,
-  "force_image_size": 512,
   "norm_mean": [
     0.48145466,
     0.4578275,

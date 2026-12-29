@@ -1,8 +1,5 @@
 {
   "model_type": "muse_spark",
-  "image_token_id": 200092,
-  "video_token_id": 200091,
-  "audio_token_id": 200038,
   "vision_config": {
     "patch_size": 14,
     "merge_size": 2,

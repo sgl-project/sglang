@@ -4,8 +4,6 @@
   "video_token_id": 154855,
   "image_start_token_id": 154830,
   "image_end_token_id": 154831,
-  "video_start_token_id": 154832,
-  "video_end_token_id": 154833,
   "vision_config": {
     "patch_size": 14,
     "spatial_merge_size": 2,

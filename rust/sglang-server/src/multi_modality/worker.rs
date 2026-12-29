@@ -461,7 +461,7 @@ impl MmProcessor for BuiltinMmProcessor {
         }
         let input_ids = match &self.text {
             Some(text) if !media.videos.is_empty() => (self.pipeline)
-                .rewrite_prompt(&input_ids, (media.images.len(), media.videos.len()), text)
+                .rewrite_prompt(&input_ids, media.videos.len(), text)
                 .map_err(media_error)?
                 .unwrap_or(input_ids),
             _ => input_ids,

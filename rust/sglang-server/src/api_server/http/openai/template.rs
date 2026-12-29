@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 use sglang_processor::dynamo_protocols::types::CreateChatCompletionRequest;
-use sglang_processor::dynamo_renderer::{RenderedPrompt, RenderedSegment};
+use sglang_processor::dynamo_renderer::RenderedPrompt;
 
 pub use sglang_processor::ChatFormatter;
 use sglang_processor::{ChatPrepareOptions, TemplateError, ValidatedChat};
@@ -54,7 +54,7 @@ pub(super) fn render_validated_chat(
         formatter,
         prefer_compat,
         || chat.prepare(formatter, defaults),
-        || prepare_validated_chat_compat(formatter, chat.body(), defaults),
+        || prepare_validated_chat_compat(formatter, chat, defaults),
         |error| error,
     )
 }
@@ -78,58 +78,13 @@ pub(super) fn render_multimodal_chat(
         rendered.ids = Some(encoded.ids);
         return Ok((rendered, Some(encoded.images)));
     }
-    let inkling = (server_args.model_config.model_type.as_deref())
-        .is_some_and(|model_type| model_type.eq_ignore_ascii_case("inkling_mm_model"));
-    // `select_chat_formatter` picks Inkling's own renderer on this condition.
-    let rendered = if inkling && server_args.chat_template.is_none() {
-        render_inkling_chat(formatter, chat, defaults)?
-    } else {
-        render_validated_chat(formatter, chat, defaults, prefer_compat)?
-    };
-    Ok((rendered, None))
-}
-
-/// Inkling's chat split after each image's `<|content_image|>`, where Python writes -101.
-/// Each image renders as a text part with a random per-request marker, as in Python's
-/// `render_inkling_messages`, and the marker's block locates it.
-fn render_inkling_chat(
-    formatter: &ChatFormatter,
-    chat: &ValidatedChat,
-    defaults: &ChatTemplateKwargs,
-) -> Result<RenderedChat, TemplateError> {
-    let marker = format!("sglang-inkling-image-{}", uuid::Uuid::new_v4().simple());
-    let mut body = chat.body().clone();
-    let mut images = 0;
-    for part in (body["messages"].as_array_mut().into_iter().flatten())
-        .filter_map(|message| message.get_mut("content")?.as_array_mut())
-        .flatten()
-        .filter(|part| matches!(part["type"].as_str(), Some("image_url" | "input_image")))
+    let mut rendered = render_validated_chat(formatter, chat, defaults, prefer_compat)?;
+    if (server_args.model_config.model_type.as_deref())
+        .is_some_and(|model_type| model_type.eq_ignore_ascii_case("inkling_mm_model"))
     {
-        *part = serde_json::json!({"type": "text", "text": marker});
-        images += 1;
+        rendered.image_placeholder = Some(-101);
     }
-    let mut rendered = prepare_validated_chat_compat(formatter, &body, defaults)?;
-    let block = format!("<|content_text|>{marker}<|end_message|>");
-    let pieces: Vec<&str> = rendered.prompt.as_str().split(&block).collect();
-    if pieces.len() != images + 1 {
-        return Err(TemplateError::Renderer {
-            message: "Inkling did not render each image as its own block".into(),
-        });
-    }
-    let segments = (pieces.iter().enumerate())
-        .map(|(index, piece)| {
-            let open = if index == 0 { "" } else { "<|end_message|>" };
-            let close = if index == images {
-                ""
-            } else {
-                "<|content_image|>"
-            };
-            RenderedSegment::new(format!("{open}{piece}{close}"), true)
-        })
-        .collect();
-    rendered.prompt = RenderedPrompt::segmented(segments);
-    rendered.image_placeholder = Some(-101);
-    Ok(rendered)
+    Ok((rendered, None))
 }
 
 /// Dynamo's typed non-system messages (e.g. `developer`) drop message-level
@@ -157,18 +112,18 @@ pub(super) fn reject_compat_non_system_message_tools(body: &Value) -> Result<(),
 
 fn prepare_validated_chat_compat(
     formatter: &ChatFormatter,
-    body: &Value,
+    chat: &ValidatedChat,
     defaults: &ChatTemplateKwargs,
 ) -> Result<RenderedChat, TemplateError> {
-    reject_compat_non_system_message_tools(body)?;
+    reject_compat_non_system_message_tools(chat.body())?;
     // Re-deserialize the original history for compat rendering; Dynamo's
     // typed developer message omits message-level `tools`.
-    let typed = super::chat::deserialize_compat_chat_request(body).map_err(|error| {
+    let typed = super::chat::deserialize_compat_chat_request(chat.body()).map_err(|error| {
         TemplateError::Renderer {
             message: error.to_string(),
         }
     })?;
-    formatter.prepare_chat_compat(&typed, body, defaults)
+    formatter.prepare_chat_compat(&typed, chat.body(), defaults)
 }
 
 pub(super) fn render_or_compat<E>(

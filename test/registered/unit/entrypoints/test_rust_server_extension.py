@@ -1458,11 +1458,13 @@ class TestRustServerExtension(CustomTestCase):
         a medium the Rust pipeline lacks must launch on the Python processor."""
         rust_mm_spec = SimpleNamespace(modalities=["image"])
 
-        def resolve(mm_spec, **token_ids):
+        def resolve(model_type, **token_ids):
             scheduler = SimpleNamespace(
                 server_args=sentinel.server_args,
                 processor=sentinel.processor,
-                model_config=sentinel.model_config,
+                model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(model_type=model_type)
+                ),
                 _mm_processor=SimpleNamespace(
                     mm_tokens=MultimodalSpecialTokens(**token_ids)
                 ),
@@ -1471,19 +1473,13 @@ class TestRustServerExtension(CustomTestCase):
                 patch.object(server_module, "RustMmProcessor") as processor,
                 patch.object(RustServer, "_build_mm_spec", return_value=rust_mm_spec),
             ):
-                processor.return_value.resolve_spec.return_value = mm_spec
+                processor.return_value.resolve_spec.return_value = sentinel.mm_spec
                 return RustServer._resolve_multimodal(scheduler)
 
-        self.assertIs(resolve(sentinel.mm_spec, image_token_id=1), sentinel.mm_spec)
+        self.assertIs(resolve("qwen3_vl", image_token_id=1), sentinel.mm_spec)
+        media = dict(image_token_id=1, video_token_id=2)
         with self.assertLogs(server_module.logger, level="INFO") as log:
-            self.assertIsNone(
-                resolve(
-                    sentinel.mm_spec,
-                    image_token_id=1,
-                    video_token_id=2,
-                    audio_token_id=3,
-                )
-            )
+            self.assertIsNone(resolve("qwen3_vl", **media, audio_token_id=3))
         self.assertEqual(
             log.output,
             [
@@ -1493,8 +1489,7 @@ class TestRustServerExtension(CustomTestCase):
             ],
         )
         # Qwen2/2.5-VL refuse video per request instead.
-        qwen = Mock(spec=server_module.RustMmSpec)
-        self.assertIs(resolve(qwen, image_token_id=1, video_token_id=2), qwen)
+        self.assertIs(resolve("qwen2_5_vl", **media), sentinel.mm_spec)
 
     def test_encoder_handoff_selects_the_receivers_encoder(self):
         from sglang.srt.multimodal.modality import Modality

@@ -72,7 +72,6 @@ from sglang.srt.rust_server.multimodal import (
     RustMmModelDirSpec,
     RustMmModelSpec,
     RustMmProcessor,
-    RustMmSpec,
     RustMmVideoSpec,
     settle_shm_buffers,
 )
@@ -445,8 +444,8 @@ class RustServer:
             if mm_tokens is not None
             and mm_tokens.get_token_id_by_modality(modality) is not None
         } - set(modalities)
-        if isinstance(mm_spec, RustMmSpec):
-            # Qwen2/2.5-VL keep the Rust pipeline and refuse video per request.
+        if scheduler.model_config.hf_config.model_type in ("qwen2_vl", "qwen2_5_vl"):
+            # They keep the Rust pipeline and refuse video per request.
             missing.discard("video")
         if missing:
             logger.info(

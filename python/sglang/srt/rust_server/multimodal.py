@@ -144,8 +144,7 @@ class RustMmNemotronSpec(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class RustMmModelDirSpec(msgspec.Struct, frozen=True, kw_only=True):
-    """A family ``dynamo_multimodal`` resolves from the checkpoint directory; the
-    token ids are the ones the family's Python processor hands the scheduler."""
+    """A family ``dynamo_multimodal`` resolves from the checkpoint directory."""
 
     family: str
     feature_shm: bool
@@ -154,13 +153,8 @@ class RustMmModelDirSpec(msgspec.Struct, frozen=True, kw_only=True):
     # The resampler of the class SGLang loaded: --image-processor-backend can
     # pick another class than the checkpoint declares (see RustMmSpec.resample).
     resample: str
-    image_token_id: int
-    video_token_id: Optional[int] = None
-    vision_start_token_id: Optional[int] = None
-    vision_end_token_id: Optional[int] = None
-    audio_token_id: Optional[int] = None
-    audio_start_id: Optional[int] = None
-    audio_end_id: Optional[int] = None
+    # The ``MultimodalProcessorOutput`` ids the family's Python processor sets.
+    token_ids: Dict[str, Optional[int]]
     nemotron: Optional[RustMmNemotronSpec] = None
 
     def rust_json(self) -> str:
@@ -325,12 +319,12 @@ def _resolve_nemotron_vl_fields(
     )
     desired_fps, max_frames = _resolve_video_sampling(hf_config=hf_config)
     return dict(
-        image_token_id=image_token_id,
-        video_token_id=image_token_id,
-        vision_start_token_id=tokenizer.convert_tokens_to_ids(
-            hf_config.img_start_token
+        token_ids=dict(
+            im_token_id=image_token_id,
+            im_start_id=tokenizer.convert_tokens_to_ids(hf_config.img_start_token),
+            im_end_id=tokenizer.convert_tokens_to_ids(hf_config.img_end_token),
+            video_token_id=image_token_id,
         ),
-        vision_end_token_id=tokenizer.convert_tokens_to_ids(hf_config.img_end_token),
         nemotron=RustMmNemotronSpec(
             max_model_len=get_model().context_length or 8192,
             video_target_num_patches=video_target_num_patches,
@@ -361,9 +355,9 @@ def _resolve_inkling_fields(
     # InklingMMConfig declares no image_token_id; only config.json can set it,
     # else InklingMultimodalProcessor expands the renderer's IMAGE_TOKEN_ID.
     image_token_id = getattr(hf_config, "image_token_id", None)
-    return dict(
-        image_token_id=IMAGE_TOKEN_ID if image_token_id is None else image_token_id
-    )
+    if image_token_id is None:
+        image_token_id = IMAGE_TOKEN_ID
+    return dict(token_ids=dict(im_token_id=image_token_id))
 
 
 def _resolve_muse_spark_fields(*, processor: Any, hf_config: Any) -> Dict[str, Any]:
@@ -374,15 +368,16 @@ def _resolve_muse_spark_fields(*, processor: Any, hf_config: Any) -> Dict[str, A
 
     tokenizer = get_tokenizer_from_processor(processor)
     token_id = tokenizer.convert_tokens_to_ids
-    return dict(
-        image_token_id=token_id("<|patch|>"),
+    token_ids = dict(
+        im_token_id=token_id("<|patch|>"),
+        im_start_id=token_id("<|image_start|>"),
+        im_end_id=token_id("<|image_end|>"),
         video_token_id=token_id("<|video|>"),
-        vision_start_token_id=token_id("<|image_start|>"),
-        vision_end_token_id=token_id("<|image_end|>"),
         audio_token_id=token_id("<|audio|>"),
         audio_start_id=_optional_token_id(tokenizer, "<|soft_audio_start|>"),
         audio_end_id=_optional_token_id(tokenizer, "<|soft_audio_end|>"),
     )
+    return dict(token_ids=token_ids)
 
 
 RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
@@ -419,8 +414,10 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         image_processors={"Glm5NextImageProcessor": "aten_u8"},
         # Glm4vImageProcessor expands a video into image tokens.
         model_dir_resolver=lambda *, processor, hf_config: dict(
-            image_token_id=hf_config.image_token_id,
-            video_token_id=hf_config.image_token_id,
+            token_ids=dict(
+                im_token_id=hf_config.image_token_id,
+                video_token_id=hf_config.image_token_id,
+            )
         ),
         config_keys=frozenset(
             (
@@ -465,7 +462,7 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         mm_processor="sglang.srt.multimodal.processors.deepseek_v41:DeepseekV41ImageProcessor",
         model_types=frozenset(("deepseek_v41",)),
         model_dir_resolver=lambda *, processor, hf_config: dict(
-            image_token_id=hf_config.image_token_id
+            token_ids=dict(im_token_id=hf_config.image_token_id)
         ),
         config_keys=frozenset(
             (
@@ -500,7 +497,7 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         # Its CPU path runs the checkpoint's processor, which resizes with PIL bicubic.
         image_processors={"KimiK25VisionProcessor": "pil"},
         model_dir_resolver=lambda *, processor, hf_config: dict(
-            image_token_id=hf_config.media_placeholder_token_id
+            token_ids=dict(im_token_id=hf_config.media_placeholder_token_id)
         ),
         config_keys=frozenset(("media_placeholder_token_id",)),
     ),
@@ -510,9 +507,11 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         model_types=frozenset(("llama4",)),
         image_processors={"Llama4ImageProcessor": "aten_u8"},
         model_dir_resolver=lambda *, processor, hf_config: dict(
-            image_token_id=hf_config.image_token_index,
-            vision_start_token_id=hf_config.boi_token_index,
-            vision_end_token_id=hf_config.eoi_token_index,
+            token_ids=dict(
+                im_token_id=hf_config.image_token_index,
+                im_start_id=hf_config.boi_token_index,
+                im_end_id=hf_config.eoi_token_index,
+            )
         ),
         # Both names set the one id; Rust reads it from config.json.
         config_keys=frozenset(("image_token_index", "image_token_id")),
@@ -958,19 +957,10 @@ class RustMmProcessor:
                 for item in items:
                     item.set_pad_value()
             token_ids = meta["token_ids"]
+            if token_ids is None and isinstance(spec, RustMmModelDirSpec):
+                token_ids = spec.token_ids
             if token_ids is not None:
                 output = MultimodalProcessorOutput(mm_items=items, **token_ids)
-            elif isinstance(spec, RustMmModelDirSpec):
-                output = MultimodalProcessorOutput(
-                    mm_items=items,
-                    im_token_id=spec.image_token_id,
-                    im_start_id=spec.vision_start_token_id,
-                    im_end_id=spec.vision_end_token_id,
-                    video_token_id=spec.video_token_id,
-                    audio_token_id=spec.audio_token_id,
-                    audio_start_id=spec.audio_start_id,
-                    audio_end_id=spec.audio_end_id,
-                )
             elif isinstance(spec, RustMmSpec):
                 output = MultimodalProcessorOutput(
                     mm_items=items,

@@ -184,8 +184,8 @@ pub struct PreparedChat {
     pub prompt: RenderedPrompt,
     pub continuation: String,
     pub ids: Option<Vec<u32>>,
-    /// An id no text spells, which the encode writes between `prompt`'s segments:
-    /// Inkling's image placeholder after each image's `<|content_image|>`.
+    /// Inkling's image placeholder, an id no text spells: the encode writes it after each
+    /// `<|content_image|>` control segment.
     pub image_placeholder: Option<i32>,
     #[cfg_attr(not(feature = "tokenizer"), allow(dead_code))]
     pub(crate) chunking: PromptChunking,

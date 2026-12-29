@@ -13,9 +13,7 @@ use dynamo_multimodal::processor::{
     TensorData, TextEncoder,
 };
 use dynamo_multimodal::registry::{ProcessorSpec, build_processor};
-use dynamo_multimodal::video_decode::{
-    Fit, FrameResize, RgbConversion, Video, VideoDecodeLimits, VideoInfo,
-};
+use dynamo_multimodal::video_decode::{Fit, FrameResize, RgbConversion, Video, VideoDecodeLimits};
 use dynamo_multimodal::{MmError, content_hash_bytes, token_layout};
 
 pub use spec::{MmDirFamily, spec_from_model_dir};
@@ -114,14 +112,11 @@ impl MmProcessor {
     pub fn rewrite_prompt(
         &self,
         input_ids: &[i32],
-        (images, videos): (usize, usize),
+        videos: usize,
         text: &dyn TextEncoder,
     ) -> Result<Option<Vec<i32>>, ProcessorError> {
-        let modalities: Vec<Modality> = std::iter::repeat_n(Modality::Image, images)
-            .chain(std::iter::repeat_n(Modality::Video, videos))
-            .collect();
         (self.family)
-            .rewrite_prompt(input_ids, &modalities, text)
+            .rewrite_prompt(input_ids, &vec![Modality::Video; videos], text)
             .map_err(mm_error)
     }
 
@@ -231,18 +226,12 @@ impl MmProcessor {
             .map_err(mm_error)?;
 
         let mut outputs: Vec<Option<MmOutputItem>> = (0..order.len()).map(|_| None).collect();
-        let merges = self.binding.merge_videos && modalities.contains(&Modality::Video);
-        let mut geometries = vec![None; if merges { order.len() } else { 0 }];
         for (((item, hash), ranges), &slot) in processed
             .into_iter()
             .zip(hashes)
             .zip(expanded.feature_ranges)
             .zip(&order)
         {
-            let modality = item.modality;
-            if merges && modality == Modality::Video {
-                geometries[slot] = item.geometry.clone();
-            }
             let mut aux = item.aux;
             for (name, _) in &mut aux {
                 // SGLang names K2.5's grid like every other family's.
@@ -250,8 +239,18 @@ impl MmProcessor {
                     *name = "image_grid_thw".into();
                 }
             }
+            if self.binding.merge_videos
+                && let Some(Geometry::FrameGroups { tokens, .. }) = &item.geometry
+            {
+                let count = |n: usize| Tensor {
+                    shape: vec![1],
+                    data: TensorData::I64(vec![n as i64]),
+                };
+                aux.push(("frames_per_video".into(), count(item.feature.shape[0])));
+                aux.push(("frame_groups".into(), count(tokens.len())));
+            }
             outputs[slot] = Some(MmOutputItem {
-                modality,
+                modality: item.modality,
                 feature: item.feature,
                 aux,
                 offsets: ranges.iter().map(|r| (r.start, r.end - 1)).collect(),
@@ -269,8 +268,8 @@ impl MmProcessor {
                 items.push(item);
             }
         }
-        if merges {
-            items = merge_videos(items, geometries).map_err(mm_error)?;
+        if self.binding.merge_videos && modalities[0] == Modality::Video {
+            items = merge_videos(items).into_iter().collect();
         }
         Ok(MmOutput {
             input_ids: expanded.input_ids,
@@ -391,8 +390,14 @@ fn decode_frames(
     limits: &VideoDecodeLimits,
 ) -> Result<MmDecoded, ProcessorError> {
     let info = source.info();
+    // torchcodec converts with swscale's x86 SIMD path, except at odd heights,
+    // where swscale's generic path (not reproduced) runs.
+    let conversion = match info.height % 2 {
+        0 => RgbConversion::Swscale,
+        _ => RgbConversion::Float,
+    };
     let frames = source
-        .decode_with(&indices, presize, limits, rgb_conversion(&info))
+        .decode_with(&indices, presize, limits, conversion)
         .map_err(mm_error)?;
     let (height, width) = (frames.height(), frames.width());
     Ok(MmDecoded {
@@ -458,15 +463,6 @@ fn video_limits() -> VideoDecodeLimits {
     limits
 }
 
-/// torchcodec converts with swscale's x86 SIMD path, except at odd heights,
-/// where swscale's generic path (not reproduced) runs.
-fn rgb_conversion(info: &VideoInfo) -> RgbConversion {
-    match info.height % 2 {
-        0 => RgbConversion::Swscale,
-        _ => RgbConversion::Float,
-    }
-}
-
 /// One item per feature run, each with its row of the feature, as
 /// `get_new_expanded_mm_items` splits it; a run's hash derives from the item's.
 fn split_runs(item: MmOutputItem) -> Result<Vec<MmOutputItem>, MmError> {
@@ -501,63 +497,32 @@ fn split_runs(item: MmOutputItem) -> Result<Vec<MmOutputItem>, MmError> {
         .collect())
 }
 
-/// A request's videos as one item in the first video's place, as Python's Nemotron
-/// item holds them: the features joined frame-wise, with each video's frame and group counts.
-fn merge_videos(
-    items: Vec<MmOutputItem>,
-    geometries: Vec<Option<Geometry>>,
-) -> Result<Vec<MmOutputItem>, MmError> {
-    let Some(first) = items
-        .iter()
-        .position(|item| item.modality == Modality::Video)
-    else {
-        return Ok(items);
-    };
-    let (videos, others): (Vec<_>, Vec<_>) =
-        (items.into_iter().zip(geometries)).partition(|(item, _)| item.modality == Modality::Video);
-    let mut merged: Vec<_> = others.into_iter().map(|(item, _)| item).collect();
-    let mut shape = videos[0].0.feature.shape.clone();
-    let (mut frames, mut groups, mut hashes) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut data, mut offsets) = (Vec::new(), Vec::new());
-    for (video, geometry) in videos {
-        if video.feature.shape.get(1..) != shape.get(1..) {
-            return Err(MmError::invalid_input(
-                "Videos in one request must resize to the same frame size",
-            ));
+/// A request's videos as one item, as Python's Nemotron item holds them: the features
+/// joined frame-wise, with each video's frame and group counts.
+fn merge_videos(videos: Vec<MmOutputItem>) -> Option<MmOutputItem> {
+    let hashes: Vec<u8> = (videos.iter())
+        .flat_map(|video| video.hash.to_le_bytes())
+        .collect();
+    let mut merged = videos.into_iter().reduce(|mut merged, video| {
+        join(&mut merged.feature, video.feature);
+        for ((_, counts), (_, count)) in merged.aux.iter_mut().zip(video.aux) {
+            join(counts, count);
         }
-        let (Some(Geometry::FrameGroups { tokens, .. }), TensorData::Bf16(values), true) =
-            (&geometry, video.feature.data, video.aux.is_empty())
-        else {
-            return Err(MmError::internal(
-                "a merged video needs frame groups, a bfloat16 feature and no kwargs",
-            ));
-        };
-        frames.push(video.feature.shape[0] as i64);
-        groups.push(tokens.len() as i64);
-        hashes.extend(video.hash.to_le_bytes());
-        data.extend(values);
-        offsets.extend(video.offsets);
+        merged.offsets.extend(video.offsets);
+        merged
+    })?;
+    merged.hash = content_hash_bytes(&hashes);
+    Some(merged)
+}
+
+/// Appends `next` to `tensor` along the first dimension.
+fn join(tensor: &mut Tensor, next: Tensor) {
+    tensor.shape[0] += next.shape[0];
+    match (&mut tensor.data, next.data) {
+        (TensorData::Bf16(values), TensorData::Bf16(next)) => values.extend(next),
+        (TensorData::I64(values), TensorData::I64(next)) => values.extend(next),
+        _ => unreachable!("Nemotron's features are bfloat16 and its counts int64"),
     }
-    shape[0] = frames.iter().sum::<i64>() as usize;
-    let counts = |values: Vec<i64>| Tensor {
-        shape: vec![values.len()],
-        data: TensorData::I64(values),
-    };
-    let item = MmOutputItem {
-        modality: Modality::Video,
-        feature: Tensor {
-            shape,
-            data: TensorData::Bf16(data),
-        },
-        aux: vec![
-            ("frames_per_video".into(), counts(frames)),
-            ("frame_groups".into(), counts(groups)),
-        ],
-        offsets,
-        hash: content_hash_bytes(&hashes),
-    };
-    merged.insert(first, item);
-    Ok(merged)
 }
 
 /// Counts per modality, as `1 image, 2 video`.

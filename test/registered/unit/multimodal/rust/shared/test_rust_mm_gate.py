@@ -52,57 +52,63 @@ def processor_cls_for(architecture, model_type):
     return get_mm_processor_cls(hf_config)
 
 
-def _host(*, model_path, hf_config, processor, tokenizer_path="dummy", **server_args):
-    publish(
-        ServerArgs(
-            model_path="dummy",
-            tokenizer_path=tokenizer_path,
-            model_impl="sglang",
-            **server_args,
-        ),
-        role="tokenizer",
+def _host(*, hf_config, processor, tokenizer_path="dummy", **server_args):
+    args = ServerArgs(
+        model_path="dummy",
+        tokenizer_path=tokenizer_path,
+        model_impl="sglang",
+        revision="r1",
+        **server_args,
     )
-    host = RustMmProcessor.__new__(RustMmProcessor)
-    host.model_config = SimpleNamespace(model_path=model_path, hf_config=hf_config)
-    host.server_args = SimpleNamespace(revision="r1")
-    host._processor = processor
-    return host
+    publish(args, role="tokenizer")
+    model_config = SimpleNamespace(
+        model_path="dummy", hf_config=SimpleNamespace(**hf_config)
+    )
+    return RustMmProcessor(
+        server_args=args, model_config=model_config, processor=processor
+    )
 
 
-def glm5_next_host(**server_args):
-    return _host(
-        model_path="zai-org/GLM-5.3-Flash",
-        hf_config=SimpleNamespace(
+# preprocessor_config.json holds the video size that Nemotron's config.json lacks.
+NEMOTRON_IMAGE_PROCESSOR = type(
+    "NemotronH_Omni_Reasoning_V3ImageProcessor",
+    (),
+    {
+        "to_dict": lambda self: {
+            "video_target_num_patches": 1024,
+            "video_maintain_aspect_ratio": True,
+        }
+    },
+)
+NEMOTRON_IDS = {"<image>": 18, "<img>": 19, "</img>": 20}
+MUSE_SPARK_IDS = {
+    "[UNK]": 0,
+    "<|image_start|>": 200080,
+    "<|image_end|>": 200081,
+    "<|video|>": 200091,
+    "<|patch|>": 200092,
+    "<|audio|>": 200038,
+    "<|soft_audio_start|>": 201463,
+    "<|soft_audio_end|>": 201464,
+}
+# Each model-dir family's hf_config fields and the processor SGLang loads for it.
+MODEL_DIR_FAMILIES = {
+    "glm5_next": (
+        dict(
             architectures=["Glm5NextForConditionalGeneration"],
             model_type="glm5_next",
             image_token_id=1,
             video_token_id=2,
         ),
-        processor=SimpleNamespace(image_processor=Glm5NextImageProcessor()),
-        **server_args,
-    )
-
-
-def nemotron_host(**server_args):
-    ids = {"<image>": 18, "<img>": 19, "</img>": 20}
-    preprocessor_config = {
-        "video_target_num_patches": 1024,
-        "video_maintain_aspect_ratio": True,
-    }
-    image_processor_class = type(
-        "NemotronH_Omni_Reasoning_V3ImageProcessor",
-        (),
-        {"to_dict": lambda self: preprocessor_config},
-    )
-    return _host(
-        model_path="nvidia/Nemotron-VL",
-        hf_config=SimpleNamespace(
+        SimpleNamespace(image_processor=Glm5NextImageProcessor()),
+    ),
+    "nemotron_vl": (
+        dict(
             architectures=["NemotronH_Omni_Reasoning_V3"],
             model_type="nemotron_h_omni",
             img_context_token="<image>",
             img_start_token="<img>",
             img_end_token="</img>",
-            # vision_config has no video size; preprocessor_config.json says 1024.
             video_target_num_patches=0,
             video_maintain_aspect_ratio=True,
             dynamic_resolution=True,
@@ -110,98 +116,66 @@ def nemotron_host(**server_args):
             patch_size=16,
             downsample_ratio=0.5,
         ),
-        processor=Mock(
+        Mock(
             spec=ProcessorMixin,
-            image_processor=image_processor_class(),
-            tokenizer=SimpleNamespace(convert_tokens_to_ids=ids.__getitem__),
+            image_processor=NEMOTRON_IMAGE_PROCESSOR(),
+            tokenizer=SimpleNamespace(convert_tokens_to_ids=NEMOTRON_IDS.__getitem__),
         ),
-        **server_args,
-    )
-
-
-def deepseek_v41_host(**server_args):
-    return _host(
-        model_path="deepseek-ai/DeepSeek-V4.1",
-        hf_config=SimpleNamespace(
+    ),
+    # The processors of DeepSeek-V4.1 and Inkling have no image processor.
+    "deepseek_v41": (
+        dict(
             architectures=["DeepseekV4ForCausalLM"],
             model_type="deepseek_v41",
             image_token_id=129264,
         ),
-        # The checkpoint's processor is its tokenizer, with no image processor.
-        processor=SimpleNamespace(),
-        **server_args,
-    )
-
-
-def inkling_host(**server_args):
-    return _host(
-        model_path="thinkingmachines/Inkling-Small",
-        hf_config=SimpleNamespace(
+        SimpleNamespace(),
+    ),
+    "inkling": (
+        dict(
             architectures=["InklingForConditionalGeneration"],
             model_type="inkling_mm_model",
             vision_config=SimpleNamespace(decoder_dmodel=4096),
-            audio_config=SimpleNamespace(decoder_dmodel=None),
         ),
-        processor=SimpleNamespace(),
-        **server_args,
-    )
-
-
-def muse_spark_host(**server_args):
-    # The checkpoint's ids; SGLang loads only this tokenizer, with no image processor.
-    vocab = {
-        "[UNK]": 0,
-        "<|image_start|>": 200080,
-        "<|image_end|>": 200081,
-        "<|video|>": 200091,
-        "<|patch|>": 200092,
-        "<|audio|>": 200038,
-        "<|soft_audio_start|>": 201463,
-        "<|soft_audio_end|>": 201464,
-    }
-    return _host(
-        model_path="amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4",
-        hf_config=SimpleNamespace(
+        SimpleNamespace(),
+    ),
+    "muse_spark": (
+        dict(
             architectures=["MuseSparkForConditionalGeneration"],
             model_type="muse_spark",
             image_token_id=1,
             video_token_id=2,
         ),
-        processor=PreTrainedTokenizerFast(
-            tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="[UNK]")),
+        PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(WordLevel(MUSE_SPARK_IDS, unk_token="[UNK]")),
             unk_token="[UNK]",
         ),
-        **server_args,
-    )
-
-
-def kimi_k25_host(**server_args):
-    # The checkpoint's remote-code image processor.
-    image_processor = type("KimiK25VisionProcessor", (), {})()
-    return _host(
-        model_path="moonshotai/Kimi-K2.5",
-        hf_config=SimpleNamespace(
+    ),
+    "kimi_k25": (
+        dict(
             architectures=["KimiK25ForConditionalGeneration"],
             model_type="kimi_k25",
             media_placeholder_token_id=163605,
         ),
-        processor=SimpleNamespace(image_processor=image_processor),
-        **server_args,
-    )
-
-
-def llama4_host(**server_args):
-    return _host(
-        model_path="meta-llama/Llama-4-Scout-17B-16E-Instruct",
-        hf_config=SimpleNamespace(
+        SimpleNamespace(image_processor=type("KimiK25VisionProcessor", (), {})()),
+    ),
+    "llama4": (
+        dict(
             architectures=["Llama4ForConditionalGeneration"],
             model_type="llama4",
             image_token_index=200092,
             boi_token_index=200080,
             eoi_token_index=200081,
         ),
-        processor=SimpleNamespace(image_processor=Llama4ImageProcessor()),
-        **server_args,
+        SimpleNamespace(image_processor=Llama4ImageProcessor()),
+    ),
+}
+
+
+def model_dir_host(family, *, config=None, **server_args):
+    hf_config, processor = MODEL_DIR_FAMILIES[family]
+    return _host(
+        hf_config={**hf_config, **(config or {})}, processor=processor, **server_args
     )
 
 
@@ -233,10 +207,8 @@ class TestRustMmGate(CustomTestCase):
                 self.assertIsNone(rust_mm_family_for(cls, model_type))
 
     def test_qwen3_vl_video_rule_launches_with_video(self):
-        """Every model that inherits Qwen3-VL's video rule, with HF's default
-        processors and no `--mm-process-config`, must keep video on; the gate
-        otherwise drops to image-only with only a warning. Qwen2.5-VL places
-        video differently and must stay image-only."""
+        """With HF's default processors, each model on Qwen3-VL's video rule keeps video
+        on; Qwen2.5-VL places video differently and stays image-only."""
         cases = (
             ("Qwen3VLForConditionalGeneration", "qwen3_vl", True),
             ("Qwen3VLMoeForConditionalGeneration", "qwen3_vl_moe", True),
@@ -248,8 +220,7 @@ class TestRustMmGate(CustomTestCase):
         for architecture, model_type, video in cases:
             with self.subTest(model_type=model_type):
                 host = _host(
-                    model_path="dummy",
-                    hf_config=SimpleNamespace(
+                    hf_config=dict(
                         architectures=[architecture],
                         model_type=model_type,
                         image_token_id=1,
@@ -273,107 +244,100 @@ class TestRustMmGate(CustomTestCase):
         so an override of what Python reads from them must take the Python processor."""
         override = "json_model_override_args"
         cases = (
-            (glm5_next_host, "mm_process_config", {"video": {"fps": 1}}, True),
-            (glm5_next_host, "tokenizer_path", "other", True),
-            (glm5_next_host, override, '{"image_token_id": 5}', True),
-            (glm5_next_host, override, '{"rope_theta": 1.0}', False),
-            (nemotron_host, override, '{"patch_size": 14}', True),
+            ("glm5_next", "mm_process_config", {"video": {"fps": 1}}, True),
+            ("glm5_next", "tokenizer_path", "other", True),
+            ("glm5_next", override, '{"image_token_id": 5}', True),
+            ("glm5_next", override, '{"rope_theta": 1.0}', False),
+            ("nemotron_vl", override, '{"patch_size": 14}', True),
             # Rust takes the EVS pruning rate from Python.
-            (nemotron_host, override, '{"video_pruning_rate": 0.0}', False),
-            (deepseek_v41_host, override, '{"vision_max_n_token": 64}', True),
-            (inkling_host, override, '{"image_token_id": 5}', True),
+            ("nemotron_vl", override, '{"video_pruning_rate": 0.0}', False),
+            ("deepseek_v41", override, '{"vision_max_n_token": 64}', True),
+            ("inkling", override, '{"image_token_id": 5}', True),
             # Neither side reads config.json's image_token_id: both take <|patch|>.
-            (muse_spark_host, override, '{"image_token_id": 5}', False),
-            (kimi_k25_host, override, '{"media_placeholder_token_id": 5}', True),
+            ("muse_spark", override, '{"image_token_id": 5}', False),
+            ("kimi_k25", override, '{"media_placeholder_token_id": 5}', True),
             # Both names set the one id.
-            (llama4_host, override, '{"image_token_id": 5}', True),
+            ("llama4", override, '{"image_token_id": 5}', True),
         )
-        for host, name, value, refused in cases:
-            with self.subTest(host=host.__name__, **{name: value}):
-                spec = host(**{name: value}).resolve_spec()
+        for family, name, value, refused in cases:
+            with self.subTest(family=family, **{name: value}):
+                spec = model_dir_host(family, **{name: value}).resolve_spec()
                 self.assertEqual(spec is None, refused)
 
     def test_model_dir_specs_carry_the_python_processor_ids(self):
-        """The drain hands the scheduler the ids the family's Python processor does, not
-        always hf_config's: GLM's video token is its image token, Inkling's image token
-        is the renderer's, and Muse Spark's ids come from its tokenizer."""
+        """The ids can differ from hf_config's: GLM expands a video into image tokens, the
+        renderer sets Inkling's image token, and the tokenizer sets Muse Spark's ids."""
         cases = (
-            (glm5_next_host, "aten_u8", dict(image_token_id=1, video_token_id=1)),
-            (deepseek_v41_host, "pil", dict(image_token_id=129264)),
-            (inkling_host, "pil", dict(image_token_id=-101)),
+            ("glm5_next", "aten_u8", dict(im_token_id=1, video_token_id=1)),
+            ("deepseek_v41", "pil", dict(im_token_id=129264)),
+            ("inkling", "pil", dict(im_token_id=-101)),
             (
-                muse_spark_host,
+                "muse_spark",
                 "pil",
                 dict(
-                    image_token_id=200092,
+                    im_token_id=200092,
+                    im_start_id=200080,
+                    im_end_id=200081,
                     video_token_id=200091,
-                    vision_start_token_id=200080,
-                    vision_end_token_id=200081,
                     audio_token_id=200038,
                     audio_start_id=201463,
                     audio_end_id=201464,
                 ),
             ),
-            (kimi_k25_host, "pil", dict(image_token_id=163605)),
+            ("kimi_k25", "pil", dict(im_token_id=163605)),
             (
-                llama4_host,
+                "llama4",
                 "aten_u8",
-                dict(
-                    image_token_id=200092,
-                    vision_start_token_id=200080,
-                    vision_end_token_id=200081,
-                ),
+                dict(im_token_id=200092, im_start_id=200080, im_end_id=200081),
             ),
         )
-        for make_host, resample, ids in cases:
-            family = make_host.__name__.removesuffix("_host")
+        for family, resample, token_ids in cases:
             with self.subTest(family=family):
-                host = make_host()
                 self.assertEqual(
-                    host.resolve_spec(),
+                    model_dir_host(family).resolve_spec(),
                     RustMmModelDirSpec(
                         family=family,
                         feature_shm=False,
-                        model_path=host.model_config.model_path,
+                        model_path="dummy",
                         revision="r1",
                         resample=resample,
-                        **ids,
+                        token_ids=token_ids,
                     ),
                 )
 
-    def test_nemotron_tile_path_takes_no_rust_pipeline(self):
-        """``dynamic_resolution`` off (a ``--json-model-override-args`` override)
-        selects Python's tile path, which Rust does not serve; the checkpoint
-        files Rust reads still say dynamic, so Rust would build other features."""
-        host = nemotron_host()
-        host.model_config.hf_config.dynamic_resolution = False
-        self.assertIsNone(host.resolve_spec())
+    def test_python_only_paths_take_no_rust_pipeline(self):
+        """Rust serves neither Nemotron's tile path nor an Inkling checkpoint without a
+        vision tower."""
+        for family, config in (
+            ("nemotron_vl", dict(dynamic_resolution=False)),
+            ("inkling", dict(vision_config=SimpleNamespace(decoder_dmodel=None))),
+        ):
+            with self.subTest(family=family):
+                self.assertIsNone(model_dir_host(family, config=config).resolve_spec())
 
     def test_nemotron_spec_takes_the_python_processor_values(self):
-        """NanoNemotronVLImageProcessor hands the scheduler the <image> id as the video
-        token too, budgets images by --context-length (8192 unset), takes the video size
-        from preprocessor_config.json when hf_config has none, and samples video at
-        hf_config's desired_fps and max_frames (2 and 128 unset)."""
+        """Unset, --context-length is 8192 and hf_config samples 2 fps and 128 frames; the
+        video size comes from preprocessor_config.json when hf_config has none."""
         cases = (
             (16384, 16384, {}, 2, 128),
             (None, 8192, {"desired_fps": 1, "max_frames": 64}, 1, 64),
         )
         for context_length, max_model_len, sampling, desired_fps, max_frames in cases:
-            host = nemotron_host(context_length=context_length)
-            vars(host.model_config.hf_config).update(sampling)
+            host = model_dir_host(
+                "nemotron_vl", config=sampling, context_length=context_length
+            )
             spec = host.resolve_spec()
             self.assertEqual(
                 spec,
                 RustMmModelDirSpec(
                     family="nemotron_vl",
                     feature_shm=False,
-                    model_path="nvidia/Nemotron-VL",
+                    model_path="dummy",
                     revision="r1",
                     resample="pil",
-                    image_token_id=18,
-                    video_token_id=18,
-                    vision_start_token_id=19,
-                    vision_end_token_id=20,
+                    token_ids=dict(
+                        im_token_id=18, im_start_id=19, im_end_id=20, video_token_id=18
+                    ),
                     nemotron=RustMmNemotronSpec(
                         max_model_len=max_model_len,
                         video_target_num_patches=1024,
@@ -467,13 +431,6 @@ class TestRustMmGate(CustomTestCase):
 
             with envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.override(False):
                 self.assertIsNone(host.resolve_spec())
-
-    def test_inkling_without_a_vision_tower_takes_the_python_processor(self):
-        """InklingMultimodalProcessor serves an Inkling checkpoint with no
-        vision tower as text; dynamo-multimodal refuses to build its spec."""
-        host = inkling_host()
-        host.model_config.hf_config.vision_config.decoder_dmodel = None
-        self.assertIsNone(host.resolve_spec())
 
 
 if __name__ == "__main__":

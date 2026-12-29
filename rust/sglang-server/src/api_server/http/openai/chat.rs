@@ -931,25 +931,24 @@ fn chat_media(messages: &Value, is_multimodal: bool) -> Result<(Vec<MmItem>, Vec
         return Err("audio and file message content is not supported".into());
     }
     let images = sglang_processor::extract_images(messages)?;
-    let videos = (sglang_processor::extract_videos(messages)?.into_iter())
-        .zip(sglang_processor::video_url_objects(messages))
-        .map(|(url, video_url)| chat_video(url, video_url))
+    let videos = (sglang_processor::video_url_objects(messages))
+        .map(chat_video)
         .collect::<Result<_, _>>()?;
     Ok((images.into_iter().map(MmItem::Source).collect(), videos))
 }
 
-/// A chat video with the `GLM_MEDIA_CONFIG_KEYS` its `video_url` sets, which Python's
-/// `process_content_for_template_format` copies into the item's `preprocess_kwargs`,
-/// or why `ChatCompletionMessageContentVideoURL` refuses one of them.
-fn chat_video(url: String, video_url: &Value) -> Result<MmItem, String> {
-    let int = |key| video_hint(video_url, key, pydantic_int);
+/// A chat video with the `GLM_MEDIA_CONFIG_KEYS` its `video_url` sets, as Python copies them
+/// into `preprocess_kwargs`; `ValidatedChat` has checked the numbers.
+fn chat_video(video_url: &Value) -> Result<MmItem, String> {
+    let url = (video_url["url"].as_str())
+        .ok_or("video content part has no video_url url")?
+        .to_owned();
+    let int = |key| pydantic_int(&video_url[key]);
     let hints = MediaHints {
-        fps: video_hint(video_url, "fps", |value| {
-            pydantic_float(value).filter(|fps| fps.is_finite())
-        })?,
-        max_frames: int("max_frames")?,
-        max_tokens_per_frame: int("max_tokens_per_frame")?,
-        max_image_tokens: int("max_image_tokens")?,
+        fps: pydantic_float(&video_url["fps"]),
+        max_frames: int("max_frames"),
+        max_tokens_per_frame: int("max_tokens_per_frame"),
+        max_image_tokens: int("max_image_tokens"),
         ..Default::default()
     };
     if hints == MediaHints::default() {
@@ -960,20 +959,6 @@ fn chat_video(url: String, video_url: &Value) -> Result<MmItem, String> {
         ..hints
     };
     Ok(MmItem::Ref { url, hints })
-}
-
-/// `video_url[key]` as Python's request model takes it: unset, or a number above 0.
-fn video_hint<T: Default + PartialOrd>(
-    video_url: &Value,
-    key: &str,
-    parse: fn(&Value) -> Option<T>,
-) -> Result<Option<T>, String> {
-    match &video_url[key] {
-        Value::Null => Ok(None),
-        value => (parse(value).filter(|number| *number > T::default()))
-            .map(Some)
-            .ok_or_else(|| format!("video_url `{key}` must be a number greater than 0")),
-    }
 }
 
 /// Merge the template's stops into `request` and render its prompt from the
@@ -1780,7 +1765,7 @@ mod tests {
     };
     use super::{
         OutputParsing, RenderedChat, SamplingDefaults, chat_event_stream, chat_logprobs,
-        chat_media, chat_sampling_params, chat_video, merge_template_stops, unary_chat,
+        chat_media, chat_sampling_params, merge_template_stops, unary_chat,
     };
     use crate::message::config::{DefaultSamplingParams, ServerArgs};
     use crate::message::request::{Request, RequestKind};
@@ -1878,37 +1863,6 @@ mod tests {
             let no_url = serde_json::json!([{"role": "user", "content": [part]}]);
             let err = chat_media(&no_url, true).unwrap_err();
             assert!(err.contains(expected), "{no_url}: {err}");
-        }
-    }
-
-    /// `ChatCompletionMessageContentVideoURL` takes a finite number above 0 in any form
-    /// pydantic coerces, and refuses the rest.
-    #[test]
-    fn video_url_numbers_follow_pydantic() {
-        use serde_json::json;
-        for (video_url, want) in [
-            (json!({"fps": 0.5}), Some((Some(0.5), None))),
-            (
-                json!({"fps": "1.5", "max_frames": 4.0}),
-                Some((Some(1.5), Some(4))),
-            ),
-            (
-                json!({"fps": null, "max_frames": "4"}),
-                Some((None, Some(4))),
-            ),
-            (json!({"fps": 0}), None),
-            (json!({"fps": "inf"}), None),
-            (json!({"fps": "nan"}), None),
-            (json!({"max_frames": 0}), None),
-            (json!({"max_frames": 4.5}), None),
-        ] {
-            let got = chat_video("v".into(), &video_url)
-                .ok()
-                .map(|item| match item {
-                    crate::MmItem::Ref { hints, .. } => (hints.fps, hints.max_frames),
-                    item => panic!("{video_url} set no hint: {item:?}"),
-                });
-            assert_eq!(got, want, "{video_url}");
         }
     }
 
@@ -3389,9 +3343,8 @@ mod tests {
         );
     }
 
-    /// Python's `process_content_for_template_format` copies a `video_url`'s set
-    /// `GLM_MEDIA_CONFIG_KEYS` into `preprocess_kwargs`, as its request model coerced
-    /// them, and drops its other keys, a `file` key among them.
+    /// Python copies a `video_url`'s `GLM_MEDIA_CONFIG_KEYS`, as its request model coerced
+    /// them, into `preprocess_kwargs`, and drops its other keys, a `file` key among them.
     #[tokio::test]
     async fn chat_video_carries_glm_keys_as_preprocess_hints() {
         const V: &str = "data:video/mp4;base64,QQ==";

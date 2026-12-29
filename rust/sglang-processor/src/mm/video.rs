@@ -83,8 +83,7 @@ pub enum VideoPolicy {
 pub enum SourceFrames {
     /// `glm4v.py::glm_sample_frame_indices`. A request's hints lower `fps` and `max_frames`.
     Glm { fps: f64, max_frames: u32 },
-    /// `nano_nemotron_vl.py::parse_video` at the processor's `desired_fps` and
-    /// `max_frames`. A request's hints lower them.
+    /// `nano_nemotron_vl.py::parse_video` at the processor's `desired_fps` and `max_frames`.
     Nemotron { fps: f64, max_frames: u32 },
     /// `muse_spark_omni.py::_video_frames`, from the checkpoint's `video_processor` values.
     Muse(MuseSparkVideoSpec),
@@ -97,9 +96,12 @@ impl VideoPolicy {
         matches!(self, Self::AtSource(SourceFrames::Glm { .. }))
     }
 
-    /// `muse_spark_omni.py` hands a `/generate` video object to `load_video`, which refuses it.
+    /// These processors hand a `/generate` video object to `load_video`, which refuses it.
     pub fn refuses_objects(&self) -> bool {
-        matches!(self, Self::AtSource(SourceFrames::Muse(_)))
+        matches!(
+            self,
+            Self::AtSource(SourceFrames::Nemotron { .. } | SourceFrames::Muse(_))
+        )
     }
 }
 
@@ -115,10 +117,8 @@ impl SourceFrames {
                 glm_frames(total, average_fps, fps, max_frames)
             }
             Self::Nemotron { fps, max_frames } => {
-                let (fps, max_frames) = clamp_hints(hints, fps, max_frames)?;
                 sample_video_frames(total, average_fps, fps, max_frames)
             }
-            // `muse_spark_omni.py` reads no request hints.
             Self::Muse(ref spec) => spec.frame_indices(total, average_fps),
         }
     }
@@ -284,10 +284,8 @@ fn sample_video_frames(
     } else {
         0.0
     };
-    let num_frames = ((duration * desired_fps.min(average_fps)).floor() as u64)
-        .min(u64::from(max_frames))
-        .min(total_frames)
-        .max(1);
+    let num_frames = (duration * desired_fps.min(average_fps)).floor() as u64;
+    let num_frames = num_frames.min(max_frames.into()).max(1);
     Ok(frame_indices(total_frames, num_frames))
 }
 

@@ -39,6 +39,5 @@
     "min_image_tokens": 16,
     "max_image_tokens": 240000,
     "fps": 2
-  },
-  "processor_class": "Glm5NextProcessor"
+  }
 }

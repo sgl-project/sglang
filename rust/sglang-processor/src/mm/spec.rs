@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use dynamo_multimodal::models::qwen_vl::Resampler;
-use dynamo_multimodal::registry::{MediaSettings, ModalitySettings, ProcessorSpec};
+use dynamo_multimodal::registry::{self, ProcessorSpec, build_processor};
 use serde_json::{Value, json};
 
 use super::{SourceFrames, VideoPolicy, mm_error};
@@ -73,23 +73,11 @@ pub fn spec_from_model_dir(
     let Value::Object(patch) = patch else {
         unreachable!("every family's patch is a JSON object");
     };
-    // A video spec the family refuses turns video off; images still serve.
-    let mut image = patch.clone();
-    image.insert("video".into(), Value::Null);
-    let settings = |spec_patch| ModalitySettings {
-        spec_patch,
-        ..ModalitySettings::default()
-    };
-    let specs = MediaSettings {
-        image: settings(image),
-        video: settings(patch),
-        ..MediaSettings::default()
-    }
-    .specs(dir);
-    let spec = match specs.video {
-        Ok(video) => video.spec,
-        Err(_) => specs.image.map_err(mm_error)?.spec,
-    };
+    let spec = registry::spec_from_model_dir(dir)
+        .and_then(|spec| spec.merge_patch(&patch))
+        .map_err(mm_error)?;
+    // The launch serves a spec refused here with SGLang's Python processor.
+    build_processor(spec.clone()).map_err(mm_error)?;
     let video = match (family, &spec) {
         (MmDirFamily::Glm5Next, ProcessorSpec::Glm5NextImage(spec)) => {
             (spec.planner.video.as_ref()).map(|video| {

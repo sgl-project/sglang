@@ -108,11 +108,16 @@ impl crate::PreparedChat {
         }
         if let Some(placeholder) = self.image_placeholder {
             let mut ids = Vec::new();
-            for (index, segment) in segments.iter().enumerate() {
+            for (index, run) in segments
+                .split_inclusive(|segment| {
+                    segment.allow_special && segment.text == "<|content_image|>"
+                })
+                .enumerate()
+            {
                 if index > 0 {
                     ids.push(placeholder);
                 }
-                ids.extend(tokenizer.encode_segments(std::slice::from_ref(segment), false)?);
+                ids.extend(tokenizer.encode_segments(run, false)?);
             }
             append_continuation(tokenizer, &mut ids, &self.continuation)?;
             return Ok(ids);

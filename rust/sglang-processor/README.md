@@ -334,14 +334,14 @@ sources too.
 ## mm
 
 ```rust
-MmProcessor::from_spec(ProcessorSpec, Option<VideoSampling>) -> Result<MmProcessor, ProcessorError>
+MmProcessor::from_spec(ProcessorSpec, Option<VideoPolicy>) -> Result<MmProcessor, ProcessorError>
 MmProcessor::process(input_ids, images: &[&[u8]]) -> Result<MmOutput, ProcessorError>
-MmProcessor::process_media(input_ids, images, videos: &[MmVideo], text: &dyn TextEncoder) -> Result<MmOutput, ProcessorError>
+MmProcessor::process_media(input_ids, images, videos: &[MmVideo], audios: &[&[u8]], text: &dyn TextEncoder) -> Result<MmOutput, ProcessorError>
 MmProcessor::process_decoded(input_ids, items: Vec<MmDecoded>, text: &dyn TextEncoder) -> Result<MmOutput, ProcessorError>
 ```
 
-`process_media` adds videos (`mm/video.rs`, the frame rules of Python's
-`qwen_vl_media_processing.py`) and returns images, then videos, as Python's `mm_items`.
+`process_media` adds videos (`mm/video.rs`, the frame rules of each family's Python
+processor) and audios, and returns images, videos, then audios, as Python's `mm_items`.
 
 `process_decoded` is the same request path after decode, for media a caller
 already holds decoded (`DecodedMedia` plus a source hash). `process_media`

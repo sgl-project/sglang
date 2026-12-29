@@ -1,8 +1,4 @@
 {
-  "auto_map": {
-    "AutoImageProcessor": "image_processing_nemotron_h_omni.NemotronH_Omni_Reasoning_V3ImageProcessor",
-    "AutoProcessor": "processing_nemotron_h_omni.NemotronH_Omni_Reasoning_V3Processor"
-  },
   "downsample_ratio": 0.5,
   "image_processor_type": "NemotronH_Omni_Reasoning_V3ImageProcessor",
   "max_model_len": 16384,

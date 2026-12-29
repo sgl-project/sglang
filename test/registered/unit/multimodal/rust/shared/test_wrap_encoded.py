@@ -213,10 +213,7 @@ class TestWrapEncodedNemotron(CustomTestCase):
         model_path="m",
         revision=None,
         resample="pil",
-        image_token_id=18,
-        video_token_id=18,
-        vision_start_token_id=19,
-        vision_end_token_id=20,
+        token_ids=dict(im_token_id=18, im_start_id=19, im_end_id=20, video_token_id=18),
         nemotron=RustMmNemotronSpec(
             max_model_len=16384,
             video_target_num_patches=0,
