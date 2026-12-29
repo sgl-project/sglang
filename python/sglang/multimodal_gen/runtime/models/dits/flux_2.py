@@ -51,7 +51,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     divide,
     get_tp_world_size,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     build_shard_plan,
     join_seqs,
     shard_like,
@@ -74,7 +74,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
     ModelOptFp8Config,
@@ -87,11 +87,14 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
 from sglang.multimodal_gen.runtime.layers.rotary_embedding.mrope import (
     FluxPosEmbed as Flux2PosEmbed,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
-from sglang.multimodal_gen.runtime.models.dits.common import get_qkv_projections
+from sglang.multimodal_gen.runtime.models.dits.common import (
+    dense_cudnn_capture_mode,
+    get_qkv_projections,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -786,6 +789,9 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             )
 
         self.attn = USPAttention(
+            capture_dense_attention=dense_cudnn_capture_mode(
+                capability, quant_config, supported_sms=((10, 0), (10, 3))
+            ),
             num_heads=self.local_heads,
             global_num_heads=self.heads,
             head_size=self.head_dim,
@@ -1049,6 +1055,9 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             self._enable_nvfp4_token_cat = True
 
         self.attn = USPAttention(
+            capture_dense_attention=dense_cudnn_capture_mode(
+                capability, quant_config, supported_sms=((10, 0), (10, 3))
+            ),
             num_heads=self.local_heads,
             global_num_heads=self.heads,
             head_size=self.head_dim,

@@ -15,6 +15,7 @@ from sglang.srt.disaggregation.kv_events import (
     BlockRemoved,
     BlockStored,
     StorageMedium,
+    _is_bidir_extra_key,
     kv_event_namespace_seed,
     namespaced_block_hash,
 )
@@ -138,7 +139,8 @@ def _kv_event_from_tagged(
         )
         seed = (
             kv_event_namespace_seed(extra_key=event[8], cache_salt=None)
-            if not dynamo_format and lora_name is not None
+            if not dynamo_format
+            and (lora_name is not None or _is_bidir_extra_key(event[8]))
             else None
         )
         parent = event[2]
@@ -170,7 +172,8 @@ def _kv_event_from_tagged(
     if tag == "block_removed":
         seed = (
             kv_event_namespace_seed(extra_key=event[3], cache_salt=None)
-            if not dynamo_format and lora_names.get(event[3]) is not None
+            if not dynamo_format
+            and (lora_names.get(event[3]) is not None or _is_bidir_extra_key(event[3]))
             else None
         )
         return BlockRemoved(
@@ -1318,6 +1321,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def is_root(self, node_id: NodeId) -> bool:
         return self._binding.is_root(node_id)
+
+    def get_parent_node_id(self, node_id: NodeId) -> Optional[NodeId]:
+        return self._binding.parent_node_id(node_id)
 
     def get_last_hash_value(self, node_id: NodeId) -> Optional[str]:
         return self._binding.get_last_hash_value(node_id)

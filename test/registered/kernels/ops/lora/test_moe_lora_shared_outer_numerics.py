@@ -222,8 +222,9 @@ def _skip_unless_supported(device):
 
 @pytest.mark.parametrize("vendor", ("cutedsl", "triton"))
 @pytest.mark.parametrize("phase", (Phase.DECODE, Phase.PREFILL))
+@pytest.mark.parametrize("beside_base", (False, True))
 def test_shared_outer_eager_and_graph_replay_match_fp32_reference(
-    monkeypatch: pytest.MonkeyPatch, vendor: str, phase: Phase
+    monkeypatch: pytest.MonkeyPatch, vendor: str, phase: Phase, beside_base: bool
 ) -> None:
     device = torch.device("cuda")
     _skip_unless_supported(device)
@@ -233,8 +234,14 @@ def test_shared_outer_eager_and_graph_replay_match_fp32_reference(
         cpu["token_lora_mapping"].fill_(0)
     gpu = {name: tensor.to(device) for name, tensor in cpu.items()}
     runner = _build_runner(gpu, vendor, phase=phase)
+    # BF16 providers do not opt in: force it, so decode builds its routes beside base.
+    runner.providers["test"].routes_beside_base = beside_base
     reference = _fp32_reference(cpu)
     eager = _run_once(runner, gpu, is_prefill=phase is Phase.PREFILL)
+    nested = any(
+        name == "route:beside_a:done" for _, _, name in runner.workspace._events
+    )
+    assert nested == (beside_base and phase is Phase.DECODE)
     torch.testing.assert_close(
         eager.hidden_states.detach().float().cpu(), reference, atol=0.018, rtol=0.06
     )
