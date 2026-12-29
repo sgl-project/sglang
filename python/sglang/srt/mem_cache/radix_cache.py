@@ -353,6 +353,8 @@ class TreeNode:
         self.creation_time = time.monotonic()
 
         self.hit_count = 0
+        self._tlru_cached_prefix_len = 0
+        self._tlru_history_len = 0
         # store hash values of each pages
         self.hash_value: Optional[List[str]] = None
         # Namespace-aware hashes used only for external KV events.
