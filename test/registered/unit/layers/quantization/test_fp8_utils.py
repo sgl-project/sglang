@@ -375,6 +375,44 @@ class TestApplyFp8LinearScaleDispatch(CustomTestCase):
                 self.assertIs(seen_scales[2], input_scale)
                 self.assertEqual(tuple(seen_scales[3].shape), (input.shape[0], 1))
 
+    def test_single_row_scale_storage(self):
+        x, qx, weight, scale, scales = self._make_inputs()
+        config = MagicMock()
+        config.graph.cuda_graph_config.prefill.tc_compiler = "none"
+        with (
+            patch.object(fp8_utils, "get_exec", return_value=config),
+            patch.object(
+                fp8_utils,
+                "get_platform",
+                return_value=SimpleNamespace(
+                    is_sm90=False,
+                    is_sm100=False,
+                    is_sm120=False,
+                    device_capability=(8, 9),
+                ),
+            ),
+            patch.object(
+                fp8_utils, "get_w8a8_channelwise_fp8_config", return_value=None
+            ),
+            patch.object(fp8_utils, "use_triton_w8a8_fp8_kernel", False),
+            patch.object(fp8_utils, "fp8_scaled_mm") as mm,
+        ):
+            for rows in (1, 2):
+                for activation in (x, qx):
+                    fp8_utils.apply_fp8_linear(
+                        activation[:rows],
+                        weight,
+                        scales,
+                        input_scale=scale,
+                        compressed_tensor_quant=True,
+                        cutlass_fp8_supported=True,
+                    )
+                    actual = mm.call_args.args[2]
+                    self.assertTrue(actual.is_contiguous())
+                    self.assertEqual(actual.shape, (rows, 1))
+                    self.assertEqual(actual.data_ptr() == scale.data_ptr(), rows == 1)
+                    torch.testing.assert_close(actual, scale.expand(rows, 1))
+
     def test_without_native_scalar_a_static_scale_is_repeated(self):
         import sglang.srt.layers.quantization.fp8_utils as fp8_utils
 

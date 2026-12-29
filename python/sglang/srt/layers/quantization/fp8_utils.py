@@ -3676,6 +3676,13 @@ def apply_fp8_linear_bmm_flashinfer(
     return output.view(*output_shape)
 
 
+def _cutlass_row_scales(scale: torch.Tensor, rows: int) -> torch.Tensor:
+    # A single row already has the contiguous scale required by the epilogue.
+    if rows == 1 and scale.numel() == 1 and get_platform().device_capability == (8, 9):
+        return scale.view(1, 1)
+    return scale.repeat(rows).view(-1, 1)
+
+
 def apply_fp8_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -3740,7 +3747,7 @@ def apply_fp8_linear(
             and not native_scalar_a_scale
         ):
             # Unsupported CUTLASS epilogues require one A scale per row.
-            x_scale = input_scale.repeat(input_2d.shape[0]).view(-1, 1)
+            x_scale = _cutlass_row_scales(input_scale, input_2d.shape[0])
         else:
             x_scale = input_scale
     elif compressed_tensor_quant:
@@ -3782,7 +3789,7 @@ def apply_fp8_linear(
             and channelwise_cutlass
             and not native_scalar_a_scale
         ):
-            x_scale = input_scale.repeat(input_2d.shape[0]).view(-1, 1)
+            x_scale = _cutlass_row_scales(input_scale, input_2d.shape[0])
     else:
         if input_scale is not None:
             assert input_scale.numel() == 1
