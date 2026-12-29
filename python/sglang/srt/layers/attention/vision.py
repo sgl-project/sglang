@@ -406,6 +406,23 @@ def resolve_precomputed_max_seqlen(
     return int(max_seqlen)
 
 
+def _window_size(window: tuple[int | None, int | None] | None) -> tuple[int, int]:
+    if window is None:
+        return (-1, -1)
+    left, right = window
+    return (-1 if left is None else left, -1 if right is None else right)
+
+
+def _has_window_or_sinks(kwargs: dict) -> bool:
+    window_size = _window_size(kwargs.get("window_size"))
+    return window_size != (-1, -1) or kwargs.get("s_aux") is not None
+
+
+def _reject_window_or_sinks(backend: str, kwargs: dict) -> None:
+    if _has_window_or_sinks(kwargs):
+        raise NotImplementedError(f"{backend} does not support window_size or s_aux")
+
+
 class VisionSdpaAttention(nn.Module):
     r"""
     Scaled Dot Product Attention inner product
@@ -595,6 +612,64 @@ class VisionSdpaAttention(nn.Module):
         # [count, h, length, d] --> [s, h, d], a view of flash's [count, length, h, d]
         return output.transpose(1, 2).reshape(-1, self.num_heads, self.head_size)
 
+    def _window_or_sink_attention(
+        self, q, k, v, *, bsz, cu_seqlens, attention_mask, window_size, s_aux, scale
+    ) -> torch.Tensor:
+        s = q.shape[0] // bsz
+        if cu_seqlens is None:
+            cu = [b * s for b in range(bsz + 1)]
+        else:
+            cu = resolve_seqlens(cu_seqlens, bsz, s, device=q.device).tolist()
+        left, right = window_size
+        if window_size != (-1, -1):
+            positions = torch.arange(len(q), device=q.device)
+        if s_aux is not None:
+            sink = s_aux.float()[:, None, None]
+        if attention_mask is not None:
+            attention_mask = attention_mask.to(q.device).expand(
+                bsz, self.num_heads, s, s
+            )
+        if self.num_heads != self.num_kv_heads:
+            groups = self.num_heads // self.num_kv_heads
+            k, v = (x.repeat_interleave(groups, dim=1) for x in (k, v))
+        out = torch.zeros_like(q)
+        q, k, v = (x.transpose(0, 1).float() for x in (q, k, v))
+        # Limit score storage to one query chunk and the union of its key windows.
+        chunk = 128
+        for b, (lo, hi) in enumerate(zip(cu, cu[1:])):
+            # Packed offsets encode lengths only in a padded physical batch.
+            batch = b if bsz > 1 else 0
+            offset = batch * s
+            start = offset if bsz > 1 else lo
+            end = start + (hi - lo)
+            for q0 in range(start, end, chunk):
+                q1 = min(q0 + chunk, end)
+                k0 = start if left < 0 else max(start, q0 - left)
+                k1 = end if right < 0 else min(end, q1 + right)
+                logits = (q[:, q0:q1] @ k[:, k0:k1].transpose(1, 2)) * scale
+                if attention_mask is not None:
+                    mask = attention_mask[
+                        batch, :, q0 - offset : q1 - offset, k0 - offset : k1 - offset
+                    ]
+                    if mask.dtype == torch.bool:
+                        logits.masked_fill_(~mask, -torch.inf)
+                    else:
+                        logits += mask
+                if window_size != (-1, -1):
+                    delta = positions[k0:k1] - positions[q0:q1, None]
+                    if left >= 0:
+                        logits.masked_fill_(delta < -left, -torch.inf)
+                    if right >= 0:
+                        logits.masked_fill_(delta > right, -torch.inf)
+                if s_aux is not None:
+                    logits = torch.cat((logits, sink.expand(-1, q1 - q0, 1)), dim=-1)
+                empty = logits.amax(dim=-1, keepdim=True).isneginf()
+                probs = logits.masked_fill_(empty, 0).softmax(-1)
+                probs = F.dropout(probs[..., : k1 - k0], p=self.dropout)
+                values = (probs @ v[:, k0:k1]).masked_fill_(empty, 0)
+                out[q0:q1] = values.transpose(0, 1)
+        return out
+
     def forward(
         self,
         q: torch.Tensor,
@@ -618,6 +693,24 @@ class VisionSdpaAttention(nn.Module):
         assert q.dim() == 3, q.shape
 
         s = q.shape[0] // bsz
+
+        window_size = _window_size(kwargs.get("window_size"))
+        s_aux = kwargs.get("s_aux")
+        if window_size != (-1, -1) or s_aux is not None:
+            if cu_seqlens is None and forward_metadata is not None:
+                cu_seqlens = forward_metadata.cu_seqlens
+            scale = kwargs.get("softmax_scale")
+            return self._window_or_sink_attention(
+                q,
+                k,
+                v,
+                bsz=bsz,
+                cu_seqlens=cu_seqlens,
+                attention_mask=attention_mask,
+                window_size=window_size,
+                s_aux=s_aux,
+                scale=self.scale if scale is None else scale,
+            )
 
         # A mask, even an all-True one, keeps SDPA off its flash kernels.
         if attention_mask is None:
@@ -779,6 +872,8 @@ class VisionTritonAttention(nn.Module):
             max_seqlen,
             is_causal=False,
             sm_scale=softmax_scale,
+            window_size=_window_size(kwargs.get("window_size")),
+            s_aux=kwargs.get("s_aux"),
         )
 
         return output
@@ -811,8 +906,10 @@ class VisionFlash3Attention(nn.Module):
         Returns:
              [b * s, h, head_size]
         """
-        window_size = kwargs.get("window_size", (-1, -1))
+        window_size = _window_size(kwargs.get("window_size"))
         s_aux = kwargs.get("s_aux", None)
+        if s_aux is not None and _is_cuda and not _is_fa3_supported():
+            raise NotImplementedError("fa3 fallback to FA2 does not support s_aux")
 
         padded = None
         if forward_metadata is not None:
@@ -848,10 +945,9 @@ class VisionFlash3Attention(nn.Module):
             if _is_cuda and not _is_fa3_supported():
                 # The FA2 fallback ignores seqused_q/k and out; the Triton
                 # kernel reads the padded layout directly.
-                if tuple(window_size) != (-1, -1) or s_aux is not None:
+                if window_size != (-1, -1):
                     raise NotImplementedError(
-                        "Padded vision batches with window_size or sinks need "
-                        "the FA3 kernel, which is not available on this device."
+                        "fa3 fallback for padded vision batches does not support window_size"
                     )
                 output = torch.zeros_like(q)
                 context_attention_fwd(
@@ -969,14 +1065,9 @@ class VisionTorchFlash2Attention(nn.Module):
         forward_metadata: Optional[VisionAttentionMetadata] = None,
         **kwargs,
     ) -> torch.Tensor:
-        if (
-            kwargs.get("attention_mask") is not None
-            or tuple(kwargs.get("window_size", (-1, -1))) != (-1, -1)
-            or kwargs.get("s_aux") is not None
-        ):
-            raise NotImplementedError(
-                "Vision FA2 does not support masks, windows or sinks"
-            )
+        _reject_window_or_sinks("fa2", kwargs)
+        if kwargs.get("attention_mask") is not None:
+            raise NotImplementedError("Vision FA2 does not support masks")
         if isinstance(cu_seqlens, list):
             cu_seqlens_gpu, max_seqlen = cu_seqlens
         else:
@@ -1063,6 +1154,7 @@ class VisionFlashInferAttention(nn.Module):
         Returns:
              [b * s, h, head_size]
         """
+        _reject_window_or_sinks("flashinfer_cudnn", kwargs)
         # ---- resolve sequence_lengths, packed indptrs, max_seqlen ----
         if forward_metadata is not None and forward_metadata.packed_indptrs is not None:
             sequence_lengths = forward_metadata.sequence_lengths
@@ -1194,6 +1286,7 @@ class VisionAiterAttention(nn.Module):
         forward_metadata: Optional[VisionAttentionMetadata] = None,
         **kwargs,
     ) -> torch.Tensor:
+        _reject_window_or_sinks("aiter_attn", kwargs)
         if forward_metadata is not None:
             cu_seqlens_gpu = forward_metadata.cu_seqlens
             max_seqlen = forward_metadata.max_seqlen
@@ -1246,7 +1339,15 @@ class VisionAscendAttention(nn.Module):
         Returns:
              [b * s, h, head_size]
         """
-        if attention_mask is not None:
+        window_or_sinks = _has_window_or_sinks(kwargs)
+        if attention_mask is not None or window_or_sinks:
+            if (
+                window_or_sinks
+                and forward_metadata is None
+                and kwargs.get("output_ws") is not None
+            ):
+                # ViTNpuGraphRunner supplies CPU segment ends without the leading zero.
+                cu_seqlens = F.pad(cu_seqlens, (1, 0))
             return self.sdpa_fallback(
                 q=q,
                 k=k,
@@ -1256,6 +1357,7 @@ class VisionAscendAttention(nn.Module):
                 seq_len=seq_len,
                 attention_mask=attention_mask,
                 forward_metadata=forward_metadata,
+                softmax_scale=softmax_scale,
                 **kwargs,
             )
 
@@ -1374,6 +1476,7 @@ class VisionAMXAttention(nn.Module):
         Returns:
              [b * s, h, head_size]
         """
+        _reject_window_or_sinks("amx_attn", kwargs)
         if cu_seqlens is None:
             cu_seqlens = _get_cu_seqlens_for_shape(bsz, seq_len, device=q.device)
         elif isinstance(cu_seqlens, SingletonCache):
@@ -1429,7 +1532,7 @@ class VisionIntelXPUAttention(nn.Module):
         Returns:
              [b * s, h, head_size]
         """
-        window_size = kwargs.get("window_size", (-1, -1))
+        window_size = _window_size(kwargs.get("window_size"))
         s_aux = kwargs.get("s_aux", None)
 
         if forward_metadata is not None:
@@ -1620,7 +1723,7 @@ def can_measure_vision_backends(
         and not deterministic
         and not rl_on_policy
         and not use_sink
-        and tuple(window_size) == (-1, -1)
+        and _window_size(window_size) == (-1, -1)
         and same_q_kv_heads
     )
 
