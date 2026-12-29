@@ -356,7 +356,7 @@ class TestSnapshotLoader(CustomTestCase):
                 {"proj": model.proj.weight.data.view(torch.uint8)},
                 b"tables",
             ),
-            "attest": lambda *, model, spec: b"attestation",
+            "observe": lambda *, model, spec: mock.Mock(attestation=b"attestation"),
             "sync_ranks": _sync_failing_at(),
             **fakes,
         }
@@ -369,7 +369,7 @@ class TestSnapshotLoader(CustomTestCase):
             ),
             mock.patch.multiple(
                 validator,
-                attest=parts["attest"],
+                observe=parts["observe"],
                 check_format=lambda **kwargs: None,
             ),
             mock.patch.multiple(
@@ -443,9 +443,9 @@ class TestSnapshotLoader(CustomTestCase):
     def test_owner_attests_after_loading_before_export(self):
         seen, transport = {}, _MemoryTransport()
 
-        def attest(*, model, spec):
+        def observe(*, model, spec):
             seen["attest"] = (id(model), model.post_processed)
-            return b"attestation"
+            return mock.Mock(attestation=b"attestation")
 
         def export(*, model, constructed, spec):
             seen["export"] = (constructed, "attest" in seen)
@@ -457,7 +457,7 @@ class TestSnapshotLoader(CustomTestCase):
             ),
             owner=True,
         )
-        with self._owner_parts(attest=attest, export=export):
+        with self._owner_parts(observe=observe, export=export):
             model, manifest = self._publish(loader, transport)
             raw_config = snapshot_loader.get_model_loader.call_args.args[0]
 
@@ -864,7 +864,7 @@ class TestSnapshotLoader(CustomTestCase):
             group = SimpleNamespace(rank_in_group=rank, world_size=2)
             loader = _loader(_load_config(group=group), owner=True)
             with self._owner_parts(
-                attest=lambda **kwargs: attestation,
+                observe=lambda **kwargs: mock.Mock(attestation=attestation),
                 sync_ranks=lambda *, group, message: messages,
             ):
                 _, manifest = self._publish(loader, _MemoryTransport(), group=group)
