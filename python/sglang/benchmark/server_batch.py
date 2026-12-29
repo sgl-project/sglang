@@ -1037,6 +1037,27 @@ def should_skip_due_to_token_capacity(
     return False
 
 
+def _warn_ragged_waves(
+    batch_size, running_cap, output_len, token_capacity, input_len_list, num_dp_ranks
+):
+    """Check later groups at the requested width, assuming round-robin placement."""
+    lengths = _batch_input_lens(input_len_list, batch_size)
+    for start in range(running_cap, batch_size, running_cap):
+        wave = lengths[start : start + running_cap]
+        peak = max(
+            sum(n + output_len for n in wave[rank::num_dp_ranks])
+            for rank in range(num_dp_ranks)
+        )
+        if peak * num_dp_ranks > token_capacity:
+            print(
+                f"WARNING: batch size {batch_size}, prompts [{start}, "
+                f"{start + len(wave)}) would need up to {peak} tokens on one "
+                f"rank at a running cap of {running_cap}. This exceeds an equal "
+                "share of the KV pool. Actual overlap depends on scheduling."
+            )
+            return
+
+
 def should_skip_due_to_max_running_requests(
     batch_size, skip_max_running_requests_threshold
 ):
@@ -1371,6 +1392,20 @@ def run_benchmark_internal(server_args: ServerArgs, bench_args: ServerBatchArgs)
                 num_dp_ranks,
             ):
                 continue
+            if (
+                effective_running_cap is not None
+                and bs > effective_running_cap
+                and bench_args.input_len_list
+                and not bench_args.skip_token_capacity_check
+            ):
+                _warn_ragged_waves(
+                    bs,
+                    effective_running_cap,
+                    ol,
+                    skip_token_capacity_threshold,
+                    bench_args.input_len_list,
+                    num_dp_ranks,
+                )
             cases.append((bs, il, ol))
             results.append(
                 run_one_case(
