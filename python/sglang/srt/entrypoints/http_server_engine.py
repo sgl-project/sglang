@@ -9,7 +9,7 @@ from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.serving_hook import ssl_verify_of
 from sglang.srt.entrypoints.EngineBase import EngineBase
 from sglang.srt.entrypoints.http_server import launch_server
-from sglang.srt.server_args import ServerArgs
+from sglang.srt.server_args import ServerArgs, translate_renamed_kwargs
 from sglang.srt.utils import MultiprocessingSerializer, kill_process_tree
 from sglang.srt.utils.auth import admin_auth_headers, bearer_auth_headers
 
@@ -64,6 +64,7 @@ class HttpServerEngineAdapter(EngineBase):
     """
 
     def __init__(self, **kwargs):
+        translate_renamed_kwargs(kwargs)
         self.server_args = ServerArgs(**kwargs)
         # This process launches the server as a child and never publishes, so
         # every read here is of the record it just built -- a bag read would

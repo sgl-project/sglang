@@ -28,7 +28,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import 
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.release_metadata import (
     MiniMaxH3ReleaseMetadata,
 )
-from sglang.multimodal_gen.runtime.utils.model_overlay import (
+from sglang.multimodal_gen.runtime.loader.weights.overlay import (
     BUILTIN_MODEL_OVERLAY_REGISTRY,
     MODEL_OVERLAY_METADATA_PATTERNS,
 )
