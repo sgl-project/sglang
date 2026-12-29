@@ -1188,3 +1188,58 @@ def test_public_repo_ids_resolve_to_their_pipelines():
 
     assert get_non_diffusers_pipeline_name("sand-ai/MAGI-2") == "Magi2BasePipeline"
     assert get_non_diffusers_pipeline_name("sand-ai/MAGI-2-preview") == "Magi2Pipeline"
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="requires CUDA",
+)
+@pytest.mark.parametrize("use_perm", [False, True])
+@pytest.mark.parametrize("strided_lse", [False, True])
+@pytest.mark.parametrize("valid_total", [(64, 64), (53, 64), (0, 16)])
+@torch.inference_mode()
+def test_magi2_sink_perm_head_gate_bitexact(use_perm, strided_lse, valid_total):
+    """Fused single-rank sink + pad + perm + head gate must match the 2-kernel chain bit-for-bit."""
+    from sglang.kernels.ops.diffusion import (
+        magi2_sink_perm_head_gate,
+        magi2_unmerge_perm_head_gate,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.backends.sink_utils import (
+        apply_attention_sink_and_pad,
+    )
+
+    valid, total = valid_total
+    heads, head_dim = 64, 128
+    gen = torch.Generator(device="cuda").manual_seed(17)
+    out = torch.randn(
+        (1, valid, heads, head_dim), device="cuda", dtype=torch.bfloat16, generator=gen
+    )
+    if strided_lse:
+        lse = torch.randn(
+            (1, valid, heads), device="cuda", dtype=torch.float32, generator=gen
+        ).transpose(1, 2)
+    else:
+        lse = torch.randn(
+            (1, heads, valid), device="cuda", dtype=torch.float32, generator=gen
+        )
+    sinks = torch.randn((heads,), device="cuda", dtype=torch.float32, generator=gen)
+    gate = torch.randn(
+        (total, heads), device="cuda", dtype=torch.float32, generator=gen
+    )
+    perm = torch.randperm(total, device="cuda", generator=gen) if use_perm else None
+
+    got = magi2_sink_perm_head_gate(
+        out, lse, sinks, gate, perm, total_seqlen=total, apply_sigmoid=True
+    )
+    if valid == 0:
+        assert torch.equal(
+            got, torch.zeros((total, heads * head_dim), device="cuda", dtype=out.dtype)
+        )
+        return
+    ref = magi2_unmerge_perm_head_gate(
+        apply_attention_sink_and_pad(out, lse, sinks, total),
+        gate,
+        perm,
+        apply_sigmoid=True,
+    )
+    assert torch.equal(got, ref)

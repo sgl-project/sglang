@@ -242,6 +242,7 @@ _EXPORTS: dict[str, str] = {
     "qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_pack_": "rope.qknorm_complex_rope_jit",
     "magi2_qkv_norm_rope_perm": "rope.magi2_qkv_norm_rope_triton",
+    "magi2_sink_perm_head_gate": "rope.magi2_unmerge_gate_triton",
     "magi2_unmerge_perm_head_gate_from_sdma_fp8": "rope.magi2_unmerge_gate_triton",
     # Tensor layout transformations fused with downstream quantization
     "try_flux2_token_cat_fp8": "sglang.kernels.kda_kernels.flux2_token_cat_fp8_triton",
@@ -691,6 +692,7 @@ for _symbol in (
     "magi2_mhc_pre_mix_rmsnorm",
     "magi2_mhc_sinkhorn_pre_mix",
     "magi2_mhc_post_mix",
+    "magi2_sink_perm_head_gate",
     "magi2_unmerge_perm_head_gate",
     "magi2_unmerge_perm_head_gate_from_sdma_fp8",
     "magi2_qkv_norm_rope_perm",
