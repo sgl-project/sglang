@@ -778,31 +778,35 @@ class SpecSamplingMaskKit:
                 if request_idx % 2 == 0:
                     self.assertEqual(support, {output_id: 0.0})
 
-    def test_top_p_only_sampling_logprobs(self):
+    def test_sampling_logprobs_without_mask(self):
         top_p = 0.7
         response = requests.post(
             self.base_url + "/generate",
             json={
-                "text": "Tell me a story about the capital of France.",
-                "sampling_params": {
-                    "temperature": 0.9,
-                    "top_k": -1,
-                    "top_p": top_p,
-                    "max_new_tokens": 64,
-                    "ignore_eos": True,
-                },
+                "text": ["Tell me a story about the capital of France."] * 2,
+                "sampling_params": [
+                    {
+                        "temperature": 0.9,
+                        "top_k": -1,
+                        "top_p": top_p,
+                        "max_new_tokens": 64,
+                        "ignore_eos": True,
+                    },
+                    {"temperature": 0.0, "max_new_tokens": 64, "ignore_eos": True},
+                ],
                 "return_logprob": True,
                 "return_sampling_logprobs": True,
             },
             timeout=600 if is_sail() else 60,
         )
         self.assertEqual(response.status_code, 200, response.text)
-        meta_info = response.json()["meta_info"]
+        top_p_info, greedy_info = [out["meta_info"] for out in response.json()]
+        self.assertEqual(greedy_info["output_token_sampling_logprobs"], [0.0] * 64)
         gains = [
             sampling_logprob - logprob
             for sampling_logprob, (logprob, _, _) in zip(
-                meta_info["output_token_sampling_logprobs"],
-                meta_info["output_token_logprobs"],
+                top_p_info["output_token_sampling_logprobs"],
+                top_p_info["output_token_logprobs"],
                 strict=True,
             )
         ]
