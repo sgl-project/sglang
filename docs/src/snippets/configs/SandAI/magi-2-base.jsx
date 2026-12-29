@@ -1,19 +1,50 @@
 // MAGI-2 (482B single-stage Magi2BasePipeline) deployment command builder.
-// Source of truth for hardware x quality-gate launch flags and /v1/videos payloads.
+// Source of truth for hardware x checkpoint x quality-gate launch flags and /v1/videos payloads.
 export const config = (() => {
   const AMD = new Set(["mi355x", "mi350x"]);
   const BLACKWELL = new Set(["b300", "b200"]);
+  const RTX = new Set(["rtxpro6000", "rtx5090"]);
+  const NVFP4_PROFILES = new Set(["nvfp4_cost", "nvfp4_w4a4", "nvfp4_w4a16"]);
 
   const effectiveQuality = (s) => {
     if (s.quality !== "auto") return s.quality;
     return s.profile === "dense" ? "lossless" : "high";
   };
 
+  const supportsOfficial = (s) =>
+    !RTX.has(s.hw) && !(s.hw === "h200" && Number(s.gpus_per_node) === 2);
+
+  const supportsGptq = (s) =>
+    s.hw === "h200" || RTX.has(s.hw);
+
+  const supportsNvfp4 = (s) => {
+    const n = Number(s.gpus_per_node);
+    return (BLACKWELL.has(s.hw) && n === 4) || (RTX.has(s.hw) && n === 1);
+  };
+
+  const supportsFp8 = (s) => {
+    const n = Number(s.gpus_per_node);
+    return (
+      (BLACKWELL.has(s.hw) && n === 4) ||
+      (s.hw === "h200" && [4, 8].includes(n)) ||
+      (AMD.has(s.hw) && [4, 8].includes(n))
+    );
+  };
+
+  const supportsSol = (s) =>
+    (s.hw === "b300" && Number(s.gpus_per_node) === 4) ||
+    (s.hw === "h200" && [4, 8].includes(Number(s.gpus_per_node)));
+
   const residentLayersOf = (hw, n, profile) => {
+    if (hw === "ascend950") return profile === "mxfp8" ? 32 : 40;
+    if (profile === "gptq_int4" || NVFP4_PROFILES.has(profile)) {
+      return hw === "rtx5090" ? 0 : 40;
+    }
     if (profile === "dense") {
       if (hw === "b300") return n === 8 ? 40 : 30;
       if (hw === "b200") return n === 8 ? 32 : 18;
-      if (hw === "h200") return n === 8 ? 24 : 12;
+      if (hw === "h200") return n === 8 ? 24 : n === 4 ? 12 : 0;
+      if (hw === "rtxpro6000") return 0;
       if (AMD.has(hw)) return n === 8 ? 40 : 30;
     }
     if (hw === "h200" && n === 4) return 16;
@@ -21,27 +52,80 @@ export const config = (() => {
   };
 
   const tierOf = (hw, profile) => {
+    if (profile === "gptq_int4") return "gptq_int4";
+    if (NVFP4_PROFILES.has(profile)) return profile;
     if (profile === "a8w4") return "mxfp4_fast";
     if (profile !== "fp8_dense" && profile !== "fp8_sol") return null;
     if (AMD.has(hw)) return "fp8_mxfp8attn";
     return hw === "h200" ? "fp8_experts_sm90" : "fp8_experts_fast";
   };
 
+  const checkpointSummaryOf = (checkpoint) => {
+    if (checkpoint === "gptq_int4") return "RadixArk/MAGI-2-INT4 (V1)";
+    if (checkpoint === "nvfp4_prequant") return "mesmertech/MAGI-2-NVFP4";
+    return "sand-ai/MAGI-2 (BF16)";
+  };
+
   const profileSummaryOf = (hw, profile) => {
+    if (hw === "ascend950") return profile === "mixed" ? "MXFP8 + MXFP4 ×16" : "MXFP8";
     if (profile === "dense") return "BF16 dense";
     return profile === "fp8_sol" ? tierOf(hw, profile) + " + Sol" : tierOf(hw, profile);
   };
 
-  const supportsFp8 = (s) =>
-    !BLACKWELL.has(s.hw) || Number(s.gpus_per_node) === 4;
+  // Server checks cover the launch profile. Request checks also require a
+  // matching input mode, quality, duration and cache schedule.
+  const verificationFor = (s, n, tp, quality) => {
+    const result = { serve: "unverified", request: "unverified" };
+    if (tp !== 1) return result;
 
-  const supportsSol = (s) =>
-    (s.hw === "b300" && Number(s.gpus_per_node) === 4) ||
-    (s.hw === "h200" && [4, 8].includes(Number(s.gpus_per_node)));
+    const dense = s.profile === "dense";
+    const fp8 = s.profile === "fp8_dense" || s.profile === "fp8_sol";
+    const official = s.checkpoint === "official";
+    const hopper = s.hw === "h200";
+    const bf16Http = official && hopper && dense && [4, 8].includes(n);
+    const fp8Http = official && (hopper || s.hw === "b300") && fp8 && n === 4;
+    if (bf16Http || fp8Http || (official && s.hw === "ascend950")) {
+      result.serve = "verified";
+    } else if (
+      (official && s.hw === "b300" && n === 4 && (dense || NVFP4_PROFILES.has(s.profile))) ||
+      (official && hopper && n === 8 && fp8) ||
+      (official && hopper && n === 1 && dense) ||
+      (s.checkpoint === "gptq_int4" && hopper && [1, 4].includes(n) && s.profile === "gptq_int4") ||
+      (s.checkpoint === "nvfp4_prequant" && RTX.has(s.hw) && n === 1 && s.profile === "nvfp4_w4a4") ||
+      (official && s.hw === "mi355x" && n === 8)
+    ) {
+      result.serve = "offline";
+    }
+
+    if (s.mode !== "text" || result.serve === "unverified" || s.hw === "ascend950") return result;
+    const smoke = s.clip === "smoke";
+    const full = s.clip === "full";
+    const off = s.cache === "off";
+    const s5 = s.cache === "s5";
+    if (
+      (bf16Http && quality === "lossless" && smoke && (off || (n === 4 && s5))) ||
+      (fp8Http && quality === "high" && ((smoke && off) || (full && s5)))
+    ) {
+      result.request = "verified";
+    } else if (
+      (official && hopper && n === 1 && dense && smoke && off && quality === "lossless") ||
+      (official && !NVFP4_PROFILES.has(s.profile) && dense && full && off && quality === "lossless" && n >= 4) ||
+      (official && !dense && !NVFP4_PROFILES.has(s.profile) && full && s5 && quality === "high") ||
+      (official && s.hw === "b300" && dense && smoke && off && quality === "exact")
+    ) {
+      result.request = "offline";
+    }
+    return result;
+  };
 
   const config = {
     modelName: "MAGI-2",
-    supportedHardware: ["b300", "b200", "h200", "mi355x", "mi350x"],
+    supportedHardware: ["b300", "b200", "h200", "rtxpro6000", "rtx5090", "mi355x", "mi350x", "ascend950"],
+    hardware: [
+      { id: "rtxpro6000", label: "RTX PRO 6000 Blackwell", vram: "96GB", vendor: "blackwell" },
+      { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
+      { id: "ascend950", label: "Ascend 950", vendor: "npu", vram: "128GB / 96GB" },
+    ],
     groupHardware: true,
     matchDims: [],
     runModes: ["python"],
@@ -54,16 +138,57 @@ export const config = (() => {
     },
     overlayDims: [
       {
-        id: "mode",
-        title: "Conditioning",
+        id: "checkpoint",
+        title: "Checkpoint",
         scope: "base",
+        default: "official",
+        description: "Choose official BF16 weights or a prequantized 4-bit expert derivative checkpoint for lower VRAM and host RAM.",
+        learnMore: "#derivative-checkpoints",
+        options: [
+          {
+            id: "official",
+            label: "Official BF16",
+            subtitle: "sand-ai/MAGI-2",
+            recommendedWhen: (s) => !RTX.has(s.hw) && !(s.hw === "h200" && [1, 2].includes(Number(s.gpus_per_node))),
+            description: "Official 482B weights (sand-ai/MAGI-2). Supports BF16 dense, FP8, AMD A8W4, and load-time NVFP4 on 4 × B300/B200.",
+            disabled: (s) => !supportsOfficial(s),
+            disableReason: "RTX workstation recipes and 2 × H200 use prequantized 4-bit weights; select GPTQ INT4 (RadixArk/MAGI-2-INT4) or Pre-quantized NVFP4.",
+          },
+          {
+            id: "gptq_int4",
+            label: "GPTQ INT4",
+            subtitle: "RadixArk/MAGI-2-INT4",
+            recommendedWhen: (s) => RTX.has(s.hw) || (s.hw === "h200" && [1, 2].includes(Number(s.gpus_per_node))),
+            description: "Prepacked asymmetric INT4 experts (271 GiB on NVMe; ~285–325 GiB host RAM on 1 GPU). Requires Hopper (H200) or SM120 (RTX PRO 6000 / 5090).",
+            disabled: (s) => !supportsGptq(s),
+            disableReason: "GPTQ INT4 experts require NVIDIA Hopper (H200) or SM120 (RTX PRO 6000 / RTX 5090).",
+            hints: [
+              "Set MODEL_PATH to assembled RadixArk/MAGI-2-INT4 (v1/MAGI-2-int4 + companion codecs); see #gptq-int4-experts.",
+            ],
+          },
+          {
+            id: "nvfp4_prequant",
+            label: "Pre-quantized NVFP4",
+            subtitle: "mesmertech/MAGI-2-NVFP4",
+            description: "Prepacked NVFP4 experts (~243 GiB). Skips BF16 load-time quantization RAM spike on 1 × RTX PRO 6000 / RTX 5090 or 4 × B300/B200.",
+            disabled: (s) => !supportsNvfp4(s),
+            disableReason: "NVFP4 experts require 4 × B300/B200 or 1 × RTX PRO 6000 / RTX 5090.",
+            hints: [
+              "Set MODEL_PATH to assembled mesmertech/MAGI-2-NVFP4 (rev 95c0f349 + companion codecs); see #nvfp4-experts-on-blackwell.",
+            ],
+          },
+        ],
+      },
+      {
+        id: "mode",
+        title: "Input",
+        scope: "request",
         default: "text",
-        description: "Use server-readable paths for first frames and reference media.",
+        description: "For image inputs, keep the first frame, the references or both. Use server-readable paths.",
         learnMore: "#5-send-a-request",
         options: [
-          { id: "text", label: "Text (T2VA)" },
-          { id: "image", label: "First frame (I2VA)" },
-          { id: "refs", label: "Three references (Ref2VA)" },
+          { id: "text", label: "Text" },
+          { id: "refs", label: "First frame + references" },
         ],
       },
       {
@@ -75,20 +200,37 @@ export const config = (() => {
         learnMore: "#4-choose-a-hardware-configuration",
         options: [
           {
+            id: "mxfp8",
+            showWhen: (s) => s.hw === "ascend950",
+            label: "MXFP8 streamed",
+            description: "Keep 32 of 40 DiT blocks resident and stream eight from host memory.",
+          },
+          {
+            id: "mixed",
+            showWhen: (s) => s.hw === "ascend950",
+            label: "MXFP8 + MXFP4 ×16",
+            description: "Keep the DiT resident and use MXFP4 for routed experts in blocks 10–25.",
+          },
+          {
             id: "dense",
+            showWhen: (s) => s.hw !== "ascend950" && s.checkpoint === "official",
             label: "BF16 dense",
             recommended: true,
-            description: "Exact or lossless BF16 reference path across all supported accelerators.",
+            description: "Exact or lossless BF16 reference on NVIDIA and AMD GPUs.",
+            disabled: (s) => !supportsOfficial(s),
+            disableReason: "BF16 dense targets 1/4/8 × H200 or 4/8 × B300/B200/MI355X/MI350X.",
           },
           {
             id: "fp8_dense",
+            showWhen: (s) => s.hw !== "ascend950" && s.checkpoint === "official",
             label: "FP8 experts",
             description: "Select W8-S5 for Balanced. NVIDIA uses FlashAttention. AMD keeps attention in BF16 for steps 0–3 before switching video attention to MXFP8.",
             disabled: (s) => !supportsFp8(s),
-            disableReason: "Use four GPUs on Blackwell.",
+            disableReason: "FP8 experts target 4 × B300/B200, 4/8 × H200, or 4/8 × MI355X/MI350X.",
           },
           {
             id: "fp8_sol",
+            showWhen: (s) => s.hw !== "ascend950" && s.checkpoint === "official",
             label: "FP8 + Sol",
             description: "For Fast on NVIDIA, set up Sol with LSE support and select W8-S5. Use a 10-second clip to check sparse execution.",
             disabled: (s) => !supportsSol(s),
@@ -96,10 +238,51 @@ export const config = (() => {
           },
           {
             id: "a8w4",
+            showWhen: (s) => s.hw !== "ascend950" && s.checkpoint === "official",
             label: "A8W4 experts",
             description: "Select W8-S5 for Fast on eight MI355Xs. MXFP4 experts use W4A16 for audio and text. Keep the DiT resident.",
             disabled: (s) => !AMD.has(s.hw),
             disableReason: "Requires AMD gfx950 (MI350X or MI355X).",
+          },
+          {
+            id: "nvfp4_cost",
+            showWhen: (s) =>
+              s.hw !== "ascend950" &&
+              (s.checkpoint === "nvfp4_prequant" || (s.checkpoint === "official" && BLACKWELL.has(s.hw))),
+            label: "NVFP4 mixed",
+            recommendedWhen: (s) => s.checkpoint === "nvfp4_prequant",
+            description: "Keeps BF16 activations for steps 0–1 and all audio/text tokens; later video tokens use FP4. Best audio/video balance among NVFP4 tiers.",
+            disabled: (s) => !supportsNvfp4(s),
+            disableReason: "NVFP4 experts require 4 × B300/B200 or 1 × RTX PRO 6000 / RTX 5090.",
+          },
+          {
+            id: "nvfp4_w4a4",
+            showWhen: (s) =>
+              s.hw !== "ascend950" &&
+              (s.checkpoint === "nvfp4_prequant" || (s.checkpoint === "official" && BLACKWELL.has(s.hw))),
+            label: "NVFP4 W4A4",
+            description: "Uses FP4 activations throughout. Fastest NVFP4 path; check speech timing and lip sync before deployment.",
+            disabled: (s) => !supportsNvfp4(s),
+            disableReason: "NVFP4 experts require 4 × B300/B200 or 1 × RTX PRO 6000 / RTX 5090.",
+          },
+          {
+            id: "nvfp4_w4a16",
+            showWhen: (s) =>
+              s.hw !== "ascend950" &&
+              (s.checkpoint === "nvfp4_prequant" || (s.checkpoint === "official" && BLACKWELL.has(s.hw))),
+            label: "NVFP4 W4A16",
+            description: "Unpacks FP4 experts to BF16 activations throughout. Highest NVFP4 fidelity with extra workspace and compute.",
+            disabled: (s) => !supportsNvfp4(s),
+            disableReason: "NVFP4 experts require 4 × B300/B200 or 1 × RTX PRO 6000 / RTX 5090.",
+          },
+          {
+            id: "gptq_int4",
+            showWhen: (s) => s.hw !== "ascend950" && s.checkpoint === "gptq_int4",
+            label: "GPTQ INT4 experts",
+            recommendedWhen: (s) => s.checkpoint === "gptq_int4",
+            description: "Unpacks prepacked asymmetric INT4 experts (group 64) to BF16. Auto-places resident on 4/8 × H200 and streams on 1/2 × H200 or RTX GPUs.",
+            disabled: (s) => !supportsGptq(s),
+            disableReason: "GPTQ INT4 experts require NVIDIA Hopper (H200) or SM120 (RTX PRO 6000 / RTX 5090).",
           },
         ],
       },
@@ -134,7 +317,7 @@ export const config = (() => {
           {
             id: "high",
             label: "High (lossy)",
-            description: "Enables FP8/MXFP4 experts and approximate fast paths. Validate perceptual video and speech quality on your checkpoint.",
+            description: "Enables FP8/NVFP4/GPTQ INT4/MXFP4 experts and approximate fast paths. Validate perceptual video and speech quality on your checkpoint.",
           },
         ],
       },
@@ -149,6 +332,7 @@ export const config = (() => {
           { id: "smoke", label: "2s · 720p · 25 fps" },
           { id: "full", label: "10s · 720p · 25 fps" },
           { id: "low", label: "10s · 540p · 12.5 fps" },
+          { id: "long", label: "30s · 720p · 25 fps" },
         ],
       },
       {
@@ -198,31 +382,57 @@ export const config = (() => {
         limits: {
           nodes: { min: 1, max: 1 },
           gpus_per_node: {
-            min: 4,
+            min: 1,
             max: 8,
-            allowedValues: () => [4, 8],
+            allowedValues: (s) => {
+              if (s.hw === "ascend950") return [8];
+              if (s.hw === "rtxpro6000") return [1];
+              if (s.hw === "rtx5090") return [1, 2, 4];
+              if (s.hw === "h200") return [1, 2, 4, 8];
+              return [4, 8];
+            },
           },
         },
-        // Supply per-hardware default shapes without claiming a live HTTP /v1/videos validation run.
         verifiedRecipes: [
-          { id: "b300-4", hw: "b300", nodes: 1, gpus_per_node: 4, unverified: true },
-          { id: "b200-4", hw: "b200", nodes: 1, gpus_per_node: 4, unverified: true },
-          { id: "h200-8", hw: "h200", nodes: 1, gpus_per_node: 8, unverified: true },
-          { id: "mi355x-8", hw: "mi355x", nodes: 1, gpus_per_node: 8, unverified: true },
-          { id: "mi350x-4", hw: "mi350x", nodes: 1, gpus_per_node: 4, unverified: true },
+          { id: "ascend950-8", hw: "ascend950", checkpoint: "official", profile: "mxfp8", nodes: 1, gpus_per_node: 8, ulysses_degree: 8 },
+          { id: "b300-4", hw: "b300", checkpoint: "official", profile: "dense", nodes: 1, gpus_per_node: 4, unverified: true },
+          { id: "b200-4", hw: "b200", checkpoint: "official", profile: "dense", nodes: 1, gpus_per_node: 4, unverified: true },
+          { id: "h200-8", hw: "h200", checkpoint: "official", profile: "dense", nodes: 1, gpus_per_node: 8 },
+          { id: "rtxpro6000-1", hw: "rtxpro6000", checkpoint: "gptq_int4", profile: "gptq_int4", nodes: 1, gpus_per_node: 1, unverified: true },
+          { id: "rtx5090-1", hw: "rtx5090", checkpoint: "gptq_int4", profile: "gptq_int4", nodes: 1, gpus_per_node: 1, unverified: true },
+          { id: "mi355x-8", hw: "mi355x", checkpoint: "official", profile: "dense", nodes: 1, gpus_per_node: 8, unverified: true },
+          { id: "mi350x-4", hw: "mi350x", checkpoint: "official", profile: "dense", nodes: 1, gpus_per_node: 4, unverified: true },
         ],
         autoTopology: (s) => ({ tp_size: 1, ulysses_degree: Number(s.gpus_per_node), ring_degree: 1 }),
         validateTopology: (s, t) => {
           const n = Number(s.gpus_per_node);
+          const tp = Number(t.tp_size);
+          const sp = Number(t.ulysses_degree);
           const allowed = config.commandBuilder.resource.limits.gpus_per_node.allowedValues(s);
           if (
             Number(s.nodes) !== 1 ||
             !allowed.includes(n) ||
-            Number(t.tp_size) !== 1 ||
+            (s.hw === "ascend950" && tp !== 1) ||
             Number(t.ring_degree) !== 1 ||
-            Number(t.ulysses_degree) !== n
+            ![1, 2, 4, 8].includes(tp) ||
+            tp * sp !== n ||
+            !Number.isInteger(sp)
           ) {
-            return ["Use one host with 4 or 8 accelerators, TP 1, Ring 1 and one Ulysses/EP rank per device."];
+            if (s.hw === "ascend950") return ["Use one host with eight Ascend 950 NPUs, TP 1, Ring 1 and Ulysses 8."];
+            if (s.hw === "rtxpro6000") return ["Use one RTX PRO 6000 Blackwell GPU with TP 1, Ring 1 and Ulysses 1."];
+            return ["Use one host with " + allowed.join("/") + " GPUs, Ring 1 and TP × Ulysses equal to the GPU count."];
+          }
+          if (
+            tp > 1 &&
+            (AMD.has(s.hw) ||
+              RTX.has(s.hw) ||
+              s.checkpoint !== "official" ||
+              s.profile !== "dense" ||
+              n < 4 ||
+              s.cache !== "off" ||
+              s.quality === "exact")
+          ) {
+            return ["For TP above 1, use 4 or 8 NVIDIA datacenter GPUs with Official BF16 dense, Cache-DiT off and a non-exact quality setting."];
           }
           return [];
         },
@@ -231,23 +441,40 @@ export const config = (() => {
         const resource = config.commandBuilder.resource;
         const t = s.topology_mode === "manual" ? s : resource.autoTopology(s);
         const errors = resource.validateTopology(s, t);
-        if (!config.supportedHardware.includes(s.hw)) errors.push("Unsupported GPU.");
+        if (!config.supportedHardware.includes(s.hw)) errors.push("Unsupported accelerator.");
         const n = Number(s.gpus_per_node);
+        const ascend = s.hw === "ascend950";
         const amd = AMD.has(s.hw);
         const q = effectiveQuality(s);
         const sol = s.profile === "fp8_sol";
+
+        if (s.checkpoint === "official" && !supportsOfficial(s)) {
+          errors.push("Official BF16 is not supported on this GPU count; choose GPTQ INT4 (RadixArk/MAGI-2-INT4) or Pre-quantized NVFP4.");
+        }
+        if (s.checkpoint === "gptq_int4" && !supportsGptq(s)) {
+          errors.push("GPTQ INT4 (RadixArk/MAGI-2-INT4) requires NVIDIA Hopper (H200) or SM120 (RTX PRO 6000 / RTX 5090).");
+        }
+        if (s.checkpoint === "nvfp4_prequant" && !supportsNvfp4(s)) {
+          errors.push("Pre-quantized NVFP4 requires 4 × B300/B200 or 1 × RTX PRO 6000 / RTX 5090.");
+        }
         if (sol && !supportsSol(s)) {
           errors.push("The Sol recipe requires 4 × B300, 4 × H200 or 8 × H200.");
         }
-
         if (s.profile === "a8w4" && !amd) {
           errors.push("A8W4 requires AMD gfx950 (MI350X or MI355X).");
         }
         if (s.profile === "fp8_dense" && !supportsFp8(s)) {
-          errors.push("FP8 experts require EP4 on Blackwell.");
+          errors.push("FP8 experts require 4 × B300/B200, 4/8 × H200 or 4/8 × MI355X/MI350X.");
         }
-        if (!config.overlayDims.find((dim) => dim.id === "profile").options.some((opt) => opt.id === s.profile)) {
-          errors.push("Unknown server profile. Select a supported profile.");
+        if (NVFP4_PROFILES.has(s.profile) && !supportsNvfp4(s)) {
+          errors.push("NVFP4 experts require 4 × B300/B200 or 1 × RTX PRO 6000 / RTX 5090.");
+        }
+        if (s.profile === "gptq_int4" && !supportsGptq(s)) {
+          errors.push("GPTQ INT4 experts require NVIDIA Hopper (H200) or SM120 (RTX PRO 6000 / RTX 5090).");
+        }
+        const profiles = config.overlayDims.find((dim) => dim.id === "profile").options;
+        if (!profiles.some((opt) => opt.id === s.profile && opt.showWhen(s))) {
+          errors.push("Selected server profile does not match the chosen checkpoint and accelerator.");
         }
         if (q === "exact" && (s.profile !== "dense" || s.cache !== "off")) {
           errors.push("Exact native parity requires BF16 dense with Cache-DiT off.");
@@ -255,17 +482,20 @@ export const config = (() => {
         if (q === "lossless" && s.profile !== "dense") {
           errors.push('Quantized profiles require quality="high" (or Auto).');
         }
-        const env = amd
-          ? ["SGLANG_USE_AITER=1"]
-          : ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"];
+        const env = ascend
+          ? ["OMP_NUM_THREADS=64", "HCCL_ALGO=mesh", "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True"]
+          : amd
+            ? ["SGLANG_USE_AITER=1"]
+            : ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"];
 
         if (s.hw === "mi355x" && n === 8) env.push("SGLANG_ROCM_MHA_V4=1");
 
         const flags = [
           '--model-path "$MODEL_PATH"',
           "--num-gpus " + n,
-          "--ulysses-degree " + n,
-          "--attention-backend " + (amd ? "aiter" : sol ? "sol_attn" : "fa"),
+          ...(Number(t.tp_size) > 1 ? ["--tp-size " + t.tp_size] : []),
+          "--ulysses-degree " + t.ulysses_degree,
+          "--attention-backend " + (ascend ? "ascend_sparse_attn" : amd ? "aiter" : sol ? "sol_attn" : "fa"),
           "--use-fsdp-inference false",
           "--warmup-mode off",
         ];
@@ -279,40 +509,81 @@ export const config = (() => {
           flags.push("--attention-backend-config '" + JSON.stringify(params) + "'");
         }
 
+        const autoGptq = s.hw === "h200" && s.profile === "gptq_int4";
         const layers = residentLayersOf(s.hw, n, s.profile);
-        const offload = layers < 40;
+        const offload = !autoGptq && layers < 40;
 
-        flags.push(
-          "--component-residency all=component-offload text_encoder=layerwise-offload dit=" +
-            (offload ? "layerwise-offload" : "resident"),
-        );
-        if (offload) {
+        if (ascend) {
+          if (s.profile === "mixed") env.push("SGLANG_MAGI2_EXPERT_MXFP4=gate_up_down:16");
           flags.push(
-            "--dit-layerwise-resident-layers " + layers,
-            "--dit-layerwise-residency-policy strided",
-            "--dit-layerwise-residency-lifetime permanent",
-            "--dit-offload-prefetch-size 1",
+            "--pipeline-class-name Magi2BasePipeline",
+            "--attention-backend-config sparsity=0.8",
+            "--quantization mxfp8",
+            "--pin-cpu-memory false",
+            "--component-residency transformer=" + (offload ? "layerwise-offload" : "resident") +
+              " text_encoder=component-offload vae=component-offload turbo_vae=component-offload audio_vae=component-offload",
           );
+        } else if (!autoGptq) {
+          flags.push(
+            "--component-residency all=component-offload text_encoder=layerwise-offload dit=" +
+              (offload ? "layerwise-offload" : "resident"),
+          );
+        }
+        if (offload) {
+          flags.push("--dit-layerwise-resident-layers " + layers);
+          if (layers > 0) {
+            flags.push(
+              "--dit-layerwise-residency-policy strided",
+              "--dit-layerwise-residency-lifetime permanent",
+            );
+          }
+          flags.push("--dit-offload-prefetch-size 1");
         }
 
         const tier = tierOf(s.hw, s.profile);
+        const isFp8 = s.profile === "fp8_dense" || s.profile === "fp8_sol";
         if (tier && !errors.length) {
           env.push("SGLANG_MAGI2_BASE_TIER=" + tier);
-          if (BLACKWELL.has(s.hw)) env.push("SGLANG_MAGI2_SM103_EP_OVERLAP=1");
-          if (s.hw === "h200" && n === 8) {
+          if (BLACKWELL.has(s.hw) && isFp8) env.push("SGLANG_MAGI2_SM103_EP_OVERLAP=1");
+          if (s.hw === "h200" && n === 8 && isFp8) {
             env.push("SGLANG_MAGI2_SM90_EP_DIRECT=1", "SGLANG_MAGI2_SM90_EP_OVERLAP=0");
           }
         }
 
         flags.push("--host {{HOST_IP}}", "--port {{PORT}}");
 
-        const warnings = [
-          "Validate this exact HTTP server and request combination on your hardware; offline 482B benchmarks are listed below.",
-        ];
+        const verification = errors.length
+          ? { serve: "error", request: "error" }
+          : verificationFor(s, n, Number(t.tp_size), q);
+        const warnings = [];
+        if (verification.serve === "verified" && tier) {
+          warnings.push("FP8 HTTP checks used development weights. Repeat the request with your checkpoint.");
+        }
+        if (s.checkpoint === "gptq_int4") {
+          warnings.push("Point MODEL_PATH at assembled RadixArk/MAGI-2-INT4 (v1/MAGI-2-int4 + companion codecs). Do not mix BF16 and GPTQ indices.");
+        }
+        if (s.checkpoint === "nvfp4_prequant") {
+          warnings.push("Point MODEL_PATH at assembled mesmertech/MAGI-2-NVFP4 (rev 95c0f349 + companion codecs).");
+        }
+        if (s.profile === "dense" && n === 1) {
+          warnings.push("Single-GPU BF16 needs ~740–1000 GiB host RAM; for ~285 GiB host RAM on 1 × H200, switch Checkpoint to GPTQ INT4 (RadixArk/MAGI-2-INT4).");
+        }
+        if (NVFP4_PROFILES.has(s.profile) && RTX.has(s.hw)) {
+          warnings.push("RTX NVFP4 requires FlashInfer with CuTe DSL and B12xMoEWrapper. Budget ~300–340 GiB host RAM for expert streaming.");
+        }
+        if (s.profile === "nvfp4_w4a4") {
+          warnings.push("NVFP4 W4A4 quantizes audio and early-step activations; check speech timing against NVFP4 mixed (nvfp4_cost).");
+        }
+        if (s.clip === "long") {
+          warnings.push("Check memory through VAE decoding for 30s clips. See Fit longer clips for DiT offload settings.");
+        }
         if (sol) {
           warnings.push("Check for MAGI-2 Sol attention active in the worker log. Short inputs and video references can fall back to FlashAttention.");
           if (s.clip === "low" && s.mode === "text") warnings.push("This 540p clip is too short for sparse attention and runs dense. Use FP8 experts instead.");
           if (s.mode !== "text") warnings.push("Check speech timing and reference identity against FP8 with FlashAttention.");
+        }
+        if (Number(t.tp_size) > 1) {
+          warnings.push("Tensor parallelism can change the output even with the same seed.");
         }
         if (offload && s.cache !== "off") {
           warnings.push("Start with Cache-DiT off. Verify layer streaming and audio on a short cached request before increasing duration.");
@@ -324,27 +595,34 @@ export const config = (() => {
           warnings.push("magi2_s6 skips video at step 6 (speech-onset window); listen carefully to dialogue starts.");
         }
 
-        const status = errors.length ? "error" : "unverified";
+        const residencySummary = autoGptq
+          ? n >= 4
+            ? "Auto GPTQ placement (resident experts)"
+            : "Auto GPTQ placement (streamed experts)"
+          : offload
+            ? "Layerwise offload (" + layers + "/40" + (layers > 0 ? " strided" : " streaming") + ")"
+            : RTX.has(s.hw)
+              ? "Resident dense DiT + streamed 4-bit experts"
+              : "Resident DiT (40/40)";
+
         return {
           match: { hw: s.hw },
           nnodes: 1,
-          verified: false,
+          verified: verification.serve === "verified" && verification.request === "verified",
           env,
           flags,
           builder: {
             topology: t,
             topologySummary:
-              "Ulysses/EP " +
-              n +
-              " · " +
-              (offload ? "Layerwise offload (" + layers + "/40" + " strided)" : "Resident DiT (40/40)"),
+              "TP " + t.tp_size + " × Ulysses " + t.ulysses_degree + " · EP " + n + " · " + residencySummary,
             resolvedSettings: {
+              checkpoint: checkpointSummaryOf(s.checkpoint),
               profile: profileSummaryOf(s.hw, s.profile),
               quality: s.quality === "auto" ? "Auto (" + q + ")" : q,
             },
             errors,
             warnings,
-            verification: { serve: status, request: status },
+            verification,
           },
         };
       },
@@ -357,7 +635,7 @@ export const config = (() => {
           resolution: low ? "540p" : "720p",
           aspect_ratio: "16:9",
           fps: low ? 12.5 : 25,
-          duration_seconds: s.clip === "smoke" ? 2 : 10,
+          duration_seconds: s.clip === "smoke" ? 2 : s.clip === "long" ? 30 : 10,
         },
         seed: 42,
         num_inference_steps: 16,
@@ -368,8 +646,8 @@ export const config = (() => {
       if (["s4", "s5", "s6"].includes(s.cache)) {
         payload.cache_dit_params = { scm_preset: "magi2_" + s.cache };
       }
-      if (s.mode === "image") payload.input_reference = "/data/ferry.png";
       if (s.mode === "refs") {
+        payload.input_reference = "/data/first-frame.png";
         payload.prompt =
           "The ferry in ref_1 sails through the harbor in ref_2 under the sunset in ref_3. Waves lap against the hull.";
         payload.reference_groups = ["ferry", "harbor", "sunset"].map((name) => ({
