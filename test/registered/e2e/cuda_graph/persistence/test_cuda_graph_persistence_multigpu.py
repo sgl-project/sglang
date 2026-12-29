@@ -5,7 +5,7 @@ import importlib.util
 import unittest
 
 # Module import, not the class;
-# unittest would collect an imported class and run the per-commit tests here too.
+# unittest would collect an imported class and run the single-GPU tests here too.
 import test_cuda_graph_persistence as e2e
 
 from sglang.test.ci.ci_register import register_cuda_ci

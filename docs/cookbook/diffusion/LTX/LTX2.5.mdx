@@ -236,6 +236,8 @@ The prediction is clamped to `--auto-duration-min-seconds` /
 `--auto-duration-max-seconds` (default 1–20 s) and snapped to the VAE's temporal
 grid, so the result is always a valid frame count. It overrides `--num-frames`.
 
+Without `--auto-duration`, choose `8k + 1` frames. For example, `--num-frames 128` rounds down to 121 frames for both video and audio.
+
 For an online server, pass the same LTX-2.5-only controls through `extra_body`:
 
 ```python Python

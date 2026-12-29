@@ -1,4 +1,4 @@
-//! Public model and server metadata: the typed results of `/get_model_info`
+//! Public model and server metadata: the typed results of `/model_info`
 //! and `/server_info` on every transport.
 
 use std::collections::BTreeMap;
@@ -87,6 +87,9 @@ pub(crate) struct ServerInfo {
 pub(crate) struct DpListener {
     pub(crate) dp_rank: u32,
     pub(crate) url: String,
+    /// The listener's `--ssl-port` twin, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tls_url: Option<String>,
 }
 
 impl ServerInfo {
