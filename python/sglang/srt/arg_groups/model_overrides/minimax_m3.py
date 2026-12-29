@@ -46,10 +46,7 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     overrides: dict[str, Any] = {}
 
-    # Two-batch overlap has no operations strategy for MiniMaxM3DecoderLayer
-    # (OperationsStrategy.init_new_tbo raises NotImplementedError), so the server
-    # would start and then crash on the first overlapped forward. Reject it at
-    # config time with a clear message instead.
+    # OperationsStrategy.init_new_tbo has no MiniMaxM3DecoderLayer strategy
     if cfg.enable_two_batch_overlap:
         raise ValueError(
             "--enable-two-batch-overlap is not supported for MiniMax-M3: there is "

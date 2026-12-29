@@ -3229,5 +3229,26 @@ class TestJinaOCRDtypeGuard(CustomTestCase):
             declare(attn_dp_size=2)
 
 
+class TestMiniMaxM3TwoBatchOverlap(CustomTestCase):
+    def test_flag_is_rejected_and_default_resolves(self):
+        def declare(arch, **kwargs):
+            args = ServerArgs(model_path="dummy", **kwargs)
+            args._quantization_explicitly_unset = False
+            config = PretrainedConfig(architectures=[arch])
+            return collect_model_override_declarations(arch, args, config)
+
+        for arch in (
+            "MiniMaxM3SparseForCausalLM",
+            "MiniMaxM3SparseForConditionalGeneration",
+        ):
+            with self.subTest(arch=arch):
+                sources = [source for source, _ in declare(arch)]
+                self.assertIn("_minimax_m3_overrides", sources)
+                with self.assertRaisesRegex(
+                    ValueError, "--enable-two-batch-overlap is not supported"
+                ):
+                    declare(arch, enable_two_batch_overlap=True)
+
+
 if __name__ == "__main__":
     unittest.main()
