@@ -36,6 +36,7 @@ from sglang.srt.managers.scheduler_components.state_check import (
     StateCheck,
 )
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
@@ -292,11 +293,14 @@ class SchedulerInvariantChecker:
         ckpt_pool = self.token_to_kv_pool_allocator.state.ckpt_pool
         if ckpt_pool is not None:
             return self._check_mamba_pool_with_int8(ps, ckpt_pool)
+        supports_mamba = self.tree_cache.supports_mamba()
+        evictable = ps.mamba_evictable_size if supports_mamba else 0
+        protected = self.tree_cache.mamba_protected_size() if supports_mamba else 0
         leak, msg = self._check_pool_invariant(
             "mamba",
             ps.mamba_available_size,
-            ps.mamba_evictable_size,
-            self.tree_cache.mamba_protected_size(),
+            evictable,
+            protected,
             self.pool_stats_observer.session_held_mamba_slots(),
             ps.mamba_capacity,
         )
@@ -307,7 +311,11 @@ class SchedulerInvariantChecker:
             if free_pages is None:
                 return leak, msg
             free_full_pages = set(free_pages.tolist())
-            cached_full_pages = set(self.tree_cache.all_values_flatten().tolist())
+            cached_full_pages = (
+                set(self.tree_cache.all_values_flatten().tolist())
+                if self.tree_cache.supports_prefix_sharing()
+                else set()
+            )
             full_page_msg = ""
             if (
                 self.req_to_token_pool.schedulable_token_capacity(
@@ -323,16 +331,19 @@ class SchedulerInvariantChecker:
                 )
                 full_page_msg = f", leaked_full_pages={leaked_full_pages or None}"
             mamba_allocator = self.token_to_kv_pool_allocator.state_slots
-            free_mamba_pages = set(mamba_allocator.free_slots.tolist())
-            cached_mamba_pages = set(
-                self.tree_cache.all_mamba_values_flatten().tolist()
-            )
-            expected_mamba_pages = set(range(1, mamba_allocator.size + 1))
-            leaked_mamba_pages = (
-                expected_mamba_pages - free_mamba_pages - cached_mamba_pages
-            )
             msg += full_page_msg
-            msg += f", leaked_mamba_pages={leaked_mamba_pages or None}"
+            if isinstance(mamba_allocator, MambaSlotAllocator):
+                free_mamba_pages = set(mamba_allocator.free_slots.tolist())
+                cached_mamba_pages = (
+                    set(self.tree_cache.all_mamba_values_flatten().tolist())
+                    if supports_mamba
+                    else set()
+                )
+                expected_mamba_pages = set(range(1, mamba_allocator.size + 1))
+                leaked_mamba_pages = (
+                    expected_mamba_pages - free_mamba_pages - cached_mamba_pages
+                )
+                msg += f", leaked_mamba_pages={leaked_mamba_pages or None}"
         return leak, msg
 
     def _check_mamba_pool_with_int8(self, ps: PoolStats, ckpt_pool) -> Tuple[bool, str]:
@@ -538,6 +549,51 @@ class SchedulerInvariantChecker:
                 f"KV page use-after-free: {stale.numel()} owner page refs are in "
                 f"the free pool, sample pages={torch.unique(stale)[:8].tolist()}.",
             )
+        self._check_mamba_slot_invariants()
+
+    def _check_mamba_slot_invariants(self) -> None:
+        mamba_allocator = self.token_to_kv_pool_allocator.state_slots
+        if not isinstance(mamba_allocator, MambaSlotAllocator):
+            return
+        free = mamba_allocator.free_slots
+        uniq = torch.unique(free)
+        if uniq.numel() != free.numel():
+            self.reporter.report(
+                Severity.CORRUPTION,
+                f"Mamba slot double free: {free.numel() - uniq.numel()} duplicate slots.",
+            )
+        held_slots: List[int] = []
+        session_kvs = {id(kv) for kv in self.tree_cache.session_records().values()}
+        seen_reqs: Set[int] = set()
+        for reqs in self.get_request_lists().values():
+            for req in reqs:
+                if id(req) in seen_reqs:
+                    continue
+                seen_reqs.add(id(req))
+                if id(req.kv) in session_kvs:
+                    continue
+                if req.kv.holds_mamba and req.kv.mamba_pool_idx is not None:
+                    held_slots.extend(
+                        int(s) for s in req.kv.mamba_pool_idx.view(-1).tolist() if s > 0
+                    )
+                if (
+                    req.kv.mamba_ping_pong_track_buffer is not None
+                    and req.kv.mamba_ping_pong_empty is not None
+                ):
+                    buf_vals = req.kv.mamba_ping_pong_track_buffer.view(-1).tolist()
+                    for idx_val, is_empty in zip(
+                        buf_vals, req.kv.mamba_ping_pong_empty
+                    ):
+                        if not is_empty and int(idx_val) > 0:
+                            held_slots.append(int(idx_val))
+        if held_slots:
+            free_set = set(uniq.tolist())
+            stale = [s for s in held_slots if s in free_set]
+            if stale:
+                self.reporter.report(
+                    Severity.CORRUPTION,
+                    f"Mamba slot use-after-free: active refs in free_slots={stale[:8]}.",
+                )
 
     def _check_idle_pools(self):
         has_leak, messages = self._check_all_pools(
@@ -626,7 +682,7 @@ class SchedulerInvariantChecker:
             has_leak |= window_leak
             messages.append(window_msg)
 
-        if ps.is_hybrid_ssm and self.tree_cache.supports_mamba():
+        if ps.is_hybrid_ssm:
             mamba_leak, mamba_msg = self._check_mamba_pool(ps)
             has_leak |= mamba_leak
             messages.append(mamba_msg)

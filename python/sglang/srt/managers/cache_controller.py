@@ -112,6 +112,7 @@ class LayerDoneCounter:
         self.events = [LayerLoadingEvent(num_layers) for _ in range(self.num_counters)]
         self.producer_index = -1
         self.consumer_index = -1
+        self._waited_up_to = num_layers
 
     def update_producer(self):
         self.producer_index = (self.producer_index + 1) % self.num_counters
@@ -122,15 +123,33 @@ class LayerDoneCounter:
 
     def set_consumer(self, index: int):
         self.consumer_index = index
+        self._waited_up_to = -1 if index >= 0 else self.num_layers
 
     def wait_until(self, threshold: int):
         if self.consumer_index < 0:
             return
         self.events[self.consumer_index].wait(threshold)
+        if threshold > self._waited_up_to:
+            self._waited_up_to = threshold
+
+    def verify_waited_until(self, threshold: int, *, caller: str) -> None:
+        if self.consumer_index < 0 or self._waited_up_to >= threshold:
+            return
+        from sglang.srt.environ import InvariantCheckLevel, envs
+        from sglang.srt.utils.invariants import resolve_level
+
+        msg = (
+            f"Missing HiCache LayerDoneCounter.wait_until({threshold}) before {caller} "
+            f"(waited_up_to={self._waited_up_to}, consumer_index={self.consumer_index})"
+        )
+        if envs.SGLANG_IS_IN_CI.get() or resolve_level() >= InvariantCheckLevel.STRICT:
+            raise RuntimeError(msg)
+        logger.error(msg)
 
     def reset(self):
         self.producer_index = -1
         self.consumer_index = -1
+        self._waited_up_to = self.num_layers
 
 
 class CacheOperation:

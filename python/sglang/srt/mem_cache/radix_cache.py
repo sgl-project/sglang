@@ -737,6 +737,8 @@ class RadixCache(BasePrefixCache):
                 _dfs_helper(child)
 
         _dfs_helper(self.root_node)
+        if not values:
+            return torch.empty(0, dtype=torch.int64)
         return torch.cat(values)
 
     ##### Internal Helper Functions #####

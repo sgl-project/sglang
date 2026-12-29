@@ -8,7 +8,7 @@ from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
 from sglang.srt.kv_canary.pool_patcher.buf_info_splice import patch_buf_info_method
 from sglang.srt.kv_canary.pool_patcher.buffer_alloc import (
     alloc_canary_buf,
-    make_row_source,
+    make_boundary_row_sources,
 )
 
 
@@ -73,11 +73,11 @@ def _build_subpool_group(
         k_tail=k_tail,
         v_head=v_head,
         v_tail=v_tail,
-        real_kv_sources_k=make_row_source(
-            layer_buffer=sub_pool.k_buffer[0], read_bytes=read_bytes
+        real_kv_sources_k=make_boundary_row_sources(
+            layer_buffers=sub_pool.k_buffer, read_bytes=read_bytes
         ),
-        real_kv_sources_v=make_row_source(
-            layer_buffer=sub_pool.v_buffer[0], read_bytes=read_bytes
+        real_kv_sources_v=make_boundary_row_sources(
+            layer_buffers=sub_pool.v_buffer, read_bytes=read_bytes
         ),
         swa_index_lut=swa_lut,
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,

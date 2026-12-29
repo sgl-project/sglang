@@ -128,6 +128,8 @@ class IndexKeyCache:
             self.pool.layer_transfer_counter.wait_until(
                 layer_id - self.pool.start_layer
             )
+        elif self.pool._delegated_transfer_guard is not None:
+            self.pool._verify_delegated_layer_wait(layer_id - self.pool.start_layer)
         return self._kernel_view(self.buffer[layer_id - self.pool.start_layer])
 
     def get_buffer(self, layer_id: int) -> torch.Tensor:
