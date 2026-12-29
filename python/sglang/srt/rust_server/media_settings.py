@@ -1,5 +1,4 @@
-"""``GetModelInfoResponse.media_settings``: what this server runs for each
-modality beyond the checkpoint's processor files."""
+"""What this server runs for each modality beyond the checkpoint's own processor."""
 
 from __future__ import annotations
 
@@ -10,6 +9,7 @@ from sglang.api.v1 import api_types as api
 from sglang.srt.hf_transformers.common import (
     _cached_file_exists,
     _resolve_local_or_cached_file,
+    resolve_runai_obj_uri,
 )
 from sglang.srt.runtime_context import get_mm, get_model, get_serving
 from sglang.srt.rust_server.multimodal import RustMmModelSpec, RustMmSpec
@@ -37,6 +37,7 @@ def resolve_media_settings(
     """The ``sglang.api.v1`` JSON of ``MediaSettings``, or ``None`` for a
     model without a media processor."""
     from sglang.srt.managers.multimodal_processor import get_mm_processor_cls
+    from sglang.srt.managers.tokenizer_manager import get_processor_wrapper
     from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
         TokenSpaceSGLangProcessor,
     )
@@ -48,37 +49,44 @@ def resolve_media_settings(
     if issubclass(processor_cls, TokenSpaceSGLangProcessor):
         processor_cls = processor_cls._strategy_class
     name = f"{processor_cls.__module__}.{processor_cls.__qualname__}"
+    # --skip-tokenizer-init leaves the scheduler without a processor.
+    processor = processor or get_processor_wrapper()
     mm_config = get_mm().mm_process_config or {}
     image_config = mm_config.get("image", {})
     video_config = mm_config.get("video", {})
-    if hf_config.model_type == "qwen2_vl":
-        # get_processor replaces the checkpoint's size.
-        size = processor.image_processor.size
-        size = {key: size[key] for key in ("shortest_edge", "longest_edge")}
-        image_config = {"size": size, **image_config}
-    image = api.ModalitySettings(
-        config_patches=_config_patches(modality="image", config=image_config)
-    )
-    if isinstance(mm_spec, RustMmSpec) and mm_spec.video is None:
-        # This Rust pipeline refuses video.
-        video = _INEXACT
-    elif name in (_QWEN_VL_PROCESSOR, _QWEN_TOKEN_SPACE_STRATEGY):
-        video = _qwen_video(
-            model_type=hf_config.model_type,
-            video_processor=processor.video_processor,
-            video_config=video_config,
-            token_space=name == _QWEN_TOKEN_SPACE_STRATEGY,
+    image = video = _INEXACT
+    if name in (_QWEN_VL_PROCESSOR, _QWEN_TOKEN_SPACE_STRATEGY):
+        if hf_config.model_type == "qwen2_vl":
+            # get_processor replaces the checkpoint's size.
+            image_config = {
+                "size": dict(processor.image_processor.size),
+                **image_config,
+            }
+        image = api.ModalitySettings(
+            config_patches=_config_patches(modality="image", config=image_config)
         )
+        # A Rust pipeline without a video spec refuses video.
+        if not isinstance(mm_spec, RustMmSpec) or mm_spec.video is not None:
+            video = _qwen_video(
+                model_type=hf_config.model_type,
+                video_processor=processor.video_processor,
+                video_config=video_config,
+                token_space=name == _QWEN_TOKEN_SPACE_STRATEGY,
+            )
     elif name == _GLM_PROCESSOR:
+        image = api.ModalitySettings(
+            config_patches=_config_patches(modality="image", config=image_config)
+        )
         video = _glm_video(
             video_processor=processor.video_processor, video_config=video_config
         )
     elif name == _NEMOTRON_VL_PROCESSOR:
-        # The images of a request share a budget that depends on its text.
-        image = _INEXACT
-        video = _nemotron_video(rate=hf_config.video_pruning_rate)
-    else:
-        image = video = _INEXACT
+        # sample_video_frames caps the rate at the source fps, which no rule here states.
+        rate = hf_config.video_pruning_rate
+        pruning = api.MediaStage(
+            kind="reduce", rule="token_pruning", params={"rate": rate}
+        )
+        video = api.ModalitySettings(stages=[pruning] if rate > 0 else [], inexact=True)
     settings = api.MediaSettings(image=image, video=video, audio=_INEXACT)
     return json.dumps(settings.to_json_value())
 
@@ -90,7 +98,11 @@ def _config_patches(
     loads the modality's processor config from."""
     if not config:
         return None
-    path, revision = get_serving().tokenizer_path, get_model().revision
+    if "size" in config:
+        # A checkpoint's own min_pixels and max_pixels would win over the size.
+        config = {"min_pixels": None, "max_pixels": None, **config}
+    path = resolve_runai_obj_uri(get_serving().tokenizer_path)
+    revision = get_model().revision
     section = f"{modality}_processor"
     if _cached_file_exists(path, "processor_config.json", revision):
         nested = _resolve_local_or_cached_file(path, "processor_config.json", revision)
@@ -178,9 +190,12 @@ def _glm_video(
         glm_processor_video_config,
     )
 
-    merged = {**glm_processor_video_config(video_processor), **video_config}
+    checkpoint = glm_processor_video_config(video_processor)
+    # Bounds per-request options only.
+    checkpoint.pop("_max_duration", None)
+    merged = {**checkpoint, **video_config}
     # Any other key can resize the frames before the HF processor.
-    if merged.keys() - {"fps", "max_frames", "_max_duration"}:
+    if merged.keys() - {"fps", "max_frames"}:
         return _INEXACT
     if merged.get("max_frames") is None:
         # The checkpoint's own sample_frames, at the configured rate.
@@ -191,7 +206,7 @@ def _glm_video(
         kind="select",
         rule="rate_walk",
         params={
-            "fps": merged.get("fps") or GLM_VIDEO_DEFAULT_FPS,
+            "fps": merged.get("fps", GLM_VIDEO_DEFAULT_FPS),
             "max_frames": merged["max_frames"],
             "step_divisor": 1,
             # glm_sample_frame_indices has no keep-every-frame branch for a short clip.
@@ -199,11 +214,3 @@ def _glm_video(
         },
     )
     return api.ModalitySettings(stages=[walk])
-
-
-def _nemotron_video(*, rate: float) -> api.ModalitySettings:
-    # sample_video_frames caps the rate at the source fps, which no rule here states.
-    if rate <= 0:
-        return _INEXACT
-    pruning = api.MediaStage(kind="reduce", rule="token_pruning", params={"rate": rate})
-    return api.ModalitySettings(stages=[pruning], inexact=True)

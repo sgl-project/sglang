@@ -4036,8 +4036,10 @@ pub struct GetModelInfoResponse {
     #[prost(message, optional, tag = "12")]
     pub media_settings: ::core::option::Option<MediaSettings>,
 }
-/// What the engine runs for each modality beyond the checkpoint's processor
-/// files. A router applies it so that it counts media tokens as the engine does.
+/// What the engine runs beyond the checkpoint's own processor, for media that sets
+/// no options of its own. A router applies it so that it counts media tokens as
+/// the engine does. A modality with a file, kind, rule or param that the router
+/// does not know is inexact to it.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MediaSettings {
     #[prost(message, optional, tag = "1")]
@@ -4068,7 +4070,8 @@ pub struct ModalitySettings {
 pub struct MediaStage {
     /// One of:
     ///
-    /// * select: the frames or items that the engine keeps.
+    /// * select: the frames that the engine keeps, in place of the processor's
+    ///   own sampling.
     /// * fit: the size of each image or frame before the processor.
     /// * reduce: the tokens that the engine drops after the processor.
     #[prost(string, tag = "1")]

@@ -27,17 +27,8 @@ from sglang.srt.managers.multimodal_processor import (  # noqa: E402
     get_mm_processor_cls,
     import_processors,
 )
-from sglang.srt.multimodal.processors.glm4v import Glm4vImageProcessor  # noqa: E402
-from sglang.srt.multimodal.processors.nano_nemotron_vl import (  # noqa: E402
-    NanoNemotronVLImageProcessor,
-)
-from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor  # noqa: E402
-from sglang.srt.multimodal.token_space_mm_process.models.qwen_vl import (  # noqa: E402
-    QwenTokenSpaceProcessStrategy,
-    QwenTokenSpaceServingSpec,
-)
-from sglang.srt.multimodal.token_space_mm_process.serving_processor import (  # noqa: E402
-    TokenSpaceSGLangProcessor,
+from sglang.srt.multimodal.token_space_mm_process.registry import (  # noqa: E402
+    register_token_space_models,
 )
 from sglang.srt.runtime_context import publish
 from sglang.srt.rust_server.media_settings import resolve_media_settings  # noqa: E402
@@ -49,7 +40,7 @@ from sglang.srt.rust_server.multimodal import (  # noqa: E402
 )
 from sglang.srt.server_args import ServerArgs
 
-register_cpu_ci(est_time=14, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 def processor_cls_for(architecture, model_type):
@@ -182,62 +173,55 @@ class TestRustMmGate(CustomTestCase):
 
 
 INEXACT = {"inexact": True}
-QWEN_SELECT = {
-    "kind": "select",
-    "rule": "uniform",
-    "params": {
+
+
+def qwen_video(select=(), fit=()):
+    select = {
         "fps": 2.0,
         "min_frames": 4,
         "max_frames": 768,
         "count": {"floor_to_factor": 2},
         "rounding": "trunc_f64_unique",
-    },
-}
-QWEN_FIT = {
-    "kind": "fit",
-    "rule": "clip_pixel_budget",
-    "params": {
+        **dict(select),
+    }
+    fit = {
         "min_pixels": 100352,
         "max_pixels": 602112,
         "total_pixels": 90316800,
         "factor": 28,
         "frame_factor": 2,
-    },
-}
-QWEN_VIDEO = {"stages": [QWEN_SELECT, QWEN_FIT], "inexact": False}
-QWEN_TOKEN_SPACE = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
-    QwenTokenSpaceProcessStrategy, QwenTokenSpaceServingSpec
-)
-
-
-def with_params(stage, **params):
-    return {**stage, "params": {**stage["params"], **params}}
+        **dict(fit),
+    }
+    stages = [
+        {"kind": "select", "rule": "uniform", "params": select},
+        {"kind": "fit", "rule": "clip_pixel_budget", "params": fit},
+    ]
+    return {"stages": stages, "inexact": False}
 
 
 def resolve(
-    processor_cls,
+    arch="Qwen3VLForConditionalGeneration",
     *,
     processor=SimpleNamespace(video_processor=None),
     files=None,
     config=None,
     mm_spec=None,
+    token_space=False,
     model_type="qwen3_vl",
-    **hf_config,
+    **fields,
 ):
-    with (
-        tempfile.TemporaryDirectory() as path,
-        patch(
-            "sglang.srt.managers.multimodal_processor.get_mm_processor_cls",
-            return_value=processor_cls,
-        ),
-    ):
+    hf_config = SimpleNamespace(architectures=[arch], model_type=model_type, **fields)
+    with tempfile.TemporaryDirectory() as path:
         for name, body in (files or {}).items():
             Path(path, name).write_text(json.dumps(body))
         args = ServerArgs(
-            model_path="dummy", tokenizer_path=path, mm_process_config=config
+            model_path="dummy",
+            model_impl="sglang",
+            tokenizer_path=path,
+            mm_process_config=config,
+            enable_token_space_processor=token_space,
         )
         publish(args, role="tokenizer")
-        hf_config = SimpleNamespace(model_type=model_type, **hf_config)
         settings = resolve_media_settings(
             model_config=SimpleNamespace(hf_config=hf_config),
             processor=processor,
@@ -249,6 +233,11 @@ def resolve(
 
 
 class TestResolveMediaSettings(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        import_processors("sglang.srt.multimodal.processors")
+        register_token_space_models()
+
     def test_a_patch_lands_on_the_file_that_holds_the_config(self):
         image, video = {"max_pixels": 1003520}, {"do_resize": True}
         nested = {"image_processor": {}, "video_processor": {}}
@@ -272,16 +261,12 @@ class TestResolveMediaSettings(CustomTestCase):
         ]
         for files, image_patch, video_patch in cases:
             with self.subTest(files=files):
-                settings = resolve(
-                    QwenVLImageProcessor,
-                    files=files,
-                    config={"image": image, "video": video},
-                )
+                settings = resolve(files=files, config={"image": image, "video": video})
                 self.assertEqual(
                     settings,
                     {
                         "image": {"config_patches": image_patch, "inexact": False},
-                        "video": {"config_patches": video_patch, **QWEN_VIDEO},
+                        "video": {"config_patches": video_patch, **qwen_video()},
                     },
                 )
 
@@ -290,61 +275,39 @@ class TestResolveMediaSettings(CustomTestCase):
         processor = SimpleNamespace(
             image_processor=Qwen2VLImageProcessor(size=size), video_processor=None
         )
-        settings = resolve(
-            QwenVLImageProcessor, processor=processor, model_type="qwen2_vl"
-        )
-        patches = {"preprocessor_config.json": {"size": size}}
+        settings = resolve(processor=processor, model_type="qwen2_vl")
+        image = {"min_pixels": None, "max_pixels": None, "size": size}
         self.assertEqual(
-            settings["image"], {"config_patches": patches, "inexact": False}
+            settings["image"],
+            {"config_patches": {"preprocessor_config.json": image}, "inexact": False},
         )
 
     def test_qwen_video(self):
         qwen3 = {"processor": SimpleNamespace(video_processor=Qwen3VLVideoProcessor())}
         # Above the token-space limit, which only that route applies.
         config = {"fps": 1, "max_pixels": 2000000}
-        select = with_params(QWEN_SELECT, fps=1)
-        token_space_fit = with_params(
-            QWEN_FIT,
-            min_pixels=131072,
-            max_pixels=786432,
-            total_pixels=117964800.0,
-            factor=32,
-        )
+        token_space_fit = {
+            "min_pixels": 131072,
+            "max_pixels": 786432,
+            "total_pixels": 117964800.0,
+            "factor": 32,
+        }
         token_space_video = {
             "config_patches": {"preprocessor_config.json": {"do_resize": False}},
-            "stages": [with_params(select, rounding="round_f32"), token_space_fit],
-            "inexact": False,
+            **qwen_video({"fps": 1, "rounding": "round_f32"}, token_space_fit),
         }
-        fits = {
-            2000000: with_params(QWEN_FIT, max_pixels=2000000),
-            1050000: with_params(QWEN_FIT, min_pixels=1000000, max_pixels=1050000),
-        }
+        floor = {"min_pixels": 1000000, "max_pixels": 1050000}
         cases = [
-            (QWEN_TOKEN_SPACE, qwen3, config, token_space_video),
-            (QWEN_TOKEN_SPACE, {"model_type": "qwen2_5_vl"}, {}, QWEN_VIDEO),
-            (
-                QwenVLImageProcessor,
-                qwen3,
-                config,
-                {**QWEN_VIDEO, "stages": [select, fits[2000000]]},
-            ),
-            (
-                QwenVLImageProcessor,
-                {},
-                {"min_pixels": 1000000},
-                {**QWEN_VIDEO, "stages": [QWEN_SELECT, fits[1050000]]},
-            ),
-            (QwenVLImageProcessor, {}, {"nframes": 16}, INEXACT),
-            (
-                QwenVLImageProcessor,
-                {"mm_spec": Mock(spec=RustMmSpec, video=None)},
-                {},
-                INEXACT,
-            ),
+            ({"token_space": True, **qwen3}, config, token_space_video),
+            ({"token_space": True, "model_type": "qwen2_5_vl"}, {}, qwen_video()),
+            (qwen3, config, qwen_video({"fps": 1}, {"max_pixels": 2000000})),
+            ({}, {"min_pixels": 1000000}, qwen_video(fit=floor)),
+            ({}, {"nframes": 16}, INEXACT),
+            ({"mm_spec": Mock(spec=RustMmSpec, video=None)}, {}, INEXACT),
         ]
-        for processor_cls, model, config, video in cases:
-            with self.subTest(processor_cls=processor_cls, model=model, config=config):
-                settings = resolve(processor_cls, config={"video": config}, **model)
+        for model, config, video in cases:
+            with self.subTest(model=model, config=config):
+                settings = resolve(config={"video": config}, **model)
                 self.assertEqual(settings["video"], video)
 
     def test_glm_video(self):
@@ -366,7 +329,7 @@ class TestResolveMediaSettings(CustomTestCase):
             with self.subTest(checkpoint=checkpoint, config=config):
                 video_processor = SimpleNamespace(fps=2, **checkpoint)
                 settings = resolve(
-                    Glm4vImageProcessor,
+                    "Glm4vForConditionalGeneration",
                     processor=SimpleNamespace(video_processor=video_processor),
                     config={"video": config},
                 )
@@ -378,13 +341,11 @@ class TestResolveMediaSettings(CustomTestCase):
         pruning = {"kind": "reduce", "rule": "token_pruning", "params": {"rate": 0.5}}
         for rate, video in ((0.0, INEXACT), (0.5, {"stages": [pruning], **INEXACT})):
             with self.subTest(rate=rate):
-                settings = resolve(
-                    NanoNemotronVLImageProcessor, video_pruning_rate=rate
-                )
+                settings = resolve("NemotronH_Nano_VL_V2", video_pruning_rate=rate)
                 self.assertEqual(settings, {"image": INEXACT, "video": video})
 
     def test_an_unlisted_processor_is_inexact(self):
-        settings = resolve(type("Processor", (), {}))
+        settings = resolve("InklingForConditionalGeneration")
         self.assertEqual(settings, {"image": INEXACT, "video": INEXACT})
 
 

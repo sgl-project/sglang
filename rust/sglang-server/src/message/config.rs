@@ -1347,9 +1347,7 @@ impl ModelConfig {
         let media_settings = media_settings
             .map(|json| serde_json::from_str(&json))
             .transpose()
-            .map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("invalid media_settings: {e}"))
-            })?;
+            .map_err(|e| crate::utils::startup::value_error("invalid media_settings", e))?;
         Ok(Self {
             context_len,
             vocab_size,
