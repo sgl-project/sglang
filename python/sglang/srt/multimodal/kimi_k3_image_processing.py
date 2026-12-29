@@ -7,12 +7,14 @@ import numpy as np
 import torch
 from PIL import Image
 
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_hip
 
 DEFERRED_PREPROCESSING_KEY = "kimi_k3_deferred_preprocessing"
 # Part of each deferred item's cache identity: bump it when the owner-side
 # preprocessing output changes for the same staged pixels and config.
 DEFERRED_PREPROCESSING_VERSION = 2
+# Where mm.resize_rgb does not run, the owner runs the float path instead.
+FLOAT_PREPROCESSING_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -53,9 +55,9 @@ def prepare_kimi_k3_encoder_inputs(
         navit_resize_config,
     )
 
-    # The deferred GPU arm resizes with a CUDA-only kernel; elsewhere the
-    # checkpoint processor runs on the owner's CPU.
-    use_gpu_preprocessing = use_gpu_preprocessing and is_cuda()
+    # The deferred GPU arm runs mm.resize_rgb on NVIDIA CUDA and the float path
+    # on ROCm; elsewhere the checkpoint processor runs on the owner's CPU.
+    use_gpu_preprocessing = use_gpu_preprocessing and (is_cuda() or is_hip())
     try:
         media_proc_cfg = image_processor.media_proc_cfg
     except AttributeError as exc:
@@ -101,6 +103,11 @@ def prepare_kimi_k3_encoder_inputs(
     deferred_preprocessing = functools.partial(
         KimiK3DeferredPreprocessing,
         backend="gpu" if use_gpu_preprocessing else "cpu",
+        version=(
+            FLOAT_PREPROCESSING_VERSION
+            if use_gpu_preprocessing and not is_cuda()
+            else DEFERRED_PREPROCESSING_VERSION
+        ),
         image_mean=list(media_proc_cfg["image_mean"]),
         image_std=list(media_proc_cfg["image_std"]),
         transparent_bg_config=media_proc_cfg.get("transparent_bg_config"),
@@ -171,25 +178,7 @@ def prepare_kimi_k3_encoder_inputs(
 
 def materialize_kimi_k3_cpu_features(items, image_processor) -> torch.Tensor:
     """Run the checkpoint's exact processor only on locally owned images."""
-    medias = []
-    for item in items:
-        image = item.feature
-        if not isinstance(image, Image.Image):
-            if not isinstance(image, torch.Tensor) or image.dtype != torch.uint8:
-                raise TypeError(
-                    "Kimi-K3 deferred CPU preprocessing expects PIL or uint8 tensors"
-                )
-            image = to_hwc_uint8(image).numpy()
-            channels = image.shape[-1]
-            if channels == 1:
-                image = Image.fromarray(image[..., 0], mode="L")
-            elif channels == 3:
-                image = Image.fromarray(image, mode="RGB")
-            elif channels == 4:
-                image = Image.fromarray(image, mode="RGBA")
-            else:
-                raise ValueError(f"Unsupported Kimi-K3 image channel count: {channels}")
-        medias.append({"type": "image", "image": image})
+    medias = [{"type": "image", "image": to_pil_image(item.feature)} for item in items]
 
     output = image_processor.preprocess(medias, return_tensors="pt")
     expected_grids = torch.cat(
@@ -212,6 +201,23 @@ def materialize_kimi_k3_cpu_item_features(items, image_processor) -> list[torch.
             f"{pixel_values.shape[0]} != {sum(patch_counts)}"
         )
     return list(pixel_values.split(patch_counts))
+
+
+def to_pil_image(image: Union[torch.Tensor, Image.Image]) -> Image.Image:
+    """The image as the checkpoint's CPU processor takes it; tensors stay exact."""
+    if isinstance(image, Image.Image):
+        return image
+    if not isinstance(image, torch.Tensor) or image.dtype != torch.uint8:
+        raise TypeError("Kimi CPU preprocessing expects PIL or uint8 tensors")
+    array = to_hwc_uint8(image).numpy()
+    channels = array.shape[-1]
+    if channels == 1:
+        return Image.fromarray(array[..., 0], mode="L")
+    if channels == 3:
+        return Image.fromarray(array, mode="RGB")
+    if channels == 4:
+        return Image.fromarray(array, mode="RGBA")
+    raise ValueError(f"Unsupported Kimi image channel count: {channels}")
 
 
 def to_hwc_uint8(image: Union[torch.Tensor, Image.Image]) -> torch.Tensor:

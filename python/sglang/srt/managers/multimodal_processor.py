@@ -105,6 +105,8 @@ def get_mm_processor(
         hf_config, server_args, processor, transport_mode, **kwargs
     )
     # Bound after construction, so a subclass's own constructor needs no new argument.
-    if model_config is not None and isinstance(mm_processor, BaseMultimodalProcessor):
+    if model_config is not None and isinstance(
+        mm_processor, (BaseMultimodalProcessor, TokenSpaceSGLangProcessor)
+    ):
         mm_processor.bind_model_dtype(model_config.dtype)
     return mm_processor

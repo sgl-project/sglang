@@ -71,7 +71,7 @@ def _make_manager(events):
     with get_parallel().override(tp_group=_TP_GROUP, tp_rank=0, tp_size=1):
         return SchedulerWeightUpdaterManager(
             tp_worker=SimpleNamespace(model_runner=SimpleNamespace(model=object())),
-            draft_worker=None,
+            spec_worker=None,
             memory_saver_adapter=SimpleNamespace(
                 pause=lambda tag: events.append(("pause", tag)),
                 resume=lambda tag: events.append(("resume", tag)),

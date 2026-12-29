@@ -21,6 +21,8 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 )
 from transformers.vision_utils import get_vision_position_ids
 
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
+
 
 @dataclass(frozen=True)
 class ExpertConfig:
@@ -35,6 +37,7 @@ class ExpertConfig:
     align_tokens: int = 256
     release_cuda_experts: bool = False
     release_cuda_norm: bool = False
+    is_robotwin: bool = False
 
 
 def _attention(q, k, v, mask):
@@ -171,7 +174,16 @@ class PrefixModel(nn.Module):
         )
         return torch.cat((current, future))[None]
 
-    def forward(self, images, img_masks, lang_tokens, lang_masks, image_grid_thw):
+    def forward(
+        self,
+        images,
+        img_masks,
+        lang_tokens,
+        lang_masks,
+        image_grid_thw,
+        *,
+        quality: str = "lossless",
+    ):
         # All configured views, including masked ones, use the same grid.
         grids = image_grid_thw.reshape(-1, 3)
         vision = self.qwen.visual
@@ -289,8 +301,7 @@ class AdaptiveNorm(nn.Module):
 class RoutedMLP(nn.Module):
     def __init__(self, c):
         super().__init__()
-        self.use_batched_experts = False
-        self.release_cuda_experts = c.release_cuda_experts
+        self.expert_config = c
         self.top_k = c.top_k
         self.scale = c.route_scale
         self.gate = nn.Linear(c.width, c.experts, bias=False)
@@ -313,21 +324,25 @@ class RoutedMLP(nn.Module):
             )
             setattr(self.shared_expert, name, nn.Linear(fan_in, fan_out, bias=False))
 
-    def forward(self, hidden):
+    def forward(self, hidden, quality: str = "lossless"):
         x = hidden.flatten(0, 1)
         scores = F.linear(x.float(), self.gate.weight.float()).sigmoid()
         choice = (
             (scores + self.e_score_correction_bias).topk(self.top_k, dim=-1).indices
         )
         weights = scores.gather(1, choice)
-        if self.top_k == 4 and not self.use_batched_experts:
+        batched_reference = self.expert_config.is_robotwin and x.is_cuda
+        if self.top_k == 4 and not batched_reference:
             # Torch 2.8 reduces four FP32 route weights in adjacent pairs.
             first, second, third, fourth = weights.unbind(-1)
             total = ((first + second) + (third + fourth)).unsqueeze(-1)
         else:
             total = weights.sum(dim=-1, keepdim=True)
         weights = (weights / (total + 1e-20) * self.scale).to(x.dtype)
-        if self.release_cuda_experts:
+        # Grouped GEMM is Base's reference, but can change RoboTwin actions.
+        if self.expert_config.release_cuda_experts and (
+            not self.expert_config.is_robotwin or quality_allows(quality, "high")
+        ):
             from sglang.kernels.ops.diffusion import lingbot_vla_routed_experts
 
             routed = lingbot_vla_routed_experts(
@@ -338,7 +353,7 @@ class RoutedMLP(nn.Module):
                 self.experts.up_proj,
                 self.experts.down_proj,
             ).to(x.dtype)
-        elif self.use_batched_experts:
+        elif batched_reference:
             routed = self._batched_experts(x, choice, weights)
         else:
             routed = self._selected_experts(x, choice, weights)
@@ -405,7 +420,7 @@ class ActionLayer(nn.Module):
         self.self_attn.o_proj = nn.Linear(q_width, c.width, bias=False)
         self.mlp = RoutedMLP(c)
 
-    def forward(self, hidden, time, kv, mask, cos, sin):
+    def forward(self, hidden, time, kv, mask, cos, sin, quality: str):
         x = self.input_layernorm(hidden, time)
         shape = (*x.shape[:2], -1, self.head_dim)
         a = self.self_attn
@@ -419,7 +434,7 @@ class ActionLayer(nn.Module):
         keys = torch.cat((kv[0], k), dim=1)
         values = torch.cat((kv[1], a.v_proj(x).view(shape).float()), dim=1)
         hidden = hidden + a.o_proj(_attention(q, keys, values, mask).to(hidden.dtype))
-        return hidden + self.mlp(self.post_attention_layernorm(hidden, time))
+        return hidden + self.mlp(self.post_attention_layernorm(hidden, time), quality)
 
 
 class ActionModel(nn.Module):
@@ -439,7 +454,7 @@ class ActionModel(nn.Module):
         self.action_time_mlp_out = nn.Linear(c.width, c.width)
         self.action_out_proj = nn.Linear(c.width, c.action_dim)
 
-    def forward(self, state, noise, prefix, num_steps):
+    def forward(self, state, noise, prefix, num_steps, quality: str):
         kv, valid, offset = prefix
         batch, horizon, _ = noise.shape
         n = horizon + 1
@@ -474,7 +489,7 @@ class ActionModel(nn.Module):
             action = self.action_time_mlp_out(F.silu(self.action_time_mlp_in(fused)))
             hidden = torch.cat((state_embedding, action), dim=1)
             for layer, layer_kv in zip(self.layers, kv, strict=True):
-                hidden = layer(hidden, time, layer_kv, mask, cos, sin)
+                hidden = layer(hidden, time, layer_kv, mask, cos, sin, quality)
             velocity = self.action_out_proj(self.norm(hidden)[:, 1:])
             noise = noise + dt * velocity
             t = t + dt
