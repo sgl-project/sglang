@@ -32,7 +32,7 @@ from sglang.srt.layers.sampling_renorm import (
     top_k_renorm_prob,
     top_p_renorm_prob,
 )
-from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
+from sglang.srt.mem_cache.allocation import alloc_for_spec_decode_from_lengths
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.sharded_verify import (
@@ -1466,35 +1466,10 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     for r in batch.reqs:
         r.decode_batch_idx += 1
 
-    cur_kv_lens_cpu = torch.tensor(allocated_lens, dtype=torch.int32, device="cpu")
-    nxt_kv_lens_cpu = torch.tensor(target_lens, dtype=torch.int32, device="cpu")
-
-    # Mirrorless opt-out: publish the host-side max of the page-aligned
-    # kv_allocated_len (>= committed + decode-ahead, so it upper-bounds
-    # every length attention can read next round) for the NPU backend's
-    # D2H-free block-table gather sizing.
+    # Mirrorless NPU replay sizes its block table from this host bound.
     if batch.seq_lens_cpu is None:
-        batch.max_seq_len_host = int(cur_kv_lens_cpu.max())
+        batch.max_seq_len_host = max(allocated_lens, default=0)
 
-    # non_blocking H2D: a blocking .to() syncs the schedule stream, which the WAR
-    # barrier has chained to the prev forward -> host stalls a full forward.
-    cur_kv_lens_device = cur_kv_lens_cpu.to(device=batch.device, non_blocking=True)
-    nxt_kv_lens_device = nxt_kv_lens_cpu.to(device=batch.device, non_blocking=True)
-    tree_cache = batch.tree_cache
-    req_to_token_pool = batch.req_to_token_pool
-    req_pool_indices = batch.req_pool_indices
-    reqs = batch.reqs
-    cur_kv_lens = cur_kv_lens_device
-    nxt_kv_lens = nxt_kv_lens_device
-    alloc_for_spec_decode(
-        tree_cache,
-        req_to_token_pool,
-        reqs=reqs,
-        req_pool_indices=req_pool_indices,
-        cur_kv_lens=cur_kv_lens,
-        cur_kv_lens_cpu=cur_kv_lens_cpu,
-        nxt_kv_lens=nxt_kv_lens,
-        nxt_kv_lens_cpu=nxt_kv_lens_cpu,
-        num_needed_tokens=num_new_tokens,
-        batch=batch,
+    alloc_for_spec_decode_from_lengths(
+        batch, allocated_lens, target_lens, num_new_tokens
     )

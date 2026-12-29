@@ -1097,6 +1097,54 @@ ALLOC_EXTEND_FUNCS = defaultdict(
 )
 
 
+def _check_spec_decode_row_width(
+    req_to_token_pool: ReqToTokenPool, nxt_kv_lens_list: list[int]
+) -> None:
+    # Nothing clamps the write to the row: an allocation past it lands in
+    # the next request's row.
+    req_to_token_row_width = req_to_token_pool.row_width
+    max_nxt_kv_len = max(nxt_kv_lens_list, default=0)
+    if max_nxt_kv_len > req_to_token_row_width:
+        raise RuntimeError(
+            f"Speculative decode allocation ({max_nxt_kv_len}) exceeds the "
+            f"req_to_token row width ({req_to_token_row_width}); the row width "
+            "(get_req_to_token_row_width) must cover the decode-ahead "
+            "(get_decode_ahead) and its page rounding."
+        )
+
+
+def alloc_for_spec_decode_from_lengths(
+    batch: ScheduleBatch,
+    allocated_lens: list[int],
+    target_lens: list[int],
+    num_new_tokens: int,
+) -> Optional[torch.Tensor]:
+    """Stage decode allocation lengths only on growth. Return the host targets
+    when materialized so UNO can reuse them for its reservation metadata."""
+    if num_new_tokens == 0:
+        # decode_alloc_targets never shrinks a row. A zero total means every
+        # reservation already equals its target, including under overlap.
+        _check_spec_decode_row_width(batch.req_to_token_pool, target_lens)
+        return None
+
+    current = torch.tensor(allocated_lens, dtype=torch.int32, device="cpu")
+    target = torch.tensor(target_lens, dtype=torch.int32, device="cpu")
+    # A blocking copy would wait on the schedule stream's previous forward.
+    alloc_for_spec_decode(
+        batch.tree_cache,
+        batch.req_to_token_pool,
+        reqs=batch.reqs,
+        req_pool_indices=batch.req_pool_indices,
+        cur_kv_lens=current.to(batch.device, non_blocking=True),
+        cur_kv_lens_cpu=current,
+        nxt_kv_lens=target.to(batch.device, non_blocking=True),
+        nxt_kv_lens_cpu=target,
+        num_needed_tokens=num_new_tokens,
+        batch=batch,
+    )
+    return target
+
+
 def alloc_for_spec_decode(
     tree_cache: BasePrefixCache,
     req_to_token_pool: ReqToTokenPool,
@@ -1110,18 +1158,8 @@ def alloc_for_spec_decode(
     num_needed_tokens: int,
     batch: Optional[ScheduleBatch] = None,
 ) -> None:
-    # Nothing clamps the write below to the row: an allocation past it lands in
-    # the next request's row.
     nxt_kv_lens_list = nxt_kv_lens_cpu.tolist()
-    req_to_token_row_width = req_to_token_pool.row_width
-    max_nxt_kv_len = max(nxt_kv_lens_list, default=0)
-    if max_nxt_kv_len > req_to_token_row_width:
-        raise RuntimeError(
-            f"Speculative decode allocation ({max_nxt_kv_len}) exceeds the "
-            f"req_to_token row width ({req_to_token_row_width}); the row width "
-            "(get_req_to_token_row_width) must cover the decode-ahead "
-            "(get_decode_ahead) and its page rounding."
-        )
+    _check_spec_decode_row_width(req_to_token_pool, nxt_kv_lens_list)
 
     if num_needed_tokens > 0:
         if tree_cache.token_to_kv_pool_allocator.page_size == 1:

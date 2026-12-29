@@ -4,7 +4,7 @@ from typing import ClassVar, List, Optional
 import torch
 
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
+from sglang.srt.mem_cache.allocation import alloc_for_spec_decode_from_lengths
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
@@ -130,37 +130,11 @@ class UnoDraftInput(SpecInput):
             batch.reqs, page_size=batch.token_to_kv_pool_allocator.page_size
         )
 
-        current_cpu = torch.tensor(
-            allocated_lens,
-            dtype=torch.int32,
-            device="cpu",
+        next_cpu = alloc_for_spec_decode_from_lengths(
+            batch, allocated_lens, target_lens, num_new_tokens
         )
-        next_cpu = torch.tensor(
-            target_lens,
-            dtype=torch.int32,
-            device="cpu",
-        )
-        current_device = current_cpu.to(
-            batch.device,
-            non_blocking=True,
-        )
-        next_device = next_cpu.to(
-            batch.device,
-            non_blocking=True,
-        )
-
-        alloc_for_spec_decode(
-            batch.tree_cache,
-            batch.req_to_token_pool,
-            reqs=batch.reqs,
-            req_pool_indices=batch.req_pool_indices,
-            cur_kv_lens=current_device,
-            cur_kv_lens_cpu=current_cpu,
-            nxt_kv_lens=next_device,
-            nxt_kv_lens_cpu=next_cpu,
-            num_needed_tokens=num_new_tokens,
-            batch=batch,
-        )
+        if next_cpu is None:
+            next_cpu = torch.tensor(target_lens, dtype=torch.int32, device="cpu")
 
         for req in batch.reqs:
             req.decode_batch_idx += 1
