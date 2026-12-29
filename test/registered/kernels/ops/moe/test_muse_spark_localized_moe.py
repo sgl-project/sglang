@@ -218,5 +218,70 @@ def test_outside_token_range_runs_stock(localized_layer, num_tokens):
     assert layer._localized_moe_kwargs(num_tokens) == {}
 
 
+def test_localize_moe_weight_params_for_megamoe(monkeypatch):
+    from sglang.srt.layers.moe.locality_domain import localize_moe_weight_params
+
+    torch.manual_seed(3)
+    layer, original = _layer()
+    ptrs = localize_moe_weight_params(layer.gate_up_proj, layer.down_proj)
+    assert ptrs == (layer.gate_up_proj.data_ptr(), layer.down_proj.data_ptr())
+    assert layer.gate_up_proj.is_contiguous() and layer.down_proj.is_contiguous()
+    for name in ("gate_up_proj", "down_proj"):
+        assert torch.equal(
+            layer.get_parameter(name).view(torch.uint8),
+            original[name].view(torch.uint8),
+        )
+
+    # In-place reload keeps addresses stable; rebound storage is rejected.
+    fresh = make_fp4_weight_tensors()
+    for name in ("gate_up_proj", "down_proj"):
+        layer.get_parameter(name).data.copy_(fresh[name])
+    assert (
+        localize_moe_weight_params(
+            layer.gate_up_proj, layer.down_proj, existing=ptrs
+        )
+        == ptrs
+    )
+    layer.gate_up_proj.data = layer.gate_up_proj.data.clone()
+    with pytest.raises(ValueError, match="updated in place"):
+        localize_moe_weight_params(
+            layer.gate_up_proj, layer.down_proj, existing=ptrs
+        )
+
+    # SGLANG_OPT_MOE_LOCALITY_DOMAIN=0 disables weight-only localization.
+    monkeypatch.setenv("SGLANG_OPT_MOE_LOCALITY_DOMAIN", "0")
+    disabled_layer, _ = _layer()
+    assert (
+        localize_moe_weight_params(
+            disabled_layer.gate_up_proj, disabled_layer.down_proj
+        )
+        is None
+    )
+
+
+def test_unified_locality_knob_and_deprecated_alias(monkeypatch):
+    import sglang.srt.layers.moe.mega_moe as mega_moe
+
+    monkeypatch.delenv("SGLANG_OPT_MOE_LOCALITY_DOMAIN", raising=False)
+    monkeypatch.delenv("SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE", raising=False)
+
+    monkeypatch.setattr(mega_moe, "_device_sm", 107)
+    assert mega_moe._is_mega_moe_localization_enabled() is True
+
+    monkeypatch.setattr(mega_moe, "_device_sm", 103)
+    assert mega_moe._is_mega_moe_localization_enabled() is False
+
+    # Legacy alias still opts in on SM103 and disables on SM107.
+    monkeypatch.setenv("SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE", "1")
+    with pytest.warns(FutureWarning, match="SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE"):
+        assert mega_moe._is_mega_moe_localization_enabled() is True
+
+    monkeypatch.delenv("SGLANG_OPT_MOE_LOCALITY_DOMAIN", raising=False)
+    monkeypatch.setenv("SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE", "0")
+    monkeypatch.setattr(mega_moe, "_device_sm", 107)
+    with pytest.warns(FutureWarning, match="SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE"):
+        assert mega_moe._is_mega_moe_localization_enabled() is False
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

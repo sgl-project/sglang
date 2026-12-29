@@ -1938,9 +1938,12 @@ class Envs:
     # standard dispatcher, and the triton MoE runner; falls back silently
     # otherwise.
     SGLANG_OPT_MOE_QUANT_ONCE = EnvBool(False)
-    # Split routed MoE weights and execution across SM107's two locality domains
-    # whenever eligible (no-op on other GPUs; set =0 to disable on SM107).
-    SGLANG_OPT_MOE_LOCALITY_DOMAIN = EnvBool(True)
+    # Split routed MoE and MegaMoE weights across locality domains whenever
+    # eligible (on by default on SM107; explicit opt-in =1 for DeepGEMM MegaMoE
+    # MLOPart on SM100/SM103; set =0 to disable).
+    SGLANG_OPT_MOE_LOCALITY_DOMAIN = EnvBoolWithAlias(
+        True, deprecated_name="SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE"
+    )
 
     # ===================================================================
     # DeepGEMM Mega MoE
@@ -1950,7 +1953,6 @@ class Envs:
     # residency margin so every cluster can launch beside other streams.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
-    SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels

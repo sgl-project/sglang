@@ -1076,11 +1076,13 @@ def build_mega_moe_shared_weights(
 
 
 def _is_mega_moe_localization_enabled() -> bool:
-    return envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE.get() and _device_sm in [
-        100,
-        103,
-        107,
-    ]
+    enabled = envs.SGLANG_OPT_MOE_LOCALITY_DOMAIN.get()
+    if not enabled:
+        return False
+    if _device_sm == 107:
+        return True
+    # SM100/SM103 rely on MLOPart MPS; keep off unless explicitly opted in.
+    return _device_sm in (100, 103) and envs.SGLANG_OPT_MOE_LOCALITY_DOMAIN.is_set()
 
 
 def _transform_mega_moe_shared_sf(linear) -> torch.Tensor:

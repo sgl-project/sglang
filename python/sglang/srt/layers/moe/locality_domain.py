@@ -50,6 +50,15 @@ class LocalizedMoeWeights(msgspec.Struct, frozen=True, kw_only=True):
             _copy_scale_halves(scale, [shard[key] for shard in self.shards])
 
 
+def _has_two_locality_domains(device: torch.device) -> bool:
+    """Return True on SM107 GPUs exposing two hardware locality domains."""
+    if torch.cuda.get_device_capability(device) != (10, 7):
+        return False
+    from flashinfer.green_ctx import get_locality_domain_count
+
+    return get_locality_domain_count(device) == 2
+
+
 @functools.cache
 def get_locality_domain_streams(
     device_index: int,
@@ -58,15 +67,10 @@ def get_locality_domain_streams(
 
     Only SM107 with two locality domains.
     """
-    from flashinfer.green_ctx import (
-        get_locality_domain_count,
-        split_device_green_ctx_by_locality_domain,
-    )
+    from flashinfer.green_ctx import split_device_green_ctx_by_locality_domain
 
     device = torch.device("cuda", device_index)
-    if torch.cuda.get_device_capability(device) != (10, 7):
-        return None
-    if get_locality_domain_count(device) != 2:
+    if not _has_two_locality_domains(device):
         return None
     streams, resources = split_device_green_ctx_by_locality_domain(device)
     return tuple(streams), min(int(r.sm.smCount) for r in resources)
@@ -97,6 +101,39 @@ def _localize_weight_params(
         full.copy_(param.data)
         param.data = full
     return list(w13_parts), list(w2_parts)
+
+
+def localize_moe_weight_params(
+    w13: torch.nn.Parameter,
+    w2: torch.nn.Parameter,
+    *,
+    existing: Optional[tuple[int, int]] = None,
+) -> Optional[tuple[int, int]]:
+    """Split ``(w13, w2)`` N-rows across two SM107 locality domains in place.
+
+    Unlike ``localize_moe_weights``, this allocates no per-domain decode shards,
+    block-scale copies, or green-context streams. Used when decode skips localized
+    sharding (e.g. per-token activation quantization) while MegaMoE prefill still
+    benefits from domain-local N-row weights under the same
+    ``SGLANG_OPT_MOE_LOCALITY_DOMAIN`` knob with zero extra VRAM.
+    """
+    if existing is not None:
+        if (w13.data_ptr(), w2.data_ptr()) != existing:
+            raise ValueError(
+                "localize_moe_weight_params(..., existing=...) requires w13 and w2 "
+                "to be updated in place so MegaMoE weights stay localized."
+            )
+        return existing
+    if not envs.SGLANG_OPT_MOE_LOCALITY_DOMAIN.get():
+        return None
+    if not _has_two_locality_domains(w13.device):
+        return None
+    parts = _localize_weight_params(w13, w2)
+    if parts is None:
+        return None
+    del parts
+    torch.cuda.empty_cache()
+    return (w13.data_ptr(), w2.data_ptr())
 
 
 def localize_moe_weights(

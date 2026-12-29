@@ -7,7 +7,10 @@ from typing import cast
 
 import torch
 
-from sglang.srt.layers.moe.locality_domain import localize_moe_weights
+from sglang.srt.layers.moe.locality_domain import (
+    localize_moe_weight_params,
+    localize_moe_weights,
+)
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4FusedMoEMethod,
     _compute_gemm1_alphas,
@@ -313,6 +316,15 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 w2_scale=layer.down_proj_weight_scale,
                 use_prims_ts=layer.use_prims_ts,
                 existing=layer.localized_moe,
+            )
+        elif getattr(layer, "use_megamoe", False):
+            # Decode skips localized sharding under per-token activation
+            # quantization, but MegaMoE prefill still benefits from domain-local
+            # N-row weights under the same SGLANG_OPT_MOE_LOCALITY_DOMAIN knob.
+            layer._megamoe_localized_weight_ptrs = localize_moe_weight_params(
+                layer.gate_up_proj,
+                layer.down_proj,
+                existing=getattr(layer, "_megamoe_localized_weight_ptrs", None),
             )
         if getattr(layer, "use_megamoe", False):
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
