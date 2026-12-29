@@ -51,11 +51,10 @@ def resolve_media_settings(
     model_type = hf_config.model_type
     image = video = _INEXACT
     is_qwen = name in (_QWEN_VL_PROCESSOR, _QWEN_TOKEN_SPACE_STRATEGY)
+    is_glm = name == _GLM_PROCESSOR
     if is_qwen and _runs_unchanged(model_type=model_type, processor=processor):
         if _sets_only(image_config, "min_pixels", "max_pixels"):
-            size = _loaded_size(
-                model_type=model_type, processor=processor.image_processor
-            )
+            size = _loaded_size(model_type=model_type, part=processor.image_processor)
             image = _patched(modality="image", config=size | image_config, stages=[])
         # A Rust pipeline without a video spec refuses video.
         if not (isinstance(mm_spec, RustMmSpec) and mm_spec.video is None):
@@ -65,9 +64,7 @@ def resolve_media_settings(
                 video_config=video_config,
                 token_space=name == _QWEN_TOKEN_SPACE_STRATEGY,
             )
-    elif name == _GLM_PROCESSOR and _runs_unchanged(
-        model_type=model_type, processor=processor
-    ):
+    elif is_glm and _runs_unchanged(model_type=model_type, processor=processor):
         image = _INEXACT if image_config else api.ModalitySettings()
         video = _glm_video(
             video_processor=processor.video_processor, video_config=video_config
@@ -96,11 +93,11 @@ def _runs_unchanged(*, model_type: str, processor: Any) -> bool:
     )
 
 
-def _loaded_size(*, model_type: str, processor: Any) -> dict:
+def _loaded_size(*, model_type: str, part: Any) -> dict:
     if model_type != "qwen2_vl":
         return {}
     # get_processor replaces the size.
-    low, high = processor.size["shortest_edge"], processor.size["longest_edge"]
+    low, high = part.size["shortest_edge"], part.size["longest_edge"]
     return {"size": None, "min_pixels": low, "max_pixels": high}
 
 
@@ -148,7 +145,7 @@ def _qwen_video(
     if not (token_space or is_qwen3) and video_processor.do_sample_frames:
         # HF samples the selected frames again.
         return _INEXACT
-    config = _loaded_size(model_type=model_type, processor=video_processor)
+    config = _loaded_size(model_type=model_type, part=video_processor)
     qwen3_token_space = token_space and is_qwen3
     if qwen3_token_space:
         # The engine turns off the HF processor's own resize.

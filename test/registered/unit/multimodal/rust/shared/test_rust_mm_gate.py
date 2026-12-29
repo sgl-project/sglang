@@ -290,7 +290,6 @@ class TestResolveMediaSettings(CustomTestCase):
             **qwen_video({"fps": 1, "rounding": "round_f32"}, token_space_fit),
         }
         floor = {"min_pixels": 1000000, "max_pixels": 1050000}
-        size = Qwen3VLVideoProcessor().size
         cases = [
             ({"token_space": True}, config, token_space_video),
             ({"token_space": True, "model_type": "qwen2_5_vl"}, {}, qwen_video()),
@@ -301,7 +300,7 @@ class TestResolveMediaSettings(CustomTestCase):
             ({}, {"max_pixels": 0.5}, INEXACT),
             ({}, {"fps": float("inf")}, INEXACT),
             ({"mm_spec": Mock(spec=RustMmSpec, video=None)}, {}, INEXACT),
-            ({"tokenizer_options": {"size": size}}, {}, INEXACT),
+            ({"tokenizer_options": {"size": Qwen3VLVideoProcessor.size}}, {}, INEXACT),
             ({"processor": Mock(spec=[])}, {}, INEXACT),
             ({"model_type": "qwen2_5_vl"}, {}, INEXACT),
         ]
