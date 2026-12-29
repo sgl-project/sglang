@@ -90,6 +90,11 @@ def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
     ):
         return f"PyTorch {torch.__version__} is outside the Rust TreeCore support range"
     allocator = params.token_to_kv_pool_allocator
+    if allocator is not None:
+        from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
+
+        if isinstance(allocator, BaseTokenToKVPoolAllocator) and allocator.host_indices:
+            return "host-side index bookkeeping requires the Python TreeCore"
     device = (
         torch.device(allocator.device) if allocator is not None else torch.device("cpu")
     )

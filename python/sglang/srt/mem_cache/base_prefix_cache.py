@@ -692,8 +692,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         from sglang.srt.mem_cache.common import free_kv_row_segments
         from sglang.srt.mem_cache.kv.advance import coalesce_ranges
 
+        from sglang.srt.mem_cache.host_indices import bookkeeping_req_to_token
+
         allocator = self.token_to_kv_pool_allocator
-        row = self.req_to_token_pool.req_to_token[kv.req_pool_idx]
+        row = bookkeeping_req_to_token(self.req_to_token_pool)[kv.req_pool_idx]
         # Adjacent pieces whose seam falls inside one (DCP-widened) page would
         # free that page twice; the allocator rejects that, so merge them first.
         global_page_size = self.logical_page_size
