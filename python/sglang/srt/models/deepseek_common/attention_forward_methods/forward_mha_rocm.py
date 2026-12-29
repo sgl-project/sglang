@@ -23,12 +23,12 @@ from sglang.srt.layers.quantization.fp8_utils import (
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
     get_kv_layers,
     get_token_to_kv_pool,
 )
 from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha import (
     forward_dsa_indexer_for_mha,
-    resolve_attn_backend,
 )
 from sglang.srt.models.deepseek_common.utils import (
     _is_block_scale_fp8,
@@ -207,7 +207,7 @@ class DeepseekMHARocmForwardMixin:
         # (fused RoPE + quantize for Q/K, direct FP8 KV-cache write) and
         # returns FP8 tensors ready for its kernel. Backends without the
         # hook fall through to the BF16 path below.
-        backend = resolve_attn_backend(forward_batch)
+        backend = get_attn_backend().resolve(forward_batch.forward_mode)
         if hasattr(backend, "prepare_prefill_qkv"):
             q_out, k_out, v_out = backend.prepare_prefill_qkv(
                 q=q,
@@ -225,10 +225,11 @@ class DeepseekMHARocmForwardMixin:
         q[..., self.qk_nope_head_dim :] = q_pe
 
         self._set_mla_kv_buffer_rocm(latent_cache, kv_a, k_pe, forward_batch)
-        if (
+        kv_refetched = (
             forward_batch.mha_one_shot
             and sum(forward_batch.extend_prefix_lens_cpu) != 0
-        ):
+        )
+        if kv_refetched:
             if (
                 self.use_dsa
                 and self.kv_cache_dtype == "fp8_e4m3"
@@ -271,7 +272,13 @@ class DeepseekMHARocmForwardMixin:
                 )
             )[0]
         else:
-            if _use_aiter_gfx95 and _is_block_scale_fp8(self.kv_b_proj):
+            # kv_a_quanted holds only the extend tokens; a refetched kv_a also
+            # holds the cached prefix, so it must be projected unquantized.
+            if (
+                _use_aiter_gfx95
+                and _is_block_scale_fp8(self.kv_b_proj)
+                and not kv_refetched
+            ):
                 kv = self.kv_b_proj(kv_a_quanted)[0]
             else:
                 kv = self.kv_b_proj(kv_a)[0]
@@ -355,7 +362,9 @@ class DeepseekMHARocmForwardMixin:
         dst_dtype: torch.dtype,
         forward_batch: ForwardBatch,
     ):
-        if _use_mla_kv_rows:
+        if _use_mla_kv_rows or getattr(
+            get_token_to_kv_pool(), "mla_seg_page_layout", False
+        ):
             kv_a, k_pe = (
                 get_kv_layers()
                 .read(self.attn_mha.layer_id)

@@ -1,6 +1,5 @@
 """SchedulerBatchResultProcessor._flush_prefill: a generation prefill's per-request
-KV calls are queued and run in order, before free_group_end and the send. A subclass
-that sends first gets the same KV calls, in the same order and one free group. A PD
+KV calls are queued and run in order after the send, inside one free group. A PD
 decode admission sends the first token per --disaggregation-decode-first-token-stream."""
 
 import unittest
@@ -49,18 +48,6 @@ RETIRER = "sglang.srt.managers.scheduler_components.request_retirer"
 PROMPT = 12
 
 
-class _StreamFirst(SchedulerBatchResultProcessor):
-    __slots__ = ()
-
-    def _flush_prefill(self, batch, stream_reqs, kv_ops, skip_stream_req):
-        self.output_streamer.stream_output(
-            stream_reqs, batch.return_logprob, skip_stream_req
-        )
-        for op in kv_ops:
-            op()
-        self.token_to_kv_pool_allocator.free_group_end()
-
-
 def _req(rid, max_new_tokens=8, *, mask=False):
     params = SamplingParams(max_new_tokens=max_new_tokens)
     params.normalize(None)
@@ -105,7 +92,12 @@ def _processor_kwargs(**kwargs):
     fixed.update(
         is_generation=True,
         model_config=SimpleNamespace(
-            self_opened_think_start_ids=None, think_end_ids=None
+            self_opened_think_start_ids=None,
+            think_end_ids=None,
+            think_end_lookahead_id=None,
+            think_start_ids=None,
+            think_implicit_end_ids=None,
+            request_selectable_think_end_id_sequences=None,
         ),
         still_in_batch=lambda req: True,
     )
@@ -144,7 +136,9 @@ def _run(cls, *, hisparse=False, decode_reqs=None, auxiliary=False):
     kwargs = _processor_kwargs(
         token_to_kv_pool_allocator=allocator,
         tree_cache=SimpleNamespace(
-            lease_checkpoint_state_slots=lambda reqs: nullcontext()
+            lease_checkpoint_state_slots=lambda reqs: nullcontext(),
+            supports_swa=lambda: False,
+            supports_prefix_sharing=lambda: False,
         ),
         hisparse_coordinator=hisparse_coordinator,
         request_retirer=release_only_retirer(
@@ -182,7 +176,6 @@ def _run(cls, *, hisparse=False, decode_reqs=None, auxiliary=False):
             lambda req, tree: log.append(("checkpoint", req.rid)),
         ),
         patch(f"{BRP}.get_memory", lambda: memory),
-        patch.object(cls, "_mamba_prefix_cache_update"),
     ):
         if decode_reqs is None:
             cls(**kwargs).process_batch_result_prefill(batch, result)
@@ -196,41 +189,45 @@ KV_CALLS = [("release", "r0", True), ("checkpoint", "r1"), ("release", "r3", Fal
 
 
 class TestFlushPrefill(CustomTestCase):
-    def test_kv_calls_run_before_the_send(self):
+    def test_kv_calls_run_after_the_send(self):
         log = _run(SchedulerBatchResultProcessor)
-        self.assertEqual(log, ["free_group_begin", *KV_CALLS, "free_group_end", SEND])
+        self.assertEqual(log, ["free_group_begin", SEND, *KV_CALLS, "free_group_end"])
 
     def test_auxiliary_output_can_defer_released_requests_before_send(self):
-        for processor in (SchedulerBatchResultProcessor, _StreamFirst):
-            with self.subTest(processor=processor):
-                log = _run(processor, auxiliary=True)
-                self.assertLess(
-                    log.index(("release", "r0", True)), log.index("consume")
-                )
-                self.assertLess(log.index("consume"), log.index(SEND))
+        log = _run(SchedulerBatchResultProcessor, auxiliary=True)
+        self.assertLess(log.index(("release", "r0", True)), log.index("consume"))
+        self.assertLess(log.index("consume"), log.index(SEND))
 
     def test_decode_sends_before_the_finished_release(self):
-        reqs = [_decode_req("r0", 2), _decode_req("r1", 8)]
-        self.assertEqual(
-            _run(SchedulerBatchResultProcessor, decode_reqs=reqs),
-            ["free_group_begin", SEND, ("release", "r0", True), "free_group_end"],
-        )
-
-    def test_decode_keeps_release_first_where_the_send_depends_on_it(self):
-        # An abort leaves finished_len to the send; a consumer defers only released requests.
-        for to_finish, auxiliary in ((FINISH_ABORT(), False), (None, True)):
-            with self.subTest(auxiliary=auxiliary):
-                log = _run(
-                    SchedulerBatchResultProcessor,
-                    decode_reqs=[_decode_req("r0", 2, to_finish)],
-                    auxiliary=auxiliary,
-                )
+        for to_finish in (None, FINISH_ABORT()):
+            with self.subTest(to_finish=to_finish):
+                reqs = [_decode_req("r0", 2, to_finish), _decode_req("r1", 8)]
                 self.assertEqual(
-                    log,
-                    ["free_group_begin", ("release", "r0", True)]
-                    + ["consume"] * auxiliary
-                    + [SEND, "free_group_end"],
+                    _run(SchedulerBatchResultProcessor, decode_reqs=reqs),
+                    [
+                        "free_group_begin",
+                        SEND,
+                        ("release", "r0", True),
+                        "free_group_end",
+                    ],
                 )
+
+    def test_decode_releases_before_an_auxiliary_consumer(self):
+        log = _run(
+            SchedulerBatchResultProcessor,
+            decode_reqs=[_decode_req("r0", 2)],
+            auxiliary=True,
+        )
+        self.assertEqual(
+            log,
+            [
+                "free_group_begin",
+                ("release", "r0", True),
+                "consume",
+                SEND,
+                "free_group_end",
+            ],
+        )
 
 
 class TestPrebuiltFirstToken(CustomTestCase):
@@ -261,6 +258,30 @@ class TestPrebuiltFirstToken(CustomTestCase):
                     processor.process_batch_result_prebuilt(batch)
                 (stream_reqs, _), _ = streamer.stream_output.call_args
                 self.assertEqual([req.rid for req in stream_reqs], sent)
+
+    def test_finished_request_is_sent_before_its_release(self):
+        log = []
+        retirer = Mock()
+        retirer.release.side_effect = lambda req, *, checkpoint: log.append(
+            ("release", req.rid, checkpoint)
+        )
+        streamer = Mock()
+        streamer.stream_output.side_effect = lambda *args: log.append(SEND)
+        processor = SchedulerBatchResultProcessor(
+            **_processor_kwargs(
+                request_retirer=retirer,
+                output_streamer=streamer,
+            )
+        )
+        req = _req("r0", 1)
+        req.output_ids.append(7)
+        batch = ScheduleBatch(reqs=[req], spec_algorithm=SpeculativeAlgorithm.NONE)
+        with get_context().override_server_args(
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=False,
+        ):
+            processor.process_batch_result_prebuilt(batch)
+        self.assertEqual(log, [SEND, ("release", "r0", True)])
 
 
 def _running_req(cache, start):
@@ -331,7 +352,9 @@ def _checkpoint_batch(*, lease, spare_slots=None, level=3, turns=(None, None)):
     band's takes, per request what the tree holds for it, and the free slots."""
     setup_allocator_context()
     _, allocator, cache = build_mamba_cache(page_size=1)
-    cache.components[ComponentType.MAMBA].checkpoints_level = level
+    mamba = cache.components[ComponentType.MAMBA]
+    mamba.checkpoints_level = level
+    mamba.publishes_prompt_end = False
     reqs = [_running_req(cache, 100 * (i + 1)) for i in range(len(turns))]
     for req, turn in zip(reqs, turns):
         if turn is not None:
@@ -438,9 +461,6 @@ class TestCheckpointStateSlots(CustomTestCase):
         self.assertEqual(sum(value is not None for _, _, value in tree), 1)
 
     def test_deferred_checkpoints_lease_no_state_slot(self):
-        """Below checkpoint level 3 a running request away from a branching
-        point publishes no state, so its checkpoint takes no slot and the batch
-        leases none, as with one take per request."""
         takes, tree, available = _checkpoint_batch(lease=True, level=2)
         self.assertEqual(takes, [])
         self.assertEqual(

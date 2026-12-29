@@ -1,12 +1,102 @@
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional, Union
+from typing import TYPE_CHECKING, Optional, Union
 
+from sglang_simulator.compat import resolved_server_arg
 from sglang_simulator.spec import AcceleratorInfo, DataType
+
+if TYPE_CHECKING:
+    from sglang.srt.server_args import ServerArgs
+
+
+def _parallel_field(name, default=None):
+    def getter(config):
+        args = config.server_info
+        if args is None:  # Standalone predictor, without a running SGLang engine.
+            return default
+        parallel = getattr(args, "_simulator_parallel", None)
+        if parallel is not None:
+            return getattr(parallel, name)
+
+        return resolved_server_arg(args, name, default)
+
+    return property(getter)
+
+
+@dataclass(frozen=True)
+class TargetExecutionConfig:
+    """Native SGLang execution flags preserved before CPU/simulator overrides."""
+
+    attention_backend: Optional[str] = None
+    prefill_attention_backend: Optional[str] = None
+    decode_attention_backend: Optional[str] = None
+    sampling_backend: Optional[str] = None
+    moe_a2a_backend: Optional[str] = None
+    moe_runner_backend: Optional[str] = None
+    deepep_mode: Optional[str] = None
+    enable_waterfill: bool = False
+    quantization: Optional[str] = None
+    kv_cache_dtype: Optional[str] = None
+    enable_eplb: bool = False
+    ep_num_redundant_experts: int = 0
+    ep_dispatch_algorithm: Optional[str] = None
+    dcp_comm_backend: Optional[str] = None
+    dcp_replicate_q_proj: Optional[bool] = None
+    disable_cuda_graph: bool = False
+    disable_prefill_cuda_graph: bool = False
+    disable_decode_cuda_graph: bool = False
+    cuda_graph_backend_prefill: Optional[str] = None
+    cuda_graph_backend_decode: Optional[str] = None
+    cuda_graph_config_prefill_backend: Optional[str] = None
+    cuda_graph_config_decode_backend: Optional[str] = None
+
+
+def _phase_cuda_graph_enabled(
+    execution: Optional[TargetExecutionConfig], phase: str, *, pp_size: int = 1
+) -> bool:
+    """Resolve target CUDA graph capture state for ``phase`` ('prefill'/'decode').
+
+    Aligns with SGLang's CUDA defaults (decode=full, prefill=breakable unless
+    PP > 1), DeepEP normal-mode disable, and precedence: --cuda-graph-config >
+    --cuda-graph-backend-* > --disable-*-cuda-graph > --disable-cuda-graph.
+    """
+    if execution is None:
+        return not (phase == "prefill" and pp_size > 1)
+    if execution.moe_a2a_backend == "deepep" and execution.deepep_mode == "normal":
+        return False
+    cfg_backend = getattr(execution, f"cuda_graph_config_{phase}_backend")
+    if cfg_backend is not None:
+        return str(cfg_backend).lower() != "disabled"
+    flag_backend = getattr(execution, f"cuda_graph_backend_{phase}")
+    if flag_backend is not None:
+        return str(flag_backend).lower() != "disabled"
+    if execution.disable_cuda_graph or getattr(
+        execution, f"disable_{phase}_cuda_graph"
+    ):
+        return False
+    if phase == "prefill" and pp_size > 1:
+        return False
+    return True
+
+
+def _execution_field(name: str, default=None):
+    def getter(config):
+        args = config.server_info
+        if args is None:
+            return default
+        execution = getattr(args, "_simulator_execution", None)
+        if execution is not None:
+            return getattr(execution, name, default)
+        return resolved_server_arg(args, name, default)
+
+    return property(getter)
 
 
 @dataclass
 class SchedulerConfig:
+    """Predictor overrides and a read-only view of deployment parallelism."""
+
+    server_info: Optional["ServerArgs"] = field(default=None, kw_only=True, repr=False)
     data_type: Optional[DataType] = (
         None  # Data type for model weights and activations. If none is set, it will be automatically detected.
     )
@@ -18,49 +108,81 @@ class SchedulerConfig:
     moe_quant_mode_override: Optional[str] = None
     fmha_quant_mode_override: Optional[str] = None
     comm_quant_mode_override: Optional[str] = None
-    mem_fraction_static: Optional[float] = None
-    max_total_tokens: Optional[int] = None
 
-    tp_size: int = 1
-    ep_size: int = 1
-    dp_size: int = 1
-    pp_size: int = 1
-    cp_size: int = 1
-    cp_style: str = "none"
+    tp_size = _parallel_field("tp_size", 1)
+    ep_size = _parallel_field("ep_size", 1)
+    dp_size = _parallel_field("dp_size", 1)
+    pp_size = _parallel_field("pp_size", 1)
+    attention_dp_width = _parallel_field("attn_dp_size")
+    cp_size = _parallel_field("attn_cp_size", 1)
+    dcp_size = _parallel_field("dcp_size", 1)
 
-    # DSv4 KV cache calculator inputs (sourced from server_args)
-    page_size: Optional[int] = None
-    swa_full_tokens_ratio: Optional[float] = None
-
-    # Optional explicit override of per-GPU KV bytes/token, sourced from
-    # sglang server startup log: "KV Cache is allocated. #tokens: N, KV size: G GB"
-    #   kv_bytes_per_token_per_gpu = G * 1024**3 / N
-    # When set, takes priority over the model-derived calculator path.
-    # Useful for models where sglang doesn't expose its KV calculator output
-    # (e.g. GlmMoeDsa) and we want metrics to match the live sglang server.
-    kv_bytes_per_token_per_gpu: Optional[float] = None
-
-    # L2 host KV pool sizing: host_pool_tokens = hicache_ratio * max_total_tokens.
-    hicache_ratio: Optional[float] = None
-    enable_hierarchical_cache: Optional[bool] = None
+    native_attention_backend = _execution_field("attention_backend")
+    native_prefill_attention_backend = _execution_field("prefill_attention_backend")
+    native_decode_attention_backend = _execution_field("decode_attention_backend")
+    native_sampling_backend = _execution_field("sampling_backend")
+    native_moe_a2a_backend = _execution_field("moe_a2a_backend")
+    native_moe_runner_backend = _execution_field("moe_runner_backend")
+    native_enable_waterfill = _execution_field("enable_waterfill", False)
+    native_enable_eplb = _execution_field("enable_eplb", False)
+    native_ep_num_redundant_experts = _execution_field("ep_num_redundant_experts", 0)
+    native_ep_dispatch_algorithm = _execution_field("ep_dispatch_algorithm")
+    native_dcp_comm_backend = _execution_field("dcp_comm_backend")
+    native_dcp_replicate_q_proj = _execution_field("dcp_replicate_q_proj")
 
     # framework backend
     backend_name: str = "sglang"
     backend_version: Optional[str] = None
 
     @property
+    def native_quantization(self) -> Optional[str]:
+        args = self.server_info
+        if args is not None:
+            execution = getattr(args, "_simulator_execution", None)
+            if execution is not None and execution.quantization is not None:
+                return execution.quantization
+            val = resolved_server_arg(args, "quantization", None)
+            if val is not None:
+                return val
+        return None
+
+    @property
+    def target_execution(self) -> Optional[TargetExecutionConfig]:
+        if self.server_info is None:
+            return None
+        return getattr(self.server_info, "_simulator_execution", None)
+
+    @property
+    def prefill_cuda_graph_enabled(self) -> bool:
+        return _phase_cuda_graph_enabled(
+            self.target_execution, "prefill", pp_size=self.pp_size
+        )
+
+    @property
+    def decode_cuda_graph_enabled(self) -> bool:
+        return _phase_cuda_graph_enabled(
+            self.target_execution, "decode", pp_size=self.pp_size
+        )
+
+    @property
+    def num_proposed_drafts(self) -> int:
+        return getattr(self.server_info, "_simulator_verify_width", 1) - 1
+
+    @property
     def attn_tp_size(self) -> int:
-        divisor = self.dp_size * self.cp_size
+        divisor = self.attn_dp_size * self.cp_size
         if self.tp_size % divisor != 0:
             raise ValueError(
-                "tp_size must be divisible by dp_size * cp_size: "
-                f"{self.tp_size} % ({self.dp_size} * {self.cp_size}) != 0"
+                "tp_size must be divisible by attn_dp_size * cp_size: "
+                f"{self.tp_size} % ({self.attn_dp_size} * {self.cp_size}) != 0"
             )
         return self.tp_size // divisor
 
     @property
     def attn_dp_size(self) -> int:
-        return self.dp_size
+        return (
+            self.dp_size if self.attention_dp_width is None else self.attention_dp_width
+        )
 
     @property
     def moe_tp_size(self) -> int:
@@ -70,10 +192,6 @@ class SchedulerConfig:
                 f"{self.tp_size} % {self.ep_size} != 0"
             )
         return self.tp_size // self.ep_size
-
-    @property
-    def moe_ep_size(self) -> int:
-        return self.ep_size
 
 
 class SimulationMode(Enum):

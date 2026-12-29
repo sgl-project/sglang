@@ -13,12 +13,11 @@ import subprocess
 import sys
 import time
 import unittest
-from types import SimpleNamespace
 from urllib.parse import urlparse
 
 import requests
 
-from sglang.test.run_eval import run_eval
+from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -201,14 +200,8 @@ class TestPPWithHiCache(CustomTestCase):
         res.raise_for_status()
 
     def test_eval_accuracy(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=40,
-            num_threads=24,
+        args = gsm8k_completion_args(
+            self.base_url, self.model, num_examples=40, num_threads=24
         )
 
         metrics_initial = run_eval(args)

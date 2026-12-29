@@ -3,7 +3,10 @@ title: GLM-5.1
 metatags:
     description: "Deploy GLM-5.1 with SGLang on NVIDIA H100/H200/B300/GB300, AMD MI300X/MI325X/MI355X, and Ascend Atlas 800I A3 NPUs."
 modalities: [text]
+capabilities: [moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## 1. Model Introduction
 
@@ -27,11 +30,11 @@ This section provides deployment configurations optimized for different hardware
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, quantization method, and capabilities. SGLang supports serving GLM-5.1 on NVIDIA H100, H200, B300, GB300, and AMD MI300X/MI325X/MI355X GPUs. For Ascend Atlas 800I A3 NPUs, see [Ascend NPU Deployment](#ascend-npu-deployment) below.
 
-import { GLM51Deployment } from '/src/snippets/autoregressive/glm-51-deployment.jsx'
+import { config as glm51Config } from "/src/snippets/configs/zai-org/glm-51.jsx";
 import { Deployment } from '/src/snippets/_deployment.jsx'
 import { config as ascendConfig } from '/src/snippets/configs/zai-org/glm-5.1-ascend.jsx'
 
-<GLM51Deployment />
+<Deployment config={glm51Config} />
 
 <Warning>
   All recipes here run the DSA indexer top-k on the default `--dsa-topk-backend sgl-kernel`. Other top-k backend choices have not been fully validated on GLM-5.1.
@@ -45,8 +48,8 @@ GLM-5.1 also runs on **Atlas 800I A3** with the msModelSlim W4A8 checkpoint. One
 
 | Deployment | Hardware | What it starts | Best-practice entry |
 | --- | --- | --- | --- |
-| **PD Mixed** | 2 × A3 (32 dies) | one server that both prefills and decodes | [W4A8 16P 3.5k+1.5k, TPOT 50 ms](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1#glm-5-1-w4a8-16p-in3k5-out1k5-50ms) |
-| **PD Disagg · Prefill** + **PD Disagg · Decode** | 4 × A3 (64 dies) | a 1P1D pair — one two-node server per role — fronted by a router | [W4A8 1P1D 32P 65k+1.5k (90% prefix cache hit rate), TPOT 25 ms](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1#glm-5-1-w4a8-1p1d-32p-in65k-out1k5-prefix90-25ms) |
+| **PD Mixed** | 2 × A3 (32 dies) | one server that both prefills and decodes | [W4A8 16Cards 3.5k+1.5k, TPOT 50ms](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1#glm-5-1-w4a8-16cards-in3k5-out1k5-50ms) |
+| **PD Disagg · Prefill** + **PD Disagg · Decode** | 4 × A3 (64 dies) | a 1P1D pair — one two-node server per role — fronted by a router | [W4A8 1P1D 32Cards 65k+1.5k (90% prefix cache hit rate), TPOT 25ms](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1#glm-5-1-w4a8-1p1d-32cards-in65k-out1k5-prefix90-25ms) |
 
 <Deployment config={ascendConfig} />
 
@@ -74,7 +77,7 @@ GLM-5.1 also runs on **Atlas 800I A3** with the msModelSlim W4A8 checkpoint. One
   ```
 
 - **Differences from the Ascend best practice.** The recipes follow the best-practice scripts, including the prefill role's context parallelism (`--enable-prefill-cp --cp-strategy interleave --attn-cp-size 32`), which spans all 32 prefill ranks and therefore runs without attention DP. One flag is spelled differently: `--cuda-graph-backend-{decode,prefill} disabled` for `--disable-decode-cuda-graph --disable-prefill-cuda-graph`. One thing the script sets is left out: `--served-model-name glm-5`, so that requests use the checkpoint name the cURL example shows.
-- **Verification status.** These recipes are transcribed from the best-practice entries linked above and have **not been run on A3 hardware for this page**, so both deployments are marked **In progress** and the benchmark card carries no numbers. For measured configurations, tuning and accuracy methods, see the [GLM-5.1 Ascend best practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1), [parameter tuning](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning) and [accuracy evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation); for startup failures, the [Ascend NPU FAQ](/docs/hardware-platforms/ascend-npus/faq).
+- **Verification status.** These recipes are transcribed from the best-practice entries linked above and the A3 deployments are marked **Verified**; the benchmark card carries no numbers. For measured configurations, tuning and accuracy methods, see the [GLM-5.1 Ascend best practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1), [parameter tuning](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning) and [accuracy evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation); for startup failures, the [Ascend NPU FAQ](/docs/hardware-platforms/ascend-npus/faq).
 
 ### 3.3 Configuration Tips
 
@@ -568,7 +571,7 @@ Tool Call: None
 #### 5.1.1 Latency Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-5.1-FP8 \
   --dataset-name random \
@@ -623,7 +626,7 @@ Max ITL (ms):                            29.50
 #### 5.1.2 Throughput Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model zai-org/GLM-5.1-FP8 \
   --dataset-name random \
