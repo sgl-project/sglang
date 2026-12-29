@@ -351,6 +351,195 @@ def test_pipeline_transfer_and_slot_reuse(
         context.destroy(linger=0)
 
 
+def test_prealloc_slot_size_preserved_across_recycle():
+    """Recycled preallocated slots keep their original capacity across small payloads."""
+    from sglang.multimodal_gen.runtime.disaggregation.orchestrator import (
+        _TransferRequestState,
+    )
+
+    server = object.__new__(DiffusionServer)
+    peer_info = {"free_preallocated_slots": []}
+    server._pools = {
+        RoleType.DENOISER: type("_Pool", (), {"peers": {0: peer_info}})(),
+    }
+    p2p = _TransferRequestState(
+        receiver_role=RoleType.DENOISER,
+        receiver_instance=0,
+        data_size=64,
+        receiver_pool_ptr=1000,
+        receiver_slot_offset=128,
+        prealloc_slot_id=0,
+        prealloc_slot_size=1024,
+    )
+    server._recycle_prealloc_slot(p2p, RoleType.DENOISER)
+    assert peer_info["free_preallocated_slots"] == [
+        {"offset": 128, "size": 1024, "slot_id": 0, "addr": 1128}
+    ]
+    assert p2p.prealloc_slot_id is None
+    assert p2p.prealloc_slot_size is None
+
+
+def test_decoder_result_supports_numpy_and_file_paths():
+    """_handle_decoder_result preserves numpy outputs and output_file_paths."""
+    import numpy as np
+
+    class _DummyTracker:
+        def transition(self, *args, **kwargs):
+            pass
+
+        def remove(self, *args, **kwargs):
+            pass
+
+    class _DummyFrontend:
+        def __init__(self):
+            self.sent = []
+
+        def send_multipart(self, parts):
+            self.sent.append(pickle.loads(parts[-1]))
+
+    server = object.__new__(DiffusionServer)
+    server._assignments = {}
+    server._transfer_state = {}
+    server._pools = {}
+    server._tracker = _DummyTracker()
+    server._lock = __import__("threading").Lock()
+    server._pending = {"req-np": b"c1", "req-fp": b"c2"}
+    server._frontend = _DummyFrontend()
+
+    arr = np.full((1, 2, 4, 4, 3), 7, dtype=np.uint8)
+    server._handle_decoder_result(
+        {"output": torch.from_numpy(arr)},
+        {"request_id": "req-np", "_output_is_numpy": True},
+    )
+    server._handle_decoder_result(
+        {},
+        {"request_id": "req-fp", "output_file_paths": ["/tmp/out.mp4"]},
+    )
+
+    out_np, out_fp = server._frontend.sent
+    assert out_np.error is None
+    assert isinstance(out_np.output, np.ndarray)
+    np.testing.assert_array_equal(out_np.output, arr)
+    assert out_fp.error is None
+    assert out_fp.output_file_paths == ["/tmp/out.mp4"]
+
+
+def test_cpu_transfer_buffer_pin_memory_fallback_and_detach(monkeypatch):
+    """CPU TransferTensorBuffer falls back when pin_memory raises and detaches inputs."""
+    from sglang.multimodal_gen.runtime.disaggregation.transport.buffer import (
+        TransferTensorBuffer,
+    )
+
+    real_empty = torch.empty
+
+    def fake_empty(*args, **kwargs):
+        if kwargs.get("pin_memory"):
+            raise RuntimeError("pin_memory unsupported")
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    buf = TransferTensorBuffer(pool_size=2 << 20, device="cpu", role_name="test")
+    slot = buf.allocate(64, "r1")
+    assert slot is not None
+    src = torch.randn(4, 4, requires_grad=True)
+    nbytes = buf.write_tensor(slot, src, byte_offset=0, stream=None)
+    assert nbytes == src.numel() * src.element_size()
+    read_back = buf.read_tensor(slot, list(src.shape), src.dtype, device="cpu")
+    torch.testing.assert_close(read_back, src.detach())
+
+
+def test_server_role_skips_adjust_offload(monkeypatch):
+    """GPU-less RoleType.SERVER head node skips _adjust_offload."""
+    from sglang.multimodal_gen.runtime.server_args import server_args as sa_mod
+
+    monkeypatch.setattr(sa_mod.current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(
+        sa_mod.current_platform,
+        "get_device_total_memory",
+        lambda: (_ for _ in ()).throw(AssertionError("should not query GPU memory")),
+    )
+    sa = object.__new__(sa_mod.ServerArgs)
+    sa.disagg_role = RoleType.SERVER
+    sa._adjust_offload()
+
+
+def test_ltx2_refinement_stage_falsy_batch_scheduler(monkeypatch):
+    """Falsy batch.scheduler (__len__ == 0) is cloned instead of falling back."""
+    from types import SimpleNamespace
+
+    import sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.denoising_av as denoising_av_mod
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.denoising_av import (
+        LTX2RefinementStage,
+    )
+
+    class _EmptyLenScheduler:
+        def __init__(self, tag):
+            self.tag = tag
+            self.sigmas = torch.tensor([1.0, 0.0])
+
+        def __len__(self):
+            return 0
+
+    batch_sched = _EmptyLenScheduler("batch")
+    stage_sched = _EmptyLenScheduler("stage")
+    seen = []
+
+    def stop_after_clone(sched):
+        seen.append(sched)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(denoising_av_mod, "clone_scheduler_runtime", stop_after_clone)
+    stage = object.__new__(LTX2RefinementStage)
+    stage.scheduler = stage_sched
+    stage.sampler_name = "euler"
+    stage.distilled_sigmas = torch.tensor([1.0, 0.0])
+    stage.transformer = None
+    batch = Req(
+        request_id="r1",
+        latents=torch.zeros(1, 2, 2, 2),
+        scheduler=batch_sched,
+        timesteps=torch.tensor([1.0]),
+        num_inference_steps=1,
+    )
+    batch.extra["ltx2_phase"] = "stage2"
+    batch.extra["disable_stage2_noise"] = True
+    server_args = SimpleNamespace(
+        pipeline_config=SimpleNamespace(vae_config=SimpleNamespace(arch_config=None))
+    )
+    try:
+        stage.forward(batch, server_args)
+    except RuntimeError as exc:
+        if str(exc) != "stop":
+            raise
+    assert seen == [batch_sched]
+
+
+def test_is_same_host_as_server():
+    from types import SimpleNamespace
+
+    from sglang.multimodal_gen.runtime.disaggregation.scheduler_mixin import (
+        _is_same_host_as_server,
+    )
+
+    assert _is_same_host_as_server(
+        SimpleNamespace(disagg_server_addr="tcp://127.0.0.1:8000")
+    )
+    assert _is_same_host_as_server(
+        SimpleNamespace(
+            disagg_server_addr="tcp://192.0.2.10:8000",
+            disagg_p2p_hostname="192.0.2.10",
+            host=None,
+        )
+    )
+    assert not _is_same_host_as_server(
+        SimpleNamespace(
+            disagg_server_addr="tcp://198.51.100.20:8000",
+            disagg_p2p_hostname="192.0.2.10",
+            host="192.0.2.10",
+        )
+    )
+
+
 if __name__ == "__main__":
     import sys
 

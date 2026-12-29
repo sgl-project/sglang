@@ -1,5 +1,6 @@
 import torch
 
+from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
@@ -14,6 +15,10 @@ logger = init_logger(__name__)
 
 class LTX2HalveResolutionStage(PipelineStage):
     """Halve batch height/width for two-stage Stage 1 (low-res generation)."""
+
+    @property
+    def role_affinity(self) -> RoleType:
+        return RoleType.ENCODER
 
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         original_h, original_w = batch.height, batch.width
@@ -41,6 +46,10 @@ class LTX2HalveResolutionStage(PipelineStage):
 class LTX2LoRASwitchStage(PipelineStage):
     """Switch LoRA configuration for the requested two-stage phase."""
 
+    @property
+    def role_affinity(self) -> RoleType:
+        return RoleType.DENOISER
+
     def __init__(self, pipeline, phase: str):
         super().__init__()
         self.pipeline = pipeline
@@ -57,6 +66,10 @@ class LTX2LoRASwitchStage(PipelineStage):
 
 class LTX2UpsampleStage(PipelineStage):
     """Upsample Stage-1 video latents and prepare Stage-2 inputs."""
+
+    @property
+    def role_affinity(self) -> RoleType:
+        return RoleType.DENOISER
 
     def __init__(
         self,
@@ -113,7 +126,7 @@ class LTX2UpsampleStage(PipelineStage):
         batch.raw_latent_shape = latents.shape
 
     def _repack_audio_latents(self, batch: Req, server_args: ServerArgs) -> None:
-        if batch.audio_latents is None or self.audio_vae is None:
+        if batch.audio_latents is None:
             return
         audio_latents = server_args.pipeline_config.maybe_pack_audio_latents(
             batch.audio_latents, batch.audio_latents.shape[0], batch

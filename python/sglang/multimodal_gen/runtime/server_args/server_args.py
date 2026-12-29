@@ -1099,8 +1099,8 @@ class ServerArgs(DisaggServerArgsMixin):
         )
 
     def _adjust_offload(self):
-        if current_platform.is_cpu():
-            # CPU platform does not need offload
+        if current_platform.is_cpu() or self.disagg_role == RoleType.SERVER:
+            # CPU platform and GPU-less disagg head node do not need offload
             return
 
         if self.pipeline_config.task_type.is_action_gen():

@@ -372,7 +372,11 @@ class LTX2RefinementStage(LTX2AVDenoisingStage):
         original_batch_timesteps = batch.timesteps
         original_batch_num_inference_steps = batch.num_inference_steps
 
-        scheduler = clone_scheduler_runtime(original_batch_scheduler or self.scheduler)
+        scheduler = clone_scheduler_runtime(
+            original_batch_scheduler
+            if original_batch_scheduler is not None
+            else self.scheduler
+        )
         distilled_device = scheduler.sigmas.device
         num_steps = len(self.distilled_sigmas) - 1
         # Inject `0.0011` before the terminal `0.0` to avoid the

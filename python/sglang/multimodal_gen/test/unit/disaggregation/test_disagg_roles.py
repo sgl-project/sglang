@@ -208,6 +208,8 @@ class TestGetModuleRole(unittest.TestCase):
         self.assertEqual(get_module_role("video_dit_2"), RoleType.DENOISER)
         self.assertEqual(get_module_role("audio_dit"), RoleType.DENOISER)
         self.assertEqual(get_module_role("dual_tower_bridge"), RoleType.DENOISER)
+        self.assertEqual(get_module_role("latent_upsampler"), RoleType.DENOISER)
+        self.assertEqual(get_module_role("spatial_upsampler"), RoleType.DENOISER)
         self.assertEqual(get_module_role("hy3dshape_model"), RoleType.DENOISER)
 
     def test_decoder_modules(self):
@@ -283,6 +285,116 @@ class TestFilterModulesLTX2(unittest.TestCase):
             extra_allowed_modules={"vae", "audio_vae"},
         )
         self.assertEqual(result, ["transformer", "scheduler", "vae", "audio_vae"])
+
+    def test_ltx2_stages_role_affinity(self):
+        from sglang.multimodal_gen.runtime.pipelines.ltx_2_pipeline import (
+            LTX2SigmaPreparationStage,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.image_encoding import (
+            LTX2ImageEncodingStage,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2 import (
+            LTX2AVDecodingStage,
+            LTX2AVDenoisingStage,
+            LTX2AVLatentPreparationStage,
+            LTX2DurationStage,
+            LTX2HalveResolutionStage,
+            LTX2LoRASwitchStage,
+            LTX2RefinementStage,
+            LTX2TextConnectorStage,
+            LTX2UpsampleStage,
+        )
+
+        self.assertEqual(
+            object.__new__(LTX2TextConnectorStage).role_affinity, RoleType.ENCODER
+        )
+        self.assertEqual(
+            object.__new__(LTX2DurationStage).role_affinity, RoleType.ENCODER
+        )
+        self.assertEqual(
+            object.__new__(LTX2HalveResolutionStage).role_affinity, RoleType.ENCODER
+        )
+        self.assertEqual(
+            object.__new__(LTX2SigmaPreparationStage).role_affinity, RoleType.ENCODER
+        )
+        self.assertEqual(
+            object.__new__(LTX2AVLatentPreparationStage).role_affinity, RoleType.ENCODER
+        )
+        self.assertEqual(
+            object.__new__(LTX2ImageEncodingStage).role_affinity, RoleType.ENCODER
+        )
+        self.assertEqual(
+            object.__new__(LTX2LoRASwitchStage).role_affinity, RoleType.DENOISER
+        )
+        self.assertEqual(
+            object.__new__(LTX2AVDenoisingStage).role_affinity, RoleType.DENOISER
+        )
+        self.assertEqual(
+            object.__new__(LTX2UpsampleStage).role_affinity, RoleType.DENOISER
+        )
+        self.assertEqual(
+            object.__new__(LTX2RefinementStage).role_affinity, RoleType.DENOISER
+        )
+        self.assertEqual(
+            object.__new__(LTX2AVDecodingStage).role_affinity, RoleType.DECODER
+        )
+
+    def test_ltx2_upsample_repacks_audio_without_audio_vae(self):
+        from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2 import (
+            LTX2UpsampleStage,
+        )
+
+        stage = LTX2UpsampleStage(spatial_upsampler=None, vae=None, audio_vae=None)
+        audio = torch.zeros(1, 2, 4)
+        packed = torch.ones(1, 8)
+        called = {}
+
+        def fake_pack(latents, batch_size, batch):
+            called["batch_size"] = batch_size
+            return packed
+
+        batch = Req(request_id="r1", audio_latents=audio)
+        server_args = SimpleNamespace(
+            pipeline_config=SimpleNamespace(maybe_pack_audio_latents=fake_pack)
+        )
+        stage._repack_audio_latents(batch, server_args)
+        self.assertEqual(called["batch_size"], 1)
+        self.assertIs(batch.audio_latents, packed)
+        self.assertEqual(batch.raw_audio_latent_shape, packed.shape)
+
+    def test_ltx2_two_stage_skips_denoiser_components_for_encoder_and_decoder(self):
+        from sglang.multimodal_gen.runtime.pipelines.ltx_2_pipeline import (
+            LTX2TwoStagePipeline,
+        )
+
+        for role in (RoleType.ENCODER, RoleType.DECODER):
+            pipeline = object.__new__(LTX2TwoStagePipeline)
+            pipeline._disagg_role = role
+            pipeline.model_path = "/nonexistent"
+            pipeline.modules = {}
+            pipeline.memory_usages = {}
+            server_args = SimpleNamespace(
+                component_paths={},
+                lora_path=None,
+                lora_scale=1.0,
+                model_variant=None,
+                pipeline_config=SimpleNamespace(default_sigmas=None),
+            )
+            with (
+                patch(
+                    "sglang.multimodal_gen.runtime.pipelines.ltx_2_pipeline._BaseLTX2Pipeline.initialize_pipeline"
+                ),
+                patch(
+                    "sglang.multimodal_gen.runtime.pipelines.ltx_2_pipeline.PipelineComponentLoader.load_component",
+                    side_effect=AssertionError(
+                        "spatial_upsampler should not be loaded"
+                    ),
+                ),
+            ):
+                pipeline.initialize_pipeline(server_args)
+            self.assertNotIn("spatial_upsampler", pipeline.modules)
+            self.assertIsNone(pipeline._distilled_lora_path)
 
 
 # Consolidated from test_pipeline_stage_role_filter.py.

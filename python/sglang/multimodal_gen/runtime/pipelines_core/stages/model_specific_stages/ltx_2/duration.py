@@ -7,6 +7,7 @@ Runs between the text connectors and latent preparation, so it can rewrite
 
 import torch
 
+from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
@@ -26,6 +27,10 @@ class LTX2DurationStage(PipelineStage):
     duration head. SGLang's sampling params always carry a frame count, so the
     request opts in explicitly via `auto_duration`.
     """
+
+    @property
+    def role_affinity(self) -> RoleType:
+        return RoleType.ENCODER
 
     def __init__(self, duration_head) -> None:
         super().__init__()

@@ -14,6 +14,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
     sync_ltx23_runtime_vae_markers,
 )
 from sglang.multimodal_gen.configs.sample.ltx_2 import LTX23HQSamplingParams
+from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     PipelineComponentLoader,
@@ -169,6 +170,10 @@ def build_official_ltx2_sigmas(
 
 class LTX2SigmaPreparationStage(PipelineStage):
     """Prepare native LTX-2 sigma schedule before timestep setup."""
+
+    @property
+    def role_affinity(self) -> RoleType:
+        return RoleType.ENCODER
 
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         batch.extra["ltx2_phase"] = "stage1"
@@ -708,26 +713,42 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
             self.model_path, server_args.component_paths
         )
 
-        upsampler_path = server_args.component_paths.get("spatial_upsampler")
-        if not upsampler_path:
-            raise ValueError(
-                f"{self.pipeline_name} requires --spatial-upsampler-path "
-                "(component_paths['spatial_upsampler'])."
-            )
-        module, memory_usage = PipelineComponentLoader.load_component(
-            component_name="spatial_upsampler",
-            component_model_path=upsampler_path,
-            transformers_or_diffusers="diffusers",
-            server_args=server_args,
+        needs_denoiser_components = self._disagg_role in (
+            RoleType.MONOLITHIC,
+            RoleType.DENOISER,
         )
-        self.modules["spatial_upsampler"] = module
-        self.memory_usages["spatial_upsampler"] = memory_usage
+        if needs_denoiser_components:
+            upsampler_path = server_args.component_paths.get("spatial_upsampler")
+            if not upsampler_path:
+                raise ValueError(
+                    f"{self.pipeline_name} requires --spatial-upsampler-path "
+                    "(component_paths['spatial_upsampler'])."
+                )
+            module, memory_usage = PipelineComponentLoader.load_component(
+                component_name="spatial_upsampler",
+                component_model_path=upsampler_path,
+                transformers_or_diffusers="diffusers",
+                server_args=server_args,
+            )
+            self.modules["spatial_upsampler"] = module
+            self.memory_usages["spatial_upsampler"] = memory_usage
+        else:
+            logger.info(
+                "Disagg role=%s: skipping spatial_upsampler load",
+                self._disagg_role.value,
+            )
 
         # LTX-2 / 2.3 merge a distilled LoRA per stage; LTX-2.5's transformer
         # is already distilled, so the LoRA is optional there.
-        distilled_lora_path = server_args.component_paths.get("distilled_lora")
-        if not distilled_lora_path and not self._transformer_is_predistilled(
-            server_args
+        distilled_lora_path = (
+            server_args.component_paths.get("distilled_lora")
+            if needs_denoiser_components
+            else None
+        )
+        if (
+            needs_denoiser_components
+            and not distilled_lora_path
+            and not self._transformer_is_predistilled(server_args)
         ):
             raise ValueError(
                 f"{self.pipeline_name} requires --distilled-lora-path "

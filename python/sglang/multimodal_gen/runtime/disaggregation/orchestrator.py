@@ -132,6 +132,7 @@ class _TransferRequestState:
     sender_instance: int = -1
     receiver_instance: int = -1
     prealloc_slot_id: int | None = None
+    prealloc_slot_size: int | None = None
 
     def __post_init__(self):
         if self.manifest is None:
@@ -879,14 +880,35 @@ class DiffusionServer:
         p2p = self._transfer_state.get(request_id)
         self._recycle_prealloc_slot(p2p, RoleType.DECODER)
 
+        output = tensor_fields.get("output")
+        if (
+            output is not None
+            and scalar_fields.get("_output_is_numpy")
+            and isinstance(output, torch.Tensor)
+        ):
+            output = output.numpy()
+        output_file_paths = scalar_fields.get("output_file_paths")
+
+        raw_metrics_list = scalar_fields.get("metrics_list")
+        peak_memory_mb = scalar_fields.get("peak_memory_mb")
         output_batch = OutputBatch(
-            output=tensor_fields.get("output"),
+            output=output,
+            output_file_paths=output_file_paths,
             audio=tensor_fields.get("audio"),
             audio_sample_rate=scalar_fields.get("audio_sample_rate"),
             error=scalar_fields.get("error"),
+            metrics=_deserialize_request_metrics(scalar_fields.get("metrics")),
+            metrics_list=[
+                _deserialize_request_metrics(metrics) for metrics in raw_metrics_list
+            ]
+            if raw_metrics_list
+            else None,
+            peak_memory_mb=0.0 if peak_memory_mb is None else peak_memory_mb,
+            usage=scalar_fields.get("usage"),
         )
         if (
             output_batch.output is None
+            and output_batch.output_file_paths is None
             and output_batch.audio is None
             and not output_batch.error
         ):
@@ -1240,6 +1262,7 @@ class DiffusionServer:
         p2p.receiver_pool_ptr = receiver_peer_info.get("pool_ptr", 0)
         p2p.receiver_slot_offset = slot_info["offset"]
         p2p.prealloc_slot_id = slot_info.get("slot_id")
+        p2p.prealloc_slot_size = slot_info.get("size", p2p.data_size)
 
         push_msg = TransferPushMsg(
             request_id=request_id,
@@ -1386,12 +1409,17 @@ class DiffusionServer:
         free_list.append(
             {
                 "offset": p2p.receiver_slot_offset,
-                "size": p2p.data_size,
+                "size": (
+                    p2p.prealloc_slot_size
+                    if p2p.prealloc_slot_size is not None
+                    else p2p.data_size
+                ),
                 "slot_id": p2p.prealloc_slot_id,
                 "addr": p2p.receiver_pool_ptr + p2p.receiver_slot_offset,
             }
         )
         p2p.prealloc_slot_id = None
+        p2p.prealloc_slot_size = None
 
     def _handle_transfer_done(self, msg: dict, role: RoleType) -> None:
         request_id = msg.get("request_id", "")

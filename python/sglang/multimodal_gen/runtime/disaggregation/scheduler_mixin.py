@@ -14,6 +14,7 @@ import inspect
 import ipaddress
 import json
 import logging
+import os
 import queue
 import threading
 import time
@@ -85,6 +86,24 @@ if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
 
 logger = init_logger(__name__)
+
+
+def _is_same_host_as_server(server_args) -> bool:
+    addr = getattr(server_args, "disagg_server_addr", None)
+    if not addr:
+        return False
+    host = addr
+    if "://" in host:
+        host = host.split("://", 1)[1]
+    host = host.rsplit(":", 1)[0].strip("[]")
+    local_hosts = {
+        "127.0.0.1",
+        "localhost",
+        "::1",
+        getattr(server_args, "disagg_p2p_hostname", None),
+        getattr(server_args, "host", None),
+    }
+    return host in local_hosts
 
 
 def _expand_glm_distributed_outputs(req: Req) -> list[Req]:
@@ -444,7 +463,11 @@ class SchedulerDisaggMixin:
                 )
             self._disagg_metrics = DisaggMetrics(role=self._disagg_role.value)
             device = torch.device(f"{current_platform.device_type}:{local_rank}")
-            self._transfer_stream = torch.get_device_module().Stream(device=device)
+            self._transfer_stream = (
+                torch.get_device_module().Stream(device=device)
+                if current_platform.is_cuda()
+                else None
+            )
             self._init_disagg_sockets()
             self._init_disagg_transfer_manager()
 
@@ -751,12 +774,18 @@ class SchedulerDisaggMixin:
             slot = self._preallocated_slots[prealloc_slot_id]
             self._transfer_manager.register_prealloc_as_receive(request_id, slot)
 
-        # Load tensors on transfer_stream (non-blocking)
-        local_device = f"{current_platform.device_type}:{self.worker.local_rank}"
+        # Load tensors on transfer_stream (non-blocking) when a device stream is
+        # available; on non-CUDA platforms keep prefetch reads strictly on CPU so
+        # accelerator calls remain single-threaded on the scheduler thread.
+        load_device = (
+            f"{current_platform.device_type}:{self.worker.local_rank}"
+            if self._transfer_stream is not None
+            else "cpu"
+        )
         tensors, load_event = self._transfer_manager.load_tensors_async(
             request_id,
             manifest,
-            device=local_device,
+            device=load_device,
             stream=self._transfer_stream,
         )
 
@@ -1551,7 +1580,7 @@ class SchedulerDisaggMixin:
             "session_id": self._transfer_manager.session_id,
             "pool_ptr": self._transfer_manager.pool_data_ptr,
             "slot_offset": staged.slot.offset if staged.slot else 0,
-            "data_size": staged.slot.size if staged.slot else 0,
+            "data_size": staged.payload_size if staged.slot else 0,
             "manifest": staged.manifest,
             "scalar_fields": staged.scalar_fields,
         }
@@ -1642,8 +1671,24 @@ class SchedulerDisaggMixin:
         without hex/JSON overhead.
         """
 
-        req.save_output = False
-        req.return_file_paths_only = False
+        can_save_locally = (
+            bool(req.save_output)
+            and bool(req.return_file_paths_only)
+            and not bool(getattr(req, "return_image_bytes", False))
+            and bool(req.output_path)
+            and os.path.isdir(req.output_path)
+            and (
+                (
+                    self.server_args.output_path is not None
+                    and os.path.abspath(req.output_path)
+                    == os.path.abspath(self.server_args.output_path)
+                )
+                or _is_same_host_as_server(self.server_args)
+            )
+        )
+        if not can_save_locally:
+            req.save_output = False
+            req.return_file_paths_only = False
 
         start_time = time.monotonic()
         with self._disagg_trace_dispatch(req):
@@ -1655,14 +1700,36 @@ class SchedulerDisaggMixin:
         # the same path as relay mode.
         tensor_fields = {}
         scalar_fields = {"request_id": request_id}
-        if output_batch.output is not None:
-            tensor_fields["output"] = output_batch.output
-        if output_batch.audio is not None:
+        if output_batch.output_file_paths is not None:
+            scalar_fields["output_file_paths"] = output_batch.output_file_paths
+        if output_batch.output is not None and not (
+            can_save_locally and output_batch.output_file_paths
+        ):
+            if isinstance(output_batch.output, np.ndarray):
+                tensor_fields["output"] = torch.from_numpy(
+                    np.ascontiguousarray(output_batch.output)
+                )
+                scalar_fields["_output_is_numpy"] = True
+            else:
+                tensor_fields["output"] = output_batch.output
+        if output_batch.audio is not None and not (
+            can_save_locally and output_batch.output_file_paths
+        ):
             tensor_fields["audio"] = output_batch.audio
         if output_batch.audio_sample_rate is not None:
             scalar_fields["audio_sample_rate"] = output_batch.audio_sample_rate
         if output_batch.error is not None:
             scalar_fields["error"] = output_batch.error
+        if output_batch.usage is not None:
+            scalar_fields["usage"] = output_batch.usage
+        if output_batch.metrics is not None:
+            scalar_fields["metrics"] = output_batch.metrics.to_dict()
+        if output_batch.metrics_list is not None:
+            scalar_fields["metrics_list"] = [
+                metrics.to_dict() if metrics is not None else None
+                for metrics in output_batch.metrics_list
+            ]
+        scalar_fields["peak_memory_mb"] = output_batch.peak_memory_mb
 
         if self._pool_result_push is not None:
             send_tensors(self._pool_result_push, tensor_fields, scalar_fields)
@@ -1767,7 +1834,7 @@ class SchedulerDisaggMixin:
         # 2. Build transfer metadata while staging runs (CPU work, overlapped)
         staged_msg = TransferStagedMsg(
             request_id=request_id,
-            data_size=staged.slot.size if staged.slot else 0,
+            data_size=staged.payload_size if staged.slot else 0,
             manifest=staged.manifest,
             session_id=self._transfer_manager.session_id,
             pool_ptr=self._transfer_manager.pool_data_ptr,

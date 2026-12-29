@@ -82,6 +82,8 @@ def get_module_role(module_name: str) -> "RoleType | None":
         "video_dit",
         "audio_dit",
         "dual_tower_bridge",
+        "latent_upsampler",
+        "spatial_upsampler",
     )
     if any(
         module_name == p or module_name.startswith(p + "_") for p in denoising_prefixes

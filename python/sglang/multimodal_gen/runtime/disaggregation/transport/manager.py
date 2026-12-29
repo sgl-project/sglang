@@ -26,6 +26,7 @@ class StagedTransfer:
     slot: SlotHandle | None
     manifest: dict
     scalar_fields: dict = field(default_factory=dict)
+    payload_size: int = 0
 
 
 @dataclass
@@ -111,7 +112,7 @@ class DiffusionTransferManager:
         if stream is not None:
             d2h_event = torch.get_device_module().Event()
             d2h_event.record(stream)
-        elif torch.get_device_module().is_available():
+        elif self._buffer.device != "cpu" and torch.get_device_module().is_available():
             d2h_event = torch.get_device_module().Event()
             d2h_event.record(torch.get_device_module().current_stream())
 
@@ -120,6 +121,7 @@ class DiffusionTransferManager:
             slot=slot,
             manifest=manifest,
             scalar_fields=scalar_fields or {},
+            payload_size=total_size,
         )
         with self._lock:
             self._staged[request_id] = staged
@@ -162,7 +164,7 @@ class DiffusionTransferManager:
         if stream is not None:
             load_event = torch.get_device_module().Event()
             load_event.record(stream)
-        elif torch.get_device_module().is_available():
+        elif str(device) != "cpu" and torch.get_device_module().is_available():
             load_event = torch.get_device_module().Event()
             load_event.record(torch.get_device_module().current_stream())
 
