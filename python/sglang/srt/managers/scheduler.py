@@ -6469,33 +6469,40 @@ class Scheduler(
             if finishing_reqs:
                 running_batch.batch_is_full = False
             held_indices: Optional[List[int]] = None
-            mix_batch = running_batch
+            mix_indices: Optional[List[int]] = None
             if running_batch.has_eviction_reqs:
-                held: List[int] = []
-                mix_indices: List[int] = []
                 for i, req in enumerate(running_batch.reqs):
                     if self._eviction_req_needs_sync_before_decode(req):
-                        held.append(i)
-                    else:
+                        if held_indices is None:
+                            held_indices = [i]
+                            mix_indices = list(range(i))
+                        else:
+                            held_indices.append(i)
+                    elif mix_indices is not None:
                         mix_indices.append(i)
-                if held:
-                    if not mix_indices:
-                        new_batch.decoding_reqs = None
-                        return running_batch
+                if held_indices is not None and not mix_indices:
+                    new_batch.decoding_reqs = None
+                    return running_batch
+            # The prefill admitted above may leave no KV room for the decode
+            # rows. They then sit out this step and decode on the next decode
+            # step, which fits them; a mixed step does not retract them.
+            can_mix = not running_batch.is_empty() and (
+                running_batch.check_decode_mem(selected_indices=mix_indices)
+                if mix_indices is not None
+                else running_batch.check_decode_mem()
+            )
+            if can_mix:
+                if held_indices is not None:
                     # hold back only dependent eviction rows so regular running
                     # requests still mix into this prefill step
-                    held_indices = held
                     mix_batch = copy.copy(running_batch)
                     if running_batch.spec_info is not None:
                         mix_batch.spec_info = copy.copy(running_batch.spec_info)
                     mix_batch.filter_batch(keep_indices=mix_indices)
-            # The prefill admitted above may leave no KV room for the decode
-            # rows. They then sit out this step and decode on the next decode
-            # step, which fits them; a mixed step does not retract them.
-            if not mix_batch.is_empty() and mix_batch.check_decode_mem():
-                if held_indices is not None:
                     running_batch.filter_batch(keep_indices=held_indices)
                     running_batch.batch_is_full = False
+                else:
+                    mix_batch = running_batch
                 mix_batch.prepare_for_decode()
                 new_batch.mix_with_running(mix_batch)
                 new_batch.decoding_reqs = mix_batch.reqs
@@ -6710,7 +6717,7 @@ class Scheduler(
     def _drain_for_eviction_decode_if_needed(
         self, running_batch: ScheduleBatch
     ) -> bool:
-        if not running_batch.has_eviction_reqs or not self.inflight_steps:
+        if not self.inflight_steps:
             return False
         if not any(
             self._eviction_req_needs_sync_before_decode(r) for r in running_batch.reqs
@@ -6815,6 +6822,8 @@ class Scheduler(
             return batch
 
         if batch.has_eviction_reqs and self._drain_for_eviction_decode_if_needed(batch):
+            # the drain already processed every inflight result (including finishing_reqs)
+            finishing_reqs = []
             batch.filter_batch()
             if batch.is_empty():
                 batch.batch_is_full = False

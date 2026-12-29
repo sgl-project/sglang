@@ -966,7 +966,7 @@ def test_eviction_overlap_early_stop_rollback_and_zero_kv_leak(keep_turn, early_
         )
 
         # Step k: emits stop token while step k+1 is already in flight
-        b_k = ScheduleBatch(reqs=[req])
+        b_k = ScheduleBatch(reqs=[req], has_eviction_reqs=True)
         b_k.forward_mode = (
             ForwardMode.EXTEND if early_step == "prefill" else ForwardMode.DECODE
         )
@@ -1000,7 +1000,7 @@ def test_eviction_overlap_early_stop_rollback_and_zero_kv_leak(keep_turn, early_
         assert freed_ranges == []
 
         # Step k+1: extra overlapped step completes -> rollback GDN + trim KV + stream + release
-        b_next = ScheduleBatch(reqs=[req])
+        b_next = ScheduleBatch(reqs=[req], has_eviction_reqs=True)
         b_next.forward_mode = (
             ForwardMode.MIXED if early_step == "mixed_extra" else ForwardMode.DECODE
         )
@@ -1098,7 +1098,7 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
     from sglang.srt.managers.io_struct import CloseSessionReqInput
     from sglang.srt.managers.req_types import FINISH_ABORT
     from sglang.srt.managers.scheduler import Scheduler
-    from sglang.srt.runtime_context import publish, reset_context
+    from sglang.srt.runtime_context import get_context, publish, reset_context
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.session.session_controller import SessionController
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -1251,7 +1251,8 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
             mix_with_running=lambda mb: mixed_seen.append(list(mb.reqs)),
         )
 
-        # use real DFlashDraftInputV2 so copy.copy(spec_info) drops scratch buffers
+        # use real DFlashDraftInputV2 with overlap future_indices to verify both
+        # partitions' relay indices and nxt_kv_lens_cpu after partial hold-back
         from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 
         spec_info = DFlashDraftInputV2(
@@ -1261,10 +1262,10 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
             new_seq_lens=T([2, 2]),
             hidden_states=torch.zeros((2, 1)),
             nxt_kv_lens_cpu=T([10, 20], dtype=torch.int32),
-            _prepare_batch_seq_lens_cpu_buf=torch.zeros((4,), dtype=torch.int32),
-            _prepare_nxt_kv_lens_cpu_buf=torch.zeros((4,), dtype=torch.int32),
+            future_indices=T([10, 20]),
         )
         mix_spec_info_seen: list[DFlashDraftInputV2] = []
+        mem_selected_seen: list[list[int] | None] = []
         running_part = ScheduleBatch(
             reqs=[reg_req, ev_len],
             has_eviction_reqs=True,
@@ -1277,7 +1278,9 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
             orig_seq_lens=T([2, 2], dtype=torch.int32),
             spec_info=spec_info,
         )
-        running_part.check_decode_mem = lambda: True
+        running_part.check_decode_mem = lambda selected_indices=None: (
+            mem_selected_seen.append(selected_indices) or True
+        )
         running_part.prepare_for_decode = lambda: None
         new_batch_part.mix_with_running = lambda mb: (
             mixed_seen.append(list(mb.reqs)),
@@ -1286,15 +1289,51 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
         returned_part = Scheduler._mix_prefill_with_running(
             sched_dflash, new_batch=new_batch_part, running_batch=running_part
         )
+        assert mem_selected_seen == [[0]]
         assert mixed_seen == [[reg_req]]
         assert new_batch_part.decoding_reqs == [reg_req]
         assert returned_part.reqs == [ev_len]
         assert returned_part.has_eviction_reqs is True
-        assert returned_part.spec_info.bonus_tokens.tolist() == [200]
+        assert returned_part.spec_info.future_indices.tolist() == [20]
         assert returned_part.spec_info.nxt_kv_lens_cpu.tolist() == [20]
-        assert mix_spec_info_seen[0].bonus_tokens.tolist() == [100]
-        assert mix_spec_info_seen[0]._prepare_batch_seq_lens_cpu_buf is None
-        assert mix_spec_info_seen[0]._prepare_nxt_kv_lens_cpu_buf is None
+        assert mix_spec_info_seen[0].future_indices.tolist() == [10]
+        assert mix_spec_info_seen[0].nxt_kv_lens_cpu.tolist() == [10]
+
+        # 2c. partial hold when KV cannot fit mix_indices exits before copy/filter
+        new_batch_oom = NS(
+            input_embeds=None, reqs=[NS(is_prefill_only=False)], decoding_reqs="x"
+        )
+        oom_selected: list[list[int] | None] = []
+        running_oom = ScheduleBatch(
+            reqs=[reg_req, ev_len],
+            has_eviction_reqs=True,
+            device="cpu",
+            model_config=NS(is_encoder_decoder=False),
+            req_pool_indices=T([0, 1]),
+            req_pool_indices_cpu=T([0, 1]),
+            seq_lens=T([2, 2]),
+            seq_lens_cpu=T([2, 2]),
+            orig_seq_lens=T([2, 2], dtype=torch.int32),
+            spec_info=DFlashDraftInputV2(
+                topk_p=torch.zeros((2, 1)),
+                topk_index=torch.zeros((2, 1), dtype=torch.int64),
+                bonus_tokens=T([100, 200]),
+                new_seq_lens=T([2, 2]),
+                hidden_states=torch.zeros((2, 1)),
+                future_indices=T([10, 20]),
+            ),
+        )
+        running_oom.check_decode_mem = lambda selected_indices=None: (
+            oom_selected.append(selected_indices) and False
+        )
+        returned_oom = Scheduler._mix_prefill_with_running(
+            sched_dflash, new_batch=new_batch_oom, running_batch=running_oom
+        )
+        assert oom_selected == [[0]]
+        assert returned_oom is running_oom
+        assert returned_oom.reqs == [reg_req, ev_len]
+        assert returned_oom.spec_info.future_indices.tolist() == [10, 20]
+        assert new_batch_oom.decoding_reqs is None
 
         # 3. Same-session vs multi-session serialization check:
         # same session drains pending inflight_steps; a different session does not.
@@ -1399,12 +1438,13 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
         dflash_drain_sched._drain_for_eviction_decode_if_needed = lambda b: (
             Scheduler._drain_for_eviction_decode_if_needed(dflash_drain_sched, b)
         )
-        # ordinary batch (has_eviction_reqs=False) -> O(1) skip, zero drain
+        # ordinary batch (has_eviction_reqs=False) -> _try_update_running_batch skips drain in O(1)
+        ord_batch = ScheduleBatch(reqs=[reg_req], has_eviction_reqs=False)
+        ord_batch.model_config = NS(is_encoder_decoder=False)
+        ord_batch.check_decode_mem = lambda: True
         assert (
-            Scheduler._drain_for_eviction_decode_if_needed(
-                dflash_drain_sched, NS(reqs=[reg_req], has_eviction_reqs=False)
-            )
-            is False
+            Scheduler._try_update_running_batch(dflash_drain_sched, ord_batch)
+            is ord_batch
         )
         assert drained2 == []
 
@@ -1414,6 +1454,38 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
         ev_batch.check_decode_mem = lambda: True
         Scheduler._try_update_running_batch(dflash_drain_sched, ev_batch)
         assert drained2 == ["drained"]
+
+        # drain with a finishing row when KV stays full clears finishing_reqs so
+        # remaining rows enter DecodePressure instead of skipping decode
+        from sglang.srt.managers.schedule_batch import DecodePressure
+
+        fin_req = Req(
+            "r-fin",
+            "",
+            array("q", [1, 2]),
+            SP(max_new_tokens=0, ignore_eos=True),
+            vocab_size=128,
+        )
+        fin_req.inflight_steps = 1
+        pressure_batch = ScheduleBatch(
+            reqs=[fin_req, ev_len],
+            has_eviction_reqs=True,
+            device="cpu",
+            model_config=NS(is_encoder_decoder=False),
+            req_pool_indices=T([0, 1]),
+            req_pool_indices_cpu=T([0, 1]),
+            seq_lens=T([2, 2]),
+            seq_lens_cpu=T([2, 2]),
+            orig_seq_lens=T([2, 2], dtype=torch.int32),
+        )
+        pressure_batch.check_decode_mem = lambda: False
+        pressure_res = Scheduler._try_update_running_batch(
+            dflash_drain_sched, pressure_batch
+        )
+        assert isinstance(pressure_res, DecodePressure)
+        assert pressure_res.kv_full is True
+        assert pressure_batch.reqs == [ev_len]
+        assert drained2 == ["drained", "drained"]
 
         # prefill-only (max_new_tokens=0) eviction req is filtered as finishing first -> no drain
         ev_pf0 = Req(
@@ -1429,7 +1501,31 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
         pf0_batch.model_config = NS(is_encoder_decoder=False)
         Scheduler._try_update_running_batch(dflash_drain_sched, pf0_batch)
         assert pf0_batch.is_empty()
-        assert drained2 == ["drained"]
+        assert drained2 == ["drained", "drained"]
+
+        # 5. ScheduleBatch.init_new gates has_eviction_reqs scan on enable_streaming_session
+        mc = NS(token_id_vocab_size=128)
+        b_off = ScheduleBatch.init_new(
+            [ev_len],
+            None,
+            None,
+            None,
+            mc,
+            SpeculativeAlgorithm.NONE,
+            device="cpu",
+        )
+        assert b_off.has_eviction_reqs is False
+        with get_context().override_server_args(enable_streaming_session=True):
+            b_on = ScheduleBatch.init_new(
+                [ev_len],
+                None,
+                None,
+                None,
+                mc,
+                SpeculativeAlgorithm.NONE,
+                device="cpu",
+            )
+            assert b_on.has_eviction_reqs is True
     finally:
         reset_context()
 

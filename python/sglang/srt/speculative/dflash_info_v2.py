@@ -3,7 +3,7 @@
 import contextlib
 import functools
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import List, Optional
 
 import torch
@@ -110,17 +110,6 @@ class DFlashDraftInputV2(SpecInput):
     _prepare_nxt_kv_lens_cpu_buf: Optional[torch.Tensor] = None
     _prepare_cur_kv_lens_gpu_buf: Optional[torch.Tensor] = None
     _prepare_nxt_kv_lens_gpu_buf: Optional[torch.Tensor] = None
-
-    def __copy__(self) -> "DFlashDraftInputV2":
-        # drop reusable scratch buffers so split mix_batch never aliases them
-        return replace(
-            self,
-            _prepare_batch_seq_lens_cpu_buf=None,
-            _prepare_cur_kv_lens_cpu_buf=None,
-            _prepare_nxt_kv_lens_cpu_buf=None,
-            _prepare_cur_kv_lens_gpu_buf=None,
-            _prepare_nxt_kv_lens_gpu_buf=None,
-        )
 
     # Filled by scheduler after dispatch.
     future_indices: Optional[torch.Tensor] = None

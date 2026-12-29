@@ -583,11 +583,14 @@ class SchedulerBatchResultProcessor:
 
             # Check finish conditions
             logprob_pt = 0
+            has_eviction_reqs = batch.has_eviction_reqs
 
             for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
                 is_middle_chunk = req is batch.chunked_req
                 has_pending_rollback = (
-                    still_in_batch_rows[i] and req.pending_eviction_rollback is not None
+                    has_eviction_reqs
+                    and still_in_batch_rows[i]
+                    and req.pending_eviction_rollback is not None
                 )
                 should_commit_output = (
                     still_in_batch_rows[i]
@@ -683,11 +686,14 @@ class SchedulerBatchResultProcessor:
                         if discard_finish_reason is None:
                             self._maybe_collect_routed_experts(req)
                             self._maybe_collect_indexer_topk(req)
-                        if self._defer_eviction_release_if_inflight(
-                            req,
-                            result,
-                            i,
-                            checkpoint=discard_finish_reason is None,
+                        if (
+                            has_eviction_reqs
+                            and self._defer_eviction_release_if_inflight(
+                                req,
+                                result,
+                                i,
+                                checkpoint=discard_finish_reason is None,
+                            )
                         ):
                             any_deferred_rollback = True
                         else:
@@ -1272,7 +1278,10 @@ class SchedulerBatchResultProcessor:
                     req.grammar is not None
                     and still_in_batch_rows[i]
                     and req.beam_group is None
-                    and req.pending_eviction_rollback is None
+                    and (
+                        not batch.has_eviction_reqs
+                        or req.pending_eviction_rollback is None
+                    )
                 ):
                     run, grammar_rejected_rows[i] = self._accept_grammar_tokens(
                         req, run
@@ -1286,7 +1295,10 @@ class SchedulerBatchResultProcessor:
                 if (
                     req.grammar is not None
                     and still_in_batch_rows[i]
-                    and req.pending_eviction_rollback is None
+                    and (
+                        not batch.has_eviction_reqs
+                        or req.pending_eviction_rollback is None
+                    )
                 ):
                     self._accept_grammar_tokens(req, next_token_ids[i])
                 if self.uocr_runtime is not None and self.uocr_runtime.splices_prefill(
@@ -1540,6 +1552,7 @@ class SchedulerBatchResultProcessor:
             self.beam_coordinator.commit_decode(reqs_still_in_batch, batch.forward_iter)
 
         any_deferred_rollback = False
+        has_eviction_reqs = batch.has_eviction_reqs
         for i, req in enumerate(batch.reqs):
             req: Req
 
@@ -1548,7 +1561,7 @@ class SchedulerBatchResultProcessor:
                 # freed in `release_kv_cache`.
                 continue
 
-            if req.pending_eviction_rollback is not None:
+            if has_eviction_reqs and req.pending_eviction_rollback is not None:
                 # an earlier overlap step finished this eviction turn; discard this
                 # extra decode step's token, roll back GDN state/KV, then release
                 self._settle_pending_eviction_rollback(req, release_ops=release_ops)
@@ -1609,7 +1622,7 @@ class SchedulerBatchResultProcessor:
                     if is_spec
                     else 1
                 )
-                if self._defer_eviction_release_if_inflight(
+                if has_eviction_reqs and self._defer_eviction_release_if_inflight(
                     req, result, i, checkpoint=False
                 ):
                     any_deferred_rollback = True
@@ -1628,7 +1641,7 @@ class SchedulerBatchResultProcessor:
                 result=result,
                 release_ops=release_ops,
             )
-            if req.pending_eviction_rollback is not None:
+            if has_eviction_reqs and req.pending_eviction_rollback is not None:
                 any_deferred_rollback = True
 
             if req.return_logprob:
@@ -2076,8 +2089,12 @@ class SchedulerBatchResultProcessor:
             self._maybe_collect_routed_experts(req)
             self._maybe_collect_indexer_topk(req)
 
-            if result is not None and self._defer_eviction_release_if_inflight(
-                req, result, i, checkpoint=checkpoint
+            if (
+                result is not None
+                and batch.has_eviction_reqs
+                and self._defer_eviction_release_if_inflight(
+                    req, result, i, checkpoint=checkpoint
+                )
             ):
                 if not output_emitted:
                     req.time_stats.set_completion_time()

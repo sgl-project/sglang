@@ -113,6 +113,7 @@ class TestPrefillEmbeddingResults(CustomTestCase):
             chunked_req=None,
             return_logprob=False,
             prefill_stats=None,
+            has_eviction_reqs=False,
         )
         result = SimpleNamespace(
             copy_done=None,
@@ -238,6 +239,7 @@ def _decode_batch(req):
         spec_algorithm=SimpleNamespace(is_none=lambda: True),
         batch_size=lambda: 1,
         forward_iter=1,
+        has_eviction_reqs=False,
     )
 
 
@@ -254,6 +256,7 @@ def _prefill_batch_and_result(
         spec_info=None,
         prefill_stats=None,
         dp_cooperation_info=None,
+        has_eviction_reqs=False,
     )
     result = SimpleNamespace(
         copy_done=None,
@@ -379,6 +382,7 @@ class TestRowsStillInBatch(CustomTestCase):
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
             batch_size=lambda: 2,
             forward_iter=1,
+            has_eviction_reqs=False,
         )
         result = GenerationBatchResult(
             logits_output=LogitsProcessorOutput(
@@ -528,6 +532,7 @@ class TestDecodeHiddenStateRetention(CustomTestCase):
             spec_algorithm=SimpleNamespace(is_none=lambda: False),
             decode_tracking=None,
             batch_size=lambda: 1,
+            has_eviction_reqs=False,
         )
         first_step = torch.arange(8, dtype=torch.float32).view(4, 2)
         second_step = torch.arange(16, dtype=torch.float32).view(8, 2)[4:]

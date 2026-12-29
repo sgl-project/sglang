@@ -113,7 +113,7 @@ def prepare_decode_tracking(
     remainders = batch.seq_lens_cpu % interval
     mask = remainders == 0
     lazy = config.enable_mamba_extra_buffer_lazy
-    eviction_track_positions: dict[int, int] = {}
+    eviction_track_positions: dict[int, int] | None = None
     if batch.has_eviction_reqs:
         # eviction turns skip radix tracking and instead alternate ping-pong slots
         # by step parity so an overlapped early stop can roll back one decode step
@@ -127,6 +127,8 @@ def prepare_decode_tracking(
                 lazy=lazy,
             ):
                 mask[i] = True
+                if eviction_track_positions is None:
+                    eviction_track_positions = {}
                 eviction_track_positions[i] = req.decode_batch_idx & 1
             else:
                 mask[i] = False

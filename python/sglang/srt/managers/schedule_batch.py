@@ -3,6 +3,7 @@ from __future__ import annotations
 from sglang.srt.runtime_context import (
     get_disagg,
     get_schedule,
+    get_serving,
 )
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
 from sglang.srt.utils.device import is_pin_memory_available
@@ -674,7 +675,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 if has_bidir_reqs is None
                 else has_bidir_reqs
             ),
-            has_eviction_reqs=any(req.eviction_request is not None for req in reqs),
+            has_eviction_reqs=(
+                get_serving().enable_streaming_session
+                and any(req.eviction_request is not None for req in reqs)
+            ),
             device=device,
             spec_algorithm=spec_algorithm,
             return_hidden_states=return_hidden_states_mode.need_capture(),
