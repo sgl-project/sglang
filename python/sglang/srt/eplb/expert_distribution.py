@@ -228,11 +228,15 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         self._current_forward_pass_id = Withable()
         self._current_layer_idx = Withable()
         self._current_debug_name = Withable()
-        self._accumulator = _Accumulator.init_new(expert_location_metadata, rank)
         self._single_pass_gatherers = {
             k: _SinglePassGatherer.init_new(expert_location_metadata, rank)
-            for k in self._accumulator.get_single_pass_gatherer_keys()
+            for k in _Accumulator.get_class().get_single_pass_gatherer_keys()
         }
+        self._accumulator = _Accumulator.init_new(
+            expert_location_metadata,
+            rank,
+            self._single_pass_gatherers[_SINGLE_PASS_GATHERER_KEY_PRIMARY],
+        )
 
         if reports_expert_balancedness():
             logger.info(
@@ -296,7 +300,12 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         if not self._recording or not self._record_current_pass:
             return
         for gatherer_key, gatherer in self._single_pass_gatherers.items():
-            single_pass_data = gatherer.collect()
+            if self._accumulator.keep_local_counts and isinstance(
+                gatherer, _DeepepLowLatencySinglePassGatherer
+            ):
+                single_pass_data = dict(local_physical_count=gatherer._data)
+            else:
+                single_pass_data = gatherer.collect()
             self._accumulator.append(
                 forward_pass_id, gatherer_key, single_pass_data, outputs
             )
@@ -768,12 +777,20 @@ _SINGLE_PASS_GATHERER_KEY_PRIMARY = "primary"
 
 
 class _Accumulator(ABC):
+    keep_local_counts = False
+
     @staticmethod
     def init_new(
         expert_location_metadata: ExpertLocationMetadata,
         rank: int,
+        gatherer: _SinglePassGatherer,
     ) -> _Accumulator:
-        return _Accumulator.get_class()(expert_location_metadata, rank)
+        cls = _Accumulator.get_class()
+        if cls is _StatAccumulator and isinstance(
+            gatherer, _DeepepLowLatencySinglePassGatherer
+        ):
+            return _StatAccumulator(expert_location_metadata, rank, local_counts=True)
+        return cls(expert_location_metadata, rank)
 
     @staticmethod
     def get_class() -> Type[_Accumulator]:
@@ -793,7 +810,8 @@ class _Accumulator(ABC):
         self._rank = rank
         self._communication_group = get_eplb_group()
 
-    def get_single_pass_gatherer_keys(self):
+    @staticmethod
+    def get_single_pass_gatherer_keys():
         return [_SINGLE_PASS_GATHERER_KEY_PRIMARY]
 
     def get_single_pass_gatherer_key(self, debug_name: Optional[str]):
@@ -987,14 +1005,18 @@ class _DetailAccumulator(_UtilizationRateAccumulatorMixin):
 
 
 class _StatAccumulator(_UtilizationRateAccumulatorMixin):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._global_physical_count_of_buffered_step = _Buffer.init_new(
-            item_shape=(
-                self._expert_location_metadata.num_layers,
-                # Cannot use local_physical_count to support select_experts
-                self._expert_location_metadata.num_physical_experts,
-            ),
+    def __init__(self, expert_location_metadata, rank, *, local_counts=False):
+        super().__init__(expert_location_metadata, rank)
+        self._local_slots = None
+        width = expert_location_metadata.num_physical_experts
+        if local_counts:
+            # Receive counts are zero outside this rank's contiguous slots.
+            width = expert_location_metadata.num_local_physical_experts
+            self._local_slots = slice(rank * width, (rank + 1) * width)
+            # Heatmaps still consume the full physical layout for this step.
+            self.keep_local_counts = not self._enable
+        self._physical_counts = _Buffer.init_new(
+            item_shape=(expert_location_metadata.num_layers, width),
             buffer_size=get_exec().moe.expert_distribution_recorder_buffer_size,
             dtype=torch.int32,
             device=get_device_namespace().device,
@@ -1009,20 +1031,23 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
         outputs: Dict[str, Any],
     ):
         super().append(forward_pass_id, gatherer_key, single_pass_data, outputs)
-        # Can optimize if overhead here is large
-        self._global_physical_count_of_buffered_step.append(
-            single_pass_data["global_physical_count"]
-        )
+        if self.keep_local_counts:
+            counts = single_pass_data["local_physical_count"]
+        else:
+            counts = single_pass_data["global_physical_count"]
+            if self._local_slots is not None:
+                counts = counts[:, self._local_slots]
+        self._physical_counts.append(counts)
 
     def reset(self):
         super().reset()
-        self._global_physical_count_of_buffered_step.reset()
+        self._physical_counts.reset()
 
     def dump(self, output_mode: _OutputMode):
         # Every rank uses the same broadcast average to decide whether the
         # planner needs counts, before entering the much larger all-reduce.
         utilization = self._get_global_average_utilization_rate()
-        physical_count = self._global_physical_count_of_buffered_step.get_all()
+        physical_count = self._physical_counts.get_all()
         if output_mode == "rebalance":
             moe = get_exec().moe
             threshold = moe.eplb_min_rebalancing_utilization_threshold
@@ -1053,11 +1078,16 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
                     dim=0, keepdim=True, dtype=torch.int64
                 )
 
-        logical_count_of_buffered_step = _convert_global_physical_count_to_logical_count(
-            physical_count,
-            num_layers=self._expert_location_metadata.num_layers,
-            num_logical_experts=self._expert_location_metadata.num_logical_experts,
-            physical_to_logical_map=self._expert_location_metadata.physical_to_logical_map,
+        mapping = self._expert_location_metadata.physical_to_logical_map
+        if self._local_slots is not None:
+            mapping = mapping[:, self._local_slots]
+        logical_count_of_buffered_step = (
+            _convert_global_physical_count_to_logical_count(
+                physical_count,
+                num_layers=self._expert_location_metadata.num_layers,
+                num_logical_experts=self._expert_location_metadata.num_logical_experts,
+                physical_to_logical_map=mapping,
+            )
         )
 
         if self._first_dump:
