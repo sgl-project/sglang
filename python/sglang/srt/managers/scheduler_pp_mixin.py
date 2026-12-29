@@ -623,7 +623,11 @@ class SchedulerPPMixin:
             self.copy_stream.wait_stream(self.schedule_stream)
             self.copy_stream.wait_event(ready_event)
             batch_result = self._pp_prep_batch_result(batch, mb_metadata, local_outputs)
-            batch_result.next_token_ids = async_d2h(batch_result.next_token_ids)
+            copy_pp_prefill_result_to_host(
+                batch_result,
+                copy_draft=self._pp_prefill_draft_async_d2h
+                and any(req is not batch.chunked_req for req in batch.reqs),
+            )
             d2h_event = self._pp_result_done_event(mb_metadata)
         return None, batch_result, d2h_event
 
@@ -1341,10 +1345,9 @@ class SchedulerPPMixin:
         if parallel.pp_size == 1:
             return
         model_runner = self.tp_worker.model_runner
-        disaggregation_mode = get_disagg().disaggregation_mode
         refusal = copy_engine_refusal(
             backend=parallel.pp_transport_backend,
-            disaggregation_mode=disaggregation_mode,
+            disaggregation_mode=get_disagg().disaggregation_mode,
             on_cuda=is_cuda() and str(model_runner.device).startswith("cuda"),
             attn_tp_size=parallel.attn_tp_size,
             enable_memory_saver=get_exec().features.enable_memory_saver,
@@ -1371,9 +1374,10 @@ class SchedulerPPMixin:
                 "PP transport: copy_engine, %.1f MiB of staging",
                 staging_bytes / (1 << 20),
             )
+        elif parallel.pp_transport_backend == "copy_engine":
+            logger.warning("PP transport: nccl (%s)", refusal)
         else:
-            reason = f" ({refusal})" if disaggregation_mode == "prefill" else ""
-            logger.info("PP transport: nccl%s", reason)
+            logger.info("PP transport: nccl")
 
     def _pp_copy_engine_staging_bytes(self: Scheduler, model_runner) -> int:
         """Bytes of the largest proxy this stage receives: one prefill forward of
