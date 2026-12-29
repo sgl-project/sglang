@@ -4083,7 +4083,8 @@ pub struct MediaStage {
     ///
     /// * uniform: `smart_nframes`, then evenly spaced frames.
     /// * rate_walk: `glm_sample_frame_indices`.
-    /// * clip_pixel_budget: the frame resize of `preprocess_video_sync`.
+    /// * clip_pixel_budget: the frame resize of `preprocess_video_sync` and
+    ///   `sample_qwen3_vl_video`.
     /// * token_pruning: EVS.
     #[prost(string, tag = "2")]
     pub rule: ::prost::alloc::string::String,

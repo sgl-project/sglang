@@ -201,7 +201,7 @@ def qwen_video(select=(), fit=()):
 def resolve(
     arch="Qwen3VLForConditionalGeneration",
     *,
-    processor=Mock(video_processor=Qwen3VLVideoProcessor()),
+    processor=None,
     tokenizer_options=(),
     files=None,
     config=None,
@@ -212,6 +212,7 @@ def resolve(
 ):
     hf_config = SimpleNamespace(architectures=[arch], model_type=model_type, **fields)
     model_config = SimpleNamespace(hf_config=hf_config)
+    processor = processor or Mock(video_processor=Qwen3VLVideoProcessor())
     processor.tokenizer = Mock(init_kwargs=dict(tokenizer_options))
     with tempfile.TemporaryDirectory() as path:
         for name, body in (files or {}).items():
@@ -253,13 +254,12 @@ class TestResolveMediaSettings(CustomTestCase):
             ({**flat, video_file: {}}, flat_image, {video_file: video}),
             (flat, flat_image, {"preprocessor_config.json": video}),
         ]
-        config = {"image": image}
         for files, image_patch, video_patch in cases:
             with self.subTest(files=files):
-                settings = resolve(files=files, config=config, token_space=True)
+                got = resolve(files=files, config={"image": image}, token_space=True)
                 expected = {"config_patches": image_patch, "inexact": False}
-                self.assertEqual(settings["image"], expected)
-                self.assertEqual(settings["video"]["config_patches"], video_patch)
+                self.assertEqual(got["image"], expected)
+                self.assertEqual(got["video"]["config_patches"], video_patch)
 
     def test_qwen2_vl_has_the_size_of_the_loaded_processor(self):
         size = {"shortest_edge": 3136, "longest_edge": 401408}
@@ -323,9 +323,8 @@ class TestResolveMediaSettings(CustomTestCase):
         for checkpoint, config, video in cases:
             with self.subTest(checkpoint=checkpoint, config=config):
                 processor = Mock(video_processor=SimpleNamespace(fps=2, **checkpoint))
-                settings = resolve(arch, processor=processor, config={"video": config})
-                expected = {"image": {"inexact": False}, "video": video}
-                self.assertEqual(settings, expected)
+                got = resolve(arch, processor=processor, config={"video": config})
+                self.assertEqual(got, {"image": {"inexact": False}, "video": video})
 
     def test_nemotron_vl(self):
         pruning = {"kind": "reduce", "rule": "token_pruning", "params": {"rate": 0.5}}

@@ -80,7 +80,7 @@ def resolve_media_settings(
 
 def _runs_unchanged(processor: Any) -> bool:
     """Whether every HF call runs the media processors with their own options."""
-    if not hasattr(processor, "video_processor"):
+    if getattr(processor, "video_processor", None) is None:
         # The tokenizer path can hold an image-only processor, or only a tokenizer.
         return False
     # HF merges these into only some calls. get_processor adds the size for Qwen2-VL.
