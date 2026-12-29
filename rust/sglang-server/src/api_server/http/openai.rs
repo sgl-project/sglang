@@ -225,12 +225,30 @@ fn json_content_type(headers: &HeaderMap) -> bool {
         })
 }
 
+/// The PD prefill receipt header a request carries, when the router's
+/// request-header overrides are enabled. A malformed value is Python's 400.
+pub(super) fn prefill_received_ts(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<f64>, String> {
+    if state.server_args.enable_request_header_overrides {
+        super::request_headers::prefill_received_ts(headers)
+    } else {
+        Ok(None)
+    }
+}
+
 async fn submit_generation(
     state: &AppState,
     headers: &HeaderMap,
-    request: GenerateRequest,
+    mut request: GenerateRequest,
     stream: bool,
 ) -> Result<CoreCall, Response> {
+    let prefill_received = match prefill_received_ts(state, headers) {
+        Ok(timestamp) => timestamp,
+        Err(error) => return Err(openai_error(StatusCode::BAD_REQUEST, error, false)),
+    };
+    request.prefill_received_ts = prefill_received;
     let received = ReceivedAs::Typed(state.core.logged_headers(headers));
     match state.core.generate(request, received).await {
         Ok(call) => Ok(call),
