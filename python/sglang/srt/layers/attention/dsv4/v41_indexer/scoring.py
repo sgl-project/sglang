@@ -412,18 +412,7 @@ def prefill_requests(
     pool = token_to_kv_pool
     ratio = inputs.compress_ratio
     indexer = inputs.indexer
-    req, pos = inputs.req_rows, inputs.positions
-    if req is None:
-        # CP query rows are rank-local and remain grouped by request.
-        assert inputs.rows_per_request is not None
-        repeats = inputs.rows_per_request_device
-        if repeats is None:
-            repeats = async_h2d(
-                inputs.rows_per_request, dtype=torch.int32, device=pos.device
-            )
-        req = torch.repeat_interleave(
-            inputs.req_pool_indices, repeats, output_size=pos.numel()
-        )
+    pos = inputs.positions
     assert inputs.seq_lens_cpu is not None
     inputs.reset_outputs()
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
@@ -431,7 +420,7 @@ def prefill_requests(
     # A compressed position is visible once the query has passed its last token.
     compress_lens = (pos + 1) // ratio
     topk = indexer.index_topk
-    for k_start, tok, lens, lc in _request_rows(inputs, req, compress_lens):
+    for k_start, tok, lens, lc in _request_rows(inputs, compress_lens):
         if lc == 0:
             continue
         j = torch.arange(lc, device=pos.device)
@@ -463,19 +452,25 @@ def prefill_requests(
 
 def _request_rows(
     inputs: PrefillInputs,
-    req: torch.Tensor,
     compress_lens: torch.Tensor,
 ) -> Iterator[tuple[int, torch.Tensor, torch.Tensor, int]]:
     """Yield the K offset, query rows, per-row lengths and visible K width."""
-    widths = [s // inputs.compress_ratio for s in inputs.seq_lens_cpu]
-    starts = itertools.accumulate(widths, initial=0)
+    global_widths = [s // inputs.compress_ratio for s in inputs.seq_lens_cpu]
+    starts = itertools.accumulate(global_widths, initial=0)
     rows = inputs.rows_per_request
+    local_lens = inputs.cp_local_seq_lens
     if (
-        inputs.rows_grouped
+        (inputs.rows_grouped or local_lens is not None)
         and rows is not None
-        and len(rows) == len(widths)
+        and len(rows) == len(global_widths)
         and sum(rows) == compress_lens.numel()
     ):
+        # K slots are packed globally even when this rank stops before a request ends.
+        widths = (
+            global_widths
+            if local_lens is None
+            else [s // inputs.compress_ratio for s in local_lens]
+        )
         tokens = torch.arange(compress_lens.numel(), device=compress_lens.device)
         start = 0
         for k_start, n, width in zip(starts, rows, widths):
@@ -485,7 +480,15 @@ def _request_rows(
                 start = end
         return
 
-    # A CP rank may not hold the newest row, so use the actual local positions.
+    req = inputs.req_rows
+    if req is None:
+        assert rows is not None
+        repeats = inputs.rows_per_request_device
+        if repeats is None:
+            repeats = async_h2d(rows, dtype=torch.int32, device=compress_lens.device)
+        req = torch.repeat_interleave(
+            inputs.req_pool_indices, repeats, output_size=compress_lens.numel()
+        )
     by_req = dict(zip(inputs.req_pool_indices.tolist(), starts))
     for r in torch.unique_consecutive(req).tolist():
         tok = (req == r).nonzero().squeeze(1)

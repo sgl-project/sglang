@@ -466,6 +466,28 @@ def _as_int_list(values) -> Optional[List[int]]:
     return [int(v) for v in values]
 
 
+def _interleave_local_seq_lens(forward_batch: ForwardBatch) -> Optional[List[int]]:
+    cp = forward_batch.attn_cp_metadata
+    prefixes = forward_batch.extend_prefix_lens_cpu
+    if (
+        not isinstance(cp, InterleaveContextParallelMetadata)
+        or cp.local_index is not None
+        or forward_batch.spec_info is not None
+        or prefixes is None
+    ):
+        return None
+    parallel = get_parallel()
+    rank, size = parallel.attn_cp_rank, parallel.attn_cp_size
+    end = 0
+    lengths = []
+    for prefix, n in zip(prefixes, forward_batch.extend_seq_lens_cpu, strict=True):
+        end += n
+        # CP stripes the packed extend across request boundaries, excluding prefixes.
+        lag = (end - 1 - rank) % size
+        lengths.append(prefix + n - lag if lag < n else 0)
+    return lengths
+
+
 def _low_ratio_compression_metadata(
     compress_ratio: int, seq_lens_casual: torch.Tensor, raw_out_loc: torch.Tensor
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1137,6 +1159,7 @@ class DSV4Metadata:
     # Each low ratio's index-K slots (scoring.prefill_k_slots), gathered once by the
     # extend's metadata builder; the late-layer tail's metadata reads the same dict.
     low_ratio_k_slots: Optional[Dict[int, torch.Tensor]] = None
+    low_ratio_cp_seq_lens: Optional[List[int]] = None
     # The indexer's batch-only plan per low ratio, filled by its first layer
     # (scoring.prefill_index_plan); one per metadata, as the rows differ.
     low_ratio_index_plans: Optional[Dict[int, object]] = None
@@ -3049,6 +3072,7 @@ class DeepseekV4AttnBackend(
         metadata.low_ratio_k_slots = k_slots
         metadata.low_ratio_index_plans = {}
         if publish_rows:
+            metadata.low_ratio_cp_seq_lens = _interleave_local_seq_lens(forward_batch)
             # Every source layer would rebuild these rows; the tail and the
             # prefill graph publish theirs at metadata init the same way.
             num_tokens = sum(forward_batch.extend_seq_lens_cpu)
@@ -4411,6 +4435,9 @@ class DeepseekV4AttnBackend(
             ),
             row_shard=row_shard,
             rows_grouped=req is not None,
+            cp_local_seq_lens=(
+                self.forward_metadata.low_ratio_cp_seq_lens if req is None else None
+            ),
         )
 
     def _indexer_row_shard(self, layer, *, num_rows: int) -> Optional[RowShard]:
