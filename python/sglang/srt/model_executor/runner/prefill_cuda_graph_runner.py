@@ -1663,6 +1663,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         ``capture_hidden_mode=None`` when unknown at the call site (it is
         rank-uniform; forward-time-only checking cannot split the group).
         """
+        if getattr(
+            self, "enable_cp_bcg_capture", False
+        ) and not self.prefill_cp_bcg_input.allows_replay(
+            batch_size, num_tokens, prefix_lens, contains_mm_inputs
+        ):
+            return False
         if contains_mm_inputs and self._text_only_bcg:
             return False
         # Full replay bypasses forward_extend's Python image-mask guard.
@@ -1737,15 +1743,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 > num_tokens * _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR
             ):
                 return False
-        if getattr(
-            self, "enable_cp_bcg_capture", False
-        ) and not self.prefill_cp_bcg_input.allows_replay(
-            batch_size,
-            num_tokens,
-            prefix_lens,
-            contains_mm_inputs,
-            extend_seq_lens=extend_seq_lens,
-            mm_inputs=mm_inputs,
+        if (
+            contains_mm_inputs
+            and getattr(self, "enable_cp_bcg_capture", False)
+            and not self.prefill_cp_bcg_input.allows_mm_replay(
+                prefix_lens, extend_seq_lens, mm_inputs
+            )
         ):
             return False
         return True

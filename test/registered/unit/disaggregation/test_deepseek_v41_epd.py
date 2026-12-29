@@ -31,7 +31,10 @@ from sglang.srt.disaggregation.encoder.server import (
 from sglang.srt.layers.cp.bcg.bcg import PrefillCPBCGInput
 from sglang.srt.layers.cp.bcg.dsv4_bcg import DSV4CPBCGInput
 from sglang.srt.layers.cp.bcg.interleave_bcg import InterleaveCPBCGInput
-from sglang.srt.managers.mm_utils import _record_embedding_pool_leases
+from sglang.srt.managers.mm_utils import (
+    _collect_embedding_pool_leases,
+    _record_embedding_pool_leases,
+)
 from sglang.srt.managers.req_types import (
     MM_PAD_SHIFT_VALUE,
     MultimodalDataItem,
@@ -600,7 +603,7 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
                 items = []
                 for idx in range(4):
                     tensor = MagicMock(spec=torch.Tensor)
-                    tensor.device = SimpleNamespace(type="cuda", index=0)
+                    tensor.device = torch.device("cuda:0")
                     item = MultimodalDataItem(
                         modality=Modality.IMAGE,
                         offsets=[(idx, idx)],
@@ -641,20 +644,40 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
                         )
                 self.assertEqual(call_order, [("embed", None), ("record", stream)])
 
-        # Distinct streams sharing one lease each get one fence; same stream dedups.
+        # Collector deduplicates per (device, lease) and skips non-pooled items.
         recorded_streams = []
         s1 = SimpleNamespace(cuda_stream=7, synchronize=MagicMock())
         s2 = SimpleNamespace(cuda_stream=8, synchronize=MagicMock())
         shared_lease = SimpleNamespace(record_use=recorded_streams.append)
         d0, d1 = torch.device("cuda:0"), torch.device("cuda:1")
+        pooled_items = []
+        for idx, dev in enumerate((d0, d0, d1)):
+            t = MagicMock(spec=torch.Tensor)
+            t.device = dev
+            it = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                offsets=[(idx, idx)],
+                precomputed_embeddings=t,
+                keep_device_embedding=True,
+            )
+            it.set_embedding_pool_lease(shared_lease)
+            pooled_items.append(it)
+        collected = _collect_embedding_pool_leases(
+            [MultimodalInputs(mm_items=pooled_items)]
+        )
+        self.assertEqual(collected, [(d0, shared_lease), (d1, shared_lease)])
+        self.assertEqual(
+            _collect_embedding_pool_leases(
+                [MultimodalInputs(mm_items=[_img_item(1, 1)])]
+            ),
+            [],
+        )
         dev_mod = SimpleNamespace(current_stream=lambda d: s1 if d.index == 0 else s2)
         with patch(
             "sglang.srt.managers.mm_utils.torch.get_device_module",
             return_value=dev_mod,
         ):
-            _record_embedding_pool_leases(
-                [(d0, shared_lease), (d0, shared_lease), (d1, shared_lease)]
-            )
+            _record_embedding_pool_leases(collected)
         self.assertEqual(recorded_streams, [s1, s2])
 
     def test_cp_bcg_mm_span_overlap_fallback_and_log_once(self):
@@ -772,24 +795,12 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
             ):
                 with self.subTest(fallback=name):
                     self.assertFalse(
-                        cp_input.allows_replay(
-                            1,
-                            8,
-                            prefixes,
-                            True,
-                            extend_seq_lens=extends,
-                            mm_inputs=mm_inputs,
-                        )
+                        cp_input.allows_mm_replay(prefixes, extends, mm_inputs)
                     )
             for prefix, expected in ((16, True), (12, False)):
                 self.assertEqual(
-                    cp_input.allows_replay(
-                        1,
-                        8,
-                        torch.tensor([prefix]),
-                        True,
-                        extend_seq_lens=torch.tensor([8]),
-                        mm_inputs=[img],
+                    cp_input.allows_mm_replay(
+                        torch.tensor([prefix]), torch.tensor([8]), [img]
                     ),
                     expected,
                 )
@@ -818,13 +829,58 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
                 self.assertEqual(vote, expected)
                 self.assertEqual(runner.can_run_graph(fb), vote)
 
+            # Non-overlapping vote -> can_run_graph reuses the span scan once per chunk;
+            # a later chunk or mutated mm_items invalidates the cached result.
+            scan_count = 0
+            orig_scan = dsv4_bcg._chunk_overlaps_mm_span
+
+            def _counting_scan(*args, **kwargs):
+                nonlocal scan_count
+                scan_count += 1
+                return orig_scan(*args, **kwargs)
+
+            with patch.object(
+                dsv4_bcg, "_chunk_overlaps_mm_span", side_effect=_counting_scan
+            ):
+                sb = _schedule_batch([16], [8], [img])
+                fb = _forward_batch([16], [8], [img])
+                self.assertTrue(
+                    _local_prefill_cuda_graph_vote(
+                        local_batch=sb,
+                        num_tokens=8,
+                        prefill_graph_runner=runner,
+                        coordinated_prefill=True,
+                        breakable_prefill=True,
+                        spec_algorithm=SpeculativeAlgorithm.NONE,
+                        model_config=None,
+                    )
+                )
+                self.assertTrue(runner.can_run_graph(fb))
+                self.assertEqual(scan_count, 1)
+                # Next chunk misses and scans once more.
+                self.assertTrue(runner.can_run_graph(_forward_batch([24], [8], [img])))
+                self.assertEqual(scan_count, 2)
+                # Mutated mm_items invalidates a cached vote instead of giving a stale hit.
+                mut_img = _mm([(10, 15)])
+                self.assertTrue(cp_input.allows_mm_replay([16], [8], [mut_img]))
+                self.assertEqual(scan_count, 3)
+                mut_img.mm_items = list(mut_img.mm_items) + [
+                    MultimodalDataItem(
+                        modality=Modality.IMAGE,
+                        offsets=[(18, 20)],
+                        precomputed_embeddings=torch.zeros((2, 4)),
+                    )
+                ]
+                self.assertFalse(cp_input.allows_mm_replay([16], [8], [mut_img]))
+                self.assertEqual(scan_count, 4)
+
             # Log-once check: non-overlapping and oversized batches emit 0 logs;
             # repeated eligible overlapping chunks emit INFO exactly once.
             dsv4_bcg.logger.info_once.cache_clear()
             with self.assertNoLogs(dsv4_bcg.logger, level="INFO"):
                 self.assertTrue(runner.can_run_graph(_forward_batch([0], [10], [img])))
                 self.assertTrue(runner.can_run_graph(_forward_batch([16], [8], [img])))
-                # Oversized (> max_num_tokens=16) rejects before allows_replay.
+                # Oversized (> max_num_tokens=16) rejects before allows_mm_replay.
                 self.assertFalse(
                     runner.can_run_graph(
                         _forward_batch([10], [32], [img], num_tokens=32)
@@ -837,17 +893,36 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
             self.assertEqual(len(logs.output), 1)
             self.assertIn("overlapping multimodal spans", logs.output[0])
 
-        # Non-regression: base PrefillCPBCGInput and InterleaveCPBCGInput keep
-        # rejecting all MM batches even on non-overlapping chunks (mRoPE safety).
+        # Non-regression: base PrefillCPBCGInput and InterleaveCPBCGInput reject MM
+        # batches early before bucket selection (mRoPE safety + no GLM-5.3 overhead).
         for cls in (PrefillCPBCGInput, InterleaveCPBCGInput):
             cp = cls(
                 input_embeds=torch.zeros((8, 4)),
                 positions=torch.zeros((8,), dtype=torch.int64),
             )
-            self.assertFalse(
-                cp.allows_replay(1, 8, [16], True, extend_seq_lens=[8], mm_inputs=[img])
-            )
+            self.assertFalse(cp.allows_replay(1, 8, [16], True))
             self.assertTrue(cp.allows_replay(1, 8, [16], False))
+            non_mm_runner = _TestCPBCGRunner(cp, vision=object())
+            with patch.object(
+                non_mm_runner,
+                "_pad_to_bucket",
+                side_effect=AssertionError("should reject before bucket selection"),
+            ):
+                self.assertFalse(
+                    non_mm_runner.can_replay_locally(
+                        batch_size=1,
+                        num_tokens=8,
+                        input_embeds=None,
+                        replace_embeds=None,
+                        prefix_lens=[16],
+                        extend_seq_lens=[8],
+                        is_target_verify=False,
+                        capture_hidden_mode=CaptureHiddenMode.NULL,
+                        return_logprob=False,
+                        contains_mm_inputs=True,
+                        mm_inputs=[img],
+                    )
+                )
 
     def test_sharded_and_remote_loaders_split_roles_and_reject_unexpected_keys(self):
         ssl_cls = loader_mod.ShardedStateLoader

@@ -78,16 +78,7 @@ class InterleaveCPBCGInput(PrefillCPBCGInput):
             prepare((capacity + cp_size - 1) // cp_size, runner.device)
         return result
 
-    def allows_replay(
-        self,
-        batch_size,
-        num_tokens,
-        prefix_lens,
-        contains_mm_inputs,
-        *,
-        extend_seq_lens=None,
-        mm_inputs=None,
-    ):
+    def allows_replay(self, batch_size, num_tokens, prefix_lens, contains_mm_inputs):
         return batch_size > 0 and not contains_mm_inputs and prefix_lens is not None
 
     # GLM-5.3 Flash and Kimi-K3.1 (KDA hybrids) and the dense-DSA GLM MoE

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+import weakref
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -44,27 +45,51 @@ def _as_host_ints(values):
     return None
 
 
-def _chunk_overlaps_mm_span(mm_inputs, prefix_lens, extend_seq_lens) -> bool:
-    if not mm_inputs:
-        return False
-    prefixes = _as_host_ints(prefix_lens)
-    extends = _as_host_ints(extend_seq_lens)
-    if (
-        prefixes is None
-        or extends is None
-        or len(mm_inputs) != len(prefixes)
-        or len(mm_inputs) != len(extends)
-    ):
-        return any(
-            mm_input is not None and mm_input.contains_mm_input()
-            for mm_input in mm_inputs
-        )
-    for mm_input, prefix_len, extend_len in zip(mm_inputs, prefixes, extends):
+def _mm_chunk_refs(mm_inputs):
+    refs = []
+    for mm_input in mm_inputs:
         if mm_input is None:
+            refs.append(None)
             continue
-        chunk_start = int(prefix_len)
-        chunk_len = int(extend_len)
-        if chunk_len <= 0:
+        try:
+            ref = weakref.ref(mm_input)
+        except TypeError:
+            return None
+        items = mm_input.mm_items
+        refs.append((ref, id(items), len(items)))
+    return tuple(refs)
+
+
+def _matches_cached_mm_chunk(cached, mm_inputs, prefixes, extends) -> bool:
+    cached_refs, cached_prefixes, cached_extends = cached
+    if (
+        len(cached_refs) != len(mm_inputs)
+        or cached_prefixes != prefixes
+        or cached_extends != extends
+    ):
+        return False
+    for entry, mm_input in zip(cached_refs, mm_inputs):
+        if entry is None:
+            if mm_input is not None:
+                return False
+            continue
+        if mm_input is None:
+            return False
+        ref, items_id, items_len = entry
+        if (
+            ref() is not mm_input
+            or id(mm_input.mm_items) != items_id
+            or len(mm_input.mm_items) != items_len
+        ):
+            return False
+    return True
+
+
+def _chunk_overlaps_mm_span(
+    mm_inputs, prefixes: tuple[int, ...], extends: tuple[int, ...]
+) -> bool:
+    for mm_input, chunk_start, chunk_len in zip(mm_inputs, prefixes, extends):
+        if mm_input is None or chunk_len <= 0:
             continue
         chunk_end = chunk_start + chunk_len
         for item in mm_input.mm_items:
@@ -84,6 +109,9 @@ class DSV4CPBCGInput(PrefillCPBCGInput):
     input_ids: Optional[torch.Tensor] = None
     global_input_ids: Optional[torch.Tensor] = None
     num_token_non_padded: Optional[torch.Tensor] = None
+    _cached_non_overlapping_mm_chunk: Optional[tuple] = field(
+        default=None, init=False, repr=False
+    )
     supports_max_context_size = True
 
     @staticmethod
@@ -92,29 +120,53 @@ class DSV4CPBCGInput(PrefillCPBCGInput):
         # The V4.1 adapter prepares embeddings on every rank and requires PP=1.
         return not get_platform().is_hip and resolving_view(server_args).pp_size == 1
 
-    def allows_replay(
-        self,
-        batch_size,
-        num_tokens,
-        prefix_lens,
-        contains_mm_inputs,
-        *,
-        extend_seq_lens=None,
-        mm_inputs=None,
-    ):
-        if not contains_mm_inputs:
-            return True
-        overlaps_mm = (
-            True
-            if not mm_inputs
-            else _chunk_overlaps_mm_span(mm_inputs, prefix_lens, extend_seq_lens)
+    def allows_replay(self, batch_size, num_tokens, prefix_lens, contains_mm_inputs):
+        # Defer multimodal chunk span checks to allows_mm_replay after size/bucket checks.
+        return True
+
+    def _reject_overlapping_mm(self) -> bool:
+        self._cached_non_overlapping_mm_chunk = None
+        logger.info_once(
+            "DSV4 CP breakable CUDA graph falling back to eager CP prefill "
+            "for chunks overlapping multimodal spans."
         )
-        if overlaps_mm:
-            logger.info_once(
-                "DSV4 CP breakable CUDA graph falling back to eager CP prefill "
-                "for chunks overlapping multimodal spans."
-            )
-            return False
+        return False
+
+    def allows_mm_replay(self, prefix_lens, extend_seq_lens, mm_inputs) -> bool:
+        if not mm_inputs:
+            return self._reject_overlapping_mm()
+        prefixes = _as_host_ints(prefix_lens)
+        extends = _as_host_ints(extend_seq_lens)
+        if (
+            prefixes is None
+            or extends is None
+            or len(mm_inputs) != len(prefixes)
+            or len(mm_inputs) != len(extends)
+        ):
+            if any(
+                mm_input is not None and mm_input.contains_mm_input()
+                for mm_input in mm_inputs
+            ):
+                return self._reject_overlapping_mm()
+            self._cached_non_overlapping_mm_chunk = None
+            return True
+
+        prefix_key = tuple(int(v) for v in prefixes)
+        extend_key = tuple(int(v) for v in extends)
+        cached = self._cached_non_overlapping_mm_chunk
+        if cached is not None and _matches_cached_mm_chunk(
+            cached, mm_inputs, prefix_key, extend_key
+        ):
+            self._cached_non_overlapping_mm_chunk = None
+            return True
+
+        if _chunk_overlaps_mm_span(mm_inputs, prefix_key, extend_key):
+            return self._reject_overlapping_mm()
+
+        refs = _mm_chunk_refs(mm_inputs)
+        self._cached_non_overlapping_mm_chunk = (
+            (refs, prefix_key, extend_key) if refs is not None else None
+        )
         return True
 
     def _max_local_tokens(self, extend_seq_lens):
