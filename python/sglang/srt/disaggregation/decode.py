@@ -3849,12 +3849,20 @@ class SchedulerDisaggregationDecodeMixin:
 
         prealloc_deferred = False
         if self.polling_count % self.polling_interval == 0:
-            if (
-                not has_retracted
-                and get_disagg().disaggregation_decode_host_receive_threshold == 1
-            ):
-                if defer_prealloc:
+            prealloc_after_poll = False
+            if not has_retracted:
+                if get_disagg().disaggregation_decode_host_receive_threshold < 1:
+                    # Give completed host transfers device space before new arrivals.
+                    prealloc_after_poll = True
+                elif defer_prealloc:
                     prealloc_deferred = True
+                elif (
+                    len(self.disagg_decode_transfer_queue.queue)
+                    == self.req_to_metadata_buffer_idx_allocator.size
+                ):
+                    # Each transfer holds a slot. TP ranks already agree on
+                    # the queue length for the transfer poll collective.
+                    prealloc_after_poll = True
                 else:
                     self._preallocate_new_requests()
             # The requests whose KV has arrived.
@@ -3865,10 +3873,6 @@ class SchedulerDisaggregationDecodeMixin:
                 for req in transferred_reqs:
                     # Direct-to-host: KV data already in host pool, skip staging
                     self.hisparse_coordinator.admit_request_direct(req)
-            if (
-                not has_retracted
-                and get_disagg().disaggregation_decode_host_receive_threshold < 1
-            ):
-                # Give completed host transfers device space before new arrivals.
+            if prealloc_after_poll:
                 self._preallocate_new_requests()
         return prealloc_deferred

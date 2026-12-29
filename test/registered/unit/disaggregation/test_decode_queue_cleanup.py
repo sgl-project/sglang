@@ -13,6 +13,7 @@ from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     DecodeRequest,
     DecodeTransferQueue,
+    SchedulerDisaggregationDecodeMixin,
     _PendingPublish,
     _resolve_defer_publish,
 )
@@ -615,6 +616,40 @@ class TestDeferredDestinationPublish(CustomTestCase):
             self.assertEqual(list(queue.queue.items()), [retry])
             first.hicache_restore_lock = object()
             self.assertEqual(queue.move_preallocated(dst), ([retry], []))
+
+    def test_full_transfer_queue_reuses_a_slot_on_the_same_poll(self):
+        pending = _decode_req(_PollingReceiver())
+        queue = _deferring_queue([pending])
+        scheduler = queue.scheduler
+        scheduler.scheduler_stage_metrics = None
+        scheduler.polling_count = 0
+        scheduler.polling_interval = 1
+        scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+        scheduler.disagg_decode_prealloc_queue = queue
+        scheduler.disagg_decode_transfer_queue = transfer = MagicMock()
+        transfer.queue = queue.transfer_queue.queue
+        scheduler._preallocate_new_requests.side_effect = lambda: (
+            queue.move_preallocated(transfer.queue)
+        )
+        slots = ReqToMetadataIdxAllocator(1)
+        scheduler.req_to_metadata_buffer_idx_allocator = slots
+        queue.req_to_metadata_buffer_idx_allocator = slots
+        landed = _decode_req(_PollingReceiver())
+        landed.req.rid = "landed"
+        landed.metadata_buffer_index = slots.alloc()
+        move([landed], transfer.queue)
+
+        def complete(dst):
+            slots.free(landed.metadata_buffer_index)
+            move([landed.req], dst)
+            return [landed.req]
+
+        transfer.move_transferred.side_effect = complete
+        SchedulerDisaggregationDecodeMixin.process_decode_queue(scheduler)
+
+        self.assertEqual(list(scheduler.waiting_queue), [landed.req])
+        self.assertEqual(list(transfer.queue.items()), [pending])
+        self.assertEqual(pending.metadata_buffer_index, 0)
 
     def test_deferred_destination_keeps_its_metadata_slot_until_published(self):
         # The transfer queue frees the metadata slot of any request it fails, so
