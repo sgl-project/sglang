@@ -309,7 +309,7 @@ What to expect:
 - Acceptance is strongly workload-dependent — highest on maths and code, lower on open-ended chat, lower still on agentic traces. Size your expectations from the workload you actually run, and measure it rather than assuming.
 - The step cost does not move with accept length or with the draft block size, so tuning `--speculative-dspark-block-size` will not buy throughput. This is also why the High-Throughput recipe turns speculation off: at large batch the fixed step cost stops paying for itself.
 
-For probabilistic DSpark sampling, add `--speculative-use-block-verification` (see [Block verification](../../../docs/advanced_features/speculative_decoding#block-verification)).
+On CUDA or ROCm, add `--speculative-use-block-verification` for probabilistic DSpark sampling (see [Block verification](../../../docs/advanced_features/speculative_decoding#block-verification)).
 
 ### 3.4 PD Disaggregation
 
