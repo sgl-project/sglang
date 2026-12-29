@@ -62,6 +62,9 @@ class SGLDiffusionProfiler:
     """
 
     _instance = None
+    # The registered torch ExecutionTraceObserver, if any; None until
+    # __init__ registers one, so releasing it is always safe.
+    _et_observer: "torch.profiler.ExecutionTraceObserver | None" = None
 
     def __init__(
         self,
@@ -75,6 +78,7 @@ class SGLDiffusionProfiler:
         with_stack: bool | None = None,
         record_shapes: bool | None = None,
         is_host: bool = False,
+        record_execution_trace: bool = False,
     ):
         self.request_id = request_id or "profile_trace"
         self.rank = rank
@@ -118,6 +122,12 @@ class SGLDiffusionProfiler:
                 else None
             ),
         )
+        self._et_observer = self._register_execution_trace_observer(
+            record_execution_trace
+        )
+        if self._et_observer is not None:
+            # Shared by the full-stage and the scheduled profiler below.
+            common_torch_profiler_args["execution_trace_observer"] = self._et_observer
 
         logger.info(
             f"Profiler config: output_dir={self.log_dir}, "
@@ -195,9 +205,59 @@ class SGLDiffusionProfiler:
 
         return ret or _default()
 
+    def _trace_stem(self) -> str:
+        """``{profile_id}-host`` for the host process, ``{profile_id}-rank-{rank}``
+        for a GPU worker; shared by the chrome trace and the execution trace."""
+        if self.is_host:
+            return f"{self.request_id}-host"
+        return f"{self.request_id}-rank-{self.rank}"
+
+    def _register_execution_trace_observer(
+        self, record_execution_trace: bool
+    ) -> "torch.profiler.ExecutionTraceObserver | None":
+        """Register a torch ExecutionTraceObserver writing ``*.et.json`` next
+        to the chrome trace, or return None when ET capture is off or unsupported.
+
+        torch keeps a single process-global observer: a second registration is
+        ignored and its file is never written, so ``stop()`` and a failed
+        ``start()`` release it through ``_release_execution_trace_observer``.
+        """
+        if not record_execution_trace:
+            return None
+        # Neither torch_npu's patched profiler nor the Metal profiler takes the
+        # execution_trace_observer kwarg.
+        if current_platform.is_npu() or current_platform.is_mps():
+            logger.warning(
+                "Execution trace capture is unsupported on NPU and MPS; skipping it."
+            )
+            return None
+        if not hasattr(torch.profiler, "ExecutionTraceObserver"):
+            logger.warning(
+                "This torch build has no ExecutionTraceObserver; "
+                "skipping execution trace capture."
+            )
+            return None
+        et_path = str(Path(self.log_dir, f"{self._trace_stem()}.et.json").resolve())
+        observer = torch.profiler.ExecutionTraceObserver()
+        observer.register_callback(et_path)
+        logger.info(f"Will save execution trace to: {CYAN}{et_path}{RESET}")
+        return observer
+
+    def _release_execution_trace_observer(self) -> None:
+        if self._et_observer is None:
+            return
+        self._et_observer.unregister_callback()
+        self._et_observer = None
+
     def start(self):
         logger.info("Starting Profiler...")
-        self.profiler.start()
+        try:
+            self.profiler.start()
+        except Exception:
+            # A profiler that never started never releases the observer, which
+            # would make torch silently drop the next profile's execution trace.
+            self._release_execution_trace_observer()
+            raise
 
     def _step(self):
         self.profiler.step()
@@ -241,6 +301,9 @@ class SGLDiffusionProfiler:
                 if export_trace and (dump_rank is None or dump_rank == self.rank):
                     self._export_trace()
         finally:
+            # profiler.stop() finalized the *.et.json; releasing the
+            # process-global observer lets the next profile register its own.
+            self._release_execution_trace_observer()
             SGLDiffusionProfiler._instance = None
 
     def stop_on_error(self, dump_rank: int | None = None):
@@ -257,10 +320,7 @@ class SGLDiffusionProfiler:
             # Filename format:
             # - Host process: {profile_id}-host.trace.json.gz
             # - GPU Worker:   {profile_id}-rank-{rank}.trace.json.gz
-            if self.is_host:
-                filename = f"{self.request_id}-host.trace.json.gz"
-            else:
-                filename = f"{self.request_id}-rank-{self.rank}.trace.json.gz"
+            filename = f"{self._trace_stem()}.trace.json.gz"
 
             trace_path = str(Path(self.log_dir, filename).resolve())
             self.profiler.export_chrome_trace(trace_path)

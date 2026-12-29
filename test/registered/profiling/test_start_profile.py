@@ -11,6 +11,7 @@ python3 -m unittest test_start_profile.TestStartProfile.test_start_profile_1
 python3 -m unittest test_start_profile.TestStartProfileWithNsys.test_start_profile_cuda_profiler
 """
 
+import json
 import os
 import shutil
 import subprocess
@@ -138,6 +139,23 @@ class TestStartProfile(CustomTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.text, "Stop profiling. This will take some time.\n")
         self._check_non_empty_profile_dir()
+
+    def test_start_profile_5_execution_trace(self):
+        """`record_execution_trace` writes one parseable `*.et.json` per rank
+        next to the chrome trace."""
+        if self.env.get("SGLANG_RUST_SERVER"):
+            self.skipTest(
+                "the Rust frontend does not forward record_execution_trace yet"
+            )
+        self._start_profile(num_steps=5, record_execution_trace=True)
+
+        self._post_request()
+
+        self._check_non_empty_profile_dir()
+        et_files = [f for f in os.listdir(OUTPUT_DIR) if f.endswith(".et.json")]
+        self.assertEqual(len(et_files), 1, os.listdir(OUTPUT_DIR))
+        with open(os.path.join(OUTPUT_DIR, et_files[0])) as f:
+            self.assertTrue(json.load(f)["nodes"], "execution trace has no nodes")
 
     def _assert_refused(self, response):
         self.assertEqual(response.status_code, 500)
