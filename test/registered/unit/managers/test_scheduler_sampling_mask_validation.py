@@ -27,7 +27,7 @@ from sglang.srt.managers.scheduler_components.internal_state import (
     SchedulerInternalStateController,
     UpdateRejected,
 )
-from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.runtime_context import get_disagg
 from sglang.srt.sampling.sampling_mask import returns_sampling_output
 from sglang.srt.sampling.sampling_mask_validation import validate_sampling_mask_request
@@ -259,10 +259,14 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         """Prefill captured a row for the budget the client asked for; the pages
         decode's KV pool reserves can leave none."""
         enter_scope(self, published_topology())
-        allocator = TokenToKVPoolAllocator(
-            size=128, dtype=torch.int64, device="cpu", kvcache=None, need_sort=False
+        allocator = PagedTokenToKVPoolAllocator(
+            size=128,
+            page_size=64,
+            dtype=torch.int64,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
         )
-        allocator.page_size = 64
         req = _sampling_req(
             {"max_new_tokens": 8, "top_k": 64},
             logprobs=True,
