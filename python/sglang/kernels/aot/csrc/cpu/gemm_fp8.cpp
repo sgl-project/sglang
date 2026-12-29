@@ -607,18 +607,15 @@ at::Tensor fp8_scaled_mm_dispatch(
     scalar_t* buffer = nullptr;
     float* c_acc_buffer = nullptr;
     if (use_brgemm) {
-      if constexpr (std::is_same_v<scalar_t, at::BFloat16> && scale_mode == FP8ScaleMode::PerTensor) {
-        if (K > kLargeKThreshold) {
-          if (M > BLOCK_M) {
-            const size_t off_btmp = ws.reserve<scalar_t>(num_threads * kLargeKCacheNB * BLOCK_N * kLargeKBlockK);
-            const size_t off_cacc =
-                ws.reserve<float>(num_threads * kLargeKCacheMB * kLargeKCacheNB * BLOCK_M * BLOCK_N);
-            ws.allocate();
-            buffer = ws.ptr<scalar_t>(off_btmp);
-            c_acc_buffer = ws.ptr<float>(off_cacc);
-          }
-        } else {
-          buffer = ws.alloc<scalar_t>(num_threads * size_per_thread);
+      constexpr bool is_bf16_per_tensor =
+          std::is_same_v<scalar_t, at::BFloat16> && (scale_mode == FP8ScaleMode::PerTensor);
+      if (is_bf16_per_tensor && K > kLargeKThreshold) {
+        if (M > BLOCK_M) {
+          const size_t off_btmp = ws.reserve<scalar_t>(num_threads * kLargeKCacheNB * BLOCK_N * kLargeKBlockK);
+          const size_t off_cacc = ws.reserve<float>(num_threads * kLargeKCacheMB * kLargeKCacheNB * BLOCK_M * BLOCK_N);
+          ws.allocate();
+          buffer = ws.ptr<scalar_t>(off_btmp);
+          c_acc_buffer = ws.ptr<float>(off_cacc);
         }
       } else {
         buffer = ws.alloc<scalar_t>(num_threads * size_per_thread);
