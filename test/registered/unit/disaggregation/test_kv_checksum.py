@@ -156,6 +156,10 @@ class TestKvLayoutSignature(unittest.TestCase):
         # A DCP1 prefill digests every page of a token whole; each rank of a
         # DCP decode holds one share of it, so the two must not compare.
         self.assertNotEqual(same, make(dcp_size=4))
+        # Pinned, not derived: a DCP1 peer must keep the encoding of a build
+        # that does not know about the DCP width, or a mixed-build pair stops
+        # verifying the digests it could have verified.
+        self.assertEqual(same, 0x5CC24CBA4B6F9BE3)
 
 
 class TestKvChecksumComputerConfig(unittest.TestCase):
