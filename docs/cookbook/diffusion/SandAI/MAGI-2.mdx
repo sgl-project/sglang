@@ -158,7 +158,7 @@ Keep SP4 for 10-second clips on four H200s. In one 720p text-to-video run with a
 
 To run MAGI-2 on a single **H200 or RTX PRO 6000 Blackwell**, offload both Qwen and the DiT layer by layer. Keep **0 of 40 DiT layers** resident and prefetch **one layer** at a time. Budget about **1 TiB of host RAM**. On Hopper, SGLang automatically packs BF16 expert weights losslessly.
 
-The planned INT4 checkpoint targets **less than 300 GB of host RAM** for single-GPU inference.
+If host RAM is limited, check the [GPTQ INT4 memory measurements](#gptq-int4-on-hopper-and-rtx-blackwell) before choosing a checkpoint.
 
 Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). Start with one denoising step to check memory, then set `--num-inference-steps 16` for a full generation.
 
@@ -225,7 +225,11 @@ On a 96 GiB RTX PRO 6000 Blackwell, use `dit=resident` and omit both DiT offload
 
 With a compatible MAGI-2 Base GPTQ checkpoint, set `SGLANG_MAGI2_BASE_TIER=gptq_int4` and `--quality high`. Use a separate model directory with the packed shards and index under `base/`. This tier requires asymmetric 4-bit expert weights with group size 64. It cannot quantize a BF16 checkpoint at startup.
 
-Keep TP at 1 and use one Ulysses rank per GPU. The loader accepts 1, 4 or 8 Hopper GPUs or one RTX Blackwell GPU (SM120). On one GPU, experts stream from host memory. Each head unpacks to BF16 for grouped GEMMs. Start with Cache-DiT off. A single H200 completed a 13-frame, one-step check at 896 × 512 with audio. Full-generation performance and quality still need validation.
+Keep TP at 1, use one Ulysses rank per GPU and start with Cache-DiT off. The loader accepts 1, 4 or 8 Hopper GPUs or one RTX Blackwell GPU (SM120). Each head unpacks to BF16 for grouped GEMMs.
+
+- **4 or 8 H200s** can keep the packed experts sharded across GPUs.
+- **One H200** can keep dense layers on GPU with `dit=resident` while streaming experts from host memory.
+- **One RTX 5090** also needs dense layer offload. Use the [single-GPU command above](#nvfp4-experts-on-blackwell) with the GPTQ model directory and `SGLANG_MAGI2_BASE_TIER=gptq_int4`.
 
 ### Three starting configurations
 
@@ -703,8 +707,6 @@ grep -E 'W4A4 routed experts in|using mhMoE|using EagleQBSA|packed MXFP8 Ulysses
 - **Quality** compares against the same input on the same hardware in BF16 before encoding. PSNR uses global RGB error over all frames. LPIPS uses AlexNet v0.1 on 25 evenly spaced full-resolution frames. PCM cosine compares aligned stereo waveforms. These metrics measure similarity to one output. Listen to the audio and check identity and motion separately.
 </Accordion>
 
-<a id="sol-mi355x-results" />
-
 ### NVFP4 on Blackwell
 
 For this 5-second text-to-video example with audio, [mixed NVFP4](#nvfp4-experts-on-blackwell) used **124.97 GiB per B300** at peak (NVML). Adding S5 reduced latency from **75.85 s to 55.02 s**. S5 computes 11 video steps and all 16 audio steps. Other rows compute all 16 steps.
@@ -725,6 +727,23 @@ For this 5-second text-to-video example with audio, [mixed NVFP4](#nvfp4-experts
 - **4 × B300** used the official BF16 checkpoint. NVFP4 quantized experts at load time and kept all 40 layers resident. The BF16 reference used an earlier build with 30 resident layers. Mixed uses `nvfp4_cost`. On a separate three-image request, Mixed + S5 took **64.13 s** versus **103.89 s** for BF16, with 136.38 GiB peak NVML per GPU, 17.49 dB PSNR, 0.3562 LPIPS and 0.9862 PCM cosine.
 - **Single RTX GPU** used the prequantized community checkpoint, which also quantizes some dense layers. Both cards streamed experts from host memory. The PRO 6000 kept dense layers resident and the 5090 offloaded them. Peak process RSS including file mappings reached 300 and 337 GiB respectively. Check speech and timing before choosing W4A4.
 - **Measurement** used 126 frames at 1280 × 720, 25 fps, FlashAttention and seed 17 for the text prompt. Timings include decoding and exclude loading and file encoding. B300 candidates used the second request and RTX used a short warm-up. Each comparison uses the corresponding B300 BF16 output, all raw frames for PSNR and AlexNet LPIPS, and stereo PCM without time alignment. Different checkpoints and layer placement limit direct hardware comparisons.
+
+### GPTQ INT4 on Hopper and RTX Blackwell
+
+Both H200 runs generated a **5-second clip with audio** in 16 steps. The RTX 5090 ran **only two steps** to check memory. All runs used the same [GPTQ INT4 checkpoint](#gptq-int4-experts), text prompt and seed 17. Each used FlashAttention with Cache-DiT disabled at 1280 × 720, 126 frames and 25 fps.
+
+<table>
+  <thead><tr><th>GPUs</th><th>Expert placement</th><th>Steps</th><th>Time</th><th>Peak allocated / NVML (GiB per GPU)</th></tr></thead>
+  <tbody>
+    <tr><td>4 × H200</td><td>Sharded on GPUs</td><td>16</td><td>160.71 s</td><td>104.05 / 111.09</td></tr>
+    <tr><td>1 × H200</td><td>Streamed from host</td><td>16</td><td>1403.61 s</td><td>62.67 / 65.37</td></tr>
+    <tr><td>1 × RTX 5090</td><td>Streamed from host</td><td>2 (memory check)</td><td>363.89 s</td><td>21.66 / 27.64</td></tr>
+  </tbody>
+</table>
+
+Peak process RSS including file mappings reached **286 GiB** on one H200 and **323 GiB** on one RTX 5090. Leave additional host memory for the OS and other processes. Timings include audio and video decoding and exclude model loading and MP4 encoding. Each row is one run. The single-GPU runs used an earlier build.
+
+<a id="sol-mi355x-results" />
 
 ### Sol on 8× MI355X
 
