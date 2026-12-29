@@ -215,6 +215,34 @@ class TestLinearAttentionParallelGroups(CustomTestCase):
                     torch.testing.assert_close(model.A, -shard.exp(), atol=0, rtol=0)
                     torch.testing.assert_close(model.D, shard, atol=0, rtol=0)
 
+    def test_mamba_dense_replay_only_writes_the_live_shard(self):
+        """A verifier must see one live destination, including on a one-head rank."""
+        server = ServerArgs(model_path="dummy", device="cpu", tp_size=2)
+        publish(server, role="test", ranks=SpawnRanks(world_rank=1))
+        initialize_dp_attention_flags(server)
+        copy = torch.Tensor.copy_
+
+        def record_copy(dst, src):
+            snapshots.append((dst, dst.clone()))
+            return copy(dst, src)
+
+        for heads in (2, 8):
+            model, _ = build_linear_attention("mamba", n_groups=2, heads=heads)
+            weights = torch.arange(heads, dtype=torch.float32)
+            for param in (model.A, model.D, model.dt_bias):
+                param.weight_loader(param, weights)
+                expected = param.detach().clone()
+                param.data[0] += 1
+                changed = param.detach().clone()
+                snapshots = []
+                with patch.object(torch.Tensor, "copy_", record_copy):
+                    param.weight_loader(param, weights)
+                self.assertEqual(len(snapshots), 1)
+                dst, before = snapshots[0]
+                self.assertEqual(dst.data_ptr(), param.data_ptr())
+                torch.testing.assert_close(before, changed, rtol=0, atol=0)
+                torch.testing.assert_close(param, expected, rtol=0, atol=0)
+
     def test_mamba_single_head_preserves_scalar_overflow_check(self):
         server = ServerArgs(model_path="dummy", device="cpu", tp_size=2)
         publish(server, role="test", ranks=SpawnRanks(world_rank=1))

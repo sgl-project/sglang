@@ -35,6 +35,7 @@ from typing import (
 
 import filelock
 import huggingface_hub.constants
+import msgspec
 import numpy as np
 import safetensors.torch
 import torch
@@ -1952,9 +1953,20 @@ def sharded_weight_loader(
         )
         tp_size = get_parallel().tp_size
 
-    def loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
-        shard_size = param.data.shape[shard_axis]
-        start_idx = tp_rank * shard_size
+    return _ShardedWeightLoader(shard_axis=shard_axis, tp_rank=tp_rank, tp_size=tp_size)
+
+
+class _ShardedWeightLoader(msgspec.Struct, frozen=True):
+    shard_axis: int
+    tp_rank: int
+    tp_size: int
+
+    def select(
+        self, param: torch.Tensor, loaded_weight: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        shard_axis, tp_size = self.shard_axis, self.tp_size
+        shard_size = param.size(shard_axis)
+        start_idx = self.tp_rank * shard_size
 
         if (
             is_cpu()
@@ -1964,32 +1976,43 @@ def sharded_weight_loader(
             )
             and loaded_weight.dim() == 1
         ):
-            param_data = param.data  # view copy on param for uneven padding
-            param_data, loaded_weight = narrow_padded_param_and_loaded_weight(
-                param_data,
-                loaded_weight,
-                0,  # param_data_start
-                start_idx,
-                shard_axis,
-                shard_size,
+            return narrow_padded_param_and_loaded_weight(
+                param.data, loaded_weight, 0, start_idx, shard_axis, shard_size
             )
-            return default_weight_loader(param_data, loaded_weight)
-        else:
-            loaded_weight = loaded_weight.narrow(shard_axis, start_idx, shard_size)
-            return default_weight_loader(param, loaded_weight)
+        return param, loaded_weight.narrow(shard_axis, start_idx, shard_size)
 
-    return loader
+    def __call__(self, param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+        dst, src = self.select(param, loaded_weight)
+        if dst.numel() == 1 and src.numel() == 1 and dst.is_floating_point():
+            # A one-element shard still needs a visible write during dense replay.
+            dst.data.copy_(torch.empty_like(dst).fill_(src.item()))
+        else:
+            default_weight_loader(dst, src)
 
 
 def composed_weight_loader(
     loader: LoaderFunction, fn: Callable[[torch.Tensor], torch.Tensor]
 ) -> LoaderFunction:
-    """Create a weight loader that post-processes the weights after loading"""
+    """Post-process weights, staging a raw shard for sharded loads."""
 
     def composed_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
-        loader(param, loaded_weight)
-        param.data.copy_(fn(param))
-        return
+        if isinstance(loader, _ShardedWeightLoader):
+            # Assemble raw values, including masked entries and CPU padding.
+            # Only the final copy should be visible to checkpoint observers.
+            raw = torch.empty_like(param)
+            dst, src = loader.select(raw, loaded_weight)
+            if dst.numel() == 1 and src.numel() == 1:
+                dst.fill_(src.item())
+            else:
+                assert dst.size() == src.size(), (
+                    f"Attempted to load weight ({src.size()}) into parameter ({dst.size()})"
+                )
+                dst[...] = src
+        else:
+            # Custom loaders can depend on the parameter's attributes or prior contents.
+            loader(param, loaded_weight)
+            raw = param
+        param.data.copy_(fn(raw))
 
     return composed_loader
 
