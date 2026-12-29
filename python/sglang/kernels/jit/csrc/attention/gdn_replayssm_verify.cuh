@@ -1,5 +1,7 @@
-// GDN ReplaySSM target verify on SM100 for a bf16 checkpoint and the compact (d, k, g) ring: outputs of up to 4
+// GDN ReplaySSM target verify on SM100/SM103 for a bf16 checkpoint and the compact (d, k, g) ring: outputs of up to 4
 // draft tokens per request and this window's ring records. One CTA per (request, key head), TMA to tcgen05.
+
+#pragma once
 
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
@@ -1023,9 +1025,9 @@ struct GdnReplaySSMVerify {
       const tvm::ffi::TensorView write_pos,
       const tvm::ffi::TensorView cache_base,
       const tvm::ffi::TensorView is_flush,
-      double scale,
-      int64_t null_block_id,
-      int64_t kernel) {
+      float scale,
+      int32_t null_block_id,
+      int32_t kernel) {
     using namespace host;
     using namespace gdn_replayssm_verify;
     auto T_ = SymbolicSize{"tokens"};
@@ -1037,57 +1039,130 @@ struct GdnReplaySSMVerify {
     auto B1_ = SymbolicSize{"rows_plus_one"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
-    TensorMatcher({T_, H_, kD}).with_dtype<bf16_t>().with_device(device).with_strides({-1, kD, 1}).verify(q);
-    TensorMatcher({T_, H_, kD}).with_dtype<bf16_t>().with_device(device).with_strides({-1, kD, 1}).verify(k);
-    TensorMatcher({T_, HV_, kD}).with_dtype<bf16_t>().with_device(device).with_strides({-1, kD, 1}).verify(v);
-    TensorMatcher({T_, HV_}).with_dtype<bf16_t>().with_device(device).with_strides({-1, 1}).verify(a);
-    TensorMatcher({T_, HV_}).with_dtype<bf16_t>().with_device(device).with_strides({-1, 1}).verify(b);
-    TensorMatcher({HV_}).with_dtype<fp32_t, bf16_t>().with_device(device).with_strides({1}).verify(A_log);
-    TensorMatcher({HV_}).with_dtype<fp32_t, bf16_t>().with_device(device).with_strides({1}).verify(dt_bias);
-    TensorMatcher({T_, HV_, kD}).with_dtype<bf16_t>().with_device(device).with_strides({-1, kD, 1}).verify(o);
-    TensorMatcher({Slots_, HV_, kD, kD})
+    TensorMatcher({T_, H_, kD})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .with_strides({-1, kD, 1})
+        .ensure_alignment(16)
+        .verify(q);
+    TensorMatcher({T_, H_, kD})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .with_strides({-1, kD, 1})
+        .ensure_alignment(16)
+        .verify(k);
+    TensorMatcher({T_, HV_, kD})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .with_strides({-1, kD, 1})
+        .verify(v);
+    TensorMatcher({T_, HV_})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .with_strides({-1, 1})
+        .verify(a);
+    TensorMatcher({T_, HV_})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .with_strides({-1, 1})
+        .verify(b);
+    TensorMatcher({HV_})  //
+        .with_dtype<fp32_t, bf16_t>()
+        .with_device(device)
+        .with_strides({1})
+        .verify(A_log);
+    TensorMatcher({HV_})  //
+        .with_dtype<fp32_t, bf16_t>()
+        .with_device(device)
+        .with_strides({1})
+        .verify(dt_bias);
+    TensorMatcher({T_, HV_, kD})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .with_strides({-1, kD, 1})
+        .verify(o);
+    TensorMatcher({Slots_, HV_, kD, kD})  //
         .with_dtype<bf16_t>()
         .with_device(device)
         .with_strides({-1, kD * kD, kD, 1})
+        .ensure_alignment(16)
         .verify(h0);
-    TensorMatcher({Rings_, HV_, kL, kD})
+    TensorMatcher({Rings_, HV_, kL, kD})  //
         .with_dtype<bf16_t>()
         .with_device(device)
         .with_strides({-1, kL * kD, kD, 1})
-        .verify(d_hi)
+        .verify(d_hi);
+    TensorMatcher({Rings_, HV_, kL, kD})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .with_strides({-1, kL * kD, kD, 1})
         .verify(d_lo);
-    TensorMatcher({Rings_, H_, kL, kD})
+    TensorMatcher({Rings_, H_, kL, kD})  //
         .with_dtype<bf16_t>()
         .with_device(device)
         .with_strides({-1, kL * kD, kD, 1})
-        .verify(k_hi)
+        .ensure_alignment(16)
+        .verify(k_hi);
+    TensorMatcher({Rings_, H_, kL, kD})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .with_strides({-1, kL * kD, kD, 1})
+        .ensure_alignment(16)
         .verify(k_lo);
-    TensorMatcher({Rings_, HV_, kL}).with_dtype<fp32_t>().with_device(device).with_strides({-1, kL, 1}).verify(g);
-    TensorMatcher({B1_}).with_dtype<int32_t, int64_t>().with_device(device).with_strides({-1}).verify(qsl);
-    TensorMatcher({B_}).with_dtype<int32_t, int64_t>().with_device(device).with_strides({-1}).verify(state_idx);
-    TensorMatcher({B_}).with_dtype<int32_t, int64_t>().with_device(device).with_strides({-1}).verify(ring_idx);
-    TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).with_strides({-1}).verify(write_pos);
-    TensorMatcher({-1}).with_dtype<int32_t>().with_device(device).with_strides({-1}).verify(cache_base);
-    TensorMatcher({-1}).with_dtype<int8_t>().with_device(device).with_strides({-1}).verify(is_flush);
-    const int64_t rows = B_.unwrap();
-    const int64_t num_h = H_.unwrap();
-    const int64_t num_hv = HV_.unwrap();
-    const int64_t slots = Slots_.unwrap();
-    RuntimeCheck(B1_.unwrap() == rows + 1, "query_start_loc needs rows + 1 entries");
-    RuntimeCheck(num_h > 0 && num_hv % num_h == 0, "value heads must be a multiple of key heads");
-    const auto aligned = [](const tvm::ffi::TensorView t) {
-      return reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0 && t.stride(0) % 8 == 0;
-    };
-    RuntimeCheck(
-        aligned(q) && aligned(k) && aligned(h0) && aligned(k_hi) && aligned(k_lo),
-        "q, k, the checkpoint and the key rings must be 16-byte aligned per row");
-    if (rows == 0 || slots == 0) return;
+    TensorMatcher({Rings_, HV_, kL})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .with_strides({-1, kL, 1})
+        .verify(g);
+    TensorMatcher({B1_})  //
+        .with_dtype<int32_t, int64_t>()
+        .with_device(device)
+        .with_strides({-1})
+        .verify(qsl);
+    TensorMatcher({B_})  //
+        .with_dtype<int32_t, int64_t>()
+        .with_device(device)
+        .with_strides({-1})
+        .verify(state_idx);
+    TensorMatcher({B_})  //
+        .with_dtype<int32_t, int64_t>()
+        .with_device(device)
+        .with_strides({-1})
+        .verify(ring_idx);
+    TensorMatcher({Rings_})  //
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .with_strides({-1})
+        .verify(write_pos);
+    TensorMatcher({Rings_})  //
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .with_strides({-1})
+        .verify(cache_base);
+    TensorMatcher({Rings_})  //
+        .with_dtype<int8_t>()
+        .with_device(device)
+        .with_strides({-1})
+        .verify(is_flush);
+    const auto tokens = T_.unwrap();
+    const auto rows = B_.unwrap();
+    const auto num_h = H_.unwrap();
+    const auto num_hv = HV_.unwrap();
+    const auto slots = Slots_.unwrap();
+    const auto rings = Rings_.unwrap();
+    CHECK_HOST(B1_.unwrap() == rows + 1) << B1_.unwrap() << ' ' << rows;
+    CHECK_HOST(num_h > 0 && num_hv > 0 && num_hv % num_h == 0) << num_hv << ' ' << num_h;
+    CHECK_HOST(kernel == 0 || kernel == 1 || kernel == 2) << kernel;
+    if (rows == 0 || tokens == 0) return;
+    CHECK_HOST(slots > 0);
+    CHECK_HOST(rings > 0);
+    const auto h0_stride = slots > 1 ? h0.stride(0) : num_hv * kD * kD;
     const auto params = Params{
         .h0_map = tma::make_map(
             h0.data_ptr(),
             CU_TENSOR_MAP_DATA_TYPE_UINT16,
             {kD, static_cast<cuuint64_t>(num_hv * kD), static_cast<cuuint64_t>(slots)},
-            {kD * 2, static_cast<cuuint64_t>(h0.stride(0) * 2)},
+            {kD * 2, static_cast<cuuint64_t>(h0_stride * 2)},
             {kD / 2, kD, 1},
             {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B}),
         .q = static_cast<const uint16_t*>(q.data_ptr()),
@@ -1126,9 +1201,9 @@ struct GdnReplaySSMVerify {
         .s_wp = write_pos.stride(0),
         .s_cb = cache_base.stride(0),
         .s_fl = is_flush.stride(0),
-        .scale = static_cast<float>(scale),
+        .scale = scale,
         .hv_per_h = static_cast<int32_t>(num_hv / num_h),
-        .null_block_id = static_cast<int32_t>(null_block_id),
+        .null_block_id = null_block_id,
         .qsl64 = qsl.dtype().bits == 64,
         .si64 = state_idx.dtype().bits == 64,
         .ri64 = ring_idx.dtype().bits == 64,

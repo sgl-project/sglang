@@ -86,7 +86,6 @@ from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.device import (
     is_gfx95_supported,
     is_pin_memory_available,
-    is_sm100_supported,
 )
 from sglang.srt.utils.log_utils import rank0_log
 
@@ -862,18 +861,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # Checked once at the first lossless verify (see
         # _assert_lossless_verify_kernel).
         self._lossless_kernel_checked = False
-        # The kernel's KernelSpec admits SM100 and SM103 only; other GPUs keep Triton.
-        self._replayssm_verify_cuda = (
-            envs.SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA.get()
-            and is_sm100_supported()
-            and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
-        )
-        if self._replayssm_verify_cuda:
-            from sglang.kernels.ops.attention.linear.gdn_replayssm_verify_cuda import (
-                prewarm_gdn_replayssm_verify_cuda,
-            )
-
-            prewarm_gdn_replayssm_verify_cuda()
+        self._replayssm_verify_cuda = self._init_replayssm_verify_cuda(model_runner)
         # A prefill batch never holds more requests than the pool.
         self.prefill_graph_max_seqs = min(
             self.req_to_token_pool.size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get()
@@ -2411,66 +2399,45 @@ class GDNAttnBackend(MambaAttnBackendBase):
             replayssm_beta=layer_cache.replayssm_beta,
         )
 
-    def _replayssm_target_verify_cuda(
-        self,
-        *,
-        layer: RadixLinearAttention,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        a: torch.Tensor,
-        b: torch.Tensor,
-        out: torch.Tensor,
-        mamba_pool: MambaPool,
-        layer_cache: "MambaPool.SpeculativeState",
-        cache_indices: torch.Tensor,
-        replay_indices: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        draft_token_num: int,
-    ) -> bool:
-        """Runs the SM100 CUDA verify into ``out``; returns False for other layouts and
-        for batches small enough that the Triton verify is faster."""
-        if cache_indices.shape[0] <= _REPLAYSSM_VERIFY_TRITON_MAX_BATCH:
+    def _init_replayssm_verify_cuda(self, model_runner: ModelRunner) -> bool:
+        """Check static SM100/SM103 + compact bf16 ring support once and prewarm
+        the JIT module before CUDA-graph capture."""
+        if not envs.SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA.get():
             return False
-        from sglang.kernels.ops.attention.linear.gdn_replayssm_verify_cuda import (
-            gdn_replayssm_verify_cuda,
-            gdn_replayssm_verify_cuda_supported,
-        )
-
-        verify_args = dict(
-            q=q,
-            k=k,
-            v=v,
-            a=a,
-            b=b,
-            A_log=layer.A_log.detach(),
-            dt_bias=layer.dt_bias.detach(),
-            checkpoint_state=layer_cache.temporal,
-            d_cache=layer_cache.replayssm_d,
-            k_cache=layer_cache.replayssm_k,
-            g_cache=layer_cache.replayssm_g,
-            d_residual_cache=layer_cache.replayssm_rawv,
-            k_residual_cache=layer_cache.replayssm_rawk,
-            query_start_loc=query_start_loc,
-            ssm_state_indices=cache_indices,
-            replay_indices=replay_indices,
-            write_pos=mamba_pool.replayssm_spec_write_pos,
-            cache_base=mamba_pool.replayssm_cache_base,
-        )
-        is_flush = mamba_pool.replayssm_is_flush
-        if not gdn_replayssm_verify_cuda_supported(
-            **verify_args,
-            is_flush=is_flush,
-            beta_cache=layer_cache.replayssm_beta,
-            max_spec_len=draft_token_num,
+        mamba_pool = self.state_pool
+        mamba_cache = mamba_pool.mamba_cache
+        if (
+            mamba_pool.replayssm_is_kda
+            or mamba_pool.replayssm_spec_fold
+            or mamba_pool.replayssm_cache_base is None
+            or mamba_cache.replayssm_d is None
+            or mamba_cache.replayssm_k is None
         ):
             return False
-        gdn_replayssm_verify_cuda(
-            **verify_args,
-            out=out,
-            is_flush=is_flush,
-            scale=layer.head_k_dim**-0.5,
+        from sglang.kernels.ops.attention.linear.gdn_replayssm_verify_cuda import (
+            can_use_gdn_replayssm_verify_cuda,
+            prewarm_gdn_replayssm_verify_cuda,
         )
+
+        _, _, num_v_heads, head_v_dim, head_k_dim = mamba_cache.temporal.shape
+        _, _, num_k_heads, ring_len, _ = mamba_cache.replayssm_k.shape
+        if not can_use_gdn_replayssm_verify_cuda(
+            io_dtype=model_runner.dtype,
+            state_dtype=mamba_cache.temporal.dtype,
+            ring_dtype=mamba_cache.replayssm_d.dtype,
+            head_k_dim=head_k_dim,
+            head_v_dim=head_v_dim,
+            ring_len=ring_len,
+            num_k_heads=num_k_heads,
+            num_v_heads=num_v_heads,
+            has_residuals=(
+                mamba_cache.replayssm_rawv is not None
+                and mamba_cache.replayssm_rawk is not None
+            ),
+            has_beta_cache=mamba_cache.replayssm_beta is not None,
+        ):
+            return False
+        prewarm_gdn_replayssm_verify_cuda()
         return True
 
     def _replayssm_target_verify(
@@ -2516,24 +2483,41 @@ class GDNAttnBackend(MambaAttnBackendBase):
         d_cache = layer_cache.replayssm_d  # [slots, HV, L, V]
         max_cache_len = d_cache.shape[-2]  # ring length L
         out = q.new_empty(seq_len, HV, V)
-        if self._replayssm_verify_cuda and (
-            self._replayssm_target_verify_cuda(
-                layer=layer,
-                q=q,
-                k=k,
-                v=v,
-                a=a,
-                b=b,
-                out=out,
-                mamba_pool=mamba_pool,
-                layer_cache=layer_cache,
-                cache_indices=cache_indices,
-                replay_indices=replay_indices,
-                query_start_loc=query_start_loc,
-                draft_token_num=draft_token_num,
-            )
+        batch_size = query_start_loc.shape[0] - 1
+        if (
+            self._replayssm_verify_cuda
+            and batch_size > _REPLAYSSM_VERIFY_TRITON_MAX_BATCH
         ):
-            return out.reshape(value.shape)
+            from sglang.kernels.ops.attention.linear.gdn_replayssm_verify_cuda import (
+                MAX_SPEC_LEN,
+                gdn_replayssm_verify_cuda,
+            )
+
+            if draft_token_num <= MAX_SPEC_LEN:
+                gdn_replayssm_verify_cuda(
+                    q=q,
+                    k=k,
+                    v=v,
+                    a=a,
+                    b=b,
+                    A_log=layer.A_log.detach(),
+                    dt_bias=layer.dt_bias.detach(),
+                    checkpoint_state=layer_cache.temporal,
+                    d_cache=d_cache,
+                    k_cache=layer_cache.replayssm_k,
+                    g_cache=layer_cache.replayssm_g,
+                    d_residual_cache=layer_cache.replayssm_rawv,
+                    k_residual_cache=layer_cache.replayssm_rawk,
+                    out=out,
+                    query_start_loc=query_start_loc,
+                    ssm_state_indices=cache_indices[:batch_size],
+                    replay_indices=replay_indices[:batch_size],
+                    write_pos=mamba_pool.replayssm_spec_write_pos,
+                    cache_base=mamba_pool.replayssm_cache_base,
+                    is_flush=mamba_pool.replayssm_is_flush,
+                    scale=K**-0.5,
+                )
+                return out.reshape(value.shape)
         self.replayssm_dispatcher.verify(
             q=q,
             k=k,

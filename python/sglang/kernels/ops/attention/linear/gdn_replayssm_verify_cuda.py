@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -19,12 +20,20 @@ if TYPE_CHECKING:
 
 _DIM = 128
 _RING = 16
-_MAX_SPEC_LEN = 4
-_INDEX_DTYPES = (torch.int32, torch.int64)
+MAX_SPEC_LEN = 4
+
+
+def _is_supported_arch() -> bool:
+    arch = current_arch()
+    return arch.is_sm(10, 0) or arch.is_sm(10, 3)
 
 
 @cache_once
 def _jit_gdn_replayssm_verify_module() -> Module:
+    if not _is_supported_arch():
+        raise RuntimeError(
+            "gdn_replayssm_verify_cuda requires CUDA SM100 or SM103 (tcgen05)"
+        )
     args = make_cpp_args(is_arch_support_pdl())
     return load_jit(
         "gdn_replayssm_verify",
@@ -39,83 +48,33 @@ def prewarm_gdn_replayssm_verify_cuda() -> None:
     _jit_gdn_replayssm_verify_module()
 
 
-def _rows_16_byte_aligned(t: torch.Tensor) -> bool:
-    return t.data_ptr() % 16 == 0 and t.stride(0) % 8 == 0
-
-
-def _inner_contiguous(t: torch.Tensor) -> bool:
-    return t[:1].is_contiguous()
-
-
-def gdn_replayssm_verify_cuda_supported(
+def can_use_gdn_replayssm_verify_cuda(
     *,
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    a: torch.Tensor,
-    b: torch.Tensor,
-    A_log: torch.Tensor,
-    dt_bias: torch.Tensor,
-    checkpoint_state: torch.Tensor,
-    d_cache: torch.Tensor,
-    k_cache: torch.Tensor,
-    g_cache: torch.Tensor,
-    d_residual_cache: torch.Tensor | None,
-    k_residual_cache: torch.Tensor | None,
-    beta_cache: torch.Tensor | None,
-    query_start_loc: torch.Tensor,
-    ssm_state_indices: torch.Tensor,
-    replay_indices: torch.Tensor,
-    write_pos: torch.Tensor,
-    cache_base: torch.Tensor,
-    is_flush: torch.Tensor,
-    max_spec_len: int,
+    io_dtype: torch.dtype,
+    state_dtype: torch.dtype,
+    ring_dtype: torch.dtype,
+    head_k_dim: int,
+    head_v_dim: int,
+    ring_len: int,
+    num_k_heads: int,
+    num_v_heads: int,
+    has_residuals: bool,
+    has_beta_cache: bool,
 ) -> bool:
-    """Whether the kernel implements this layout; the caller checks for SM100 or SM103."""
-    if d_residual_cache is None or k_residual_cache is None or beta_cache is not None:
-        return False
-    half = (
-        q,
-        k,
-        v,
-        a,
-        b,
-        checkpoint_state,
-        d_cache,
-        k_cache,
-        d_residual_cache,
-        k_residual_cache,
-    )
+    """Whether the SM100/SM103 tcgen05 verify kernel supports this static pool/model config."""
     return (
-        max_spec_len <= _MAX_SPEC_LEN
-        and v.shape[1] % q.shape[1] == 0
-        and all(t.dtype == torch.bfloat16 for t in half)
-        and g_cache.dtype == torch.float32
-        and A_log.dtype in (torch.float32, torch.bfloat16)
-        and dt_bias.dtype in (torch.float32, torch.bfloat16)
-        and A_log.is_contiguous()
-        and dt_bias.is_contiguous()
-        and tuple(checkpoint_state.shape[2:]) == (_DIM, _DIM)
-        and q.shape[-1] == _DIM
-        and v.shape[-1] == _DIM
-        and tuple(d_cache.shape[2:]) == tuple(k_cache.shape[2:]) == (_RING, _DIM)
-        and d_residual_cache.shape == d_cache.shape
-        and k_residual_cache.shape == k_cache.shape
-        and query_start_loc.dtype in _INDEX_DTYPES
-        and ssm_state_indices.dtype in _INDEX_DTYPES
-        and replay_indices.dtype in _INDEX_DTYPES
-        and ssm_state_indices.shape[0]
-        == replay_indices.shape[0]
-        == query_start_loc.shape[0] - 1
-        and write_pos.dtype == torch.int32
-        and cache_base.dtype == torch.int32
-        and is_flush.dtype == torch.int8
-        and all(_inner_contiguous(t) for t in half)
-        and _inner_contiguous(g_cache)
-        and all(
-            _rows_16_byte_aligned(t)
-            for t in (q, k, checkpoint_state, k_cache, k_residual_cache)
-        )
+        _is_supported_arch()
+        and io_dtype == torch.bfloat16
+        and state_dtype == torch.bfloat16
+        and ring_dtype == torch.bfloat16
+        and head_k_dim == _DIM
+        and head_v_dim == _DIM
+        and ring_len == _RING
+        and num_k_heads > 0
+        and num_v_heads > 0
+        and num_v_heads % num_k_heads == 0
+        and has_residuals
+        and not has_beta_cache
     )
 
 
@@ -166,7 +125,7 @@ def gdn_replayssm_verify_cuda(
         write_pos,
         cache_base,
         is_flush,
-        float(scale),
+        scale,
         null_block_id,
         kernel,
     )

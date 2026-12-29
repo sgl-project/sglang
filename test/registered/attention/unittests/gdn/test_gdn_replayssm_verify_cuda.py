@@ -15,8 +15,8 @@ pytestmark = [
     pytest.mark.skipif(
         not torch.cuda.is_available()
         or torch.version.hip is not None
-        or torch.cuda.get_device_capability()[0] != 10,
-        reason="the CUDA verify needs tcgen05 (SM100)",
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+        reason="the CUDA verify needs tcgen05 (SM100 or SM103)",
     ),
 ]
 
@@ -143,17 +143,6 @@ def _triton(case, spec_len):
     return out
 
 
-def _supported(case, spec_len, **override):
-    from sglang.kernels.ops.attention.linear.gdn_replayssm_verify_cuda import (
-        gdn_replayssm_verify_cuda_supported,
-    )
-
-    args = dict(case)
-    args.update(beta_cache=None, max_spec_len=spec_len)
-    args.update(override)
-    return gdn_replayssm_verify_cuda_supported(**args)
-
-
 def _written_records(case, spec_len):
     """[ring row, record] mask of the ring records a verify of this case writes."""
     written = torch.zeros(SLOTS, RING, dtype=torch.bool, device=DEVICE)
@@ -180,7 +169,6 @@ def _close(a, b, rel):
 @pytest.mark.parametrize("kernel", [1, 2])
 def test_matches_triton_verify(seed, spec_len, index_dtype, strided, kernel):
     case = _case(seed, spec_len=spec_len, index_dtype=index_dtype, strided=strided)
-    assert _supported(case, spec_len)
     cuda, triton = _clone(case), _clone(case)
     out_cuda, out_triton = _cuda(cuda, kernel), _triton(triton, spec_len)
     _close(out_cuda, out_triton, 1e-2)
@@ -209,7 +197,6 @@ def test_matches_triton_verify(seed, spec_len, index_dtype, strided, kernel):
 def test_value_head_ratios_match_triton(hv):
     """Matches the Triton verify with one, two and four value heads per key head."""
     case = _case(1, hv=hv)
-    assert _supported(case, 4)
     _close(_cuda(_clone(case)), _triton(_clone(case), 4), 1e-2)
 
 
@@ -224,7 +211,6 @@ def test_value_head_ratios_match_triton(hv):
 )
 def test_gate_parameter_dtypes(gate_dtypes):
     case = _case(4, gate_dtypes=gate_dtypes)
-    assert _supported(case, 4)
     cuda, triton = _clone(case), _clone(case)
     _close(_cuda(cuda), _triton(triton, 4), 1e-2)
     _close(cuda["g_cache"], triton["g_cache"], 1e-6)
@@ -266,7 +252,6 @@ def test_many_rows_match_triton(rows, kernel):
         cache_base=torch.randint(0, RING, (rows + 1,), generator=cpu).int().to(DEVICE),
         is_flush=torch.zeros(rows + 1, dtype=torch.int8, device=DEVICE),
     )
-    assert _supported(case, spec_len)
     cuda, triton = _clone(case), _clone(case)
     _close(_cuda(cuda, kernel), _triton(triton, spec_len), 1e-2)
     _close(
@@ -350,41 +335,6 @@ def test_cuda_graph_replay():
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out.view(torch.int16), eager.view(torch.int16))
-
-
-def test_other_layouts_keep_the_triton_verify():
-    case = _case(0)
-    assert _supported(case, 4)
-    assert not _supported(case, 5)
-    assert not _supported(case, 4, d_residual_cache=None)
-    assert not _supported(case, 4, beta_cache=case["g_cache"])
-    assert not _supported(case, 4, checkpoint_state=case["checkpoint_state"].float())
-    assert not _supported(case, 4, q=case["q"][:, :, 1:])
-    rows = case["ssm_state_indices"]
-    assert not _supported(case, 4, ssm_state_indices=torch.cat([rows, rows[:1]]))
-
-
-def test_small_batches_stay_on_triton():
-    """Up to the threshold the backend leaves the verify to the Triton kernel."""
-    from sglang.srt.layers.attention.linear import gdn_backend
-
-    backend = gdn_backend.GDNAttnBackend.__new__(gdn_backend.GDNAttnBackend)
-    batch = gdn_backend._REPLAYSSM_VERIFY_TRITON_MAX_BATCH
-    assert not backend._replayssm_target_verify_cuda(
-        layer=None,
-        q=None,
-        k=None,
-        v=None,
-        a=None,
-        b=None,
-        out=None,
-        mamba_pool=None,
-        layer_cache=None,
-        cache_indices=torch.zeros(batch, dtype=torch.int32, device=DEVICE),
-        replay_indices=None,
-        query_start_loc=None,
-        draft_token_num=4,
-    )
 
 
 if __name__ == "__main__":
