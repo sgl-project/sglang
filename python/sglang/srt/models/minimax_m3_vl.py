@@ -104,7 +104,9 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         self.pp_group = get_parallel().pp_group
 
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
-        self.language_model_only = config.language_model_only
+        self.language_model_only = bool(getattr(config, "language_model_only", False))
+        self.encoder_only = bool(getattr(config, "encoder_only", False))
+        self.language_only = bool(getattr(config, "language_only", False))
 
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
@@ -142,13 +144,15 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
             )
 
         self.encoder_processor = None
-        if config.encoder_only:
+        if self.encoder_only:
             from sglang.srt.managers.tokenizer_manager import get_processor_wrapper
 
             self.encoder_processor = get_processor_wrapper()
             self.model = None
             self.lm_head = None
             self.logits_processor = None
+            self.is_mrope_enabled = False
+            self.capture_aux_hidden_states = False
             return
 
         text_config = config.text_config
@@ -376,7 +380,7 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                 continue
 
             if name.startswith("language_model."):
-                if self.config.encoder_only:
+                if self.config.encoder_only or self.model is None:
                     continue
                 self._load_llm_weight(
                     name[len("language_model.") :],
@@ -396,9 +400,11 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                 name, loaded_weight, params_dict, vit_qkv_weights, vit_qkv_biases
             )
 
-        merge_vit_qkv_weights(vit_qkv_weights, vit_qkv_biases, params_dict)
+        if not self.language_model_only and self.vision_tower is not None:
+            merge_vit_qkv_weights(vit_qkv_weights, vit_qkv_biases, params_dict)
 
-        build_minimax_fused_qkv_index(self)
+        if self.model is not None:
+            build_minimax_fused_qkv_index(self)
 
     def _load_llm_weight(
         self,

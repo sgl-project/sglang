@@ -168,6 +168,11 @@ def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
         snapshot.load()
     except OSError as e:
         raise ValueError(f"Could not decode image: {e}") from e
+    if image._exif:
+        try:
+            snapshot.info["exif"] = image.getexif().tobytes()
+        except Exception:
+            pass
     payload = snapshot.tobytes()
     palette = snapshot.palette.tobytes() if snapshot.palette is not None else b""
     palette_mode = (
@@ -508,6 +513,23 @@ def build_artifact_key(
     return _digest_bytes(_canonical_json(payload))
 
 
+def metadata_item_hash(artifact_key: str) -> int:
+    """Derive a ``MultimodalDataItem.hash`` from an artifact identity.
+
+    Shared by full preprocessing, EPD encoders, and metadata-only PD decode
+    workers for processors with deterministic artifact keys. Equal artifact
+    keys imply equal preprocessed features, so radix prefixes keyed by this
+    hash are shared across roles only by identically preprocessed media.
+    """
+    artifact_key = parse_content_hash(artifact_key)
+    assert artifact_key is not None
+    return int.from_bytes(
+        bytes.fromhex(artifact_key[len(CONTENT_HASH_PREFIX) :])[:8],
+        byteorder="big",
+        signed=False,
+    )
+
+
 def _multimodal_item_identity_payload(
     *,
     feature: Any = None,
@@ -632,6 +654,7 @@ def build_processor_fingerprint(
     hf_config: Any,
     *,
     extra: Optional[Mapping[str, Any]] = None,
+    include_server_mm_config: bool = True,
 ) -> str:
     """Fingerprint preprocessing choices that can change processor output.
 
@@ -646,17 +669,25 @@ def build_processor_fingerprint(
         if isinstance(processor, PreprocessFingerprintProvider)
         else {}
     )
-    hf_payload = hf_config.to_dict()
+    hf_payload = hf_config.to_dict() if hf_config is not None else {}
+    try:
+        model_rev = get_model().revision
+    except ValueError:
+        model_rev = None
     payload = {
         "transformers": transformers.__version__,
         "processor_class": f"{type(processor).__module__}.{type(processor).__qualname__}",
         "model_type": hf_payload.get("model_type"),
         "architectures": hf_payload.get("architectures"),
         "model_config": hf_payload,
-        "model_revision": get_model().revision,
-        "processor_revision": get_model().revision,
-        "mm_process_config": get_mm().mm_process_config or {},
+        "model_revision": model_rev,
+        "processor_revision": model_rev,
         "processor": processor_payload,
         "extra": extra or {},
     }
+    if include_server_mm_config:
+        try:
+            payload["mm_process_config"] = get_mm().mm_process_config or {}
+        except ValueError:
+            payload["mm_process_config"] = {}
     return _digest_bytes(_canonical_json(payload))

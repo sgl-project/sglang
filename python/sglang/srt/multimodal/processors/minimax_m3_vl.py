@@ -3,22 +3,43 @@
 """HF processor classes live in sglang.srt.configs.minimax_vl_processor to avoid circular imports with model classes."""
 
 import asyncio
+import dataclasses
+import io
 import itertools
 import math
+from array import array
 from contextlib import nullcontext
 from functools import cached_property, partial
 from typing import Any, Dict, List, Optional, Tuple
 
+import msgspec
 import torch
 import torchvision
 import torchvision.transforms.v2.functional as tvF
-from PIL import Image
+from PIL import ExifTags, Image
 from torchvision.transforms import InterpolationMode
 
 from sglang.srt.arg_groups.model_override_base import model_config_of
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
-from sglang.srt.multimodal.media_io import ImageData, VideoData
+from sglang.srt.multimodal.cache import (
+    MediaSnapshot,
+    build_artifact_key,
+    build_processor_fingerprint,
+    metadata_item_hash,
+    parse_content_hash,
+    resolve_multimodal_item_identity,
+    snapshot_media,
+)
+from sglang.srt.multimodal.media_budget import decoding_admitted_media
+from sglang.srt.multimodal.media_errors import media_load_error
+from sglang.srt.multimodal.media_io import (
+    CLIENT_MEDIA_EXCEPTIONS,
+    ImageData,
+    VideoData,
+    load_image,
+    smart_to_rgb,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
@@ -111,41 +132,6 @@ def _video_fps(item: Any) -> Any:
             fps if fps is not None else (item.get("preprocess_kwargs") or {}).get("fps")
         )
     return None
-
-
-def _resize_image_to_long_side(
-    image: Image.Image, factor: int, max_long_side_pixel: int
-) -> Image.Image:
-    width, height = image.size
-    new_h, new_w = _compute_aligned_size(height, width, factor, max_long_side_pixel)
-    if new_h * new_w > MAX_IMAGE_PIXELS:
-        raise ValueError(
-            f"image pixels exceed {MAX_IMAGE_PIXELS}, got {new_h * new_w} "
-            f"({new_w}x{new_h})"
-        )
-    if (new_w, new_h) == image.size:
-        return image
-    return image.resize((new_w, new_h), Image.Resampling.BICUBIC)
-
-
-def _resize_image_to_max_pixels(
-    image: Image.Image, factor: int, max_pixels: int
-) -> Image.Image:
-    pixels = tvF.pil_to_tensor(image)
-    height, width = pixels.shape[-2:]
-    new_height, new_width = smart_resize(
-        height=height, width=width, factor=factor, max_pixels=max_pixels
-    )
-    if (new_height, new_width) == (height, width):
-        return image
-    # Matches the HF torchvision backend; transforms v1 resize gives other pixels.
-    resized = tvF.resize(
-        pixels.unsqueeze(0),
-        [new_height, new_width],
-        interpolation=InterpolationMode.BICUBIC,
-        antialias=True,
-    )
-    return Image.fromarray(resized[0].permute(1, 2, 0).numpy())
 
 
 def _check_video_pixels(num_frames: int, height: int, width: int) -> None:
@@ -285,41 +271,185 @@ def video_resize_config(video_processor) -> Tuple[int, Tuple[int, int]]:
     return image_factor, max_size
 
 
+_RESIZE_ONLY_IMAGE_KEYS = frozenset(
+    {"do_resize", "max_pixels", "min_pixels", "max_size"}
+)
+
+
+class _ImagePlan(msgspec.Struct, frozen=True):
+    snapshot: MediaSnapshot
+    method: str
+    height: int
+    width: int
+    grid: List[int]
+    key: str
+    item_hash: int
+
+
+def _read_pil_exif_orientation(image: Image.Image) -> int:
+    try:
+        orientation = image.getexif().get(ExifTags.Base.Orientation, 1)
+    except Exception:
+        return 1
+    return orientation if orientation in (2, 3, 4, 5, 6, 7, 8) else 1
+
+
+def _image_options(item: Any) -> dict:
+    if isinstance(item, ImageData):
+        return dict(item.preprocess_kwargs or {})
+    if isinstance(item, dict) and "format" not in item:
+        opts = dict(item.get("preprocess_kwargs") or {})
+        for k in _RESIZE_ONLY_IMAGE_KEYS:
+            if k in item and k not in opts:
+                opts[k] = item[k]
+        return opts
+    return {}
+
+
+def _normalize_image_config(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Canonicalize sequence/scalar types so tuples and JSON lists hash identically."""
+    normalized = dict(config or {})
+    max_size = normalized.get("max_size")
+    if isinstance(max_size, (list, tuple)):
+        normalized["max_size"] = [
+            int(side) if isinstance(side, int) and not isinstance(side, bool) else side
+            for side in max_size
+        ]
+    for key in ("image_mean", "image_std"):
+        val = normalized.get(key)
+        if isinstance(val, (list, tuple)):
+            normalized[key] = [
+                (
+                    float(x)
+                    if isinstance(x, (int, float)) and not isinstance(x, bool)
+                    else x
+                )
+                for x in val
+            ]
+    rescale_factor = normalized.get("rescale_factor")
+    if isinstance(rescale_factor, (int, float)) and not isinstance(
+        rescale_factor, bool
+    ):
+        normalized["rescale_factor"] = float(rescale_factor)
+    return normalized
+
+
+def _strip_resize_only_image_kwargs(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    return {k: v for k, v in (config or {}).items() if k not in _RESIZE_ONLY_IMAGE_KEYS}
+
+
+def _plan_image_resize(
+    width: int,
+    height: int,
+    *,
+    limit: Optional[int],
+    option: dict,
+    factor: int,
+    max_pixels: Optional[int],
+    default_max_size: Any = None,
+) -> Tuple[str, int, int]:
+    if option.get("do_resize") is False:
+        if any(side <= 0 or side % factor for side in (width, height)):
+            raise ValueError(
+                "MiniMax image do_resize=false requires width and height divisible "
+                f"by patch_size * spatial_merge_size ({factor}), got {(width, height)}"
+            )
+        return "native", height, width
+    image_max_pixels = option.get("max_pixels", max_pixels)
+    max_size = option.get("max_size", default_max_size)
+    if limit is None and max_size is not None:
+        limit = _check_max_long_side_pixel(
+            max(max_size) if isinstance(max_size, (list, tuple)) else max_size,
+            factor,
+        )
+    if limit is None and image_max_pixels is not None:
+        new_height, new_width = smart_resize(
+            height=height, width=width, factor=factor, max_pixels=image_max_pixels
+        )
+        return "max_pixels", new_height, new_width
+    new_height, new_width = _compute_aligned_size(
+        height, width, factor, DEFAULT_IMAGE_LONG_SIDE if limit is None else limit
+    )
+    if new_height * new_width > MAX_IMAGE_PIXELS:
+        raise ValueError(
+            f"image pixels exceed {MAX_IMAGE_PIXELS}, got {new_height * new_width} "
+            f"({new_width}x{new_height})"
+        )
+    return "long_side", new_height, new_width
+
+
+def _apply_planned_image_resize(
+    image: Image.Image, method: str, new_height: int, new_width: int
+) -> Image.Image:
+    if method == "native":
+        return image
+    if method == "max_pixels":
+        pixels = tvF.pil_to_tensor(image)
+        if (new_height, new_width) == tuple(pixels.shape[-2:]):
+            return image
+        resized = tvF.resize(
+            pixels.unsqueeze(0),
+            [new_height, new_width],
+            interpolation=InterpolationMode.BICUBIC,
+            antialias=True,
+        )
+        return Image.fromarray(resized[0].permute(1, 2, 0).numpy())
+    if (new_width, new_height) == image.size:
+        return image
+    return image.resize((new_width, new_height), Image.Resampling.BICUBIC)
+
+
 def resize_images_for_request(
-    images: list, image_data: list, *, image_processor, max_pixels: Optional[int]
+    images: list,
+    image_data: list,
+    *,
+    image_processor,
+    max_pixels: Optional[int],
+    default_max_size: Any = None,
+    default_options: Optional[Dict[str, Any]] = None,
 ) -> list:
     # The HF image processor takes one resize setting per call, so every image
     # is resized here; one without the option uses DEFAULT_IMAGE_LONG_SIDE,
     # or the HF area cap when the server sets an image max_pixels.
     factor = image_processor.patch_size * image_processor.merge_size
+    base_opts = {
+        k: v for k, v in (default_options or {}).items() if k in _RESIZE_ONLY_IMAGE_KEYS
+    }
+    items = list(image_data or [])
     limits = [
-        _check_max_long_side_pixel(_max_long_side_pixel(item), factor)
-        for item in image_data or []
+        _check_max_long_side_pixel(_max_long_side_pixel(item), factor) for item in items
     ]
+    per_item_opts = [_image_options(item) for item in items]
     if len(limits) != len(images):
-        if any(limit is not None for limit in limits):
+        if any(limit is not None for limit in limits) or any(per_item_opts):
             raise ValueError(
-                f"max_long_side_pixel needs one loaded image per image item, "
+                f"per-image options need one loaded image per image item, "
                 f"got {len(images)} images for {len(limits)} items"
             )
         limits = [None] * len(images)
+        options = [dict(base_opts) for _ in images]
+    else:
+        options = [{**base_opts, **opt} for opt in per_item_opts]
     resized = []
-    for image, limit in zip(images, limits):
+    for image, limit, option in zip(images, limits, options):
         if not isinstance(image, Image.Image):
             raise ValueError(
                 f"max_long_side_pixel requires raw image input, got "
                 f"{type(image).__name__}"
             )
-        if limit is None and max_pixels is not None:
-            resized.append(_resize_image_to_max_pixels(image, factor, max_pixels))
-        else:
-            resized.append(
-                _resize_image_to_long_side(
-                    image,
-                    factor,
-                    DEFAULT_IMAGE_LONG_SIDE if limit is None else limit,
-                )
-            )
+        width, height = image.size
+        method, new_height, new_width = _plan_image_resize(
+            width,
+            height,
+            limit=limit,
+            option=option,
+            factor=factor,
+            max_pixels=max_pixels,
+            default_max_size=default_max_size,
+        )
+        resized.append(
+            _apply_planned_image_resize(image, method, new_height, new_width)
+        )
     return resized
 
 
@@ -397,9 +527,11 @@ def _preprocess_images_for_encoder(items: list, *, processor, image_config: dict
         items,
         image_processor=processor.image_processor,
         max_pixels=image_config.get("max_pixels"),
+        default_max_size=image_config.get("max_size"),
     )
+    call_cfg = _strip_resize_only_image_kwargs(image_config)
     return processor.image_processor(
-        images=resized, return_tensors="pt", **{**image_config, "do_resize": False}
+        images=resized, return_tensors="pt", **{**call_cfg, "do_resize": False}
     )
 
 
@@ -487,6 +619,8 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
             image_data,
             image_processor=self._processor.image_processor,
             max_pixels=self.image_config.get("max_pixels"),
+            default_max_size=self.image_config.get("max_size"),
+            default_options=self.image_config,
         )
 
     def _resize_loaded_media(
@@ -495,7 +629,10 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         # Precomputed inputs keep their own processing unless they ask for a resize.
         images_resized = bool(images) and (
             all(isinstance(image, Image.Image) for image in images)
-            or any(_max_long_side_pixel(item) is not None for item in image_data or [])
+            or any(
+                _max_long_side_pixel(item) is not None or bool(_image_options(item))
+                for item in image_data or []
+            )
         )
         if images_resized:
             images = self._resize_images_for_request(images, image_data)
@@ -549,9 +686,11 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         self.VIDEO_TOKEN_ID = self._token_id(tokenizer, self.VIDEO_TOKEN)
         self.IM_START_TOKEN_ID = self._token_id(tokenizer, self.IMAGE_START_TOKEN)
         self.IM_END_TOKEN_ID = self._token_id(tokenizer, self.IMAGE_END_TOKEN)
+        self.image_config = _normalize_image_config(self.image_config)
         self.video_fps = self.video_config.pop("fps", None)
         self.video_frame_max_size = self.video_config.pop("frame_max_size", None)
         self.video_max_frames = self.video_config.pop("max_frames", None)
+        self.processor_fingerprint: Optional[str] = None
         self._requests_in_flight = 0
 
         self.mm_tokens = MultimodalSpecialTokens(
@@ -563,6 +702,114 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         self._init_media_decode_slots()
 
     preserve_processor_input_ids = True
+    epd_prefer_tokenized_input = True
+    decode_mm_metadata_by_default = True
+    processor_fingerprint: Optional[str] = None
+    _requests_in_flight: int = 0
+
+    def preprocess_fingerprint_payload(self) -> Dict[str, Any]:
+        has_dtype = (
+            "server_args" in self.__dict__ and self.server_args is not None
+        ) or "feature_dtype" in self.__dict__
+        dtype_str = str(self.feature_dtype) if has_dtype else "unknown"
+        return {
+            "image_config": _normalize_image_config(self.image_config),
+            "feature_dtype": dtype_str,
+        }
+
+    def _ensure_processor_fingerprint(self) -> str:
+        if self.processor_fingerprint is None:
+            hf_cfg = self.__dict__.get("hf_config")
+            self.processor_fingerprint = build_processor_fingerprint(
+                self,
+                hf_cfg,
+                include_server_mm_config=False,
+                extra={"minimax_image_artifact_version": 2},
+            )
+        return self.processor_fingerprint
+
+    def _bind_cache_namespaces(self, mm_items: List[MultimodalDataItem]) -> bool:
+        self._ensure_processor_fingerprint()
+        return super()._bind_cache_namespaces(mm_items)
+
+    def _chosen_load_kwargs(self, **kwargs) -> dict:
+        load_kwargs = super()._chosen_load_kwargs(**kwargs)
+        load_kwargs["apply_exif_orientation"] = bool(self.apply_exif_orientation)
+        load_kwargs["smart_rgb_conversion"] = bool(self.smart_rgb_conversion)
+        return load_kwargs
+
+    @classmethod
+    def _decode_image_data(
+        cls,
+        data: Any,
+        *,
+        discard_alpha_channel: bool = True,
+        gpu_image_decode=None,
+        apply_exif_orientation: Optional[bool] = None,
+        smart_rgb_conversion: Optional[bool] = None,
+    ):
+        if isinstance(data, dict) and "format" not in data:
+            if "image" in data:
+                data = data["image"]
+            elif "url" in data:
+                data = data["url"]
+        if gpu_image_decode is None:
+            gpu_image_decode = cls.gpu_image_decode
+        if apply_exif_orientation is None:
+            apply_exif_orientation = cls.apply_exif_orientation
+        if smart_rgb_conversion is None:
+            smart_rgb_conversion = cls.smart_rgb_conversion
+        try:
+            img, _ = load_image(
+                data,
+                gpu_image_decode,
+                apply_exif_orientation=bool(apply_exif_orientation),
+            )
+            if isinstance(img, torch.Tensor):
+                return img
+            if discard_alpha_channel:
+                if smart_rgb_conversion:
+                    return smart_to_rgb(img)
+                if img.mode != "RGB":
+                    return img.convert("RGB")
+            img.load()
+            return img
+        except CLIENT_MEDIA_EXCEPTIONS as e:
+            error, cause = media_load_error(ValueError, Modality.IMAGE, data, e)
+        except Exception as e:
+            error, cause = media_load_error(RuntimeError, Modality.IMAGE, data, e)
+        raise error from cause
+
+    @classmethod
+    def _load_single_item(
+        cls,
+        data,
+        modality: Modality,
+        frame_count_limit=None,
+        audio_sample_rate: Optional[int] = None,
+        discard_alpha_channel=True,
+        video_decode_device: Optional[str] = None,
+        gpu_image_decode=None,
+        apply_exif_orientation: Optional[bool] = None,
+        smart_rgb_conversion: Optional[bool] = None,
+    ):
+        if modality == Modality.IMAGE and not cls._is_preprocessed_input(data):
+            return cls._decode_image_data(
+                data,
+                discard_alpha_channel=discard_alpha_channel,
+                gpu_image_decode=gpu_image_decode,
+                apply_exif_orientation=apply_exif_orientation,
+                smart_rgb_conversion=smart_rgb_conversion,
+            )
+        return super()._load_single_item(
+            data,
+            modality,
+            frame_count_limit,
+            audio_sample_rate,
+            discard_alpha_channel,
+            video_decode_device=video_decode_device,
+            gpu_image_decode=gpu_image_decode,
+        )
 
     @cached_property
     def feature_dtype(self) -> torch.dtype:
@@ -596,7 +843,7 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
     ):
         processor, _ = self._resolve_processor(processor)
         image_config = (
-            {**self.image_config, "do_resize": False}
+            {**_strip_resize_only_image_kwargs(self.image_config), "do_resize": False}
             if images_resized
             else self.image_config
         )
@@ -675,6 +922,140 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         result["attention_mask"] = torch.ones_like(result["input_ids"])
         return result
 
+    @staticmethod
+    def _is_raw_image_item(item: Any) -> bool:
+        if isinstance(item, ImageData):
+            return isinstance(item.url, (str, bytes, Image.Image))
+        if isinstance(item, (str, bytes, Image.Image)):
+            return True
+        if (
+            isinstance(item, dict)
+            and "format" not in item
+            and "pixel_values" not in item
+        ):
+            if "image" in item:
+                return isinstance(item["image"], (str, bytes, Image.Image))
+            if "url" in item:
+                return isinstance(item["url"], (str, bytes, Image.Image))
+        return False
+
+    def _extract_content_hashes(
+        self, request_obj, image_count: int
+    ) -> List[Optional[str]]:
+        content_hashes = getattr(request_obj, "mm_content_hashes", None)
+        if content_hashes is None:
+            return [None] * image_count
+        if len(content_hashes) != image_count:
+            raise ValueError("mm_content_hashes must align with image_data")
+        return list(content_hashes)
+
+    def _plan_image_from_header(
+        self, source: Any, content_hash: Optional[str] = None
+    ) -> Optional[_ImagePlan]:
+        expected = parse_content_hash(content_hash)
+        try:
+            snapshot = snapshot_media(source)
+        except (*CLIENT_MEDIA_EXCEPTIONS, OSError, TypeError, ValueError) as exc:
+            if expected is not None:
+                raise ValueError(f"Error while loading image data: {exc}") from exc
+            return None
+        if expected is not None and expected != snapshot.content_digest:
+            raise ValueError("Image content hash does not match the supplied media")
+
+        if isinstance(snapshot.data, bytes):
+            try:
+                with Image.open(io.BytesIO(snapshot.data)) as img:
+                    width, height = img.size
+                    raw_orientation = _read_pil_exif_orientation(img)
+            except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+                return None
+        elif isinstance(snapshot.data, Image.Image):
+            width, height = snapshot.data.size
+            raw_orientation = _read_pil_exif_orientation(snapshot.data)
+        else:
+            return None
+
+        effective_orientation = (
+            raw_orientation if bool(self.apply_exif_orientation) else 1
+        )
+        if effective_orientation in (5, 6, 7, 8):
+            width, height = height, width
+
+        image_processor = self._processor.image_processor
+        patch_size = int(image_processor.patch_size)
+        factor = patch_size * int(image_processor.merge_size)
+        img_cfg = _normalize_image_config(self.image_config)
+        merged_option = {
+            **{k: img_cfg[k] for k in _RESIZE_ONLY_IMAGE_KEYS if k in img_cfg},
+            **_image_options(source),
+        }
+        method, new_height, new_width = _plan_image_resize(
+            width,
+            height,
+            limit=_check_max_long_side_pixel(_max_long_side_pixel(source), factor),
+            option=merged_option,
+            factor=factor,
+            max_pixels=img_cfg.get("max_pixels"),
+            default_max_size=img_cfg.get("max_size"),
+        )
+        fingerprint = self._ensure_processor_fingerprint()
+        key = build_artifact_key(
+            snapshot.content_digest,
+            modality="image",
+            processor_fingerprint=fingerprint,
+            preprocess_kwargs={
+                **img_cfg,
+                "resize": method,
+                "height": new_height,
+                "width": new_width,
+                "exif_orientation": effective_orientation,
+            },
+        )
+        grid = [1, new_height // patch_size, new_width // patch_size]
+        return _ImagePlan(
+            snapshot=snapshot,
+            method=method,
+            height=new_height,
+            width=new_width,
+            grid=grid,
+            key=key,
+            item_hash=metadata_item_hash(key),
+        )
+
+    @staticmethod
+    def _reuse_snapshot_in_source(source: Any, plan: _ImagePlan) -> Any:
+        if not isinstance(plan.snapshot.data, (bytes, Image.Image)):
+            return source
+        if isinstance(source, ImageData):
+            return dataclasses.replace(source, url=plan.snapshot.data)
+        if isinstance(source, dict):
+            copied = dict(source)
+            if "url" in copied and "image" not in copied:
+                copied["url"] = plan.snapshot.data
+            else:
+                copied["image"] = plan.snapshot.data
+            return copied
+        if isinstance(source, (str, bytes, Image.Image)):
+            return plan.snapshot.data
+        return source
+
+    async def _resolve_image_plans(
+        self, image_data: list, request_obj
+    ) -> Optional[List[_ImagePlan]]:
+        content_hashes = self._extract_content_hashes(request_obj, len(image_data))
+        self._ensure_processor_fingerprint()
+        loop = asyncio.get_running_loop()
+        io_exec = self.__dict__.get("io_executor")
+        plans = await asyncio.gather(
+            *(
+                loop.run_in_executor(io_exec, self._plan_image_from_header, src, ch)
+                for src, ch in zip(image_data, content_hashes)
+            )
+        )
+        if any(p is None for p in plans):
+            return None
+        return list(plans)
+
     async def process_mm_data_async(
         self,
         image_data: Optional[list],
@@ -686,18 +1067,41 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         self._requests_in_flight += 1
         try:
             return await self._process_request(
-                image_data=image_data, input_text=input_text, request_obj=request_obj
+                image_data=image_data,
+                audio_data=audio_data,
+                input_text=input_text,
+                request_obj=request_obj,
             )
         finally:
             self._requests_in_flight -= 1
 
     async def _process_request(
-        self, *, image_data: Optional[list], input_text: str | list[int], request_obj
+        self,
+        *,
+        image_data: Optional[list],
+        audio_data: Optional[list] = None,
+        input_text: str | list[int],
+        request_obj,
     ) -> MultimodalProcessorOutput:
-        video_data = request_obj.video_data
+        video_data = getattr(request_obj, "video_data", None)
+        planned_images: Optional[List[_ImagePlan]] = None
+        image_data_to_load = image_data
+        if (
+            image_data
+            and not audio_data
+            and not video_data
+            and all(self._is_raw_image_item(item) for item in image_data)
+        ):
+            planned_images = await self._resolve_image_plans(image_data, request_obj)
+            if planned_images is not None:
+                image_data_to_load = [
+                    self._reuse_snapshot_in_source(src, plan)
+                    for src, plan in zip(image_data, planned_images)
+                ]
+
         base_output = await self.load_mm_data(
             prompt=input_text,
-            image_data=image_data,
+            image_data=image_data_to_load,
             video_data=video_data,
             multimodal_tokens=self.mm_tokens,
         )
@@ -714,7 +1118,7 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
                     self._resize_loaded_media,
                     images=base_output.images,
                     videos=base_output.videos,
-                    image_data=image_data,
+                    image_data=image_data_to_load,
                     video_data=video_data,
                 )
                 # On the event loop this per-image work stalls the other requests;
@@ -746,9 +1150,219 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
                 **({"input_ids": input_text} if isinstance(input_text, list) else {}),
             )
 
+        out_ids = (
+            input_ids.tolist() if isinstance(input_ids, torch.Tensor) else input_ids
+        )
+        padded_input_ids = None
+        if planned_images is not None:
+            if len(mm_items) != len(planned_images):
+                raise ValueError(
+                    f"Expected {len(planned_images)} image items, got {len(mm_items)}"
+                )
+            for item, plan in zip(mm_items, planned_images):
+                item.set_identity(
+                    resolve_multimodal_item_identity(
+                        existing_hash=plan.item_hash,
+                        modality=Modality.IMAGE.name,
+                    )
+                )
+                item.hash = plan.item_hash
+            padded_input_ids = MultimodalProcessorOutput.build_padded_input_ids(
+                out_ids, mm_items
+            )
+
         return MultimodalProcessorOutput(
-            input_ids=input_ids.tolist() if hasattr(input_ids, "tolist") else input_ids,
+            input_ids=out_ids,
+            padded_input_ids=padded_input_ids,
             mm_items=mm_items,
+            im_start_id=self.IM_START_TOKEN_ID,
+            im_end_id=self.IM_END_TOKEN_ID,
+            im_token_id=self.IM_TOKEN_ID,
+            video_token_id=self.VIDEO_TOKEN_ID,
+        )
+
+    async def process_mm_metadata_async(
+        self,
+        image_data: Optional[list],
+        audio_data: Optional[list],
+        input_text: str | list[int],
+        request_obj,
+        **kwargs,
+    ) -> Optional[MultimodalProcessorOutput]:
+        if (
+            not image_data
+            or audio_data
+            or getattr(request_obj, "video_data", None)
+            or not all(self._is_raw_image_item(item) for item in image_data)
+        ):
+            return None
+        plans = await self._resolve_image_plans(image_data, request_obj)
+        if plans is None:
+            return None
+        grids = [p.grid for p in plans]
+        item_hashes = [p.item_hash for p in plans]
+        return self.build_epd_image_output(
+            input_text,
+            torch.tensor(grids, dtype=torch.long).reshape(-1, 3),
+            item_hashes,
+        )
+
+    def epd_image_identity(self, source, content_hash=None):
+        """EPD encoder: (snapshot, plan, grid [1,h,w], item_hash) from image header only."""
+        plan = self._plan_image_from_header(source, content_hash)
+        if plan is None:
+            return None
+        return plan.snapshot, plan, plan.grid, plan.item_hash
+
+    def epd_preprocess_image(self, snapshot, plan: _ImagePlan):
+        """EPD encoder: full pixel preprocessing for a single cache-miss image."""
+        data = snapshot.data if isinstance(snapshot, MediaSnapshot) else snapshot
+        with decoding_admitted_media(data if isinstance(data, bytes) else None):
+            image = self._decode_image_data(
+                data,
+                gpu_image_decode=self.gpu_image_decode,
+                apply_exif_orientation=bool(self.apply_exif_orientation),
+                smart_rgb_conversion=bool(self.smart_rgb_conversion),
+            )
+        resized = _apply_planned_image_resize(
+            image, plan.method, plan.height, plan.width
+        )
+        call_cfg = _strip_resize_only_image_kwargs(self.image_config)
+        result = self._processor.image_processor(
+            images=[resized], return_tensors="pt", **{**call_cfg, "do_resize": False}
+        )
+        return result["pixel_values"].to(self.feature_dtype), result["image_grid_thw"]
+
+    @staticmethod
+    def _epd_prompt_tensor(prompt) -> torch.Tensor:
+        if isinstance(prompt, torch.Tensor):
+            return prompt.flatten().to(torch.long)
+        if isinstance(prompt, array) and prompt.typecode == "q":
+            if len(prompt) == 0:
+                return torch.empty(0, dtype=torch.long)
+            return torch.frombuffer(prompt, dtype=torch.int64).clone()
+        return torch.as_tensor(prompt, dtype=torch.long)
+
+    @staticmethod
+    def _int64_tensor_to_q_array(tensor: torch.Tensor) -> array:
+        arr = array("q")
+        if tensor.numel() > 0:
+            arr.frombytes(
+                tensor.detach()
+                .to(device="cpu", dtype=torch.int64)
+                .contiguous()
+                .numpy()
+                .tobytes()
+            )
+        return arr
+
+    def _epd_expand_image_tokens(
+        self, input_ids: torch.Tensor, grids: torch.Tensor
+    ) -> torch.Tensor:
+        if self.VIDEO_TOKEN_ID is not None and bool(
+            (input_ids == self.VIDEO_TOKEN_ID).any()
+        ):
+            raise ValueError(
+                "video placeholder count does not match the supplied media (0)"
+            )
+        counts = grids.prod(dim=1) // self.spatial_merge_size**2
+        if bool((counts <= 0).any()):
+            raise ValueError("Media grids must produce at least one token")
+        pos = (input_ids == self.IM_TOKEN_ID).nonzero(as_tuple=True)[0]
+        if pos.numel() != counts.numel():
+            raise ValueError(
+                f"image placeholder count ({pos.numel()}) does not match "
+                f"the supplied media ({counts.numel()})"
+            )
+        reps = torch.ones_like(input_ids)
+        reps[pos] = counts + 2
+        out = torch.repeat_interleave(input_ids, reps)
+        starts = torch.cumsum(reps, 0)[pos] - reps[pos]
+        out[starts] = self.IM_START_TOKEN_ID
+        out[starts + counts + 1] = self.IM_END_TOKEN_ID
+        return out
+
+    def build_epd_image_output(
+        self,
+        prompt,
+        grids: torch.Tensor,
+        item_hashes,
+        embeddings=None,
+        *,
+        features=None,
+        already_expanded: Optional[bool] = None,
+        as_array: bool = False,
+    ) -> MultimodalProcessorOutput:
+        """Build image MultimodalProcessorOutput from grids and unified item hashes."""
+        if isinstance(prompt, str):
+            tok = self._tokenizer or self._processor.tokenizer
+            input_ids = torch.tensor(
+                tok.encode(prompt, add_special_tokens=False), dtype=torch.long
+            )
+        else:
+            input_ids = self._epd_prompt_tensor(prompt)
+        grids = torch.as_tensor(grids, dtype=torch.long).reshape(-1, 3)
+        num_images = int(grids.shape[0])
+        counts = (grids.prod(dim=1) // self.spatial_merge_size**2).tolist()
+        if already_expanded is None:
+            already_expanded = int(
+                (input_ids == self.IM_TOKEN_ID).sum().item()
+            ) != num_images or bool((input_ids == self.IM_START_TOKEN_ID).any())
+        if not already_expanded:
+            input_ids = self._epd_expand_image_tokens(input_ids, grids)
+        offsets = _media_token_runs(input_ids.tolist(), self.IM_TOKEN_ID)
+        if len(offsets) != num_images or any(
+            end - start + 1 != count for (start, end), count in zip(offsets, counts)
+        ):
+            raise ValueError("Image token spans must match the encoder image grids")
+        if len(item_hashes) != num_images:
+            raise ValueError("Encoder item hashes must align with image grids")
+
+        items = []
+        for index, (item_hash, offset) in enumerate(zip(item_hashes, offsets)):
+            embedding = embeddings[index] if embeddings is not None else None
+            if embedding is not None and embedding.shape[0] != counts[index]:
+                raise ValueError(
+                    f"Image {index} embedding has {embedding.shape[0]} rows, "
+                    f"expected {counts[index]}"
+                )
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=features[index] if features is not None else None,
+                offsets=[offset],
+                precomputed_embeddings=embedding,
+                model_specific_data={
+                    "image_grid_thw": grids[index : index + 1].clone()
+                },
+            )
+            resolved_hash = int(item_hash) if item_hash is not None else None
+            item.set_identity(
+                resolve_multimodal_item_identity(
+                    existing_hash=resolved_hash,
+                    modality=Modality.IMAGE.name,
+                )
+            )
+            if resolved_hash is not None:
+                item.hash = resolved_hash
+            items.append(item)
+        if as_array:
+            out_input_ids = self._int64_tensor_to_q_array(input_ids)
+            padded = input_ids.clone()
+            for item in items:
+                for start, end in item.offsets:
+                    padded[start : end + 1] = torch.tensor(
+                        item.padding_sequence(end - start + 1), dtype=padded.dtype
+                    )
+            out_padded_ids = self._int64_tensor_to_q_array(padded)
+        else:
+            out_input_ids = input_ids.tolist()
+            out_padded_ids = MultimodalProcessorOutput.build_padded_input_ids(
+                out_input_ids, items
+            )
+        return MultimodalProcessorOutput(
+            input_ids=out_input_ids,
+            padded_input_ids=out_padded_ids,
+            mm_items=items,
             im_start_id=self.IM_START_TOKEN_ID,
             im_end_id=self.IM_END_TOKEN_ID,
             im_token_id=self.IM_TOKEN_ID,
@@ -773,7 +1387,7 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         }
         ids = (
             list(prompt)
-            if isinstance(prompt, list)
+            if isinstance(prompt, (list, array))
             else self._tokenizer.encode(prompt, add_special_tokens=False)
         )
         input_ids = expand_media_tokens(

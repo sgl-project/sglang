@@ -125,6 +125,10 @@ class Disagg(msgspec.Struct):
         bool,
         "With --disaggregation-decode-enable-radix-cache, cache only the prompt KV that prefill sent. The KV decode computes for output tokens is freed when the request finishes, so a later turn receives those tokens' KV from prefill and its outputs match a decode without the radix cache.",
     ] = False
+    decode_mm_metadata_only: A[
+        bool,
+        "On static pure-PD decode workers (--disaggregation-mode decode without --enable-pd-role-switch), build image prompts from image headers and content digests without pixel preprocessing when supported by the multimodal processor. MiniMax-M3 image-only requests enable this automatically on static pure-PD decode even when this flag is omitted; unsupported processors and non-image requests fall back when available or fail cleanly on --language-only workers without an encoder receiver. Ignored on other roles.",
+    ] = False
     disaggregation_decode_enable_offload_kvcache: A[
         bool, "Enable async KV cache offloading on decode server (PD mode)."
     ] = False
