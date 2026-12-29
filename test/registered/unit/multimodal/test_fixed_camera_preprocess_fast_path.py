@@ -176,6 +176,7 @@ def _make_qwen3_vl_processor(
     )
     server_args = ServerArgs(
         model_path="dummy",
+        mm_process_config={},
         mm_preprocessing_device=mm_preprocessing_device,
         mm_feature_transport=mm_feature_transport,
         mm_preprocess_cache_size_mb=mm_preprocess_cache_size_mb,
@@ -454,7 +455,7 @@ class TestFixedCameraExactGpuParity(CustomTestCase):
 
     def test_edge_cases_dynamic_kwargs_and_config_mutation(self):
         ref_ip, exact_ip = _exact_ip("qwen3.6_ora")
-        base_arr = _natural_rgb(300, 420, seed=21)
+        base_arr = _natural_rgb(320, 448, seed=21)
         rgba_arr = np.concatenate([base_arr, base_arr[..., :1]], axis=-1)
         edge_images = {
             "gray": Image.fromarray(base_arr[..., 0], mode="L"),
@@ -474,7 +475,7 @@ class TestFixedCameraExactGpuParity(CustomTestCase):
         # dynamic kwargs must bypass fast path when incompatible and match HF
         pil_img = Image.fromarray(base_arr)
         for kw in (
-            dict(min_pixels=65536, max_pixels=131072),
+            dict(size={"shortest_edge": 65536, "longest_edge": 131072}),
             dict(do_rescale=False, do_normalize=False),
             dict(temporal_patch_size=1),
             dict(resample=Image.Resampling.LANCZOS),
