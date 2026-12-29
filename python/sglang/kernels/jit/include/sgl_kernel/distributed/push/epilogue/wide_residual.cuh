@@ -59,8 +59,10 @@ struct WideResidual {
       const auto xv = cast<fp32x2_t>(x[j]);
       if constexpr (kHasExtra) {
         const auto ev = cast<fp32x2_t>(m_extra[j]);
-        u[2 * j] = xv.x + ev.x;
-        u[2 * j + 1] = xv.y + ev.y;
+        // Match the BF16 shared + routed sum before the FP32 residual update.
+        const auto sum = cast<fp32x2_t>(cast<bf16x2_t>(fp32x2_t{xv.x + ev.x, xv.y + ev.y}));
+        u[2 * j] = sum.x;
+        u[2 * j + 1] = sum.y;
       } else {
         u[2 * j] = xv.x;
         u[2 * j + 1] = xv.y;
