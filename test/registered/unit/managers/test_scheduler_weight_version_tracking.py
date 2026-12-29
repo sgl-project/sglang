@@ -77,8 +77,8 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
             decode_offload_manager=None,
             metrics_collector=None,
             metrics_reporter=MagicMock(),
-            draft_worker=None,
-            model_worker=MagicMock(),
+            tp_worker=MagicMock(),
+            spec_worker=None,
             logprob_result_processor=None,
             output_streamer=MagicMock(),
             beam_coordinator=MagicMock(),
@@ -215,7 +215,7 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
                 weight_update_runners=lambda: [("target", target)],
                 deserialize_own_rank=lambda payloads: [],
             ),
-            draft_worker=(
+            spec_worker=(
                 None
                 if draft is None
                 else SimpleNamespace(

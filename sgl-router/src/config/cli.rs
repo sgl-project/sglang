@@ -1502,7 +1502,6 @@ mod tests {
             vec!["--policy", "session_aware", "--stable-pair"],
             vec!["--policy", "session_aware", "--affinity-mode", "soft"],
             vec!["--policy", "session_aware", "--pressure-rel-threshold", "2"],
-            vec!["--policy", "cache_aware", "--min-load-choices", "4"],
             vec!["--policy", "cache_aware", "--worker-queue-limit", "3"],
             vec![
                 "--filter",
@@ -3761,6 +3760,16 @@ mod tests {
 
     #[test]
     fn min_load_choices_is_plumbed_and_validated() {
+        let reorg = cfg_of("--policy cache_aware --min-load-choices 8").unwrap();
+        assert_eq!(
+            reorg
+                .model
+                .affinity
+                .expect("reorg cache-aware needs affinity config")
+                .min_load_choices,
+            8
+        );
+
         let config = legacy_cfg_of("--policy cache_aware --min-load-choices 5").unwrap();
         assert_eq!(
             config

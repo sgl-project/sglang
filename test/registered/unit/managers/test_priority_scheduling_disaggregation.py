@@ -599,7 +599,7 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.tree_cache = MagicMock()
         scheduler.model_config = MagicMock()
         scheduler.spec_algorithm = MagicMock()
-        scheduler.draft_worker = None
+        scheduler.spec_worker = None
         scheduler.max_running_requests = 1
         scheduler.future_map = MagicMock()
         scheduler.schedule_planner = MagicMock()
