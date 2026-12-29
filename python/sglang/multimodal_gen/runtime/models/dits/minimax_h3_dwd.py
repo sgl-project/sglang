@@ -16,11 +16,22 @@ plus a few global tokens per native 5-latent block that see the whole block.
 
 from __future__ import annotations
 
+import logging
 import math
 
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    can_use_dwd_qk_rmsnorm_rotate,
+    dwd_qk_rmsnorm_rotate_bitexact,
+    fused_packed_silu_mul_bitexact,
+    tensors_equal,
+)
+
+logger = logging.getLogger(__name__)
 
 # Sol-H3-VAE decoder constants
 NUM_HEADS = 32
@@ -38,6 +49,40 @@ T_SHIFT = 2  # temporal window shift of odd layers
 TIME_NORM = 5
 PATCH, PATCH_T, OUT_CH = 16, 4, 3
 FRAMES_TO_TRIM = 3  # frames dropped from the first latent of every block
+
+# First-sight torch.equal verification of the two fused elementwise chains
+# (per signature; the eager chain runs instead on any mismatch).
+_DWD_SWIGLU = BitExactFusionGate("MiniMax-H3 DWD SwiGLU", per_signature=True)
+_DWD_QK_NORM_ROPE = BitExactFusionGate(
+    "MiniMax-H3 DWD q/k RMSNorm+rotate", per_signature=True
+)
+
+
+def _qk_norm_rotate(qkv, x_dtype, N, L, B, rope, rope_table):
+    """ATen fp32 q/k RMSNorm + half-dim rotate, via the bit-exact Triton kernel.
+
+    ``qkv`` is the [rows, NUM_HEADS, 3, head_dim] projection; the first ``N``
+    rows are the tokens whose heads are rotated by ``rope`` (bf16 ``rope_table``
+    rows of length ROPE_DIM // 2, one per token of an ``L``-token grid).
+    """
+    cos_tab, sin_tab = rope_table
+
+    def _eager():
+        q = F.rms_norm(qkv[:, :, 0].float(), (HEAD_DIM,), eps=NORM_EPS).to(x_dtype)
+        k = F.rms_norm(qkv[:, :, 1].float(), (HEAD_DIM,), eps=NORM_EPS).to(x_dtype)
+        _rotate_(q[:N].view(B, -1, NUM_HEADS, HEAD_DIM), rope)
+        _rotate_(k[:N].view(B, -1, NUM_HEADS, HEAD_DIM), rope)
+        return q, k
+
+    if not can_use_dwd_qk_rmsnorm_rotate(qkv, cos_tab, sin_tab, N, L):
+        return _eager()
+    return _DWD_QK_NORM_ROPE.run(
+        lambda: dwd_qk_rmsnorm_rotate_bitexact(qkv, cos_tab, sin_tab, N, L, NORM_EPS),
+        _eager,
+        sig=(qkv.shape, N, L, qkv.device, x_dtype),
+        equal=tensors_equal,
+        logger=logger,
+    )
 
 
 def _varlen_attention(q, k, v, cu_seqlens_q, cu_seqlens_k, max_q, max_k):
@@ -179,8 +224,30 @@ class _SolSwiGLU(nn.Module):
         self.w2 = nn.Linear(DIM * FFN_MULT, DIM)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, up = self.w1(x).chunk(2, dim=-1)
-        return self.w2(F.silu(gate) * up)
+        packed = self.w1(x)
+        hidden = packed.shape[-1] // 2
+        gate, up = packed.chunk(2, dim=-1)
+
+        def _eager() -> torch.Tensor:
+            return F.silu(gate) * up
+
+        if not (
+            packed.dtype is torch.bfloat16
+            and packed.is_cuda
+            and packed.is_contiguous()
+            and 0 < packed.numel() < 2**31
+        ):
+            return self.w2(_eager())
+        rows = packed.numel() // packed.shape[-1]
+        out = _DWD_SWIGLU.run(
+            lambda: fused_packed_silu_mul_bitexact(
+                packed.view(1, rows, packed.shape[-1])
+            ),
+            lambda: _eager().view(1, rows, hidden),
+            sig=(packed.shape, packed.device),
+            logger=logger,
+        )
+        return self.w2(out.view(*x.shape[:-1], hidden))
 
 
 class _SolBlock(nn.Module):
@@ -195,16 +262,21 @@ class _SolBlock(nn.Module):
         self.attn = _SolAttention()
         self.ff = _SolSwiGLU()
 
-    def forward(self, x, g, shifted, rope, global_indices, window_indices):
-        x, g = self._attention(x, g, shifted, rope, global_indices, window_indices)
+    def forward(self, x, g, shifted, rope, rope_table, global_indices, window_indices):
+        x, g = self._attention(
+            x, g, shifted, rope, rope_table, global_indices, window_indices
+        )
         x = x + self.ff(self.norm2(x.float()).to(x.dtype)) * self.scale2
         g = g + self.ff(self.norm2(g.float()).to(g.dtype)) * self.scale2
         return x, g
 
-    def _attention(self, x, g, shifted, rope, global_indices, window_indices):
+    def _attention(
+        self, x, g, shifted, rope, rope_table, global_indices, window_indices
+    ):
         B, T, H, W, _ = x.shape
         nb, S = g.shape[1:3]
         N = B * T * H * W
+        L = T * H * W
         # token rows, then global-token rows
         qkv = self.attn.to_qkv(
             self.norm1(torch.cat([x.flatten(0, 3), g.flatten(0, 2)]).float()).to(
@@ -212,11 +284,8 @@ class _SolBlock(nn.Module):
             )
         )
         qkv = qkv.view(-1, NUM_HEADS, 3, HEAD_DIM)
-        q = F.rms_norm(qkv[:, :, 0].float(), (HEAD_DIM,), eps=NORM_EPS).to(x.dtype)
-        k = F.rms_norm(qkv[:, :, 1].float(), (HEAD_DIM,), eps=NORM_EPS).to(x.dtype)
         v = qkv[:, :, 2]
-        _rotate_(q[:N].view(B, -1, NUM_HEADS, HEAD_DIM), rope)
-        _rotate_(k[:N].view(B, -1, NUM_HEADS, HEAD_DIM), rope)
+        q, k = _qk_norm_rotate(qkv, x.dtype, N, L, B, rope, rope_table)
         rows, cu_q, cu_k = global_indices
         og = _varlen_attention(
             q[N:], k[rows], v[rows], cu_q, cu_k, S, BLOCK * H * W + S
@@ -321,14 +390,26 @@ class MiniMaxH3DWDPixelRefiner(nn.Module):
         global_indices = _global_rows(B, T, H, W, nb, S, device)
         window_indices = {}
         ropes = {}
+        rope_tables = {}
         for index, block in enumerate(self.blocks, NUM_LAYERS - self.num_layers):
             shifted = index % 2 == 1
             if shifted not in window_indices:
                 s, st = (WINDOW // 2, T_SHIFT) if shifted else (0, 0)
                 window_indices[shifted] = _window_rows(B, T, H, W, nb, S, s, st, device)
                 ropes[shifted] = _rope(T, H, W, s, st, device)
+                # The bf16 cos/sin the eager _rotate_ casts per call, cast once.
+                rope_tables[shifted] = tuple(
+                    t.reshape(T * H * W, t.size(-1)).to(x.dtype).contiguous()
+                    for t in ropes[shifted]
+                )
             x, g = block(
-                x, g, shifted, ropes[shifted], global_indices, window_indices[shifted]
+                x,
+                g,
+                shifted,
+                ropes[shifted],
+                rope_tables[shifted],
+                global_indices,
+                window_indices[shifted],
             )
         x = self.norm_out(x).to(self.proj_out.weight.dtype)
         num_chunks, tail = divmod(T, BLOCK)
