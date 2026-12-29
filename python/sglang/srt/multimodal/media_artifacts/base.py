@@ -840,8 +840,11 @@ class MediaArtifactCacheMixin:
                 data = data["image"]
         return data
 
-    def _is_in_memory_gpu_jpeg(self, source: Any) -> bool:
+    def _is_in_memory_fast_image(self, source: Any) -> bool:
+        """Whether source needs no network/disk I/O or CPU JPEG decode fan-out."""
         data = self._unwrap_image_source(source)
+        if isinstance(data, (Image.Image, torch.Tensor, np.ndarray)):
+            return True
         return isinstance(data, bytes) and is_jpeg_with_cuda(
             data, self.gpu_image_decode
         )
@@ -947,6 +950,22 @@ class MediaArtifactCacheMixin:
                 artifact_key=artifact_key,
                 decode_backend=backend,
             )
+        # Copy-once for in-memory RGB PIL images: materialize the contiguous HWC
+        # uint8 array once so both BLAKE3 identity hashing and GPU upload share it.
+        if (
+            isinstance(media, Image.Image)
+            and media.mode == "RGB"
+            and media.width > 4
+            and media.height > 4
+        ):
+            arr = np.array(media, dtype=np.uint8, copy=True)
+            identity = fast_uncached_media_identity(
+                media,
+                artifact_key=artifact_key,
+                decode_backend=backend,
+                raw_pil_bytes=memoryview(arr).cast("B"),
+            )
+            return arr, identity
         return media, fast_uncached_media_identity(
             media,
             artifact_key=artifact_key,
@@ -1027,7 +1046,7 @@ class MediaArtifactCacheMixin:
             can_skip_snapshot
             and media_data
             and not any(needs_snapshot)
-            and all(self._is_in_memory_gpu_jpeg(source) for source in media_data)
+            and all(self._is_in_memory_fast_image(source) for source in media_data)
         ):
             artifact_keys = [
                 self._uncached_image_artifact_key(source, modality)

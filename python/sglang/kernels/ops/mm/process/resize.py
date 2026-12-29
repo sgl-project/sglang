@@ -348,6 +348,9 @@ def _resample_pass(
             tl.store(out + offset + frame * patch * patch, value, valid)
 
 
+_SUPPORTED_DEVICE_LUT_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+
+
 def _check_options(
     image, height, width, filter, reference, crop, mean, std, lut, patches, pad
 ):
@@ -409,14 +412,16 @@ def _check_options(
             raise ValueError("mean and std must each contain three RGB values")
         if any(not math.isfinite(v) for v in mean + std) or any(v <= 0 for v in std):
             raise ValueError("mean/std must be finite and std must be positive")
-    if lut is not None and (
-        lut.shape != (3, 256)
-        or lut.dtype != torch.float32
-        or lut.device not in (torch.device("cpu"), image.device)
-    ):
-        raise ValueError(
-            "lut must be a float32 [3, 256] tensor on the CPU or input device"
+    if lut is not None:
+        valid_cpu_lut = lut.device == torch.device("cpu") and lut.dtype == torch.float32
+        valid_device_lut = (
+            lut.device == image.device and lut.dtype in _SUPPORTED_DEVICE_LUT_DTYPES
         )
+        if lut.shape != (3, 256) or not (valid_cpu_lut or valid_device_lut):
+            raise ValueError(
+                "lut must be a [3, 256] float32 CPU tensor or a float32/bfloat16/float16 "
+                "tensor on the input device"
+            )
     return crop, pad, mean, std
 
 
@@ -496,7 +501,10 @@ def resize_rgb(
     else:
         rows = canvas_h * canvas_w // (patch * patch)
         shape = (batch_size * rows, 3 * temporal * patch * patch)
-    dtype = torch.float32 if normalize else torch.uint8
+    if normalize:
+        dtype = lut.dtype if isinstance(lut, torch.Tensor) else torch.float32
+    else:
+        dtype = torch.uint8
     if out is None:
         out = torch.empty(shape, dtype=dtype, device=image.device)
     elif (

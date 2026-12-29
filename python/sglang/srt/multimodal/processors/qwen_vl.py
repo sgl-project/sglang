@@ -38,8 +38,12 @@ from sglang.srt.multimodal.cache.identity import (
     should_use_batch_only_media_identity,
 )
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
+    ExactGpuImageProcessorBase,
     ExactGpuQwen2VLImageProcessor,
     with_exact_gpu_image_preprocess,
+)
+from sglang.srt.multimodal.fixed_resolution_plan import (
+    IMAGE_MROPE_TEMPLATE_CACHE,
 )
 from sglang.srt.multimodal.media_artifacts.base import (
     MediaArtifactCacheMixin,
@@ -799,6 +803,57 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 features, grid, len(entries), self._maybe_offload_features
             )
 
+        # Direct fixed-resolution fast path: reuses cached geometry/batch plans,
+        # skips redundant smart_resize cost checks, writes model dtype directly
+        # via CUDA LUT when eligible, and batches consecutive same-shape cameras.
+        ip = processor.image_processor
+        if isinstance(ip, ExactGpuImageProcessorBase):
+            skip_cast = bool(image_kwargs.get("_sglang_skip_pixel_cast", False))
+            direct_kwargs = (
+                {
+                    k: v
+                    for k, v in image_kwargs.items()
+                    if k != "_sglang_skip_pixel_cast"
+                }
+                if skip_cast
+                else image_kwargs
+            )
+            direct_dtype = None if skip_cast else self._pixel_values_dtype
+            raw_images = [entry.media for entry in entries]
+            fast_oom = False
+            try:
+                with self._temporary_fast_processor_cuda_pool(processor_device):
+                    fast = ip.try_fast_preprocess_batch(
+                        raw_images,
+                        image_kwargs=direct_kwargs,
+                        device=processor_device,
+                        output_dtype=direct_dtype,
+                        max_gpu_bytes=_PREPROCESS_GPU_BUDGET_BYTES,
+                    )
+                    if fast is not None:
+                        features, grid, batch_plan = fast
+                        if not skip_cast:
+                            features = self._cast_pixel_values(features)
+                        offload = self._maybe_offload_features
+                        split_features = [
+                            offload(part)
+                            for part in features.split(batch_plan.row_counts)
+                        ]
+                        del features
+                        return split_features, grid
+            except RuntimeError as e:
+                if not is_cuda_out_of_memory(e):
+                    raise
+                logger.warning("Qwen-VL image preprocessing OOM; retrying on CPU")
+                fast_oom = True
+            if fast_oom:
+                # Outside the except block so failed GPU tensors are freed before empty_cache.
+                torch.cuda.empty_cache()
+                features, grid = self._run_image_processor_on_cpu(
+                    processor, entries, image_kwargs
+                )
+                return self._split_per_image(features, grid, len(entries), _keep)
+
         factor, min_pixels, max_pixels = self._preprocess_cost_params(
             processor, image_kwargs
         )
@@ -1189,19 +1244,15 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         Returns None when the prompt cannot be aligned with the prepared
         artifacts; the caller falls back to _process_mm_data_uncached.
         """
-        image_grids = []
+        grid_rows = []
         for artifact in artifacts:
             grid = self._as_grid_batch(
                 artifact.model_specific_data.get("image_grid_thw")
             )
             if grid is None or grid.shape[0] != 1:
                 raise ValueError("Each Qwen-VL image artifact requires one image grid")
-            image_grids.append(grid)
-        image_grid_thw = torch.cat(image_grids, dim=0)
-
-        grid_key = tuple(
-            tuple(int(value) for value in row.tolist()) for row in image_grid_thw
-        )
+            grid_rows.append(tuple(int(value) for value in grid[0].tolist()))
+        grid_key = tuple(grid_rows)
         try:
             (
                 input_ids_list,
@@ -1225,6 +1276,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             and self.processor_fingerprint is not None
             and should_skip_mm_content_hash(preprocess_cache_enabled=False)
         )
+        fingerprint = self.processor_fingerprint
         mm_items = []
         for artifact, offset in zip(artifacts, offsets):
             item = MultimodalDataItem(
@@ -1238,8 +1290,14 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 ),
             )
             if prebind_uncached:
-                item.processor_fingerprint = self.processor_fingerprint
-            item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
+                item.processor_fingerprint = fingerprint
+                item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
+            else:
+                item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
+                if fingerprint is not None:
+                    # Pre-bind once before building padded_input_ids so
+                    # finalize_cache_identities does not rebuild padding twice.
+                    item.bind_processor_fingerprint(fingerprint)
             mm_items.append(item)
 
         padded_input_ids = MultimodalProcessorOutput.build_padded_input_ids(
@@ -1363,6 +1421,29 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
     def _build_image_prompt_template(self, prompt_ids: list[int], grid_key: tuple):
         input_ids_list, offsets = self._expand_image_prompt_ids(prompt_ids, grid_key)
+        # Single-frame image-only M-RoPE positions depend purely on (seq_len, offsets, grid_key).
+        if self.model_type in (
+            "qwen2_vl",
+            "qwen2_5_vl",
+            "qwen3_vl",
+            "qwen3_vl_moe",
+            "qwen3_5",
+            "qwen3_5_moe",
+            "qwen4_exp",
+            "intern_s2_preview",
+            "interns2_mobius",
+            "cosmos3_omni",
+        ) and all(row[0] == 1 for row in grid_key):
+            mrope_result = IMAGE_MROPE_TEMPLATE_CACHE.get_or_build(
+                input_len=len(input_ids_list),
+                offsets=tuple(offsets),
+                grid_key=grid_key,
+                spatial_merge_size=self._spatial_merge_size,
+            )
+            if mrope_result is not None:
+                mrope_positions, mrope_position_delta = mrope_result
+                return input_ids_list, offsets, mrope_positions, mrope_position_delta
+
         image_grid_thw = torch.tensor(grid_key, dtype=torch.long)
 
         template_items = [
@@ -1627,6 +1708,26 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             if self.mm_preprocess_cache.enabled
             else self.prepare_media_artifacts_without_cache
         )
+        # Pre-tokenized list[int] prompts that do not need legacy decode+retokenize
+        # skip thread-pool submission and context-copy overhead entirely.
+        needs_legacy_retokenize = (
+            isinstance(input_text, list)
+            and not envs.SGLANG_MM_AVOID_RETOKENIZE.get()
+            and not self.mm_preprocess_cache.enabled
+            and self.model_type not in ("qwen3_vl", "qwen3_vl_moe")
+        )
+        if isinstance(input_text, list) and not needs_legacy_retokenize:
+            artifacts = await prepare_artifacts(
+                image_data,
+                content_hashes=getattr(request_obj, "mm_content_hashes", None),
+            )
+            composed = self.compose_image_artifacts(input_text, artifacts)
+            if composed is not None:
+                return composed
+            return await self._process_mm_data_uncached(
+                image_data, input_text, request_obj, *args, **kwargs
+            )
+
         # A multi-turn prompt takes tens of milliseconds to tokenize;
         # do it in a thread while the images are loaded and preprocessed.
         with cpu_only_media_tasks():

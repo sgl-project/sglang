@@ -17,11 +17,15 @@ which also zero-pads the resized image to its aligned canvas.
 import copy
 import logging
 import math
+import threading
+from collections import OrderedDict
 from functools import lru_cache
 from typing import Callable, Optional
 
 import msgspec
+import numpy as np
 import torch
+from PIL import Image
 from torchvision.transforms.v2.functional import InterpolationMode
 from torchvision.transforms.v2.functional._geometry import (
     _do_native_uint8_resize_on_cpu,
@@ -40,6 +44,10 @@ from transformers.models.qwen2_vl import image_processing_qwen2_vl as qwen2_vl
 from transformers.utils import TensorType
 
 from sglang.kernels import get_kernel
+from sglang.srt.multimodal.fixed_resolution_plan import (
+    RESOLUTION_GEOMETRY_PLAN_CACHE,
+    BatchResizePlan,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,9 +60,19 @@ _FAST_PREPROCESS_KWARG_KEYS = frozenset(
     {"return_tensors", "device", "do_rescale", "do_normalize", "temporal_patch_size"}
 )
 _PT_TENSOR_TYPES = (None, "pt", TensorType.PYTORCH)
-_CHW_DATA_FORMATS = (None, ChannelDimension.FIRST, "channels_first")
+_EXPLICIT_CHW_DATA_FORMATS = (ChannelDimension.FIRST, "channels_first")
+_EXPLICIT_HWC_DATA_FORMATS = (ChannelDimension.LAST, "channels_last")
+_CHW_DATA_FORMATS = (None, *_EXPLICIT_CHW_DATA_FORMATS)
+_HWC_DATA_FORMATS = (None, *_EXPLICIT_HWC_DATA_FORMATS)
 _LUT_CACHE_MAX_SIZE = 64
 _LUT_CACHE: dict[tuple, Optional[torch.Tensor]] = {}
+# Bounded per-device GPU LUT cache (<= 64 * 3 KiB = 192 KiB total VRAM across all configs).
+_DEVICE_LUT_CACHE_MAX_SIZE = 64
+_DEVICE_LUT_CACHE_LOCK = threading.Lock()
+_DEVICE_LUT_CACHE: OrderedDict[tuple, torch.Tensor] = OrderedDict()
+# Dedicated small per-device MemPools keep cached LUTs out of temporary fast-processor pools.
+_DEVICE_LUT_MEM_POOLS: dict[int, torch.cuda.MemPool] = {}
+_DIRECT_OUTPUT_DTYPES = (torch.bfloat16, torch.float16)
 # On x86 without AVX2, or with ATEN_CPU_CAPABILITY=default, torchvision resizes
 # uint8 bilinear through float32 on the CPU, which the kernel does not reproduce.
 _NATIVE_UINT8_BILINEAR = _do_native_uint8_resize_on_cpu(InterpolationMode.BILINEAR)
@@ -84,22 +102,30 @@ def _filter_for(resample) -> Optional[str]:
     return _FILTERS.get(resample)
 
 
-def _inexact_reason(
-    images: list[torch.Tensor], kwargs: dict, *, reads_size: bool
-) -> Optional[str]:
-    filter = _filter_for(kwargs.get("resample"))
-    if filter is None:
+def _inexact_config_reason(kwargs: dict, *, reads_size: bool) -> Optional[str]:
+    filter_name = _filter_for(kwargs.get("resample"))
+    if filter_name is None:
         return f"resample={kwargs.get('resample')!r} has no exact GPU kernel"
-    if filter == "bilinear" and not _NATIVE_UINT8_BILINEAR:
+    if filter_name == "bilinear" and not _NATIVE_UINT8_BILINEAR:
         return "torchvision resizes uint8 bilinear in float32 on this CPU"
     if not kwargs.get("do_resize"):
         return "do_resize=False"
     size = kwargs.get("size")
     if reads_size and (size is None or not size.shortest_edge or not size.longest_edge):
         return "size lacks shortest_edge/longest_edge"
-    if len({image.device for image in images}) != 1:
-        return "images span several devices"
+    return None
+
+
+def _inexact_reason(
+    images: list[torch.Tensor], kwargs: dict, *, reads_size: bool
+) -> Optional[str]:
+    config_reason = _inexact_config_reason(kwargs, reads_size=reads_size)
+    if config_reason is not None:
+        return config_reason
+    first_device = images[0].device
     for image in images:
+        if image.device != first_device:
+            return "images span several devices"
         if image.dtype != torch.uint8 or image.ndim != 3 or image.shape[0] != 3:
             return "an input is not a uint8 RGB image"
         if image.numel() > _MAX_INDEX:
@@ -111,9 +137,8 @@ def _hashable_channel_param(value):
     return tuple(value) if isinstance(value, list) else value
 
 
-def _normalization_table(image_processor, kwargs: dict) -> Optional[torch.Tensor]:
-    """HF's own rescale/normalize applied to every uint8 value, per channel."""
-    key = (
+def _normalization_table_key(image_processor, kwargs: dict) -> tuple:
+    return (
         type(image_processor),
         kwargs["do_rescale"],
         kwargs["rescale_factor"],
@@ -121,6 +146,11 @@ def _normalization_table(image_processor, kwargs: dict) -> Optional[torch.Tensor
         _hashable_channel_param(kwargs["image_mean"]),
         _hashable_channel_param(kwargs["image_std"]),
     )
+
+
+def _normalization_table(image_processor, kwargs: dict) -> Optional[torch.Tensor]:
+    """HF's own rescale/normalize applied to every uint8 value, per channel."""
+    key = _normalization_table_key(image_processor, kwargs)
     if key in _LUT_CACHE:
         return _LUT_CACHE[key]
 
@@ -140,6 +170,56 @@ def _normalization_table(image_processor, kwargs: dict) -> Optional[torch.Tensor
         _LUT_CACHE.clear()
     _LUT_CACHE[key] = lut
     return lut
+
+
+def _device_normalization_table(
+    lut: Optional[torch.Tensor],
+    *,
+    lut_key: tuple,
+    device: torch.device,
+    output_dtype: Optional[torch.dtype],
+) -> Optional[torch.Tensor]:
+    """Return a cached [3, 256] CUDA LUT in target dtype so resize_rgb skips CPU packing."""
+    if lut is None:
+        return None
+    target_dtype = (
+        output_dtype if output_dtype in _DIRECT_OUTPUT_DTYPES else torch.float32
+    )
+    # Keep CPU mock tests (fake CUDA tensors without a real CUDA device) on CPU LUTs.
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return lut if target_dtype == torch.float32 else lut.to(target_dtype)
+
+    device_index = (
+        torch.cuda.current_device() if device.index is None else int(device.index)
+    )
+    resolved_device = torch.device("cuda", device_index)
+    cache_key = (lut_key, device_index, target_dtype)
+    with _DEVICE_LUT_CACHE_LOCK:
+        cached = _DEVICE_LUT_CACHE.get(cache_key)
+        if cached is not None:
+            _DEVICE_LUT_CACHE.move_to_end(cache_key)
+            return cached
+        pool = _DEVICE_LUT_MEM_POOLS.get(device_index)
+        if pool is None:
+            with torch.cuda.device(resolved_device):
+                pool = _DEVICE_LUT_MEM_POOLS[device_index] = torch.cuda.MemPool()
+
+    with (
+        torch.inference_mode(False),
+        torch.cuda.device(resolved_device),
+        torch.cuda.use_mem_pool(pool, device=resolved_device),
+    ):
+        device_lut = lut.to(device=resolved_device, dtype=target_dtype).contiguous()
+
+    with _DEVICE_LUT_CACHE_LOCK:
+        existing = _DEVICE_LUT_CACHE.get(cache_key)
+        if existing is not None:
+            _DEVICE_LUT_CACHE.move_to_end(cache_key)
+            return existing
+        while len(_DEVICE_LUT_CACHE) >= _DEVICE_LUT_CACHE_MAX_SIZE:
+            _DEVICE_LUT_CACHE.popitem(last=False)
+        _DEVICE_LUT_CACHE[cache_key] = device_lut
+    return device_lut
 
 
 def _size_signature(size):
@@ -187,11 +267,11 @@ def _common_config_signature(image_processor) -> tuple:
 
 def _cached_fast_preprocess_state(
     image_processor, *, config_signature: tuple
-) -> Optional[tuple[dict, Optional[torch.Tensor]]]:
+) -> tuple[dict, Optional[torch.Tensor], tuple]:
     """Resolve and validate default HF kwargs once per processor config signature."""
     cached = image_processor._exact_fast_cache
     if cached is not None and cached[0] == config_signature:
-        return cached[1], cached[2]
+        return cached[1], cached[2], cached[3]
 
     defaults = {
         name: _instance_kwarg_default(image_processor, name)
@@ -200,21 +280,283 @@ def _cached_fast_preprocess_state(
     resolved = image_processor._standardize_kwargs(**defaults)
     image_processor._validate_preprocess_kwargs(**resolved)
     lut = _normalization_table(image_processor, resolved)
-    image_processor._exact_fast_cache = (config_signature, resolved, lut)
-    return resolved, lut
+    lut_key = _normalization_table_key(image_processor, resolved)
+    image_processor._exact_fast_cache = (config_signature, resolved, lut, lut_key)
+    return resolved, lut, lut_key
 
 
-def _try_fast_cuda_tensor_preprocess(
+def _classify_fast_images(
+    images: list,
+    *,
+    target_device: torch.device,
+    input_data_format,
+) -> Optional[tuple[list[tuple[str, object]], tuple[tuple[int, int], ...]]]:
+    """Validate RGB uint8 inputs (CUDA/CPU tensors, PIL RGB, NumPy HWC/CHW) before any H2D copy."""
+    cuda_available = torch.cuda.is_available()
+    specs: list[tuple[str, object]] = []
+    shapes: list[tuple[int, int]] = []
+    for image in images:
+        if isinstance(image, torch.Tensor):
+            if (
+                image.dtype != torch.uint8
+                or image.ndim != 3
+                or image.numel() == 0
+                or image.numel() > _MAX_INDEX
+            ):
+                return None
+            if image.is_cuda:
+                if image.device != target_device:
+                    return None
+                if image.shape[0] == 3 and input_data_format in _CHW_DATA_FORMATS:
+                    specs.append(("cuda_chw", image))
+                    shapes.append((int(image.shape[1]), int(image.shape[2])))
+                elif (
+                    image.shape[2] == 3
+                    and image.shape[0] != 3
+                    and input_data_format in _HWC_DATA_FORMATS
+                ):
+                    specs.append(("cuda_hwc", image))
+                    shapes.append((int(image.shape[0]), int(image.shape[1])))
+                else:
+                    return None
+            else:
+                if not cuda_available:
+                    return None
+                if (
+                    image.shape[0] == 3
+                    and (
+                        image.shape[2] != 3
+                        or input_data_format in _EXPLICIT_CHW_DATA_FORMATS
+                    )
+                    and input_data_format in _CHW_DATA_FORMATS
+                ):
+                    specs.append(("cpu_chw", image))
+                    shapes.append((int(image.shape[1]), int(image.shape[2])))
+                elif (
+                    image.shape[2] == 3
+                    and (
+                        image.shape[0] != 3
+                        or input_data_format in _EXPLICIT_HWC_DATA_FORMATS
+                    )
+                    and input_data_format in _HWC_DATA_FORMATS
+                ):
+                    specs.append(("cpu_hwc", image))
+                    shapes.append((int(image.shape[0]), int(image.shape[1])))
+                else:
+                    return None
+        elif isinstance(image, Image.Image):
+            if not cuda_available or image.mode != "RGB":
+                return None
+            width, height = image.size
+            if width <= 0 or height <= 0 or width * height * 3 > _MAX_INDEX:
+                return None
+            specs.append(("pil_rgb", image))
+            shapes.append((height, width))
+        elif isinstance(image, np.ndarray):
+            if (
+                not cuda_available
+                or image.dtype != np.uint8
+                or image.ndim != 3
+                or image.size == 0
+                or image.size > _MAX_INDEX
+            ):
+                return None
+            # Match HF's infer_channel_dimension_format when shape[0] == shape[2] == 3.
+            if (
+                image.shape[2] == 3
+                and (
+                    image.shape[0] != 3
+                    or input_data_format in _EXPLICIT_HWC_DATA_FORMATS
+                )
+                and input_data_format in _HWC_DATA_FORMATS
+            ):
+                specs.append(("np_hwc", image))
+                shapes.append((int(image.shape[0]), int(image.shape[1])))
+            elif (
+                image.shape[0] == 3
+                and (
+                    image.shape[2] != 3
+                    or input_data_format in _EXPLICIT_CHW_DATA_FORMATS
+                )
+                and input_data_format in _CHW_DATA_FORMATS
+            ):
+                specs.append(("np_chw", image))
+                shapes.append((int(image.shape[1]), int(image.shape[2])))
+            else:
+                return None
+        else:
+            return None
+    return specs, tuple(shapes)
+
+
+def _materialize_cuda_hwc(
+    specs: list[tuple[str, object]], target_device: torch.device
+) -> list[torch.Tensor]:
+    """Convert validated RGB uint8 inputs into CUDA HWC [H, W, 3] tensors without CHW roundtrips."""
+    hwc_images: list[torch.Tensor] = []
+    for kind, image in specs:
+        if kind == "cuda_chw":
+            hwc_images.append(image.permute(1, 2, 0))
+        elif kind == "cuda_hwc":
+            hwc_images.append(image)
+        elif kind == "pil_rgb":
+            arr = np.array(image, dtype=np.uint8, copy=True)
+            hwc_images.append(
+                torch.from_numpy(arr).to(target_device, non_blocking=True)
+            )
+        elif kind == "np_hwc":
+            arr = (
+                image
+                if image.flags.c_contiguous and image.flags.writeable
+                else np.array(image, dtype=np.uint8, copy=True)
+            )
+            hwc_images.append(
+                torch.from_numpy(arr).to(target_device, non_blocking=True)
+            )
+        elif kind == "np_chw":
+            arr = (
+                image
+                if image.flags.c_contiguous and image.flags.writeable
+                else np.array(image, dtype=np.uint8, copy=True)
+            )
+            hwc_images.append(
+                torch.from_numpy(arr)
+                .to(target_device, non_blocking=True)
+                .permute(1, 2, 0)
+            )
+        elif kind == "cpu_hwc":
+            hwc_images.append(image.contiguous().to(target_device, non_blocking=True))
+        else:  # cpu_chw
+            hwc_images.append(
+                image.contiguous().to(target_device, non_blocking=True).permute(1, 2, 0)
+            )
+    return hwc_images
+
+
+def _geometry_config_key(image_processor, resolved: dict, *, family: str) -> tuple:
+    if family == "qwen2_vl":
+        return (
+            family,
+            resolved["patch_size"],
+            resolved["merge_size"],
+            resolved["size"].shortest_edge,
+            resolved["size"].longest_edge,
+        )
+    if family == "glm5_next":
+        return (
+            family,
+            resolved["patch_size"],
+            resolved["merge_size"],
+            resolved["temporal_patch_size"],
+            resolved["patch_expand_factor"],
+            resolved["min_image_tokens"],
+            resolved["max_image_tokens"],
+        )
+    return (
+        family,
+        resolved["patch_size"],
+        resolved["merge_size"],
+        resolved["temporal_patch_size"],
+        resolved["size"].shortest_edge,
+        resolved["size"].longest_edge,
+    )
+
+
+def _resize_hwc_on_gpu_with_plan(
+    hwc_images: list[torch.Tensor],
+    *,
+    batch_plan: BatchResizePlan,
+    kwargs: dict,
+    lut: Optional[torch.Tensor],
+    lut_key: tuple,
+    output_dtype: Optional[torch.dtype] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Execute mm.resize_rgb using a cached BatchResizePlan, batching same-shape runs."""
+    patch_size = kwargs["patch_size"]
+    temporal_patch_size = kwargs["temporal_patch_size"]
+    patches = (patch_size, kwargs["merge_size"], temporal_patch_size)
+    filter_name = _filter_for(kwargs["resample"])
+    target_device = hwc_images[0].device
+    device_lut = _device_normalization_table(
+        lut,
+        lut_key=lut_key,
+        device=target_device,
+        output_dtype=output_dtype,
+    )
+    if device_lut is None:
+        out_dtype = torch.uint8
+    else:
+        out_dtype = device_lut.dtype
+    pixel_values = torch.empty(
+        (batch_plan.total_patches, 3 * temporal_patch_size * patch_size**2),
+        dtype=out_dtype,
+        device=target_device,
+    )
+    resize_rgb = get_kernel("mm.resize_rgb")
+    for run in batch_plan.runs:
+        plan = run.plan
+        run_len = run.end_index - run.start_index
+        pad = (plan.pad_bottom, plan.pad_right)
+        if run_len == 1:
+            resize_rgb(
+                hwc_images[run.start_index],
+                plan.content_height,
+                plan.content_width,
+                filter=filter_name,
+                reference="torchvision",
+                pad=pad,
+                lut=device_lut,
+                patches=patches,
+                out=pixel_values[run.row_start : run.row_end],
+            )
+        elif run_len * plan.source_height * plan.source_width * 3 <= _MAX_INDEX:
+            batched = torch.stack(hwc_images[run.start_index : run.end_index], dim=0)
+            resize_rgb(
+                batched,
+                plan.content_height,
+                plan.content_width,
+                filter=filter_name,
+                reference="torchvision",
+                pad=pad,
+                lut=device_lut,
+                patches=patches,
+                out=pixel_values[run.row_start : run.row_end],
+            )
+        else:
+            row_start = run.row_start
+            for idx in range(run.start_index, run.end_index):
+                row_end = row_start + plan.num_patches
+                resize_rgb(
+                    hwc_images[idx],
+                    plan.content_height,
+                    plan.content_width,
+                    filter=filter_name,
+                    reference="torchvision",
+                    pad=pad,
+                    lut=device_lut,
+                    patches=patches,
+                    out=pixel_values[row_start:row_end],
+                )
+                row_start = row_end
+
+    image_grid_thw = torch.tensor(batch_plan.grid_thw_rows, dtype=torch.long)
+    return pixel_values, image_grid_thw
+
+
+def _try_fast_gpu_image_preprocess(
     image_processor,
     images,
     args: tuple,
     kwargs: dict,
     *,
     config_signature: tuple,
+    family: str,
     canvas_of: Callable[[int, int, dict], _Canvas],
     reads_size: bool,
-) -> Optional[BatchFeature]:
-    """Bypass HF kwargs/image-preparation overhead for already-decoded CUDA RGB uint8 lists."""
+    output_dtype: Optional[torch.dtype] = None,
+    max_gpu_bytes: Optional[int] = None,
+) -> Optional[tuple[torch.Tensor, torch.Tensor, BatchResizePlan, dict]]:
+    """Bypass HF kwargs/image-preparation overhead for standard RGB uint8 inputs on CUDA."""
     req_return_tensors = kwargs.get("return_tensors")
     if req_return_tensors is None:
         req_return_tensors = image_processor.return_tensors
@@ -224,32 +566,32 @@ def _try_fast_cuda_tensor_preprocess(
         or not images
         or not (kwargs.keys() <= _FAST_PREPROCESS_KWARG_KEYS)
         or req_return_tensors not in _PT_TENSOR_TYPES
-        or image_processor.input_data_format not in _CHW_DATA_FORMATS
     ):
         return None
 
-    first = images[0]
-    if not isinstance(first, torch.Tensor) or not first.is_cuda:
-        return None
-    target_device = first.device
     req_device = kwargs.get("device")
     if req_device is None:
         req_device = image_processor.device
-    if req_device is not None and _resolve_device(req_device) != target_device:
-        return None
-    for image in images:
-        if (
-            not isinstance(image, torch.Tensor)
-            or image.device != target_device
-            or image.dtype != torch.uint8
-            or image.ndim != 3
-            or image.shape[0] != 3
-            or image.numel() == 0
-            or image.numel() > _MAX_INDEX
-        ):
+    if req_device is not None:
+        target_device = _resolve_device(req_device)
+        if target_device.type != "cuda":
             return None
+    else:
+        first = images[0]
+        if not isinstance(first, torch.Tensor) or not first.is_cuda:
+            return None
+        target_device = first.device
 
-    resolved, lut = _cached_fast_preprocess_state(
+    classified = _classify_fast_images(
+        images,
+        target_device=target_device,
+        input_data_format=image_processor.input_data_format,
+    )
+    if classified is None:
+        return None
+    specs, shapes = classified
+
+    resolved, lut, lut_key = _cached_fast_preprocess_state(
         image_processor,
         config_signature=config_signature,
     )
@@ -280,16 +622,37 @@ def _try_fast_cuda_tensor_preprocess(
             "do_normalize": req_do_normalize,
             "temporal_patch_size": req_temporal,
         }
-    if _inexact_reason(images, resolved, reads_size=reads_size) is not None:
+    if _inexact_config_reason(resolved, reads_size=reads_size) is not None:
         return None
-    return _resize_on_gpu(
-        image_processor,
-        images,
-        resolved,
-        canvas_of,
-        lut=lut,
-        lut_computed=True,
+
+    geo_key = _geometry_config_key(image_processor, resolved, family=family)
+    batch_plan = RESOLUTION_GEOMETRY_PLAN_CACHE.get_or_build_batch_plan(
+        shapes,
+        geo_key,
+        lambda h, w: _canvas_tuple(canvas_of(h, w, resolved)),
+        patch_size=resolved["patch_size"],
+        merge_size=resolved["merge_size"],
     )
+    if (
+        max_gpu_bytes is not None
+        and batch_plan.total_estimated_gpu_bytes > max_gpu_bytes
+    ):
+        return None
+
+    hwc_images = _materialize_cuda_hwc(specs, target_device)
+    pixel_values, image_grid_thw = _resize_hwc_on_gpu_with_plan(
+        hwc_images,
+        batch_plan=batch_plan,
+        kwargs=resolved,
+        lut=lut,
+        lut_key=lut_key,
+        output_dtype=output_dtype,
+    )
+    return pixel_values, image_grid_thw, batch_plan, resolved
+
+
+def _canvas_tuple(canvas: _Canvas) -> tuple[int, int, int, int]:
+    return (canvas.height, canvas.width, canvas.pad_bottom, canvas.pad_right)
 
 
 def _qwen2_vl_canvas(height: int, width: int, kwargs: dict) -> _Canvas:
@@ -358,45 +721,35 @@ def _resize_on_gpu(
     kwargs: dict,
     canvas_of: Callable[[int, int, dict], _Canvas],
     *,
+    family: str,
     lut: Optional[torch.Tensor] = None,
     lut_computed: bool = False,
 ) -> BatchFeature:
-    patch_size = kwargs["patch_size"]
-    patches = (patch_size, kwargs["merge_size"], kwargs["temporal_patch_size"])
     if not lut_computed:
         lut = _normalization_table(image_processor, kwargs)
-    canvases = [canvas_of(*image.shape[-2:], kwargs) for image in images]
-    sizes = [
-        (canvas.height + canvas.pad_bottom, canvas.width + canvas.pad_right)
-        for canvas in canvases
-    ]
-    rows = [height * width // patch_size**2 for height, width in sizes]
-    pixel_values = torch.empty(
-        (sum(rows), 3 * patches[2] * patch_size**2),
-        dtype=torch.uint8 if lut is None else torch.float32,
-        device=images[0].device,
+    lut_key = _normalization_table_key(image_processor, kwargs)
+    shapes = tuple((int(image.shape[-2]), int(image.shape[-1])) for image in images)
+    geo_key = _geometry_config_key(image_processor, kwargs, family=family)
+    batch_plan = RESOLUTION_GEOMETRY_PLAN_CACHE.get_or_build_batch_plan(
+        shapes,
+        geo_key,
+        lambda h, w: _canvas_tuple(canvas_of(h, w, kwargs)),
+        patch_size=kwargs["patch_size"],
+        merge_size=kwargs["merge_size"],
     )
-    resize_rgb = get_kernel("mm.resize_rgb")
-    start = 0
-    for image, canvas, count in zip(images, canvases, rows):
-        resize_rgb(
-            image.permute(1, 2, 0),
-            canvas.height,
-            canvas.width,
-            filter=_filter_for(kwargs["resample"]),
-            reference="torchvision",
-            pad=(canvas.pad_bottom, canvas.pad_right),
-            lut=lut,
-            patches=patches,
-            out=pixel_values[start : start + count],
-        )
-        start += count
-    grid = [[1, height // patch_size, width // patch_size] for height, width in sizes]
+    hwc_images = [image.permute(1, 2, 0) for image in images]
+    pixel_values, image_grid_thw = _resize_hwc_on_gpu_with_plan(
+        hwc_images,
+        batch_plan=batch_plan,
+        kwargs=kwargs,
+        lut=lut,
+        lut_key=lut_key,
+    )
     return_tensors = kwargs.get("return_tensors")
     return BatchFeature(
         data={
             "pixel_values": pixel_values,
-            "image_grid_thw": torch.tensor(grid, dtype=torch.long),
+            "image_grid_thw": image_grid_thw,
         },
         # pixel_values and image_grid_thw are already torch.Tensors; skip HF conversion pass
         tensor_type=None if return_tensors in _PT_TENSOR_TYPES else return_tensors,
@@ -411,6 +764,7 @@ def _preprocess(
     *,
     hf_preprocess,
     canvas_of: Callable[[int, int, dict], _Canvas],
+    family: str,
     reads_size: bool,
 ) -> BatchFeature:
     if args or not images or any(not image.is_cuda for image in images):
@@ -419,29 +773,102 @@ def _preprocess(
     if reason is not None:
         _warn_inexact_fallback(reason)
         return hf_preprocess(images, **kwargs)
-    return _resize_on_gpu(image_processor, images, kwargs, canvas_of)
+    return _resize_on_gpu(image_processor, images, kwargs, canvas_of, family=family)
 
 
-class ExactGpuQwen2VLImageProcessor(qwen2_vl.Qwen2VLImageProcessor):
+class ExactGpuImageProcessorBase:
+    """Shared fast-path contract implemented by all exact GPU HF image processor wrappers."""
+
+    _exact_fast_cache: Optional[tuple] = None
+    _exact_family: str = ""
+    _exact_reads_size: bool = True
+
+    def _exact_config_signature(self) -> tuple:
+        raise NotImplementedError
+
+    def _exact_canvas_of(self) -> Callable[[int, int, dict], _Canvas]:
+        raise NotImplementedError
+
+    def try_fast_preprocess_batch(
+        self,
+        images: list,
+        *,
+        image_kwargs: dict,
+        device: Optional[str],
+        output_dtype: Optional[torch.dtype] = None,
+        max_gpu_bytes: Optional[int] = None,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, BatchResizePlan]]:
+        """Run the fixed-resolution direct GPU fast path, returning None on fallback."""
+        kwargs = dict(image_kwargs)
+        if device is not None:
+            kwargs["device"] = device
+        else:
+            kwargs.pop("device", None)
+        kwargs["return_tensors"] = "pt"
+        result = _try_fast_gpu_image_preprocess(
+            self,
+            images,
+            (),
+            kwargs,
+            config_signature=self._exact_config_signature(),
+            family=self._exact_family,
+            canvas_of=self._exact_canvas_of(),
+            reads_size=self._exact_reads_size,
+            output_dtype=output_dtype,
+            max_gpu_bytes=max_gpu_bytes,
+        )
+        if result is None:
+            return None
+        pixel_values, image_grid_thw, batch_plan, _ = result
+        return pixel_values, image_grid_thw, batch_plan
+
+    def _run_fast_batch_feature(
+        self, images, args: tuple, kwargs: dict
+    ) -> Optional[BatchFeature]:
+        result = _try_fast_gpu_image_preprocess(
+            self,
+            images,
+            args,
+            kwargs,
+            config_signature=self._exact_config_signature(),
+            family=self._exact_family,
+            canvas_of=self._exact_canvas_of(),
+            reads_size=self._exact_reads_size,
+        )
+        if result is None:
+            return None
+        pixel_values, image_grid_thw, _, resolved = result
+        return_tensors = kwargs.get("return_tensors", resolved.get("return_tensors"))
+        return BatchFeature(
+            data={
+                "pixel_values": pixel_values,
+                "image_grid_thw": image_grid_thw,
+            },
+            tensor_type=None if return_tensors in _PT_TENSOR_TYPES else return_tensors,
+        )
+
+
+class ExactGpuQwen2VLImageProcessor(
+    ExactGpuImageProcessorBase, qwen2_vl.Qwen2VLImageProcessor
+):
     """Qwen2VLImageProcessor whose CUDA results equal its CPU results."""
 
-    _exact_fast_cache: Optional[tuple] = None
+    _exact_family = "qwen2_vl"
+    _exact_reads_size = True
+
+    def _exact_config_signature(self) -> tuple:
+        return (
+            _common_config_signature(self),
+            _size_signature(self.size),
+            self.__dict__.get("min_pixels"),
+            self.__dict__.get("max_pixels"),
+        )
+
+    def _exact_canvas_of(self) -> Callable[[int, int, dict], _Canvas]:
+        return _qwen2_vl_canvas
 
     def preprocess(self, images, *args, **kwargs) -> BatchFeature:
-        fast = _try_fast_cuda_tensor_preprocess(
-            self,
-            images,
-            args,
-            kwargs,
-            config_signature=(
-                _common_config_signature(self),
-                _size_signature(self.size),
-                self.__dict__.get("min_pixels"),
-                self.__dict__.get("max_pixels"),
-            ),
-            canvas_of=_qwen2_vl_canvas,
-            reads_size=True,
-        )
+        fast = self._run_fast_batch_feature(images, args, kwargs)
         if fast is not None:
             return fast
         return super().preprocess(images, *args, **kwargs)
@@ -454,28 +881,30 @@ class ExactGpuQwen2VLImageProcessor(qwen2_vl.Qwen2VLImageProcessor):
             kwargs,
             hf_preprocess=super()._preprocess,
             canvas_of=_qwen2_vl_canvas,
+            family=self._exact_family,
             reads_size=True,
         )
 
 
-class ExactGpuGlm4vImageProcessor(glm4v.Glm4vImageProcessor):
+class ExactGpuGlm4vImageProcessor(
+    ExactGpuImageProcessorBase, glm4v.Glm4vImageProcessor
+):
     """Glm4vImageProcessor whose CUDA results equal its CPU results."""
 
-    _exact_fast_cache: Optional[tuple] = None
+    _exact_family = "glm4v"
+    _exact_reads_size = True
+
+    def _exact_config_signature(self) -> tuple:
+        return (
+            _common_config_signature(self),
+            _size_signature(self.size),
+        )
+
+    def _exact_canvas_of(self) -> Callable[[int, int, dict], _Canvas]:
+        return _GLM4V_CANVAS
 
     def preprocess(self, images, *args, **kwargs) -> BatchFeature:
-        fast = _try_fast_cuda_tensor_preprocess(
-            self,
-            images,
-            args,
-            kwargs,
-            config_signature=(
-                _common_config_signature(self),
-                _size_signature(self.size),
-            ),
-            canvas_of=_GLM4V_CANVAS,
-            reads_size=True,
-        )
+        fast = self._run_fast_batch_feature(images, args, kwargs)
         if fast is not None:
             return fast
         return super().preprocess(images, *args, **kwargs)
@@ -488,28 +917,30 @@ class ExactGpuGlm4vImageProcessor(glm4v.Glm4vImageProcessor):
             kwargs,
             hf_preprocess=super()._preprocess,
             canvas_of=_GLM4V_CANVAS,
+            family=self._exact_family,
             reads_size=True,
         )
 
 
-class ExactGpuGlm46VImageProcessor(glm46v.Glm46VImageProcessor):
+class ExactGpuGlm46VImageProcessor(
+    ExactGpuImageProcessorBase, glm46v.Glm46VImageProcessor
+):
     """Glm46VImageProcessor whose CUDA results equal its CPU results."""
 
-    _exact_fast_cache: Optional[tuple] = None
+    _exact_family = "glm46v"
+    _exact_reads_size = True
+
+    def _exact_config_signature(self) -> tuple:
+        return (
+            _common_config_signature(self),
+            _size_signature(self.size),
+        )
+
+    def _exact_canvas_of(self) -> Callable[[int, int, dict], _Canvas]:
+        return _GLM46V_CANVAS
 
     def preprocess(self, images, *args, **kwargs) -> BatchFeature:
-        fast = _try_fast_cuda_tensor_preprocess(
-            self,
-            images,
-            args,
-            kwargs,
-            config_signature=(
-                _common_config_signature(self),
-                _size_signature(self.size),
-            ),
-            canvas_of=_GLM46V_CANVAS,
-            reads_size=True,
-        )
+        fast = self._run_fast_batch_feature(images, args, kwargs)
         if fast is not None:
             return fast
         return super().preprocess(images, *args, **kwargs)
@@ -522,30 +953,32 @@ class ExactGpuGlm46VImageProcessor(glm46v.Glm46VImageProcessor):
             kwargs,
             hf_preprocess=super()._preprocess,
             canvas_of=_GLM46V_CANVAS,
+            family=self._exact_family,
             reads_size=True,
         )
 
 
-class ExactGpuGlm5NextImageProcessor(glm5_next.Glm5NextImageProcessor):
+class ExactGpuGlm5NextImageProcessor(
+    ExactGpuImageProcessorBase, glm5_next.Glm5NextImageProcessor
+):
     """Glm5NextImageProcessor whose CUDA results equal its CPU results."""
 
-    _exact_fast_cache: Optional[tuple] = None
+    _exact_family = "glm5_next"
+    _exact_reads_size = False
+
+    def _exact_config_signature(self) -> tuple:
+        return (
+            _common_config_signature(self),
+            self.patch_expand_factor,
+            self.min_image_tokens,
+            self.max_image_tokens,
+        )
+
+    def _exact_canvas_of(self) -> Callable[[int, int, dict], _Canvas]:
+        return _glm5_next_canvas
 
     def preprocess(self, images, *args, **kwargs) -> BatchFeature:
-        fast = _try_fast_cuda_tensor_preprocess(
-            self,
-            images,
-            args,
-            kwargs,
-            config_signature=(
-                _common_config_signature(self),
-                self.patch_expand_factor,
-                self.min_image_tokens,
-                self.max_image_tokens,
-            ),
-            canvas_of=_glm5_next_canvas,
-            reads_size=False,
-        )
+        fast = self._run_fast_batch_feature(images, args, kwargs)
         if fast is not None:
             return fast
         return super().preprocess(images, *args, **kwargs)
@@ -559,6 +992,7 @@ class ExactGpuGlm5NextImageProcessor(glm5_next.Glm5NextImageProcessor):
             kwargs,
             hf_preprocess=super()._preprocess,
             canvas_of=_glm5_next_canvas,
+            family=self._exact_family,
             reads_size=False,
         )
 

@@ -251,6 +251,7 @@ def fast_uncached_media_identity(
     *,
     artifact_key: str,
     decode_backend: Optional[str] = None,
+    raw_pil_bytes: Optional[bytes | memoryview] = None,
 ) -> Optional[bytes]:
     """Compute a fast CPU BLAKE3 identity for in-batch ViT deduplication.
 
@@ -297,7 +298,7 @@ def fast_uncached_media_identity(
             hasher.update(tr_bytes)
         else:
             hasher.update(b"\x00")
-        hasher.update(data.tobytes())
+        hasher.update(raw_pil_bytes if raw_pil_bytes is not None else data.tobytes())
         return hasher.digest()
     if isinstance(data, np.ndarray):
         arr = np.ascontiguousarray(data)
