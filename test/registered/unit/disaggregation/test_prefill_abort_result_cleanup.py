@@ -424,32 +424,6 @@ class TestPrefillCompleteResult(CustomTestCase):
             req, len(req.origin_input_ids), send_aux=True
         )
 
-    def test_prefill_only_captured_request_skips_sampling_status_and_rows(self):
-        req = _Req(allocated=True)
-        req.to_finish = None
-        req.pending_bootstrap = False
-        req.captures_sampling = True
-        req.is_prefill_only = True
-        req.sampling_params = SimpleNamespace(max_new_tokens=0)
-        req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
-        scheduler = _Scheduler()
-        scheduler.checkpoint_disagg_prefill = Mock()
-        move([req], scheduler.prefill_launched_reqs)
-
-        logits_output = SimpleNamespace(
-            sampling_mask_output=None,
-            next_token_sampling_mask_status=None,
-        )
-        result = GenerationBatchResult(
-            logits_output=logits_output,
-            next_token_ids=torch.tensor([0]),
-        )
-        scheduler.process_batch_result_disagg_prefill(_batch(req), result)
-
-        self.assertIsNone(req.finished_reason)
-        self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
-        scheduler.send_kv.assert_called_once_with(req)
-
 
 class TestEarlySentLastChunkResult(CustomTestCase):
     """SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND: a PP stage may have sent the last chunk

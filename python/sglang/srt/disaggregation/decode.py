@@ -82,7 +82,6 @@ from sglang.srt.disaggregation.utils import (
     get_kv_transfer_buf_infos,
     get_pd_kv_layout,
     get_qsa_pending_state_indices,
-    has_sampling_handoff_row,
     is_mla_backend,
     is_unadmitted_reject,
     kv_layout_signature,
@@ -2729,7 +2728,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 top_logprobs_val = output_top_logprobs_val[:top_logprobs_num].tolist()
                 top_logprobs_idx = output_top_logprobs_idx[:top_logprobs_num].tolist()
             sampling_logprob = sampling_mask_idx = sampling_mask_logprobs = None
-            if has_sampling_handoff_row(req):
+            if req.captures_sampling:
                 assert output_token_sampling_mask_idx is not None, (
                     "sampling mask buffer disabled on decode side"
                 )

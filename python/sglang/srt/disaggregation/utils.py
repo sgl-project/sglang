@@ -469,10 +469,6 @@ def answered_by_prefill(
     return True
 
 
-def has_sampling_handoff_row(req: Req) -> bool:
-    return req.captures_sampling and req.sampling_params.max_new_tokens > 0
-
-
 def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
     """Downgrade Success → Transferring for requests whose metadata hasn't landed.
 
@@ -1177,7 +1173,7 @@ class MetadataBuffers:
                     dtype=torch.int32,
                     device="cpu",
                 )
-        if has_sampling_handoff_row(req):
+        if req.captures_sampling:
             # Prefill streams a request only once its KV transfer ends or it aborts,
             # so the first token's row is the only one queued here.
             chunk = req.sampling_mask_rows.view()
