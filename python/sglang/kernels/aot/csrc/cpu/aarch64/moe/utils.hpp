@@ -23,9 +23,13 @@ struct Counter {
 
   Counter() : counter(0) {}
 
-  void reset_counter() { counter.store(0); }
+  void reset_counter() {
+    counter.store(0);
+  }
 
-  int64_t acquire_counter() { return counter++; }
+  int64_t acquire_counter() {
+    return counter++;
+  }
 };
 
 inline int64_t get_available_l2_size() {

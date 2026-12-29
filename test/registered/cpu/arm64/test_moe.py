@@ -17,6 +17,7 @@ from unittest.mock import patch
 import sgl_kernel  # noqa: F401
 import torch
 
+from sglang.srt.layers import neon_utils
 from sglang.srt.layers.amx_utils import CPUQuantMethod
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
@@ -24,7 +25,6 @@ from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.model_executor.cpu_graph_runner import register_fake_ops
 from sglang.srt.runtime_context import get_context
-from sglang.srt.utils import use_arm_neon_backend
 from sglang.test.cpu_test_utils import (
     precision,
     torch_naive_moe,
@@ -174,9 +174,9 @@ class TestFusedExpertsBF16(CustomTestCase):
     def test_forward(self):
         layer, method = self.make_layer()
         w13, w2 = layer.w13_weight.clone(), layer.w2_weight.clone()
-        self.assertFalse(use_arm_neon_backend(layer))
+        self.assertFalse(method.weights_packed_for_neon_bf16)
         method.process_weights_after_loading(layer)
-        self.assertTrue(use_arm_neon_backend(layer))
+        self.assertTrue(method.weights_packed_for_neon_bf16)
         self.assertEqual(layer.neon_moe_activation, "silu")
 
         with torch.profiler.profile(
@@ -195,8 +195,19 @@ class TestFusedExpertsBF16(CustomTestCase):
         )
         self.assertEqual(calls, 3)
 
-    def test_dispatch_with_unpacked_weights(self):
-        layer, _ = self.make_layer()
+    def test_unpacked_layer_uses_native_moe(self):
+        layer, method = self.make_layer(intermediate=48)
+        method.process_weights_after_loading(layer)
+        self.assertFalse(method.weights_packed_for_neon_bf16)
+        dispatch = self.make_dispatch(1)
+        expected = self.reference(dispatch, layer.w13_weight, layer.w2_weight)
+        with patch.object(kernel, "fused_experts_cpu") as fused:
+            out = method.forward_cpu(layer, dispatch).hidden_states
+        fused.assert_not_called()
+        torch.testing.assert_close(out, expected, atol=0.03, rtol=0.03)
+
+    def test_bf16_dispatch_requires_packed_weights(self):
+        layer, method = self.make_layer()
         dispatch = self.make_dispatch(7)
         weights, ids, _ = dispatch.topk_output
         x = dispatch.hidden_states
@@ -221,9 +232,16 @@ class TestFusedExpertsBF16(CustomTestCase):
                 w2_bias=None,
                 alpha=None,
                 limit=None,
-                is_vnni=False,
+                is_vnni=method.weights_packed_for_neon_bf16,
             )
 
+        for inplace in (False, True):
+            with self.assertRaisesRegex(RuntimeError, "requires prepacked weights"):
+                run(CPUQuantMethod.UNQUANT, inplace=inplace)
+        self.assertTrue(torch.equal(x, original_input))
+
+        method.process_weights_after_loading(layer)
+        self.assertTrue(method.weights_packed_for_neon_bf16)
         out = run(CPUQuantMethod.UNQUANT)
         self.assertNotEqual(out.data_ptr(), x.data_ptr())
         self.assertTrue(torch.equal(x, original_input))
@@ -237,23 +255,18 @@ class TestFusedExpertsBF16(CustomTestCase):
             run(CPUQuantMethod.FP8_W8A16)
 
     def test_prepack_tensor_layout(self):
-        # Disjoint slices of the same storage are valid input and output.
-        storage = torch.arange(512, dtype=torch.float32).to(torch.bfloat16)
-        weight, output = storage.view(2, 1, 32, 8).unbind()
-        expected = weight.view(1, 4, 8, 2, 4).transpose(2, 3).reshape_as(weight)
-        kernel.prepack_moe_weight(weight, output)
-        self.assertTrue(torch.equal(output, expected))
-
-        transposed = torch.empty(1, 8, 32, dtype=weight.dtype).transpose(1, 2)
-        for bad_output in (transposed, output.view(1, 16, 16), weight):
-            with (
-                self.subTest(strides=bad_output.stride()),
-                self.assertRaises(RuntimeError),
-            ):
-                kernel.prepack_moe_weight(weight, bad_output)
-        bad_k = torch.zeros(1, 32, 6, dtype=weight.dtype)
-        with self.assertRaisesRegex(RuntimeError, "input size divisible"):
-            kernel.prepack_moe_weight(bad_k, torch.empty_like(bad_k))
+        weight = torch.arange(-256, 256, dtype=torch.float32).to(torch.bfloat16)
+        weight = weight.view(2, 32, 8)
+        # Pack four input channels at a time from each group of eight output rows.
+        tiles = [
+            expert[row : row + 8, col : col + 4]
+            for expert in weight
+            for row in range(0, weight.size(1), 8)
+            for col in range(0, weight.size(2), 4)
+        ]
+        expected = torch.stack(tiles).view_as(weight)
+        packed = neon_utils.prepack_moe_weight(weight)
+        self.assertTrue(torch.equal(packed, expected))
 
     def test_apply_top1_router_weight_on_input(self):
         layer, method = self.make_layer()
@@ -277,16 +290,26 @@ class TestFusedExpertsBF16(CustomTestCase):
             None,
         )
         method.process_weights_after_loading(layer)
-        self.assertTrue(use_arm_neon_backend(layer))
+        self.assertTrue(method.weights_packed_for_neon_bf16)
         out = method.forward_cpu(layer, dispatch).hidden_states
         torch.testing.assert_close(out, expected, atol=0.03, rtol=0.03)
+
+    def test_neon_packing_state_is_per_method(self):
+        layer, method = self.make_layer()
+        _, other = self.make_layer()
+        method.process_weights_after_loading(layer)
+        self.assertTrue(method.weights_packed_for_neon_bf16)
+        self.assertFalse(other.weights_packed_for_neon_bf16)
+        self.assertIsNone(method.moe_runner_config.layer)
+        self.assertIsNone(method._torch_compile_forward(num_tokens=1))
+        self.assertIsNotNone(other._torch_compile_forward(num_tokens=1))
 
     def test_compile_single_token(self):
         layer, method = self.make_layer()
         dispatch = self.make_dispatch(1)
         expected = self.reference(dispatch, layer.w13_weight, layer.w2_weight)
         method.process_weights_after_loading(layer)
-        self.assertTrue(use_arm_neon_backend(layer))
+        self.assertTrue(method.weights_packed_for_neon_bf16)
         method.enter_torch_compile(num_tokens=1)
         self.addCleanup(method.leave_torch_compile)
         register_fake_ops(tp_size=1)
@@ -303,14 +326,14 @@ class TestFusedExpertsBF16(CustomTestCase):
             weight.weight_loader = torch.Tensor.copy_
         canonical = [w.clone() for w in layer.parameters()]
         with patch.object(
-            kernel, "prepack_moe_weight", wraps=kernel.prepack_moe_weight
+            neon_utils, "prepack_moe_weight", wraps=neon_utils.prepack_moe_weight
         ) as prepack:
             method.process_weights_after_loading(layer)
             packed = [w.clone() for w in layer.parameters()]
             method.process_weights_after_loading(layer)
         packed_experts = []
         for call in prepack.call_args_list:
-            block, _ = call.args
+            (block,) = call.args
             self.assertLess(block.shape[0], layer.num_experts)
             packed_experts.extend(expert.data_ptr() for expert in block)
         self.assertCountEqual(
@@ -323,18 +346,18 @@ class TestFusedExpertsBF16(CustomTestCase):
         for weight, expected in zip(layer.parameters(), canonical):
             self.assertTrue(torch.equal(weight, expected))
 
-        self.assertFalse(use_arm_neon_backend(layer))
+        self.assertFalse(method.weights_packed_for_neon_bf16)
         self.assertIsNotNone(method._torch_compile_forward(num_tokens=1))
         dispatch = self.make_dispatch(1)
         expected = self.reference(dispatch, *canonical)
         out = method.forward_cpu(layer, dispatch).hidden_states
         torch.testing.assert_close(out, expected, atol=0.03, rtol=0.03)
 
-        layer.w2_weight[0].zero_()
+        layer.w2_weight[0].neg_()
         dispatch = self.make_dispatch(7)
         expected = self.reference(dispatch, layer.w13_weight, layer.w2_weight)
         method.process_weights_after_loading(layer)
-        self.assertTrue(use_arm_neon_backend(layer))
+        self.assertTrue(method.weights_packed_for_neon_bf16)
         for weight, (original, ptr) in zip(layer.parameters(), original_params):
             self.assertIs(weight, original)
             self.assertEqual(weight.data_ptr(), ptr)
@@ -346,22 +369,22 @@ class TestFusedExpertsBF16(CustomTestCase):
     def test_prepack_failure_allows_retry(self):
         layer, method = self.make_layer()
         canonical = [w.clone() for w in layer.parameters()]
-        prepack = kernel.prepack_moe_weight
+        prepack = neon_utils.prepack_moe_weight
 
-        def fail_in_w2(block, output):
+        def fail_in_w2(block):
             if block.shape[1:] == layer.w2_weight.shape[1:] and block.storage_offset():
                 raise RuntimeError("injected W2 packing failure")
-            return prepack(block, output)
+            return prepack(block)
 
-        with patch.object(kernel, "prepack_moe_weight", side_effect=fail_in_w2):
+        with patch.object(neon_utils, "prepack_moe_weight", side_effect=fail_in_w2):
             with self.assertRaisesRegex(RuntimeError, "injected W2 packing failure"):
                 method.process_weights_after_loading(layer)
-        self.assertFalse(use_arm_neon_backend(layer))
+        self.assertFalse(method.weights_packed_for_neon_bf16)
         for weight, original in zip(layer.parameters(), canonical):
             self.assertTrue(torch.equal(weight, original))
 
         method.process_weights_after_loading(layer)
-        self.assertTrue(use_arm_neon_backend(layer))
+        self.assertTrue(method.weights_packed_for_neon_bf16)
         dispatch = self.make_dispatch(7)
         actual = method.forward_cpu(layer, dispatch).hidden_states
         expected = self.reference(dispatch, *canonical)
@@ -377,7 +400,7 @@ class TestFusedExpertsBF16(CustomTestCase):
                 layer, method = self.make_layer(**options)
                 canonical = [w.clone() for w in layer.parameters()]
                 method.process_weights_after_loading(layer)
-                self.assertFalse(use_arm_neon_backend(layer))
+                self.assertFalse(method.weights_packed_for_neon_bf16)
                 for weight, expected in zip(layer.parameters(), canonical):
                     self.assertTrue(torch.equal(weight, expected))
 

@@ -15,8 +15,7 @@ void ScratchPadManager::realloc(size_t new_size) {
   new_size = round(new_size);
   if (new_size > size_) {
     void* new_ptr = std::aligned_alloc(64, new_size);
-    TORCH_CHECK(new_ptr != nullptr,
-                "ScratchPadManager: aligned_alloc failed for size ", new_size);
+    TORCH_CHECK(new_ptr != nullptr, "ScratchPadManager: aligned_alloc failed for size ", new_size);
     if (ptr_ != nullptr) {
       std::free(ptr_);
     }

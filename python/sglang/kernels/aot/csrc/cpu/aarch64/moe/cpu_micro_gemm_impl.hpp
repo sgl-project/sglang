@@ -13,14 +13,11 @@
 #include <type_traits>
 
 namespace cpu_micro_gemm {
-#define DEFINE_CPU_MICRO_GEMM_PARAMS                                        \
-  scalar_t *__restrict__ a_ptr, scalar_t *__restrict__ b_ptr,               \
-      float *__restrict__ c_ptr, const int32_t m, const int32_t k,          \
-      const int64_t lda, const int64_t b_n_group_stride, const int64_t ldc, \
-      const bool accum_c
+#define DEFINE_CPU_MICRO_GEMM_PARAMS                                                                      \
+  scalar_t *__restrict__ a_ptr, scalar_t *__restrict__ b_ptr, float *__restrict__ c_ptr, const int32_t m, \
+      const int32_t k, const int64_t lda, const int64_t b_n_group_stride, const int64_t ldc, const bool accum_c
 
-#define CPU_MICRO_GEMM_PARAMS \
-  a_ptr, b_ptr, c_ptr, m, k, lda, b_n_group_stride, ldc, accum_c
+#define CPU_MICRO_GEMM_PARAMS a_ptr, b_ptr, c_ptr, m, k, lda, b_n_group_stride, ldc, accum_c
 
 // Note: weights for MicroGemm should be packed as (output_size / 16) contiguous
 // blocks, means the logical shape of blocks is [16, input_size]. And the actual

@@ -78,10 +78,13 @@ C10_ALWAYS_INLINE float32x4_t neon_expf(float32x4_t values) {
 }
 
 template <typename scalar_t>
-void swigluoai_and_mul(float* __restrict__ input, scalar_t* __restrict__ output,
-                       int32_t m_size, int32_t n_size,
-                       int32_t input_stride,
-                       int32_t output_stride) {
+void swigluoai_and_mul(
+    float* __restrict__ input,
+    scalar_t* __restrict__ output,
+    int32_t m_size,
+    int32_t n_size,
+    int32_t input_stride,
+    int32_t output_stride) {
   using FloatVec = at::vec::Vectorized<float>;
   constexpr int lanes = FloatVec::size();
 
@@ -123,9 +126,13 @@ void swigluoai_and_mul(float* __restrict__ input, scalar_t* __restrict__ output,
 }
 
 template <typename scalar_t>
-void silu_and_mul(float* __restrict__ input, scalar_t* __restrict__ output,
-                  const int32_t m_size, const int32_t n_size,
-                  const int32_t input_stride, const int32_t output_stride) {
+void silu_and_mul(
+    float* __restrict__ input,
+    scalar_t* __restrict__ output,
+    const int32_t m_size,
+    const int32_t n_size,
+    const int32_t input_stride,
+    const int32_t output_stride) {
   using FloatVec = at::vec::Vectorized<float>;
   constexpr int lanes = FloatVec::size();
   const FloatVec one(1.0f);
@@ -189,9 +196,13 @@ void gelu_and_mul_impl(
 }
 
 template <typename scalar_t>
-void gelu_and_mul(float* __restrict__ input, scalar_t* __restrict__ output,
-                  const int32_t m_size, const int32_t n_size,
-                  const int32_t input_stride, const int32_t output_stride) {
+void gelu_and_mul(
+    float* __restrict__ input,
+    scalar_t* __restrict__ output,
+    const int32_t m_size,
+    const int32_t n_size,
+    const int32_t input_stride,
+    const int32_t output_stride) {
   using FloatVec = at::vec::Vectorized<float>;
   const FloatVec one(1.0f), half(0.5f), inv_sqrt_two(M_SQRT1_2);
   auto gelu = [&](FloatVec gate) {
@@ -202,10 +213,13 @@ void gelu_and_mul(float* __restrict__ input, scalar_t* __restrict__ output,
 }
 
 template <typename scalar_t>
-void gelu_tanh_and_mul(float* __restrict__ input, scalar_t* __restrict__ output,
-                       const int32_t m_size, const int32_t n_size,
-                       const int32_t input_stride,
-                       const int32_t output_stride) {
+void gelu_tanh_and_mul(
+    float* __restrict__ input,
+    scalar_t* __restrict__ output,
+    const int32_t m_size,
+    const int32_t n_size,
+    const int32_t input_stride,
+    const int32_t output_stride) {
   using FloatVec = at::vec::Vectorized<float>;
   const FloatVec one(1.0f), half(0.5f);
   const FloatVec sqrt_two_over_pi(0.7978845608028654f), cubic_coeff(0.044715f);
@@ -219,12 +233,14 @@ void gelu_tanh_and_mul(float* __restrict__ input, scalar_t* __restrict__ output,
 }
 
 template <typename scalar_t>
-C10_ALWAYS_INLINE void apply_gated_act(const FusedMOEAct act,
-                                  float* __restrict__ input,
-                                  scalar_t* __restrict__ output,
-                                  const int32_t m, const int32_t n,
-                                  const int32_t input_stride,
-                                  const int32_t output_stride) {
+C10_ALWAYS_INLINE void apply_gated_act(
+    const FusedMOEAct act,
+    float* __restrict__ input,
+    scalar_t* __restrict__ output,
+    const int32_t m,
+    const int32_t n,
+    const int32_t input_stride,
+    const int32_t output_stride) {
   switch (act) {
     case FusedMOEAct::SwigluOAIAndMul:
       swigluoai_and_mul(input, output, m, n, input_stride, output_stride);

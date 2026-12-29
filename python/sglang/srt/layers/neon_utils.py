@@ -6,15 +6,7 @@
 
 import torch
 
-from sglang.srt.utils.device import cpu_has_neon_support
-
 _WEIGHT_BLOCK_BYTES = 32 << 20
-
-
-def cpu_prepack_moe_weight(weight: torch.Tensor) -> torch.Tensor:
-    output = torch.empty_like(weight)
-    torch.ops.sgl_kernel.prepack_moe_weight(weight, output)
-    return output
 
 
 def _weight_blocks(layer):
@@ -67,25 +59,26 @@ def prepare_neon_moe(layer):
         or w2.shape[2] % 32
     ):
         return None
-    if not cpu_has_neon_support():
-        return None
 
-    for name in ("w13_weight_bias", "w2_weight_bias"):
-        bias = getattr(layer, name, None)
-        if bias is not None:
-            layer.register_buffer(
-                "_neon_" + name, bias.to(torch.bfloat16).contiguous(), persistent=False
-            )
     blocks = list(_weight_blocks(layer))
     for index, block in enumerate(blocks):
         try:
-            block.copy_(cpu_prepack_moe_weight(block))
+            block.copy_(prepack_moe_weight(block))
         except Exception:
             _restore_weight_blocks(blocks[:index])
             raise
     layer.neon_moe_activation = activation
-    layer.use_arm_neon_backend = True
     return activation
+
+
+def prepack_moe_weight(weight: torch.Tensor) -> torch.Tensor:
+    e, n, k = weight.shape
+    return (
+        weight.view(e, n // 8, 8, k // 4, 4)
+        .transpose(2, 3)
+        .contiguous()
+        .view_as(weight)
+    )
 
 
 def _restore_weight_blocks(blocks):
@@ -105,5 +98,4 @@ def _restore_weight_blocks(blocks):
 def restore_neon_moe_weights(layer):
     """Restore checkpoint layout before full or partial expert weight updates."""
     _restore_weight_blocks(list(_weight_blocks(layer)))
-    layer.use_arm_neon_backend = False
     layer.neon_moe_activation = None

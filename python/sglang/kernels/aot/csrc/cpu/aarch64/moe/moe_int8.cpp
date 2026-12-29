@@ -230,7 +230,7 @@ void fused_experts_int8_kernel_impl<at::BFloat16>(
 // topk_ids: [M, topk] (int32_t)
 // w13_scale: [E, 2N]
 // w2_scale: [E, K]
-at::Tensor fused_experts_cpu_int8_dynamic(
+at::Tensor run_int8_dynamic_experts(
     const at::Tensor& hidden_states,
     const at::Tensor& w13,
     const at::Tensor& w2,
@@ -254,7 +254,7 @@ at::Tensor fused_experts_cpu_int8_dynamic(
   CHECK_EQ(topk_ids.scalar_type(), at::kInt);
 
   if (activation.has_value() && activation.value() != "silu") {
-    TORCH_CHECK(false, "fused_experts_cpu_int8_dynamic only supports activation='silu', got: ", activation.value());
+    TORCH_CHECK(false, "run_int8_dynamic_experts only supports activation='silu', got: ", activation.value());
   }
 
   // TODO: support topk_weights to be bf16 or fp16 in the kernel
