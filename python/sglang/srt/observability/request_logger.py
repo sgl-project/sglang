@@ -223,7 +223,6 @@ class RequestLogger:
                 f"Receive: obj={_dataclass_to_string_truncated(obj_to_log, max_length, skip_names=skip_names)}{multimodal_str}{headers_str}"
             )
 
-
     def log_openai_received_request(
         self,
         obj: Any,
