@@ -32,7 +32,18 @@ import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import KW_ONLY, dataclass, fields
 from functools import cached_property, lru_cache
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Protocol,
+    Tuple,
+    Union,
+    runtime_checkable,
+)
 
 import msgspec
 import numpy as np
@@ -52,6 +63,9 @@ from sglang.kernels.ops.kvcache.mla_buffer import (
     get_mla_kv_buffer_triton,
     set_mla_kv_buffer_cast_triton,
     set_mla_kv_buffer_dcp_sharded_triton,
+    set_mla_kv_buffer_fp8_ds_mla_covered,
+    set_mla_kv_buffer_fp8_ds_mla_faster,
+    set_mla_kv_buffer_fp8_ds_mla_triton,
     set_mla_kv_buffer_triton,
     set_mla_kv_buffer_triton_fp8_quant,
     set_mla_kv_scale_buffer_triton,
@@ -2395,6 +2409,20 @@ class KVCache(abc.ABC):
 
         The default does nothing, and no pool overrides the call yet. A pool
         made of other pools forwards it when a member pool overrides it."""
+
+    def get_host_pool_wrapper(self, native_pool: Any) -> Any:
+        """Return a HostKVCache wrapper to replace ``native_pool``, or None.
+
+        Returning ``None`` or ``native_pool`` keeps ``native_pool`` unchanged.
+        A returned wrapper must be a ``HostKVCache`` (or ``PageInterleaveHostPool``
+        for logical-page sharding) and preserve ``native_pool``'s layout,
+        page geometry (``page_size``, ``page_num``), DCP coordinates
+        (``dcp_size``, ``dcp_rank``), and storage identity
+        (``storage_format_tag``, ``storage_rank_sharded``).
+        ``HostPoolGroup.destroy()`` calls only the wrapper's ``destroy()``, so it
+        must release its own resources and forward to ``native_pool.destroy()``.
+        """
+        return None
 
     @cached_property
     def layer_router(self) -> KVLayerRouter:
@@ -4826,6 +4854,7 @@ class HybridLinearKVPool(KVCache):
         host_to_device_ratio: Optional[int] = None,
         use_fp4_indexer: bool = False,
         use_combined_kv_buffer: bool = False,
+        request_tail_cache: Optional[RequestTailCache] = None,
     ):
         self.size = size
         self.dtype = dtype
@@ -4883,11 +4912,11 @@ class HybridLinearKVPool(KVCache):
                 if full_kv_pool_class is not None
                 else DSATokenToKVPool
             )
-            hisparse_kwargs = (
-                {}
-                if host_to_device_ratio is None
-                else {"host_to_device_ratio": host_to_device_ratio}
-            )
+            dsa_kwargs = {}
+            if host_to_device_ratio is not None:
+                dsa_kwargs["host_to_device_ratio"] = host_to_device_ratio
+            if request_tail_cache is not None:
+                dsa_kwargs["request_tail_cache"] = request_tail_cache
             self.full_kv_pool = DSAPoolClass(
                 size=size,
                 page_size=self.page_size,
@@ -4906,7 +4935,7 @@ class HybridLinearKVPool(KVCache):
                 skip_topk_layers=skip_topk_layers,
                 kv_scale_ue8m0=kv_scale_ue8m0,
                 fp8_cast_on_write=fp8_cast_on_write,
-                **hisparse_kwargs,
+                **dsa_kwargs,
                 use_fp4_indexer=use_fp4_indexer,
                 **post_capture_kwargs,
             )
@@ -5900,8 +5929,19 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             and type(self)._write_mla_kv_buffer is MLATokenToKVPool._write_mla_kv_buffer
             and type(self)._scatter_mla_rows is MLATokenToKVPool._scatter_mla_rows
             and not self.requires_physical_write_loc
-            and self._write_loc_dcp_span == get_parallel().attn_dcp_size
         )
+
+    def detect_mla_write_oob(self, loc: torch.Tensor, where: str) -> None:
+        # loc is widened under DCP unless the pool declares it resolved.
+        maybe_detect_oob(
+            loc, 0, (self.size + self.page_size) * self._write_loc_dcp_span, where
+        )
+
+    def fp8_ds_mla_write_dcp(self) -> tuple[int, int]:
+        if self.write_loc_is_dcp_resolved or self.dcp_replicated:
+            return 1, 0
+        parallel = get_parallel()
+        return parallel.attn_dcp_size, parallel.attn_dcp_rank
 
     def owned_write_rows(self, loc: torch.Tensor) -> torch.Tensor:
         """``loc`` as this rank's rows, -1 at the reserved slot 0 or another rank's."""
@@ -6094,6 +6134,27 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 dcp_rank=get_parallel().attn_dcp_rank,
             )
         elif self.dsa_kv_cache_store_fp8:
+            if (
+                _is_gfx95_supported
+                and cache_k_rope is not None
+                and set_mla_kv_buffer_fp8_ds_mla_covered(
+                    dst_buffer, cache_k_nope, cache_k_rope
+                )
+                and set_mla_kv_buffer_fp8_ds_mla_faster(
+                    loc.numel(), self.fp8_ds_mla_write_dcp()[0]
+                )
+            ):
+                world, rank = self.fp8_ds_mla_write_dcp()
+                set_mla_kv_buffer_fp8_ds_mla_triton(
+                    dst_buffer,
+                    loc,
+                    cache_k_nope,
+                    cache_k_rope,
+                    scale_ue8m0=self.kv_scale_ue8m0,
+                    dcp_world_size=world,
+                    dcp_rank=rank,
+                )
+                return
             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead
             # This also enables reuse of set_mla_kv_buffer_triton two-tensor write path
             # quantize_k_cache_separate returns (nope_part, rope_part) as uint8 bytes
@@ -6164,13 +6225,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     ):
         loc, _, _ = unwrap_write_loc(loc_info)
         self._check_physical_write_loc(loc_info, "set_mla_kv_buffer (MLA)")
-        # loc is widened under DCP unless the pool declares it resolved.
-        maybe_detect_oob(
-            loc,
-            0,
-            (self.size + self.page_size) * self._write_loc_dcp_span,
-            "set_mla_kv_buffer (MLA)",
-        )
+        self.detect_mla_write_oob(loc, "set_mla_kv_buffer (MLA)")
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
@@ -6465,6 +6520,23 @@ class MLATokenToKVPoolFP4(MLATokenToKVPool):
             kv_scale[tgt_loc_flat] = kv_scale[src_loc_flat]
 
 
+@runtime_checkable
+class RequestTailCache(Protocol):
+    """An external per-request index-tail provider installed in place of the
+    IndexPool ring; every member here is called unconditionally by the pool's
+    host-offload, sizing, PD-registration and decode-commit paths."""
+
+    nbytes: int
+
+    def cpu_copy(self, req_pool_index): ...
+
+    def load_cpu_copy(self, kv_cache_cpu_dict, req_pool_index): ...
+
+    def on_disagg_decode_commit(self, *, slot, seq_len, is_fake_transfer): ...
+
+    def qsa_pending_state_entries(self): ...
+
+
 class DSATokenToKVPool(MLATokenToKVPool):
     quant_block_size = 128
     index_k_with_scale_buffer_dtype = torch.uint8
@@ -6473,7 +6545,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
     use_fp4_indexer = False
     index_k_fp4 = False
     # Subclasses that skip the DSA constructor have no IndexPool ring.
-    _indexpool_ring: Optional[IndexPoolRing] = None
+    _indexpool_ring: Optional[Union[IndexPoolRing, RequestTailCache]] = None
 
     @staticmethod
     def index_bytes_per_token_for(
@@ -6519,7 +6591,21 @@ class DSATokenToKVPool(MLATokenToKVPool):
         use_fabric_backend: bool = False,
         indexpool_layer_ids: Optional[Tuple[int, ...]] = None,
         indexpool_mrope: bool = False,
+        request_tail_cache: Optional[RequestTailCache] = None,
     ):
+        if request_tail_cache is not None:
+            if indexpool_layer_ids is not None:
+                raise ValueError(
+                    "request_tail_cache and indexpool_layer_ids are mutually exclusive"
+                )
+            # Reject an incomplete provider at startup; host offload and PD
+            # registration would otherwise crash on the first missing member.
+            if not isinstance(request_tail_cache, RequestTailCache):
+                raise TypeError(
+                    "request_tail_cache must provide nbytes, cpu_copy, "
+                    "load_cpu_copy, on_disagg_decode_commit and "
+                    "qsa_pending_state_entries"
+                )
         if use_fabric_backend:
             from sglang.srt.mem_cache.storage.supernode.fabric_kv_backend import (
                 validate_dsa_fabric_layout,
@@ -6632,9 +6718,14 @@ class DSATokenToKVPool(MLATokenToKVPool):
                 f"MLU DSA requires page_size 1, 16, 32, 64 or 128, got {physical_page_size}"
             )
         else:
-            assert physical_page_size == 64, (
-                f"DSA requires 64-token physical pages, got page_size={self.page_size} "
-                f"with index_kpool={index_kpool}"
+            # A 64-token MLA page holds 64 or 16 index keys for index_kpool 1
+            # or 4; smaller MLA pages stay rejected rather than reaching
+            # kernels never exercised below 64-token pages.
+            assert physical_page_size == 64 or (
+                self.page_size == 64 and physical_page_size == 16
+            ), (
+                f"DSA requires 64-token pages holding 64 or 16 index keys, got "
+                f"page_size={self.page_size} with index_kpool={index_kpool}"
             )
         self.index_key_cache = self._create_index_key_cache()
         self._init_kpool_compress_tail_buffers(
@@ -6646,7 +6737,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
             device=device,
             max_running_requests=max_running_requests,
         )
-        if indexpool_layer_ids:
+        if request_tail_cache is not None:
+            self._indexpool_ring = request_tail_cache
+        elif indexpool_layer_ids:
             self._indexpool_ring = IndexPoolRing(
                 self,
                 layer_ids=indexpool_layer_ids,
@@ -6812,9 +6905,12 @@ class DSATokenToKVPool(MLATokenToKVPool):
         tail_dtype = torch.bfloat16
         tail_width = index_kpool + tail_extra_slots
         with (
-            torch.cuda.use_mem_pool(self.custom_mem_pool)
-            if self.custom_mem_pool
-            else nullcontext()
+            self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE),
+            (
+                torch.cuda.use_mem_pool(self.custom_mem_pool)
+                if self.custom_mem_pool
+                else nullcontext()
+            ),
         ):
             self._compress_tail_k: Optional[List[torch.Tensor]] = [
                 torch.zeros(
@@ -6925,16 +7021,21 @@ class DSATokenToKVPool(MLATokenToKVPool):
 
     def get_indexpool_raw_key_buffer(self, layer_id: int) -> Optional[torch.Tensor]:
         ring = self._indexpool_ring
-        return ring.raw_keys.get(layer_id) if ring is not None else None
+        return ring.raw_keys.get(layer_id) if isinstance(ring, IndexPoolRing) else None
 
     def get_indexpool_mrope_buffer(self) -> Optional[torch.Tensor]:
         ring = self._indexpool_ring
-        return ring.mrope_xyz if ring is not None else None
+        return ring.mrope_xyz if isinstance(ring, IndexPoolRing) else None
 
     def get_request_row_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
-        if self._indexpool_ring is None:
+        if not isinstance(self._indexpool_ring, IndexPoolRing):
             return [], [], []
         return self._indexpool_ring.request_row_buf_infos()
+
+    @property
+    def request_tail_cache(self) -> Optional[RequestTailCache]:
+        ring = self._indexpool_ring
+        return None if ring is None or isinstance(ring, IndexPoolRing) else ring
 
     def _clear_buffers(self):
         super()._clear_buffers()
