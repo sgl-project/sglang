@@ -1,11 +1,14 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 import dataclasses
 import json
+import math
 import os
 import sys
 import tempfile
 import time
-from collections.abc import Collection, Mapping
+import types
+import typing
+from collections.abc import Collection, Mapping, MutableSequence, Sequence
 from contextlib import contextmanager
 from functools import cache
 from typing import Any, Generator, Literal, Optional
@@ -387,6 +390,149 @@ def parse_form_extra_value(value: Any) -> Any:
         return json.loads(value)
     except Exception:
         return value
+
+
+_SEQUENCE_ORIGINS = (list, tuple, Sequence, MutableSequence)
+
+
+def _unwrap_scalar_element_types(annotation: Any) -> set[type]:
+    origin = typing.get_origin(annotation)
+    if origin in (typing.Union, types.UnionType):
+        result: set[type] = set()
+        for arg in typing.get_args(annotation):
+            if arg is type(None):
+                continue
+            result.update(_unwrap_scalar_element_types(arg))
+        return result
+    if isinstance(annotation, type):
+        return {annotation}
+    if isinstance(origin, type):
+        return {origin}
+    return set()
+
+
+def _extract_sequence_element_types(annotation: Any) -> frozenset[type]:
+    origin = typing.get_origin(annotation)
+    if origin in (typing.Union, types.UnionType):
+        result: set[type] = set()
+        for arg in typing.get_args(annotation):
+            if arg is type(None):
+                continue
+            result.update(_extract_sequence_element_types(arg))
+        return frozenset(result)
+    if origin in _SEQUENCE_ORIGINS:
+        result = set()
+        for arg in typing.get_args(annotation):
+            if arg is Ellipsis:
+                continue
+            result.update(_unwrap_scalar_element_types(arg))
+        return frozenset(result)
+    return frozenset()
+
+
+@cache
+def _declared_sequence_element_types_by_field(
+    sampling_params_cls: type[SamplingParams],
+) -> dict[str, frozenset[type]]:
+    if not dataclasses.is_dataclass(sampling_params_cls):
+        return {}
+    try:
+        hints = typing.get_type_hints(sampling_params_cls)
+    except Exception:
+        hints = {
+            field.name: field.type for field in dataclasses.fields(sampling_params_cls)
+        }
+    return {
+        name: _extract_sequence_element_types(annotation)
+        for name, annotation in hints.items()
+    }
+
+
+def _declared_sequence_element_types(
+    sampling_params_cls: type[SamplingParams],
+    field_name: str,
+) -> frozenset[type]:
+    if not isinstance(sampling_params_cls, type):
+        return frozenset()
+    return _declared_sequence_element_types_by_field(sampling_params_cls).get(
+        field_name, frozenset()
+    )
+
+
+def _parse_json_scalar(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return value
+
+
+def _parse_typed_multipart_items(
+    field_name: str,
+    raw_values: list[Any],
+    *,
+    expected_label: str,
+    coerce: Any,
+) -> list[Any]:
+    parsed: list[Any] = []
+    for item in raw_values:
+        result = coerce(_parse_json_scalar(item))
+        if result is None:
+            raise _bad_request(
+                f"{field_name} elements must be {expected_label}, got {item!r}"
+            )
+        parsed.append(result)
+    return parsed
+
+
+def parse_multipart_list_values(
+    sampling_params_cls: type[SamplingParams],
+    field_name: str,
+    raw_values: list[Any],
+) -> list[Any]:
+    """Parse repeated ``name[]`` multipart values by declared element type.
+
+    String sequences keep raw form text untouched so prompts containing JSON
+    or digits are never decoded; numeric and structured sequences decode each
+    element and reject malformed entries with HTTP 400.
+    """
+    element_types = _declared_sequence_element_types(sampling_params_cls, field_name)
+    if not element_types or str in element_types:
+        return list(raw_values)
+    if element_types == {int}:
+        return _parse_typed_multipart_items(
+            field_name,
+            raw_values,
+            expected_label="integers",
+            coerce=lambda v: (
+                v if isinstance(v, int) and not isinstance(v, bool) else None
+            ),
+        )
+    if element_types <= {int, float}:
+        as_float = element_types == {float}
+        return _parse_typed_multipart_items(
+            field_name,
+            raw_values,
+            expected_label="finite numbers",
+            coerce=lambda v: (
+                (float(v) if as_float else v)
+                if isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(v)
+                else None
+            ),
+        )
+    if element_types == {bool}:
+        return _parse_typed_multipart_items(
+            field_name,
+            raw_values,
+            expected_label="booleans",
+            coerce=lambda v: v if isinstance(v, bool) else None,
+        )
+    if element_types <= {dict, list}:
+        return [parse_form_extra_value(item) for item in raw_values]
+    return list(raw_values)
 
 
 def scalar_form_values(form: Any, field_name: str) -> list[Any]:
