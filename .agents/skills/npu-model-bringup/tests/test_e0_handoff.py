@@ -24,7 +24,9 @@ class HandoffTest(unittest.TestCase):
         self.receipt = self.root / "E0_RESULT.json"
         self.binding = self.root / "E0_CONTAINER.json"
         self.target = dict(alias="example", machine_type="A3", npu_mode="static-only")
-        self.container = dict(name="existing", weights_path="/models/demo", work_root="/work")
+        self.container = dict(
+            name="existing", weights_path="/models/demo", work_root="/work"
+        )
         self.actual = dict(
             **self.container,
             id="1" * 64,
@@ -99,7 +101,10 @@ class HandoffTest(unittest.TestCase):
             {"version": "0"},
             {"sha256": "0" * 64},
         ):
-            with self.subTest(delta=delta), patch.dict(self.evidence["accuracy"], delta):
+            with (
+                self.subTest(delta=delta),
+                patch.dict(self.evidence["accuracy"], delta),
+            ):
                 self.verify(self.save(), 1)
         del self.evidence["accuracy"]
         self.verify(self.save(), 1)
@@ -175,7 +180,7 @@ class HandoffTest(unittest.TestCase):
         """The coordinator must not rewrite Linux scripts or pinned dataset bytes."""
         code = "import sys; print(sys.stdin.buffer.read().hex())"
         command = [sys.executable, "-I", "-c", code]
-        for payload in ("set -eu\nprintf ok\\n\n", b'{}\r\n{}\n'):
+        for payload in ("set -eu\nprintf ok\\n\n", b"{}\r\n{}\n"):
             raw = payload.encode() if isinstance(payload, str) else payload
             self.assertEqual(E0["run"](*command, stdin=payload), raw.hex())
 
@@ -186,11 +191,12 @@ class HandoffTest(unittest.TestCase):
         self.actual["work_root"] = str(image)
         data = self.root / "accuracy/gpqa_diamond/train.jsonl"
         data.parent.mkdir(parents=True)
-        data.write_bytes(b'{}\r\n{}\n')
+        data.write_bytes(b"{}\r\n{}\n")
         target = image / "accuracy/gpqa_diamond/train.jsonl"
         docker = self.root / "docker"
         docker.write_text(
-            '#!/bin/bash\n[[ $1 == exec && $2 == -i && $3 == ' + self.actual["id"]
+            "#!/bin/bash\n[[ $1 == exec && $2 == -i && $3 == "
+            + self.actual["id"]
             + ' ]] || exit 98\nshift 3\nexec "$@"\n'
         )
         docker.chmod(0o700)
@@ -249,7 +255,9 @@ class HandoffTest(unittest.TestCase):
         with (
             patch.dict(E0["main"].__globals__, prepare=prepare),
             patch.object(
-                sys, "argv", [str(BOOTSTRAP), "--config", str(self.config), "--apply", "--json"]
+                sys,
+                "argv",
+                [str(BOOTSTRAP), "--config", str(self.config), "--apply", "--json"],
             ),
             patch("builtins.print"),
         ):
@@ -274,7 +282,11 @@ class HandoffTest(unittest.TestCase):
         self.verify(self.save(), 1)
 
     def test_incomplete_and_unverified_receipts_never_pass(self):
-        for delta in (dict(status="planned"), dict(phase="local"), dict(blockers=["busy"])):
+        for delta in (
+            dict(status="planned"),
+            dict(phase="local"),
+            dict(blockers=["busy"]),
+        ):
             self.assertEqual(self.verify(self.save(**delta), 1)["status"], "blocked")
         self.actual["runtime_verified"] = False
         self.verify(self.save(), 1)

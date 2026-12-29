@@ -19,14 +19,18 @@ def public_topic(value: str) -> str:
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_. -]{1,63}", value) or re.search(
         r"\b\d+(?:\.\d+){3}\b|\b(?:gh[pousr]_|github_pat_|sk-)", value, re.I
     ):
-        raise argparse.ArgumentTypeError("use a short public architecture or feature name")
+        raise argparse.ArgumentTypeError(
+            "use a short public architecture or feature name"
+        )
     return value.strip()
 
 
 def relevant(repo: str, title: str) -> bool:
     if re.search(r"\b(docs?|cookbook|diffusion|nightly)\b", title, re.I):
         return False
-    return repo.endswith("/sgl-kernel-npu") or bool(re.search(r"\b(npu|ascend)\b", title, re.I))
+    return repo.endswith("/sgl-kernel-npu") or bool(
+        re.search(r"\b(npu|ascend)\b", title, re.I)
+    )
 
 
 def shortlist(items: list[dict]) -> list[dict]:
@@ -58,7 +62,10 @@ def sample_files(paths: list[str]) -> list[str]:
 def github(path: str) -> dict:
     request = Request(
         "https://api.github.com/" + path,
-        headers={"User-Agent": "ascend-pr-lookup", "Accept": "application/vnd.github+json"},
+        headers={
+            "User-Agent": "ascend-pr-lookup",
+            "Accept": "application/vnd.github+json",
+        },
     )
     with urlopen(request, timeout=8) as response:
         return json.load(response)
@@ -67,7 +74,11 @@ def github(path: str) -> dict:
 def merged_paths(repo: str, number: int) -> dict:
     pr = github(f"repos/{repo}/pulls/{number}")
     sha = pr["merge_commit_sha"]
-    if not pr["merged_at"] or pr["base"]["ref"] != "main" or not re.fullmatch(r"[a-f0-9]{40}", sha):
+    if (
+        not pr["merged_at"]
+        or pr["base"]["ref"] != "main"
+        or not re.fullmatch(r"[a-f0-9]{40}", sha)
+    ):
         raise ValueError("unverified merge")
     # PR file lists can differ from the final merge.
     commit = github(f"repos/{repo}/commits/{sha}?per_page=30")
@@ -86,9 +97,9 @@ def lookup(repo: str, topic: str) -> dict:
         for tag in ("NPU", "Ascend") if repo.endswith("/sglang") else ("",):
             query = f'repo:{repo} is:pr is:merged base:main in:title "{topic}" {tag}'.strip()
             page = github("search/issues?" + urlencode({"q": query, "per_page": 50}))
-            result["truncated"] |= page["incomplete_results"] or page["total_count"] > len(
-                page["items"]
-            )
+            result["truncated"] |= page["incomplete_results"] or page[
+                "total_count"
+            ] > len(page["items"])
             for item in page["items"]:
                 number = int(item["number"])
                 merged = item["pull_request"]["merged_at"]
@@ -107,7 +118,9 @@ def lookup(repo: str, topic: str) -> dict:
             result["status"] = "no_matches"
     except (OSError, HTTPException, KeyError, TypeError, ValueError) as exc:
         result["status"] = "partial" if result["candidates"] else "unavailable"
-        result["reason"] = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
+        result["reason"] = (
+            f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
+        )
     return result
 
 
@@ -129,7 +142,10 @@ def local_history(repo: str, topic: str, checkout: Path) -> dict:
         return subprocess.check_output(
             ["git", "-C", str(checkout), *args],
             env=dict(
-                os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0"
+                os.environ,
+                GIT_NO_LAZY_FETCH="1",
+                GIT_ALLOW_PROTOCOL="",
+                GIT_TERMINAL_PROMPT="0",
             ),
             encoding="utf-8",
             errors="replace",
@@ -218,7 +234,9 @@ def main() -> None:
     parser.add_argument("--repo", choices=REPOS, default="sglang")
     parser.add_argument("--checkout", type=Path, help="local Git checkout for fallback")
     parser.add_argument(
-        "--local-only", action="store_true", help="skip GitHub and search local HEAD only"
+        "--local-only",
+        action="store_true",
+        help="skip GitHub and search local HEAD only",
     )
     args = parser.parse_args()
     print(

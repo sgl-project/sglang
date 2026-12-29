@@ -89,7 +89,11 @@ FIELDS = (
 def layer_ranges(layers):
     ranges = []
     for layer in sorted(layers):
-        if ranges and ranges[-1]["last"] + 1 == layer and ranges[-1]["weights"] == layers[layer]:
+        if (
+            ranges
+            and ranges[-1]["last"] + 1 == layer
+            and ranges[-1]["weights"] == layers[layer]
+        ):
             ranges[-1]["last"] = layer
         else:
             ranges.append(dict(first=layer, last=layer, weights=layers[layer]))
@@ -123,7 +127,9 @@ def describe(path, data):
             fields[key] = describe(path, data[key])
     for key in ("sparse_attention_config", "rope_scaling", "rope_parameters"):
         if isinstance(data.get(key), dict):
-            fields[key] = {k: v for k, v in data[key].items() if not isinstance(v, (list, dict))}
+            fields[key] = {
+                k: v for k, v in data[key].items() if not isinstance(v, (list, dict))
+            }
     if path.name == "quant_model_description.json":
         fields.update(describe_quantization(data))
     return fields
@@ -145,7 +151,9 @@ def metadata(root, out):
     for path in checkpoint_files(root):
         rel = path.relative_to(root).as_posix()
         resolved = path.resolve()
-        if not resolved.is_relative_to(root) or (path.is_symlink() and not resolved.is_file()):
+        if not resolved.is_relative_to(root) or (
+            path.is_symlink() and not resolved.is_file()
+        ):
             issues[rel] = "Skipped external, directory or broken symlink"
             continue
         if not resolved.is_file():
@@ -189,7 +197,9 @@ def metadata(root, out):
 
 def probe_prompts(files, out):
     prefix = "" if "tokenizer.json" in files else "tokenizer-compat/"
-    inputs = {key: str(files[prefix + key]) for key in TOKENIZER if prefix + key in files}
+    inputs = {
+        key: str(files[prefix + key]) for key in TOKENIZER if prefix + key in files
+    }
     if "tokenizer.json" not in inputs:
         return dict(
             status="unverified",
@@ -197,7 +207,8 @@ def probe_prompts(files, out):
             candidates=[
                 k
                 for k in files
-                if "/" not in k and k.startswith(("tiktoken", "tokenization_", "encoding_"))
+                if "/" not in k
+                and k.startswith(("tiktoken", "tokenization_", "encoding_"))
             ][:8],
         )
     try:
@@ -213,19 +224,25 @@ def probe_prompts(files, out):
     except subprocess.TimeoutExpired:
         return dict(status="unverified", reason="Local tokenizer probe timed out")
     if probe.returncode:
-        reason = probe.stderr.strip().splitlines()[-1:] or [f"Probe exit {probe.returncode}"]
+        reason = probe.stderr.strip().splitlines()[-1:] or [
+            f"Probe exit {probe.returncode}"
+        ]
         return dict(status="unverified", reason=reason[0][:240])
     result = json.loads(probe.stdout)
     result["template_source"] = prefix + result["template_source"]
     result["tokenizer_source"] = prefix + "tokenizer.json"
-    (out / "prompts.json").write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    (out / "prompts.json").write_text(
+        json.dumps(result, ensure_ascii=False), encoding="utf-8"
+    )
     brief = dict(
         status="candidate" if prefix else "rendered",
         source=result["template_source"],
         tokens=[s["token_count"] for s in result["samples"]],
     )
     if prefix:
-        brief["reason"] = "Compare compatibility tokenizer with the native encoder before use"
+        brief["reason"] = (
+            "Compare compatibility tokenizer with the native encoder before use"
+        )
     return brief
 
 
@@ -258,9 +275,13 @@ def collect(root, out):
             config = dict(source=key, **facts[key])
             break
     if not config:
-        issues.setdefault("config", "No recognized root config fields; check the model format")
+        issues.setdefault(
+            "config", "No recognized root config fields; check the model format"
+        )
     if not weights["tensors"]:
-        issues.setdefault("weights", "No readable safetensors; inspect the actual storage format")
+        issues.setdefault(
+            "weights", "No readable safetensors; inspect the actual storage format"
+        )
     prompts = probe_prompts(files, out)
     if prompts["status"] != "rendered":
         issues["prompts"] = prompts["reason"]
@@ -314,13 +335,17 @@ def save_checkpoint(run: Path, out: Path, result: dict, digest: str) -> None:
     }
     updated = original
     for key, value in fields.items():
-        updated, count = re.subn(rf"^- {key}:.*$", f"- {key}: {value}", updated, flags=re.M)
+        updated, count = re.subn(
+            rf"^- {key}:.*$", f"- {key}: {value}", updated, flags=re.M
+        )
         if count != 1:
             raise ValueError(f"Expected one {key} field in STATE.md")
 
     if status != "invalid":
         existing = (
-            contract.read_text(encoding="utf-8") if contract.exists() else "# Model contract\n"
+            contract.read_text(encoding="utf-8")
+            if contract.exists()
+            else "# Model contract\n"
         )
         if evidence not in existing:
             # Only replace the empty pre-scan placeholder; preserve all reviewer decisions.
@@ -330,7 +355,9 @@ def save_checkpoint(run: Path, out: Path, result: dict, digest: str) -> None:
             ):
                 existing = "# Model contract\n"
             weights = result["weights"]
-            facts = {k: result[k] for k in ("config", "quantized_weight_labels", "prompts")}
+            facts = {
+                k: result[k] for k in ("config", "quantized_weight_labels", "prompts")
+            }
             facts["weights"] = {
                 k: weights[k] for k in ("shards", "tensors", "indexes", "standalone")
             }
@@ -354,7 +381,9 @@ def save_checkpoint(run: Path, out: Path, result: dict, digest: str) -> None:
 
 
 def replace_run_file(path: Path, text: str) -> None:
-    with NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as tmp:
+    with NamedTemporaryFile(
+        mode="w", dir=path.parent, encoding="utf-8", delete=False
+    ) as tmp:
         tmp.write(text)
     os.replace(tmp.name, path)
 
@@ -378,9 +407,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--weights", type=Path, help="Scan the target checkpoint on CPU")
-    mode.add_argument("--run", type=Path, help="Import evidence into the coordinator run")
+    mode.add_argument(
+        "--run", type=Path, help="Import evidence into the coordinator run"
+    )
     parser.add_argument("--out", type=Path, required=True, help="S1 evidence directory")
-    parser.add_argument("--resume-summary-sha256", help="Original scan digest, required with --run")
+    parser.add_argument(
+        "--resume-summary-sha256", help="Original scan digest, required with --run"
+    )
     args = parser.parse_args()
     out = args.out.resolve()
     digest = args.resume_summary_sha256
@@ -401,7 +434,9 @@ def main():
         else:
             root = args.weights.resolve()
             if not root.is_dir() or out.is_relative_to(root):
-                parser.error("Require a checkpoint directory and an output path outside it")
+                parser.error(
+                    "Require a checkpoint directory and an output path outside it"
+                )
             out.mkdir(parents=True, exist_ok=False)
             result = collect(root, out)
             digest = hashlib.sha256((out / "summary.json").read_bytes()).hexdigest()

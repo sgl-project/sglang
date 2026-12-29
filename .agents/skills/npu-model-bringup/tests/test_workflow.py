@@ -55,8 +55,12 @@ class WorkflowTest(unittest.TestCase):
         fake.chmod(0o755)
         (self.root / "repos/sglang").mkdir(parents=True, exist_ok=True)
         (self.root / "aisbench/tools").mkdir(parents=True, exist_ok=True)
-        source = script.read_text(encoding="utf8").replace("/workspace/bringup", self.root.as_posix())
-        source = source.replace("/usr/local/Ascend/ascend-toolkit/latest/set_env.sh", "/dev/null")
+        source = script.read_text(encoding="utf8").replace(
+            "/workspace/bringup", self.root.as_posix()
+        )
+        source = source.replace(
+            "/usr/local/Ascend/ascend-toolkit/latest/set_env.sh", "/dev/null"
+        )
         source = source.replace("/usr/local/Ascend/nnal/atb/set_env.sh", "/dev/null")
         for old, new in changes:
             self.assertIn(old, source)
@@ -124,8 +128,12 @@ class WorkflowTest(unittest.TestCase):
         first = args.index("--cuda-graph-bs-decode") + 1
         self.assertEqual(args[first : first + 5], ["1", "2", "4", "8", "10"])
         ranks = int(args[args.index("--attn-dp-size") + 1])
-        self.assertEqual(int(args[args.index("--chunked-prefill-size") + 1]), 1920 * ranks)
-        self.assertEqual(int(args[args.index("--max-running-requests") + 1]), 10 * ranks)
+        self.assertEqual(
+            int(args[args.index("--chunked-prefill-size") + 1]), 1920 * ranks
+        )
+        self.assertEqual(
+            int(args[args.index("--max-running-requests") + 1]), 10 * ranks
+        )
 
     def test_native_profiler_uses_server_path_and_keeps_key_out_of_argv(self):
         profile = ASSETS / "profile/profile.sh"
@@ -244,7 +252,9 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(d[d.index("--prefix_num") + 1], "1")
         service = self.argv(SERVE)
         self.assertNotIn("--disable-radix-cache", service)
-        self.assertEqual(d[d.index("--dp") + 1], service[service.index("--attn-dp-size") + 1])
+        self.assertEqual(
+            d[d.index("--dp") + 1], service[service.index("--attn-dp-size") + 1]
+        )
         p_trial = self.argv(PREFILL, ("CONCURRENCY=32", "CONCURRENCY=4"))
         d_trial = self.argv(
             DECODE,
@@ -309,7 +319,10 @@ class WorkflowTest(unittest.TestCase):
         (self.root / "lib/missing_gsm8k_dependency.py").touch()
         subprocess.check_output(cmd, env=env)
         copy = (self.root / "tools/default_api.py").read_text()
-        for client, expected in [("VLLMCustomAPIChatStream", True), ("VLLMCustomAPIChat", False)]:
+        for client, expected in [
+            ("VLLMCustomAPIChatStream", True),
+            ("VLLMCustomAPIChat", False),
+        ]:
             scope = {client: object()}
             exec(copy.replace("test_type_for_replace", client), scope)
             self.assertIs(scope["models"][0]["stream"], expected)
@@ -351,7 +364,9 @@ class WorkflowTest(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(p.returncode, rc, p.stderr)
-            self.assertEqual(json.loads(p.stdout)["status"], "blocked" if rc else "planned")
+            self.assertEqual(
+                json.loads(p.stdout)["status"], "blocked" if rc else "planned"
+            )
             self.assertFalse((self.root / "E0_RESULT.json").exists())
 
     def test_image_only_plan(self):
@@ -359,7 +374,9 @@ class WorkflowTest(unittest.TestCase):
             schema="npu-bringup-e0/v1",
             target=dict(alias="test", machine_type="A3", npu_mode="static-only"),
             mindie=dict(client="codex"),
-            container=dict(work_root="/work", weights_path="/data/model", privileged=True),
+            container=dict(
+                work_root="/work", weights_path="/data/model", privileged=True
+            ),
         )
         template = json.loads((ASSETS / "config/e0.example.json").read_bytes())
         self.assertIn("image", template["container"])
@@ -405,13 +422,18 @@ class WorkflowTest(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, expected, proc.stderr)
             if supplied:
-                self.assertIn("client ID", json.loads(proc.stdout)["blockers"][0]["error"])
+                self.assertIn(
+                    "client ID", json.loads(proc.stdout)["blockers"][0]["error"]
+                )
 
     def test_native_docker_only_and_lost_reply(self):
         mod = runpy.run_path(str(BOOTSTRAP))
         state = self.root / "E0_CONTAINER.json"
         c = dict(
-            image="test/image:one", work_root="/work", weights_path="/models/model", privileged=True
+            image="test/image:one",
+            work_root="/work",
+            weights_path="/models/model",
+            privileged=True,
         )
         image_id = "sha256:" + "1" * 64
         actual = {}
@@ -424,16 +446,21 @@ class WorkflowTest(unittest.TestCase):
                 name = args[0]
                 created.append(name)
                 self.assertEqual(
-                    args[1:], (image_id, "/models/model", "0,1,2,3", "A3", "--privileged")
+                    args[1:],
+                    (image_id, "/models/model", "0,1,2,3", "A3", "--privileged"),
                 )
                 actual.update(
                     Name="/" + name,
                     Id="2" * 64,
                     Image=image_id,
                     Config=dict(
-                        Labels={"sglang.bringup.e0": name}, Entrypoint=["sleep"], Cmd=["infinity"]
+                        Labels={"sglang.bringup.e0": name},
+                        Entrypoint=["sleep"],
+                        Cmd=["infinity"],
                     ),
-                    HostConfig=dict(Privileged=True, IpcMode="host", NetworkMode="host"),
+                    HostConfig=dict(
+                        Privileged=True, IpcMode="host", NetworkMode="host"
+                    ),
                 )
                 raise RuntimeError("reply lost")
             self.assertIn(action, ["inspect", "create"])
@@ -474,11 +501,17 @@ class WorkflowTest(unittest.TestCase):
             for chip in range(dies // cards):
                 rows.append(f"| {card} {product} | OK | 40 |")
                 if dies != cards:
-                    rows.append(f"| {chip} {card * (dies // cards) + chip} | 0000:11:00.0 |")
+                    rows.append(
+                        f"| {chip} {card * (dies // cards) + chip} | 0000:11:00.0 |"
+                    )
         rows.append("| NPU | Process id | Process name |")
         rows.extend(f"| No running processes found in NPU {i} |" for i in range(cards))
         return dict(
-            python="3.9", tz="+0000", nodes=list(range(dies)), listing=listing, info="\n".join(rows)
+            python="3.9",
+            tz="+0000",
+            nodes=list(range(dies)),
+            listing=listing,
+            info="\n".join(rows),
         )
 
     def test_a3_and_a5_inventory_and_image(self):
@@ -497,7 +530,9 @@ class WorkflowTest(unittest.TestCase):
             for wrong in (
                 observed["info"].replace(product, "Ascend999"),
                 observed["info"].replace("OK", "Alarm", 1),
-                observed["info"].replace("No running processes found in NPU 1", "unavailable"),
+                observed["info"].replace(
+                    "No running processes found in NPU 1", "unavailable"
+                ),
             ):
                 with self.assertRaises(ValueError):
                     mod["inventory"](t, dict(observed, info=wrong))
@@ -538,7 +573,9 @@ class WorkflowTest(unittest.TestCase):
         scratch = self.root / ("run-" * 28)
         scratch.mkdir()
         route = runpy.run_path(str(BOOTSTRAP))["ssh_route"](target, scratch)
-        result = subprocess.check_output(["ssh", "-G", "-T", *route[1:]], encoding="utf8")
+        result = subprocess.check_output(
+            ["ssh", "-G", "-T", *route[1:]], encoding="utf8"
+        )
         self.assertIn("hostname target.invalid\n", result)
         self.assertIn("port 2222\n", result)
         self.assertIn("proxycommand false\n", result)
@@ -550,7 +587,9 @@ class WorkflowTest(unittest.TestCase):
 
     def test_direct_host_uses_only_ssh_and_native_inventory(self):
         mod = runpy.run_path(str(BOOTSTRAP))
-        target = dict(alias="test", machine_type="A5", host="test", user="tester", port=22)
+        target = dict(
+            alias="test", machine_type="A5", host="test", user="tester", port=22
+        )
         cfg = dict(
             schema="npu-bringup-e0/v1",
             target=target,
@@ -585,7 +624,9 @@ class WorkflowTest(unittest.TestCase):
         inventory = runpy.run_path(str(BOOTSTRAP))["inventory"]
         target = dict(alias="test", machine_type="A3", npu_mode="direct")
         observed = self.inventory_sample("Ascend910", 2, 4)
-        busy = observed["info"].replace("No running processes found in NPU 1", "1 1 | 100 | worker")
+        busy = observed["info"].replace(
+            "No running processes found in NPU 1", "1 1 | 100 | worker"
+        )
         self.assertEqual(inventory(target, dict(observed, info=busy))["busy"], [3])
         for info in [
             busy + "\n| 0 0 | 999 | worker |",
@@ -609,8 +650,12 @@ esac
         ssh = self.root / "ssh"
         ssh.write_text("#!/bin/sh\nexit 97\n")
         ssh.chmod(0o755)
-        with patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"]):
-            result = mod["local"](dict(client="codex", bin=str(cli)), "check", self.root)
+        with patch.dict(
+            os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"]
+        ):
+            result = mod["local"](
+                dict(client="codex", bin=str(cli)), "check", self.root
+            )
         self.assertEqual(Path(result["cli"]), cli)
         self.assertTrue(result["doctor_ok"])
 
@@ -631,10 +676,17 @@ printf '%s\\n' '{"detail": "private payload"}'
         ssh.write_text("#!/bin/bash\nexit 97\n", newline="\n")
         ssh.chmod(0o700)
         for step in ("plan", "install"):
-            with self.subTest(step=step), patch.dict(
-                os.environ, FAIL_AT=step, PATH=str(self.root) + os.pathsep + os.environ["PATH"]
+            with (
+                self.subTest(step=step),
+                patch.dict(
+                    os.environ,
+                    FAIL_AT=step,
+                    PATH=str(self.root) + os.pathsep + os.environ["PATH"],
+                ),
             ):
-                with self.assertRaisesRegex(RuntimeError, f"MindIE {step} failed") as error:
+                with self.assertRaisesRegex(
+                    RuntimeError, f"MindIE {step} failed"
+                ) as error:
                     local(dict(client="codex", bin=str(cli)), "apply", self.root)
                 self.assertNotIn("private payload", str(error.exception))
                 self.assertIn("exit 7", str(error.exception))
@@ -666,11 +718,18 @@ printf '%s\\n' '{"detail": "private payload"}'
             if original is not None:
                 image.append("LD_LIBRARY_PATH=" + original)
             result = subprocess.check_output(
-                [BASH, (SCRIPTS / "e0/create_container.sh").as_posix(), "driver-env", "test"],
+                [
+                    BASH,
+                    (SCRIPTS / "e0/create_container.sh").as_posix(),
+                    "driver-env",
+                    "test",
+                ],
                 env=self.shell_env(IMAGE_ENV=json.dumps(image)),
                 text=True,
             )
-            self.assertEqual(result, f"LD_LIBRARY_PATH={corrected}\n" if corrected else "")
+            self.assertEqual(
+                result, f"LD_LIBRARY_PATH={corrected}\n" if corrected else ""
+            )
 
     def test_full_docker_disk_prevents_pull_and_create(self):
         for name, body in {
@@ -712,9 +771,13 @@ printf '%s\\n' '{"detail": "private payload"}'
         (self.root / "E0_RESULT.json").write_text(json.dumps(receipt))
         for key in ("id", "image_id", "cann"):
             other = dict(c, **{key: "different"})
-            self.assertEqual(resolve(self.root, other, path, url, "check"), (other["cann"], None))
+            self.assertEqual(
+                resolve(self.root, other, path, url, "check"), (other["cann"], None)
+            )
         for action in ("apply", "check"):
-            self.assertEqual(resolve(self.root, c, path, url, action), ("master", pin["commit"]))
+            self.assertEqual(
+                resolve(self.root, c, path, url, action), ("master", pin["commit"])
+            )
         docker = self.root / "docker"
         docker.write_text(
             '#!/bin/bash\nif [[ $2 == -i ]]; then printf "%040d\\n" 2; else printf yes; fi\n'
@@ -748,7 +811,14 @@ printf '%s\\n' '{"detail": "private payload"}'
         head = git("rev-parse", "HEAD")
         target = self.root / "dest"
         script = SCRIPTS / "e0/prepare_repos.sh"
-        cli = [BASH, script.as_posix(), "clone", target.as_posix(), src.as_uri(), "main"]
+        cli = [
+            BASH,
+            script.as_posix(),
+            "clone",
+            target.as_posix(),
+            src.as_uri(),
+            "main",
+        ]
         self.assertEqual(subprocess.check_output(cli, text=True).strip(), head)
         self.assertEqual(subprocess.check_output(cli, text=True).strip(), head)
         (target / "file.md").write_text("must survive")

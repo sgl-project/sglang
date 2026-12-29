@@ -66,7 +66,9 @@ def probe(files):
         lstrip_blocks=True,
         extensions=["jinja2.ext.loopcontrols", GenerationBlock],
     )
-    env.filters["tojson"] = lambda value, **kw: json.dumps(value, **{"ensure_ascii": False, **kw})
+    env.filters["tojson"] = lambda value, **kw: json.dumps(
+        value, **{"ensure_ascii": False, **kw}
+    )
     env.globals["raise_exception"] = fail
     render = env.from_string(template).render
     tokenizer = Tokenizer.from_file(str(files["tokenizer.json"]))
@@ -80,7 +82,9 @@ def probe(files):
                 special[key] = token
     samples = []
     for i, messages in enumerate(SAMPLES, 1):
-        text = render(messages=messages, add_generation_prompt=True, tools=[], **special)
+        text = render(
+            messages=messages, add_generation_prompt=True, tools=[], **special
+        )
         ids = tokenizer.encode(text, add_special_tokens=False).ids
         if not ids:
             raise ValueError(f"Empty token sequence for P{i}")
@@ -98,7 +102,9 @@ def probe(files):
     return dict(
         template_source=source,
         versions={name: version(name) for name in ("tokenizers", "jinja2")},
-        special_token_ids={name: tokenizer.token_to_id(token) for name, token in special.items()},
+        special_token_ids={
+            name: tokenizer.token_to_id(token) for name, token in special.items()
+        },
         samples=samples,
     )
 

@@ -23,7 +23,10 @@ class ContractTest(unittest.TestCase):
         self.model = self.root / "weights with spaces"
         self.model.mkdir()
         self.out = self.root / "results"
-        self.write("config.json", dict(model_type="example", text_config=dict(num_hidden_layers=4)))
+        self.write(
+            "config.json",
+            dict(model_type="example", text_config=dict(num_hidden_layers=4)),
+        )
 
     def symlink(self, link, target):
         try:
@@ -42,7 +45,8 @@ class ContractTest(unittest.TestCase):
         path = self.model / filename
         path.parent.mkdir(exist_ok=True, parents=True)
         header = {
-            key: dict(shape=[1], dtype="I8", data_offsets=[i, i + 1]) for i, key in enumerate(names)
+            key: dict(shape=[1], dtype="I8", data_offsets=[i, i + 1])
+            for i, key in enumerate(names)
         }
         raw = json.dumps(header).encode()
         path.write_bytes(struct.pack("<Q", len(raw)) + raw + bytes(len(names)))
@@ -52,8 +56,12 @@ class ContractTest(unittest.TestCase):
 
     def import_summary(self, expected=0, *, digest=None, run=None):
         if digest is None:
-            digest = hashlib.sha256((self.out / "summary.json").read_bytes()).hexdigest()
-        return self.invoke(expected, "--run", run or self.root, "--resume-summary-sha256", digest)
+            digest = hashlib.sha256(
+                (self.out / "summary.json").read_bytes()
+            ).hexdigest()
+        return self.invoke(
+            expected, "--run", run or self.root, "--resume-summary-sha256", digest
+        )
 
     def invoke(self, expected, *args):
         result = subprocess.run(
@@ -66,7 +74,9 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(result.returncode, expected, result.stderr)
         self.assertLess(len(result.stdout), 1024)
         if result.stdout:
-            self.assertEqual(json.loads(result.stdout)["summary"], str(self.out / "summary.json"))
+            self.assertEqual(
+                json.loads(result.stdout)["summary"], str(self.out / "summary.json")
+            )
             return json.loads((self.out / "summary.json").read_bytes())
 
     def initialize_run(self):
@@ -117,7 +127,10 @@ class ContractTest(unittest.TestCase):
         old = self.state.read_text()
         self.import_summary(1, digest="0" * 64)
         self.assertEqual(self.state.read_text(), old)
-        for state in (old.replace("unsubmitted", "job 123"), old.replace("stage: S1", "stage: S3")):
+        for state in (
+            old.replace("unsubmitted", "job 123"),
+            old.replace("stage: S1", "stage: S3"),
+        ):
             self.state.write_text(state)
             self.import_summary(1, digest=digest)
             self.assertEqual(self.state.read_text(), state)
@@ -127,7 +140,9 @@ class ContractTest(unittest.TestCase):
         self.assertIn(digest, self.contract.read_text())
         self.assertIn(digest, self.state.read_text())
 
-    def test_import_without_weights_verifies_transferred_files_before_updating_state(self):
+    def test_import_without_weights_verifies_transferred_files_before_updating_state(
+        self,
+    ):
         self.initialize_run()
         self.shard("model.safetensors", ["x"])
         remote = self.root / "target" / "trials" / "scan-01" / "s1"
@@ -139,11 +154,21 @@ class ContractTest(unittest.TestCase):
         self.assertFalse((self.root / "target/MODEL_CONTRACT.md").exists())
         self.model.rename(self.root / "inaccessible")
         digest = receipt["summary_sha256"]
-        self.assertEqual(digest, hashlib.sha256((remote / "summary.json").read_bytes()).hexdigest())
+        self.assertEqual(
+            digest, hashlib.sha256((remote / "summary.json").read_bytes()).hexdigest()
+        )
         self.out.mkdir(parents=True)
         for name in ("summary.json", "metadata.json", "weights.json"):
             (self.out / name).write_bytes((remote / name).read_bytes())
-        resume = [*cmd, "--out", self.out, "--run", self.root, "--resume-summary-sha256", digest]
+        resume = [
+            *cmd,
+            "--out",
+            self.out,
+            "--run",
+            self.root,
+            "--resume-summary-sha256",
+            digest,
+        ]
         before = self.state.read_bytes(), self.contract.read_bytes()
         inventory = self.out / "tensors.jsonl"
         original = (remote / inventory.name).read_bytes()
@@ -156,7 +181,9 @@ class ContractTest(unittest.TestCase):
                     self.symlink(inventory, remote / inventory.name)
                 result = subprocess.run(resume, capture_output=True)
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertEqual((self.state.read_bytes(), self.contract.read_bytes()), before)
+                self.assertEqual(
+                    (self.state.read_bytes(), self.contract.read_bytes()), before
+                )
         inventory.unlink(missing_ok=True)
         inventory.write_bytes(original)
         local = json.loads(subprocess.check_output(resume))
@@ -230,18 +257,25 @@ class ContractTest(unittest.TestCase):
             },
         )
         summary = self.collect()
-        self.assertEqual(summary["quantized_weight_labels"], {"W8A8": 2, "W4A8": 2, "FLOAT": 1})
+        self.assertEqual(
+            summary["quantized_weight_labels"], {"W8A8": 2, "W4A8": 2, "FLOAT": 1}
+        )
         facts = json.loads((self.out / "metadata.json").read_bytes())["facts"]
         quant = facts["quant_model_description.json"]
         self.assertEqual(quant["entries"]["W4A8"], 3)
         bands = quant["layer_ranges"]["layer"]
-        self.assertEqual([(v["first"], v["last"]) for v in bands], [(0, 0), (1, 2), (3, 3)])
+        self.assertEqual(
+            [(v["first"], v["last"]) for v in bands], [(0, 0), (1, 2), (3, 3)]
+        )
 
     def test_indexed_duplicate_is_not_a_missing_weight(self):
         self.shard("main.safetensors", ["head", "extra"])
         self.shard("side.safetensors", ["extra"])
         index = "model.safetensors.index.json"
-        self.write(index, {"weight_map": {"head": "main.safetensors", "extra": "side.safetensors"}})
+        self.write(
+            index,
+            {"weight_map": {"head": "main.safetensors", "extra": "side.safetensors"}},
+        )
         summary = self.collect()
         self.assertEqual(summary["status"], "partial")
         result = summary["weights"]["indexes"][index]
@@ -273,15 +307,22 @@ class ContractTest(unittest.TestCase):
         (self.model / "duplicate.safetensors.index.json").write_text(
             '{"weight_map":{"x":"a","x":"b"}}'
         )
-        self.write("unsafe.safetensors.index.json", {"weight_map": {"a": "../secret.safetensors"}})
+        self.write(
+            "unsafe.safetensors.index.json",
+            {"weight_map": {"a": "../secret.safetensors"}},
+        )
         outside = self.root / "outside"
         outside.write_text("not in the model")
         self.symlink(self.model / "tokenizer.json", outside)
         summary = self.collect(1)
         self.assertEqual(summary["status"], "invalid")
-        self.assertIn("Invalid header length", summary["issues"]["truncated.safetensors"])
+        self.assertIn(
+            "Invalid header length", summary["issues"]["truncated.safetensors"]
+        )
         self.assertIn("Offsets outside", summary["issues"]["bad.safetensors"])
-        self.assertIn("Duplicate", summary["issues"]["duplicate.safetensors.index.json"])
+        self.assertIn(
+            "Duplicate", summary["issues"]["duplicate.safetensors.index.json"]
+        )
         self.assertIn("Unsafe", summary["issues"]["unsafe.safetensors.index.json"])
         self.assertNotIn("not in the model", (self.out / "metadata.json").read_text())
         self.assertIn("tokenizer.json", summary["issues"])
@@ -305,7 +346,9 @@ class ContractTest(unittest.TestCase):
         (self.model / "tokenization_custom.py").write_text("raise SystemExit(99)")
         self.write(
             "tokenizer-compat/tokenizer_config.json",
-            {"chat_template": "{% generation %}{{ messages[0].content }}{% endgeneration %}"},
+            {
+                "chat_template": "{% generation %}{{ messages[0].content }}{% endgeneration %}"
+            },
         )
         tok = Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
         tok.save(str(self.model / "tokenizer-compat/tokenizer.json"))
@@ -325,7 +368,9 @@ class ContractTest(unittest.TestCase):
         self.shard("model.safetensors", ["x"])
         tok = Tokenizer(models.WordLevel({"[UNK]": 0, "hello": 1}, unk_token="[UNK]"))
         tok.save(str(self.model / "tokenizer.json"))
-        self.write("tokenizer_config.json", {"chat_template": "{{ messages[0].content }}"})
+        self.write(
+            "tokenizer_config.json", {"chat_template": "{{ messages[0].content }}"}
+        )
         result = self.collect()
         self.assertEqual(result["status"], "ok")
         evidence = json.loads((self.out / "prompts.json").read_bytes())

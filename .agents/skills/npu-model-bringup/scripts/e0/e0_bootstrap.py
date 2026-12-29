@@ -53,12 +53,26 @@ def validate(cfg):
         raise ValueError(f"Expected {SCHEMA}")
     t, c, m = cfg["target"], cfg["container"], cfg.setdefault("mindie", {})
     if t.setdefault("npu_mode", "static-only") not in ("static-only", "direct"):
-        raise ValueError("Use static-only for setup or direct for authorized NPU execution")
+        raise ValueError(
+            "Use static-only for setup or direct for authorized NPU execution"
+        )
     if not re.fullmatch(r"[A-Za-z0-9][\w.:-]*", t["alias"]):
         raise ValueError("Invalid SSH alias; specify user and port separately")
-    if not m.get("client") and (os.getenv("CODEX_THREAD_ID") or os.getenv("CODEX_SESSION_ID")):
+    if not m.get("client") and (
+        os.getenv("CODEX_THREAD_ID") or os.getenv("CODEX_SESSION_ID")
+    ):
         m["client"] = "codex"
-    if m.get("client") not in ("codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp", "zcode"):
+    if m.get("client") not in (
+        "codex",
+        "cc",
+        "agy",
+        "dsh",
+        "kimi",
+        "wb",
+        "oc",
+        "omp",
+        "zcode",
+    ):
         raise ValueError("Use the client ID (codex or cc), not a hostname")
     for section, key in (
         (c, "privileged"),
@@ -81,7 +95,9 @@ def validate(cfg):
             raise ValueError("Invalid container name")
     else:
         if c.get("privileged") is not True:
-            raise ValueError("Need approval for privileged Docker with host network and IPC")
+            raise ValueError(
+                "Need approval for privileged Docker with host network and IPC"
+            )
         path = PurePosixPath(c["weights_path"])
         if (
             not c.get("image")
@@ -91,13 +107,19 @@ def validate(cfg):
             or path.parts[1] in ("dev", "proc", "sys", "etc", "root", "run")
             or re.search(r"[,\"]", str(path))
         ):
-            raise ValueError("Supply a trusted image and only a dedicated model directory")
-    if c.get("image") and not re.fullmatch(r"[\w][\w./:-]*(?:@sha256:[0-9a-f]{64})?", c["image"]):
+            raise ValueError(
+                "Supply a trusted image and only a dedicated model directory"
+            )
+    if c.get("image") and not re.fullmatch(
+        r"[\w][\w./:-]*(?:@sha256:[0-9a-f]{64})?", c["image"]
+    ):
         raise ValueError("Invalid image reference")
     if t.get("machine_type") not in PRODUCTS:
         raise ValueError("Set target.machine_type to A3 or A5")
     tag = c.get("image", "").rsplit("/", 1)[-1].partition(":")[2]
-    markers = set(re.findall(r"(?:^|[-_.])(a3|a5|950(?:dt|pr)?)(?=[-_.]|$)", tag.lower()))
+    markers = set(
+        re.findall(r"(?:^|[-_.])(a3|a5|950(?:dt|pr)?)(?=[-_.]|$)", tag.lower())
+    )
     if any(("A3" if x == "a3" else "A5") != t["machine_type"] for x in markers):
         raise ValueError(
             "Image platform marker differs from the requested platform; confirm the image"
@@ -131,7 +153,9 @@ def coordinator_bash():
         bash = root / "bin/bash.exe"
         if bash.is_file():
             return str(bash)
-    raise ValueError("Git Bash not found. Put Git for Windows on PATH, not the WSL launcher.")
+    raise ValueError(
+        "Git Bash not found. Put Git for Windows on PATH, not the WSL launcher."
+    )
 
 
 def run_bash(script, *args):
@@ -141,7 +165,9 @@ def run_bash(script, *args):
 def save(path, data):
     if path.is_symlink():
         raise ValueError("Unsafe result path")
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False, encoding="utf8") as f:
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent, mode="w", delete=False, encoding="utf8"
+    ) as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     os.replace(f.name, path)
 
@@ -158,7 +184,9 @@ def ssh_route(t, scratch):
         "-o",
         "ForwardAgent=no",
     ]
-    original = Path(t.get("ssh_config", Path.home() / ".ssh/config")).expanduser().resolve()
+    original = (
+        Path(t.get("ssh_config", Path.home() / ".ssh/config")).expanduser().resolve()
+    )
     if t.get("ssh_config") and not original.is_file():
         raise ValueError("SSH config not found")
     if original.is_file():
@@ -166,10 +194,16 @@ def ssh_route(t, scratch):
         args += ["-o", "GSSAPIAuthentication=no", "-F", original.as_posix()]
         if os.name != "nt":
             # Allow 40 bytes for %C, a 17-byte temporary suffix and a terminating NUL.
-            if len(os.fsencode(scratch / "ssh-")) + 40 + 17 < 104 and "%" not in str(scratch):
+            if len(os.fsencode(scratch / "ssh-")) + 40 + 17 < 104 and "%" not in str(
+                scratch
+            ):
                 args += [
-                    "-o", "ControlMaster=auto", "-o", "ControlPersist=30",
-                    "-o", f'ControlPath="{scratch}/ssh-%C"',
+                    "-o",
+                    "ControlMaster=auto",
+                    "-o",
+                    "ControlPersist=30",
+                    "-o",
+                    f'ControlPath="{scratch}/ssh-%C"',
                 ]
             else:
                 args += ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
@@ -247,11 +281,15 @@ def inventory(t, observed):
         if not product.startswith(PRODUCTS[platform]):
             raise ValueError("Host product and requested platform differ")
         if status.strip() != "OK":
-            raise ValueError(f"Unhealthy or unknown device on card {card}; do not allocate")
+            raise ValueError(
+                f"Unhealthy or unknown device on card {card}; do not allocate"
+            )
         products.add(product)
         # Dual-chip cards expose Chip and Phy-ID on the second line of each health row.
         detail = (
-            re.match(r"\|\s*(\d+)\s+(\d+)\s*\|", rows[i + 1].strip()) if i + 1 < len(rows) else None
+            re.match(r"\|\s*(\d+)\s+(\d+)\s*\|", rows[i + 1].strip())
+            if i + 1 < len(rows)
+            else None
         )
         if detail:
             chip, device = map(int, detail.groups())
@@ -262,7 +300,9 @@ def inventory(t, observed):
         if (card, chip) in mapping:
             raise ValueError("Duplicate NPU chip mapping")
         mapping[card, chip] = device
-    if {card for card, _ in mapping} != set(card_ids) or sorted(mapping.values()) != sorted(nodes):
+    if {card for card, _ in mapping} != set(card_ids) or sorted(
+        mapping.values()
+    ) != sorted(nodes):
         raise ValueError("NPU health rows differ from physical cards or device nodes")
 
     busy, idle = set(), set()
@@ -284,7 +324,9 @@ def inventory(t, observed):
                 raise ValueError("Unknown NPU chip in process inventory")
     occupied = {card for (card, _), device in mapping.items() if device in busy}
     if idle & occupied or idle | occupied != set(card_ids):
-        raise ValueError("Incomplete or conflicting NPU process inventory; do not allocate")
+        raise ValueError(
+            "Incomplete or conflicting NPU process inventory; do not allocate"
+        )
     return dict(
         python=observed["python"],
         tz=observed["tz"],
@@ -323,7 +365,8 @@ def check_mounts(info, c):
         elif (
             dest.is_relative_to(weights)
             or source in ("/", "/home", "/root")
-            or f"{source}:{dest}:{'rw' if m['RW'] else 'ro'}" not in c.get("approved_mounts", [])
+            or f"{source}:{dest}:{'rw' if m['RW'] else 'ro'}"
+            not in c.get("approved_mounts", [])
         ):
             raise ValueError(f"Unexpected mount {dest}")
     if not found:
@@ -361,7 +404,11 @@ def bound_container(t, c, h, action, state, docker):
         image_id = docker("image", c["image"], "apply", c["weights_path"])
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
             raise ValueError("Invalid image ID")
-        saved = dict(binding=binding, name="bringup-e0-" + uuid.uuid4().hex[:16], image_id=image_id)
+        saved = dict(
+            binding=binding,
+            name="bringup-e0-" + uuid.uuid4().hex[:16],
+            image_id=image_id,
+        )
         # Record intent before creation. A lost reply must not trigger another container.
         with state.open("x", encoding="utf8") as f:
             json.dump(saved, f)
@@ -421,7 +468,9 @@ def container(cfg, h, route, action, state):
         if re.fullmatch(r"/dev/davinci\d+", d["PathOnHost"])
         and d["PathOnHost"] == d["PathInContainer"]
     )
-    if ids != h["device_ids"] or len(ids) != cfg["target"].get("expected_npu_count", len(ids)):
+    if ids != h["device_ids"] or len(ids) != cfg["target"].get(
+        "expected_npu_count", len(ids)
+    ):
         raise ValueError(f"Device mismatch: host={h['device_ids']}, mapped={ids}")
     if "privileged" in c and hc["Privileged"] != c["privileged"]:
         raise ValueError("Privilege mismatch")
@@ -432,7 +481,11 @@ def container(cfg, h, route, action, state):
     data = json.loads(docker("inventory", cid, c["weights_path"], c["work_root"]))
     if data["device_ids"] != ids or not data["weights_bytes"]:
         raise ValueError("Missing device nodes or weights")
-    if h["machine_type"] == "A5" and not c.get("name") and data["ascend_use_fia"] != "1":
+    if (
+        h["machine_type"] == "A5"
+        and not c.get("name")
+        and data["ascend_use_fia"] != "1"
+    ):
         raise ValueError("Expected ASCEND_USE_FIA=1 in new A5 container")
     return dict(
         **data,
@@ -447,7 +500,9 @@ def container(cfg, h, route, action, state):
         runtime_verified=data["torch_npu_count"] == len(ids),
         weights_ro=True,
         npu_device_nodes=len(ids),
-        mounts=[{k: m[k] for k in ("Source", "Destination", "RW")} for m in info["Mounts"]],
+        mounts=[
+            {k: m[k] for k in ("Source", "Destination", "RW")} for m in info["Mounts"]
+        ],
     )
 
 
@@ -467,9 +522,13 @@ def upload(route, cid, parent, files):
             for item in files:
                 tar.add(item, arcname=item.name)
         stream.seek(0)
-        p = subprocess.run([*route, cmd], stdin=stream, capture_output=True, timeout=3600)
+        p = subprocess.run(
+            [*route, cmd], stdin=stream, capture_output=True, timeout=3600
+        )
     if p.returncode:
-        raise RuntimeError(f"Upload failed to {stage}: {p.stderr[-220:].decode(errors='replace')}")
+        raise RuntimeError(
+            f"Upload failed to {stage}: {p.stderr[-220:].decode(errors='replace')}"
+        )
     return stage
 
 
@@ -492,7 +551,11 @@ def operator_revision(directory, container, path, url, action):
     if not version:
         raise ValueError("Set repos.ops-transformer.ref for unknown CANN")
     # A shallow checkout alone cannot prove that the upstream lacked the CANN branch.
-    for filename in ("E0_RESULT.json", "E0_RESULT.repos.json", "E0_RESULT.benchmark.json"):
+    for filename in (
+        "E0_RESULT.json",
+        "E0_RESULT.repos.json",
+        "E0_RESULT.benchmark.json",
+    ):
         receipt = directory / filename
         if receipt.is_symlink() or not receipt.is_file():
             continue
@@ -551,23 +614,35 @@ def repos(cfg, c, route, action, directory):
         if exists not in ("yes", "no"):
             raise ValueError("Cannot determine repository state")
         if pinned and exists == "no":
-            raise ValueError(f"Missing pinned {name} at {path}; restore {pinned} or use a new root")
+            raise ValueError(
+                f"Missing pinned {name} at {path}; restore {pinned} or use a new root"
+            )
         args = (path, url, ref)
         if action == "apply" and exists == "no" and not url.startswith("file:///"):
             with tempfile.TemporaryDirectory(prefix="e0-source-") as temp:
                 local = Path(temp) / "repo"
                 head = run_bash("prepare_repos.sh", "fetch", local.as_posix(), url, ref)
                 stage = upload(route, cid, parent, [local / ".git"])
-                commit = remote(route, "prepare_repos.sh", "import", *args, stage, head, cid=cid)
+                commit = remote(
+                    route, "prepare_repos.sh", "import", *args, stage, head, cid=cid
+                )
                 if commit != head:
                     raise ValueError(f"Changed target commit: {name}")
         else:
             commit = remote(
-                route, "prepare_repos.sh", "clone" if action == "apply" else "check", *args, cid=cid
+                route,
+                "prepare_repos.sh",
+                "clone" if action == "apply" else "check",
+                *args,
+                cid=cid,
             )
         if pinned and commit != pinned:
-            raise ValueError(f"{name} {ref} moved from {pinned} to {commit}; use a new root")
-        result[name] = dict(path=path, url=url, ref=ref, commit=commit, cloned=exists == "no")
+            raise ValueError(
+                f"{name} {ref} moved from {pinned} to {commit}; use a new root"
+            )
+        result[name] = dict(
+            path=path, url=url, ref=ref, commit=commit, cloned=exists == "no"
+        )
     return result
 
 
@@ -576,7 +651,10 @@ def kb(options, action, directory):
     sources = specs(KNOWLEDGE, options.get("repos", {}))
     args = [v[k] for v in sources.values() for k in ("url", "ref")]
     rows = run_bash(
-        "prepare_kb.sh", root.as_posix(), "clone" if action == "apply" else "check", *args
+        "prepare_kb.sh",
+        root.as_posix(),
+        "clone" if action == "apply" else "check",
+        *args,
     )
     result = {}
     for row in rows.splitlines():
@@ -644,7 +722,9 @@ def install_wheels(route, c, root):
             raise ValueError("Incomplete wheelhouse")
         hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in wheels}
         manifest = Path(temp) / "SHA256SUMS"
-        manifest.write_bytes("".join(f"{sha}  {n}\n" for n, sha in hashes.items()).encode())
+        manifest.write_bytes(
+            "".join(f"{sha}  {n}\n" for n, sha in hashes.items()).encode()
+        )
         stage = upload(route, cid, root, [*wheels, manifest])
     remote(route, "prepare_aisbench.sh", root, "wheels", stage, cid=cid)
     return hashes
@@ -678,13 +758,17 @@ def benchmark(cfg, c, route, action):
         POD_INFO=a.get("pod_info", []),
     )
     config = "import os\n" + "".join(f"{k} = {v!r}\n" for k, v in settings.items())
-    config += (
-        'if "BRINGUP_PORT" in os.environ:\n    HOST_PORT = str(int(os.environ["BRINGUP_PORT"]))\n'
-    )
+    config += 'if "BRINGUP_PORT" in os.environ:\n    HOST_PORT = str(int(os.environ["BRINGUP_PORT"]))\n'
 
     def verify():
         return remote(
-            route, "prepare_aisbench.sh", root, action, config, str(int(install)), cid=c["id"]
+            route,
+            "prepare_aisbench.sh",
+            root,
+            action,
+            config,
+            str(int(install)),
+            cid=c["id"],
         )
 
     wheels = {}
@@ -696,7 +780,9 @@ def benchmark(cfg, c, route, action):
         wheels = install_wheels(route, c, root)
         out = verify()
     cli_sha, config_sha = (
-        line.split()[0] for line in out.splitlines() if re.match(r"^[a-f0-9]{64}\s", line)
+        line.split()[0]
+        for line in out.splitlines()
+        if re.match(r"^[a-f0-9]{64}\s", line)
     )
     if config_sha != hashlib.sha256(config.encode()).hexdigest():
         raise ValueError("AISBench config hash mismatch")
@@ -742,14 +828,29 @@ def gpqa_source(directory, action):
         with tempfile.TemporaryDirectory(dir=data.parent) as scratch:
             tmp = Path(scratch) / "train.jsonl"
             run(
-                "curl", "-qfsSL", "--proto", "=https", "--retry", "2", "--max-filesize",
-                "4000000", "-o", tmp, f"{url}{GPQA_REVISION}/train.jsonl",
+                "curl",
+                "-qfsSL",
+                "--proto",
+                "=https",
+                "--retry",
+                "2",
+                "--max-filesize",
+                "4000000",
+                "-o",
+                tmp,
+                f"{url}{GPQA_REVISION}/train.jsonl",
             )
             if hashlib.sha256(tmp.read_bytes()).hexdigest() != GPQA_SHA256:
                 raise ValueError("GPQA-Diamond download digest mismatch")
             os.link(tmp, source)
-    if not source.is_file() or source.stat().st_size > 4_000_000 or set(data.iterdir()) != {source}:
-        raise ValueError("Expected only gpqa_diamond/train.jsonl in the dataset directory")
+    if (
+        not source.is_file()
+        or source.stat().st_size > 4_000_000
+        or set(data.iterdir()) != {source}
+    ):
+        raise ValueError(
+            "Expected only gpqa_diamond/train.jsonl in the dataset directory"
+        )
     if hashlib.sha256(source.read_bytes()).hexdigest() != GPQA_SHA256:
         raise ValueError("GPQA-Diamond dataset digest mismatch")
     return source
@@ -780,9 +881,15 @@ def verify_accuracy_contract(evidence, container):
     if not isinstance(evidence, dict) or evidence.get("runtime") != "container":
         return False
     cli, version = evidence.get("cli"), evidence.get("version")
-    if not isinstance(cli, str) or not cli.startswith("/") or not cli.endswith("/evalscope"):
+    if (
+        not isinstance(cli, str)
+        or not cli.startswith("/")
+        or not cli.endswith("/evalscope")
+    ):
         return False
-    if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+(?:\.\d+)?[\w.+-]*", version):
+    if not isinstance(version, str) or not re.fullmatch(
+        r"\d+\.\d+(?:\.\d+)?[\w.+-]*", version
+    ):
         return False
     return evidence == accuracy_contract(container, cli=cli, version=version)
 
@@ -801,7 +908,9 @@ def prepare(cfg, action, result, directory, scratch):
             e[step] = host(t, route)
         elif step == "container":
             mode = "check" if result["phase"] == "accuracy" else action
-            e[step] = container(cfg, e["host"], route, mode, directory / "E0_CONTAINER.json")
+            e[step] = container(
+                cfg, e["host"], route, mode, directory / "E0_CONTAINER.json"
+            )
             if not e[step]["runtime_verified"]:
                 result["blockers"].append(
                     dict(
@@ -912,7 +1021,9 @@ def main():
     parser.add_argument("--phase", choices=("all", *PHASES), default="all")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
-        "--apply", action="store_true", help="Prepare missing resources in approved locations"
+        "--apply",
+        action="store_true",
+        help="Prepare missing resources in approved locations",
     )
     mode.add_argument(
         "--dry-run",
@@ -922,7 +1033,9 @@ def main():
     mode.add_argument(
         "--handoff", metavar="SHA256", help="Read-only check of a completed E0 receipt"
     )
-    parser.add_argument("--json", action="store_true", help="Print a compact JSON receipt")
+    parser.add_argument(
+        "--json", action="store_true", help="Print a compact JSON receipt"
+    )
     args = parser.parse_args()
     if args.handoff is not None:
         if args.phase != "all":
@@ -930,7 +1043,9 @@ def main():
         try:
             summary = handoff(args.config, args.handoff)
         except (OSError, KeyError, TypeError, ValueError) as exc:
-            print(json.dumps(dict(status="blocked", step="handoff", error=str(exc)[:200])))
+            print(
+                json.dumps(dict(status="blocked", step="handoff", error=str(exc)[:200]))
+            )
             return 1
         print(json.dumps(summary))
         return 0
@@ -948,14 +1063,18 @@ def main():
         blockers=[],
         status="planned",
     )
-    filename = "E0_RESULT.json" if args.phase == "all" else f"E0_RESULT.{args.phase}.json"
+    filename = (
+        "E0_RESULT.json" if args.phase == "all" else f"E0_RESULT.{args.phase}.json"
+    )
     output = args.config.resolve().with_name(filename)
     rc = 0
     try:
         config = args.config.read_bytes()
         cfg = json.loads(config)
         result["config_sha256"] = hashlib.sha256(config).hexdigest()
-        result["action"] = "apply" if args.apply else "check" if not args.dry_run else "plan"
+        result["action"] = (
+            "apply" if args.apply else "check" if not args.dry_run else "plan"
+        )
         validate(cfg)
         if output == args.config.resolve() or output.is_symlink():
             raise ValueError("Unsafe result path")
@@ -972,7 +1091,11 @@ def main():
         RuntimeError,
         subprocess.SubprocessError,
     ) as exc:
-        msg = "Command timed out" if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
+        msg = (
+            "Command timed out"
+            if isinstance(exc, subprocess.TimeoutExpired)
+            else str(exc)
+        )
         msg = re.sub(r"(://)[^\s/]+@", r"\1[redacted]@", msg)
         result["blockers"].append(dict(step=result["step"], error=msg[-600:]))
         result["status"] = "blocked"

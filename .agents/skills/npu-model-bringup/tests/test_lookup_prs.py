@@ -57,7 +57,9 @@ class HistoryTests(unittest.TestCase):
             )
 
     def git(self, *args):
-        return subprocess.check_output(["git", "-C", self.root, *args], text=True).strip()
+        return subprocess.check_output(
+            ["git", "-C", self.root, *args], text=True
+        ).strip()
 
     def test_timeout_falls_back_to_full_local_history(self):
         with (
@@ -65,7 +67,10 @@ class HistoryTests(unittest.TestCase):
             patch.object(Path, "cwd", return_value=self.root / "python"),
         ):
             report = prs.search(
-                repo="sgl-project/sglang", topic="example 1.2", checkout=None, local_only=False
+                repo="sgl-project/sglang",
+                topic="example 1.2",
+                checkout=None,
+                local_only=False,
             )
         self.assertEqual(report["github"]["status"], "unavailable")
         local = report["git"]
@@ -82,7 +87,10 @@ class HistoryTests(unittest.TestCase):
         head = self.git("rev-parse", "HEAD")
         with patch.object(prs, "github") as api:
             report = prs.search(
-                repo="sgl-project/sglang", topic="example-1.2", checkout=self.root, local_only=True
+                repo="sgl-project/sglang",
+                topic="example-1.2",
+                checkout=self.root,
+                local_only=True,
             )
         api.assert_not_called()
         self.assertNotIn("github", report)
@@ -95,11 +103,16 @@ class HistoryTests(unittest.TestCase):
         self.git("clone", "-q", "--depth=1", self.root.as_uri(), shallow)
         with patch.object(prs, "github", return_value=page()):
             report = prs.search(
-                repo="sgl-project/sglang", topic="unseen", checkout=shallow, local_only=False
+                repo="sgl-project/sglang",
+                topic="unseen",
+                checkout=shallow,
+                local_only=False,
             )
         self.assertEqual(report["github"]["status"], "no_matches")
         self.assertEqual(report["git"]["status"], "shallow_miss")
-        local = prs.local_history(repo="sgl-project/sglang", topic="example 1.2", checkout=shallow)
+        local = prs.local_history(
+            repo="sgl-project/sglang", topic="example 1.2", checkout=shallow
+        )
         self.assertTrue(local["shallow"])
         self.assertNotIn("sample_files", local["candidates"][0])
 
@@ -136,11 +149,20 @@ class LookupTests(unittest.TestCase):
         sha = "1" * 40
         responses = [
             page("Add block ranking"),
-            {"merged_at": "2026-01-01", "base": {"ref": "main"}, "merge_commit_sha": sha},
-            {"sha": sha, "files": [{"filename": "csrc/kernel.cpp", "patch": "raw diff"}]},
+            {
+                "merged_at": "2026-01-01",
+                "base": {"ref": "main"},
+                "merge_commit_sha": sha,
+            },
+            {
+                "sha": sha,
+                "files": [{"filename": "csrc/kernel.cpp", "patch": "raw diff"}],
+            },
         ]
         with patch.object(prs, "github", side_effect=responses) as get:
-            report = prs.lookup(repo="sgl-project/sgl-kernel-npu", topic="block ranking")
+            report = prs.lookup(
+                repo="sgl-project/sgl-kernel-npu", topic="block ranking"
+            )
         self.assertEqual(report["status"], "ok")
         self.assertFalse(report["truncated"])
         self.assertEqual(report["candidates"][0]["merge_commit"], sha)
@@ -150,7 +172,9 @@ class LookupTests(unittest.TestCase):
 
     def test_rate_limit_preserves_hits_without_disclosing_error_text(self):
         error = HTTPError("private", 403, "private", {}, None)
-        with patch.object(prs, "github", side_effect=[page("[NPU] support scan"), error]) as get:
+        with patch.object(
+            prs, "github", side_effect=[page("[NPU] support scan"), error]
+        ) as get:
             report = prs.lookup(repo="sgl-project/sglang", topic="scan")
         self.assertEqual(report["status"], "partial")
         self.assertEqual(report["reason"], "HTTP 403")
@@ -174,7 +198,9 @@ class LookupTests(unittest.TestCase):
                 self.assertEqual(result["candidates"], [])
 
     def test_public_topic_rejects_paths_hosts_tokens_and_qualifiers(self):
-        self.assertEqual(prs.public_topic("Sparse-4.1 attention"), "Sparse-4.1 attention")
+        self.assertEqual(
+            prs.public_topic("Sparse-4.1 attention"), "Sparse-4.1 attention"
+        )
         for value in (
             "/private/model",
             "C:\\weights",
@@ -183,5 +209,8 @@ class LookupTests(unittest.TestCase):
             "ghp_example",
             "name\nlog",
         ):
-            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+            with (
+                self.subTest(value=value),
+                self.assertRaises(argparse.ArgumentTypeError),
+            ):
                 prs.public_topic(value)

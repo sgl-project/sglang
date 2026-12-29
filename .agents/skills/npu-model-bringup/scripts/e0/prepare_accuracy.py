@@ -18,7 +18,9 @@ def install_missing(release):
     except PackageNotFoundError:
         pass
     else:
-        sys.exit(f"EvalScope {installed} installed but CLI unavailable; check container PATH")
+        sys.exit(
+            f"EvalScope {installed} installed but CLI unavailable; check container PATH"
+        )
 
     with tempfile.TemporaryDirectory() as scratch:
         constraints = Path(scratch) / "installed.txt"
@@ -67,7 +69,11 @@ def verify_data(cfg):
             tmp.write(raw)
             tmp.flush()
             os.link(tmp.name, source)
-    if not source.is_file() or source.stat().st_size > 4000000 or set(data.iterdir()) != {source}:
+    if (
+        not source.is_file()
+        or source.stat().st_size > 4000000
+        or set(data.iterdir()) != {source}
+    ):
         sys.exit("Invalid GPQA directory")
     if hashlib.sha256(source.read_bytes()).hexdigest() != cfg["sha256"]:
         sys.exit("GPQA-Diamond dataset digest mismatch")

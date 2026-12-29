@@ -39,7 +39,9 @@ def read_header(path):
         if not isinstance(spec, dict) or not isinstance(spec.get("dtype"), str):
             raise ValueError(f"Missing dtype: {name}")
         shape, offsets = spec.get("shape"), spec.get("data_offsets")
-        if not isinstance(shape, list) or any(type(n) is not int or n < 0 for n in shape):
+        if not isinstance(shape, list) or any(
+            type(n) is not int or n < 0 for n in shape
+        ):
             raise ValueError(f"Invalid shape: {name}")
         if (
             not isinstance(offsets, list)
@@ -83,7 +85,10 @@ def check_index(index, mapping, shards):
     # Extra entries may be second copies of keys explicitly routed to another shard.
     # Header inspection cannot establish that their values or loader precedence agree.
     duplicates = {
-        name: mapping[name] for names in extra.values() for name in names if name in mapping
+        name: mapping[name]
+        for names in extra.values()
+        for name in names
+        if name in mapping
     }
     complete = bool(mapping) and not (missing_files or missing)
     return dict(
@@ -127,17 +132,23 @@ def scan_weights(files, out):
             continue
         try:
             data = json.loads(path.read_bytes(), object_pairs_hook=unique_keys)
-            if not isinstance(data, dict) or not isinstance(data.get("weight_map"), dict):
+            if not isinstance(data, dict) or not isinstance(
+                data.get("weight_map"), dict
+            ):
                 raise ValueError("Missing weight_map")
             report, names = check_index(rel, data["weight_map"], shards)
             indexes[rel] = report
             referenced.update(names)
             if not report["complete"]:
-                issues[rel] = "Empty index, missing shard or missing mapped key; see weights.json"
+                issues[rel] = (
+                    "Empty index, missing shard or missing mapped key; see weights.json"
+                )
         except (OSError, ValueError) as exc:
             issues[rel] = str(exc)
     standalone = {rel: len(shards[rel]) for rel in sorted(shards.keys() - referenced)}
-    detail = dict(header_sha256=hashes, indexes=indexes, standalone=standalone, patterns=patterns)
+    detail = dict(
+        header_sha256=hashes, indexes=indexes, standalone=standalone, patterns=patterns
+    )
     (out / "weights.json").write_text(
         json.dumps(detail, indent=2, sort_keys=True), encoding="utf-8"
     )
@@ -147,7 +158,10 @@ def scan_weights(files, out):
         dtypes=dtypes,
         patterns=len(patterns),
         indexes={
-            k: {f: v[f] for f in ("tensors", "shards", "complete", "matches", "extra_entries")}
+            k: {
+                f: v[f]
+                for f in ("tensors", "shards", "complete", "matches", "extra_entries")
+            }
             for k, v in indexes.items()
         },
         standalone=len(standalone),
