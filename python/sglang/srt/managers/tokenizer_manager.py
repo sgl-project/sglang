@@ -80,7 +80,15 @@ from sglang.srt.configs.nemotron_decision import (
     validate_packed_decision_request,
 )
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX, is_health_check_request
-from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
+from sglang.srt.disaggregation.encoder.effective_mode import (
+    EPD_MODE_DECODE_MM_METADATA,
+    is_epd_segmented_item,
+    resolve_consumer_epd_effective_mode,
+)
+from sglang.srt.disaggregation.encoder.receiver import (
+    MMReceiverBase,
+    create_mm_receiver,
+)
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend, lacks_decode_peer
 from sglang.srt.elastic_ep.topology import (
@@ -465,6 +473,14 @@ def _tm_epd_dispatch_enabled(tm, obj=None) -> bool:
     if obj is not None and _request_has_only_precomputed_embeddings(obj):
         return False
     return not _tm_use_decode_mm_metadata(tm, obj)
+
+
+def _tm_use_epd_pull_cache(tm) -> bool:
+    recv = getattr(tm, "mm_receiver", None)
+    return recv is not None and (
+        (isinstance(recv, MMReceiverBase) and recv.use_pull_cache)
+        or getattr(recv, "use_pull_cache", None) is True
+    )
 
 
 async def _tm_process_mm_data(tm, obj, mm_processor_input):
@@ -1500,9 +1516,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 and model_skips_vision_tower_in_language_only(self.model_config)
             )
         )
-        self._skip_decode_mm_receiver = should_skip_decode_mm_receiver(
-            self.mm_processor
+        eff_epd_mode = resolve_consumer_epd_effective_mode(
+            language_only=bool(get_disagg().language_only),
+            encoder_transfer_backend=get_disagg().encoder_transfer_backend,
+            disaggregation_mode=get_disagg().disaggregation_mode,
+            enable_pd_role_switch=bool(get_disagg().enable_pd_role_switch),
+            processor_or_cls=self.mm_processor,
+            skip_decode_mm_receiver=should_skip_decode_mm_receiver(self.mm_processor),
         )
+        self._skip_decode_mm_receiver = eff_epd_mode == EPD_MODE_DECODE_MM_METADATA
         if get_disagg().language_only:
             if self._skip_decode_mm_receiver:
                 self.encoder_urls: List[str] = []
@@ -1535,11 +1557,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _use_decode_mm_metadata(self, obj=None) -> bool:
         return _tm_use_decode_mm_metadata(self, obj)
 
+    def _use_epd_pull_cache(self) -> bool:
+        return _tm_use_epd_pull_cache(self)
+
     def _epd_dispatch_enabled(self, obj=None) -> bool:
         return _tm_epd_dispatch_enabled(self, obj)
 
     async def _process_mm_data(self, obj, mm_processor_input):
         return await _tm_process_mm_data(self, obj, mm_processor_input)
+
+    def _release_epd_pull_raw_media(self, rid: str) -> None:
+        if not _tm_use_epd_pull_cache(self):
+            return
+        req_st = self.rid_to_state.get(rid)
+        if isinstance(req_st, ReqState) and isinstance(req_st.obj, GenerateReqInput):
+            req_st.obj.image_data = None
 
     def init_metric_collector_watchdog(self):
         # Metrics
@@ -2142,6 +2174,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             published_mm_inputs = mm_inputs
                     elif (
                         get_disagg().language_only
+                        and _tm_use_epd_pull_cache(self)
+                        and waiting_for_encoder
+                    ):
+                        expected_wv = (
+                            self.config_value("weight_version")
+                            if callable(getattr(self, "config_value", None))
+                            else None
+                        )
+                        mm_inputs = (
+                            await self.mm_receiver.preencode_pull_cache_mooncake(
+                                obj,
+                                self.mm_processor,
+                                mm_processor_input,
+                                expected_weight_version=expected_wv,
+                                max_req_input_len=self.max_req_input_len,
+                            )
+                        )
+                        published_mm_inputs = mm_inputs
+                    elif (
+                        get_disagg().language_only
                         and get_disagg().encoder_transfer_backend
                         in ["zmq_to_scheduler", "mooncake"]
                         and not waiting_for_encoder
@@ -2183,6 +2235,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                 "without a local vision tower."
                             )
                         self.mm_processor.finalize_cache_identities(mm_inputs)
+                        if any(
+                            is_epd_segmented_item(it)
+                            for it in mm_inputs.mm_items
+                            if it is not None
+                        ):
+                            mm_inputs.input_ids = None
                     if mm_inputs and isinstance(obj, GenerateReqInput):
                         attach_mm_routing_labels(
                             mm_inputs.mm_items, obj.mm_routing_labels_by_modality()
@@ -3668,6 +3726,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         getattr(self, "send_to_scheduler", None), zmq.asyncio.Socket
                     ),
                 )
+            self._release_epd_pull_raw_media(tokenized_obj.rid)
         finally:
             if dispatch_span_started and not dispatch_span_finished:
                 tokenized_obj.time_stats = time_stats
@@ -3973,6 +4032,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         getattr(self, "send_to_scheduler", None), zmq.asyncio.Socket
                     ),
                 )
+            for tokenized_obj in tokenized_objs:
+                self._release_epd_pull_raw_media(tokenized_obj.rid)
         finally:
             if not dispatched:
                 self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared_mm_items)

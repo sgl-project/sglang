@@ -8,6 +8,15 @@ from sglang.srt.environ import envs
 
 EPD_PULL_PROTOCOL_VERSION = 1
 
+EPD_SEG_OWNER_KEY = "epd_seg_owner"
+EPD_SEG_HIDDEN_KEY = "epd_seg_hidden"
+EPD_SEG_DTYPE_KEY = "epd_seg_dtype"
+EPD_SEG_CACHE_KEY = "epd_cache_key"
+EPD_SEG_MC_CFG_KEY = "epd_mc_cfg"
+EPD_SEG_WEIGHT_VERSION_KEY = "epd_weight_version"
+EPD_SEG_CACHE_REF_KEY = "epd_seg_cache_ref"
+EPD_SEG_RELEASED_KEY = "_epd_seg_released"
+
 EPD_MODE_NONE = "none"
 EPD_MODE_DECODE_MM_METADATA = "decode_mm_metadata"
 EPD_MODE_ZMQ_TO_TOKENIZER = "zmq_to_tokenizer"
@@ -192,9 +201,6 @@ def resolve_consumer_epd_effective_mode(
     skip_decode_mm_receiver: Optional[bool] = None,
     hf_config_present: bool = True,
 ) -> str:
-    if not language_only:
-        return EPD_MODE_NONE
-
     if skip_decode_mm_receiver is None:
         if disaggregation_mode == "decode" and not enable_pd_role_switch:
             from sglang.srt.multimodal.processors.base_processor import (
@@ -207,6 +213,9 @@ def resolve_consumer_epd_effective_mode(
 
     if skip_decode_mm_receiver:
         return EPD_MODE_DECODE_MM_METADATA
+
+    if not language_only:
+        return EPD_MODE_NONE
 
     if encoder_transfer_backend == "zmq_to_tokenizer":
         return EPD_MODE_ZMQ_TO_TOKENIZER
@@ -278,3 +287,10 @@ def build_epd_mm_processor(
         skip_mm_pool=skip_mm_pool,
         **mm_kwargs,
     )
+
+
+def is_epd_segmented_item(item: Any) -> bool:
+    if item is None:
+        return False
+    msd = item.model_specific_data
+    return isinstance(msd, dict) and EPD_SEG_OWNER_KEY in msd

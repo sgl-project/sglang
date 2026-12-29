@@ -1,0 +1,718 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import itertools
+import logging
+from http import HTTPStatus
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+import aiohttp
+import fastapi
+import msgspec
+import torch
+
+from sglang.srt.disaggregation.encoder.effective_mode import (
+    EPD_PULL_PROTOCOL_VERSION,
+    canonical_embedding_dtype,
+    parse_canonical_embedding_dtype,
+    processor_supports_epd_pull_cache,
+)
+from sglang.srt.environ import envs
+from sglang.srt.multimodal.cache.identity import parse_content_hash
+from sglang.srt.multimodal.modality import Modality
+
+if TYPE_CHECKING:
+    from sglang.srt.disaggregation.encoder.receiver import MMReceiverBase
+
+logger = logging.getLogger(__name__)
+
+
+def format_mm_cache_key(namespace: str, item_hash: int) -> str:
+    """Format a namespace-qualified multimodal embedding cache key."""
+    return f"{namespace}:{int(item_hash)}"
+
+
+# Expire idle client connections before uvicorn's 5s timeout_keep_alive.
+ENCODER_HTTP_KEEPALIVE_S = 2.0
+_ENCODE_POST_ATTEMPTS = 5
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+class EPDPullTicketError(ValueError):
+    """Base error raised when an encoder pull-cache ticket fails validation."""
+
+    http_status: int = int(HTTPStatus.BAD_GATEWAY)
+
+
+class StaleWeightVersionTicketError(EPDPullTicketError):
+    """Raised when an encoder ticket carries a stale or mismatched weight_version."""
+
+    http_status: int = int(HTTPStatus.SERVICE_UNAVAILABLE)
+
+
+class MixedWeightVersionTicketError(EPDPullTicketError):
+    """Raised when multi-chunk encoder tickets carry mixed weight_version/namespace."""
+
+    http_status: int = int(HTTPStatus.SERVICE_UNAVAILABLE)
+
+
+class ValidatedEPDPullTicket(msgspec.Struct, frozen=True):
+    protocol_version: int
+    weight_version: str
+    cache_namespace: str
+    embedding_dim: int
+    embedding_dtype: torch.dtype
+    embedding_len: int
+    embedding_size: int
+    grids: List[List[int]]
+    item_hashes: List[int]
+    cache_keys: List[str]
+    mooncake_store_config: Dict[str, Any]
+    store_identity: Tuple[str, str, str, str]
+    artifact_keys: Optional[List[Optional[str]]] = None
+
+
+def normalize_mooncake_store_identity(mc_cfg: Any) -> Tuple[str, str, str, str]:
+    """Extract canonical (master_server_address, protocol, metadata_server, tenant_id)."""
+    if not isinstance(mc_cfg, dict):
+        raise EPDPullTicketError(
+            f"Encoder ticket mooncake_store_config must be a dict, got {type(mc_cfg).__name__}"
+        )
+    master = str(mc_cfg.get("master_server_address") or "").strip()
+    if not master:
+        raise EPDPullTicketError(
+            "Encoder ticket mooncake_store_config missing non-empty master_server_address"
+        )
+    protocol = str(mc_cfg.get("protocol") or "rdma").strip().lower()
+    if not protocol:
+        protocol = "rdma"
+    metadata_server = str(mc_cfg.get("metadata_server") or "").strip()
+    tenant_id = str(mc_cfg.get("tenant_id") or "").strip()
+    return (master, protocol, metadata_server, tenant_id)
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def validate_epd_pull_ticket(
+    ticket: Any,
+    *,
+    expected_item_count: int,
+    spatial_merge_size: int,
+    expected_dtype: torch.dtype,
+    expected_embedding_dim: Optional[int] = None,
+    expected_weight_version: Optional[str] = None,
+    reference_weight_version: Optional[str] = None,
+    reference_cache_namespace: Optional[str] = None,
+    reference_store_identity: Optional[Tuple[str, str, str, str]] = None,
+) -> ValidatedEPDPullTicket:
+    """Validate an encoder cache_only /encode ticket against protocol, version,
+    dtype, dim, grid/token/byte counts, item hex digests, and store identity."""
+    if not isinstance(ticket, dict):
+        raise EPDPullTicketError(
+            f"Encoder /encode ticket must be a JSON object, got {type(ticket).__name__}"
+        )
+
+    proto = ticket.get("protocol_version")
+    if not _is_strict_int(proto) or proto != EPD_PULL_PROTOCOL_VERSION:
+        raise EPDPullTicketError(
+            f"Unsupported EPD pull ticket protocol_version={proto!r}; "
+            f"expected {EPD_PULL_PROTOCOL_VERSION}"
+        )
+
+    wv = ticket.get("weight_version")
+    if not isinstance(wv, str) or not wv.strip():
+        raise EPDPullTicketError(f"Encoder ticket missing valid weight_version: {wv!r}")
+    ns = ticket.get("cache_namespace")
+    if not isinstance(ns, str) or not ns.strip() or ":" in ns:
+        raise EPDPullTicketError(f"Encoder ticket has invalid cache_namespace: {ns!r}")
+
+    if expected_weight_version is not None and wv != str(expected_weight_version):
+        raise StaleWeightVersionTicketError(
+            f"Encoder ticket weight_version={wv!r} does not match expected "
+            f"active weight_version={str(expected_weight_version)!r}"
+        )
+    if reference_weight_version is not None and wv != reference_weight_version:
+        raise MixedWeightVersionTicketError(
+            f"Mixed weight_version across encoder chunks: "
+            f"{reference_weight_version!r} vs {wv!r}"
+        )
+    if reference_cache_namespace is not None and ns != reference_cache_namespace:
+        raise MixedWeightVersionTicketError(
+            f"Mixed cache_namespace across encoder chunks: "
+            f"{reference_cache_namespace!r} vs {ns!r}"
+        )
+
+    raw_dtype_str = ticket.get("embedding_dtype")
+    try:
+        ticket_dtype = parse_canonical_embedding_dtype(raw_dtype_str)
+    except ValueError as exc:
+        raise EPDPullTicketError(str(exc)) from exc
+    if ticket_dtype != expected_dtype:
+        raise EPDPullTicketError(
+            f"Encoder ticket embedding_dtype={raw_dtype_str!r} does not match "
+            f"local pool dtype={canonical_embedding_dtype(expected_dtype)!r}"
+        )
+
+    dim = ticket.get("embedding_dim")
+    if not _is_strict_int(dim) or dim <= 0:
+        raise EPDPullTicketError(f"Encoder ticket has invalid embedding_dim={dim!r}")
+    if expected_embedding_dim is not None and dim != int(expected_embedding_dim):
+        raise EPDPullTicketError(
+            f"Encoder ticket embedding_dim={dim} does not match local vision "
+            f"embedding_dim={int(expected_embedding_dim)}"
+        )
+
+    if expected_item_count <= 0:
+        raise EPDPullTicketError(
+            f"expected_item_count must be positive, got {expected_item_count}"
+        )
+    raw_grids = ticket.get("grid_dim")
+    raw_hex = ticket.get("item_hashes_hex")
+    if not isinstance(raw_grids, list) or not isinstance(raw_hex, list):
+        raise EPDPullTicketError(
+            "Encoder ticket grid_dim and item_hashes_hex must be lists"
+        )
+    if len(raw_grids) != expected_item_count or len(raw_hex) != expected_item_count:
+        raise EPDPullTicketError(
+            f"Encoder ticket item count mismatch: got {len(raw_grids)} grids and "
+            f"{len(raw_hex)} hashes, expected {expected_item_count}"
+        )
+
+    merge = int(spatial_merge_size)
+    if merge <= 0:
+        raise EPDPullTicketError(f"Invalid spatial_merge_size={spatial_merge_size!r}")
+    merge_sq = merge * merge
+    grids: List[List[int]] = []
+    expected_tokens = 0
+    for idx, g in enumerate(raw_grids):
+        if not isinstance(g, (list, tuple)) or len(g) != 3:
+            raise EPDPullTicketError(
+                f"Encoder ticket grid_dim[{idx}] must have 3 dimensions, got {g!r}"
+            )
+        if not all(_is_strict_int(x) and x > 0 for x in g):
+            raise EPDPullTicketError(
+                f"Encoder ticket grid_dim[{idx}] must contain positive ints, got {g!r}"
+            )
+        t, h, w = int(g[0]), int(g[1]), int(g[2])
+        prod = t * h * w
+        if prod % merge_sq != 0 or prod // merge_sq <= 0:
+            raise EPDPullTicketError(
+                f"Encoder ticket grid_dim[{idx}]={g!r} is not divisible by "
+                f"spatial_merge_size^2={merge_sq}"
+            )
+        grids.append([t, h, w])
+        expected_tokens += prod // merge_sq
+
+    elem_size = torch.empty((), dtype=ticket_dtype).element_size()
+    expected_bytes = expected_tokens * dim * elem_size
+    emb_len = ticket.get("embedding_len")
+    emb_size = ticket.get("embedding_size")
+    if not _is_strict_int(emb_len) or emb_len != expected_tokens:
+        raise EPDPullTicketError(
+            f"Encoder ticket embedding_len={emb_len!r} does not match "
+            f"grid-derived token count {expected_tokens}"
+        )
+    if not _is_strict_int(emb_size) or emb_size != expected_bytes:
+        raise EPDPullTicketError(
+            f"Encoder ticket embedding_size={emb_size!r} does not match "
+            f"expected byte count {expected_bytes} ({expected_tokens} * {dim} * {elem_size})"
+        )
+
+    item_hashes: List[int] = []
+    cache_keys: List[str] = []
+    for idx, h_hex in enumerate(raw_hex):
+        if (
+            not isinstance(h_hex, str)
+            or not h_hex
+            or any(c not in _HEX_DIGITS for c in h_hex)
+        ):
+            raise EPDPullTicketError(
+                f"Encoder ticket item_hashes_hex[{idx}] is not a valid hex digest: {h_hex!r}"
+            )
+        h_int = int(h_hex, 16)
+        item_hashes.append(h_int)
+        cache_keys.append(format_mm_cache_key(ns, h_int))
+
+    raw_ak = ticket.get("artifact_keys")
+    validated_aks: Optional[List[Optional[str]]] = None
+    if raw_ak is not None:
+        if not isinstance(raw_ak, list) or len(raw_ak) != expected_item_count:
+            raise EPDPullTicketError(
+                "Encoder ticket artifact_keys must be a list aligned with grid_dim"
+            )
+        validated_aks = []
+        for idx, ak in enumerate(raw_ak):
+            if ak is None:
+                validated_aks.append(None)
+            elif isinstance(ak, str) and parse_content_hash(ak) is not None:
+                validated_aks.append(parse_content_hash(ak))
+            else:
+                raise EPDPullTicketError(
+                    f"Encoder ticket artifact_keys[{idx}] is invalid: {ak!r}"
+                )
+
+    raw_mc_cfg = ticket.get("mooncake_store_config")
+    store_id = normalize_mooncake_store_identity(raw_mc_cfg)
+    if reference_store_identity is not None and store_id != reference_store_identity:
+        raise EPDPullTicketError(
+            f"Inconsistent Mooncake store identity across encoder chunks: "
+            f"{reference_store_identity} vs {store_id}"
+        )
+
+    return ValidatedEPDPullTicket(
+        protocol_version=proto,
+        weight_version=wv,
+        cache_namespace=ns,
+        embedding_dim=dim,
+        embedding_dtype=ticket_dtype,
+        embedding_len=emb_len,
+        embedding_size=emb_size,
+        grids=grids,
+        item_hashes=item_hashes,
+        cache_keys=cache_keys,
+        mooncake_store_config=dict(raw_mc_cfg),
+        store_identity=store_id,
+        artifact_keys=validated_aks,
+    )
+
+
+def _epd_hash_mod(key: str, mod: int) -> int:
+    if mod <= 1:
+        return 0
+    digest = hashlib.blake2b(key.encode("utf-8"), digest_size=4).digest()
+    return int.from_bytes(digest, "little") % mod
+
+
+def _assign_epd_segment_owners(cache_keys: List[str], seg_world: int) -> List[int]:
+    """Assign deterministic TP segment owners from image cache_keys.
+
+    Seeding by cache_keys[0] (instead of rid) gives single-image requests
+    cross-request TP rank affinity and keeps historical image owners invariant
+    across multi-turn prefixes, while balancing distinct images in a request
+    evenly across [0, seg_world) and deduplicating repeated keys.
+    """
+    if not cache_keys or seg_world <= 1:
+        return [0] * len(cache_keys)
+    base_off = _epd_hash_mod(cache_keys[0], seg_world)
+    key_to_owner: Dict[str, int] = {}
+    owners: List[int] = []
+    for ck in cache_keys:
+        owner = key_to_owner.get(ck)
+        if owner is None:
+            owner = (base_off + len(key_to_owner)) % seg_world
+            key_to_owner[ck] = owner
+        owners.append(owner)
+    return owners
+
+
+async def _post_encode_with_retry(
+    session, encoder_url: str, payload: dict, rid: str, who: str
+):
+    last_exc = None
+    for attempt in range(_ENCODE_POST_ATTEMPTS):
+        try:
+            resp = await session.post(f"{encoder_url}/encode", json=payload)
+        except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as e:
+            last_exc = e
+            logger.warning(
+                "%s /encode to %s failed for %s (attempt %d/%d): %r",
+                who,
+                encoder_url,
+                rid,
+                attempt + 1,
+                _ENCODE_POST_ATTEMPTS,
+                e,
+            )
+            if attempt + 1 < _ENCODE_POST_ATTEMPTS:
+                await asyncio.sleep(0.2 * 2**attempt)
+            continue
+        if (
+            resp.status == HTTPStatus.SERVICE_UNAVAILABLE
+            and attempt + 1 < _ENCODE_POST_ATTEMPTS
+        ):
+            async with resp:
+                body = await resp.text()
+            logger.warning(
+                "%s /encode to %s got 503 for %s (attempt %d/%d): %s",
+                who,
+                encoder_url,
+                rid,
+                attempt + 1,
+                _ENCODE_POST_ATTEMPTS,
+                body[:200],
+            )
+            await asyncio.sleep(0.2 * 2**attempt)
+            continue
+        return resp
+    return last_exc
+
+
+def _processor_supports_epd_pull_cache(mm_processor) -> bool:
+    return processor_supports_epd_pull_cache(mm_processor)
+
+
+def _infer_vision_embedding_dim(hf_config, model_config=None) -> int:
+    thinker_cfg = getattr(hf_config, "thinker_config", None)
+    vision_cfg = getattr(thinker_cfg, "vision_config", None) or getattr(
+        hf_config, "vision_config", None
+    )
+    if vision_cfg is not None:
+        out_hs = getattr(vision_cfg, "out_hidden_size", None)
+        if out_hs is not None and int(out_hs) > 0:
+            ds = getattr(vision_cfg, "deepstack_visual_indexes", None)
+            return int(
+                out_hs * (1 + len(ds))
+                if isinstance(ds, (list, tuple)) and ds
+                else out_hs
+            )
+        proj_dim = getattr(vision_cfg, "projection_dim", None)
+        if proj_dim is not None and int(proj_dim) > 0:
+            return int(proj_dim)
+
+    if model_config is not None:
+        mc_dim = getattr(model_config, "hidden_size", None)
+        if mc_dim is not None and int(mc_dim) > 0:
+            return int(mc_dim)
+
+    text_cfg = getattr(hf_config, "text_config", None) or getattr(
+        thinker_cfg, "text_config", None
+    )
+    default_dim = int(
+        getattr(hf_config, "hidden_size", 0) or getattr(text_cfg, "hidden_size", 0) or 0
+    )
+    if default_dim <= 0 and hf_config is not None:
+        try:
+            from sglang.srt.utils.hf_transformers_utils import get_hf_text_config
+
+            default_dim = int(
+                getattr(get_hf_text_config(hf_config), "hidden_size", 0) or 0
+            )
+        except Exception:
+            pass
+    if default_dim <= 0:
+        raise ValueError(
+            f"Cannot infer positive vision embedding dim from {type(hf_config).__name__}"
+        )
+    return default_dim
+
+
+def _try_infer_expected_embedding_dim(receiver: MMReceiverBase) -> Optional[int]:
+    if receiver.expected_embedding_dim is not None:
+        return int(receiver.expected_embedding_dim)
+    hf_cfg = receiver.hf_config
+    model_cfg = (
+        receiver.scheduler.model_config if receiver.scheduler is not None else None
+    )
+    if hf_cfg is None and model_cfg is None:
+        return None
+    try:
+        return _infer_vision_embedding_dim(hf_cfg, model_config=model_cfg)
+    except ValueError:
+        return None
+
+
+def _fast_media_affinity_key(mm_entry: dict) -> bytes:
+    """Extract an O(1) deterministic sample key for L1-affinity encoder routing."""
+    ch = mm_entry.get("content_hash")
+    if ch is not None:
+        return f"ch:{ch}".encode("utf-8")
+    raw = mm_entry.get("url")
+    if isinstance(raw, str):
+        n = len(raw)
+        if n <= 384:
+            return raw.encode("utf-8", errors="ignore")
+        mid = n // 2
+        return (
+            f"{n}:".encode("ascii")
+            + raw[:128].encode("utf-8", errors="ignore")
+            + raw[mid - 64 : mid + 64].encode("utf-8", errors="ignore")
+            + raw[-128:].encode("utf-8", errors="ignore")
+        )
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        b = bytes(raw) if not isinstance(raw, (bytes, bytearray)) else raw
+        n = len(b)
+        if n <= 384:
+            return bytes(b)
+        mid = n // 2
+        return (
+            f"{n}:".encode("ascii")
+            + bytes(b[:128])
+            + bytes(b[mid - 64 : mid + 64])
+            + bytes(b[-128:])
+        )
+    return repr(raw).encode("utf-8", errors="ignore")
+
+
+def _affinity_encoder_index(mm_entry: dict, num_encoders: int) -> int:
+    if num_encoders <= 1:
+        return 0
+    digest = hashlib.blake2b(_fast_media_affinity_key(mm_entry), digest_size=4).digest()
+    return int.from_bytes(digest, "little") % num_encoders
+
+
+def _split_preencode_blocks(
+    num_imgs: int, num_encoders: int, chunk_images: int
+) -> List[Tuple[int, int]]:
+    """Slice images into fixed-size prefix blocks of `chunk_images`.
+
+    Fixed prefix blocks [0:B], [B:2B], ... keep block boundaries stable as
+    multi-turn conversations append new images and bound per-request HTTP fanout
+    across encoders.
+    """
+    chunk_images = max(1, int(chunk_images))
+    if num_encoders <= 1 or num_imgs <= chunk_images:
+        return [(0, num_imgs)]
+    if num_imgs <= chunk_images * num_encoders:
+        return [
+            (s, min(chunk_images, num_imgs - s))
+            for s in range(0, num_imgs, chunk_images)
+        ]
+    base, rem = divmod(num_imgs, num_encoders)
+    sizes = [base + (1 if p < rem else 0) for p in range(num_encoders)]
+    starts = list(itertools.accumulate([0] + sizes[:-1]))
+    return list(zip(starts, sizes))
+
+
+class _EPDEncoderLoadRouter:
+    """Least-inflight-images router with first-image hash tie-breaking when idle/tied."""
+
+    def __init__(self, urls: Tuple[str, ...]):
+        self.urls = urls
+        self.inflight_imgs: List[int] = [0] * len(urls)
+
+    def acquire(
+        self,
+        primary_idx: int,
+        img_count: int,
+        used_idxs: set[int],
+    ) -> int:
+        n = len(self.urls)
+        candidates = [i for i in range(n) if i not in used_idxs] or list(range(n))
+        chosen = min(
+            candidates,
+            key=lambda i: (self.inflight_imgs[i], (i - primary_idx) % n),
+        )
+        used_idxs.add(chosen)
+        self.inflight_imgs[chosen] += img_count
+        return chosen
+
+    def release(self, idx: int, img_count: int) -> None:
+        self.inflight_imgs[idx] = max(0, self.inflight_imgs[idx] - img_count)
+
+
+def _get_or_create_encoder_router(
+    receiver: MMReceiverBase, encode_urls: List[str]
+) -> _EPDEncoderLoadRouter:
+    url_tuple = tuple(encode_urls)
+    router = receiver._epd_encoder_router
+    if router is None or router.urls != url_tuple:
+        router = _EPDEncoderLoadRouter(url_tuple)
+        receiver._epd_encoder_router = router
+    return router
+
+
+async def preencode_pull_cache_mooncake(
+    receiver: MMReceiverBase,
+    obj,
+    mm_processor,
+    prompt,
+    encoder_media_item_fn,
+    *,
+    mm_data_all: Optional[List[Dict]] = None,
+    expected_weight_version: Optional[str] = None,
+    max_req_input_len: Optional[int] = None,
+):
+    """Pre-encode image requests in TokenizerWorker via stateless /encode (cache_only)
+    and build lightweight MultimodalProcessorOutput (embeddings=None) once."""
+    if mm_data_all is None:
+        mm_data_all = receiver._extract_url_data(obj)
+    if not mm_data_all:
+        return None
+    if any(d.get("modality") != Modality.IMAGE for d in mm_data_all):
+        raise fastapi.HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST,
+            detail="Mooncake EPD pull-cache currently supports image modality only.",
+        )
+    if not processor_supports_epd_pull_cache(mm_processor):
+        raise fastapi.HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST,
+            detail=(
+                f"Multimodal processor {type(mm_processor).__name__} does not "
+                "support EPD pull-cache."
+            ),
+        )
+    encode_urls = obj.encoder_urls or list(receiver.encode_urls)
+    if not encode_urls:
+        return None
+
+    num_imgs = len(mm_data_all)
+    num_encoders = len(encode_urls)
+    chunk_images = max(1, int(envs.SGLANG_EPD_PREENCODE_CHUNK_IMAGES.get()))
+    blocks = _split_preencode_blocks(num_imgs, num_encoders, chunk_images)
+    num_enc_parts = len(blocks)
+    enc_sizes = [cnt for _, cnt in blocks]
+    router = _get_or_create_encoder_router(receiver, encode_urls)
+
+    loop = asyncio.get_running_loop()
+    sess = receiver._preencode_http_session
+    sess_loop = receiver._preencode_http_loop
+    if sess is None or sess.closed or sess_loop is not loop:
+        sess = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=envs.SGLANG_ENCODER_HTTP_TIMEOUT.get()),
+            connector=aiohttp.TCPConnector(
+                limit=256, keepalive_timeout=ENCODER_HTTP_KEEPALIVE_S
+            ),
+        )
+        receiver._preencode_http_session = sess
+        receiver._preencode_http_loop = loop
+
+    used_idxs: set[int] = set()
+    part_specs: List[Tuple[int, int, int, int]] = [
+        (p, start, count, _affinity_encoder_index(mm_data_all[start], num_encoders))
+        for p, (start, count) in enumerate(blocks)
+    ]
+
+    async def _post_one_part(session, spec: Tuple[int, int, int, int]):
+        p, start, count, primary_idx = spec
+        enc_idx: Optional[int] = None
+        try:
+            enc_idx = router.acquire(primary_idx, count, used_idxs)
+            encoder_url = encode_urls[enc_idx]
+            part_req_id = f"{obj.rid}_local_part_{p}"
+            payload = {
+                "mm_items": [
+                    encoder_media_item_fn(d) for d in mm_data_all[start : start + count]
+                ],
+                "num_parts": 1,
+                "part_idx": 0,
+                "req_id": part_req_id,
+                "modality": Modality.IMAGE.name,
+                "prefill_host": receiver.host,
+                "embedding_port": 0,
+                "receive_count": 1,
+                "cache_only": True,
+            }
+            resp = await _post_encode_with_retry(
+                session, encoder_url, payload, obj.rid, "Tokenizer"
+            )
+            if isinstance(resp, BaseException):
+                raise fastapi.HTTPException(
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    detail=(
+                        f"Encoder /encode unreachable at {encoder_url} "
+                        f"for {obj.rid} (part {p}): {resp!r}"
+                    ),
+                )
+            async with resp:
+                if resp.status != 200:
+                    try:
+                        err = await resp.json()
+                        msg = err.get("message", f"HTTP {resp.status}")
+                    except Exception:
+                        msg = await resp.text()
+                    raise fastapi.HTTPException(
+                        status_code=int(resp.status),
+                        detail=(
+                            f"Encoder /encode error {resp.status} "
+                            f"for {obj.rid} (part {p}): {msg}"
+                        ),
+                    )
+                rj = await resp.json()
+            return p, rj
+        finally:
+            if enc_idx is not None:
+                router.release(enc_idx, count)
+
+    part_outs = await asyncio.gather(
+        *(_post_one_part(sess, spec) for spec in part_specs)
+    )
+    by_p = {p: rj for p, rj in part_outs}
+
+    expected_dtype = receiver.dtype or torch.bfloat16
+    expected_dim = _try_infer_expected_embedding_dim(receiver)
+    eff_expected_wv = (
+        expected_weight_version
+        if expected_weight_version is not None
+        else receiver.expected_weight_version
+    )
+    merge_size = int(mm_processor.spatial_merge_size)
+
+    grids: List[List[int]] = []
+    item_hashes: List[int] = []
+    cache_keys: List[str] = []
+    artifact_keys: List[Optional[str]] = []
+    hidden = 0
+    mc_store_cfg: Optional[Dict[str, Any]] = None
+    ref_wv: Optional[str] = None
+    ref_ns: Optional[str] = None
+    ref_store_id: Optional[Tuple[str, str, str, str]] = None
+
+    for p in range(num_enc_parts):
+        rj = by_p[p]
+        count = enc_sizes[p]
+        try:
+            validated = validate_epd_pull_ticket(
+                rj,
+                expected_item_count=count,
+                spatial_merge_size=merge_size,
+                expected_dtype=expected_dtype,
+                expected_embedding_dim=expected_dim,
+                expected_weight_version=eff_expected_wv,
+                reference_weight_version=ref_wv,
+                reference_cache_namespace=ref_ns,
+                reference_store_identity=ref_store_id,
+            )
+        except EPDPullTicketError as exc:
+            raise fastapi.HTTPException(
+                status_code=exc.http_status,
+                detail=f"Invalid encoder /encode ticket for {obj.rid} (part {p}): {exc}",
+            ) from exc
+
+        if ref_wv is None:
+            ref_wv = validated.weight_version
+            ref_ns = validated.cache_namespace
+            ref_store_id = validated.store_identity
+            hidden = validated.embedding_dim
+            mc_store_cfg = validated.mooncake_store_config
+        elif validated.embedding_dim != hidden:
+            raise fastapi.HTTPException(
+                status_code=HTTPStatus.BAD_GATEWAY,
+                detail=(
+                    f"Inconsistent embedding_dim across encoder chunks for {obj.rid}: "
+                    f"{hidden} vs {validated.embedding_dim}"
+                ),
+            )
+        grids.extend(validated.grids)
+        item_hashes.extend(validated.item_hashes)
+        cache_keys.extend(validated.cache_keys)
+        if validated.artifact_keys is not None:
+            artifact_keys.extend(validated.artifact_keys)
+        else:
+            artifact_keys.extend([None] * count)
+
+    seg_world = max(int(receiver.tp_size or 1), 1)
+    owners = _assign_epd_segment_owners(cache_keys, seg_world)
+    extra_build_kwargs: Dict[str, Any] = {}
+    if any(ak is not None for ak in artifact_keys):
+        extra_build_kwargs["artifact_keys"] = artifact_keys
+    if max_req_input_len is not None:
+        extra_build_kwargs["max_req_input_len"] = max_req_input_len
+
+    return mm_processor.build_epd_image_output(
+        prompt,
+        torch.tensor(grids, dtype=torch.long).reshape(-1, 3),
+        item_hashes,
+        embeddings=None,
+        owners=owners,
+        hidden_size=hidden,
+        dtype=expected_dtype,
+        cache_keys=cache_keys,
+        mooncake_store_config=mc_store_cfg,
+        weight_version=ref_wv,
+        as_array=True,
+        build_padded_ids=False,
+        **extra_build_kwargs,
+    )

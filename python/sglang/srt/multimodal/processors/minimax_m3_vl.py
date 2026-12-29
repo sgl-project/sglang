@@ -8,6 +8,7 @@ import io
 import itertools
 import math
 import struct
+import sys
 from array import array
 from contextlib import nullcontext
 from functools import cached_property, partial
@@ -334,9 +335,7 @@ def _read_png_header_exif_orientation(data: bytes) -> Optional[int]:
                 return None
             if ExifTags.Base.Orientation in exif:
                 val = exif[ExifTags.Base.Orientation]
-                explicit_exif_orientation = (
-                    val if val in (2, 3, 4, 5, 6, 7, 8) else 1
-                )
+                explicit_exif_orientation = val if val in (2, 3, 4, 5, 6, 7, 8) else 1
         elif chunk_type in (b"tEXt", b"zTXt", b"iTXt"):
             payload = data[payload_start:payload_end]
             sep = payload.find(b"\x00")
@@ -475,7 +474,10 @@ def _plan_image_resize(
             method = "max_pixels"
         else:
             new_height, new_width = _compute_aligned_size(
-                height, width, factor, DEFAULT_IMAGE_LONG_SIDE if limit is None else limit
+                height,
+                width,
+                factor,
+                DEFAULT_IMAGE_LONG_SIDE if limit is None else limit,
             )
             method = "long_side"
 
@@ -1276,16 +1278,16 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
             and not video_data
             and all(self._is_raw_image_item(item) for item in image_data)
         ):
-            if (
-                preacquired_snapshots is not None
-                and len(preacquired_snapshots) == len(image_data)
+            if preacquired_snapshots is not None and len(preacquired_snapshots) == len(
+                image_data
             ):
                 acquired_snapshots = list(preacquired_snapshots)
             else:
-                acquired_snapshots, planned_images = (
-                    await self._resolve_image_snapshots_and_plans(
-                        image_data, request_obj
-                    )
+                (
+                    acquired_snapshots,
+                    planned_images,
+                ) = await self._resolve_image_snapshots_and_plans(
+                    image_data, request_obj
                 )
             image_data_to_load = [
                 self._reuse_snapshot_in_source(src, snap) if snap is not None else src
@@ -1521,7 +1523,14 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         features=None,
         artifact_keys: Optional[Sequence[Optional[str]]] = None,
         already_expanded: Optional[bool] = None,
+        owners=None,
+        hidden_size=None,
+        dtype=None,
+        cache_keys=None,
+        mooncake_store_config=None,
+        weight_version: Optional[str] = None,
         as_array: bool = False,
+        build_padded_ids: bool = True,
         max_req_input_len: Optional[int] = None,
     ) -> MultimodalProcessorOutput:
         """Build image MultimodalProcessorOutput from grids and unified item hashes."""
@@ -1545,7 +1554,9 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
             input_ids = self._epd_expand_image_tokens(
                 input_ids, grids, max_req_input_len=max_req_input_len
             )
-        elif max_req_input_len is not None and int(input_ids.numel()) > max_req_input_len:
+        elif (
+            max_req_input_len is not None and int(input_ids.numel()) > max_req_input_len
+        ):
             raise ValueError(
                 f"The input ({int(input_ids.numel())} tokens) is longer than the model's "
                 f"context length ({max_req_input_len} tokens)."
@@ -1571,16 +1582,48 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
                 for start, end in offsets
             )
         ):
-            raise ValueError(
-                "Expanded media tokens do not match the processed media"
-            )
+            raise ValueError("Expanded media tokens do not match the processed media")
         if len(item_hashes) != num_images:
             raise ValueError("Encoder item hashes must align with image grids")
         if artifact_keys is not None and len(artifact_keys) != num_images:
             raise ValueError("Encoder artifact keys must align with image grids")
+        if owners is not None and len(owners) != num_images:
+            raise ValueError("EPD segment owners must align with image grids")
+        if cache_keys is not None and len(cache_keys) != num_images:
+            raise ValueError("EPD cache keys must align with image grids")
 
+        from sglang.srt.disaggregation.encoder.effective_mode import (
+            EPD_SEG_CACHE_KEY,
+            EPD_SEG_DTYPE_KEY,
+            EPD_SEG_HIDDEN_KEY,
+            EPD_SEG_MC_CFG_KEY,
+            EPD_SEG_OWNER_KEY,
+            EPD_SEG_WEIGHT_VERSION_KEY,
+        )
+
+        grids_list = grids.tolist() if owners is not None else None
+        hidden_int = int(hidden_size) if owners is not None else None
+        dtype_str = sys.intern(str(dtype)) if owners is not None else None
         items = []
         for index, (item_hash, offset) in enumerate(zip(item_hashes, offsets)):
+            if owners is not None:
+                t, h, w = grids_list[index]
+                model_specific_data: Dict[str, Any] = {
+                    "image_grid_thw": ((int(t), int(h), int(w)),),
+                    EPD_SEG_OWNER_KEY: int(owners[index]),
+                    EPD_SEG_HIDDEN_KEY: hidden_int,
+                    EPD_SEG_DTYPE_KEY: dtype_str,
+                }
+            else:
+                model_specific_data = {
+                    "image_grid_thw": grids[index : index + 1].clone()
+                }
+            if cache_keys is not None:
+                model_specific_data[EPD_SEG_CACHE_KEY] = str(cache_keys[index])
+            if index == 0 and mooncake_store_config is not None:
+                model_specific_data[EPD_SEG_MC_CFG_KEY] = dict(mooncake_store_config)
+            if index == 0 and weight_version is not None:
+                model_specific_data[EPD_SEG_WEIGHT_VERSION_KEY] = str(weight_version)
             embedding = embeddings[index] if embeddings is not None else None
             if embedding is not None and embedding.shape[0] != counts[index]:
                 raise ValueError(
@@ -1592,13 +1635,9 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
                 feature=features[index] if features is not None else None,
                 offsets=[offset],
                 precomputed_embeddings=embedding,
-                model_specific_data={
-                    "image_grid_thw": grids[index : index + 1].clone()
-                },
+                model_specific_data=model_specific_data,
             )
-            artifact_key = (
-                artifact_keys[index] if artifact_keys is not None else None
-            )
+            artifact_key = artifact_keys[index] if artifact_keys is not None else None
             if artifact_key is None and isinstance(item_hash, str):
                 artifact_key = item_hash
                 resolved_hash = metadata_item_hash(artifact_key)
@@ -1631,25 +1670,37 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
                         metadata=item.model_specific_data,
                     )
                 )
+            elif owners is not None and resolved_hash is not None:
+                item.set_identity(
+                    resolve_multimodal_item_identity(
+                        existing_hash=resolved_hash,
+                        modality=Modality.IMAGE.name,
+                        metadata={"image_grid_thw": grids[index : index + 1].clone()},
+                    )
+                )
             else:
                 item.set_identity(next_uncached_identity())
             if resolved_hash is not None:
                 item.hash = resolved_hash
             items.append(item)
-        if as_array:
-            out_input_ids = self._int64_tensor_to_q_array(input_ids)
-            padded = input_ids.clone()
-            for item in items:
-                for start, end in item.offsets:
-                    padded[start : end + 1] = torch.tensor(
-                        item.padding_sequence(end - start + 1), dtype=padded.dtype
-                    )
-            out_padded_ids = self._int64_tensor_to_q_array(padded)
+        out_input_ids = (
+            self._int64_tensor_to_q_array(input_ids) if as_array else input_ids.tolist()
+        )
+        if build_padded_ids:
+            if as_array:
+                padded = input_ids.clone()
+                for item in items:
+                    for start, end in item.offsets:
+                        padded[start : end + 1] = torch.tensor(
+                            item.padding_sequence(end - start + 1), dtype=padded.dtype
+                        )
+                out_padded_ids = self._int64_tensor_to_q_array(padded)
+            else:
+                out_padded_ids = MultimodalProcessorOutput.build_padded_input_ids(
+                    out_input_ids, items
+                )
         else:
-            out_input_ids = input_ids.tolist()
-            out_padded_ids = MultimodalProcessorOutput.build_padded_input_ids(
-                out_input_ids, items
-            )
+            out_padded_ids = None
         return MultimodalProcessorOutput(
             input_ids=out_input_ids,
             padded_input_ids=out_padded_ids,
@@ -1663,6 +1714,24 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
     def get_mm_data(self, prompt, embeddings, **kwargs):
         image_grids = kwargs.get("img_grid_thw")
         video_grids = kwargs.get("video_grid_thw")
+        item_hashes = kwargs.get("item_hashes")
+        if (
+            image_grids is not None
+            and video_grids is None
+            and item_hashes is not None
+            and isinstance(embeddings, dict)
+            and Modality.IMAGE in embeddings
+        ):
+            grids = torch.as_tensor(image_grids, dtype=torch.long).reshape(-1, 3)
+            counts = (grids.prod(dim=1) // self.spatial_merge_size**2).tolist()
+            image_embedding = embeddings[Modality.IMAGE]
+            per_image, start = [], 0
+            for count in counts:
+                per_image.append(image_embedding[start : start + count])
+                start += count
+            if start != image_embedding.shape[0]:
+                raise ValueError("Encoder embedding rows do not match the image grids")
+            return self.build_epd_image_output(prompt, grids, item_hashes, per_image)
         replacements = {
             self.IM_TOKEN_ID: [
                 self._encode_media_text(self._image_placeholder_text(grid))

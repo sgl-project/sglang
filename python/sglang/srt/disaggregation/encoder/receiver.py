@@ -26,6 +26,14 @@ from fastapi import FastAPI
 from fastapi.responses import Response
 from transformers import PretrainedConfig
 
+from sglang.srt.disaggregation.encoder.effective_mode import (
+    EPD_MODE_MOONCAKE_PULL,
+    build_epd_mm_processor,
+    resolve_consumer_epd_effective_mode,
+)
+from sglang.srt.disaggregation.encoder.pull_cache import (
+    preencode_pull_cache_mooncake as _preencode_pull_cache_mooncake,
+)
 from sglang.srt.disaggregation.encoder.wire import (
     decode_embedding_metadata,
     encode_embedding_metadata,
@@ -33,29 +41,22 @@ from sglang.srt.disaggregation.encoder.wire import (
 from sglang.srt.disaggregation.utils import prepare_abort
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
-from sglang.srt.hf_transformers import get_processor
 from sglang.srt.managers.io_struct import (
     AbortReq,
     EncoderDispatchErrorReq,
     GenerateReqInput,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.mem_cache.events import attach_mm_routing_labels
 from sglang.srt.multimodal.cache import media_preprocess_kwargs
 from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.token_space_mm_process.registry import (
-    register_token_space_models,
-)
 from sglang.srt.multimodal.transport import determine_tensor_transport_mode
 from sglang.srt.observability.trace import fastapi_telemetry_disabled_kwargs
 from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
     get_exec,
-    get_mm,
-    get_model,
     get_parallel,
     get_serving,
 )
@@ -362,8 +363,8 @@ class EncoderBootstrapServer:
         )
         try:
             self._server.run()
-        except Exception as e:
-            logger.error(f"EncoderBootstrapServer error: {e}", exc_info=True)
+        except BaseException as e:
+            logger.warning(f"EncoderBootstrapServer stopped/failed to bind: {e}")
 
     def close(self):
         if self._server is not None:
@@ -2036,6 +2037,22 @@ def _view_pool_buffer_by_modality(raw_buffer, embedding_data, dtype):
 
 
 class MMReceiverBase(ABC):
+    context = None
+    scheduler_context = None
+    scheduler_recv_socket = None
+    server_args: Optional[ServerArgs] = None
+    dtype: Optional[torch.dtype] = None
+    hf_config: Optional[PretrainedConfig] = None
+    scheduler: Optional["Scheduler"] = None
+    mm_processor: Any = None
+    expected_embedding_dim: Optional[int] = None
+    expected_weight_version: Optional[str] = None
+    _use_pull_cache: bool = False
+    _epd_encoder_router: Any = None
+    _preencode_http_session: Optional[aiohttp.ClientSession] = None
+    _preencode_http_loop: Optional[asyncio.AbstractEventLoop] = None
+    _preextracted_mm_data: Dict[str, List[Dict]]
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -2044,11 +2061,9 @@ class MMReceiverBase(ABC):
         scheduler: Optional["Scheduler"] = None,
         encode_urls: Optional[List[str]] = None,
     ):
-        self.context = zmq.asyncio.Context(20)
-        # Scheduler-side receive is polled synchronously. Keep one regular ZMQ
-        # context alive for the process instead of creating a temporary context
-        # whose destruction also closes its per-request socket.
-        self.scheduler_context = zmq.Context()
+        self.server_args = server_args
+        self.context = None
+        self.scheduler_context = None
         self.encoder_transfer_backend = get_disagg().encoder_transfer_backend
         # When ``encode_urls`` is shared with an :class:`EncoderBootstrapServer`
         # (tokenizer manager process), it grows / shrinks in place as encoders
@@ -2068,10 +2083,91 @@ class MMReceiverBase(ABC):
         self.tp_group = parallel.tp_group if scheduler is not None else None
         self.hostname = get_local_ip_auto()
         self.waiting_list: List[WaitingMMRequestBase] = []
+        self._preextracted_mm_data = {}
         self.waiting_by_rid: Dict[str, WaitingMMRequestBase] = {}
         self.registration_runner = None
         self.scheduler_embedding_port = None
         self.scheduler_recv_socket = None
+        self.scheduler = scheduler
+        self.hf_config = hf_config
+        self.device_type = torch.device(get_device().device).type
+        self.gpu_id = get_device().gpu_id if scheduler is not None else 0
+        self.embedding_pool = None
+        self.embeddings_engine = None
+        self.mm_processor = None
+        self._use_pull_cache = False
+        self._epd_encoder_router = None
+        self._preencode_http_session = None
+        self._preencode_http_loop = None
+
+        self.model_type = (
+            getattr(hf_config, "model_type", "").lower()
+            if hf_config is not None
+            else None
+        )
+        if self.encoder_transfer_backend == "mooncake":
+            self.dtype = dtype
+            model_cfg = (
+                self.scheduler.model_config if self.scheduler is not None else None
+            )
+            if hf_config is not None:
+                self._init_mm_processor(server_args, hf_config, model_config=model_cfg)
+            effective_mode = resolve_consumer_epd_effective_mode(
+                language_only=True,
+                encoder_transfer_backend=self.encoder_transfer_backend,
+                disaggregation_mode=get_disagg().disaggregation_mode,
+                enable_pd_role_switch=bool(get_disagg().enable_pd_role_switch),
+                processor_or_cls=self.mm_processor,
+                hf_config_present=(hf_config is not None),
+            )
+            self._use_pull_cache = effective_mode == EPD_MODE_MOONCAKE_PULL
+            if self._use_pull_cache:
+                attn_dp_sz = 1
+                try:
+                    attn_dp_sz = int(parallel.attn_dp_size or 1)
+                except (AttributeError, RuntimeError, ValueError):
+                    pass
+                p_attn_dp_enabled = False
+                try:
+                    p_attn_dp_enabled = bool(parallel.attn_dp_enabled)
+                except (AttributeError, RuntimeError, ValueError):
+                    pass
+                p_legacy_dp_attn = False
+                try:
+                    p_legacy_dp_attn = bool(parallel.enable_dp_attention)
+                except (AttributeError, RuntimeError, ValueError):
+                    pass
+                p_dp_sz = 1
+                try:
+                    p_dp_sz = int(parallel.dp_size or 1)
+                except (AttributeError, RuntimeError, ValueError):
+                    pass
+                enable_dp_attn = (
+                    attn_dp_sz > 1
+                    or p_attn_dp_enabled
+                    or p_legacy_dp_attn
+                    or bool(getattr(server_args, "enable_dp_attention", False))
+                    or int(getattr(server_args, "attn_dp_size", 1) or 1) > 1
+                )
+                dp_sz = max(
+                    attn_dp_sz,
+                    p_dp_sz,
+                    int(getattr(server_args, "attn_dp_size", 1) or 1),
+                    int(getattr(server_args, "dp_size", 1) or 1),
+                )
+                if enable_dp_attn and dp_sz > 1:
+                    raise ValueError(
+                        "Mooncake EPD pull-cache is not supported with "
+                        f"enable_dp_attention (dp_size={dp_sz} > 1)."
+                    )
+
+        if not self._use_pull_cache:
+            self.context = zmq.asyncio.Context(20)
+            # Scheduler-side receive is polled synchronously. Keep one regular ZMQ
+            # context alive for the process instead of creating a temporary context
+            # whose destruction also closes its per-request socket.
+            self.scheduler_context = zmq.Context()
+
         if (
             self.encoder_transfer_backend == "zmq_to_scheduler"
             and scheduler is not None
@@ -2090,48 +2186,37 @@ class MMReceiverBase(ABC):
                 self.tp_rank,
                 self.scheduler_embedding_port,
             )
-        self.scheduler = scheduler
-        self.device_type = torch.device(get_device().device).type
-        self.gpu_id = get_device().gpu_id if scheduler is not None else 0
-        self.embedding_pool = None
 
-        self.model_type = (
-            getattr(hf_config, "model_type", "").lower()
-            if hf_config is not None
-            else None
-        )
         if self.encoder_transfer_backend == "mooncake":
-            self.dtype = dtype
-            self.embeddings_engine = get_mooncake_transfer_engine()
-            if self.embeddings_engine is None:
-                from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
-                    init_mooncake_transfer_engine,
-                )
+            if not self._use_pull_cache:
+                self.embeddings_engine = get_mooncake_transfer_engine()
+                if self.embeddings_engine is None:
+                    from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+                        init_mooncake_transfer_engine,
+                    )
 
-                self.embeddings_engine = init_mooncake_transfer_engine(
-                    hostname=self.host,
-                    ib_device=(
-                        get_disagg().disaggregation_ib_device
-                        or get_exec().moe.mooncake_ib_device
-                    ),
-                )
-            pool_mb = envs.SGLANG_EMBEDDING_POOL_SIZE_MB.get()
-            if pool_mb and pool_mb > 0 and scheduler is not None:
-                try:
-                    self.embedding_pool = EmbeddingPool(
-                        device_type=self.device_type,
-                        gpu_id=self.gpu_id,
-                        size_bytes=pool_mb * 1024 * 1024,
-                        engine=self.embeddings_engine,
+                    self.embeddings_engine = init_mooncake_transfer_engine(
+                        hostname=self.host,
+                        ib_device=(
+                            get_disagg().disaggregation_ib_device
+                            or get_exec().moe.mooncake_ib_device
+                        ),
                     )
-                except Exception:
-                    logger.exception(
-                        "Failed to allocate EmbeddingPool, "
-                        "falling back to per-request register"
-                    )
-                    self.embedding_pool = None
-            if hf_config is not None:
-                self._init_mm_processor(server_args, hf_config)
+                pool_mb = envs.SGLANG_EMBEDDING_POOL_SIZE_MB.get()
+                if pool_mb and pool_mb > 0 and scheduler is not None:
+                    try:
+                        self.embedding_pool = EmbeddingPool(
+                            device_type=self.device_type,
+                            gpu_id=self.gpu_id,
+                            size_bytes=pool_mb * 1024 * 1024,
+                            engine=self.embeddings_engine,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Failed to allocate EmbeddingPool, "
+                            "falling back to per-request register"
+                        )
+                        self.embedding_pool = None
         elif self.encoder_transfer_backend == "zmq_to_scheduler":
             # Unlike mooncake, do NOT apply the default pool size: explicitly
             # set SGLANG_EMBEDDING_POOL_SIZE_MB=<MB> to bound received
@@ -2169,36 +2254,12 @@ class MMReceiverBase(ABC):
         model_config=None,
     ):
         """Load processor and initialize mm_processor, shared by all backends."""
-        transport_mode = determine_tensor_transport_mode()
-        import_processors("sglang.srt.multimodal.processors")
-        register_token_space_models()
-
-        extra_kwargs = {}
-        if get_serving().tokenizer_backend is not None:
-            extra_kwargs["tokenizer_backend"] = get_serving().tokenizer_backend
-
-        _processor = get_processor(
-            get_serving().tokenizer_path,
-            tokenizer_mode=get_serving().tokenizer_mode,
-            trust_remote_code=get_model().trust_remote_code,
-            revision=get_model().revision,
-            image_processor_backend=get_mm().image_processor_backend,
-            **extra_kwargs,
-        )
-
-        enable_adaptive_dispatch_to_encoder = (
-            get_disagg().enable_adaptive_dispatch_to_encoder
-        )
-        mm_processor_kwargs = {}
-        if model_config is not None:
-            mm_processor_kwargs["model_config"] = model_config
-        self.mm_processor = get_mm_processor(
-            hf_config,
+        self.mm_processor = build_epd_mm_processor(
             server_args,
-            _processor,
-            transport_mode,
-            skip_mm_pool=not enable_adaptive_dispatch_to_encoder,
-            **mm_processor_kwargs,
+            hf_config,
+            transport_mode=determine_tensor_transport_mode(),
+            skip_mm_pool=not get_disagg().enable_adaptive_dispatch_to_encoder,
+            model_config=model_config,
         )
 
     @abstractmethod
@@ -2345,6 +2406,65 @@ class MMReceiverBase(ABC):
         finally:
             recv_socket.close()
 
+    @property
+    def use_pull_cache(self) -> bool:
+        return bool(self._use_pull_cache)
+
+    async def preencode_pull_cache_mooncake(
+        self,
+        obj,
+        mm_processor,
+        prompt,
+        *,
+        image_urls: Optional[List[Dict]] = None,
+        expected_weight_version: Optional[str] = None,
+        max_req_input_len: Optional[int] = None,
+    ):
+        if image_urls is None and obj.rid is not None:
+            image_urls = self._preextracted_mm_data.pop(obj.rid, None)
+        if image_urls is None:
+            image_urls = self._extract_url_data(obj)
+        return await _preencode_pull_cache_mooncake(
+            self,
+            obj,
+            mm_processor,
+            prompt,
+            _encoder_media_item,
+            mm_data_all=image_urls,
+            expected_weight_version=expected_weight_version,
+            max_req_input_len=max_req_input_len,
+        )
+
+    def close(self) -> None:
+        sess = self._preencode_http_session
+        if sess is not None and not sess.closed:
+            loop = self._preencode_http_loop
+            if loop is not None and loop.is_running():
+                loop.call_soon_threadsafe(lambda: asyncio.create_task(sess.close()))
+        self._preencode_http_session = None
+        self._preencode_http_loop = None
+        if self.scheduler_recv_socket is not None:
+            try:
+                self.scheduler_recv_socket.close(linger=0)
+            except Exception:
+                pass
+            self.scheduler_recv_socket = None
+        if self.context is not None:
+            try:
+                self.context.destroy(linger=0)
+            except Exception:
+                pass
+            self.context = None
+        if self.scheduler_context is not None:
+            try:
+                self.scheduler_context.destroy(linger=0)
+            except Exception:
+                pass
+            self.scheduler_context = None
+
+    def __del__(self) -> None:
+        self.close()
+
     def send_encode_request(
         self, obj, time_stats_json=None, on_dispatch_error=None
     ) -> Optional[threading.Event]:
@@ -2356,6 +2476,23 @@ class MMReceiverBase(ABC):
         # server (and pre-populated with --encoder-urls); take a snapshot for
         # the duration of this dispatch.
         encode_urls = list(self.encode_urls)
+
+        if self.use_pull_cache and mm_data:
+            if encode_urls:
+                obj.need_wait_for_mm_inputs = True
+                obj.encoder_urls = encode_urls
+                if len(self._preextracted_mm_data) >= 4096:
+                    self._preextracted_mm_data.pop(
+                        next(iter(self._preextracted_mm_data)), None
+                    )
+                self._preextracted_mm_data[obj.rid] = mm_data
+            else:
+                logger.warning(
+                    f"No encoder URLs available for request {obj.rid}; "
+                    "processing without encoder disaggregation."
+                )
+                obj.need_wait_for_mm_inputs = False
+            return None
 
         if mm_data and encode_urls:
             logger.info(
