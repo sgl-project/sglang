@@ -26,6 +26,7 @@ from sglang.srt.configs.model_config import (
     is_deepseek_dsa,
     is_glm_moe_dsa,
 )
+from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend import (
@@ -96,6 +97,7 @@ from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_flags,
     get_parallel,
@@ -107,6 +109,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     next_power_of_2,
 )
+from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
     from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_lim import (
@@ -419,6 +422,7 @@ class AscendAttnBackend(AttentionBackend):
     # without it (unit tests, non-SWA models) on the plain attention path.
     prefill_aware_swa = False
     ring_swa = False
+    _memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False)
 
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__()
@@ -553,6 +557,12 @@ class AscendAttnBackend(AttentionBackend):
             self.quant_indexer_head_dim = None
             self.quant_indexer_quant_mode = QUANT_MODE_MXFP8
         self.native_attn = AscendTorchNativeAttnBackend()
+        exec_published = get_context().is_config_namespace_published("exec")
+        self._memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=exec_published
+            and get_exec().features.enable_memory_saver
+            and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+        )
         self.graph_metadata = {}
         # Pool refs — captured at construction so they survive deletion of the
         # corresponding ForwardBatch fields.
@@ -1573,86 +1583,104 @@ class AscendAttnBackend(AttentionBackend):
                 max_kv_len += self.speculative_num_draft_tokens
             dcp_cycle_size = self.page_size * self.dcp_size
             graph_num_pages = (max_kv_len + dcp_cycle_size - 1) // dcp_cycle_size
-        self.graph_metadata = {
-            "block_tables": torch.empty(
+        self.graph_metadata = {}
+        # Replay-refresh paths can skip a copy (ring/cached/idle branches),
+        # so back the shared graph buffers up on pause like CUDA does for state.
+        with self._memory_saver_adapter.region(
+            tag=GPU_MEMORY_TYPE_CUDA_GRAPH, enable_cpu_backup=True
+        ):
+            self.graph_metadata["block_tables"] = torch.empty(
                 (max_bs, graph_num_pages),
                 dtype=torch.int32,
                 device=self.device,
-            ),
-        }
-        if self.dense_mla_dcp_target and self.speculative_num_draft_tokens is not None:
-            self.graph_metadata["dcp_mtp_attn_mask"] = torch.ones(
-                (
-                    max_bs,
-                    self.speculative_num_draft_tokens,
-                    graph_num_pages * self.page_size,
-                ),
-                dtype=torch.bool,
-                device=self.device,
             )
-        # DCP decode needs its own block_table (different stride: dcp_page_size).
-        if self.dsa_dcp_target:
-            dcp_page_size = self.page_size * self.dcp_size
-            max_dcp_seq_pages = (total_context_len + dcp_page_size - 1) // dcp_page_size
-            # The captured DSA indexer cache-write operation reads from this fixed
-            # buffer. Replay refreshes its allocator-global slot ids before execution.
-            self.graph_metadata["dcp_origin_out_cache_loc"] = torch.zeros(
-                max_num_tokens,
-                dtype=torch.int64,
-                device=self.device,
-            )
-            if self.speculative_num_draft_tokens is not None:
-                self.graph_metadata["dcp_spec_block_tables"] = torch.zeros(
+            if self.is_hybrid_swa:
+                self.graph_metadata["block_tables_swa"] = torch.empty(
+                    (max_bs, total_context_len // self.page_size),
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+            if self.is_hybrid_swa or getattr(self, "prefill_aware_swa", False):
+                # SWA mask: True = masked out (don't attend), False = attend.
+                # Pre-allocated at max size, sliced per batch size during capture,
+                # content updated via copy_() during replay.
+                # The width is the page-table capacity FIA reads, for any page size.
+                self.graph_metadata["swa_mask"] = torch.ones(
                     (
-                        max_bs * self.speculative_num_draft_tokens,
-                        max_dcp_seq_pages,
+                        max_bs,
+                        1,
+                        (total_context_len // self.page_size) * self.page_size,
                     ),
-                    dtype=torch.int32,
+                    dtype=torch.bool,
                     device=self.device,
                 )
-                self.graph_metadata["dcp_spec_seq_lens"] = torch.zeros(
-                    max_bs * self.speculative_num_draft_tokens,
-                    dtype=torch.int32,
+            if self.use_sliding_window_kv_pool:
+                # refilled in place at replay; the captured graph reads this storage
+                self.cuda_graph_swa_out_cache_loc = torch.zeros(
+                    max_num_tokens,
+                    dtype=torch.int64,
                     device=self.device,
                 )
-            else:
-                self.graph_metadata["dcp_block_tables"] = torch.zeros(
-                    (max_bs, max_dcp_seq_pages),
-                    dtype=torch.int32,
+        with self._memory_saver_adapter.region(
+            tag=GPU_MEMORY_TYPE_CUDA_GRAPH, enable_cpu_backup=True
+        ):
+            if (
+                self.dense_mla_dcp_target
+                and self.speculative_num_draft_tokens is not None
+            ):
+                self.graph_metadata["dcp_mtp_attn_mask"] = torch.ones(
+                    (
+                        max_bs,
+                        self.speculative_num_draft_tokens,
+                        graph_num_pages * self.page_size,
+                    ),
+                    dtype=torch.bool,
                     device=self.device,
                 )
-                self.graph_metadata["dcp_seq_lens"] = torch.zeros(
-                    max_bs, dtype=torch.int32, device=self.device
+            # DCP decode needs its own block_table (different stride: dcp_page_size).
+            if self.dsa_dcp_target:
+                dcp_page_size = self.page_size * self.dcp_size
+                max_dcp_seq_pages = (
+                    total_context_len + dcp_page_size - 1
+                ) // dcp_page_size
+                # The captured DSA indexer cache-write operation reads from this fixed
+                # buffer. Replay refreshes its allocator-global slot ids before execution.
+                self.graph_metadata["dcp_origin_out_cache_loc"] = torch.zeros(
+                    max_num_tokens,
+                    dtype=torch.int64,
+                    device=self.device,
                 )
-        if self.is_hybrid_swa:
-            self.graph_metadata["block_tables_swa"] = torch.empty(
-                (max_bs, total_context_len // self.page_size),
-                dtype=torch.int32,
-                device=self.device,
-            )
+                if self.speculative_num_draft_tokens is not None:
+                    self.graph_metadata["dcp_spec_block_tables"] = torch.zeros(
+                        (
+                            max_bs * self.speculative_num_draft_tokens,
+                            max_dcp_seq_pages,
+                        ),
+                        dtype=torch.int32,
+                        device=self.device,
+                    )
+                    self.graph_metadata["dcp_spec_seq_lens"] = torch.zeros(
+                        max_bs * self.speculative_num_draft_tokens,
+                        dtype=torch.int32,
+                        device=self.device,
+                    )
+                else:
+                    self.graph_metadata["dcp_block_tables"] = torch.zeros(
+                        (max_bs, max_dcp_seq_pages),
+                        dtype=torch.int32,
+                        device=self.device,
+                    )
+                    self.graph_metadata["dcp_seq_lens"] = torch.zeros(
+                        max_bs, dtype=torch.int32, device=self.device
+                    )
+        # Init-once constant; kept outside the tagged region.
         if self.is_hybrid_swa or getattr(self, "prefill_aware_swa", False):
-            # SWA mask: True = masked out (don't attend), False = attend.
-            # Pre-allocated at max size, sliced per batch size during capture,
-            # content updated via copy_() during replay.
-            # The width is the page-table capacity FIA reads, for any page size.
-            self.graph_metadata["swa_mask"] = torch.ones(
-                (max_bs, 1, (total_context_len // self.page_size) * self.page_size),
-                dtype=torch.bool,
-                device=self.device,
-            )
             # Pre-allocated index buffer for mask generation during replay,
             # avoids torch.arange allocation on every replay step.
             self.graph_metadata["swa_indices"] = torch.arange(
                 (total_context_len // self.page_size) * self.page_size,
                 device=self.device,
                 dtype=torch.int32,
-            )
-        if self.use_sliding_window_kv_pool:
-            # refilled in place at replay; the captured graph reads this storage
-            self.cuda_graph_swa_out_cache_loc = torch.zeros(
-                max_num_tokens,
-                dtype=torch.int64,
-                device=self.device,
             )
         # V4-specific extra graph buffers. Default no-op on the base class;
         # DeepseekV4AscendAttnBackend overrides.
