@@ -5,7 +5,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -122,6 +122,9 @@ class TestModelSlimMapping(CustomTestCase):
                 num_fused_shared_experts=0,
                 post_load_weights=lambda **_: None,
                 _prewarm_mhc_kernels=lambda: None,
+            )
+            model._is_unused_checkpoint_weight = MethodType(
+                DeepseekV4ForCausalLM._is_unused_checkpoint_weight, model
             )
             DeepseekV4ForCausalLM.load_weights(model, source)
             torch.testing.assert_close(

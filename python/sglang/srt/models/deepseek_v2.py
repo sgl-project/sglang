@@ -4104,30 +4104,27 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
             create_chunked_prefix_cache_kv_indices_fn=create_chunked_prefix_cache_kv_indices_fn,
         )
 
-
-def _is_unused_deepseek_v3_checkpoint_weight(config, name: str) -> bool:
-    if "rotary_emb.inv_freq" in name:
-        return True
-    num_nextn_layers = getattr(config, "num_nextn_predict_layers", 0) or 0
-    if num_nextn_layers > 0 and name.startswith("model.layers."):
-        parts = name.split(".")
-        if (
-            len(parts) >= 3
-            and parts[2].isdigit()
-            and int(parts[2]) >= config.num_hidden_layers
-        ):
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        if "rotary_emb.inv_freq" in name:
             return True
-    return False
+        num_nextn_layers = getattr(self.config, "num_nextn_predict_layers", 0) or 0
+        if num_nextn_layers > 0 and name.startswith("model.layers."):
+            parts = name.split(".")
+            if (
+                len(parts) >= 3
+                and parts[2].isdigit()
+                and int(parts[2]) >= self.config.num_hidden_layers
+            ):
+                return True
+        return False
 
 
 class DeepseekV3ForCausalLM(DeepseekV2ForCausalLM):
-    def is_unused_checkpoint_weight(self, name: str) -> bool:
-        return _is_unused_deepseek_v3_checkpoint_weight(self.config, name)
+    pass
 
 
 class DeepseekV32ForCausalLM(DeepseekV2ForCausalLM):
-    def is_unused_checkpoint_weight(self, name: str) -> bool:
-        return _is_unused_deepseek_v3_checkpoint_weight(self.config, name)
+    pass
 
 
 @register_custom_op(out_shape="hidden_states")

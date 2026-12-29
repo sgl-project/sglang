@@ -164,6 +164,9 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
         class DraftModel:
             num_fused_shared_experts = 1
             confidence_head = None
+            is_unused_checkpoint_weight = staticmethod(
+                DeepseekV4ForCausalLMDSpark.is_unused_checkpoint_weight
+            )
 
             def __init__(self):
                 self.config = config
