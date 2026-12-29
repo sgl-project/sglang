@@ -1628,6 +1628,14 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       for (const [k, v] of Object.entries(patch)) {
         scalarPatch[k] = Array.isArray(v) ? v[0] : v;
       }
+      const resetsTopology =
+        ("hw" in scalarPatch || "gpus_per_node" in scalarPatch || "nodes" in scalarPatch || "tp_size" in scalarPatch) &&
+        !("topology_mode" in scalarPatch);
+      if (resetsTopology) {
+        scalarPatch.topology_mode = "auto";
+        if (!("ulysses_degree" in scalarPatch)) scalarPatch.ulysses_degree = 1;
+        if (!("ring_degree" in scalarPatch)) scalarPatch.ring_degree = 1;
+      }
       setSel((prev) =>
         reseatHiddenPicks(
           normalizeBuilderSelection({ ...prev, ...scalarPatch }),
@@ -1713,6 +1721,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     };
 
     const cmp = activeComparison ? activeComparison.cmp : null;
+    diffRenderedMediaRef.current = cmp
+      ? { refVideo: cmp.refVideo || null, candVideo: cmp.candVideo || null }
+      : { refVideo: null, candVideo: null };
     const activeAudio = hasAudio ? diffAudioSource : "none";
 
     const syncVideoAudio = (source) => {
@@ -1728,11 +1739,57 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       syncVideoAudio(source);
     };
 
+    const clampTargetTime = (el, target) => {
+      const safe = Number.isFinite(target) && target > 0 ? target : 0;
+      if (el && Number.isFinite(el.duration) && el.duration > 0) {
+        return Math.min(safe, Math.max(0, el.duration - 0.04));
+      }
+      return safe;
+    };
+
+    const syncElToPendingTarget = (el) => {
+      const target = diffTargetTimeRef.current;
+      if (!el || target == null) return true;
+      if (el.preload !== "auto") el.preload = "auto";
+      if (el.readyState < 1) return false;
+      const clamped = clampTargetTime(el, target);
+      if (Math.abs((el.currentTime || 0) - clamped) > 0.06) {
+        try { el.currentTime = clamped; } catch {}
+        return false;
+      }
+      return el.readyState >= 2 && !el.seeking;
+    };
+
+    const onSyncFrameReady = () => {
+      if (diffWantPlayRef.current || diffTargetTimeRef.current == null) return;
+      const refReady = syncElToPendingTarget(diffRefVideoRef.current);
+      const candReady = syncElToPendingTarget(diffCandVideoRef.current);
+      if (refReady && candReady) {
+        diffTargetTimeRef.current = null;
+        setDiffLoading(false);
+      }
+    };
+
+    const onVideoLoadedMetadata = (el, isRef) => {
+      if (isRef && el && Number.isFinite(el.duration) && el.duration > 0) {
+        diffDurationRef.current = el.duration;
+        setDiffDuration(el.duration);
+      }
+      if (!diffWantPlayRef.current && diffTargetTimeRef.current != null) {
+        syncElToPendingTarget(el);
+        onSyncFrameReady();
+      }
+    };
+
     const startSyncedPlay = (refEl, candEl) => {
       if (!refEl) return;
       const token = ++diffPlayTokenRef.current;
       const seekSeqAtStart = diffSeekSeqRef.current;
+      const pendingTarget = diffTargetTimeRef.current;
+      diffTargetTimeRef.current = null;
       diffWantPlayRef.current = true;
+      diffStartingPlayRef.current = true;
+      diffMediaRequestedRef.current = true;
       setDiffError(null);
       setDiffMediaRequested(true);
       if (refEl.preload !== "auto") refEl.preload = "auto";
@@ -1746,8 +1803,14 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       const needBuffer = refEl.readyState < 3 || (candEl && candEl.readyState < 3);
       if (needBuffer) setDiffLoading(true);
       syncVideoAudio(activeAudio);
-      if (candEl && Math.abs(candEl.currentTime - refEl.currentTime) > 0.04) {
-        try { candEl.currentTime = refEl.currentTime; } catch {}
+      const resumeTarget = pendingTarget != null
+        ? pendingTarget
+        : (refEl.currentTime || diffTimeRef.current || 0);
+      if (refEl.readyState >= 1 && Math.abs((refEl.currentTime || 0) - resumeTarget) > 0.04) {
+        try { refEl.currentTime = clampTargetTime(refEl, resumeTarget); } catch {}
+      }
+      if (candEl && candEl.readyState >= 1 && Math.abs((candEl.currentTime || 0) - resumeTarget) > 0.04) {
+        try { candEl.currentTime = clampTargetTime(candEl, resumeTarget); } catch {}
       }
 
       // Invoke .play() synchronously inside the click gesture so Safari/iOS/Chrome
@@ -1762,7 +1825,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         }
       };
 
-      const startedNearZero = (refEl.currentTime || 0) < 0.08;
+      const startedNearZero = resumeTarget < 0.08;
       // Hold whichever clip becomes ready first until both reach readyState >= 3.
       const p1 = safePlay(refEl).then(() => {
         if (candEl && candEl.readyState < 3 && !refEl.paused) refEl.pause();
@@ -1772,13 +1835,25 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       });
       Promise.all([p1, p2]).then(
         () => {
+          diffStartingPlayRef.current = false;
           if (diffPlayTokenRef.current !== token || !diffWantPlayRef.current) {
             refEl.pause();
             if (candEl) candEl.pause();
             return;
           }
           const userSeeked = diffSeekSeqRef.current !== seekSeqAtStart;
-          if (!userSeeked && startedNearZero && refEl.currentTime > 0.15) {
+          if (!userSeeked && pendingTarget != null) {
+            const clampedRef = clampTargetTime(refEl, pendingTarget);
+            if (Math.abs((refEl.currentTime || 0) - clampedRef) > 0.05) {
+              try { refEl.currentTime = clampedRef; } catch {}
+            }
+            if (candEl) {
+              const clampedCand = clampTargetTime(candEl, pendingTarget);
+              if (Math.abs((candEl.currentTime || 0) - clampedCand) > 0.05) {
+                try { candEl.currentTime = clampedCand; } catch {}
+              }
+            }
+          } else if (!userSeeked && startedNearZero && refEl.currentTime > 0.15) {
             try { refEl.currentTime = 0; } catch {}
             if (candEl) {
               try { candEl.currentTime = 0; } catch {}
@@ -1792,6 +1867,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           setDiffPlaying(true);
         },
         (err) => {
+          diffStartingPlayRef.current = false;
           if (diffPlayTokenRef.current !== token) return;
           if (err && err.name === "AbortError") {
             setDiffLoading(false);
@@ -1801,14 +1877,17 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           if (err && err.name === "NotAllowedError" && hasAudio) {
             refEl.muted = true;
             if (candEl) candEl.muted = true;
+            diffStartingPlayRef.current = true;
             Promise.all([safePlay(refEl), safePlay(candEl)]).then(
               () => {
+                diffStartingPlayRef.current = false;
                 if (diffPlayTokenRef.current !== token || !diffWantPlayRef.current) return;
                 setDiffLoading(false);
                 setDiffPlaying(true);
                 setDiffError("Started muted due to browser autoplay policy — click an Audio button to unmute.");
               },
               () => {
+                diffStartingPlayRef.current = false;
                 if (diffPlayTokenRef.current !== token) return;
                 diffWantPlayRef.current = false;
                 refEl.pause();
@@ -1831,7 +1910,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     };
 
     const onPeerWaiting = (waitingEl) => {
-      if (!diffWantPlayRef.current) return;
+      if (!diffWantPlayRef.current || diffStartingPlayRef.current) return;
       const refEl = diffRefVideoRef.current;
       const candEl = diffCandVideoRef.current;
       const otherEl = waitingEl === refEl ? candEl : refEl;
@@ -1840,7 +1919,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     };
 
     const onPeerCanPlay = () => {
-      if (!diffWantPlayRef.current) return;
+      if (!diffWantPlayRef.current) {
+        onSyncFrameReady();
+        return;
+      }
+      if (diffStartingPlayRef.current) return;
       const refEl = diffRefVideoRef.current;
       const candEl = diffCandVideoRef.current;
       if (!refEl || refEl.readyState < 3 || (candEl && candEl.readyState < 3)) return;
@@ -1855,6 +1938,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const onVideoError = () => {
       diffPlayTokenRef.current += 1;
       diffWantPlayRef.current = false;
+      diffStartingPlayRef.current = false;
+      diffTargetTimeRef.current = null;
       if (diffRefVideoRef.current) diffRefVideoRef.current.pause();
       if (diffCandVideoRef.current) diffCandVideoRef.current.pause();
       setDiffLoading(false);
@@ -1866,11 +1951,15 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       const refEl = diffRefVideoRef.current;
       const candEl = diffCandVideoRef.current;
       if (!refEl) return;
-      if (diffPlaying || diffLoading) {
+      if (diffPlaying || (diffLoading && diffWantPlayRef.current)) {
         diffPlayTokenRef.current += 1;
         diffWantPlayRef.current = false;
+        diffStartingPlayRef.current = false;
         refEl.pause();
         if (candEl) candEl.pause();
+        const pausedAt = refEl.currentTime || 0;
+        diffTimeRef.current = pausedAt;
+        setDiffTime(pausedAt);
         setDiffPlaying(false);
         setDiffLoading(false);
         return;
@@ -1882,17 +1971,30 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       const t = Number(nextTime);
       if (!Number.isFinite(t)) return;
       diffSeekSeqRef.current += 1;
+      diffTimeRef.current = t;
+      diffMediaRequestedRef.current = true;
       setDiffMediaRequested(true);
       const refEl = diffRefVideoRef.current;
       const candEl = diffCandVideoRef.current;
+      const needMeta = Boolean((refEl && refEl.readyState < 1) || (candEl && candEl.readyState < 1));
+      diffTargetTimeRef.current = needMeta ? t : null;
       if (refEl) {
         if (refEl.preload !== "auto") refEl.preload = "auto";
-        try { refEl.currentTime = t; } catch {}
+        if (refEl.readyState >= 1) {
+          try { refEl.currentTime = clampTargetTime(refEl, t); } catch {}
+        } else if (refEl.networkState === 0 || refEl.networkState === 3 || refEl.error) {
+          try { refEl.load(); } catch {}
+        }
       }
       if (candEl) {
         if (candEl.preload !== "auto") candEl.preload = "auto";
-        try { candEl.currentTime = t; } catch {}
+        if (candEl.readyState >= 1) {
+          try { candEl.currentTime = clampTargetTime(candEl, t); } catch {}
+        } else if (candEl.networkState === 0 || candEl.networkState === 3 || candEl.error) {
+          try { candEl.load(); } catch {}
+        }
       }
+      if (needMeta && !diffWantPlayRef.current) setDiffLoading(true);
       setDiffTime(t);
     };
 
@@ -1900,12 +2002,16 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       const refEl = diffRefVideoRef.current;
       const candEl = diffCandVideoRef.current;
       if (!refEl) return;
-      setDiffTime(refEl.currentTime || 0);
+      if (diffTargetTimeRef.current != null && !diffWantPlayRef.current) return;
+      const t = refEl.currentTime || 0;
+      diffTimeRef.current = t;
+      setDiffTime(t);
       if (Number.isFinite(refEl.duration) && refEl.duration > 0) {
+        diffDurationRef.current = refEl.duration;
         setDiffDuration(refEl.duration);
       }
-      if (candEl && !refEl.paused && Math.abs(candEl.currentTime - refEl.currentTime) > 0.08) {
-        try { candEl.currentTime = refEl.currentTime; } catch {}
+      if (candEl && !refEl.paused && Math.abs(candEl.currentTime - t) > 0.08) {
+        try { candEl.currentTime = t; } catch {}
       }
     };
 
@@ -1916,8 +2022,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         seekDiffVideos(0);
         startSyncedPlay(refEl, candEl);
       } else {
+        diffWantPlayRef.current = false;
+        diffStartingPlayRef.current = false;
         if (candEl) candEl.pause();
         setDiffPlaying(false);
+        setDiffLoading(false);
       }
     };
 
@@ -2110,16 +2219,10 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             <div className="sgd-quality-header">
               <div className="sgd-quality-title-group">
                 <span className="sgd-quality-title">Quality Comparison</span>
-                <span
-                  className={
-                    activeComparison.kind === "exact"
-                      ? "sgd-quality-scope-badge sgd-quality-scope-badge--exact"
-                      : "sgd-quality-scope-badge"
-                  }
-                >
+                <span className="sgd-quality-scope-badge">
                   {activeComparison.badge}
                 </span>
-                {activeComparison.kind !== "exact" && sampleQ && (
+                {sampleQ && (
                   <span className="sgd-quality-sample-metrics">
                     {sampleQ.psnr_db != null ? `PSNR ${sampleQ.psnr_db.toFixed(1)} dB` : ""}
                     {sampleQ.lpips != null ? ` · LPIPS ${sampleQ.lpips.toFixed(3)}` : ""}
@@ -2297,6 +2400,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                         preload={diffMediaRequested ? "auto" : "none"}
                         playsInline
                         muted={!hasAudio || activeAudio !== "cand"}
+                        onLoadedMetadata={(e) => onVideoLoadedMetadata(e.currentTarget, false)}
+                        onLoadedData={onSyncFrameReady}
+                        onSeeked={onSyncFrameReady}
                         onWaiting={(e) => onPeerWaiting(e.currentTarget)}
                         onCanPlay={onPeerCanPlay}
                         onError={onVideoError}
@@ -2311,14 +2417,12 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                         playsInline
                         muted={!hasAudio || activeAudio !== "ref"}
                         onTimeUpdate={onRefTimeUpdate}
+                        onLoadedMetadata={(e) => onVideoLoadedMetadata(e.currentTarget, true)}
+                        onLoadedData={onSyncFrameReady}
+                        onSeeked={onSyncFrameReady}
                         onWaiting={(e) => onPeerWaiting(e.currentTarget)}
                         onCanPlay={onPeerCanPlay}
                         onError={onVideoError}
-                        onLoadedMetadata={(e) => {
-                          if (Number.isFinite(e.currentTarget.duration)) {
-                            setDiffDuration(e.currentTarget.duration);
-                          }
-                        }}
                         onEnded={onRefEnded}
                         className="sgd-slider-video sgd-slider-video--ref"
                         style={{ clipPath: `inset(0 ${100 - diffSliderPct}% 0 0)` }}
@@ -2435,14 +2539,12 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                           playsInline
                           muted={!hasAudio || activeAudio !== "ref"}
                           onTimeUpdate={onRefTimeUpdate}
+                          onLoadedMetadata={(e) => onVideoLoadedMetadata(e.currentTarget, true)}
+                          onLoadedData={onSyncFrameReady}
+                          onSeeked={onSyncFrameReady}
                           onWaiting={(e) => onPeerWaiting(e.currentTarget)}
                           onCanPlay={onPeerCanPlay}
                           onError={onVideoError}
-                          onLoadedMetadata={(e) => {
-                            if (Number.isFinite(e.currentTarget.duration)) {
-                              setDiffDuration(e.currentTarget.duration);
-                            }
-                          }}
                           onEnded={onRefEnded}
                           className="sgd-sbs-video"
                         />
@@ -2486,6 +2588,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                           preload={diffMediaRequested ? "auto" : "none"}
                           playsInline
                           muted={!hasAudio || activeAudio !== "cand"}
+                          onLoadedMetadata={(e) => onVideoLoadedMetadata(e.currentTarget, false)}
+                          onLoadedData={onSyncFrameReady}
+                          onSeeked={onSyncFrameReady}
                           onWaiting={(e) => onPeerWaiting(e.currentTarget)}
                           onCanPlay={onPeerCanPlay}
                           onError={onVideoError}
@@ -2879,23 +2984,106 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const diffPlayTokenRef = useRef(0);
   const diffSeekSeqRef = useRef(0);
   const diffWantPlayRef = useRef(false);
+  const diffStartingPlayRef = useRef(false);
+  const diffTimeRef = useRef(0);
+  const diffDurationRef = useRef(0);
+  const diffTargetTimeRef = useRef(null);
+  const diffMediaRequestedRef = useRef(false);
+  const diffRenderedMediaRef = useRef({ refVideo: null, candVideo: null });
+  const diffLastMediaStateRef = useRef(null);
   useEffect(() => {
+    const cur = diffRenderedMediaRef.current;
+    const prev = diffLastMediaStateRef.current;
+    diffLastMediaStateRef.current = {
+      refVideo: cur.refVideo,
+      candVideo: cur.candVideo,
+      layout: diffCompareLayout,
+      open: diffCompareOpen,
+    };
+
+    if (
+      prev &&
+      prev.refVideo === cur.refVideo &&
+      prev.candVideo === cur.candVideo &&
+      prev.layout === diffCompareLayout &&
+      prev.open === diffCompareOpen
+    ) {
+      return;
+    }
+
     diffPlayTokenRef.current += 1;
     diffWantPlayRef.current = false;
-    if (diffRefVideoRef.current) {
-      diffRefVideoRef.current.pause();
-      try { diffRefVideoRef.current.currentTime = 0; } catch {}
-    }
-    if (diffCandVideoRef.current) {
-      diffCandVideoRef.current.pause();
-      try { diffCandVideoRef.current.currentTime = 0; } catch {}
-    }
+    diffStartingPlayRef.current = false;
+    const refEl = diffRefVideoRef.current;
+    const candEl = diffCandVideoRef.current;
+    if (refEl) refEl.pause();
+    if (candEl) candEl.pause();
     setDiffPlaying(false);
-    setDiffLoading(false);
-    setDiffMediaRequested(false);
     setDiffError(null);
-    setDiffTime(0);
-    setDiffDuration(0);
+
+    if (!diffCompareOpen || !cur.refVideo) {
+      diffTargetTimeRef.current = null;
+      setDiffLoading(false);
+      return;
+    }
+
+    const sameRef = Boolean(prev && prev.refVideo && prev.refVideo === cur.refVideo);
+    if (!sameRef) {
+      diffTimeRef.current = 0;
+      diffDurationRef.current = 0;
+      diffTargetTimeRef.current = null;
+      diffMediaRequestedRef.current = false;
+      if (refEl) { try { refEl.currentTime = 0; } catch {} }
+      if (candEl) { try { candEl.currentTime = 0; } catch {} }
+      setDiffMediaRequested(false);
+      setDiffLoading(false);
+      setDiffTime(0);
+      setDiffDuration(0);
+      return;
+    }
+
+    const savedTime = (refEl && prev.layout === diffCompareLayout && prev.open && refEl.readyState >= 1)
+      ? (refEl.currentTime || 0)
+      : (diffTimeRef.current || 0);
+    diffTimeRef.current = savedTime;
+    if (savedTime <= 0.01 && !diffMediaRequestedRef.current) {
+      diffTargetTimeRef.current = null;
+      setDiffLoading(false);
+      return;
+    }
+
+    diffTargetTimeRef.current = savedTime;
+    diffMediaRequestedRef.current = true;
+    setDiffMediaRequested(true);
+    setDiffTime(savedTime);
+    if (diffDurationRef.current > 0) setDiffDuration(diffDurationRef.current);
+
+    const syncMountedEl = (el) => {
+      if (!el) return true;
+      if (el.preload !== "auto") el.preload = "auto";
+      if (el.error || el.networkState === 3 || el.networkState === 0) {
+        try { el.load(); } catch {}
+        return false;
+      }
+      if (el.readyState < 1) return false;
+      const clamped = Number.isFinite(el.duration) && el.duration > 0
+        ? Math.min(Math.max(0, savedTime), Math.max(0, el.duration - 0.04))
+        : Math.max(0, savedTime);
+      if (Math.abs((el.currentTime || 0) - clamped) > 0.06) {
+        try { el.currentTime = clamped; } catch {}
+        return false;
+      }
+      return el.readyState >= 2 && !el.seeking;
+    };
+
+    const refReady = syncMountedEl(refEl);
+    const candReady = syncMountedEl(candEl);
+    if (refReady && candReady) {
+      diffTargetTimeRef.current = null;
+      setDiffLoading(false);
+    } else {
+      setDiffLoading(true);
+    }
   }, [sel, diffCompareLayout, diffSamplePick, diffCompareOpen]);
   const modalBoxRef = useRef(null);
   const modalTriggerRef = useRef(null);
