@@ -1777,10 +1777,9 @@ class TestQwen4StateWire(unittest.TestCase):
         )
 
     def test_dsa_pairs_compact_index_k_by_global_layer(self):
-        manager = object.__new__(MooncakeKVManager)
-        manager.is_mla_backend = True
-        manager.is_hybrid_mla_backend = False
-        manager.pp_size = 1
+        manager = SimpleNamespace(
+            is_mla_backend=True, is_hybrid_mla_backend=False, pp_size=1
+        )
         kwargs = dict(
             num_src_entries=3,
             num_dst_entries=6,
@@ -1791,23 +1790,27 @@ class TestQwen4StateWire(unittest.TestCase):
             src_layer_ids=[0, 2, 5],
             dst_layer_ids=list(range(6)),
         )
-        self.assertIsNone(manager._state_stride_mismatch(**kwargs))
+        self.assertIsNone(MooncakeKVManager._state_stride_mismatch(manager, **kwargs))
         self.assertEqual(
-            manager._generic_entry_pairs(**kwargs), [(0, 0, 64), (1, 2, 64), (2, 5, 64)]
+            MooncakeKVManager._generic_entry_pairs(manager, **kwargs),
+            [(0, 0, 64), (1, 2, 64), (2, 5, 64)],
         )
 
         # A legacy receiver did not publish IDs. Never write layers 2 and 5
         # into its slots 1 and 2 just because PP=1 permits positional fallback.
         kwargs["dst_layer_ids"] = []
-        self.assertIn("DSA Index-K", manager._state_stride_mismatch(**kwargs))
+        self.assertIn(
+            "DSA Index-K", MooncakeKVManager._state_stride_mismatch(manager, **kwargs)
+        )
         with self.assertRaisesRegex(RuntimeError, "DSA Index-K"):
-            manager._generic_entry_pairs(**kwargs)
+            MooncakeKVManager._generic_entry_pairs(manager, **kwargs)
 
         kwargs.update(
             num_dst_entries=3, dst_item_lens=[64] * 3, src_layer_ids=[0, 1, 2]
         )
         self.assertEqual(
-            manager._generic_entry_pairs(**kwargs), [(i, i, 64) for i in range(3)]
+            MooncakeKVManager._generic_entry_pairs(manager, **kwargs),
+            [(i, i, 64) for i in range(3)],
         )
 
     def test_stride_check_accepts_one_sided_elided_dsa_entry(self):
@@ -5526,6 +5529,8 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             prefill_req.customized_info = {"token_ids": [101]}
             buffers.set_buf(prefill_req)
             queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
+            tail = {}
+            queue._on_disagg_decode_commit = tail.update
             queue.scheduler = SimpleNamespace(
                 kv_checksum_computer=None,
                 batch_result_processor=SimpleNamespace(
@@ -5542,6 +5547,8 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 np.array([6, 2], np.int32), np.array([-0.25, -1.75], np.float32)
             )
             req = SimpleNamespace(
+                kv=SimpleNamespace(req_pool_idx=2),
+                origin_input_ids=range(67),
                 rid="r0",
                 bootstrap_host="127.0.0.1",
                 bootstrap_room=9,
@@ -5563,6 +5570,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 )
             )
 
+            self.assertEqual(tail, dict(slot=2, seq_len=68, is_fake_transfer=False))
             self.assertEqual(req.output_ids, [5, 6])
             self.assertEqual(req.customized_info, {"token_ids": [5, 6]})
             self.assertEqual(

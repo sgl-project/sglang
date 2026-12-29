@@ -8,15 +8,10 @@ import torch
 
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.utils import setup_state_kv_args
-from sglang.srt.mem_cache.dsa_cache_layer_split import (
-    LayerSplitDSATokenToKVPool,
-    LayerSplitIndexKeyCache,
-)
-from sglang.srt.mem_cache.index_key_cache_hip import Fp4IndexKeyCache
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -30,7 +25,6 @@ def _dsa_pool(tag, layers):
     pool.dsa_kv_cache_store_fp8 = False
     pool.kv_lora_rank, pool.qk_rope_head_dim = 512, 64
     pool.layer_num = layers
-    pool.model_layer_ids = tuple(range(layers))
     pool.index_kpool = 4
     pool.kpool_use_compress = True
     pool.index = [f"{tag}I{i}" for i in range(layers)]
@@ -53,6 +47,9 @@ def _dsa_pool(tag, layers):
 def _hybrid_pool(full_kv_pool, use_dsa=True):
     pool = object.__new__(HybridLinearKVPool)
     pool.use_dsa = use_dsa
+    pool.use_mla = True
+    layers = range(full_kv_pool.layer_num)
+    pool.full_attention_layer_id_mapping = {4 * i + 3: i for i in layers}
     pool.full_kv_pool = full_kv_pool
     pool.layer_router = SimpleNamespace(
         sub_pool=lambda kind: None, wrapped_view=lambda: full_kv_pool
@@ -86,72 +83,101 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         )
         return kv_args
 
-    def test_index_k_ids_follow_owned_buffers(self):
-        pool = object.__new__(LayerSplitDSATokenToKVPool)
-        pool.model_layer_ids = (12, 16, 20, 24)
-        pool.layer_num = 4
-        pool.start_layer = 8
-        pool._is_layer_owned = lambda layer: layer in (10, 11)
-        cache = object.__new__(LayerSplitIndexKeyCache)
-        cache.pool = pool
-        pool.index_key_cache = cache
-        self.assertEqual(pool.get_index_k_state_layer_ids(), [20, 24])
-
-    def test_fp4_index_k_ids_cover_key_and_exponent_pages(self):
-        """FP4 registers all key pages before the exponent pages for each pool."""
-        target = _dsa_pool("t", 2)
-        target.model_layer_ids = (4, 12)
-        self.target = _hybrid_pool(target)
-        draft = _dsa_pool("d", 1)
-        for pool in (target, draft):
-            cache = object.__new__(Fp4IndexKeyCache)
-            cache.pool = pool
-            cache.buffer = [torch.empty(1, 64, dtype=torch.uint8) for _ in pool.index]
-            cache.scale_buffer = [
-                torch.empty(1, 4, dtype=torch.uint8) for _ in pool.index
-            ]
-            pool.index_k_fp4 = True
-            pool.index_key_cache = cache
-            pool.get_state_buf_infos = cache.state_buf_infos
-
+    def test_plain_dsa_index_ids_with_draft(self):
+        self.enterContext(published_topology(device="cpu"))
+        params = dict(
+            size=128,
+            page_size=64,
+            kv_lora_rank=16,
+            qk_rope_head_dim=16,
+            kv_cache_dim=32,
+            index_head_dim=128,
+            dtype=torch.bfloat16,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        self.target = DSATokenToKVPool(
+            **params, layer_num=2, start_layer=12, end_layer=14
+        )
+        draft = DSATokenToKVPool(**params, layer_num=1)
         args = self._run(draft)
         i = args.state_types.index(StateType.DSA)
-        self.assertEqual(args.state_item_lens[i], [64, 64, 4, 4, 64, 4])
-        self.assertEqual(
-            args.state_layer_ids[i], [4, 12, 4, 12, NUM_LAYERS, NUM_LAYERS]
-        )
-
-    def test_plain_dsa_publishes_global_index_k_ids(self):
-        self.target = _dsa_pool("t", 4)
-        self.target.model_layer_ids = (12, 13, 14, 18)
-        self.target.layer_router = SimpleNamespace(
-            sub_pool=lambda kind: None, wrapped_view=lambda: None
-        )
-        args = self._run(None)
-        self.assertEqual(
-            args.state_layer_ids[args.state_types.index(StateType.DSA)],
-            [12, 13, 14, 18],
-        )
+        self.assertEqual(args.state_layer_ids[i], [12, 13, NUM_LAYERS])
 
     def test_draft_entries_follow_the_targets_in_the_same_components(self):
+        from sglang.srt.disaggregation.utils import build_transfer_entry_pairs
+
         draft = _dsa_pool("d", 1)
-        self.target_dsa.model_layer_ids = tuple(range(0, 44, 4))
         kv_args = self._run(draft)
         self.assertEqual(kv_args.dsa_kv_format, "raw_fp8:512:64")
         self.target_dsa.dsa_kv_cache_store_fp8 = True
         self.assertEqual(self._run(draft).dsa_kv_format, "fp8_ds_mla:512:64")
-        self.assertEqual(kv_args.state_layer_ids[1], [*range(0, 44, 4), NUM_LAYERS])
         self.assertEqual(
             kv_args.state_types, [StateType.MAMBA, StateType.DSA, StateType.DSA_TAIL]
         )
         self.assertEqual(kv_args.state_data_ptrs[1], self.target_dsa.index + ["dI0"])
         self.assertEqual(kv_args.state_item_lens[1], [256] * 12)
+        self.assertEqual(kv_args.state_layer_ids[1], [*range(3, 44, 4), NUM_LAYERS])
         self.assertEqual(
             kv_args.state_data_ptrs[2], self.target_dsa.tails + ["dTK0", "dTS0"]
         )
         self.assertEqual(kv_args.state_item_lens[2], [64] * 24)
         # Set for every pool: a PP stage's MHA sender reads it to place V.
         self.assertEqual(kv_args.hidden_kv_layers, NUM_LAYERS)
+
+        self.target_dsa.index_k_fp4 = True
+        rows = self.target_dsa.get_state_buf_infos()
+        self.target_dsa.get_state_buf_infos = lambda: tuple(group * 2 for group in rows)
+        ids = self._run(draft).state_layer_ids[1]
+        pairs = build_transfer_entry_pairs([7, 7, NUM_LAYERS], ids, 3, 23)
+        self.assertEqual(pairs, [(0, 1), (1, 12), (2, 22)])
+
+    def test_subpage_index_and_pending_request_row(self):
+        self.enterContext(published_topology(device="cpu"))
+        row = torch.zeros(4, dtype=torch.int32)
+        entry = ([row.data_ptr()], [row.nbytes], [row.element_size()], [3])
+
+        class _TailCache:
+            nbytes = 16
+
+            def cpu_copy(self, req_pool_index):
+                return {}
+
+            def load_cpu_copy(self, kv_cache_cpu_dict, req_pool_index):
+                pass
+
+            def on_disagg_decode_commit(self, *, slot, seq_len, is_fake_transfer):
+                pass
+
+            def qsa_pending_state_entries(self):
+                return entry
+
+        mla = dict(kv_lora_rank=16, qk_rope_head_dim=16, kv_cache_dim=32)
+        cpu = dict(dtype=torch.bfloat16, device="cpu", enable_memory_saver=False)
+        pages = dict(size=128, page_size=64, layer_num=1, index_head_dim=128)
+        # A provider missing any unconditionally-called member is rejected at
+        # construction instead of crashing the first host offload.
+        with self.assertRaises(TypeError):
+            DSATokenToKVPool(
+                **mla,
+                **cpu,
+                **pages,
+                index_kpool=4,
+                request_tail_cache=SimpleNamespace(nbytes=16),
+            )
+        # Sub-64-token MLA pages stay rejected; only the 64-token page with
+        # 16 or 64 index keys per page is admitted.
+        with self.assertRaises(AssertionError):
+            DSATokenToKVPool(**mla, **{**cpu, **pages, "page_size": 16}, index_kpool=1)
+        pool = DSATokenToKVPool(
+            **mla, **cpu, **pages, index_kpool=4, request_tail_cache=_TailCache()
+        )
+        self.target = _hybrid_pool(pool)
+        args = self._run(None)
+        self.assertEqual(args.state_types[1:], [StateType.DSA, StateType.QSA_PENDING])
+        self.assertEqual(args.state_item_lens[1:], [[16 * 132], [4]])
+        self.assertEqual(args.state_layer_ids[1:], [[3], [3]])
+        self.assertEqual(args.state_data_ptrs[2], [row.data_ptr()])
 
     def test_corrector_window_then_draft_ring_follow_the_storage(self):
         allocator = SimpleNamespace(

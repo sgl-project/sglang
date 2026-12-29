@@ -1020,6 +1020,15 @@ def registers_plain_block_scales(token_to_kv_pool) -> bool:
     )
 
 
+def _dsa_index_layer_ids(pool, layer_ids, ptrs):
+    # FP4 registers all key pages followed by all scale pages in the same order.
+    groups = 2 if pool.index_k_fp4 else 1
+    if pool.layer_shard_enabled:
+        start = pool.layer_shard_start - pool.start_layer
+        layer_ids = layer_ids[start : start + len(ptrs) // groups]
+    return list(layer_ids) * groups
+
+
 def _static_state_entries(
     token_to_kv_pool,
     *,
@@ -1051,6 +1060,12 @@ def _static_state_entries(
     types: List[Any] = []
     owner_view = token_to_kv_pool
 
+    def with_draft_index_ids(ids, draft, ptrs):
+        if total_kv_layers is None:
+            return []
+        draft_ids = range(total_kv_layers, total_kv_layers + draft.layer_num)
+        return ids + _dsa_index_layer_ids(draft, draft_ids, ptrs)
+
     def add(
         state_type,
         data_ptrs,
@@ -1081,20 +1096,6 @@ def _static_state_entries(
                 view,
             )
         )
-
-    def add_dsa(pool, ptrs, lens, item_lens):
-        # Index-K entries may be compact on only one peer. Publish global
-        # layer IDs even on the dense side to avoid positional pairing.
-        ids = pool.get_index_k_state_layer_ids()
-        if isinstance(draft_token_to_kv_pool, DSATokenToKVPool):
-            if total_kv_layers is None:
-                raise ValueError("DSA draft state transfer requires total_kv_layers")
-            ids += remap_draft_layer_ids(
-                draft_token_to_kv_pool.get_index_k_state_layer_ids(), total_kv_layers
-            )
-        if len(ids) != len(ptrs):
-            raise ValueError("DSA layer IDs must cover every Index-K buffer")
-        add(StateType.DSA, ptrs, lens, item_lens, layer_ids=ids)
 
     if registers_plain_block_scales(token_to_kv_pool):
         # Block scales travel with the quantized payload they describe
@@ -1255,6 +1256,9 @@ def _static_state_entries(
                     )
                 else:
                     dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
+                    ids = _dsa_index_layer_ids(
+                        dsa_pool, token_to_kv_pool.get_kv_layer_ids(), dsa_ptrs
+                    )
                     tail_ptrs, tail_lens, tail_item_lens = (
                         dsa_pool.get_compress_tail_buf_infos()
                     )
@@ -1278,7 +1282,8 @@ def _static_state_entries(
                         tail_item_lens = list(tail_item_lens) + list(
                             draft_tail_item_lens
                         )
-                    add_dsa(dsa_pool, dsa_ptrs, dsa_lens, dsa_item_lens)
+                        ids = with_draft_index_ids(ids, draft_dsa, draft_ptrs)
+                    add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens, layer_ids=ids)
                     if tail_ptrs:
                         add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
             if isinstance(token_to_kv_pool, QSATokenToKVPool):
@@ -1345,6 +1350,9 @@ def _static_state_entries(
                 add, token_to_kv_pool, draft_token_to_kv_pool, total_kv_layers
             )
         elif isinstance(token_to_kv_pool, DSATokenToKVPool):
+            ids = _dsa_index_layer_ids(
+                token_to_kv_pool, token_to_kv_pool.model_layer_ids, data_ptrs
+            )
             tail_ptrs, tail_lens, tail_item_lens = (
                 token_to_kv_pool.get_compress_tail_buf_infos()
             )
@@ -1365,7 +1373,8 @@ def _static_state_entries(
                 tail_ptrs = tail_ptrs + draft_tail_ptrs
                 tail_lens = tail_lens + draft_tail_lens
                 tail_item_lens = tail_item_lens + draft_tail_item_lens
-            add_dsa(token_to_kv_pool, data_ptrs, data_lens, item_lens)
+                ids = with_draft_index_ids(ids, draft_token_to_kv_pool, draft_data_ptrs)
+            add(StateType.DSA, data_ptrs, data_lens, item_lens, layer_ids=ids)
             if tail_ptrs:
                 add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
             req_row_ptrs, req_row_lens, req_row_item_lens = (
@@ -1378,6 +1387,16 @@ def _static_state_entries(
                     req_row_lens,
                     req_row_item_lens,
                 )
+
+    if (
+        isinstance(owner_view, DSATokenToKVPool)
+        and owner_view.request_tail_cache is not None
+    ):
+        ptrs, lens, item_lens, layer_ids = (
+            owner_view.request_tail_cache.qsa_pending_state_entries()
+        )
+        if ptrs:
+            add(StateType.QSA_PENDING, ptrs, lens, item_lens, layer_ids=layer_ids)
 
     if is_npu() and _is_dsv4_npu(token_to_kv_pool):
         # Register unconditionally: under layer split a rank may own no
