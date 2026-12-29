@@ -21,7 +21,11 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
 )
-from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
+from sglang.srt.disaggregation.utils import (
+    MetadataBuffers,
+    ReqToMetadataIdxAllocator,
+    poll_and_all_reduce,
+)
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -233,6 +237,30 @@ class TestDecodeHiCacheRestoreGate(CustomTestCase):
     def setUp(self):
         super().setUp()
         _run_as_single_rank(self)
+
+    def test_room_gate_tracks_writes_after_slot_reuse(self):
+        """Each slot owner must wait for its own metadata after a clear."""
+        buffers = MetadataBuffers(
+            size=4,
+            hidden_size=1,
+            hidden_states_dtype=torch.float16,
+            max_sampling_mask_tokens=1,
+        )
+        entry = _gated_decode_req(KVPoll.Success, HiCacheRestoreResult.READY)
+        entry.req.bootstrap_host = "prefill"
+        slot = entry.metadata_buffer_index
+
+        def poll():
+            return poll_and_all_reduce(
+                [entry.kv_receiver], None, decode_reqs=[entry], metadata_buffers=buffers
+            )
+
+        for room in (7, 11):
+            entry.req.bootstrap_room = room
+            self.assertEqual(poll(), [KVPoll.Transferring])
+            buffers.bootstrap_room[slot, 0] = room
+            self.assertEqual(poll(), [KVPoll.Success])
+            buffers.clear_slot(slot)
 
     def test_gate_folds_restore_outcome_into_terminal_poll_only(self):
         cases = [
