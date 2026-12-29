@@ -3358,6 +3358,7 @@ class ServingChatTestCase(CustomTestCase):
                 self._convert_rendered_as("", **fields)
 
     def test_continued_qwen_stream_stop_boundaries(self):
+        """A split closing tag must not leak into the argument or consume a literal '<'."""
         self.chat.tool_call_parser = "qwen3_coder"
         opening = "<tool_call>\n<function=get_weather>\n<parameter=city>\n"
         closer = "</function>"
@@ -3371,11 +3372,12 @@ class ServingChatTestCase(CustomTestCase):
             stop=["</tool_call>"],
         )
         with get_context().override_server_args(incremental_streaming_output=True):
-            for split in range(len(closer)):
-                first = self._stopped_on_token("Paris" + closer[:split], None)
+            cases = [(closer[:split], "", closer) for split in range(len(closer) - 1)]
+            cases += [("</func", "", closer + "$"), (closer[:-1], ">", closer + "$")]
+            for prefix, last, matched in cases:
+                first = self._stopped_on_token("Paris" + prefix, None)
                 first["meta_info"]["finish_reason"] = None
-                last = ">" if split == len(closer) - 1 else ""
-                final = self._stopped_on_token(last, closer + "$" if last else closer)
+                final = self._stopped_on_token(last, matched)
                 calls, reasoning, content, finishes = self._chat_outcome(
                     adapted, request, first, final
                 )

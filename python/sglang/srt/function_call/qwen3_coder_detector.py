@@ -83,10 +83,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
         if partial_len == 1 and not delta and stop_was_regex:
             partial_len = 0
         missing = matched[partial_len:]
-        if delta == missing:
+        if not delta or delta == missing:
             return missing
-        if not delta:
-            return matched if stop_was_regex else missing
         return delta + matched
 
     def _parameter_boundary(self, value: str, start: int = 0) -> tuple[int, int, bool]:
