@@ -16,8 +16,8 @@ use super::legacy::{
 };
 use super::thinking::ThinkingTemplates;
 use super::{
-    ChatFormatter, JinjaTemplate, TemplateError, is_beam, is_glm53, is_minimax_m3, is_qwen38,
-    is_step3p5, preserve_messages, takes_content_parts,
+    ChatFormatter, GLM53_IMAGE_TOKEN, JinjaTemplate, TemplateError, is_beam, is_glm53,
+    is_minimax_m3, is_qwen38, is_step3p5, preserve_messages, takes_content_parts,
 };
 use crate::model_files::CheckpointChatTemplates;
 
@@ -529,6 +529,9 @@ impl ChatFormatter {
             Self::Glm53 {
                 formatter,
                 message_context,
+                has_image_placeholder: config["chat_template"]
+                    .as_str()
+                    .is_some_and(|template| template.contains(GLM53_IMAGE_TOKEN)),
                 response_template_parser: false,
                 content_parts,
             }

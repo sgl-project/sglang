@@ -183,6 +183,22 @@ impl ChatFormatter {
         &self.processor
     }
 
+    pub fn renders_image_chat(&self, tokenizer: &Tokenizer) -> bool {
+        match &self.processor {
+            ProcessorFormatter::DeepSeekV4(Some(_)) | ProcessorFormatter::DeepSeekV41(Some(_)) => {
+                tokenizer
+                    .token_to_id("<｜deepseek_image｜>")
+                    .ok()
+                    .flatten()
+                    .is_some()
+            }
+            formatter => formatter.media_placeholders().image.is_some_and(|tok| {
+                super::MEDIA_TOKENS.contains(&tok)
+                    && tokenizer.token_to_id(tok).ok().flatten().is_some()
+            }),
+        }
+    }
+
     /// Apply the workers' `--default-chat-template-kwargs`; they fill keys the
     /// request leaves unset, and a default `reasoning_effort` acts as the request's.
     pub fn with_defaults(mut self, defaults: &ChatTemplateKwargs) -> Self {
@@ -347,10 +363,23 @@ impl ChatFormatter {
         routing: bool,
         mistral_common: bool,
     ) -> Result<Vec<u32>> {
+        self.encode_for_worker_counted(tokenizer, request, routing, mistral_common)
+            .map(|(ids, _)| ids)
+    }
+
+    pub(super) fn encode_for_worker_counted(
+        &self,
+        tokenizer: &Tokenizer,
+        request: &JsonValue,
+        routing: bool,
+        mistral_common: bool,
+    ) -> Result<(Vec<u32>, usize)> {
         // A text chat on DeepSeek-V4 / V4.1 encodes on the router's L1-cached
         // tokenizer once startup parity probes confirmed identical IDs.
         if self.router_encodes_segments && text_only_chat(request) {
-            return self.encode_processor_segments(tokenizer, request);
+            let ids = self.encode_processor_segments(tokenizer, request)?;
+            let untagged_len = ids.len();
+            return Ok((ids, untagged_len));
         }
         let defaults = self.effective_defaults(request, mistral_common)?;
         if sglang_processor::has_media_parts(&request["messages"]) {
@@ -360,22 +389,67 @@ impl ChatFormatter {
             {
                 // The recipe encodes text and image placeholders in one pass.
                 let encoded = encoded?;
+                let untagged_len = encoded.ids.len();
                 let ids = if routing && !encoded.images.is_empty() {
                     super::tag_images(encoded.ids, &media_placeholders(tokenizer), &encoded.images)
                 } else {
                     encoded.ids
                 };
-                return Ok(ids);
+                return Ok((ids, untagged_len));
+            }
+            if sglang_processor::has_image_parts(&request["messages"])
+                && self.renders_image_chat(tokenizer)
+            {
+                let media_prompt = self
+                    .processor
+                    .render_request_with_media(request.clone(), defaults.as_ref())?;
+                if !media_prompt
+                    .media
+                    .iter()
+                    .all(|item| item.kind == sglang_processor::MediaKind::Image)
+                {
+                    return Err(TemplateError::NeedsRenderFallback {
+                        message: "unsupported media modality".into(),
+                    }
+                    .into());
+                }
+                let images: Vec<String> = media_prompt
+                    .media
+                    .into_iter()
+                    .map(|item| item.source)
+                    .collect();
+                let prepared =
+                    sglang_processor::PreparedChat::new(media_prompt.prompt, media_prompt.prefix);
+                let encoder = RouterTokenizer {
+                    tokenizer,
+                    formatter: self,
+                };
+                let ids: Vec<u32> = prepared
+                    .encode(&encoder)?
+                    .into_iter()
+                    .map(|id| id as u32)
+                    .collect();
+                let untagged_len = ids.len();
+                let ids = if routing && !images.is_empty() {
+                    super::tag_images(ids, &media_placeholders(tokenizer), &images)
+                } else {
+                    ids
+                };
+                return Ok((ids, untagged_len));
             }
         }
         let encoder = RouterTokenizer {
             tokenizer,
             formatter: self,
         };
-        let ids = self
+        let ids: Vec<u32> = self
             .processor
-            .encode_chat_request(request, defaults.as_ref(), &encoder)?;
-        Ok(ids.into_iter().map(|id| id as u32).collect())
+            .encode_chat_request(request, defaults.as_ref(), &encoder)?
+            .into_iter()
+            .map(|id| id as u32)
+            .collect();
+        let untagged_len = ids.len();
+        Ok((ids, untagged_len))
     }
 
     pub fn render(&self, request: &JsonValue) -> Result<String> {

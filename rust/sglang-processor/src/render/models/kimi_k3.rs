@@ -30,6 +30,9 @@ pub(in crate::render) fn render(
     input: ChatInput,
 ) -> Result<PreparedChat, RenderError> {
     validate_request(request)?;
+    if let Some(message) = request_chat_template_error(request, Some(defaults)) {
+        return Err(RenderError::Failed(message.into()));
+    }
     let continuing = continues_final_message(request)?;
     let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
@@ -49,9 +52,6 @@ pub(in crate::render) fn render(
     }
 
     let (mut kwargs, effort) = template_reasoning_args(request, defaults, Default::default())?;
-    if let Some(message) = request_chat_template_error(request, Some(defaults)) {
-        return Err(RenderError::Failed(message.into()));
-    }
     if let Some(arg) = DUPLICATE_TEMPLATE_ARGS
         .iter()
         .find(|arg| kwargs.contains_key(**arg))
@@ -343,6 +343,7 @@ fn resolve_effort(
         },
     }
 }
+
 /// `KimiK3ChatEncodingAdapter.validate_request` checks declarations before encoding.
 pub(in crate::render) fn validate_request(request: &Value) -> Result<(), String> {
     for (index, message) in request["messages"]

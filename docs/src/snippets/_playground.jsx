@@ -2471,7 +2471,7 @@ export const Playground = ({ config }) => {
     },
     baseStripSummary: {
       display: "inline-flex", alignItems: "center",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
       fontSize: "11px", fontWeight: 500, lineHeight: "1",
       minHeight: "26px",
       padding: "3px 8px",
@@ -2505,10 +2505,9 @@ export const Playground = ({ config }) => {
     },
     sliderVal: {
       fontSize: "12px", fontWeight: 600,
-      fontVariantNumeric: "tabular-nums",
       color: isDark ? "#ededed" : "#171717",
       minWidth: "24px",
-      textAlign: "left",
+      textAlign: "right",
       whiteSpace: "nowrap",
     },
     field: {
@@ -2590,7 +2589,7 @@ export const Playground = ({ config }) => {
     },
     commandPre: {
       padding: "12px 16px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
       fontSize: "12px", lineHeight: "1.5",
       color: isDark ? "#ededed" : "#262626",
       whiteSpace: "pre-wrap", overflowX: "auto", margin: 0,
@@ -2725,12 +2724,13 @@ export const Playground = ({ config }) => {
       border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
       boxShadow: "0 10px 25px rgba(0,0,0,0.25)",
       margin: "auto",
+      outline: "none",
     },
     modalHeader: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", marginBottom: "14px" },
     modalTitle: { fontSize: "15px", fontWeight: 600, lineHeight: "1.3" },
     modalSubtitle: {
       fontSize: "11px", marginTop: "3px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
       color: isDark ? "#a1a1a1" : "#6b6b6b",
       wordBreak: "break-all",
     },
@@ -2749,7 +2749,7 @@ export const Playground = ({ config }) => {
       fontSize: "12px", fontWeight: 500, lineHeight: "1.4", color: isDark ? "#ededed" : "#171717",
     },
     formKeyBadge: {
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
       fontSize: "10.5px", fontWeight: 400,
       color: isDark ? "#a1a1a1" : "#6b6b6b",
     },
@@ -2759,7 +2759,7 @@ export const Playground = ({ config }) => {
       borderRadius: "6px",
       background: isDark ? "#181818" : "#fff",
       color: isDark ? "#ededed" : "#171717",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
     },
     sectionHeading: {
       fontSize: "11px", fontWeight: 600, textTransform: "uppercase",
@@ -2773,7 +2773,7 @@ export const Playground = ({ config }) => {
       borderTop: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
     },
     modalFooterCode: {
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
       fontSize: "11px", fontWeight: 500,
       color: isDark ? "#d4d4d4" : "#262626",
     },
@@ -2924,7 +2924,7 @@ export const Playground = ({ config }) => {
   const closeSelect = () => {
     const key = openSelectKey;
     const menu = document.getElementById(`sg-pg-select-menu-${String(key).replace(/[^a-zA-Z0-9_-]/g, "-")}`);
-    closeWithExit(menu, 110, () => setOpenSelectKey((cur) => (cur === key ? null : cur)));
+    closeWithExit(menu, () => setOpenSelectKey((cur) => (cur === key ? null : cur)));
   };
   const syncSelectMenuLayout = (selectKey, optionCount) => {
     const trigger = selectTriggerRefs.current[selectKey];
@@ -3030,20 +3030,28 @@ export const Playground = ({ config }) => {
   const activeDialogRef = useRef(null);
   const [modalSwap, setModalSwap] = useState(false);
   // Plays the CSS exit on `el`, then commits the state change that unmounts it.
-  const closeWithExit = (el, ms, commit) => {
+  const closeWithExit = (el, commit) => {
     if (!el || !el.isConnected || scrollBehavior() === "instant") {
       commit();
       return;
     }
     if (el.dataset.closing) return;
-    el.dataset.closing = "true";
-    // Counts from the first painted frame, so a slow page still shows the exit.
-    requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(commit, ms)));
+    const token = String(performance.now());
+    el.dataset.closing = token;
+    Promise.allSettled(el.getAnimations().map((a) => a.finished)).then(() => {
+      if (el.dataset.closing === token) commit();
+    });
+  };
+  const cancelExit = (el) => {
+    if (!el || !el.dataset.closing) return false;
+    delete el.dataset.closing;
+    return true;
   };
   const closeModal = () => {
-    closeWithExit(activeDialogRef.current, 150, () => setModal((cur) => (cur === modal ? null : cur)));
+    closeWithExit(activeDialogRef.current, () => setModal((cur) => (cur === modal ? null : cur)));
   };
   const openModal = (next, triggerEl) => {
+    if (modal === next && cancelExit(activeDialogRef.current)) return;
     setModalSwap(modal !== null);
     if (modal === null) {
       modalTriggerRef.current = triggerEl
@@ -3063,13 +3071,23 @@ export const Playground = ({ config }) => {
   }, [modal]);
 
   // Callback-ref: show on mount. .showModal() (not .show()) gives the top
-  // layer plus native ESC / focus-trap / scroll-lock.
+  // layer plus native ESC / focus-trap / scroll-lock. On coarse pointers, focus
+  // the dialog box itself so WebKit never draws a stray focus outline on Close
+  // and never raises the iOS keyboard automatically when opening Env.
+  const isCoarsePointer = () =>
+    typeof window !== "undefined" && Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
   const openDialog = (el) => {
     activeDialogRef.current = el;
     if (el && !el.open) {
+      el.setAttribute("autofocus", "");
       try { el.showModal(); } catch { /* already open or unsupported */ }
-      const firstField = el.querySelector("input.sg-command-input, input:not([type=\x27hidden\x27]), textarea");
-      if (firstField) firstField.focus({ preventScroll: true });
+      if (isCoarsePointer()) {
+        el.focus({ preventScroll: true });
+      } else {
+        const firstField = el.querySelector("input.sg-command-input, input:not([type=\x27hidden\x27]), textarea");
+        if (firstField) firstField.focus({ preventScroll: true });
+        else el.focus({ preventScroll: true });
+      }
     }
   };
 
@@ -3792,7 +3810,7 @@ export const Playground = ({ config }) => {
           disabled={isDisabled}
           title={opts.disabled ? (opts.disabledReason || "Not available") : ""}
           onClick={() => {
-            if (isOpen) closeSelect();
+            if (isOpen) cancelExit(document.getElementById(menuId)) || closeSelect();
             else openMenu();
           }}
           onKeyDown={(e) => {
@@ -4157,7 +4175,7 @@ export const Playground = ({ config }) => {
                 <>
                   <span className="sg-pg-matched-hint" style={{ display: "inline-flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
                     <span>Matches verified recipe</span>
-                    <code style={{ fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: "11px" }}>
+                    <code style={{ fontFamily: "var(--sg-mono)", fontSize: "11px" }}>
                       {verifiedSibling.match.strategy}
                     </code>
                   </span>
@@ -4241,7 +4259,7 @@ export const Playground = ({ config }) => {
 
       {/* cURL modal — native <dialog> in top layer (escapes @container) */}
       {modal === "curl" && (
-        <dialog ref={openDialog} className="sg-modal-box" data-swap={modalSwap ? "true" : undefined} style={s.dialog}
+        <dialog ref={openDialog} tabIndex={-1} className="sg-modal-box" data-swap={modalSwap ? "true" : undefined} style={s.dialog}
                 aria-labelledby="sg-pg-modal-curl-title"
                 onClose={() => setModal(null)} onCancel={onDialogCancel} onPointerDown={onDialogPointerDown} onClick={onDialogClick}>
           <div className="sg-modal-head" style={s.modalHeader}>
@@ -4256,7 +4274,7 @@ export const Playground = ({ config }) => {
           <div className="sg-modal-body">
           <div style={s.commandWrap}>
             <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
-              <span style={{ fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: 11, fontWeight: 600, color: isDark ? "#a1a1a1" : "#6b6b6b" }}>
+              <span style={{ fontFamily: "var(--sg-mono)", fontSize: 11, fontWeight: 600, color: isDark ? "#a1a1a1" : "#6b6b6b" }}>
                 {curlEndpointLabel}
               </span>
               <button
@@ -4304,7 +4322,7 @@ export const Playground = ({ config }) => {
 
       {/* Env modal — native <dialog> in top layer */}
       {modal === "env" && (
-        <dialog ref={openDialog} className="sg-modal-box" data-swap={modalSwap ? "true" : undefined} style={s.dialog}
+        <dialog ref={openDialog} tabIndex={-1} className="sg-modal-box" data-swap={modalSwap ? "true" : undefined} style={s.dialog}
                 aria-labelledby="sg-pg-modal-env-title"
                 onClose={() => setModal(null)} onCancel={onDialogCancel} onPointerDown={onDialogPointerDown} onClick={onDialogClick}>
           <div className="sg-modal-head" style={s.modalHeader}>
@@ -4328,7 +4346,7 @@ export const Playground = ({ config }) => {
                         id={`sg-pg-env-curl-${key}`}
                         className="sg-command-input"
                         style={s.formInput}
-                        autoFocus={fieldIndex === 0}
+                        autoFocus={!isCoarsePointer() && fieldIndex === 0}
                         value={envDraft[key] ?? ""}
                         onChange={(e) => setEnvDraft({ ...envDraft, [key]: e.target.value })}
                       />
@@ -4351,7 +4369,7 @@ export const Playground = ({ config }) => {
                         id={`sg-pg-env-cmd-${key}`}
                         className="sg-command-input"
                         style={s.formInput}
-                        autoFocus={placeholderGroups.curl.length === 0 && fieldIndex === 0}
+                        autoFocus={!isCoarsePointer() && placeholderGroups.curl.length === 0 && fieldIndex === 0}
                         value={envDraft[key] ?? ""}
                         onChange={(e) => setEnvDraft({ ...envDraft, [key]: e.target.value })}
                       />
@@ -4375,7 +4393,7 @@ export const Playground = ({ config }) => {
 
       {/* Submit-verified-cell modal — native <dialog> in top layer */}
       {modal === "submit" && (
-        <dialog ref={openDialog} className="sg-modal-box" data-swap={modalSwap ? "true" : undefined} style={s.dialog}
+        <dialog ref={openDialog} tabIndex={-1} className="sg-modal-box" data-swap={modalSwap ? "true" : undefined} style={s.dialog}
                 aria-labelledby="sg-pg-modal-submit-title"
                 onClose={() => setModal(null)} onCancel={onDialogCancel} onPointerDown={onDialogPointerDown} onClick={onDialogClick}>
             <div className="sg-modal-head" style={s.modalHeader}>
@@ -4393,7 +4411,7 @@ export const Playground = ({ config }) => {
             </p>
 
             <div style={s.sectionHeading}>Combination</div>
-            <code style={{ fontFamily: "Menlo, monospace", fontSize: 12 }}>
+            <code style={{ fontFamily: "var(--sg-mono)", fontSize: 12 }}>
               {baseTokens.length > 0 ? baseTokens.join(" / ") : [base.hw, base.variant, base.quant, base.strategy, base.nodes].filter(Boolean).join(" / ")}
             </code>
             {/* Overrides summary — the diff vs base in flag form. */}
@@ -4411,7 +4429,7 @@ export const Playground = ({ config }) => {
                     background: isDark ? "#181818" : "#f5f5f5",
                     border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
                     borderRadius: 6,
-                    fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+                    fontFamily: "var(--sg-mono)",
                     fontSize: 12, lineHeight: 1.4,
                     maxHeight: 160, overflowY: "auto",
                     whiteSpace: "pre-wrap",

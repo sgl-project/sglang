@@ -66,7 +66,7 @@ renders the model:
   GLM-5.3 (`models/glm53.rs`) and Qwen3.8 (`models/qwen38.rs`). Reuse the shared
   Jinja helpers in `src/render/models/template_context.rs` (`validate_jinja_kwargs`,
   `TokenizationKwargMode`, `prepare_model_jinja_args`, `template_tools`,
-  `render_model_jinja`, `join_text_parts`, `has_negative_zero`,
+  `render_model_jinja`, `join_text_parts`, `decline_unrepresentable_numbers`,
   `has_negative_zero_or_huge_int_float`, `prints_unlike_python`, `preserve_messages`,
   `preserve_jinja_context`) and
   `src/chat_protocol.rs` (`is_media_part_type`, `pydantic_bool`) instead of

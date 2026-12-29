@@ -8,6 +8,8 @@ use crate::discovery::ModelId;
 pub struct RequestTokens {
     /// The prompt token ids.
     pub ids: Vec<u32>,
+    /// Untagged prompt token count before routing-only media identity tags.
+    pub untagged_len: usize,
     /// Whether the IDs came from rendered chat messages.
     /// Forwarding also requires the request safety guard.
     pub rendered_from_chat: bool,
@@ -43,9 +45,13 @@ pub(crate) fn request_tokens_outcome_for_worker(
         // else yields none, leaving validation to the engine.
         let tokens = serde::Deserialize::deserialize(&value["input_ids"])
             .ok()
-            .map(|ids| RequestTokens {
-                ids,
-                rendered_from_chat: false,
+            .map(|ids: Vec<u32>| {
+                let untagged_len = ids.len();
+                RequestTokens {
+                    ids,
+                    untagged_len,
+                    rendered_from_chat: false,
+                }
             });
         return (tokens, false);
     }
@@ -67,8 +73,10 @@ fn routing_text_tokens(
 ) -> Option<RequestTokens> {
     let text = extract_prompt_text_from_value(value)?;
     let ids = tokenize_text(tokenizers, model_id, &text)?;
+    let untagged_len = ids.len();
     Some(RequestTokens {
         ids,
+        untagged_len,
         rendered_from_chat: false,
     })
 }

@@ -191,6 +191,25 @@ fn check_case(
             strict
         }
     };
+    // Native recipe fixtures also check the text view offline, when the
+    // checkpoint required by their encoder is unavailable.
+    let recipe_without_assets = tokenizer.is_none()
+        && matches!(
+            encoder,
+            ChatFormatter::DeepSeekV4(None) | ChatFormatter::DeepSeekV41(None)
+        );
+    let prepared = if recipe_without_assets
+        && matches!(
+            prepared,
+            Err(TemplateError::NeedsRenderFallback { ref message })
+                if message.contains("DeepSeek prompts without the checkpoint tokenizer")
+        ) {
+        formatter
+            .render_request(body.clone(), &defaults)
+            .map(|(prompt, prefix)| PreparedChat::new(prompt, prefix))
+    } else {
+        prepared
+    };
     if let Some(gap) = case["known_gap"].as_str() {
         return match prepared {
             Err(TemplateError::NeedsRenderFallback { .. }) => Ok(()),
@@ -229,25 +248,6 @@ fn check_case(
             Err(error) => Err(format!("wrong rejection: {error}")),
             Ok(_) => Err("SGLang rejects this request".into()),
         };
-    }
-    // Native recipe fixtures also check the text view offline, when the
-    // checkpoint required by their encoder is unavailable.
-    let recipe_without_assets = tokenizer.is_none()
-        && matches!(
-            encoder,
-            ChatFormatter::DeepSeekV4(None) | ChatFormatter::DeepSeekV41(None)
-        );
-    if recipe_without_assets {
-        let (prompt, prefix) = formatter
-            .render_request(body, &defaults)
-            .map_err(|e| e.to_string())?;
-        if case["prompt_source"] == "decoded_ids" || case["encode_only"] == true {
-            return Ok(());
-        }
-        let text = prompt.into_text() + &prefix;
-        return (text == case["prompt"])
-            .then_some(())
-            .ok_or_else(|| format!("prompt differs: {text:?}, expected {}", case["prompt"]));
     }
     let prepared = prepared.map_err(|e| e.to_string())?;
     if case["prompt_source"] != "decoded_ids" && case["encode_only"] != true {
