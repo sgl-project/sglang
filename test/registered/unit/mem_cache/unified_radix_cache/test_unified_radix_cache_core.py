@@ -2653,6 +2653,88 @@ class TestSWAWindowUnderBigramKey(SWAWindowUnderBigramKeyFixtures, CustomTestCas
         )
         cache.sanity_check()
 
+    def test_finished_checkpoint_retires_out_of_window_swa_before_insert(self):
+        """Finished requests (both prefill-only finishes and decoded finishes whose
+        trailing tokens have not yet hit periodic maybe_evict_swa) retire
+        out-of-window SWA slots before inserting into the tree unless a storage
+        subclass sets _trims_finished_prefill = False."""
+
+        class _NoTrimUnifiedRadixCache(UnifiedRadixCache):
+            _trims_finished_prefill = False
+
+        cfg = CacheConfig(
+            page_size=4,
+            components=(ComponentType.FULL, ComponentType.SWA),
+            sliding_window_size=8,
+            kv_size=256,
+            max_context_len=256,
+        )
+        prompt = 64
+
+        for label, decoded_committed, trims in (
+            ("prefill_finish", 0, True),
+            ("decode_finish", 16, True),
+            ("opt_out_subclass", 16, False),
+        ):
+            with self.subTest(case=label):
+                cache, allocator, req_to_token_pool = build_fixture(cfg)
+                if not trims:
+                    cache.__class__ = _NoTrimUnifiedRadixCache
+                full_total = allocator.full_available_size()
+                swa_total = allocator.swa_available_size()
+
+                committed = prompt + decoded_committed
+                tokens = list(range(2000, 2000 + committed + 1))
+                req = Req(
+                    rid=f"req_{label}",
+                    origin_input_text="",
+                    origin_input_ids=array("q", tokens[:prompt]),
+                    sampling_params=SamplingParams(
+                        temperature=0, max_new_tokens=decoded_committed + 1
+                    ),
+                )
+                acquire_rows(req_to_token_pool, req_to_token_pool.state, [req])
+                req.output_ids.extend(tokens[prompt:])
+                req.refresh_fill_ids()
+                kv_indices = self._alloc_paged(allocator, committed)
+                req_to_token_pool.write(
+                    (req.kv.req_pool_idx, slice(0, committed)), kv_indices
+                )
+                req.kv.set_row_len(committed)
+                req.kv.kv_allocated_len = committed
+                req.kv.kv_committed_len = committed
+                req.last_node = cache.root_node_handle()
+                req.kv.cache_protected_len = 0
+                req.lock = None
+                req.extra_key = None
+                req.finished_reason = FINISH_LENGTH(length=decoded_committed + 1)
+
+                with envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(
+                    True
+                ):
+                    release_kv_cache(req, cache, checkpoint=True)
+
+                self.assertEqual(
+                    match_prefix(cache, tokens[:committed]).device_prefix_len,
+                    committed,
+                )
+                self.assertEqual(
+                    allocator.full_available_size() + cache.full_evictable_size(),
+                    full_total,
+                )
+                self.assertEqual(
+                    allocator.swa_available_size() + window_evictable(cache),
+                    swa_total,
+                )
+                if trims:
+                    self.assertLessEqual(
+                        window_evictable(cache),
+                        cfg.sliding_window_size + 2 * cfg.page_size,
+                    )
+                else:
+                    self.assertEqual(window_evictable(cache), committed)
+                cache.sanity_check()
+
 
 class TestUnifiedRadixCacheDecoderSwaBoundedReplayHoldBack(
     UnifiedRadixCacheDecoderSwaBoundedReplayHoldBackFixtures, CustomTestCase
