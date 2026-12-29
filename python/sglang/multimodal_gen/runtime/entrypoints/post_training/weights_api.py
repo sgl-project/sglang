@@ -13,6 +13,11 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     async_scheduler_client,
 )
+from sglang.multimodal_gen.runtime.post_training.weight_wire import (
+    DP_SHARED_CUDA_IPC_ERROR,
+    has_cuda_ipc_weights,
+)
+from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.srt.utils.json_response import orjson_response
 
 router = APIRouter()
@@ -70,9 +75,31 @@ async def update_weights_from_tensor(request: Request):
             status_code=400,
         )
 
+    payload_gpu_uuids = body.get("payload_gpu_uuids")
+    try:
+        server_args = get_global_server_args()
+    except ValueError:
+        server_args = None
+    if (
+        server_args is not None
+        and getattr(server_args, "dp_size", 1) > 1
+        and payload_gpu_uuids is None
+        and isinstance(serialized_named_tensors, list)
+        and len(serialized_named_tensors) == 1
+        and has_cuda_ipc_weights(serialized_named_tensors[0])
+    ):
+        return orjson_response(
+            {
+                "success": False,
+                "message": DP_SHARED_CUDA_IPC_ERROR,
+                "cuda_ipc_handles_opened": False,
+            },
+            status_code=400,
+        )
+
     req = UpdateWeightFromTensorReqInput(
         serialized_named_tensors=serialized_named_tensors,
-        payload_gpu_uuids=body.get("payload_gpu_uuids"),
+        payload_gpu_uuids=payload_gpu_uuids,
         load_format=body.get("load_format"),
         target_modules=body.get("target_modules"),
         weight_update_mode=body.get("weight_update_mode"),

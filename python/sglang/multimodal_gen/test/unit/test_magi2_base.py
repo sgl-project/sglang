@@ -1,0 +1,1190 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Single-stage MAGI-2 checkpoint, EP layout and packed forward contracts."""
+
+import json
+import os
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import numpy as np
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from sglang.multimodal_gen.configs.models.dits.magi2 import (
+    Magi2BaseArchConfig,
+    Magi2BaseConfig,
+)
+from sglang.multimodal_gen.runtime.cache.conditioning import ConditioningCache
+from sglang.multimodal_gen.runtime.loader.component_loaders import (
+    magi2_loader as loader,
+)
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+from sglang.multimodal_gen.runtime.models.dits.magi2_base import Magi2BaseDiT
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
+    base_encoding as encoding,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
+    base_media as media,
+)
+
+
+def _tiny():
+    return Magi2BaseConfig(
+        arch_config=Magi2BaseArchConfig(
+            num_layers=2,
+            hidden_size=64,
+            num_attention_heads=4,
+            num_query_groups=2,
+            head_dim=32,
+            num_channels_latents=4,
+            audio_in_channels=8,
+            text_in_channels=12,
+            time_channel_dim=8,
+            mm_layers=(0,),
+            moe_layers=(1,),
+            dense_intermediate_size=32,
+            split_merge_intermediate_size=96,
+            moe_num_heads=2,
+            moe_num_experts=4,
+            moe_top_k=2,
+            moe_expert_intermediate_size=32,
+            moe_shared_expert_intermediate_size=16,
+            moe_modality_expert_intermediate_size=16,
+        )
+    )
+
+
+def _weights(config):
+    with torch.device("meta"):
+        model = Magi2BaseDiT(config)
+    gen = torch.Generator().manual_seed(372)
+    return {
+        loader._base_checkpoint_key(k): torch.randn(
+            t.shape, generator=gen, dtype=t.dtype
+        )
+        * 0.05
+        for k, t in model.state_dict().items()
+    }
+
+
+def _save_shards(path, weights):
+    path.mkdir()
+    index = {}
+    for i in range(2):
+        name = f"model-{i}.safetensors"
+        keys = list(weights)[i::2]
+        save_file({k: weights[k] for k in keys}, str(path / name))
+        index.update(dict.fromkeys(keys, name))
+    (path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": index})
+    )
+
+
+def test_nvfp4_gate_up_scale_alignment():
+    """An expert's 64-row gate/up permutation must move its tiled scales too."""
+    from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_packed import (
+        _decode_dense,
+        _repack,
+    )
+
+    gen = torch.Generator().manual_seed(43)
+    q = torch.randint(256, (2, 512, 64), dtype=torch.uint8, generator=gen)
+    sf = torch.randint(1, 120, (2, 512, 8), dtype=torch.uint8, generator=gen)
+    packed, tiled = _repack(q, sf.view(torch.float8_e4m3fn), gate_up=True)
+    # Independently index the 128 x 4 scale tiles for every logical row.
+    row = torch.arange(512)[:, None]
+    col = torch.arange(8)
+    offset = (
+        ((row // 128) * 2 + col // 4) * 512
+        + (row % 32) * 16
+        + (row % 128 // 32) * 4
+        + col % 4
+    )
+    order = (1 - row[:, 0] // 64 % 2) * 256 + row[:, 0] // 128 * 64 + row[:, 0] % 64
+    gold = q[:, order]
+    assert torch.equal(packed & 15, gold >> 4)
+    assert torch.equal(packed >> 4, gold & 15)
+    expected = sf.flatten(1)[:, offset]
+    assert torch.equal(tiled.reshape(2, -1)[:, offset], expected[:, order])
+
+    dest = torch.empty(512, 128, dtype=torch.bfloat16)
+    _decode_dense(dest, torch.full_like(q[0], 0xA3), sf[0], torch.tensor(0.5))
+    scale = expected[0].view(torch.float8_e4m3fn).float().repeat_interleave(8, dim=1)
+    assert torch.equal(dest[:, ::2], (-scale * 0.5).bfloat16())
+    assert torch.equal(dest[:, 1::2], (scale * 0.75).bfloat16())
+
+
+def test_base_meta_contract():
+    with torch.device("meta"):
+        model = Magi2BaseDiT(Magi2BaseConfig())
+    state = model.state_dict()
+    assert len(state) == 856
+    assert sum(t.nbytes for t in state.values()) == 965086119424
+    assert state["blocks.2.attention.linear_qkv.weight"].shape == (10240, 6144)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("parallel", [False, True])
+def test_base_sharded_load(tmp_path, rank, parallel, monkeypatch):
+    if parallel and not hasattr(os, "preadv"):
+        pytest.skip("CPU parallel load requires preadv")
+    monkeypatch.setenv("SGLANG_MAGI2_CPU_PARALLEL_LOAD", str(int(parallel)))
+    # Exercise multiple chunks even with the tiny experts.
+    monkeypatch.setattr(loader, "_BASE_READ_CHUNK_BYTES", 1024)
+    cfg = _tiny()
+    w = _weights(cfg)
+    _save_shards(tmp_path / "base", w)
+    with (
+        patch.object(
+            loader, "_load_cpu_read_plan", wraps=loader._load_cpu_read_plan
+        ) as cpu_read,
+        patch.object(torch.distributed, "get_world_size", return_value=2),
+        patch.object(torch.distributed, "get_rank", return_value=rank),
+    ):
+        model = loader.load_magi2_base_dit(
+            component_path=str(tmp_path),
+            config=cfg,
+            ep_group=object(),
+            device=torch.device("cpu"),
+        )
+    assert cpu_read.called == parallel
+    m = model.blocks[1].mlp.moe_mlp
+    rows = slice(rank * 4, (rank + 1) * 4)
+    key = "block.layers.1.mlp.moe_mlp."
+    pair = w[key + "W_gate_up"][rows]
+    assert torch.equal(m.experts.w13_weight[:, ::2], pair[:, :32])
+    assert torch.equal(m.experts.w13_weight[:, 1::2], pair[:, 32:])
+    assert torch.equal(m.experts.w2, w[key + "W_down"][rows])
+    assert torch.equal(m.router.gate, w[key + "router.weight"][rows])
+    assert torch.equal(m.router.expert_bias, w[key + "router.expert_bias"][rows])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] not in (9, 10),
+    reason="FA3/FA4 and CUDA fused experts",
+)
+@torch.inference_mode()
+def test_packed_gpu_forward(tmp_path, srt_runtime):
+    """Exercise real GQA, mixed modalities, 512-wide heads, and top-8 in one pass."""
+    cfg = _tiny()
+    arch = cfg.arch_config
+    arch.head_dim = 128
+    arch.split_merge_intermediate_size = 1024
+    arch.moe_num_experts = 16
+    arch.moe_top_k = 8
+    arch.moe_expert_intermediate_size = 256
+    save_file(_weights(cfg), str(tmp_path / "model.safetensors"))
+    model = loader.load_magi2_base_dit(
+        component_path=str(tmp_path), config=cfg, device=torch.device("cuda")
+    )
+    packed = loader.load_magi2_base_dit(
+        component_path=str(tmp_path),
+        config=cfg,
+        device=torch.device("cpu"),
+        pack_experts=True,
+    )
+    assert not any("w13_weight" == n.rsplit(".")[-1] for n in packed.state_dict())
+    packed = packed.blocks[1].mlp.moe_mlp.experts.cuda()
+    for head in range(packed.num_heads):
+        plain = model.blocks[1].mlp.moe_mlp.experts.head_weights(head)
+        for got, ref in zip(packed.head_weights(head), plain):
+            assert torch.equal(got, ref)
+    ids = torch.tensor([0, 0, 1, 2, 1, 0, 2, 2], device="cuda")
+    coords = torch.ones(8, 10, device="cuda")
+    coords[:, 0] = torch.arange(8, device="cuda")
+    gen = torch.Generator(device="cuda").manual_seed(42)
+    x = torch.randn(8, 8, device="cuda", generator=gen)
+    text = torch.randn(3, 12, device="cuda", generator=gen)
+    time = torch.randn(8, 8, device="cuda", generator=gen)
+    out = model(x, text, coords, ids, time, 6)
+    assert out.shape == (8, 8) and out.dtype == torch.float32
+    assert torch.isfinite(out).all()
+    assert not out[ids == 2].count_nonzero()
+    assert not out[ids == 0, 4:].count_nonzero()
+    for tag in (0, 1):
+        assert out[ids == tag].count_nonzero()
+    experts = model.blocks[1].mlp.moe_mlp.experts
+    for quality, method in (("lossless", "_unfused"), ("high", "_run_heads")):
+        batch = SimpleNamespace(
+            sampling_params=SimpleNamespace(quality=quality), extra={}
+        )
+        with (
+            set_forward_context(0, None, forward_batch=batch, quality=quality),
+            patch.object(experts, method, wraps=getattr(experts, method)) as kernel,
+        ):
+            result = model(x, text, coords, ids, time, 6)
+            kernel.assert_called_once()
+        tol = 0 if (quality == "lossless" and torch.version.cuda is not None) else 1e-2
+        torch.testing.assert_close(result, out, rtol=tol, atol=tol)
+    text[1:].fill_(1000)
+    time[6:].fill_(-100)
+    torch.testing.assert_close(
+        out, model(x, text, coords, ids, time, 6), rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("issue", ["missing", "unexpected", "shape", "dtype"])
+def test_bad_checkpoint_fails_on_meta(tmp_path, issue):
+    cfg = _tiny()
+    w = _weights(cfg)
+    name = "block.layers.1.mlp.moe_mlp.router.expert_bias"
+    if issue == "missing":
+        del w[name]
+    elif issue == "unexpected":
+        w[name + "_ema"] = w[name].clone()
+    elif issue == "shape":
+        w[name] = w[name][:-1]
+    else:
+        w[name] = w[name].bfloat16()
+    save_file(w, str(tmp_path / "model.safetensors"))
+    with (
+        patch.object(
+            Magi2BaseDiT, "to_empty", side_effect=AssertionError("allocated early")
+        ),
+        pytest.raises(
+            ValueError,
+            match=issue if issue in ("missing", "unexpected") else "expert_bias",
+        ),
+    ):
+        loader.load_magi2_base_dit(
+            component_path=str(tmp_path),
+            config=cfg,
+            device=torch.device("cpu"),
+        )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "{}",
+        [{}],
+        ["x"],
+        [{"image_path": "a", "audio_path": "b"}],
+        [{"image_path": 1}],
+        [{"not_media": "x"}],
+    ],
+)
+def test_invalid_group(value):
+    with pytest.raises(ValueError):
+        media.parse_groups(value)
+
+
+def test_group_order_and_limits(tmp_path, monkeypatch):
+    paths = [tmp_path / f for f in ("a.png", "v.mp4", "s.wav")]
+    for path in paths:
+        path.touch()
+    picture, video, sound = map(str, paths)
+    monkeypatch.setattr(media, "video_has_audio", lambda p: False)
+    monkeypatch.setattr(media, "media_seconds", lambda p: 3.0)
+    pair = {"video_path": video, "audio_path": video}
+    source = [
+        pair,
+        {"image_path": picture},
+        {"audio_path": sound},
+        {"video_path": video, "audio_path": sound},
+    ]
+    groups = media.parse_groups(source)
+    assert media.split_groups(groups) == ([picture], [video] * 2, [sound] * 2, [-1, 1])
+    assert "audio_path" in pair
+    monkeypatch.setattr(media, "video_has_audio", lambda p: True)
+    assert media.parse_groups([pair]) == [pair]
+    with pytest.raises(ValueError, match="at most 50"):
+        media.parse_groups([{"image_path": picture}] * 51)
+    monkeypatch.setattr(media, "media_seconds", lambda p: 1.0)
+    with pytest.raises(ValueError, match="2-30"):
+        media.parse_groups([{"audio_path": sound}])
+    monkeypatch.setattr(media, "media_seconds", lambda p: 25.0)
+    with pytest.raises(ValueError, match="60 s"):
+        media.parse_groups([pair] * 3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+@pytest.mark.parametrize("heads", [(4, 4), (2, 3, 3), (1, 2, 3, 2)])
+@pytest.mark.parametrize("own", [False, True])
+def test_unmerge_groups(heads, own):
+    from sglang.kernels.ops.diffusion.rope.magi2_unmerge_gate_triton import (
+        magi2_unmerge_perm_head_gate_from_sdma,
+    )
+
+    x = torch.randn(4, 113, 8, 128, device="cuda", dtype=torch.bfloat16)
+    gate = torch.rand(113, 32, device="cuda")
+    perm = torch.randperm(113, device="cuda")
+    expected = x.transpose(0, 1).reshape(113, 32, 128)[perm].float()
+    expected = (expected * gate[..., None]).bfloat16().flatten(1)
+    groups = x.split(heads, dim=2)
+    local = None
+    if own:
+        local = [g[1].clone() for g in groups]
+        x[1].fill_(float("nan"))
+    actual = magi2_unmerge_perm_head_gate_from_sdma(
+        groups, gate, perm, own_groups=local, local_rank=1 if own else -1
+    )
+    assert torch.equal(actual, expected)
+
+
+def test_video_frame_grid_and_audio_alignment(monkeypatch):
+    monkeypatch.setattr(media, "video_size", lambda path: (64, 32))
+    data = np.arange(6 * 32 * 64 * 3, dtype=np.uint8).tobytes()
+    run = Mock(return_value=SimpleNamespace(stdout=data))
+    monkeypatch.setattr(media.subprocess, "run", run)
+    frames = media.prepare_reference_video("a.mp4")
+    assert frames.shape == (9, 32, 64, 3)
+    assert np.all(frames[6:] == frames[5])
+    assert "fps=12.5:start_time=0" in " ".join(run.call_args.args[0])
+    run.return_value.stdout = np.ones((2048, 2), dtype="<f4").tobytes()
+    wave = media.load_reference_audio("a.mp4", own_track=True)
+    assert wave.shape == (2, 2048)
+    assert "aresample=async=1:first_pts=0" in run.call_args.args[0]
+    assert np.allclose(wave, 10 ** (-31 / 20))
+
+
+def test_joint_prompt(monkeypatch):
+    monkeypatch.setattr(media, "load_image", lambda path: path)
+    monkeypatch.setattr(
+        encoding, "_qwen_video_frames", lambda *_: (["frame"], "metadata")
+    )
+    groups = [
+        {"image_path": "a"},
+        {"video_path": "v", "audio_path": "v"},
+        {"audio_path": "b"},
+    ]
+    processor = Mock()
+    tokens = {"User Prompt:": [6, 7, 8], "\n": [9], "water!  ": [10, 11, 12]}
+    processor.tokenizer.encode.side_effect = lambda text, **kwargs: tokens[text]
+    processor.tokenizer.convert_tokens_to_ids.return_value = 13
+    # The template merges the newline with the prompt and drops trailing spaces.
+    processor.apply_chat_template.return_value = {
+        "input_ids": torch.tensor([[1, 2, 6, 7, 8, 99, 13, 9]]),
+        "attention_mask": torch.ones(1, 8),
+        "mm_token_type_ids": torch.tensor([[1, 2, 0, 0, 0, 0, 0, 0]]),
+    }
+    inputs, start = encoding._prompt_inputs(processor, "water!  ", groups)
+    assert start == 6
+    assert inputs["input_ids"].tolist() == [[1, 2, 6, 7, 8, 9, 10, 11, 12, 13, 9]]
+    assert inputs["mm_token_type_ids"].tolist() == [[1, 2] + [0] * 9]
+    content = processor.apply_chat_template.call_args.args[0][0]["content"]
+    assert [part["text"] for part in content[1:-1:3]] == [
+        "ref_1 / figure_1: ",
+        "ref_2 / video_1: ",
+        "ref_3 / audio_1: ",
+    ]
+    assert content[8]["text"] == "[\u97f3\u9891\u7d20\u6750]"
+
+
+def test_qwen_cache_uses_processed_references(monkeypatch):
+    inputs = {"input_ids": torch.ones(1, 3), "pixel_values": torch.ones(1)}
+    monkeypatch.setattr(encoding, "_prompt_inputs", lambda *_: (inputs, 1))
+    encoder = torch.nn.Module().eval()
+    encoder.forward = Mock(side_effect=lambda **kw: kw["pixel_values"].expand(1, 3, 4))
+    stage = encoding.Magi2BaseTextEncodingStage(encoder, None)
+    acquire = Mock(wraps=stage.use_declared_component)
+    monkeypatch.setattr(stage, "use_declared_component", acquire)
+    device = torch.device("cpu")
+    cache = ConditioningCache(1024)
+    with cache.scope():
+        stage._encode("prompt", device).zero_()
+        assert stage._encode("prompt", device).eq(1).all()
+        assert acquire.call_count == 1
+        inputs["pixel_values"].fill_(2)
+        assert stage._encode("prompt", device).eq(2).all()
+    assert acquire.call_count == encoder.forward.call_count == 2
+    assert cache.bytes == 2 * 2 * 4 * 2
+
+
+@pytest.mark.parametrize("n", [1, 678144, 1356288])
+def test_gfx950_workspace_chunks(n):
+    from sglang.kernels.ops.diffusion.gemm import magi2_moe_workspace as moe
+
+    # At top-8 routing the 30s workload fits one FP8 chunk, but needs
+    # multiple A8W4 chunks under its smaller scratch budget.
+    fp8 = moe._chunk_size("fp8", n, 8)
+    a8w4 = moe._chunk_size("a8w4", n, 8)
+    assert 0 < a8w4 <= fp8 <= n
+    assert fp8 * 8 * moe._FP8_BYTES_PER_SLOT <= moe._HIP_GFX950_WORKSPACE_MAX_BYTES
+    if n == 678144:
+        assert a8w4 < fp8 == n
+    with pytest.raises(ValueError, match="exceeds chunk budget"):
+        moe._hip_gfx950_chunk_tokens(n, 8, moe._FP8_BYTES_PER_SLOT, max_bytes=1024)
+
+
+def test_moe_scratch_shrinks_after_long_request():
+    from sglang.kernels.ops.diffusion.gemm.magi2_moe_workspace import _hip_scratch
+
+    workspace = {}
+
+    def allocate(n, cap=None):
+        return _hip_scratch(
+            workspace,
+            "buf",
+            (n,),
+            torch.bfloat16,
+            torch.device("cpu"),
+            max_storage_bytes=cap,
+        ).untyped_storage()
+
+    big = allocate(4096)
+    assert allocate(256).data_ptr() == big.data_ptr()
+    small = allocate(256, 4096)
+    assert small.nbytes() == 512 and small.data_ptr() != big.data_ptr()
+
+
+def test_asym_cache_request_boundaries():
+    from sglang.multimodal_gen.runtime.cache.magi2_cache import (
+        _Magi2AsymCacheController,
+    )
+
+    cache = _Magi2AsymCacheController(num_steps=3, steps_computation_policy="static")
+    for mask in ([1, 0, 1], [1] * 12 + [0] * 4, [1, 1, 1]):
+        cache.reset(num_inference_steps=len(mask), steps_computation_mask=mask)
+        assert not cache._kv_by_block
+        captures = [cache.should_capture_kv_on_step(i) for i in range(len(mask))]
+        assert captures == [not step for step in mask[1:]] + [False]
+        cache._kv_by_block[0] = (torch.zeros(1), torch.zeros(1))
+        assert cache.is_past_last_cache_step(len(mask) - 1)
+
+
+@pytest.mark.parametrize(
+    "status, message", [(-1, "timed out"), (-2, "negative completion")]
+)
+def test_sdma_failure_disables_reuse(status, message):
+    from sglang.multimodal_gen.runtime.distributed.device_communicators import sdma_a2a
+
+    state = sdma_a2a.SdmaA2AState()
+    state.lib = Mock()
+    state.lib.sd_wait_timeout.return_value = status
+    with pytest.raises(sdma_a2a.IpcPeerTimeoutError, match=message):
+        state._wait_signal(1, timeout_ms=5)
+    assert state.failed
+
+
+def test_modality_extrapolation_resets_on_shape_and_request_changes():
+    from sglang.multimodal_gen.runtime.cache.magi2_cache import _ModalitySliceCalibrator
+
+    tracker = _ModalitySliceCalibrator("time_o1", num_steps=5, schedule_shift=1.0)
+    for step, value in enumerate((99.0, 2.0, 4.0)):
+        tracker.update(torch.tensor([value]), step)
+    torch.testing.assert_close(
+        tracker.approximate(torch.float32, 3), torch.tensor([6.0])
+    )
+    tracker.update(torch.ones(2), 3)
+    assert torch.equal(tracker.approximate(torch.float32, 4), torch.ones(2))
+    tracker.reset(num_steps=2)
+    assert not tracker._snaps
+    tracker.update(torch.zeros(2), 0)
+    assert torch.equal(tracker.approximate(torch.float32, 1), torch.zeros(2))
+
+
+def test_sol_protects_anchor_boundaries_and_partial_audio_block():
+    """Image anchors and audio must stay dense together, including a padded tail."""
+    from sglang.multimodal_gen.runtime.layers.attention.backends.magi2_sol_attn import (
+        build_magi2_sol_exact_block_mask,
+    )
+    from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
+        MAGI2_MODALITY_AUDIO,
+        MAGI2_MODALITY_VIDEO,
+    )
+
+    modality = torch.full((300,), MAGI2_MODALITY_VIDEO)
+    modality[-1] = MAGI2_MODALITY_AUDIO
+    mask = build_magi2_sol_exact_block_mask(
+        300, modality_valid=modality, force_dense_video_ranges=((0, 64), (191, 193))
+    )
+    assert mask.tolist() == [True, False, True, True, True]
+
+
+def test_stage1_parallel_assignment_balances_videos_images_and_audio(monkeypatch):
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
+        base_references,
+    )
+
+    monkeypatch.setattr(media, "media_seconds", lambda p: 10.0)
+    work_items = [
+        ("first_frame", [-1], None),
+        ("ref_image", [0], "i0.jpg"),
+        ("ref_image", [1], "i1.jpg"),
+        ("ref_image", [2], "i2.jpg"),
+        ("ref_image", [3], "i3.jpg"),
+        ("ref_video", [0], "v0.mp4"),
+        ("ref_video", [1], "v1.mp4"),
+    ]
+    assignments, audio_owner = base_references._assign_parallel_work(
+        work_items,
+        world=4,
+        has_audio_misses=True,
+        audio_capable_ranks=(0, 1, 2, 3),
+    )
+    # first_frame must stay on rank 0.
+    assert 0 in assignments[0]
+    # The two heavy videos must land on distinct ranks with no extra images piled on.
+    vid_ranks = [
+        r for r, idxs in enumerate(assignments) if any(i in (5, 6) for i in idxs)
+    ]
+    assert len(vid_ranks) == 2
+    assert all(len(assignments[r]) == 1 for r in vid_ranks)
+    # Audio must land on a non-video rank so EAR-VAE overlaps with Wan2.2 video VAE.
+    assert audio_owner not in vid_ranks
+    # Every work item is assigned exactly once.
+    flat = [i for idxs in assignments for i in idxs]
+    assert sorted(flat) == list(range(len(work_items)))
+
+
+def test_file_content_digest_tracks_file_changes(tmp_path):
+    p = tmp_path / "ref.bin"
+    p.write_bytes(b"version-1")
+    d1 = media.file_content_digest(p)
+    assert media.file_content_digest(p) == d1
+    p.write_bytes(b"version-2-longer")
+    d2 = media.file_content_digest(p)
+    assert d2 != d1
+
+
+def test_vision_feature_cache_lru_pin_and_epoch_invalidation():
+    from sglang.multimodal_gen.runtime.cache.conditioning import (
+        invalidate_conditioning_caches,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
+        base_vision_cache as vc,
+    )
+
+    # Each entry: 4*8*2=64B feature + 3*8=24B grid = 88B; budget fits 2 entries.
+    cache = vc.Magi2VisionFeatureCache(max_bytes=200)
+    grid = torch.tensor([[1, 2, 2]], dtype=torch.long)
+    f1 = torch.ones(4, 8, dtype=torch.bfloat16)
+    f2 = torch.full((4, 8), 2.0, dtype=torch.bfloat16)
+    f3 = torch.full((4, 8), 3.0, dtype=torch.bfloat16)
+    cache.put(("k1",), f1, grid)
+    cache.put(("k2",), f2, grid)
+    # Pin k1 so inserting k3 must evict k2 instead of k1.
+    with cache.pin_keys([("k1",)]):
+        cache.put(("k3",), f3, grid)
+    assert cache.get(("k1",)) is not None
+    assert cache.get(("k2",)) is None
+    assert cache.get(("k3",)) is not None
+    invalidate_conditioning_caches()
+    cache.sync_epoch()
+    assert len(cache) == 0
+
+
+def test_embed_text_tokens_only_matches_full_embedding():
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
+        base_vision_cache as vc,
+    )
+
+    emb = torch.nn.Embedding(32, 8)
+    model = SimpleNamespace(get_input_embeddings=lambda: emb)
+    ids = torch.tensor([[1, 2, 9, 9, 9, 3, 10, 10, 4]])
+    media_pos = torch.tensor([2, 3, 4, 6, 7], dtype=torch.long)
+    full = emb(ids)
+    partial = vc.embed_text_tokens_only(model, ids, media_pos)
+    text_pos = torch.tensor([0, 1, 5, 8], dtype=torch.long)
+    assert torch.equal(partial[:, text_pos], full[:, text_pos])
+
+
+def test_magi2_base_http_remote_reference_groups_and_strict_fields(tmp_path):
+    """Remote HTTP clients must pass reference_groups via data:/upload:// without shared storage,
+    while disallowed local paths and undeclared fields like num_outputs fail with 400."""
+    import asyncio
+    import base64
+    import io
+    from contextlib import ExitStack
+    from pathlib import Path
+    from unittest.mock import AsyncMock
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from PIL import Image
+
+    from sglang.multimodal_gen.configs.sample.magi2 import Magi2BaseSamplingParams
+    from sglang.multimodal_gen.runtime.entrypoints.openai import video_api
+    from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+    from sglang.srt.multimodal.media_io import configure_media_url_security
+
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), color=(12, 34, 56)).save(buf, format="PNG")
+    png = buf.getvalue()
+    data_uri = "data:image/png;base64," + base64.b64encode(png).decode()
+    secret_local = tmp_path / "secret.png"
+    secret_local.write_bytes(png)
+
+    configure_media_url_security(allow_local_files=False)
+    app = FastAPI()
+    app.include_router(video_api.router)
+    args = SimpleNamespace(
+        model_path="synthetic",
+        served_model_name="sand-ai/MAGI-2",
+        output_path=None,
+        input_save_path=None,
+        disagg_mode=False,
+        stage_deployment=None,
+        pipeline_config=Mock(),
+    )
+
+    def build_params(**kwargs):
+        allowed = {
+            f.name
+            for f in Magi2BaseSamplingParams.__dataclass_fields__.values()
+            if f.init
+        }
+        return Magi2BaseSamplingParams(
+            **{k: v for k, v in kwargs.items() if k in allowed}
+        )
+
+    def prepare(**kwargs):
+        return Req(sampling_params=kwargs["sampling_params"])
+
+    try:
+        with ExitStack() as stack:
+            for target, kw in (
+                (
+                    "resolve_sampling_params_cls",
+                    {"return_value": Magi2BaseSamplingParams},
+                ),
+                ("get_global_server_args", {"return_value": args}),
+                ("generate_request_id", {"return_value": "magi2-job"}),
+                ("maybe_enhance_prompt", {"new": AsyncMock(return_value="test")}),
+                ("prepare_request", {"side_effect": prepare}),
+                ("_video_job_from_sampling", {"return_value": {"id": "magi2-job"}}),
+                ("VIDEO_STORE", {"new": AsyncMock()}),
+                ("VIDEO_PROGRESS", {}),
+                ("_start_video_job", {}),
+            ):
+                stack.enter_context(patch.object(video_api, target, **kw))
+            handoff = stack.enter_context(
+                patch.object(video_api, "_dispatch_job_async", new=Mock())
+            )
+            stack.enter_context(
+                patch(
+                    "sglang.multimodal_gen.runtime.entrypoints.openai.utils.get_global_server_args",
+                    return_value=args,
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "sglang.multimodal_gen.runtime.entrypoints.openai.utils.SamplingParams.from_user_sampling_params_args",
+                    side_effect=build_params,
+                )
+            )
+            client = stack.enter_context(TestClient(app))
+
+            # 1. Multipart upload:// + inline data: URI works with allow_local_files=False.
+            refs = [
+                {"image_path": "upload://actor.png"},
+                {"image_path": "upload://extra_ref"},
+                {"image_path": data_uri},
+            ]
+            ok = client.post(
+                "/v1/videos",
+                data={"prompt": "test", "reference_groups": json.dumps(refs)},
+                files=[
+                    ("media_files", ("actor.png", png, "image/png")),
+                    ("extra_ref", ("extra.png", png, "image/png")),
+                ],
+            )
+            assert ok.status_code == 200, ok.text
+            batch = handoff.call_args.args[1]
+            localized_paths = [Path(g["image_path"]) for g in batch.reference_groups]
+            try:
+                assert len(localized_paths) == 3
+                for p in localized_paths:
+                    assert p.is_file()
+                    assert p.read_bytes() == png
+                assert len(media.parse_groups(batch.reference_groups)) == 3
+            finally:
+                asyncio.run(handoff.call_args.kwargs["resources"].aclose())
+            assert all(not p.exists() for p in localized_paths)
+
+            # 2. Disallowed local path rejected both as JSON list and JSON string.
+            for bad_refs in (
+                [{"image_path": str(secret_local)}],
+                json.dumps([{"image_path": str(secret_local)}]),
+            ):
+                bad = client.post(
+                    "/v1/videos",
+                    json={"prompt": "test", "reference_groups": bad_refs},
+                )
+                assert bad.status_code == 400, bad.text
+
+            # 3. Undeclared num_outputs=2 rejected with 400 (JSON & multipart).
+            for req_kw in (
+                {"json": {"prompt": "test", "num_outputs": 2}},
+                {"files": {"prompt": (None, "test"), "num_outputs": (None, "2")}},
+            ):
+                bad = client.post("/v1/videos", **req_kw)
+                assert bad.status_code == 400, bad.text
+                assert "num_outputs" in bad.text
+    finally:
+        configure_media_url_security()
+
+
+def test_magi2_base_multi_output_expansion_over_http():
+    """n / num_outputs_per_prompt > 1 expands into per-seed B=1 requests sharing localized media."""
+    import asyncio
+    import base64
+    import io
+    from contextlib import ExitStack
+    from pathlib import Path
+    from unittest.mock import AsyncMock
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from PIL import Image
+
+    from sglang.multimodal_gen.configs.sample.magi2 import Magi2BaseSamplingParams
+    from sglang.multimodal_gen.runtime.entrypoints.openai import video_api
+    from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+    from sglang.srt.multimodal.media_io import configure_media_url_security
+
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), color=(90, 80, 70)).save(buf, format="PNG")
+    png = buf.getvalue()
+    data_uri = "data:image/png;base64," + base64.b64encode(png).decode()
+
+    configure_media_url_security(allow_local_files=False)
+    app = FastAPI()
+    app.include_router(video_api.router)
+    args = SimpleNamespace(
+        model_path="synthetic",
+        served_model_name="sand-ai/MAGI-2",
+        output_path=None,
+        input_save_path=None,
+        disagg_mode=False,
+        stage_deployment=None,
+        pipeline_config=Mock(),
+    )
+
+    def build_params(**kwargs):
+        allowed = {
+            f.name
+            for f in Magi2BaseSamplingParams.__dataclass_fields__.values()
+            if f.init
+        }
+        return Magi2BaseSamplingParams(
+            **{k: v for k, v in kwargs.items() if k in allowed}
+        )
+
+    def prepare(**kwargs):
+        return Req(sampling_params=kwargs["sampling_params"])
+
+    try:
+        with ExitStack() as stack:
+            for target, kw in (
+                (
+                    "resolve_sampling_params_cls",
+                    {"return_value": Magi2BaseSamplingParams},
+                ),
+                ("get_global_server_args", {"return_value": args}),
+                ("generate_request_id", {"return_value": "magi2-multi"}),
+                ("maybe_enhance_prompt", {"new": AsyncMock(return_value="test")}),
+                ("prepare_request", {"side_effect": prepare}),
+                ("_video_job_from_sampling", {"return_value": {"id": "magi2-multi"}}),
+                ("VIDEO_STORE", {"new": AsyncMock()}),
+                ("VIDEO_PROGRESS", {}),
+                ("_start_video_job", {}),
+            ):
+                stack.enter_context(patch.object(video_api, target, **kw))
+            handoff = stack.enter_context(
+                patch.object(video_api, "_dispatch_job_async", new=Mock())
+            )
+            stack.enter_context(
+                patch(
+                    "sglang.multimodal_gen.runtime.entrypoints.openai.utils.get_global_server_args",
+                    return_value=args,
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "sglang.multimodal_gen.runtime.entrypoints.openai.utils.SamplingParams.from_user_sampling_params_args",
+                    side_effect=build_params,
+                )
+            )
+            client = stack.enter_context(TestClient(app))
+
+            # Scalar seed with n=2 expands into sequential seeds [42, 43].
+            resp = client.post(
+                "/v1/videos",
+                json={
+                    "prompt": "test",
+                    "n": 2,
+                    "seed": 42,
+                    "reference_groups": [{"image_path": data_uri}],
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            expanded = handoff.call_args.kwargs["scheduler_batches"]
+            assert len(expanded) == 2
+            assert [r.seed for r in expanded] == [42, 43]
+            assert [r.num_outputs_per_prompt for r in expanded] == [1, 1]
+            assert [r.request_id for r in expanded] == [
+                "magi2-multi:0",
+                "magi2-multi:1",
+            ]
+            assert expanded[0].output_file_name != expanded[1].output_file_name
+            shared_ref = Path(expanded[0].reference_groups[0]["image_path"])
+            assert shared_ref == Path(expanded[1].reference_groups[0]["image_path"])
+            try:
+                assert shared_ref.is_file() and shared_ref.read_bytes() == png
+            finally:
+                asyncio.run(handoff.call_args.kwargs["resources"].aclose())
+            assert not shared_ref.exists()
+
+            # Explicit seed list with num_outputs_per_prompt=2 preserves exact seeds.
+            resp2 = client.post(
+                "/v1/videos",
+                json={"prompt": "test", "num_outputs_per_prompt": 2, "seed": [7, 99]},
+            )
+            assert resp2.status_code == 200, resp2.text
+            expanded2 = handoff.call_args.kwargs["scheduler_batches"]
+            assert [r.seed for r in expanded2] == [7, 99]
+            asyncio.run(handoff.call_args.kwargs["resources"].aclose())
+
+            # Mismatched seed list length fails fast with HTTP 400.
+            bad = client.post(
+                "/v1/videos",
+                json={"prompt": "test", "n": 2, "seed": [1, 2, 3]},
+            )
+            assert bad.status_code == 400, bad.text
+    finally:
+        configure_media_url_security()
+
+
+def _tiny_qwen35_config(num_layers: int = 4):
+    from transformers import Qwen3_5Config
+
+    return Qwen3_5Config(
+        text_config={
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": num_layers,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 8,
+            "linear_num_key_heads": 4,
+            "linear_num_value_heads": 8,
+            "linear_value_head_dim": 8,
+            "vocab_size": 128,
+            "layer_types": [
+                "linear_attention" if i % 4 != 3 else "full_attention"
+                for i in range(num_layers)
+            ],
+            "attn_output_gate": True,
+            "attention_bias": False,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 0.25,
+                "mrope_interleaved": True,
+                "mrope_section": [1, 1, 0],
+            },
+        },
+        vision_config={
+            "depth": 1,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_heads": 4,
+            "out_hidden_size": 64,
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2,
+            "num_position_embeddings": 16,
+        },
+        image_token_id=10,
+        video_token_id=11,
+    )
+
+
+def test_qwen_tp_size_resolution_and_env_gate(monkeypatch):
+    from types import SimpleNamespace
+
+    from sglang.multimodal_gen.runtime.models.encoders.magi2_qwen_tp import (
+        _WARNED_UNSUPPORTED_TP_WORLDS,
+        is_qwen_tp_enabled,
+        resolve_qwen_tp_size,
+    )
+
+    assert resolve_qwen_tp_size(1) == 1
+    assert resolve_qwen_tp_size(2) == 2
+    assert resolve_qwen_tp_size(4) == 4
+    assert resolve_qwen_tp_size(8) == 8
+    assert resolve_qwen_tp_size(6) == 2
+    assert resolve_qwen_tp_size(3) == 1
+
+    _WARNED_UNSUPPORTED_TP_WORLDS.clear()
+    monkeypatch.delenv("SGLANG_MAGI2_QWEN_TP", raising=False)
+    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=4))
+    monkeypatch.setenv("SGLANG_MAGI2_QWEN_TP", "1")
+    assert is_qwen_tp_enabled(SimpleNamespace(world_size=2))
+    assert is_qwen_tp_enabled(SimpleNamespace(world_size=4))
+    assert is_qwen_tp_enabled(SimpleNamespace(world_size=8))
+    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=3))
+    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=1))
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+def test_qwen_tp_sharding_and_sliced_load_match_single_gpu(tmp_path, tp_size):
+    import copy
+    import json
+    import threading
+
+    from safetensors.torch import save_file
+    from transformers import Qwen3_5Model
+
+    from sglang.multimodal_gen.runtime.models.encoders.magi2_qwen_tp import (
+        load_qwen_tp_sharded_model,
+        shard_qwen_text_layers,
+    )
+
+    torch.manual_seed(0)
+    cfg = _tiny_qwen35_config(num_layers=6)
+    cfg.text_config._attn_implementation = "sdpa"
+    full = Qwen3_5Model(cfg).to(torch.float32).eval().requires_grad_(False)
+
+    # Save checkpoint and verify sliced safetensors loader matches in-place sharding.
+    cfg.save_pretrained(tmp_path)
+    sd = {f"model.{k}": v.contiguous() for k, v in full.state_dict().items()}
+    shard_path = tmp_path / "model-00001-of-00001.safetensors"
+    save_file(sd, str(shard_path))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": {k: shard_path.name for k in sd}})
+    )
+
+    ref_4l = copy.deepcopy(full)
+    ref_4l.language_model.layers = ref_4l.language_model.layers[:4]
+    ref_4l.language_model.norm = torch.nn.Identity()
+
+    input_ids = torch.randint(0, 100, (1, 12), dtype=torch.long)
+    attention_mask = torch.ones_like(input_ids)
+    with torch.no_grad():
+        embeds = ref_4l.language_model.embed_tokens(input_ids)
+        ref_out = ref_4l.language_model(
+            inputs_embeds=embeds,
+            attention_mask=attention_mask,
+            use_cache=False,
+            return_dict=True,
+        ).last_hidden_state
+
+    barrier = threading.Barrier(tp_size)
+    bufs: list[torch.Tensor | None] = [None] * tp_size
+    outs: list[torch.Tensor | None] = [None] * tp_size
+
+    def _run_rank(rank: int) -> None:
+        def _all_reduce(x: torch.Tensor) -> torch.Tensor:
+            bufs[rank] = x.clone()
+            barrier.wait()
+            total = sum(b for b in bufs if b is not None)
+            barrier.wait()
+            return total
+
+        loaded = load_qwen_tp_sharded_model(
+            tmp_path,
+            tp_rank=rank,
+            tp_size=tp_size,
+            all_reduce_fn=_all_reduce,
+            dtype=torch.float32,
+            fp32_all_reduce=True,
+            used_layers=4,
+        )
+        # Verify sliced safetensors weights are bit-identical to in-place sharding.
+        ref_sharded = copy.deepcopy(ref_4l)
+        shard_qwen_text_layers(
+            ref_sharded, tp_rank=rank, tp_size=tp_size, all_reduce_fn=lambda x: x
+        )
+        ref_sd = ref_sharded.state_dict()
+        for key, val in loaded.state_dict().items():
+            assert torch.equal(val, ref_sd[key]), f"rank={rank} key={key}"
+
+        with torch.no_grad():
+            outs[rank] = loaded.language_model(
+                inputs_embeds=embeds,
+                attention_mask=attention_mask,
+                use_cache=False,
+                return_dict=True,
+            ).last_hidden_state
+
+    threads = [threading.Thread(target=_run_rank, args=(r,)) for r in range(tp_size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=20.0)
+        assert not t.is_alive()
+
+    for r in range(tp_size):
+        assert outs[r] is not None
+        assert torch.allclose(outs[r], ref_out, atol=1e-4, rtol=1e-4)
+
+
+def test_qwen_tp_stage_forward_cache_and_error_sync(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    from sglang.multimodal_gen.runtime.cache.conditioning import ConditioningCache
+    from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_text import (
+        _Magi2BaseTextEncoder,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
+        base_encoding as encoding,
+    )
+
+    world = 4
+    barrier = threading.Barrier(world)
+    shared: dict[str, object] = {}
+    tls = threading.local()
+    lm_calls = [0] * world
+
+    class _FakeGroup:
+        def __init__(self, r: int):
+            self.rank_in_group = r
+            self.world_size = world
+            self.cpu_group = None
+            self.device_group = None
+
+        def broadcast_tensor_dict(self, data=None, src: int = 0):
+            if self.rank_in_group == src:
+                shared["msg"] = data
+            barrier.wait()
+            msg = shared["msg"]
+            barrier.wait()
+            return msg
+
+    class _FakeTPEncoder(_Magi2BaseTextEncoder):
+        def __init__(self, rank: int):
+            torch.nn.Module.__init__(self)
+            self.tp_rank = rank
+            self.tp_size = world
+            self.vision_peer = None
+            self._visual_offloaded = False
+            self._visual_cpu_params = []
+            self._visual_cpu_buffers = []
+            emb = torch.nn.Embedding(32, 8)
+            torch.nn.init.ones_(emb.weight)
+            self.model = SimpleNamespace(
+                visual=None,
+                get_input_embeddings=lambda: emb,
+            )
+
+        def forward(self, input_ids=None, attention_mask=None, **inputs):
+            lm_calls[self.tp_rank] += 1
+            hidden = inputs["inputs_embeds"]
+            return hidden * 2.0
+
+    monkeypatch.setattr(encoding, "get_tp_sp_group", lambda: tls.group)
+    monkeypatch.setattr(encoding, "get_local_torch_device", lambda: torch.device("cpu"))
+
+    def _fake_prompt_inputs(_tok, prompt, _groups=(), **_kw):
+        if prompt == "BAD":
+            raise ValueError("bad prompt")
+        return (
+            {
+                "input_ids": torch.tensor([[1, 2, 3, 4]], dtype=torch.long),
+                "attention_mask": torch.ones((1, 4), dtype=torch.long),
+            },
+            1,
+        )
+
+    monkeypatch.setattr(encoding, "_prompt_inputs", _fake_prompt_inputs)
+
+    cache = ConditioningCache(8 * 1024 * 1024)
+    stages = [
+        encoding.Magi2BaseTextEncodingStage(_FakeTPEncoder(r).eval(), tokenizer=None)
+        for r in range(world)
+    ]
+    for st in stages:
+        st._vision_capable_ranks = ()
+
+    def _run_batch(prompt: str):
+        results: list[object] = [None] * world
+        errors: list[BaseException | None] = [None] * world
+
+        def _worker(r: int):
+            tls.group = _FakeGroup(r)
+            req = SimpleNamespace(prompt=prompt, extra={}, sampling_params=None)
+            try:
+                with cache.scope():
+                    results[r] = stages[r].forward(req, server_args=SimpleNamespace())
+            except BaseException as exc:  # noqa: BLE001
+                errors[r] = exc
+
+        ts = [threading.Thread(target=_worker, args=(r,)) for r in range(world)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=10.0)
+            assert not t.is_alive()
+        return results, errors
+
+    # 1) Cold miss runs TP LM across all 4 ranks.
+    res1, err1 = _run_batch("hello")
+    assert all(e is None for e in err1)
+    assert lm_calls == [1, 1, 1, 1]
+    for r in range(world):
+        assert res1[r].prompt_embeds[0].shape == (3, 8)
+        assert torch.allclose(res1[r].prompt_embeds[0].float(), torch.full((3, 8), 2.0))
+
+    # 2) Exact repeat hits CondCache on rank 0 without invoking TP LM.
+    res2, err2 = _run_batch("hello")
+    assert all(e is None for e in err2)
+    assert lm_calls == [1, 1, 1, 1]
+    for r in range(world):
+        assert torch.equal(res2[r].prompt_embeds[0], res1[0].prompt_embeds[0])
+
+    # 3) Rank-0 error propagates cleanly to all peers without hanging.
+    _, err3 = _run_batch("BAD")
+    assert isinstance(err3[0], ValueError)
+    assert all(isinstance(err3[r], RuntimeError) for r in range(1, world))
+
+
+def test_quantized_tier_requires_high_quality(monkeypatch):
+    from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+        Magi2BasePipelineConfig,
+    )
+    from sglang.multimodal_gen.configs.sample.magi2 import Magi2BaseSamplingParams
+
+    config = Magi2BasePipelineConfig()
+
+    def check(**kwargs):
+        Magi2BaseSamplingParams(**kwargs)._validate_with_pipeline_config(config)
+
+    monkeypatch.delenv("SGLANG_MAGI2_BASE_TIER", raising=False)
+    check()
+    monkeypatch.setenv("SGLANG_MAGI2_BASE_TIER", "fp8_experts_sm90")
+    for kwargs in ({}, {"quality": "exact"}):
+        with pytest.raises(ValueError, match="quality='high'"):
+            check(**kwargs)
+    check(quality="high")
+
+    warmup = Magi2BaseSamplingParams()
+    req = SimpleNamespace(
+        fps=25, num_frames=50, reference_groups=None, sampling_params=warmup
+    )
+    warmup.prepare_synthetic_warmup_request_for_queue(
+        req, SimpleNamespace(warmup_num_frames=None)
+    )
+    warmup._validate_with_pipeline_config(config)
+
+
+@pytest.mark.parametrize("grow", ["recv", "send"])
+def test_sdma_fault_is_not_hidden_by_buffer_growth(monkeypatch, grow):
+    from sglang.multimodal_gen.runtime.distributed.device_communicators import sdma_a2a
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: None)
+    state = sdma_a2a.SdmaA2AState()
+    state.inited = True
+    state.armed = [False] * sdma_a2a._RING
+    state.fault_flag = torch.ones(1, dtype=torch.int32)
+    state._send_scratch = torch.empty(8, dtype=torch.uint8)
+    with pytest.raises(sdma_a2a.SdmaTransferError, match="peer wait timed out"):
+        if grow == "recv":
+            state._reserve(state.capacity + 64)
+        else:
+            state._ensure_send_scratch(64, torch.device("cpu"))
+
+
+def test_public_repo_ids_resolve_to_their_pipelines():
+    from sglang.multimodal_gen.registry import get_non_diffusers_pipeline_name
+
+    assert get_non_diffusers_pipeline_name("sand-ai/MAGI-2") == "Magi2BasePipeline"
+    assert get_non_diffusers_pipeline_name("sand-ai/MAGI-2-preview") == "Magi2Pipeline"
