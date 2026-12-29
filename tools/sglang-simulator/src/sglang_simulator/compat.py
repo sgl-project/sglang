@@ -133,6 +133,8 @@ _STR_EXECUTION_FIELDS = (
     "attention_backend prefill_attention_backend decode_attention_backend "
     "sampling_backend moe_runner_backend deepep_mode quantization kv_cache_dtype "
     "ep_dispatch_algorithm dcp_comm_backend "
+    "bf16_gemm_backend fp4_gemm_runner_backend fp8_gemm_runner_backend "
+    "speculative_moe_a2a_backend speculative_moe_runner_backend "
     "cuda_graph_backend_prefill cuda_graph_backend_decode"
 ).split()
 _BOOL_EXECUTION_FIELDS = (

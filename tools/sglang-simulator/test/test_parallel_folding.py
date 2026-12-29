@@ -326,7 +326,6 @@ def test_dcp_pool_sizing(monkeypatch, tp, dcp, budget_mb, rows):
             spec_algorithm=SpeculativeAlgorithm.NONE,
             is_draft_worker=False,
             post_capture_kv_active=False,
-            spec_aux_config=None,
             is_hybrid_swa=False,
             is_hybrid_swa_compress=False,
             use_mla_backend=False,
@@ -382,6 +381,11 @@ def test_execution_flags_preserved_across_cpu_folding_and_pickle(monkeypatch):
     fake_model_cfg = SimpleNamespace(dtype="torch.bfloat16", quantization="fp8")
     launch_cmd = ["--model-path", _base_server_kwargs()["model_path"], "--tp-size", "8"]
     native_opts = {
+        "bf16_gemm_backend": "cutedsl",
+        "fp4_gemm_runner_backend": "flashinfer_cutlass",
+        "fp8_gemm_runner_backend": "deep_gemm",
+        "speculative_moe_a2a_backend": "deepep",
+        "speculative_moe_runner_backend": "flashinfer_trtllm",
         "attention_backend": "fa3",
         "sampling_backend": "flashinfer",
         "moe_runner_backend": "flashinfer_trtllm",
@@ -403,6 +407,11 @@ def test_execution_flags_preserved_across_cpu_folding_and_pickle(monkeypatch):
         **native_opts,
     )
     cpu_neutral = {
+        "bf16_gemm_backend": "auto",
+        "fp4_gemm_runner_backend": "auto",
+        "fp8_gemm_runner_backend": "auto",
+        "speculative_moe_a2a_backend": "none",
+        "speculative_moe_runner_backend": "auto",
         "attention_backend": "torch_native",
         "sampling_backend": "pytorch",
         "moe_runner_backend": "auto",
