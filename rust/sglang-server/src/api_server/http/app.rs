@@ -710,11 +710,8 @@ mod tests {
             ..Default::default()
         };
         server_args.model_config.model_type = Some("inkling_mm_model".into());
-        let Some(Ok(VlmWarmup {
-            prompt: VlmWarmupPrompt::Rendered(chat),
-            ..
-        })) = vlm_warmup(&server_args, Some(&inkling()))
-        else {
+        let warmup = vlm_warmup(&server_args, Some(&inkling())).unwrap().unwrap();
+        let VlmWarmupPrompt::Rendered(chat) = warmup.prompt else {
             panic!("the warmup message must render");
         };
         assert_eq!(chat.image_placeholder, Some(-101));

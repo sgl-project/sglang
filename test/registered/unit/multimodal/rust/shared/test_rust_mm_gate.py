@@ -199,12 +199,12 @@ class TestRustMmGate(CustomTestCase):
         """With HF's default processors, each model on Qwen3-VL's video rule keeps video
         on; Qwen2.5-VL places video differently and stays image-only."""
         cases = (
-            ("Qwen3VLForConditionalGeneration", "qwen3_vl", True),
-            ("Qwen3VLMoeForConditionalGeneration", "qwen3_vl_moe", True),
-            ("Qwen3_5ForConditionalGeneration", "qwen3_5", True),
-            ("Qwen3_5MoeForConditionalGeneration", "qwen3_5_moe", True),
-            ("Qwen4ExpForConditionalGeneration", "qwen4_exp", True),
-            ("Qwen2_5_VLForConditionalGeneration", "qwen2_5_vl", False),
+            ("Qwen3VLForConditionalGeneration", "qwen3_vl", 2),
+            ("Qwen3VLMoeForConditionalGeneration", "qwen3_vl_moe", 2),
+            ("Qwen3_5ForConditionalGeneration", "qwen3_5", 2),
+            ("Qwen3_5MoeForConditionalGeneration", "qwen3_5_moe", 2),
+            ("Qwen4ExpForConditionalGeneration", "qwen4_exp", 2),
+            ("Qwen2_5_VLForConditionalGeneration", "qwen2_5_vl", None),
         )
         for architecture, model_type, video in cases:
             with self.subTest(model_type=model_type):
@@ -223,9 +223,7 @@ class TestRustMmGate(CustomTestCase):
                     ),
                 )
                 spec = host.resolve_spec()
-                self.assertEqual(spec.video is not None, video)
-                if video:
-                    self.assertEqual(spec.video.video_token_id, 2)
+                self.assertEqual(spec.video and spec.video.video_token_id, video)
 
     def test_model_dir_families_refuse_processor_overrides(self):
         """Rust re-reads the processor settings and config.json next to --model-path,

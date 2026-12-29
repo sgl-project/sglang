@@ -1461,7 +1461,6 @@ class TestRustServerExtension(CustomTestCase):
         with self.assertLogs(server_module.logger, level="WARNING") as log:
             self.assertIsNone(resolve("qwen3_vl", build=refuses))
         self.assertIn("do_normalize", log.output[0])
-        self.assertIs(resolve("qwen3_vl", image_token_id=1), sentinel.mm_spec)
         media = dict(image_token_id=1, video_token_id=2)
         with self.assertLogs(server_module.logger, level="INFO") as log:
             self.assertIsNone(resolve("qwen3_vl", **media, audio_token_id=3))

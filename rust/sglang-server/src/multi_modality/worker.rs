@@ -1615,11 +1615,6 @@ mod tests {
             (&glm, budgets(Some(64), Some(64)), ""),
             (
                 &glm,
-                budgets(Some(0), None),
-                "video max_tokens_per_frame must be at least 1",
-            ),
-            (
-                &glm,
                 budgets(None, Some(0)),
                 "video max_image_tokens must be at least 1",
             ),

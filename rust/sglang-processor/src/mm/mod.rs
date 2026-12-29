@@ -243,21 +243,20 @@ impl MmProcessor {
             .map_err(mm_error)?;
 
         let mut outputs: Vec<Option<MmOutputItem>> = (0..order.len()).map(|_| None).collect();
-        for (((item, hash), ranges), &slot) in processed
+        for (((mut item, hash), ranges), &slot) in processed
             .into_iter()
             .zip(hashes)
             .zip(expanded.feature_ranges)
             .zip(&order)
         {
-            let mut aux = item.aux;
             // SGLang names K2.5's grid like every other family's.
-            if let Some((name, _)) = aux.iter_mut().find(|(name, _)| name == "grid_thws") {
+            if let Some((name, _)) = item.aux.iter_mut().find(|(name, _)| name == "grid_thws") {
                 *name = "image_grid_thw".into();
             }
             outputs[slot] = Some(MmOutputItem {
                 modality: item.modality,
                 feature: item.feature,
-                aux,
+                aux: item.aux,
                 offsets: ranges.iter().map(|r| (r.start, r.end - 1)).collect(),
                 hash,
             });
@@ -424,29 +423,21 @@ fn decode_audio(bytes: &[u8]) -> Result<MmDecoded, ProcessorError> {
     if !wav && !bytes.starts_with(b"fLaC") {
         return Err("audio: only WAV and FLAC input is supported".into());
     }
-    let DecodedMedia::Audio {
-        samples,
-        sample_rate,
-        channels,
-    } = audio::decode(bytes, &limits).map_err(mm_error)?
-    else {
-        unreachable!("the audio decoder gives audio");
-    };
+    let mut media = audio::decode(bytes, &limits).map_err(mm_error)?;
     // The decoder refuses more than two channels. FFmpeg leaves a float output's
     // matrix unnormalized: each channel at 1/sqrt(2).
-    let samples = if channels == 2 {
-        (samples.chunks_exact(2))
+    if let DecodedMedia::Audio {
+        samples, channels, ..
+    } = &mut media
+        && *channels == 2
+    {
+        *samples = (samples.chunks_exact(2))
             .map(|pair| pair[0] * FRAC_1_SQRT_2 + pair[1] * FRAC_1_SQRT_2)
-            .collect()
-    } else {
-        samples
-    };
+            .collect();
+        *channels = 1;
+    }
     Ok(MmDecoded {
-        media: DecodedMedia::Audio {
-            samples,
-            sample_rate,
-            channels: 1,
-        },
+        media,
         hash: content_hash_bytes(bytes),
     })
 }
