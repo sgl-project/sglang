@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
-from sglang.kernels.ops.diffusion.common.magi2_cuda import can_use_magi2_refiner_cuda
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 
 @cache_once
 def _module() -> Module:
+    if not current_arch().is_sm_at_least(8):
+        raise RuntimeError("magi2_swiglu7 requires CUDA SM80+")
     return load_jit(
         "magi2_swiglu7",
         cuda_files=["diffusion/magi2_swiglu7.cuh"],
@@ -22,15 +24,12 @@ def _module() -> Module:
     )
 
 
-def try_magi2_swiglu7(x: torch.Tensor) -> torch.Tensor | None:
-    if not (
-        can_use_magi2_refiner_cuda(x)
-        and x.ndim == 2
-        and x.shape[1] % 2 == 0
-        and x.is_contiguous()
-        and x.data_ptr() % 4 == 0
-    ):
-        return None
+def magi2_swiglu7(x: torch.Tensor) -> torch.Tensor:
+    """Bit-exact BF16 interleaved SwiGLU-7 activation (gate/up clamped to [-7, 7])."""
+    mod = _module()
     output = x.new_empty((x.shape[0], x.shape[1] // 2))
-    _module().run(output, x)
+    mod.run(output, x)
     return output
+
+
+__all__ = ["magi2_swiglu7"]

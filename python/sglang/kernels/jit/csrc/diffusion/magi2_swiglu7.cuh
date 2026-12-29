@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+#pragma once
+
 #include <sgl_kernel/tensor.h>  // For TensorMatcher and symbolic dimensions
 
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel and BF16 types
@@ -31,19 +33,28 @@ void magi2_swiglu7(tvm::ffi::TensorView output, tvm::ffi::TensorView input) {
   auto rows = SymbolicSize{"rows"};
   auto width = SymbolicSize{"width"};
   auto device = SymbolicDevice{};
-  TensorMatcher({rows, width}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).verify(output);
-  TensorMatcher({rows, 2 * width.unwrap()}).with_dtype<bf16_t>().with_device<kDLCUDA>(device).verify(input);
-  RuntimeCheck(
-      reinterpret_cast<uintptr_t>(input.data_ptr()) % alignof(bf16x2_t) == 0, "Interleaved input is unaligned");
-  const int64_t count = rows.unwrap() * width.unwrap();
-  if (count > 0) {
-    const auto blocks = std::min<int64_t>(div_ceil(count, int64_t(kThreads)), 131072);
-    LaunchKernel(blocks, kThreads, device.unwrap())(
-        magi2_swiglu7_kernel,
-        static_cast<const bf16x2_t*>(input.data_ptr()),
-        static_cast<bf16_t*>(output.data_ptr()),
-        count);
-  }
+  device.set_options<kDLCUDA>();
+
+  TensorMatcher({rows, width})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .verify(output);
+  const auto w = width.unwrap();
+  TensorMatcher({rows, 2 * w})  //
+      .with_dtype<bf16_t>()
+      .with_device(device)
+      .ensure_alignment(alignof(bf16x2_t))
+      .verify(input);
+
+  const auto count = rows.unwrap() * w;
+  if (count == 0) return;
+
+  const auto blocks = std::min<int64_t>(div_ceil(count, kThreads), 131072);
+  LaunchKernel(blocks, kThreads, device.unwrap())(
+      magi2_swiglu7_kernel,
+      static_cast<const bf16x2_t*>(input.data_ptr()),
+      static_cast<bf16_t*>(output.data_ptr()),
+      count);
 }
 
 }  // namespace

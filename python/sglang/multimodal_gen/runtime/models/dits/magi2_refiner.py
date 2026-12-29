@@ -14,13 +14,11 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.attention.flex_attention import BlockMask, create_mask, flex_attention
 
-from sglang.kernels.ops.diffusion.activation.magi2_swiglu7_jit import try_magi2_swiglu7
-from sglang.kernels.ops.diffusion.common.magi2_cuda import can_use_magi2_refiner_cuda
-from sglang.kernels.ops.diffusion.norm.magi2_residual_rmsnorm_jit import (
-    try_magi2_residual_rmsnorm,
-)
-from sglang.kernels.ops.diffusion.rope.magi2_qk_norm_rope_jit import (
-    try_magi2_qk_norm_rope,
+from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.diffusion import (
+    magi2_qk_norm_rope,
+    magi2_residual_rmsnorm,
+    magi2_swiglu7,
 )
 from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2RefinerArchConfig,
@@ -58,17 +56,31 @@ MAGI2_REFINER_FORWARD_KWARGS = frozenset(
 )
 
 
+def _use_eager_bf16_cuda(x: torch.Tensor) -> bool:
+    return (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and not torch.compiler.is_compiling()
+        and not torch.is_grad_enabled()
+    )
+
+
 def _add_and_norm(
     x: torch.Tensor,
     delta: torch.Tensor,
     norm: Magi2ModalityRMSNorm,
     modality_ids: torch.Tensor,
+    *,
+    use_fused: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    fused = try_magi2_residual_rmsnorm(
-        x, delta, norm.weight, modality_ids if norm.num_modality > 1 else None, norm.eps
-    )
-    if fused is not None:
-        return fused
+    if use_fused:
+        return magi2_residual_rmsnorm(
+            x,
+            delta,
+            norm.weight,
+            modality_ids if norm.num_modality > 1 else None,
+            norm.eps,
+        )
     residual = x + delta
     return residual, norm(residual, modality_ids)
 
@@ -98,6 +110,11 @@ class Magi2RefinerDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.hidden_size = arch.hidden_size
         self.num_attention_heads = arch.num_attention_heads
         self.num_channels_latents = arch.num_channels_latents
+        self._can_use_fused_residual_rmsnorm = (
+            current_arch().is_sm_at_least(8)
+            and arch.hidden_size == 4096
+            and arch.num_modality in (1, 3)
+        )
 
         self.pre_adapter = Magi2PreAdapter(arch)
         self.blocks = nn.ModuleList(
@@ -170,9 +187,9 @@ class Magi2RefinerDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
 
         if (
-            can_use_magi2_refiner_cuda(rows)
+            self._can_use_fused_residual_rmsnorm
+            and _use_eager_bf16_cuda(rows)
             and rows.shape[0] >= 16
-            and rows.shape[-1] == 4096
             and self.blocks[0]._compiled_call_impl is None
         ):
             # Defer the MLP residual to the next block, where its pre-norm weights
@@ -214,6 +231,14 @@ class Magi2RefinerAttention(nn.Module):
         self.head_dim = config.head_dim
         self.num_heads = config.num_attention_heads
         self.num_kv_heads = config.num_query_groups
+        self._can_use_fused_qk_norm_rope = (
+            current_arch().is_sm_at_least(8)
+            and self.num_heads == 32
+            and self.num_kv_heads == 8
+            and self.head_dim == 128
+            and config.rotary_dim == 96
+            and num_modality in (1, 3)
+        )
         qkv_out = (self.num_heads + 2 * self.num_kv_heads) * self.head_dim
 
         self.pre_norm = Magi2ModalityRMSNorm(hidden, num_modality=num_modality)
@@ -247,16 +272,15 @@ class Magi2RefinerAttention(nn.Module):
         tokens = qkv.shape[0]
         q_width = self.num_heads * self.head_dim
         kv_width = self.num_kv_heads * self.head_dim
-        q, k, v = qkv.split([q_width, kv_width, kv_width], dim=-1)
-        q = q.view(tokens, self.num_heads, self.head_dim)
-        k = k.view(tokens, self.num_kv_heads, self.head_dim)
-        v = v.view(tokens, self.num_kv_heads, self.head_dim)
 
         # KNOWN DEVIATION: the reference carries q and k in fp32 from the norm through
         # the rotary. The norms still reduce in fp32 internally.
-        fused_qk = None
-        if self.num_heads == 32 and self.num_kv_heads == 8 and self.head_dim == 128:
-            fused_qk = try_magi2_qk_norm_rope(
+        if (
+            self._can_use_fused_qk_norm_rope
+            and _use_eager_bf16_cuda(qkv)
+            and tokens >= 16
+        ):
+            q, k = magi2_qk_norm_rope(
                 qkv,
                 rope,
                 self.q_norm.weight,
@@ -265,14 +289,19 @@ class Magi2RefinerAttention(nn.Module):
                 self.q_norm.eps,
                 self.k_norm.eps,
             )
-        if fused_qk is None:
+            v = qkv.narrow(-1, q_width + kv_width, kv_width).view(
+                tokens, self.num_kv_heads, self.head_dim
+            )
+        else:
+            q, k, v = qkv.split([q_width, kv_width, kv_width], dim=-1)
+            q = q.view(tokens, self.num_heads, self.head_dim)
+            k = k.view(tokens, self.num_kv_heads, self.head_dim)
+            v = v.view(tokens, self.num_kv_heads, self.head_dim)
             q = self.q_norm(q, modality_ids)
             k = self.k_norm(k, modality_ids)
             sin, cos = rope.tensor_split(2, -1)
             q = apply_partial_rope(q, cos, sin)
             k = apply_partial_rope(k, cos, sin)
-        else:
-            q, k = fused_qk
 
         out = self.attention(q, k, v, grid=grid)
         gated = fused_attn_head_gate(out, gate) if request_allows("lossless") else None
@@ -287,6 +316,7 @@ class Magi2RefinerMLP(nn.Module):
         super().__init__()
         hidden = config.hidden_size
         inter = config.ffn_hidden_size
+        self._can_use_fused_swiglu7 = current_arch().is_sm_at_least(8)
         self.pre_norm = Magi2ModalityRMSNorm(hidden, num_modality=num_modality)
         self.up_gate_proj = Magi2ModalityLinear(
             hidden, 2 * inter, num_modality=num_modality
@@ -302,8 +332,9 @@ class Magi2RefinerMLP(nn.Module):
     ) -> torch.Tensor:
         h = self.pre_norm(x, modality_ids) if normalized is None else normalized
         up_gate = self.up_gate_proj(h, modality_ids)
-        h = try_magi2_swiglu7(up_gate)
-        if h is None:
+        if self._can_use_fused_swiglu7 and _use_eager_bf16_cuda(up_gate):
+            h = magi2_swiglu7(up_gate)
+        else:
             h = swiglu7_interleaved(up_gate)
         del up_gate
         return self.down_proj(h, modality_ids)
@@ -321,6 +352,11 @@ class Magi2RefinerBlock(nn.Module):
     ) -> None:
         super().__init__()
         num_modality = config.num_modality if layer_idx in config.mm_layers else 1
+        self._can_use_fused_residual_rmsnorm = (
+            current_arch().is_sm_at_least(8)
+            and config.hidden_size == 4096
+            and num_modality in (1, 3)
+        )
         self.attention = Magi2RefinerAttention(
             config, num_modality=num_modality, attention=attention
         )
@@ -336,11 +372,21 @@ class Magi2RefinerBlock(nn.Module):
         residual_delta: torch.Tensor | None = None,
         defer_mlp_residual: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        # ATen switches to a multi-warp reduction below 16 rows, changing FP32 rounding.
+        use_fused_resnorm = (
+            self._can_use_fused_residual_rmsnorm
+            and _use_eager_bf16_cuda(x)
+            and x.shape[0] >= 16
+        )
         modalities = layout.modality_ids
         normalized = None
         if residual_delta is not None:
             x, normalized = _add_and_norm(
-                x, residual_delta, self.attention.pre_norm, modalities
+                x,
+                residual_delta,
+                self.attention.pre_norm,
+                modalities,
+                use_fused=use_fused_resnorm,
             )
         delta = self.attention(
             x, rope=rope, layout=layout, grid=grid, normalized=normalized
@@ -348,7 +394,13 @@ class Magi2RefinerBlock(nn.Module):
         del normalized
 
         if defer_mlp_residual:
-            x, normalized = _add_and_norm(x, delta, self.mlp.pre_norm, modalities)
+            x, normalized = _add_and_norm(
+                x,
+                delta,
+                self.mlp.pre_norm,
+                modalities,
+                use_fused=use_fused_resnorm,
+            )
             del delta
             return x, self.mlp(x, modality_ids=modalities, normalized=normalized)
         x = x + delta

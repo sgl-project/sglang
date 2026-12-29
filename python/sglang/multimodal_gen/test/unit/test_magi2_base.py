@@ -4680,11 +4680,7 @@ def test_should_warmup_magi2_vae_on_load_isolates_rocm_env(monkeypatch):
 )
 @torch.inference_mode()
 def test_magi2_refiner_sm90_plus_and_turbo_upsample_cuda_fold():
-    """Verify SM90+ refiner unlock and CUDA folded TurboVAE upsample parity + exact gate."""
-    from sglang.kernels.ops.diffusion.common.magi2_cuda import (
-        REFINER_CUDA_CAPS,
-        can_use_magi2_refiner_cuda,
-    )
+    """Verify CUDA folded TurboVAE upsample parity + exact gate."""
     from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
         VaeFastPathGate,
         register_vae_fast_path_gate,
@@ -4692,11 +4688,6 @@ def test_magi2_refiner_sm90_plus_and_turbo_upsample_cuda_fold():
     )
     from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import (
         Magi2TurboUpsample,
-    )
-
-    x_ref = torch.empty((16, 4096), device="cuda", dtype=torch.bfloat16)
-    assert can_use_magi2_refiner_cuda(x_ref) is (
-        torch.cuda.get_device_capability() in REFINER_CUDA_CAPS
     )
 
     gen = torch.Generator(device="cuda").manual_seed(67)

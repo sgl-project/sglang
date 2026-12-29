@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+#pragma once
+
 #include <sgl_kernel/tensor.h>  // For TensorMatcher and symbolic dimensions
 
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel and BF16 types
@@ -88,34 +90,34 @@ void magi2_residual_rmsnorm(
     tvm::ffi::Optional<tvm::ffi::TensorView> modalities,
     float eps) {
   using namespace host;
+  const auto num_modalities = modalities.has_value() ? 3 : 1;
   auto rows = SymbolicSize{"rows"};
-  auto weight_size = SymbolicSize{"weight_size"};
   auto device = SymbolicDevice{};
-  TensorMatcher({rows, kWidth})
+  device.set_options<kDLCUDA>();
+
+  TensorMatcher({rows, kWidth})  //
       .with_dtype<bf16_t>()
-      .with_device<kDLCUDA>(device)
+      .with_device(device)
+      .ensure_alignment(alignof(BFloat4))
       .verify(input)
       .verify(delta)
       .verify(residual)
       .verify(normalized);
-  TensorMatcher({weight_size}).with_dtype<Weight>().template with_device<kDLCUDA>(device).verify(gamma);
-  const auto size = weight_size.unwrap();
-  RuntimeCheck(rows.unwrap() >= 16, "Expected at least 16 rows");
-  RuntimeCheck(
-      size == kWidth || (modalities.has_value() && size == 3 * kWidth), "Expected one or three modality weights");
-  RuntimeCheck(
-      reinterpret_cast<uintptr_t>(input.data_ptr()) % alignof(BFloat4) == 0 &&
-          reinterpret_cast<uintptr_t>(delta.data_ptr()) % alignof(BFloat4) == 0 &&
-          reinterpret_cast<uintptr_t>(residual.data_ptr()) % alignof(BFloat4) == 0 &&
-          reinterpret_cast<uintptr_t>(normalized.data_ptr()) % alignof(BFloat4) == 0,
-      "Expected eight-byte alignment");
+  TensorMatcher({num_modalities * kWidth})  //
+      .with_dtype<Weight>()
+      .with_device(device)
+      .verify(gamma);
+
+  const auto num_rows = rows.unwrap();
+  CHECK_HOST(num_rows >= 16) << num_rows;
 
   const int64_t* tags = nullptr;
   if (modalities.has_value()) {
-    TensorMatcher({rows}).with_dtype<int64_t>().with_device<kDLCUDA>(device).verify(modalities.value());
+    TensorMatcher({rows}).with_dtype<int64_t>().with_device(device).verify(modalities.value());
     tags = static_cast<const int64_t*>(modalities.value().data_ptr());
   }
-  LaunchKernel(div_ceil(rows.unwrap(), int64_t(kRowsPerBlock)), dim3(kLanes, kRowsPerBlock), device.unwrap())(
+
+  LaunchKernel(div_ceil(num_rows, kRowsPerBlock), dim3(kLanes, kRowsPerBlock), device.unwrap())(
       residual_norm_kernel<Weight>,
       static_cast<const BFloat4*>(input.data_ptr()),
       static_cast<const BFloat4*>(delta.data_ptr()),
@@ -123,8 +125,8 @@ void magi2_residual_rmsnorm(
       tags,
       static_cast<BFloat4*>(residual.data_ptr()),
       static_cast<BFloat4*>(normalized.data_ptr()),
-      rows.unwrap(),
-      int(size / kWidth),
+      num_rows,
+      num_modalities,
       eps);
 }
 
