@@ -472,16 +472,18 @@ def _align_small_kernel(
     NB_BLOCK: tl.constexpr,
 ):
     """One program: local-id mapping + per-expert counting + BLOCK_M-padded slot sort for n <= BLOCK
-    routed slots. Same contract as the sgl_kernel path: sorted_ptr[cap] (sentinel = n for padding),
+    routed slots; non-local slots are dropped. Writes sorted_ptr[cap] (sentinel = n for padding),
     expert_ptr[num_blocks] (-1 for unused blocks), num_post_ptr[1]."""
     offs = tl.arange(0, BLOCK)
     e_offs = tl.arange(0, E)
     local = tl.load(ids_ptr + offs, mask=offs < n, other=-1) - local_start
     ok = (offs < n) & (local >= 0) & (local < E)
     hit = ok[:, None] & (local[:, None] == e_offs[None, :])
-    blocks = (tl.sum(hit.to(tl.int32), axis=0) + BLOCK_M - 1) // BLOCK_M
-    cum = tl.cumsum(blocks, axis=0)
-    start = tl.sum(tl.where(hit, (cum - blocks)[None, :], 0), axis=1)
+    counts = tl.sum(hit.to(tl.int32), axis=0)
+    blocks = (counts + BLOCK_M - 1) // BLOCK_M
+    start = tl.cumsum(blocks, axis=0) - blocks
+    used = tl.sum(blocks, axis=0)
+    first_block = tl.sum(tl.where(hit, start[None, :], 0), axis=1)
     # 0-based rank among the slots of the same expert
     earlier = (
         ok[None, :]
@@ -489,14 +491,34 @@ def _align_small_kernel(
         & (offs[None, :] < offs[:, None])
     )
     rank = tl.sum(earlier.to(tl.int32), axis=1)
-    # sentinels first, then the used positions
+    # Nothing orders the stores of different warps, so no two stores below write the same address.
+    # sorted_ptr: the slots, the padding behind each expert's slots, the unused tail
+    tl.store(sorted_ptr + first_block * BLOCK_M + rank, offs.to(tl.int32), mask=ok)
+    j = tl.arange(0, BLOCK_M)
+    tl.store(
+        sorted_ptr + (start * BLOCK_M + counts)[:, None] + j[None, :],
+        tl.full((E, BLOCK_M), 0, tl.int32) + n,
+        mask=j[None, :] < (blocks * BLOCK_M - counts)[:, None],
+    )
     po = tl.arange(0, CAP_BLOCK)
-    tl.store(sorted_ptr + po, tl.full((CAP_BLOCK,), 0, tl.int32) + n, mask=po < cap)
-    tl.store(sorted_ptr + start * BLOCK_M + rank, offs.to(tl.int32), mask=ok)
+    tl.store(
+        sorted_ptr + po,
+        tl.full((CAP_BLOCK,), 0, tl.int32) + n,
+        mask=(po >= used * BLOCK_M) & (po < cap),
+    )
+    # expert_ptr: the first slot of a block labels it, then the unused tail
+    tl.store(
+        expert_ptr + first_block + rank // BLOCK_M,
+        local.to(tl.int32),
+        mask=ok & (rank % BLOCK_M == 0),
+    )
     bo = tl.arange(0, NB_BLOCK)
-    owner = tl.sum((cum[None, :] <= bo[:, None]).to(tl.int32), axis=1)
-    tl.store(expert_ptr + bo, tl.where(owner < E, owner, -1), mask=bo < num_blocks)
-    tl.store(num_post_ptr, tl.sum(blocks, axis=0) * BLOCK_M)
+    tl.store(
+        expert_ptr + bo,
+        tl.full((NB_BLOCK,), -1, tl.int32),
+        mask=(bo >= used) & (bo < num_blocks),
+    )
+    tl.store(num_post_ptr, used * BLOCK_M)
 
 
 ALIGN_SMALL_MAX = 64
@@ -625,15 +647,16 @@ def moe_align_block_size_triton(
 
 
 def moe_align_block_size(topk_ids, num_local_experts, local_start, block_m):
-    if (
-        topk_ids.numel() >= ALIGN_TRITON_MIN
-        and num_local_experts & (num_local_experts - 1) == 0
+    # tl.arange in the Triton kernels needs powers of two
+    pow2 = (
+        num_local_experts & (num_local_experts - 1) == 0
         and block_m & (block_m - 1) == 0
-    ):
+    )
+    if topk_ids.numel() >= ALIGN_TRITON_MIN and pow2:
         return moe_align_block_size_triton(
             topk_ids, num_local_experts, local_start, block_m
         )
-    if topk_ids.numel() <= ALIGN_SMALL_MAX and ALIGN_BACKEND != "torch":
+    if topk_ids.numel() <= ALIGN_SMALL_MAX and pow2 and ALIGN_BACKEND != "torch":
         return moe_align_block_size_small(
             topk_ids, num_local_experts, local_start, block_m
         )
