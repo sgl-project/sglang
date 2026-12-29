@@ -137,6 +137,7 @@ def _layer_norm_fwd_1pass_kernel(
     Q=None,
     S=None,
     QUANT: tl.constexpr = False,
+    STORE_STATS: tl.constexpr = True,
 ):
     if USE_GDC:
         tl.extra.cuda.gdc_wait()
@@ -183,10 +184,10 @@ def _layer_norm_fwd_1pass_kernel(
     # Compute mean and variance per row (reduce along axis 1)
     if not IS_RMS_NORM:
         mean = tl.sum(x, axis=1) / N  # Shape: [ROWS_PER_BLOCK]
-        # Store mean for each row
-        mean_offsets = group * M + rows
-        mean_mask = rows < M
-        tl.store(Mean + mean_offsets, mean, mask=mean_mask)
+        if STORE_STATS:
+            mean_offsets = group * M + rows
+            mean_mask = rows < M
+            tl.store(Mean + mean_offsets, mean, mask=mean_mask)
         # Broadcast mean back to 2D for subtraction
         xbar = tl.where(mask, x - mean[:, None], 0.0)
         var = tl.sum(xbar * xbar, axis=1) / N  # Shape: [ROWS_PER_BLOCK]
@@ -197,10 +198,10 @@ def _layer_norm_fwd_1pass_kernel(
 
     rstd = tl.rsqrt(var + eps)  # Shape: [ROWS_PER_BLOCK]
 
-    # Store rstd for each row
-    rstd_offsets = group * M + rows
-    rstd_mask = rows < M
-    tl.store(Rstd + rstd_offsets, rstd, mask=rstd_mask)
+    if STORE_STATS:
+        rstd_offsets = group * M + rows
+        rstd_mask = rows < M
+        tl.store(Rstd + rstd_offsets, rstd, mask=rstd_mask)
 
     # Load weights and biases (broadcast across rows)
     w_offsets = cols + group * N
@@ -280,6 +281,7 @@ def _layer_norm_fwd(
     is_rms_norm=False,
     activation: str = "swish",
     quant_heads: int = 0,
+    return_stats: bool = True,
 ):
     M, N = x.shape
     if group_size is None:
@@ -306,12 +308,18 @@ def _layer_norm_fwd(
     else:
         out = torch.empty_like(x)
     assert out.stride(-1) == 1
+    # return_stats=False returns (out, None, None): no per-row statistics
+    # are allocated or written.
     mean = (
         torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
-        if not is_rms_norm
+        if return_stats and not is_rms_norm
         else None
     )
-    rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
+    rstd = (
+        torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
+        if return_stats
+        else None
+    )
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
@@ -379,6 +387,7 @@ def _layer_norm_fwd(
             IS_RMS_NORM=is_rms_norm,
             num_warps=num_warps,
             ACTIVATION=activation,
+            STORE_STATS=return_stats,
             **pdl_kwargs,
             **quant,
         )
@@ -441,7 +450,7 @@ def rms_norm_gated(
             )
         if z is not None:
             z = z.reshape_as(x)
-    y, mean, rstd = _layer_norm_fwd(
+    y, _, _ = _layer_norm_fwd(
         x,
         weight,
         bias,
@@ -451,7 +460,7 @@ def rms_norm_gated(
         norm_before_gate=norm_before_gate,
         is_rms_norm=is_rms_norm,
         activation=activation,
-        **({"return_stats": False} if _is_npu else {}),
+        return_stats=False,
     )
     return y.reshape(x_shape_og)
 

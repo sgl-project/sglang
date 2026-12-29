@@ -118,7 +118,7 @@ class TestWeightVersionSpans(CustomTestCase):
         return response.json()
 
     def _current_version(self):
-        response = requests.get(f"{self.base_url}/get_model_info", timeout=30)
+        response = requests.get(f"{self.base_url}/model_info", timeout=30)
         self.assertEqual(response.status_code, 200)
         return response.json()["weight_version"]
 

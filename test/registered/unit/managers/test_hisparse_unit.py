@@ -876,7 +876,7 @@ class TestHiSparseUnit(unittest.TestCase):
             self.allocator,
             0,
             tree_cache=queue.tree_cache,
-            hisparse=True,
+            hisparse=self.coordinator,
             bind_window_tails=binds_window_tails(
                 queue.token_to_kv_pool, self.allocator
             ),
