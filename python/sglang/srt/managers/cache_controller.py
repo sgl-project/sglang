@@ -377,8 +377,10 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 
 
 class HiCacheController:
-    # Default for controllers built without __init__ (unit tests read backup_skip).
+    # Some unit tests construct controllers without running __init__.
     storage_backend = None
+    attn_tp_group = None
+    tp_group = None
 
     def __init__(
         self,
