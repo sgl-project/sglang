@@ -15,6 +15,9 @@ maybe_stub_sgl_kernel()
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -135,14 +138,13 @@ class TestHeldRowAdmission(CustomTestCase):
         s.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
         )
-        s.get_prefill_adder_class = lambda: adder_class
+        s._create_prefill_adder = lambda **kwargs: adder_class()
         s.page_size = 1
         s.tree_cache = RadixCache.create_simulated()
         s.token_to_kv_pool_allocator = SimpleNamespace(
             state_slots=None, pools_share_memory=False
         )
         s.tree_cache.token_to_kv_pool_allocator = s.token_to_kv_pool_allocator
-        s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
         s.max_prefill_tokens = 1 << 20
         s.is_mixed_chunk = False
         s.priority_scheduling_preemption_threshold = 0
@@ -310,15 +312,15 @@ class TestHeldRowAdmission(CustomTestCase):
             running=running,
             final_chunk=dummy_chunk,
             waiting=[sib1, sib2, unrelated],
-            adder_class=PrefillAdder,
         )
+        del s._create_prefill_adder
         s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         s.tree_cache = cache
         s.token_to_kv_pool_allocator = allocator
         s.req_to_token_pool = req_pool
         s.max_running_requests = 16
         s.chunked_prefill_size = chunked_prefill_size
-        s.new_token_ratio_tracker = SimpleNamespace(current=1.0)
+        s.decode_token_estimator = DecodeTokenEstimator.fixed(1.0)
         s._ack_waiting_health_checks = Mock()
         s._maybe_log_schedule_decision = Mock()
         running_batch = ScheduleBatch(reqs=running, batch_is_full=True)

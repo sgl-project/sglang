@@ -125,7 +125,7 @@ def test_peer_cuda_device_uses_the_ulysses_group_mapping():
     with (
         patch(f"{_IPC}.socket.gethostname", return_value="node-a"),
         patch(f"{_IPC}.dist.get_world_size", return_value=2),
-        patch(f"{_IPC}.dist.all_gather_object", side_effect=gather),
+        patch(f"{_IPC}.gather_values", side_effect=gather),
     ):
         assert _peer_cuda_device(group, rank=1, device=3) == 2
 
@@ -381,6 +381,7 @@ def test_multi_rank_tile_floor_follows_topology_and_max_sm(
             _StreamMemOps=MagicMock(),
             load_ipc_a2a_sync=MagicMock(),
             _sm_count=MagicMock(return_value=local_sms),
+            gather_values=MagicMock(side_effect=gather_profiles),
         ),
         patch.multiple(
             f"{_MULTI}.torch",
@@ -399,7 +400,6 @@ def test_multi_rank_tile_floor_follows_topology_and_max_sm(
             f"{_MULTI}.dist",
             get_rank=MagicMock(return_value=0),
             get_world_size=MagicMock(return_value=world),
-            all_gather_object=MagicMock(side_effect=gather_profiles),
             all_reduce=MagicMock(side_effect=reduce_min),
         ),
         patch("ctypes.CDLL"),

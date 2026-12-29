@@ -4738,6 +4738,10 @@ class UnifiedRadixCache(BasePrefixCache):
             self.prefetch_loaded_storage_start_by_reqid.pop(request, None),
         )
 
+    def pop_prefetch_rejected_tokens(self, request: CacheRequestHandle) -> int:
+        """Pop the HBM-rejected token count recorded for a failed prefetch."""
+        return self.linker.rejected_tokens.pop(request, 0) if self.linker else 0
+
     def staged_storage_prefix_end(self, request: CacheRequestHandle) -> int:
         if self.buffer_pipeline is None:
             return 0
