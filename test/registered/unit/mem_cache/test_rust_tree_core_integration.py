@@ -3304,11 +3304,7 @@ def test_full_load_back_does_not_pin_restored_ancestor_aux(
         submissions.append(node_id)
         return full
 
-    cache.cache_controller = SimpleNamespace(
-        load=load,
-        write_policy="write_back",
-        finish_load_submissions=lambda: None,
-    )
+    cache.cache_controller = SimpleNamespace(load=load, write_policy="write_back")
     cache.load_back_threshold = 10
     cache._build_sidecar_transfers = Mock(return_value=[])
     assert cache.load_back(child, req=None)

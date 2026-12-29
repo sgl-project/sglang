@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import torch
@@ -306,15 +307,46 @@ class BaseTpWorker(ABC):
         if self.hicache_layer_transfer_counter is not None:
             self.hicache_layer_transfer_counter.set_consumer(consumer_index)
 
-    def forward_batch_embedding(self, batch: ScheduleBatch):
+    def finish_hicache_consumer(
+        self, consumer_index: int, *, warn_unawaited: bool = True
+    ) -> int:
+        counter = self.hicache_layer_transfer_counter
+        if counter is None or consumer_index < 0:
+            return 0
+        from sglang.srt.managers.cache_controller import LayerDoneCounter
+
+        if isinstance(counter, LayerDoneCounter):
+            return counter.finish_consumer(
+                consumer_index, warn_unawaited=warn_unawaited
+            )
+        return 0
+
+    @contextmanager
+    def _hicache_consumer_scope(self, batch: Optional[ScheduleBatch]):
+        if batch is None:
+            yield
+            return
         self.set_hicache_consumer(batch.hicache_consumer_index)
-        forward_batch = ForwardBatch.init_new(
-            batch,
-            self.model_runner,
-            return_hidden_states_before_norm=False,
-        )
-        output = self.model_runner.forward(forward_batch)
-        return output.logits_output, output.can_run_graph
+        failed = False
+        try:
+            yield
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            self.finish_hicache_consumer(
+                batch.hicache_consumer_index, warn_unawaited=not failed
+            )
+
+    def forward_batch_embedding(self, batch: ScheduleBatch):
+        with self._hicache_consumer_scope(batch):
+            forward_batch = ForwardBatch.init_new(
+                batch,
+                self.model_runner,
+                return_hidden_states_before_norm=False,
+            )
+            output = self.model_runner.forward(forward_batch)
+            return output.logits_output, output.can_run_graph
 
 
 class TpModelWorker(BaseTpWorker):
@@ -733,12 +765,35 @@ class TpModelWorker(BaseTpWorker):
         return_iteration_ids: bool = False,
         input_ids_from_graph: bool = False,
     ) -> GenerationBatchResult:
+        with self._hicache_consumer_scope(batch):
+            return self._forward_batch_generation(
+                batch,
+                forward_batch=forward_batch,
+                pp_proxy_tensors=pp_proxy_tensors,
+                is_verify=is_verify,
+                skip_attn_backend_init=skip_attn_backend_init,
+                capture_hidden_mode=capture_hidden_mode,
+                pp_loras=pp_loras,
+                return_iteration_ids=return_iteration_ids,
+                input_ids_from_graph=input_ids_from_graph,
+            )
+
+    def _forward_batch_generation(
+        self,
+        batch: Optional[ScheduleBatch],
+        forward_batch: Optional[ForwardBatch] = None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        is_verify: bool = False,
+        skip_attn_backend_init: Optional[bool] = None,  # deprecated
+        *,
+        capture_hidden_mode: Optional[CaptureHiddenMode] = None,
+        pp_loras: Optional[set[Optional[str]]] = None,
+        return_iteration_ids: bool = False,
+        input_ids_from_graph: bool = False,
+    ) -> GenerationBatchResult:
         # Get forward batch from schedule batch
         folded = None
         if batch is not None:
-            # update the consumer index of hicache to the running batch
-            self.set_hicache_consumer(batch.hicache_consumer_index)
-
             if get_exec().features.enable_encoder_swa_bounded_replay:
                 from sglang.srt.model_executor.encoder_swa_replay import (
                     apply_folded_extend,

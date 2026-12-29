@@ -930,7 +930,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         cutting a storage prefetch short."""
         return False
 
-    def ready_to_load_host_cache(self) -> Any:
+    def ready_to_load_host_cache(self, *, on_demand: bool = False) -> Any:
         """
         Notify the cache controller to start the KV cache loading
         """

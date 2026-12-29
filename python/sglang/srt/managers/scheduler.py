@@ -6096,8 +6096,8 @@ class Scheduler(
 
         if self.enable_hierarchical_cache or self.enable_unified_cache_external_linker:
             # todo (zhiqiang): disable cuda graph execution if hicache loading triggered
-            new_batch.hicache_consumer_index = (
-                self.tree_cache.ready_to_load_host_cache()
+            new_batch.hicache_consumer_index = self.tree_cache.ready_to_load_host_cache(
+                on_demand=True
             )
 
         new_batch.prepare_for_extend()

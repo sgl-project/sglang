@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass
 from functools import partial
 from queue import Empty, Queue
-from typing import TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
 
@@ -104,6 +104,10 @@ class LayerLoadingEvent:
         self.start_event = device_module.Event()  # start event on controller stream
         self._submission: Optional[LayerwiseHostToDevice] = None
 
+    @property
+    def has_layer_window(self) -> bool:
+        return self._layer_window is not None
+
     def complete(self, layer_index: int):
         assert 0 <= layer_index < self._num_layers
         self._load_events[layer_index].record()
@@ -116,12 +120,15 @@ class LayerLoadingEvent:
         submission.advance(self._layer_window)
         self._submission = None if submission.finished else submission
 
-    def finish_submission(self):
-        """Enqueue all remaining layers."""
+    def finish_submission(self) -> int:
+        """Enqueue all remaining layers and return how many were still pending."""
         submission = self._submission
-        if submission is not None:
-            self._submission = None
-            submission.finish()
+        if submission is None:
+            return 0
+        self._submission = None
+        pending = submission.remaining_layers
+        submission.finish()
+        return pending
 
     def wait(self, layer_index: int):
         submission = self._submission
@@ -154,13 +161,9 @@ class LayerDoneCounter:
         self.events = [LayerLoadingEvent(num_layers) for _ in range(self.num_counters)]
         self.producer_index = -1
         self.consumer_index = -1
-
-    def finish_submissions(self):
-        for event in self.events:
-            event.finish_submission()
+        self.unawaited_load_finishes = 0
 
     def update_producer(self):
-        self.finish_submissions()
         self.producer_index = (self.producer_index + 1) % self.num_counters
         assert self.events[self.producer_index].finish_event.query(), (
             "Producer finish event should be ready before being reused."
@@ -170,13 +173,29 @@ class LayerDoneCounter:
     def set_consumer(self, index: int):
         self.consumer_index = index
 
+    def finish_consumer(self, index: int, *, warn_unawaited: bool = True) -> int:
+        """Finish any layers the forward for ``index`` did not wait on."""
+        if index < 0:
+            return 0
+        pending = self.events[index].finish_submission()
+        if pending > 0 and warn_unawaited:
+            self.unawaited_load_finishes += 1
+            logger.warning(
+                "HiCache load-back slot %d had %d/%d un-enqueued layers when "
+                "forward returned (count=%d); a reader skipped wait().",
+                index,
+                pending,
+                self.num_layers,
+                self.unawaited_load_finishes,
+            )
+        return pending
+
     def wait_until(self, threshold: int):
         if self.consumer_index < 0:
             return
         self.events[self.consumer_index].wait(threshold)
 
     def reset(self):
-        self.finish_submissions()
         self.producer_index = -1
         self.consumer_index = -1
 
@@ -257,17 +276,50 @@ class CacheOperation:
         return self.priority < other.priority
 
 
-class HiCacheAck(NamedTuple):
-    start_event: device_module.Event
-    finish_event: device_module.Event
-    node_ids: List[int]
-    num_tokens: int = 0
-    timing_enabled: bool = False
-    # Tokens transferred per host pool (PoolName value -> count).
-    num_tokens_by_pool: Optional[dict[str, int]] = None
-    # Total bytes moved by the op across all pools, including draft piggyback
-    # and sidecar transfers that the per-pool token counts exclude.
-    num_bytes: int = 0
+class HiCacheAck:
+    __slots__ = (
+        "start_event",
+        "_finish_event",
+        "node_ids",
+        "num_tokens",
+        "timing_enabled",
+        "num_tokens_by_pool",
+        "num_bytes",
+        "_submission",
+    )
+
+    def __init__(
+        self,
+        start_event: device_module.Event,
+        finish_event: device_module.Event,
+        node_ids: List[int],
+        num_tokens: int = 0,
+        timing_enabled: bool = False,
+        # Tokens transferred per host pool (PoolName value -> count).
+        num_tokens_by_pool: Optional[dict[str, int]] = None,
+        # Total bytes moved by the op across all pools, including draft piggyback
+        # and sidecar transfers that the per-pool token counts exclude.
+        num_bytes: int = 0,
+        *,
+        submission: Optional[LayerwiseHostToDevice] = None,
+    ):
+        self.start_event = start_event
+        self._finish_event = finish_event
+        self.node_ids = node_ids
+        self.num_tokens = num_tokens
+        self.timing_enabled = timing_enabled
+        self.num_tokens_by_pool = num_tokens_by_pool
+        self.num_bytes = num_bytes
+        self._submission = submission
+
+    @property
+    def finish_event(self) -> device_module.Event:
+        # Finish any pending on-demand layers before exposing the CUDA event.
+        submission = self._submission
+        if submission is not None:
+            self._submission = None
+            submission.finish()
+        return self._finish_event
 
 
 @dataclass
@@ -1191,7 +1243,8 @@ class HiCacheController:
         # Reuse detach's queue wakeups and bounded joins, and fail if any
         # storage thread remains alive before clearing shared state.
         self._stop_storage_threads()
-        self.finish_load_submissions()
+        for ack in self.ack_load_queue:
+            _ = ack.finish_event
 
         self.write_queue.clear()
         self.load_queue.clear()
@@ -1377,11 +1430,7 @@ class HiCacheController:
     ) -> list[L2Transfer]:
         return self._l2_transfers(host_indices, device_indices, pool_transfers)
 
-    def finish_load_submissions(self) -> None:
-        """Enqueue all pending load-back layers before reading load events."""
-        self.layer_done_counter.finish_submissions()
-
-    def start_loading(self) -> int:
+    def start_loading(self, *, on_demand: bool = False) -> int:
         if len(self.load_queue) == 0:
             return -1
 
@@ -1403,18 +1452,26 @@ class HiCacheController:
         transfers = self._l2_load_transfers(
             host_indices, device_indices, pool_transfers
         )
-        submission = self.l2_transfer_engine.begin_host_to_device(
-            transfers,
-            start_event=producer_event.start_event,
-            on_layer_done=producer_event.complete,
-            transfer_layer_id_max=self.transfer_layer_id_max,
-        )
-        if self.kv_storage is None:
+        # Only forwards with a per-layer wait opt into on-demand submission;
+        # KV storage orders page moves on finish_event so it submits eagerly.
+        if on_demand and self.kv_storage is None and producer_event.has_layer_window:
+            submission = self.l2_transfer_engine.begin_host_to_device(
+                transfers,
+                start_event=producer_event.start_event,
+                on_layer_done=producer_event.complete,
+                transfer_layer_id_max=self.transfer_layer_id_max,
+            )
             producer_event.attach_submission(submission)
+            completion = submission.completion
+            ack_submission = None if submission.finished else submission
         else:
-            # Page moves order on the finish event, so it must be recorded now.
-            submission.finish()
-        completion = submission.completion
+            completion = self.l2_transfer_engine.submit_host_to_device(
+                transfers,
+                start_event=producer_event.start_event,
+                on_layer_done=producer_event.complete,
+                transfer_layer_id_max=self.transfer_layer_id_max,
+            )
+            ack_submission = None
 
         if self.kv_storage is not None:
             self.kv_storage.record_host_transfer(
@@ -1432,6 +1489,7 @@ class HiCacheController:
                 timing_enabled=completion.timing_enabled,
                 num_tokens_by_pool=self._num_tokens_by_pool(op),
                 num_bytes=self._transfer_num_bytes(op),
+                submission=ack_submission,
             )
         )
         return producer_id

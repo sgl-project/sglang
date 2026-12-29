@@ -390,7 +390,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             return 0, params.best_match_node
         return loaded_len, params.best_match_node
 
-    def ready_to_load_host_cache(self) -> int:
+    def ready_to_load_host_cache(self, *, on_demand: bool = False) -> int:
         # H2D is submitted in init_load_back to preserve prefill fallback.
         return -1
 

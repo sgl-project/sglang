@@ -5073,13 +5073,6 @@ class UnifiedRadixCache(BasePrefixCache):
 
     # ---- HiCache: Async Event Management ----
 
-    def _count_ready_load_acks(self, cc) -> int:
-        if not cc.ack_load_queue:
-            return 0
-        # A load's finish event is recorded only once all its layers are enqueued.
-        cc.finish_load_submissions()
-        return self._count_ready_acks(cc.ack_load_queue)
-
     def _count_ready_acks(self, ack_queue) -> int:
         ready_count = 0
         for ack in ack_queue:
@@ -5222,7 +5215,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 self._report_storage_totals(self._storage_queue_sizes(extra_pool_names))
         else:
             write_acks = self._count_ready_acks(cc.ack_write_queue)
-            load_acks = self._count_ready_load_acks(cc)
+            load_acks = self._count_ready_acks(cc.ack_load_queue)
             storage_queue_sizes = (
                 self._storage_queue_sizes(extra_pool_names)
                 if self.enable_storage
@@ -5520,7 +5513,7 @@ class UnifiedRadixCache(BasePrefixCache):
             # diverge across ranks.
             finish_count = 0
             if self.pp_rank == 0:
-                finish_count = self._count_ready_load_acks(cc)
+                finish_count = self._count_ready_acks(cc.ack_load_queue)
             # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
             # equal iff reclaim victim order matched on every rank.
             digest = self.tree_core.write_back_duplicate_reclaim_digest
@@ -5533,9 +5526,6 @@ class UnifiedRadixCache(BasePrefixCache):
                 "write_back duplicate-reclaim victims diverged across TP ranks"
             )
 
-        if finish_count > 0:
-            # PP1+ acks on PP0's count, so its own finish events may be unrecorded.
-            cc.finish_load_submissions()
         if self._mamba_host_only_checkpoint():
             self.components[ComponentType.MAMBA].reap_parked_slots()
         while finish_count > 0:
@@ -5958,11 +5948,13 @@ class UnifiedRadixCache(BasePrefixCache):
             if retry is not None and self._backup_specs([retry]) is None:
                 self._release_queued_backup(spec.node_id, spec.lock_params)
 
-    def ready_to_load_host_cache(self) -> int:
+    def ready_to_load_host_cache(self, *, on_demand: bool = False) -> int:
         """Notify the cache controller to start the KV cache loading."""
         if self.linker is not None:
             return self.linker.start_layer_wise_loading()
         if self.cache_controller is not None:
+            if on_demand:
+                return self.cache_controller.start_loading(on_demand=True)
             return self.cache_controller.start_loading()
         return 0
 

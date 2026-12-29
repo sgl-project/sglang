@@ -405,6 +405,10 @@ class LayerwiseHostToDevice:
     def finished(self) -> bool:
         return self._submission is None
 
+    @property
+    def remaining_layers(self) -> int:
+        return 0 if self._submission is None else self._num_layers - self._next_layer
+
     def advance(self, num_layers: int) -> None:
         """Enqueue every layer below ``num_layers``; finishes after the last."""
         submission = self._submission

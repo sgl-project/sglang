@@ -184,7 +184,7 @@ class TestTransferStreamOrdering(unittest.TestCase):
         torch.testing.assert_close(output.cpu(), torch.tensor([102, 104, 107]))
 
     def test_load_back_enqueues_layers_only_ahead_of_reads(self):
-        from sglang.srt.managers.cache_controller import LayerDoneCounter
+        from sglang.srt.managers.cache_controller import HiCacheAck, LayerDoneCounter
 
         window = 2
         num_layers = window + 4
@@ -244,10 +244,15 @@ class TestTransferStreamOrdering(unittest.TestCase):
             ):
                 event.wait(1)
 
-            counter.finish_submissions()
+            ack = HiCacheAck(
+                submission.completion.start_event,
+                submission.completion.finish_event,
+                node_ids=[1],
+                submission=submission,
+            )
+            ack.finish_event.synchronize()
             self.assertEqual(enqueued, list(range(num_layers)))
             self.assertTrue(submission.finished)
-            submission.completion.finish_event.synchronize()
             torch.testing.assert_close(output.cpu(), torch.arange(1, num_layers + 1))
 
     def test_embedding_forward_binds_hicache_consumer_and_enqueues_all_layers(self):
@@ -285,9 +290,12 @@ class TestTransferStreamOrdering(unittest.TestCase):
             event.attach_submission(submission)
 
             class _EmbeddingRunner:
+                def __init__(self, wait_layers: int):
+                    self.wait_layers = wait_layers
+
                 def forward(self, forward_batch):
                     seen = []
-                    for layer_id in range(num_layers):
+                    for layer_id in range(self.wait_layers):
                         counter.wait_until(layer_id)
                         seen.append(output[layer_id].item())
                     return SimpleNamespace(logits_output=seen, can_run_graph=False)
@@ -303,7 +311,7 @@ class TestTransferStreamOrdering(unittest.TestCase):
                 def forward_batch_generation(self, forward_batch):
                     raise NotImplementedError
 
-            worker = _EmbeddingWorker(_EmbeddingRunner())
+            worker = _EmbeddingWorker(_EmbeddingRunner(num_layers))
             worker.register_hicache_layer_transfer_counter(counter)
             batch = SimpleNamespace(hicache_consumer_index=producer_id)
             with patch(
@@ -313,10 +321,41 @@ class TestTransferStreamOrdering(unittest.TestCase):
                 seen, _ = worker.forward_batch_embedding(batch)
 
             self.assertEqual(counter.consumer_index, producer_id)
+            self.assertEqual(counter.unawaited_load_finishes, 0)
             self.assertEqual(enqueued, list(range(num_layers)))
             self.assertTrue(submission.finished)
             self.assertEqual(seen, list(range(1, num_layers + 1)))
             submission.completion.finish_event.synchronize()
+
+            # A forward that skips wait() still finishes on return and warns.
+            enqueued.clear()
+            producer_id2 = counter.update_producer()
+            event2 = counter.events[producer_id2]
+            submission2 = engine.begin_host_to_device(
+                [transfer],
+                transfer_layer_id_max=num_layers,
+                on_layer_done=event2.complete,
+            )
+            event2.attach_submission(submission2)
+            skip_worker = _EmbeddingWorker(_EmbeddingRunner(0))
+            skip_worker.register_hicache_layer_transfer_counter(counter)
+            batch2 = SimpleNamespace(hicache_consumer_index=producer_id2)
+            with (
+                patch(
+                    "sglang.srt.managers.tp_worker.ForwardBatch.init_new",
+                    return_value=batch2,
+                ),
+                self.assertLogs(
+                    "sglang.srt.managers.cache_controller", level="WARNING"
+                ) as logs,
+            ):
+                skip_worker.forward_batch_embedding(batch2)
+
+            self.assertEqual(counter.unawaited_load_finishes, 1)
+            self.assertTrue(any("skipped wait()" in msg for msg in logs.output))
+            self.assertEqual(enqueued, list(range(num_layers)))
+            self.assertTrue(submission2.finished)
+            submission2.completion.finish_event.synchronize()
 
     def test_pp_follower_enqueues_acked_load_back_before_unlock(self):
         from sglang.srt.managers.cache_controller import HiCacheAck, LayerDoneCounter
@@ -357,9 +396,9 @@ class TestTransferStreamOrdering(unittest.TestCase):
                         submission.completion.finish_event,
                         node_ids=[7],
                         num_tokens=2,
+                        submission=submission,
                     )
                 ],
-                finish_load_submissions=counter.finish_submissions,
             )
             cache.ongoing_load_back = {7: ("node", "lock", "host_lock")}
             enqueued_at_unlock = []
@@ -398,12 +437,9 @@ class TestTransferStreamOrdering(unittest.TestCase):
             host, SimpleNamespace(), torch.arange(2), torch.arange(2, device="cuda")
         )
 
-        with (
-            envs.SGLANG_HICACHE_LOAD_BACK_LAYER_WINDOW.override(2),
-            patch(
-                "sglang.srt.mem_cache.l2_transfer.shared_host_layout_domains",
-                return_value=[ledger],
-            ),
+        with patch(
+            "sglang.srt.mem_cache.l2_transfer.shared_host_layout_domains",
+            return_value=[ledger],
         ):
             submission = engine.begin_host_to_device(
                 [transfer], transfer_layer_id_max=num_layers
