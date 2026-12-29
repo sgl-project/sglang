@@ -84,6 +84,7 @@ from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
     AuxHiddenStatePacker,
 )
+from sglang.srt.layers.communication import dsv41_fused_comm_moe
 from sglang.srt.layers.cp.cp_decode_attn_tp import (
     can_defer_cp_decode_attn_tp,
     configure_cp_decode_attn_tp,
@@ -896,6 +897,13 @@ class DeepseekV2MoE(nn.Module):
             # Mistral Large 4 can use the Qwen3.5 block-FP8 finalize path.
             enable_qwen35_fp8_deferred_finalize=self.is_mistral_large_4,
         )
+        dsv41_fused_comm_moe.mark_candidate(
+            self.experts,
+            config,
+            is_deepseek_v4=is_deepseek_v4,
+            is_nextn=is_nextn,
+            is_hash=self.is_hash,
+        )
 
         if self.is_hash and not (is_nextn and is_deepseek_v4):
             self.topk = HashTopK(
@@ -1254,6 +1262,10 @@ class DeepseekV2MoE(nn.Module):
             )
             return self._finalize_normal_output(output, None)
 
+        if dsv41_fused_comm_moe.layer_state(self.experts) is not None:
+            return dsv41_fused_comm_moe.forward(
+                self, hidden_states, forward_batch, input_ids_global
+            )
         if should_use_mega_moe(self, hidden_states):
             return forward_mega_moe(
                 self,

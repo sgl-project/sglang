@@ -1,11 +1,63 @@
-"""Runtime state of the DeepSeek-V4.1-Flash fused-communication MoE kernels (``sglang.kernels.ops.communication.dsv41_fused_comm_moe``):
-the symmetric-memory workspace of the EP group, which the kernel calls take as an argument."""
+"""DeepSeek-V4.1-Flash routed experts with the EP dispatch and combine fused into the expert kernels, under
+``--moe-a2a-backend megamoe`` on SM90 (EP4, attention DP4, one node).
+
+The layers ``take_layer`` admits run these kernels (``sglang.kernels.ops.communication.dsv41_fused_comm_moe``) in place of
+DeepGEMM's SM90 MXFP4 MegaMoE; every other layer, and every other configuration, keeps MegaMoE unchanged. Like MegaMoE, a layer
+keeps this rank's rows: the router runs on them, the shared expert runs on them (on the MoE's alternate stream under CUDA graph
+capture) and the layer returns this rank's rows of the routed sum. In between, only the routing (6 ids + 6 weights, 48 B per row)
+is all-gathered; the kernels push each row (E4M3) to the ranks hosting one of its experts, write each partial straight into the
+owner rank's staging slot and sum in fixed order.
+
+Only decode nodes of a PD deployment take layers (``--disaggregation-mode decode`` without ``--enable-pd-role-switch``);
+prefill nodes, servers that serve both phases and role-switching servers keep MegaMoE. Preparing replaces MegaMoE's weight
+transform, so only one layout is ever resident. A call that does not fit one kernel call runs as several. Decisions depend only on
+the layer and the global row counts, so all ranks decide the same. Draft layers keep MegaMoE; so does every layer
+under a load format that bypasses the model's own weight loading or moves its state_dict (listed below) or with a weight cache,
+and a layer with an expert matrix that spans more exponents than the layout keeps (decided on all ranks together). The kernels'
+layout lives outside the module parameters, so weight export is refused for a model with such layers. The symmetric-memory
+workspace of the EP group (``Workspace``) is built by the first such layer and shared by all of them.
+"""
 
 from __future__ import annotations
 
+import importlib.util
+import logging
+import time
+import weakref
+from contextlib import nullcontext
+from typing import List, Optional
+
 import torch
+from torch.nn.parameter import Parameter
 
 from sglang.kernels.ops.communication import dsv41_fused_comm_moe as kernels
+
+logger = logging.getLogger(__name__)
+
+_NUM_EXPERTS = kernels.E * kernels.W
+_SWIGLU_LIMIT = 10.0
+
+_ws: Optional[Workspace] = (
+    None  # the one workspace of this process (EP group = TP group)
+)
+_candidates = weakref.WeakSet()  # experts modules of the target model's routed layers
+_states = (
+    weakref.WeakKeyDictionary()
+)  # experts module -> its weights in the kernels' layout
+# Load formats that run process_weights_after_loading before the weights are in (sharded_state, presharded) or that move the model's
+# state_dict (remote, remote_instance, ipc_cache): the kernels' layout lives outside it, so these keep MegaMoE (as dense DWDP refuses
+# them, arg_groups/parallel_hook.py).
+_LOAD_FORMATS_KEEP_MEGAMOE = (
+    "sharded_state",
+    "presharded",
+    "remote",
+    "remote_instance",
+    "ipc_cache",
+)
+_EXPORT_ERROR = (
+    "DeepSeek-V4.1 fused-communication MoE keeps its routed-expert weights in the kernels' layout outside the module parameters; "
+    "weights cannot be exported. Restart with another --moe-a2a-backend to export."
+)
 
 
 class Workspace:
@@ -61,3 +113,326 @@ class Workspace:
         self._keep = (xg, stg, handles)
         kernels.build()
         torch.cuda.synchronize(device)
+
+
+def _serving_supported(
+    p,
+    *,
+    megamoe: bool,
+    runner_auto: bool,
+    eplb: bool,
+    all_counts: bool,
+    load_format: str,
+    weight_cache_mode: str,
+    disaggregation_mode: str,
+    pd_role_switch: bool,
+) -> bool:
+    """The parallel and serving configuration the kernels are built for, from values that are the same on every rank. p: the
+    parallel sizes (nnodes, tp, moe_ep, moe_tp, attn_dp, attn_tp, attn_cp, pp)."""
+    return (
+        (p.nnodes, p.tp_size, p.moe_ep_size, p.moe_tp_size)
+        == (1, kernels.W, kernels.W, 1)
+        and (p.attn_dp_size, p.attn_tp_size, p.attn_cp_size, p.pp_size)
+        == (kernels.W, 1, 1, 1)
+        and megamoe
+        and runner_auto  # MegaMoE's own weight path (Fp8MoEMethod)
+        and not eplb
+        # Every rank's row counts each forward (local-only with --moe-dense-tp-size 1 --enable-dp-lm-head).
+        and all_counts
+        and load_format not in _LOAD_FORMATS_KEEP_MEGAMOE
+        and weight_cache_mode == "off"  # cached weights skip the loaders
+        # Decode kernels only: a node that also runs prefill, or may switch to it, keeps MegaMoE.
+        and disaggregation_mode == "decode"
+        and not pd_role_switch
+    )
+
+
+def _runtime_supported() -> bool:
+    """The hardware and the serving configuration of this process; the same on every rank."""
+    from sglang.kernels.arch import current_arch
+    from sglang.srt.layers.dp_attention import require_mlp_tp_gather
+    from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_runner_backend
+    from sglang.srt.runtime_context import get_disagg, get_exec, get_model, get_parallel
+
+    model = get_model()
+    disagg = get_disagg()
+    return (
+        torch.cuda.is_available()
+        and current_arch().is_sm(9, 0)
+        and importlib.util.find_spec("cuda.bindings") is not None
+        and _serving_supported(
+            get_parallel(),
+            megamoe=get_moe_a2a_backend().is_megamoe(),
+            runner_auto=get_moe_runner_backend().is_auto(),
+            eplb=get_exec().moe.enable_eplb,
+            all_counts=require_mlp_tp_gather(),
+            load_format=model.load_format,
+            weight_cache_mode=model.weight_cache_mode,
+            disaggregation_mode=disagg.disaggregation_mode,
+            pd_role_switch=disagg.enable_pd_role_switch,
+        )
+    )
+
+
+def mark_candidate(
+    experts, config, *, is_deepseek_v4: bool, is_nextn: bool, is_hash: bool
+) -> None:
+    """At construction of a MoE layer: the routed experts of a V4.1-Flash target layer may take the kernels at weight loading.
+    Hash-routed layers keep MegaMoE: the kernels need distinct experts per row, which a hash table does not promise."""
+    if (
+        is_deepseek_v4
+        and not is_nextn
+        and not is_hash
+        and config.model_type == "deepseek_v41"
+        and config.n_routed_experts == _NUM_EXPERTS
+        and config.num_experts_per_tok == kernels.TOPK
+        and config.hidden_size == kernels.H
+        and config.moe_intermediate_size == kernels.I
+    ):
+        _candidates.add(experts)
+
+
+def _layer_supported(experts) -> bool:
+    cfg = experts.moe_runner_config
+    shape = (*experts.w13_weight.shape, *experts.w2_weight.shape)
+    return (
+        experts in _candidates
+        and shape
+        == (
+            kernels.E,
+            2 * kernels.I,
+            kernels.H // 2,
+            kernels.E,
+            kernels.H,
+            kernels.I // 2,
+        )
+        and experts.w13_weight.dtype in (torch.int8, torch.uint8)
+        and experts.w2_weight.dtype in (torch.int8, torch.uint8)
+        and experts.w13_weight_scale_inv.dtype in _SCALE_DTYPES
+        and experts.w2_weight_scale_inv.dtype in _SCALE_DTYPES
+        and cfg.top_k == kernels.TOPK
+        and cfg.is_gated
+        and cfg.swiglu_limit == _SWIGLU_LIMIT
+        and experts.w13_weight.device.type == "cuda"
+        and _runtime_supported()
+    )
+
+
+_SCALE_DTYPES = (torch.float32, torch.float8_e8m0fnu)
+
+
+def _e8m0_bytes(scale: torch.Tensor):
+    """MXFP4 block scales (fp32 or E8M0) as their E8M0 bytes, and whether every one is a power of two (an fp32 scale with mantissa
+    bits has no E8M0 byte)."""
+    if scale.dtype == torch.float8_e8m0fnu:
+        return scale.view(torch.uint8).contiguous(), True
+    bits = scale.contiguous().view(torch.int32)
+    return (bits >> 23).to(torch.uint8), not bool((bits & 0x807FFFFF).any())
+
+
+def _fits_layout(experts, weights, scales_exact: bool) -> bool:
+    """Whether every rank's local experts of this layer fit the kernels' layout: E8M0 scales, and no non-zero block below the 12
+    exponent levels an expert matrix keeps. Experts differ per rank, so the ranks decide together (collective)."""
+    from sglang.srt.runtime_context import get_parallel
+
+    misses = sum(
+        kernels.exponent_window_misses(weights[n], weights[n + "_scale"])
+        for n in ("w13", "w2")
+    )
+    bad = torch.tensor(
+        [misses, int(not scales_exact)], dtype=torch.int64, device=weights["w13"].device
+    )
+    torch.distributed.all_reduce(bad, group=get_parallel().tp_group.device_group)
+    misses, inexact = bad.tolist()
+    if misses or inexact:
+        logger.warning(
+            "fused-comm MoE: layer %s stays on MegaMoE: %d weight blocks outside the 12 exponent levels of their expert matrix, "
+            "%d ranks with block scales that are not powers of two",
+            getattr(experts, "layer_id", "?"),
+            misses,
+            inexact,
+        )
+    return not (misses or inexact)
+
+
+def take_layer(experts) -> bool:
+    """At weight loading, in place of MegaMoE's SM90 MXFP4 weight transform: whether this layer runs the fused kernels. If so its
+    local experts are laid out for them and the checkpoint weights released; the first such layer builds the workspace (collective)."""
+    global _ws
+    if not _layer_supported(experts):
+        return False
+    from sglang.srt.runtime_context import get_parallel
+
+    p = get_parallel()
+    if p.moe_ep_rank != p.tp_rank:
+        raise RuntimeError(
+            f"fused-comm MoE needs EP rank = TP rank, got EP rank {p.moe_ep_rank} on TP rank {p.tp_rank}"
+        )
+    dev = experts.w13_weight.device
+    group = p.tp_group
+    w13_scale, w13_exact = _e8m0_bytes(experts.w13_weight_scale_inv.data)
+    w2_scale, w2_exact = _e8m0_bytes(experts.w2_weight_scale_inv.data)
+    weights = dict(
+        w13=experts.w13_weight.data.view(torch.uint8).contiguous(),
+        w13_scale=w13_scale,
+        w2=experts.w2_weight.data.view(torch.uint8).contiguous(),
+        w2_scale=w2_scale,
+    )
+    if not _fits_layout(experts, weights, w13_exact and w2_exact):
+        return False
+    if (
+        _ws is None or _ws.group is not group.device_group or _ws.device != dev
+    ):  # none yet, or one of an earlier runtime in this process
+        t = time.time()
+        _ws = None
+        _ws = Workspace(group.device_group, group.rank_in_group, dev)
+        logger.info("fused-comm MoE: workspace ready, %.1f s", time.time() - t)
+    st = kernels.prepare_decode_weights(**weights)
+    del weights
+    for name in (
+        "w13_weight",
+        "w2_weight",
+        "w13_weight_scale_inv",
+        "w2_weight_scale_inv",
+    ):
+        param = getattr(experts, name)
+        setattr(
+            experts,
+            name,
+            Parameter(
+                torch.empty(0, dtype=param.dtype, device=dev), requires_grad=False
+            ),
+        )
+    torch.cuda.empty_cache()
+    _states[experts] = st
+    experts._weight_export_error = _EXPORT_ERROR
+    return True
+
+
+def layer_state(experts) -> Optional[dict]:
+    """The layer's weights in the kernels' layout, or None for a layer on MegaMoE's path."""
+    return _states.get(experts)
+
+
+def _exchange_routing(group, ids: torch.Tensor, tw: torch.Tensor, sizes: List[int]):
+    mr, M = sizes[_ws.rank], sum(sizes)
+    route = torch.cat((ids, tw.view(torch.int32)), 1)  # [mr, 12]
+    routes = route.new_empty((M, 2 * kernels.TOPK))
+    if all(s == mr for s in sizes):
+        group.all_gather_into_tensor(routes, route)
+    else:
+        group.all_gatherv(route, sizes=sizes, output=routes)
+    routes = routes.view(M, 2, kernels.TOPK).transpose(0, 1).contiguous()
+    return routes[0], routes[1].view(torch.float32)
+
+
+def run(
+    st: dict,
+    sizes: List[int],
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+) -> torch.Tensor:
+    """st: the layer's weights in the kernels' layout; sizes: rows per rank, all ranks; x, topk_*: this rank's rows. Returns this
+    rank's rows of the routed sum over all ranks."""
+    from sglang.srt.runtime_context import get_parallel
+
+    m, mr, M = x.shape[0], sizes[_ws.rank], sum(sizes)
+    if M == 0:
+        return x.new_zeros((m, x.shape[1]))
+    ids = topk_ids.to(torch.int32)
+    tw = topk_weights.to(torch.float32)
+    if ids.shape[1] != kernels.TOPK:
+        raise ValueError(
+            f"fused-comm MoE is built for top-{kernels.TOPK}, got {ids.shape[1]}"
+        )
+    if m > mr:
+        raise ValueError(
+            f"fused-comm MoE: rank {_ws.rank} holds {m} rows, more than its {mr} in the global counts {sizes}"
+        )
+    if m < mr:
+        # The count is above this rank's rows (counts padded for a DP gather): the added rows route nowhere and are cut again.
+        n = m
+        x2 = x.new_zeros((mr, x.shape[1]))
+        x2[:n] = x[:n]
+        ids2 = ids.new_full((mr, kernels.TOPK), -1)
+        ids2[:n] = ids[:n]
+        tw2 = tw.new_zeros((mr, kernels.TOPK))
+        tw2[:n] = tw[:n]
+        x, ids, tw = x2, ids2, tw2
+    all_ids, all_tw = _exchange_routing(get_parallel().tp_group, ids, tw, sizes)
+    out = kernels.run_split(_ws, st, x.contiguous(), all_ids, all_tw, sizes)
+    return out[:m] if m < mr else out
+
+
+def _shared_stream(moe, num_rows: int) -> Optional[torch.cuda.Stream]:
+    """The stream the routed experts run on while the shared expert runs: the MoE's alternate stream on a CUDA graph capture, as
+    MegaMoE forks (forward_mega_moe), else None (one stream)."""
+    from sglang.srt.model_executor.runner import get_is_capture_mode
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+        is_in_breakable_cuda_graph,
+    )
+
+    if (
+        moe.alt_stream is not None
+        and num_rows > 0
+        and get_is_capture_mode()
+        and not is_in_breakable_cuda_graph()
+    ):
+        return moe.alt_stream
+    return None
+
+
+def forward(
+    moe,
+    hidden_states: torch.Tensor,
+    forward_batch,
+    input_ids_global: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """The MoE layer for a layer that layer_state admits, in place of forward_mega_moe: this rank's rows in, this rank's rows of
+    routed sum + shared expert out."""
+    from sglang.srt.layers.dp_attention import (
+        get_dp_global_num_tokens,
+        note_dp_exchange_in_prefill_graph,
+    )
+    from sglang.srt.layers.moe.mega_moe import route_rows, routed_scaling_factor_of
+
+    sizes = [int(n) for n in get_dp_global_num_tokens()]
+    if len(sizes) == 1:
+        from sglang.srt.models.deepseek_v4_replay_tail import in_replay_tail_graph
+
+        if in_replay_tail_graph():
+            # A decode node started with an explicit prefill graph backend captures prefill graphs whose late
+            # layers run in a DecoderReplayTail graph, which under MegaMoE publishes one count: every rank runs
+            # the largest rank's bucket.
+            sizes = sizes * kernels.W
+    if len(sizes) != kernels.W:
+        raise ValueError(f"fused-comm MoE needs every rank's row count, got {sizes}")
+    # The routing all-gather exchanges rows over the DP ranks as a DP gather does; a decode node
+    # started with an explicit prefill graph backend captures prefill graphs through this layer.
+    note_dp_exchange_in_prefill_graph()
+    stream = _shared_stream(moe, hidden_states.shape[0])
+    if stream is not None:
+        current = torch.cuda.current_stream()
+        stream.wait_stream(current)
+    shared = moe._forward_shared_experts(hidden_states)
+    with torch.cuda.stream(stream) if stream is not None else nullcontext():
+        x = hidden_states
+        if x.shape[0] > 0:
+            topk_ids, topk_weights = route_rows(moe, x, forward_batch, input_ids_global)
+        else:
+            topk_ids = torch.empty(
+                (0, kernels.TOPK), dtype=torch.int32, device=x.device
+            )
+            topk_weights = torch.empty(
+                (0, kernels.TOPK), dtype=torch.float32, device=x.device
+            )
+        scale = routed_scaling_factor_of(moe)
+        if scale != 1.0:
+            topk_weights = topk_weights * scale
+        y = run(_states[moe.experts], sizes, x, topk_ids, topk_weights)
+    if stream is not None:
+        current.wait_stream(stream)
+    if shared is not None:
+        y.add_(shared)
+    return y

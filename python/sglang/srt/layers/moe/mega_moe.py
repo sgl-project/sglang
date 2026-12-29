@@ -28,6 +28,7 @@ from sglang.srt.configs.moe_model_registry import model_supports_deepep_v2
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
+from sglang.srt.layers.communication import dsv41_fused_comm_moe
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
 from sglang.srt.layers.moe.mega_moe_sm90 import (
@@ -576,34 +577,14 @@ def _run_mega_routed(
         topk_weights = routing.topk_weights
         routed_scaling_factor = routing.routed_scaling_factor
     elif num_tokens > 0:
-        router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
-        topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
-        if (
-            not moe.is_hash
-            and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
-        ):
-            topk_output = vision_topk(
-                moe,
-                router_logits,
-                input_ids_global,
-            )
-        else:
-            topk_output = moe.topk(
-                hidden_states,
-                router_logits,
-                **topk_kwargs,
-            )
-        topk_ids = topk_output.topk_ids
-        topk_weights = topk_output.topk_weights
+        topk_ids, topk_weights = route_rows(
+            moe, hidden_states, forward_batch, input_ids_global
+        )
     else:
         topk_ids = None
         topk_weights = None
     if routing is None:
-        routed_scaling_factor = (
-            1.0
-            if moe.routed_scaling_factor_fused_in_topk
-            else float(moe.routed_scaling_factor)
-        )
+        routed_scaling_factor = routed_scaling_factor_of(moe)
 
     return run_mega_routed_experts(
         moe.experts,
@@ -624,6 +605,34 @@ def _run_mega_routed(
         routing_in_buffer=routing is not None and routing.in_buffer,
         buf=buf,
         eplb_load_row=eplb_load_row,
+    )
+
+
+def route_rows(
+    moe: DeepseekV2MoE,
+    hidden_states: torch.Tensor,
+    forward_batch: Optional[ForwardBatch],
+    input_ids: Optional[torch.Tensor],
+):
+    """(topk_ids, topk_weights) of these rows."""
+    router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
+    topk_kwargs = {"input_ids": input_ids} if moe.is_hash else {}
+    if (
+        not moe.is_hash
+        and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
+    ):
+        topk_output = vision_topk(moe, router_logits, input_ids)
+    else:
+        topk_output = moe.topk(hidden_states, router_logits, **topk_kwargs)
+    return topk_output.topk_ids, topk_output.topk_weights
+
+
+def routed_scaling_factor_of(moe: DeepseekV2MoE) -> float:
+    """The factor the routed experts' sum is scaled by, when top-k has not applied it."""
+    return (
+        1.0
+        if moe.routed_scaling_factor_fused_in_topk
+        else float(moe.routed_scaling_factor)
     )
 
 
@@ -968,6 +977,8 @@ def build_mega_moe_experts_weights(experts) -> None:
     if _device_sm == 90 and mma_type == "fp8xfp4":
         if not is_gated:
             raise ValueError("SM90 MXFP4 MegaMoE requires SwiGLU experts.")
+        if dsv41_fused_comm_moe.take_layer(experts):
+            return
         build_sm90_mxfp4_mega_moe_experts_weights(experts)
         return
 
