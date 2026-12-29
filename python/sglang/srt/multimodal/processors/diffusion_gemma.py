@@ -30,6 +30,9 @@ class DiffusionGemmaSGLangProcessor(SGLangBaseProcessor):
     """DiffusionGemma image processor."""
 
     models = [DiffusionGemmaForBlockDiffusion]
+    # `process_mm_data_async` rejects video, but the checkpoint's Gemma4-family
+    # HF processor still carries a `video_processor`.
+    video_input_support = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)

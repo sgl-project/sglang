@@ -592,7 +592,13 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             or tokens.video_token_regex is not None
         ):
             return True
-        return hasattr(self._processor, "video_processor")
+        # HF processors list `video_processor` as an optional attribute, so a
+        # checkpoint without one can carry it as None.
+        processor = self._processor
+        return (
+            hasattr(processor, "video_processor")
+            and processor.video_processor is not None
+        )
 
     def _on_base_gpu(self):
         """Run media work on the GPU this processor's worker threads use."""
