@@ -6,6 +6,8 @@ modalities: [text]
 capabilities: [vlm, mllm]
 ---
 
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a></div>
+
 ## 📝 Community Contribution Welcome
 
 This guide is currently under development. We welcome community contributions!

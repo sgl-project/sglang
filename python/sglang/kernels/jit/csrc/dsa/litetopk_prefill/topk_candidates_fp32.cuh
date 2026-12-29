@@ -13,8 +13,8 @@
 // (short rows that keep every key) use the row minimum as T, both on a fallback path.
 //
 // NaN scores are excluded by construction (the indexer emits finite logits >= T). Rows with
-// `count <= k` emit every index. A pivot bin wider than the tie buffer (never seen on real rows)
-// ranks its first 256 elements; the part of the quota beyond them is emitted as -1.
+// `count <= k` emit every index. A pivot bin wider than the tie buffer (wide exact ties, e.g. a
+// zero-gate row whose scores are all 0) selects the row again by exact score from global memory.
 #pragma once
 
 #include <sgl_kernel/tensor.h>
@@ -145,6 +145,12 @@ struct TopKCandidatesFP32Impl {
     return static_cast<uint32_t>(__dp4a(static_cast<int>(flags), static_cast<int>(0xF8FCFEFFu), 0));  // -1,-2,-4,-8
   }
 
+  // Order-preserving key of an fp32 score: negatives below positives, -0 below +0.
+  SGL_DEVICE static uint32_t order_key(float score) {
+    const uint32_t bits = __float_as_uint(score);
+    return bits ^ (static_cast<uint32_t>(static_cast<int32_t>(bits) >> 31) | 0x80000000u);
+  }
+
   // Valid elements (0..4) of the 4-group starting at stage-local position `pos`.
   SGL_DEVICE static uint32_t valid_in_group(uint32_t n_s, uint32_t pos) {
     return pos >= n_s ? 0u : min(n_s - pos, 4u);
@@ -224,10 +230,7 @@ struct TopKCandidatesFP32Impl {
       const uint32_t e = __ffs(eq_mask) - 1;
       const uint32_t i = 4 * ((e / 4) * kBlockSize + tx) + e % 4;
       const uint32_t id = s * kStageElems + i;
-      // order-preserving key of the fp32 score: negatives below positives, -0 below +0
-      const uint32_t bits = __float_as_uint(data[i]);
-      const uint32_t key = bits ^ (static_cast<uint32_t>(static_cast<int32_t>(bits) >> 31) | 0x80000000u);
-      if (eq_slot < kTieCap) smem.sel.tie_key[eq_slot] = uint64_t{key} << 32 | ~id;
+      if (eq_slot < kTieCap) smem.sel.tie_key[eq_slot] = uint64_t{order_key(data[i])} << 32 | ~id;
     }
   }
 
@@ -374,6 +377,54 @@ struct TopKCandidatesFP32Impl {
     }
   }
 
+  // The k highest of the row's `n` scores into `ids` (any copies of the k-th value) for a pivot bin wider than the
+  // tie buffer: radix_ties over the whole row, re-read from global memory each round. Whole CTA, after pass 2.
+  SGL_DEVICE void select_row(int32_t* ids) {
+    static_assert(kBlockSize == 256);  // thread tx owns bin tx
+    auto& r = smem.radix;
+    uint32_t prefix = 0, remain = kTopK, total = n;
+    r.hist[0][tx] = 0;
+    if (tx == 0) r.counter = 0, r.eq_counter = 0;
+    __syncthreads();
+#pragma unroll 1
+    for (uint32_t round = 0; round < 4; ++round) {
+      const uint32_t shift = 24 - 8 * round;
+      const uint32_t matched = round == 0 ? 0u : ~0u << (shift + 8);  // key bits fixed by earlier rounds
+      uint32_t* hist = r.hist[round % 2];
+      for (uint32_t i = tx; i < n; i += kBlockSize) {
+        const uint32_t key = order_key(row[i]);
+        if (((key ^ prefix) & matched) == 0) atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+      }
+      r.hist[(round + 1) % 2][tx] = 0;
+      __syncthreads();
+      // bin tx: inclusive prefix from bin 0, so `total - below` elements sit in higher bins
+      const uint32_t cnt = hist[tx];
+      const uint32_t inc = device::warp::inclusive_sum(cnt, lane_id);
+      if (lane_id == device::kWarpThreads - 1) smem.warp_sums[warp_id] = inc;
+      __syncthreads();
+      uint32_t below = inc;
+      for (uint32_t w = 0; w < warp_id; ++w) {
+        below += smem.warp_sums[w];
+      }
+      const uint32_t above = total - below;
+      if (above < remain && above + cnt >= remain) r.match[0] = tx, r.match[1] = above, r.match[2] = cnt;
+      __syncthreads();
+      prefix |= r.match[0] << shift;
+      remain -= r.match[1];
+      total = r.match[2];
+    }
+    // `prefix` is the k-th key: every higher key fills ids[0, k - remain), its copies the rest
+    for (uint32_t i = tx; i < n; i += kBlockSize) {
+      const uint32_t key = order_key(row[i]);
+      if (key > prefix) {
+        ids[atomicAdd(&r.counter, 1u)] = static_cast<int32_t>(i);
+      } else if (key == prefix) {
+        const uint32_t slot = atomicAdd(&r.eq_counter, 1u);
+        if (slot < remain) ids[kTopK - remain + slot] = static_cast<int32_t>(i);
+      }
+    }
+  }
+
   // ---- the kernel body ---------------------------------------------------------------------
 
   SGL_DEVICE void run(const TopKCandidatesFP32Params& params) {
@@ -512,23 +563,19 @@ struct TopKCandidatesFP32Impl {
     __syncthreads();
 
     // ---- rank the tie buffer by exact score ----
-    // the pivot bin's population, clamped to the tie buffer (a wider bin keeps its first kTieCap)
-    const uint32_t num_ties = min(smem.emit_counter >> 16, kTieCap);
-    const uint32_t taken = min(quota, num_ties);
-    // == kTopK unless the pivot bin overflowed: the slots past it gather a placeholder and store -1
-    const uint32_t first_hole = count_above + taken;
+    // the pivot bin's population, >= quota; a bin wider than the tie buffer selects the row again
+    const uint32_t num_ties = smem.emit_counter >> 16;
     int32_t* const tie_ids = smem.sel.ids + count_above;
-    for (uint32_t i = taken + tx; i < quota; i += kBlockSize) {
-      tie_ids[i] = 0;
-    }
-    if (num_ties == taken) {  // every tie is taken
+    if (num_ties > kTieCap) {
+      select_row(smem.sel.ids);
+    } else if (num_ties <= quota) {  // every tie is taken
       if (tx < num_ties) tie_ids[tx] = static_cast<int32_t>(~static_cast<uint32_t>(smem.sel.tie_key[tx]));
     } else if (num_ties <= kWarpThreads) {
-      rank_ties<1>(tie_ids, num_ties, taken);
+      rank_ties<1>(tie_ids, num_ties, quota);
     } else if (num_ties <= 2 * kWarpThreads) {
-      rank_ties<2>(tie_ids, num_ties, taken);
+      rank_ties<2>(tie_ids, num_ties, quota);
     } else {
-      radix_ties(tie_ids, num_ties, taken);
+      radix_ties(tie_ids, num_ties, quota);
     }
     __syncthreads();
 
@@ -553,12 +600,6 @@ struct TopKCandidatesFP32Impl {
 #pragma unroll
     for (uint32_t r = 0; r < kPerThread; ++r) {
       const uint32_t q4 = r * kBlockSize + tx;
-      if (first_hole < kTopK) {
-#pragma unroll
-        for (uint32_t i = 0; i < 4; ++i) {
-          if (4 * q4 + i >= first_hole) res[r][i] = -1;
-        }
-      }
       if (q4 < kQuads) res[r].store(out, q4);
     }
   }

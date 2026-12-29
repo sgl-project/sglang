@@ -6,6 +6,8 @@ modalities: [text]
 use_cases: [embeddings]
 ---
 
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=embeddings">Embeddings</a></div>
+
 [ModernBERT-base](https://huggingface.co/answerdotai/ModernBERT-base) is a 149M-parameter bidirectional encoder trained on English text and code. SGLang serves the base checkpoint through `/v1/embeddings`. Each input can contain up to 8,192 tokens, including special tokens.
 
 ## Start the server

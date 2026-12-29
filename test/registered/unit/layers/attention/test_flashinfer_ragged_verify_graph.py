@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.layers.attention import flashinfer_backend as fi
 from sglang.srt.layers.attention.flashinfer_backend import (
     FlashInferAttnBackend,
     WrapperDispatch,
@@ -37,13 +38,53 @@ def _layout(verify_lens):
 
 
 def _backend(dispatch_reason=None):
-    backend = FlashInferAttnBackend.__new__(FlashInferAttnBackend)
-    backend.dispatch_reason = dispatch_reason
+    """A real backend on CPU buffers; only the FlashInfer wrappers are stand-ins."""
+    runner = Mock(
+        device="cpu",
+        dtype=torch.bfloat16,
+        kv_cache_dtype=torch.bfloat16,
+        sliding_window_size=(
+            8 if dispatch_reason is WrapperDispatch.SLIDING_WINDOW else None
+        ),
+        page_size=1,
+        max_running_requests=4,
+    )
+    runner.req_to_token_pool.size = 4
+    config = runner.model_config
+    config.num_attention_heads = 16
+    config.get_max_num_attention_heads.return_value = 16
+    config.get_num_kv_heads.return_value = 2
+    config.head_dim = 128
+    config.is_encoder_decoder = dispatch_reason is WrapperDispatch.CROSS_ATTENTION
+    config.hf_config.architectures = ["LlamaForCausalLM"]
+    quant = runner.token_to_kv_pool.get_kv_cache_quant_method.return_value
+    quant.resolve_attention_access.return_value = None
+    quant.needs_global_scale.return_value = False
+    with (
+        patch.object(fi.DllmConfig, "from_server_args", return_value=None),
+        patch.multiple(
+            fi,
+            resolve_window_kv_pool=Mock(return_value=None),
+            resolve_window_id_space=Mock(return_value=None),
+            get_parallel=Mock(
+                return_value=SimpleNamespace(attn_tp_size=1, attn_dcp_size=1)
+            ),
+            get_exec=lambda: SimpleNamespace(
+                features=SimpleNamespace(enable_mis=False),
+                deterministic=SimpleNamespace(enable_deterministic_inference=False),
+            ),
+            get_platform=Mock(return_value=SimpleNamespace(is_sm100=False)),
+            get_buffer=Mock(return_value=torch.empty(0)),
+            get_cuda_graph_max_batch_size=Mock(return_value=4),
+            should_use_tensor_core=Mock(return_value=False),
+            BatchPrefillWithRaggedKVCacheWrapper=Mock(),
+            BatchPrefillWithPagedKVCacheWrapper=Mock(),
+            BatchDecodeWithPagedKVCacheWrapper=Mock(),
+            create=True,
+        ),
+    ):
+        backend = FlashInferAttnBackend(runner)
     backend.prefill_backend = "fa2"
-    backend.use_sliding_window_kv_pool = False
-    backend.decode_cuda_graph_metadata = {}
-    backend.prefill_cuda_graph_metadata = {}
-    backend.draft_extend_cuda_graph_metadata = {}
     backend._create_prefill_wrappers = lambda bs, use_custom_mask=False: [
         SimpleNamespace(begin_forward=lambda *args, **kwargs: None)
     ]
@@ -211,6 +252,7 @@ class TestFlashInferRaggedVerifyGraph(unittest.TestCase):
         for reason in (WrapperDispatch.SLIDING_WINDOW, WrapperDispatch.CROSS_ATTENTION):
             with self.subTest(reason=reason):
                 backend = _backend(reason)
+                self.assertEqual(backend.dispatch_reason, reason)
                 self.assertFalse(backend.supports_ragged_verify_graph)
                 batch = _verify_batch(4, _layout([2, 2, 2, 2]), num_tokens=8)
                 with self.assertRaises(NotImplementedError):

@@ -4,12 +4,14 @@
 import unittest
 from types import SimpleNamespace
 
+import torch
+
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.utils import setup_state_kv_args
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -19,6 +21,9 @@ NUM_LAYERS = 45
 def _dsa_pool(tag, layers):
     pool = object.__new__(DSATokenToKVPool)
     pool.use_dsa = True
+    pool.dtype = torch.float8_e4m3fn
+    pool.dsa_kv_cache_store_fp8 = False
+    pool.kv_lora_rank, pool.qk_rope_head_dim = 512, 64
     pool.layer_num = layers
     pool.index_kpool = 4
     pool.kpool_use_compress = True
@@ -42,6 +47,9 @@ def _dsa_pool(tag, layers):
 def _hybrid_pool(full_kv_pool, use_dsa=True):
     pool = object.__new__(HybridLinearKVPool)
     pool.use_dsa = use_dsa
+    pool.use_mla = True
+    layers = range(full_kv_pool.layer_num)
+    pool.full_attention_layer_id_mapping = {4 * i + 3: i for i in layers}
     pool.full_kv_pool = full_kv_pool
     pool.layer_router = SimpleNamespace(
         sub_pool=lambda kind: None, wrapped_view=lambda: full_kv_pool
@@ -76,19 +84,50 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         return kv_args
 
     def test_draft_entries_follow_the_targets_in_the_same_components(self):
+        from sglang.srt.disaggregation.utils import build_transfer_entry_pairs
+
         draft = _dsa_pool("d", 1)
         kv_args = self._run(draft)
+        self.assertEqual(kv_args.dsa_kv_format, "raw_fp8:512:64")
+        self.target_dsa.dsa_kv_cache_store_fp8 = True
+        self.assertEqual(self._run(draft).dsa_kv_format, "fp8_ds_mla:512:64")
         self.assertEqual(
             kv_args.state_types, [StateType.MAMBA, StateType.DSA, StateType.DSA_TAIL]
         )
         self.assertEqual(kv_args.state_data_ptrs[1], self.target_dsa.index + ["dI0"])
         self.assertEqual(kv_args.state_item_lens[1], [256] * 12)
+        self.assertEqual(kv_args.state_layer_ids[1], [*range(3, 44, 4), NUM_LAYERS])
         self.assertEqual(
             kv_args.state_data_ptrs[2], self.target_dsa.tails + ["dTK0", "dTS0"]
         )
         self.assertEqual(kv_args.state_item_lens[2], [64] * 24)
         # Set for every pool: a PP stage's MHA sender reads it to place V.
         self.assertEqual(kv_args.hidden_kv_layers, NUM_LAYERS)
+
+        self.target_dsa.index_k_fp4 = True
+        rows = self.target_dsa.get_state_buf_infos()
+        self.target_dsa.get_state_buf_infos = lambda: tuple(group * 2 for group in rows)
+        ids = self._run(draft).state_layer_ids[1]
+        pairs = build_transfer_entry_pairs([7, 7, NUM_LAYERS], ids, 3, 23)
+        self.assertEqual(pairs, [(0, 1), (1, 12), (2, 22)])
+
+    def test_subpage_index_and_pending_request_row(self):
+        self.enterContext(published_topology(device="cpu"))
+        row = torch.zeros(4, dtype=torch.int32)
+        entry = ([row.data_ptr()], [row.nbytes], [row.element_size()], [3])
+        tail = SimpleNamespace(nbytes=16, qsa_pending_state_entries=lambda: entry)
+        mla = dict(kv_lora_rank=16, qk_rope_head_dim=16, kv_cache_dim=32)
+        cpu = dict(dtype=torch.bfloat16, device="cpu", enable_memory_saver=False)
+        pages = dict(size=128, page_size=64, layer_num=1, index_head_dim=128)
+        pool = DSATokenToKVPool(
+            **mla, **cpu, **pages, index_kpool=4, request_tail_cache=tail
+        )
+        self.target = _hybrid_pool(pool)
+        args = self._run(None)
+        self.assertEqual(args.state_types[1:], [StateType.DSA, StateType.QSA_PENDING])
+        self.assertEqual(args.state_item_lens[1:], [[16 * 132], [4]])
+        self.assertEqual(args.state_layer_ids[1:], [[3], [3]])
+        self.assertEqual(args.state_data_ptrs[2], [row.data_ptr()])
 
     def test_corrector_window_then_draft_ring_follow_the_storage(self):
         allocator = SimpleNamespace(

@@ -196,6 +196,7 @@ def _decode_partials(
     else:
         # No window: keys [0, inner) are at least EXTENT behind every query row; whole
         # INTERIOR-key tiles of them run unmasked, the rest as BLOCK_N-key masked tiles.
+        # With WIDE > 0, the unmasked tiles are WIDE keys where a sequence has enough.
         # A split takes an equal share of the tiles of both kinds, interior ones first,
         # so a sequence with no interior tile is split as main splits it.
         tl.static_assert(WINDOW < 0)
@@ -438,7 +439,10 @@ def decode_partials(
         num_stages=2 if prefetch else num_stages,
         # 16-bit 64-row launches: 203-204 registers (212-217 uncapped), and up to 2.8%
         # faster at 1 sequence x KV head, 4.9% slower at 16 (H200); 32 rows were timed
-        # capped. MXFP8 64-row launches spill 6-10 registers under the cap.
+        # capped. MXFP8 64-row launches spill 6-10 registers under the cap; uncapped
+        # they ran 3-4% faster at 16-64 sequences x 1 KV head from 32K keys, but 1-4%
+        # slower at 2 KV heads or at 1 sequence below 32K keys (H200), and sequence
+        # lengths are not known at graph capture.
         maxnreg=232 if prefetch else None,
         launch_pdl=True,
     )

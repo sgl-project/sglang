@@ -16,12 +16,13 @@ from sglang.srt.constants import MIS_DELIMITER_TOKEN_ID
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.io_struct import build_flat_top_logprobs_arrays
 from sglang.srt.managers.req import Req
+from sglang.srt.model_executor.forward_batch_info import extend_scoring_positions
 from sglang.srt.runtime_context import get_exec
 
 logger = logging.getLogger(__name__)
 
 
-def _joined_rows(spans: list, dtype) -> np.ndarray:
+def _joined_rows(spans: list, dtype=None) -> np.ndarray:
     """The rows of ``[rows, k]`` CPU spans as one new array, without the last
     (the sampling token's). Always a copy: a span is a view of its forward's
     host buffer, which holds the whole batch's rows, and the request keeps
@@ -117,6 +118,13 @@ class SchedulerLogprobResultProcessor:
             req.logprob.input_top_logprobs_weights = _joined_rows(
                 req.temp_input_top_logprobs_weights, np.float32
             )
+
+        if req.temp_input_logprob_columns:
+            req.logprob.input_logprob_columns = {
+                name: _joined_rows(spans)
+                for name, spans in req.temp_input_logprob_columns.items()
+            }
+            req.temp_input_logprob_columns = None
 
         # Clean up temp storage
         req.temp_input_top_logprobs_idx = None
@@ -234,6 +242,7 @@ class SchedulerLogprobResultProcessor:
         req: Req,
         extend_input_len: int,
         extend_logprob_start_len: int,
+        prefix_len: int,
     ) -> int:
         """Calculate the number of input logprobs based on whether position-based scoring is used.
 
@@ -243,16 +252,20 @@ class SchedulerLogprobResultProcessor:
         """
         positions = self._scoring_positions(req)
 
-        if positions is not None:
-            # Count pre-computed scoring positions within the extend range
-            return sum(
-                1
-                for idx in positions
-                if extend_logprob_start_len <= idx < extend_input_len
-            )
-        else:
-            # Regular request: all tokens in the range
+        if positions is None:
             return extend_input_len - extend_logprob_start_len
+        if req.token_indices_to_pool is not None:
+            # Forward's prefix_len: overlap scheduling advances req.prefix_len first.
+            return len(
+                extend_scoring_positions(
+                    positions,
+                    prefix_len=prefix_len,
+                    extend_logprob_start_len=extend_logprob_start_len,
+                    extend_len=extend_input_len,
+                )
+            )
+        # MIS passes the original delimiter indices to the forward.
+        return sum(extend_logprob_start_len <= i < extend_input_len for i in positions)
 
     def _scoring_positions(self, req: Req):
         """Position-based scoring readout indices for a prefill-only request, else None.
@@ -337,20 +350,37 @@ class SchedulerLogprobResultProcessor:
             req.temp_input_top_logprobs_val.append(output.input_top_logprobs_val[i])
             req.temp_input_top_logprobs_idx.append(output.input_top_logprobs_idx[i])
             if req.logprob.input_candidate_selector is not None:
-                if output.input_top_logprobs_weights is None:
-                    # The forward lost the selectors: these rows are the top-k.
-                    raise RuntimeError(
-                        "The forward returned no candidate weights for a request "
-                        "with an input candidate selector"
-                    )
-                req.temp_input_top_logprobs_weights.extend(
-                    output.input_top_logprobs_weights[i]
+                columns = (
+                    output.input_logprob_columns[i]
+                    if output.input_logprob_columns is not None
+                    else {}
                 )
+                weights = (
+                    output.input_top_logprobs_weights[i]
+                    if output.input_top_logprobs_weights is not None
+                    else []
+                )
+                if not weights and not columns and num_input_logprobs:
+                    raise RuntimeError(
+                        "The forward returned no candidate weights or prompt columns "
+                        "for a request with an input candidate selector"
+                    )
+                req.temp_input_top_logprobs_weights.extend(weights)
+                if columns:
+                    if req.temp_input_logprob_columns is None:
+                        req.temp_input_logprob_columns = {}
+                    for name, spans in columns.items():
+                        req.temp_input_logprob_columns.setdefault(name, []).extend(
+                            spans
+                        )
 
         if req.logprob.scores_input_token_ids:
-            req.temp_input_token_ids_logprobs_val.append(
-                output.input_token_ids_logprobs_val[i]
-            )
+            rows = output.input_token_ids_logprobs_val[i]
+            if not last_prefill_chunk and isinstance(rows, torch.Tensor):
+                # The copy is complete. Keep only this request's rows between
+                # chunks, since a view holds the entire pinned batch buffer.
+                rows = rows.tolist()
+            req.temp_input_token_ids_logprobs_val.append(rows)
             req.temp_input_token_ids_logprobs_idx.append(
                 output.input_token_ids_logprobs_idx[i]
             )
@@ -390,6 +420,11 @@ class SchedulerLogprobResultProcessor:
                     # A selector's weights have no entry for the leading None.
                     weights = req.logprob.input_top_logprobs_weights
                     assert weights is None or len(weights) == relevant_tokens_len - 1
+                    if req.logprob.input_logprob_columns is not None:
+                        assert all(
+                            len(column) == relevant_tokens_len - 1
+                            for column in req.logprob.input_logprob_columns.values()
+                        )
                 if req.logprob.scores_input_token_ids:
                     assert (
                         len(req.logprob.input_token_ids_logprobs_val)
@@ -435,7 +470,8 @@ class SchedulerLogprobResultProcessor:
         # Only add input logprobs if there are input tokens to process
         # Note: For prefill-only requests with default logprob_start_len, this will be 0,
         # meaning we only compute output logprobs (which is the intended behavior)
-        if num_input_logprobs > 0:
+        # A last chunk without scoring positions still finalizes the earlier chunks'.
+        if num_input_logprobs > 0 or req.input_token_logprobs is not None:
             self.add_input_logprob_return_values(
                 i,
                 req,

@@ -1,6 +1,10 @@
 ---
 paths:
-  - "**/*.py"
+  - "python/sglang/srt/model_executor/**/*.py"
+  - "python/sglang/srt/managers/**/*.py"
+  - "python/sglang/srt/speculative/**/*.py"
+  - "python/sglang/srt/batch_overlap/**/*.py"
+  - "python/sglang/srt/hardware_backend/mlx/tp_worker.py"
 ---
 
 # `ForwardBatch.init_new` must not mutate the ScheduleBatch

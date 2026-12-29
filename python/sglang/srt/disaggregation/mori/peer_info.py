@@ -54,3 +54,5 @@ class KVArgsRegisterInfo:
     dst_kv_layer_ids: List[int] = dataclasses.field(default_factory=list)
     requires_dcp_relayout: bool = False
     dcp_token_item_lens: Optional[List[int]] = None
+    dst_aux_item_lens: Optional[List[int]] = None
+    aux_layout_error: Optional[str] = None
