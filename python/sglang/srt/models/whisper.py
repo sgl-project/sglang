@@ -432,7 +432,10 @@ class WhisperForConditionalGeneration(torch.nn.Module):
             config, quant_config, prefix=add_prefix("model.decoder", prefix)
         )
         self.proj_out = ParallelLMHead(
-            config.vocab_size, config.d_model, quant_config=quant_config
+            config.vocab_size,
+            config.d_model,
+            quant_config=quant_config,
+            prefix=add_prefix("proj_out", prefix),
         )
         self.logits_processor = LogitsProcessor(config)
         self.config = config

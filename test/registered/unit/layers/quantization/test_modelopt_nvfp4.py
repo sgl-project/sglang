@@ -1,4 +1,6 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -15,6 +17,11 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
     ModelOptMixedPrecisionConfig,
+    ModelOptNvFp4EmbeddingMethod,
+)
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedEmbeddingMethod,
+    UnquantizedLinearMethod,
 )
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_loader.weight_utils import default_weight_loader
@@ -360,6 +367,82 @@ class TestModelOptNvfp4(CustomTestCase):
                         lm_head.pre_quant_scale, scale
                     )
                     torch.testing.assert_close(lm_head.pre_quant_scale, scale)
+
+
+class TestVocabAndLmHeadQuantPrefix(CustomTestCase):
+    """Quantized embedding and LM head layers must forward checkpoint prefixes
+    so exclusion and per-layer quantization rules resolve by module name."""
+
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy", device="cpu"), role="test")
+        self.enterContext(
+            parallel_scope(
+                tp_rank=0,
+                attn_tp_rank=0,
+                attn_dp_rank=0,
+                pp_group=SimpleNamespace(
+                    is_first_rank=True,
+                    is_last_rank=True,
+                    rank=0,
+                    rank_in_group=0,
+                    world_size=1,
+                ),
+            )
+        )
+
+    def test_mixed_precision_selects_and_excludes_nvfp4_embedding(self):
+        from transformers import LlamaConfig
+
+        from sglang.srt.models.nemotron_nas import DeciModel
+
+        no_op = SimpleNamespace(no_op=True)
+        config = LlamaConfig(
+            vocab_size=64,
+            hidden_size=32,
+            num_hidden_layers=1,
+            block_configs=[SimpleNamespace(attention=no_op, ffn=no_op)],
+        )
+        layers = {"model.embed_tokens": {"quant_algo": "NVFP4", "group_size": 16}}
+        for exclude, expected in (
+            ([], ModelOptNvFp4EmbeddingMethod),
+            (["model.embed_tokens"], UnquantizedEmbeddingMethod),
+        ):
+            with self.subTest(exclude=exclude):
+                quant = ModelOptMixedPrecisionConfig.from_config(
+                    {
+                        "quant_algo": "MIXED_PRECISION",
+                        "quantized_layers": layers,
+                        "exclude_modules": exclude,
+                    }
+                )
+                model = DeciModel(config=config, quant_config=quant, prefix="model")
+                self.assertIsInstance(model.embed_tokens.quant_method, expected)
+
+    def test_step3p5_mtp_chains_shared_head_prefix_for_exclusion(self):
+        from sglang.srt.configs.step3p5 import Step3p5Config
+        from sglang.srt.models import step3p5_mtp
+
+        config = Step3p5Config(
+            vocab_size=64, hidden_size=32, num_nextn_predict_layers=1
+        )
+        for exclude, expected in (
+            (["model.shared_head.head"], UnquantizedLinearMethod),
+            ([], ModelOptFp4LinearMethod),
+        ):
+            with self.subTest(exclude=exclude):
+                quant = ModelOptFp4Config(
+                    is_checkpoint_nvfp4_serialized=True,
+                    group_size=16,
+                    use_per_token_activation=False,
+                    exclude_modules=exclude,
+                )
+                with patch.object(
+                    step3p5_mtp, "Step3p5DecoderLayer", lambda *a, **kw: nn.Identity()
+                ):
+                    model = step3p5_mtp.Step3p5MTP(config, quant_config=quant)
+                self.assertIsInstance(model.lm_head.quant_method, expected)
 
 
 if __name__ == "__main__":
