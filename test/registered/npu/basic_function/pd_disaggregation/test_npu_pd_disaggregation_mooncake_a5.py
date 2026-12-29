@@ -37,13 +37,10 @@ from sglang.test.ascend.test_ascend_utils import (
     write_memfabric_tent_conf,
 )
 from sglang.test.ci.ci_register import register_npu_ci
-from sglang.test.test_utils import (
-    DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-    popen_launch_pd_server,
-)
+from sglang.test.test_utils import popen_launch_pd_server
 
 register_npu_ci(
-    est_time=900,
+    est_time=2400,
     suite="nightly-acc-test-4-npu-a5",
     nightly=True,
 )
@@ -91,7 +88,9 @@ class TestNpuPDDisaggregationMooncakeA5(TestDisaggregationBase):
     decode_tp_size = 2
     prefill_base_gpu_id = 0
     decode_base_gpu_id = 2
-    server_launch_timeout = DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH
+    # Both workers load 41 checkpoint shards from shared NFS concurrently, so
+    # the 600s default launch budget expires while weights are still loading.
+    server_launch_timeout = 3600
 
     @classmethod
     def setUpClass(cls):
@@ -178,12 +177,22 @@ class TestNpuPDDisaggregationMooncakeA5(TestDisaggregationBase):
             "--enable-multimodal",
             "--mm-attention-backend",
             "ascend_attn",
+            "--weight-loader-prefetch-checkpoints",
+            "--weight-loader-prefetch-num-threads",
+            "8",
+            "--model-loader-extra-config",
+            '{"enable_multithread_load": true}',
             "--mem-fraction-static",
             "0.8",
             "--disable-decode-cuda-graph",
             "--disable-prefill-cuda-graph",
             "--max-running-requests",
             "16",
+            # Keep watchdog diagnostics from firing during the long cold load.
+            "--watchdog-timeout",
+            "9000",
+            "--soft-watchdog-timeout",
+            "9000",
         ]
 
     @classmethod
