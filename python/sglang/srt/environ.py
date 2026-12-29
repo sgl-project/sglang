@@ -1509,10 +1509,14 @@ class Envs:
     # Ascend NPU
     # ===================================================================
     SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
+    # Use FlashKDA for supported NPU KDA prefill shapes.
+    SGLANG_NPU_FLASH_KDA = EnvBool(False)
     # True means an unrotated dense DSpark draft needs correction for a GLM DSA
     # ModelSlim QuaRot target: use checkpoint-local vocab and fold Q into the FC
     # weights at load time. False preserves the existing loading behavior.
     SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT = EnvBool(False)
+    # Fuse a single replicated MXFP8 shared expert into MegaMoE on Ascend 950.
+    SGLANG_ENABLE_NPU_MEGA_MOE_SHARED = EnvBool(False)
     SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT = EnvBool(False)
     # Requantize plain block-FP8 (fp32-scale) checkpoints to MXFP8 at load
     # time for arch35 (Ascend 950) Linear and MoE MXFP8 GEMMs. Disabled keeps
@@ -1534,6 +1538,8 @@ class Envs:
     # Use FIAS V2 for DSpark MLA target verify and MHA draft paths. Graph
     # replay requires torch_npu's V2 handler to update actual_seq_kvlen.
     SGLANG_NPU_USE_FIAS_V2_BSND = EnvBool(False)
+    # Share capture scratch only between paired static DSpark decode graphs.
+    SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL = EnvBool(False)
     # BF16 wo_a: use F.linear for single-local-group decode (Flash TP8),
     # retaining the original weight layout. Opt-in for A/B.
     SGLANG_OPT_NPU_BF16_WO_A_GEMM = EnvBool(False)
@@ -1561,6 +1567,10 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    # Use CANN FlashAttention with device-side sequence lengths for non-MLA GQA.
+    # Enable only on CANN 9.2.x with an sgl-kernel-npu build that provides
+    # flash_attn and flash_attn_metadata. Leave disabled on other CANN versions.
+    SGLANG_NPU_USE_CANN_FLASH_ATTN = EnvBool(False)
 
     # ===================================================================
     # Quantization
@@ -1580,10 +1590,12 @@ class Envs:
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
     # on load. Unrelated to the NVFP4 block-FP8 NextN path above.
     SGLANG_GLM_NEXTN_MOE_PTPC = EnvBool(False)
-    # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
-    # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,
-    # per-token activations). Any of o_proj and the fused input projection qkv_proj,
-    # f_a_proj, g_a_proj (together; b_proj rides along).
+    # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash:
+    # quantize the checkpoint's BF16 KDA projections on load (per-channel weights,
+    # per-token dynamic activations): FP8 on Hopper SM90 (_KdaFp8Config), or
+    # NZ-aligned W8A8 INT8 on Ascend NPU arch22 / A2-A3 (_KdaNpuW8A8Int8Config).
+    # Any of o_proj and the fused input projection qkv_proj, f_a_proj, g_a_proj
+    # (together; b_proj rides along).
     SGLANG_OPT_GLM53_KDA_PTPC_MODULES = EnvTuple(tuple())
     SGLANG_QUANT_ALLOW_DOWNCASTING = EnvBool(False)
     # HIP: convert only MXFP8 dense linears to block-fp8; fused MoE stays MX 1x32,
@@ -2066,6 +2078,8 @@ class Envs:
     # into a small CUDA graph, collapsing its host dispatch cost to one launch.
     # Experimental; auto-falls back to eager if the backend's prep is not capturable.
     SGLANG_ENABLE_METADATA_GLUE_GRAPH = EnvBool(False)
+    # Qwen MTP draft prefill with full KV writes and last-token attention/FFN.
+    SGLANG_OPT_NPU_MTP_KV_ONLY_PREFILL = EnvBool(False)
     # Experimental: capture the EAGLE verify's sampling, acceptance and state commit
     # in CUDA graphs (speculative/eagle_post_verify_graphs.py).
     SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH = EnvBool(_nv_mega_default)

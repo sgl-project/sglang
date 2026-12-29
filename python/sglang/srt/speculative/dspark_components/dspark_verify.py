@@ -1040,17 +1040,18 @@ class DsparkVerifyEpilogue:
             self.inject_gate_buf,
         )
         if committed_engram and (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+            or (_is_npu and torch.npu.is_current_stream_capturing())
         ):
             self.folds_engram_commit = True
         if self._post_fold:
             self._scatter_future_relay(forward_batch.req_pool_indices, bs)
         if not self.folds_static_commit:
             return
-        gated_commit_lens = (
-            torch.minimum(accept_lens, self.verify_lens_buf[:bs].to(torch.int32))
-            * self.inject_gate_buf
-        )
+        # Write the minimum directly to int32 to avoid a separate cast on replay.
+        gated_commit_lens = torch.empty_like(accept_lens)
+        torch.minimum(accept_lens, self.verify_lens_buf[:bs], out=gated_commit_lens)
+        gated_commit_lens.mul_(self.inject_gate_buf)
         if self._draft_folds_static_commit:
             with draft_model_scope():
                 self.commit_ctx.draft_model.store_verify_commit(
@@ -1131,7 +1132,8 @@ class DsparkVerifyEpilogue:
             return
         if self.future_relay is None:
             assert not (
-                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+                (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+                or (_is_npu and torch.npu.is_current_stream_capturing())
             ), "the future relay is built at a warmup, before capture"
             self.future_relay = FutureRelayBuffers(
                 req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
