@@ -1297,20 +1297,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         )
         if get_disagg().language_only:
-            from sglang.srt.disaggregation.encoder.receiver import (
-                EncoderBootstrapServer,
-            )
-
-            # Shared mutable URL list: the bootstrap server appends / removes
-            # entries as encoders register, the receiver reads from the same
-            # list.  Pre-populated with static --encoder-urls so the legacy
-            # CLI flag still works (alongside dynamic registrations).
             self.encoder_urls: List[str] = list(get_disagg().encoder_urls)
-            self.encoder_bootstrap_server = EncoderBootstrapServer(
-                host=get_serving().host,
-                port=get_disagg().encoder_bootstrap_port,
-                urls=self.encoder_urls,
-            )
+            # Multiple workers cannot bind the same bootstrap port or share
+            # the in-process URL list. Use static URLs in that mode.
+            if get_serving().tokenizer_worker_num == 1:
+                from sglang.srt.disaggregation.encoder.receiver import (
+                    EncoderBootstrapServer,
+                )
+
+                self.encoder_bootstrap_server = EncoderBootstrapServer(
+                    host=get_serving().host,
+                    port=get_disagg().encoder_bootstrap_port,
+                    urls=self.encoder_urls,
+                )
             self.mm_receiver = create_mm_receiver(
                 self.server_args,
                 dtype=self.model_config.dtype,

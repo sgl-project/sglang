@@ -1514,6 +1514,53 @@ class TestTokenSpaceProcessorArgs(CustomTestCase):
                     pd_disaggregation_hook.handle_encoder_disaggregation(server_args)
 
 
+class TestMultiTokenizerEncoderDiscovery(CustomTestCase):
+    @staticmethod
+    def _args(worker_num, encoder_urls):
+        args = ServerArgs(
+            model_path="dummy",
+            language_only=True,
+            tokenizer_worker_num=worker_num,
+            encoder_urls=encoder_urls,
+            encoder_transfer_backend="zmq_to_scheduler",
+        )
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["Qwen3VLForConditionalGeneration"])
+        )
+        return args
+
+    def test_multiple_python_tokenizers_require_encoder_urls(self):
+        with envs.SGLANG_RUST_SERVER.override(False):
+            with self.assertRaisesRegex(ValueError, "requires --encoder-urls"):
+                pd_disaggregation_hook.handle_encoder_disaggregation(self._args(2, []))
+
+    def test_multiple_python_tokenizers_warn_about_static_discovery(self):
+        with (
+            envs.SGLANG_RUST_SERVER.override(False),
+            self.assertLogs(pd_disaggregation_hook.logger, level="WARNING") as logs,
+        ):
+            pd_disaggregation_hook.handle_encoder_disaggregation(
+                self._args(2, ["http://encoder:30000"])
+            )
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("health-based removal are disabled", logs.output[0])
+
+    def test_single_python_tokenizer_logs_dynamic_discovery(self):
+        with (
+            envs.SGLANG_RUST_SERVER.override(False),
+            self.assertLogs(pd_disaggregation_hook.logger, level="INFO") as logs,
+        ):
+            pd_disaggregation_hook.handle_encoder_disaggregation(self._args(1, []))
+        self.assertIn("EncoderBootstrapServer", logs.output[0])
+
+    def test_rust_frontend_skips_encoder_discovery_validation_and_logs(self):
+        with (
+            envs.SGLANG_RUST_SERVER.override(True),
+            self.assertNoLogs(pd_disaggregation_hook.logger, level="INFO"),
+        ):
+            pd_disaggregation_hook.handle_encoder_disaggregation(self._args(2, []))
+
+
 class TestLanguageModelOnlyArchitectures(CustomTestCase):
     @staticmethod
     def _handle(architecture):

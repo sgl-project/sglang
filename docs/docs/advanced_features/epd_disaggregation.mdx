@@ -15,7 +15,9 @@ To address these challenges, we introduce Encoder–Prefill–Decode (EPD) Disag
 ### Usage
 
 You can launch a language-only model using `--language-only`, or an encoder-only model using `--encoder-only`.
-When launching a language-only model, you must additionally specify the encoder service endpoints via `--encoder-urls`.
+Specify encoder service endpoints on the language server with `--encoder-urls`.
+
+With multiple Python tokenizer workers (`--tokenizer-worker-num > 1`), `--language-only` requires `--encoder-urls`. Each worker uses the configured addresses without starting an Encoder bootstrap server, so dynamic registration and health-based removal are unavailable in this mode. Omit `--encoder-register-urls` on the Encoder when using this configuration. Use a single Python tokenizer worker if you need dynamic Encoder discovery.
 
 We support multiple encoder transfer backends, including zmq_to_scheduler, zmq_to_tokenizer, and mooncake. The default is `auto`, which selects a backend based on the model and the TP size. The backend can be selected using `--encoder-transfer-backend`.
 

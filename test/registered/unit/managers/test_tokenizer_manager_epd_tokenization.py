@@ -131,6 +131,62 @@ def _run_tokenize(
     return asyncio.run(drive())
 
 
+class TestTokenizerManagerEncoderDiscovery(CustomTestCase):
+    def test_bootstrap_is_only_started_by_single_tokenizer(self):
+        urls = ["http://encoder:30000"]
+        for worker_num, encoder_urls in ((1, []), (1, urls), (2, urls)):
+            with self.subTest(worker_num=worker_num, encoder_urls=encoder_urls):
+                tm = SimpleNamespace(
+                    server_args=object(),
+                    model_config=SimpleNamespace(
+                        dtype=None,
+                        hf_config=SimpleNamespace(
+                            architectures=["Qwen3VLForConditionalGeneration"]
+                        ),
+                    ),
+                )
+                with (
+                    patch(
+                        "sglang.srt.managers.tokenizer_manager.get_disagg",
+                        return_value=SimpleNamespace(
+                            disaggregation_mode="null",
+                            language_only=True,
+                            encoder_urls=encoder_urls,
+                            encoder_bootstrap_port=8997,
+                        ),
+                    ),
+                    patch(
+                        "sglang.srt.managers.tokenizer_manager.get_serving",
+                        return_value=SimpleNamespace(
+                            host="127.0.0.1", tokenizer_worker_num=worker_num
+                        ),
+                    ),
+                    patch("sglang.srt.managers.tokenizer_manager.start_disagg_service"),
+                    patch(
+                        "sglang.srt.disaggregation.encoder.receiver.EncoderBootstrapServer"
+                    ) as bootstrap,
+                    patch(
+                        "sglang.srt.managers.tokenizer_manager.create_mm_receiver"
+                    ) as create_receiver,
+                ):
+                    TokenizerManager.init_disaggregation(
+                        tm, start_pd_bootstrap_service=worker_num == 1
+                    )
+
+                self.assertEqual(tm.encoder_urls, encoder_urls)
+                self.assertIsNot(tm.encoder_urls, encoder_urls)
+                self.assertIs(
+                    create_receiver.call_args.kwargs["encode_urls"], tm.encoder_urls
+                )
+                if worker_num == 1:
+                    bootstrap.assert_called_once()
+                    self.assertIs(bootstrap.call_args.kwargs["urls"], tm.encoder_urls)
+                    self.assertIs(tm.encoder_bootstrap_server, bootstrap.return_value)
+                else:
+                    bootstrap.assert_not_called()
+                    self.assertIsNone(tm.encoder_bootstrap_server)
+
+
 class TestTokenizerManagerEpdTokenization(CustomTestCase):
     def test_non_epd_skips_redundant_raw_prompt_tokenization(self):
         tm = _TokenizerManagerStub()

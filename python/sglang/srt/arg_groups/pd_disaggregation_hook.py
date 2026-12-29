@@ -358,12 +358,25 @@ def handle_encoder_disaggregation(server_args: Any):
             "Cannot set --encoder-only and --disaggregation-mode prefill/decode together"
         )
 
-    if cfg.language_only and len(cfg.encoder_urls) == 0:
-        logger.info(
-            "--language-only is set without --encoder-urls. Encoders are "
-            "expected to register dynamically via the "
-            "EncoderBootstrapServer."
-        )
+    if cfg.language_only and not envs.SGLANG_RUST_SERVER.get():
+        if cfg.tokenizer_worker_num > 1:
+            if not cfg.encoder_urls:
+                raise ValueError(
+                    "--language-only with multiple tokenizer workers requires "
+                    "--encoder-urls. Dynamic encoder discovery requires "
+                    "--tokenizer-worker-num 1."
+                )
+            logger.warning(
+                "--language-only with multiple tokenizer workers uses static "
+                "--encoder-urls. Dynamic encoder registration and automatic "
+                "health-based removal are disabled."
+            )
+        elif not cfg.encoder_urls:
+            logger.info(
+                "--language-only is set without --encoder-urls. Encoders are "
+                "expected to register dynamically via the "
+                "EncoderBootstrapServer."
+            )
 
     # Validate IB devices when mooncake backend is used
     if (
