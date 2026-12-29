@@ -161,7 +161,6 @@ class TestDPBalanceStats(CustomTestCase):
             patch.object(dp_attn, "_ENABLE_METRICS_DP_ATTENTION", True),
             patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
             patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
-            patch.object(dp_attn, "dp_gather_slot", return_value=1),
             patch.object(dp_attn, "dp_gather_slot", return_value=0),
             patch.object(
                 dp_attn,
@@ -853,9 +852,13 @@ class TestDsv41GraphMaxSeqLenColumn(CustomTestCase):
         batch,
         *,
         peer_value: int,
+        peer_tokens: int = 0,
         variants=None,
         is_hip=True,
         num_dp_ranks=2,
+        disable_overlap_schedule=True,
+        runs_ahead_of_forwards=False,
+        get_idle_batch=None,
     ):
         tbo_preparer = Mock()
         tbo_preparer.prepare_all_gather.return_value = (True, ForwardMode.DECODE.value)
@@ -865,6 +868,9 @@ class TestDsv41GraphMaxSeqLenColumn(CustomTestCase):
         def fake_exchange(output, local, group, **_):
             self.sent = int(local[17])
             peer = local.clone()
+            if peer_tokens:
+                peer[0] = peer_tokens
+                peer[5] = ForwardMode.DECODE.value
             peer[17] = peer_value
             output.copy_(torch.stack([local, peer]).flatten())
 
@@ -916,12 +922,19 @@ class TestDsv41GraphMaxSeqLenColumn(CustomTestCase):
                 dp_attn,
                 "get_schedule",
                 return_value=SimpleNamespace(
-                    disable_overlap_schedule=True,
-                    runs_ahead_of_forwards=False,
+                    disable_overlap_schedule=disable_overlap_schedule,
+                    runs_ahead_of_forwards=runs_ahead_of_forwards,
                 ),
             ),
             patch.object(dp_attn, "exchange_sync_rows", side_effect=fake_exchange),
         ):
+            if get_idle_batch is not None:
+                with patch.object(
+                    dp_attn.SchedulerDPAttnAdapter,
+                    "get_idle_batch",
+                    side_effect=get_idle_batch,
+                ):
+                    return adapter.prepare_mlp_sync_batch(batch)
             return adapter.prepare_mlp_sync_batch(batch)
 
     @staticmethod
@@ -945,19 +958,39 @@ class TestDsv41GraphMaxSeqLenColumn(CustomTestCase):
         )
         self.assertEqual(out.dp_graph_max_seq_len, 900)
 
-    def test_verify_bound_covers_request_budgets(self):
+    def test_verify_bound_by_schedule_mode(self):
         req = SimpleNamespace(
             rid="r",
             seqlen=12,
             origin_input_ids=[0] * 10,
-            sampling_params=SimpleNamespace(max_new_tokens=32),
+            sampling_params=SimpleNamespace(max_new_tokens=32768),
         )
-        batch = self._decode_batch([12], reqs=[req])
-        out = self._gather(batch, peer_value=0, variants=self._variants(6))
-        self.assertEqual(self.sent, 48)
-        self.assertEqual(out.dp_graph_max_seq_len, 48)
+        batch = self._decode_batch([1000], reqs=[req])
+        # Synchronous mode uses committed seq_lens_cpu max instead of budget.
+        out_sync = self._gather(
+            batch,
+            peer_value=750,
+            variants=self._variants(6),
+            disable_overlap_schedule=True,
+        )
+        self.assertEqual(self.sent, 1000)
+        self.assertEqual(out_sync.dp_graph_max_seq_len, 1000)
+        # Overlap mode uses conservative request budget.
+        out_ov = self._gather(
+            batch,
+            peer_value=0,
+            variants=self._variants(6),
+            disable_overlap_schedule=False,
+        )
+        self.assertEqual(self.sent, 10 + 32768 + 6)
+        self.assertEqual(out_ov.dp_graph_max_seq_len, 10 + 32768 + 6)
         req.to_finish = object()
-        self._gather(batch, peer_value=0, variants=self._variants(6))
+        self._gather(
+            batch,
+            peer_value=0,
+            variants=self._variants(6),
+            disable_overlap_schedule=False,
+        )
         self.assertEqual(self.sent, dp_attn.DSV41_UNKNOWN_MAX_SEQ_LEN)
 
     def test_unbounded_decode_rank_forces_the_fallback(self):
@@ -978,6 +1011,35 @@ class TestDsv41GraphMaxSeqLenColumn(CustomTestCase):
         out = self._gather(batch, peer_value=321, variants=self._variants())
         self.assertEqual(self.sent, 0)
         self.assertEqual(out.dp_graph_max_seq_len, 321)
+
+    def test_absent_rank_creates_idle_batch_with_busy_peer_bound(self):
+        idle_batch = SimpleNamespace(
+            forward_mode=ForwardMode.IDLE,
+            batch_size=lambda: 0,
+            spec_info=None,
+            reqs=[],
+            seq_lens_cpu=torch.empty(0, dtype=torch.int64),
+            dp_balance_stats=None,
+        )
+        get_idle = Mock(return_value=idle_batch)
+        out = self._gather(
+            None,
+            peer_value=100,
+            peer_tokens=1,
+            variants=self._variants(),
+            get_idle_batch=get_idle,
+        )
+        get_idle.assert_called_once()
+        self.assertEqual(out.dp_graph_max_seq_len, 100)
+        self.assertEqual(self._variants().select(out), "candidate_unfiltered")
+        out_long = self._gather(
+            None,
+            peer_value=20000,
+            peer_tokens=1,
+            variants=self._variants(),
+            get_idle_batch=Mock(return_value=idle_batch),
+        )
+        self.assertEqual(self._variants().select(out_long), "candidate_filtered")
 
     def test_variants_come_only_from_a_decode_graph_runner(self):
         variants = self._variants()

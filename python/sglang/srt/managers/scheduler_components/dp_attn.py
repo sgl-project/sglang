@@ -649,6 +649,13 @@ def _local_graph_max_seq_len(
         int(lengths.max()) if lengths is not None and lengths.numel() > 0 else None
     )
     if variants.verify_extra_tokens:
+        sched = get_schedule()
+        if (
+            local_max is not None
+            and sched.disable_overlap_schedule
+            and not sched.runs_ahead_of_forwards
+        ):
+            return local_max
         from sglang.srt.speculative.dspark_components.dspark_verify import (
             candidate_request_length_bound,
         )
