@@ -1,3 +1,5 @@
+#pragma once
+
 // Token packing for FlashMLA's V3.2 sparse decode kernel (heads_per_group > 0): up to 5 tokens share
 // one q row of the kernel, and each packed index carries in bits 26..30 which of them attend to it.
 #include <sgl_kernel/tensor.h>
@@ -115,25 +117,6 @@ __global__ void __launch_bounds__(kThreads) prepare_kernel(const Params params) 
   if (threadIdx.x == 0) params.lengths[blockIdx.x] = total;
 }
 
-/// Switches to `device_id` for its lifetime: the smem attribute and the launch apply to the current device.
-class DeviceGuard {
- public:
-  explicit DeviceGuard(const int32_t device_id) {
-    CHECK_CUDA(cudaGetDevice(&m_prev));
-    if (m_prev != device_id) CHECK_CUDA(cudaSetDevice(device_id));
-  }
-  ~DeviceGuard() {
-    int32_t current = m_prev;
-    cudaGetDevice(&current);
-    if (current != m_prev) cudaSetDevice(m_prev);
-  }
-  DeviceGuard(const DeviceGuard&) = delete;
-  DeviceGuard& operator=(const DeviceGuard&) = delete;
-
- private:
-  int32_t m_prev = 0;
-};
-
 }  // namespace flashmla_token_pack
 
 /**
@@ -154,7 +137,7 @@ inline void flashmla_token_pack_prepare(
     const tvm::ffi::Optional<tvm::ffi::TensorView> packed_q,
     const tvm::ffi::TensorView packed_indices,
     const tvm::ffi::TensorView lengths,
-    const int64_t group) {
+    const int32_t group) {
   using namespace host;
   using namespace flashmla_token_pack;
 
@@ -177,22 +160,31 @@ inline void flashmla_token_pack_prepare(
       .with_device(device)
       .ensure_alignment(16)
       .verify(q);
-  TensorMatcher({R, K}).with_strides({SI, 1}).with_dtype<int32_t>().with_device(device).verify(indices);
-  TensorMatcher({G, W}).with_dtype<int32_t>().with_device(device).verify(packed_indices);
-  TensorMatcher({G}).with_dtype<int32_t>().with_device(device).verify(lengths);
+  TensorMatcher({R, K})  //
+      .with_strides({SI, 1})
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(indices);
+  TensorMatcher({G, W})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(packed_indices);
+  TensorMatcher({G})  //
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .verify(lengths);
 
   const int64_t tokens = T.unwrap();
   const int64_t heads = H.unwrap();
   const int64_t topk = K.unwrap();
   const int64_t groups = G.unwrap();
   const int64_t width = W.unwrap();
-  CHECK_HOST(R.unwrap() >= tokens) << "indices has " << R.unwrap() << " rows for " << tokens << " tokens";
-  CHECK_HOST(1 <= topk && topk <= 2048) << "top-k must be in [1, 2048], got " << topk;
-  CHECK_HOST(1 <= heads && heads <= 32) << "head count must be in [1, 32], got " << heads;
-  CHECK_HOST(1 <= group && group <= 5 && group * heads <= 64)
-      << "invalid group " << group << " for " << heads << " heads";
-  CHECK_HOST(groups == div_ceil(tokens, group)) << groups << " groups for " << tokens << " tokens of group " << group;
-  CHECK_HOST(width % 64 == 0 && width >= group * topk) << "packed index width " << width << " is too small";
+  CHECK_HOST(R.unwrap() >= tokens) << R.unwrap() << ' ' << tokens;
+  CHECK_HOST(1 <= topk && topk <= 2048) << topk;
+  CHECK_HOST(1 <= heads && heads <= 32) << heads;
+  CHECK_HOST(1 <= group && group <= 5 && group * heads <= 64) << group << ' ' << heads;
+  CHECK_HOST(groups == div_ceil(tokens, group)) << groups << ' ' << tokens << ' ' << group;
+  CHECK_HOST(width % 64 == 0 && width >= group * topk) << width << ' ' << group * topk;
 
   int64_t rope_row_stride = 0, rope_head_stride = 0;
   const void* rope_ptr = nullptr;
@@ -211,10 +203,14 @@ inline void flashmla_token_pack_prepare(
   }
   void* packed_q_ptr = nullptr;
   if (packed_q.has_value()) {
-    TensorMatcher({G, 1, group * heads, 576}).with_dtype<bf16_t>().with_device(device).verify(packed_q.value());
+    TensorMatcher({G, 1, group * heads, 576})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(packed_q.value());
     packed_q_ptr = packed_q.value().data_ptr();
   } else {
-    CHECK_HOST(!q_rope.has_value() && tokens % group == 0) << "packed_q may be omitted only when it is a view of q";
+    CHECK_HOST(!q_rope.has_value() && tokens % group == 0);
   }
   if (tokens == 0) return;
 
@@ -231,14 +227,13 @@ inline void flashmla_token_pack_prepare(
       .tokens = static_cast<int32_t>(tokens),
       .heads = static_cast<int32_t>(heads),
       .topk = static_cast<int32_t>(topk),
-      .group = static_cast<int32_t>(group),
+      .group = group,
       .out_stride = static_cast<int32_t>(width),
       .out = static_cast<int32_t*>(packed_indices.data_ptr()),
       .lengths = static_cast<int32_t*>(lengths.data_ptr()),
   };
   constexpr uint32_t kSmemBytes = kTable * sizeof(int32_t);
   const DLDevice dl_device = device.unwrap();
-  const DeviceGuard device_guard{dl_device.device_id};
   runtime::set_max_dynamic_smem_per_device<prepare_kernel>(dl_device, kSmemBytes);
   LaunchKernel(static_cast<uint32_t>(groups), kThreads, dl_device, kSmemBytes)(prepare_kernel, params);
 }

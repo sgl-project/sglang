@@ -125,16 +125,18 @@ def test_collisions_and_graph_reuse():
         assert torch.equal(packed_q.view(-1, 12, 576)[:7], q)
 
 
-def test_device_guard():
+def test_multi_device_prepare():
     if torch.cuda.device_count() < 2:
         pytest.skip("needs two CUDA devices")
-    torch.cuda.set_device(0)
-    q = torch.randn(6, 12, 576, device="cuda:1", dtype=torch.bfloat16)
-    rows = torch.arange(64, device="cuda:1", dtype=torch.int32).repeat(6, 1)
-    packed_q, packed_indices, lengths = _prepare(q, None, rows)
-    assert torch.cuda.current_device() == 0
-    _check_union(rows, packed_indices, lengths, 6, 5)
-    assert torch.equal(packed_q.view(-1, 12, 576)[:6], q)
+    for dev in (0, 1, 0):
+        with torch.cuda.device(dev):
+            q = torch.randn(6, 12, 576, device="cuda", dtype=torch.bfloat16)
+            rows = torch.arange(64, device="cuda", dtype=torch.int32).repeat(6, 1)
+            packed_q, packed_indices, lengths = _prepare(q, None, rows)
+            unpacked_q = packed_q.view(-1, 12, 576)
+            assert torch.equal(unpacked_q[:6], q)
+            assert torch.count_nonzero(unpacked_q[6:]).item() == 0
+            _check_union(rows, packed_indices, lengths, 6, 5)
 
 
 @pytest.mark.parametrize(

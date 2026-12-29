@@ -16,6 +16,7 @@ from typing import (
 
 import torch
 
+from sglang.kernels.ops.attention.dsa import flashmla_token_pack
 from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.model_config import (
@@ -1057,6 +1058,7 @@ class DeepseekSparseAttnBackend(
             get_exec().kernel.enable_flashmla_prefill_token_packing
             and _is_cuda
             and get_platform().is_sm100
+            and self.dsa_prefill_impl in ("flashmla_kv", "flashmla_auto")
             # DCP prefill packs after dcp_gather_kv_cache restores request-ordered
             # FP8 rows; its combination with prefill CP is unvalidated.
             and (not self.dsa_shards_index_k or not is_dsa_enable_prefill_cp())
@@ -1064,15 +1066,30 @@ class DeepseekSparseAttnBackend(
             and self.dsa_kv_cache_store_fp8
             and self.flashmla_kv_format == "V32"
             and self.physical_page_size == 64
+            and self.kv_lora_rank == 512
+            and self.qk_rope_head_dim == 64
+            and self.qk_nope_head_dim % 8 == 0
+            and self.kv_cache_dim == 656
+            and model_runner.dtype == torch.bfloat16
+            and self.token_to_kv_pool.dtype in (torch.uint8, torch.float8_e4m3fn)
+            and (
+                self.dsa_shards_index_k
+                or self.token_to_kv_pool.size + self.token_to_kv_pool.page_size
+                <= flashmla_token_pack.MAX_PACKED_KV_SLOTS
+            )
+            and self.dsa_index_topk is not None
+            and 1 <= self.dsa_index_topk <= 2048
             and 1 <= self.local_num_q_heads <= 32
             and self.hisparse_coordinator is None
             and not get_exec().deterministic.enable_deterministic_inference
         ):
-            from sglang.kernels.ops.attention.dsa.flashmla_token_pack import (
-                flashmla_token_pack_available,
+            self.flashmla_prefill_token_packing = (
+                flashmla_token_pack.flashmla_token_pack_available()
             )
-
-            self.flashmla_prefill_token_packing = flashmla_token_pack_available()
+            if self.flashmla_prefill_token_packing:
+                # Prebuild before graph capture: flashmla_auto warmup can take
+                # flashmla_sparse on short prompts before a prefix bucket hits here.
+                flashmla_token_pack.precompile_flashmla_token_pack()
         # Opt-in exact fast path for the Triton sparse-MLA prefill kernel.
         self.dsa_triton_union: int = _resolve_dsa_triton_union(
             union=get_exec().kernel.dsa_triton_union,
@@ -3667,21 +3684,21 @@ class DeepseekSparseAttnBackend(
             if (
                 self.flashmla_prefill_token_packing
                 and forward_batch.forward_mode.is_extend_without_speculative()
-                and layer.v_head_dim == 512
             ):
-                from sglang.kernels.ops.attention.dsa.flashmla_token_pack import (
-                    flashmla_kv_token_packed,
+                kv_cache_paged = kv_cache.view(
+                    -1, self.physical_page_size, 1, self.kv_cache_dim
                 )
-
-                packed_out = flashmla_kv_token_packed(
-                    q_nope if q_rope is not None else q_all,
-                    q_rope,
-                    kv_cache.view(-1, self.physical_page_size, 1, self.kv_cache_dim),
-                    page_table_1,
-                    layer.scaling,
-                )
-                if packed_out is not None:
-                    return packed_out
+                if (
+                    kv_cache_paged.shape[0] * self.physical_page_size
+                    <= flashmla_token_pack.MAX_PACKED_KV_SLOTS
+                ):
+                    return flashmla_token_pack.flashmla_kv_token_packed(
+                        q_nope if q_all is None else q_all,
+                        q_rope if q_all is None else None,
+                        kv_cache_paged,
+                        page_table_1,
+                        layer.scaling,
+                    )
             if q_rope is not None:
                 q_all = self._flashmla_kv_q(q_nope, q_rope)
             return self._forward_flashmla_kv(
