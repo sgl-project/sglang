@@ -15,7 +15,9 @@ register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd"
 
 @unittest.skipUnless(torch.cuda.is_available(), "ep_scatter needs CUDA")
 class TestEpScatter(CustomTestCase):
-    def _check_prefix(self, counts, padded, block_e, num_warps, use_graph=False):
+    def _check_prefix(
+        self, counts, padded, block_e, num_warps, use_graph=False, tail_splits=1
+    ):
         starts = padded.cumsum(0) - padded
         total = padded.sum().item()
         # Build an independent reference for live rows and alignment/slack rows.
@@ -34,7 +36,7 @@ class TestEpScatter(CustomTestCase):
             # Poison the offsets every iteration, including inside graph replay.
             prefix_storage.fill_(poison)
             index_storage.fill_(poison)
-            _fwd_kernel_ep_scatter_1[(counts.numel(),)](
+            _fwd_kernel_ep_scatter_1[(counts.numel() - 1 + tail_splits,)](
                 padded_gpu,
                 counts_gpu,
                 prefix_storage[guard:-guard],
@@ -42,6 +44,7 @@ class TestEpScatter(CustomTestCase):
                 num_experts=counts.numel(),
                 BLOCK_E=block_e,
                 BLOCK_EXPERT_NUM=triton.next_power_of_2(counts.numel()),
+                TAIL_SPLITS=tail_splits,
                 num_warps=num_warps,
             )
 
@@ -62,6 +65,17 @@ class TestEpScatter(CustomTestCase):
             [torch.full((guard,), poison), expected, torch.full((guard,), poison)]
         ).to(torch.int32)
         for _ in range(10):
+            run()
+            torch.testing.assert_close(prefix_storage.cpu(), expected_prefix)
+            torch.testing.assert_close(index_storage.cpu(), expected_indices)
+
+        if use_graph:
+            # Replay an empty rank at the same capacity. All slack moves to the tail.
+            counts_gpu.zero_()
+            padded_gpu.zero_()
+            padded_gpu[-1].fill_(total)
+            expected_prefix[guard:-guard].zero_()
+            expected_indices[guard:-guard].fill_(-1)
             run()
             torch.testing.assert_close(prefix_storage.cpu(), expected_prefix)
             torch.testing.assert_close(index_storage.cpu(), expected_indices)
@@ -109,6 +123,15 @@ class TestEpScatter(CustomTestCase):
         padded[-1] += block_e
         self._check_prefix(counts, padded, block_e, num_warps=8, use_graph=True)
 
+    def test_split_tail_cuda_graph(self):
+        """The last expert spans a partial second wave of live and padding tiles."""
+        block_e, splits = 128, 32
+        counts = torch.tensor([block_e + 1, 0, splits * block_e + 1], dtype=torch.int32)
+        padded = torch.tensor([2, 0, splits + 3], dtype=torch.int32) * block_e
+        self._check_prefix(
+            counts, padded, block_e, num_warps=8, use_graph=True, tail_splits=splits
+        )
+
     def test_scatter_consumes_prefix(self):
         # Exercise experts across warp boundaries and non-power-of-two counts.
         experts, hidden, block_e = 289, 128, 128
@@ -122,15 +145,19 @@ class TestEpScatter(CustomTestCase):
         padded[-1] += block_e
         starts = padded.cumsum(0) - padded
         total = padded.sum().item()
-        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
-            with self.subTest(dtype=dtype):
+        for dtype, tail_splits in (
+            (torch.bfloat16, 1),
+            (torch.float8_e4m3fn, 1),
+            (torch.float8_e4m3fn, 32),
+        ):
+            with self.subTest(dtype=dtype, tail_splits=tail_splits):
                 x = torch.arange(routes.shape[0] * hidden).reshape(-1, hidden) % 16
                 x = x.to(device="cuda", dtype=dtype)
                 scales = torch.arange(1, routes.shape[0] + 1, device="cuda").float()
                 scales = scales[:, None]
                 output = torch.empty((total, hidden), device="cuda", dtype=dtype)
                 output_scales = torch.empty((total, 1), device="cuda")
-                indices = torch.empty(total, device="cuda", dtype=torch.int32)
+                indices = torch.full((total,), -2, device="cuda", dtype=torch.int32)
                 output_index = torch.empty_like(
                     routes, device="cuda", dtype=torch.int32
                 )
@@ -149,7 +176,9 @@ class TestEpScatter(CustomTestCase):
                     indices,
                     output_index,
                     expert_alignment=block_e,
+                    tail_splits=tail_splits,
                 )
+                self.assertTrue((indices[-block_e:] == -1).all().item())
                 destinations = output_index.cpu()
                 # The second kernel advances the prefix entries as row cursors.
                 torch.testing.assert_close(
