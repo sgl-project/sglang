@@ -39,6 +39,7 @@ class FlashAttentionForwardCombine:
         num_threads: int = 256,
         stages: int = 4,
         use_pdl: bool = False,
+        per_token: bool = False,
     ):
         """
         Forward combine kernel for split attention computation.
@@ -67,6 +68,7 @@ class FlashAttentionForwardCombine:
         self.num_threads = num_threads
         self.is_even_k = head_dim % k_block_size == 0
         self.stages = stages
+        self.per_token = per_token
 
     @staticmethod
     def can_implement(
@@ -308,12 +310,18 @@ class FlashAttentionForwardCombine:
         seqlen_divmod = FastDivmodDivisorV2(seqlen)
         head_divmod = FastDivmodDivisorV2(num_head)
 
-        if const_expr(varlen):
+        if const_expr(self.per_token):
+            # One packed token per virtual row (seqlen == 1); launch a direct 3D grid
+            # instead of scanning cu_seqlens with SingleTileVarlenScheduler.
+            TileScheduler = SingleTileScheduler
+        elif const_expr(varlen):
             TileScheduler = SingleTileVarlenScheduler
         else:
             TileScheduler = SingleTileScheduler
         tile_sched_args = TileSchedulerArguments(
-            num_block=cute.ceil_div(seqlen * num_head, self.tile_m),
+            num_block=cute.ceil_div(
+                (1 if const_expr(self.per_token) else seqlen) * num_head, self.tile_m
+            ),
             num_head=cute.ceil_div(self.head_dim, self.k_block_size),
             num_batch=batch_size,
             num_splits=1,
@@ -443,11 +451,28 @@ class FlashAttentionForwardCombine:
             num_head = mO_partial.shape[3]
             max_idx = seqlen * num_head
 
+            if const_expr(self.per_token):
+                # One packed token per virtual row, eight heads per CTA (head_dim=128).
+                # Zero-fill padded tokens (0 splits) and bypass LSE reduction for 1 split.
+                if num_splits <= 1:
+                    if const_expr(self.use_pdl):
+                        cute.arch.griddepcontrol_wait()
+                    for i in cutlass.range_constexpr(4):
+                        head = m_block * 8 + tidx // 128 + i * 2
+                        d = tidx % 128
+                        # A TP rank can have fewer than eight heads in the last tile.
+                        if head < num_head:
+                            value = Float32(0.0)
+                            if num_splits == 1:
+                                value = mO_partial[offset, d, 0, head]
+                            mO[offset, d, head] = self.dtype(value)
+
             # TODO: early exit for single split if dynamic — for now always merge so the
             # num_splits_dynamic == 1 case still writes mO from mO_partial[0].
-            if (const_expr(num_splits_dynamic_ptr is None) or num_splits > 0) and (
-                const_expr(not varlen) or m_block * self.tile_m < max_idx
-            ):
+            if (
+                const_expr(num_splits_dynamic_ptr is None)
+                or num_splits > (1 if const_expr(self.per_token) else 0)
+            ) and (const_expr(not varlen) or m_block * self.tile_m < max_idx):
                 # Wait for dependent grids (e.g., the main attention kernel that produces O_partial/LSE_partial)
                 if const_expr(self.use_pdl):
                     cute.arch.griddepcontrol_wait()
