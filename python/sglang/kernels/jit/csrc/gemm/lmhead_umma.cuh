@@ -48,7 +48,9 @@ inline constexpr uint32_t kNumThreads = (WARP_EPI_START + 4) * 32;
 
 template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t kNumStages>
 struct MMATrait {
-  static_assert((BLOCK_M == 64 || BLOCK_M == 128) && BLOCK_N % (BLOCK_M == 64 ? 8 : 16) == 0 && BLOCK_N <= 256);
+  static_assert(
+      (BLOCK_M == 64 || BLOCK_M == 128) && BLOCK_N > 0 && BLOCK_N % (BLOCK_M == 64 ? 8 : 16) == 0 && BLOCK_N <= 256 &&
+      kNumStages >= 1);
   static constexpr uint32_t kChunk = BLOCK_N % 16 == 0 ? 16 : 8;  // accumulator columns per tcgen05.ld and store
   static constexpr uint32_t kWTileBytes = BLOCK_N * BLOCK_K * 2;
   static constexpr uint32_t kXTileBytes = BLOCK_M * BLOCK_K * 2;
@@ -219,14 +221,14 @@ struct LMHeadUMMAKernel {
     TensorMatcher({N, W})  //
         .with_dtype<bf16_t>()
         .with_device(device_)
-        .ensure_alignment(16)
+        .ensure_alignment(Trait::kChunk * sizeof(bf16_t))
         .verify(out);
     const auto n = static_cast<uint32_t>(N.unwrap());
     const auto k = static_cast<uint64_t>(K.unwrap());
     const auto w_rows = static_cast<uint32_t>(W.unwrap());
-    CHECK_HOST(n <= BLOCK_M) << "num_rows " << n << " > " << BLOCK_M;
-    CHECK_HOST(k % BLOCK_K == 0 && w_rows % Trait::kChunk == 0)
-        << "hidden " << k << " % " << BLOCK_K << ", out_features " << w_rows << " % " << Trait::kChunk;
+    CHECK_HOST(n <= BLOCK_M) << n;
+    CHECK_HOST(k > 0 && k % BLOCK_K == 0) << k;
+    CHECK_HOST(w_rows > 0 && w_rows % Trait::kChunk == 0) << w_rows;
     if (n == 0) return;
     // K-major bf16 rows, a box of BLOCK_K k x `box_rows` rows, 128 B swizzle.
     const auto make_map = [k](const void* base, uint64_t rows, uint32_t box_rows) {
