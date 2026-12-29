@@ -483,7 +483,7 @@ def _select_expert_blocks(spec: str, moe_layers: list[int]) -> frozenset[int]:
         count = int(spec)
         if not 0 < count <= len(moe_layers):
             raise ValueError(
-                f"--magi2-expert-mxfp4 expects 1..{len(moe_layers)} MoE blocks, got {count}"
+                f"SGLANG_MAGI2_EXPERT_MXFP4 expects 1..{len(moe_layers)} MoE blocks, got {count}"
             )
         # Preserve the block order used for partial MAGI-2 quantization.
         middle = len(moe_layers) / 2
@@ -494,12 +494,14 @@ def _select_expert_blocks(spec: str, moe_layers: list[int]) -> frozenset[int]:
     for part in re.split(r"[,;]", spec):
         match = re.fullmatch(r"([0-9]+)(?:-([0-9]+))?", part)
         if not match:
-            raise ValueError(f"Invalid --magi2-expert-mxfp4 block range {part!r}")
+            raise ValueError(f"Invalid SGLANG_MAGI2_EXPERT_MXFP4 block range {part!r}")
         first = int(match[1])
         last = int(match[2] or match[1])
         selected = {i for i in moe_layers if first <= i <= last}
         if not selected or len(selected) != last - first + 1:
-            raise ValueError(f"Invalid --magi2-expert-mxfp4 MoE block range {part!r}")
+            raise ValueError(
+                f"Invalid SGLANG_MAGI2_EXPERT_MXFP4 MoE block range {part!r}"
+            )
         blocks.update(selected)
     return frozenset(blocks)
 
@@ -512,7 +514,7 @@ def expert_projection_schemes(policy: str) -> tuple[str, str] | None:
         return "mxfp4_npu", "mxfp8"
     if policy == "gate_up_down":
         return "mxfp4_npu", "mxfp4_npu"
-    raise ValueError("--magi2-expert-mxfp4 expects off, gate_up or gate_up_down")
+    raise ValueError("SGLANG_MAGI2_EXPERT_MXFP4 expects off, gate_up or gate_up_down")
 
 
 class Magi2NpuQuantizer:
@@ -538,7 +540,7 @@ class Magi2NpuQuantizer:
         self.scheme = scheme
         self.expert_policy, sep, self.block_spec = policy.partition(":")
         if sep and (not self.block_spec or self.expert_policy == "off"):
-            raise ValueError(f"Invalid --magi2-expert-mxfp4 policy {policy!r}")
+            raise ValueError(f"Invalid SGLANG_MAGI2_EXPERT_MXFP4 policy {policy!r}")
         self.expert_schemes = expert_projection_schemes(self.expert_policy)
         if self.expert_schemes is not None and self.scheme != "mxfp8":
             raise ValueError(

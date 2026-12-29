@@ -2280,7 +2280,6 @@ def load_magi2_base_dit(
     tier_spec: Magi2BaseTierSpec | None = None,
     auto_gptq_offload: bool = False,
     quantization: str | None = None,
-    expert_mxfp4: str = "off",
     hybrid_residency: tuple[float, str, str] | None = None,
 ) -> Magi2BaseDiT:
     """Stream a single-stage checkpoint from its root or directly from base/.
@@ -2303,8 +2302,9 @@ def load_magi2_base_dit(
         raise ValueError(
             "MAGI-2 Base --quantization and SGLANG_MAGI2_BASE_TIER are exclusive"
         )
+    expert_mxfp4 = envs.SGLANG_MAGI2_EXPERT_MXFP4.strip().lower() or "off"
     if expert_mxfp4 != "off" and quantization != "mxfp8":
-        raise ValueError("--magi2-expert-mxfp4 requires --quantization mxfp8")
+        raise ValueError("SGLANG_MAGI2_EXPERT_MXFP4 requires --quantization mxfp8")
     quantizer = None
     if quantization is not None:
         from sglang.multimodal_gen.runtime.layers.quantization.magi2_mx import (
@@ -3269,7 +3269,6 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             pack_experts=pack_experts,
             tier_spec=tier,
             quantization=quantization,
-            expert_mxfp4=server_args.magi2_expert_mxfp4,
         )
         if auto_gptq:
             if model.layerwise_prefer_mapped:
