@@ -22,8 +22,8 @@ from .format import (
 def record_construction(model: nn.Module) -> Any:
     """Owner: what ``model`` holds right after construction, before weights load.
 
-    Called by ``SnapshotLoader._record_construction``. The record refers to the
-    model and its objects weakly; ``export`` takes it."""
+    Called by ``WeightSnapshotLoader._load_raw``. The record holds weak references
+    to the model and its objects until ``export`` consumes it."""
     module_level = ModuleLevel()
     walk = walk_model(model, module_level=module_level)
     refs = {}
