@@ -1040,9 +1040,9 @@ change for a launch that passed no `--chat-routing`:
   the fix: `--policy round_robin`, `random`, `load_based`, `fused_score`,
   `score_policy` or `sticky`; `--fuse`; `--filter prefix_cache`;
   `--decode-policy legacy_host_affinity`; `--affinity-mode strict` or `soft`;
-  `--stable-pair`; the `global-*` session affinity modes; `--min-load-choices`
-  other than 2; the pressure-guard flags; `--worker-queue-limit`,
-  `--saturation-queue-floor` and `--cache-switch-margin-tokens`;
+  `--stable-pair`; the `global-*` session affinity modes; the pressure-guard
+  flags; `--worker-queue-limit`, `--saturation-queue-floor` and
+  `--cache-switch-margin-tokens`;
   `--route-by-uncached-tokens`; and the legacy `--bucket-config` schema.
 
 `--chat-routing legacy` restores the previous path with all of the above, and

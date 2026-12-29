@@ -1,6 +1,6 @@
 ---
 name: rerun-test
-description: Run the CI tests a change touches with the `/rerun-test` PR comment instead of relying on the per-PR Base run. Use when a PR changes code whose tests run in the extra, nightly, or weekly tier, when asked to run the related tests on a PR, or before asking for a merge.
+description: Run related extra, nightly, or weekly CI tests on a PR with /rerun-test before merge.
 ---
 
 # rerun-test
@@ -15,9 +15,15 @@ Base CI covers only the core default paths, and its workload may not exercise a 
 
 Prefer the narrowest spec that covers the change: `file.py::TestClass` or `file.py::TestClass.test_method`.
 
+**Avoid duplicating `base-a-test-cpu`:** when running `/run-cpu-ci` (which runs the full `base-a-test-cpu` suite) or `/tag-and-rerun-ci` alongside `/rerun-test`, omit `base-a-test-cpu` files from `/rerun-test` and keep `/rerun-test` for GPU, E2E, and non-`base-a-test-cpu` tests (unless you specifically need fast single-file CPU feedback or repeated dispatch).
+
 ## Post
 
 Put every spec in one comment, for example `/rerun-test registered/hicache/test_hicache_storage_file_backend.py registered/lora/test_lora_update.py`. The handler replies with the run links and marks the reply when the runs finish.
+
+- **Companion CPU suite:** pair `/rerun-test` with `/run-cpu-ci` (while the PR is still iterating) or `/tag-and-rerun-ci` (when ready for full Base CI) as its own comment so regressions in unrelated CPU unit tests are caught too.
+- **Retriggering:** edit your previous `/rerun-test` or `/run-cpu-ci` comment instead of posting a new one (the handler fires on comment edits and parses the first line). Always post `/tag-and-rerun-ci` as a new comment, because edited comments do not grant commit approval. Skip retriggering after comment-, docstring-, or whitespace-only pushes.
+- **Maintenance base check:** if the PR branch is behind the repo's required maintenance base commit (`MAINTENANCE_ISSUE_NUMBER` in `scripts/ci/utils/slash_command_handler.py`), merge `main` first so `check-changes` does not reject the run.
 
 ## Limits
 
@@ -29,4 +35,4 @@ Put every spec in one comment, for example `/rerun-test registered/hicache/test_
 - No PR-local `sglang-kernel` wheel is built. A change under `python/sglang/kernels/aot/` needs the normal PR CI.
 - Each CUDA, CPU, or AMD file runs directly (`python3 <file> -f`), not through `test/run_suite.py`, and `/run-cpu-ci` runs main's stage workflow. A change to the CI runner itself (`run_suite.py`, `ci_utils.py`, `fork_test_worker.py`, the stage workflows) is validated by the PR's own PR Test run.
 
-Command syntax and permissions: [contribution guide](https://docs.sglang.io/developer_guide/contribution_guide.html#how-to-trigger-ci-tests).
+Command syntax and permissions: [contribution guide](https://docs.sglang.io/docs/developer_guide/contribution_guide#how-to-trigger-ci-tests).

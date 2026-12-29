@@ -37,19 +37,26 @@ _GFX95_CHUNK_CONFIGS = [
 ]
 
 
+def _config_table():
+    return _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
+
+
 def _get_best_config(total_q: int):
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
-    table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
-    return next(cfg for limit, cfg in table if total_q <= limit)
+    return next(cfg for limit, cfg in _config_table() if total_q <= limit)
+
+
+def _chunk_config_table():
+    return _GFX95_CHUNK_CONFIGS if is_gfx95_supported() else _config_table()
 
 
 def _get_chunk_config(total_q: int):
     """Tile config of ``_sparse_gqa_chunk_prefill``. The packed and paged
     callers share it, so both stay bit-identical for the same entries."""
-    if is_gfx95_supported() and not is_batch_invariant_mode_enabled():
-        return next(cfg for limit, cfg in _GFX95_CHUNK_CONFIGS if total_q <= limit)
-    return _get_best_config(total_q)
+    if is_batch_invariant_mode_enabled():
+        return (32, 4, 2)
+    return next(cfg for limit, cfg in _chunk_config_table() if total_q <= limit)
 
 
 @triton.jit
@@ -130,14 +137,15 @@ def _sparse_gqa_prefill(
         )
         scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
         next_max = tl.maximum(max_value, tl.max(scores, 1))
-        alpha = tl.math.exp2(max_value - next_max)
-        probabilities = tl.math.exp2(scores - next_max[:, None])
+        safe_next_max = tl.where(next_max > -float("inf"), next_max, 0.0)
+        alpha = tl.math.exp2(max_value - safe_next_max)
+        probabilities = tl.math.exp2(scores - safe_next_max[:, None])
         accumulator = tl.dot(
             probabilities.to(values.dtype), values, accumulator * alpha[:, None]
         )
         normalizer = normalizer * alpha + tl.sum(probabilities, 1)
         max_value = next_max
-    output = accumulator / normalizer[:, None]
+    output = accumulator / tl.where(normalizer > 0.0, normalizer, 1.0)[:, None]
     tl.store(
         out
         + query * so_m
@@ -244,7 +252,7 @@ def _sparse_gqa_chunk_prefill(
         k_start = tl.load(cu_k + batch).to(tl.int64)
     kv_len = tl.load(kv_lens + batch).to(tl.int64)
     visible = query_relative + kv_len - (q_end - q_start) + 1
-    row_topk = tl.minimum(topk, visible)
+    row_topk = tl.maximum(0, tl.minimum(topk, visible))
     row_limit = tl.minimum(topk, ((row_topk + BLOCK_N - 1) // BLOCK_N) * BLOCK_N)
     offs_h = tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, HEAD_DIM)
@@ -287,14 +295,15 @@ def _sparse_gqa_chunk_prefill(
         values = values.to(q_values.dtype)
         scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
         next_max = tl.maximum(max_value, tl.max(scores, 1))
-        alpha = tl.math.exp2(max_value - next_max)
-        probabilities = tl.math.exp2(scores - next_max[:, None])
+        safe_next_max = tl.where(next_max > -float("inf"), next_max, 0.0)
+        alpha = tl.math.exp2(max_value - safe_next_max)
+        probabilities = tl.math.exp2(scores - safe_next_max[:, None])
         accumulator = tl.dot(
             probabilities.to(values.dtype), values, accumulator * alpha[:, None]
         )
         normalizer = normalizer * alpha + tl.sum(probabilities, 1)
         max_value = next_max
-    output = accumulator / normalizer[:, None]
+    output = accumulator / tl.where(normalizer > 0.0, normalizer, 1.0)[:, None]
     tl.store(
         out
         + query * so_m
@@ -781,7 +790,8 @@ def sparse_gqa_decode_splitk_triton(
     return out
 
 
-@triton.jit
+# slot_rows and st_m vary per batch; do not recompile on them.
+@triton.jit(do_not_specialize=["slot_rows", "st_m"])
 def _resolve_prefill_slots(
     indices,
     slots,
@@ -891,6 +901,27 @@ def sparse_gqa_paged_prefill_triton(
         num_stages=stages,
     )
     return out
+
+
+def precompile_sparse_gqa_paged_prefill(
+    k_cache, v_cache, num_q_heads: int, head_dim: int, topk: int, q_dtype, offsets_dtype
+) -> None:
+    """Run every tile config of ``_get_chunk_config`` once, on rows that select nothing."""
+    device = k_cache.device
+    kv_lens = torch.zeros(1, dtype=torch.int32, device=device)
+    slot_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    for total_q in [1] + [limit + 1 for limit, _ in _chunk_config_table()[:-1]]:
+        sparse_gqa_paged_prefill_triton(
+            torch.zeros((total_q, num_q_heads, head_dim), dtype=q_dtype, device=device),
+            k_cache,
+            v_cache,
+            slot_table,
+            torch.full((total_q, topk), -1, dtype=torch.int32, device=device),
+            torch.tensor([0, total_q], dtype=offsets_dtype, device=device),
+            kv_lens,
+            1.0,
+            max_q=total_q,
+        )
 
 
 @triton.jit
