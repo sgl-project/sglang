@@ -175,6 +175,33 @@ class TestReasonerGrammarObject(CustomTestCase):
         obj.fill_vocab_mask(second_mask, 0)
         self.assertEqual(_allowed_token_ids(second_mask, [7, 8, 10]), [8])
 
+    def test_min_think_tokens_holds_think_end_for_the_opening_window(self):
+        obj = ReasonerGrammarObject(
+            grammar=None,
+            think_end_ids=[7],
+            think_excluded_token_ids=[3, 5],
+            min_think_tokens=2,
+            enable_token_filter=True,
+            token_filter_fn=set_token_filter_torch,
+        )
+        obj.maybe_init_reasoning(True)
+
+        first_mask = torch.zeros((1, 2), dtype=torch.int32)
+        obj.fill_vocab_mask(first_mask, 0)
+        self.assertEqual(_allowed_token_ids(first_mask, [0, 1, 3, 5, 7, 8]), [0, 1, 8])
+
+        obj.accept_token(10)
+        second_mask = torch.zeros((1, 2), dtype=torch.int32)
+        obj.fill_vocab_mask(second_mask, 0)
+        self.assertEqual(_allowed_token_ids(second_mask, [0, 1, 7, 8]), [0, 1, 8])
+
+        obj.accept_token(11)
+        third_mask = torch.zeros((1, 2), dtype=torch.int32)
+        obj.fill_vocab_mask(third_mask, 0)
+        self.assertEqual(
+            _allowed_token_ids(third_mask, [0, 1, 3, 5, 7, 8]), [0, 1, 7, 8]
+        )
+
 
 class TestReasonerGrammarBackend(CustomTestCase):
     def setUp(self):

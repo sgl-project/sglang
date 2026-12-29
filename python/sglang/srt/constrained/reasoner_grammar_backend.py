@@ -59,6 +59,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
         think_end_ids: Sequence[int],
         think_excluded_token_ids: Optional[List[int]] = None,
         max_think_tokens: int = -1,
+        min_think_tokens: int = -1,
         enable_token_filter: bool = False,
         token_filter_fn=None,
         allocate_vocab_mask_fn=None,
@@ -84,6 +85,9 @@ class ReasonerGrammarObject(BaseGrammarObject):
         )
         self.think_excluded_token_ids = think_excluded_token_ids
         self.max_think_tokens = max_think_tokens
+        # Short opening floor for a prompt that continues inside reasoning.
+        # 0 or negative: no floor (the default for every request).
+        self.min_think_tokens = min_think_tokens
         self.enable_token_filter = enable_token_filter
         self.token_filter_fn = token_filter_fn
         self.allocate_vocab_mask_fn = allocate_vocab_mask_fn
@@ -350,6 +354,21 @@ class ReasonerGrammarObject(BaseGrammarObject):
             < self.max_think_tokens
         )
 
+    def _must_keep_thinking(self):
+        """A continued reasoning block first has to produce a short opening window.
+
+        A prompt that stops inside a reasoning block (``continue_final_message``)
+        can close it on its very first token, so thinking never starts.  Banning
+        the end token for the whole budget would turn "must think" into "must
+        think to the cap", so only this short floor is enforced; once it is
+        spent the model ends its thinking by itself.
+        """
+        return (
+            self.min_think_tokens > 0
+            and self.tokens_in_think + self._matched_think_end_tokens
+            < self.min_think_tokens
+        )
+
     def _do_token_filter(
         self, vocab_mask, token_ids, idx, is_allowed=True, reset_vocab_mask=True
     ):
@@ -369,6 +388,14 @@ class ReasonerGrammarObject(BaseGrammarObject):
                 self._do_token_filter(
                     vocab_mask,
                     self.think_excluded_token_ids,
+                    idx,
+                    is_allowed=False,
+                    reset_vocab_mask=False,
+                )
+            if self._must_keep_thinking():
+                self._do_token_filter(
+                    vocab_mask,
+                    [self.think_end_ids[self._matched_think_end_tokens]],
                     idx,
                     is_allowed=False,
                     reset_vocab_mask=False,
@@ -408,6 +435,14 @@ class ReasonerGrammarObject(BaseGrammarObject):
                             self.think_excluded_token_ids,
                             idx,
                             is_allowed=False,
+                        )
+                    if self._must_keep_thinking():
+                        self._do_token_filter(
+                            vocab_mask,
+                            [self.think_end_ids[self._matched_think_end_tokens]],
+                            idx,
+                            is_allowed=False,
+                            reset_vocab_mask=self.think_excluded_token_ids is None,
                         )
                 else:
                     self._do_token_filter(
@@ -465,6 +500,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
             think_end_ids=self.think_end_ids,
             think_excluded_token_ids=self.think_excluded_token_ids,
             max_think_tokens=self.max_think_tokens,
+            min_think_tokens=self.min_think_tokens,
             enable_token_filter=self.enable_token_filter,
             token_filter_fn=self.token_filter_fn,
             allocate_vocab_mask_fn=self.allocate_vocab_mask_fn,
