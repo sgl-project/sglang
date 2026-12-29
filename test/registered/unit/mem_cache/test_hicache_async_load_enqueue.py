@@ -202,6 +202,68 @@ class FakeHostPoolGroup:
         )
 
 
+class _LoadPathController:
+    """HiCacheController's load path borrowed name-by-name onto a plain
+    object; make_controller sets exactly the state it reads."""
+
+    _init_load_enqueue_thread = HiCacheController._init_load_enqueue_thread
+    _load_enqueue_thread_func = HiCacheController._load_enqueue_thread_func
+    _hand_load_burst_to_loader = HiCacheController._hand_load_burst_to_loader
+    _enqueue_load_burst_on_loader = HiCacheController._enqueue_load_burst_on_loader
+    _submit_load_burst = HiCacheController._submit_load_burst
+    _abort_load_burst = HiCacheController._abort_load_burst
+    _poison_load_burst = HiCacheController._poison_load_burst
+    _drain_load_enqueue = HiCacheController._drain_load_enqueue
+    stop_load_enqueue_thread = HiCacheController.stop_load_enqueue_thread
+    pop_load_ack = HiCacheController.pop_load_ack
+    num_unreaped_load_bursts = HiCacheController.num_unreaped_load_bursts
+    start_loading = HiCacheController.start_loading
+    reset = HiCacheController.reset
+    move_indices = HiCacheController.move_indices
+    _move_op_indices = HiCacheController._move_op_indices
+    _l2_transfers = HiCacheController._l2_transfers
+    _l2_load_transfers = HiCacheController._l2_load_transfers
+    _num_tokens_by_pool = HiCacheController._num_tokens_by_pool
+    _transfer_num_bytes = HiCacheController._transfer_num_bytes
+
+
+class _HybridLoadPathController(_LoadPathController):
+    """HybridCacheController's overrides of that path."""
+
+    _move_op_indices = HybridCacheController._move_op_indices
+    move_hybrid_indices = HybridCacheController.move_hybrid_indices
+    _move_pool_indices = HybridCacheController._move_pool_indices
+    _l2_transfers = HybridCacheController._l2_transfers
+    _l2_load_transfers = HybridCacheController._l2_load_transfers
+    _num_tokens_by_pool = HybridCacheController._num_tokens_by_pool
+    _transfer_num_bytes = HybridCacheController._transfer_num_bytes
+
+
+class _ResolveAsyncGate:
+    """Borrows the gate resolution; __init__ sets the one field it reads."""
+
+    _resolve_async_load_enqueue = HiCacheController._resolve_async_load_enqueue
+
+    def __init__(self, kv_storage):
+        self.kv_storage = kv_storage
+
+
+class _RadixCacheView:
+    """UnifiedRadixCache methods under test borrowed onto a plain object;
+    __init__ sets the state they read."""
+
+    has_free_load_back_slot = UnifiedRadixCache.has_free_load_back_slot
+    is_load_back_event_done = UnifiedRadixCache.is_load_back_event_done
+    release_host_resources = UnifiedRadixCache.release_host_resources
+
+    def __init__(self, cache_controller, host_pool_group=None):
+        self.cache_controller = cache_controller
+        self.linker = None
+        self._pending_restore_backups = []
+        self._backup_copy_events = []
+        self.host_pool_group = host_pool_group
+
+
 class AsyncLoadEnqueueTestBase(CustomTestCase):
     layer_num = 3
 
@@ -220,9 +282,9 @@ class AsyncLoadEnqueueTestBase(CustomTestCase):
     def log(self):
         return self.device_module.log
 
-    def make_controller(self, async_enabled, cls=HiCacheController, host_pool=None):
+    def make_controller(self, async_enabled, cls=_LoadPathController, host_pool=None):
         """A controller carrying only what the load path reads."""
-        controller = cls.__new__(cls)
+        controller = cls()
         controller.transfer_layer_id_max = self.layer_num
         controller.io_backend = "direct"
         controller.device = "cpu"
@@ -334,13 +396,12 @@ class TestInlinePath(AsyncLoadEnqueueTestBase):
 
     def test_unified_storage_keeps_the_inline_path(self):
         # Its page moves are ordered against a load only on the scheduler thread.
-        controller = HiCacheController.__new__(HiCacheController)
+        gate = _ResolveAsyncGate(kv_storage=None)
         with envs.SGLANG_ENABLE_HICACHE_ASYNC_LOAD_ENQUEUE.override(True):
-            controller.kv_storage = None
-            self.assertTrue(controller._resolve_async_load_enqueue())
-            controller.kv_storage = object()
+            self.assertTrue(gate._resolve_async_load_enqueue())
+            gate.kv_storage = object()
             with self.assertLogs(cache_controller.logger, level="WARNING"):
-                self.assertFalse(controller._resolve_async_load_enqueue())
+                self.assertFalse(gate._resolve_async_load_enqueue())
 
 
 class TestAsyncEnqueue(AsyncLoadEnqueueTestBase):
@@ -434,8 +495,7 @@ class TestAsyncEnqueue(AsyncLoadEnqueueTestBase):
         # Every rank must count the same, whenever its loader appends the ack.
         controller = self.make_controller(async_enabled=True)
         gate = self.gate_loads(controller)
-        cache = object.__new__(UnifiedRadixCache)
-        cache.cache_controller = controller
+        cache = _RadixCacheView(controller)
         for node_id in (61, 62, 63):
             self.queue_burst(controller, node_id=node_id)
             controller.start_loading()
@@ -515,7 +575,7 @@ class TestAsyncEnqueue(AsyncLoadEnqueueTestBase):
     def test_hybrid_burst_loads_every_pool_on_the_loader(self):
         controller = self.make_controller(
             async_enabled=True,
-            cls=HybridCacheController,
+            cls=_HybridLoadPathController,
             host_pool=FakeHostPoolGroup(self.layer_num, self.log),
         )
         controller.load_queue.append(
@@ -659,19 +719,6 @@ class TestPopLoadAck(AsyncLoadEnqueueTestBase):
             controller.pop_load_ack()
 
 
-class _ReleaseHostResourcesCache:
-    """Borrows the production release path; __init__ sets what it reads."""
-
-    release_host_resources = UnifiedRadixCache.release_host_resources
-
-    def __init__(self, controller, host_pool_group):
-        self.cache_controller = controller
-        self.linker = None
-        self._pending_restore_backups = []
-        self._backup_copy_events = []
-        self.host_pool_group = host_pool_group
-
-
 class TestReleaseHostResources(AsyncLoadEnqueueTestBase):
     def test_release_stops_the_loader_before_destroying_the_pool(self):
         # A burst still queued on the loader thread reads the pinned host
@@ -683,7 +730,7 @@ class TestReleaseHostResources(AsyncLoadEnqueueTestBase):
         controller.start_loading()
 
         loads_seen_at_destroy = []
-        cache = _ReleaseHostResourcesCache(
+        cache = _RadixCacheView(
             controller,
             SimpleNamespace(
                 destroy=lambda: loads_seen_at_destroy.append(
@@ -727,8 +774,7 @@ class TestLoadBackEventDone(AsyncLoadEnqueueTestBase):
     def test_queued_slot_is_not_done_until_enqueued(self):
         # Until then the slot's finish_event is the previous rotation's.
         counter = LayerDoneCounter(self.layer_num, async_enqueue=True)
-        cache = object.__new__(UnifiedRadixCache)
-        cache.cache_controller = SimpleNamespace(layer_done_counter=counter)
+        cache = _RadixCacheView(SimpleNamespace(layer_done_counter=counter))
 
         slot = counter.update_producer()
         self.assertFalse(cache.is_load_back_event_done(slot))
