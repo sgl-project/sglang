@@ -178,6 +178,8 @@ class DotsNoteOmniProcessor(BaseMultimodalProcessor):
 
     models: ClassVar[list] = [Dots3NoteForCausalLM]
     gpu_image_decode = False
+    # `mm_tokens` declares image/audio; video is matched by `video_placeholder_regex`.
+    video_input_support = True
 
     def __init__(self, hf_config, server_args, processor, transport_mode, **kwargs):
         self.image_start_token = hf_config.im_start_token
