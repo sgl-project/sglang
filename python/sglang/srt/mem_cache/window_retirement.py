@@ -17,10 +17,14 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 
-def protect_prefill_windows(reqs, *, prefill_aware: bool) -> None:
+def protect_prefill_windows(
+    reqs, *, prefill_aware: bool, use_prompt_len: bool = False
+) -> None:
     if prefill_aware:
         for req in reqs:
-            req.kv.shield_window_prefill(req.extend_end)
+            req.kv.shield_window_prefill(
+                len(req.origin_input_ids) if use_prompt_len else req.extend_end
+            )
 
 
 def _window_eviction_trigger(
