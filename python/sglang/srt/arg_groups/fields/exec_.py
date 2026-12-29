@@ -541,11 +541,13 @@ class ExecKernel(msgspec.Struct):
     enable_dsa_fused_indexer: A[
         Optional[bool],
         Arg(
-            help="Use the four-kernel fused DSA indexer decode path in place of "
-            "the 12-launch aiter/torch chain. By default this is enabled "
-            "wherever it is supported -- gfx950 (MI355X) with aiter preshuffle "
-            "and an fp8 e4m3fn index cache -- and the runtime declines with a "
-            "logged reason wherever any of that is missing. Pass "
+            help="Use a fused DSA indexer: on gfx950 (MI355X) with aiter "
+            "preshuffle and an fp8 e4m3fn index cache, the four-kernel decode "
+            "path in place of the 12-launch aiter/torch chain; on SM12x, "
+            "FlashInfer's SM120 indexer, which scores and selects the top-k in "
+            "one pass, for decode and extend. By default this is enabled "
+            "wherever it is supported, and the runtime declines with a logged "
+            "reason wherever any of that is missing. Pass "
             "--no-enable-dsa-fused-indexer to force the standard path.",
             action=argparse.BooleanOptionalAction,
             resolvable=True,
@@ -1203,12 +1205,16 @@ class ExecMoe(msgspec.Struct):
         "finishes. 'external' parks it instead, so an orchestrator can terminate it "
         "after /is_scaling_elastic_ep reports the survivors committed.",
     ] = "self_exit"
+    elastic_ep_live_scale: A[
+        bool, "Keep serving on existing ranks during elastic EP scale-up preparation."
+    ] = False
     elastic_ep_reuse_cuda_graph: A[
         bool,
         "Keep the decode CUDA graphs across an elastic EP scale-down instead of "
         "recapturing them. NIXL and elastic Mooncake a2a only. The dispatch keeps "
         "the width it was captured at, and the transport masks the retired ranks. "
-        "A scale-up still recaptures.",
+        "A synchronous scale-up still recaptures; --elastic-ep-live-scale growth "
+        "with NIXL reuses them.",
     ] = False
     disable_flashinfer_cutlass_moe_fp4_allgather: A[
         bool, "Disables quantize before all-gather for flashinfer cutlass moe."
@@ -1378,7 +1384,7 @@ class ExecOffload(msgspec.Struct):
             "'placement' gpu|cpu (device memory or host memory; on NPU, "
             "cpu uses the MemFabric host pool by default), 'replication' "
             "none|per_node|group_shards, 'lookup' "
-            "auto|all_reduce|reduce_scatter|all_to_all|peer_read; an omitted key "
+            "auto|all_reduce|reduce_scatter|all_to_all|peer_read|all_gather; an omitted key "
             "takes the first value. 'group_shards' also takes 'group_size' and "
             "'group_store'. NPU host offload also accepts 'pool' with "
             "'store_url', 'world_size', 'contribute' (boolean), and optional "

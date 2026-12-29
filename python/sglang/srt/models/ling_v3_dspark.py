@@ -73,6 +73,7 @@ class LingV3ForCausalLMDSparkMLA(nn.Module):
         self.num_context_features = len(config.target_layer_ids)
         self.block_size = self.gamma = int(config.block_size)
         self.sample_from_anchor = get_dspark_sample_from_anchor(config)
+        self.draft_context_window_size = getattr(config, "swa_window_size", None)
         self.num_stages = int(config.num_hidden_layers)
         hidden_size = int(config.hidden_size)
         eps = float(config.rms_norm_eps)
