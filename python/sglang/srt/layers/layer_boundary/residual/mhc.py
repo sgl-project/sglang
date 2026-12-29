@@ -235,6 +235,17 @@ class _FfnUpdate:
         self.state = state
 
     def update(self, hidden_states, residual):
+        if (
+            self.state.is_last_layer
+            and getattr(self.state, "terminal_final_norm", None) is not None
+        ):
+            # SGLANG_OPT_MHC_TERMINAL_FUSED_NORM: post + contract + final norm in one launch (bitwise)
+            from sglang.srt.layers.layer_boundary.residual import mhc_terminal_fused
+
+            fused = mhc_terminal_fused.try_fused(self.state, hidden_states, residual)
+            if fused is not None:
+                self.state.clear_coefficients()
+                return fused
         hidden_states = self.state.apply_post(hidden_states, residual)
         self.state.clear_coefficients()
         if self.state.is_last_layer:

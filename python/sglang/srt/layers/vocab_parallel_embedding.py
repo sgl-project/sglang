@@ -9,6 +9,10 @@ from typing import TYPE_CHECKING, Optional, Sequence, Tuple
 import torch
 from torch.nn.parameter import Parameter, UninitializedParameter
 
+from sglang.kernels.ops.embeddings.small_embedding_gather import (
+    small_embedding_gather,
+    small_embedding_gather_supported,
+)
 from sglang.kernels.ops.embeddings.vocab_parallel_embedding import (
     vocab_parallel_embedding as fused_vocab_parallel_embedding,
 )
@@ -52,6 +56,7 @@ DEFAULT_VOCAB_PADDING_SIZE = 64
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
+_SMALL_EMBEDDING_GATHER = envs.SGLANG_OPT_SMALL_EMBEDDING_GATHER.get()
 
 logger = logging.getLogger(__name__)
 
@@ -493,6 +498,13 @@ class VocabParallelEmbedding(torch.nn.Module):
         param[: loaded_weight.shape[0]].data.copy_(loaded_weight)
         param[loaded_weight.shape[0] :].data.fill_(0)
 
+    def _use_small_embedding_gather(self, input_: torch.Tensor) -> bool:
+        return (
+            _SMALL_EMBEDDING_GATHER
+            and isinstance(self.quant_method, UnquantizedEmbeddingMethod)
+            and small_embedding_gather_supported(self.weight, input_)
+        )
+
     def _use_triton_embedding(self, input_: torch.Tensor) -> bool:
         """Whether the fused Triton kernel can replace the mask+gather+fill unit."""
         if _is_npu:
@@ -525,7 +537,10 @@ class VocabParallelEmbedding(torch.nn.Module):
         )
         if self.tp_size == 1:
             with symm_alloc:
-                output_parallel = self.quant_method.embedding(self, input_.long())
+                if self._use_small_embedding_gather(input_):
+                    output_parallel = small_embedding_gather(self.weight, input_)
+                else:
+                    output_parallel = self.quant_method.embedding(self, input_.long())
             if self.output_dtype is not None:
                 output_parallel = output_parallel.to(self.output_dtype)
             return output_parallel

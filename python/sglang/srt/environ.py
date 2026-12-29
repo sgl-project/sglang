@@ -1586,6 +1586,12 @@ class Envs:
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
     # on load. Unrelated to the NVFP4 block-FP8 NextN path above.
     SGLANG_GLM_NEXTN_MOE_PTPC = EnvBool(False)
+    # GLM-5 mHC: the terminal layer's mhc_post + hc_contract + final RMSNorm in one
+    # launch (bitwise; a self-check at the first call disables it on mismatch).
+    SGLANG_OPT_MHC_TERMINAL_FUSED_NORM = EnvBool(False)
+    # Replicated (TP 1) unquantized embedding of at most 64 rows: one Triton row
+    # gather on the int32/int64 ids (bitwise).
+    SGLANG_OPT_SMALL_EMBEDDING_GATHER = EnvBool(False)
     # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
     # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,
     # per-token activations). Any of o_proj and the fused input projection qkv_proj,
