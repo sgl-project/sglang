@@ -12,6 +12,7 @@ import functools
 import hashlib
 import importlib.metadata
 import json
+import logging
 import pickle
 import struct
 from typing import TYPE_CHECKING, Any, Dict, Optional
@@ -21,6 +22,8 @@ from sglang.srt.utils.serialization import safe_pickle_loads
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
+
+logger = logging.getLogger(__name__)
 
 
 def load_spec_mismatches(
@@ -120,15 +123,38 @@ def _get_quant_field(quant_config: Any, key: str) -> Any:
     return getattr(quant_config, key, None)
 
 
-def _fp8_round_trips_via_ipc(quant_config: Any) -> bool:
-    """Only block-wise FP8 is verified.
+def _deepgemm_ue8m0_active() -> bool:
+    """Whether DeepGEMM repacks block-FP8 scales to packed UE8M0 here.
 
-    Block-wise FP8 (weight_block_size set) preserves weight shape and the only
-    post-load metadata it stamps is accounted for. Per-tensor FP8 transposes
-    `layer.weight` during post-processing, a shape change the meta-init client
-    cannot reproduce, so it is not supported.
+    A global, conservative signal: True means the repack is possible on this
+    platform, not that it runs for every layer. Imported lazily to keep
+    protocol.py cheap; unknown means unsafe (reject), with the cause logged
+    so a misdiagnosis stays diagnosable.
     """
-    return _get_quant_field(quant_config, "weight_block_size") is not None
+    try:
+        from sglang.srt.layers.deep_gemm_wrapper.configurer import (
+            DEEPGEMM_SCALE_UE8M0,
+        )
+    except Exception:
+        logger.warning(
+            "[weight_cache] Could not determine the DeepGEMM UE8M0 state; "
+            "conservatively treating the scale repack as active.",
+            exc_info=True,
+        )
+        return True
+    return bool(DEEPGEMM_SCALE_UE8M0)
+
+
+def _fp8_round_trips_via_ipc(quant_config: Any) -> bool:
+    """Only block-wise FP8 without the UE8M0 scale repack is verified.
+
+    Per-tensor FP8 transposes layer.weight post-load; UE8M0 (SM100+ DeepGEMM)
+    repacks weight_scale_inv shape/dtype. The meta-init client reproduces
+    neither, so both are rejected.
+    """
+    if _get_quant_field(quant_config, "weight_block_size") is None:
+        return False
+    return not _deepgemm_ue8m0_active()
 
 
 # quant_method name -> predicate(quant_config) -> bool (True == verified safe).
@@ -246,6 +272,17 @@ def check_ipc_quant_support(
     `where` is a short tag (e.g. "daemon"/"client") used only in the error
     message. Raises UnsupportedQuantForIPCError with an actionable message.
     """
+    # Mixed checkpoints mark MXFP4 routed experts on the model config, not in
+    # hf quantization_config, so they would otherwise bypass the method gate.
+    if getattr(model_config, "is_fp4_experts", False):
+        raise UnsupportedQuantForIPCError(
+            f"[weight_cache:{where}] MXFP4 routed experts "
+            f"(model_config.is_fp4_experts) are not verified for CUDA IPC "
+            f"zero-copy weight sharing: post-load processing repacks expert "
+            f"weights and scales into an interleaved layout the "
+            f"meta-initialized client cannot reproduce. Disable the weight "
+            f"cache (--weight-cache-mode off) for this model."
+        )
     # The checkpoint's quant config does not cover the KDA projections;
     # they are quantized to padded per-channel FP8 at load, which the client cannot rebuild.
     if envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.get():
@@ -274,8 +311,10 @@ def check_ipc_quant_support(
         f"meta-initialized client cannot reproduce, which would silently serve "
         f"wrong-numerics weights. Verified methods: {verified}. Note: FP8 is "
         f"only verified for block-wise configs (weight_block_size set), not "
-        f"per-tensor FP8. Disable the weight cache (--weight-cache-mode off) "
-        f"for this model."
+        f"per-tensor FP8, and on SM100+ additionally requires the DeepGEMM "
+        f"UE8M0 scale repack to be disabled (SGLANG_ENABLE_JIT_DEEPGEMM=0 on "
+        f"both the daemon and the engine). Disable the weight cache "
+        f"(--weight-cache-mode off) for this model."
     )
 
 
