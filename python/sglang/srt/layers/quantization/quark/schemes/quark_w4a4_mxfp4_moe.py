@@ -224,7 +224,7 @@ _GFX942_W4A16_OPT_FLAGS = {
     (288, 4096, 512): {
         "w13": {
             1: dict(block_m=32, block_n=64, block_k=256, num_warps=8, split_k=1),
-            8: dict(block_m=64, block_n=128, block_k=128, num_warps=4, split_k=1),
+            8: {},
             32: dict(block_m=16, block_n=128, block_k=256, num_warps=8, split_k=1),
             128: dict(block_m=16, block_n=128, block_k=256, num_warps=8, split_k=1),
             512: dict(block_m=16, block_n=128, block_k=256, num_warps=8, split_k=1),
@@ -236,7 +236,7 @@ _GFX942_W4A16_OPT_FLAGS = {
         },
         "w2": {
             1: dict(block_m=64, block_n=64, block_k=256, num_warps=8, split_k=1),
-            8: dict(block_m=32, block_n=64, block_k=128, num_warps=8, split_k=1),
+            8: {},
             32: dict(block_m=64, block_n=128, block_k=64, num_warps=8, split_k=1),
             128: dict(block_m=16, block_n=64, block_k=64, num_warps=4, split_k=1),
             512: dict(block_m=16, block_n=128, block_k=128, num_warps=4, split_k=1),
