@@ -19,9 +19,9 @@ from typing import Tuple
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
-    is_arch_support_pdl,
     load_jit,
     make_cpp_args,
 )
@@ -29,7 +29,9 @@ from sglang.kernels.jit.utils import (
 
 @cache_once
 def _jit_gelu_tanh_nvfp4_module():
-    args = make_cpp_args(is_arch_support_pdl(), True)
+    if not current_arch().is_sm_at_least(10):
+        raise RuntimeError("gelu_tanh_and_mul_nvfp4_quant requires NVIDIA CUDA SM100+")
+    args = make_cpp_args(current_arch().supports_pdl, True)
     return load_jit(
         "gelu_tanh_and_mul_nvfp4_quant",
         *args,
@@ -47,13 +49,11 @@ def gelu_tanh_and_mul_nvfp4_quant(
 
     Input rows must be contiguous and 32-byte aligned, with K divisible by 64.
     """
+    mod = _jit_gelu_tanh_nvfp4_module()
     m, two_k = gate_up.shape
     k = two_k // 2
     padded_m = ((m + 127) // 128) * 128
     fp4_out = torch.empty((m, k // 2), dtype=torch.uint8, device=gate_up.device)
     sf_out = torch.empty((padded_m, k // 16), dtype=torch.uint8, device=gate_up.device)
-    if m > 0:
-        _jit_gelu_tanh_nvfp4_module().run(
-            gate_up, global_scale.reshape(1), fp4_out, sf_out
-        )
+    mod.run(gate_up, global_scale.reshape(1), fp4_out, sf_out)
     return fp4_out, sf_out
