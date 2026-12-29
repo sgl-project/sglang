@@ -12,13 +12,14 @@ from sglang.srt.model_executor.forward_context import ForwardContext, forward_co
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.draft_utils import DraftBackendFactory
+from sglang.srt.speculative.eagle_draft_extend import DraftExtendHost
 from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
     DraftExtendLogitsOutput,
     EAGLEDraftExtendCudaGraphRunner,
 )
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.speculative.eagle_megakernel import STOCK_EAGLE_DRAFT_RUNTIME
-from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import draft_top1_proposal
 
@@ -445,7 +446,7 @@ class _EagleDraftExtendV2WorkerHarness:
         self.vocab_shard_draft = False
         self.draft_runtime = STOCK_EAGLE_DRAFT_RUNTIME
         self.draft_runner.model = model_forward
-        EagleDraftWorker._init_dsa_index_share_state(self)
+        EAGLEWorkerV2._init_dsa_index_share_state(self)
 
 
 def _build_eagle_draft_extend_fixture(
@@ -510,7 +511,17 @@ def _capture_eagle_draft_extend_graph_runner(
     ):
         _reset_cuda_graph_test_buffers()
         return EAGLEDraftExtendCudaGraphRunner(
-            worker,
+            DraftExtendHost(
+                draft_runner=worker.draft_runner,
+                draft_extend_attn_backend=draft_extend_attn_backend,
+                speculative_algorithm=worker.speculative_algorithm,
+                topk=worker.topk,
+                hot_token_id=worker.hot_token_id,
+                draft_runtime=worker.draft_runtime,
+                seed_dsa_topk_from_draft_extend=worker.seed_dsa_topk_from_draft_extend,
+                dsa_seed_topk_width=worker.dsa_seed_topk_width,
+                vocab_shard_draft=worker.vocab_shard_draft,
+            ),
             draft_extend_attn_backend=draft_extend_attn_backend,
             speculative_num_steps=settings.speculative_num_steps,
         )

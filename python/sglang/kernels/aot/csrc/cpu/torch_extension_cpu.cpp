@@ -394,6 +394,19 @@ at::Tensor flash_attn_varlen_func(
     const std::optional<at::Tensor>& sinks,
     const std::optional<at::Tensor>& out);
 
+// flash mla
+std::tuple<at::Tensor, at::Tensor, at::Tensor> flash_mla_sparse_fwd_cpu(
+    const at::Tensor& q,
+    const at::Tensor& kv,
+    const at::Tensor& indices,
+    double sm_scale,
+    int64_t d_v,
+    const std::optional<at::Tensor>& attn_sink,
+    const std::optional<at::Tensor>& topk_length);
+
+at::Tensor dequantize_k_cache_paged_dsa_cpu(
+    const at::Tensor& quant_k_cache, const at::Tensor& page_table_1_flattened, int64_t group_size);
+
 // linear attention
 at::Tensor chunk_gated_delta_rule_cpu(
     const at::Tensor& query,
@@ -1144,6 +1157,17 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "int attention_chunk=0, float softcap=0.0, int num_splits=1, bool? pack_gqa=None, bool only_qv=False, "
       "int sm_margin=0, bool return_softmax_lse=False, Tensor? sinks=None, Tensor(a!)? out=None) -> Tensor(a!)");
   m.impl("flash_attn_varlen_func", torch::kCPU, &flash_attn_varlen_func);
+
+  // flash mla
+  m.def(
+      "flash_mla_sparse_fwd_cpu(Tensor q, Tensor kv, Tensor indices, float sm_scale, int d_v=512, "
+      "Tensor? attn_sink=None, Tensor? topk_length=None) -> (Tensor, Tensor, Tensor)");
+  m.impl("flash_mla_sparse_fwd_cpu", torch::kCPU, &flash_mla_sparse_fwd_cpu);
+
+  m.def(
+      "dequantize_k_cache_paged_dsa_cpu(Tensor quant_k_cache, Tensor page_table_1_flattened, "
+      "int group_size=128) -> Tensor");
+  m.impl("dequantize_k_cache_paged_dsa_cpu", torch::kCPU, &dequantize_k_cache_paged_dsa_cpu);
 
   // linear attn
   m.def(
