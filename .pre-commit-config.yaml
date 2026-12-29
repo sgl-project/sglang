@@ -149,7 +149,7 @@ repos:
         name: regenerate the Cookbook model index from page tags
         entry: node docs/scripts/gen_cookbook_model_index.mjs
         language: system
-        files: ^docs/(docs\.json|cookbook/.*\.mdx|src/snippets/cookbook/model-index\.jsx|scripts/gen_cookbook_model_index\.mjs)$
+        files: ^docs/(docs\.json|cookbook/.*\.mdx|src/snippets/cookbook/model-index\.jsx|scripts/(gen_cookbook_model_index\.mjs|cookbook_recency\.json))$
         pass_filenames: false
       - id: check-registered-tests
         name: validate registered test CI registries
@@ -174,6 +174,11 @@ repos:
         entry: python3 scripts/lint/check_indirect_imports.py
         language: system
         files: ^(python|test)/.*\.py$
+      - id: check-set-embed-device-neutral
+        name: reject torch.cuda calls in model set_embed* methods
+        entry: python3 scripts/lint/check_set_embed_device_neutral.py
+        language: system
+        files: ^python/sglang/srt/models/.*\.py$
       - id: check-srt-utils-imports
         name: reject srt domain imports in sglang.srt.utils and sglang.utils imports in the runtime
         entry: python3 scripts/lint/check_srt_utils_imports.py

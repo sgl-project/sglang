@@ -278,8 +278,9 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
     # initial tracking slots); the storage binds it from the state policy.
     fresh_request_state_slots = 1
     # Bound at construction: the sizing plan, and (once the storage binds
-    # them) each window's retained tail by sub-pool.
+    # them) the KVStorage handle and each window's retained tail by sub-pool.
     plan = None
+    storage = None
     retained_windows: Optional[Dict[str, int]] = None
     # Under pipeline parallelism, every stage's geometry, which every capacity
     # question is asked of (`install_stage_capacity`); None on a single stage.
@@ -417,6 +418,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             )
             if b is not None
         )
+        self._request_bands = frozenset(self.request_allocators.values())
+        self._token_band_count = 1 + len(self.window_allocators)
         # A lazy chain hands a freed page out again from the schedule stream
         # (zeroing, compaction), so its freed pages wait for the steps in flight.
         self.forward_steps: Optional[ForwardSteps] = (
@@ -1610,13 +1613,10 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         hands ``state_slots_virtual`` over, so the state band keeps it as its
         ledger's copy. Bands that record the same ids share one copy."""
         with record_function("ChainAllocator.set_inflight_forward"):
-            requests = set(self.request_allocators.values())
-            token_bands = sum(
-                member is not self.mamba_allocator and member not in requests
-                for member in self.members
-            )
+            requests = self._request_bands
             tokens, copy_tokens = _shared_copy(
-                None if token_writes_unknown else out_cache_loc_virtual, token_bands
+                None if token_writes_unknown else out_cache_loc_virtual,
+                self._token_band_count,
             )
             rows, copy_rows = _shared_copy(request_rows, len(requests))
             for member in self.members:
