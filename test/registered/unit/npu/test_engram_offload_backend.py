@@ -1,4 +1,4 @@
-"""CPU tests for MemFabric Engram addressing, checkpoint loading and graph buffers."""
+"""NPU Engram dispatch, MemFabric addressing, checkpoint loading and graph buffers."""
 
 import contextlib
 import ctypes
@@ -7,6 +7,7 @@ import os
 import sys
 import types
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -21,15 +22,22 @@ register_npu_ci(est_time=15, suite="extra-a-test-npu")
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
 from sglang.srt.arg_groups.engram_config import (
     EngramConfig,
+    EngramLookup,
     EngramPlacement,
     EngramPoolConfig,
     EngramReplication,
+    cols_per_rank,
 )
+from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu import utils as npu_utils
 from sglang.srt.hardware_backend.npu.dsv4 import model_ops
 from sglang.srt.hardware_backend.npu.modules import engram_offload
 from sglang.srt.layers import engram as engram_mod
 from sglang.srt.layers.engram import EngramEmbedding, EngramLayout
 from sglang.srt.layers.quantization.modelslim.engram import table_dtype
+from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
+from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.test_utils import CustomTestCase
 
 _HEAD_DIM = 64
@@ -45,6 +53,158 @@ _LAYOUT = EngramLayout(
     n_heads=2,
     head_dim=_HEAD_DIM,
 )
+
+
+class TestEngramColumnExchangeConfig(CustomTestCase):
+    def setUp(self):
+        self.config = EngramConfig(lookup=EngramLookup.ALL_REDUCE)
+        self.parallel = SimpleNamespace(
+            nnodes=1, attn_cp_size=1, attn_dp_size=8, tp_size=8, tp_rank=0
+        )
+        self.disagg = SimpleNamespace(
+            disaggregation_mode="prefill", enable_pd_role_switch=False
+        )
+        self.spec = SimpleNamespace(speculative_algorithm=None)
+        self.execution = SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_config=SimpleNamespace(
+                    prefill=SimpleNamespace(backend=Backend.DISABLED)
+                )
+            ),
+            overlap=SimpleNamespace(
+                enable_single_batch_overlap=False, enable_two_batch_overlap=False
+            ),
+        )
+        self.enterContext(envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False))
+        self.enterContext(envs.SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE.override(True))
+        self.enterContext(envs.SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE.override(False))
+        self.enterContext(
+            patch.object(engram_mod, "get_parallel", return_value=self.parallel)
+        )
+        self.enterContext(
+            patch.object(engram_mod, "get_disagg", return_value=self.disagg)
+        )
+        self.enterContext(patch.object(engram_mod, "get_spec", return_value=self.spec))
+        self.enterContext(
+            patch.object(engram_mod, "get_exec", return_value=self.execution)
+        )
+        self.enterContext(patch.object(npu_utils, "is_npu_arch35", return_value=True))
+
+    def test_startup_configuration(self):
+        phase = engram_mod._engram_column_exchange_phase
+        cols = cols_per_rank(24, self.parallel.tp_size)
+        self.assertEqual(phase(self.config, cols), "prefill")
+        self.assertIsNone(
+            phase(replace(self.config, placement=EngramPlacement.CPU), cols)
+        )
+        self.assertIsNone(phase(self.config, None))
+        self.assertIsNone(
+            phase(replace(self.config, lookup=EngramLookup.ALL_TO_ALL), cols)
+        )
+        cases = [
+            (self.parallel, "nnodes", 2),
+            (self.parallel, "attn_dp_size", 4),
+            (self.parallel, "attn_cp_size", 2),
+            (self.disagg, "disaggregation_mode", "null"),
+            (self.disagg, "enable_pd_role_switch", True),
+            (self.spec, "speculative_algorithm", "DSPARK"),
+            (self.execution.overlap, "enable_single_batch_overlap", True),
+            (self.execution.overlap, "enable_two_batch_overlap", True),
+        ]
+        for target, field, value in cases:
+            with self.subTest(field=field), patch.object(target, field, value):
+                self.assertIsNone(phase(self.config, cols))
+        with envs.SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE.override(False):
+            self.assertIsNone(phase(self.config, cols))
+        with patch.object(npu_utils, "is_npu_arch35", return_value=False):
+            self.assertIsNone(phase(self.config, cols))
+
+    def test_decode_is_a_separate_worker_opt_in(self):
+        phase = engram_mod._engram_column_exchange_phase
+        cols = cols_per_rank(24, self.parallel.tp_size)
+        self.disagg.disaggregation_mode = "decode"
+        self.spec.speculative_algorithm = "DSPARK"
+        self.assertIsNone(phase(self.config, cols))
+        with envs.SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE.override(True):
+            self.assertEqual(phase(self.config, cols), "decode")
+            with patch.object(self.disagg, "enable_pd_role_switch", True):
+                self.assertIsNone(phase(self.config, cols))
+            with patch.object(self.disagg, "disaggregation_mode", "null"):
+                self.assertIsNone(phase(self.config, cols))
+            with patch.object(self.disagg, "disaggregation_mode", "prefill"):
+                self.assertIsNone(phase(self.config, cols))
+
+
+class TestEngramHashDispatch(CustomTestCase):
+    def test_hash_requires_supported_geometry_and_opt_in_on_a5(self):
+        ids = SimpleNamespace(device=SimpleNamespace(type="npu"))
+        flag = envs.SGLANG_NPU_ENGRAM_HASH_TRITON
+        with patch.object(npu_utils, "is_npu_arch35", return_value=True):
+            with flag.override(False):
+                self.assertFalse(engram_mod._npu_triton_hash(ids, 4, 8))
+            with flag.override(True):
+                # Both (4, 8) and (3, 12) produce 24 columns.
+                self.assertTrue(engram_mod._npu_triton_hash(ids, 4, 8))
+                for n, heads in ((3, 12), (3, 8), (4, 12), (0, 8), (4, 0)):
+                    with self.subTest(n=n, heads=heads):
+                        self.assertFalse(engram_mod._npu_triton_hash(ids, n, heads))
+                self.assertFalse(engram_mod._npu_triton_hash(torch.zeros(1), 4, 8))
+        with (
+            flag.override(True),
+            patch.object(npu_utils, "is_npu_arch35", return_value=False),
+        ):
+            self.assertFalse(engram_mod._npu_triton_hash(ids, 4, 8))
+
+    def test_a5_decode_and_compact_verify_match_torch(self):
+        if not npu_utils.is_npu_arch35():
+            self.skipTest("requires Ascend 950")
+        for n, heads in ((4, 8), (3, 12)):
+            with self.subTest(n=n, heads=heads):
+                layout = EngramLayout.from_config(
+                    SimpleNamespace(
+                        engram_layer_ids=[5],
+                        engram_max_ngram_size=n,
+                        engram_n_heads=heads,
+                        engram_vocab_size=31,
+                        engram_num_embeddings=[4096],
+                        engram_head_dim=_HEAD_DIM,
+                    )
+                )
+                with patch.object(
+                    engram_mod,
+                    "build_compressed_token_map",
+                    return_value=(list(range(16)), 16),
+                ):
+                    hasher = engram_mod.EngramHasher(layout, None, 0, 16).to("npu")
+                hasher.image_token_id = 15
+                expected = self._run_hash_steps(hasher, enabled=False)
+                actual = self._run_hash_steps(hasher, enabled=True)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def _run_hash_steps(self, hasher, enabled):
+        hasher.init_history(2, "npu")
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=torch.tensor([1, 0], device="npu"),
+            out_cache_loc=torch.tensor([1, 0], device="npu"),
+        )
+        hashes, histories = [], []
+        with envs.SGLANG_NPU_ENGRAM_HASH_TRITON.override(enabled):
+            for step, token in enumerate((MM_PAD_SHIFT_VALUE, 7)):
+                batch.positions = torch.tensor([step, 0], device="npu")
+                ids = torch.tensor([token, 9], device="npu")
+                hashes.append(hasher(ids, batch))
+                # The spare padding row is scratch space. Slot 0 must stay intact.
+                histories.append(hasher.history[:2].clone())
+                self.assertEqual(torch.count_nonzero(hasher.history[0]).item(), 0)
+            batch.forward_mode = ForwardMode.TARGET_VERIFY
+            batch.ragged_verify_layout = SimpleNamespace(
+                bs=2, qo_indptr_device=torch.tensor([0, 2, 3], device="npu")
+            )
+            batch.positions = torch.tensor([2, 3, 0], device="npu")
+            hashes.append(hasher(torch.tensor([8, 2, 3], device="npu"), batch))
+            torch.testing.assert_close(hasher.history[:2], histories[-1])
+        return hashes, histories
 
 
 class _FakeScene:

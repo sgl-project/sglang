@@ -63,6 +63,31 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_ENGRAM_HASH_TRITON</code></td>
+      <td>Use the Triton Engram hash kernel on Ascend 950 when the maximum n-gram size and the number of heads are both powers of two. Other layouts use PyTorch.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE</code></td>
+      <td>Fuse ID encoding for CPU-offloaded Engram tables on Ascend 950 with INT64 indices. Requires the <a href="#ascend-950-fused-operators">fused encode operator</a>.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_DEQUANT</code></td>
+      <td>Fuse FP8 row dequantization after gathering CPU-offloaded Engram rows on Ascend 950. See <a href="#ascend-950-fused-operators">operator and layout requirements</a>.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_DSV41_FUSED_PREFILL_WINDOW</code></td>
+      <td>Fuse sliding-window indices and compressed lengths for DeepSeek V4.1 Prefill graphs on Ascend 950. See <a href="#ascend-950-fused-operators">operator and window requirements</a>.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_ENABLE_PREFILL_PAGE_TABLE_GATHER</code></td>
+      <td>Gather only page starts when building Ascend 950 block tables for non-speculative Prefill, including mixed batches. When disabled or ineligible, the backend uses its existing block-table construction.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT</code></td>
       <td>Disable casting model weight tensor to a specific NPU <br/> ACL format.</td>
       <td><code>false</code></td>
@@ -338,3 +363,28 @@ export SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE=1
 ```
 
 For a Decode worker, set `SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE=1` instead.
+
+## Ascend 950 fused operators
+
+Set each switch independently to `1` before starting the worker. Install a
+compatible `sgl-kernel-npu` wheel that exports the corresponding operator.
+If the installed wheel lacks an operator or the input is ineligible, SGLang
+uses the existing implementation for that operation. Errors raised by a
+selected operator still propagate.
+
+- `SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE` uses
+  `sgl_kernel_npu.operators.embedding.engram_offload_encode` for INT64 IDs.
+  The fallback encodes the IDs before copying them into the gather buffer.
+- `SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_DEQUANT` uses
+  `sgl_kernel_npu.operators.embedding.engram_offload_dequant` for FP8 E4M3FN
+  rows with INT64 indices and contiguous scales. The row dimension must be
+  a power of two of at least 32, with one byte per element and no row padding.
+  Other layouts use the existing dequantization path.
+- `SGLANG_NPU_DSV41_FUSED_PREFILL_WINDOW` uses
+  `sgl_kernel_npu.operators.indexer.fill_window_and_cmp_lengths` for windows
+  up to 1024 entries when every compression ratio is 1 or 2. The fallback
+  builds the window and compressed lengths separately.
+
+The Triton hash and page-table gather switches are independent of these three
+operators. For example, a maximum n-gram size of 4 with 8 heads can use Triton.
+A size of 3 with 12 heads also produces 24 columns and uses PyTorch.

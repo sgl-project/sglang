@@ -1,13 +1,11 @@
 """CPU checks for fixed-size Engram column exchanges."""
 
 import unittest
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from sglang.srt.hardware_backend.npu import utils as npu_utils
 from sglang.srt.layers import engram
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -27,50 +25,26 @@ class _Group:
 
 class TestEngramColumnExchange(unittest.TestCase):
     def setUp(self):
-        self.config = engram.EngramConfig(lookup=engram.EngramLookup.ALL_REDUCE)
-        self.parallel = SimpleNamespace(
-            nnodes=1, attn_cp_size=1, attn_dp_size=8, tp_size=8, tp_rank=0
-        )
-        self.disagg = SimpleNamespace(
-            disaggregation_mode="prefill", enable_pd_role_switch=False
-        )
-        self.spec = SimpleNamespace(speculative_algorithm=None)
-        self.execution = SimpleNamespace(
-            graph=SimpleNamespace(
-                cuda_graph_config=SimpleNamespace(
-                    prefill=SimpleNamespace(backend=engram.Backend.DISABLED)
-                )
-            ),
-            overlap=SimpleNamespace(
-                enable_single_batch_overlap=False, enable_two_batch_overlap=False
-            ),
-        )
+        config = engram.EngramConfig(lookup=engram.EngramLookup.ALL_REDUCE)
+        self.parallel = SimpleNamespace(attn_dp_size=8, tp_size=8, tp_rank=0)
         self.batch = SimpleNamespace(
             is_extend_in_batch=True,
             dp_padding_mode=engram.DpPaddingMode.SUM_LEN,
             original_global_num_tokens_cpu=[5] * 8,
             global_num_tokens_padded_cpu=[5] * 8,
         )
-        self.enterContext(engram.envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False))
-        self.enterContext(
-            engram.envs.SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE.override(True)
-        )
-        self.enterContext(
-            engram.envs.SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE.override(False)
-        )
         self.enterContext(
             patch.object(engram, "get_parallel", return_value=self.parallel)
         )
-        self.enterContext(patch.object(engram, "get_disagg", return_value=self.disagg))
-        self.enterContext(patch.object(engram, "get_spec", return_value=self.spec))
-        self.enterContext(patch.object(engram, "get_exec", return_value=self.execution))
         self.enterContext(
             patch.object(engram, "world_dp_gather_enabled", return_value=False)
         )
-        self.enterContext(patch.object(npu_utils, "is_npu_arch35", return_value=True))
+        self.enterContext(patch.object(engram, "_get_model_ops", return_value=None))
         with (
-            patch.object(engram, "resolve_engram_config", return_value=self.config),
-            patch.object(engram, "_get_model_ops", return_value=None),
+            patch.object(engram, "resolve_engram_config", return_value=config),
+            patch.object(
+                engram, "_engram_column_exchange_phase", return_value="prefill"
+            ),
         ):
             self.embed = engram.EngramEmbedding(
                 num_embeddings=24, dim=4, layer_id=0, column_bounds=tuple(range(25))
@@ -153,7 +127,7 @@ class TestEngramColumnExchange(unittest.TestCase):
                 )
                 self.assertFalse(group.exchanges)
 
-    def test_dequant_device_rows_matches_masked_lookup(self):
+    def test_fp8_dequant_and_masked_lookup_use_e8m0_exponents(self):
         self.embed.dim = engram.FP8_BLOCK_SIZE * 2
         self.embed.row_start, self.embed.rows = 101, 7
         local_ids = torch.tensor([[0, 6, 3], [2, 5, 1]])
@@ -163,18 +137,15 @@ class TestEngramColumnExchange(unittest.TestCase):
         self.embed.weight = torch.nn.Parameter(
             ((weight % 7) - 3).float().to(torch.float8_e4m3fn), requires_grad=False
         )
+        scale_bytes = torch.arange(120, 134, dtype=torch.uint8).view(7, 2)
         self.embed.scale = torch.nn.Parameter(
-            torch.arange(114, 128, dtype=torch.uint8).view(7, 2), requires_grad=False
+            scale_bytes.view(torch.float8_e8m0fnu), requires_grad=False
         )
-        actual = self.embed._dequant_device_rows(local_ids)
-        expected = self.embed._owned_rows(local_ids + self.embed.row_start)
-        self.assertTrue(
-            torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        scales = torch.exp2(scale_bytes.float() - 127).repeat_interleave(
+            engram.FP8_BLOCK_SIZE, dim=-1
         )
-        outside = torch.tensor(
-            [self.embed.row_start - 1, self.embed.row_start + self.embed.rows]
-        )
-        self.assertEqual(torch.count_nonzero(self.embed._owned_rows(outside)).item(), 0)
+        expected = (self.embed.weight.float() * scales).to(torch.bfloat16)
+        self._check_dequant_and_masked_lookup(local_ids, expected)
 
     def test_mxfp4_byte_gather_dequantizes_packed_rows(self):
         self.embed.dim = 128
@@ -195,6 +166,13 @@ class TestEngramColumnExchange(unittest.TestCase):
         expected = (values[codes.long()] * scales).to(torch.bfloat16)
         local_ids = torch.tensor([[0, 3], [2, 1]])
 
+        self._check_dequant_and_masked_lookup(local_ids, expected)
+
+    def _check_dequant_and_masked_lookup(self, local_ids, expected):
+        start = self.embed.row_start
+        outside = torch.tensor([start - 1, start + self.embed.rows])
+        global_ids = torch.cat((outside[:1], local_ids.flatten() + start, outside[1:]))
+        selected = expected[local_ids]
         for byte_gather in (False, True):
             with (
                 self.subTest(byte_gather=byte_gather),
@@ -207,13 +185,12 @@ class TestEngramColumnExchange(unittest.TestCase):
                 ),
             ):
                 actual = self.embed._dequant_device_rows(local_ids)
-                torch.testing.assert_close(actual, expected[local_ids], rtol=0, atol=0)
-                global_ids = torch.tensor([100, 101, 104, 105])
+                torch.testing.assert_close(actual, selected, rtol=0, atol=0)
                 masked = self.embed._owned_rows(global_ids)
                 torch.testing.assert_close(
-                    masked[1:3], expected[[0, 3]], rtol=0, atol=0
+                    masked[1:-1].view_as(selected), selected, rtol=0, atol=0
                 )
-                self.assertEqual(torch.count_nonzero(masked[[0, 3]]).item(), 0)
+                self.assertEqual(torch.count_nonzero(masked[[0, -1]]).item(), 0)
 
     def test_hash_ids_stay_inside_the_routed_column_shard(self):
         primes = torch.tensor(
@@ -232,7 +209,7 @@ class TestEngramColumnExchange(unittest.TestCase):
             ),
             pad_id=0,
             token_map=torch.arange(16),
-            multipliers=torch.tensor([[2**62 + 1, 13, 17]]),
+            multipliers=engram.compute_hash_multipliers((0,), 3, 16),
             primes=primes.unsqueeze(0),
             offsets=bounds[:-1].unsqueeze(0),
         ).squeeze(1)
@@ -274,50 +251,6 @@ class TestEngramColumnExchange(unittest.TestCase):
             self.assertEqual(self.embed._dp_column_exchange_rows(self.batch), 0)
         with patch.object(engram, "world_dp_gather_enabled", return_value=True):
             self.assertEqual(self.embed._dp_column_exchange_rows(self.batch), 0)
-
-    def test_startup_configuration(self):
-        phase = engram._engram_column_exchange_phase
-        cols = self.embed._cols_per_rank
-        self.assertEqual(phase(self.config, cols), "prefill")
-        self.assertIsNone(
-            phase(replace(self.config, placement=engram.EngramPlacement.CPU), cols)
-        )
-        self.assertIsNone(phase(self.config, None))
-        self.assertIsNone(
-            phase(replace(self.config, lookup=engram.EngramLookup.ALL_TO_ALL), cols)
-        )
-        cases = [
-            (self.parallel, "nnodes", 2),
-            (self.parallel, "attn_dp_size", 4),
-            (self.parallel, "attn_cp_size", 2),
-            (self.disagg, "disaggregation_mode", "null"),
-            (self.disagg, "enable_pd_role_switch", True),
-            (self.spec, "speculative_algorithm", "DSPARK"),
-            (self.execution.overlap, "enable_single_batch_overlap", True),
-            (self.execution.overlap, "enable_two_batch_overlap", True),
-        ]
-        for target, field, value in cases:
-            with self.subTest(field=field), patch.object(target, field, value):
-                self.assertIsNone(phase(self.config, cols))
-        with engram.envs.SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE.override(False):
-            self.assertIsNone(phase(self.config, cols))
-        with patch.object(npu_utils, "is_npu_arch35", return_value=False):
-            self.assertIsNone(phase(self.config, cols))
-
-    def test_decode_is_a_separate_worker_opt_in(self):
-        phase = engram._engram_column_exchange_phase
-        cols = self.embed._cols_per_rank
-        self.disagg.disaggregation_mode = "decode"
-        self.spec.speculative_algorithm = "DSPARK"
-        self.assertIsNone(phase(self.config, cols))
-        with engram.envs.SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE.override(True):
-            self.assertEqual(phase(self.config, cols), "decode")
-            with patch.object(self.disagg, "enable_pd_role_switch", True):
-                self.assertIsNone(phase(self.config, cols))
-            with patch.object(self.disagg, "disaggregation_mode", "null"):
-                self.assertIsNone(phase(self.config, cols))
-            with patch.object(self.disagg, "disaggregation_mode", "prefill"):
-                self.assertIsNone(phase(self.config, cols))
 
     def test_decode_and_target_verify_graph_buckets_use_column_exchange(self):
         self.embed._column_exchange_phase = "decode"

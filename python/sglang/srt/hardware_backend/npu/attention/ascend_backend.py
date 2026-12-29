@@ -131,6 +131,14 @@ def _is_ngram_verify(spec_info: Optional[SpecInput]) -> bool:
     )
 
 
+def _use_prefill_page_table_gather(mode: ForwardMode) -> bool:
+    return (
+        envs.SGLANG_NPU_ENABLE_PREFILL_PAGE_TABLE_GATHER.get()
+        and mode.is_extend_without_speculative()
+        and is_npu_arch35()
+    )
+
+
 def _expand_dsa_sparse_indices(topk_indices: torch.Tensor) -> torch.Tensor:
     """Expand [T, K] to [T, 1, K] for NPU sparse attention."""
     if topk_indices.dim() == 2:
@@ -1063,10 +1071,10 @@ class AscendAttnBackend(AttentionBackend):
                     and forward_batch.spec_info is not None
                 ):
                     seq_lens_max += self.speculative_step_id + 1
-            if is_npu_arch35() and forward_batch.forward_mode.is_extend_without_speculative():
+            if _use_prefill_page_table_gather(forward_batch.forward_mode):
                 # Gather page columns directly on the A5 prefill path.
                 page_tokens = self.req_to_token_pool.req_to_token[
-                    :, :seq_lens_max:self.page_size
+                    :, : seq_lens_max : self.page_size
                 ]
                 self.forward_metadata.block_tables = (
                     page_tokens.index_select(

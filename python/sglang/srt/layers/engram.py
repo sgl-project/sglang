@@ -122,9 +122,17 @@ def _cuda_kernels(t: torch.Tensor) -> bool:
     return t.is_cuda and (is_cuda() or is_gfx95_supported())
 
 
-def _npu_triton_hash(t: torch.Tensor) -> bool:
+def _npu_triton_hash(t: torch.Tensor, ngram_size: int, num_heads: int) -> bool:
     """Enable the shared hash kernel on A5 when explicitly requested."""
     if t.device.type != "npu" or not envs.SGLANG_NPU_ENGRAM_HASH_TRITON.get():
+        return False
+    # The launcher tiles N and H independently, even for equal (N - 1) * H.
+    if (
+        ngram_size <= 0
+        or ngram_size & (ngram_size - 1)
+        or num_heads <= 0
+        or num_heads & (num_heads - 1)
+    ):
         return False
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
@@ -468,7 +476,9 @@ class EngramHasher(nn.Module):
             commit_rows = torch.where(lens > 0, req_slots, self.pad_row)
             commit_last = (starts + lens - 1).clamp(0, num_tokens - 1)
 
-        if _cuda_kernels(input_ids) or _npu_triton_hash(input_ids):
+        if _cuda_kernels(input_ids) or _npu_triton_hash(
+            input_ids, n, self.primes.shape[-1]
+        ):
             if kmode == MODE_DECODE:
                 # out_cache_loc 0 marks the CUDA-graph padded rows that must not commit.
                 assert forward_batch.out_cache_loc is not None
@@ -1570,7 +1580,6 @@ def _engram_column_exchange_phase(
     return None
 
 
-
 class EngramEmbedding(nn.Module):
     """One layer's hash table with e8m0 block scales, dequantized on lookup: fp8
     e4m3 rows, or with `mxfp4` E2M1 pairs [rows, dim // 2] as the checkpoint
@@ -2206,7 +2215,6 @@ class EngramEmbedding(nn.Module):
             .transpose(0, 1)
             .reshape(rows, self.tp_size * width_per_owner)
         )
-
 
     def _dp_reduce_scatter_lookup(
         self, ids: torch.Tensor, sizes: list[int]
