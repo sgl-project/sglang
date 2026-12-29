@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     get_activation_cuda_cflags,
@@ -16,6 +17,8 @@ from sglang.kernels.jit.utils.common import empty_sentinel, is_sail_runtime
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
+_SUPPORTED_SITU_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
 
 def _make_name(*args):
     return "kimi_k3_" + "_".join(str(a) for a in args)
@@ -24,6 +27,14 @@ def _make_name(*args):
 @cache_once
 def _jit_situ_and_mul_module(in_dtype: torch.dtype, out_dtype: torch.dtype) -> Module:
     """Compile and cache the JIT SiTU-and-mul module for an (in, out) dtype pair."""
+    if (
+        in_dtype not in _SUPPORTED_SITU_DTYPES
+        or out_dtype not in _SUPPORTED_SITU_DTYPES
+    ):
+        raise ValueError(
+            f"Unsupported situ_and_mul dtypes: ({in_dtype}, {out_dtype}); "
+            f"expected one of {_SUPPORTED_SITU_DTYPES}"
+        )
     args = make_cpp_args(in_dtype, out_dtype, is_arch_support_pdl())
     return load_jit(
         _make_name("situ_and_mul"),
@@ -52,8 +63,8 @@ def situ_and_mul(
 
     Parameters
     ----------
-    input       : bf16 or fp32 CUDA tensor [*, 2*D]
-    out         : optional pre-allocated CUDA tensor [*, D]; its dtype selects
+    input       : fp16, bf16, or fp32 CUDA/HIP tensor [*, 2*D]
+    out         : optional pre-allocated CUDA/HIP tensor [*, D]; its dtype selects
                   the output dtype (bf16 for an fp32 input)
     beta        : gate softcap scalar (e.g. 4.0)
     linear_beta : up softcap scalar (e.g. 25.0), or None to skip
@@ -79,8 +90,8 @@ def situ_and_mul(
     has_linear_beta = linear_beta is not None
     module = _jit_situ_and_mul_module(input_2d.dtype, out_2d.dtype)
     scalars = (
-        float(beta),
-        float(linear_beta) if has_linear_beta else 0.0,
+        beta,
+        linear_beta if has_linear_beta else 0.0,
         has_linear_beta,
     )
     if cast is None:
@@ -104,11 +115,7 @@ def _jit_situ_masked_module() -> Module:
 
 @cache_once
 def _jit_situ_mxfp4_module(masked: bool) -> Module:
-    if not is_sail_runtime() and (
-        torch.version.hip is not None
-        or not torch.cuda.is_available()
-        or torch.cuda.get_device_capability()[0] < 10
-    ):
+    if not is_sail_runtime() and not current_arch().is_sm_at_least(10, 0):
         raise RuntimeError(
             "SiTU MXFP4 requires SAIL or an SM100+ CUDA device with FP4 instructions."
         )
@@ -144,9 +151,9 @@ def situ_and_mul_masked(
         out,
         masked_m,
         topk,
-        int(expected_m) if expected_m is not None else int(input.shape[1]),
-        float(beta),
-        float(linear_beta) if linear_beta is not None else 0.0,
+        expected_m if expected_m is not None else input.shape[1],
+        beta,
+        linear_beta if linear_beta is not None else 0.0,
         linear_beta is not None,
     )
     return out
@@ -166,9 +173,9 @@ def situ_and_mul_post_quant_mxfp4(
         output_scale,
         empty_sentinel(input.device, torch.int32),
         1,
-        int(input.shape[0]),
-        float(beta),
-        float(linear_beta) if linear_beta is not None else 0.0,
+        input.shape[0],
+        beta,
+        linear_beta if linear_beta is not None else 0.0,
         linear_beta is not None,
     )
 
@@ -193,8 +200,8 @@ def situ_and_mul_masked_post_quant_mxfp4(
         output_scale,
         masked_m,
         topk,
-        int(expected_m) if expected_m is not None else int(input.shape[1]),
-        float(beta),
-        float(linear_beta) if linear_beta is not None else 0.0,
+        expected_m if expected_m is not None else input.shape[1],
+        beta,
+        linear_beta if linear_beta is not None else 0.0,
         linear_beta is not None,
     )
