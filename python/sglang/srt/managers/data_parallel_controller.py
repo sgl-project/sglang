@@ -14,6 +14,7 @@
 """A controller that dispatches requests to multiple data parallel workers."""
 
 import faulthandler
+import heapq
 import logging
 import multiprocessing as mp
 import signal
@@ -125,27 +126,47 @@ class DPBudget:
         self.total_requests = [0] * num_dp_ranks
         self.total_tokens = [0] * num_dp_ranks
         self.last_timestamp = [0.0] * num_dp_ranks
+        self._token_heap: list[tuple[int, int, int]] | None = None
 
     def update_budget(self, loads):
         """Update budget from shm snapshots, skipping stale reads."""
         for load in loads:
             if load.timestamp == self.last_timestamp[load.dp_rank]:
                 continue
+            # A new snapshot can lower the load of any rank.
+            self._token_heap = None
             self.last_timestamp[load.dp_rank] = load.timestamp
             self.total_requests[load.dp_rank] = (
                 load.num_running_reqs + load.num_waiting_reqs
             )
             self.total_tokens[load.dp_rank] = load.num_total_tokens
 
+    def _least_tokens_rank(self) -> int:
+        if self._token_heap is None:
+            self._token_heap = list(
+                zip(self.total_tokens, self.total_requests, range(self.num_dp_ranks))
+            )
+            heapq.heapify(self._token_heap)
+
+        # Dispatches only increase loads between snapshots. Each stored
+        # (tokens, requests, rank) is a lower bound, so a current root wins.
+        while True:
+            tokens, requests, rank = self._token_heap[0]
+            if (
+                tokens == self.total_tokens[rank]
+                and requests == self.total_requests[rank]
+            ):
+                return rank
+            heapq.heapreplace(
+                self._token_heap,
+                (self.total_tokens[rank], self.total_requests[rank], rank),
+            )
+
     def dispatch(self, method: LoadBalanceMethod, estimated_tokens: int = 0):
         if method == LoadBalanceMethod.TOTAL_REQUESTS:
             target_rank = self.total_requests.index(min(self.total_requests))
         elif method == LoadBalanceMethod.TOTAL_TOKENS:
-            # Use total_requests as a tie-breaker when total_tokens are equal
-            target_rank = min(
-                range(self.num_dp_ranks),
-                key=lambda i: (self.total_tokens[i], self.total_requests[i]),
-            )
+            target_rank = self._least_tokens_rank()
         else:
             return None
 
