@@ -34,7 +34,7 @@ from sglang.srt.layers.logits_processor import (
 )
 from sglang.srt.managers.auxiliary_output import CommittedTokens
 from sglang.srt.managers.mm_schedule import release_held_video_tail
-from sglang.srt.managers.req import Req
+from sglang.srt.managers.req import Req, grammar_work_limit_abort
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_MATCHED_TOKEN,
@@ -1300,9 +1300,7 @@ class SchedulerBatchResultProcessor:
                 reason = (
                     pending
                     if isinstance(pending, FINISH_ABORT)
-                    else FINISH_ABORT(
-                        "Grammar matcher work limit exceeded.", HTTPStatus.BAD_REQUEST
-                    )
+                    else grammar_work_limit_abort()
                 )
                 req.request_finish(reason)
                 if (

@@ -27,6 +27,8 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.grammar_mask import apply_grammar_mask
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
@@ -423,6 +425,51 @@ class TestRowsStillInBatch(CustomTestCase):
 
 
 class TestMatcherFailure(CustomTestCase):
+    def test_overlap_fill_failure_aborts_previous_commit(self):
+        """Exhausting the next fill on any rank must not turn a partial answer into a stop."""
+        vocab = xgr.TokenizerInfo(["x", "o", "k", "<end>"], stop_token_ids=[3])
+        ctx = xgr.GrammarCompiler(vocab, max_threads=1).compile_grammar(
+            'root ::= "okok"'
+        )
+
+        class Exhausted(RuntimeError):
+            pass
+
+        def fail_on_peer(flags, op, group):
+            flags[0] = 1
+
+        for local in (True, False):
+            with self.subTest(local=local):
+                params = SamplingParams(max_new_tokens=8, temperature=0)
+                params.normalize(None)
+                req = Req("r", "", [0], params)
+                grammar = backend.XGrammarGrammar(xgr.GrammarMatcher(ctx), 4, ctx, None)
+                req.grammar = grammar
+                grammar.accept_token(1)
+                grammar.work_limit = MatcherWorkLimit(1, () if local else ("tp",))
+                info = SamplingBatchInfo(
+                    vocab_size=4,
+                    device="cpu",
+                    grammars=[grammar],
+                    facts=SamplingFacts(grammar=True, all_greedy=True),
+                )
+                with (
+                    get_context().override_server_args(disable_overlap_schedule=False),
+                    patch.object(xgr, "MatcherWorkExhausted", Exhausted, create=True),
+                    patch.object(
+                        xgr.GrammarMatcher,
+                        "fill_next_token_bitmask_limited",
+                        side_effect=Exhausted if local else None,
+                        create=True,
+                    ),
+                    patch.object(torch.distributed, "all_reduce", fail_on_peer),
+                ):
+                    apply_grammar_mask(torch.zeros(1, 4), info)
+                req.output_ids.append(1)
+                req.update_finish_state(1)
+                self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+                self.assertEqual(req.finished_reason.status_code, 400)
+
     def test_peer_failure_discards_valid_or_rejected_placeholder(self):
         for prefill in (True, False):
             for token in (0, 3):

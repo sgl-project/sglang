@@ -113,6 +113,10 @@ logger = logging.getLogger(__name__)
 LOAD_BACK_REFUSAL_LIMIT = 3
 
 
+def grammar_work_limit_abort() -> FINISH_ABORT:
+    return FINISH_ABORT("Grammar matcher work limit exceeded.", HTTPStatus.BAD_REQUEST)
+
+
 class RetractionAction(Enum):
     KEEP_OUTPUT = auto()
     RESTART_GENERATION = auto()
@@ -1770,9 +1774,15 @@ class Req(ReqDllmMixin):
             self.finished_len = self.sampling_params.max_new_tokens
             return
 
-        if self.grammar is not None and self.grammar.is_terminated():
-            self.finished_reason = FINISH_MATCHED_TOKEN(matched=self.output_ids[-1])
-            return
+        if self.grammar is not None:
+            # Under overlap the next mask fill can fail before this token commits.
+            if (
+                isinstance(self.grammar, BaseGrammarObject)
+                and self.grammar.work_exhausted
+            ):
+                self.finished_reason = grammar_work_limit_abort()
+            elif self.grammar.is_terminated():
+                self.finished_reason = FINISH_MATCHED_TOKEN(matched=self.output_ids[-1])
 
     def _init_generation(self) -> None:
         # refresh_fill_ids relies on append-only output within a generation.

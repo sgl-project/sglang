@@ -13,7 +13,10 @@ from sglang.srt.constrained.base_grammar_backend import (
     MatcherWorkLimit,
     create_grammar_backend,
 )
-from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
+from sglang.srt.constrained.reasoner_grammar_backend import (
+    ReasonerGrammarBackend,
+    ReasonerGrammarObject,
+)
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
@@ -218,13 +221,27 @@ class GrammarManager:
             raise ValueError(
                 "SGLANG_GRAMMAR_MATCHER_WORK_LIMIT must be a nonnegative int64"
             )
-        if (
-            not limit
-            or self.pp_size != 1
-            or get_spec().speculative_algorithm is not None
-            or get_disagg().disaggregation_mode != "null"
-        ):
+        if not limit:
             return None
+
+        spec = get_spec().speculative_algorithm
+        mode = get_disagg().disaggregation_mode
+        if self.pp_size != 1 or spec is not None or mode != "null":
+            logger.warning(
+                "Ignoring SGLANG_GRAMMAR_MATCHER_WORK_LIMIT=%d (pp_size=%d, "
+                "speculative_algorithm=%s, disaggregation_mode=%s). Matcher limits "
+                "require one pipeline stage, no speculation and unified serving.",
+                limit,
+                self.pp_size,
+                spec,
+                mode,
+            )
+            return None
+        if isinstance(self.grammar_backend, ReasonerGrammarBackend):
+            logger.warning(
+                "SGLANG_GRAMMAR_MATCHER_WORK_LIMIT applies only to direct XGrammar "
+                "requests. Grammars wrapped by --reasoning-parser are not limited."
+            )
 
         # Fail at startup until the pin includes mlc-ai/xgrammar#1237.
         import xgrammar as xgr
