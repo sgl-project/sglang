@@ -6,7 +6,7 @@ from transformers import AutoTokenizer
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.server_fixtures.default_fixture import DefaultServerBase
 
-register_xpu_ci(est_time=360, suite="extra-test-1-gpu-xpu")
+register_xpu_ci(est_time=360, suite="extra-scheduled-test-1-gpu-xpu")
 
 # Natural-language prompt (>384 tokens so it spans multiple 128-token pages)
 # rather than synthetic token-ID ranges, whose flat high-entropy distribution

@@ -3059,7 +3059,7 @@ class QwenSparseMultiStepDraftBackend:
         return torch.tensor(seq_lens_cpu, dtype=torch.int32)
 
     def _step_out_cache_loc(self, forward_batch, step: int):
-        """Mirror EagleDraftWorker.draft_forward's per-step out_cache_loc slice;
+        """Mirror EAGLEWorkerV2.draft_forward's per-step out_cache_loc slice;
         a mismatch makes every QSA step write into the first ``batch_size`` slots."""
 
         out_cache_loc = getattr(forward_batch, "out_cache_loc", None)
@@ -3076,7 +3076,7 @@ class QwenSparseMultiStepDraftBackend:
         if out_cache_loc.numel() != batch_rows * self.topk * steps:
             # Idle/zero-row and non-draft batches do not use the interleaved layout.
             return out_cache_loc
-        # Same expression chain as EagleDraftWorker.draft_forward (views only).
+        # Same expression chain as EAGLEWorkerV2.draft_forward (views only).
         return (
             out_cache_loc.reshape(batch_rows, self.topk, steps)
             .permute(2, 0, 1)

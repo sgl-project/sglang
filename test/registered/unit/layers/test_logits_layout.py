@@ -1,7 +1,9 @@
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import msgspec
 import torch
 
 from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
@@ -10,7 +12,9 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     LogitsProcessorOutput,
 )
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils import capture_mode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -232,6 +236,74 @@ class TestLogitsLayout(CustomTestCase):
         )
         self.assertTrue(torch.isfinite(gathered).all().item())
         self.assertTrue(torch.equal(gathered, torch.cat([s0, s1], dim=1)))
+
+
+class TestDraftVocabLayout(CustomTestCase):
+    def test_slices_follow_the_stock_gather_columns(self):
+        # 8 columns per rank: a short last shard, a valid_vocab_size cutting it
+        # further, and a rank past the vocabulary.
+        for rank, vocab, limit, start, valid in (
+            (0, 30, None, 0, 8),
+            (3, 30, None, 24, 6),
+            (3, 30, 27, 24, 3),
+            (3, 20, None, 24, 0),
+        ):
+            with self.subTest(rank=rank, vocab=vocab, limit=limit):
+                with published_topology():
+                    lp = LogitsProcessor(SimpleNamespace(vocab_size=vocab))
+                lp.valid_vocab_size = limit
+                lp.do_tensor_parallel_all_gather_dp_attn = True
+                with published_topology(tp_size=4, ranks=dict(world_rank=rank)):
+                    head = VocabParallelEmbedding(vocab, 2, padding_size=32)
+                    layout = lp.draft_vocab_layout(head)
+                self.assertEqual(
+                    layout.vocab, VocabSlice(start=start, valid=valid, vocab_size=vocab)
+                )
+
+    def test_only_captured_draft_forwards_keep_logits_on_the_shard(self):
+        drafts = (ForwardMode.DECODE, ForwardMode.DRAFT_EXTEND_V2)
+        layout = LogitsLayout(
+            kind="vocab", group="tp", vocab=VocabSlice(start=0, valid=8, vocab_size=16)
+        )
+        full = torch.full((2, 16), 3.0)
+        with published_topology():
+            lp = LogitsProcessor(SimpleNamespace(vocab_size=16), logit_scale=2.0)
+            lp.do_tensor_parallel_all_gather = lp.use_attn_tp_group = True
+            lp._draft_vocab_layout = layout
+            for mode, captured in itertools.product(
+                (*drafts, ForwardMode.TARGET_VERIFY), (False, True)
+            ):
+                on_shard = captured and mode in drafts
+                with (
+                    self.subTest(mode=mode.name, captured=captured),
+                    mock.patch.object(
+                        capture_mode, "get_is_capture_mode", return_value=captured
+                    ),
+                    mock.patch.multiple(
+                        lp,
+                        _gather_dp_attn_hidden_states=lambda h, m: (h, h),
+                        _compute_lm_head=lambda *a, **k: torch.ones((2, 8)),
+                        _can_gather_softcap_fused=lambda *a: False,
+                        _gather_attn_tp_logits=lambda *a, **k: full,
+                    ),
+                ):
+                    out = lp(
+                        torch.zeros(2, dtype=torch.long),
+                        torch.zeros((2, 3)),
+                        None,
+                        LogitsMetadata(forward_mode=mode),
+                    )
+                    # The shard comes back scaled and names this rank's two rows.
+                    torch.testing.assert_close(
+                        out.next_token_logits,
+                        torch.full((2, 8), 2.0) if on_shard else full,
+                    )
+                    self.assertEqual(
+                        out.next_token_logits_layout,
+                        msgspec.structs.replace(layout, local_rows=2)
+                        if on_shard
+                        else None,
+                    )
 
 
 if __name__ == "__main__":

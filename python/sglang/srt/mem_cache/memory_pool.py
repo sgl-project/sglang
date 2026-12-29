@@ -4829,6 +4829,7 @@ class HybridLinearKVPool(KVCache):
         host_to_device_ratio: Optional[int] = None,
         use_fp4_indexer: bool = False,
         use_combined_kv_buffer: bool = False,
+        request_tail_cache: Any = None,
     ):
         self.size = size
         self.dtype = dtype
@@ -4886,11 +4887,11 @@ class HybridLinearKVPool(KVCache):
                 if full_kv_pool_class is not None
                 else DSATokenToKVPool
             )
-            hisparse_kwargs = (
-                {}
-                if host_to_device_ratio is None
-                else {"host_to_device_ratio": host_to_device_ratio}
-            )
+            dsa_kwargs = {}
+            if host_to_device_ratio is not None:
+                dsa_kwargs["host_to_device_ratio"] = host_to_device_ratio
+            if request_tail_cache is not None:
+                dsa_kwargs["request_tail_cache"] = request_tail_cache
             self.full_kv_pool = DSAPoolClass(
                 size=size,
                 page_size=self.page_size,
@@ -4909,7 +4910,7 @@ class HybridLinearKVPool(KVCache):
                 skip_topk_layers=skip_topk_layers,
                 kv_scale_ue8m0=kv_scale_ue8m0,
                 fp8_cast_on_write=fp8_cast_on_write,
-                **hisparse_kwargs,
+                **dsa_kwargs,
                 use_fp4_indexer=use_fp4_indexer,
                 **post_capture_kwargs,
             )
@@ -6548,7 +6549,12 @@ class DSATokenToKVPool(MLATokenToKVPool):
         use_fabric_backend: bool = False,
         indexpool_layer_ids: Optional[Tuple[int, ...]] = None,
         indexpool_mrope: bool = False,
+        request_tail_cache: Any = None,
     ):
+        if request_tail_cache is not None and indexpool_layer_ids is not None:
+            raise ValueError(
+                "request_tail_cache and indexpool_layer_ids are mutually exclusive"
+            )
         if use_fabric_backend:
             from sglang.srt.mem_cache.storage.supernode.fabric_kv_backend import (
                 validate_dsa_fabric_layout,
@@ -6661,8 +6667,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
                 f"MLU DSA requires page_size 1, 16, 32, 64 or 128, got {physical_page_size}"
             )
         else:
-            assert physical_page_size == 64, (
-                f"DSA requires 64-token physical pages, got page_size={self.page_size} "
+            # A 64-token MLA page holds 64 or 16 index keys for index_kpool 1 or 4.
+            assert physical_page_size in (16, 64), (
+                f"DSA requires 16 or 64 keys per page, got page_size={self.page_size} "
                 f"with index_kpool={index_kpool}"
             )
         self.index_key_cache = self._create_index_key_cache()
@@ -6675,7 +6682,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
             device=device,
             max_running_requests=max_running_requests,
         )
-        if indexpool_layer_ids:
+        if request_tail_cache is not None:
+            self._indexpool_ring = request_tail_cache
+        elif indexpool_layer_ids:
             self._indexpool_ring = IndexPoolRing(
                 self,
                 layer_ids=indexpool_layer_ids,
@@ -6964,7 +6973,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         return ring.mrope_xyz if ring is not None else None
 
     def get_request_row_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
-        if self._indexpool_ring is None:
+        if not isinstance(self._indexpool_ring, IndexPoolRing):
             return [], [], []
         return self._indexpool_ring.request_row_buf_infos()
 
