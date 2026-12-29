@@ -44,6 +44,29 @@ class TestGlm47SchemaTypes(CustomTestCase):
                 for key in expected:
                     self.assertIs(type(actual[key]), type(expected[key]))
 
+    def test_repeated_key_keeps_first_value_and_next_argument(self):
+        """Both modes emit each key once, even if a repeat omits its value."""
+        tools = [Tool(type="function", function=Function(name="inspect"))]
+        text = (
+            "<tool_call>inspect"
+            "<arg_key>city</arg_key><arg_value>London</arg_value>"
+            "<arg_key> city </arg_key><arg_value>Tokyo</arg_value>"
+            "<arg_key>city</arg_key>"
+            "<arg_key>unit</arg_key><arg_value>C</arg_value></tool_call>"
+        )
+        detector = Glm47MoeDetector()
+        buffered = detector.detect_and_parse(text, tools).calls[0].parameters
+        streamed = "".join(
+            call.parameters
+            for char in text
+            for call in detector.parse_streaming_increment(char, tools).calls
+        )
+        for arguments in (buffered, streamed):
+            self.assertEqual(
+                json.loads(arguments, object_pairs_hook=list),
+                [("city", "London"), ("unit", "C")],
+            )
+
     def test_function_name_followed_by_newline(self):
         """The non-streaming path strips the function name like streaming.
 
