@@ -194,6 +194,35 @@ class TestInTreeTables(CustomTestCase):
                         stats[tables.SUPERSEDED] + stats[tables.MISSING], 0, stats
                     )
 
+    def test_a_ck_row_needs_a_kernel_the_built_aiter_holds(self):
+        """An aiter built for a GPU holds only the CK kernels its own rows name there, and
+        a GEMM that names another one raises instead of running the default kernel."""
+        table = tables.A8W8_BLOCKSCALE_BPRESHUFFLE
+        key = {"gfx": "gfx942", "cu_num": 304, "N": 3072, "K": 6144, "splitK": 0}
+        csvs = _write_rows(
+            self.tmp,
+            "rows.csv",
+            [
+                {**key, "M": 1, "libtype": "ck", "kernelId": 1, "kernelName": "ck_v3"},
+                {**key, "M": 2, "libtype": "ck", "kernelId": 2, "kernelName": "ck_v"},
+                {**key, "M": 3, "libtype": "asm", "kernelId": 0, "kernelName": "asm"},
+            ],
+        )
+        module = os.path.join(self.tmp, table.ck_module + ".so")
+        with (
+            mock.patch("aiter.jit.core.get_user_jit_dir", return_value=self.tmp),
+            mock.patch(
+                "aiter.jit.utils.chip_info.get_gfx_runtime", return_value="gfx942"
+            ),
+        ):
+            # not built yet: aiter compiles the kernels these rows name
+            rows = tables.read_intree_rows(table, csvs)
+            self.assertEqual(rows["M"].tolist(), [1, 2, 3])
+            with open(module, "wb") as f:
+                f.write(b"\x7fELF\0ck_v3\0")
+            rows = tables.read_intree_rows(table, csvs)
+            self.assertEqual(rows["M"].tolist(), [1, 3])
+
     def test_inkling2_small_prefill_sizes_have_exact_rows(self):
         """aiter pads an M with no row to a neighbouring M and runs that kernel, so each
         default prefill size needs its own row for Inkling-2-Small's TP8 GEMMs."""
