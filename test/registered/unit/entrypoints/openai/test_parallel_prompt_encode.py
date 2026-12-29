@@ -30,6 +30,7 @@ from tokenizers import (
     Tokenizer,
     decoders,
     models,
+    normalizers,
     pre_tokenizers,
     processors,
     trainers,
@@ -422,6 +423,21 @@ class TestPromptSegments(_EncodeCase):
             ["<sop>", "!", "<|assistant|>"],
         ):
             self._assert_segments_match_encode(tokenizer, segments)
+
+    def test_the_private_backend_keeps_the_ids_of_added_tokens(self):
+        """Tokens missing from the model get their ids in the order they are added,
+        so special and ordinary ones must be copied in the order of their ids."""
+
+        def interleave(backend):
+            backend.normalizer = normalizers.Lowercase()
+            for i in range(6):
+                token = AddedToken(f"<x{i}>", normalized=False, special=bool(i % 2))
+                add = backend.add_special_tokens if i % 2 else backend.add_tokens
+                add([token])
+
+        tokenizer = _tokenizer(interleave)
+        segments = ["<x0>", "Hello <x3> World", "<x5>", "<x2>", "THE fox", "<x4>"]
+        self._assert_segments_match_encode(tokenizer, segments)
 
     def test_what_another_caller_sets_on_the_tokenizer_does_not_reach_the_segments(
         self,
