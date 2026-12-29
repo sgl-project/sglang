@@ -12,7 +12,7 @@ export const config = (() => {
   };
 
   const supportsOfficial = (s) =>
-    s.hw !== "rtx5090" && !(s.hw === "h200" && Number(s.gpus_per_node) === 2);
+    !RTX.has(s.hw) && !(s.hw === "h200" && Number(s.gpus_per_node) === 2);
 
   const supportsGptq = (s) =>
     s.hw === "h200" || RTX.has(s.hw);
@@ -152,14 +152,14 @@ export const config = (() => {
             recommendedWhen: (s) => !RTX.has(s.hw) && !(s.hw === "h200" && [1, 2].includes(Number(s.gpus_per_node))),
             description: "Official 482B weights (sand-ai/MAGI-2). Supports BF16 dense, FP8, AMD A8W4, and load-time NVFP4 on 4 × B300/B200.",
             disabled: (s) => !supportsOfficial(s),
-            disableReason: "Exceeds 32 GiB VRAM on RTX 5090 and has no 2 × H200 BF16/FP8 layout; select GPTQ INT4 or Pre-quantized NVFP4.",
+            disableReason: "RTX workstation recipes and 2 × H200 use prequantized 4-bit weights; select GPTQ INT4 (RadixArk/MAGI-2-INT4) or Pre-quantized NVFP4.",
           },
           {
             id: "gptq_int4",
             label: "GPTQ INT4",
             subtitle: "RadixArk/MAGI-2-INT4",
             recommendedWhen: (s) => RTX.has(s.hw) || (s.hw === "h200" && [1, 2].includes(Number(s.gpus_per_node))),
-            description: "Prepacked asymmetric INT4 experts (271 GiB on NVMe; <300 GiB host RAM on 1 GPU). Requires Hopper (H200) or SM120 (RTX PRO 6000 / 5090).",
+            description: "Prepacked asymmetric INT4 experts (271 GiB on NVMe; ~285–325 GiB host RAM on 1 GPU). Requires Hopper (H200) or SM120 (RTX PRO 6000 / 5090).",
             disabled: (s) => !supportsGptq(s),
             disableReason: "GPTQ INT4 experts require NVIDIA Hopper (H200) or SM120 (RTX PRO 6000 / RTX 5090).",
             hints: [
@@ -218,7 +218,7 @@ export const config = (() => {
             recommended: true,
             description: "Exact or lossless BF16 reference on NVIDIA and AMD GPUs.",
             disabled: (s) => !supportsOfficial(s),
-            disableReason: "BF16 dense targets 1/4/8 × H200, 1 × RTX PRO 6000, or 4/8 × B300/B200/MI355X/MI350X.",
+            disableReason: "BF16 dense targets 1/4/8 × H200 or 4/8 × B300/B200/MI355X/MI350X.",
           },
           {
             id: "fp8_dense",
@@ -566,7 +566,7 @@ export const config = (() => {
           warnings.push("Point MODEL_PATH at assembled mesmertech/MAGI-2-NVFP4 (rev 95c0f349 + companion codecs).");
         }
         if (s.profile === "dense" && n === 1) {
-          warnings.push("Single-GPU BF16 needs ~1 TiB host RAM; for <300 GiB host RAM, switch Checkpoint to GPTQ INT4 (RadixArk/MAGI-2-INT4).");
+          warnings.push("Single-GPU BF16 needs ~740–1000 GiB host RAM; for ~285 GiB host RAM on 1 × H200, switch Checkpoint to GPTQ INT4 (RadixArk/MAGI-2-INT4).");
         }
         if (NVFP4_PROFILES.has(s.profile) && RTX.has(s.hw)) {
           warnings.push("RTX NVFP4 requires FlashInfer with CuTe DSL and B12xMoEWrapper. Budget ~300–340 GiB host RAM for expert streaming.");

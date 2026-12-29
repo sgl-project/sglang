@@ -976,4 +976,11 @@ test("MAGI-2 builder exposes official, GPTQ INT4 and NVFP4 derivative checkpoint
     profile: "dense",
   });
   assert.ok(bad5090Official.builder.errors.length > 0);
+  const badPro6000Official = resolve(magi, {
+    hw: "rtxpro6000",
+    gpus_per_node: 1,
+    checkpoint: "official",
+    profile: "dense",
+  });
+  assert.ok(badPro6000Official.builder.errors.length > 0);
 });
