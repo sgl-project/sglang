@@ -1676,6 +1676,12 @@ class ServerArgs(DisaggServerArgsMixin):
         active_flags: list[str] = []
         if self.skip_dit_load:
             active_flags.append("--skip-dit-load")
+            if getattr(self.pipeline_config, "cond_kwargs_require_dit_module", False):
+                raise ValueError(
+                    f"--skip-dit-load is not supported by "
+                    f"{type(self.pipeline_config).__name__}: conditioning kwargs "
+                    "require a DiT-owned module (such as rotary_emb)"
+                )
             for forbidden, cli_flag in (
                 (self.lora_path, "--lora-path"),
                 (self.lora_paths, "--lora-paths"),
@@ -2920,9 +2926,12 @@ class ServerArgs(DisaggServerArgsMixin):
             choices=VAELoadMode.choices(),
             default=ServerArgs.vae_load_mode,
             help=(
-                "Startup weight-loading mode for VAE components: 'full' loads "
-                "entire VAEs; 'none' skips loading all VAE weights (rollout-only "
-                "without decoding or VAE reference encoding)."
+                "Startup weight-loading mode for decoder/VAE components: 'full' "
+                "loads all weights; 'none' skips loading decoder-role components "
+                "handled by VAELoader (vae, video_vae, audio_vae; other decoder "
+                "slots such as vocoder, turbo_vae, and diffusion_decoder fail "
+                "closed at startup) for rollout-only servers without decoding or "
+                "VAE reference encoding."
             ),
         )
 
