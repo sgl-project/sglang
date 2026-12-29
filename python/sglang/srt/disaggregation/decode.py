@@ -2688,6 +2688,54 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             decode_req.kv_receiver.clear()
             decode_req.kv_receiver = None
             return
+        elif (
+            envs.SGLANG_ENABLE_KV_PAGE_SEAL.get()
+            and output_bootstrap_room.numel() >= 3
+            and not is_health_check_req(decode_req.req)
+            and decode_req.req.origin_input_ids is not None
+        ):
+            from sglang.srt.mem_cache.page_seal import compute_req_chain_seal
+
+            prefill_prefix_seal = int(output_bootstrap_room[1].item())
+            prefill_prompt_seal = int(output_bootstrap_room[2].item())
+            expected_tokens = (
+                decode_req.req.origin_input_ids + decode_req.req.output_ids[:-1]
+                if decode_req.is_rebootstrap
+                else decode_req.req.origin_input_ids
+            )
+            local_prompt_seal = compute_req_chain_seal(
+                decode_req.req, expected_tokens, len(expected_tokens)
+            )
+            local_prefix_len = decode_req.req.kv.cache_protected_len
+            local_prefix_seal = (
+                compute_req_chain_seal(
+                    decode_req.req, expected_tokens, local_prefix_len
+                )
+                if local_prefix_len > 0
+                else 0
+            )
+            prompt_mismatch = (
+                prefill_prompt_seal != 0 and prefill_prompt_seal != local_prompt_seal
+            )
+            prefix_mismatch = (
+                prefill_prefix_seal != 0 and prefill_prefix_seal != local_prefix_seal
+            )
+            if prompt_mismatch or prefix_mismatch:
+                error_msg = (
+                    f"PD KV chain seal mismatch for req={decode_req.req.rid} "
+                    f"(bootstrap_room={expected_room}): "
+                    f"prefill_prefix={prefill_prefix_seal:#x} vs decode_prefix={local_prefix_seal:#x}, "
+                    f"prefill_prompt={prefill_prompt_seal:#x} vs decode_prompt={local_prompt_seal:#x}"
+                )
+                logger.error(error_msg)
+                prepare_abort(
+                    decode_req.req,
+                    "PD KV chain seal mismatch between prefill and decode",
+                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
+                decode_req.kv_receiver.clear()
+                decode_req.kv_receiver = None
+                return
 
         self._commit_hicache_local_restore_to_req(decode_req)
         if self._on_disagg_decode_commit is not None:

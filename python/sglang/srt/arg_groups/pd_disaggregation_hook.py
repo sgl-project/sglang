@@ -191,6 +191,19 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 f"got '{cfg.disaggregation_transfer_backend}'."
             )
 
+        if (
+            cfg.kv_lifecycle_checksum != "off"
+            and not cfg.disaggregation_enable_kv_checksum
+        ):
+            from sglang.srt.configs.model_config import is_deepseek_v4
+
+            if not is_deepseek_v4(model_config_of(server_args).hf_config):
+                declare_resolution(
+                    server_args,
+                    "handle_pd_disaggregation",
+                    disaggregation_enable_kv_checksum=True,
+                )
+
         if cfg.disaggregation_enable_kv_checksum:
             from sglang.srt.configs.model_config import is_deepseek_v4
 

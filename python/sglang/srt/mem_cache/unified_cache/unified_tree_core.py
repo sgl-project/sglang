@@ -46,6 +46,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransferResult,
 )
 from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_WINDOW
+from sglang.srt.mem_cache.page_seal import extend_chain_seal
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
@@ -136,6 +137,8 @@ class UnifiedTreeNode:
         self.hash_value = None
         # Namespace-aware hashes used only for external KV events.
         self.event_hash_value: Optional[list[str]] = None
+        self.chain_seal: int = 0
+        self.page_digests: Optional[list[int]] = None
         self.hit_count = 0
         # T-LRU only (0 under other policies): tokens root -> self, and the
         # branch's high-water depth, which survives tail trimming.
@@ -1710,6 +1713,21 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node.event_hash_value, child.event_hash_value = split_node_hash_value(
             child.event_hash_value, split_len, self.page_size
         )
+        new_node.page_digests, child.page_digests = split_node_hash_value(
+            child.page_digests, split_len, self.page_size
+        )
+        if (
+            envs.SGLANG_ENABLE_KV_PAGE_SEAL.get()
+            and new_node.key is not None
+            and not new_node.key.is_bigram
+            and new_node.parent is not None
+        ):
+            new_node.chain_seal = extend_chain_seal(
+                new_node.parent.chain_seal,
+                new_node.key.raw_token_ids(),
+                extra_key=new_node.key.extra_key,
+                cache_salt=new_node.key.cache_salt,
+            )
 
         for component in self.components:
             component.redistribute_on_node_split(new_parent=new_node, child=child)
@@ -1762,6 +1780,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node = self._new_node(priority=priority)
         new_node.parent = parent
         new_node.key = key
+        if envs.SGLANG_ENABLE_KV_PAGE_SEAL.get() and not key.is_bigram:
+            new_node.chain_seal = extend_chain_seal(
+                parent.chain_seal,
+                key.raw_token_ids(),
+                extra_key=key.extra_key,
+                cache_salt=key.cache_salt,
+            )
         if self.tlru_bookkeeping:
             _set_tlru_lens_and_raise_history(new_node, parent)
         # Chain-constant under sharding: the pre-flight decline in
@@ -2939,6 +2964,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node.parent = node
         new_node.key = key
         new_node.rotation_base = rotation_base
+        if envs.SGLANG_ENABLE_KV_PAGE_SEAL.get() and not key.is_bigram:
+            new_node.chain_seal = extend_chain_seal(
+                node.chain_seal,
+                key.raw_token_ids(),
+                extra_key=key.extra_key,
+                cache_salt=key.cache_salt,
+            )
         if self.tlru_bookkeeping:
             _set_tlru_lens_and_raise_history(new_node, node)
         new_node.hash_value = hash_value

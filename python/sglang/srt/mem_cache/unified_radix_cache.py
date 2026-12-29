@@ -645,6 +645,11 @@ class UnifiedRadixCache(BasePrefixCache):
         self.ongoing_load_back: dict[
             int, _OngoingLoadBack | list[_OngoingLoadBack]
         ] = {}
+        self._device_page_digests: dict[int, tuple[int, int]] = {}
+        self._host_page_digests: dict[int, int] = {}
+        self._pending_load_back_digests: dict[
+            int, list[tuple[torch.Tensor, list[int]]]
+        ] = {}
         self.enable_storage = False
         self.prefetch_loaded_tokens_by_reqid: dict[CacheRequestHandle, int] = {}
         self.prefetch_loaded_storage_start_by_reqid: dict[CacheRequestHandle, int] = {}
@@ -1016,6 +1021,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     assert not result.cache_actions
                     if self.linker is not None and not result.rotation_tail_declined:
                         self.linker.publish_inserted_kv(result.last_device_node)
+                    if params.key is not None and not result.rotation_tail_declined:
+                        self._record_inserted_device_digests(params.key, result)
                     return result
                 step = self.tree_core.resume_insert()
         finally:
@@ -2796,10 +2803,12 @@ class UnifiedRadixCache(BasePrefixCache):
             # tree values are page-aligned copies of a kv row: page-exact segments
             storage = self.kv_storage()
             for indices, phase in map(unpack_device_kv_slots, action.indices):
+                self._evict_device_page_digests(indices)
                 storage.free_token_rows(indices, rotation_base=phase)
         elif isinstance(action, FreeDeviceKVFullOnly):
             storage = self.kv_storage()
             for indices in action.indices:
+                self._evict_device_page_digests(indices)
                 storage.free_owner_rows(indices)
         elif isinstance(action, BackupKV):
             if self._l1_only_end is not None and action.node_ids:
@@ -3431,13 +3440,26 @@ class UnifiedRadixCache(BasePrefixCache):
         if start_owner is not None:
             optional_kwargs["start_owner"] = start_owner
         # Defer submission so the next flush can merge pending node backups.
-        return self.cache_controller.write(
+        host_indices = self.cache_controller.write(
             device_value,
             node_id=node_id,
             extra_pools=aux_xfers or None,
             flush=False,
             **optional_kwargs,
         )
+        if host_indices is not None and self.token_to_kv_pool_allocator is not None:
+            from sglang.srt.mem_cache.page_seal import compute_node_page_digests
+
+            digests = compute_node_page_digests(
+                self.token_to_kv_pool_allocator.get_kvcache(),
+                device_value,
+                self.page_size,
+            )
+            if digests is not None:
+                ps = max(1, self.page_size)
+                for p_idx, dig in enumerate(digests):
+                    self._host_page_digests[int(host_indices[p_idx * ps])] = dig
+        return host_indices
 
     def _track_write_through_node(
         self,
@@ -3600,6 +3622,20 @@ class UnifiedRadixCache(BasePrefixCache):
         if device_indices is None:
             self.dec_host_lock_ref(node_id, host_anchor_params)
             return False
+
+        if self._host_page_digests and len(kv_xfer.host_indices) > 0:
+            ps = max(1, self.page_size)
+            expected: list[int] = []
+            for start in range(0, len(kv_xfer.host_indices), ps):
+                dig = self._host_page_digests.get(int(kv_xfer.host_indices[start]))
+                if dig is None:
+                    expected.clear()
+                    break
+                expected.append(dig)
+            if expected:
+                self._pending_load_back_digests.setdefault(node_id, []).append(
+                    (device_indices.clone(), expected)
+                )
 
         # Commit the loaded KV back onto the node + apply its emitted actions.
         self._commit_load_back(node_id, device_indices, kv_xfer, comp_xfers)
@@ -6043,6 +6079,26 @@ class UnifiedRadixCache(BasePrefixCache):
                     node, lock_params, host_lock_params = self.ongoing_load_back.pop(
                         ack_id
                     )
+                pending_digests = self._pending_load_back_digests.get(ack_id)
+                if pending_digests and self.token_to_kv_pool_allocator is not None:
+                    from sglang.srt.mem_cache.page_seal import verify_node_page_digests
+
+                    dev_indices, expected = pending_digests.pop(0)
+                    if not pending_digests:
+                        del self._pending_load_back_digests[ack_id]
+                    verify_node_page_digests(
+                        self.token_to_kv_pool_allocator.get_kvcache(),
+                        dev_indices,
+                        expected,
+                        self.page_size,
+                        stage="hicache_load_back",
+                    )
+                    ps = max(1, self.page_size)
+                    for p_idx, dig in enumerate(expected):
+                        self._device_page_digests[int(dev_indices[p_idx * ps])] = (
+                            0,
+                            dig,
+                        )
                 self.dec_lock_ref(node, lock_params)
                 self.dec_host_lock_ref(node, host_lock_params)
                 # Unpin the loaded nodes; host copies stay as reclaimable duplicates.
@@ -6864,6 +6920,112 @@ class UnifiedRadixCache(BasePrefixCache):
             return self.tree_core.node_by_id(node_handle)
         # Internal callers (and the session sentinel / None) pass a non-int through.
         return node_handle
+
+    def _record_inserted_device_digests(
+        self, key: RadixKey, result: InsertResult
+    ) -> None:
+        from sglang.srt.mem_cache.page_seal import (
+            compute_chain_seal,
+            compute_node_page_digests,
+            kv_lifecycle_checksum_mode,
+        )
+
+        mode = kv_lifecycle_checksum_mode()
+        if mode == "off" or self.token_to_kv_pool_allocator is None:
+            return
+        kvcache = self.token_to_kv_pool_allocator.get_kvcache()
+        if kvcache is None:
+            return
+        tree_indices = self.tree_core.collect_full_device_indices(
+            result.last_device_node, self.root_node_handle(key.extra_key)
+        )
+        total_len = int(tree_indices.numel())
+        if total_len <= result.prefix_len:
+            return
+        new_slice = tree_indices[result.prefix_len : total_len]
+        digests = compute_node_page_digests(
+            kvcache, new_slice, self.page_size, mode=mode
+        )
+        if digests is None:
+            return
+        ps = max(1, self.page_size)
+        raw_tokens = None if key.is_bigram else key.raw_token_ids()
+        for p_idx, dig in enumerate(digests):
+            slot0 = int(new_slice[p_idx * ps])
+            page_end = result.prefix_len + min((p_idx + 1) * ps, int(new_slice.numel()))
+            owner_seal = (
+                compute_chain_seal(
+                    raw_tokens,
+                    page_end,
+                    extra_key=key.extra_key,
+                    cache_salt=key.cache_salt,
+                )
+                if raw_tokens is not None
+                else 0
+            )
+            self._device_page_digests[slot0] = (owner_seal, dig)
+
+    def _evict_device_page_digests(self, indices: torch.Tensor) -> None:
+        if not self._device_page_digests or indices.numel() == 0:
+            return
+        ps = max(1, self.page_size)
+        for start in range(0, int(indices.numel()), ps):
+            self._device_page_digests.pop(int(indices[start]), None)
+
+    def verify_matched_device_prefix(self, req: Req, token_ids: Sequence[int]) -> bool:
+        from sglang.srt.mem_cache.page_seal import (
+            PageSealViolation,
+            compute_req_chain_seal,
+            compute_slots_digest,
+            kv_lifecycle_checksum_mode,
+            should_raise_seal_violation,
+        )
+
+        mode = kv_lifecycle_checksum_mode()
+        if (
+            mode != "strict"
+            or req.prefix_len <= 0
+            or not self._device_page_digests
+            or self.token_to_kv_pool_allocator is None
+        ):
+            return True
+        kvcache = self.token_to_kv_pool_allocator.get_kvcache()
+        if kvcache is None:
+            return True
+        dev_indices = self.prefix_device_indices(req)
+        ps = max(1, self.page_size)
+        total = int(dev_indices.numel())
+        for start in range(0, total, ps):
+            slot0 = int(dev_indices[start])
+            recorded = self._device_page_digests.get(slot0)
+            if recorded is None:
+                continue
+            owner_seal, expected_dig = recorded
+            end = min(start + ps, total)
+            if owner_seal != 0:
+                expected_seal = compute_req_chain_seal(req, token_ids, end)
+                if expected_seal != 0 and expected_seal != owner_seal:
+                    msg = (
+                        f"UnifiedRadixCache L1 page owner seal mismatch for req={req.rid} "
+                        f"at slot={slot0}: expected={expected_seal:#x}, recorded={owner_seal:#x}"
+                    )
+                    if should_raise_seal_violation():
+                        raise PageSealViolation(msg)
+                    logger.error(msg)
+                    return False
+            actual_dig = compute_slots_digest(
+                kvcache, dev_indices[start:end], mode="strict"
+            )
+            if actual_dig != expected_dig:
+                msg = (
+                    f"UnifiedRadixCache L1 physical page digest mismatch for req={req.rid} "
+                    f"at slot={slot0}: expected={expected_dig:#x}, got={actual_dig:#x}"
+                )
+                if should_raise_seal_violation():
+                    raise PageSealViolation(msg)
+                logger.error(msg)
+                return False
+        return True
 
     def prefix_device_indices(self, req: Req) -> torch.Tensor:
         if self.uocr_doc_reuse is not None:

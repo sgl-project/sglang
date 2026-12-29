@@ -34,6 +34,7 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -53,6 +54,7 @@ from sglang.srt.mem_cache.cpp_utils.native_hash import (
     get_native_media_hash,
 )
 from sglang.srt.mem_cache.events import KVCacheEventRecorder, LoRANameTable
+from sglang.srt.mem_cache.page_seal import compute_node_page_digests, extend_chain_seal
 from sglang.srt.mem_cache.utils import (
     get_eviction_strategy,
     split_node_hash_value,
@@ -357,6 +359,8 @@ class TreeNode:
         self.hash_value: Optional[List[str]] = None
         # Namespace-aware hashes used only for external KV events.
         self.event_hash_value: Optional[List[str]] = None
+        self.chain_seal: int = 0
+        self.page_digests: Optional[List[int]] = None
         # priority for priority-aware eviction
         self.priority = priority
 
@@ -799,6 +803,21 @@ class RadixCache(BasePrefixCache):
         new_node.event_hash_value, child.event_hash_value = split_node_hash_value(
             child.event_hash_value, split_len, self.page_size
         )
+        new_node.page_digests, child.page_digests = split_node_hash_value(
+            child.page_digests, split_len, self.page_size
+        )
+        if (
+            envs.SGLANG_ENABLE_KV_PAGE_SEAL.get()
+            and new_node.key is not None
+            and not new_node.key.is_bigram
+            and new_node.parent is not None
+        ):
+            new_node.chain_seal = extend_chain_seal(
+                new_node.parent.chain_seal,
+                new_node.key.raw_token_ids(),
+                extra_key=new_node.key.extra_key,
+                cache_salt=new_node.key.cache_salt,
+            )
 
         return new_node
 
@@ -851,6 +870,19 @@ class RadixCache(BasePrefixCache):
             new_node.parent = node
             new_node.key = key
             new_node.value = value.clone()
+            if envs.SGLANG_ENABLE_KV_PAGE_SEAL.get() and not key.is_bigram:
+                new_node.chain_seal = extend_chain_seal(
+                    node.chain_seal,
+                    key.raw_token_ids(),
+                    extra_key=key.extra_key,
+                    cache_salt=key.cache_salt,
+                )
+            if self.token_to_kv_pool_allocator is not None:
+                new_node.page_digests = compute_node_page_digests(
+                    self.token_to_kv_pool_allocator.get_kvcache(),
+                    new_node.value,
+                    self.page_size,
+                )
             if total_prefix_length + len(key) > inserted_len:
                 self._inc_hit_count(new_node)
             node.children[child_key] = new_node

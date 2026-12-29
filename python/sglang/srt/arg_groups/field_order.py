@@ -467,6 +467,7 @@ POSITIONAL_FIELD_ORDER = (
     "kv_canary",
     "kv_canary_real_data",
     "kv_canary_sweep_interval",
+    "kv_lifecycle_checksum",
     "enable_dynamic_batch_tokenizer",
     "dynamic_batch_tokenizer_batch_size",
     "dynamic_batch_tokenizer_batch_timeout",

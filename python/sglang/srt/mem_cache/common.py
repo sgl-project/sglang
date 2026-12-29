@@ -28,9 +28,20 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.page_seal import (
+    PageSealViolation,
+    compute_mamba_slot_digest,
+    compute_req_chain_seal,
+    compute_slots_digest,
+    extract_seal_mod_length,
+    kv_lifecycle_checksum_mode,
+    should_raise_seal_violation,
+    verify_node_page_digests,
+)
 from sglang.srt.mem_cache.prefill_match import MatchScope, PrefixMatchMode
-from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeNode
 from sglang.srt.runtime_context import get_disagg, get_memory, get_serving, get_spec
 from sglang.srt.utils.common import ceil_align
 
@@ -63,6 +74,9 @@ class RetractionBackup(NamedTuple):
     copy_events: tuple = ()
     # Request-owned snapshots: the existing CPU discard path drops these too.
     draft_cpu_tensors: tuple[Any, ...] = ()
+    chain_seal: int = 0
+    content_digest: int = 0
+    sealed_len: int = 0
 
 
 def kv_to_page_indices(kv_indices: torch.Tensor, page_size: int) -> np.ndarray:
@@ -268,6 +282,59 @@ def match_kv_cache(
             req.kv.mamba_cow_src_index = None
             if req.kv.holds_mamba:
                 req.kv.mamba_needs_clear = True
+    if match_result.device_prefix_len > 0 and envs.SGLANG_ENABLE_KV_PAGE_SEAL.get():
+        last_node = match_result.last_device_node
+        node_seal = (
+            last_node.chain_seal
+            if isinstance(last_node, (TreeNode, UnifiedTreeNode))
+            else 0
+        )
+        if node_seal != 0:
+            seal_len = extract_seal_mod_length(node_seal)
+            # Compare directly when prefix length fits within the 24-bit modulus.
+            check_len = (
+                match_result.device_prefix_len
+                if (match_result.device_prefix_len & 0xFFFFFF) == seal_len
+                else seal_len
+            )
+            if check_len <= match_result.device_prefix_len:
+                expected_seal = compute_req_chain_seal(req, token_ids, check_len)
+                if expected_seal != 0 and expected_seal != node_seal:
+                    msg = (
+                        f"KV prefix chain seal mismatch on match_kv_cache for req={req.rid}: "
+                        f"expected={expected_seal:#x}, got={node_seal:#x}"
+                    )
+                    if should_raise_seal_violation():
+                        raise PageSealViolation(msg)
+                    logger.error(msg)
+                    match_result = zero_match_result(
+                        tree_cache, match_result, extra_key=req.extra_key
+                    )
+        if (
+            match_result.device_prefix_len > 0
+            and kv_lifecycle_checksum_mode() == "strict"
+            and isinstance(tree_cache, RadixCache)
+            and tree_cache.token_to_kv_pool_allocator is not None
+        ):
+            kvcache = tree_cache.token_to_kv_pool_allocator.get_kvcache()
+            if kvcache is not None:
+                cur = match_result.last_device_node
+                root = tree_cache.root_node
+                while isinstance(cur, TreeNode) and cur is not root:
+                    if cur.page_digests and cur.value is not None:
+                        if not verify_node_page_digests(
+                            kvcache,
+                            cur.value,
+                            cur.page_digests,
+                            tree_cache.page_size,
+                            mode="strict",
+                            stage="radix_reuse",
+                        ):
+                            match_result = zero_match_result(
+                                tree_cache, match_result, extra_key=req.extra_key
+                            )
+                            break
+                    cur = cur.parent
     req.prefix_len = match_result.device_prefix_len
     (
         req.last_node,
@@ -282,6 +349,21 @@ def match_kv_cache(
         match_result.host_hit_length,
         match_result.mamba_host_hit_length,
     )
+    if req.prefix_len > 0 and kv_lifecycle_checksum_mode() == "strict":
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        if isinstance(
+            tree_cache, UnifiedRadixCache
+        ) and not tree_cache.verify_matched_device_prefix(req, token_ids):
+            match_result = zero_match_result(
+                tree_cache, match_result, extra_key=req.extra_key
+            )
+            req.prefix_len = 0
+            req.last_node = match_result.last_device_node
+            req.last_host_node = match_result.last_host_node
+            req.best_match_node = match_result.best_match_node
+            req.host_hit_length = 0
+            req.mamba_host_hit_length = 0
     req.matched_window_host_hit_lengths = dict(match_result.window_host_hit_lengths)
     max_len = req._compute_max_prefix_len(len(token_ids))
     req.num_matched_prefix_tokens = min(req.prefix_len + req.host_hit_length, max_len)
@@ -495,6 +577,54 @@ def restore_from_cpu(req: Req, req_to_token_pool, token_to_kv_pool_allocator) ->
     req.kv.retraction_backup = None
 
 
+def _compute_req_physical_digest(
+    req: Req,
+    req_to_token_pool: ReqToTokenPool,
+    token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
+    sealed_len: int,
+    *,
+    mode: str,
+) -> int:
+    if mode == "off":
+        return 0
+    kvcache = token_to_kv_pool_allocator.get_kvcache()
+    digest = 0
+    if sealed_len > 0 and req.kv.req_pool_idx is not None:
+        kv_indices = req_to_token_pool.req_to_token[req.kv.req_pool_idx, :sealed_len]
+        digest = compute_slots_digest(kvcache, kv_indices, mode=mode)
+    if req.kv.holds_mamba and kvcache is not None:
+        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+
+        if isinstance(kvcache, HybridLinearKVPool):
+            mamba_dig = compute_mamba_slot_digest(
+                kvcache.mamba_pool, req.kv.mamba_pool_idx, mode=mode
+            )
+            if mamba_dig != 0:
+                combined = ((digest * 1315423911) ^ mamba_dig) & 0xFFFFFFFF
+                digest = combined if combined != 0 else 1
+    return digest
+
+
+def _compute_retraction_backup_seals(
+    req: Req,
+    req_to_token_pool: ReqToTokenPool,
+    token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
+) -> tuple[int, int, int]:
+    sealed_len = max(0, req.seqlen - 1)
+    chain_seal = compute_req_chain_seal(
+        req, req.origin_input_ids + req.output_ids, sealed_len
+    )
+    mode = kv_lifecycle_checksum_mode()
+    digest = _compute_req_physical_digest(
+        req,
+        req_to_token_pool,
+        token_to_kv_pool_allocator,
+        sealed_len,
+        mode=mode,
+    )
+    return chain_seal, digest, sealed_len
+
+
 def backup_kv_cache(
     req: Req,
     tree_cache: BasePrefixCache,
@@ -518,15 +648,77 @@ def backup_kv_cache(
         return True
     assert req.inflight_steps == 0, "Cannot snapshot a request with a pending result"
     if backend == "cpu_tensor":
+        chain_seal, digest, sealed_len = _compute_retraction_backup_seals(
+            req, req_to_token_pool, token_to_kv_pool_allocator
+        )
         req.offload_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)
+        if req.kv.retraction_backup is not None:
+            req.kv.retraction_backup = req.kv.retraction_backup._replace(
+                chain_seal=chain_seal,
+                content_digest=digest,
+                sealed_len=sealed_len,
+            )
         return True
     if req.seqlen <= 1:
         return True
 
     token_to_kv_pool_allocator.get_kvcache().prepare_backup([req])
+    chain_seal, digest, sealed_len = _compute_retraction_backup_seals(
+        req, req_to_token_pool, token_to_kv_pool_allocator
+    )
     unified_cache = cast("UnifiedRadixCache", tree_cache)
-    req.kv.retraction_backup = unified_cache.backup_kv_cache(req)
+    backup = unified_cache.backup_kv_cache(req)
+    if backup is not None:
+        backup = backup._replace(
+            chain_seal=chain_seal,
+            content_digest=digest,
+            sealed_len=sealed_len,
+        )
+    req.kv.retraction_backup = backup
     return req.kv.retraction_backup is not None
+
+
+def _verify_retraction_backup_chain_seal(req: Req, backup: RetractionBackup) -> None:
+    if backup.chain_seal == 0 or not envs.SGLANG_ENABLE_KV_PAGE_SEAL.get():
+        return
+    expected = compute_req_chain_seal(
+        req, req.origin_input_ids + req.output_ids, backup.sealed_len
+    )
+    if expected != 0 and expected != backup.chain_seal:
+        msg = (
+            f"RetractionBackup chain seal mismatch for req={req.rid}: "
+            f"expected={expected:#x}, backup={backup.chain_seal:#x}"
+        )
+        if should_raise_seal_violation():
+            raise PageSealViolation(msg)
+        logger.error(msg)
+
+
+def _verify_restored_retraction_digest(
+    req: Req,
+    req_to_token_pool: ReqToTokenPool,
+    token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
+    expected_digest: int,
+    sealed_len: int,
+) -> None:
+    mode = kv_lifecycle_checksum_mode()
+    if expected_digest == 0 or mode == "off" or sealed_len <= 0:
+        return
+    actual = _compute_req_physical_digest(
+        req,
+        req_to_token_pool,
+        token_to_kv_pool_allocator,
+        sealed_len,
+        mode=mode,
+    )
+    if actual != expected_digest:
+        msg = (
+            f"RetractionBackup content digest mismatch after restore for req={req.rid}: "
+            f"expected={expected_digest:#x}, got={actual:#x}"
+        )
+        if should_raise_seal_violation():
+            raise PageSealViolation(msg)
+        logger.error(msg)
 
 
 def restore_kv_cache(
@@ -537,7 +729,18 @@ def restore_kv_cache(
     backend: str,
 ) -> None:
     if backend == "cpu_tensor":
+        backup = req.kv.retraction_backup
+        if backup is not None:
+            _verify_retraction_backup_chain_seal(req, backup)
         req.load_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)
+        if backup is not None:
+            _verify_restored_retraction_digest(
+                req,
+                req_to_token_pool,
+                token_to_kv_pool_allocator,
+                backup.content_digest,
+                backup.sealed_len,
+            )
         return
     if backend != "host_pool":
         raise ValueError(f"Unknown retraction backup backend: {backend}")
@@ -545,9 +748,18 @@ def restore_kv_cache(
         return
 
     unified_cache = cast("UnifiedRadixCache", tree_cache)
-    assert req.kv.retraction_backup is not None
-    unified_cache.restore_kv_cache(req, req.kv.retraction_backup)
+    backup = req.kv.retraction_backup
+    assert backup is not None
+    _verify_retraction_backup_chain_seal(req, backup)
+    unified_cache.restore_kv_cache(req, backup)
     req.kv.retraction_backup = None
+    _verify_restored_retraction_digest(
+        req,
+        req_to_token_pool,
+        token_to_kv_pool_allocator,
+        backup.content_digest,
+        backup.sealed_len,
+    )
 
 
 def start_restore_kv_cache(
@@ -561,10 +773,12 @@ def start_restore_kv_cache(
         return
 
     unified_cache = cast("UnifiedRadixCache", tree_cache)
-    assert req.kv.retraction_backup is not None
-    unified_cache.start_restore_kv_cache(
-        req, req.kv.retraction_backup, copy_stream=copy_stream
-    )
+    backup = req.kv.retraction_backup
+    assert backup is not None
+    _verify_retraction_backup_chain_seal(req, backup)
+    req.kv.pending_restore_digest = backup.content_digest
+    req.kv.pending_restore_len = backup.sealed_len
+    unified_cache.start_restore_kv_cache(req, backup, copy_stream=copy_stream)
     req.kv.retraction_backup = None
 
 
@@ -572,6 +786,16 @@ def finish_restore_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     """Return the host slots of ``req``'s restore once its copy has finished."""
     unified_cache = cast("UnifiedRadixCache", tree_cache)
     unified_cache.finish_restore_kv_cache(req)
+    if req.kv.pending_restore_digest != 0:
+        _verify_restored_retraction_digest(
+            req,
+            tree_cache.req_to_token_pool,
+            tree_cache.token_to_kv_pool_allocator,
+            req.kv.pending_restore_digest,
+            req.kv.pending_restore_len,
+        )
+        req.kv.pending_restore_digest = 0
+        req.kv.pending_restore_len = 0
 
 
 def discard_kv_cache_backup(req: Req, tree_cache: BasePrefixCache) -> None:

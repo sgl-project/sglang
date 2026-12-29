@@ -205,6 +205,8 @@ class ReqKvInfo:
 
     # Host-side KV backup the request holds across a retraction (unified cache).
     retraction_backup: Optional[RetractionBackup] = None
+    pending_restore_digest: int = 0
+    pending_restore_len: int = 0
     # Finish event of a restore whose host-to-device copy may still be writing
     # this row's pages (unified cache); a host-received request joins a decode
     # batch once it has completed on every rank that shares the request (under PP,
@@ -397,6 +399,8 @@ class ReqKvInfo:
         self.mamba_prev_track_seqlen = None
         self.mamba_cow_src_index = None
         self.mamba_needs_clear = False
+        self.pending_restore_digest = 0
+        self.pending_restore_len = 0
         self.kv_committed_len = 0
 
 

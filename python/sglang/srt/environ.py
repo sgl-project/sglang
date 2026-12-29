@@ -634,6 +634,8 @@ class Envs:
     # Supersedes SGLANG_ENABLE_ASYNC_ASSERT, which is bridged as STRICT until
     # every callsite migrates.
     SGLANG_INVARIANT_CHECK = EnvInt(InvariantCheckLevel.OFF)
+    # Resident CPU-side logical prefix chain seal across Radix, Retract, and PD.
+    SGLANG_ENABLE_KV_PAGE_SEAL = EnvBool(True)
 
     # ===================================================================
     # Runtime simulations
