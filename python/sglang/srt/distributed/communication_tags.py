@@ -15,3 +15,4 @@ class P2PTag(IntEnum):
     GRAMMAR_PP_SYNC = int.from_bytes(b"PpGr", byteorder="big")
     DISAGG_BOOTSTRAP_PP_SYNC = int.from_bytes(b"PpBs", byteorder="big")
     DISAGG_TRANSFER_PP_SYNC = int.from_bytes(b"PpTr", byteorder="big")
+    LINKER_OFFLOAD_PP_SYNC = int.from_bytes(b"PpLo", byteorder="big")

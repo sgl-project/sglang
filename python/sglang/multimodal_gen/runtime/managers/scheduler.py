@@ -2,7 +2,6 @@
 
 # SPDX-License-Identifier: Apache-2.0
 import dataclasses
-import pickle
 import threading
 import time
 from collections import deque
@@ -13,16 +12,17 @@ from enum import Enum
 from typing import Any, Callable, Iterator, List
 
 import msgspec
+import torch
 import zmq
 
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.disaggregation.scheduler_mixin import (
     SchedulerDisaggMixin,
 )
-from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
-    materialize_cuda_refs,
-    release_retained_producer_tensors,
-    spill_cuda_tensors,
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    decode_message,
+    encode_message,
+    local_types,
 )
 from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
@@ -44,18 +44,17 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
     UpdateWeightFromTensorCheckerReqInput,
     UpdateWeightFromTensorReqInput,
 )
-from sglang.multimodal_gen.runtime.ipc_array import (
+from sglang.multimodal_gen.runtime.ipc.array import (
     is_local_endpoint,
     spill_large_arrays_to_file_refs,
 )
+from sglang.multimodal_gen.runtime.ipc.cuda import (
+    materialize_cuda_refs,
+    release_retained_producer_tensors,
+    spill_cuda_tensors,
+)
 from sglang.multimodal_gen.runtime.managers.cpu_worker import CPUWorker
-from sglang.multimodal_gen.runtime.managers.dynamic_batch_admission import (
-    BatchAdmissionController,
-)
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
-from sglang.multimodal_gen.runtime.managers.pi05_segment_scheduler import (
-    Pi05SegmentSchedulerMixin,
-)
 from sglang.multimodal_gen.runtime.managers.progress_reporter import (
     get_progress_reporter,
     init_progress_reporter,
@@ -64,12 +63,25 @@ from sglang.multimodal_gen.runtime.managers.request_cancel import (
     init_request_cancel,
     poll_cancellations,
 )
-from sglang.multimodal_gen.runtime.managers.request_gc import request_gc
-from sglang.multimodal_gen.runtime.managers.request_watchdog import (
+from sglang.multimodal_gen.runtime.managers.scheduler_components.dynamic_batch_admission import (
+    BatchAdmissionController,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.pi05_segment_scheduler import (
+    Pi05SegmentSchedulerMixin,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
+    request_gc,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_watchdog import (
     init_execution_reporter,
     install_stack_dump_handler,
 )
 from sglang.multimodal_gen.runtime.observability.metrics import DiffusionMetrics
+from sglang.multimodal_gen.runtime.observability.profiler import maybe_record_function
+from sglang.multimodal_gen.runtime.observability.trace_wrapper import (
+    DiffStage,
+    trace_slice,
+)
 from sglang.multimodal_gen.runtime.pipelines_core import Req
 from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
     normalize_output_seeds,
@@ -87,18 +99,17 @@ from sglang.multimodal_gen.runtime.post_training.scheduler_post_training_mixin i
 from sglang.multimodal_gen.runtime.server_args import (
     PortArgs,
     ServerArgs,
+    configure_media_url_policy,
     set_global_server_args,
 )
-from sglang.multimodal_gen.runtime.server_warmup import (
+from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.warmup.server import (
     SchedulerWarmupMixin,
     get_first_generation_req,
     is_warmup_req,
     should_return_warmup_result,
 )
-from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
-from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.profiler import maybe_record_function
-from sglang.multimodal_gen.runtime.utils.trace_wrapper import DiffStage, trace_slice
 
 logger = init_logger(__name__)
 
@@ -151,6 +162,11 @@ class Scheduler(
         port_args: PortArgs,
         local_rank: int | None = None,
     ):
+        from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+            local_types_for_server,
+        )
+
+        self._local_types = local_types_for_server(server_args)
         self.server_args = server_args
 
         # local_rank is the physical GPU index for torch.cuda.set_device.
@@ -160,6 +176,7 @@ class Scheduler(
             local_rank = gpu_id
 
         set_global_server_args(server_args=server_args)
+        configure_media_url_policy(server_args)
 
         # Each DP replica is a contiguous rank block (dp is the outermost
         # layout axis); its first rank binds the replica's ingress, and the
@@ -676,6 +693,8 @@ class Scheduler(
         return tuple(signature_items)
 
     def _get_cached_signature(self, req: Req) -> tuple[Any, ...] | None:
+        if not req.allows_dynamic_batching(self.server_args.batching_mode):
+            return None
         cached = getattr(req, "_dynamic_batch_sig", None)
         if cached is not None:
             return cached
@@ -740,6 +759,12 @@ class Scheduler(
 
         if base_req.is_warmup or candidate_req.is_warmup:
             return "warmup"
+        if any(
+            req.sampling_params is not None
+            and not req.allows_dynamic_batching(self.server_args.batching_mode)
+            for req in (base_req, candidate_req)
+        ):
+            return "request_batching_disabled"
         if self._requires_sequential_multi_output(base_req, candidate_req):
             return "sequential_multi_output"
         if not self._pipeline_supports_dynamic_batching_for_request(
@@ -805,7 +830,6 @@ class Scheduler(
         """Return whether `candidate_req` can be merged into a batch with `base_req`."""
         if base_req.is_warmup or candidate_req.is_warmup:
             return False
-
         if self._requires_sequential_multi_output(base_req, candidate_req):
             return False
 
@@ -942,9 +966,9 @@ class Scheduler(
         replies to client, only on rank 0
         """
         if not should_not_return and self.receiver is not None and identity is not None:
-            with maybe_record_function("REPLY spill+pickle+send"):
+            with maybe_record_function("REPLY spill+msgpack+send"):
                 # if the server is local, use temp file to spill the frame array
-                # instead of leaving it in OutputBatch to be pickled later
+                # instead of leaving it in OutputBatch to be encoded later
                 if is_local_endpoint(self.server_args.scheduler_endpoint):
                     with self._record_return_stage(
                         output_batch, "Scheduler.return_result.spill_arrays"
@@ -961,9 +985,9 @@ class Scheduler(
                     release_retained_producer_tensors()
                     spill_cuda_tensors(output_batch, in_place=True)
                 with self._record_return_stage(
-                    output_batch, "Scheduler.return_result.pickle"
+                    output_batch, "Scheduler.return_result.msgpack"
                 ):
-                    payload = pickle.dumps(output_batch)
+                    payload = encode_message(output_batch)
 
                 with (
                     self._record_return_stage(
@@ -1250,7 +1274,18 @@ class Scheduler(
         output_items = self._count_first_dim(output_batch.output)
         output_path_items = self._count_first_dim(output_batch.output_file_paths)
 
-        if output_items is None and output_path_items is None:
+        # Non-output ranks neither keep tensor outputs nor save files, so an
+        # empty result is expected there; only metadata needs to be split.
+        is_empty_non_output_rank = (
+            output_batch.output is None
+            and output_batch.output_file_paths is None
+            and not self.worker.is_output_rank
+        )
+        if (
+            output_items is None
+            and output_path_items is None
+            and not is_empty_non_output_rank
+        ):
             logger.warning(
                 "Batched output has neither tensor outputs nor output_file_paths; cannot split safely."
             )
@@ -1477,11 +1512,24 @@ class Scheduler(
             return [(identity, reqs)]
         return [(identity, req) for req in reqs]
 
+    _local_types = local_types()
+
+    def _local_generator_device(self) -> torch.device | None:
+        worker = getattr(self, "worker", None)
+        local_rank = getattr(worker, "local_rank", None)
+        if local_rank is None:
+            return None
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if current_platform.is_cpu():
+            return None
+        return torch.device(f"{current_platform.device_type}:{local_rank}")
+
     def recv_reqs(self) -> List[tuple[bytes, Any]]:
         """
         For non-main schedulers, reqs are broadcasted from main using
         broadcast_pyobj. ``comfyui_mode`` multi-rank instead keeps CUDA
-        tensors on NCCL so per-step latents do not pickle onto the gloo group.
+        tensors on NCCL so per-step latents do not travel through the gloo group.
         """
         if self.receiver is not None:
             poll_cancellations()
@@ -1500,19 +1548,25 @@ class Scheduler(
                 identity, _, payload = parts
                 try:
                     items = self._normalize_received_payload(
-                        identity, pickle.loads(payload)
+                        identity, decode_message(payload, self._local_types)
                     )
                     if not items:
                         raise ValueError("request list cannot be empty")
                     # isolate decoding/IPC failures before broadcasting to other ranks
-                    items = materialize_cuda_refs(items)
+                    items = materialize_cuda_refs(
+                        items, device=self._local_generator_device()
+                    )
                 except Exception as exc:
                     error = f"Invalid scheduler request: {type(exc).__name__}: {exc}"
                     logger.warning(error)
                     try:
                         with self._socket_lock:
                             self.receiver.send_multipart(
-                                [identity, b"", pickle.dumps(OutputBatch(error=error))],
+                                [
+                                    identity,
+                                    b"",
+                                    encode_message(OutputBatch(error=error)),
+                                ],
                                 zmq.NOBLOCK,
                             )
                     except zmq.ZMQError:
@@ -1531,6 +1585,7 @@ class Scheduler(
                     recv_reqs,
                     self.worker.sp_group.rank,
                     self.worker.sp_cpu_group,
+                    types=self._local_types,
                     src=self.worker.sp_group.ranks[0],
                 )
 
@@ -1539,6 +1594,7 @@ class Scheduler(
                     recv_reqs,
                     self.worker.cfg_group.rank,
                     self.worker.cfg_cpu_group,
+                    types=self._local_types,
                     src=self.worker.cfg_group.ranks[0],
                 )
 
@@ -1547,7 +1603,17 @@ class Scheduler(
                     recv_reqs,
                     self.worker.tp_group.rank,
                     self.worker.tp_cpu_group,
+                    types=self._local_types,
                     src=self.worker.tp_group.ranks[0],
+                )
+
+            if self.server_args.pp_size > 1:
+                recv_reqs = broadcast_pyobj(
+                    recv_reqs,
+                    self.worker.pp_group.rank,
+                    self.worker.pp_cpu_group,
+                    types=self._local_types,
+                    src=self.worker.pp_group.ranks[0],
                 )
 
         assert recv_reqs is not None
@@ -1559,6 +1625,13 @@ class Scheduler(
         The main event loop that listens for ZMQ requests.
         Handles abortion
         """
+        if self.server_args.stage_role:
+            from sglang.multimodal_gen.runtime.disaggregation.deployment.worker import (
+                run_stage_worker,
+            )
+
+            return run_stage_worker(self)
+
         # Pool mode: all roles use the pool event loop
         if self._disagg_role != RoleType.MONOLITHIC:
             self._disagg_event_loop()

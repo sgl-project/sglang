@@ -7,7 +7,8 @@ import tempfile
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+from http import HTTPStatus
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple, Union
 
 import msgspec
 
@@ -19,6 +20,7 @@ from sglang.srt.managers.scheduler_components.request_list import ListKind
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.forward_pass_metrics import (
     ScheduledRequestMetrics,
     WelfordAccumulator,
@@ -49,9 +51,9 @@ from sglang.srt.utils.device_timer import DeviceTimer
 from sglang.srt.utils.scheduler_status_logger import SchedulerStatusLogger
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
-    from sglang.srt.managers.schedule_policy import PrefillAdder
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
     from sglang.srt.managers.utils import EmbeddingBatchResult
 
 
@@ -151,7 +153,7 @@ class PrefillStats:
             log_device_hit_tokens=adder.log_device_hit_tokens,
             log_host_hit_tokens=adder.log_host_hit_tokens,
             log_storage_hit_tokens=adder.log_storage_hit_tokens,
-            new_token_ratio=adder.new_token_ratio,
+            new_token_ratio=adder.estimator.new_token_ratio,
             num_running_reqs=QueueCount.from_reqs(
                 running_reqs, enable_priority_scheduling
             ),
@@ -361,13 +363,9 @@ class SchedulerMetricsReporter:
             return
         timer = self.forward_pass_device_timer
         self.scheduler.tp_worker.model_runner.device_timer = timer
-        if self.scheduler.draft_worker is not None:
-            dw = getattr(self.scheduler.draft_worker, "draft_worker", None)
-            if dw is not None:
-                if hasattr(dw, "draft_runner"):
-                    dw.draft_runner.device_timer = timer
-                for r in getattr(dw, "draft_runner_list", []):
-                    r.device_timer = timer
+        if self.scheduler.spec_worker is not None:
+            for runner in self.scheduler.spec_worker.draft_model_runners():
+                runner.device_timer = timer
 
     def _init_fpm(self):
         """Initialize Forward Pass Metrics (FPM) publisher if configured."""
@@ -441,10 +439,16 @@ class SchedulerMetricsReporter:
         sum_prefill_kv_tokens = 0
         prefill_lengths = WelfordAccumulator()
 
+        # convert_decode_to_extend (DP attention) leaves a decode batch in EXTEND
+        # mode with every request in decoding_reqs; it still only decodes.
+        is_decode_viewed_as_extend = batch.forward_mode == ForwardMode.EXTEND and bool(
+            batch.decoding_reqs
+        )
+
         if batch.forward_mode.is_mixed():
             decode_req_ids = {id(req) for req in batch.decoding_reqs or []}
             prefill_reqs = [req for req in batch.reqs if id(req) not in decode_req_ids]
-        elif batch.forward_mode.is_extend():
+        elif batch.forward_mode.is_extend() and not is_decode_viewed_as_extend:
             prefill_reqs = batch.reqs
         else:
             prefill_reqs = []
@@ -463,7 +467,7 @@ class SchedulerMetricsReporter:
         if batch.forward_mode.is_mixed():
             for req in batch.decoding_reqs or []:
                 decode_kv.add(req.seqlen)
-        elif batch.forward_mode.is_decode():
+        elif batch.forward_mode.is_decode() or is_decode_viewed_as_extend:
             # Sync-free spec-v2 lens leave decode batches without a host mirror.
             if batch.seq_lens_cpu is None:
                 for req in batch.reqs:
@@ -518,20 +522,20 @@ class SchedulerMetricsReporter:
 
     def _active_spec_config_snapshot(self) -> dict[str, int]:
         """Read the currently active speculative decoding configuration."""
-        draft_worker = self.scheduler.draft_worker
-        if draft_worker is None:
+        spec_worker = self.scheduler.spec_worker
+        if spec_worker is None:
             return {
                 "num_steps": 0,
                 "num_draft_tokens": 0,
             }
 
-        # Fallback to the published `spec` bag if draft_worker does not have
+        # Fallback to the published `spec` bag if spec_worker does not have
         # the attributes.
         num_steps = getattr(
-            draft_worker, "speculative_num_steps", get_spec().speculative_num_steps
+            spec_worker, "speculative_num_steps", get_spec().speculative_num_steps
         )
         num_draft_tokens = getattr(
-            draft_worker,
+            spec_worker,
             "speculative_num_draft_tokens",
             get_spec().speculative_num_draft_tokens,
         )
@@ -540,6 +544,28 @@ class SchedulerMetricsReporter:
             "num_steps": num_steps or 0,
             "num_draft_tokens": num_draft_tokens or 0,
         }
+
+    def record_retractions(
+        self, reqs: Sequence[Req], *, aborted: Sequence[Req] = ()
+    ) -> None:
+        """Count resumed rows separately from retractions without a recovery path."""
+        self.num_retracted_reqs = len(reqs)
+        if not self.enable_metrics:
+            return
+        num_unresumable = sum(
+            req.to_finish.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+            for req in aborted
+        )
+        if num_unresumable:
+            self.metrics_collector.increment_retraction_aborts(num_unresumable)
+        if reqs:
+            self.metrics_collector.increment_retracted_reqs(
+                num_retracted_reqs=len(reqs),
+                num_retracted_input_tokens=sum(
+                    len(req.origin_input_ids) for req in reqs
+                ),
+                num_retracted_output_tokens=sum(len(req.output_ids) for req in reqs),
+            )
 
     def update_spec_metrics(
         self,
@@ -905,6 +931,10 @@ class SchedulerMetricsReporter:
                 decode_tokens=decode_tokens,
                 dp_cooperation_info=batch.dp_cooperation_info,
             )
+            if not batch.spec_algorithm.is_none():
+                self.metrics_collector.increment_realtime_spec_verify_calls(
+                    batch.batch_size()
+                )
             if self.enable_mfu_metrics:
                 flops, read_bytes, write_bytes = self._estimate_decode_perf(
                     batch, decode_tokens
@@ -961,7 +991,11 @@ class SchedulerMetricsReporter:
             spec_cap_length = 0
             spec_block_accept_length = 0
         else:
-            spec_accept_length = self.spec_num_accept_tokens / self.spec_num_forward_ct
+            spec_accept_length = (
+                self.spec_num_accept_tokens / self.spec_num_forward_ct
+                if self.spec_num_forward_ct
+                else 0
+            )
             num_correct_drafts = self.spec_num_correct_drafts
             if get_spec().speculative_num_draft_tokens:
                 draft_per_round = get_spec().speculative_num_draft_tokens - 1
@@ -998,12 +1032,11 @@ class SchedulerMetricsReporter:
                 msg += f"cap len: {spec_cap_length:.2f}, "
             if spec_block_accept_length > 0:
                 msg += f"block accept len: {spec_block_accept_length:.2f}, "
-            if self.scheduler.spec_algorithm.is_dspark():
-                draft_worker = self.scheduler.draft_worker
-                if draft_worker is not None:
-                    estimate_suffix = draft_worker.block_accept_estimate_log_suffix()
-                    if estimate_suffix:
-                        msg += f"{estimate_suffix}, "
+            spec_worker = self.scheduler.spec_worker
+            if spec_worker is not None:
+                spec_suffix = spec_worker.spec_metrics_log_suffix()
+                if spec_suffix:
+                    msg += f"{spec_suffix}, "
 
             if self.current_scheduler_metrics_enabled:
                 spec_snapshot = self._active_spec_config_snapshot()
@@ -1193,6 +1226,7 @@ class SchedulerMetricsReporter:
             wall_time=0.0,
             scheduled_requests=self._build_scheduled_request_metrics(batch, result),
             queued_requests=self._build_queued_request_metrics(),
+            iteration_id=batch.dp_step_id,
         )
         timing.publish_when_ready(fpm, self.scheduler._fpm_publisher)
 
@@ -1238,13 +1272,12 @@ class SchedulerMetricsReporter:
             return
 
         try:
-            # Get LoRA memory pool stats
             lora_manager = self.scheduler.tp_worker.model_runner.lora_manager
             if lora_manager is None or lora_manager.memory_pool is None:
                 return
 
             mem_pool = lora_manager.memory_pool
-            slots_total = mem_pool.max_loras_per_batch
+            slots_total = mem_pool.max_device_loras
 
             # Count active adapters, not idle adapters cached in the pool.
             active_lora_ids = set()
@@ -1263,11 +1296,9 @@ class SchedulerMetricsReporter:
                         if hasattr(req, "lora_id") and req.lora_id is not None:
                             active_lora_ids.add(req.lora_id)
 
-            # Count active adapters (excluding None for base model)
             slots_used = len(active_lora_ids)
             utilization = slots_used / slots_total if slots_total > 0 else 0.0
 
-            # Update stats
             self.stats.lora_pool_slots_used = slots_used
             self.stats.lora_pool_slots_total = slots_total
             self.stats.lora_pool_utilization = utilization
@@ -1276,18 +1307,15 @@ class SchedulerMetricsReporter:
             logger.warning(f"Failed to update LoRA metrics: {e}")
 
     def _calculate_utilization(self):
+        max_running_requests = self.scheduler.get_max_running_requests()
+        self.stats.max_running_requests = max_running_requests
         if self.scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
             self.stats.utilization = -1
         else:
-            # TODO: max_running_requests_under_SLO has no setter — sglang:utilization stuck at 0 (regressed #22713).
-            max_under_slo = getattr(
-                self.scheduler, "max_running_requests_under_SLO", None
+            self.stats.utilization = max(
+                self.stats.num_running_reqs.total / max_running_requests,
+                self.stats.token_usage / 0.9,
             )
-            if max_under_slo is not None and max_under_slo > 0:
-                self.stats.utilization = max(
-                    self.stats.num_running_reqs.total / max_under_slo,
-                    self.stats.token_usage / 0.9,
-                )
 
     def forward_occupancy_log_string(self) -> str:
         now_ns = time.monotonic_ns()
@@ -1350,11 +1378,14 @@ class SchedulerMetricsReporter:
             self.scheduler._fpm_publisher.set_idle(False)
         self._record_scheduler_time(is_idle=False, event_ns=event_ns)
 
-    def record_scheduler_idle(self) -> None:
-        """Start CPU-side idle at the current monotonic time."""
+    def record_scheduler_idle(self, event_ns: Optional[int] = None) -> None:
+        """Start CPU-side idle at event_ns (default: current monotonic time)."""
         if self.scheduler.enable_fpm:
             self.scheduler._fpm_publisher.set_idle(True)
-        self._record_scheduler_time(is_idle=True, event_ns=time.monotonic_ns())
+        self._record_scheduler_time(
+            is_idle=True,
+            event_ns=time.monotonic_ns() if event_ns is None else event_ns,
+        )
 
     def _record_scheduler_time(self, is_idle: bool, event_ns: int) -> None:
         if not (self.enable_metrics or ENABLE_METRICS_DEVICE_TIMER):
@@ -1448,6 +1479,9 @@ class SchedulerMetricsReporter:
             self.stats.num_prefill_inflight_queue_reqs = QueueCount.from_reqs(
                 lists[ListKind.PD_SENDING], priority_enabled
             )
+            self.stats.num_prefill_bootstrap_reserved_reqs = (
+                self.scheduler.disagg_prefill_bootstrap_queue.num_reserved_reqs
+            )
 
     def _update_decode_queue_stats(self, priority_enabled: bool) -> None:
         transfer_queue = self.scheduler.disagg_decode_transfer_queue.queue
@@ -1508,6 +1542,10 @@ class SchedulerMetricsReporter:
         self._reset_device_timer_window()
         if not self.current_scheduler_metrics_enabled:
             return
+        if self.scheduler_status_logger is not None:
+            self.scheduler_status_logger.maybe_dump(
+                self.scheduler.running_batch, self.scheduler.waiting_queue
+            )
         # The running-reqs gauge holds the last batch report until the next
         # one (on PD prefill that is the last forward-batch snapshot, which
         # no later report zeroes). If it disagrees with running_batch -- the
@@ -1537,6 +1575,8 @@ class SchedulerMetricsReporter:
             self.scheduler.running_batch.reqs, priority_enabled
         )
         self.stats.gen_throughput = 0
+        # The cap can change while idle, through /set_internal_state.
+        self._calculate_utilization()
         self._update_queue_stats(priority_enabled)
         if self.scheduler.disaggregation_mode == DisaggregationMode.DECODE:
             self._update_decode_queue_stats(priority_enabled)

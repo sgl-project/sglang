@@ -6,7 +6,7 @@
 # salloc's (prefill_workers + decode_workers) nodes -- one server per node --
 # and runs the Docker harness: prefill server(s) on the first nodes, decode
 # server(s) on the rest, a standalone load balancer on the prefill node, then an
-# sglang.benchmark.serving concurrency sweep over MORI. Default recipe is 1P1D (2
+# sglang.benchmark.server_traffic concurrency sweep over MORI. Default recipe is 1P1D (2
 # nodes); see the drive.sh note on reserving 2P2D / 1P3D / 3P1D.
 #
 # Required environment variables (set by the GitHub Actions workflow):
@@ -282,8 +282,17 @@ if [[ "$SGLANG_USE_CHECKOUT_RUNTIME" == "1" ]]; then
     mkdir -p "$CHECKOUT_STAGE"
     # See install_checkout_sglang.sh: tar exit 1 is a warning ("file changed as
     # we read it", raised spuriously by NFS attribute caching), 2+ is an error.
+    # .git is ~2 GB of the ~2.2 GB tree and $HOME has a per-user quota. When the
+    # workspace is under $HOME, containers already see it via /host_home, so they
+    # copy .git from there instead of from the stage (setuptools-scm needs tags).
+    CHECKOUT_GIT_EXCLUDE='./.git/config'
+    CHECKOUT_GIT=""
+    if [[ "$GITHUB_WORKSPACE" == "$HOME"/* && -d "$GITHUB_WORKSPACE/.git" ]]; then
+        CHECKOUT_GIT_EXCLUDE='./.git'
+        CHECKOUT_GIT="/host_home/${GITHUB_WORKSPACE#"$HOME"/}/.git"
+    fi
     set +e
-    tar --exclude='__pycache__' --exclude='*.pyc' --exclude='.git/config' \
+    tar --exclude='__pycache__' --exclude='*.pyc' --exclude="$CHECKOUT_GIT_EXCLUDE" \
         -C "$GITHUB_WORKSPACE" -cf - . | tar -C "$CHECKOUT_STAGE" -xf -
     STAGE_TAR_RC=("${PIPESTATUS[@]}")
     set -e
@@ -300,7 +309,7 @@ if [[ "$SGLANG_USE_CHECKOUT_RUNTIME" == "1" ]]; then
         echo "       tar rc were create=${STAGE_TAR_RC[0]} extract=${STAGE_TAR_RC[1]}" >&2
         exit 1
     fi
-    CHECKOUT_DOCKER_ARGS="$CHECKOUT_DOCKER_ARGS -e SGLANG_CHECKOUT_SHA=$CHECKOUT_SHA -v $CHECKOUT_STAGE:/sglang-checkout:ro"
+    CHECKOUT_DOCKER_ARGS="$CHECKOUT_DOCKER_ARGS -e SGLANG_CHECKOUT_SHA=$CHECKOUT_SHA -e SGLANG_CHECKOUT_GIT=$CHECKOUT_GIT -v $CHECKOUT_STAGE:/sglang-checkout:ro"
 else
     echo "SGLANG_USE_CHECKOUT_RUNTIME=0; using sglang package baked into image."
 fi
@@ -704,7 +713,27 @@ if (( _tar_rc[0] > 1 || _tar_rc[1] != 0 )); then
   exit 1
 fi
 
+# When the stage leaves out .git, copy the runner's own (minus config, which the
+# stage never carried) to local disk: git straight on NFS is too slow, version
+# resolution takes ~37 s against setuptools-scm's 40 s timeout.
+if [[ -n "${SGLANG_CHECKOUT_GIT:-}" ]]; then
+  if [[ ! -f "$SGLANG_CHECKOUT_GIT/HEAD" ]]; then
+    echo "[checkout-sglang] ERROR: no git metadata at $SGLANG_CHECKOUT_GIT" >&2
+    exit 1
+  fi
+  rm -rf "$RUNTIME_CHECKOUT/.git"
+  cp -r "$SGLANG_CHECKOUT_GIT" "$RUNTIME_CHECKOUT/.git"
+  rm -f "$RUNTIME_CHECKOUT/.git/config"
+fi
+
 git config --global --add safe.directory "$RUNTIME_CHECKOUT" || true
+if [[ -n "${SGLANG_CHECKOUT_SHA:-}" ]]; then
+  _git_sha="$(git -C "$RUNTIME_CHECKOUT" rev-parse HEAD)"
+  if [[ "$_git_sha" != "$SGLANG_CHECKOUT_SHA" ]]; then
+    echo "[checkout-sglang] ERROR: git HEAD $_git_sha != staged $SGLANG_CHECKOUT_SHA" >&2
+    exit 1
+  fi
+fi
 
 # The ROCm pyproject variant is the one used by AMD CI. Mutate only the private
 # /tmp copy so prefill/decode/bench never race on the read-only checkout mount.
@@ -1112,7 +1141,7 @@ $PREFILL_WAIT_ROUTER
       echo "=== concurrency=\$C ==="
       OUT=/host_home/.mi355x_ci/${MATRIX_CONFIG_NAME}/raw_conc\${C}.json
       rm -f \$OUT
-      python3 -m sglang.benchmark.serving --backend sglang \
+      python3 -m sglang.benchmark.server_traffic --backend sglang \
         --host 127.0.0.1 --port $LBPORT --model \$MODEL_PATH \
         --dataset-name random --random-input-len $ISL --random-output-len $OSL \
         --random-range-ratio $RRR --max-concurrency \$C \
@@ -1848,15 +1877,11 @@ EOF
     # finish; it does not cover a hard SIGKILL or a severed connection.
     spur_cleanup_on_exit() {
         [[ "${SPUR_LEG_JOB_ID:-}" =~ ^[0-9]+$ ]] || return 0
-        local _nodes
-        _nodes=$(scontrol show job "$SPUR_LEG_JOB_ID" 2>/dev/null \
-            | tr ' ' '\n' | sed -n 's/^NodeList=//p' | tr ',' '\n' | grep -vx '(null)' || true)
-        for _n in $_nodes; do
-            echo "[launch] reaping containers on $_n for spur job $SPUR_LEG_JOB_ID" >&2
-            ssh -o BatchMode=yes -o ConnectTimeout=10 -n "$_n" \
-                'docker rm -f mi355x_prefill mi355x_decode mi355x_bench' \
-                >/dev/null 2>&1 || true
-        done
+        # This usually runs after the job has ended, and Spur keeps reporting
+        # its NodeList, so a node may already be running the next leg's
+        # mi355x_* containers; spur_reap.sh removes only this job's, by the
+        # spur_job_id label, and bounds each node so scancel is not held up.
+        bash "$SCRIPT_DIR/spur_reap.sh" "$SPUR_LEG_JOB_ID" || true
         scancel "$SPUR_LEG_JOB_ID" 2>/dev/null || true
     }
 
@@ -2037,14 +2062,14 @@ if [[ "$ACC_ENABLED" == "1" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Normalize raw bench_serving output -> process_result.py schema.
+# Normalize raw server_traffic output -> process_result.py schema.
 #
-# bench_serving and process_result.py disagree on field names, so we remap the
-# last JSON line of each raw file. If bench_serving ever renames an output
+# server_traffic and process_result.py disagree on field names, so we remap the
+# last JSON line of each raw file. If server_traffic ever renames an output
 # field, the KeyError raised here (rather than a silently wrong table) is the
 # signal to update this mapping. Field-by-field:
 #
-#   bench_serving key          ->  process_result.py key       (purpose)
+#   server_traffic key         ->  process_result.py key       (purpose)
 #   --------------------------     ------------------------     -------------------------
 #   max_concurrency            ->  max_concurrency             (sweep point; falls back to $C)
 #   total_throughput           ->  total_token_throughput      (in+out tok/s, tput_per_gpu)

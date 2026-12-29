@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use tch::Tensor;
 
-use crate::cache_action::{FreeComponentHostSlot, MambaEvictExcessPathStates};
+use crate::cache_action::{DeviceFrees, FreeComponentHostSlot, MambaEvictExcessPathStates};
 use crate::components::TreeComponent;
 use crate::components::{ComponentType, FULL, Family, MAMBA};
 use crate::node::ChildKeyType;
@@ -16,8 +16,8 @@ use crate::node::{NodeId, NodeIdx_, TreeCoreRuntimeError, ValueSlotIdx};
 use crate::unified_lru_list::CostPriority;
 use crate::unified_tree_core::{
     CacheActions, CacheInitParams, CacheTransferPhase, DecLockRefParams, EvictLayer,
-    IncLockRefResult, InsertParams, InsertResult, LRURefreshPhase, MatchPrefixParams, MatchResult,
-    PoolHitPolicy, PoolName, PoolTransfer, PoolTransferResult, UnifiedTreeCore,
+    IncLockRefResult, InsertCommitParams, InsertResult, LRURefreshPhase, MatchPrefixParams,
+    MatchResult, PoolHitPolicy, PoolName, PoolTransfer, PoolTransferResult, UnifiedTreeCore,
 };
 
 /// Mamba component driver; owns the Mamba device/host value slots.
@@ -193,7 +193,7 @@ impl MambaComponent {
         tree_core: &mut UnifiedTreeCore<K>,
         cost: (f64, f64),
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
@@ -230,7 +230,7 @@ impl MambaComponent {
         tree_core: &mut UnifiedTreeCore<K>,
         x: NodeIdx_,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
@@ -422,7 +422,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         tree_core: &mut UnifiedTreeCore<K>,
         node_id: NodeIdx_,
         is_new_leaf: bool,
-        params: &InsertParams<'_, K>,
+        params: &InsertCommitParams<'_>,
         result: &mut InsertResult,
         cache_actions: &mut CacheActions,
     ) {
@@ -436,14 +436,13 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 return;
             }
         } else if params.mamba_value.is_none()
-            && let Some(host_value) = params.mamba_host_value.as_ref()
+            && let Some(host_value) = params.mamba_host_value
         {
             self.commit_host_only_checkpoint(tree_core, node_id, host_value, result, cache_actions);
             return;
         }
         let mamba_value = params
             .mamba_value
-            .as_ref()
             .expect("mamba insert requires a donated mamba_value");
 
         if is_new_leaf {
@@ -475,32 +474,39 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
 
     /// Mamba data stays on the original leaf; the new prefix node gets none.
     /// Evict shallow Mamba device checkpoints beyond the per-path cap on the
-    /// tail's root path; Full KV, host backups, the tail, forks, locked nodes,
-    /// and device leaves are preserved (a best-effort soft cap).
+    /// tail's root path; Full KV, host backups, the tail, forks (or the nearest
+    /// state ancestor above a stateless fork), locked nodes, and device leaves
+    /// are preserved (a best-effort soft cap). With `mamba_path_cap_counts_host`,
+    /// host copies count toward the cap too and a capped state loses its host
+    /// copy unless that copy is locked or in flight.
     fn evict_excess_path_states(
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
         tail_node_id: NodeIdx_,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
         let Some(cap) = self.mamba_max_states_per_path else {
             return;
         };
-        // Mamba-value holders on the root path, tail-first.
-        let mut holders: Vec<NodeIdx_> = Vec::new();
+        let count_host = tree_core.mamba_path_cap_counts_host;
+        // (node, protects_fork): holders on the root path, tail-first.
+        let mut holders: Vec<(NodeIdx_, bool)> = Vec::new();
+        let mut seen_fork_below = false;
         let mut cursor = Some(tail_node_id);
         while let Some(node_id) = cursor {
             let node = tree_core.arena.node(node_id);
             if node.is_root() {
                 break;
             }
-            let host_only_holder = self.mamba_host_only_checkpoint
-                && !node.has_device_value(MAMBA)
-                && node.has_host_value(MAMBA);
-            if node.has_device_value(MAMBA) || host_only_holder {
-                holders.push(node_id);
+            let host_holder =
+                (self.mamba_host_only_checkpoint || count_host) && node.has_host_value(MAMBA);
+            if node.has_device_value(MAMBA) || host_holder {
+                holders.push((node_id, seen_fork_below));
+                seen_fork_below = false;
+            } else if node.children.len() > 1 {
+                seen_fork_below = true;
             }
             cursor = node.parent;
         }
@@ -510,64 +516,55 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         }
         // Cache-level apply: the counts are not reported, only the frees.
         let mut tracker: HashMap<ComponentType, usize> = HashMap::new();
-        for &node_id in holders.iter().rev() {
+        for &(node_id, protects_fork) in holders.iter().rev() {
             if excess == 0 || node_id == tail_node_id {
                 break;
             }
             let node = tree_core.arena.node(node_id);
-            let host_only_holder = !node.has_device_value(MAMBA) && node.has_host_value(MAMBA);
-            if node.device_lock_ref(MAMBA) > 0 || node.children.len() != 1 {
+            let has_device = node.has_device_value(MAMBA);
+            if node.device_lock_ref(MAMBA) > 0 || node.children.len() != 1 || protects_fork {
                 continue;
             }
-            if host_only_holder && node.host_lock_ref(MAMBA) > 0 {
+            // With count_host, a host copy in flight (backup or load-back) also stays.
+            let host_freeable = node.host_lock_ref(MAMBA) == 0
+                && !(count_host
+                    && (node.write_through_pending_id.is_some() || node.is_load_back_pending()));
+            if !has_device && !host_freeable {
                 continue;
             }
             if tree_core.evictable_device_leaves.contains(node_id) {
                 continue;
             }
-            let layer = if host_only_holder {
-                EvictLayer::Host
-            } else {
-                EvictLayer::Device
-            };
-            tree_core.evict_component_and_detach_lru_(
-                node_id,
-                MAMBA,
-                device_frees,
-                host_frees,
-                cache_actions,
-                layer,
-                Some(&mut tracker),
-            );
-            tree_core.cascade_evict_(
-                node_id,
-                MAMBA,
-                &mut tracker,
-                device_frees,
-                host_frees,
-                cache_actions,
-                layer,
-            );
+            let free_host =
+                node.has_host_value(MAMBA) && host_freeable && (count_host || !has_device);
+            for (evict, layer) in [
+                (has_device, EvictLayer::Device),
+                (free_host, EvictLayer::Host),
+            ] {
+                if !evict {
+                    continue;
+                }
+                tree_core.evict_component_and_detach_lru_(
+                    node_id,
+                    MAMBA,
+                    device_frees,
+                    host_frees,
+                    cache_actions,
+                    layer,
+                    Some(&mut tracker),
+                );
+                tree_core.cascade_evict_(
+                    node_id,
+                    MAMBA,
+                    &mut tracker,
+                    device_frees,
+                    host_frees,
+                    cache_actions,
+                    layer,
+                );
+            }
             excess -= 1;
         }
-    }
-
-    fn redistribute_on_node_split(
-        &self,
-        tree_core: &mut UnifiedTreeCore<K>,
-        new_parent_id: NodeIdx_,
-        _child_id: NodeIdx_,
-    ) {
-        let new_parent = tree_core.arena.node_mut(new_parent_id);
-        if new_parent.has_device_value(MAMBA) {
-            let _ = new_parent.take_device_value(MAMBA);
-        }
-        new_parent.set_lock_ref_(ValueSlotIdx::device(MAMBA), 0);
-        // HiCache: mamba host_value stays on child (mamba = leaf-only data).
-        if new_parent.has_host_value(MAMBA) {
-            let _ = new_parent.take_host_value(MAMBA);
-        }
-        new_parent.set_lock_ref_(ValueSlotIdx::host(MAMBA), 0);
     }
 
     /// Free the node's mamba slot on the targeted layer(s).
@@ -575,7 +572,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
         node_id: NodeIdx_,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
         target: EvictLayer,
@@ -584,14 +581,20 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         let node = tree_core.arena.node(node_id);
         let mut freed = 0;
         let mut host_freed = 0;
+        if node.has_device_value(MAMBA) && node.has_host_value(MAMBA) {
+            tree_core.mamba_host_duplicates -= 1;
+        }
 
         // Device layer
         if target.contains(EvictLayer::Device) && node.has_device_value(MAMBA) {
             freed = tree_core.component_reclaimable_value_len_(node_id, MAMBA);
-            device_frees
-                .entry(ct)
-                .or_default()
-                .push(tree_core.arena.node_mut(node_id).take_device_value(MAMBA));
+            device_frees.entry(ct).or_default().push(
+                tree_core
+                    .arena
+                    .node_mut(node_id)
+                    .take_device_value(MAMBA)
+                    .into(),
+            );
             tree_core.dec_evictable_size(MAMBA, freed);
         }
 
@@ -646,7 +649,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
@@ -939,6 +942,9 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                     let node = tree_core.arena.node_mut(node_id);
                     if !node.has_host_value(MAMBA) {
                         node.set_host_value(MAMBA, host_indices.copy());
+                        if node.has_device_value(MAMBA) {
+                            tree_core.mamba_host_duplicates += 1;
+                        }
                     }
                 }
             }
@@ -1009,7 +1015,9 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 tree_core
                     .arena
                     .set_host_value(target, MAMBA, host_indices.copy());
-                if !tree_core.arena.has_device_value(target, MAMBA) {
+                if tree_core.arena.has_device_value(target, MAMBA) {
+                    tree_core.mamba_host_duplicates += 1;
+                } else {
                     let host_lru = tree_core.host_lru_list_mut(MAMBA);
                     if !host_lru.in_list(Some(target)) {
                         host_lru.insert_mru(target);
@@ -1022,6 +1030,55 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         }
     }
 
+    /// Reclaim redundant host slots before evicting host-only Mamba states.
+    fn reclaim_coexisting_host_values(
+        &self,
+        tree_core: &mut UnifiedTreeCore<K>,
+        num_tokens: usize,
+        tracker: &mut HashMap<ComponentType, usize>,
+        device_frees: &mut DeviceFrees,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        cache_actions: &mut CacheActions,
+    ) {
+        // Prefer hot device states. Keep backups of imminent demotions until
+        // other duplicates run out, as Full does.
+        for spare_imminent_demotes in [true, false] {
+            if tree_core.mamba_host_duplicates == 0 || tracker[&MAMBA] >= num_tokens {
+                break;
+            }
+            let mut deferred = false;
+            let candidates: Vec<_> = tree_core
+                .device_lru_list(MAMBA)
+                .iter()
+                .filter(|&id| tree_core.arena.has_host_value(id, MAMBA))
+                .take(tree_core.mamba_host_duplicates)
+                .filter(|&id| {
+                    !tree_core.arena.node(id).write_back_queued
+                        && tree_core.can_reclaim_coexisting_host_value_(id, MAMBA)
+                })
+                .filter(|&id| {
+                    let spare = spare_imminent_demotes && tree_core.is_device_walk_candidate_(id);
+                    deferred |= spare;
+                    !spare
+                })
+                .take(num_tokens - tracker[&MAMBA])
+                .collect();
+            for node_id in candidates {
+                tree_core.release_coexisting_host_value_(
+                    node_id,
+                    MAMBA,
+                    tracker,
+                    device_frees,
+                    host_frees,
+                    cache_actions,
+                );
+            }
+            if !deferred {
+                break;
+            }
+        }
+    }
+
     /// Evict mamba host resources: internal nodes tombstone privately, host
     /// leaves evict atomically.
     fn drive_host_eviction(
@@ -1029,7 +1086,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         tree_core: &mut UnifiedTreeCore<K>,
         num_tokens: usize,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
