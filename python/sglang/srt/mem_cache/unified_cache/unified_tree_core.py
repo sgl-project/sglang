@@ -1061,6 +1061,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         child_key = key.child_key_at(key_offset, self.page_size)
         value: list[torch.Tensor] = []
         best_match_node = node
+        best_match_prefix_len = 0
         best_match_device_node = node
         best_match_device_value_len = 0
         full_kv_hit_length = 0
@@ -1079,11 +1080,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             return all([validator(node) for validator in validators])
 
         def _update_best_if_valid(node):
-            nonlocal best_match_node
+            nonlocal best_match_node, best_match_prefix_len
             nonlocal best_match_device_value_len, best_match_device_node
             matched = _all_valid(validators, node)
             if matched:
                 best_match_node = node
+                best_match_prefix_len = full_kv_hit_length
 
             if not separate_device_match:
                 if matched:
@@ -1122,6 +1124,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             params,
             value,
             best_match_node,
+            best_match_prefix_len,
             best_match_device_node,
             best_match_device_value_len,
             full_kv_hit_length,
@@ -1201,6 +1204,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         params: MatchPrefixParams,
         value: list[torch.Tensor],
         best_match_node: UnifiedTreeNode,
+        best_match_prefix_len: int,
         best_match_device_node: UnifiedTreeNode,
         best_match_device_value_len: int,
         full_kv_hit_length: int,
@@ -1243,6 +1247,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             best_match_node=best_match_node,
             last_visited_node_id=last_visited_node_id,
             host_hit_length=0,
+            matched_prefix_len=best_match_prefix_len,
             full_kv_hit_length=full_kv_hit_length,
         )
 

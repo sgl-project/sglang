@@ -297,6 +297,8 @@ pub struct InspectionMatchResultInput {
     #[pyo3(attribute)]
     host_hit_length: usize,
     #[pyo3(attribute)]
+    matched_prefix_len: Option<usize>,
+    #[pyo3(attribute)]
     swa_host_hit_length: usize,
     #[pyo3(attribute)]
     swa_branching_seqlen: Option<usize>,
@@ -320,6 +322,7 @@ impl InspectionMatchResultInput {
             last_visited_node_id: self.last_visited_node_id,
             full_device_match_len: self.full_device_match_len,
             host_hit_length: self.host_hit_length,
+            matched_prefix_len: self.matched_prefix_len,
             swa_host_hit_length: self.swa_host_hit_length,
             swa_branching_seqlen: self.swa_branching_seqlen,
             mamba_host_hit_length: self.mamba_host_hit_length,
@@ -735,6 +738,7 @@ pub struct MatchResultBinding {
     last_visited_node_id: Option<NodeId>,
     full_device_match_len: Option<usize>,
     host_hit_length: usize,
+    matched_prefix_len: Option<usize>,
     swa_host_hit_length: usize,
     swa_branching_seqlen: Option<usize>,
     mamba_host_hit_length: usize,
@@ -754,6 +758,7 @@ impl MatchResultBinding {
             last_visited_node_id: result.last_visited_node_id,
             full_device_match_len: result.full_device_match_len,
             host_hit_length: result.host_hit_length,
+            matched_prefix_len: result.matched_prefix_len,
             swa_host_hit_length: result.swa_host_hit_length,
             swa_branching_seqlen: result.swa_branching_seqlen,
             mamba_host_hit_length: result.mamba_host_hit_length,

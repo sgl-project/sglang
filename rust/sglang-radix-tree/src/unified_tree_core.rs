@@ -153,6 +153,11 @@ pub struct MatchResult {
     pub full_device_match_len: Option<usize>,
     /// Full-KV tokens that hit on host and must be loaded back to device.
     pub host_hit_length: usize,
+    /// Total matched prefix length up to `best_match_node_id`, including
+    /// device-resident Full-KV nodes whose auxiliary state (e.g. SWA) was
+    /// evicted to host. `None` when not populated by the tree walk (callers
+    /// fall back to `device_prefix_len + host_hit_length`).
+    pub matched_prefix_len: Option<usize>,
     /// SWA tokens that hit on host (within the sliding window) and will be
     /// loaded back into the SWA device pool.
     pub swa_host_hit_length: usize,
@@ -167,6 +172,15 @@ pub struct MatchResult {
     pub full_kv_hit_length: usize,
     /// Actions for the controller to apply.
     pub cache_actions: CacheActions,
+}
+
+impl MatchResult {
+    /// Total matched prefix length up to `best_match_node_id`, falling back to
+    /// `device_prefix_len + host_hit_length` when `matched_prefix_len` is unset.
+    pub fn resolved_matched_prefix_len(&self) -> usize {
+        self.matched_prefix_len
+            .unwrap_or(self.device_prefix_len + self.host_hit_length)
+    }
 }
 
 /// Params for a prefix match; the key is borrowed from the caller.
@@ -1492,6 +1506,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let (
             value,
             best_match_node_id,
+            best_match_prefix_len,
             best_match_device_node_id,
             best_match_device_value_len,
             full_kv_hit_length,
@@ -1510,6 +1525,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             root_id,
             value,
             best_match_node_id,
+            best_match_prefix_len,
             best_match_device_node_id,
             best_match_device_value_len,
             full_kv_hit_length,
@@ -1597,6 +1613,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     ) -> (
         Vec<Tensor>,
         NodeIdx_,
+        usize,
         NodeIdx_,
         usize,
         usize,
@@ -1612,20 +1629,24 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let mut offset = 0;
         let mut value: Vec<Tensor> = Vec::new();
         let mut best_match_node_id = node_id;
+        let mut best_match_prefix_len = 0;
         let mut best_match_device_node_id = node_id;
         let mut best_match_device_value_len = 0;
         let mut full_kv_hit_length = 0;
         let mut action: Option<UpdatePendingBackupOnNodeSplit> = None;
         let separate_device_match = self.enable_hicache;
 
+        #[allow(clippy::too_many_arguments)]
         fn update_best_if_valid<K: ChildKeyType>(
             tree: &UnifiedTreeCore<K>,
             node_id: NodeIdx_,
+            current_prefix_len: usize,
             value_len: usize,
             separate_device_match: bool,
             validators: &mut [MatchValidator<'_, K>],
             device_validators: &mut [MatchValidator<'_, K>],
             best_match_node_id: &mut NodeIdx_,
+            best_match_prefix_len: &mut usize,
             best_match_device_node_id: &mut NodeIdx_,
             best_match_device_value_len: &mut usize,
         ) {
@@ -1635,6 +1656,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 .fold(true, |acc, validator| validator(tree, node_id) & acc);
             if matched {
                 *best_match_node_id = node_id;
+                *best_match_prefix_len = current_prefix_len;
             }
             if !separate_device_match {
                 if matched {
@@ -1678,11 +1700,13 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 update_best_if_valid(
                     self,
                     node_id,
+                    full_kv_hit_length,
                     value.len(),
                     separate_device_match,
                     validators,
                     device_validators,
                     &mut best_match_node_id,
+                    &mut best_match_prefix_len,
                     &mut best_match_device_node_id,
                     &mut best_match_device_value_len,
                 );
@@ -1696,11 +1720,13 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             update_best_if_valid(
                 self,
                 node_id,
+                full_kv_hit_length,
                 value.len(),
                 separate_device_match,
                 validators,
                 device_validators,
                 &mut best_match_node_id,
+                &mut best_match_prefix_len,
                 &mut best_match_device_node_id,
                 &mut best_match_device_value_len,
             );
@@ -1711,6 +1737,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         (
             value,
             best_match_node_id,
+            best_match_prefix_len,
             best_match_device_node_id,
             best_match_device_value_len,
             full_kv_hit_length,
@@ -1772,12 +1799,14 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Assemble the MatchResult from the walk outputs.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn match_post_processor_(
         &mut self,
         params: &MatchPrefixParams<'_, K>,
         root_id: NodeIdx_,
         value: Vec<Tensor>,
         best_match_node_id: NodeIdx_,
+        best_match_prefix_len: usize,
         best_match_device_node_id: NodeIdx_,
         best_match_device_value_len: usize,
         full_kv_hit_length: usize,
@@ -1838,6 +1867,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             last_visited_node_id,
             full_device_match_len: None,
             host_hit_length: 0,
+            matched_prefix_len: Some(best_match_prefix_len),
             mamba_host_hit_length: 0,
             mamba_branching_seqlen: None,
             swa_host_hit_length: 0,
@@ -1875,6 +1905,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             last_visited_node_id: None,
             full_device_match_len: None,
             host_hit_length: 0,
+            matched_prefix_len: None,
             swa_host_hit_length: 0,
             swa_branching_seqlen: None,
             full_kv_hit_length: 0,

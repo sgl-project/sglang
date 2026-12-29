@@ -154,6 +154,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
                 last_host_node=result.last_device_node,
                 best_match_node=result.last_device_node,
                 host_hit_length=external_hit,
+                matched_prefix_len=total_hit,
                 window_host_hit_lengths=dict.fromkeys(
                     (name for name, _ in self.window_sub_pools()),
                     min(external_hit, self.lmcache_connector.aligned_swa_window_size())
@@ -172,6 +173,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             last_host_node=result.last_device_node,
             best_match_node=result.last_device_node,
             host_hit_length=0,
+            matched_prefix_len=local_hit + len(suffix),
             window_host_hit_lengths={},
             mamba_host_hit_length=0,
             mamba_branching_seqlen=None,
@@ -379,6 +381,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         if loaded_len is None:
             req.storage_hit_length = 0
             req.host_hit_length = 0
+            req.matched_prefix_len = req.prefix_len
             req.matched_window_host_hit_lengths = {}
             req.mamba_host_hit_length = 0
             self.prefetch_loaded_tokens_by_reqid.pop(req.cache_request_handle, None)

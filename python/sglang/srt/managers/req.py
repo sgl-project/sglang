@@ -617,6 +617,8 @@ class Req(ReqDllmMixin):
         self.best_match_node: Any = None
         # Per-component host hit lengths split off from host_hit_length:
         self.host_hit_length = 0
+        # Total matched prefix length up to best_match_node (untruncated).
+        self.matched_prefix_len: int = 0
         # Host-hit tokens per window sub-pool.
         self.matched_window_host_hit_lengths: Mapping[str, int] = {}
         self.mamba_host_hit_length = 0
@@ -635,10 +637,9 @@ class Req(ReqDllmMixin):
         # match, it will be the tracked seqlen in the ping pong buffer for the
         # right prefill pass.
         self.mamba_branching_seqlen: Optional[int] = None
-        # Total cached prefix length (on-device prefix_len + host_hit_length),
-        # capped at the max allowed prefix. Set during prefix matching at schedule
-        # time and used to estimate uncached tokens / sort by longest prefix for
-        # load reporting.
+        # Total cached prefix length (`matched_prefix_len`), capped at the max
+        # allowed prefix. Set during prefix matching at schedule time and used
+        # to estimate uncached tokens / sort by longest prefix for load reporting.
         self.num_matched_prefix_tokens = 0
         # Prefix end restorable from the external store, looked up once for ranking.
         self.external_hit_end: Optional[int] = None
@@ -1850,6 +1851,7 @@ class Req(ReqDllmMixin):
         self.last_node = None
         self.session_cut = None
         self.kv_rotation_base = None
+        self.matched_prefix_len = 0
         self.num_matched_prefix_tokens = 0
         self.external_hit_end = None
         self.lock = None

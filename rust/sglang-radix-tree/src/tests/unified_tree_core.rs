@@ -2188,7 +2188,76 @@ fn swa_host_backed_node_advances_best_match_but_keeps_the_device_anchor() {
     assert_eq!(result.last_device_node_id, tc.arena.node(a).id);
     assert_eq!(result.best_match_node_id, tc.arena.node(b).id);
     assert_eq!(result.host_hit_length, 0);
+    assert_eq!(result.matched_prefix_len, Some(3));
+    assert_eq!(result.resolved_matched_prefix_len(), 3);
     assert_eq!(result.swa_host_hit_length, 1);
+    assert_eq!(result.swa_branching_seqlen, None);
+}
+
+#[test]
+fn swa_host_only_prefix_with_full_device_reports_exact_matched_prefix_len() {
+    let mut tc = swa_match_core(/* window = */ 4);
+    tc.set_hicache_enabled();
+    tc.set_has_swa_host_pool();
+    let root = tc.arena.root();
+    // Node A (tokens 1..=3): Full on device only (unbacked), SWA on host only.
+    let a = tc.add_new_node_(
+        root,
+        /* key = */ vec![1, 2, 3],
+        &Tensor::from_slice(&[10i64, 11, 12]),
+        /* priority = */ 0,
+        /* extra_key = */ None,
+    );
+    tc.arena
+        .node_mut(a)
+        .state_mut_(ValueSlotIdx::host(SWA))
+        .value = Some(Tensor::from_slice(&[100i64, 101, 102]));
+    tc.host_lru_list_mut(SWA).insert_mru(a);
+
+    // Node B (tokens 4..=5): Full on host only (evicted + backed up), SWA on host only.
+    let b = tc.add_new_node_(
+        a,
+        /* key = */ vec![4, 5],
+        &Tensor::from_slice(&[13i64, 14]),
+        /* priority = */ 0,
+        /* extra_key = */ None,
+    );
+    {
+        let node_b = tc.arena.node_mut(b);
+        node_b.state_mut_(ValueSlotIdx::device(FULL)).value = None;
+        node_b.state_mut_(ValueSlotIdx::host(FULL)).value = Some(Tensor::from_slice(&[200i64, 201]));
+        node_b.state_mut_(ValueSlotIdx::host(SWA)).value = Some(Tensor::from_slice(&[103i64, 104]));
+    }
+    tc.host_lru_list_mut(SWA).insert_mru(b);
+
+    let result = tc.match_prefix(&match_params(&vec![1, 2, 3, 4, 5]));
+    assert_eq!(result.device_prefix_len, 0);
+    assert_eq!(result.last_device_node_id, tc.arena.node(root).id);
+    assert_eq!(result.last_host_node_id, tc.arena.node(b).id);
+    assert_eq!(result.best_match_node_id, tc.arena.node(b).id);
+    // Full host_hit_length counts only B's host-resident Full tokens, while
+    // matched_prefix_len records the true depth of best_match_node (A + B = 5).
+    assert_eq!(result.host_hit_length, 2);
+    assert_eq!(result.matched_prefix_len, Some(5));
+    assert_eq!(result.resolved_matched_prefix_len(), 5);
+    assert_eq!(result.full_kv_hit_length, 5);
+    assert_eq!(result.swa_branching_seqlen, None);
+
+    // Adding a Full-only child C past B should report swa_branching_seqlen = 7
+    // while keeping matched_prefix_len = 5.
+    let _c = tc.add_new_node_(
+        b,
+        /* key = */ vec![6, 7],
+        &Tensor::from_slice(&[15i64, 16]),
+        /* priority = */ 0,
+        /* extra_key = */ None,
+    );
+    let result_with_tail = tc.match_prefix(&match_params(&vec![1, 2, 3, 4, 5, 6, 7]));
+    assert_eq!(result_with_tail.device_prefix_len, 0);
+    assert_eq!(result_with_tail.host_hit_length, 2);
+    assert_eq!(result_with_tail.matched_prefix_len, Some(5));
+    assert_eq!(result_with_tail.full_kv_hit_length, 7);
+    assert_eq!(result_with_tail.swa_branching_seqlen, Some(7));
 }
 
 fn insert_params<'k>(key: &'k Vec<i64>, value: &[i64]) -> InsertParams<'k, Vec<i64>> {
