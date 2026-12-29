@@ -1570,7 +1570,8 @@ class ModelRunner:
         self.model._derived_weight_cache_error = (
             "Online weight updates are not supported with --dcp-replicate-q-proj: "
             "the replicated Q and absorb weights are gathered once at startup. "
-            "Restart without it to update weights."
+            "Restart with --no-dcp-replicate-q-proj to update weights; the a2a "
+            "DCP backends turn it on by default."
         )
         n_prepared = 0
         for m in self.model.modules():
