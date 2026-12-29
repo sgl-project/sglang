@@ -4901,14 +4901,11 @@ def get_model_loader(
         return RunaiModelStreamerLoader(load_config)
 
     if load_config.load_format == LoadFormat.IPC_CACHE:
-        from sglang.srt.weight_cache.ipc_loader import WeightCacheModelLoader
+        from sglang.srt.weight_cache.snapshot_loader import WeightSnapshotLoader
+        from sglang.srt.weight_cache.sources.local_daemon import LocalDaemonSource
 
-        return WeightCacheModelLoader(
-            load_config=load_config,
-            socket_path=load_config.weight_cache_socket,
-            weight_cache_mode=load_config.weight_cache_mode,
-            fallback_load_format=load_config.fallback_load_format,
-            weight_cache_transport=load_config.weight_cache_transport,
+        return WeightSnapshotLoader(
+            load_config, sources=(LocalDaemonSource(load_config),)
         )
 
     return DefaultModelLoader(load_config)
