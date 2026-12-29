@@ -587,17 +587,8 @@ mod tests {
     #[tokio::test]
     async fn known_lengths_wait_on_the_byte_budget() {
         // About 1.5 KiB that zstd cannot shrink, against a 1 KiB budget.
-        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
-        let large: Vec<u8> = (0..1500)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                x as u8
-            })
-            .collect();
+        let (large, large_frame) = incompressible(1500);
         let small = br#"{"text":"hello"}"#;
-        let large_frame = zstd::bulk::compress(&large, 3).unwrap();
         let small_frame = zstd::bulk::compress(small, 3).unwrap();
         assert!(large_frame.len() > 1024);
 
