@@ -28,6 +28,9 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a imp
     SDMA_A2A,
     SdmaTransferError,
 )
+from sglang.multimodal_gen.runtime.distributed.device_communicators.ulysses_peer_store import (
+    PEER_STORE,
+)
 from sglang.multimodal_gen.runtime.managers.progress_reporter import (
     get_progress_reporter,
 )
@@ -206,6 +209,7 @@ class PipelineExecutor(ABC):
         if stage.role_affinity == RoleType.DENOISER:
             IPC_A2A_MULTI.check_timeout()
             SDMA_A2A.check_timeout()
+            PEER_STORE.check_timeout()
 
     @staticmethod
     def _step_stage_profiler() -> None:

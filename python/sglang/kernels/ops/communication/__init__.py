@@ -12,6 +12,13 @@ from sglang.kernels.spec import KernelBackend
 
 __all__ = []
 
+register_op(
+    "communication.load_ulysses_peer_fence",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    module="ulysses_peer_store",
+)
+
 for _op in ("ulysses_push_qkv", "ulysses_push_output"):
     register_op(
         f"communication.{_op}",

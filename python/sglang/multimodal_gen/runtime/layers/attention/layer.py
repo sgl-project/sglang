@@ -1885,6 +1885,11 @@ class USPAttention(nn.Module):
                     q_group, k_group, v_group, ctx_attn_metadata
                 )
 
+            def sequential():
+                qs, ks, vs = _usp_input_all_to_all_qkv(q, k, v)
+                out = self.attn_impl.forward(qs, ks, vs, ctx_attn_metadata)
+                return _usp_output_all_to_all(out, head_dim=2)
+
             if (
                 envs.SGLANG_DIFFUSION_ROCM_PEER_STORE
                 and USE_AITER_GFX1250
@@ -1904,17 +1909,10 @@ class USPAttention(nn.Module):
                 and q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
             ):
                 from sglang.multimodal_gen.runtime.distributed.device_communicators.ulysses_peer_store import (
-                    ulysses_peer_output,
-                    ulysses_peer_qkv,
+                    ulysses_peer_attention,
                 )
 
-                packed = ulysses_peer_qkv(q, k, v)
-                return ulysses_peer_output(attend(*packed.chunk(3, dim=-1)))
-
-            def sequential():
-                qs, ks, vs = _usp_input_all_to_all_qkv(q, k, v)
-                out = self.attn_impl.forward(qs, ks, vs, ctx_attn_metadata)
-                return _usp_output_all_to_all(out, head_dim=2)
+                return ulysses_peer_attention(q, k, v, attend, sequential)
 
             out = self._pipelined_ulysses(
                 q,

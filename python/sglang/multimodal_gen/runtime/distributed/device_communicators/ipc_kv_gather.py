@@ -58,6 +58,7 @@ _CHECK = envs.SGLANG_DIFFUSION_IPC_KV_GATHER_CHECK
 # hipDeviceMallocUncached. A torch.zeros block is coarse-grained and stays in
 # L2, so the peer's load through the IPC mapping can see a stale line after the
 # token barrier. hipIpcGetMemHandle requires whole pages for uncached allocations.
+_HIP_DEVICE_MALLOC_FINEGRAINED = 0x1
 _HIP_DEVICE_MALLOC_UNCACHED = 0x3
 _HIP_IPC_LAZY_ENABLE_PEER_ACCESS = 0x1
 _HIP_IPC_PAGE_BYTES = 4096
@@ -188,12 +189,11 @@ def _wrap_device_ptr(ptr, shape, dtype, device, close):
             close(ptr)
 
 
-def _alloc_staging(k):
-    """Local double-buffered K/V slot the peer maps.
+def _alloc_staging(k, *, fine_grained=False):
+    """Four tensor slots in a single exportable HIP allocation.
 
-    CUDA staging is hipDeviceMallocUncached, not a caching-allocator tensor:
-    the token collective orders the kernels but does not make a coarse-grained
-    L2 line visible to the other device. CPU tests have no HIP IPC.
+    K/V gather and peer signals require uncached slots. Ulysses data uses
+    fine-grained memory so attention can reuse K/V across query tiles.
     """
     shape = (2, 2, *k.shape)
     if not k.is_cuda:
@@ -204,13 +204,14 @@ def _alloc_staging(k):
         numel *= int(dim)
     page = _HIP_IPC_PAGE_BYTES
     nbytes = max(1, (numel * k.element_size() + page - 1) // page) * page
+    flags = (
+        _HIP_DEVICE_MALLOC_FINEGRAINED if fine_grained else _HIP_DEVICE_MALLOC_UNCACHED
+    )
     with torch.cuda.device(k.device):
         _hip_check(lib.hipSetDevice(k.device.index), "hipSetDevice")
         ptr = ctypes.c_void_p()
         _hip_check(
-            lib.hipExtMallocWithFlags(
-                ctypes.byref(ptr), nbytes, _HIP_DEVICE_MALLOC_UNCACHED
-            ),
+            lib.hipExtMallocWithFlags(ctypes.byref(ptr), nbytes, flags),
             "hipExtMallocWithFlags",
         )
         err = lib.hipMemset(ptr, 0, nbytes)
@@ -260,7 +261,7 @@ def _import_ipc(raw, shape, dtype, device):
 
 
 class TwoRankIpc:
-    """Uncached HIP mappings and collective agreement for a two-rank SP group."""
+    """HIP mappings and collective agreement for a two-rank SP group."""
 
     def __init__(self):
         self.failed = False
@@ -268,8 +269,6 @@ class TwoRankIpc:
         self.rank = None
         self.group = None
         self.cpu_group = None
-        self.token = None
-        self.token_out = None
 
     def _agree(self, ok):
         """True only when every rank's ``ok`` is true.
@@ -333,26 +332,14 @@ class TwoRankIpc:
             raise RuntimeError("validated on ROCm only")
         if dist.get_world_size(group=self.group) != 2:
             raise RuntimeError("requires a two-rank SP group")
-        # A peer mapping is only dereferenceable with peer access enabled, so a
-        # pair that does not have it has to keep the collective. Unlike
-        # ipc_a2a this does not also require NVLink: the ordering here is a
-        # collective rather than a GPU-side flag spin, so a slower link makes
-        # the exchange slower instead of stalling it. _peer_cuda_device also
-        # rejects a pair that is not on one host; it compares hostnames, not
-        # sockets, and can_device_access_peer can be true across sockets (e.g.
-        # over xGMI), so a cross-socket pair on one host is admitted.
-        # _peer_cuda_device is a paired all_gather; both ranks reach it or
-        # neither does. can_device_access_peer is local and may disagree, which
-        # the MIN all-reduce after this returns resolves.
+        # Both ranks must reach device discovery before any local capability
+        # check that may fail on just one rank.
         peer_dev = _peer_cuda_device(self.group, self.rank, device.index)
         if not torch.cuda.can_device_access_peer(device.index, peer_dev):
             raise RuntimeError(
                 "no peer-to-peer access between CUDA devices "
                 f"{device.index} and {peer_dev}"
             )
-        # NCCL consumes these. The peer never maps them, so they stay cached.
-        self.token = torch.zeros(1, dtype=torch.int32, device=device)
-        self.token_out = torch.zeros(2, dtype=torch.int32, device=device)
 
     def init_peer(self, device):
         try:
@@ -364,12 +351,12 @@ class TwoRankIpc:
         self.inited = self._agree(ok)
         self.failed = not self.inited
 
-    def allocate_pair(self, k):
-        """Exchange uncached buffers of four times k's size, or decline together."""
+    def allocate_pair(self, k, *, fine_grained=False):
+        """Exchange buffers of four times k's size, or decline together."""
         local = None
         handle = None
         try:
-            local = _alloc_staging(k)
+            local = _alloc_staging(k, fine_grained=fine_grained)
             # Export before the broadcast. A failure here is still local, so
             # the MIN below keeps the peer out of broadcast_object_list.
             if k.is_cuda:
@@ -397,9 +384,6 @@ class TwoRankIpc:
             return None
         return local, peer
 
-    def fence(self):
-        dist.all_gather_into_tensor(self.token_out, self.token, group=self.group)
-
 
 class _State(TwoRankIpc):
     def __init__(self):
@@ -410,6 +394,11 @@ class _State(TwoRankIpc):
         self.calls = 0
         self.checked = 0
         self.bad = None
+
+    def _init_peer(self, device):
+        super()._init_peer(device)
+        self.token = torch.zeros(1, dtype=torch.int32, device=device)
+        self.token_out = torch.zeros(2, dtype=torch.int32, device=device)
 
     def _nccl(self, k, v):
         """The transport this replaces; also the fallback, so both produce the
@@ -474,7 +463,7 @@ class _State(TwoRankIpc):
         mine[0].copy_(k)
         mine[1].copy_(v)
         # Orders my read of the peer mapping behind the peer's staging write.
-        self.fence()
+        dist.all_gather_into_tensor(self.token_out, self.token, group=self.group)
         s = k.shape[1]
         out = torch.empty(
             (2, k.shape[0], 2 * s, *k.shape[2:]), dtype=k.dtype, device=k.device

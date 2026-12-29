@@ -980,8 +980,12 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
                         SDMA_A2A,
                     )
+                    from sglang.multimodal_gen.runtime.distributed.device_communicators.ulysses_peer_store import (
+                        PEER_STORE,
+                    )
 
                     SDMA_A2A.check_timeout()
+                    PEER_STORE.check_timeout()
             except IpcPeerTimeoutError:
                 # a decode that encodes while it decodes (Cosmos 3) has already
                 # written the request's file

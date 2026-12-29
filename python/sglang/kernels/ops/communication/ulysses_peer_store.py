@@ -5,6 +5,20 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import cache_once, load_jit
+
+
+@cache_once
+def load_ulysses_peer_fence():
+    return load_jit(
+        "ulysses_peer_fence_hip",
+        cuda_files=["distributed/ulysses_peer_fence_hip.cuh"],
+        cuda_wrappers=[
+            ("ticks_per_ms", "ulysses_peer::ticks_per_ms"),
+            ("fence", "ulysses_peer::fence"),
+        ],
+    )
+
 
 @triton.jit
 def _ulysses_push_qkv(
