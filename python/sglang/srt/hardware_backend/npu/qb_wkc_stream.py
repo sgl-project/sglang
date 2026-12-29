@@ -61,9 +61,9 @@ def qb_wkc_stream_requested() -> bool:
 
 def qb_wkc_stream_enabled(m, shard_plan, forward_batch: ForwardBatch) -> bool:
     return (
-        qb_wkc_stream_requested()
-        and shard_plan is not None
+        shard_plan is not None
         and not is_in_prefill_graph_scope()
+        and qb_wkc_stream_requested()
         and getattr(m, "use_dsa", False)
         and getattr(m, "has_q_b_proj", False)
         and getattr(m, "q_b_stream_shard", None) is not None
