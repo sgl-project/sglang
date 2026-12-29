@@ -1,12 +1,13 @@
 """Use the deployment intra-stage TP/EP layout while preserving native PP stages."""
 
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import copy
 from inspect import signature
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
-from msgspec.structs import asdict
+from msgspec.structs import asdict, replace
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager.env import Envs
 from sglang_simulator.utils import get_logger
@@ -113,8 +114,7 @@ def simulation_server_args(server_args: "ServerArgs") -> "ServerArgs":
         algorithm = (server_args.speculative_algorithm or "NEXTN").upper()
         is_block_verify = algorithm in ("DFLASH", "DSPARK")
         if algorithm not in ("NEXTN", "EAGLE", "DFLASH", "DSPARK") or (
-            not is_block_verify
-            and server_args.speculative_eagle_topk not in (None, 1)
+            not is_block_verify and server_args.speculative_eagle_topk not in (None, 1)
         ):
             raise ValueError(
                 "spec_correct_drafts_histogram models a linear NEXTN/EAGLE/DFLASH/DSPARK draft chain"
@@ -150,10 +150,7 @@ def simulation_server_args(server_args: "ServerArgs") -> "ServerArgs":
             server_args.speculative_dspark_block_size = None
         server_args.enable_mixed_chunk = False
 
-    target_dsv4_backend = getattr(server_args, "_simulator_dsv4_attn_backend", None)
     resolved = _simulation_parallel_args(server_args)
-    if target_dsv4_backend is not None:
-        resolved._simulator_dsv4_attn_backend = target_dsv4_backend
     if distribution.enabled:
         resolved._simulator_verify_width = width
         resolved._simulator_spec_algorithm = algorithm
@@ -161,8 +158,14 @@ def simulation_server_args(server_args: "ServerArgs") -> "ServerArgs":
 
 
 def _simulation_parallel_args(server_args: "ServerArgs") -> "ServerArgs":
+    from sglang_simulator.compat import (
+        attach_target_execution_config,
+        capture_target_execution_config,
+    )
+
     from sglang.srt.arg_groups.fields.parallel import Parallel
 
+    target_execution = capture_target_execution_config(server_args)
     override_kwargs: dict[str, Any] = asdict(server_args)
     server_args.resolve_once()
     resolved_server_args: dict[str, Any] = server_args.resolved_dict()
@@ -194,6 +197,7 @@ def _simulation_parallel_args(server_args: "ServerArgs") -> "ServerArgs":
     if not needs_folding:
         if dp_size != 1 or attn_dp_size != 1:
             server_args.check_server_args()
+        attach_target_execution_config(server_args, target_execution)
         return server_args
     server_args.check_server_args()
     override_kwargs.update(
@@ -236,6 +240,9 @@ def _simulation_parallel_args(server_args: "ServerArgs") -> "ServerArgs":
         **{name: resolved_server_args[name] for name in Parallel.__struct_fields__}
     )
     override_server_args._simulator_parallel = deployment_parallel
+    if hasattr(server_args, "_launch_command"):
+        override_server_args._launch_command = server_args._launch_command
+    attach_target_execution_config(override_server_args, target_execution)
     logger.info(
         "Simulating deployment TP=%d EP=%d PP=%d ADP=%d CP=%d DCP=%d with %d scheduler process(es)",
         deployment_parallel.tp_size,
@@ -250,10 +257,79 @@ def _simulation_parallel_args(server_args: "ServerArgs") -> "ServerArgs":
 
 
 @contextmanager
+def _meta_moe_overrides(server_args):
+    execution = getattr(server_args, "_simulator_execution", None)
+    if execution is None:
+        yield
+        return
+    redundant = int(execution.ep_num_redundant_experts or 0)
+    target_a2a = execution.moe_a2a_backend
+    restore_a2a = target_a2a not in (None, "none")
+    if redundant <= 0 and not restore_a2a:
+        yield
+        return
+
+    with ExitStack() as stack:
+        if redundant > 0:
+            from sglang.srt.runtime_context import get_exec
+
+            exec_moe = getattr(get_exec(), "moe", None)
+            if exec_moe is not None and callable(getattr(exec_moe, "override", None)):
+                stack.enter_context(
+                    exec_moe.override(ep_num_redundant_experts=redundant)
+                )
+        if restore_a2a:
+            from sglang.srt.layers.moe.ep_moe.layer import DeepEPMoE
+            from sglang.srt.layers.moe.fused_moe_triton import layer as moe_layer
+            from sglang.srt.layers.moe.utils import MoeA2ABackend
+            from sglang.srt.runtime_context import get_context, get_flags, get_model
+
+            try:
+                a2a_enum = MoeA2ABackend(target_a2a)
+            except ValueError:
+                a2a_enum = None
+            if a2a_enum is not None:
+                ctx = get_context()
+                is_pub = getattr(ctx, "is_config_namespace_published", None)
+                model_ns = get_model()
+                bound = (
+                    getattr(model_ns, "moe_backends", None)
+                    if callable(is_pub) and is_pub("model")
+                    else None
+                )
+                if bound is not None and callable(getattr(model_ns, "override", None)):
+                    stack.enter_context(
+                        model_ns.override(
+                            moe_backends=replace(bound, a2a_backend=a2a_enum)
+                        )
+                    )
+                else:
+                    moe_flags = get_flags().moe
+                    prev_a2a = moe_flags.a2a_backend
+                    moe_flags.a2a_backend = a2a_enum
+                    stack.callback(setattr, moe_flags, "a2a_backend", prev_a2a)
+                if hasattr(moe_layer, "create_moe_dispatcher"):
+                    stack.enter_context(
+                        patch.object(
+                            moe_layer,
+                            "create_moe_dispatcher",
+                            lambda cfg, *_args, **_kwargs: moe_layer.StandardDispatcher(
+                                cfg
+                            ),
+                        )
+                    )
+                stack.enter_context(
+                    patch.object(DeepEPMoE, "__init__", moe_layer.FusedMoE.__init__)
+                )
+        yield
+
+
+@contextmanager
 def model_parallel_layout(server_args):
     topology = getattr(server_args, "_simulator_parallel", None)
     if topology is None:
-        yield
+        with _meta_moe_overrides(server_args):
+            yield
         return
 
     from sglang.srt.runtime_context import derive_spawn_ranks, get_parallel
@@ -306,5 +382,5 @@ def model_parallel_layout(server_args):
         start = world_rank - rank * stride
         group.ranks = list(range(start, start + width * stride, stride))
         fields[name] = group
-    with parallel.override(**fields):
+    with parallel.override(**fields), _meta_moe_overrides(server_args):
         yield

@@ -495,7 +495,9 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
 
         def failure_exception(self):
             detail = (
-                f" ({self._recompute_error})" if self._recompute_error is not None else ""
+                f" ({self._recompute_error})"
+                if self._recompute_error is not None
+                else ""
             )
             raise RuntimeError(
                 f"Simulated KV handoff failed for bootstrap room {self.room.decode()}{detail}"

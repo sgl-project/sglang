@@ -98,7 +98,9 @@ def _dsv4_target_kv_layout_scope(server_args):
     memory-pool sizing, meta-buffer allocation, and HiCache transfer accounting
     must still use the target deployment's KV page layout.
     """
-    target_backend = getattr(server_args, "_simulator_dsv4_attn_backend", None)
+    from sglang_simulator.compat import capture_target_execution_config
+
+    target_backend = capture_target_execution_config(server_args).dsv4_attn_backend
     if target_backend not in ("flashmla_mega", "trtllm"):
         yield
         return
@@ -114,9 +116,7 @@ def _dsv4_target_kv_layout_scope(server_args):
                 option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
                 if mode != "v41_new":
                     mode = "v41"
-                return (
-                    KVLayout.V41_NEW if mode == "v41_new" else KVLayout.V41
-                ), option
+                return (KVLayout.V41_NEW if mode == "v41_new" else KVLayout.V41), option
 
             stack.enter_context(
                 patch.object(
@@ -167,6 +167,7 @@ def _dspark_swa_sizing_scope(server_args, model_config):
         return
 
     import importlib
+
     from sglang.srt.runtime_context import get_context
 
     pool_configurator = None
@@ -298,9 +299,9 @@ class C_ModelRunnerHook(BaseHook):
             from sglang.srt.runtime_context import get_parallel
 
             with (
+                getattr(self, "model_context", nullcontext)(),
                 model_parallel_layout(self.server_args),
                 _deployment_dcp(self.server_args),
-                getattr(self, "model_context", nullcontext)(),
                 _cpu_meta_quant_compat(self.device),
             ):
                 self.model = build_meta_model(self.model_config, self.device)
@@ -754,7 +755,9 @@ class C_KVCacheConfiguratorHook(BaseHook):
             with (
                 model_parallel_layout(self.server_args),
                 _dsv4_target_kv_layout_scope(self.server_args),
-                _dspark_swa_sizing_scope(self.server_args, getattr(self, "model_config", None)),
+                _dspark_swa_sizing_scope(
+                    self.server_args, getattr(self, "model_config", None)
+                ),
             ):
                 return wrapped_configure(self, *args, **kwargs)
 

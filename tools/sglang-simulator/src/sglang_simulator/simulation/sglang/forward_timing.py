@@ -258,9 +258,7 @@ def compute_pipelined_step_timing(
     backup = max(float(backup_duration), 0.0)
     # Fenced write-back D2H reads prior-forward KV and must complete before
     # evicted device slots can be overwritten by H2D load-back or forward.
-    backup_ready_at = (
-        max(now, prev_ready_at) + backup if backup > 0 else prev_ready_at
-    )
+    backup_ready_at = max(now, prev_ready_at) + backup if backup > 0 else prev_ready_at
     effective_prev_ready_at = max(prev_ready_at, backup_ready_at)
     h2d_start = now if load_start is None else max(float(load_start), now)
     if backup > 0:

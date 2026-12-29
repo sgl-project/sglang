@@ -119,12 +119,17 @@ def build_meta_model(config, device):
     # On CPU simulation, DeepseekV4ForCausalLM._v41_vision_a2a_supported checks
     # module-cached _is_cuda when MegaMoE is restored for Meta weight sizing.
     dsv4_vision_context = nullcontext()
-    if device == "cpu" and getattr(config.hf_text_config, "model_type", None) == "deepseek_v41":
+    if (
+        device == "cpu"
+        and getattr(config.hf_text_config, "model_type", None) == "deepseek_v41"
+    ):
         try:
             from sglang.srt.models import deepseek_v4
         except ImportError:
             deepseek_v4 = None
-        if deepseek_v4 is not None and hasattr(deepseek_v4, "_v41_vision_a2a_supported"):
+        if deepseek_v4 is not None and hasattr(
+            deepseek_v4, "_v41_vision_a2a_supported"
+        ):
             dsv4_vision_context = patch.object(
                 deepseek_v4, "_v41_vision_a2a_supported", lambda: True
             )

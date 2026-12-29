@@ -257,6 +257,13 @@ def prepare_mega_moe_arch22_weights(
     else:
         for dest, source in zip(previous, experts, strict=True):
             dest.copy_(source)
+    # Derived caches cannot survive in-place online updates; make the
+    # weight updater reject them.
+    layer._derived_weight_cache_error = (
+        "Online weight updates are not supported while MegaMoE fused_op is "
+        "active: the per-expert NZ weights are derived caches that in-place "
+        "loader writes do not refresh; restart to change the weights."
+    )
     return True
 
 
@@ -278,6 +285,7 @@ def _arch22_expert_args(layer, prefix, int4, quantized):
     bias = getattr(layer, f"{prefix}_scale_bias", None)
     if bias is None:
         bias = getattr(layer, f"{prefix}_weight_bias", None)
+
     scales = None
     if quantized:
         if scale is None:

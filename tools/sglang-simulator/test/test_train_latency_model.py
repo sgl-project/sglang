@@ -383,7 +383,9 @@ def test_dp_step_regressor_decode_extrapolates_sublinearly():
     # Out-of-distribution C64 batches (lbs = 4, 6) must strictly increase above lbs = 2
     # rather than flatlining, and grow sublinearly.
     p2, p4, p6 = [
-        float(reg.predict(np.array([[b * 4, b, b * 4 * 80_000, b * 80_000, 0.0, 1.0]]))[0])
+        float(
+            reg.predict(np.array([[b * 4, b, b * 4 * 80_000, b * 80_000, 0.0, 1.0]]))[0]
+        )
         for b in (2, 4, 6)
     ]
     assert p6 > p4 > p2
@@ -407,9 +409,10 @@ def test_dp_step_regressor_decode_extrapolates_sublinearly():
 
 def test_dp_step_regressor_legacy_two_coef_backward_compatible():
     import pickle
+
     import numpy as np
-    from sklearn.ensemble import GradientBoostingRegressor
     from sglang_simulator.time_predictor.ml_dp import DPStepRegressor
+    from sklearn.ensemble import GradientBoostingRegressor
 
     # Construct a legacy v1 pickled DP Decode regressor (no _trend_version, 2 coefs).
     rng = np.random.RandomState(7)
@@ -469,7 +472,9 @@ def test_dp_step_regressor_decode_decouples_kv_and_clamps_peak_kv():
         kv = lbs * 50_000.0 + rng.uniform(-10_000.0, 10_000.0)
         rows.append([tot, lbs, tot * kv, lbs * kv, 0.0, 1.0])
         lat.append(0.007 + 0.0015 * np.log1p(tot) + rng.normal(0.0, 5e-5))
-    reg_no_kv = DPStepRegressor(decode=True).fit(np.asarray(rows), np.asarray(lat), seed=42)
+    reg_no_kv = DPStepRegressor(decode=True).fit(
+        np.asarray(rows), np.asarray(lat), seed=42
+    )
     assert reg_no_kv.coef[3] < 1e-10 and reg_no_kv.coef[4] < 1e-10
 
     # Case 2: genuine within-group KV slope is clamped above observed kv_max so
@@ -482,12 +487,18 @@ def test_dp_step_regressor_decode_decouples_kv_and_clamps_peak_kv():
         kv = rng.uniform(20_000.0, 100_000.0)
         rows2.append([tot, lbs, tot * kv, lbs * kv, 0.0, 1.0])
         lat2.append(0.007 + 0.001 * np.log1p(tot) + 2e-8 * (lbs * kv))
-    reg_kv = DPStepRegressor(decode=True).fit(np.asarray(rows2), np.asarray(lat2), seed=42)
+    reg_kv = DPStepRegressor(decode=True).fit(
+        np.asarray(rows2), np.asarray(lat2), seed=42
+    )
     assert reg_kv.coef[4] > 1e-8
     p_at_cap = float(
-        reg_kv.predict(np.array([[16.0, 4.0, 16.0 * 100_000.0, 250_000.0, 0.0, 1.0]]))[0]
+        reg_kv.predict(np.array([[16.0, 4.0, 16.0 * 100_000.0, 250_000.0, 0.0, 1.0]]))[
+            0
+        ]
     )
     p_far_ood = float(
-        reg_kv.predict(np.array([[16.0, 4.0, 16.0 * 100_000.0, 2_000_000.0, 0.0, 1.0]]))[0]
+        reg_kv.predict(
+            np.array([[16.0, 4.0, 16.0 * 100_000.0, 2_000_000.0, 0.0, 1.0]])
+        )[0]
     )
     assert p_far_ood == pytest.approx(p_at_cap, rel=0.0, abs=1e-12)

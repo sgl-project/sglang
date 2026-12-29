@@ -241,7 +241,9 @@ def test_step_ranges_and_step_profiles_distribution():
     assert {tuple(s1), tuple(s2)} == {(0, 0, 1, 1), (2, 2, 3, 3)}
 
     with pytest.raises(ValueError, match="cannot combine 'step_profiles'"):
-        CorrectDraftsDistribution({"step_profiles": [{"histogram": [1, 1]}], "histogram": [1, 1]})
+        CorrectDraftsDistribution(
+            {"step_profiles": [{"histogram": [1, 1]}], "histogram": [1, 1]}
+        )
     with pytest.raises(ValueError, match="strictly increasing"):
         CorrectDraftsDistribution(
             {
