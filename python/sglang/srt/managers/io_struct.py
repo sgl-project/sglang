@@ -735,10 +735,14 @@ class GenerateReqInput:
             self.top_logprobs_num = 0
         if not self.token_ids_logprob:  # covers both None and []
             self.token_ids_logprob = None
-        if self.return_sampling_logprobs is None:
-            self.return_sampling_logprobs = False
-        if self.return_sampling_mask is None:
-            self.return_sampling_mask = False
+        for field_name in ("return_sampling_logprobs", "return_sampling_mask"):
+            value = getattr(self, field_name)
+            if value is None:
+                setattr(self, field_name, False)
+            elif isinstance(value, list):
+                raise ValueError(
+                    f"{field_name} should be a boolean for a single request."
+                )
         for field_name in ("extra_key", "cache_salt"):
             value = getattr(self, field_name)
             if value is not None and not isinstance(value, str):

@@ -190,7 +190,6 @@ class _PrefillReq(FakeReq):
         self.time_stats = Mock()
         self.return_logprob = False
         self.captures_sampling = False
-        self.is_prefill_only = False
         self.grammar = None
         self.require_reasoning = False
         self.customized_info = None

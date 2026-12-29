@@ -5248,7 +5248,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         sampling_logprob=None,
         sampling_mask=(),
         sampling_mask_logprobs=(),
-        max_new_tokens=8,
     ):
         sampling_mask_rows = None
         if sampling_logprob is not None:
@@ -5270,7 +5269,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             multimodal_inputs=None,
             return_logprob=False,
             captures_sampling=sampling_logprob is not None,
-            sampling_params=SimpleNamespace(max_new_tokens=max_new_tokens),
             sampling_mask_rows=sampling_mask_rows,
             hidden_states_tensor=torch.tensor([1.0, 2.0]),
             output_topk_p=torch.tensor([1.0]),
@@ -5446,13 +5444,12 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
 
     def test_sampling_mask_row_reaches_decode_unchanged(self):
         """The prefill worker's first-token row is the row the decode worker streams."""
-        for budget, logprob, mask, mask_logprobs in (
-            (8, -1.5, [7, 8, 9], [-1.25, -1.5, -2.0]),
-            (8, -0.5, [], []),
-            (0, -1.5, [7, 8], [-1.5, -2.0]),
+        for logprob, mask, mask_logprobs in (
+            (-1.5, [7, 8, 9], [-1.25, -1.5, -2.0]),
+            (-0.5, [], []),
         ):
             with (
-                self.subTest(mask=mask, budget=budget),
+                self.subTest(mask=mask),
                 envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True),
             ):
                 buffers = self._sampling_mask_buffers(max_sampling_mask_tokens=4)
@@ -5464,23 +5461,13 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                         sampling_mask_logprobs=mask_logprobs,
                     )
                 )
-                if budget == 0:
-                    # Reuse a populated slot: decode must ignore the previous row.
-                    prefill_req = self._make_req(None, max_new_tokens=0)
-                    prefill_req.captures_sampling = True
-                    prefill_req.sampling_mask_rows = SamplingMaskRows()
-                    buffers.set_buf(prefill_req)
                 req, aborted = self._commit_sampling_handoff(
-                    buffers, captures_sampling=True, max_new_tokens=budget
+                    buffers, captures_sampling=True
                 )
 
                 self.assertEqual(aborted, [])
                 self.assertEqual(req.output_ids, [101])
                 chunk = req.sampling_mask_rows.take()
-                if budget == 0:
-                    self.assertEqual(chunk.selected_logprobs.tolist(), [])
-                    self.assertEqual(chunk.lengths.tolist(), [])
-                    continue
                 self.assertEqual(
                     (chunk.selected_logprobs.tolist(), *chunk.support_rows()),
                     ([logprob], [mask], [mask_logprobs]),
@@ -5527,7 +5514,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     sampling_logprob=-0.5,
                     sampling_mask=[7],
                     sampling_mask_logprobs=[-0.5],
-                    max_new_tokens=1,
                 )
             )
             req, aborted = self._commit_sampling_handoff(

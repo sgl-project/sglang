@@ -589,11 +589,10 @@ class SchedulerBatchResultProcessor:
                 discard_finish_reason = (
                     req.discard_output_reason if should_commit_output else None
                 )
-                has_sampling_output = req.captures_sampling and not req.is_prefill_only
                 if (
                     should_commit_output
                     and discard_finish_reason is None
-                    and has_sampling_output
+                    and req.captures_sampling
                 ):
                     assert logits_output is not None
                     statuses = logits_output.next_token_sampling_mask_status
@@ -718,7 +717,7 @@ class SchedulerBatchResultProcessor:
                     if discard_finish_reason is not None:
                         continue
 
-                    if has_sampling_output:
+                    if req.captures_sampling:
                         self.add_sampling_mask_return_values(i, req, logits_output)
 
                     if req.grammar is not None:
@@ -1718,16 +1717,18 @@ class SchedulerBatchResultProcessor:
         selected_logprobs = output.next_token_sampling_logprobs[i]
         masks = output.next_token_sampling_mask_idx[i]
         support_logprobs = output.next_token_sampling_support_logprobs[i]
-        if not isinstance(masks, list):
-            # One committed token: a speculative prefill, or a non-speculative step.
-            selected_logprobs = [selected_logprobs]
-            masks = [masks]
-            support_logprobs = [support_logprobs]
         # Drop the rows past finished_len, as output_ids is trimmed there.
         step_start = len(req.output_ids) - accept_len
         num_visible = max(
             0, min(accept_len, self._visible_output_len(req) - step_start)
         )
+        if not isinstance(masks, list):
+            # One committed token: a speculative prefill, or a non-speculative step.
+            if num_visible:
+                req.sampling_mask_rows.append(
+                    selected_logprobs, masks, support_logprobs
+                )
+            return
         for token in range(num_visible):
             req.sampling_mask_rows.append(
                 selected_logprobs[token], masks[token], support_logprobs[token]
