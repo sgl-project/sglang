@@ -599,7 +599,7 @@ _register(
 _register(
     "vsa_block_sparse_sm100",
     KernelBackend.JIT,
-    spec.CUDA_SM100_TO_SM103,
+    spec.CUDA_SM100_OR_SM103,
 )
 _register("h3_vae_rmsnorm", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 _register("h3_vae_scale_add_rmsnorm", KernelBackend.TRITON, spec.CUDA_OR_HIP)
