@@ -2,22 +2,26 @@
 
 """MiniMax H3-specific pipeline stages."""
 
-from .stages.audio_encoding import MiniMaxH3AudioEncodingStage
-from .stages.comfyui_step import MiniMaxH3ComfyUIStepStage
-from .stages.decoding import MiniMaxH3DecodingStage
-from .stages.denoising import MiniMaxH3DenoisingStage
-from .stages.latent_preparation import MiniMaxH3LatentPreparationStage
-from .stages.text_encoding import MiniMaxH3TextEncodingStage
-from .stages.timestep_preparation import MiniMaxH3TimestepPreparationStage
-from .stages.visual_encoding import MiniMaxH3VisualEncodingStage
+from importlib import import_module
 
-__all__ = [
-    "MiniMaxH3AudioEncodingStage",
-    "MiniMaxH3ComfyUIStepStage",
-    "MiniMaxH3DecodingStage",
-    "MiniMaxH3DenoisingStage",
-    "MiniMaxH3LatentPreparationStage",
-    "MiniMaxH3TextEncodingStage",
-    "MiniMaxH3TimestepPreparationStage",
-    "MiniMaxH3VisualEncodingStage",
-]
+_EXPORTS = {
+    "MiniMaxH3AudioEncodingStage": ".stages.audio_encoding",
+    "MiniMaxH3ComfyUIStepStage": ".stages.comfyui_step",
+    "MiniMaxH3DecodingStage": ".stages.decoding",
+    "MiniMaxH3DenoisingStage": ".stages.denoising",
+    "MiniMaxH3LatentPreparationStage": ".stages.latent_preparation",
+    "MiniMaxH3TextEncodingStage": ".stages.text_encoding",
+    "MiniMaxH3TimestepPreparationStage": ".stages.timestep_preparation",
+    "MiniMaxH3VisualEncodingStage": ".stages.visual_encoding",
+}
+
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name: str):
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module, __name__), name)
+    globals()[name] = value
+    return value
