@@ -1,7 +1,7 @@
 # ruff: noqa: SIM102
 
 import operator
-from functools import cache
+from functools import cache, lru_cache
 from typing import Optional
 
 import cutlass
@@ -11,9 +11,12 @@ from cutlass import Float32, Int32, Int64, const_expr, range_constexpr
 from cutlass.cute.arch.nvvm_wrappers import warp_reduction
 from cutlass.cute.runtime import make_fake_compact_tensor
 
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache
+from sglang.kernels.ops.attention.flash_attn.cute import copy_utils as _fa_copy_utils
 from sglang.kernels.ops.attention.flash_attn.cute.copy_utils import (
     store_shared_remote_fp32x4,
 )
+from sglang.kernels.ops.layernorm import inkling2_cute_utils as _inkling2_cute_utils
 from sglang.kernels.ops.layernorm.inkling2_cute_utils import (
     domain_offset_raw_aligned,
     fadd_rn_f32,
@@ -744,8 +747,25 @@ def _attn_res_fwd_cutedsl_config(
     return num_compute_threads, num_g2s_stages, vec_size, 1
 
 
+@lru_cache(maxsize=None)
+def _get_attn_res_aot_cache():
+    return get_jit_cache(
+        "inkling2_attn_res",
+        source_paths=(
+            __file__,
+            _inkling2_cute_utils.__file__,
+            _fa_copy_utils.__file__,
+        ),
+        enable_tvm_ffi=True,
+    )
+
+
 @cache
 def _compile_attn_res(width, queries, sources, dtype, normalize_values, has_addend):
+    aot_cache = _get_attn_res_aot_cache()
+    disk_key = (width, queries, sources, str(dtype), normalize_values, has_addend)
+    if disk_key in aot_cache:
+        return aot_cache[disk_key]
     threads, stages, vector, cluster = _attn_res_fwd_cutedsl_config(
         width, queries, has_addend, sources
     )
@@ -778,7 +798,7 @@ def _compile_attn_res(width, queries, sources, dtype, normalize_values, has_adde
     q = tensor(Float32, (queries, width))
     y = tensor(Float32, (queries, tokens, width))
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-    return cute.compile(
+    compiled = cute.compile(
         kernel,
         x,
         offsets,
@@ -791,6 +811,8 @@ def _compile_attn_res(width, queries, sources, dtype, normalize_values, has_adde
         stream,
         options="--enable-tvm-ffi",
     )
+    aot_cache[disk_key] = compiled
+    return compiled
 
 
 def attn_res(blocks, partial_addend, queries, *, normalize_values=False):

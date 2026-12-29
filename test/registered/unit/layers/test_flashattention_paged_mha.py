@@ -161,26 +161,5 @@ class TestFlashAttentionPagedMHA(unittest.TestCase):
         self.assertIsNone(v_descale)
 
 
-def _load_fa4_kernels(*, deterministic):
-    batch_invariance = MagicMock()
-    modules = {
-        "sglang.kernels.ops.attention.flash_attention_v4": MagicMock(),
-        "sglang.kernels.ops.attention.flash_attn": MagicMock(),
-        "sglang.kernels.ops.attention.flash_attn.cute": MagicMock(),
-        "sglang.kernels.ops.attention.flash_attn.cute.batch_invariance": (
-            batch_invariance
-        ),
-    }
-    exec_config = SimpleNamespace(
-        deterministic=SimpleNamespace(enable_deterministic_inference=deterministic)
-    )
-    with (
-        patch.dict(sys.modules, modules),
-        patch.object(flashattention_backend, "get_exec", return_value=exec_config),
-    ):
-        flashattention_backend._load_fa4_kernels((9, 0))
-    return batch_invariance.set_batch_invariant
-
-
 if __name__ == "__main__":
     unittest.main()

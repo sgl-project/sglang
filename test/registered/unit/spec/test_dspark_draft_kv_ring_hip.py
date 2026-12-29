@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention import triton_backend, triton_draft_hip
+from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftPlan
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
@@ -23,10 +24,7 @@ from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state imp
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.base_spec_worker import (
-    BaseSpecWorker,
-    HiCacheDraftPlan,
-)
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dspark_components import (
     dspark_kv_inject,
     dspark_worker_v2,
@@ -41,10 +39,10 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     TargetVerifyExecutor,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_amd_ci(est_time=10, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 POOL, WINDOW = 16, 64
 # Pool ids a reverted writer would use instead of ring rows.
@@ -71,6 +69,7 @@ def _make_triton_backend(*, window):
     pool.layer_router = PlainPoolRouter(pool, "full")
     config = SimpleNamespace(
         hf_config=SimpleNamespace(architectures=["DSparkDraftModel"]),
+        context_len=128,
         attention_arch=AttentionArch.MHA,
         get_max_num_attention_heads=lambda: 4,
         get_num_kv_heads=lambda tp, dcp: 2,
@@ -89,7 +88,9 @@ def _make_triton_backend(*, window):
         sliding_window_size=window,
         token_to_kv_pool=pool,
         token_to_kv_pool_allocator=None,
-        req_to_token_pool=SimpleNamespace(size=4, row_width=128, req_to_token=None),
+        req_to_token_pool=SimpleNamespace(
+            size=4, row_width=config.context_len, req_to_token=None
+        ),
         runner_ids=SimpleNamespace(
             window_sub_pools=(), is_translating=False, window_storage="full"
         ),
@@ -200,7 +201,6 @@ def _launch(
 
 
 def _configurator(*, server_args, is_draft_worker, draft_arch=AttentionArch.MHA):
-    draft = SimpleNamespace(hf_config=GQA_DRAFT, attention_arch=draft_arch)
     return KVCacheConfigurator(
         device="cpu",
         gpu_id=0,
@@ -219,10 +219,9 @@ def _configurator(*, server_args, is_draft_worker, draft_arch=AttentionArch.MHA)
         spec_algorithm=SpeculativeAlgorithm.DSPARK,
         is_draft_worker=is_draft_worker,
         post_capture_kv_active=False,
-        spec_aux_config=SpecAuxHiddenStateConfig(draft_model_config=draft),
         is_hybrid_swa=False,
         is_hybrid_swa_compress=False,
-        use_mla_backend=False,
+        use_mla_backend=draft_arch == AttentionArch.MLA,
         layer_info=SimpleNamespace(draft_owns_its_depth=False),
         forward_stream=None,
         req_to_token_pool=None,
@@ -259,19 +258,17 @@ def _draft_worker(*, backend=None):
         sample_from_anchor=True,
         uses_own_vocab_modules=True,
         supports_pre_gather_target_hidden_projection=False,
+        lm_head=torch.nn.Linear(draft_config.hidden_size, target_config.vocab_size),
         markov_head=None,
         confidence_head=None,
     )
-    bundle = SimpleNamespace(
-        draft_worker=SimpleNamespace(init_attention_backends=lambda: None),
-        draft_model_runner=SimpleNamespace(
-            model_config=SimpleNamespace(hf_config=draft_config),
-            device="cpu",
-            attn_backend=backend,
-            model=draft,
-        ),
-        draft_model=draft,
-        resolved_attention_backend="triton",
+    draft_runner = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=draft_config),
+        device="cpu",
+        attn_backend=backend,
+        model=draft,
+        draft_attention_backend="triton",
+        init_attention_backends=lambda: None,
     )
     group = SimpleNamespace(world_size=1, rank_in_group=0, is_last_rank=True)
     with (
@@ -302,7 +299,9 @@ def _draft_worker(*, backend=None):
         ),
         patch.object(dspark_worker_v2, "get_pp_stage_load_group", return_value=group),
         patch.object(dspark_worker_v2, "get_dp_tp_group", return_value=group),
-        patch.object(dspark_worker_v2, "build_draft_tp_worker", return_value=bundle),
+        patch.object(
+            dspark_worker_v2, "build_draft_model_runner", return_value=draft_runner
+        ),
     ):
         yield dspark_worker_v2.DSparkWorkerV2(
             server_args=args,
@@ -334,6 +333,10 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
 
     def test_target_charges_a_gqa_ring_at_its_own_page_width(self):
         """The target charges a GQA ring at its own page size, not the DCP-widened MLA width."""
+        from sglang.srt.speculative.dflash_draft_ring import (
+            draft_kv_ring_overhead_bytes,
+        )
+
         charged = []
 
         def pool_rows(hf_config, *, req_to_token_rows, page_size):
@@ -342,6 +345,14 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
 
         for arch, page_size in ((AttentionArch.MHA, 16), (AttentionArch.MLA, 128)):
             with self.subTest(arch=arch):
+                draft_runner = SimpleNamespace(
+                    model_config=SimpleNamespace(
+                        hf_config=GQA_DRAFT, attention_arch=arch
+                    ),
+                    layer_info=SimpleNamespace(num_effective_layers=5),
+                    kv_cache_dtype=torch.bfloat16,
+                    use_mla_backend=arch == AttentionArch.MLA,
+                )
                 with (
                     get_context().override_server_args(
                         tp_size=8,
@@ -350,18 +361,32 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
                         max_running_requests=4,
                         speculative_dflash_draft_kv_ring=True,
                     ) as args,
+                    get_parallel().override(attn_dcp_size=8),
                     patch(
                         "sglang.srt.speculative.dflash_draft_ring."
                         "draft_kv_ring_pool_rows_from_config",
                         pool_rows,
                     ),
+                    patch(
+                        "sglang.srt.speculative.dflash_utils."
+                        "dflash_draft_cell_size_per_token",
+                        return_value=1,
+                    ),
+                    patch(
+                        "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers."
+                        "draft_loc_space_scale",
+                        return_value=8,
+                    ),
                 ):
                     configurator = _configurator(
                         server_args=args, is_draft_worker=False, draft_arch=arch
                     )
-                    configurator.dflash_draft_loc_space_scale = 8
-                    configurator.dflash_draft_cell_size_per_token = 1
-                    ring_bytes = configurator._dflash_draft_kv_ring_bytes()
+                    configurator.fixed_kv_overhead_bytes_fn = lambda rows: (
+                        draft_kv_ring_overhead_bytes(
+                            draft_runner, req_to_token_rows=rows
+                        )
+                    )
+                    ring_bytes = configurator._draft_fixed_kv_overhead_bytes()
                 self.assertEqual(charged[-1], page_size)
                 self.assertEqual(ring_bytes, 1000 + page_size)
 
@@ -489,8 +514,12 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
                 "maybe_build_dspark_draft_kv_ring",
                 lambda **kwargs: ring,
             ),
+            patch.object(
+                dspark_worker_v2,
+                "alloc_draft_runner_memory_pool",
+                lambda *args, **kwargs: None,
+            ),
         ):
-            worker._draft_worker.alloc_memory_pool = lambda **kwargs: None
             worker.model_runner.req_to_token_pool = SimpleNamespace(
                 req_to_token=torch.zeros(4, 1)
             )
