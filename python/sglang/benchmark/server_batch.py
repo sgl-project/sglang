@@ -140,8 +140,10 @@ def _get_cache_tokens_once_counted(
         deadline = time.perf_counter() + timeout_s
     while prompt_tokens is not None:
         metrics = get_cache_tokens_from_metrics(url)
-        if metrics is None or metrics[1] >= prompt_tokens:
+        if metrics is None:
             break
+        if metrics[1] >= prompt_tokens:
+            return metrics
         if time.perf_counter() >= deadline:
             print(
                 f"WARNING: /metrics counted {metrics[1]:.0f} prompt tokens after "
