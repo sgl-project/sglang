@@ -1,0 +1,70 @@
+{
+  "parser": "muse",
+  "inputs": [
+    {"chunks": [" to=self <|message|>甲<|eom|>", "<|start|>assistant to=user<|message|>乙<|eot|>"]},
+    {
+      "chunks": [
+        " to=commentary<|message|>wait<|eom|>", "<|start|>assistant to=self ",
+        "<|message|>🟦<|eom|>", "<|start|>assistant to=user<|message|>yes<|eot|>"
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "input": 0,
+      "force": true,
+      "stream": true,
+      "steps": [["甲", ""], ["", "乙"], ["", ""]],
+      "unary": ["甲", "乙"]
+    },
+    {
+      "input": 0,
+      "force": true,
+      "stream": false,
+      "steps": [["甲", ""], ["", "乙"], ["", ""]],
+      "unary": ["甲", "乙"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": true,
+      "steps": [["甲", ""], ["", "乙"], ["", ""]],
+      "unary": ["甲", "乙"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": false,
+      "steps": [["甲", ""], ["", "乙"], ["", ""]],
+      "unary": ["甲", "乙"]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": true,
+      "steps": [["", "wait"], ["", ""], ["🟦", ""], ["", "yes"], ["", ""]],
+      "unary": ["🟦", "waityes"]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": false,
+      "steps": [["", "wait"], ["", ""], ["🟦", ""], ["", "yes"], ["", ""]],
+      "unary": ["🟦", "waityes"]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": true,
+      "steps": [["", "wait"], ["", ""], ["🟦", ""], ["", "yes"], ["", ""]],
+      "unary": ["🟦", "waityes"]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": false,
+      "steps": [["", "wait"], ["", ""], ["🟦", ""], ["", "yes"], ["", ""]],
+      "unary": ["🟦", "waityes"]
+    }
+  ]
+}
