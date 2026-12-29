@@ -14,6 +14,9 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -36,6 +39,11 @@ maybe_stub_sgl_kernel()
 
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+def tearDownModule():
+    # pytest runs module teardown but omits unittest's module cleanup stack.
+    unittest.doModuleCleanups()
 
 
 def setUpModule():
@@ -311,19 +319,16 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
                 tree_cache=cache,
                 token_to_kv_pool_allocator=allocator,
                 running_batch=ScheduleBatch(reqs=[]),
-                new_token_ratio=0.7,
+                estimator=DecodeTokenEstimator.fixed(0.7),
                 rem_input_tokens=2048,
                 rem_chunk_tokens=None,
                 block_tokens=block_quota(scheduler.dllm_config, input_tokens=2048),
             )
             with cache.prefill_scan(adder.memory_budget, num_candidates=1) as scan:
                 with scan.match(req) as scope:
-                    outcome = DllmAdmission(req.dllm_config, adder).add_incoming(
-                        req, truncation_align_size=None
+                    return DllmAdmission(req.dllm_config, adder).add_incoming(
+                        req, truncation_align_size=None, match=scope
                     )
-                    if outcome.admitted:
-                        scope.keep()
-                    return outcome
 
         blocked = try_admit()
         self.assertFalse(blocked.admitted)
