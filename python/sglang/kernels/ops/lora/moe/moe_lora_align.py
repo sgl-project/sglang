@@ -44,11 +44,9 @@ def moe_lora_align_block_size(
     module = _jit_moe_align_module(topk_ids.dtype)
 
     if cumsum_buffer is None:
-        cumsum_buffer = torch.zeros(
-            max_loras * (num_experts + 1), dtype=torch.int32, device=topk_ids.device
+        cumsum_buffer = torch.empty(
+            (max_loras * (num_experts + 1),), dtype=torch.int32, device=topk_ids.device
         )
-    else:
-        cumsum_buffer.zero_()
     if token_mask is None:
         token_mask = torch.empty(
             (max_loras * topk_ids.shape[0],), dtype=torch.int32, device=topk_ids.device
