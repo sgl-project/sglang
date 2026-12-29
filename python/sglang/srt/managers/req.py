@@ -915,12 +915,14 @@ class Req(ReqDllmMixin):
             and self.bidir_prefix_len < 0
         )
 
-    def reprefill_action(self) -> RetractionAction:
+    def reprefill_action(self, *, ring_swa: Optional[bool] = None) -> RetractionAction:
         if self.eviction_request is not None:
             return RetractionAction.ABORT
-        from sglang.srt.hardware_backend.npu.ring_swa import ring_swa_requested
+        if ring_swa is None:
+            from sglang.srt.hardware_backend.npu.ring_swa import ring_swa_requested
 
-        if ring_swa_requested():
+            ring_swa = ring_swa_requested()
+        if ring_swa:
             # The ring keeps only the window, so a re-prefill would have to
             # rebuild it; abort instead of resuming with stale KV.
             return RetractionAction.ABORT

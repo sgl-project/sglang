@@ -6,6 +6,7 @@ import math
 import msgspec
 
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.ring_swa import ring_swa_requested
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_allocation_tokens,
@@ -1489,26 +1490,30 @@ class PrefillAdder:
             # The pass admits no one while the unfinished chunked request
             # waits, so a preempted request would gain the new one nothing.
             return False
-        # Iterate running requests to find preemptible requests
-        priority_sign = 1 if get_schedule().schedule_low_priority_values_first else -1
-
-        # Finished requests can still be in the batch after their KV was freed.
-        valid_running_reqs = (
+        # The priority gap is monotone in victim order. Exclude the ineligible
+        # suffix before sorting, keeping the same tie-break on arrival time.
+        priority_sign = -1 if get_schedule().schedule_low_priority_values_first else 1
+        threshold = self.priority_scheduling_preemption_threshold
+        ring_swa = ring_swa_requested()
+        candidates = (
             r
             for r in self.running_batch.reqs
-            if r not in self.preempt_list
-            and not r.finished()
+            if not r.finished()
             and r.beam_group is None
-            and r.reprefill_action() is not RetractionAction.ABORT
+            and r.reprefill_action(ring_swa=ring_swa) is not RetractionAction.ABORT
+            and (req.priority - r.priority) * priority_sign > threshold
+            and r not in self.preempt_list
         )
-
-        sorted_valid_running_reqs = sorted(
-            valid_running_reqs,
-            key=lambda x: (
-                x.priority * (-priority_sign),
-                -x.time_stats.wait_queue_entry_time,
+        victims = sorted(
+            candidates,
+            key=lambda r: (
+                r.priority * priority_sign,
+                -r.time_stats.wait_queue_entry_time,
             ),
         )
+
+        if not victims:
+            return False
 
         preemptible_reqs = []
         preemptible_tokens = []
@@ -1518,22 +1523,16 @@ class PrefillAdder:
             + self.estimator.admitted_decode(req)
             - self.memory_budget.remaining_for_preemption(req)
         )
-        for running_req in sorted_valid_running_reqs:
-            # Priority difference needs to meet the threshold to be preemptible.
-            priority_diff = (req.priority - running_req.priority) * (-priority_sign)
-
-            if priority_diff > self.priority_scheduling_preemption_threshold:
-                victim_tokens = self.estimator.running_decode(running_req)
-                preemptible_reqs.append(running_req)
-                preemptible_tokens.append(victim_tokens)
-                min_tokens_to_remove -= victim_tokens
-                if min_tokens_to_remove <= 0:
-                    break
-            else:
+        for running_req in victims:
+            victim_tokens = self.estimator.running_decode(running_req)
+            preemptible_reqs.append(running_req)
+            preemptible_tokens.append(victim_tokens)
+            min_tokens_to_remove -= victim_tokens
+            if min_tokens_to_remove <= 0:
                 break
 
         # Check max token count limit can be met
-        if len(preemptible_reqs) == 0 or min_tokens_to_remove > 0:
+        if min_tokens_to_remove > 0:
             return False
 
         # Release budget headroom before retract_victim resets KV cursors.
