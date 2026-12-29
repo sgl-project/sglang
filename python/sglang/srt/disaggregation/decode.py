@@ -62,6 +62,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodePrefixMatch,
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
+    release_promised_host_prefix,
 )
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -1648,6 +1649,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             prefix_len = prefix_match.l1_prefix_len if prefix_match is not None else 0
             result = scan.admit(decode_req.req, fill_len, prefix_len)
             if result is not ReceiveStatus.READY:
+                release_promised_host_prefix(self.tree_cache, prefix_match)
                 if prefix_len > 0:
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None

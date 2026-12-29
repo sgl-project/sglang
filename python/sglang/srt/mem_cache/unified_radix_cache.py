@@ -1875,6 +1875,16 @@ class UnifiedRadixCache(BasePrefixCache):
             return DecLockRefResult()
         return self.tree_core.dec_host_lock_ref(node_id, params)
 
+    def host_lock(self, node_id: NodeId) -> Optional[TreeLock]:
+        # A session's virtual node stands for a lock its slot already holds.
+        if is_virtual_node(node_id):
+            return None
+        return TreeLock(node_id, self.inc_host_lock_ref(node_id).to_dec_params())
+
+    def host_unlock(self, lock: Optional[TreeLock]) -> None:
+        if lock is not None:
+            self.dec_host_lock_ref(lock.node, lock.receipt)
+
     def maybe_hand_to_session(self, req: Req) -> None:
         self.session.take(req)
 

@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from array import array
+from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -331,6 +332,53 @@ class TestDecodeHiCacheL2(CustomTestCase):
         self.assertEqual(dr.req.prefix_len, 256)
         self.cache.unlock(dr.req.lock)
         self.cache.sanity_check()
+
+    def test_host_pressure_cannot_take_the_promised_prefix(self):
+        """Admission frees host space between the match and the restore, and
+        with write_back a backup can pick the matched leaf. The prefill was
+        promised those tokens, so the match pins them until load-back owns
+        them; unpinned, the same eviction fails the request."""
+        for pinned in (True, False):
+            with self.subTest(pinned=pinned):
+                self._build(page_size=128)
+                self._host_prefix()
+                dr = self._request(0)
+                self.assertEqual(dr.prefix_match.l2_host_hit_length, 128)
+                if not pinned:
+                    self.cache.host_unlock(dr.prefix_match.host_lock)
+                    dr.prefix_match.host_lock = None
+
+                # The harness fakes the controller: give the tree the host
+                # free hook its eviction path calls.
+                self.cache.host_pool_group = SimpleNamespace(
+                    free=lambda host_value, pool=None: None
+                )
+                self.cache.evict_host(1024)
+
+                context = (
+                    nullcontext()
+                    if pinned
+                    else self.assertLogs(
+                        "sglang.srt.disaggregation.decode_hicache_mixin",
+                        level="WARNING",
+                    )
+                )
+                with context:
+                    self.queue._process_hicache_local_restores([dr])
+                if not pinned:
+                    self.assertEqual(
+                        dr.hicache_restore_status, HiCacheRestoreResult.FAILED
+                    )
+                    self.queue._clean_hicache_prefetch_resources(dr)
+                    self.cache.unlock(dr.req.lock)
+                    continue
+                self._complete()
+                self.queue._process_hicache_local_restores([dr])
+                self.assertEqual(dr.hicache_restore_status, HiCacheRestoreResult.READY)
+                self.queue._commit_hicache_local_restore_to_req(dr)
+                self.assertEqual(dr.req.prefix_len, 256)
+                self.cache.unlock(dr.req.lock)
+                self.cache.sanity_check()
 
     def test_a_short_host_tail_is_restored_not_refused(self):
         """Admission promised this span, so its host part must load however

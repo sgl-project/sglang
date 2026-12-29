@@ -821,6 +821,14 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         if lock is not None:
             self.dec_lock_ref(lock.node, lock.receipt)
 
+    def host_lock(self, node: Any) -> Optional[TreeLock]:
+        """Pin ``node``'s host values for one holder; ``host_unlock`` releases
+        it. A cache with no host tier pins nothing."""
+        return None
+
+    def host_unlock(self, lock: Optional[TreeLock]) -> None:
+        pass
+
     def path_token_lens(
         self, nodes: Sequence[Any]
     ) -> list[tuple[tuple[Any, int], ...]]:
