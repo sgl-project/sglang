@@ -257,13 +257,13 @@ class TestHostTensorIndicesEvent(CustomTestCase):
         scheduler.disagg_metadata_buffers = Mock(
             spec=MetadataBuffers,
             on_device=True,
-            set_buf=lambda *_: order.append("row"),
+            set_buf=lambda *_, **__: order.append("row"),
         )
         with patch(
             "sglang.srt.disaggregation.prefill.get_memory",
             return_value=SimpleNamespace(enable_unified_memory=False),
         ):
-            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+            _prefetch_last_send_indices(scheduler, [req])
         sender.send.side_effect = lambda *_, **__: order.append("send")
         SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
         self.assertEqual(order, ["event", "row", "event", "send"])
