@@ -183,6 +183,23 @@ class WanT2V480PConfig(PipelineConfig):
         self.vae_config.load_encoder = False
         self.vae_config.load_decoder = True
 
+    def adjust_num_frames(self, num_frames, *, log_adjustment: bool = True):
+        # I2V configs come back from WanI2VCommonConfig already rounded.
+        num_frames = super().adjust_num_frames(
+            num_frames, log_adjustment=log_adjustment
+        )
+        ratio = self.vae_config.arch_config.temporal_compression_ratio
+        # The VAE only decodes ratio * k + 1 frames, so rounding down keeps the same video.
+        adjusted = (num_frames - 1) // ratio * ratio + 1
+        if log_adjustment and adjusted != num_frames:
+            logger.warning(
+                "`num_frames - 1` has to be divisible by %d. Rounding num_frames from %d down to %d.",
+                ratio,
+                num_frames,
+                adjusted,
+            )
+        return adjusted
+
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
         return ModelDeploymentConfig(
             dit_layerwise_offload_modes=("memory",),
