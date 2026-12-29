@@ -273,7 +273,8 @@ fn validate_structural_tag(fields: &Map<String, Value>) -> Result<(), String> {
     }
 }
 
-pub(crate) fn pydantic_int(value: &Value) -> Option<i64> {
+/// Pydantic's lax `int`: integers, booleans, whole floats, and decimal strings.
+pub fn pydantic_int(value: &Value) -> Option<i64> {
     match value {
         Value::Number(number) if number.is_f64() => number.as_f64().and_then(|value| {
             (value.fract() == 0.0 && value >= i64::MIN as f64 && value < -(i64::MIN as f64))
@@ -300,7 +301,7 @@ pub(crate) fn pydantic_int(value: &Value) -> Option<i64> {
 
 /// Pydantic's lax `float`: numbers, booleans, and ASCII float strings.
 #[cfg(feature = "render")]
-pub(crate) fn pydantic_float(value: &Value) -> Option<f64> {
+pub fn pydantic_float(value: &Value) -> Option<f64> {
     match value {
         Value::Number(number) => number.as_f64(),
         Value::Bool(flag) => Some(f64::from(u8::from(*flag))),

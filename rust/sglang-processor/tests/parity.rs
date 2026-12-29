@@ -240,9 +240,8 @@ fn check_case(
             // recorded as an error), while the parity renderer declines media
             // so multimodal hosts can route to their MM pipeline.
             Err(TemplateError::NeedsRenderFallback { message })
-                if (text_only_media_error
-                    && (message.contains("media") || message.contains("non-text")))
-                    || message == "Kimi K3 tokenizer arguments in chat_template_kwargs" =>
+                if text_only_media_error
+                    && (message.contains("media") || message.contains("non-text")) =>
             {
                 Ok(())
             }
@@ -322,7 +321,7 @@ fn check_case(
         && case.get("chat_template").is_none()
     {
         let fast_ids = fast_encoder
-            .encode_request(&body, &defaults)
+            .encode_request(body.clone(), &defaults)
             .ok_or("fastokens did not provide a DeepSeek encoder")?
             .map_err(|error| error.to_string())?;
         if fast_ids != u32_ids {

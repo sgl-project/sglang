@@ -12,12 +12,17 @@ use axum::{
     response::Response,
 };
 use futures::StreamExt;
-use sglang_processor::ChatFormatterOptions;
 use sglang_processor::openai::OPENAI_MAX_N;
+use sglang_processor::{ChatFormatterOptions, ValidatedChat};
 use std::sync::Arc;
 
 pub(crate) mod chat;
+#[cfg(test)]
+mod chat_input_tests;
 mod completions;
+#[cfg(test)]
+#[path = "../../../../sglang-processor/tests/fixtures/host_parity.rs"]
+mod host_parity;
 mod lowered;
 mod models;
 pub(crate) mod pd_routing;
@@ -59,18 +64,21 @@ pub(crate) fn render_chat_prompt(
     defaults: &ChatTemplateKwargs,
 ) -> Result<RenderedChat, String> {
     let body = serde_json::to_value(request).map_err(|error| error.to_string())?;
-    template::render_chat(formatter, body, request, defaults).map_err(|error| error.to_string())
+    template::render_chat(formatter, &body, request, defaults).map_err(|error| error.to_string())
 }
 
 /// The VLM warmup's chat, rendered as on a multimodal server; its one image needs no reorder.
 pub(crate) fn render_warmup_chat(
     formatter: &ChatFormatter,
-    request: &CreateChatCompletionRequest,
+    body: serde_json::Value,
     server_args: &ServerArgs,
 ) -> Result<RenderedChat, String> {
-    let body = serde_json::to_value(request).map_err(|error| error.to_string())?;
-    template::render_multimodal_chat(formatter, body, request, server_args)
-        .map(|(chat, _)| chat)
+    let defaults = &server_args.default_chat_template_kwargs;
+    ValidatedChat::with_tools(body, defaults, template::STANDALONE_PREPARE_OPTIONS)
+        .and_then(|(chat, _)| {
+            template::render_multimodal_chat(formatter, &chat, server_args, false)
+        })
+        .map(|(rendered, _)| rendered)
         .map_err(|error| error.to_string())
 }
 
@@ -88,8 +96,8 @@ pub(crate) fn load_chat_support(server_args: &ServerArgs) -> Option<ChatFormatte
         model_path: server_args.model_path.clone(),
         revision: server_args.revision.clone(),
         chat_template: server_args.chat_template.clone(),
-        tool_call_parser: None,
-        reasoning_parser: None,
+        tool_call_parser: server_args.tool_call_parser.clone(),
+        reasoning_parser: server_args.reasoning_parser.clone(),
         hf_chat_template_name: None,
     });
     if let Some(error) = error {
@@ -283,27 +291,24 @@ fn indexed_decode_stream(
     .boxed()
 }
 
-/// Content-part keys that carry media: images, video, then audio and files.
-const MEDIA_KEYS: [&str; 5] = ["image_url", "video_url", "input_audio", "audio_url", "file"];
-
-pub(crate) fn contains_media(value: &serde_json::Value) -> bool {
-    contains_any_key(value, &MEDIA_KEYS)
+/// Media is identified by the type of a part in message content. Tool
+/// arguments and application metadata can use the same names as media fields.
+fn media_parts(messages: &serde_json::Value) -> impl Iterator<Item = &str> {
+    messages
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter_map(|part| part["type"].as_str())
+        .filter(|kind| sglang_processor::is_media_part_type(kind))
 }
 
-/// Chat media the server refuses: audio and files.
-fn contains_audio_or_file(value: &serde_json::Value) -> bool {
-    contains_any_key(value, &MEDIA_KEYS[2..])
-}
+use sglang_processor::has_media_parts as contains_media;
 
-fn contains_any_key(value: &serde_json::Value, keys: &[&str]) -> bool {
-    match value {
-        serde_json::Value::Array(values) => values.iter().any(|v| contains_any_key(v, keys)),
-        serde_json::Value::Object(object) => {
-            object.keys().any(|key| keys.contains(&key.as_str()))
-                || object.values().any(|v| contains_any_key(v, keys))
-        }
-        _ => false,
-    }
+/// Media the multimodal pipeline does not take yet: audio and files.
+fn contains_audio_or_file(messages: &serde_json::Value) -> bool {
+    media_parts(messages).any(|kind| !matches!(kind, "image_url" | "input_image" | "video_url"))
 }
 
 /// Why a chat or completions request's `model` cannot be served, if it

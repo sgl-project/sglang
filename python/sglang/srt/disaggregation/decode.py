@@ -157,6 +157,8 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
+    HybridLinearKVPool,
     HybridReqToTokenPool,
     KVCache,
     ReqToTokenPool,
@@ -2532,10 +2534,17 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             get_disagg().disaggregation_decode_host_receive_threshold < 1
         )
         self.tree_cache = tree_cache
-        kvcache = tree_cache.token_to_kv_pool_allocator.get_kvcache()
-        full_pool = getattr(kvcache, "full_kv_pool", kvcache)
-        ring = getattr(full_pool, "_indexpool_ring", None)
-        self._on_disagg_decode_commit = getattr(ring, "on_disagg_decode_commit", None)
+        full_pool = tree_cache.token_to_kv_pool_allocator.get_kvcache()
+        if isinstance(full_pool, HybridLinearKVPool):
+            full_pool = full_pool.full_kv_pool
+        tail_cache = (
+            full_pool.request_tail_cache
+            if isinstance(full_pool, DSATokenToKVPool)
+            else None
+        )
+        self._on_disagg_decode_commit = (
+            tail_cache.on_disagg_decode_commit if tail_cache is not None else None
+        )
         self.spec_algorithm = scheduler.spec_algorithm
         # Prefill layouts whose digests cannot be compared, logged once each.
         self._skipped_checksum_signatures: set = set()

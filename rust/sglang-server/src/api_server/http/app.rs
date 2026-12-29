@@ -118,7 +118,7 @@ fn vlm_warmup(
         None => chat_formatter
             .ok_or_else(|| "this model has no usable chat template".to_string())
             .and_then(|formatter| {
-                let request = serde_json::from_value(serde_json::json!({
+                let body = serde_json::json!({
                     "model": server_args.served_model_name,
                     "messages": [{
                         "role": "user",
@@ -127,9 +127,8 @@ fn vlm_warmup(
                             {"type": "text", "text": "Describe the image."},
                         ],
                     }],
-                }))
-                .map_err(|e| e.to_string())?;
-                openai::render_warmup_chat(formatter, &request, server_args)
+                });
+                openai::render_warmup_chat(formatter, body, server_args)
             })
             .map(|rendered| VlmWarmupPrompt::Rendered(Box::new(rendered))),
     };
@@ -180,7 +179,7 @@ pub async fn serve(
     // they stay on the typed handler.
     let openai_chat = chat_formatter
         .as_ref()
-        .filter(|formatter| !matches!(formatter, openai::ChatFormatter::Legacy(_)))
+        .filter(|formatter| formatter.supports_openai_lowering())
         .zip(tokenizer)
         .map(|(formatter, tokenizer)| openai::OpenAiChat::new(&server_args, formatter, tokenizer));
     let generation_policy = GenerationPolicy::from(server_args.as_ref());

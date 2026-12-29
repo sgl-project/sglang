@@ -55,7 +55,7 @@ fn deepseek_recipe_ids_and_multimodal_boundaries() {
         Some(include_str!("fixtures/tiny-chat/tokenizer.json")),
     )
     .unwrap();
-    let ids = native.encode_request(&req, &empty).unwrap().unwrap();
+    let ids = native.encode_request(req.clone(), &empty).unwrap().unwrap();
     let prepared = native.prepare_chat(&req, &empty).unwrap();
     assert!(!prepared.prompt.as_str().is_empty());
     assert_eq!(
@@ -104,6 +104,7 @@ fn compat_fallback_and_explicit_format_boundaries() {
 
     for native in [
         ChatFormatter::KimiK3,
+        ChatFormatter::KimiK31,
         ChatFormatter::deepseek_v4(false, None).unwrap(),
         ChatFormatter::deepseek_v4(true, None).unwrap(),
     ] {
@@ -220,6 +221,7 @@ fn pretokenized_validation_tokenize_effort_and_legacy_multimodal() {
         sglang_processor::load_chat_formatter(None, None, None, Some("chatml")).unwrap();
     for (fmt, mt) in [
         (Some(&ChatFormatter::KimiK3), None),
+        (Some(&ChatFormatter::KimiK31), None),
         (None, Some("kimi_k3")),
         (Some(&legacy_for_kimi), Some("kimi_k3")),
     ] {

@@ -106,6 +106,17 @@ impl crate::PreparedChat {
             }
             return Ok(ids);
         }
+        if let Some(placeholder) = self.image_placeholder {
+            let mut ids = Vec::new();
+            for (index, segment) in segments.iter().enumerate() {
+                if index > 0 {
+                    ids.push(placeholder);
+                }
+                ids.extend(tokenizer.encode_segments(std::slice::from_ref(segment), false)?);
+            }
+            append_continuation(tokenizer, &mut ids, &self.continuation)?;
+            return Ok(ids);
+        }
         tokenizer.encode_chat_with_special_tokens(
             &segments,
             &self.continuation,
