@@ -4848,6 +4848,10 @@ class Scheduler(
             and self.tree_cache.linker is not None
         ):
             return self.tree_cache.linker.prefetch(req)
+        # Override embeds give KV that the token ids alone do not determine; a
+        # buffer-mode staged fetch would bypass the request's empty match.
+        if req.positional_embed_overrides is not None:
+            return None
         if self.enable_hicache_storage or self.enable_lmcache:
             req.init_next_round_input(self.tree_cache, match_mode=PrefixMatchMode.PROBE)
             tree_cache = self.tree_cache
