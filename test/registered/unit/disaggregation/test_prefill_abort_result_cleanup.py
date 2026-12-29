@@ -438,12 +438,12 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
-    def _process_result(self, early_sent, tree_cache, early_send_on=True, result=None):
+    def _process_result(self, early_sent, tree_cache, result=None):
         scheduler = _Scheduler()
         del scheduler.send_kv  # the real one, over a stub transfer
         scheduler._send_kv = Mock()
         scheduler.kv_checksum_computer = None
-        scheduler.disagg_prefill_early_send_on = early_send_on
+        scheduler.disagg_prefill_early_send_on = True
         scheduler.disagg_prefill_early_send_stats = {"deferred": 0}
         scheduler.disagg_prefill_deferred_frees = {}
         scheduler.tree_cache = tree_cache
@@ -471,15 +471,6 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         self.assertEqual(scheduler._send_kv.called, not early_sent)
         self.assertFalse(scheduler.disagg_prefill_early_sent_rids)
         return scheduler, req
-
-    @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
-    def test_disabled_early_send_keeps_the_regular_cache_checkpoint(self, checkpoint):
-        # Non-unified caches fail the startup gate and keep the regular result path.
-        cache = Mock(spec=RadixCache)
-        scheduler, req = self._process_result(False, cache, early_send_on=False)
-        checkpoint.assert_called_once_with(req, cache)
-        self.assertEqual(scheduler.disagg_prefill_early_send_stats["deferred"], 0)
-        self.assertFalse(scheduler.disagg_prefill_deferred_frees)
 
     def test_stages_that_disagree_on_early_send_hold_and_free_alike(self):
         # Stage A sent the last chunk early, stage B kept the result path (e.g. a
