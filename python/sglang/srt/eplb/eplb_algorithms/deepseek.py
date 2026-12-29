@@ -228,26 +228,36 @@ def _reduce_migrations(
     change = slot_load[left] - slot_load[right]
     # Prefer reciprocal swaps, then smaller load changes, then slot order.
     order = np.lexsort((np.abs(change), ~reciprocal[keep]))
-    result = plan.tolist()
+
+    # Index experts by their original plan slot. A displaced expert can still
+    # return home later in a cycle, so only lock slots that are already local.
+    at_slot = slots.tolist()
+    position = at_slot.copy()
+    owners = owner.tolist()
+    loads = slot_load.tolist()
     headroom = room.tolist()
-    used = bytearray(plan.size)
-    for i, j, diff in zip(
-        left[order].tolist(), right[order].tolist(), change[order].tolist(), strict=True
-    ):
-        if used[i] or used[j]:
+    settled = bytearray(plan.size)
+    for expert, target in zip(left[order].tolist(), right[order].tolist(), strict=True):
+        current = position[expert]
+        if settled[current] or settled[target]:
             continue
-        # Other swaps may already have consumed this rank's headroom.
-        a, b = j // capacity, i // capacity
+        # The target may now hold a different expert than the one scored above.
+        displaced = at_slot[target]
+        diff = loads[expert] - loads[displaced]
+        a, b = target // capacity, current // capacity
         if diff > headroom[a] or -diff > headroom[b]:
             continue
         headroom[a] -= diff
         headroom[b] += diff
-        result[i], result[j] = result[j], result[i]
-        used[i] = used[j] = 1
+        at_slot[current], at_slot[target] = displaced, expert
+        position[expert], position[displaced] = target, current
+        settled[target] = 1
+        if owners[displaced] == b:
+            settled[current] = 1
 
     # Within each rank, reuse the old slot when it too holds a singleton.
     # Each restored slot removes one source and one destination on that rank.
-    result = np.asarray(result)
+    result = plan[at_slot]
     movable = unique[result]
     original = old_slot[result]
     local = movable & movable[original] & (original // capacity == rank)

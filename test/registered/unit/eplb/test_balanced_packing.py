@@ -97,6 +97,21 @@ class TestBalancedPacking(CustomTestCase):
 
 
 class TestLocalityPacking(CustomTestCase):
+    def test_three_rank_cycle_keeps_all_weights_local(self):
+        # With one expert per rank, restoring the whole cycle preserves the
+        # peak load. Locking both slots after the first swap leaves two moves.
+        previous = torch.tensor([[1, 2, 0]])
+        layout, _, _ = rebalance_experts(
+            torch.tensor([[[12, 8, 4]]]),
+            num_physical_experts=3,
+            num_local_physical_experts=1,
+            num_groups=None,
+            num_nodes=1,
+            algorithm=EplbAlgorithm.deepseek_locality,
+            previous_layout=previous,
+        )
+        self.assertTrue(torch.equal(layout, previous))
+
     def test_migration_savings_preserve_peak_and_replica_indices(self):
         """The inverse must cover every slot exactly once after rank and slot swaps."""
         gen = torch.Generator().manual_seed(17)
