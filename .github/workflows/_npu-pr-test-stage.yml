@@ -340,21 +340,25 @@ jobs:
             done
             [ "${ok}" = "1" ] || { echo "ERROR: failed to install ${pkg}"; exit 1; }
           }
-          REQUIRED_PIP_PKGS=(tabulate)
-          for pkg in "${REQUIRED_PIP_PKGS[@]}"; do
-            ${PYTHON_FOR_SGLANG} -c "import ${pkg}" 2>/dev/null && { echo "${pkg}: available, skip"; continue; }
+          # Each entry is "<pip requirement>|<import modules to probe>".
+          # The extra entries cover images that predate dependencies declared
+          # in pyproject_npu.toml: meteorjson is a core dependency imported by
+          # sglang.srt, while the OTLP exporters live in the optional tracing
+          # extra, which nightly/full jobs never install (they reuse the image
+          # environment via PYTHONPATH). Probe module names differ from pip
+          # package names, so they are listed explicitly.
+          REQUIRED_PIP_PKGS=(
+            "tabulate|tabulate"
+            "meteorjson>=3.13.0,<4|meteorjson"
+            "opentelemetry-exporter-otlp|opentelemetry.exporter.otlp.proto.grpc.trace_exporter,opentelemetry.exporter.otlp.proto.http.trace_exporter"
+          )
+          for entry in "${REQUIRED_PIP_PKGS[@]}"; do
+            pkg="${entry%%|*}"
+            probe_modules="${entry#*|}"
+            ${PYTHON_FOR_SGLANG} -c "import ${probe_modules}" 2>/dev/null \
+              && { echo "${pkg}: available, skip"; continue; }
             install_pkg "${pkg}"
           done
-
-          # Fallback for images that predate dependencies declared in
-          # pyproject_npu.toml. meteorjson is a core dependency imported by
-          # sglang.srt (arg_utils/load_config), while the OTLP exporters live
-          # in the optional tracing extra, which nightly/full jobs never
-          # install (they reuse the image environment via PYTHONPATH).
-          ${PYTHON_FOR_SGLANG} -c "import meteorjson" 2>/dev/null \
-            || install_pkg "meteorjson>=3.13.0,<4"
-          ${PYTHON_FOR_SGLANG} -c "import opentelemetry.exporter.otlp.proto.grpc.trace_exporter, opentelemetry.exporter.otlp.proto.http.trace_exporter" 2>/dev/null \
-            || install_pkg "opentelemetry-exporter-otlp"
 
           # Fallback for images that predate the pin in pyproject_npu.toml. Checking
           # the version, not the command, so a stale wheel is replaced rather than kept.
@@ -438,7 +442,19 @@ jobs:
             done
             [ "${ok}" = "1" ] || { echo "ERROR: failed to install ${pkg}"; exit 1; }
           }
-          python -c "import tabulate" 2>/dev/null || install_pkg "tabulate"
+          # Each entry is "<pip requirement>|<import modules to probe>".
+          REQUIRED_PIP_PKGS=(
+            "tabulate|tabulate"
+            "meteorjson>=3.13.0,<4|meteorjson"
+            "opentelemetry-exporter-otlp|opentelemetry.exporter.otlp.proto.grpc.trace_exporter,opentelemetry.exporter.otlp.proto.http.trace_exporter"
+          )
+          for entry in "${REQUIRED_PIP_PKGS[@]}"; do
+            pkg="${entry%%|*}"
+            probe_modules="${entry#*|}"
+            python -c "import ${probe_modules}" 2>/dev/null \
+              && { echo "${pkg}: available, skip"; continue; }
+            install_pkg "${pkg}"
+          done
           SGL_EVAL_VERSION=0.1.2
           python -c "import sgl_eval, sys; sys.exit(sgl_eval.__version__ != '${SGL_EVAL_VERSION}')" 2>/dev/null \
             || install_pkg "sgl-eval==${SGL_EVAL_VERSION}"

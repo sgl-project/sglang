@@ -35,7 +35,6 @@ class Span:
     end_time_ns: int = 0
     attributes: Dict[str, Any] = field(default_factory=dict)
     events: List[Dict[str, Any]] = field(default_factory=list)
-    resource_attributes: List[Dict[str, Any]] = field(default_factory=list)
 
 
 class LightweightOtlpCollector:
@@ -113,7 +112,6 @@ class LightweightOtlpCollector:
         """Extract Span objects from OTLP trace data structure."""
         resource_spans = trace_data.get("resource_spans", [])
         for rs in resource_spans:
-            resource_attributes = rs.get("resource", {}).get("attributes", [])
             scope_spans = rs.get("scope_spans", [])
             for ss in scope_spans:
                 spans = ss.get("spans", [])
@@ -127,7 +125,6 @@ class LightweightOtlpCollector:
                         end_time_ns=span_data.get("end_time_unix_nano", 0),
                         attributes=span_data.get("attributes", {}),
                         events=span_data.get("events", []),
-                        resource_attributes=resource_attributes,
                     )
                     self._spans.append(span)
 
@@ -179,7 +176,6 @@ class LightweightOtlpCollector:
         """Extract Span objects from OTLP HTTP JSON format."""
         resource_spans = data.get("resourceSpans", [])
         for rs in resource_spans:
-            resource_attributes = rs.get("resource", {}).get("attributes", [])
             scope_spans = rs.get("scopeSpans", [])
             for ss in scope_spans:
                 spans = ss.get("spans", [])
@@ -193,7 +189,6 @@ class LightweightOtlpCollector:
                         end_time_ns=span_data.get("endTimeUnixNano", 0),
                         attributes=span_data.get("attributes", {}),
                         events=span_data.get("events", []),
-                        resource_attributes=resource_attributes,
                     )
                     self._spans.append(span)
 
