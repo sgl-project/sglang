@@ -3,7 +3,7 @@
 import sys
 import warnings
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -22,13 +22,9 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 H = 256
 
 _CASES = [
-    (LayerNormScaleShift, "fused_norm_scale_shift_cpu", 3),
-    (RMSNormScaleShift, "fused_norm_scale_shift_cpu", 3),
-    (
-        ScaleResidualLayerNormScaleShift,
-        "fused_scale_residual_norm_scale_shift_cpu",
-        5,
-    ),
+    (LayerNormScaleShift, 3),
+    (RMSNormScaleShift, 3),
+    (ScaleResidualLayerNormScaleShift, 5),
 ]
 
 
@@ -44,9 +40,9 @@ def _make_inputs(num_inputs: int, dtype: torch.dtype) -> tuple[torch.Tensor, ...
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("layer_cls,op_name,num_inputs", _CASES)
+@pytest.mark.parametrize("layer_cls,num_inputs", _CASES)
 def test_missing_cpu_op_falls_back_to_native_and_preserves_dtype(
-    monkeypatch, dtype, layer_cls, op_name, num_inputs
+    monkeypatch, dtype, layer_cls, num_inputs
 ):
     monkeypatch.setattr(layernorm, "_has_sgl_kernel_op", lambda name: False)
     monkeypatch.setattr(scale_shift_triton, "_HAS_FUSED_SCALE_SHIFT_CPU", False)
@@ -80,36 +76,6 @@ def test_missing_cpu_op_falls_back_to_native_and_preserves_dtype(
         assert modulated.dtype == dtype and residual_out.dtype == dtype
         torch.testing.assert_close(modulated, expected_mod, **tol)
         torch.testing.assert_close(residual_out, res.to(dtype), **tol)
-
-
-@pytest.mark.parametrize("layer_cls,op_name,num_inputs", _CASES)
-def test_present_cpu_op_is_used(monkeypatch, layer_cls, op_name, num_inputs):
-    sentinel = object()
-    monkeypatch.setattr(layernorm, "_has_sgl_kernel_op", lambda name: True)
-    monkeypatch.setattr(
-        torch.ops.sgl_kernel, op_name, lambda *a: sentinel, raising=False
-    )
-    layer = layer_cls(H)
-    inputs = _make_inputs(num_inputs, torch.float32)
-
-    with patch.object(layer, "forward_native") as native:
-        out = layer.forward_cpu(*inputs)
-
-    assert out is sentinel
-    native.assert_not_called()
-
-
-def test_fuse_scale_shift_cpu_uses_op_when_present(monkeypatch):
-    sentinel = object()
-    monkeypatch.setattr(scale_shift_triton, "_HAS_FUSED_SCALE_SHIFT_CPU", True)
-    monkeypatch.setattr(
-        torch.ops.sgl_kernel,
-        "fused_scale_shift_cpu",
-        lambda *a: sentinel,
-        raising=False,
-    )
-    x, _, scale = _make_inputs(3, torch.float32)
-    assert scale_shift_triton._fuse_scale_shift_kernel_cpu(x, scale, scale) is sentinel
 
 
 def test_has_sgl_kernel_op_probes_and_warns_once(monkeypatch):

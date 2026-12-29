@@ -5,7 +5,6 @@ export const config = {
     "a3",
     "a2"
   ],
-  "groupHardware": false,
   "matchDims": [
     {
       "id": "variant",
