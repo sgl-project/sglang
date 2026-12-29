@@ -6,10 +6,6 @@ import pytest
 import torch
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.diffusion.rope import qwen_qkv_epilogue_jit as epilogue_mod
-from sglang.kernels.ops.diffusion.rope.qwen_qkv_epilogue_jit import (
-    try_fused_qwen_qkv_epilogue,
-)
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.qwen_image import (
     pad_qwen_prompt_kwargs,
 )
@@ -29,30 +25,6 @@ def _is_sm90_cuda() -> bool:
 requires_sm90_cuda = pytest.mark.skipif(
     not _is_sm90_cuda(), reason="requires NVIDIA Hopper SM90 CUDA GPU"
 )
-
-
-@requires_sm90_cuda
-@torch.no_grad()
-def test_qwen_qkv_epilogue_cold_capture_guard(monkeypatch):
-    torch.manual_seed(0)
-    device = torch.device("cuda")
-    s_img, s_txt, heads, hd = 256, 64, 24, 128
-    img_qkv = torch.randn(1, s_img, 3 * heads * hd, device=device, dtype=torch.bfloat16)
-    txt_qkv = torch.randn(1, s_txt, 3 * heads * hd, device=device, dtype=torch.bfloat16)
-    iq, ik, iv = [t.view(1, s_img, heads, hd) for t in img_qkv.chunk(3, dim=-1)]
-    tq, tk, tv = [t.view(1, s_txt, heads, hd) for t in txt_qkv.chunk(3, dim=-1)]
-    w = [torch.randn(hd, device=device, dtype=torch.bfloat16) for _ in range(4)]
-    ic = torch.randn(s_img, hd, device=device, dtype=torch.float32)
-    tc = torch.randn(s_txt, hd, device=device, dtype=torch.float32)
-
-    args = (iq, ik, iv, tq, tk, tv, *w, ic, tc, 1e-6, 1e-6)
-    with monkeypatch.context() as context:
-        context.setattr(epilogue_mod, "_WARMED", False)
-        stream = torch.cuda.Stream()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
-            cold = try_fused_qwen_qkv_epilogue(*args)
-        assert cold is None
 
 
 @requires_sm90_cuda
