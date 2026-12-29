@@ -100,6 +100,7 @@ def test_import_stays_metadata_only():
         "'sglang.kernels.ops.mamba.mamba_state_scatter_triton', "
         "'sglang.srt.hardware_backend.sail.kernels.kda', 'pla', "
         "'sglang.srt.platforms', "
+        "'sglang.kernels.ops.attention.ling.csa_mqa', "
         "'sglang.kernels.ops.attention.dllm_kv_pack', "
         "'sglang.kernels.ops.attention.flash_attention_v4', "
         "'sglang.kernels.ops.attention.dsv4.cute_sparse_mla_h16', "
@@ -174,6 +175,17 @@ def test_backend_directories_register_their_backend():
         )
         if expected is not None or spec.backend in directory_backends.values():
             assert spec.backend is expected, spec
+
+
+def test_ling_csa_kernel_inventory():
+    impls = {
+        "prepare_verify_members": KernelBackend.TRITON,
+        "commit_verify_pending_cuda": KernelBackend.TRITON,
+    }
+    for name, backend in impls.items():
+        op = K.registry.get_backend(f"attention.ling_csa_{name}", backend)
+        assert op.is_available(_SM90) and op.is_available(_SM100)
+        assert not op.is_available(_CPU) and not op.is_available(_HIP)
 
 
 def test_tlx_kernels_register_the_tlx_backend():

@@ -715,6 +715,21 @@ async def validation_exception_handler(request: Request, exc: HTTPException):
     return ORJSONResponse(content=error.model_dump(), status_code=exc.status_code)
 
 
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """Starlette's default 500, plus ``Connection: close``.
+
+    Starlette re-raises after sending this and uvicorn then closes the socket. A
+    pooling proxy that is not told can reuse it and fail another client's request.
+    """
+    return Response(
+        "Internal Server Error",
+        status_code=500,
+        media_type="text/plain",
+        headers={"Connection": "close"},
+    )
+
+
 # Custom exception handlers to change validation error status codes
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
@@ -888,16 +903,6 @@ async def health_generate(request: Request) -> Response:
     return Response(status_code=503)
 
 
-@app.get("/get_model_info")
-async def get_model_info():
-    """Get the model information (deprecated - use /model_info instead)."""
-    logger.warning(
-        "Endpoint '/get_model_info' is deprecated and will be removed in a future version. "
-        "Please use '/model_info' instead."
-    )
-    return await model_info()
-
-
 @app.get("/model_info")
 async def model_info():
     """Get the model information."""
@@ -928,16 +933,6 @@ async def model_info():
         ),
     }
     return msgspec_to_builtins(result)
-
-
-@app.get("/get_server_info")
-async def get_server_info(request: Request):
-    """Get the server information (deprecated - use /server_info instead)."""
-    logger.warning(
-        "Endpoint '/get_server_info' is deprecated and will be removed in a future version. "
-        "Please use '/server_info' instead."
-    )
-    return await server_info(request)
 
 
 @app.get("/server_info")
@@ -1450,16 +1445,6 @@ async def send_weights_to_remote_instance(
         return ORJSONResponse(content, status_code=200)
     else:
         return ORJSONResponse(content, status_code=HTTPStatus.BAD_REQUEST)
-
-
-@app.get("/get_remote_instance_transfer_engine_info")
-async def get_remote_instance_transfer_engine_info(rank: int = None):
-    """Get the server information (deprecated - use /remote_instance_transfer_engine_info instead)."""
-    logger.warning(
-        "Endpoint '/get_remote_instance_transfer_engine_info' is deprecated and will be removed in a future version. "
-        "Please use '/remote_instance_transfer_engine_info' instead."
-    )
-    return await remote_instance_transfer_engine_info(rank=rank)
 
 
 @app.get("/remote_instance_transfer_engine_info")

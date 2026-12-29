@@ -583,10 +583,11 @@ class PrefillBudget:
         # A future block competes for total capacity but writes nothing now.
         self.total_offset += tokens
 
-    def reserve_running_windows(self, reqs, max_new_tokens: Sequence[float]) -> None:
-        """Commit the window rows the running requests ``reqs`` may still add
-        as they decode ``max_new_tokens`` more each; pools of their own commit
-        only their token rows, which `total_offset` charges."""
+    def reserve_running_requests(self, reqs, max_new_tokens: Sequence[float]) -> None:
+        self.total_offset += sum(max_new_tokens)
+
+    def release_running_requests(self, reqs, max_new_tokens: Sequence[float]) -> None:
+        self.total_offset -= sum(max_new_tokens)
 
 
 class SWAPrefillBudget(PrefillBudget):
@@ -603,6 +604,28 @@ class SWAPrefillBudget(PrefillBudget):
         # pool here, but a pure-SWA pool's total is its window.
         self.projects_decodes = not all_swa
         self.req_ring = is_swa_req_ring(self.allocator)
+        self._locked_window_tokens = 0
+        self._post_lock_window_evictable: int | None = None
+
+    @contextmanager
+    def lock_prefix(self, last_node):
+        evictable_before = 0 if self.req_ring else self._window_evictable()
+        prev_locked = self._locked_window_tokens
+        prev_evictable = self._post_lock_window_evictable
+        lock = self.tree_cache.lock(last_node)
+        try:
+            evictable_after = 0 if self.req_ring else self._window_evictable()
+            self._locked_window_tokens = prev_locked + max(
+                0, evictable_before - evictable_after
+            )
+            self._post_lock_window_evictable = (
+                None if self.req_ring else evictable_after
+            )
+            yield
+        finally:
+            self._locked_window_tokens = prev_locked
+            self._post_lock_window_evictable = prev_evictable
+            self.tree_cache.unlock(lock)
 
     def _can_write_tokens(self, need: int) -> bool:
         return super()._can_write_tokens(need) and self.remaining_window_tokens >= need
@@ -637,13 +660,19 @@ class SWAPrefillBudget(PrefillBudget):
             + self._tail_credit()
         )
 
-    @property
-    def remaining_window_tokens(self):
-        evictable = 0 if self.req_ring else self._window_evictable()
+    def _remaining_window_tokens(self, evictable: int | None = None):
+        if self.req_ring:
+            evictable = 0
+        elif evictable is None:
+            evictable = self._window_evictable()
         global_swa_available_size = self.allocator.swa_available_size()
         if is_cp_sharded_padded():
             global_swa_available_size = from_cp_sharded(global_swa_available_size)
         return global_swa_available_size + evictable - self.swa_offset
+
+    @property
+    def remaining_window_tokens(self):
+        return self._remaining_window_tokens()
 
     def swa_tokens(
         self,
@@ -671,7 +700,9 @@ class SWAPrefillBudget(PrefillBudget):
     def swa_never_fits(self, extend_input_len, max_new_tokens, **kwargs):
         needed = self.swa_tokens(extend_input_len, max_new_tokens, **kwargs)
         size_swa = self._window_capacity()
-        return needed > size_swa if self.req_ring else needed >= size_swa
+        if self.req_ring:
+            return needed > size_swa
+        return needed >= max(0, size_swa - self._locked_window_tokens)
 
     def _chunk_cap(
         self,
@@ -679,13 +710,16 @@ class SWAPrefillBudget(PrefillBudget):
         window_host_hit_lengths=None,
         *,
         prefix_tokens=None,
+        remaining_window_tokens=None,
     ):
         # Only the sliding window stays locked between chunks, so a smaller
         # chunk can bound the transient SWA footprint of a longer prompt.
         headroom = self.swa_tokens(
             0, max_new_tokens, window_host_hit_lengths=window_host_hit_lengths
         )
-        cap = int(self.remaining_window_tokens) - headroom
+        if remaining_window_tokens is None:
+            remaining_window_tokens = self.remaining_window_tokens
+        cap = int(remaining_window_tokens) - headroom
         cap = max(0, cap // self.page_size * self.page_size)
         if is_cp_sharded_padded() and cap > 0:
             # Keep SWA availability at the caller; the helper only aligns tokens.
@@ -727,11 +761,10 @@ class SWAPrefillBudget(PrefillBudget):
             chunk_limit=chunk_limit,
             window_host_hit_lengths=window_host_hit_lengths,
         )
-        fits = (
-            needed <= self.remaining_window_tokens
-            if self.req_ring
-            else needed < self.remaining_window_tokens
-        )
+        post_lock_evictable = self._post_lock_window_evictable
+        self._post_lock_window_evictable = None
+        remaining = self._remaining_window_tokens(post_lock_evictable)
+        fits = needed <= remaining if self.req_ring else needed < remaining
         if fits:
             return True, chunk_limit
         # Only permanent shortfalls may shrink a chunk. Transient pressure waits
@@ -747,6 +780,7 @@ class SWAPrefillBudget(PrefillBudget):
                 max_new_tokens,
                 window_host_hit_lengths,
                 prefix_tokens=prefix_tokens,
+                remaining_window_tokens=remaining,
             )
             # A retry can change a match, release pages, or restore a
             # smaller host prefix. Only a fresh request at full capacity
@@ -757,7 +791,7 @@ class SWAPrefillBudget(PrefillBudget):
                 and not self.req_ring
                 and prefix_tokens == 0
                 and not _single_window_tokens(window_host_hit_lengths)
-                and self.remaining_window_tokens == self._window_capacity()
+                and remaining == self._window_capacity()
             )
             if chunk_align:
                 # A cap below the truncation alignment would cut the chunk
@@ -821,7 +855,7 @@ class SWAPrefillBudget(PrefillBudget):
             )
         check = self.swa_tokens(
             write.extend_input_len,
-            write.decode_to_check,
+            write.max_new_tokens,
             chunk_limit=write.chunk_limit,
             window_host_hit_lengths=write.window_host_hit_lengths,
         )
@@ -1550,12 +1584,11 @@ class ChainPrefillBudget(PrefillBudget):
             or write.deferred_max_new_tokens
             or write.checked_input_tokens is not None
             or write.window_host_hit_lengths
-            or write.decode_to_check != write.max_new_tokens
             or write.storage_tokens is not None
         ):
             required = self.request_demand(
                 raw,
-                write.decode_to_check,
+                write.max_new_tokens,
                 chunk_limit=limit,
                 host_hit_lengths=write.window_host_hit_lengths,
                 state_slots=write.state_slots,
@@ -1595,26 +1628,35 @@ class ChainPrefillBudget(PrefillBudget):
         for name, tokens in window_tokens.items():
             self.window_offsets[name] = max(self.window_offsets[name], tokens)
 
-    def reserve_running_windows(self, reqs, max_new_tokens: Sequence[float]) -> None:
-        """Commit to each window what the running requests ``reqs`` may still
-        add to it, decoding ``max_new_tokens`` more each (`DemandPurpose.RUNNING`);
-        this pass's forward rows are unchanged."""
+    def _adjust_running_windows(
+        self, reqs, max_new_tokens: Sequence[float], *, sign: int
+    ) -> None:
         if not self.windows:
             return
         pricing = self.running_window_pricing()
         clip = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+        for req, new_tokens in zip(reqs, max_new_tokens, strict=True):
+            pricing.adjust_window_tokens(
+                self.window_offsets,
+                min(new_tokens, clip),
+                self._retiring_window_rows(req),
+                sign=sign,
+            )
+
+    def reserve_running_requests(self, reqs, max_new_tokens: Sequence[float]) -> None:
+        super().reserve_running_requests(reqs, max_new_tokens)
         # With mixed chunked prefill, `__init__` already counts the row this
         # request decodes in this pass (`num_mixed_decode_tokens`), and the
         # growth counts it again: one row per mixed decode in each window.
         # Accepted, as the token sub-pool counts it twice alike: `total_offset`
         # takes both the mixed decode tokens and each running request's
         # estimated decode.
-        for req, new_tokens in zip(reqs, max_new_tokens):
-            pricing.add_window_tokens(
-                self.window_offsets,
-                min(new_tokens, clip),
-                self._retiring_window_rows(req),
-            )
+        self._adjust_running_windows(reqs, max_new_tokens, sign=1)
+
+    def release_running_requests(self, reqs, max_new_tokens: Sequence[float]) -> None:
+        # Must run before retract_victim resets decode_batch_idx and KV cursors.
+        super().release_running_requests(reqs, max_new_tokens)
+        self._adjust_running_windows(reqs, max_new_tokens, sign=-1)
 
     def running_window_pricing(self) -> RunningWindowPricing:
         """The window bound of a running request in this pool
