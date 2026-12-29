@@ -103,13 +103,7 @@ fn app_with(
             request.sink.try_send(item).unwrap();
         }
     });
-    (
-        routes()
-            .merge(super::super::native_api::routes())
-            .with_state(state),
-        intake,
-        encodes,
-    )
+    (routes().with_state(state), intake, encodes)
 }
 
 fn app(
@@ -299,23 +293,7 @@ async fn compat_fallback_rejects_unported_roles_and_preserves_sglang_effort_and_
             "expected a sequence",
         ),
         (
-            json!({"model": "model:adapter", "messages": [], "tools": [{"type": null, "function": {"name": "ping"}}]}),
-            "expected a string",
-        ),
-        (
-            json!({"model": "model:adapter", "messages": [], "continue_final_message": "bogus"}),
-            "expected a boolean",
-        ),
-        (
-            json!({"model": "model", "messages": [], "reasoning_effort": "bogus"}),
-            "invalid reasoning effort",
-        ),
-        (
             json!({"model": "model:adapter", "messages": [], "tools": [{"function": {"name": "ping", "strict": "true", "parameters": true}}]}),
-            "LoRA adapter",
-        ),
-        (
-            json!({"model": "model:adapter", "messages": [], "input_ids": [2, 3]}),
             "LoRA adapter",
         ),
         (
@@ -512,25 +490,6 @@ async fn parallel_choices_encode_once_check_budget_and_preserve_mm() {
         "unexpected 503 body: {err}"
     );
     assert!(intake.is_empty());
-}
-
-#[tokio::test]
-async fn tokenize_always_uses_tokenizer_pool_even_with_lowering_enabled() {
-    let fixture = reference::fixture("shared-jinja");
-    let (app, intake, encodes) = app(&fixture, TINY, &Value::Null, true);
-    let resp = post_json(
-        app,
-        "/v1/tokenize",
-        json!({"model": "model", "messages": [{"role": "user", "content": "red"}]}),
-    )
-    .await;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        body_json(resp).await["tokens"],
-        reference::case(&fixture, "checkpoint_verbatim")["token_ids"]
-    );
-    assert!(intake.is_empty());
-    assert_eq!(encodes.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

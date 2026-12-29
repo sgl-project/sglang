@@ -97,6 +97,7 @@ pub(crate) fn resolve_chat_reasoning_state(
         sampling,
     )
 }
+
 fn parse_ignore_eos(raw: &Value) -> Result<bool, String> {
     match raw.get("ignore_eos") {
         Some(value) => {
@@ -223,29 +224,41 @@ fn is_effort_off(value: &Value, parse_numeric_str: bool) -> bool {
 }
 
 /// Mirrors `OpenAIServingChat._qwen4_inline_thinking_enabled` (after
-/// `ChatCompletionRequest.normalize_reasoning_inputs`) for pretokenized
-/// `input_ids` requests where the prompt is not rendered locally.
+/// `ChatCompletionRequest.normalize_reasoning_inputs` and
+/// `_normalize_qwen4_request`) for pretokenized `input_ids` requests where the
+/// prompt is not rendered locally.
 fn qwen4_inline_thinking_enabled(body: &Value, defaults: &ChatTemplateKwargs) -> bool {
-    if let Some(ctk) = body.get("chat_template_kwargs").and_then(Value::as_object) {
-        if let Some(enable) = ctk.get("enable_thinking").filter(|v| !v.is_null()) {
-            return !is_py_falsy(enable);
-        }
-        if let Some(effort) = ctk.get("reasoning_effort").filter(|v| !v.is_null()) {
-            return !is_effort_off(effort, false);
-        }
-    }
-    if let Some(kind) = body
-        .get("thinking")
-        .and_then(|thinking| thinking.get("type"))
+    let ctk = body.get("chat_template_kwargs").and_then(Value::as_object);
+    let has_ctk_enable = ctk.is_some_and(|map| map.contains_key("enable_thinking"));
+    if let Some(enable) = ctk
+        .and_then(|map| map.get("enable_thinking"))
         .filter(|v| !v.is_null())
     {
-        return kind != "disabled";
+        return !is_py_falsy(enable);
     }
-    if let Some(effort) = sglang_processor::requested_effort(body) {
+    let requested_effort = sglang_processor::requested_effort(body);
+    if !has_ctk_enable {
+        if let Some(kind) = body
+            .get("thinking")
+            .and_then(|thinking| thinking.get("type"))
+            .filter(|v| !v.is_null())
+        {
+            return kind != "disabled";
+        }
+        if requested_effort.is_none()
+            && let Some(thinking) = sglang_processor::requested_thinking(body)
+        {
+            return thinking;
+        }
+    }
+    if let Some(effort) = ctk
+        .and_then(|map| map.get("reasoning_effort"))
+        .filter(|v| !v.is_null())
+    {
+        return !is_effort_off(effort, false);
+    }
+    if let Some(effort) = requested_effort {
         return !is_effort_off(effort, true);
-    }
-    if let Some(thinking) = sglang_processor::requested_thinking(body) {
-        return thinking;
     }
     if let Some(enable) = defaults.get("enable_thinking").filter(|v| !v.is_null()) {
         return !is_py_falsy(enable);
@@ -274,28 +287,23 @@ fn default_tool_type() -> String {
 /// Declarative `protocol.py` `Tool`/`Function` shape for `messages: []` so
 /// malformed `tools` still 400 at deserialization without running Draft 2020-12
 /// schema validation ahead of `model_error` and `"messages cannot be empty"`.
+#[allow(dead_code)]
 #[derive(Deserialize)]
 struct EmptyMessagesFunction {
-    #[allow(dead_code)]
     name: String,
-    #[allow(dead_code)]
     description: Option<String>,
-    #[allow(dead_code)]
     #[serde(default, deserialize_with = "deserialize_opt_pydantic_bool")]
     strict: Option<bool>,
-    #[allow(dead_code)]
     #[serde(default, deserialize_with = "deserialize_opt_pydantic_bool")]
     defer_loading: Option<bool>,
 }
 
+#[allow(dead_code)]
 #[derive(Deserialize)]
 struct EmptyMessagesTool {
-    #[allow(dead_code)]
     #[serde(rename = "type", default = "default_tool_type")]
     kind: String,
-    #[allow(dead_code)]
     function: EmptyMessagesFunction,
-    #[allow(dead_code)]
     #[serde(default, deserialize_with = "deserialize_opt_pydantic_bool")]
     defer_loading: Option<bool>,
 }
@@ -689,8 +697,7 @@ async fn chat_completions(
                     .as_str()
                     .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
             })
-            .and_then(|message| message["content"].as_str())
-            .map(str::to_owned),
+            .map(|message| message["content"].as_str().unwrap_or_default().to_owned()),
     };
     let rendered_prompt: std::borrow::Cow<'_, str> = match rendered.as_ref() {
         Some(rendered) if rendered.continuation.is_empty() => rendered.prompt.as_str().into(),
@@ -3082,6 +3089,22 @@ mod tests {
                     vec![" clearly."],
                     None,
                     " clearly.",
+                ),
+                false,
+            ),
+            (
+                run(
+                    "qwen4_input_ids_thinking_over_ctk_effort",
+                    "qwen4",
+                    qwen4.clone(),
+                    serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}], "input_ids": [2, 3], "thinking": {"type": "enabled"}, "chat_template_kwargs": {"reasoning_effort": "off"}}),
+                    true,
+                    None,
+                    Some(false),
+                    None,
+                    vec!["Plan.</think>Answer."],
+                    Some("Plan."),
+                    "Answer.",
                 ),
                 false,
             ),

@@ -281,7 +281,12 @@ fn render_chat_prompt(
     if contains_media(&chat["messages"]) {
         validate_tokenize_chat(state, &chat, add_generation_prompt)
             .map_err(|message| (BAD_REQUEST, message))?;
-        return Err((BAD_REQUEST, UNSUPPORTED_MEDIA.into()));
+        let message = if state.server_args.model_config.is_multimodal {
+            UNSUPPORTED_MEDIA
+        } else {
+            TEXT_ONLY_MEDIA
+        };
+        return Err((BAD_REQUEST, message.into()));
     }
     let render_err = |error| (BAD_REQUEST, format!("chat template render failed: {error}"));
     let defaults = &state.server_args.default_chat_template_kwargs;
@@ -767,6 +772,15 @@ mod tests {
             assert_tokenize_error(
                 &text_app,
                 json!({"messages": [{"role": "user", "content": [img.clone()]}], "input_ids": [2, 3]}),
+                TEXT_ONLY_MEDIA,
+            )
+            .await["type"],
+            BAD_REQUEST
+        );
+        assert_eq!(
+            assert_tokenize_error(
+                &text_app,
+                json!({"messages": [{"role": "user", "content": [img.clone()]}]}),
                 TEXT_ONLY_MEDIA,
             )
             .await["type"],
