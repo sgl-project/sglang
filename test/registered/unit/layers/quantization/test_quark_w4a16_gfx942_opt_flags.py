@@ -205,8 +205,7 @@ class TestGfx942TileTableLookup(unittest.TestCase):
                 )
 
     def test_prefill_buckets_keep_block_k_within_lds(self):
-        for shape in SHAPES:
-            table = _gfx942_table(shape)
+        for shape, table in _GFX942_W4A16_OPT_FLAGS.items():
             for gemm in GEMMS:
                 for num_tokens, _ in BUCKET_CASES:
                     if num_tokens <= 512:

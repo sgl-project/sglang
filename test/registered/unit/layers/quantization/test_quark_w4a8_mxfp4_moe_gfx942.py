@@ -8,6 +8,7 @@ compared with triton_kernels' default tiles.
 
 import importlib.util
 import unittest
+from unittest import mock
 
 import torch
 
@@ -19,7 +20,7 @@ from sglang.srt.layers.quantization.quark.schemes import QuarkW4A8MXFp4MoE
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd")
+register_amd_ci(est_time=100, stage="base-b", runner_config="1-gpu-small-amd")
 
 EXPERTS, HIDDEN, TOP_K = 8, 2880, 4
 ALPHA, LIMIT = 1.702, 7.0
@@ -73,16 +74,18 @@ class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
             # Scales near the E8M0 bias keep the outputs finite.
             getattr(layer, f"{name}_weight_scale").random_(116, 121, generator=g)
             getattr(layer, f"{name}_weight_bias").normal_(generator=g)
-        weights = decode and {
-            name: (
-                _decode(
-                    getattr(layer, f"{name}_weight"),
-                    getattr(layer, f"{name}_weight_scale"),
-                ),
-                getattr(layer, f"{name}_weight_bias").double(),
-            )
-            for name in ("w13", "w2")
-        }
+        weights = None
+        if decode:
+            weights = {
+                name: (
+                    _decode(
+                        getattr(layer, f"{name}_weight"),
+                        getattr(layer, f"{name}_weight_scale"),
+                    ),
+                    getattr(layer, f"{name}_weight_bias").double(),
+                )
+                for name in ("w13", "w2")
+            }
         scheme.create_moe_runner(
             layer,
             MoeRunnerConfig(
@@ -146,18 +149,21 @@ class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
             self._check_tiles(intermediate)
 
     def _check_tiles(self, intermediate: int):
-        # Two sizes past the last bucket's own: wrong tiles showed only on large prefills.
+        from triton_kernels.matmul_details import opt_flags
+
         scheme, layer, _ = self._layer(intermediate, experts=128, decode=False)
         moe = scheme._w4a16
         table = moe._w4a16_tile_table
         self.assertIsNotNone(table)
-        for tokens in (1, 8, 32, 128, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536):
+        # Every bucket's largest size, and past the last one: wrong tiles showed only on
+        # large prefills.
+        for tokens in (4, 16, 64, 256, 512, 1536, 3072, 6144, 12288, 32768, 65536):
             with self.subTest(intermediate=intermediate, tokens=tokens):
                 g = torch.Generator(device="cuda").manual_seed(tokens)
                 x = torch.randn(tokens, HIDDEN, device="cuda", generator=g)
                 order = torch.rand(tokens, 128, device="cuda", generator=g)
                 dispatch_output = StandardDispatchOutput(
-                    hidden_states=(0.1 * x).to(torch.bfloat16),
+                    hidden_states=(5 * x).to(torch.bfloat16),  # outweighs the biases
                     hidden_states_scale=None,
                     topk_output=StandardTopKOutput(
                         topk_weights=torch.rand(
@@ -170,12 +176,20 @@ class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
                 outs = []
                 for tiles in (None, table):
                     moe._w4a16_tile_table = tiles
-                    outs.append(
-                        scheme.apply_weights(layer, dispatch_output).hidden_states
-                    )
+                    with mock.patch.object(
+                        opt_flags,
+                        "scoped_opt_flags_constraints",
+                        wraps=opt_flags.scoped_opt_flags_constraints,
+                    ) as scoped:
+                        outs.append(
+                            scheme.apply_weights(layer, dispatch_output).hidden_states
+                        )
+                    self.assertEqual(scoped.call_count, 0 if tiles is None else 2)
                 torch.cuda.synchronize()
                 default, tuned = (out.float() for out in outs)
                 self.assertTrue(torch.isfinite(default).all())
+                error = (tuned - default).norm() / default.norm()
+                self.assertLess(error.item(), 5e-3)
                 torch.testing.assert_close(
                     tuned, default, rtol=2e-2, atol=2e-2 * default.abs().max().item()
                 )
