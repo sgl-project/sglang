@@ -1607,7 +1607,7 @@ class Scheduler(
         self.waiting_queue = IndexedReqList(
             ListKind.WAITING,
             abort=self._abort_waiting,
-            track_predicate=self._may_hold_or_borrow_req_row,
+            track_predicate=self._track_waiting_req,
         )
         # Read on every prefill pass, so cache it.
         self.log_schedule_decisions = get_observability().log_schedule_decisions
@@ -5673,9 +5673,13 @@ class Scheduler(
         )
 
     @staticmethod
-    def _may_hold_or_borrow_req_row(req: Req) -> bool:
-        """Fast predicate for waiting requests that may already own or borrow a row."""
-        return req.kv.holds_kv or (req.session is not None and req.session.streaming)
+    def _track_waiting_req(req: Req) -> bool:
+        """Track potential row holders and health probes on queue entry."""
+        return (
+            req.kv.holds_kv
+            or (req.session is not None and req.session.streaming)
+            or is_health_check_generate_req(req)
+        )
 
     def _holds_or_borrows_req_row(self, req: Req) -> bool:
         """Count rows already owned by a request or its streaming session."""
@@ -7510,6 +7514,15 @@ class Scheduler(
             _accumulate_decode_moment(gang, reqs, step_us)
 
     def _ack_waiting_health_checks(self) -> None:
+        # The tracked set can rule out probes, but only the queue preserves
+        # acknowledgement order after ranking.
+        tracked = self.waiting_queue.tracked_items()
+        if (
+            tracked is not None
+            and len(tracked) < len(self.waiting_queue)
+            and not any(map(is_health_check_generate_req, tracked))
+        ):
+            return
         probes = [r for r in self.waiting_queue if is_health_check_generate_req(r)]
         # A lone probe runs: its forward pass is the check. Behind a prompt or a
         # chunked prefill it would wait out every chunk, so it is acknowledged.
