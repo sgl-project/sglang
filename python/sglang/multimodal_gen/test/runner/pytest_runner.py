@@ -87,15 +87,15 @@ def parse_junit_xml_for_case_results(xml_path: str) -> dict[str, str]:
     root = tree.getroot()
 
     for testcase in root.iter("testcase"):
-        if testcase.find("skipped") is not None:
-            continue
-
         name = testcase.get("name", "")
         if "[" not in name or "]" not in name:
             continue
 
         case_id = name[name.index("[") + 1 : name.index("]")]
-        if testcase.find("failure") is not None:
+        # Coverage counts a skipped case as accounted for, not as missing.
+        if testcase.find("skipped") is not None:
+            case_results[case_id] = "skip"
+        elif testcase.find("failure") is not None:
             case_results[case_id] = "fail"
         elif testcase.find("error") is not None:
             case_results[case_id] = "error"
