@@ -228,6 +228,32 @@ def _convert_to_number(value: str) -> Any:
         return value
 
 
+def _is_rewritten_number(value: Any, raw: str) -> bool:
+    # A parsed number that does not serialize back to the raw text (4711.250,
+    # 12345678E123, overflow to Infinity) has lost the original identifier.
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and json.dumps(value) != raw.strip()
+    )
+
+
+def _type_list_allows_string(
+    func_name: str, arg_key: str, defined_tools: List[Tool]
+) -> bool:
+    # infer_type_from_json_schema collapses ["number", "string"] to "number";
+    # the schema still allows the raw text to stay a string.
+    name2tool = {tool.function.name: tool for tool in defined_tools}
+    if func_name not in name2tool:
+        return False
+    field = get_schema_properties(name2tool[func_name].function.parameters).get(arg_key)
+    return (
+        isinstance(field, dict)
+        and isinstance(field.get("type"), list)
+        and "string" in field["type"]
+    )
+
+
 def parse_arguments(
     json_value: str, arg_type: Optional[str] = None
 ) -> Tuple[Any, bool]:
@@ -859,8 +885,19 @@ class Glm4MoeDetector(BaseFormatDetector):
                 else:
                     arguments[arg_key] = str(parsed_value)
             elif arg_type is None:
-                # If type is not defined, keep the parsed value as-is
-                arguments[arg_key] = parsed_value if is_good_json else arg_value
+                # If type is not defined, keep the parsed value as-is, unless
+                # parsing rewrote a number-looking identifier.
+                if is_good_json and _is_rewritten_number(parsed_value, arg_value):
+                    arguments[arg_key] = arg_value
+                else:
+                    arguments[arg_key] = parsed_value if is_good_json else arg_value
+            elif (
+                arg_type in ("number", "integer")
+                and is_good_json
+                and _is_rewritten_number(parsed_value, arg_value)
+                and _type_list_allows_string(func_name, arg_key, tools)
+            ):
+                arguments[arg_key] = arg_value
             else:
                 # For other types (number, object, array, etc.), use parsed value
                 arguments[arg_key] = parsed_value if is_good_json else arg_value

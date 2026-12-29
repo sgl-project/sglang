@@ -2,6 +2,7 @@ import json
 import unittest
 
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
+from sglang.srt.function_call.glm4_moe_detector import Glm4MoeDetector
 from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -107,6 +108,58 @@ class TestGlm47SchemaTypes(CustomTestCase):
             {"value": "null"},
             {"value": '"null"'},
         )
+
+    def test_number_looking_identifiers_are_not_rewritten(self):
+        """A number that cannot round-trip to its raw text stays a string
+        when the schema allows one; declared numbers keep numeric parsing."""
+        fields = [
+            {},
+            {"anyOf": [{"type": "string"}, {"type": "number"}]},
+            {"anyOf": [{"type": "number"}, {"type": "string"}]},
+            {"type": ["string", "number"]},
+            {"type": ["number", "string"]},
+        ]
+        for field in fields:
+            schema = {"type": "object", "properties": {"value": field}}
+            for raw in ("12345678E123", "4711.250", "12345678E512", "1e5", "512.50"):
+                self.check_arguments(schema, {"value": raw})
+            for value in (42, 512.5, -42, 123456789012345678901234567890):
+                self.check_arguments(schema, {"value": value})
+        for value in (True, None):
+            self.check_arguments(
+                {"type": "object", "properties": {"value": {}}}, {"value": value}
+            )
+        number_schema = {
+            "type": "object",
+            "properties": {"value": {"type": "number"}},
+        }
+        self.check_arguments(number_schema, {"value": 4711.25}, {"value": "4711.250"})
+        self.check_arguments(number_schema, {"value": 100000.0}, {"value": "1e5"})
+
+    def test_glm4_number_looking_identifiers_are_not_rewritten(self):
+        # String-inferred fields are covered separately; these are the
+        # untyped and number-first union fields.
+        fields = [
+            {},
+            {"type": ["number", "string"]},
+        ]
+        for field in fields:
+            tools = [
+                Tool(
+                    type="function",
+                    function=Function(
+                        name="inspect",
+                        parameters={"type": "object", "properties": {"value": field}},
+                    ),
+                )
+            ]
+            for raw in ("12345678E123", "4711.250", "12345678E512"):
+                text = (
+                    "<tool_call>inspect\n<arg_key>value</arg_key>\n"
+                    f"<arg_value>{raw}</arg_value>\n</tool_call>"
+                )
+                calls = Glm4MoeDetector().detect_and_parse(text, tools).calls
+                self.assertEqual(json.loads(calls[0].parameters), {"value": raw})
 
     def test_python_only_literals_are_returned_as_text(self):
         """A Python complex number cannot be serialized as a JSON argument."""
