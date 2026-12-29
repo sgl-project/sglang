@@ -193,9 +193,9 @@ repos:
         pass_filenames: false
       - id: clippy-rust-workspace
         name: clippy rust/ workspace (auto-fix)
-        # Apply machine-applicable fixes, then fail on anything left
-        # (combining --fix with -D warnings can abort the fix phase). The next step
-        # lints the media-fetch tests, which --workspace skips. protoc
+        # Three steps: apply machine-applicable fixes, then fail on anything
+        # left (combining --fix with -D warnings can abort the fix phase), then
+        # lint the media-fetch tests, which --workspace skips. protoc
         # is not required: the shared protocol crate falls back to a vendored binary.
         # sglang-server uses Linux-only APIs and nothing depends on it, so macOS skips it.
         entry: bash -c 'cd rust && EXCLUDE=; [ "$(uname)" = Darwin ] && EXCLUDE="--exclude sglang-server"; cargo clippy --workspace $EXCLUDE --fix --allow-dirty --allow-staged && cargo clippy --workspace $EXCLUDE -- -D warnings && cargo clippy -p sglang-media-fetch --all-targets -- -D warnings && cargo clippy --manifest-path sglang-radix-tree/Cargo.toml --locked --all-targets --no-default-features --features tch/doc-only -- -D warnings'

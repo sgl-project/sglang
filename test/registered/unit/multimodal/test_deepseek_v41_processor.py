@@ -236,6 +236,7 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
         prepared held a host copy of every image at once, and ran the copies on
         the event loop."""
         live, peak, copy_threads = [0], [0], []
+        prepare = self.processor._patchify
 
         class StagedPatches:
             def __init__(self, patches):
@@ -248,16 +249,13 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
                 copy_threads.append(threading.current_thread())
                 return self.patches
 
-        def staged_patchify(image, config):
-            patches, *grid = patchify_image(image, config)
+        def staged_patchify(image):
+            patches, *grid = prepare(image)
             return (StagedPatches(patches), *grid)
 
         ids, images = self._prompt([_image("tall"), _image("wide"), _image("square")])
         with (
-            patch(
-                "sglang.srt.multimodal.processors.deepseek_v41.patchify_image",
-                staged_patchify,
-            ),
+            patch.object(self.processor, "_patchify", staged_patchify),
             patch.object(
                 DeepseekV41ImageProcessor,
                 "keep_mm_features_on_device",

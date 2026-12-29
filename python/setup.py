@@ -104,25 +104,6 @@ def _cargo_workspace_metadata():
     return document
 
 
-def _match_by_substring(declared, tokens):
-    """Match tokens as case-insensitive substrings of extension names."""
-    matched = set()
-    unmatched = []
-    for token in tokens:
-        hits = {ext.name for ext in declared if token in ext.name.lower()}
-        if hits:
-            matched |= hits
-        else:
-            unmatched.append(token)
-    if unmatched:
-        declared_names = sorted(ext.name for ext in declared)
-        raise ValueError(
-            f"{_BUILD_RUST_EXTS_ENV} matched no discovered Rust extension for: {unmatched}; "
-            f"discovered extensions are {declared_names}"
-        )
-    return [ext for ext in declared if ext.name in matched]
-
-
 def _discovered_rust_extensions():
     """One RustExtension per workspace crate declaring a python-module."""
     extensions = []
@@ -175,7 +156,14 @@ def _selected_rust_extensions(declared):
             f"{_BUILD_RUST_EXTS_ENV}={raw!r} has an empty item; unset it or use "
             "'all', 'none', or a comma-separated list of extension names"
         )
-    return _match_by_substring(declared=declared, tokens=tokens)
+    names = [ext.name for ext in declared]
+    unmatched = [t for t in tokens if not any(t in name.lower() for name in names)]
+    if unmatched:
+        raise ValueError(
+            f"{_BUILD_RUST_EXTS_ENV} matched no discovered Rust extension for: {unmatched}; "
+            f"discovered extensions are {sorted(names)}"
+        )
+    return [ext for ext in declared if any(t in ext.name.lower() for t in tokens)]
 
 
 def _declared_rust_extensions():
