@@ -16,22 +16,29 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-# Quantization block ("tile") of the packed DSA KV record: the latent is
+# Quantization block ("tile") of the C8 DSA KV record: the latent is
 # quantized DSA_KV_QUANT_BLOCK_SIZE elements at a time, one FP32 scale per
 # block. It is the tile_size MLAProlog writes with and the sparse-attention
 # read takes; 128 is the only value the NPU operators validate today.
 DSA_KV_QUANT_BLOCK_SIZE = 128
+DSA_MXFP4_BLOCK_SIZE = 32
+
+
+def mxfp4_dsa_row_bytes(kv_lora_rank: int, rope_dim: int) -> int:
+    """Two E2M1 values per byte, one E8M0 scale per block, then BF16 RoPE."""
+    return kv_lora_rank // 2 + kv_lora_rank // DSA_MXFP4_BLOCK_SIZE + 2 * rope_dim
+
 
 _NPU_NON_ARCH35_KV_CACHE_DTYPES = (
     "bf16, bfloat16, int8, or auto with a non-FP8 checkpoint"
 )
-_NPU_ARCH35_KV_CACHE_DTYPES = "bf16, bfloat16, fp8_e4m3, or auto"
+_NPU_ARCH35_KV_CACHE_DTYPES = "bf16, bfloat16, fp8_e4m3, mxfp4, or auto"
 
 
 class PackedQuantKvCapability(msgspec.Struct, frozen=True, kw_only=True):
     kv_cache_dtype: torch.dtype
     # Main MLA KV is stored as one packed record per token:
-    # quantized latent | bf16 rope | per-tile scales (DSA_KV_QUANT_BLOCK_SIZE).
+    # C8 stores scales after RoPE, C4 stores E8M0 scales before RoPE.
     main_kv_packed: bool
     main_kv_scale_dtype: Optional[torch.dtype]
     # The DSA indexer K cache is quantized with a per-token scale buffer.
@@ -51,14 +58,16 @@ def resolve_kv_capability(
     is_arch35: bool,
     soc_name: str,
 ) -> PackedQuantKvCapability:
-    if kv_cache_dtype == torch.float8_e4m3fn:
+    if kv_cache_dtype in (torch.float8_e4m3fn, torch.uint8):
+        # uint8 carries two E2M1 values per byte, with E8M0 block scales.
+        c4 = kv_cache_dtype == torch.uint8
         if is_arch35:
             return PackedQuantKvCapability(
                 kv_cache_dtype=kv_cache_dtype,
                 main_kv_packed=True,
-                main_kv_scale_dtype=torch.float32,
+                main_kv_scale_dtype=torch.uint8 if c4 else torch.float32,
                 indexer_quant=True,
-                indexer_kv_dtype=kv_cache_dtype,
+                indexer_kv_dtype=torch.float8_e4m3fn,
                 indexer_scale_dtype=torch.float32,
             )
         return PackedQuantKvCapability(
@@ -70,7 +79,7 @@ def resolve_kv_capability(
             indexer_scale_dtype=None,
             unsupported_reason=(
                 f"DSA models cannot use a {kv_cache_dtype} KV cache on this NPU "
-                f"({soc_name}): the packed FP8 DSA KV record requires an Ascend "
+                f"({soc_name}): the packed FP8/MXFP4 DSA KV record requires an Ascend "
                 "arch35 NPU. Supported --kv-cache-dtype values for DSA models on "
                 f"this device: {_NPU_NON_ARCH35_KV_CACHE_DTYPES}."
             ),

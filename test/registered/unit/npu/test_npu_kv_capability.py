@@ -105,7 +105,19 @@ class _NpuPatchedTestCase(CustomTestCase):
 
 
 class TestResolveKvCapability(CustomTestCase):
-    def test_only_e4m3_on_arch35_is_packed(self):
+    def test_mxfp4_keeps_fp8_indexer(self):
+        cap = resolve_kv_capability(
+            kv_cache_dtype=torch.uint8, is_arch35=True, soc_name="A5"
+        )
+        self.assertTrue(cap.main_kv_packed)
+        self.assertEqual(
+            resolve_indexer_quant_mode(None, torch.uint8), QUANT_MODE_TOKEN_FP8
+        )
+        self.assertEqual(cap.main_kv_scale_dtype, torch.uint8)
+        self.assertEqual(cap.indexer_kv_dtype, torch.float8_e4m3fn)
+        self.assertEqual(cap.indexer_scale_dtype, torch.float32)
+
+    def test_unpacked_dtypes(self):
         """Other dtypes, one-byte e5m2 included, keep the unpacked layout."""
         for dtype in (torch.bfloat16, torch.float16, torch.float8_e5m2):
             for is_arch35 in (True, False):
@@ -154,6 +166,8 @@ class TestMlaKvCacheDim(CustomTestCase):
 
     def test_packed_row_width_follows_the_dtype(self):
         """The packed record is the one-byte quantized dtype's row width."""
+        with patch.object(sizing_helpers, "_is_npu", True):
+            self.assertEqual(self._dim(torch.uint8), 400)
         self.assertEqual(self._dim(FP8), PACKED_KV_CACHE_DIM)
         self.assertEqual(self._dim(INT8), PACKED_KV_CACHE_DIM)
         self.assertEqual(self._dim(torch.float8_e5m2), 576)
@@ -205,6 +219,50 @@ def _build_pool(
 
 
 class TestNpuMlaPoolLayout(CustomTestCase):
+    def test_mxfp4_record_layout(self):
+        pool = _build_pool(torch.uint8, page_size=16, kv_cache_dim=400)
+        latent = torch.zeros(2, 1, 512, dtype=torch.bfloat16)
+        rope = torch.arange(128, dtype=torch.bfloat16).view(2, 1, 64)
+        data = torch.full((2, 256), 0xC2, dtype=torch.uint8)
+        scales = torch.arange(32, dtype=torch.uint8).view(2, 8, 2)
+        with patch.object(memory_pool_npu, "torch_npu", create=True) as npu:
+            npu.npu_dynamic_mx_quant.return_value = data, scales
+            rows = pool._pack_dsa_quant_kv_cache(latent, rope)
+            self.assertEqual(
+                npu.npu_dynamic_mx_quant.call_args.kwargs["block_size"], 32
+            )
+        torch.testing.assert_close(rows[:, :256], data)
+        torch.testing.assert_close(rows[:, 256:272], scales.flatten(1))
+        torch.testing.assert_close(rows[:, 272:].view(torch.bfloat16), rope[:, 0])
+
+    def test_mxfp4_paged_attention(self):
+        def unpack(data, scales, *, src_type, dst_type):
+            self.assertEqual(scales.shape, (data.shape[0], 8, 2))
+            return data.repeat_interleave(2, dim=-1).to(dst_type)
+
+        cache = torch.zeros(4, 128, 1, 400, dtype=torch.uint8)
+        cache[..., :256] = torch.arange(1, 5).view(4, 1, 1, 1)
+        table = torch.tensor([[2, 0, -1], [1, 3, -1]], dtype=torch.int32)[:, :2]
+        # The first query cannot see token 128. The second batch spans two chunks.
+        idx = torch.tensor([[127, 128, -1]], dtype=torch.int32).repeat(66, 1)
+        idx[-1].fill_(-1)
+        q = torch.zeros(66, 1, 512, dtype=torch.float16)
+        with patch("torch_npu.npu_anti_mx_quant", side_effect=unpack):
+            result = AscendAttnBackend._forward_mxfp4_sparse(
+                q,
+                q[..., :64],
+                cache,
+                idx,
+                table,
+                torch.tensor([2, 66]),
+                torch.tensor([129, 192]),
+                1.0,
+            )
+        expected = torch.full_like(q, 3)
+        expected[1] = 2
+        expected[-1] = 0
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
     def assertLayerIdsAlign(self, pool, expected, expected_state):
         ptrs, _, item_lens = pool.get_contiguous_buf_infos()
         layer_ids = pool.get_kv_layer_ids()
@@ -895,6 +953,7 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
         # INT8 main KV defaults to INT8 index K plus one FP16 scale.
         for dtype, arch35, indexer_kv_cache_dtype, per_token in (
             (FP8, True, None, 132),
+            (torch.uint8, True, None, 132),
             (torch.bfloat16, False, None, 256),
             (INT8, False, None, 130),
             (torch.bfloat16, False, "int8", 130),
@@ -912,7 +971,8 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
                     indexer_quant_mode=resolve_indexer_quant_mode(
                         indexer_kv_cache_dtype, dtype
                     ),
-                    page_size=16 if dtype == FP8 else 4,
+                    page_size=16 if dtype in (FP8, torch.uint8) else 4,
+                    kv_cache_dim=400 if dtype == torch.uint8 else PACKED_KV_CACHE_DIM,
                 )
                 self.assertEqual(self._pool_indexer_bytes_per_token(pool), per_token)
 

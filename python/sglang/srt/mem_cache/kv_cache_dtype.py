@@ -170,6 +170,8 @@ def configure_kv_cache_dtype(
             kv_cache_dtype = fp8_dtype
         else:
             kv_cache_dtype = torch.float8_e4m3fn
+    elif server_args_kv_cache_dtype == "mxfp4":
+        kv_cache_dtype = torch.uint8
     elif server_args_kv_cache_dtype == "mxfp8":
         kv_cache_dtype = torch.float8_e4m3fn
     elif server_args_kv_cache_dtype in ("bf16", "bfloat16"):
@@ -270,7 +272,7 @@ def resolve_indexer_quant_mode(
     """Map --indexer-kv-cache-dtype to a quantized-indexer recipe for the
     NPU DSA indexer cache.
 
-    None inherits the configuration's behavior: an FP8 main KV cache keeps
+    MXFP4 main KV defaults to token-wise FP8 index keys. FP8 main KV keeps
     the default block-32 MXFP8 indexer (quant_mode 3) -- or the token-wise
     FP8 indexer (quant_mode 1) when kpool_compressed, because the
     kpool-compressed DSA indexer (pool_key_indexer) supports only the
@@ -288,6 +290,8 @@ def resolve_indexer_quant_mode(
     models, which the kpool-compressed indexer cannot read.
     """
     if indexer_kv_cache_dtype is None:
+        if main_kv_cache_dtype == torch.uint8:
+            return QUANT_MODE_TOKEN_FP8
         if main_kv_cache_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
             return QUANT_MODE_TOKEN_FP8 if kpool_compressed else QUANT_MODE_MXFP8
         return None
@@ -307,6 +311,8 @@ def resolve_indexer_quant_mode(
         torch.float8_e4m3fn,
         torch.float8_e4m3fnuz,
     )
+    if quant_mode == QUANT_MODE_TOKEN_INT8 and main_kv_cache_dtype == torch.uint8:
+        raise ValueError("--indexer-kv-cache-dtype int8 is incompatible with MXFP4 KV")
     if quant_mode == QUANT_MODE_TOKEN_INT8 and is_fp8_main:
         raise ValueError(
             f"--indexer-kv-cache-dtype={indexer_kv_cache_dtype} requires a "

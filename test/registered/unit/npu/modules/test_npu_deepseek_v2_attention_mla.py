@@ -126,7 +126,11 @@ def _forward_batch(**attrs) -> Any:
 
 
 def _dcp_backend():
-    return SimpleNamespace(uses_dcp_partial_attention=lambda fb: False, page_size=1)
+    return SimpleNamespace(
+        uses_dcp_partial_attention=lambda fb: False,
+        page_size=1,
+        token_to_kv_pool=SimpleNamespace(dtype=_DTYPE),
+    )
 
 
 def _tp_context(latent_width):
