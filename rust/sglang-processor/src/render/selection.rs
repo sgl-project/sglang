@@ -239,22 +239,33 @@ fn resolve_encoding_override(
     loaded_err: bool,
     response_template: bool,
 ) -> Option<(Option<ChatFormatter>, Option<String>)> {
+    let trimmed = display_name_lower.trim_end_matches('/');
+    let display_basename = trimmed.rsplit_once('/').map_or(trimmed, |(_, base)| base);
+    let kimi_fallback_name = if identity.model_type.is_none() && identity.architectures.is_empty() {
+        display_basename
+    } else {
+        ""
+    };
     // `chat_encoding.resolve_chat_encoding_spec` gives the configured parser precedence.
     match config.tool_call_parser.as_deref() {
         Some("deepseekv41") => return Some(deepseek_formatter(config, true, true)),
         Some("deepseekv4") => return Some(deepseek_formatter(config, false, true)),
         Some("deepseekv32") => return Some((Some(deepseek_v32_compat(response_template)), None)),
-        Some("kimi_k3") => return Some((Some(ChatFormatter::KimiK3), None)),
+        Some("kimi_k3") => {
+            return Some((
+                Some(ChatFormatter::kimi_k3_for(
+                    identity.model_type.as_deref(),
+                    kimi_fallback_name,
+                )),
+                None,
+            ));
+        }
         _ => {}
     }
     // A router configured with a tokenizer file and a model ID can lack
     // config.json. Use Dynamo's checkpoint name detection in that case.
     if identity.model_type.is_none() && identity.architectures.is_empty() && loaded_err {
-        let name = display_name_lower
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or_default();
+        let name = display_basename;
         if dynamo_renderer::deepseek_formatter_for(&None, name).is_some() {
             let version = name
                 .strip_prefix("deepseek")
@@ -278,9 +289,15 @@ fn resolve_encoding_override(
     let is_kimi_k3 = identity.is_kimi_k3()
         || (identity.model_type.is_none()
             && identity.architectures.is_empty()
-            && kimi_k3_formatter_for(model_type_lower, display_name_lower, true).is_some());
+            && kimi_k3_formatter_for(model_type_lower, display_basename, true).is_some());
     if is_kimi_k3 {
-        return Some((Some(ChatFormatter::KimiK3), None));
+        return Some((
+            Some(ChatFormatter::kimi_k3_for(
+                identity.model_type.as_deref(),
+                kimi_fallback_name,
+            )),
+            None,
+        ));
     }
     if identity.is_inkling()
         && let Some(formatter) =
@@ -703,7 +720,10 @@ mod tests {
             });
             assert!(error.is_none(), "{label}: {error:?}");
             let formatter = formatter.unwrap();
-            assert!(!matches!(formatter, ChatFormatter::KimiK3), "{label}");
+            assert!(
+                !matches!(formatter, ChatFormatter::KimiK3 | ChatFormatter::KimiK31),
+                "{label}"
+            );
             assert_eq!(
                 formatter.render(&request()).unwrap(),
                 "CUSTOM Be concise.",
@@ -785,6 +805,36 @@ mod tests {
         .unwrap();
         let (prompt, cont) = plain.render_template(&typed, &args).unwrap();
         assert_eq!((prompt.into_text(), cont), ("user:Hi".into(), "Hel".into()));
+    }
+
+    #[test]
+    fn kimi_k31_model_type_selects_k31_variant() {
+        let dir = write_checkpoint(
+            "kimi-k31-type",
+            Some(r#"{"model_type":"kimi_k31"}"#),
+            Some("{}"),
+        );
+        for tool_call_parser in [None, Some("kimi_k3".into())] {
+            let selected = select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: dir.0.to_string_lossy().into_owned(),
+                tool_call_parser,
+                ..Default::default()
+            })
+            .0
+            .unwrap();
+            assert!(matches!(selected, ChatFormatter::KimiK31));
+        }
+
+        // Without config.json, display-name fallback still selects K3.1.
+        let no_cfg = write_checkpoint("kimi-no-config", None, Some("{}"));
+        let selected = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: no_cfg.0.to_string_lossy().into_owned(),
+            model_path: "moonshotai/Kimi-K3.1".into(),
+            ..Default::default()
+        })
+        .0
+        .unwrap();
+        assert!(matches!(selected, ChatFormatter::KimiK31));
     }
 
     #[test]
