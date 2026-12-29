@@ -21,6 +21,7 @@ import uuid
 from abc import ABC, abstractmethod
 from bisect import bisect_left
 from collections.abc import Sequence
+from contextlib import ExitStack
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -58,6 +59,7 @@ from sglang.srt.weight_cache.coordinator import (
     decode_payloads,
     sync_ranks,
 )
+from sglang.srt.weight_cache.legacy_ipc import LegacyIpcReader
 from sglang.srt.weight_cache.schema import LoadSpec, SnapshotManifest, StorageMeta
 from sglang.srt.weight_cache.transport import VmmWeightStorage, WeightTransport
 from sglang.srt.weight_cache.utils import (
@@ -103,6 +105,7 @@ class WeightsOrigin(enum.Enum):
     """Where one rank's weights came from. Whether a snapshot's storages were
     copied or mapped is the transport's concern; see shares_weights."""
 
+    LEGACY_IPC = "legacy_ipc"
     RAW = "raw"  # loaded from the checkpoint
     SNAPSHOT = "snapshot"  # installed from a snapshot
 
@@ -118,6 +121,7 @@ class PreLoadAgree(
     fallback_format: tuple[str, str]
     # The same order and same-destination shortcut must apply on every rank.
     sources: tuple[tuple[str, bool], ...]
+    discovery_key: Optional[bytes] = b""
 
 
 class SelectedVersion(
@@ -250,9 +254,28 @@ class _SnapshotBackend(ABC):
 class SnapshotSource(_SnapshotBackend):
     """Rank-local reads. Each backend must enforce its own I/O timeouts.
 
-    SnapshotLoader owns all collectives and budgets retries on Pending.
+    WeightSnapshotLoader owns all collectives and budgets retries on Pending.
     It cannot interrupt an in-flight marker read or manifest lookup.
     """
+
+    def discover_publication(
+        self,
+        *,
+        model_config: ModelConfig,
+        device_config: DeviceConfig,
+        get_spec: Callable[[], LoadSpec],
+        collective: bool,
+    ) -> bytes | LegacyIpcReader | None:
+        """Optional rank-local discovery before reading a shared marker.
+
+        Return a discovery key shared by all ranks, or None for local absence.
+        Local daemons may serve named tensors instead of a snapshot. No rank
+        may request handles before agreement on a collective load.
+        """
+        return b""
+
+    def on_loaded(self, *, manifest: SnapshotManifest) -> None:
+        """Observe successful installation, e.g. to monitor a local owner."""
 
     @abstractmethod
     def get_committed_version(self, *, group_tag: str) -> Optional[Union[str, Pending]]:
@@ -271,7 +294,9 @@ class SnapshotSource(_SnapshotBackend):
         ranks. The manifest and reader transport stay local to this rank.
         """
 
-    def validate_fallback(self, *, spec: LoadSpec, device_config: DeviceConfig) -> None:
+    def validate_fallback(
+        self, *, spec: Optional[LoadSpec], device_config: DeviceConfig
+    ) -> None:
         """Veto a lower-priority source or raw load if a second copy may not fit."""
 
     def validate_manifest(self, *, spec: LoadSpec, manifest: SnapshotManifest) -> None:
@@ -319,6 +344,16 @@ class SnapshotPublisher(_SnapshotBackend):
         """
 
 
+class SnapshotSelection(msgspec.Struct, frozen=True, kw_only=True):
+    """One load decision. A missing daemon can skip checkpoint fingerprinting."""
+
+    spec: Optional[LoadSpec] = None
+    raw_only_reason: Optional[str] = None
+    source: Optional[SnapshotSource] = None
+    manifest: Optional[SnapshotManifest] = None
+    legacy_reader: Optional[LegacyIpcReader] = None
+
+
 def _backend_id(backend: _SnapshotBackend) -> str:
     """Stable across ranks, independent of rank-local endpoints."""
     return (
@@ -326,7 +361,7 @@ def _backend_id(backend: _SnapshotBackend) -> str:
     )
 
 
-class SnapshotLoader(BaseModelLoader):
+class WeightSnapshotLoader(BaseModelLoader):
     """Coordinate a snapshot read, checkpoint load and optional publication.
 
     Sources are tried in order until all ranks find the same version. A
@@ -355,12 +390,17 @@ class SnapshotLoader(BaseModelLoader):
         *,
         sources: Sequence[SnapshotSource] = (),
         publisher: Optional[SnapshotPublisher] = None,
+        spec: Optional[LoadSpec] = None,
         max_pending_wait: float = 300.0,
     ):
         super().__init__(load_config)
         self.sources = tuple(sources)
         if not self.sources and publisher is None:
             raise ValueError("A snapshot load needs a source or a publisher")
+        # A daemon identifies the checkpoint before choosing its publisher.
+        if spec is not None and self.sources:
+            raise ValueError("Only a publisher-only load may supply a LoadSpec")
+        self._owner_spec = spec
         self.publisher = publisher
         self._max_pending_wait = max_pending_wait
         self._transport: Optional[WeightTransport] = None
@@ -540,107 +580,188 @@ class SnapshotLoader(BaseModelLoader):
         self.has_shared_weights = False
         self.preloaded_weights_bytes = 0
 
+    def _build_spec(
+        self, model_config: ModelConfig, device_config: DeviceConfig
+    ) -> LoadSpec:
+        checkpoint_ids = {
+            source.checkpoint_id(model_config)
+            for source in self.sources
+            if source is not self.publisher
+        }
+        if self.publisher is not None:
+            checkpoint_ids.add(self.publisher.checkpoint_id(model_config))
+        if len(checkpoint_ids) != 1:
+            raise ValueError("Snapshot backends disagree on checkpoint identity")
+        return build_load_spec(
+            model_config,
+            checkpoint_id=checkpoint_ids.pop(),
+            device=device_config.device,
+            draft_model_idx=self.load_config.draft_model_idx,
+        )
+
+    def _preload_agreement(
+        self, *, selection: SnapshotSelection, discovery_key: Optional[bytes]
+    ) -> PreLoadAgree:
+        spec = selection.spec
+        source_ids = tuple(_backend_id(s) for s in self.sources)
+        if len(set(source_ids)) != len(source_ids):
+            raise ValueError("Snapshot sources need distinct backend_id values")
+        return PreLoadAgree(
+            group_spec_digest=spec.digest(include_rank=False)
+            if spec is not None
+            else "",
+            eligible=selection.raw_only_reason is None,
+            publisher_id=_backend_id(self.publisher)
+            if self.publisher is not None
+            else None,
+            fallback_format=load_format_identity(self.load_config.fallback_load_format),
+            sources=tuple(
+                (key, s is self.publisher) for key, s in zip(source_ids, self.sources)
+            ),
+            discovery_key=discovery_key,
+        )
+
+    def _checkpoint_selection(
+        self, model_config: ModelConfig, device_config: DeviceConfig
+    ) -> SnapshotSelection:
+        spec = self._owner_spec or self._build_spec(model_config, device_config)
+        reason = snapshot_support(spec)
+        # ModelOpt requests can share an unquantized checkpoint's spec.
+        if reason is None and (
+            getattr(model_config, "modelopt_quant", None)
+            or getattr(self.load_config.modelopt_config, "quant", None)
+        ):
+            reason = "ModelOpt quantization requires a raw load"
+        return SnapshotSelection(spec=spec, raw_only_reason=reason)
+
+    def _discover_and_agree(
+        self,
+        *,
+        source: Optional[SnapshotSource],
+        selection: SnapshotSelection,
+        model_config: ModelConfig,
+        device_config: DeviceConfig,
+        group: Optional[GroupCoordinator],
+    ) -> tuple[SnapshotSelection, Optional[str]]:
+        """Agree on one source and the leader's version before looking up shards."""
+
+        def get_spec() -> LoadSpec:
+            nonlocal selection
+            if selection.spec is None:
+                selection = self._checkpoint_selection(model_config, device_config)
+            return selection.spec
+
+        with ExitStack() as rejected:
+            try:
+                discovered = b""
+                if source is not None:
+                    discovered = source.discover_publication(
+                        model_config=model_config,
+                        device_config=device_config,
+                        get_spec=get_spec,
+                        collective=_shares_marker(group),
+                    )
+                reader = None
+                if isinstance(discovered, LegacyIpcReader):
+                    reader = discovered
+                    # A protocol-v2 single-rank reply can already own handles.
+                    rejected.callback(reader.close)
+                    if self.publisher is not None:
+                        raise ValueError(
+                            "Named tensors cannot be republished as a validated snapshot"
+                        )
+                    discovery_key = reader.discovery_key
+                else:
+                    discovery_key = discovered
+                if discovery_key is not None or self.publisher is not None:
+                    get_spec()
+                has_marker = reader is None and discovery_key is not None
+                agree = self._preload_agreement(
+                    selection=selection, discovery_key=discovery_key
+                )
+                version = None
+                leader = group is None or group.rank_in_group == 0
+                if leader and source is not None and has_marker and agree.eligible:
+                    version = self._read_committed_version(
+                        source=source,
+                        spec=selection.spec,
+                        shared_marker=_shares_marker(group),
+                    )
+            except Exception as exc:
+                if _shares_marker(group):
+                    self._sync(group=group, message=RankMessage(error=repr(exc)))
+                raise
+
+            _, versions = self._sync_payload(
+                group=group,
+                payload_type=SelectedVersion,
+                agree=agree,
+                payload=SelectedVersion(version=version),
+                leader_only=True,
+            )
+            if reader is not None:
+                rejected.pop_all()
+                return SnapshotSelection(
+                    spec=selection.spec, legacy_reader=reader
+                ), None
+        return selection, versions[0].version
+
+    def _prepare_fallback(
+        self,
+        *,
+        source: Optional[SnapshotSource],
+        spec: Optional[LoadSpec],
+        device_config: DeviceConfig,
+        group: Optional[GroupCoordinator],
+    ) -> None:
+        def release_and_validate() -> None:
+            self.close()
+            if source is not None:
+                source.validate_fallback(spec=spec, device_config=device_config)
+
+        self._sync_call(
+            group=group, fn=release_and_validate, what="Snapshot fallback check failed"
+        )
+
     def _select_snapshot(
         self,
         *,
         model_config: ModelConfig,
         device_config: DeviceConfig,
         group: Optional[GroupCoordinator],
-    ) -> tuple[LoadSpec, Optional[str], Optional[SnapshotManifest], bool]:
-        """Pin one spec across retries. Only a collective miss advances the chain."""
-        leader = group is None or group.rank_in_group == 0
-        try:
-            checkpoint_ids = {
-                source.checkpoint_id(model_config)
-                for source in self.sources
-                if source is not self.publisher
-            }
-            if self.publisher is not None:
-                checkpoint_ids.add(self.publisher.checkpoint_id(model_config))
-            if len(checkpoint_ids) != 1:
-                raise ValueError("Snapshot backends disagree on checkpoint identity")
-            spec = build_load_spec(
-                model_config,
-                checkpoint_id=checkpoint_ids.pop(),
-                device=device_config.device,
-                draft_model_idx=self.load_config.draft_model_idx,
-            )
-            raw_only = snapshot_support(spec)
-            # Legacy ModelOpt requests can share an unquantized checkpoint's LoadSpec.
-            if raw_only is None and (
-                getattr(model_config, "modelopt_quant", None)
-                or getattr(self.load_config.modelopt_config, "quant", None)
-            ):
-                raw_only = "ModelOpt quantization requires a raw load"
-            source_ids = tuple(_backend_id(s) for s in self.sources)
-            if len(set(source_ids)) != len(source_ids):
-                raise ValueError("Snapshot sources need distinct backend_id values")
-            agree = PreLoadAgree(
-                group_spec_digest=spec.digest(include_rank=False),
-                eligible=raw_only is None,
-                publisher_id=_backend_id(self.publisher)
-                if self.publisher is not None
-                else None,
-                fallback_format=load_format_identity(
-                    self.load_config.fallback_load_format
-                ),
-                sources=tuple(
-                    (key, s is self.publisher)
-                    for key, s in zip(source_ids, self.sources)
-                ),
-            )
-        except Exception as e:
-            # Join peers' first version vote even if building the spec failed.
-            self._sync(group=group, message=RankMessage(error=repr(e)))
-            raise
-
-        def prepare_fallback(rejected: Sequence[SnapshotSource]) -> None:
-            # A peer may have missed after we opened a reader. Close it before
-            # any rank can open another session or allocate a second copy.
-            self.close()
-            for previous in rejected:
-                previous.validate_fallback(spec=spec, device_config=device_config)
-
-        # Even a publisher without sources and a raw-only load must vote once.
-        candidates = self.sources if raw_only is None else ()
-        for source in candidates or (None,):
-            version, error = None, None
-            try:
-                if leader and source is not None:
-                    version = self._read_committed_version(
-                        source=source, spec=spec, shared_marker=_shares_marker(group)
-                    )
-            except Exception as e:
-                logger.exception("Snapshot version selection failed")
-                error = repr(e)
-
-            _, selected = self._sync_payload(
+    ) -> SnapshotSelection:
+        """Try sources in caller order. Only a collective miss permits fallback."""
+        selection = SnapshotSelection()
+        # A publisher with no sources must also vote before entering the raw loader.
+        for source in self.sources or (None,):
+            selection, version = self._discover_and_agree(
+                source=source,
+                selection=selection,
+                model_config=model_config,
+                device_config=device_config,
                 group=group,
-                payload_type=SelectedVersion,
-                error=error,
-                agree=agree,
-                payload=SelectedVersion(version=version),
-                leader_only=True,
             )
-            version = selected[0].version
+            if selection.legacy_reader is not None:
+                return selection
             if source is not None and version is not None:
                 manifest = self._lookup_manifest(
                     source=source,
-                    spec=spec,
+                    spec=selection.spec,
                     version=version,
                     device_config=device_config,
                     group=group,
                 )
                 if manifest is not None:
-                    return spec, raw_only, manifest, source is self.publisher
-
-            rejected = (source,) if source is not None else self.sources
-            self._sync_call(
+                    return SnapshotSelection(
+                        spec=selection.spec, source=source, manifest=manifest
+                    )
+            self._prepare_fallback(
+                source=source,
+                spec=selection.spec,
+                device_config=device_config,
                 group=group,
-                fn=lambda: prepare_fallback(rejected),
-                what="Snapshot fallback check failed",
             )
-        return spec, raw_only, None, False
+        return selection
 
     def _prepare_skeleton(
         self,
@@ -670,15 +791,15 @@ class SnapshotLoader(BaseModelLoader):
         *,
         model_config: ModelConfig,
         device_config: DeviceConfig,
-        spec: LoadSpec,
-        raw_only: Optional[str],
-        manifest: Optional[SnapshotManifest],
+        selection: SnapshotSelection,
         skeleton: Optional[nn.Module],
-        already_published: bool,
         group: Optional[GroupCoordinator],
     ) -> nn.Module:
         """Install the snapshot hit or run the fallback raw load, sync the
         outcome across ranks, and record the loader's post-load state."""
+        spec = selection.spec
+        manifest = selection.manifest
+        source = selection.source
         error: Optional[str] = None
         model: Optional[nn.Module] = None
         origin: Optional[WeightsOrigin] = None
@@ -692,19 +813,19 @@ class SnapshotLoader(BaseModelLoader):
                 model_config=model_config,
                 device_config=device_config,
                 spec=spec,
-                raw_only=raw_only,
+                raw_only=selection.raw_only_reason,
             )
             origin = WeightsOrigin.RAW
         else:
             try:
-                assert skeleton is not None
+                assert skeleton is not None and source is not None and spec is not None
                 model, maps, preloaded_bytes, storages = self._load_snapshot(
                     manifest=manifest,
                     spec=spec,
                     skeleton=skeleton,
                     device_config=device_config,
                 )
-                write_back = self.publisher is not None and not already_published
+                write_back = self.publisher is not None and source is not self.publisher
                 if maps or write_back:
                     shared = _shareable_storages(
                         model, storages, manifest=manifest, zero_copy=maps
@@ -718,6 +839,7 @@ class SnapshotLoader(BaseModelLoader):
                             load_diff=manifest.load_diff,
                             attestation=manifest.attestation,
                         )
+                source.on_loaded(manifest=manifest)
                 origin = WeightsOrigin.SNAPSHOT
             except Exception as e:
                 logger.exception("Snapshot load failed")
@@ -741,7 +863,7 @@ class SnapshotLoader(BaseModelLoader):
                     spec=spec, group=group, exported=exported
                 )
             else:
-                assert already_published
+                assert source is self.publisher
                 self._loaded_manifest = manifest
         return model
 
@@ -759,25 +881,30 @@ class SnapshotLoader(BaseModelLoader):
         """
         self._reset_load_state()
         group = resolve_load_group(self.load_config.load_group)
-
-        spec, raw_only, manifest, already_published = self._select_snapshot(
+        selection = self._select_snapshot(
             model_config=model_config, device_config=device_config, group=group
         )
-        skeleton = (
-            self._prepare_skeleton(
-                model_config=model_config, manifest=manifest, spec=spec, group=group
+        if selection.legacy_reader is not None:
+            model, self.preloaded_weights_bytes = selection.legacy_reader.install(
+                model_config=model_config, group=group
             )
-            if manifest is not None
-            else None
-        )
+            self.origin = WeightsOrigin.LEGACY_IPC
+            self.has_shared_weights = True
+            return model
+
+        skeleton = None
+        if selection.manifest is not None:
+            skeleton = self._prepare_skeleton(
+                model_config=model_config,
+                manifest=selection.manifest,
+                spec=selection.spec,
+                group=group,
+            )
         return self._execute_load(
             model_config=model_config,
             device_config=device_config,
-            spec=spec,
-            raw_only=raw_only,
-            manifest=manifest,
+            selection=selection,
             skeleton=skeleton,
-            already_published=already_published,
             group=group,
         )
 
@@ -1129,7 +1256,7 @@ class SnapshotLoader(BaseModelLoader):
         *,
         model_config: ModelConfig,
         device_config: DeviceConfig,
-        spec: LoadSpec,
+        spec: Optional[LoadSpec],
         raw_only: Optional[str],
     ) -> tuple[nn.Module, Optional[Exported]]:
         raw_config = dataclasses.replace(
@@ -1138,7 +1265,7 @@ class SnapshotLoader(BaseModelLoader):
             fallback_load_format=LoadFormat.AUTO,
         )
         loader = get_model_loader(raw_config, model_config)
-        if isinstance(loader, SnapshotLoader):
+        if isinstance(loader, WeightSnapshotLoader):
             raise ValueError(f"{raw_config.load_format} is not a raw load format")
         if self.publisher is None:
             return (
@@ -1147,6 +1274,7 @@ class SnapshotLoader(BaseModelLoader):
                 ).eval(),
                 None,
             )
+        assert spec is not None
         publish_rejection = raw_only
         if publish_rejection is None:
             try:

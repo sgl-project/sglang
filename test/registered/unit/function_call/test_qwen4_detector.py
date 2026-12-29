@@ -233,6 +233,12 @@ OUTPUTS = {
         [("test_fn", {"s": "hello", "i": 3})],
         None,
     ),
+    "crlf_inside_parameter_value": (
+        _call("test_fn", s="first\r\nsecond\nthird"),
+        "",
+        [("test_fn", {"s": "first\r\nsecond\nthird"})],
+        None,
+    ),
     "no_parameters": (_call("ping"), "", [("ping", {})], None),
     "empty_value": (_call("test_fn", s=""), "", [("test_fn", {"s": ""})], None),
     "required_parameter_not_written": (
@@ -303,6 +309,14 @@ OUTPUTS = {
     "misspelled_closing_line": (
         "<tool_call>\n<function=get_forecast>\n<parameter=city>\n上海\n</parameter1>\n"
         "<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>",
+        "",
+        [("get_forecast", {"city": "上海", "days": 2})],
+        None,
+    ),
+    "misspelled_closing_line_crlf": (
+        "<tool_call>\r\n<function=get_forecast>\r\n<parameter=city>\r\n上海\r\n"
+        "</parameter1>\r\n<parameter=days>\r\n2\r\n</parameter>\r\n</function>\r\n"
+        "</tool_call>",
         "",
         [("get_forecast", {"city": "上海", "days": 2})],
         None,
