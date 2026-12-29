@@ -184,6 +184,16 @@ SGLang's `glm_loop` configuration hooks automatically resolve model-specific set
 
 - **Persistent RTC/JIT caches & Podman**: Mount persistent `/root/.rtccache`, `/usr/local/PPU_SDK/rtccache`, `/root/.cache`, `/root/.triton`, and `/tmp/torchinductor_root` volumes across container restarts and pass `--watchdog-timeout 1800`.
 
+### AMD Instinct MI355X agentic tuning
+
+For multi-turn agentic traffic (long cached prefixes, short new turns) on 8x MI355X with `lmsysorg/sglang-rocm:glm-5.4`, the MXFP8 recipes take the additions below. None of them changes a precision: weights, KV cache, activations and collectives stay as in the default recipes.
+
+- **`TP8` prefill graph**: Pass `--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 2048` (this takes precedence over `--disable-prefill-cuda-graph`). Prefill steps of up to `2,048` new tokens replay a captured graph and longer chunks stay eager. Capture adds about `36 s` and `11.6 GB` per rank at start-up. On a `60K` cached prefix, `500` new tokens prefill in `0.11 s` instead of `0.23 s`.
+- **`DEP8` prefill admission**: Pass `--prefill-decode-interval 8`. With attention DP all ranks step together, so a `2,048`-token prefill chunk on one rank lengthens that round for every stream. Admitting a chunk once every `8` decode rounds instead of every round keeps decode rounds short under mixed load (AgentX at `C = 64`: `1.7x` total throughput and `4.2x` P90 interactivity on the same image).
+- **`DEP8` DP gather**: Set `SGLANG_USE_ROCM700A=0` and `SGLANG_DP_USE_GATHERV=1`. The image defaults to the ROCm 7.0.0a workaround, which pads the gather of the MoE input to the summed length on every decode step; `0` restores the cost-based choice and `GATHERV` gathers exactly the per-rank row counts on prefill steps. The payload stays BF16.
+- **`DEP8` indexer logits cap**: Set `SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.006` so the prefill indexer's logits stay near `0.25 GB` per call. Uncapped, every chunk of a long prompt allocates a slightly larger matrix that the allocator cache cannot reuse, and reserved memory grows until HIP aborts on long cold prompts.
+- **Host HiCache sizes**: With `--enable-hierarchical-cache --hicache-write-policy write_back`, use `--hicache-size 220` on `TP8` (about `1,843 GB` of host DRAM in use across 8 ranks) or `--hicache-size 120` on `DEP8` (about `1,020 GB`). The host needs that much free DRAM on top of the server's own use.
+
 ### Hardware coverage summary
 
 <table className="w-full text-sm">
