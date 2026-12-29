@@ -25,7 +25,11 @@ pub(super) use self::glm53::{
     IMAGE_PLACEHOLDER as GLM53_IMAGE_TOKEN, is_glm53, normalize_tool_content,
     render as render_glm53,
 };
-pub(super) use self::kimi_k3::render as render_kimi_k3;
+#[cfg(feature = "tokenizer")]
+pub(crate) use self::kimi_k3::kimi_k3_chunks;
+pub(super) use self::kimi_k3::{
+    render as render_kimi_k3, validate_request as validate_kimi_request,
+};
 pub(super) use self::kimi_k25::{deep_sort, encode_tools_to_typescript};
 pub(super) use self::minimax_m3::{
     IMAGE_PLACEHOLDER as MINIMAX_M3_IMAGE_TOKEN, is_minimax_m3, render as render_minimax_m3,
@@ -33,13 +37,14 @@ pub(super) use self::minimax_m3::{
 };
 pub use self::pydantic_dump::continues_final_message;
 pub(super) use self::pydantic_dump::{
-    engine_message, normalize_tools, parse_tool_arguments, split_continuation, validate_tools_only,
-    validated_tools,
+    engine_message, normalize_tools, parse_tool_arguments, split_jinja_continuation,
+    validate_tokenize_tools, validate_tools_only, validated_tools,
 };
 pub(super) use self::qwen38::{
     DEVELOPER_ERROR as QWEN38_DEVELOPER_ERROR, is_qwen38, render as render_qwen38,
     takes_content_parts,
 };
+pub(super) use self::schema_types::normalize_json_schema_types;
 pub(super) use self::step3p5::{is_step3p5, render as render_step3p5};
 pub(super) use self::template_context::{
     BorrowedTemplateRequest, TokenizationKwargMode, preserve_jinja_context, preserve_messages,
@@ -63,6 +68,20 @@ impl ModelReasoningHooks {
             gpt_oss: is("gpt_oss"),
             gigachat4: is("gigachat4"),
         }
+    }
+
+    pub(super) fn merge_model_type(mut self, model_type: Option<&str>) -> Self {
+        let extra = Self::from_model_type(model_type);
+        self.minimax_m3 |= extra.minimax_m3;
+        self.gpt_oss |= extra.gpt_oss;
+        self.gigachat4 |= extra.gigachat4;
+        self
+    }
+
+    /// Whether supplied-`input_ids` validation must also check model-specific
+    /// effort rules via `template_reasoning_args`.
+    pub(super) fn needs_effort_validation(self) -> bool {
+        self.gpt_oss
     }
 
     /// `serving_chat._process_messages`: GigaChat4 sorts text-only tool-result
