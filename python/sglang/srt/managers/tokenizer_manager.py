@@ -2219,9 +2219,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         ):
             from sglang.srt.layers.quantization.int_exact import request_problem
 
+            # The effective parameters: the preferred ones are merged under each request's
+            # own when the request is built, so they are checked here too.
+            params = obj.sampling_params
+            if self.preferred_sampling_params:
+                params = [
+                    {**self.preferred_sampling_params, **(p or {})}
+                    for p in (params if isinstance(params, list) else [params])
+                ]
             problem = request_problem(
                 obj.return_sampling_mask,
-                obj.sampling_params,
+                params,
                 watermark=obj.watermark,
                 top_logprobs_num=obj.top_logprobs_num,
                 token_ids_logprob=obj.token_ids_logprob,
