@@ -2101,7 +2101,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         return_value=1,
     )
     @patch(
-        "sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant.current_platform.get_device_capability",
+        "sglang.multimodal_gen.runtime.layers.quantization.modelopt.config.current_platform.get_device_capability",
         return_value=DeviceCapability(10, 0),
     )
     def test_flux2_packed_nvfp4_text_qkv_precision_follows_checkpoint(self, *_mocks):
