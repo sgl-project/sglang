@@ -215,6 +215,9 @@ class PrefillServerInfo:
     # recompute -- no router-injected pd_rebootstrap_prefill_url needed.
     prefill_http_port: Optional[int] = None
 
+    # (DCP degree, consecutive tokens per rank). Absent on legacy bootstrap servers.
+    dcp_layout: Optional[Tuple[int, int]] = None
+
     # Pre-computed rank mapping (set by try_ensure_parallel_info on decode side)
     target_tp_rank: Optional[int] = None
     target_tp_ranks: Optional[List[int]] = None
@@ -2537,6 +2540,8 @@ class CommonKVManager(BaseKVManager):
             "prefill_http_port": get_serving().port,
         }
 
+        if self.transfer_backend == "nixl":
+            payload["dcp_layout"] = (self.dcp_size, self.kv_args.dcp_interleave)
         payload["header_vers"], payload["transport_vers"] = encode_route_versions(
             self.supported_versions
         )
@@ -4309,6 +4314,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.transfer_backend: Optional[str] = None
         self.header_vers: Optional[list] = None
         self.transport_vers: Optional[list] = None
+        self.dcp_layout: Optional[Tuple[int, int]] = None
         self.kv_layout: Optional[str] = None
         self.dsv41_spec_layout: Optional[dict] = None
         self.spec_kv_layout: Optional[dict] = None
@@ -4449,6 +4455,12 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         transfer_backend = data.get("transfer_backend")
         header_vers = data.get("header_vers")
         transport_vers = data.get("transport_vers")
+        layout = data.get("dcp_layout")
+        dcp_layout = tuple(layout) if layout is not None else None
+        if self._registered_count and self.dcp_layout != dcp_layout:
+            return web.Response(
+                text="DCP layout differs across prefill ranks", status=400
+            )
 
         if self._registered_count and (
             self.transfer_backend,
@@ -4499,6 +4511,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.transfer_backend = transfer_backend
         self.header_vers = header_vers
         self.transport_vers = transport_vers
+        self.dcp_layout = dcp_layout
         self.dsv41_spec_layout = dsv41_spec_layout
         if self.spec_kv_layout is None:
             self.spec_kv_layout = spec_kv_layout
@@ -4622,6 +4635,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 transfer_backend=self.transfer_backend,
                 header_vers=self.header_vers,
                 transport_vers=self.transport_vers,
+                dcp_layout=self.dcp_layout,
                 kv_layout=self.kv_layout,
                 dsv41_spec_layout=self.dsv41_spec_layout,
                 spec_kv_layout=self.spec_kv_layout,
@@ -4642,6 +4656,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 decode_allocation_policy=self.decode_allocation_policy,
             )
             payload = dataclasses.asdict(info)
+            if info.dcp_layout is None:
+                payload.pop("dcp_layout")
             if info.dsv41_spec_layout is None:
                 payload.pop("dsv41_spec_layout")
             if info.spec_kv_layout is None:

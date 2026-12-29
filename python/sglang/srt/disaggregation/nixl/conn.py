@@ -392,7 +392,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     # ABORT handler defers the ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
     enable_unified_memory: bool = False
-    supported_versions = {0: (0, 0), 1: (1, 2)}
+    supported_versions = {0: (0, 0), 1: (1, 3)}
     wire_bodies = nixl_v1.BODIES
 
     def __init__(
@@ -3680,6 +3680,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 state_layer_ids=[list(ids) for ids in kv_args.state_layer_ids],
                 dcp_size=self.dcp_size,
                 dcp_rank=self.dcp_rank,
+                dcp_interleave=kv_args.dcp_interleave if self.dcp_size > 1 else 1,
                 draft_rows_dcp_collapsed=kv_args.draft_rows_dcp_collapsed,
                 staging_total_size=staging_total_size,
                 kv_mem_kinds=[

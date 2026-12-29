@@ -4343,6 +4343,21 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
                     None if version == self.HV1_TV1 else manager.kv_args.dsa_kv_format,
                 )
 
+    def test_page_interleave_cannot_silently_downgrade_to_token_striping(self):
+        """An older export cannot tell the sender which rank owns a whole page."""
+        manager = self._manager()
+        manager.kv_args.dcp_interleave = manager.kv_args.page_size
+        manager.dcp_size = 2
+        manager.dcp_rank = 1
+        for version in (LEGACY_WIRE, self.HV1_TV1, WireVersion(1, 2)):
+            with self.assertRaisesRegex(ValueError, "Page-interleaved DCP"):
+                manager.build_registration_frames(version=version)
+        frames = manager.build_registration_frames(version=WireVersion(1, 3))
+        layout = manager._parse_prefill_inbound(frames).layout
+        self.assertEqual(
+            (layout.dcp_size, layout.dcp_rank, layout.dcp_interleave), (2, 1, 16)
+        )
+
     def _assert_kv_destination(self, prefill, peer, key, base):
         self.assertEqual(peer.remote.bases[key], base)
         layout = peer.kv_xfer_segments[0].dst_layout
@@ -4626,7 +4641,11 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
         export. Change either with a new Transport Ver."""
         self.assertEqual(
             NixlKVManager.wire_bodies,
-            {**common_v1.shared_bodies(1), **common_v1.shared_bodies(2)},
+            {
+                **common_v1.shared_bodies(1),
+                **common_v1.shared_bodies(2),
+                **common_v1.shared_bodies(3),
+            },
         )
         self.assertEqual(
             {

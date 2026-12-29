@@ -30,10 +30,14 @@ from sglang.srt.disaggregation.nixl.peer_info import (
     normalize_kv_mem_kinds,
 )
 
-# TV2 adds the DSA KV format to the REGISTER export. All message bodies
-# and the TV1 export remain byte-compatible with their original versions.
+# TV2 adds the DSA KV format, TV3 the DCP interleave. Older exports retain
+# their exact array lengths, including for peers that reject unknown fields.
 TRANSPORT_VER = 1
-BODIES = {**common_v1.shared_bodies(TRANSPORT_VER), **common_v1.shared_bodies(2)}
+BODIES = {
+    **common_v1.shared_bodies(TRANSPORT_VER),
+    **common_v1.shared_bodies(2),
+    **common_v1.shared_bodies(3),
+}
 
 # The only unified-memory layout version tv1 carries; another needs a new
 # Transport Ver.
@@ -82,9 +86,13 @@ class NixlExportV2(NixlExport):
     dsa_kv_format: Optional[str] = None
 
 
+class NixlExportV3(NixlExportV2):
+    dcp_interleave: int = 1
+
+
 _export_encoder = msgspec.msgpack.Encoder()
-_export_decoder = msgspec.msgpack.Decoder(NixlExport)
-_export_v2_decoder = msgspec.msgpack.Decoder(NixlExportV2)
+_exports = {1: NixlExport, 2: NixlExportV2, 3: NixlExportV3}
+_decoders = {v: msgspec.msgpack.Decoder(cls) for v, cls in _exports.items()}
 
 
 def encode_export(export: NixlExport) -> bytes:
@@ -93,8 +101,7 @@ def encode_export(export: NixlExport) -> bytes:
 
 def decode_export(buf: bytes, transport_ver: int = 1) -> NixlExport:
     try:
-        decoder = _export_v2_decoder if transport_ver == 2 else _export_decoder
-        return decoder.decode(buf)
+        return _decoders[transport_ver].decode(buf)
     except ValueError as e:
         raise WireError(f"REGISTER export does not decode: {e}") from e
 
@@ -146,8 +153,9 @@ def encode_register(
             f"REGISTER exports {len(registration.desc.bases)} bases and "
             f"{len(registration.desc.devices)} devices"
         )
-    export_type = NixlExportV2 if transport_ver == 2 else NixlExport
-    export = export_type(
+    if layout.dcp_interleave != 1 and transport_ver < 3:
+        raise ValueError("Page-interleaved DCP requires NIXL transport version 3")
+    export = _exports[transport_ver](
         agent_name=registration.desc.agent_name,
         agent_metadata=registration.desc.metadata,
         gpu_id=registration.gpu_id,
@@ -156,7 +164,8 @@ def encode_register(
         num_slots=layout.num_slots,
         state_data_lens=[list(lens) for lens in layout.state_data_lens],
         unified_layout=_encode_unified_layout(layout.unified_layout),
-        **({"dsa_kv_format": layout.dsa_kv_format} if transport_ver == 2 else {}),
+        **({"dsa_kv_format": layout.dsa_kv_format} if transport_ver >= 2 else {}),
+        **({"dcp_interleave": layout.dcp_interleave} if transport_ver >= 3 else {}),
     )
     register = WireRegister(
         host=registration.endpoint,
@@ -249,6 +258,9 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
             kv_layer_ids=list(register.kv_layer_ids),
             dcp_size=register.dcp_size,
             dcp_rank=register.dcp_rank,
+            dcp_interleave=export.dcp_interleave
+            if isinstance(export, NixlExportV3)
+            else 1,
             draft_rows_dcp_collapsed=register.draft_rows_dcp_collapsed,
             state_item_lens=[list(lens) for lens in register.state_item_lens],
             state_dim_per_tensor=[list(dims) for dims in register.state_dim_per_tensor],

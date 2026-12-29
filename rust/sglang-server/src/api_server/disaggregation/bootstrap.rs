@@ -51,6 +51,8 @@ struct PrefillServerInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     transport_vers: Option<Vec<[u16; 2]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    dcp_layout: Option<[i64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     kv_layout: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dsv41_spec_layout: Option<serde_json::Value>,
@@ -140,6 +142,7 @@ struct Topology {
     header_vers: Option<Vec<u16>>,
     /// Inclusive `[min, max]` `Transport Ver` under each `header_vers` entry.
     transport_vers: Option<Vec<[u16; 2]>>,
+    dcp_layout: Option<[i64; 2]>,
     kv_layout: Option<String>,
     dsv41_spec_layout: Option<serde_json::Value>,
     spec_kv_layout: Option<serde_json::Value>,
@@ -245,6 +248,7 @@ struct Route {
     header_vers: Option<Vec<u16>>,
     #[serde(default)]
     transport_vers: Option<Vec<[u16; 2]>>,
+    dcp_layout: Option<[i64; 2]>,
     #[serde(default)]
     kv_layout: Option<String>,
     #[serde(default)]
@@ -294,7 +298,8 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         wire_mismatch = topo.registered_count > 0
             && (topo.transfer_backend != body.transfer_backend
                 || topo.header_vers != body.header_vers
-                || topo.transport_vers != body.transport_vers);
+                || topo.transport_vers != body.transport_vers
+                || topo.dcp_layout != body.dcp_layout);
         layout_mismatch =
             topo.registered_count > 0 && topo.dsv41_spec_layout != body.dsv41_spec_layout;
         spec_mismatch = topo.spec_kv_layout.is_some()
@@ -321,6 +326,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         topo.transfer_backend = body.transfer_backend.clone();
         topo.header_vers = body.header_vers.clone();
         topo.transport_vers = body.transport_vers.clone();
+        topo.dcp_layout = body.dcp_layout;
         topo.dsv41_spec_layout = body.dsv41_spec_layout.clone();
         if topo.spec_kv_layout.is_none() {
             topo.spec_kv_layout = body.spec_kv_layout.clone();
@@ -458,6 +464,7 @@ async fn route_get(
             transfer_backend: topo.transfer_backend.clone(),
             header_vers: topo.header_vers.clone(),
             transport_vers: topo.transport_vers.clone(),
+            dcp_layout: topo.dcp_layout,
             kv_layout: topo.kv_layout.clone(),
             dsv41_spec_layout: topo.dsv41_spec_layout.clone(),
             spec_kv_layout: topo.spec_kv_layout.clone(),

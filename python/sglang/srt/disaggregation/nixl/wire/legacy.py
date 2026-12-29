@@ -88,6 +88,8 @@ def encode_register(
     """The decode rank's own registration, as REGISTER frames. The staging
     frames go out whenever the decode has a staging allocator, even an empty one."""
     layout = registration.layout
+    if layout.dcp_interleave != 1:
+        raise ValueError("Page-interleaved DCP requires NIXL transport version 3")
     if layout.staging_total_size < 0:
         raise ValueError(
             f"REGISTER has a negative staging size: {layout.staging_total_size}"
