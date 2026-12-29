@@ -4,7 +4,6 @@ export const config = {
   hardware: [
     { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
-  groupHardware: false,
   matchDims: [],
   overlayDims: [
     {

@@ -114,6 +114,14 @@ for (const [hw, quant, tp] of [["a3", "w4a8", 16], ["a5", "fp4", 8]]) {
   });
 }
 
+test("Ascend recipes select the V4.1 reasoning parser", () => {
+  const ascend = config.cells.filter(({ match }) => ["a3", "a5"].includes(match.hw));
+  assert.equal(ascend.length, 4);
+  for (const { match, flags } of ascend) {
+    assert.ok(flags.includes("--reasoning-parser deepseek-v41"), `${match.hw} ${match.variant}`);
+  }
+});
+
 test("Flash-1214 Ascend launch and cURL use the same configured port", () => {
   for (const [hw, quant] of [["a3", "w4a8"], ["a5", "fp4"]]) {
     const sel = { ...selection, hw, variant: "flash-1214", quant };
