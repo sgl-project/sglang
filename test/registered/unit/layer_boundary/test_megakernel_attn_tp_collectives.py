@@ -121,11 +121,12 @@ class TestMegakernelAttnTpCollectives(CustomTestCase):
 
 
 class _Unread(torch.Tensor):
-    """An attention output the boundary may only hand on: any op on it fails."""
+    """An attention output the boundary may only hand on: it may look at the shape,
+    and any other op or property read fails."""
 
     @classmethod
     def __torch_function__(cls, func, types, args=(), kwargs=None):
-        if getattr(func, "__name__", "") in ("__get__", "size", "dim"):
+        if func == torch.Tensor.shape.__get__:
             return super().__torch_function__(func, types, args, kwargs or {})
         raise AssertionError(f"{func} read the attention output")
 

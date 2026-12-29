@@ -25,6 +25,10 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _RecordingCommunication:
+    def __init__(self):
+        self.hidden_states = None
+        self.kwargs = {}
+
     def dispatch(
         self,
         hidden_states,
@@ -32,12 +36,13 @@ class _RecordingCommunication:
         topk_weights=None,
         *,
         hidden_states_scale=None,
-        **_kwargs,
+        **kwargs,
     ):
         self.hidden_states = hidden_states
         self.hidden_states_scale = hidden_states_scale
         self.topk_ids = topk_ids
         self.topk_weights = topk_weights
+        self.kwargs = kwargs
         return SimpleNamespace(
             hidden_states=hidden_states,
             hidden_states_scale=hidden_states_scale,
@@ -50,11 +55,8 @@ class _Transport(_RecordingCommunication):
     """A megakernel's all-to-all for one round."""
 
     def __init__(self, *, quantizes_nvfp4):
+        super().__init__()
         self.quantizes_nvfp4 = quantizes_nvfp4
-
-    def dispatch(self, hidden_states, topk_ids, topk_weights=None, **kwargs):
-        self.kwargs = kwargs
-        return super().dispatch(hidden_states, topk_ids, topk_weights, **kwargs)
 
     def combine(self, hidden_states):
         return hidden_states + 1
@@ -223,7 +225,7 @@ class TestMegakernelA2ATransport(CustomTestCase):
         self.assertEqual(asked, [(dispatcher, 3)])
         self.assertIs(transport.hidden_states, x)
         self.assertTrue(torch.equal(out, x + 1))
-        self.assertFalse(hasattr(dispatcher.moe_a2a, "hidden_states"))
+        self.assertIsNone(dispatcher.moe_a2a.hidden_states)
 
         _dispatch_without_dp(
             dispatcher=dispatcher, hidden_states=x, topk_output=_topk(3)
@@ -270,7 +272,7 @@ class TestMegakernelA2ATransport(CustomTestCase):
                     quantize.assert_called_once()
                     self.assertIs(a2a.hidden_states, packed[0])
                     self.assertIs(a2a.hidden_states_scale, packed[1])
-                    self.assertNotIn("input_global_scale", getattr(a2a, "kwargs", {}))
+                    self.assertNotIn("input_global_scale", a2a.kwargs)
 
 
 class TestFlashinferRunnerDispatchFormats(CustomTestCase):

@@ -1,5 +1,5 @@
-"""The CuTe DSL TGV GEMM's row push without a GPU: the kernel compiles for every tactic
-it accepts, and tgv_push_build / tgv_push_gemm check their arguments (the bitwise check is
+"""The CuTe DSL TGV GEMM's row push without a GPU: the kernel compiles, and
+tgv_push_build / tgv_push_gemm check their arguments (every tactic runs in
 test/registered/kernels/ops/gemm/test_cutedsl_bf16_gemm_push.py)."""
 
 import os
@@ -18,7 +18,7 @@ from sglang.kernels.ops.gemm.tgv_row_push_kernel import TgvRowPushKernel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 # FlashInfer's tactics sized for SM100 shared memory; the later ids need SM107's.
 PUSH_TACTICS = list(range(29))
@@ -51,13 +51,15 @@ class TestRowPushKernel(CustomTestCase):
             tgv.tgv_push_tactic(len(tactics))
 
     def test_the_kernel_compiles_against_this_flashinfer(self):
-        """The epilogue it replaces is a FlashInfer internal."""
+        """The epilogue it replaces is a FlashInfer internal. One tactic of one CTA and
+        one of two; the GPU test runs them all."""
         with mock.patch.dict(os.environ, {"CUTE_DSL_ARCH": "sm_100a"}):
-            for tactic in PUSH_TACTICS:
+            for tactic, two_ctas in ((0, False), (16, True)):
                 with self.subTest(tactic=tactic):
                     cta_m, cta_n, stages, use_2cta = tgv_gemm_cute_ext._resolve_tactic(
                         tactic
                     )
+                    self.assertEqual(use_2cta, two_ctas)
                     kernel = TgvRowPushKernel(
                         cta_m=cta_m,
                         cta_n=cta_n,

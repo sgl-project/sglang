@@ -414,8 +414,10 @@ class TestIndexerRequestSplit(CustomTestCase):
         ((plan_lens, _),) = plans
         self.assertIs(plan_lens, attn.dsa_seqlens_expanded)
         # Both levels carry the selection; only the v2 PAGED route may read it.
-        for name in ("paged_mqa_ctx_lens_2d", "paged_mqa_schedule_metadata"):
-            self.assertIs(getattr(attn, name), getattr(local, name))
+        self.assertIs(attn.paged_mqa_ctx_lens_2d, local.paged_mqa_ctx_lens_2d)
+        self.assertIs(
+            attn.paged_mqa_schedule_metadata, local.paged_mqa_schedule_metadata
+        )
         self.assertIsNone(attn.page_table_1)
         self.assertIs(attn.cu_seqlens_q, source.cu_seqlens_q)
         self.assertEqual(source.cache_seqlens_int32.tolist(), [10, 20, 30])

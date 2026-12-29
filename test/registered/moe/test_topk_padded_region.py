@@ -599,41 +599,48 @@ class TestDpPadRows(CustomTestCase):
         # GLM-5.x's router (256 experts, top-8, sigmoid, no shared slots) given the
         # non-padded count on a covered megakernel step: real rows match the
         # separately masked call bit for bit; padded rows get id -1 and weight 0.
+        # The 384-expert router takes no count, so its padded rows still need the
+        # separate mask.
         self._publish_dummy_config()
-        num_experts, num_rows, real = 256, 8, 5
+        num_rows, real = 8, 5
         x = torch.randn(num_rows, 256, device=self.DEVICE, dtype=torch.bfloat16)
-        logits = torch.randn(num_rows, num_experts, device=self.DEVICE)
         count = torch.tensor(real, device=self.DEVICE, dtype=torch.int32)
-        config = TopKConfig(
-            top_k=8,
-            use_grouped_topk=True,
-            num_expert_group=1,
-            topk_group=1,
-            correction_bias=0.1 * torch.randn(num_experts, device=self.DEVICE),
-            scoring_func="sigmoid",
-            renormalize=True,
-            routed_scaling_factor=2.5,
-            apply_routed_scaling_factor_on_output=True,
-            allow_routed_experts_capture=False,
-        )
-
-        def route():
-            return select_experts(
-                hidden_states=x,
-                router_logits=logits,
-                topk_config=config,
-                num_token_non_padded=count,
+        covered = MegakernelSlots(moe_router_masks_padded_rows=True)
+        for num_experts, router_masks in ((256, True), (384, False)):
+            logits = torch.randn(num_rows, num_experts, device=self.DEVICE)
+            config = TopKConfig(
+                top_k=8,
+                use_grouped_topk=True,
+                num_expert_group=1,
+                topk_group=1,
+                correction_bias=0.1 * torch.randn(num_experts, device=self.DEVICE),
+                scoring_func="sigmoid",
+                renormalize=True,
+                routed_scaling_factor=2.5,
+                apply_routed_scaling_factor_on_output=True,
+                allow_routed_experts_capture=False,
             )
 
-        ref = route()
-        covered = MegakernelSlots(moe_router_masks_padded_rows=True)
-        with get_forward().scoped(megakernel_slots=covered):
-            got = route()
-        self.assertTrue(torch.equal(got.topk_ids[:real], ref.topk_ids[:real]))
-        self.assertTrue(torch.equal(got.topk_weights[:real], ref.topk_weights[:real]))
-        self.assertTrue(torch.all(ref.topk_ids[real:] == -1))
-        self.assertTrue(torch.all(got.topk_ids[real:] == -1))
-        self.assertTrue(torch.all(got.topk_weights[real:] == 0))
+            def route():
+                return select_experts(
+                    hidden_states=x,
+                    router_logits=logits,
+                    topk_config=config,
+                    num_token_non_padded=count,
+                )
+
+            with self.subTest(num_experts=num_experts):
+                ref = route()
+                with get_forward().scoped(megakernel_slots=covered):
+                    got = route()
+                self.assertTrue(torch.equal(got.topk_ids[:real], ref.topk_ids[:real]))
+                self.assertTrue(
+                    torch.equal(got.topk_weights[:real], ref.topk_weights[:real])
+                )
+                self.assertTrue(torch.all(ref.topk_ids[real:] == -1))
+                self.assertTrue(torch.all(got.topk_ids[real:] == -1))
+                if router_masks:
+                    self.assertTrue(torch.all(got.topk_weights[real:] == 0))
 
     @unittest.skipIf(_IS_HIP, "DP padding suppression requires CUDA routing")
     def test_recorded_load_excludes_dp_padding(self):

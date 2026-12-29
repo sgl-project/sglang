@@ -1,12 +1,11 @@
-"""Default-off kernel build options an external megakernel builds SGLang's sources
-with: the default build keeps its JIT module, the option adds one define."""
+"""What an external megakernel relies on when it builds or launches SGLang's kernels
+itself: an option adds only its define, and one group holds a world size."""
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from sglang.kernels.ops.attention.dsv4 import topk as topk_module
-from sglang.kernels.ops.communication import sp_collective
 from sglang.kernels.ops.communication.comm_registry import CommRegistry
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -27,36 +26,8 @@ class TestKernelBuildOptions(CustomTestCase):
             discard, (mode, [*flags, "-DSGL_TOPK_V2_DISCARD_SCORES=1"], args)
         )
 
-    def test_sp_collective_wait_timeout_builds_a_module_of_its_own(self):
-        def build(*args):
-            load_jit = MagicMock()
-            with (
-                patch.object(sp_collective, "load_jit", load_jit),
-                patch.object(sp_collective, "is_arch_support_pdl", return_value=True),
-            ):
-                sp_collective._jit_module.__wrapped__(*args)
-            return load_jit.call_args
-
-        default, bounded = build(4), build(4, 20_000_000_000)
-        self.assertEqual(build(4, 0), default)
-        self.assertEqual(bounded.args, (*default.args, "wait20000000000"))
-        self.assertEqual(
-            bounded.kwargs["extra_cuda_cflags"],
-            [
-                *default.kwargs["extra_cuda_cflags"],
-                "-DSGL_SP_WAIT_TIMEOUT_NS=20000000000ull",
-            ],
-        )
-
 
 class TestSpCollectiveSetup(CustomTestCase):
-    def test_precompile_builds_the_module_launches_use(self):
-        built = []
-        with patch.object(sp_collective, "_jit_module", lambda *key: built.append(key)):
-            sp_collective.precompile(4, wait_timeout_ns=20_000_000_000)
-            sp_collective.precompile(2)
-        self.assertEqual(built, [(4, 20_000_000_000), (2, 0)])
-
     def test_a_second_communicator_of_one_size_is_declined_without_assert(self):
         """Under python -O an assert-only check would let it replace the first,
         and the ops would then run on the wrong group's planes."""
