@@ -553,9 +553,12 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
   // or in the search field when no provider was open.
   const backToProviders = (event) => {
     const keyboard = event.detail === 0;
-    restoreProviderFocusRef.current = keyboard;
-    revealProviderRef.current = true;
-    if (keyboard && !provider && searchInputRef.current) searchInputRef.current.focus({ preventScroll: true });
+    if (provider) {
+      restoreProviderFocusRef.current = keyboard;
+      revealProviderRef.current = true;
+    } else if (keyboard && searchInputRef.current) {
+      searchInputRef.current.focus({ preventScroll: true });
+    }
     resetAll();
   };
   // Card tags link to all matches. A fragment-only or same-URL navigation
@@ -735,14 +738,16 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
     if (typeof document === "undefined") return undefined;
     const rootEl = dirRef.current;
     if (!rootEl) return undefined;
+    let cancelled = false;
     const measure = () => {
+      if (cancelled) return;
       const tagsEl = rootEl.querySelector(".sgc-model-card-tags");
       if (!tagsEl) return;
       const nextWidth = Math.floor(tagsEl.clientWidth);
       const sampleTag = tagsEl.querySelector(".sgc-model-tag");
       const cs = sampleTag ? window.getComputedStyle(sampleTag) : null;
       const nextFont = cs ? `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}` : "";
-      const fontsReady = document.fonts.status === "loaded";
+      const fontsReady = document.fonts ? document.fonts.status === "loaded" : true;
       if (nextWidth > 0) {
         setTagRowMetrics((prev) =>
           Math.abs(prev.width - nextWidth) >= 2 || prev.font !== nextFont || prev.fontsReady !== fontsReady
@@ -752,7 +757,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
       }
     };
     measure();
-    document.fonts.ready.then(measure);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(measure);
     let ro = null;
     if (typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(measure);
@@ -760,10 +765,11 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
     }
     window.addEventListener("resize", measure);
     return () => {
+      cancelled = true;
       if (ro) ro.disconnect();
       window.removeEventListener("resize", measure);
     };
-  }, [isUseCases, section, selected, query, filters.length]);
+  }, [isUseCases, section, selected, query, provider, filters.length]);
 
   // One canvas and one width per label. Widths measured before the web font loads are dropped.
   const measureTagWidth = (label) => {

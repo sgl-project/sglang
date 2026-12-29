@@ -187,6 +187,7 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         title: "DSpark Proposed Draft Tokens",
         showWhen: (base) => base.specAlgorithm === "DSPARK",
         control: "slider",
+        resolvedDefault: 5,
         stripPrefixes: ["--speculative-dspark-block-size"],
         options: [
           { id: "auto", label: "Checkpoint default" },

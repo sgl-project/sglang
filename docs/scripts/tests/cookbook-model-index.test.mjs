@@ -78,7 +78,12 @@ test("providers with the same artwork share one file and one mark size", () => {
   const marks = Function(`${read("src/snippets/cookbook/provider-marks.jsx").toString().replace(/^export const/m, "const")}\nreturn providerMarks`)();
   assert.equal(marks["Tongyi-MAI"].light, marks.Wan.light);
   const files = [...new Set(Object.values(marks).flatMap(({ light, dark }) => [light, dark].filter(Boolean)))];
-  const byContent = Map.groupBy(files, (path) => read(path.slice(1)).toString("base64"));
+  const byContent = new Map();
+  for (const path of files) {
+    const key = read(path.slice(1)).toString("base64");
+    if (!byContent.has(key)) byContent.set(key, []);
+    byContent.get(key).push(path);
+  }
   assert.deepEqual([...byContent.values()].filter((paths) => paths.length > 1), []);
 
   // A mark covers height squared times its ratio, so this scale gives every ratio from 1 to 4 the same area.
