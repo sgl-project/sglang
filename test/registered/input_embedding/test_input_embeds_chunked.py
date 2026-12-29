@@ -32,6 +32,7 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    resolve_test_model_snapshot,
 )
 
 register_cuda_ci(est_time=60, stage="extra-a", runner_config="1-gpu-small")
@@ -49,8 +50,9 @@ _ref_model = None
 def _load_ref():
     global _tokenizer, _ref_model
     if _tokenizer is None:
-        _tokenizer = AutoTokenizer.from_pretrained(_MODEL)
-        _ref_model = AutoModelForCausalLM.from_pretrained(_MODEL)
+        model_path = resolve_test_model_snapshot(_MODEL)
+        _tokenizer = AutoTokenizer.from_pretrained(model_path)
+        _ref_model = AutoModelForCausalLM.from_pretrained(model_path)
 
 
 def _embeds_for(text: str) -> list[list[float]]:

@@ -22,6 +22,26 @@ def load_copy_sfa_operator():
         ) from error
 
 
+def load_fp8_copy_sfa_operator():
+    """Resolve the FP8 CopySFA operator with resident source gather."""
+    capabilities = getattr(torch.ops.npu, "a5_copy_sfa_capabilities", None)
+    if capabilities is None or capabilities().get("resident_source_gather") != 1:
+        raise RuntimeError(
+            "FP8 KV offload on arch35 requires the paired native-LIM source-gather CopySFA wheel."
+        )
+    try:
+        from sgl_kernel_npu.operators.attention.fused_quant_scatter_copy_sparse_flash_attention_v2 import (
+            fused_quant_scatter_copy_sparse_flash_attention_v2 as operator,
+        )
+
+        torch.ops.npu.fused_quant_scatter_copy_sparse_flash_attention_v2.default
+    except (ImportError, AttributeError) as error:
+        raise RuntimeError(
+            "FP8 KV offload on arch35 requires the paired native-LIM source-gather CopySFA wheel."
+        ) from error
+    return operator
+
+
 def fused_scatter_copy_sparse_flash_attention(
     query,
     query_rope,

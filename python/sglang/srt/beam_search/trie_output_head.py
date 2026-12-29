@@ -299,9 +299,10 @@ class BeamTrieOutputHead:
                 row_log_sum = chunk_log_sum
             else:
                 next_max = torch.maximum(row_max, chunk_max)
+                # Shift the maxima before adding small log sums.
                 row_log_sum = torch.logaddexp(
-                    row_log_sum + row_max - next_max,
-                    chunk_log_sum + chunk_max - next_max,
+                    row_log_sum + (row_max - next_max),
+                    chunk_log_sum + (chunk_max - next_max),
                 )
                 row_max = next_max
 

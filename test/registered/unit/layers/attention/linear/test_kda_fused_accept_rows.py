@@ -65,7 +65,7 @@ class _FusedAcceptRound:
     on the static pool, request units on the unified one) with slots past
     them, plus an eager padded entry (row 0, scratch row 0, slot 0)."""
 
-    def __init__(self, state_pool, high_slots, req_size, keys=None):
+    def __init__(self, state_pool, high_slots, req_size, keys=None, request_ids=None):
         self.state_pool = state_pool
         spec = state_pool.get_speculative_mamba2_params_all_layers()
         self.scratch_rows = spec.intermediate_ssm.shape[1]
@@ -78,6 +78,7 @@ class _FusedAcceptRound:
         )
         kda = self.kda = object.__new__(KDAAttnBackend)
         kda.state_pool = state_pool
+        kda._request_ids = request_ids
         kda.accept_count = torch.full((req_size + 1,), 7, dtype=torch.int32)
         if state_pool.verify_scratch_by_request_unit:
             kda.accept_count = state_pool.accept_count
@@ -129,8 +130,10 @@ class _FusedAcceptRound:
 
 
 class TestKDAFusedAcceptRequestRows(CustomTestCase):
-    def _check_round(self, state_pool, high_slots, req_size, keys=None):
-        r = _FusedAcceptRound(state_pool, high_slots, req_size, keys)
+    def _check_round(
+        self, state_pool, high_slots, req_size, keys=None, request_ids=None
+    ):
+        r = _FusedAcceptRound(state_pool, high_slots, req_size, keys, request_ids)
         real_rows, real_slots = r.keys[:_REQUESTS], r.slots[:_REQUESTS]
 
         r.stage_extend()
@@ -173,7 +176,10 @@ class TestKDAFusedAcceptRequestRows(CustomTestCase):
         scratch = pool.mamba2_layer_cache(pool.mamba_layer_ids[0]).intermediate_ssm
         self.assertGreater(scratch.stride(0), scratch.shape[1] * scratch.stride(1))
         slots = alloc.state_slots.alloc(14)
-        self._check_round(pool, slots[-_REQUESTS:], storage.requests.size, (3, 1, 2))
+        (request_ids,) = alloc.request_id_spaces().values()
+        self._check_round(
+            pool, slots[-_REQUESTS:], storage.requests.size, (3, 1, 2), request_ids
+        )
 
 
 class TestFusedAcceptGraphRows(CustomTestCase):
