@@ -4049,17 +4049,14 @@ pub struct MediaSettings {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ModalitySettings {
-    /// A JSON object of checkpoint file name to a JSON merge patch (RFC 7396) on
-    /// that file. JSON carries the object itself; the protobuf field holds it as
-    /// JSON text.
+    /// Checkpoint file name to a JSON merge patch (RFC 7396) on that file.
     #[prost(string, optional, tag = "1")]
     pub config_patches: ::core::option::Option<::prost::alloc::string::String>,
     /// The stages that the engine runs and the checkpoint's processor does not,
     /// in media order.
     #[prost(message, repeated, tag = "2")]
     pub stages: ::prost::alloc::vec::Vec<MediaStage>,
-    /// True when the token count depends on something these settings do not
-    /// state.
+    /// The token count depends on something that these settings do not state.
     #[prost(bool, tag = "3")]
     pub inexact: bool,
     /// A JSON merge patch (RFC 7396) on the serialized processor spec, for
@@ -4071,17 +4068,14 @@ pub struct ModalitySettings {
 pub struct MediaStage {
     /// One of:
     ///
-    /// * decode: bytes to frames or samples.
     /// * select: the frames or items that the engine keeps.
     /// * fit: the size of each image or frame before the processor.
-    /// * process: the processor.
     /// * reduce: the tokens that the engine drops after the processor.
     #[prost(string, tag = "1")]
     pub kind: ::prost::alloc::string::String,
-    /// The behavior that the stage runs, such as `up_to`.
+    /// The behavior that the stage runs, such as `uniform`.
     #[prost(string, tag = "2")]
     pub rule: ::prost::alloc::string::String,
-    /// A JSON object of the rule's params.
     #[prost(string, optional, tag = "3")]
     pub params: ::core::option::Option<::prost::alloc::string::String>,
 }

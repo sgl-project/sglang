@@ -1334,7 +1334,7 @@ pub struct ModelConfig {
 #[pyo3::pymethods]
 impl ModelConfig {
     #[new]
-    #[pyo3(signature = (*, context_len, vocab_size, is_multimodal, default_sampling_params, model_type, architectures, media_settings))]
+    #[pyo3(signature = (*, context_len, vocab_size, is_multimodal, default_sampling_params, model_type, architectures, media_settings=None))]
     fn py_new(
         context_len: u64,
         vocab_size: u64,
@@ -1343,17 +1343,22 @@ impl ModelConfig {
         model_type: Option<String>,
         architectures: Option<Vec<String>>,
         media_settings: Option<String>,
-    ) -> Self {
-        Self {
+    ) -> pyo3::PyResult<Self> {
+        let media_settings = media_settings
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!("invalid media_settings: {e}"))
+            })?;
+        Ok(Self {
             context_len,
             vocab_size,
             is_multimodal,
             default_sampling_params,
             model_type,
             architectures,
-            media_settings: media_settings
-                .map(|json| serde_json::from_str(&json).expect("media_settings is api.v1 JSON")),
-        }
+            media_settings,
+        })
     }
 }
 

@@ -6,8 +6,6 @@ for everything else ``rust_mm_family_for`` must return ``None``, which
 multimodal models — Inkling being the in-tree case — keep their Python
 processor and never match a Rust family, so growing the registry cannot
 silently reroute them.
-
-It also pins what ``resolve_media_settings`` reports per processor.
 """
 
 import json
@@ -42,9 +40,7 @@ from sglang.srt.multimodal.token_space_mm_process.serving_processor import (  # 
     TokenSpaceSGLangProcessor,
 )
 from sglang.srt.runtime_context import publish
-from sglang.srt.rust_server.media_settings import (  # noqa: E402
-    resolve_media_settings,
-)
+from sglang.srt.rust_server.media_settings import resolve_media_settings  # noqa: E402
 from sglang.srt.rust_server.multimodal import (  # noqa: E402
     RustMmAudioSpec,
     RustMmProcessor,
@@ -221,39 +217,34 @@ def with_params(stage, **params):
 def resolve(
     processor_cls,
     *,
-    video_processor=None,
+    processor=SimpleNamespace(video_processor=None),
     files=None,
-    mm_process_config=None,
+    config=None,
     mm_spec=None,
+    model_type="qwen3_vl",
     **hf_config,
 ):
-    with tempfile.TemporaryDirectory() as model_path:
+    with (
+        tempfile.TemporaryDirectory() as path,
+        patch(
+            "sglang.srt.managers.multimodal_processor.get_mm_processor_cls",
+            return_value=processor_cls,
+        ),
+    ):
         for name, body in (files or {}).items():
-            Path(model_path, name).write_text(json.dumps(body))
-        with (
-            patch(
-                "sglang.srt.managers.multimodal_processor.get_mm_processor_cls",
-                return_value=processor_cls,
-            ),
-            patch(
-                "sglang.srt.rust_server.media_settings.get_mm",
-                return_value=SimpleNamespace(mm_process_config=mm_process_config),
-            ),
-        ):
-            settings = json.loads(
-                resolve_media_settings(
-                    model_config=SimpleNamespace(
-                        hf_config=SimpleNamespace(**hf_config),
-                        model_path=model_path,
-                        revision=None,
-                    ),
-                    processor=SimpleNamespace(video_processor=video_processor),
-                    mm_spec=mm_spec,
-                )
-            )
-    for modality in settings.values():
-        assert modality.pop("spec_patch") == {}
-    assert settings["audio"] == INEXACT
+            Path(path, name).write_text(json.dumps(body))
+        args = ServerArgs(
+            model_path="dummy", tokenizer_path=path, mm_process_config=config
+        )
+        publish(args, role="tokenizer")
+        hf_config = SimpleNamespace(model_type=model_type, **hf_config)
+        settings = resolve_media_settings(
+            model_config=SimpleNamespace(hf_config=hf_config),
+            processor=processor,
+            mm_spec=mm_spec,
+        )
+    settings = json.loads(settings)
+    assert settings.pop("audio") == INEXACT
     return settings
 
 
@@ -284,50 +275,64 @@ class TestResolveMediaSettings(CustomTestCase):
                 settings = resolve(
                     QwenVLImageProcessor,
                     files=files,
-                    mm_process_config={"image": image, "video": video},
+                    config={"image": image, "video": video},
                 )
                 self.assertEqual(
-                    settings["image"],
-                    {"config_patches": image_patch, "inexact": False},
-                )
-                self.assertEqual(
-                    settings["video"], {"config_patches": video_patch, **QWEN_VIDEO}
+                    settings,
+                    {
+                        "image": {"config_patches": image_patch, "inexact": False},
+                        "video": {"config_patches": video_patch, **QWEN_VIDEO},
+                    },
                 )
 
+    def test_qwen2_vl_image_has_the_size_of_the_loaded_processor(self):
+        size = {"shortest_edge": 3136, "longest_edge": 1003520}
+        processor = SimpleNamespace(
+            image_processor=Qwen2VLImageProcessor(size=size), video_processor=None
+        )
+        settings = resolve(
+            QwenVLImageProcessor, processor=processor, model_type="qwen2_vl"
+        )
+        patches = {"preprocessor_config.json": {"size": size}}
+        self.assertEqual(
+            settings["image"], {"config_patches": patches, "inexact": False}
+        )
+
     def test_qwen_video(self):
-        qwen3 = {
-            "video_processor": SimpleNamespace(patch_size=16, merge_size=2),
-            "model_type": "qwen3_vl",
-        }
-        qwen3_video = {
-            "stages": [
-                with_params(QWEN_SELECT, rounding="round_f32"),
-                with_params(
-                    QWEN_FIT,
-                    factor=32,
-                    min_pixels=131072,
-                    max_pixels=786432,
-                    total_pixels=117964800.0,
-                ),
-            ],
+        qwen3 = {"processor": SimpleNamespace(video_processor=Qwen3VLVideoProcessor())}
+        # Above the token-space limit, which only that route applies.
+        config = {"fps": 1, "max_pixels": 2000000}
+        select = with_params(QWEN_SELECT, fps=1)
+        token_space_fit = with_params(
+            QWEN_FIT,
+            min_pixels=131072,
+            max_pixels=786432,
+            total_pixels=117964800.0,
+            factor=32,
+        )
+        token_space_video = {
+            "config_patches": {"preprocessor_config.json": {"do_resize": False}},
+            "stages": [with_params(select, rounding="round_f32"), token_space_fit],
             "inexact": False,
         }
-        configured = {
-            "stages": [
-                with_params(QWEN_SELECT, fps=1, max_frames=64),
-                with_params(QWEN_FIT, max_pixels=50176),
-            ],
-            "inexact": False,
+        fits = {
+            2000000: with_params(QWEN_FIT, max_pixels=2000000),
+            1050000: with_params(QWEN_FIT, min_pixels=1000000, max_pixels=1050000),
         }
         cases = [
-            (QwenVLImageProcessor, qwen3, {}, QWEN_VIDEO),
-            (QWEN_TOKEN_SPACE, qwen3, {}, qwen3_video),
+            (QWEN_TOKEN_SPACE, qwen3, config, token_space_video),
             (QWEN_TOKEN_SPACE, {"model_type": "qwen2_5_vl"}, {}, QWEN_VIDEO),
             (
                 QwenVLImageProcessor,
+                qwen3,
+                config,
+                {**QWEN_VIDEO, "stages": [select, fits[2000000]]},
+            ),
+            (
+                QwenVLImageProcessor,
                 {},
-                {"fps": 1, "max_frames": 64, "max_pixels": 50176},
-                configured,
+                {"min_pixels": 1000000},
+                {**QWEN_VIDEO, "stages": [QWEN_SELECT, fits[1050000]]},
             ),
             (QwenVLImageProcessor, {}, {"nframes": 16}, INEXACT),
             (
@@ -339,53 +344,48 @@ class TestResolveMediaSettings(CustomTestCase):
         ]
         for processor_cls, model, config, video in cases:
             with self.subTest(processor_cls=processor_cls, model=model, config=config):
-                settings = resolve(
-                    processor_cls, mm_process_config={"video": config}, **model
-                )
+                settings = resolve(processor_cls, config={"video": config}, **model)
                 self.assertEqual(settings["video"], video)
 
     def test_glm_video(self):
-        walk = {
-            "kind": "select",
-            "rule": "rate_walk",
-            "params": {
-                "fps": 2,
-                "max_frames": 2048,
-                "step_divisor": 1,
-                "sparse_clip": "walk",
-            },
+        params = {
+            "fps": 2,
+            "max_frames": 2048,
+            "step_divisor": 1,
+            "sparse_clip": "walk",
         }
-        patched = {"preprocessor_config.json": {"fps": 1}}
+        walk = {"kind": "select", "rule": "rate_walk", "params": params}
+        patches = {"preprocessor_config.json": {"fps": 1}}
         cases = [
             ({"max_frames": 2048}, {}, {"stages": [walk], "inexact": False}),
-            ({}, {}, {"inexact": False}),
-            ({}, {"fps": 1}, {"config_patches": patched, "inexact": False}),
-            ({}, {"max_tokens_per_frame": 256}, INEXACT),
-            ({"max_frames": 2048, "max_image_tokens": 1024}, {}, INEXACT),
+            ({}, {"fps": 1}, {"config_patches": patches, "inexact": False}),
+            ({"max_tokens_per_frame": 256}, {}, INEXACT),
+            ({"max_image_tokens": 1024}, {}, INEXACT),
         ]
         for checkpoint, config, video in cases:
             with self.subTest(checkpoint=checkpoint, config=config):
+                video_processor = SimpleNamespace(fps=2, **checkpoint)
                 settings = resolve(
                     Glm4vImageProcessor,
-                    video_processor=SimpleNamespace(fps=2, **checkpoint),
-                    mm_process_config={"video": config},
+                    processor=SimpleNamespace(video_processor=video_processor),
+                    config={"video": config},
                 )
-                self.assertEqual(settings["video"], video)
+                self.assertEqual(
+                    settings, {"image": {"inexact": False}, "video": video}
+                )
 
-    def test_nemotron_vl_video(self):
+    def test_nemotron_vl(self):
         pruning = {"kind": "reduce", "rule": "token_pruning", "params": {"rate": 0.5}}
         for rate, video in ((0.0, INEXACT), (0.5, {"stages": [pruning], **INEXACT})):
             with self.subTest(rate=rate):
                 settings = resolve(
                     NanoNemotronVLImageProcessor, video_pruning_rate=rate
                 )
-                self.assertEqual(settings["image"], {"inexact": False})
-                self.assertEqual(settings["video"], video)
+                self.assertEqual(settings, {"image": INEXACT, "video": video})
 
     def test_an_unlisted_processor_is_inexact(self):
         settings = resolve(type("Processor", (), {}))
-        self.assertEqual(settings["image"], INEXACT)
-        self.assertEqual(settings["video"], INEXACT)
+        self.assertEqual(settings, {"image": INEXACT, "video": INEXACT})
 
 
 if __name__ == "__main__":

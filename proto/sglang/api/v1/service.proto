@@ -272,15 +272,12 @@ message MediaSettings {
 }
 
 message ModalitySettings {
-  // A JSON object of checkpoint file name to a JSON merge patch (RFC 7396) on
-  // that file. JSON carries the object itself; the protobuf field holds it as
-  // JSON text.
+  // Checkpoint file name to a JSON merge patch (RFC 7396) on that file.
   optional string config_patches = 1 [(sglang.json.v1.field_json).raw_json = true];
   // The stages that the engine runs and the checkpoint's processor does not,
   // in media order.
   repeated MediaStage stages = 2;
-  // True when the token count depends on something these settings do not
-  // state.
+  // The token count depends on something that these settings do not state.
   bool inexact = 3;
   // A JSON merge patch (RFC 7396) on the serialized processor spec, for
   // values that no checkpoint file holds.
@@ -289,15 +286,12 @@ message ModalitySettings {
 
 message MediaStage {
   // One of:
-  // - decode: bytes to frames or samples.
   // - select: the frames or items that the engine keeps.
   // - fit: the size of each image or frame before the processor.
-  // - process: the processor.
   // - reduce: the tokens that the engine drops after the processor.
   string kind = 1;
-  // The behavior that the stage runs, such as `up_to`.
+  // The behavior that the stage runs, such as `uniform`.
   string rule = 2;
-  // A JSON object of the rule's params.
   optional string params = 3 [(sglang.json.v1.field_json).raw_json = true];
 }
 
