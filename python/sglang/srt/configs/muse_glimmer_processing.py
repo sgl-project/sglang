@@ -222,6 +222,15 @@ class MuseGlimmerImageProcessor(TorchvisionBackend):
         super()._validate_preprocess_kwargs(**kwargs)
 
 
+def _video_frames_tensor(frames) -> torch.Tensor:
+    if isinstance(frames, torch.Tensor):
+        return frames.to(device="cpu", dtype=torch.float32)
+    array = np.asarray(frames)
+    if any(stride < 0 for stride in array.strides):
+        array = array.copy()
+    return torch.from_numpy(array).to(torch.float32)
+
+
 class MuseGlimmerVideoProcessor:
     """Video preprocessor matching Muse Glimmer 1.0 (vcr=1) and 1.5 (vcr=4/16)."""
 
@@ -359,10 +368,7 @@ class MuseGlimmerVideoProcessor:
                 chunk = video.get_frames_at(
                     indices[start_idx : start_idx + chunk_frames]
                 )
-                if isinstance(chunk, torch.Tensor):
-                    t = chunk.to(device="cpu", dtype=torch.float32)
-                else:
-                    t = torch.from_numpy(np.asarray(chunk)).to(torch.float32)
+                t = _video_frames_tensor(chunk)
                 # Normalize to [N, 3, H, W]
                 if t.ndim == 4 and t.shape[-1] in (1, 3, 4):
                     t = t.permute(0, 3, 1, 2)
@@ -383,10 +389,7 @@ class MuseGlimmerVideoProcessor:
                 frame_chunks.append(t)
             tensor = torch.cat(frame_chunks, dim=0) if frame_chunks else torch.empty(0)
         elif isinstance(video, (np.ndarray, torch.Tensor)):
-            if isinstance(video, torch.Tensor):
-                t = video.to(device="cpu", dtype=torch.float32)
-            else:
-                t = torch.from_numpy(np.asarray(video)).to(torch.float32)
+            t = _video_frames_tensor(video)
             if t.ndim == 4 and t.shape[-1] in (1, 3, 4) and t.shape[1] not in (1, 3, 4):
                 t = t.permute(0, 3, 1, 2)
             if t.shape[1] == 1:
