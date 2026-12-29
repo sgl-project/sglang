@@ -155,6 +155,32 @@ class RocmPlatform(Platform):
                 )
             logger.info("Using aiter_quant attention backend on ROCm.")
             return "sglang.multimodal_gen.runtime.layers.attention.backends.aiter_quant.AITERQuantBackend"
+        elif selected_backend == AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3:
+            # VDN-H3. The CUDA resolver also checks NVIDIA compute capability and
+            # FlashAttention 3/4. Those do not exist on ROCm. The window softmax
+            # runs on AITER fmha v3 varlen and the dense legs on AITerImpl.
+            try:
+                from aiter import flash_attn_varlen_func  # noqa: F401
+            except ImportError as exc:
+                raise ImportError(
+                    "hybrid_window_attn_h3 on ROCm requires AITER with "
+                    "aiter.flash_attn_varlen_func."
+                ) from exc
+            if dtype not in (torch.float16, torch.bfloat16):
+                raise ValueError(
+                    "hybrid_window_attn_h3 on ROCm needs torch.float16 or "
+                    f"torch.bfloat16, got {dtype}."
+                )
+            if head_size not in (64, 128):
+                raise ValueError(
+                    "hybrid_window_attn_h3 on ROCm supports head sizes 64 and 128, "
+                    f"got {head_size}."
+                )
+            logger.info("Using hybrid_window_attn_h3 on ROCm.")
+            return (
+                "sglang.multimodal_gen.runtime.layers.attention.backends."
+                "h3.hybrid_window.HybridWindowAttentionH3Backend"
+            )
 
         elif selected_backend in (
             AttentionBackendEnum.SLIDING_TILE_ATTN,
@@ -205,9 +231,7 @@ class RocmPlatform(Platform):
             except ImportError:
                 logger.info(
                     "Cannot use FlashAttention backend because the "
-                    "flash_attn package is not found. "
-                    "Make sure that flash_attn was built and installed "
-                    "(on by default)."
+                    "flash_attn package is not found."
                 )
                 target_backend = AttentionBackendEnum.TORCH_SDPA
 
@@ -522,7 +546,7 @@ class RocmPlatform(Platform):
             # the native BF16 Conv3d decode is wanted. It keeps the original Conv3d weight, so
             # the VAE runs one F.conv3d instead of the temporal unfold. It is off by default
             # because it was only validated on Wan2.2 T2V 832x480 decode.
-            if os.environ.get("SGLANG_ROCM_VAE_NATIVE_CONV3D") == "1":
+            if envs.SGLANG_ROCM_VAE_NATIVE_CONV3D:
                 weight_3d = child.weight.data.contiguous()
                 child.register_buffer("_weight_3d", weight_3d)
 
