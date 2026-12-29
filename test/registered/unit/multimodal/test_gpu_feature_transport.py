@@ -14,7 +14,101 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 
-class TestCudaVmmFeatureTransport(unittest.TestCase):
+def _make_shutdown_processor(test_case, *, token_space=False, allocate_pool=True):
+    from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
+    from sglang.srt.multimodal.transport import cuda_ipc, memory_pool
+    from sglang.srt.runtime_context import get_context
+
+    hf_processor = SimpleNamespace(tokenizer=SimpleNamespace(encode=lambda _: []))
+    with (
+        get_context().override_server_args(
+            mm_feature_transport="cuda_ipc",
+            mm_process_config={},
+            mm_processor_worker_num=1,
+            mm_io_worker_num=1,
+        ) as server_args,
+        patch("sglang.srt.multimodal.transport.feature_transport._create_cuda_context"),
+    ):
+        if token_space:
+            from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
+                TokenSpaceProcessStrategy,
+            )
+            from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
+                TokenSpaceSGLangProcessor,
+            )
+            from sglang.srt.multimodal.token_space_mm_process.serving_spec import (
+                TokenSpaceServingSpec,
+            )
+
+            processor_class = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
+                TokenSpaceProcessStrategy, TokenSpaceServingSpec
+            )
+            processor = processor_class(SimpleNamespace(), server_args, hf_processor)
+        else:
+
+            class Processor(BaseMultimodalProcessor):
+                async def process_mm_data_async(self, *args, **kwargs):
+                    return None
+
+            processor = Processor(SimpleNamespace(), server_args, hf_processor, "cpu")
+    test_case.addCleanup(processor.shutdown)
+
+    recycler = None
+    if allocate_pool:
+        tensor = MagicMock(
+            is_cuda=True, dtype=torch.uint8, device=SimpleNamespace(index=0)
+        )
+        tensor.contiguous.return_value = tensor
+        tensor.is_contiguous.return_value = True
+        tensor.numel.return_value = 4096
+        tensor.data_ptr.return_value = 1024
+        test_case.enterContext(patch.object(memory_pool.torch.cuda, "set_device"))
+        with (
+            patch.object(cuda_ipc.torch, "empty", return_value=tensor),
+            patch.object(memory_pool.torch.cuda, "synchronize"),
+            patch.object(memory_pool.torch.cuda, "Stream"),
+        ):
+            ipc_pool = cuda_ipc.MmItemMemoryPool(4096, 60, 0, 1, max_inflight_slices=1)
+        test_case.addCleanup(ipc_pool.shutdown)
+        processor._feature_transport.cudaipc_mmfeature_pool = ipc_pool
+        recycler = ipc_pool._pool._recycle_thread
+    return processor, recycler
+
+
+class TestMultimodalProcessorShutdown(CustomTestCase):
+    def test_processor_shutdown_stops_cuda_ipc_recycler(self):
+        """A processor must not leave its feature-pool recycler running."""
+        for token_space in (False, True):
+            with self.subTest(token_space=token_space):
+                processor, recycler = _make_shutdown_processor(
+                    self, token_space=token_space
+                )
+                processor.shutdown()
+
+                self.assertFalse(recycler.is_alive())
+                self.assertIsNone(processor._feature_transport.cudaipc_mmfeature_pool)
+                with self.assertRaisesRegex(
+                    RuntimeError, "cannot schedule new futures"
+                ):
+                    processor.hash_executor._executor.submit(lambda: None)
+                processor.shutdown()
+
+    def test_shutdown_does_not_allocate_an_unused_cuda_ipc_pool(self):
+        """Shutdown must not turn an unused lazy pool into a CUDA allocation."""
+        for token_space in (False, True):
+            with self.subTest(token_space=token_space):
+                processor, _ = _make_shutdown_processor(
+                    self, token_space=token_space, allocate_pool=False
+                )
+                with patch(
+                    "sglang.srt.multimodal.transport.feature_transport._create_cuda_ipc_pool",
+                    side_effect=AssertionError("shutdown allocated a CUDA IPC pool"),
+                ):
+                    processor.shutdown()
+                self.assertIsNone(processor._feature_transport.cudaipc_mmfeature_pool)
+
+
+class TestCudaVmmFeatureTransport(CustomTestCase):
     def test_failed_consumer_reconstruction_releases_remaining_proxies(self):
         from sglang.srt.managers.req_types import (
             MultimodalDataItem,
@@ -310,66 +404,92 @@ class TestCudaVmmFeatureTransport(unittest.TestCase):
             transport._publisher_executor.shutdown(wait=True)
 
     def test_engine_startup_failure_releases_parent_pool(self):
+        """Failed startup must close processor resources and the VMM transport."""
         from sglang.srt.entrypoints import engine as engine_module
         from sglang.srt.entrypoints.engine import Engine
         from sglang.srt.environ import envs
         from sglang.srt.managers.tokenizer_manager import TokenizerManager
-        from sglang.srt.multimodal.transport.cuda_vmm import (
-            CudaVmmFeatureTransport,
-        )
-
-        # The pool is the Python server's TokenizerManager's, which Rust-server
-        # mode never starts, so pin the mode against an inherited
-        # SGLANG_RUST_SERVER=1.
-        self.enterContext(envs.SGLANG_RUST_SERVER.override(False))
-
-        manager = object.__new__(TokenizerManager)
-        transport = object.__new__(CudaVmmFeatureTransport)
-        pool = MagicMock()
-        transport.pool = pool
-        transport._publisher_executor = None
-        manager.cuda_vmm_feature_transport = transport
-        # A real record: the launcher publishes it partway through, and what it
-        # reads after that comes out of the bags, which only project from a
-        # dataclass. The validation is stubbed so the dummy path still launches.
+        from sglang.srt.multimodal.transport.cuda_vmm import CudaVmmFeatureTransport
+        from sglang.srt.runtime_context import reset_context
         from sglang.srt.server_args import ServerArgs
 
-        server_args = ServerArgs(model_path="dummy", tokenizer_worker_num=1)
-        server_args.check_server_args = MagicMock()
-        from sglang.srt.runtime_context import reset_context
-
+        self.enterContext(envs.SGLANG_RUST_SERVER.override(False))
         self.addCleanup(reset_context)
-        scheduler_init_result = SimpleNamespace(
-            all_child_pids=[],
-            scheduler_infos=[],
-            wait_for_ready=MagicMock(side_effect=RuntimeError("startup failed")),
-            engine_info_bootstrap_server=None,
-        )
 
-        with (
-            patch.object(engine_module, "configure_logger"),
-            patch.object(engine_module, "_set_envs_and_config"),
-            patch.object(engine_module, "load_plugins"),
-            patch.object(
-                Engine,
-                "_launch_scheduler_processes",
-                return_value=(scheduler_init_result, []),
-            ),
-            patch.object(
-                Engine, "_launch_detokenizer_subprocesses", return_value=([], [])
-            ),
-            self.assertRaisesRegex(RuntimeError, "startup failed"),
+        for case in (
+            "success",
+            "processor_cleanup_error",
+            "vmm_cleanup_error",
+            "no_mm_resources",
         ):
-            Engine._launch_subprocesses(
-                server_args=server_args,
-                init_tokenizer_manager_func=MagicMock(return_value=(manager, object())),
-                run_scheduler_process_func=MagicMock(),
-                run_detokenizer_process_func=MagicMock(),
-                port_args=SimpleNamespace(),
-            )
+            with self.subTest(case=case):
+                manager = object.__new__(TokenizerManager)
+                transport = object.__new__(CudaVmmFeatureTransport)
+                transport.pool = None
+                transport._publisher_executor = None
+                processor = None
+                pool = None
+                if case != "no_mm_resources":
+                    pool = MagicMock()
+                    transport.pool = pool
+                    processor = SimpleNamespace(shutdown=MagicMock())
+                    if case == "processor_cleanup_error":
+                        processor.shutdown.side_effect = RuntimeError(
+                            "processor cleanup failed"
+                        )
+                    elif case == "vmm_cleanup_error":
+                        pool.shutdown.side_effect = RuntimeError("VMM cleanup failed")
+                manager.cuda_vmm_feature_transport = transport
+                manager.mm_processor = processor
+                startup_error = RuntimeError("startup failed")
 
-        pool.shutdown.assert_called_once_with()
-        self.assertIs(transport.pool, pool)
+                server_args = ServerArgs(model_path="dummy", tokenizer_worker_num=1)
+                server_args.check_server_args = MagicMock()
+                scheduler_init_result = SimpleNamespace(
+                    all_child_pids=[],
+                    scheduler_infos=[],
+                    wait_for_ready=MagicMock(side_effect=startup_error),
+                    engine_info_bootstrap_server=None,
+                )
+
+                with (
+                    patch.object(engine_module, "configure_logger"),
+                    patch.object(engine_module, "_set_envs_and_config"),
+                    patch.object(engine_module, "load_plugins"),
+                    patch.object(
+                        Engine,
+                        "_launch_scheduler_processes",
+                        return_value=(scheduler_init_result, []),
+                    ),
+                    patch.object(
+                        Engine,
+                        "_launch_detokenizer_subprocesses",
+                        return_value=([], []),
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "startup failed") as raised,
+                ):
+                    Engine._launch_subprocesses(
+                        server_args=server_args,
+                        init_tokenizer_manager_func=MagicMock(
+                            return_value=(manager, object())
+                        ),
+                        run_scheduler_process_func=MagicMock(),
+                        run_detokenizer_process_func=MagicMock(),
+                        port_args=SimpleNamespace(),
+                    )
+
+                self.assertIs(raised.exception, startup_error)
+                notes = getattr(raised.exception, "__notes__", ())
+                if processor is not None:
+                    processor.shutdown.assert_called_once_with()
+                    pool.shutdown.assert_called_once_with()
+                    self.assertIs(transport.pool, pool)
+                if case == "processor_cleanup_error":
+                    self.assertIn("processor cleanup failed", "\n".join(notes))
+                elif case == "vmm_cleanup_error":
+                    self.assertIn("VMM cleanup failed", "\n".join(notes))
+                else:
+                    self.assertFalse(notes)
 
 
 class TestSchedulerMmTransportBoundary(CustomTestCase):

@@ -512,6 +512,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         self.hash_executor.shutdown()
         self.cpu_executor.shutdown(wait=False, cancel_futures=True)
         super().shutdown()
+        self._feature_transport.shutdown()
 
     def _get_gpu_mm_request_gate(self) -> Optional[_TokenizerGpuRequestGate]:
         if "_gpu_mm_request_gate" in self.__dict__:

@@ -424,3 +424,4 @@ class TokenSpaceSGLangProcessor:
         self.hash_executor.shutdown()
         self._core.shutdown()
         self.clear_preprocess_cache()
+        self._feature_transport.shutdown()

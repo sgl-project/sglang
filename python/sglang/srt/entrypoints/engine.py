@@ -1480,7 +1480,6 @@ class Engine(EngineScoreMixin, EngineBase):
                 tokenizer_manager = MultiTokenizerRouter(server_args, port_args)
                 template_manager = None
 
-            startup_complete = False
             try:
                 # Wait for the model to finish loading
                 scheduler_init_result.wait_for_ready()
@@ -1508,14 +1507,22 @@ class Engine(EngineScoreMixin, EngineBase):
                     processes=processes, process_names=names
                 )
                 subprocess_watchdog.start()
-                startup_complete = True
-            finally:
-                if not startup_complete and isinstance(
-                    tokenizer_manager, TokenizerManager
-                ):
-                    tokenizer_manager.cuda_vmm_feature_transport.shutdown()
-                    if tokenizer_manager.shm_feature_writer is not None:
-                        tokenizer_manager.shm_feature_writer.shutdown()
+            except BaseException as error:
+                if isinstance(tokenizer_manager, TokenizerManager):
+                    for resource in (
+                        getattr(tokenizer_manager, "mm_processor", None),
+                        tokenizer_manager.cuda_vmm_feature_transport,
+                        tokenizer_manager.shm_feature_writer,
+                    ):
+                        if resource is not None:
+                            try:
+                                resource.shutdown()
+                            except BaseException as cleanup_error:
+                                error.add_note(
+                                    f"Failed to shut down {type(resource).__name__}: "
+                                    f"{cleanup_error}"
+                                )
+                raise
 
             scheduler_init_result.reserved_metrics_socket = reserved_metrics_socket
             reserved_metrics_socket = None
