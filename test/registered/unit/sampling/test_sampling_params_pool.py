@@ -405,6 +405,25 @@ class TestWatermarkFields(_PoolTestCase):
 
         self.assertIsNone(_gather(pool, [4, 3]).watermark)
 
+    def test_all_unit_temperature_tracks_batch_and_slot_reuse(self):
+        pool = SamplingParamsPool(
+            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
+        )
+        pool.write(
+            [
+                _req(1, temperature=1.0),
+                _req(2, temperature=0.7),
+                _req(3, temperature=1.0, top_k=1),
+            ]
+        )
+        self.assertTrue(_gather(pool, [1, 3]).facts.all_unit_temperature)
+        self.assertFalse(_gather(pool, [1, 2]).facts.all_unit_temperature)
+        self.assertTrue(_gather(pool, []).facts.all_unit_temperature)
+
+        # Rewriting slot 2 back to T=1.0 clears the stale non-unit flag.
+        pool.write([_req(2, temperature=1.0)])
+        self.assertTrue(_gather(pool, [1, 2]).facts.all_unit_temperature)
+
 
 if __name__ == "__main__":
     unittest.main()
