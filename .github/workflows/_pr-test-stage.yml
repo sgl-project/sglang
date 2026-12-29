@@ -417,7 +417,7 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          name: partition-model
+          name: ${{ fromJson(inputs.check_changes).partition_model_artifact }}
           path: /tmp
 
       # The artifact expires after a day, and rerunning only failed jobs
