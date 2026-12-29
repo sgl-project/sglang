@@ -199,6 +199,8 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     evict_attention_keep_first_token_ids: Optional[List[int]] = None
     # Exact three-axis MRoPE positions for this request's appended input tokens.
     mrope_positions: Optional[List[List[int]]] = None
+    # SHA-256 hex digest of the caller's session owner token (server-populated).
+    owner_digest: Optional[str] = None
 
 
 # Type definitions for multimodal input data
@@ -2957,10 +2959,13 @@ class OpenSessionReqInput(BaseReq, kw_only=True):
     streaming: Optional[bool] = None
     timeout: Optional[float] = None
     attention_eviction: bool = False
+    owner_digest: Optional[str] = None
+    issue_token: bool = False
 
 
 class CloseSessionReqInput(BaseReq, kw_only=True):
     session_id: str
+    owner_digest: Optional[str] = None
 
 
 class ReleaseUocrDocReqInput(BaseReq, kw_only=True):
@@ -2972,6 +2977,9 @@ class ReleaseUocrDocReqInput(BaseReq, kw_only=True):
 class OpenSessionReqOutput(BaseReq, kw_only=True):
     session_id: Optional[str]
     success: bool
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+    timeout: Optional[float] = None
 
 
 class HealthCheckOutput(BaseReq, kw_only=True):

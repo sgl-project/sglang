@@ -523,6 +523,66 @@ Route: <think> (completed through <|im_end|>, kept in full-attention KV), reside
 
 </Accordion>
 
+#### Binary WebSocket streaming (`/ws/session`) and session governance
+
+For multi-robot deployments over the network, `ws://<host>:<port>/ws/session` eliminates per-turn HTTP overhead and base64 encoding/decoding on 6 Hz 3-camera turns while guaranteeing session cleanup on client disconnect:
+
+- **Raw binary framing:** Send `[4B uint32 big-endian header_len][UTF-8 JSON header][raw JPEG/PNG/WebP bytes...]` with `"binary_frames": [len(cam0), len(cam1), len(cam2)]`. The server slices raw bytes directly into `image_data`, disables WebSocket `permessage-deflate` automatically under `--enable-streaming-session`, and enforces per-header (`2 MiB`), per-frame (`8 MiB`), per-message (`16 MiB`), and per-turn frame count (`32`) caps.
+- **Disconnect auto-close & owner isolation:** Each connection binds one session, auto-mints a 256-bit `session_token` (or binds to `X-Session-Token` / `X-Session-Owner` / `Authorization: Bearer ...`), and aborts any in-flight turn and closes the session on disconnect.
+- **Server-side governance:** Launch `sglang serve` with idle TTL and concurrency bounds and scrape `sglang:num_streaming_sessions`, `sglang:streaming_session_held_tokens`, `sglang:streaming_session_reaped_total`, and `sglang:streaming_session_cap_rejected_total` on `/metrics`:
+
+```bash Command
+sglang serve \
+  --model-path Amazon-FAR/Ora-NVFP4 \
+  --enable-streaming-session \
+  --disable-overlap-schedule \
+  --mamba-radix-cache-strategy extra_buffer \
+  --streaming-session-default-timeout 30 \
+  --streaming-session-max-timeout 300 \
+  --max-streaming-sessions 16 \
+  --enable-metrics
+```
+
+<Accordion title="Binary WebSocket 3-camera turn helper (Python)">
+
+```python Example
+import asyncio, json, struct
+from pathlib import Path
+import websockets
+
+def pack_binary_turn(header: dict, frames: list[bytes]) -> bytes:
+    hdr = json.dumps({**header, "binary_frames": [len(f) for f in frames]}, separators=(",", ":")).encode()
+    return struct.pack(">I", len(hdr)) + hdr + b"".join(frames)
+
+async def run_ws_episode() -> None:
+    async with websockets.connect("ws://localhost:30000/ws/session", compression=None) as ws:
+        await ws.send(json.dumps({
+            "type": "open", "capacity_of_str_len": 200000,
+            "streaming": True, "attention_eviction": True,
+        }))
+        assert json.loads(await ws.recv())["type"] == "opened"
+        frames = [Path(p).read_bytes() for p in ("base_0_rgb.jpg", "left_wrist_0_rgb.jpg", "right_wrist_0_rgb.jpg")]
+        await ws.send(pack_binary_turn({
+            "type": "append", "request_id": "step-1", "input_ids": [151644, 872, 198],
+            "session_params": {
+                "evict_attention_to": 4,
+                "evict_attention_keep_first_token_ids": [248068],
+                "mrope_positions": [[4, 5, 6], [4, 5, 6], [4, 5, 6]],
+            },
+            "sampling_params": {
+                "max_new_tokens": 5, "stop_token_ids": [248046],
+                "stop_token_ids_only": True, "ignore_eos": False,
+            },
+        }, frames))
+        print("step-1 output_ids:", json.loads(await ws.recv())["data"]["output_ids"])
+        await ws.send(json.dumps({"type": "close"}))
+        await ws.recv()
+
+asyncio.run(run_ws_episode())
+```
+
+</Accordion>
+
 ### 3.2 Frozen FSQ action decoder integration (`action_tokenizer.pt`)
 
 Every Ora policy repository ships `action_tokenizer.pt` (101.1 MB, `FSQTokenizer`, 12.63M decoder parameters) alongside `norm_stats.json`. Extract the 5 discrete action token IDs in `[248077, 252172]`, subtract `248077` to recover local `GroupedFSQ` codebook indices in `[0, 4095]`, and run the frozen FP32 decoder on CUDA (`0.880 ms` p50 on B200, `0.898 ms` including H2D/D2H) or CPU (`2.243 ms` p50) to obtain a `(5, 20)` bimanual action chunk for future 30 Hz timesteps `[t+5, t+10)`:

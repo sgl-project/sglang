@@ -225,6 +225,27 @@ sglang serve \
   --mem-fraction-static 0.85
 ```
 
+### Real-Time Streaming VLM Sessions (`/ws/session`) and Governance
+
+For closed-loop robotics and live multi-camera streaming VLMs launched with `--enable-streaming-session`, use the binary WebSocket endpoint `/ws/session` to stream raw JPEG/PNG/WebP frames without per-turn HTTP overhead or base64 expansion (`[4B uint32 big-endian header_len][UTF-8 JSON header][raw frame bytes...]`). Each connection binds at most one session, auto-closes it on disconnect, and enforces strict per-header (`2 MiB`), per-frame (`8 MiB`), per-message (`16 MiB`), and per-turn frame count (`32`) ingress limits.
+
+To prevent forgotten or crashed clients from pinning GPU KV rows or recurrent state slots, bound active sessions and idle lifetimes at launch:
+
+```bash
+sglang serve \
+  --model-path <streaming-vlm-model> \
+  --enable-streaming-session \
+  --streaming-session-default-timeout 30 \
+  --streaming-session-max-timeout 300 \
+  --max-streaming-sessions 16 \
+  --enable-metrics
+```
+
+- **`--streaming-session-default-timeout` / `--streaming-session-max-timeout`:** Automatically reap idle streaming sessions and clamp caller-supplied timeouts.
+- **`--max-streaming-sessions`:** Enforces a hard upper bound on concurrent active streaming sessions (returning HTTP `429` on `/open_session` or a `too_many_sessions` error frame on `/ws/session`, with eager reaping of expired sessions before rejecting).
+- **Owner isolation:** Bind sessions via `X-Session-Token`, `X-Session-Owner`, `Authorization: Bearer <token>`, `issue_token: true` on `/open_session`, or the capability `session_token` auto-minted by `/ws/session` so unauthorized callers receive `403` on append, fork, or close.
+- **Metrics:** Monitor `sglang:num_streaming_sessions`, `sglang:streaming_session_held_tokens`, `sglang:streaming_session_reaped_total`, and `sglang:streaming_session_cap_rejected_total`.
+
 ## Verified Benchmark Highlights
 
 The measurements below compare SGLang configurations on matched hardware and deterministic request streams.

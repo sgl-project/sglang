@@ -1,0 +1,692 @@
+"""Tests for /ws/session binary streaming and StreamingSession governance."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import math
+import struct
+import time
+from array import array
+from contextlib import contextmanager
+from http import HTTPStatus
+from types import SimpleNamespace as NS
+from typing import Annotated
+from unittest.mock import patch
+
+import pytest
+from fastapi import Body, FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
+from starlette.websockets import WebSocketDisconnect
+
+from sglang.srt.arg_groups.serving_hook import handle_streaming_session_validation
+from sglang.srt.entrypoints import http_server
+from sglang.srt.entrypoints.session_ws import (
+    SessionFrameTooLargeError,
+    SessionProtocolError,
+    decode_ws_binary_frame,
+    encode_ws_binary_frame,
+    handle_session_websocket,
+)
+from sglang.srt.managers.io_struct import (
+    CloseSessionReqInput,
+    GenerateReqInput,
+    OpenSessionReqInput,
+    SessionParams,
+    TokenizedGenerateReqInput,
+)
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
+from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
+from sglang.srt.managers.tokenizer_manager import TokenizerManager
+from sglang.srt.multimodal.media_io import load_image
+from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
+from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.server_args import ServerArgs
+from sglang.srt.session.governance import (
+    SessionOwnerTable,
+    SessionUnauthorizedError,
+    extract_owner_token_from_headers,
+    format_session_token,
+    hash_owner_token,
+    owner_matches,
+    resolve_streaming_session_timeout,
+    validate_timeout,
+)
+from sglang.srt.session.session_controller import SessionController
+from sglang.srt.utils.auth import add_api_key_middleware
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+
+
+def _jpeg(w: int, h: int, color: tuple[int, int, int]) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), color=color).save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+def _fake_cache() -> NS:
+    radix, sess = [], []
+    return NS(
+        released_radix=radix,
+        released_session=sess,
+        release_radix_session=radix.append,
+        release_session=sess.append,
+        streaming_session_reusable_prefix_len=lambda _sid: 0,
+    )
+
+
+def _open_req(sid: str, *, streaming: bool = True, **kw) -> OpenSessionReqInput:
+    return OpenSessionReqInput(
+        session_id=sid, capacity_of_str_len=128, streaming=streaming, **kw
+    )
+
+
+def _tok_turn(
+    rid: str, ids: list[int], sp: SessionParams, *, max_new: int = 4
+) -> TokenizedGenerateReqInput:
+    return TokenizedGenerateReqInput(
+        rid=rid,
+        input_text="",
+        input_ids=array("q", ids),
+        input_embeds=None,
+        mm_inputs=None,
+        token_type_ids=None,
+        sampling_params=SamplingParams(max_new_tokens=max_new),
+        return_logprob=False,
+        logprob_start_len=-1,
+        top_logprobs_num=0,
+        token_ids_logprob=None,
+        stream=False,
+        session_params=sp,
+    )
+
+
+def _status(client: TestClient, path: str, body: dict, token: str | None = None) -> int:
+    hdrs = {"X-Session-Token": token} if token is not None else {}
+    return client.post(path, json=body, headers=hdrs).status_code
+
+
+def _ws_rpc(ws, msg: dict, frames: list[bytes] | None = None) -> dict:
+    if frames is not None:
+        ws.send_bytes(encode_ws_binary_frame(msg, frames))
+    else:
+        ws.send_json(msg)
+    return ws.receive_json()
+
+
+def _ws_open(ws, sid: str | None = None, **extra) -> dict:
+    msg = {"type": "open", "capacity_of_str_len": 4096, "streaming": True, **extra}
+    if sid is not None:
+        msg["session_id"] = sid
+    return _ws_rpc(ws, msg)
+
+
+def _create_req(session, rid: str, ids: list[int], **sp_kw) -> Req:
+    tok = _tok_turn(rid, ids, SessionParams(**sp_kw))
+    return session.create_req(tok, None, 1000, req_factory=Req)
+
+
+class _IntegratedSessionBridge(TokenizerControlMixin):
+    """Bridges real TokenizerControlMixin + _authorize_session_request to SessionController."""
+
+    _authorize_session_request = TokenizerManager._authorize_session_request
+    _handle_open_session_req_output = TokenizerManager._handle_open_session_req_output
+
+    def __init__(self, controller: SessionController, *, stream_delay: float = 0.0):
+        self.controller, self.stream_delay = controller, stream_delay
+        self.session_futures: dict[str, asyncio.Future] = {}
+        self.session_owners = SessionOwnerTable()
+        self.aborted_rids: list[str] = []
+        self.decoded_image_sizes: list[list[tuple[int, int]]] = []
+        self.recorded_sampling_params: list[SamplingParams] = []
+        self.recorded_session_params: list[SessionParams] = []
+
+    def auto_create_handle_loop(self) -> None:
+        return None
+
+    def _dispatch_to_scheduler(self, obj) -> None:
+        if isinstance(obj, OpenSessionReqInput):
+            self._handle_open_session_req_output(self.controller.open(obj))
+
+    async def _async_dispatch_to_scheduler(self, obj) -> None:
+        if isinstance(obj, CloseSessionReqInput):
+            self.controller.close(obj)
+
+    def abort_request(
+        self, rid: str = "", abort_all: bool = False, *, exact_match: bool = False
+    ) -> None:
+        if rid:
+            self.aborted_rids.append(rid)
+
+    def create_abort_task(self, obj):
+        return None
+
+    async def generate_request(self, obj: GenerateReqInput, request=None):
+        obj.normalize_batch_and_arguments()
+        self._authorize_session_request(obj, request)
+        sampling = SamplingParams(**obj.sampling_params)
+        self.recorded_sampling_params.append(sampling)
+        sp = SessionParams(**obj.session_params) if obj.session_params else None
+        if sp is not None:
+            self.recorded_session_params.append(sp)
+
+        if obj.image_data is not None:
+            imgs = (
+                obj.image_data if isinstance(obj.image_data, list) else [obj.image_data]
+            )
+            self.decoded_image_sizes.append(
+                [load_image(x, gpu_image_decode=False)[0].size for x in imgs]
+            )
+
+        ids = obj.input_ids or [1, 2, 3]
+        if sp is not None and sp.id is not None:
+            session = self.controller.get(sp.id)
+            if session is None:
+                raise ValueError(f"Invalid request: session id {sp.id} does not exist")
+            tok_req = _tok_turn(obj.rid, ids, sp, max_new=sampling.max_new_tokens or 2)
+            req = session.create_req(tok_req, None, 300000, req_factory=Req)
+            for reason in (req.finished_reason, req.to_finish):
+                if isinstance(reason, FINISH_ABORT):
+                    if reason.status_code == HTTPStatus.FORBIDDEN:
+                        raise SessionUnauthorizedError(reason.message)
+                    raise ValueError(reason.message)
+            req.output_ids, req.finished_len = array("q", [101, 102]), 2
+            req.finished_reason = FINISH_LENGTH(length=2)
+            if session.streaming:
+                session.finish_req(req)
+
+        if obj.stream:
+            for step, tok in enumerate((101, 102)):
+                if self.stream_delay > 0:
+                    await asyncio.sleep(self.stream_delay)
+                if request is not None and await request.is_disconnected():
+                    return
+                fin = {"type": "length", "length": 2} if step == 1 else None
+                yield {
+                    "text": f"tok-{step}",
+                    "output_ids": [tok],
+                    "meta_info": {"id": obj.rid, "finish_reason": fin},
+                }
+        else:
+            yield {
+                "text": "ok",
+                "output_ids": [101, 102],
+                "meta_info": {"id": obj.rid, "finish_reason": {"type": "length"}},
+            }
+
+
+@contextmanager
+def _wired_client(
+    controller: SessionController,
+    *,
+    stream_delay: float = 0.0,
+    api_key: str | None = None,
+    **ws_limits,
+):
+    bridge = _IntegratedSessionBridge(controller, stream_delay=stream_delay)
+    test_app = FastAPI()
+
+    @test_app.post("/open_session")
+    async def _open(
+        obj: Annotated[OpenSessionReqInput, Body()], request: http_server.Request
+    ):
+        return await http_server.open_session(obj, request)
+
+    @test_app.post("/close_session")
+    async def _close(
+        obj: Annotated[CloseSessionReqInput, Body()], request: http_server.Request
+    ):
+        return await http_server.close_session(obj, request)
+
+    @test_app.post("/generate")
+    async def _gen(obj: GenerateReqInput, request: http_server.Request):
+        return await http_server.serve_generate_request(obj, request)
+
+    @test_app.websocket("/ws/session")
+    async def _ws(ws: http_server.WebSocket):
+        await handle_session_websocket(ws, bridge, **ws_limits)
+
+    if api_key is not None:
+        add_api_key_middleware(test_app, get_keys=lambda: (api_key, None))
+
+    ctx = NS(enable_streaming_session=True, dllm=NS(dllm_algorithm=None))
+    with (
+        get_parallel().override(tp_rank=0),
+        patch.object(http_server, "_global_state", NS(tokenizer_manager=bridge)),
+        patch(
+            "sglang.srt.managers.tokenizer_control_mixin.get_serving", return_value=ctx
+        ),
+        patch("sglang.srt.managers.tokenizer_control_mixin.get_exec", return_value=ctx),
+    ):
+        yield TestClient(test_app), bridge
+
+
+def test_binary_frame_roundtrip_and_bounds():
+    cams = [
+        _jpeg(96, 54, (255, 0, 0)),
+        _jpeg(64, 36, (0, 255, 0)),
+        _jpeg(64, 36, (0, 0, 255)),
+    ]
+    hdr = {
+        "type": "append",
+        "request_id": "step-0",
+        "input_ids": [151644, 872, 198],
+        "session_params": {
+            "evict_attention_to": 4,
+            "evict_attention_keep_first_token_ids": [248068],
+            "mrope_positions": [[4, 5, 6]] * 3,
+        },
+        "sampling_params": {
+            "max_new_tokens": 5,
+            "stop_token_ids": [248046],
+            "stop_token_ids_only": True,
+        },
+    }
+    dec, media = decode_ws_binary_frame(encode_ws_binary_frame(hdr, cams))
+    assert (
+        dec["type"] == "append"
+        and dec["request_id"] == "step-0"
+        and media["image"] == cams
+    )
+
+    sh = b'{"type":"generate","input_ids":[1]}'
+    assert decode_ws_binary_frame(struct.pack(">I", len(sh)) + sh + cams[0])[1] == {
+        "image": [cams[0]]
+    }
+    audio = b"RIFF0000WAVE"
+    specs = [
+        {"size": len(cams[0]), "modality": "image"},
+        {"size": len(audio), "modality": "audio"},
+    ]
+    mixed = encode_ws_binary_frame(
+        {"type": "generate", "binary_frames": specs}, [cams[0], audio]
+    )
+    assert decode_ws_binary_frame(mixed)[1] == {"image": [cams[0]], "audio": [audio]}
+
+    gen = {"type": "generate"}
+    for payload, kw in (
+        (b"x" * 129, {"max_message_bytes": 128}),
+        (
+            struct.pack(">I", 65) + b"{" + b" " * 64,
+            {"max_header_bytes": 64, "max_message_bytes": 256},
+        ),
+        (encode_ws_binary_frame(gen, [b"a" * 33]), {"max_frame_bytes": 32}),
+        (encode_ws_binary_frame(gen, [b"a"] * 5), {"max_frames_per_turn": 4}),
+    ):
+        with pytest.raises(SessionFrameTooLargeError):
+            decode_ws_binary_frame(payload, **kw)
+
+    for bad in (
+        b"\x00\x01",
+        struct.pack(">I", 0),
+        struct.pack(">I", 100) + b"{}",
+        struct.pack(">I", 3) + b"{no",
+        encode_ws_binary_frame({**gen, "binary_frames": [10]}, [b"short"]),
+        encode_ws_binary_frame({**gen, "binary_frames": [True]}, [b"a"]),
+        encode_ws_binary_frame(
+            {**gen, "binary_frames": [{"size": 1, "modality": "lidar"}]}, [b"a"]
+        ),
+    ):
+        with pytest.raises(SessionProtocolError):
+            decode_ws_binary_frame(bad)
+
+
+def test_timeout_resolution_and_server_args_validation():
+    rt = resolve_streaming_session_timeout
+    assert rt(None, streaming=True, default_timeout=None, max_timeout=None) is None
+    assert rt(None, streaming=True, default_timeout=30.0, max_timeout=120.0) == 30.0
+    assert rt(300.0, streaming=True, default_timeout=30.0, max_timeout=120.0) == 120.0
+    assert rt(None, streaming=True, default_timeout=None, max_timeout=90.0) == 90.0
+    assert rt(None, streaming=False, default_timeout=30.0, max_timeout=60.0) is None
+    for bad in (0, -5.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            validate_timeout(bad)
+
+    def _cfg(d, m, c):
+        return NS(
+            streaming_session_default_timeout=d,
+            streaming_session_max_timeout=m,
+            max_streaming_sessions=c,
+        )
+
+    hook = "sglang.srt.arg_groups.serving_hook.resolving_view"
+    with patch(hook, return_value=_cfg(30.0, 60.0, 8)):
+        handle_streaming_session_validation(NS())
+    for bad_cfg in (
+        _cfg(0.0, None, None),
+        _cfg(120.0, 60.0, None),
+        _cfg(None, math.nan, None),
+        _cfg(None, None, 0),
+    ):
+        with patch(hook, return_value=bad_cfg), pytest.raises(ValueError):
+            handle_streaming_session_validation(NS())
+
+
+def test_session_controller_default_timeout_cap_reap_and_metrics():
+    cache, reaped_ev, cap_ev, count_ev = _fake_cache(), [], [], []
+    ctrl = SessionController(
+        cache,
+        default_streaming_timeout=5.0,
+        max_streaming_timeout=10.0,
+        max_streaming_sessions=2,
+        on_streaming_session_reaped=reaped_ev.append,
+        on_streaming_session_cap_rejected=cap_ev.append,
+        on_streaming_session_count_change=count_ev.append,
+    )
+    out1, out2 = ctrl.open(_open_req("s1")), ctrl.open(_open_req("s2", timeout=999.0))
+    assert (out1.success, out1.timeout, out2.success, out2.timeout) == (
+        True,
+        5.0,
+        True,
+        10.0,
+    )
+    assert ctrl.open(_open_req("plain", streaming=False)).success
+
+    out3 = ctrl.open(_open_req("s3"))
+    assert not out3.success and out3.error_code == "too_many_sessions"
+    assert ctrl.cap_rejected_streaming_sessions == 1 and cap_ev == [1]
+
+    ctrl.get("s1").last_active_time -= 6.0
+    assert ctrl.maybe_reap(time.monotonic(), interval=0.0) == 1
+    assert "s1" not in ctrl and "s1" in cache.released_session and reaped_ev == [1]
+    assert ctrl.open(_open_req("s3")).success
+
+    ctrl.get("s2").last_active_time -= 20.0
+    assert ctrl.open(_open_req("s4")).success
+    assert (
+        "s2" not in ctrl and ctrl.reaped_streaming_sessions == 2 and count_ev[-1] == 2
+    )
+
+
+def test_session_controller_owner_isolation_append_fork_and_close():
+    ctrl = SessionController(_fake_cache())
+    alice = hash_owner_token(format_session_token("alice-secret"))
+    bob = hash_owner_token(format_session_token("bob-secret"))
+    assert ctrl.open(_open_req("owned-1", owner_digest=alice)).success
+    session = ctrl.get("owned-1")
+
+    with get_parallel().override(tp_rank=0):
+        req1 = _create_req(
+            session, "r1", [10, 11, 12], id="owned-1", owner_digest=alice
+        )
+        assert not isinstance(req1.to_finish, FINISH_ABORT)
+        req1.output_ids, req1.finished_len = array("q", [20, 21, 22]), 3
+        req1.finished_reason = FINISH_LENGTH(length=3)
+        session.finish_req(req1)
+        saved_ts = session.last_active_time
+
+        for bad in (bob, None):
+            rej = _create_req(session, "rb", [30], id="owned-1", owner_digest=bad)
+            assert isinstance(rej.to_finish, FINISH_ABORT)
+            assert rej.to_finish.status_code == HTTPStatus.FORBIDDEN
+            assert rej.session is None and session.last_active_time == saved_ts
+
+        rej_f = _create_req(
+            session, "rf", [30], id="owned-1", offset=-1, owner_digest=bob
+        )
+        assert isinstance(rej_f.to_finish, FINISH_ABORT)
+        assert rej_f.to_finish.status_code == HTTPStatus.FORBIDDEN
+        ok_f = _create_req(
+            session, "ro", [30], id="owned-1", offset=-1, owner_digest=alice
+        )
+        assert not isinstance(ok_f.to_finish, FINISH_ABORT)
+
+    assert not ctrl.close(CloseSessionReqInput(session_id="owned-1", owner_digest=bob))
+    assert "owned-1" in ctrl
+    assert ctrl.close(CloseSessionReqInput(session_id="owned-1", owner_digest=alice))
+    assert "owned-1" not in ctrl
+
+
+def test_session_owner_table_and_scheduler_metrics(tmp_path, monkeypatch):
+    ext = extract_owner_token_from_headers
+    h_all = {
+        "authorization": "Bearer k",
+        "x-session-owner": "r7",
+        "x-session-token": "t",
+    }
+    assert ext(h_all) == "token:t"
+    assert ext({"authorization": "Bearer k", "x-session-owner": "r7"}) == "owner:r7"
+    assert ext({"authorization": "Bearer ca"}) == "bearer:ca"
+    assert owner_matches(None, None)
+    assert not owner_matches(hash_owner_token("token:a"), None)
+
+    table = SessionOwnerTable(max_entries=3)
+    for idx in range(5):
+        table.register(f"s{idx}", hash_owner_token(f"token:{idx}"), timeout=60.0)
+    assert len(table) == 3 and "s0" not in table._entries
+    with pytest.raises(SessionUnauthorizedError):
+        table.verify("s4", hash_owner_token("token:wrong"))
+
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
+
+    class _FakeMetric:
+        def __init__(self, *_a, **_kw):
+            self.value = 0.0
+
+        def labels(self, **_kw):
+            return self
+
+        def set(self, val):
+            self.value = float(val)
+
+        def inc(self, amount=1):
+            self.value += float(amount)
+
+    with (
+        get_context().override_server_args(model_path="dummy"),
+        patch.object(SchedulerMetricsCollector, "_counter_cls", _FakeMetric),
+        patch.object(SchedulerMetricsCollector, "_gauge_cls", _FakeMetric),
+        patch.object(SchedulerMetricsCollector, "_histogram_cls", _FakeMetric),
+        patch.object(SchedulerMetricsCollector, "_summary_cls", _FakeMetric),
+    ):
+        collector = SchedulerMetricsCollector(
+            labels={"model_name": "test", "moe_ep_rank": 0, "dp_rank": 0},
+            server_args=ServerArgs(model_path="dummy"),
+            enable_streaming_session=True,
+        )
+
+    ctrl = SessionController(
+        _fake_cache(),
+        default_streaming_timeout=1.0,
+        max_streaming_sessions=1,
+        on_streaming_session_reaped=collector.increment_streaming_session_reaped,
+        on_streaming_session_cap_rejected=collector.increment_streaming_session_cap_rejected,
+        on_streaming_session_count_change=collector.set_num_streaming_sessions,
+    )
+    assert ctrl.open(_open_req("m1")).success
+    assert collector.num_streaming_sessions.value == 1.0
+    assert not ctrl.open(_open_req("m2")).success
+    assert collector.streaming_session_cap_rejected_total.value == 1.0
+    ctrl.get("m1").last_active_time -= 2.0
+    ctrl.maybe_reap(time.monotonic(), interval=0.0)
+    assert collector.num_streaming_sessions.value == 0.0
+    assert collector.streaming_session_reaped_total.value == 1.0
+
+
+def test_ws_session_binary_multiframe_streaming_and_auto_close():
+    ctrl = SessionController(
+        _fake_cache(), default_streaming_timeout=30.0, max_streaming_sessions=2
+    )
+    cams = [
+        _jpeg(96, 54, (200, 10, 10)),
+        _jpeg(64, 36, (10, 200, 10)),
+        _jpeg(64, 36, (10, 10, 200)),
+    ]
+
+    with _wired_client(ctrl) as (client, bridge):
+        with client.websocket_connect("/ws/session") as ws:
+            assert _ws_rpc(ws, {"type": "ping", "request_id": "p1"}) == {
+                "type": "pong",
+                "request_id": "p1",
+            }
+            opened = _ws_open(ws, request_id="o1")
+            assert opened["type"] == "opened" and opened["timeout"] == 30.0
+            assert len(opened["session_token"]) >= 32
+            sid = opened["session_id"]
+            assert _ws_open(ws)["code"] == "session_already_open"
+
+            turn1 = {
+                "type": "append",
+                "request_id": "t1",
+                "input_ids": [10, 11, 12],
+                "sampling_params": {
+                    "max_new_tokens": 5,
+                    "stop_token_ids": [248046],
+                    "stop_token_ids_only": True,
+                    "ignore_eos": False,
+                },
+            }
+            resp1 = _ws_rpc(ws, turn1, cams)
+            assert resp1["type"] == "response"
+            assert resp1["data"]["output_ids"] == [101, 102]
+            assert bridge.decoded_image_sizes[-1] == [(96, 54), (64, 36), (64, 36)]
+            assert bridge.recorded_sampling_params[-1].stop_token_ids_only is True
+
+            turn2 = {
+                "type": "generate",
+                "request_id": "t2",
+                "input_ids": [20, 21],
+                "stream": True,
+                "sampling_params": {"max_new_tokens": 2},
+            }
+            c0 = _ws_rpc(ws, turn2, [cams[0]])
+            c1, done = ws.receive_json(), ws.receive_json()
+            assert (c0["data"]["text"], c1["data"]["text"]) == ("tok-0", "tok-1")
+            assert done == {"type": "done", "request_id": "t2", "session_id": sid}
+
+            closed = _ws_rpc(ws, {"type": "close", "request_id": "c1"})
+            assert closed == {"type": "closed", "request_id": "c1", "session_id": sid}
+            assert ctrl.active_streaming_session_count() == 0
+            assert _ws_open(ws)["type"] == "opened"
+            assert ctrl.active_streaming_session_count() == 1
+
+        assert ctrl.active_streaming_session_count() == 0 and len(ctrl.sessions) == 0
+
+
+def test_ws_session_eviction_params_isolation_cap_and_midstream_abort():
+    ctrl = SessionController(_fake_cache(), max_streaming_sessions=1)
+    cam = _jpeg(32, 32, (128, 128, 128))
+    open_body = {"capacity_of_str_len": 1000, "streaming": True}
+
+    with _wired_client(ctrl) as (client, bridge):
+        with client.websocket_connect("/ws/session") as ws1:
+            secret = _ws_open(ws1, "robot-1")["session_token"]
+            ev_hdr = {
+                "type": "generate",
+                "request_id": "ev-1",
+                "input_ids": [1, 2, 3],
+                "session_params": {
+                    "evict_attention_to": 0,
+                    "evict_attention_keep_first_token_ids": [248068],
+                    "mrope_positions": [[0, 1, 2]] * 3,
+                    "rid": "prev-rid",
+                    "offset": 0,
+                    "replace": False,
+                },
+                "sampling_params": {"max_new_tokens": 5},
+            }
+            err = _ws_rpc(ws1, ev_hdr, [cam])
+            assert err["type"] == "error"
+            assert "attention-eviction session" in err["message"]
+            sp = bridge.recorded_session_params[-1]
+            assert (sp.id, sp.evict_attention_to) == ("robot-1", 0)
+            assert sp.evict_attention_keep_first_token_ids == [248068]
+            assert (sp.rid, sp.offset, sp.replace) == ("prev-rid", 0, False)
+            assert sp.mrope_positions == [[0, 1, 2]] * 3
+
+            bad_sp = {
+                "type": "generate",
+                "input_ids": [1, 2],
+                "session_params": {"owner_digest": "x"},
+            }
+            assert _ws_rpc(ws1, bad_sp)["code"] == "invalid_frame"
+            assert (
+                _status(client, "/open_session", open_body)
+                == HTTPStatus.TOO_MANY_REQUESTS
+            )
+
+            with client.websocket_connect("/ws/session") as ws2:
+                cap = _ws_open(ws2)
+                assert cap["code"] == "too_many_sessions"
+                assert cap["status_code"] == HTTPStatus.TOO_MANY_REQUESTS
+                turn_r1 = {
+                    "type": "generate",
+                    "input_ids": [1, 2],
+                    "session_params": {"id": "robot-1"},
+                }
+                assert _ws_rpc(ws2, turn_r1)["code"] == "session_unauthorized"
+                assert (
+                    _ws_rpc(ws2, {"type": "close", "session_id": "robot-1"})["code"]
+                    == "session_unauthorized"
+                )
+
+            spoof = ctrl.get("robot-1").owner_digest
+            gen_spoof = {
+                "input_ids": [1, 2],
+                "session_params": {"id": "robot-1", "owner_digest": spoof},
+            }
+            gen_ok = {"input_ids": [1, 2], "session_params": {"id": "robot-1"}}
+            close_spoof = {"session_id": "robot-1", "owner_digest": spoof}
+            assert _status(client, "/generate", gen_spoof) == HTTPStatus.FORBIDDEN
+            assert (
+                _status(client, "/close_session", close_spoof) == HTTPStatus.FORBIDDEN
+            )
+            assert _status(client, "/generate", gen_ok, token=secret) == HTTPStatus.OK
+
+        assert ctrl.active_streaming_session_count() == 0
+        opened = client.post("/open_session", json={**open_body, "issue_token": True})
+        assert opened.status_code == HTTPStatus.OK
+        http_sid, http_tok = opened.json(), opened.headers["X-Session-Token"]
+        assert (
+            _status(client, "/close_session", {"session_id": http_sid}, token="bad")
+            == HTTPStatus.FORBIDDEN
+        )
+        assert (
+            _status(client, "/close_session", {"session_id": http_sid}, token=http_tok)
+            == HTTPStatus.OK
+        )
+
+    ctrl2 = SessionController(_fake_cache())
+    limits = dict(
+        max_message_bytes=512,
+        max_frame_bytes=128,
+        max_header_bytes=256,
+        max_frames_per_turn=2,
+    )
+    with _wired_client(ctrl2, stream_delay=0.35, api_key="server-secret", **limits) as (
+        client2,
+        bridge2,
+    ):
+        with pytest.raises(WebSocketDisconnect):
+            with client2.websocket_connect("/ws/session"):
+                pass
+
+        hdr = {"Authorization": "Bearer server-secret"}
+        with client2.websocket_connect("/ws/session", headers=hdr) as ws:
+            big_frame = encode_ws_binary_frame({"type": "generate"}, [b"a" * 200])
+            for send_fn, payload, expected in (
+                (ws.send_bytes, b"x" * 600, "payload_too_large"),
+                (ws.send_bytes, big_frame, "payload_too_large"),
+                (ws.send_text, "{" + " " * 300 + "}", "payload_too_large"),
+                (ws.send_text, "not-json", "invalid_frame"),
+            ):
+                send_fn(payload)
+                assert ws.receive_json()["code"] == expected
+
+            assert _ws_open(ws, "midstream-drop")["type"] == "opened"
+            mid = {
+                "type": "generate",
+                "rid": "turn-midstream",
+                "input_ids": [1, 2, 3],
+                "stream": True,
+                "sampling_params": {"max_new_tokens": 2},
+            }
+            assert _ws_rpc(ws, mid)["type"] == "chunk"
+
+        assert "turn-midstream" in bridge2.aborted_rids
+        assert ctrl2.active_streaming_session_count() == 0
+        assert "midstream-drop" not in ctrl2

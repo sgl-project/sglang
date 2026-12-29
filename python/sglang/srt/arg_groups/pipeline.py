@@ -86,6 +86,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         handle_other_validations,
         handle_return_hidden_states_mode,
         handle_ssl_validation,
+        handle_streaming_session_validation,
         handle_tokenizer_batching,
         handle_watermark_config,
     )
@@ -120,6 +121,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(validate_uocr_document_config, server_args)
     run_hook(validate_sampling_mask_max_tokens, server_args)
     run_hook(validate_metrics_server_port, server_args)
+    run_hook(handle_streaming_session_validation, server_args)
     # Before any reader of speculative_algorithm: the flag may reset it.
     run_hook(handle_aux_hidden_state_capture, server_args)
 

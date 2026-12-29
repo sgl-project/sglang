@@ -341,6 +341,18 @@ class Serving(msgspec.Struct):
     enable_streaming_session: A[
         bool, "Enable streaming session mode and StreamingSession wrapper."
     ] = False
+    streaming_session_default_timeout: A[
+        Optional[float],
+        "Default idle timeout in seconds for streaming sessions when the caller omits timeout. None keeps sessions open until explicitly closed.",
+    ] = None
+    streaming_session_max_timeout: A[
+        Optional[float],
+        "Maximum idle timeout in seconds allowed for streaming sessions. Caller timeouts above this value are clamped, and omitted timeouts fall back to it when --streaming-session-default-timeout is unset.",
+    ] = None
+    max_streaming_sessions: A[
+        Optional[int],
+        "Maximum number of concurrent active streaming sessions. New streaming session opens beyond this limit are rejected with HTTP 429 or a WebSocket too_many_sessions error. None disables the cap.",
+    ] = None
 
     # -------------------------------------------------------------------------
     # Constrained decoding

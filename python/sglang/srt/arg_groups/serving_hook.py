@@ -18,6 +18,7 @@ from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_pha
 from sglang.srt.multimodal.media_io import configure_media_url_security
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.sampling.watermarking.config import load_watermark_config
+from sglang.srt.session.governance import validate_timeout
 from sglang.srt.utils.device import (
     get_device,
     is_gfx95_supported,
@@ -209,6 +210,35 @@ def handle_asr_validation(server_args: Any):
         raise ValueError(
             f"--asr-max-concurrent-sessions must be positive "
             f"(got {cfg.asr_max_concurrent_sessions})."
+        )
+
+
+def handle_streaming_session_validation(server_args: Any):
+    """Validate streaming session timeout and concurrency cap server args."""
+    cfg = resolving_view(server_args)
+    default_timeout = validate_timeout(
+        cfg.streaming_session_default_timeout,
+        flag_name="--streaming-session-default-timeout",
+    )
+    max_timeout = validate_timeout(
+        cfg.streaming_session_max_timeout,
+        flag_name="--streaming-session-max-timeout",
+    )
+    if (
+        default_timeout is not None
+        and max_timeout is not None
+        and default_timeout > max_timeout
+    ):
+        raise ValueError(
+            f"--streaming-session-default-timeout ({default_timeout}) cannot exceed "
+            f"--streaming-session-max-timeout ({max_timeout})."
+        )
+    if cfg.max_streaming_sessions is not None and (
+        isinstance(cfg.max_streaming_sessions, bool) or cfg.max_streaming_sessions <= 0
+    ):
+        raise ValueError(
+            f"--max-streaming-sessions must be positive "
+            f"(got {cfg.max_streaming_sessions})."
         )
 
 

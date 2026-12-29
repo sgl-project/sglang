@@ -1550,8 +1550,10 @@ class SchedulerMetricsReporter:
         # one (on PD prefill that is the last forward-batch snapshot, which
         # no later report zeroes). If it disagrees with running_batch -- the
         # true idle value -- publish now instead of waiting out the window.
-        gauge_stale = self.stats.num_running_reqs.total != len(
-            self.scheduler.running_batch.reqs
+        gauge_stale = (
+            self.stats.num_running_reqs.total != len(self.scheduler.running_batch.reqs)
+            or self.stats.num_streaming_sessions
+            != self.scheduler.pool_stats_observer.streaming_session_count()
         )
         if (
             not gauge_stale

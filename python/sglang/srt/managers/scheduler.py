@@ -1649,6 +1649,13 @@ class Scheduler(
             and not get_exec().overlap.enable_two_batch_overlap
             and not self.enable_hisparse
         )
+        serving = get_serving()
+        session_metrics_collector = (
+            self.metrics_collector
+            if self.metrics_collector_context.enable_metrics
+            and self.metrics_collector is not None
+            else None
+        )
         self.session_controller = SessionController(
             self.tree_cache,
             # Publishing a streaming turn needs the recurrent state saved at an
@@ -1660,6 +1667,24 @@ class Scheduler(
             attention_eviction_supported=(
                 self.model_config.model_is_mrope
                 and getattr(attn_backend, "supports_retained_recurrent_state", False)
+            ),
+            default_streaming_timeout=serving.streaming_session_default_timeout,
+            max_streaming_timeout=serving.streaming_session_max_timeout,
+            max_streaming_sessions=serving.max_streaming_sessions,
+            on_streaming_session_reaped=(
+                session_metrics_collector.increment_streaming_session_reaped
+                if session_metrics_collector is not None
+                else None
+            ),
+            on_streaming_session_cap_rejected=(
+                session_metrics_collector.increment_streaming_session_cap_rejected
+                if session_metrics_collector is not None
+                else None
+            ),
+            on_streaming_session_count_change=(
+                session_metrics_collector.set_num_streaming_sessions
+                if session_metrics_collector is not None
+                else None
             ),
         )
         self.forward_sleep_time = None

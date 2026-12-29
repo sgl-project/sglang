@@ -274,6 +274,11 @@ from sglang.srt.server_args import (
     ServerArgs,
     redact_server_args_secrets,
 )
+from sglang.srt.session.governance import (
+    SessionOwnerTable,
+    extract_owner_token_from_headers,
+    hash_owner_token,
+)
 from sglang.srt.speculative.dfly_validation import resolve_hy4_dfly_sampling_defaults
 from sglang.srt.speculative.spec_decoding_metrics import (
     populate_spec_info,
@@ -1212,6 +1217,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Session
         self.session_futures = {}  # session_id -> asyncio event
+        self.session_owners = SessionOwnerTable()
 
         # Subprocess liveness watchdog — set by Engine or http_server after construction
         self._subprocess_watchdog = None
@@ -1450,6 +1456,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
+        self._authorize_session_request(obj, request)
         self._set_default_priority(obj)
         if (
             isinstance(obj, GenerateReqInput)
@@ -6321,6 +6328,40 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             scale_phase=responses[0].scale_phase,
         )
 
+    session_owners: Optional[SessionOwnerTable] = None
+
+    def _authorize_session_request(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+        request: Optional[fastapi.Request],
+    ) -> None:
+        """Bind HTTP caller credentials onto session_params and check local owner cache."""
+        if not isinstance(obj, GenerateReqInput) or obj.session_params is None:
+            return
+        raw_params = obj.session_params
+        if isinstance(raw_params, dict):
+            if isinstance(request, fastapi.Request):
+                caller_digest = hash_owner_token(
+                    extract_owner_token_from_headers(request.headers)
+                )
+                # strip any client-supplied owner_digest from untrusted HTTP JSON
+                sanitized = {k: v for k, v in raw_params.items() if k != "owner_digest"}
+                if caller_digest is not None:
+                    sanitized["owner_digest"] = caller_digest
+                obj.session_params = sanitized
+            else:
+                caller_digest = raw_params.get("owner_digest")
+            session_id = obj.session_params.get("id")
+        elif isinstance(raw_params, SessionParams):
+            session_id = raw_params.id
+            caller_digest = raw_params.owner_digest
+        else:
+            return
+
+        if session_id is not None and self.session_owners is not None:
+            self.session_owners.verify(session_id, caller_digest)
+            self.session_owners.touch(session_id)
+
     def _handle_open_session_req_output(self, recv_obj):
         future = self.session_futures.get(recv_obj.session_id)
         if future is None:
@@ -6330,7 +6371,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
             return
         if not future.done():
-            future.set_result(recv_obj.session_id if recv_obj.success else None)
+            future.set_result(recv_obj)
 
     def _handle_update_weights_from_disk_req_output(self, recv_obj):
         if self.model_update_expected_workers == 1:

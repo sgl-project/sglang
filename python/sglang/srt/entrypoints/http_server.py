@@ -146,6 +146,7 @@ from sglang.srt.entrypoints.server_utils import (
     dedicated_metrics_server,
     set_uvicorn_logging_configs,
 )
+from sglang.srt.entrypoints.session_ws import handle_session_websocket
 from sglang.srt.entrypoints.sidecar import rust_server_sidecar
 from sglang.srt.entrypoints.systemone.protocol import (
     NemotronDecisionRequest,
@@ -231,6 +232,13 @@ from sglang.srt.parser.template_manager import TemplateManager
 from sglang.srt.plugins import load_plugins
 from sglang.srt.sampling.watermarking.redaction import redact_watermark_secrets
 from sglang.srt.server_args import PortArgs, ServerArgs
+from sglang.srt.session.governance import (
+    SESSION_TOKEN_RESPONSE_HEADER,
+    extract_owner_token_from_headers,
+    format_session_token,
+    hash_owner_token,
+    mint_session_token,
+)
 from sglang.srt.utils import (
     delete_directory,
     freeze_gc,
@@ -1761,10 +1769,22 @@ async def unload_lora_adapter(
 async def open_session(obj: Annotated[OpenSessionReqInput, Body()], request: Request):
     """Open a session, and return its unique session id."""
     try:
+        owner_token = extract_owner_token_from_headers(request.headers)
+        minted_token = None
+        if obj.issue_token and owner_token is None:
+            minted_token = mint_session_token()
+            owner_token = format_session_token(minted_token)
+        # always overwrite owner_digest from trusted headers / minted secret
+        obj.owner_digest = hash_owner_token(owner_token)
         session_id = await _global_state.tokenizer_manager.open_session(obj, request)
         if session_id is None:
             raise Exception(
                 "Failed to open the session. Check if a session with the same id is still open."
+            )
+        if minted_token is not None:
+            return ORJSONResponse(
+                session_id,
+                headers={SESSION_TOKEN_RESPONSE_HEADER: minted_token},
             )
         return session_id
     except Exception as e:
@@ -1775,10 +1795,19 @@ async def open_session(obj: Annotated[OpenSessionReqInput, Body()], request: Req
 async def close_session(obj: Annotated[CloseSessionReqInput, Body()], request: Request):
     """Close the session."""
     try:
+        obj.owner_digest = hash_owner_token(
+            extract_owner_token_from_headers(request.headers)
+        )
         await _global_state.tokenizer_manager.close_session(obj, request)
         return Response(status_code=200)
     except Exception as e:
         return _create_error_response(e)
+
+
+@app.websocket("/ws/session")
+async def session_websocket(ws: WebSocket):
+    """Persistent binary WebSocket endpoint for StreamingSession turns."""
+    await handle_session_websocket(ws, _global_state.tokenizer_manager)
 
 
 @app.api_route("/configure_logging", methods=["GET", "POST"])
@@ -3433,6 +3462,7 @@ def _setup_and_run_http_server(
                     or get_observability().log_level,
                     timeout_keep_alive=envs.SGLANG_TIMEOUT_KEEP_ALIVE.get(),
                     loop="uvloop",
+                    ws_per_message_deflate=not get_serving().enable_streaming_session,
                     ssl_keyfile=get_serving().ssl_keyfile,
                     ssl_certfile=get_serving().ssl_certfile,
                     ssl_ca_certs=get_serving().ssl_ca_certs,
@@ -3478,6 +3508,7 @@ def _setup_and_run_http_server(
                         or get_observability().log_level,
                         timeout_keep_alive=envs.SGLANG_TIMEOUT_KEEP_ALIVE.get(),
                         loop="uvloop",
+                        ws_per_message_deflate=not get_serving().enable_streaming_session,
                         ssl_keyfile=get_serving().ssl_keyfile,
                         ssl_certfile=get_serving().ssl_certfile,
                         ssl_ca_certs=get_serving().ssl_ca_certs,
@@ -3541,6 +3572,7 @@ def _setup_and_run_http_server(
                     "timeout_keep_alive": envs.SGLANG_TIMEOUT_KEEP_ALIVE.get(),
                     "timeout_worker_healthcheck": envs.SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT.get(),
                     "loop": "uvloop",
+                    "ws_per_message_deflate": not get_serving().enable_streaming_session,
                     "workers": get_serving().tokenizer_worker_num,
                     "ssl_keyfile": get_serving().ssl_keyfile,
                     "ssl_certfile": get_serving().ssl_certfile,

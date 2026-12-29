@@ -36,6 +36,7 @@ _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
         "handle_multimodal",
         "handle_ssl_validation",
         "handle_asr_validation",
+        "handle_streaming_session_validation",
         "handle_grpc_args",
         "handle_missing_default_values",
         "handle_expert_pack",

@@ -782,6 +782,14 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 "sglang:streaming_session_held_tokens",
                 "The number of KV tokens currently held by streaming session slots.",
             )
+            self.streaming_session_reaped_total = counter(
+                "sglang:streaming_session_reaped_total",
+                "Total number of streaming sessions reaped after idle timeout.",
+            )
+            self.streaming_session_cap_rejected_total = counter(
+                "sglang:streaming_session_cap_rejected_total",
+                "Total number of streaming session opens rejected by --max-streaming-sessions.",
+            )
 
         # =================================================================
         # Routing key metrics
@@ -1475,6 +1483,18 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
     def increment_retraction_aborts(self, num_reqs: int) -> None:
         self.num_retraction_aborted_reqs_total.labels(**self.labels).inc(num_reqs)
+
+    def set_num_streaming_sessions(self, count: int) -> None:
+        if self.enable_streaming_session:
+            self._log_gauge(self.num_streaming_sessions, count)
+
+    def increment_streaming_session_reaped(self, count: int = 1) -> None:
+        if self.enable_streaming_session and count > 0:
+            self.streaming_session_reaped_total.labels(**self.labels).inc(count)
+
+    def increment_streaming_session_cap_rejected(self, count: int = 1) -> None:
+        if self.enable_streaming_session and count > 0:
+            self.streaming_session_cap_rejected_total.labels(**self.labels).inc(count)
 
     def increment_decode_cuda_graph_pass(self, value: bool) -> None:
         mode = "decode_cuda_graph" if value else "decode_none"

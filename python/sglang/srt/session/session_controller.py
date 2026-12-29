@@ -19,6 +19,7 @@ import uuid
 from array import array
 from collections.abc import Callable
 from dataclasses import replace
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 import numpy as np
@@ -29,6 +30,7 @@ from sglang.srt.managers.io_struct import (
     CloseSessionReqInput,
     OpenSessionReqInput,
     OpenSessionReqOutput,
+    SessionParams,
     TokenizedGenerateReqInput,
 )
 from sglang.srt.managers.mm_schedule import release_held_video_tail
@@ -39,6 +41,10 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     CudaIpcTensorTransportProxy,
 )
 from sglang.srt.session.attention_eviction import AttentionEvictionState
+from sglang.srt.session.governance import (
+    owner_matches,
+    resolve_streaming_session_timeout,
+)
 from sglang.srt.session.streaming_session import tree_namespace
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.log_utils import log_info_on_rank0
@@ -116,6 +122,7 @@ class Session:
         tree_cache: Optional[BasePrefixCache] = None,
         mm_eviction_supported: bool = True,
         attention_eviction: bool = False,
+        owner_digest: Optional[str] = None,
     ):
         if attention_eviction and not streaming:
             raise ValueError("Attention eviction requires a streaming session.")
@@ -124,6 +131,7 @@ class Session:
         self.capacity_of_str_len = capacity_of_str_len
         self.streaming = streaming
         self.timeout = timeout
+        self.owner_digest = owner_digest
         self.max_retained_mm_items = max_retained_mm_items
         self._tree_cache = tree_cache
         self.mm_eviction_supported = mm_eviction_supported
@@ -286,6 +294,33 @@ class Session:
     ):
         assert req.session_params is not None
         session_params = req.session_params
+
+        # enforce session owner isolation before touching history, forks, or activity time
+        if self.owner_digest is not None:
+            caller_digest = (
+                session_params.owner_digest
+                if isinstance(session_params, SessionParams)
+                else None
+            )
+            if not owner_matches(self.owner_digest, caller_digest):
+                rejected = self._new_req(
+                    req=req,
+                    input_ids=req.input_ids,
+                    input_ids_unpadded=req.input_ids,
+                    session=None,
+                    vocab_size=vocab_size,
+                    eos_token_ids=eos_token_ids,
+                    disagg_mode=disagg_mode,
+                    req_factory=req_factory,
+                    dllm_config=dllm_config,
+                )
+                rejected.tokenizer = tokenizer
+                rejected.set_finish_with_abort(
+                    "Unauthorized access to session.",
+                    status_code=HTTPStatus.FORBIDDEN,
+                    err_type="PermissionError",
+                )
+                return rejected
 
         last_req = None
         abort = False
@@ -883,13 +918,36 @@ class SessionController:
         share_history_supported: bool = False,
         mm_eviction_supported: bool = True,
         attention_eviction_supported: bool = False,
+        default_streaming_timeout: Optional[float] = None,
+        max_streaming_timeout: Optional[float] = None,
+        max_streaming_sessions: Optional[int] = None,
+        on_streaming_session_reaped: Optional[Callable[[int], None]] = None,
+        on_streaming_session_cap_rejected: Optional[Callable[[int], None]] = None,
+        on_streaming_session_count_change: Optional[Callable[[int], None]] = None,
     ):
         self.sessions: Dict[str, Session] = {}
         self.share_history_supported = share_history_supported
         self.mm_eviction_supported = mm_eviction_supported
         self.attention_eviction_supported = attention_eviction_supported
+        self.default_streaming_timeout = default_streaming_timeout
+        self.max_streaming_timeout = max_streaming_timeout
+        self.max_streaming_sessions = max_streaming_sessions
+        self._on_streaming_session_reaped = on_streaming_session_reaped
+        self._on_streaming_session_cap_rejected = on_streaming_session_cap_rejected
+        self._on_streaming_session_count_change = on_streaming_session_count_change
+        self.reaped_streaming_sessions: int = 0
+        self.cap_rejected_streaming_sessions: int = 0
         self._last_reap_time: float = 0.0
         self.tree_cache = tree_cache
+
+    def active_streaming_session_count(self) -> int:
+        return sum(1 for session in self.sessions.values() if session.streaming)
+
+    def _notify_streaming_session_count(self) -> None:
+        if self._on_streaming_session_count_change is not None:
+            self._on_streaming_session_count_change(
+                self.active_streaming_session_count()
+            )
 
     def on_cache_reset(self) -> None:
         """Notify streaming sessions that /flush_cache cleared parked KV slots."""
@@ -905,6 +963,22 @@ class SessionController:
 
     def open(self, recv_req: OpenSessionReqInput) -> OpenSessionReqOutput:
         session_id = recv_req.session_id
+        streaming = bool(recv_req.streaming)
+        try:
+            effective_timeout = resolve_streaming_session_timeout(
+                recv_req.timeout,
+                streaming=streaming,
+                default_timeout=self.default_streaming_timeout,
+                max_timeout=self.max_streaming_timeout,
+            )
+        except ValueError as exc:
+            logger.warning("Invalid timeout for session %s: %s", session_id, exc)
+            return OpenSessionReqOutput(
+                session_id=session_id,
+                success=False,
+                error_code="invalid_timeout",
+                error_message=str(exc),
+            )
         if getattr(recv_req, "attention_eviction", False):
             from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
             from sglang.srt.runtime_context import get_disagg, get_schedule, get_spec
@@ -915,7 +989,7 @@ class SessionController:
                 or SpeculativeAlgorithm.from_string(spec_alg).is_dflash()
             )
             supported = (
-                bool(recv_req.streaming)
+                streaming
                 and self.attention_eviction_supported
                 and isinstance(self.tree_cache, UnifiedRadixCache)
                 and self.tree_cache.req_to_token_pool.holds_state_slots
@@ -938,27 +1012,65 @@ class SessionController:
             logger.warning("session id is None, cannot open.")
             return OpenSessionReqOutput(session_id=session_id, success=False)
         else:
+            if streaming and self.max_streaming_sessions is not None:
+                if self.active_streaming_session_count() >= self.max_streaming_sessions:
+                    # reclaim any expired or deferred-close sessions before rejecting
+                    self.maybe_reap(time.monotonic(), interval=0.0)
+                if self.active_streaming_session_count() >= self.max_streaming_sessions:
+                    self.cap_rejected_streaming_sessions += 1
+                    if self._on_streaming_session_cap_rejected is not None:
+                        self._on_streaming_session_cap_rejected(1)
+                    msg = f"Maximum concurrent streaming sessions reached ({self.max_streaming_sessions})."
+                    logger.warning("%s Rejecting session %s.", msg, session_id)
+                    return OpenSessionReqOutput(
+                        session_id=session_id,
+                        success=False,
+                        error_code="too_many_sessions",
+                        error_message=msg,
+                    )
             self.sessions[session_id] = Session(
                 recv_req.capacity_of_str_len,
                 session_id,
-                streaming=bool(recv_req.streaming),
-                timeout=recv_req.timeout,
+                streaming=streaming,
+                timeout=effective_timeout,
                 share_history_supported=self.share_history_supported,
                 tree_cache=self.tree_cache,
                 mm_eviction_supported=self.mm_eviction_supported,
                 attention_eviction=bool(getattr(recv_req, "attention_eviction", False)),
+                owner_digest=(
+                    recv_req.owner_digest
+                    if isinstance(recv_req, OpenSessionReqInput)
+                    else None
+                ),
             )
+            if streaming:
+                self._notify_streaming_session_count()
             log_info_on_rank0(
                 logger, f"Session opened: {session_id} (active={len(self.sessions)})"
             )
-            return OpenSessionReqOutput(session_id=session_id, success=True)
+            return OpenSessionReqOutput(
+                session_id=session_id, success=True, timeout=effective_timeout
+            )
 
-    def close(self, recv_req: CloseSessionReqInput):
+    def close(self, recv_req: CloseSessionReqInput) -> bool:
         session_id = recv_req.session_id
-        if session_id not in self.sessions:
+        session = self.sessions.get(session_id)
+        if session is None:
             logger.warning(f"session id {session_id} does not exist, cannot delete.")
-        else:
-            self._close(session_id)
+            return False
+        if session.owner_digest is not None:
+            caller_digest = (
+                recv_req.owner_digest
+                if isinstance(recv_req, CloseSessionReqInput)
+                else None
+            )
+            if not owner_matches(session.owner_digest, caller_digest):
+                logger.warning(
+                    "Unauthorized close attempt for session %s; ignoring.", session_id
+                )
+                return False
+        self._close(session_id)
+        return True
 
     def _close(self, session_id: str):
         session = self.sessions[session_id]
@@ -996,13 +1108,15 @@ class SessionController:
         self.tree_cache.release_radix_session(session_id)
         self.tree_cache.release_session(session_id)
         del self.sessions[session_id]
+        if session.streaming:
+            self._notify_streaming_session_count()
         log_info_on_rank0(
             logger, f"Session closed: {session_id} (active={len(self.sessions)})"
         )
 
-    def maybe_reap(self, now: float, interval: float = 1.0):
-        # reap sessions every second
-        if now - self._last_reap_time > interval:
+    def maybe_reap(self, now: float, interval: float = 1.0) -> int:
+        # reap sessions every second (or immediately when interval <= 0)
+        if interval <= 0.0 or now - self._last_reap_time > interval:
             self._last_reap_time = now
 
             # Finish deferred closes for sessions no request reads anymore.
@@ -1024,9 +1138,17 @@ class SessionController:
                 for sid, session in self.sessions.items()
                 if session.is_timed_out() and not session.close_on_finish
             ]
+            reaped_streaming = 0
             for sid in timed_out:
                 log_info_on_rank0(logger, f"Session {sid} timed out, closing.")
+                reaped_streaming += int(self.sessions[sid].streaming)
                 self._close(sid)
+            if reaped_streaming > 0:
+                self.reaped_streaming_sessions += reaped_streaming
+                if self._on_streaming_session_reaped is not None:
+                    self._on_streaming_session_reaped(reaped_streaming)
+            return reaped_streaming
+        return 0
 
     @staticmethod
     def _has_live_readers(session: Session) -> bool:

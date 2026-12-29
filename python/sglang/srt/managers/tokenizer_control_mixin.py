@@ -65,6 +65,7 @@ from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterReqOutput,
     LoRAUpdateOutput,
     OpenSessionReqInput,
+    OpenSessionReqOutput,
     PauseGenerationReqInput,
     PdRoleSwitchReqInput,
     PdRoleSwitchReqOutput,
@@ -112,6 +113,12 @@ from sglang.srt.runtime_context import (
     get_serving,
     get_spec,
     is_control_broadcast_local,
+)
+from sglang.srt.session.governance import (
+    SessionCapacityError,
+    extract_owner_token_from_headers,
+    hash_owner_token,
+    validate_timeout,
 )
 from sglang.srt.utils import (
     get_bool_env_var,
@@ -1231,6 +1238,12 @@ class TokenizerControlMixin:
                     "Please relaunch with --enable-streaming-session."
                 )
 
+        obj.timeout = validate_timeout(obj.timeout)
+        if isinstance(request, fastapi.Request) and not obj.issue_token:
+            obj.owner_digest = hash_owner_token(
+                extract_owner_token_from_headers(request.headers)
+            )
+
         if obj.session_id is None:
             obj.session_id = uuid.uuid4().hex
         elif obj.session_id in self.session_futures:
@@ -1241,16 +1254,45 @@ class TokenizerControlMixin:
         self._dispatch_to_scheduler(obj)
 
         try:
-            return await future
+            result = await future
         finally:
             self.session_futures.pop(obj.session_id, None)
+
+        if isinstance(result, OpenSessionReqOutput):
+            if not result.success:
+                if result.error_code == "too_many_sessions":
+                    raise SessionCapacityError(
+                        result.error_message
+                        or "Maximum concurrent streaming sessions reached."
+                    )
+                if result.error_code == "invalid_timeout":
+                    raise ValueError(result.error_message or "Invalid session timeout.")
+                return None
+            obj.timeout = result.timeout
+            if self.session_owners is not None:
+                self.session_owners.register(
+                    result.session_id, obj.owner_digest, result.timeout
+                )
+            return result.session_id
+
+        if result is not None and self.session_owners is not None:
+            self.session_owners.register(result, obj.owner_digest, obj.timeout)
+        return result
 
     async def close_session(
         self: TokenizerManager,
         obj: CloseSessionReqInput,
         request: Optional[fastapi.Request] = None,
     ):
+        if isinstance(request, fastapi.Request):
+            obj.owner_digest = hash_owner_token(
+                extract_owner_token_from_headers(request.headers)
+            )
+        if self.session_owners is not None:
+            self.session_owners.verify(obj.session_id, obj.owner_digest)
         await self._async_dispatch_to_scheduler(obj)
+        if self.session_owners is not None:
+            self.session_owners.remove(obj.session_id)
 
     def release_uocr_doc(self: TokenizerManager, doc_id: str) -> None:
         """Tell the scheduler to free a split document's retained window.
