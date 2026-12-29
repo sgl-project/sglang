@@ -188,6 +188,9 @@ class ExpertDistributionRecorder(ABC):
     ):
         pass
 
+    def before_layer_rebalance(self, layer_ids: List[int]):
+        pass
+
     def adopt_single_pass_gatherers(self, previous: ExpertDistributionRecorder):
         pass
 
@@ -240,6 +243,10 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
                 f"expert_balancedness_report_mode={get_exec().moe.expert_balancedness_report_mode}"
             )
             self.start_record()
+
+    def before_layer_rebalance(self, layer_ids: List[int]):
+        if isinstance(self._accumulator, _StatAccumulator):
+            self._accumulator.before_layer_rebalance(layer_ids)
 
     def adopt_single_pass_gatherers(self, previous: ExpertDistributionRecorder):
         """Retain graph-written storage at capacity; collect reads the live width."""
@@ -1000,6 +1007,9 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
             device=get_device_namespace().device,
         )
         self._first_dump = True
+        self._window_start = 0
+        self._old_layout = None
+        self._cutoffs: Dict[int, int] = {}
 
     def append(
         self,
@@ -1017,14 +1027,56 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
     def reset(self):
         super().reset()
         self._global_physical_count_of_buffered_step.reset()
+        self._window_start = self._global_physical_count_of_buffered_step.write_index
+        self._old_layout = None
+        self._cutoffs.clear()
+
+    def before_layer_rebalance(self, layer_ids: List[int]):
+        # The manager dumps before the first chunk and installs each layer once.
+        # Thus one snapshot and a write boundary per layer suffice.
+        end = self._global_physical_count_of_buffered_step.write_index
+        if end == self._window_start:
+            return
+        if self._old_layout is None:
+            self._old_layout = (
+                self._expert_location_metadata.physical_to_logical_map.clone()
+            )
+        for layer in layer_ids:
+            self._cutoffs[layer] = end
+
+    def _restore_earlier_counts(self, physical, logical):
+        # The next periodic dump usually sees only post-migration steps.
+        end = self._global_physical_count_of_buffered_step.write_index
+        first = max(self._window_start, end - len(physical))
+        stop = max(self._cutoffs.values())
+        if first >= stop:
+            return
+
+        mapping = self._expert_location_metadata.physical_to_logical_map
+        steps = torch.arange(first, stop, device=physical.device)
+        slots = steps % len(physical)
+        cutoffs = torch.tensor(
+            [self._cutoffs.get(i, 0) for i in range(len(mapping))],
+            device=physical.device,
+        )
+        ids = torch.where(
+            (steps[:, None] < cutoffs)[:, :, None], self._old_layout, mapping
+        )
+        rows = physical.index_select(0, slots)
+        corrected = logical.new_zeros((len(rows), *logical.shape[1:]))
+        corrected.scatter_add_(2, ids.long(), rows)
+        logical.index_copy_(0, slots, corrected)
 
     def dump(self, output_mode: _OutputMode):
+        physical = self._global_physical_count_of_buffered_step.get_all()
         logical_count_of_buffered_step = _convert_global_physical_count_to_logical_count(
-            self._global_physical_count_of_buffered_step.get_all(),
+            physical,
             num_layers=self._expert_location_metadata.num_layers,
             num_logical_experts=self._expert_location_metadata.num_logical_experts,
             physical_to_logical_map=self._expert_location_metadata.physical_to_logical_map,
         )
+        if self._old_layout is not None:
+            self._restore_earlier_counts(physical, logical_count_of_buffered_step)
 
         if self._first_dump:
             self._first_dump = False
@@ -1092,6 +1144,8 @@ def _dump_to_file(name, data):
 
 
 class _Buffer:
+    write_index: int
+
     @staticmethod
     def init_new(item_shape: Tuple, buffer_size: int, dtype, device):
         if buffer_size < 0:
@@ -1114,11 +1168,12 @@ class _CircularBuffer(_Buffer):
         self._buffer = torch.zeros(
             (buffer_size, *item_shape), dtype=dtype, device=device
         )
-        self._curr_index = 0
+        self.write_index = 0
 
     def append(self, value: torch.Tensor):
-        self._buffer[self._curr_index] = value
-        self._curr_index = (self._curr_index + 1) % len(self._buffer)
+        # Preserve the ring cursor across resets, and distinguish wraps.
+        self._buffer[self.write_index % len(self._buffer)] = value
+        self.write_index += 1
 
     def get_all(self) -> torch.Tensor:
         return self._buffer
@@ -1131,14 +1186,14 @@ class _InfiniteBuffer(_Buffer):
     def __init__(self, item_shape: Tuple, dtype, device):
         self._item_shape = item_shape
         self._buffer = torch.zeros((128, *item_shape), dtype=dtype, device=device)
-        self._size = 0
+        self.write_index = 0
 
     def append(self, value: torch.Tensor):
         curr_buffer_size = len(self._buffer)
         dtype = self._buffer.dtype
         device = self._buffer.device
 
-        if self._size == curr_buffer_size:
+        if self.write_index == curr_buffer_size:
             # Growth can happen inside a caller's inference_mode (e.g. DSpark draft);
             # an inference tensor buffer would reject later appends made outside it.
             with torch.inference_mode(False):
@@ -1150,15 +1205,15 @@ class _InfiniteBuffer(_Buffer):
             new_buffer[:curr_buffer_size] = self._buffer
             self._buffer = new_buffer
 
-        self._buffer[self._size] = value
-        self._size += 1
+        self._buffer[self.write_index] = value
+        self.write_index += 1
 
     def get_all(self) -> torch.Tensor:
-        return self._buffer[: self._size]
+        return self._buffer[: self.write_index]
 
     def reset(self):
         self._buffer[...] = 0
-        self._size = 0
+        self.write_index = 0
 
 
 def _convert_global_physical_count_to_logical_count(
