@@ -152,7 +152,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                     self.assertIn(error, message)
 
     def test_capture_limits_skip_requests_that_do_not_need_them(self):
-        """The support bound is for masks; the PD and MLX limits are for captures."""
+        """The support bound is for masks; the PD limit is for captures."""
         enter_scope(self, published_topology())
         null, decode = DisaggregationMode.NULL, DisaggregationMode.DECODE
         none, dspark = SpeculativeAlgorithm.NONE, SpeculativeAlgorithm.DSPARK
@@ -164,8 +164,8 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
             (null, dspark, False, {"top_p": 0.7}, logprobs, None),
             (null, none, False, {}, mask, None),
             (null, dspark, False, {}, mask, None),
-            (null, none, True, {}, mask, None),
-            (null, none, True, {"top_p": 0.7}, logprobs, "MLX"),
+            # MLX may draw by argmax and return no output token logprob to read instead.
+            (null, none, True, {}, logprobs, "MLX"),
             (decode, none, False, {}, logprobs, None),
             # Acceptance must be exact for the output token logprob as well.
             (null, eagle, False, {}, logprobs, "speculative decoding"),

@@ -48,11 +48,8 @@ def validate_sampling_mask_request(
         # No output token, so no row to bound or transfer.
         return None
 
-    if req.captures_sampling and use_mlx():
-        return (
-            "The MLX backend does not support return_sampling_logprobs or "
-            "return_sampling_mask with top-k/top-p/min-p sampling."
-        )
+    if use_mlx():
+        return "The MLX backend does not support return_sampling_logprobs or return_sampling_mask."
 
     if (
         req.captures_sampling
