@@ -108,6 +108,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.common import (
     checkpoint_kv_cache,
+    has_unprotected_window_branch,
+    holds_kv_resources,
     kv_to_page_indices,
     kv_to_page_num,
     release_kv_cache,
@@ -834,7 +836,7 @@ class PrefillBootstrapQueue:
 
             # A rank holding a draft pool hosts the draft runner and its config.
             draft_window_pages = dflash_draft_window_pages(
-                self.scheduler.draft_worker.draft_model_runner.model_config.hf_config,
+                self.scheduler.spec_worker.draft_model_runner.model_config.hf_config,
                 page_size=self.token_to_kv_pool.page_size,
             )
         setup_page_row_kv_args(
@@ -1044,8 +1046,7 @@ class PrefillBootstrapQueue:
             or defers_decode_allocation(disagg.disaggregation_decode_allocation_policy)
         ) and not (
             _uses_write_through_cache(self.scheduler.tree_cache)
-            and req.swa_branching_seqlen is not None
-            and req.swa_branching_seqlen > req.kv.cache_protected_len
+            and has_unprotected_window_branch(req)
         )
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
@@ -1505,7 +1506,7 @@ class SchedulerDisaggregationPrefillMixin:
         # Same condition as Scheduler._apply_war_barrier's whole-forward fallback.
         if not self._war_barrier_enabled:
             return False
-        ev = self.model_worker.last_shared_read_runner.shared_read_done_event
+        ev = self.active_worker.last_shared_read_runner.shared_read_done_event
         return ev is None or envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get()
 
     def _should_retry_disagg_prefill_batch(self: Scheduler) -> bool:
@@ -1652,9 +1653,18 @@ class SchedulerDisaggregationPrefillMixin:
                             self._apply_war_barrier()
                             war_barrier_pending = False
                         if pump_hicache:
+                            before_prefetch = len(self.tree_cache.ongoing_prefetch)
                             self._process_hicache_events(
                                 should_retry_storage_prefetch=False
                             )
+                            if (
+                                self.enable_continuous_input_polling
+                                and skip_batch_creation
+                                and self.waiting_queue
+                                and len(self.tree_cache.ongoing_prefetch)
+                                < before_prefetch
+                            ):
+                                skip_batch_creation = False
                         self._yield_gil_if_needed()
                         continue
                 # Process the oldest batch result.
@@ -2275,9 +2285,7 @@ class SchedulerDisaggregationPrefillMixin:
         # An early-sent last chunk still in flight is released like any other
         # in-flight chunk of an aborted request.
         self._forget_early_sent_last_chunk(req)
-        owns_resources = (
-            req.kv.holds_kv or req.kv.holds_mamba or req.metadata_buffer_index >= 0
-        )
+        owns_resources = holds_kv_resources(req) or req.metadata_buffer_index >= 0
         if not owns_resources:
             # A bootstrap failure or earlier abort already retired it.
             return False
@@ -2730,6 +2738,8 @@ class SchedulerDisaggregationPrefillMixin:
         else:
             segments = [(start_idx, end_idx)]
 
+        buffers = self.disagg_metadata_buffers
+        metadata_on_device = isinstance(buffers, MetadataBuffers) and buffers.on_device
         for seg_start, seg_end in segments:
             is_final_segment = seg_end == end_idx
             indices_event = None
@@ -2737,14 +2747,17 @@ class SchedulerDisaggregationPrefillMixin:
                 skip = (seg_start - prefetched.start) // page_size
                 page_indices = prefetched.pages[skip:]
                 ledger_page_indices = prefetched.ledger_pages[skip:]
-                indices_event = prefetched.event
+                if not metadata_on_device:
+                    indices_event = prefetched.event
             else:
                 page_indices, ledger_page_indices = _send_page_indices(
                     self, req, seg_start, seg_end, host_indices
                 )
-                if host_indices:
-                    indices_event = self.device_module.Event()
-                    indices_event.record(self.device_module.current_stream())
+            if host_indices and indices_event is None:
+                # The engine also reads a metadata row on the GPU, written above;
+                # read too early, its unset room leaves decode waiting forever.
+                indices_event = self.device_module.Event()
+                indices_event.record(self.device_module.current_stream())
             segment_is_last = last and is_final_segment
             # The last send goes out even when empty: it carries the metadata
             # and state, and the sender concludes on it.
@@ -2799,7 +2812,11 @@ class SchedulerDisaggregationPrefillMixin:
         # decode bootstrap path; a yielded request has no bootstrap to delay, and
         # publishing backs its KV up to L3 so the retry fetches it back instead
         # of recomputing it once the device copy is evicted.
-        checkpoint_kv_cache(req, self.tree_cache)
+        if isinstance(self.tree_cache, UnifiedRadixCache):
+            with self.tree_cache.keeping_checkpoint_window():
+                checkpoint_kv_cache(req, self.tree_cache)
+        else:
+            checkpoint_kv_cache(req, self.tree_cache)
         # The cached prefix is evictable once the KV is released. Its length
         # (capped at what a retry can match) seeds the retry's storage baseline,
         # so an evicted prefix is looked up in L3 once before it is recomputed.
