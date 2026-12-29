@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from abc import ABC
+from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Optional
 
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
@@ -20,7 +20,9 @@ from sglang.srt.speculative.draft_worker_common import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.tp_worker import TpModelWorker
+    from sglang.srt.managers.utils import GenerationBatchResult
     from sglang.srt.model_executor.model_runner import (
         ModelRunner,
         SamplingPrewarmResult,
@@ -32,6 +34,22 @@ class BaseSpecWorker(ABC):
     draft_parallel_layout: DraftParallelLayout | None = None
     draft_weight_update_error: Optional[str] = None
     draft_kv_ring: Optional[Any] = None
+
+    @abstractmethod
+    def forward_batch_generation(
+        self,
+        batch: ScheduleBatch,
+        on_publish=None,
+        pp_proxy_tensors=None,
+    ) -> GenerationBatchResult:
+        """Run one generation step for a schedule batch.
+
+        Every spec-v2 worker must accept the same keyword arguments the
+        scheduler dispatches through (in particular ``pp_proxy_tensors``).
+        Declaring the interface here turns a future signature divergence
+        into a loud failure instead of a first-request ``TypeError``.
+        """
+        ...
 
     @property
     def hicache_draft_plan(self) -> HiCacheDraftPlan:
