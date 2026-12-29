@@ -808,23 +808,29 @@ class StaticKVStorage:
     def reject_untransferred_kv_scales(self, *, draft_token_to_kv_pool) -> None:
         """Raise before PD sends KV in the per token (FP4) or paged
         per-token, per-head (MLU int8) scale layout without
-        its scales. MXFP8 and ModelSlim layouts are not checked."""
+        its scales. MXFP8 is checked only for a draft; ModelSlim layouts
+        are not checked."""
         from sglang.srt.disaggregation.base.conn import StateType
         from sglang.srt.mem_cache.kv.router import PlainPoolRouter
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPoolMXFP8
 
         def views_of(pool):
-            # A plain pool is its own only view; another wraps at most one.
+            # A plain pool is its own only view; another wraps one or spreads
+            # its layers over several.
             router = pool.layer_router
             if isinstance(router, PlainPoolRouter):
                 return [pool]
             wrapped = router.wrapped_view()
-            return [pool] if wrapped is None else [pool, wrapped]
+            if wrapped is not None:
+                return [pool, wrapped]
+            return [router.view(sub_pool.name) for sub_pool in router.sub_pools()]
 
         if draft_token_to_kv_pool is not None and any(
-            has_per_token_kv_scales(view) for view in views_of(draft_token_to_kv_pool)
+            has_per_token_kv_scales(view) or isinstance(view, MHATokenToKVPoolMXFP8)
+            for view in views_of(draft_token_to_kv_pool)
         ):
             raise ValueError(
-                "PD disaggregation does not transfer the FP4 or MLU int8 "
+                "PD disaggregation does not transfer the FP4, MXFP8 or MLU int8 "
                 "KV scales of a speculative draft pool. "
                 "Set --speculative-draft-kv-cache-dtype "
                 "to auto, bf16, fp8_e4m3 or fp8_e5m2."
