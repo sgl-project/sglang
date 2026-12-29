@@ -79,7 +79,10 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_refiner import (
     build_mask_mod,
     cached_block_mask,
 )
-from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import pad_time_replicate
+from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import (
+    pad_time_replicate,
+    rms_norm_channels,
+)
 from sglang.multimodal_gen.runtime.pipelines.magi2 import Magi2Pipeline
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
@@ -106,6 +109,20 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.server_args import set_global_server_args
 from sglang.multimodal_gen.runtime.warmup.request_builder import lighten_warmup_req
+
+
+class TestTurboVAEChannelNorm(unittest.TestCase):
+    @torch.no_grad()
+    def test_matches_fp32_product_without_mutating_input(self):
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            x = torch.randn(1, 5, 8, 3, 4, dtype=dtype).transpose(1, 2)
+            original = x.clone()
+            variance = x.float().pow(2).mean(dim=1, keepdim=True)
+            expected = (x * torch.rsqrt(variance + 1e-8)).to(dtype)
+            actual = rms_norm_channels(x, eps=1e-8)
+            self.assertEqual(actual.dtype, dtype)
+            self.assertTrue(torch.equal(actual, expected))
+            self.assertTrue(torch.equal(x, original))
 
 
 class TestTurboVAEPadTimeReplicate(unittest.TestCase):
@@ -1551,6 +1568,84 @@ class TestTextEncoderSourceRank(unittest.TestCase):
 
 
 class TestLoaderPrecision(unittest.TestCase):
+    def test_training_checkpoint_does_not_retry_unsafe_load(self):
+        with mock.patch.object(
+            torch, "load", side_effect=AttributeError("optimizer")
+        ) as load:
+            with self.assertRaises(ValueError) as ctx:
+                magi2_loader._torch_load("checkpoint.ckpt")
+        self.assertIn("model.safetensors", str(ctx.exception))
+        self.assertIsInstance(ctx.exception.__cause__, AttributeError)
+        load.assert_called_once_with(
+            "checkpoint.ckpt", map_location="cpu", weights_only=True
+        )
+
+    def test_turbo_vae_loads_shipped_ckpt_shape_and_prefers_safetensors(self):
+        import tempfile
+        from collections import OrderedDict
+        from pathlib import Path
+
+        from safetensors.torch import save_file
+
+        from sglang.multimodal_gen.configs.models.vaes.magi2 import (
+            Magi2TurboVAEArchConfig,
+            Magi2TurboVAEConfig,
+        )
+        from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import (
+            Magi2TurboVAE,
+        )
+
+        # Tiny turbo VAE config so the test runs in milliseconds on CPU.
+        tiny_config = Magi2TurboVAEConfig(
+            arch_config=Magi2TurboVAEArchConfig(
+                latent_channels=4,
+                decoder_block_out_channels=(4, 8),
+                decoder_layers_per_block=(1, 1, 1),
+                decoder_spatio_temporal_scaling=(False, False),
+                decoder_spatio_only=(False, False),
+                decoder_is_dw_conv=(False, False, False),
+            )
+        )
+        ref = Magi2TurboVAE(tiny_config)
+        ema_state = OrderedDict(
+            (f"module.{k}", v.detach().clone()) for k, v in ref.state_dict().items()
+        )
+        ckpt_payload = {
+            "epoch": 4,
+            "current_step": 340000,
+            "optimizer_state": {
+                "gen_optimizer": {"state": {0: {"step": torch.tensor(1)}}},
+            },
+            "state_dict": {"gen_model": {}},
+            "ema_state_dict": ema_state,
+            "scaler_state": {"scale": 1.0},
+            "sampler_state": {"epoch": 4, "seed": 0},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_path = Path(tmp) / "checkpoint.ckpt"
+            torch.save(ckpt_payload, ckpt_path)
+            loaded = magi2_loader.load_magi2_turbo_vae(
+                component_path=tmp,
+                config=tiny_config,
+                device=torch.device("cpu"),
+                param_dtype=torch.float32,
+            )
+            for k, v in ref.state_dict().items():
+                torch.testing.assert_close(loaded.state_dict()[k], v)
+
+            # When model.safetensors exists, load_magi2_turbo_vae prefers it over checkpoint.ckpt.
+            scaled = {k: (v + 1.0).contiguous() for k, v in ref.state_dict().items()}
+            save_file(scaled, str(Path(tmp) / "model.safetensors"))
+            ckpt_path.write_bytes(b"corrupt-should-not-be-read")
+            loaded_st = magi2_loader.load_magi2_turbo_vae(
+                component_path=tmp,
+                config=tiny_config,
+                device=torch.device("cpu"),
+                param_dtype=torch.float32,
+            )
+            for k, v in scaled.items():
+                torch.testing.assert_close(loaded_st.state_dict()[k], v)
+
     _LOADER_CLASSES = {
         "transformer": Magi2PreviewDiTLoader,
         "transformer_2": Magi2RefinerDiTLoader,
