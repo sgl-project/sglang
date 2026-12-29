@@ -1136,6 +1136,13 @@ class ToolArgCoercionTest(unittest.TestCase):
         # Non-boolean text stays a string rather than silently becoming False.
         self.assertEqual(_coerce("maybe", ("boolean",)), "maybe")
 
+    def test_coerce_large_whole_number_decimal_to_integer_is_exact(self):
+        # float() rounds 9007199254740993.0 to 9007199254740992.
+        self.assertEqual(_coerce("9007199254740993.0", ("integer",)), 9007199254740993)
+        self.assertEqual(_coerce("3.0", ("integer",)), 3)
+        self.assertEqual(_coerce("3.5", ("integer",)), "3.5")
+        self.assertEqual(_coerce("nan", ("integer",)), "nan")
+
 
 
 
