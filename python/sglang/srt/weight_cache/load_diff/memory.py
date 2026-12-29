@@ -111,22 +111,28 @@ def _local_key(tensor: torch.Tensor) -> tuple:
 
 
 def _locals(after: Walk) -> List[Local]:
-    """Each process-local allocation once: its dtype, shape, device and places."""
-    places: Dict[tuple, List[tuple]] = {}
-    held: Dict[tuple, torch.Tensor] = {}
+    """Each process-local tensor object once: its dtype, shape, device and
+    places, and the first earlier entry on its storage (same_as)."""
+    places: Dict[int, List[tuple]] = {}
+    held: Dict[int, torch.Tensor] = {}
     for path, tensor in after.local.items():
-        key = _local_key(tensor)
-        places.setdefault(key, []).append(path)
-        held.setdefault(key, tensor)
-    return [
-        Local(
-            dtype_name(held[i].dtype),
-            list(held[i].shape),
-            "cpu" if held[i].device.type == "cpu" else "model",
-            [encode_path(path) for path in paths],
+        places.setdefault(id(tensor), []).append(path)
+        held[id(tensor)] = tensor
+    first: Dict[tuple, int] = {}
+    entries = []
+    for i, (tid, paths) in enumerate(places.items()):
+        tensor = held[tid]
+        owner = first.setdefault(_local_key(tensor), i)
+        entries.append(
+            Local(
+                dtype_name(tensor.dtype),
+                list(tensor.shape),
+                "cpu" if tensor.device.type == "cpu" else "model",
+                [encode_path(path) for path in paths],
+                None if owner == i else owner,
+            )
         )
-        for i, paths in places.items()
-    ]
+    return entries
 
 
 def _address_keys(after: Walk, ctx: EncodeContext) -> List[str]:

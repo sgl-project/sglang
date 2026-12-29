@@ -275,8 +275,8 @@ class TestLazyFinishBeforeBoundary(unittest.TestCase):
             ),
         )
         processor = SimpleNamespace(
-            draft_worker=None,
-            model_worker=None,
+            tp_worker=None,
+            spec_worker=None,
             tree_cache=object(),
             _prepare_kv_cache_release=lambda req: None,
             _maybe_collect_routed_experts=lambda req: None,

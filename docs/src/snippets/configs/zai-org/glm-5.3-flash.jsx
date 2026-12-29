@@ -392,7 +392,7 @@ export const config = {
 `# Low Latency speed rows whose notes mention SGLANG_SIMULATE_ACC_LEN=3 were served
 # with it to pin the accept length; that number is throughput evidence only. Never
 # run accuracy against it.
-python3 -m sglang.benchmark.server_traffic \\
+python3 -m sglang.benchmark.serving \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -1579,7 +1579,6 @@ sgl-eval run gsm8k \\
         "SGLANG_MAMBA_SSM_DTYPE=float32",
         "SGLANG_OPT_USE_TILELANG_MHC_PRE=0",
         "SGLANG_OPT_USE_TILELANG_MHC_POST=0",
-        "SGLANG_OPT_FUSE_MHC_POST_PRE=0",
         "SGLANG_TPU_ENABLE_GLM5_NEXT_FUSED_MHC=1",
         "SGLANG_TPU_ENABLE_STREAMING_MOE_KERNEL=1",
         "SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL=1",

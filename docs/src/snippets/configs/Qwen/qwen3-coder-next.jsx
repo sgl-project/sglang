@@ -73,7 +73,7 @@ export const config = (() => {
     const quantSuffix = quantization === 'fp8' ? '-FP8' : '';
     const modelName = `Qwen/${modelConfigs.default.baseName}${quantSuffix}`;
 
-    let cmd = 'python -m sglang.launch_server \\\n';
+    let cmd = 'sglang serve \\\n';
     cmd += `  --model ${modelName}`;
 
     if (hardware === 'xeon') {
