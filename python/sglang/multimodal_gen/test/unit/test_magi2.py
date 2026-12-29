@@ -1370,7 +1370,7 @@ class TestDenoisingStageContract(_StageArgsTestCase):
 
         class Preview(_M):
             def forward(self, *, video_latents, **kwargs):
-                calls.append(kwargs.get("ssa2_sparsity"))
+                calls.append((kwargs.get("ssa2_sparsity"), kwargs.get("ssa2_backend")))
                 return video_latents, None
 
         stage = Magi2DenoisingStage(transformer=Preview())
@@ -1392,6 +1392,8 @@ class TestDenoisingStageContract(_StageArgsTestCase):
         self.server_args.pipeline_config.should_use_guidance = True
         for config, quality, expected in (
             ({"ssa2": True}, "high", 0.75),
+            ({"ssa2": True, "ssa2_backend": "deco"}, "high", 0.75),
+            ({"ssa2": True, "ssa2_backend": "deco_fast"}, "high", 0.75),
             ({"ssa2": True, "sparsity": 0.85}, "high", 0.85),
             ({"ssa2": True}, "lossless", None),
             ({"ssa2": True}, "exact", None),
@@ -1408,7 +1410,8 @@ class TestDenoisingStageContract(_StageArgsTestCase):
                 self.server_args.attention_backend_config = config
                 batch.sampling_params.quality = quality
                 stage.forward(batch, self.server_args)
-                self.assertEqual(calls, [None] * 20 + [expected] * 2)
+                backend = config.get("ssa2_backend", "sage") if expected else None
+                self.assertEqual(calls, [(None, None)] * 20 + [(expected, backend)] * 2)
 
     def test_real_request_restores_dits_offloaded_for_compile(self):
         """A compile-only layerwise offload must not outlive the warmup."""

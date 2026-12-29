@@ -32,7 +32,12 @@ def preview_ssa2_sparsity(config) -> float | None:
     enabled = config.get("ssa2", False)
     if not isinstance(enabled, bool):
         raise ValueError("MAGI-2 ssa2 must be a boolean")
+    backend = config.get("ssa2_backend", "sage")
+    if backend not in ("sage", "deco", "deco_fast"):
+        raise ValueError("ssa2_backend must be sage, deco or deco_fast")
     if not enabled:
+        if backend != "sage":
+            raise ValueError("DeCo requires ssa2=true")
         return None
     value = config.get("sparsity", 0.75)
     if type(value) not in (float, int) or not 0 < value < 1:

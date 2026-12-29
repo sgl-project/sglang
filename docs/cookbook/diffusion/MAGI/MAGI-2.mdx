@@ -421,6 +421,15 @@ sparsity is **75%**. Leave the attention backend on FlashAttention for dense
 steps, audio, text, reference images and the refiner. Requests at `exact` or
 `lossless` keep dense attention.
 
+On SM120, set `--attention-backend-config '{"ssa2":true,"ssa2_backend":"deco"}'`
+to use DeCo for selected video blocks. This requires a video length divisible
+by 128 and the LSE-enabled `deco_lse` build of
+[FlashInfer DeCo](https://github.com/flashinfer-ai/flashinfer/pull/11434).
+Stock DeCo does not return the log normalizers needed to merge the partitions.
+Use `deco_fast` to opt into both PV mass skipping and skipping V mean
+compensation. These options can change the result. Both modes retain SSA2
+omitted-block compensation. The default `sage` path needs no DeCo installation.
+
 The following command uses the `06_basketball_drive` prompt from the
 [ten-prompt SSA2 evaluation](https://github.com/sgl-project/sglang/pull/61263).
 For each prompt, reset the seed to **42** for the dense reference and again
@@ -440,7 +449,7 @@ sglang generate \
   --seed 42 --save-output
 ```
 
-The video benchmarks ran on eight RTX 6000D GPUs with driver 580.95.05,
+The video benchmarks ran on eight SM120 GPUs with driver 580.95.05,
 Python 3.12.16, PyTorch 2.14.1+cu130, CUDA 13.0 and Triton 3.8.0. The
 SM120 SSA2 video runs used FlashInfer 0.7.4 with a CAKE extension that
 returns FP32 log-sum-exp values. The separate attention replay used stock

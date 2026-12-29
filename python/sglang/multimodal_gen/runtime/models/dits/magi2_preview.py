@@ -65,6 +65,7 @@ MAGI2_PREVIEW_FORWARD_KWARGS = frozenset(
         "ref_patches",
         "ref_special",
         "ssa2_sparsity",
+        "ssa2_backend",
     }
 )
 
@@ -73,6 +74,7 @@ class _VideoPartition(NamedTuple):
     grid: tuple[int, int, int]
     valid_tokens: int
     sparsity: float
+    backend: str = "sage"
 
 
 class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
@@ -159,7 +161,12 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
 
         sparsity = kwargs.get("ssa2_sparsity")
         partition = (
-            _VideoPartition(layout.video_latent_thw, layout.total_tokens, sparsity)
+            _VideoPartition(
+                layout.video_latent_thw,
+                layout.total_tokens,
+                sparsity,
+                kwargs.get("ssa2_backend", "sage"),
+            )
             if sparsity is not None
             else None
         )
@@ -761,6 +768,7 @@ class Magi2SinkAttention(nn.Module):
                 grid=partition.grid,
                 valid_tokens=partition.valid_tokens,
                 sparsity=partition.sparsity,
+                backend=partition.backend,
                 dense=self._impl,
             )
         if out is None:
