@@ -127,6 +127,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenIDOutput,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
+    CloseSessionReqOutput,
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
     ElasticDrainClearReq,
@@ -1217,6 +1218,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Session
         self.session_futures = {}  # session_id -> asyncio event
+        self.close_session_futures = {}  # rid -> asyncio future
         self.session_owners = SessionOwnerTable()
 
         # Subprocess liveness watchdog — set by Engine or http_server after construction
@@ -1403,6 +1405,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 (AbortReq, self._handle_abort_req),
                 (AbortBroadcastReq, self._handle_abort_broadcast),
                 (OpenSessionReqOutput, self._handle_open_session_req_output),
+                (CloseSessionReqOutput, self._handle_close_session_req_output),
                 (
                     UpdateWeightFromDiskReqOutput,
                     self._handle_update_weights_from_disk_req_output,
@@ -6329,6 +6332,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
 
     session_owners: Optional[SessionOwnerTable] = None
+    close_session_futures: Optional[Dict[str, asyncio.Future]] = None
+
+    def _use_local_session_owner_cache(self) -> bool:
+        # local owner cache is exact only when all opens/closes pass through one worker;
+        # under multi-tokenizer mode, fall back to authoritative scheduler checks so a
+        # close+reopen on another worker can never leave a stale local entry causing 403
+        return (
+            self.session_owners is not None and get_serving().tokenizer_worker_num == 1
+        )
 
     def _authorize_session_request(
         self,
@@ -6358,7 +6370,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         else:
             return
 
-        if session_id is not None and self.session_owners is not None:
+        if session_id is not None and self._use_local_session_owner_cache():
             self.session_owners.verify(session_id, caller_digest)
             self.session_owners.touch(session_id)
 
@@ -6367,6 +6379,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if future is None:
             logger.warning(
                 "Open session response arrived after waiter cleanup: %s",
+                recv_obj.session_id,
+            )
+            return
+        if not future.done():
+            future.set_result(recv_obj)
+
+    def _handle_close_session_req_output(self, recv_obj: CloseSessionReqOutput):
+        if self.close_session_futures is None:
+            return
+        future = self.close_session_futures.get(recv_obj.rid)
+        if future is None:
+            logger.warning(
+                "Close session response arrived after waiter cleanup: %s",
                 recv_obj.session_id,
             )
             return

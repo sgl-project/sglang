@@ -28,6 +28,7 @@ import torch
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import (
     CloseSessionReqInput,
+    CloseSessionReqOutput,
     OpenSessionReqInput,
     OpenSessionReqOutput,
     SessionParams,
@@ -168,6 +169,9 @@ class Session:
 
     def is_timed_out(self) -> bool:
         if self.timeout is None:
+            return False
+        # a streaming session with an in-flight turn is actively generating, not idle
+        if self.streaming and self._inflight:
             return False
         return time.monotonic() - self.last_active_time > self.timeout
 
@@ -778,6 +782,8 @@ class Session:
         if req.finished_reason is not None:
             req._session_mm_items.clear()
         self._inflight_req = None
+        # start the idle timeout clock once the turn finishes
+        self.last_active_time = time.monotonic()
         if (
             self.streaming
             and req.finished_reason is not None
@@ -896,6 +902,8 @@ class Session:
         self.abort_eviction(req)
         if req is self._inflight_req:
             self._inflight_req = None
+            # start the idle timeout clock once the turn aborts
+            self.last_active_time = time.monotonic()
 
     def abort_eviction(self, req: Req) -> None:
         """Record consumed input while the row still carries that evidence."""
@@ -935,13 +943,12 @@ class SessionController:
         self._on_streaming_session_reaped = on_streaming_session_reaped
         self._on_streaming_session_cap_rejected = on_streaming_session_cap_rejected
         self._on_streaming_session_count_change = on_streaming_session_count_change
-        self.reaped_streaming_sessions: int = 0
-        self.cap_rejected_streaming_sessions: int = 0
+        self._active_streaming_sessions: int = 0
         self._last_reap_time: float = 0.0
         self.tree_cache = tree_cache
 
     def active_streaming_session_count(self) -> int:
-        return sum(1 for session in self.sessions.values() if session.streaming)
+        return self._active_streaming_sessions
 
     def _notify_streaming_session_count(self) -> None:
         if self._on_streaming_session_count_change is not None:
@@ -1017,7 +1024,6 @@ class SessionController:
                     # reclaim any expired or deferred-close sessions before rejecting
                     self.maybe_reap(time.monotonic(), interval=0.0)
                 if self.active_streaming_session_count() >= self.max_streaming_sessions:
-                    self.cap_rejected_streaming_sessions += 1
                     if self._on_streaming_session_cap_rejected is not None:
                         self._on_streaming_session_cap_rejected(1)
                     msg = f"Maximum concurrent streaming sessions reached ({self.max_streaming_sessions})."
@@ -1044,6 +1050,7 @@ class SessionController:
                 ),
             )
             if streaming:
+                self._active_streaming_sessions += 1
                 self._notify_streaming_session_count()
             log_info_on_rank0(
                 logger, f"Session opened: {session_id} (active={len(self.sessions)})"
@@ -1052,12 +1059,13 @@ class SessionController:
                 session_id=session_id, success=True, timeout=effective_timeout
             )
 
-    def close(self, recv_req: CloseSessionReqInput) -> bool:
+    def close(self, recv_req: CloseSessionReqInput) -> CloseSessionReqOutput:
         session_id = recv_req.session_id
+        rid = recv_req.rid if isinstance(recv_req, CloseSessionReqInput) else None
         session = self.sessions.get(session_id)
         if session is None:
             logger.warning(f"session id {session_id} does not exist, cannot delete.")
-            return False
+            return CloseSessionReqOutput(rid=rid, session_id=session_id, success=True)
         if session.owner_digest is not None:
             caller_digest = (
                 recv_req.owner_digest
@@ -1068,9 +1076,15 @@ class SessionController:
                 logger.warning(
                     "Unauthorized close attempt for session %s; ignoring.", session_id
                 )
-                return False
+                return CloseSessionReqOutput(
+                    rid=rid,
+                    session_id=session_id,
+                    success=False,
+                    error_code="session_unauthorized",
+                    error_message="Unauthorized access to session.",
+                )
         self._close(session_id)
-        return True
+        return CloseSessionReqOutput(rid=rid, session_id=session_id, success=True)
 
     def _close(self, session_id: str):
         session = self.sessions[session_id]
@@ -1109,6 +1123,7 @@ class SessionController:
         self.tree_cache.release_session(session_id)
         del self.sessions[session_id]
         if session.streaming:
+            self._active_streaming_sessions -= 1
             self._notify_streaming_session_count()
         log_info_on_rank0(
             logger, f"Session closed: {session_id} (active={len(self.sessions)})"
@@ -1143,10 +1158,8 @@ class SessionController:
                 log_info_on_rank0(logger, f"Session {sid} timed out, closing.")
                 reaped_streaming += int(self.sessions[sid].streaming)
                 self._close(sid)
-            if reaped_streaming > 0:
-                self.reaped_streaming_sessions += reaped_streaming
-                if self._on_streaming_session_reaped is not None:
-                    self._on_streaming_session_reaped(reaped_streaming)
+            if reaped_streaming > 0 and self._on_streaming_session_reaped is not None:
+                self._on_streaming_session_reaped(reaped_streaming)
             return reaped_streaming
         return 0
 

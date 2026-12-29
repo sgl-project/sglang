@@ -185,6 +185,7 @@ from sglang.srt.managers.io_struct import (
     ClearHiCacheReqInput,
     ClearHiCacheReqOutput,
     CloseSessionReqInput,
+    CloseSessionReqOutput,
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
     ControlAckOutput,
@@ -1652,7 +1653,7 @@ class Scheduler(
         serving = get_serving()
         session_metrics_collector = (
             self.metrics_collector
-            if self.metrics_collector_context.enable_metrics
+            if self.metrics_collector_context.current_scheduler_metrics_enabled
             and self.metrics_collector is not None
             else None
         )
@@ -8725,13 +8726,26 @@ class Scheduler(
         return None
 
     def close_session(self, recv_req: CloseSessionReqInput):
-        if self.enable_session_radix_cache:
-            self.tree_cache.release_radix_session(recv_req.session_id)
+        # authorize ownership before releasing any radix cache state
         if (
             recv_req.session_id in self.session_controller
             or not self.enable_session_radix_cache
         ):
-            self.session_controller.close(recv_req)
+            output = self.session_controller.close(recv_req)
+        else:
+            output = CloseSessionReqOutput(
+                rid=recv_req.rid, session_id=recv_req.session_id, success=True
+            )
+        if output.success and self.enable_session_radix_cache:
+            self.tree_cache.release_radix_session(recv_req.session_id)
+        if (
+            self.rust_server is None
+            and get_parallel().pp_rank == 0
+            and get_parallel().tp_rank == 0
+            and get_parallel().attn_cp_rank == 0
+        ):
+            return output
+        return None
 
     def release_uocr_doc(self, recv_req: ReleaseUocrDocReqInput):
         """Free the window a split document retained for its next window."""

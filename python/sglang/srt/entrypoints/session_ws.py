@@ -23,19 +23,24 @@ import asyncio
 import json
 import logging
 import struct
+from collections import deque
 from collections.abc import Sequence
 from http import HTTPStatus
 from typing import Any, Optional
 
-from fastapi import WebSocket, WebSocketDisconnect
+import msgspec
+from fastapi import HTTPException, WebSocket, WebSocketDisconnect
+from pydantic import TypeAdapter, ValidationError
 
 from sglang.srt.managers.io_struct import (
     CloseSessionReqInput,
     GenerateReqInput,
     OpenSessionReqInput,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.session.governance import (
     SessionGovernanceError,
+    extract_explicit_owner_token_from_headers,
     extract_owner_token_from_headers,
     format_session_token,
     hash_owner_token,
@@ -51,6 +56,7 @@ WS_MAX_HEADER_BYTES = 2 * 1024 * 1024
 WS_MAX_FRAME_BYTES = 8 * 1024 * 1024
 WS_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 WS_MAX_FRAMES_PER_TURN = 32
+WS_MAX_PENDING_EVENTS = 8
 
 _HEADER_LEN_STRUCT = struct.Struct(">I")
 _MODALITY_TO_FIELD = {
@@ -58,18 +64,35 @@ _MODALITY_TO_FIELD = {
     "audio": "audio_data",
     "video": "video_data",
 }
-_ALLOWED_SESSION_PARAM_KEYS = frozenset(
-    "id rid offset replace drop_previous_output share_history "
-    "evict_attention_to evict_attention_keep_first_token_ids mrope_positions".split()
-)
+
+
+class _WsSessionParams(msgspec.Struct, kw_only=True, forbid_unknown_fields=True):
+    """Strict dict-format schema for client-supplied session_params over WS."""
+
+    id: Optional[str] = None
+    rid: Optional[str] = None
+    offset: Optional[int] = None
+    replace: Optional[bool] = None
+    drop_previous_output: Optional[bool] = None
+    share_history: Optional[bool] = None
+    evict_attention_to: Optional[int] = None
+    evict_attention_keep_first_token_ids: Optional[list[int]] = None
+    mrope_positions: Optional[list[list[int]]] = None
+
+
+# input_embeds is intentionally excluded: session turns require token ids
 _GENERATE_PASSTHROUGH_KEYS = tuple(
-    "text input_ids input_embeds sampling_params rid return_logprob "
+    "text input_ids sampling_params rid return_logprob "
     "logprob_start_len top_logprobs_num token_ids_logprob return_hidden_states "
     "return_prompt_token_ids return_routed_experts routed_experts_start_len "
     "modalities lora_path custom_logit_processor extra_key cache_salt priority "
     "image_data video_data audio_data mm_hashes mm_content_hashes "
     "mm_routing_labels no_logs".split()
 )
+_STRICT_INT_KEYS = frozenset(
+    "priority logprob_start_len top_logprobs_num routed_experts_start_len".split()
+)
+_GENERATE_REQ_ADAPTER = TypeAdapter(GenerateReqInput)
 
 
 class SessionProtocolError(ValueError):
@@ -110,6 +133,24 @@ def _req_bool(value: Any, name: str) -> bool:
     if not isinstance(value, bool):
         raise SessionProtocolError(f"{name} must be a boolean.")
     return value
+
+
+def _event_payload_size(ev: dict[str, Any]) -> int:
+    raw_bytes = ev.get("bytes")
+    if raw_bytes is not None:
+        return len(raw_bytes)
+    raw_text = ev.get("text")
+    return len(raw_text.encode("utf-8")) if raw_text is not None else 0
+
+
+def _http_status_to_error_code(status_code: int) -> str:
+    if status_code == HTTPStatus.FORBIDDEN:
+        return "session_unauthorized"
+    if status_code == HTTPStatus.TOO_MANY_REQUESTS:
+        return "too_many_sessions"
+    if status_code == HTTPStatus.BAD_REQUEST:
+        return "invalid_request"
+    return "request_failed"
 
 
 def encode_ws_binary_frame(
@@ -254,8 +295,33 @@ class SessionWebSocketConnection:
         }
         self._bound_session_id: Optional[str] = None
         self._bound_owner_digest: Optional[str] = None
-        # at most one pipelined receive event buffered while watching for disconnect
-        self._pending_event: Optional[dict[str, Any]] = None
+        # bounded FIFO of pipelined events received while watching for disconnect
+        self._pending_events: deque[dict[str, Any]] = deque()
+        self._pending_bytes: int = 0
+        self._watcher: Optional[asyncio.Task] = None
+
+    def _buffer_pending_event(self, ev: dict[str, Any]) -> None:
+        if ev["type"] == "websocket.disconnect":
+            self._pending_events.append(ev)
+            return
+        size = _event_payload_size(ev)
+        if (
+            len(self._pending_events) >= WS_MAX_PENDING_EVENTS
+            or self._pending_bytes + size > self._limits["max_message_bytes"]
+        ):
+            raise SessionFrameTooLargeError(
+                "Too many pipelined messages buffered during active turn."
+            )
+        self._pending_events.append(ev)
+        self._pending_bytes += size
+
+    def _pop_pending_event(self) -> Optional[dict[str, Any]]:
+        if not self._pending_events:
+            return None
+        ev = self._pending_events.popleft()
+        if ev["type"] != "websocket.disconnect":
+            self._pending_bytes = max(0, self._pending_bytes - _event_payload_size(ev))
+        return ev
 
     async def _send_json(
         self, payload: dict[str, Any], *, request_id: Optional[str] = None
@@ -279,6 +345,14 @@ class SessionWebSocketConnection:
         }
         await self._send_json(body, request_id=request_id)
 
+    def _require_single_dp(self) -> None:
+        if get_parallel().dp_size > 1:
+            raise SessionProtocolError(
+                "WebSocket /ws/session is not supported with --dp-size > 1.",
+                code="unsupported_configuration",
+                status_code=HTTPStatus.NOT_IMPLEMENTED,
+            )
+
     def _resolve_turn_owner_digest(
         self, target_sid: str, msg: dict[str, Any]
     ) -> Optional[str]:
@@ -293,6 +367,7 @@ class SessionWebSocketConnection:
     async def _handle_open(
         self, msg: dict[str, Any], request_id: Optional[str]
     ) -> None:
+        self._require_single_dp()
         if self._bound_session_id is not None:
             await self._send_error(
                 "session_already_open",
@@ -313,12 +388,12 @@ class SessionWebSocketConnection:
         timeout = validate_timeout(msg.get("timeout"))
         explicit = _opt_str(msg.get("session_token"), "session_token")
 
-        owner_tok = extract_owner_token_from_headers(
+        # ignore shared --api-key bearer headers so distinct WS clients get distinct tokens
+        owner_tok = extract_explicit_owner_token_from_headers(
             self.websocket.headers, explicit_token=explicit
         )
         minted = mint_session_token() if owner_tok is None else None
         if minted is not None:
-            # bind every WS-opened session to a fresh capability secret by default
             owner_tok = format_session_token(minted)
         owner_digest = hash_owner_token(owner_tok)
 
@@ -355,15 +430,18 @@ class SessionWebSocketConnection:
     def _build_generate_req(
         self, msg: dict[str, Any], media: dict[str, list[bytes]]
     ) -> tuple[GenerateReqInput, str]:
+        self._require_single_dp()
+        if msg.get("input_embeds") is not None:
+            raise SessionProtocolError("input_embeds is not supported on /ws/session.")
+
         raw_sp = msg.get("session_params")
         if raw_sp is None:
             sp: dict[str, Any] = {}
         elif isinstance(raw_sp, dict):
-            unknown = set(raw_sp) - _ALLOWED_SESSION_PARAM_KEYS
-            if unknown:
-                raise SessionProtocolError(
-                    f"Unsupported session_params: {sorted(unknown)}."
-                )
+            try:
+                msgspec.convert(raw_sp, _WsSessionParams, strict=True)
+            except msgspec.ValidationError as exc:
+                raise SessionProtocolError(f"Invalid session_params: {exc}") from exc
             sp = dict(raw_sp)
         else:
             raise SessionProtocolError("session_params must be a JSON object.")
@@ -383,46 +461,77 @@ class SessionWebSocketConnection:
             "session_params": sp,
         }
         for key in _GENERATE_PASSTHROUGH_KEYS:
-            if msg.get(key) is not None:
-                kw[key] = msg[key]
+            val = msg.get(key)
+            if val is None:
+                continue
+            if key in _STRICT_INT_KEYS and type(val) is not int:
+                raise SessionProtocolError(f"{key} must be an integer.")
+            kw[key] = val
         if "sampling_params" in kw and not isinstance(kw["sampling_params"], dict):
             raise SessionProtocolError("sampling_params must be a JSON object.")
-        for mod, frames in media.items():
+        for mod in media:
             field_name = _MODALITY_TO_FIELD[mod]
             if field_name in kw:
                 raise SessionProtocolError(
                     f"Cannot supply both binary {mod} frames and JSON {field_name}."
                 )
-            kw[field_name] = frames
-        return GenerateReqInput(**kw), target_sid
 
-    async def _next_with_disconnect_watch(
-        self, gen, watcher: Optional[asyncio.Task]
-    ) -> tuple[Any, Optional[asyncio.Task]]:
-        """Await the next generator item while detecting abrupt peer disconnect."""
+        # validate control fields against native GenerateReqInput types before dispatch
+        try:
+            obj = _GENERATE_REQ_ADAPTER.validate_python(kw)
+        except ValidationError as exc:
+            raise SessionProtocolError(f"Invalid generate request: {exc}") from exc
+
+        # attach raw binary frames after schema validation to avoid copying payloads
+        if "image" in media:
+            obj.image_data = media["image"]
+        if "audio" in media:
+            obj.audio_data = media["audio"]
+        if "video" in media:
+            obj.video_data = media["video"]
+        return obj, target_sid
+
+    async def _next_with_disconnect_watch(self, gen) -> Any:
+        """Await the next generator item while continuously watching for disconnect."""
         step = asyncio.create_task(gen.__anext__())
         try:
             while True:
-                if watcher is None:
-                    return await step, None
+                if self._watcher is None:
+                    self._watcher = asyncio.create_task(self.websocket.receive())
+                watcher = self._watcher
                 done, _ = await asyncio.wait(
                     (step, watcher), return_when=asyncio.FIRST_COMPLETED
                 )
                 if watcher in done:
+                    self._watcher = None
                     ev = watcher.result()
                     if ev["type"] == "websocket.disconnect":
                         raise WebSocketDisconnect(code=ev.get("code", 1000))
-                    # preserve one early pipelined frame without unbounded queueing
-                    self._pending_event, watcher = ev, None
+                    self._buffer_pending_event(ev)
+                    ev = None
                     if step in done:
-                        return step.result(), None
+                        return step.result()
+                    # re-arm on next loop iteration so later disconnect still aborts
                     continue
-                return step.result(), watcher
+                return step.result()
         except BaseException:
             if not step.done():
                 step.cancel()
                 await asyncio.gather(step, return_exceptions=True)
             raise
+
+    async def _cleanup_watcher(self) -> None:
+        watcher, self._watcher = self._watcher, None
+        if watcher is None:
+            return
+        if not watcher.done():
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+        elif not watcher.cancelled() and watcher.exception() is None:
+            try:
+                self._buffer_pending_event(watcher.result())
+            except SessionProtocolError:
+                pass
 
     async def _handle_generate(
         self,
@@ -433,18 +542,11 @@ class SessionWebSocketConnection:
         obj, sid = self._build_generate_req(msg, media)
         adapter = _WebSocketRequestAdapter(self.websocket)
         gen = self.tokenizer_manager.generate_request(obj, adapter)
-        watcher: Optional[asyncio.Task] = (
-            asyncio.create_task(self.websocket.receive())
-            if self._pending_event is None
-            else None
-        )
         try:
             if obj.stream:
                 while True:
                     try:
-                        out, watcher = await self._next_with_disconnect_watch(
-                            gen, watcher
-                        )
+                        out = await self._next_with_disconnect_watch(gen)
                     except StopAsyncIteration:
                         break
                     await self._send_json(
@@ -455,23 +557,17 @@ class SessionWebSocketConnection:
                     {"type": "done", "session_id": sid}, request_id=request_id
                 )
             else:
-                out, watcher = await self._next_with_disconnect_watch(gen, watcher)
+                out = await self._next_with_disconnect_watch(gen)
                 await self._send_json(
                     {"type": "response", "session_id": sid, "data": out},
                     request_id=request_id,
                 )
         except (WebSocketDisconnect, RuntimeError):
             adapter.mark_disconnected()
-            if isinstance(obj.rid, str) and obj.rid:
-                self.tokenizer_manager.abort_request(rid=obj.rid, exact_match=True)
             raise
         finally:
-            if watcher is not None:
-                if not watcher.done():
-                    watcher.cancel()
-                    await asyncio.gather(watcher, return_exceptions=True)
-                elif not watcher.cancelled() and watcher.exception() is None:
-                    self._pending_event = watcher.result()
+            await self._cleanup_watcher()
+            # rely on generate_request's identity-checked cleanup on GeneratorExit
             await gen.aclose()
             # drop raw media buffer references immediately after turn completion
             obj.image_data = obj.video_data = obj.audio_data = None
@@ -534,6 +630,13 @@ class SessionWebSocketConnection:
             await self._send_error(exc.code, str(exc), exc.status_code, req_id)
         except SessionGovernanceError as exc:
             await self._send_error(exc.error_code, str(exc), exc.status_code, req_id)
+        except HTTPException as exc:
+            await self._send_error(
+                _http_status_to_error_code(exc.status_code),
+                str(exc.detail),
+                exc.status_code,
+                req_id,
+            )
         except ValueError as exc:
             await self._send_error("invalid_request", str(exc), request_id=req_id)
 
@@ -556,30 +659,34 @@ class SessionWebSocketConnection:
         """Main receive-dispatch loop with guaranteed disconnect cleanup."""
         try:
             while True:
-                if self._pending_event is not None:
-                    ev, self._pending_event = self._pending_event, None
-                else:
+                ev = self._pop_pending_event()
+                if ev is None:
                     ev = await self.websocket.receive()
-                if ev["type"] == "websocket.disconnect":
+                ev_type = ev["type"]
+                if ev_type == "websocket.disconnect":
                     return
-                if ev["type"] != "websocket.receive":
+                if ev_type != "websocket.receive":
+                    ev = None
                     continue
                 raw_bytes, raw_text = ev.get("bytes"), ev.get("text")
+                # drop event dict before decoding/dispatch so idle sockets never retain payloads
+                ev = None
                 try:
                     if raw_bytes is not None:
                         msg, media = decode_ws_binary_frame(raw_bytes, **self._limits)
                         raw_bytes = None
                         await self._dispatch_message(msg, media, is_binary=True)
                     elif raw_text is not None:
-                        await self._dispatch_message(
-                            self._decode_text(raw_text), {}, is_binary=False
-                        )
+                        msg = self._decode_text(raw_text)
+                        raw_text = None
+                        await self._dispatch_message(msg, {}, is_binary=False)
                 except SessionProtocolError as exc:
                     await self._send_error(exc.code, str(exc), exc.status_code)
         except WebSocketDisconnect:
             logger.debug("[session_ws] client disconnected")
         finally:
-            self._pending_event = None
+            self._pending_events.clear()
+            self._pending_bytes = 0
             await self._close_bound_session()
 
 

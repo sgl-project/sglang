@@ -240,6 +240,16 @@ def handle_streaming_session_validation(server_args: Any):
             f"--max-streaming-sessions must be positive "
             f"(got {cfg.max_streaming_sessions})."
         )
+    if cfg.dp_size > 1 and (
+        default_timeout is not None
+        or max_timeout is not None
+        or cfg.max_streaming_sessions is not None
+    ):
+        raise ValueError(
+            "Streaming session governance flags "
+            "(--streaming-session-default-timeout, --streaming-session-max-timeout, "
+            "--max-streaming-sessions) are not supported with --dp-size > 1."
+        )
 
 
 def handle_multimodal(server_args: Any):

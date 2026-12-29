@@ -2982,6 +2982,13 @@ class OpenSessionReqOutput(BaseReq, kw_only=True):
     timeout: Optional[float] = None
 
 
+class CloseSessionReqOutput(BaseReq, kw_only=True):
+    session_id: str
+    success: bool
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+
+
 class HealthCheckOutput(BaseReq, kw_only=True):
     pass
 

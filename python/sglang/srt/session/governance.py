@@ -104,10 +104,10 @@ def format_session_token(token: str) -> str:
     return f"token:{token.strip()}"
 
 
-def extract_owner_token_from_headers(
+def extract_explicit_owner_token_from_headers(
     headers: Mapping[str, str], *, explicit_token: Optional[str] = None
 ) -> Optional[str]:
-    """Extract namespaced owner token: X-Session-Token > X-Session-Owner > Bearer."""
+    """Extract explicit session-owner identity, ignoring shared Authorization Bearer."""
     if explicit_token is not None:
         return format_session_token(explicit_token)
     for hdr, prefix in (
@@ -117,6 +117,18 @@ def extract_owner_token_from_headers(
         val = headers.get(hdr)
         if val is not None and val.strip():
             return f"{prefix}{val.strip()}"
+    return None
+
+
+def extract_owner_token_from_headers(
+    headers: Mapping[str, str], *, explicit_token: Optional[str] = None
+) -> Optional[str]:
+    """Extract namespaced owner token: X-Session-Token > X-Session-Owner > Bearer."""
+    explicit = extract_explicit_owner_token_from_headers(
+        headers, explicit_token=explicit_token
+    )
+    if explicit is not None:
+        return explicit
     auth = headers.get(AUTHORIZATION_HEADER)
     if auth is not None:
         parts = auth.strip().split(" ", 1)

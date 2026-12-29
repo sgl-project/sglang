@@ -160,9 +160,6 @@ POSITIONAL_FIELD_ORDER = (
     "stream_response_default_include_usage",
     "incremental_streaming_output",
     "enable_streaming_session",
-    "streaming_session_default_timeout",
-    "streaming_session_max_timeout",
-    "max_streaming_sessions",
     "enable_session_radix_cache",
     "log_level",
     "log_level_http",
@@ -649,5 +646,8 @@ POSITIONAL_FIELD_ORDER = (
     "disaggregation_decode_admission_max_wait_ms",
     "hicache_mamba_dtype",
     "elastic_ep_live_scale",
+    "streaming_session_default_timeout",
+    "streaming_session_max_timeout",
+    "max_streaming_sessions",
 )
 # fmt: on

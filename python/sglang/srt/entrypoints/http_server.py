@@ -1769,11 +1769,13 @@ async def unload_lora_adapter(
 async def open_session(obj: Annotated[OpenSessionReqInput, Body()], request: Request):
     """Open a session, and return its unique session id."""
     try:
-        owner_token = extract_owner_token_from_headers(request.headers)
         minted_token = None
-        if obj.issue_token and owner_token is None:
+        if obj.issue_token:
+            # honor explicit token issuance independently of shared --api-key bearer headers
             minted_token = mint_session_token()
             owner_token = format_session_token(minted_token)
+        else:
+            owner_token = extract_owner_token_from_headers(request.headers)
         # always overwrite owner_digest from trusted headers / minted secret
         obj.owner_digest = hash_owner_token(owner_token)
         session_id = await _global_state.tokenizer_manager.open_session(obj, request)

@@ -217,11 +217,7 @@ class SchedulerPoolStatsObserver:
     enable_hisparse: bool
 
     def streaming_session_count(self) -> int:
-        return sum(
-            1
-            for session in self.session_controller.sessions.values()
-            if session.streaming
-        )
+        return self.session_controller.active_streaming_session_count()
 
     def _session_kv_rows(self) -> List[ReqKvInfo]:
         records = self.tree_cache.session_records().values()

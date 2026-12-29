@@ -32,6 +32,7 @@ from sglang.srt.managers.io_struct import (
     ClearHiCacheReqInput,
     ClearHiCacheReqOutput,
     CloseSessionReqInput,
+    CloseSessionReqOutput,
     ContinueGenerationReqInput,
     DestroyWeightsUpdateGroupReqInput,
     DestroyWeightsUpdateGroupReqOutput,
@@ -116,6 +117,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.session.governance import (
     SessionCapacityError,
+    SessionUnauthorizedError,
     extract_owner_token_from_headers,
     hash_owner_token,
     validate_timeout,
@@ -1254,44 +1256,61 @@ class TokenizerControlMixin:
         self._dispatch_to_scheduler(obj)
 
         try:
-            result = await future
+            result: OpenSessionReqOutput = await future
         finally:
             self.session_futures.pop(obj.session_id, None)
 
-        if isinstance(result, OpenSessionReqOutput):
-            if not result.success:
-                if result.error_code == "too_many_sessions":
-                    raise SessionCapacityError(
-                        result.error_message
-                        or "Maximum concurrent streaming sessions reached."
-                    )
-                if result.error_code == "invalid_timeout":
-                    raise ValueError(result.error_message or "Invalid session timeout.")
-                return None
-            obj.timeout = result.timeout
-            if self.session_owners is not None:
-                self.session_owners.register(
-                    result.session_id, obj.owner_digest, result.timeout
+        if not result.success:
+            if result.error_code == "too_many_sessions":
+                raise SessionCapacityError(
+                    result.error_message
+                    or "Maximum concurrent streaming sessions reached."
                 )
-            return result.session_id
-
-        if result is not None and self.session_owners is not None:
-            self.session_owners.register(result, obj.owner_digest, obj.timeout)
-        return result
+            if result.error_code == "invalid_timeout":
+                raise ValueError(result.error_message or "Invalid session timeout.")
+            return None
+        obj.timeout = result.timeout
+        if self._use_local_session_owner_cache():
+            self.session_owners.register(
+                result.session_id, obj.owner_digest, result.timeout
+            )
+        return result.session_id
 
     async def close_session(
         self: TokenizerManager,
         obj: CloseSessionReqInput,
         request: Optional[fastapi.Request] = None,
     ):
+        self.auto_create_handle_loop()
         if isinstance(request, fastapi.Request):
             obj.owner_digest = hash_owner_token(
                 extract_owner_token_from_headers(request.headers)
             )
-        if self.session_owners is not None:
+        use_local_cache = self._use_local_session_owner_cache()
+        if use_local_cache:
             self.session_owners.verify(obj.session_id, obj.owner_digest)
-        await self._async_dispatch_to_scheduler(obj)
-        if self.session_owners is not None:
+
+        if not obj.rid:
+            obj.rid = uuid.uuid4().hex
+        if self.close_session_futures is None:
+            self.close_session_futures = {}
+        future: asyncio.Future[CloseSessionReqOutput] = asyncio.Future()
+        self.close_session_futures[obj.rid] = future
+        self._dispatch_to_scheduler(obj)
+        try:
+            result = await future
+        finally:
+            self.close_session_futures.pop(obj.rid, None)
+
+        if not result.success:
+            if result.error_code == "session_unauthorized":
+                raise SessionUnauthorizedError(
+                    result.error_message or "Unauthorized access to session."
+                )
+            raise ValueError(
+                result.error_message or f"Failed to close session {obj.session_id}."
+            )
+        if use_local_cache:
             self.session_owners.remove(obj.session_id)
 
     def release_uocr_doc(self: TokenizerManager, doc_id: str) -> None:
