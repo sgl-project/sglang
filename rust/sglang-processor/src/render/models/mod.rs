@@ -100,10 +100,11 @@ impl ModelReasoningHooks {
     }
 
     /// Whether `chat_template_kwargs.reasoning_effort` moves onto the request
-    /// effort before merging server defaults (`serving_chat._convert_to_internal_request`).
+    /// effort before merging server defaults (`serving_chat._prepare_reasoning_effort`).
     pub(super) fn moves_kwargs_effort_to_request(self) -> bool {
         !self.hunyuan_effort
     }
+
     /// Whether supplied-`input_ids` validation must also check model-specific
     /// effort rules via `template_reasoning_args`.
     pub(super) fn needs_effort_validation(self) -> bool {
