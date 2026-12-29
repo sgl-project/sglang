@@ -12,6 +12,7 @@ from typing import Tuple
 from transformers import LlamaTokenizerFast, PretrainedConfig
 
 from sglang.srt.configs.deepseek_ocr import DeepseekOCRProcessor
+from sglang.srt.configs.draft_model_config import register_draft_model_config
 from sglang.srt.multimodal.customized_mm_processor_utils import (
     register_customized_processor,
 )
@@ -44,3 +45,12 @@ class JinaOCRConfig(PretrainedConfig):
 
 def is_jina_ocr_config(config) -> bool:
     return hasattr(config, "mtp_num_heads")
+
+
+def _configure_jina_ocr_draft(model_config) -> None:
+    model_config.hf_config.architectures[0] = "JinaOCRForCausalLMNextN"
+    # The FastMTP draft has one attention layer; size its KV pool for it.
+    model_config.hf_text_config.num_hidden_layers = 1
+
+
+register_draft_model_config("JinaOCRForCausalLM", _configure_jina_ocr_draft)
