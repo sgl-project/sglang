@@ -148,6 +148,112 @@ def test_nvfp4_moe_lowm_cuda_graph(layer):
     assert torch.equal(captured, expected)
 
 
+@pytest.mark.parametrize("cuda_graph", [False, True])
+@torch.inference_mode()
+def test_nvfp4_moe_paged_host_experts(layer, monkeypatch, cuda_graph):
+    """SM120 NVFP4 dispatch must add the routes of paged experts read from host memory,
+    and leave those experts in their GPU slots for the next step."""
+    from sglang.kernels.ops.moe.paged_experts import (
+        paged_experts_decide,
+        paged_experts_host_device_pointer,
+    )
+    from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import fused_marlin_moe
+    from sglang.srt.layers.moe.paged_experts.store import HostExpertStore
+    from sglang.srt.layers.quantization import unquant
+
+    # Make the batch eligible for SM120 low-M dispatch.
+    tokens, slots = 2, 16
+    monkeypatch.setattr(unquant, "_sm120_qwen_request_rows", tokens)
+    marlin, raw = layer
+    names = ("w13", "s13", "g13", "w2", "s2", "g2")
+    # Every expert in pinned host memory; the GPU slots start with experts 0..15.
+    store = HostExpertStore(
+        {n: (tuple(t.shape[1:]), t.dtype) for n, t in zip(names, marlin)}, E
+    )
+    for n, t in zip(names, marlin):
+        store.host[n].copy_(t.cpu())
+    gpu = {n: t[:slots].clone() for n, t in zip(names, marlin)}
+    i32 = dict(dtype=torch.int32, device="cuda")
+    residency = dict(
+        step=torch.zeros(1, **i32),
+        slot_expert=torch.arange(slots, **i32),
+        expert_slot=torch.full((E,), -1, **i32),
+        slot_lastuse=torch.zeros(slots, **i32),
+        src=torch.zeros(slots, **i32),
+        dst=torch.zeros(slots, **i32),
+        count=torch.zeros(1, **i32),
+    )
+    residency["expert_slot"][:slots] = residency["slot_expert"]
+    info = torch.empty(0, device="cuda")
+    info.info = tuple(
+        dict(
+            host_weight_address=paged_experts_host_device_pointer(store.host[w]),
+            host_scales_address=paged_experts_host_device_pointer(store.host[s]),
+            host_global_scale_address=paged_experts_host_device_pointer(store.host[g]),
+            expert_slot=residency["expert_slot"],
+            missing_expert_count=residency["count"],
+        )
+        for w, s, g in (names[:3], names[3:])
+    )
+    gen = torch.Generator(device="cuda").manual_seed(44)
+    x = (torch.randn(tokens, H, device="cuda", generator=gen) * 0.5).bfloat16()
+    weights = torch.softmax(torch.randn(tokens, TOPK, device="cuda", generator=gen), -1)
+    gating = torch.zeros(tokens, E, device="cuda")
+    ids = torch.arange(tokens * TOPK, **i32).view(tokens, TOPK)
+    run_ids, run_weights = torch.empty_like(ids), torch.empty_like(weights)
+
+    def step():
+        paged_experts_decide(
+            topk=ids.view(-1),
+            topk_weights=weights.view(-1),
+            run_ids=run_ids.view(-1),
+            run_w=run_weights.view(-1),
+            host_ids=True,
+            **residency,
+        )
+        return fused_marlin_moe(
+            hidden_states=x,
+            w1=gpu["w13"],
+            w2=gpu["w2"],
+            w1_scale=gpu["s13"],
+            w2_scale=gpu["s2"],
+            w1_global_scale=gpu["g13"],
+            w2_global_scale=gpu["g2"],
+            gating_output=gating,
+            topk_weights=run_weights,
+            topk_ids=run_ids,
+            num_bits=4,
+            paged_expert_info=info,
+        )
+
+    # Resident experts only: compiles outside the capture and pages nothing in.
+    out = step()
+    if cuda_graph:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = step()
+    # 7 resident experts and 8 on the host; both tokens route host expert 16.
+    ids.copy_(
+        torch.tensor([[0, 1, 2, 3, 16, 17, 18, 19], [4, 5, 6, 16, 20, 21, 22, 23]])
+    )
+    ref = torch.zeros(tokens, H, device="cuda")
+    for m, experts in enumerate(ids.tolist()):
+        for k, e in enumerate(experts):
+            gate, up = (_dequant(*raw[:3], e) @ x[m].float()).chunk(2)
+            y = _dequant(*raw[3:], e) @ (torch.nn.functional.silu(gate) * up)
+            ref[m] += weights[m, k] * y
+    errors = []
+    # The second pass finds every expert in the slot the first one paged it into.
+    for missing in (8, 0):
+        if cuda_graph:
+            graph.replay()
+        else:
+            out = step()
+        assert residency["count"].item() == missing
+        errors.append(float((out.float() - ref).abs().max() / ref.abs().max()))
+    assert max(errors) <= 0.02, errors
+
+
 def test_dispatch_is_qwen_one_request(monkeypatch):
     from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import (
         _use_nvfp4_moe_lowm_sm120,
