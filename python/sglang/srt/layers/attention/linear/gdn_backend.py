@@ -1676,6 +1676,39 @@ class GDNAttnBackend(MambaAttnBackendBase):
             value.view(1, seq_len, layer.num_v_heads, layer.head_v_dim),
         )
 
+    def _fused_prefill_prepare(
+        self,
+        layer: RadixLinearAttention,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        *,
+        strided_target_verify_qkv: bool,
+    ) -> Optional[tuple[torch.Tensor, ...]]:
+        """HIP only: (normalized q, normalized k, v, g, beta) from one launch, or None where
+        the separate kernels run. Captured and eager extend must both take it: its Q/K
+        norm sums in another order than l2norm_fwd, so mixing them changes the output."""
+        if not _use_fused_prefill_prepare(
+            layer,
+            self.kernel_dispatcher.extend_kernel,
+            own_prefill_gates=(
+                type(self)._prefill_gates is not GDNAttnBackend._prefill_gates
+            ),
+            strided_target_verify_qkv=strided_target_verify_qkv,
+        ):
+            return None
+        return fused_gdn_prefill_prepare(
+            mixed_qkv,
+            layer.A_log,
+            a,
+            b,
+            layer.dt_bias,
+            layer.num_k_heads,
+            layer.num_v_heads,
+            layer.head_k_dim,
+            layer.head_v_dim,
+        )
+
     def _forward_extend_in_graph(
         self,
         *,
@@ -1715,8 +1748,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
             activation=layer.activation,
             block_table=meta.conv_block_table,
         ).transpose(0, 1)
-        query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
-        g, beta = self._prefill_gates(layer, a, b)
+        prepared = None
+        if is_hip():
+            prepared = self._fused_prefill_prepare(
+                layer, mixed_qkv, a, b, strided_target_verify_qkv=False
+            )
+        if prepared is not None:
+            query, key, value, g, beta = prepared
+        else:
+            query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
+            g, beta = self._prefill_gates(layer, a, b)
         # note (wirybeaver): snapshots must bypass activation-dtype chunk states.
         snapshot = (
             torch.empty(
@@ -1738,6 +1779,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=meta.cu_seqlens,
             chunk_indices=meta.chunk_indices,
             chunk_offsets=meta.chunk_offsets,
+            use_qk_l2norm_in_kernel=prepared is None,
             track_state=snapshot,
             needs_track_state=meta.track and snapshot is None,
             track_chunk_idx=meta.track_chunk_idx,
@@ -1768,26 +1810,17 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ):
         """Run non-verify prefill; platform subclasses may override this path."""
         forward_metadata = self.forward_metadata
-        use_fused_prepare = is_hip() and _use_fused_prefill_prepare(
-            layer,
-            self.kernel_dispatcher.extend_kernel,
-            own_prefill_gates=(
-                type(self)._prefill_gates is not GDNAttnBackend._prefill_gates
-            ),
-            strided_target_verify_qkv=self._use_strided_target_verify_qkv,
-        )
-        if use_fused_prepare:
-            query, key, value, g, beta = fused_gdn_prefill_prepare(
+        prepared = None
+        if is_hip():
+            prepared = self._fused_prefill_prepare(
+                layer,
                 mixed_qkv,
-                layer.A_log,
                 a,
                 b,
-                layer.dt_bias,
-                layer.num_k_heads,
-                layer.num_v_heads,
-                layer.head_k_dim,
-                layer.head_v_dim,
+                strided_target_verify_qkv=self._use_strided_target_verify_qkv,
             )
+        if prepared is not None:
+            query, key, value, g, beta = prepared
         else:
             query, key, value = self._split_eager_qkv(layer, mixed_qkv)
             if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
@@ -1828,7 +1861,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             output=kwargs.get("linear_attn_output"),
-            use_qk_l2norm_in_kernel=not use_fused_prepare,
+            use_qk_l2norm_in_kernel=prepared is None,
             prefill_metadata=self.kernel_prefill_metadata,
             layer_id=layer.layer_id,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
