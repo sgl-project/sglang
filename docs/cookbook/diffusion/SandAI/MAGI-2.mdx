@@ -62,7 +62,7 @@ Select **Ascend 950** in the picker or use the [Ascend launch examples](#launch-
 </Tab>
 </Tabs>
 
-For 4 or 8 devices, start with a 2-second 720p clip and Cache-DiT off in the picker. For 4-bit weights, use the [NVFP4](#nvfp4-experts-on-blackwell) or [GPTQ INT4](#gptq-int4-experts) commands below.
+Start with a 2-second 720p clip and Cache-DiT off. Use the [single-GPU commands](#single-gpu-options) for RTX 5090, RTX PRO 6000 or H200, [GPTQ INT4](#gptq-int4-experts) for two H200s, or the picker for 4 or 8 devices.
 
 **Single-GPU memory** is shown as **peak VRAM / peak host RAM** in GiB (NVML / process RSS, including mapped files).
 
@@ -168,24 +168,52 @@ On four H200s, the default SP4 took 511 s for a 10-second 720p clip, versus 527 
 
 ### Single-GPU options
 
-Use [GPTQ INT4](#gptq-int4-experts) on H200 or RTX Blackwell, or [NVFP4 W4A4](#nvfp4-experts-on-blackwell) on RTX Blackwell. Both stream experts from host memory.
+Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). The RTX examples use [community NVFP4 weights](#nvfp4-experts-on-blackwell) with W4A4. For [GPTQ INT4](#gptq-int4-experts), point `MODEL_PATH` at the INT4 checkpoint and change `nvfp4_w4a4` to `gptq_int4`.
 
-<Accordion title="Run BF16 on one H200 with FlashAttention and layerwise offload">
+<Tabs>
+<Tab title="RTX 5090">
+On **RTX 5090 (32 GiB)**, stream experts from host RAM and offload dense layers one at a time. A [5-second W4A4 clip](#nvfp4-on-blackwell) peaked at **28.80 GiB VRAM** and **336.85 GiB host RSS**.
 
-Allow about 1 TiB of host RAM for the [official BF16 checkpoint](#prepare-the-checkpoint). Loading peaked at 764.58 GiB RSS.
+```bash RTX 5090, 720p, 2 seconds
+CUDA_VISIBLE_DEVICES=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
+SGLANG_MAGI2_BASE_TIER=nvfp4_w4a4 \
+sglang generate --model-path "$MODEL_PATH" \
+  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
+  --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=layerwise-offload \
+  --dit-layerwise-resident-layers 0 --dit-offload-prefetch-size 1 \
+  --quality high --enable-cache-dit false --seed 17 --guidance-scale 1 \
+  --num-inference-steps 16 --width 1280 --height 720 --num-frames 50 --fps 25 \
+  --save-output --prompt "A clockmaker holds up a brass watch. A steady tick is audible."
+```
+</Tab>
+<Tab title="RTX PRO 6000">
+On **RTX PRO 6000 Blackwell (96 GiB)**, keep dense layers on GPU and stream experts from host RAM. A [5-second W4A4 clip](#nvfp4-on-blackwell) peaked at **60.68 GiB VRAM** and **300.27 GiB host RSS**.
+
+```bash RTX PRO 6000 Blackwell, 720p, 2 seconds
+CUDA_VISIBLE_DEVICES=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
+SGLANG_MAGI2_BASE_TIER=nvfp4_w4a4 \
+sglang generate --model-path "$MODEL_PATH" \
+  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
+  --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
+  --quality high --enable-cache-dit false --seed 17 --guidance-scale 1 \
+  --num-inference-steps 16 --width 1280 --height 720 --num-frames 50 --fps 25 \
+  --save-output --prompt "A clockmaker holds up a brass watch. A steady tick is audible."
+```
+</Tab>
+<Tab title="H200">
+For [GPTQ INT4](#gptq-int4-experts), set `N=1`. For BF16, use the official checkpoint and allow about 1 TiB of host RAM. Loading peaked at 764.58 GiB RSS.
 
 ```bash One H200, 720p, 2 seconds
-export MODEL_PATH=/data/MAGI-2
 export CUDA_VISIBLE_DEVICES=0
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export SGLANG_MAGI2_LOAD_THREADS=8
 export SGLANG_CACHE_DIT_ENABLED=0
 unset SGLANG_MAGI2_BASE_TIER
 
-sglang generate \
-  --model-path "$MODEL_PATH" \
-  --num-gpus 1 --ulysses-degree 1 \
-  --attention-backend fa \
+sglang generate --model-path "$MODEL_PATH" \
+  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
   --use-fsdp-inference false --warmup-mode off \
   --component-residency all=component-offload \
       text_encoder=layerwise-offload dit=layerwise-offload \
@@ -196,8 +224,8 @@ sglang generate \
   --save-output \
   --prompt "An architect draws a precise line on paper."
 ```
-
-</Accordion>
+</Tab>
+</Tabs>
 
 ### NVFP4 experts on Blackwell
 
@@ -212,22 +240,7 @@ All three tiers share weights. Change `SGLANG_MAGI2_BASE_TIER` and restart the s
 - `nvfp4_w4a4` uses FP4 activations throughout. Check speech quality before deployment.
 - `nvfp4_w4a16` uses BF16 activations throughout. Allow extra workspace and compute for unpacking.
 
-On four B300s or B200s with all 40 layers resident, replace `fp8_experts_fast` with `nvfp4_cost` in the [B300 example](#launch-examples). See [NVFP4 results](#nvfp4-on-blackwell) for speed and quality. On RTX, expert weights alone use about 243 GiB of RAM or file cache.
-
-```bash One RTX 5090 or RTX PRO 6000 Blackwell, 2-second smoke test
-CUDA_VISIBLE_DEVICES=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
-SGLANG_MAGI2_BASE_TIER=nvfp4_w4a4 \
-sglang generate --model-path "$MODEL_PATH" \
-  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
-  --use-fsdp-inference false --warmup-mode off \
-  --component-residency all=component-offload text_encoder=layerwise-offload dit=layerwise-offload \
-  --dit-layerwise-resident-layers 0 --dit-offload-prefetch-size 1 \
-  --quality high --enable-cache-dit false --seed 17 --guidance-scale 1 \
-  --num-inference-steps 16 --width 1280 --height 720 --num-frames 50 --fps 25 \
-  --save-output --prompt "A clockmaker holds up a brass watch. A steady tick is audible."
-```
-
-On RTX PRO 6000, set `dit=resident` and omit both `--dit-*` flags. Keep layerwise offload on RTX 5090.
+On four B300s or B200s with all 40 layers resident, replace `fp8_experts_fast` with `nvfp4_cost` in the [B300 example](#launch-examples). See [NVFP4 results](#nvfp4-on-blackwell) for speed and quality. For [one RTX GPU](#single-gpu-options), expert weights alone use about 243 GiB of RAM or file cache.
 
 ### GPTQ INT4 experts
 
@@ -256,8 +269,7 @@ sglang generate --model-path "$MODEL_PATH" \
 ```
 
 - **H200** defaults to automatic placement. Four GPUs keep sharded experts resident. One or two GPUs stream them from host memory.
-- **RTX PRO 6000** uses `N=1` with `--component-residency text_encoder=layerwise-offload dit=resident`.
-- **RTX 5090** uses the three [layerwise offload flags](#nvfp4-experts-on-blackwell) from the single-GPU example.
+- **RTX** users can follow the [single-GPU commands](#single-gpu-options). For multiple 5090s, add the same three layerwise offload flags to the command above.
 
 ### Three starting configurations
 
