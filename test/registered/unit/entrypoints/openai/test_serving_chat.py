@@ -3049,6 +3049,90 @@ class ServingChatTestCase(CustomTestCase):
         )
         self.assertEqual(finish_reason["type"], "tool_calls")
 
+    def test_tool_call_validation_reports_only_completed_invalid_calls(self):
+        """Both response modes retain parallel calls and identify the failing ordinal."""
+        tool = {
+            "type": "function",
+            "function": {
+                "name": "run",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "tool_name": {"type": "string"},
+                        "params": {"type": "object"},
+                    },
+                    "required": ["tool_name"],
+                },
+            },
+        }
+        valid = {"tool_name": "search", "params": {"query": "example"}}
+        misplaced = {"params": {"tool_name": "search"}}
+        wrong_type = {"tool_name": "search", "params": "{}"}
+        arguments = [valid, misplaced, wrong_type]
+        calls = [
+            '<tool_call>{"name":"run","arguments":' + json.dumps(args) + "}</tool_call>"
+            for args in arguments
+        ]
+        expected = [
+            {"choice_index": 0, "tool_index": 1, "path": "", "keyword": "required"},
+            {"choice_index": 0, "tool_index": 2, "path": "/params", "keyword": "type"},
+        ]
+        request = _user_request(tools=[tool], validate_tool_calls=True)
+        result = _spec_result(0)
+        result["text"] = "".join(calls)
+        response = self.chat._build_chat_response(request, [result], created=0)
+        self.assertEqual(
+            response.model_dump()["sglext"]["tool_call_validation_errors"], expected
+        )
+        self.assertEqual(
+            [
+                json.loads(call.function.arguments)
+                for call in response.choices[0].message.tool_calls
+            ],
+            arguments,
+        )
+
+        async def generate():
+            text = ""
+            for call in calls:
+                split = call.index("tool_name") + 4
+                for part in (call[:split], call[split:]):
+                    text += part
+                    item = _spec_result(0)
+                    item["text"] = text
+                    if text != result["text"]:
+                        item["meta_info"]["finish_reason"] = None
+                    yield item
+
+        request.stream = True
+        self.tm.generate_request = Mock(return_value=generate())
+        chunks = self._parse_chunks(self._run_chat_stream(None, request))
+        self.assertEqual(chunks[-1]["choices"], [])
+        self.assertEqual(chunks[-1]["sglext"]["tool_call_validation_errors"], expected)
+        streamed = [""] * len(calls)
+        for chunk in chunks[:-1]:
+            self.assertNotIn("sglext", chunk)
+            for choice in chunk["choices"]:
+                for call in choice["delta"].get("tool_calls") or []:
+                    streamed[call["index"]] += call["function"]["arguments"]
+        self.assertEqual([json.loads(args) for args in streamed], arguments)
+
+    def test_tool_call_validation_skips_default_and_truncated_output(self):
+        """An invalid call only produces a diagnostic after an opted-in natural stop."""
+        for finish, enabled in (("stop", False), ("length", True)):
+            with self.subTest(finish=finish, enabled=enabled):
+                request = _addition_request()
+                if enabled:
+                    request.validate_tool_calls = True
+                result = _spec_result(0)
+                result["text"] = (
+                    '<tool_call>{"name":"add","arguments":{"a":1}}</tool_call>'
+                )
+                result["meta_info"]["finish_reason"] = {"type": finish}
+                response = self.chat._build_chat_response(request, [result], created=0)
+                self.assertTrue(response.choices[0].message.tool_calls)
+                self.assertNotIn("sglext", response.model_dump())
+
     _HY = ":opensource"
 
     _HY_CALL = (

@@ -446,6 +446,13 @@ class SpecTokensDetails(BaseModel):
     spec_cap_lens_histogram: List[int] = Field(default_factory=list)
 
 
+class ToolCallValidationError(BaseModel):
+    choice_index: int
+    tool_index: int
+    path: str
+    keyword: str
+
+
 class SglExt(BaseModel):
     """SGLang extension fields for OpenAI-compatible responses.
 
@@ -460,6 +467,7 @@ class SglExt(BaseModel):
     )
     input_ids: Optional[List[int]] = None
     output_ids: Optional[List[List[int]]] = None
+    tool_call_validation_errors: Optional[List[ToolCallValidationError]] = None
 
     def split_ids(self) -> Tuple[Optional[SglExt], Optional[SglExt]]:
         """Split set fields into (non_ids, ids); a side with no set fields is None."""
@@ -1086,6 +1094,10 @@ class ChatCompletionRequest(PDRoutingFields):
     _message_tools_indices: List[int] = PrivateAttr(default_factory=list)
     _joined_assistant_indices: frozenset[int] = PrivateAttr(default=frozenset())
     parallel_tool_calls: bool = True
+    validate_tool_calls: bool = Field(
+        default=False,
+        description="Report completed tool argument errors in sglext.tool_call_validation_errors.",
+    )
     return_hidden_states: Union[bool, Literal["last"]] = False
     return_routed_experts: bool = False
     routed_experts_start_len: int = 0

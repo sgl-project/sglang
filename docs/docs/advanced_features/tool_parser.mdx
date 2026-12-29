@@ -312,6 +312,46 @@ elif arguments_by_index:
     )
 ```
 
+### Validate completed tool calls
+
+Set `validate_tool_calls` to `true` on `/v1/chat/completions` to check each
+completed call against the declared function's `parameters` schema. The check
+is off by default. It preserves the generated arguments, other calls and the
+finish reason. You cannot combine this option with `web_search_options`,
+which runs several generations internally. With the OpenAI Python SDK,
+pass the flag through `extra_body`.
+
+```python Example
+response = client.chat.completions.create(
+    model=model_name,
+    messages=messages,
+    tools=tools,
+    extra_body={"validate_tool_calls": True},
+)
+errors = (getattr(response, "sglext", None) or {}).get("tool_call_validation_errors", [])
+```
+
+For streaming, read through the end of the stream before dispatching tools.
+The server assembles argument fragments per choice and call, then reports
+errors in a final `sglext` chunk with an empty `choices` list. Both modes omit
+`tool_call_validation_errors` when there are no errors.
+
+Each failing call gets one diagnostic. The zero-based indices identify the
+choice and the call within it. The JSON Pointer `path` points to the failing
+value, or to the containing object for a missing required field. An empty
+path means the root. For example, if the second call has a string where
+`params` should be an object, the diagnostic is
+
+```json
+{"choice_index": 0, "tool_index": 1, "path": "/params", "keyword": "type"}
+```
+
+The `keyword` names the failed JSON Schema rule. Malformed JSON produces
+`invalid_json`, and an unresolvable schema reference produces `invalid_schema`.
+Validation does not fetch external schemas. Truncated calls and functions
+without a parameter schema are skipped. Keep validating arguments in your
+application before executing a tool.
+
 ### Define a Tool Function
 
 
