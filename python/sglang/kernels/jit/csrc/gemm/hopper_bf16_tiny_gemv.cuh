@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -89,20 +91,24 @@ struct HopperBf16TinyGemvKernel {
   static void run(const tvm::ffi::TensorView x, const tvm::ffi::TensorView w, const tvm::ffi::TensorView out) {
     using namespace host;
 
+    constexpr int64_t kVecBytes = sizeof(float4);
+    constexpr uint32_t kChunk = kTinyThreads * kTinyVec;
+
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
     auto M = SymbolicSize{"M"};
     auto N = SymbolicSize{"N"};
     auto K = SymbolicSize{"K"};
-    TensorMatcher({M, K}).with_dtype<bf16_t>().with_device(device).verify(x);
-    TensorMatcher({N, K}).with_dtype<bf16_t>().with_device(device).verify(w);
+    TensorMatcher({M, K}).with_dtype<bf16_t>().with_device(device).ensure_alignment(kVecBytes).verify(x);
+    TensorMatcher({N, K}).with_dtype<bf16_t>().with_device(device).ensure_alignment(kVecBytes).verify(w);
     TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(out);
 
     const auto m = static_cast<uint32_t>(M.unwrap());
     const auto n = static_cast<uint32_t>(N.unwrap());
     const auto k = static_cast<uint32_t>(K.unwrap());
-    RuntimeCheck(m >= 1 && m <= kMaxM, "M must be in [1, kMaxM]");
-    RuntimeCheck(k % (kTinyThreads * kTinyVec) == 0, "K must be a multiple of 1024");
+    CHECK_HOST(m >= 1 && m <= kMaxM) << m;
+    CHECK_HOST(n >= 1);
+    CHECK_HOST(k >= kChunk && k % kChunk == 0) << k;
 
     LaunchKernel(n, kTinyThreads, device.unwrap())(
         hopper_bf16_tiny_gemv_kernel<kMaxM>,

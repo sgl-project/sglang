@@ -662,22 +662,6 @@ def _bf16_gemm_dispatch_fake(
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
 
-def _use_bf16_tiny_gemv(
-    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
-) -> bool:
-    return (
-        _use_hopper_bf16_tiny_gemv is not None
-        and bias is None
-        and x.is_cuda
-        and x.dtype == weight.dtype == torch.bfloat16
-        and x.is_contiguous()
-        and weight.is_contiguous()
-        and _use_hopper_bf16_tiny_gemv(
-            x.numel() // x.shape[-1], weight.shape[0], weight.shape[1]
-        )
-    )
-
-
 def _bf16_splitk_gemm_out(
     x_2d: torch.Tensor,
     weight: torch.Tensor,
@@ -790,7 +774,15 @@ def _bf16_gemm_dispatch_impl(
         m, weight.shape[0], weight.shape[1]
     ):
         output = _bf16_splitk_gemm(x, weight, bias)
-    elif _use_bf16_tiny_gemv(x, weight, bias):
+    elif (
+        _use_hopper_bf16_tiny_gemv is not None
+        and bias is None
+        and _use_hopper_bf16_tiny_gemv(m, weight.shape[0], weight.shape[1])
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+    ):
         output = _hopper_bf16_tiny_gemv(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )

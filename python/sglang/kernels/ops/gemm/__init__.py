@@ -704,8 +704,8 @@ for _fn in ("hopper_fp8_block32_gemv_bf16", "hopper_fp8_block32_gemv_fp8"):
     )
 del _fn
 register_op("gemm.blackwell_fp8_block_gemv", KernelBackend.JIT, spec.CUDA_SM10X)
-register_op("gemm.hopper_bf16_tiny_gemv", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
-register_op("gemm.router_gate_matvec_cuda", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
+register_op("gemm.hopper_bf16_tiny_gemv", KernelBackend.JIT, _SM80_PLUS)
+register_op("gemm.router_gate_matvec_cuda", KernelBackend.JIT, _SM80_PLUS)
 
 
 for _dtype in ("int8", "w4a8"):
