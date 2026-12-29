@@ -567,20 +567,6 @@ NOT_COVERED = {
     ),
 }
 
-_LATER_CALLS_TO_CONTENT = "calls after the first go to content"
-_SECTION_END_DROPS_CALLS = "section end discards buffered calls"
-
-
-# (parser, mode) pairs that fail on main. Remove an entry when its fix lands.
-KNOWN_FAILURES = {
-    ("hermes", "both_calls_in_one_chunk"): "`</tool_call>` leaks into content",
-    ("mistral", "one_call_per_chunk"): _LATER_CALLS_TO_CONTENT,
-    ("mistral", "both_calls_in_one_chunk"): _LATER_CALLS_TO_CONTENT,
-    ("mistral", "one_token_per_chunk"): _LATER_CALLS_TO_CONTENT,
-    ("step3", "one_call_per_chunk"): _SECTION_END_DROPS_CALLS,
-    ("step3", "both_calls_in_one_chunk"): _SECTION_END_DROPS_CALLS,
-}
-
 _REQUEST = ChatCompletionRequest(
     model="test",
     messages=[{"role": "user", "content": "Weather in Paris and the time in UTC?"}],
@@ -639,9 +625,48 @@ class TestStreamingChunkBoundaries(CustomTestCase):
                     EXPECTED_CALLS,
                 )
 
+    def test_text_outside_tool_markers(self):
+        """Text before and after a tool block stays outside the calls."""
+        for name in (
+            "apertus2509",
+            "deepseekv3",
+            "deepseekv31",
+            "glm",
+            "interns1",
+            "llama3",
+            "mimo",
+            "qwen",
+        ):
+            with self.subTest(parser=name):
+                parser = FunctionCallParser(tools=TOOLS, tool_call_parser=name)
+                raw = "Before." + SAMPLES[name].text() + "After."
+                text = ""
+                calls = []
+                for part, deltas in parser.parse_stream_segments(raw, finished=True):
+                    text += part
+                    for delta in deltas:
+                        if delta.name:
+                            calls.append((delta.name, text.strip()))
+                self.assertEqual(
+                    calls, [("get_weather", "Before."), ("get_time", "Before.")]
+                )
+                separator = "\n" if name in ("glm", "interns1", "qwen") else ""
+                self.assertEqual(text, "Before." + separator + "After.")
+
+    def test_mistral_array_separator_whitespace(self):
+        """Whitespace around the comma belongs to the array, even across chunks."""
+        first, second = SAMPLES["mistral"].one_call_per_chunk()
+        self._check_stream("mistral", [first, " \t", ",", "\n", second.lstrip(", ")])
+
     def _check_stream(self, parser_name: str, chunks: List[str]):
         content, names, arguments = _stream(parser_name, chunks)
-        self.assertEqual(content.strip(), "", "tool-call text leaked into content")
+        if parser_name in ("qwen", "trinity"):
+            # Only the separator between calls is outside the closing tags.
+            self.assertEqual(content, "\n")
+        elif parser_name in ("deepseekv3", "deepseekv31", "mistral"):
+            self.assertEqual(content, "")  # The separator is inside the tools section.
+        else:
+            self.assertEqual(content.strip(), "", "tool-call text leaked into content")
         self.assertEqual(sorted(arguments), list(range(len(EXPECTED_CALLS))))
         received = [
             (names.get(i), json.loads(arguments[i] or "{}")) for i in sorted(arguments)
@@ -653,8 +678,6 @@ def _make_test(parser_name: str, mode: str):
     def test(self):
         self._check_stream(parser_name, getattr(SAMPLES[parser_name], mode)())
 
-    if (parser_name, mode) in KNOWN_FAILURES:
-        test = unittest.expectedFailure(test)
     return test
 
 

@@ -123,10 +123,8 @@ class GigaChat3Detector(BaseFormatDetector):
             if m_func:
                 self.tool_started = True
                 logger.debug("[GigaChat3] Tool call started")
-            if content:
-                return StreamingParseResult(normal_text=content)
         if not m_func:
-            return StreamingParseResult()
+            return StreamingParseResult(normal_text=content or "")
         json_tail = m_func.group(1).strip()
         name_match = NAME_REGEX.search(json_tail)
         if name_match:
@@ -148,7 +146,7 @@ class GigaChat3Detector(BaseFormatDetector):
             self.prev_tool_call_arr.append({})
         if not self.tool_name_sent:
             if not func_name:
-                return StreamingParseResult()
+                return StreamingParseResult(normal_text=content or "")
             self.tool_name_sent = True
             self.prev_tool_call_arr[0]["name"] = func_name
             logger.debug(f"[GigaChat3] Sending tool name: {func_name}")
@@ -159,9 +157,8 @@ class GigaChat3Detector(BaseFormatDetector):
                     parameters="",
                 )
             )
-            return StreamingParseResult(calls=calls)
         if cur_args is None:
-            return StreamingParseResult()
+            return StreamingParseResult(normal_text=content or "", calls=calls)
         prev_args = self.prev_tool_call_arr[0].get("arguments_str", "")
         if not prev_args:
             delta_args = cur_args
@@ -174,7 +171,7 @@ class GigaChat3Detector(BaseFormatDetector):
             )
             return StreamingParseResult()
         if not delta_args:
-            return StreamingParseResult()
+            return StreamingParseResult(normal_text=content or "", calls=calls)
         self.prev_tool_call_arr[0]["arguments_str"] = cur_args
         try:
             args_dict = json.loads(cur_args, strict=False)
@@ -189,7 +186,7 @@ class GigaChat3Detector(BaseFormatDetector):
                 parameters=delta_args,
             )
         )
-        return StreamingParseResult(calls=calls)
+        return StreamingParseResult(normal_text=content or "", calls=calls)
 
     def supports_structural_tag(self) -> bool:
         """GigaChat3 does not use structural tags"""

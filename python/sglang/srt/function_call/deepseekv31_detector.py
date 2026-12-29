@@ -4,19 +4,19 @@ import re
 from typing import List
 
 from sglang.srt.entrypoints.openai.protocol import Tool
-from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
     StructureInfo,
     ToolCallItem,
     _GetInfoFunc,
 )
+from sglang.srt.function_call.deepseekv3_detector import DeepSeekV3Detector
 from sglang.srt.function_call.utils import _is_complete_json
 
 logger = logging.getLogger(__name__)
 
 
-class DeepSeekV31Detector(BaseFormatDetector):
+class DeepSeekV31Detector(DeepSeekV3Detector):
     """
     Detector for DeepSeek V3 model function call format.
 
@@ -44,18 +44,9 @@ class DeepSeekV31Detector(BaseFormatDetector):
 
     def __init__(self):
         super().__init__()
-        self.bot_token = "<｜tool▁calls▁begin｜>"
-        self.eot_token = "<｜tool▁calls▁end｜>"
-        self.func_call_regex = r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>"
         self.func_detail_regex = (
             r"<｜tool▁call▁begin｜>(.*)<｜tool▁sep｜>(.*)<｜tool▁call▁end｜>"
         )
-        self._last_arguments = ""
-        self.current_tool_id = -1
-
-    def has_tool_call(self, text: str) -> bool:
-        """Check if the text contains a deepseek format tool call."""
-        return self.bot_token in text
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         """
@@ -94,19 +85,10 @@ class DeepSeekV31Detector(BaseFormatDetector):
         Streaming incremental parsing tool calls for DeepSeekV3 format.
         """
         self._buffer += new_text
+        prefix = self._consume_section_prefix()
+        if prefix or not self._buffer:
+            return StreamingParseResult(normal_text=prefix)
         current_text = self._buffer
-
-        # Check if we have a tool call (either the start token or individual tool call)
-        has_tool_call = (
-            self.bot_token in current_text or "<｜tool▁call▁begin｜>" in current_text
-        )
-
-        if not has_tool_call:
-            self._buffer = ""
-            for e_token in [self.eot_token, "<｜tool▁call▁end｜>"]:
-                if e_token in new_text:
-                    new_text = new_text.replace(e_token, "")
-            return StreamingParseResult(normal_text=new_text)
 
         calls: list[ToolCallItem] = []
         try:

@@ -200,6 +200,10 @@ class Llama32Detector(BaseFormatDetector):
         """Override to handle Python dict format in streaming."""
         # First try with converted Python dict
         self._buffer += new_text
+        start = self._buffer.find(self.bot_token)
+        if start > 0 and not self._buffer.startswith(("{", self.tool_call_separator)):
+            prefix, self._buffer = self._buffer[:start], self._buffer[start:]
+            return StreamingParseResult(normal_text=prefix)
         converted_buffer = self._buffer
 
         # Convert Python dict syntax to JSON

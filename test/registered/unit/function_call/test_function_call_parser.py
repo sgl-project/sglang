@@ -4575,7 +4575,7 @@ class TestCohereCommand4Detector(unittest.TestCase):
         self.assertEqual([call.tool_index for call in calls], [0, 1, 2])
 
 
-class TestGigaChat3Detector(unittest.TestCase):
+class TestGigaChat3Detector(CustomTestCase):
     def setUp(self):
         self.tools = [
             function_tool(
@@ -4847,6 +4847,19 @@ function call<|role_sep|>
         self.assertEqual(len(tool_calls_by_index), 1)
         self.assertEqual(tool_calls_by_index[0]["name"], "get_weather")
         self.assertTrue(tool_calls_by_index[0]["parameters"].startswith('{"city":'))
+
+    def test_content_and_call_in_last_chunk(self):
+        """The last chunk delivers both leading text and a complete call."""
+        text, calls, _ = _collect_indexed_stream(
+            self.detector,
+            self.tools,
+            [
+                'Checking.<|function_call|>{"name":"get_weather","arguments":{"city":"NYC"}}'
+            ],
+        )
+        self.assertEqual(text, "Checking.")
+        self.assertEqual(calls[0]["name"], "get_weather")
+        self.assertEqual(json.loads(calls[0]["parameters"]), {"city": "NYC"})
 
     def test_streaming_large_steps(self):
         """Test streaming with large chunks that complete in fewer steps."""

@@ -646,9 +646,12 @@ class Glm4MoeDetector(BaseFormatDetector):
         current_text = self._buffer
 
         # Check if we have a tool call
-        has_tool_call = self.bot_token in current_text
+        start = current_text.find(self.bot_token)
+        if start > 0:
+            self._buffer = current_text[start:]
+            return StreamingParseResult(normal_text=current_text[:start])
 
-        if not has_tool_call:
+        if start < 0:
             # Check if buffer could be the start of a tool call
             # Keep buffer if it could be a partial match of bot_token
             is_potential_start = any(

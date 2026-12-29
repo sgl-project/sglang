@@ -37,8 +37,7 @@ class Qwen25Detector(BaseFormatDetector):
         super().__init__()
         self.bot_token = "<tool_call>\n"
         self.eot_token = "\n</tool_call>"
-        self.tool_call_separator = "\n"
-        self._normal_text_buffer = ""  # Buffer for handling partial end tokens
+        self._closer = self.eot_token[1:]
         self.continued_tool_call = False
 
     @property
@@ -86,43 +85,33 @@ class Qwen25Detector(BaseFormatDetector):
         Streaming incremental parsing for Qwen 2.5 tool calls.
         Uses base class implementation with buffering to handle partial end tokens.
         """
-        result = super().parse_streaming_increment(new_text, tools)
-
-        # Handle partial end tokens that are streamed character by character
-        if result.normal_text:
-            self._normal_text_buffer += result.normal_text
-
-            # Check if buffer contains complete end token (without leading newline)
-            end_token_without_newline = self.eot_token[1:]  # "</tool_call>"
-            if end_token_without_newline in self._normal_text_buffer:
-                cleaned_text = self._normal_text_buffer.replace(
-                    end_token_without_newline, ""
-                )
-                self._normal_text_buffer = ""
-                result.normal_text = cleaned_text
-            else:
-                # Check if buffer might contain partial end token at the end
-                partial_match_len = self._ends_with_partial_token(
-                    self._normal_text_buffer, end_token_without_newline
-                )
-
-                if partial_match_len:
-                    # Keep potential partial match in buffer, return the rest
-                    result.normal_text = self._normal_text_buffer[:-partial_match_len]
-                    self._normal_text_buffer = self._normal_text_buffer[
-                        -partial_match_len:
-                    ]
-                else:
-                    # No partial match, return all buffered text
-                    result.normal_text = self._normal_text_buffer
-                    self._normal_text_buffer = ""
-
+        self._buffer += new_text
+        start = self._buffer.find(self.bot_token)
+        if start < 0:
+            # The newline in the closing tag can arrive before the tag itself.
+            # Keep only the longest suffix that may still be part of a marker.
+            keep = max(
+                self._ends_with_partial_token(self._buffer, token)
+                for token in (self.bot_token, self.eot_token, self._closer)
+            )
+            end = len(self._buffer) - keep
+            prefix, self._buffer = self._buffer[:end], self._buffer[end:]
+            result = StreamingParseResult()
+        else:
+            prefix, self._buffer = self._buffer[:start], self._buffer[start:]
+            result = super().parse_streaming_increment("", tools)
+        if prefix:
+            result.normal_text = prefix.replace(self.eot_token, "").replace(
+                self._closer, ""
+            )
         return result
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
-        # The stream is over, so a held-back prefix of the end token is plain text.
-        normal_text, self._normal_text_buffer = self._normal_text_buffer, ""
-        return StreamingParseResult(normal_text=normal_text)
+        # A partial marker is prose; a started but unfinished call is not.
+        tail, self._buffer = self._buffer, ""
+        return StreamingParseResult(
+            normal_text="" if tail.startswith(self.bot_token) else tail
+        )
 
     def structure_info(self) -> _GetInfoFunc:
         return lambda name: StructureInfo(

@@ -99,10 +99,18 @@ class HermesDetector(BaseFormatDetector):
             return StreamingParseResult(normal_text=self._clean_normal_text(safe_text))
 
         bot_pos = current_text.find(self.bot_token)
-        if bot_pos > 0:
-            normal_text = current_text[:bot_pos]
+        if bot_pos > 0 or self._normal_text_buffer:
+            # A complete opener resolves any held prefix of the previous closer.
+            prefix = self._normal_text_buffer + current_text[:bot_pos]
+            self._normal_text_buffer = ""
             self._buffer = current_text[bot_pos:]
-            return StreamingParseResult(normal_text=normal_text)
+            if bot_pos > 0:
+                return StreamingParseResult(
+                    normal_text=prefix.replace(self.eot_token, "")
+                )
+            result = super().parse_streaming_increment("", tools)
+            result.normal_text = prefix + result.normal_text
+            return result
 
         result = super().parse_streaming_increment(new_text="", tools=tools)
         if result.normal_text:
