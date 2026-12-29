@@ -134,21 +134,23 @@ pub(in crate::render) fn template_reasoning_args(
             kwargs.entry(key.into()).or_insert(thinking.into());
         }
     }
-    // `_prepare_reasoning_effort`: keep explicit non-null kwargs effort so
-    // server `defaults` do not overwrite it; pop explicit null.
-    let kwargs_effort = match kwargs.get("reasoning_effort") {
-        Some(value) if !value.is_null() => Some(value.clone()),
-        Some(_) => {
-            kwargs.remove("reasoning_effort");
-            None
+    if hooks.moves_kwargs_effort_to_request() {
+        // `_prepare_reasoning_effort`: keep explicit non-null kwargs effort so
+        // server `defaults` do not overwrite it; pop explicit null.
+        let kwargs_effort = match kwargs.get("reasoning_effort") {
+            Some(value) if !value.is_null() => Some(value.clone()),
+            Some(_) => {
+                kwargs.remove("reasoning_effort");
+                None
+            }
+            None => None,
+        };
+        hooks.validate_kwargs_effort(kwargs_effort.as_ref())?;
+        if let Some(value) = kwargs_effort {
+            effort = Some(value);
         }
-        None => None,
-    };
-    hooks.validate_kwargs_effort(kwargs_effort.as_ref())?;
-    if let Some(value) = kwargs_effort {
-        effort = Some(value);
     }
-    hooks.normalize_kwargs(&mut kwargs, &mut effort, body);
+    hooks.before_defaults(&mut kwargs, &mut effort, body);
     if !defaults.is_empty() {
         for (key, value) in defaults {
             kwargs.entry(key.clone()).or_insert_with(|| value.clone());
@@ -160,7 +162,7 @@ pub(in crate::render) fn template_reasoning_args(
                 .cloned();
         }
     }
-    hooks.normalize_kwargs(&mut kwargs, &mut effort, body);
+    hooks.after_defaults(&mut kwargs, &mut effort, body)?;
     Ok((kwargs, effort))
 }
 
@@ -542,10 +544,6 @@ impl ChatFormatter {
         } else {
             None
         };
-        // Dynamo reparses string arguments and can round nested integers on fallback.
-        if crate::chat_protocol::has_bigint_tool_arguments(body) {
-            return Err(RenderError::Declined("integer beyond 64 bits".into()).into());
-        }
         let (prompt, continuation) = self.render_template_parts(
             request,
             kwargs,
@@ -637,6 +635,7 @@ impl ChatFormatter {
         tools: Option<&Value>,
         format: Option<bool>,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
+        super::reject_bigint_tool_arguments(request)?;
         if let ChatFormatter::Legacy(formatter) = self {
             let continuing_assistant = continuing
                 && matches!(
@@ -656,7 +655,7 @@ impl ChatFormatter {
         let (flatten_text_parts, flatten_tool_text_parts) = self.text_part_flattening();
         let (messages, continuation) = match self {
             // SGLang's K3 encoder splits a trailing assistant turn off only to continue it.
-            ChatFormatter::KimiK3 if !continuing => None,
+            ChatFormatter::KimiK3 | ChatFormatter::KimiK31 if !continuing => None,
             _ => prepare_typed_messages(
                 request,
                 continuing,
@@ -675,7 +674,7 @@ impl ChatFormatter {
             tools,
             add_generation_prompt: format,
         };
-        let prompt = self.render_prompt(&request)?;
+        let prompt = self.render_prompt_inner(&request)?;
         Ok((prompt, continuation.unwrap_or_default()))
     }
 }
@@ -1270,8 +1269,6 @@ mod tests {
         for template in [
             "Reasoning effort is set to high {{ preserve_thinking }} <function=f><parameter=x>{{ messages[0].content }}",
             "[THINK]{{ reasoning_effort | default('') }}{{ messages[0].content }}",
-            "{{ reasoning_effort }}{{ reasoning_mode_token }}no_think{{ messages[0].content }}",
-            "{{ low_effort }}{{ truncate_history_thinking }}{{ messages[0].content }}",
         ] {
             assert!(matches!(
                 jinja(template).render_request(hi.clone(), &none),
