@@ -29,6 +29,8 @@ const ROOM_SHARD_COUNT: usize = 64;
 struct PrefillRankInfo {
     rank_ip: String,
     rank_port: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    watermark_policy: Option<String>,
 }
 
 /// Python's (`PrefillServerInfo`).
@@ -40,12 +42,22 @@ struct PrefillServerInfo {
     pp_size: i64,
     page_size: Option<i64>,
     kv_cache_dtype: Option<String>,
+    /// Omitted, as a server that predates version negotiation answers, when
+    /// the prefill ranks did not register them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    header_vers: Option<Vec<u16>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transport_vers: Option<Vec<[u16; 2]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kv_layout: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dsv41_spec_layout: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     spec_kv_layout: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    watermark_policy: Option<String>,
     /// The PD state entries every pipeline stage registers alike; omitted
     /// when there are none, as a server that predates them answers.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -53,8 +65,7 @@ struct PrefillServerInfo {
     /// Each stage's state entries, by stage, when the stages differ.
     #[serde(skip_serializing_if = "Option::is_none")]
     state_wires: Option<Vec<Option<serde_json::Value>>>,
-    /// Non-checksum metadata buffer item sizes; absent from a prefill that
-    /// predates the field.
+    /// Non-checksum metadata row sizes registered by prefill. Older peers may omit them.
     #[serde(skip_serializing_if = "Option::is_none")]
     aux_item_lens: Option<Vec<i64>>,
     follow_bootstrap_room: bool,
@@ -124,9 +135,15 @@ struct Topology {
     pp_size: Option<i64>,
     page_size: Option<i64>,
     kv_cache_dtype: Option<String>,
+    transfer_backend: Option<String>,
+    /// Header layout versions (`Header Ver`) the ranks speak.
+    header_vers: Option<Vec<u16>>,
+    /// Inclusive `[min, max]` `Transport Ver` under each `header_vers` entry.
+    transport_vers: Option<Vec<[u16; 2]>>,
     kv_layout: Option<String>,
     dsv41_spec_layout: Option<serde_json::Value>,
     spec_kv_layout: Option<serde_json::Value>,
+    watermark_policy: Option<String>,
     /// Each pipeline stage's PD state entries (`state_wire`), as its ranks
     /// registered them; every rank of a stage registers the same ones.
     state_wire_by_stage: BTreeMap<i64, Option<serde_json::Value>>,
@@ -223,6 +240,12 @@ struct Route {
     #[serde(default)]
     kv_cache_dtype: Option<String>,
     #[serde(default)]
+    transfer_backend: Option<String>,
+    #[serde(default)]
+    header_vers: Option<Vec<u16>>,
+    #[serde(default)]
+    transport_vers: Option<Vec<[u16; 2]>>,
+    #[serde(default)]
     kv_layout: Option<String>,
     #[serde(default)]
     dsv41_spec_layout: Option<serde_json::Value>,
@@ -236,6 +259,7 @@ struct Route {
     enable_dsa_cache_layer_split: Option<bool>,
     #[serde(default)]
     stores_to_linker: Option<bool>,
+    watermark_policy: Option<String>,
     /// The rank's PD state entries (Python `state_wire(kv_args)`); absent from
     /// a rank that registers none.
     #[serde(default)]
@@ -259,12 +283,18 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
 
     // Copy-on-write update. `rcu` may re-run the closure under write
     // contention, so it only reads `body` and clones what it stores.
+    let mut wire_mismatch = false;
     let mut layout_mismatch = false;
     let mut spec_mismatch = false;
+    let mut watermark_mismatch = false;
     let mut state_wire_mismatch = false;
     let mut aux_item_lens_mismatch = false;
     state.topology.rcu(|current| {
         let mut topo = (**current).clone();
+        wire_mismatch = topo.registered_count > 0
+            && (topo.transfer_backend != body.transfer_backend
+                || topo.header_vers != body.header_vers
+                || topo.transport_vers != body.transport_vers);
         layout_mismatch =
             topo.registered_count > 0 && topo.dsv41_spec_layout != body.dsv41_spec_layout;
         spec_mismatch = topo.spec_kv_layout.is_some()
@@ -274,11 +304,23 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             .state_wire_by_stage
             .get(&body.pp_rank)
             .is_some_and(|wire| *wire != body.state_wire);
+        watermark_mismatch =
+            topo.registered_count > 0 && topo.watermark_policy != body.watermark_policy;
         aux_item_lens_mismatch =
             topo.registered_count > 0 && topo.aux_item_lens != body.aux_item_lens;
-        if layout_mismatch || spec_mismatch || state_wire_mismatch || aux_item_lens_mismatch {
+        if wire_mismatch
+            || layout_mismatch
+            || spec_mismatch
+            || state_wire_mismatch
+            || watermark_mismatch
+            || aux_item_lens_mismatch
+        {
             return topo;
         }
+        topo.watermark_policy = body.watermark_policy.clone();
+        topo.transfer_backend = body.transfer_backend.clone();
+        topo.header_vers = body.header_vers.clone();
+        topo.transport_vers = body.transport_vers.clone();
         topo.dsv41_spec_layout = body.dsv41_spec_layout.clone();
         if topo.spec_kv_layout.is_none() {
             topo.spec_kv_layout = body.spec_kv_layout.clone();
@@ -315,12 +357,19 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             PrefillRankInfo {
                 rank_ip: body.rank_ip.clone(),
                 rank_port: body.rank_port,
+                watermark_policy: body.watermark_policy.clone(),
             },
         );
         topo.registered_count += 1;
         topo
     });
 
+    if wire_mismatch {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Transfer backend or PD versions differ across prefill ranks",
+        );
+    }
     if layout_mismatch {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -331,6 +380,12 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         return json_error(
             StatusCode::BAD_REQUEST,
             "Speculative KV layout differs across prefill ranks",
+        );
+    }
+    if watermark_mismatch {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Watermark policies differ across prefill ranks",
         );
     }
     if state_wire_mismatch {
@@ -400,9 +455,13 @@ async fn route_get(
             pp_size: topo.pp_size.unwrap(),
             page_size: topo.page_size,
             kv_cache_dtype: topo.kv_cache_dtype.clone(),
+            transfer_backend: topo.transfer_backend.clone(),
+            header_vers: topo.header_vers.clone(),
+            transport_vers: topo.transport_vers.clone(),
             kv_layout: topo.kv_layout.clone(),
             dsv41_spec_layout: topo.dsv41_spec_layout.clone(),
             spec_kv_layout: topo.spec_kv_layout.clone(),
+            watermark_policy: topo.watermark_policy.clone(),
             // No state entries are stated as none, as a server that predates
             // them answers, so an older decode reads a dense prefill's answer.
             state_wire: topo.state_wire().filter(truthy),
@@ -471,15 +530,20 @@ async fn query_dp_ranks(
     Json(result).into_response()
 }
 
+/// The registry's routes, which decode engines and KV managers on other hosts
+/// reach on the prefill's plaintext listener.
+pub(crate) const ROUTE_PATHS: [&str; 3] = ["/route", "/register_dp_rank", "/query_dp_ranks"];
+
 /// No `/health` here: the merged api router serves it, answering the decode
 /// heartbeat without a generation probe like the standalone Python bootstrap server.
 fn router(state: Arc<Registry>) -> Router {
+    let [route, register_dp_rank_path, query_dp_ranks_path] = ROUTE_PATHS;
     Router::new()
         // Unmatched methods on a routed path get axum's built-in 405, matching
         // Python's explicit method_not_allowed branch.
-        .route("/route", put(route_put).get(route_get))
-        .route("/register_dp_rank", post(register_dp_rank))
-        .route("/query_dp_ranks", post(query_dp_ranks))
+        .route(route, put(route_put).get(route_get))
+        .route(register_dp_rank_path, post(register_dp_rank))
+        .route(query_dp_ranks_path, post(query_dp_ranks))
         .with_state(state)
 }
 
@@ -554,6 +618,8 @@ mod tests {
             "system_dp_size": 1, "system_dp_rank": 0,
             "rank_ip": "10.0.0.1", "rank_port": 17000,
             "page_size": 64, "kv_cache_dtype": "auto",
+            "transfer_backend": "mooncake",
+            "header_vers": [0], "transport_vers": [[0, 0]],
             "load_balance_method": "follow_bootstrap_room",
             "enable_dsa_cache_layer_split": false,
             "prefill_http_port": 30000,
@@ -598,9 +664,12 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
+            client_identity_extractor: None,
         };
         (
             crate::runtime::start(cfg, None).expect("start runtime"),
@@ -650,6 +719,8 @@ mod tests {
             serde_json::json!({
                 "attn_tp_size": 1, "attn_cp_size": 1, "dp_size": 1, "pp_size": 1,
                 "page_size": 64, "kv_cache_dtype": "auto",
+                "transfer_backend": "mooncake",
+                "header_vers": [0], "transport_vers": [[0, 0]],
                 "follow_bootstrap_room": true,
                 "enable_dsa_cache_layer_split": false,
                 "stores_to_linker": false,
@@ -709,7 +780,13 @@ mod tests {
 
         let incompatible = put_route(serde_json::json!({"aux_item_lens": [8, 64]}));
         assert_eq!(request(addr, "PUT", "/route", Some(&incompatible)).0, 400);
-        assert_eq!(sentinel_info(addr)["aux_item_lens"], lens);
+        let other_backend = put_route(serde_json::json!({
+            "transfer_backend": "nixl", "aux_item_lens": lens,
+        }));
+        assert_eq!(request(addr, "PUT", "/route", Some(&other_backend)).0, 400);
+        let info = sentinel_info(addr);
+        assert_eq!(info["aux_item_lens"], lens);
+        assert_eq!(info["transfer_backend"], "mooncake");
     }
 
     #[test]
@@ -832,6 +909,58 @@ mod tests {
         }));
         assert_eq!(request(addr, "PUT", "/route", Some(&rank1)).0, 200);
         assert_eq!(sentinel_info(addr)["state_wire"], wire("window_4096", 4096));
+    }
+
+    #[test]
+    fn watermark_policy_must_match_across_prefill_ranks() {
+        let rank0_route =
+            "/route?prefill_dp_rank=0&prefill_cp_rank=0&target_tp_rank=0&target_pp_rank=0";
+        for (first, mismatches) in [
+            (Some("wm-a"), vec![Some("wm-b"), None]),
+            (None, vec![Some("wm-a")]),
+        ] {
+            let (_rt, addr) = start_on_free_port();
+            let mut r0 = serde_json::json!({"attn_tp_size": 2, "attn_tp_rank": 0});
+            if let Some(p) = first {
+                r0["watermark_policy"] = serde_json::json!(p);
+            }
+            assert_eq!(request(addr, "PUT", "/route", Some(&put_route(r0))).0, 200);
+
+            for bad in mismatches {
+                let mut r1 = serde_json::json!({"attn_tp_size": 2, "attn_tp_rank": 1});
+                if let Some(p) = bad {
+                    r1["watermark_policy"] = serde_json::json!(p);
+                }
+                let (status, body) = request(addr, "PUT", "/route", Some(&put_route(r1)));
+                assert_eq!(status, 400, "{body}");
+                assert!(body.contains("Watermark policies differ"), "{body}");
+            }
+            assert_eq!(request(addr, "GET", SENTINEL, None).0, 503);
+
+            let mut r1_ok = serde_json::json!({"attn_tp_size": 2, "attn_tp_rank": 1});
+            if let Some(p) = first {
+                r1_ok["watermark_policy"] = serde_json::json!(p);
+            }
+            assert_eq!(
+                request(addr, "PUT", "/route", Some(&put_route(r1_ok))).0,
+                200
+            );
+
+            let info = sentinel_info(addr);
+            let (status, rank_body) = request(addr, "GET", rank0_route, None);
+            assert_eq!(status, 200, "{rank_body}");
+            let rank_json: serde_json::Value = serde_json::from_str(&rank_body).unwrap();
+            match first {
+                Some(p) => {
+                    assert_eq!(info["watermark_policy"], p);
+                    assert_eq!(rank_json["watermark_policy"], p);
+                }
+                None => {
+                    assert!(info.get("watermark_policy").is_none());
+                    assert!(rank_json.get("watermark_policy").is_none());
+                }
+            }
+        }
     }
 
     /// System-dp topology derivation: with `system_dp_size > 1` the dp axis

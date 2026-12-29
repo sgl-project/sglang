@@ -46,16 +46,16 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
     request_pickle_globals,
 )
 from sglang.multimodal_gen.runtime.observability.metrics import init_metrics
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
+    MemorySnapshot,
+    RequestMetrics,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
     Req,
 )
 from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
 from sglang.multimodal_gen.runtime.utils.image_io import inline_local_image_paths
-from sglang.multimodal_gen.runtime.utils.perf_logger import (
-    MemorySnapshot,
-    RequestMetrics,
-)
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.glm_image import (
@@ -414,7 +414,12 @@ class DiffusionServer:
         # bind fixed listeners before outbound connections can claim their ports
         for role, pool in self._pools.items():
             result, _ = get_zmq_socket(
-                self._context, zmq.PULL, pool.result_endpoint, bind=True, same_port=True
+                self._context,
+                zmq.PULL,
+                pool.result_endpoint,
+                bind=True,
+                same_port=True,
+                use_peer_policy=True,
             )
             poller.register(result, zmq.POLLIN)
             result_roles[result] = role
@@ -422,13 +427,14 @@ class DiffusionServer:
 
         for pool in self._pools.values():
             for endpoint in pool.endpoints:
-                sock, _ = get_zmq_socket(self._context, zmq.PUSH, endpoint, bind=False)
+                sock, _ = get_zmq_socket(
+                    self._context, zmq.PUSH, endpoint, bind=False, use_peer_policy=True
+                )
                 pool.pushes.append(sock)
             all_sockets.extend(pool.pushes)
 
         self._encoder_pushes = self._pools[self._input_role].pushes
         self._denoiser_pushes = self._pools[RoleType.DENOISER].pushes
-        self._decoder_pushes = self._pools[RoleType.DECODER].pushes
         denoiser_monitors: list[zmq.Socket] = []
         for sock in self._denoiser_pushes:
             if self._glm_distributed_state is not None:
@@ -547,12 +553,7 @@ class DiffusionServer:
         payload = parts[-1]
 
         try:
-            reqs = RequestUnpickler(payload, self._request_pickle_globals).load()
-            if not isinstance(reqs, list):
-                reqs = [reqs]
-            if len(reqs) != 1:
-                raise ValueError("Disaggregated serving expects exactly one request")
-            req = reqs[0]
+            req = RequestUnpickler(payload, self._request_pickle_globals).load_single()
             if not isinstance(req, Req):
                 # preserve the lightweight ping response
                 frontend.send_multipart(
@@ -562,7 +563,7 @@ class DiffusionServer:
                 return
             if req.request_id is None:
                 req.request_id = f"ds-{time.monotonic_ns()}"
-                payload = pickle.dumps(reqs)
+                payload = pickle.dumps([req])
             request_id = req.request_id
             if not isinstance(request_id, str) or not request_id:
                 raise ValueError("request_id must be a nonempty string")
@@ -607,7 +608,7 @@ class DiffusionServer:
             # HTTP uploads belong to the head's filesystem, not the GPU workers'.
             try:
                 req.image_path = inline_local_image_paths(req.image_path)
-                payload = pickle.dumps(reqs)
+                payload = pickle.dumps([req])
             except OSError as error:
                 self._complete_with_error(
                     request_id, f"Cannot read reference image: {error}"

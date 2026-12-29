@@ -20,14 +20,15 @@ from sglang.srt.layers.moe.topk import (
     is_routed_scaling_factor_fused_in_topk,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
-from sglang.srt.utils import get_bool_env_var, is_hip, is_npu, log_info_on_rank0
+from sglang.srt.utils import is_npu, log_info_on_rank0
+from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
 
 logger = logging.getLogger(__name__)
 
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
+_use_aiter = use_aiter()
 
 
 def prepare_moe_topk(*, model, model_config: ModelConfig) -> None:

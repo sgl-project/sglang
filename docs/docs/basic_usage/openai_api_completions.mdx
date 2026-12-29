@@ -22,7 +22,7 @@ from sglang.test.doc_patch import launch_server_cmd
 from sglang.utils import wait_for_server, print_highlight, terminate_process
 
 server_process, port = launch_server_cmd(
-    "python3 -m sglang.launch_server --model-path qwen/qwen2.5-0.5b-instruct --host 0.0.0.0 --log-level warning"
+    "sglang serve --model-path qwen/qwen2.5-0.5b-instruct --host 0.0.0.0 --log-level warning"
 )
 
 wait_for_server(f"http://localhost:{port}")
@@ -130,7 +130,7 @@ To use reasoning output:
 
 ```python Example
 # Launch server:
-# python3 -m sglang.launch_server --model Qwen/Qwen3-4B --reasoning-parser qwen3
+# sglang serve --model Qwen/Qwen3-4B --reasoning-parser qwen3
 
 from openai import OpenAI
 
@@ -184,7 +184,7 @@ Setting `"enable_thinking": False` disables reasoning for Qwen3. Omitting the pa
 If most OpenAI chat-completion requests should use the same chat-template mode, set a default when launching the server:
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3-4B \
   --reasoning-parser qwen3 \
   --default-chat-template-kwargs '{"enable_thinking": false}'
@@ -241,7 +241,7 @@ DeepSeek-V3 models support thinking mode through the `thinking` parameter:
 
 ```python Example
 # Launch server:
-# python3 -m sglang.launch_server --model deepseek-ai/DeepSeek-V3.1 --tp 8  --reasoning-parser deepseek-v3
+# sglang serve --model deepseek-ai/DeepSeek-V3.1 --tp 8  --reasoning-parser deepseek-v3
 
 from openai import OpenAI
 
@@ -381,7 +381,7 @@ for chunk in stream:
 
 #### Returning Routed Experts (MoE Models)
 
-For MoE models, set `return_routed_experts: true` in `extra_body` to return expert routing data. Requires `--enable-return-routed-experts` server flag. By default, `routed_experts` is returned in the response-level `sglext` object as base64-encoded int32 expert IDs in a flattened array with logical shape `[num_tokens, num_layers, top_k]`. For non-streaming chat responses with `return_meta_info: true`, `routed_experts` is returned only in each choice's `meta_info` object and omitted from response-level `sglext` to avoid duplicating the routing data. Other requested extension fields, such as `cached_tokens_details` and `spec_tokens_details`, remain in response-level `sglext`. By default, routed experts cover `[0, seqlen - 1)`, the full available sequence, because RL workflows need them for the full sequence. Set `routed_experts_start_len` in `extra_body` to an absolute prefix length to return only `[routed_experts_start_len, seqlen - 1)`. For example, in multi-turn RL rollouts, routed experts for tokens from previous turns have already been collected, so setting this value avoids unnecessary transfer that causes bottlenecks.
+For MoE models, set `return_routed_experts: true` in `extra_body` to return expert routing data. Requires `--enable-return-routed-experts` server flag. By default, `routed_experts` is returned in the response-level `sglext` object as base64-encoded int32 expert IDs in a flattened array with logical shape `[num_tokens, num_layers, top_k]`. For non-streaming chat responses with `return_meta_info: true`, `routed_experts` is returned only in each choice's `meta_info` object and omitted from response-level `sglext` to avoid duplicating the routing data. Other requested extension fields, such as `cached_tokens_details` and `spec_tokens_details`, remain in response-level `sglext`. By default, routed experts cover `[0, seqlen - 1)`, the full available sequence, because RL workflows need them for the full sequence. Set `routed_experts_start_len` in `extra_body` to an absolute prefix length to return only `[routed_experts_start_len, seqlen - 1)`. For example, in multi-turn RL rollouts, routed experts for tokens from previous turns have already been collected, so setting this value avoids unnecessary transfer that causes bottlenecks. Set it to `-1` to skip the prompt and return routing for the generated tokens only. The server then starts at `prompt_tokens - 1` (the prompt length after multimodal expansion), so the array has logical shape `[num_generated_tokens, num_layers, top_k]`: row `i` holds the experts picked in the forward pass that produced generated token `i` (row 0 is the last prompt token's pass).
 
 #### Returning Flat Output Top Logprobs
 
@@ -421,6 +421,8 @@ idx = np.frombuffer(
 - `return_sampling_logprobs: true` adds `output_token_sampling_logprobs` to `meta_info`: one float per output token.
 - `return_sampling_mask: true` adds `output_sampling_mask_logprobs`: one row per output token, each entry `[logprob, token_id]` for a token the sampler could have drawn. Unlike a `top_logprobs` entry it carries no text, whatever `return_text_in_logprobs` is.
 
+Chat completions require `stream: false`. The native `/generate` API takes the same two flags.
+
 The fields are returned only for a request that filters sampling with top-k, top-p or min-p; greedy sampling counts as `top_k: 1`. Without a filter each token is sampled from `softmax(logits / temperature)` and the fields are omitted. An unfiltered `return_sampling_logprobs: true` request requires `logprobs: true` (`return_logprob: true` on `/generate`), and the caller reads `output_token_sampling_logprobs` when present and the output token logprob otherwise.
 
 That fallback is not the logprob of the draw when the server reports something other than what it samples from. Cases include:
@@ -430,9 +432,16 @@ That fallback is not the logprob of the draw when the server reports something o
 - `--rl-on-policy-target` reports a BF16 log-softmax, and a batch that holds a filtered request is not drawn from it.
 - With tensor parallelism, synchronizing token ids across ranks (grammar-constrained requests, or `SGLANG_SYNC_TOKEN_IDS_ACROSS_TP`) can replace the token after its logprob was computed.
 
-With a filter, `return_sampling_mask` needs greedy sampling or a finite `top_k` within `--sampling-mask-max-tokens`; `return_sampling_logprobs` alone has no such limit. Speculative decoding exactness checks apply to any request that sets either flag, filtered or not. The MLX backend refuses either flag for a filtered request. For `return_sampling_mask`, a custom logit processor other than `DisallowedTokensLogitsProcessor` is refused; `return_sampling_logprobs` alone accepts other custom logit processors. In PD disaggregation the prefill and decode servers must agree on whether a request filters (use the same `--preferred-sampling-params` and `--sampling-defaults`), or decode aborts the request on handoff.
+A filtered `return_sampling_mask` request must limit its candidates in one of two ways; `return_sampling_logprobs` alone has no such limit:
 
-The native `/generate` API takes the same two flags.
+- **Top-k:** `1 <= top_k <= --sampling-mask-max-tokens` (default 4096).
+- **Top-p only:** `top_p < 1`, `min_p = 0`, and `top_k: -1`. Set `top_k` explicitly, because an omitted value may come from the model's `generation_config.json`.
+
+If a token has more candidates than `--sampling-mask-max-tokens`, the request aborts with HTTP 400. Lower `top_p` or `top_k`, or raise the limit.
+
+With speculative decoding, only DFlash and DSpark support these flags, filtered or not, and a filtered `return_sampling_mask` request requires a finite `top_k`. The MLX backend refuses either flag for a filtered request. With prefill/decode disaggregation, set `SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1` on both servers, and start them with the same `--preferred-sampling-params` and `--sampling-defaults`: when they disagree on whether a request filters, decode aborts it.
+
+For `return_sampling_mask`, a custom logit processor other than `DisallowedTokensLogitsProcessor` is refused; `return_sampling_logprobs` alone accepts other custom logit processors.
 
 #### Returning Flat Sampling Masks
 
@@ -450,7 +459,7 @@ token_ids = np.frombuffer(
     base64.b64decode(meta["output_sampling_mask_logprobs_idx_flat_b64"]),
     dtype=meta["output_sampling_mask_logprobs_idx_flat_b64_dtype"],
 )
-rows = np.split(token_ids, np.cumsum(lengths)[:-1])
+rows = np.split(token_ids, np.cumsum(lengths))[:-1]
 ```
 
 ```python Example
@@ -515,7 +524,7 @@ print_highlight(f"Response: {response}")
 
 #### Returning Routed Experts (MoE Models)
 
-For MoE models, set `return_routed_experts: true` in `extra_body` to return expert routing data. Requires `--enable-return-routed-experts` server flag. The `routed_experts` field will be returned in the `sgl_ext` object on each choice, containing base64-encoded int32 expert IDs as a flattened array with logical shape `[num_tokens, num_layers, top_k]`. By default this returns `[0, seqlen - 1)`, the full available sequence, because RL workflows need routed experts for the full sequence. Set `routed_experts_start_len` in `extra_body` to an absolute prefix length to return only `[routed_experts_start_len, seqlen - 1)`. For example, in multi-turn RL rollouts, routed experts for tokens from previous turns have already been collected, so setting this value avoids unnecessary transfer that cause bottlenecks.
+For MoE models, set `return_routed_experts: true` in `extra_body` to return expert routing data. Requires `--enable-return-routed-experts` server flag. The `routed_experts` field will be returned in the response-level `sglext` object, containing base64-encoded int32 expert IDs as a flattened array with logical shape `[num_tokens, num_layers, top_k]`. By default this returns `[0, seqlen - 1)`, the full available sequence, because RL workflows need routed experts for the full sequence. Set `routed_experts_start_len` in `extra_body` to an absolute prefix length to return only `[routed_experts_start_len, seqlen - 1)`. For example, in multi-turn RL rollouts, routed experts for tokens from previous turns have already been collected, so setting this value avoids unnecessary transfer that cause bottlenecks. Set it to `-1` to skip the prompt and return routing for the generated tokens only. The server then starts at `prompt_tokens - 1` (the prompt length after multimodal expansion), so the array has logical shape `[num_generated_tokens, num_layers, top_k]`: row `i` holds the experts picked in the forward pass that produced generated token `i` (row 0 is the last prompt token's pass).
 
 ## Structured Outputs (JSON, Regex, EBNF)
 
@@ -527,7 +536,7 @@ SGLang supports LoRA (Low-Rank Adaptation) adapters with OpenAI-compatible APIs.
 
 **Server Setup:**
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
     --model-path qwen/qwen2.5-0.5b-instruct \
     --enable-lora \
     --lora-paths adapter_a=/path/to/adapter_a adapter_b=/path/to/adapter_b

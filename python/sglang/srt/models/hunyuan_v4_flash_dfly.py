@@ -4,26 +4,24 @@ from typing import Iterable, Optional, Tuple
 import torch
 from torch import nn
 
+from sglang.srt.configs.hy_v4_dfly import DFLY_CHECKPOINT_PREFIX as CHECKPOINT_PREFIX
 from sglang.srt.configs.hy_v4_flash import HYV4FlashDFlyConfig, HYV4FlashTextConfig
-from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.layer_boundary.adapters.attention import AttentionInputs
 from sglang.srt.layers.layernorm import RMSNorm
-from sglang.srt.layers.linear import (
-    MergedColumnParallelLinear,
-    ReplicatedLinear,
-    RowParallelLinear,
-)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP
+from sglang.srt.models.hunyuan_v4_dfly import (
+    DFlyDecoderLayer,
+    DFlyDraftModel,
+    HYV4DFlyFusion,
+    HYV4DFlyHiddenCorrection,
+)
 from sglang.srt.models.hunyuan_v4_flash import HYV4FlashAttention
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.dfly_utils import DFlyRequestState, build_draft_topk
-from sglang.srt.utils import BumpAllocator
-
-CHECKPOINT_PREFIX = "model.dfly_layers."
 
 
 class DFlyExternalIndexer(nn.Module):
@@ -37,7 +35,7 @@ class DFlyExternalIndexer(nn.Module):
         return self.rows[: q_lora.shape[0]]
 
 
-class HYV4FlashDFlyLayer(nn.Module):
+class HYV4FlashDFlyLayer(DFlyDecoderLayer):
     def __init__(
         self,
         config: HYV4FlashTextConfig,
@@ -60,10 +58,7 @@ class HYV4FlashDFlyLayer(nn.Module):
             alt_stream=None,
             external_indexer=self.indexer,
         )
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
-        )
+        self._init_norms(config)
         self.mlp: Optional[DeepseekV2MLP] = None
 
     def materialize_mlp(self, width: int, device, dtype) -> None:
@@ -97,72 +92,33 @@ class HYV4FlashDFlyLayer(nn.Module):
         context.set_attn_inputs(
             AttentionInputs(x, forward_batch, self.self_attn.prepare_qkv_latent)
         )
-        try:
-            x = self.self_attn(positions, x, forward_batch, zero_allocator)
-        finally:
-            context.clear_attn_inputs()
+        x = self._attend(positions, x, forward_batch, zero_allocator)
         hidden = x + residual
         residual = hidden
         return self.mlp(self.post_attention_layernorm(hidden)), residual
 
 
-class HYV4FlashDFlyFusion(nn.Module):
+class HYV4FlashDFlyFusion(HYV4DFlyFusion):
     def __init__(self, config: HYV4FlashTextConfig):
-        super().__init__()
-        d = config.hidden_size
-        self.enorm = RMSNorm(d, eps=config.rms_norm_eps)
-        self.hnorm = RMSNorm(d, eps=config.rms_norm_eps)
-        self.eh_proj = ReplicatedLinear(
-            2 * d,
-            d,
-            bias=False,
-            quant_config=None,
-            prefix=f"{CHECKPOINT_PREFIX}mtp_fusion.eh_proj",
-        )
-        self.gate = nn.Parameter(torch.empty(d), requires_grad=False)
+        super().__init__(config, prefix=f"{CHECKPOINT_PREFIX}mtp_fusion")
 
     def forward(self, anchors, target_hidden):
-        fused, _ = self.eh_proj(
-            torch.cat((self.enorm(anchors), self.hnorm(target_hidden)), -1)
-        )
-        return anchors + self.gate * fused
+        return super().forward(anchors, target_hidden)
 
 
-class HYV4FlashDFlyHiddenCorrection(nn.Module):
+class HYV4FlashDFlyHiddenCorrection(HYV4DFlyHiddenCorrection):
     def __init__(self, config: HYV4FlashTextConfig):
-        super().__init__()
-        d = config.hidden_size
-        width = getattr(config, "dfly_hidden_correction_intermediate_size", None) or d
-        prefix = f"{CHECKPOINT_PREFIX}hidden_correction"
-        self.hidden_norm = RMSNorm(d, eps=config.rms_norm_eps)
-        self.embed_norm = RMSNorm(d, eps=config.rms_norm_eps)
-        self.gate_up_proj = MergedColumnParallelLinear(
-            2 * d,
-            [width, width],
-            bias=False,
-            quant_config=None,
-            prefix=f"{prefix}.gate_up_proj",
+        width = (
+            getattr(config, "dfly_hidden_correction_intermediate_size", None)
+            or config.hidden_size
         )
-        self.act = SiluAndMul()
-        self.down_proj = RowParallelLinear(
-            width,
-            d,
-            bias=False,
-            quant_config=None,
-            reduce_results=True,
-            prefix=f"{prefix}.down_proj",
-        )
+        super().__init__(config, width, prefix=f"{CHECKPOINT_PREFIX}hidden_correction")
 
     def forward(self, hidden, previous_embed):
-        combined = torch.cat(
-            (self.hidden_norm(hidden), self.embed_norm(previous_embed)), -1
-        )
-        gate_up, _ = self.gate_up_proj(combined)
-        delta, _ = self.down_proj(self.act(gate_up))
-        return hidden + delta
+        return super().forward(hidden, previous_embed)
 
 
-class HYV4FlashDFly(nn.Module):
+class HYV4FlashDFly(DFlyDraftModel):
     def __init__(
         self,
         config: HYV4FlashTextConfig,
@@ -248,29 +204,14 @@ class HYV4FlashDFly(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         bs, width = block_ids.shape
-        embeds = self.embed_tokens(block_ids.reshape(-1)).view(bs, width, -1)
-        embeds[:, 0] = self.mtp_fusion(embeds[:, 0], target_hidden)
-        hidden = embeds.reshape(bs * width, -1)
+        hidden, zero_allocator = self._embed_block(block_ids, target_hidden, width)
         residual = None
-        zero_allocator = BumpAllocator(
-            buffer_size=2 * len(self.layers),
-            dtype=torch.float32,
-            device=hidden.device,
-        )
         for layer in self.layers:
             hidden, residual = layer(
                 positions, hidden, residual, forward_batch, zero_allocator
             )
         hidden = self.norm(hidden + residual).view(bs, width, -1)
-        previous = block_ids[:, 0]
-        drafts = []
-        for step in range(width - 1):
-            corrected = self.hidden_correction(
-                hidden[:, step + 1], self.embed_tokens(previous)
-            )
-            previous = self._greedy(corrected)
-            drafts.append(previous)
-        return torch.stack(drafts, dim=1)
+        return self._greedy_drafts(hidden, block_ids[:, 0], self._greedy)
 
     def _greedy(self, hidden: torch.Tensor) -> torch.Tensor:
         head = self.lm_head

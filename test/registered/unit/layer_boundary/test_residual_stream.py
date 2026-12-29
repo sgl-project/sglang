@@ -29,7 +29,30 @@ from sglang.test.boundary_fixtures import prepare_attention, stub_plan, stub_sta
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+
+def _attention_entry(boundary, rows):
+    steps = StagePath(EntryPath(boundary.prepare, rows), OutputContract(rows), None)
+    stage = StageBoundary(
+        SimpleNamespace(norm=None),
+        declaration=SimpleNamespace(kind=StageKind.ATTENTION, row_transport=None),
+    )
+    return steps, stage
+
+
+def _stub_attention_capture(boundary, prepare):
+    boundary.norm = None
+    stub_stage(boundary, StageKind.ATTENTION)._prepare = Mock(side_effect=prepare)
+    entry = SimpleNamespace(
+        capture_move=None,
+        capture_move_allocates=False,
+        capture_preserves_residual=None,
+    )
+    stub_stage(boundary, StageKind.ATTENTION)._select = lambda hidden, batch: (
+        hidden,
+        SimpleNamespace(entry=entry),
+    )
 
 
 class TestResidualStream(CustomTestCase):
@@ -64,11 +87,7 @@ class TestResidualStream(CustomTestCase):
             ),
             enters_stack=True,
         )
-        steps = StagePath(EntryPath(boundary.prepare, rows), OutputContract(rows), None)
-        stage = StageBoundary(
-            SimpleNamespace(norm=None),
-            declaration=SimpleNamespace(kind=StageKind.ATTENTION, row_transport=None),
-        )
+        steps, stage = _attention_entry(boundary, rows)
         value = torch.ones(2, 4)
         hidden, stream = stage._prepare(value, ResidualStream(), None, steps)
         self.assertEqual(read.enters, 1)
@@ -111,11 +130,7 @@ class TestResidualStream(CustomTestCase):
                 rows,
             )
         )
-        steps = StagePath(EntryPath(boundary.prepare, rows), OutputContract(rows), None)
-        stage = StageBoundary(
-            SimpleNamespace(norm=None),
-            declaration=SimpleNamespace(kind=StageKind.ATTENTION, row_transport=None),
-        )
+        steps, stage = _attention_entry(boundary, rows)
         for increment in (2, 7):
             with self.subTest(increment=increment):
                 actual = Update(increment)
@@ -269,17 +284,7 @@ class TestResidualStream(CustomTestCase):
             events.append("capture")
             outputs.capture(value, owned=owned)
 
-        boundary.norm = None
-        stub_stage(boundary, StageKind.ATTENTION)._prepare = Mock(side_effect=prepare)
-        entry = SimpleNamespace(
-            capture_move=None,
-            capture_move_allocates=False,
-            capture_preserves_residual=None,
-        )
-        stub_stage(boundary, StageKind.ATTENTION)._select = lambda hidden, batch: (
-            hidden,
-            SimpleNamespace(entry=entry),
-        )
+        _stub_attention_capture(boundary, prepare)
         output, stream = prepare_attention(
             stub_stage(boundary, StageKind.ATTENTION),
             self.hidden,
@@ -307,17 +312,7 @@ class TestResidualStream(CustomTestCase):
             stream.write(updated)
             return updated * 3, stream
 
-        boundary.norm = None
-        stub_stage(boundary, StageKind.ATTENTION)._prepare = Mock(side_effect=prepare)
-        entry = SimpleNamespace(
-            capture_move=None,
-            capture_move_allocates=False,
-            capture_preserves_residual=None,
-        )
-        stub_stage(boundary, StageKind.ATTENTION)._select = lambda hidden, batch: (
-            hidden,
-            SimpleNamespace(entry=entry),
-        )
+        _stub_attention_capture(boundary, prepare)
         output, _ = prepare_attention(
             stub_stage(boundary, StageKind.ATTENTION),
             self.hidden,
@@ -391,11 +386,7 @@ class TestResidualStream(CustomTestCase):
                 OutputContract(rows), InputContract(rows, read=Read()), rows, rows
             )
         )
-        steps = StagePath(EntryPath(boundary.prepare, rows), OutputContract(rows), None)
-        stage = StageBoundary(
-            SimpleNamespace(norm=None),
-            declaration=SimpleNamespace(kind=StageKind.ATTENTION, row_transport=None),
-        )
+        steps, stage = _attention_entry(boundary, rows)
         partial = torch.ones(4, 4)
         partial_ref = weakref.ref(partial)
         stream = ResidualStream(torch.full((2, 4), 3.0))

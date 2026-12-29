@@ -1,7 +1,9 @@
 import json
+import math
 import os
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import requests
@@ -277,6 +279,113 @@ class TestDisaggregationNixlBasic(NixlPDDisaggregationServerBase):
         assert_process_healthy(self, "load balancer", self.process_lb, self.lb_url)
         assert_process_healthy(self, "prefill", self.process_prefill, self.prefill_url)
         assert_process_healthy(self, "decode", self.process_decode, self.decode_url)
+
+
+@unittest.skipUnless(
+    _HAS_CONFIGURED_NIXL_BACKEND,
+    "NIXL with the configured backend is required for this test.",
+)
+class TestDisaggregationNixlSamplingMask(NixlPDDisaggregationServerBase):
+    @classmethod
+    def setUpClass(cls):
+        _require_configured_nixl_backend()
+        _clear_disagg_failure_env()
+        super().setUpClass()
+        cls.model = try_cached_model(DEFAULT_MODEL_NAME_FOR_TEST)
+        configure_nixl_pd_backend(cls)
+        cls.extra_prefill_env = cls.extra_decode_env = {
+            "SGLANG_ENABLE_DISAGG_SAMPLING_MASK": "1"
+        }
+        cls.extra_prefill_args = cls.extra_decode_args = [
+            "--sampling-mask-max-tokens",
+            "2",
+            "--sampling-backend",
+            "flashinfer",
+        ]
+        cls.launch_all()
+
+    def test_sampling_mask_across_prefill_and_decode(self):
+        def generate(url, biased_ids, mask, tokens, top_k=2, bootstrap=None):
+            # Equal float32 logits give a known distribution on both workers.
+            payload = {
+                "text": "The capital of France is",
+                "sampling_params": {
+                    **({"top_k": top_k} if top_k is not None else {}),
+                    "top_p": 0.95,
+                    "ignore_eos": True,
+                    "max_new_tokens": tokens,
+                    "logit_bias": {str(i): 1e20 for i in biased_ids},
+                },
+                "return_sampling_mask": mask,
+                "return_sampling_logprobs": True,
+            }
+            if bootstrap is not None:
+                payload.update(bootstrap)
+            return requests.post(url + "/generate", json=payload, timeout=90)
+
+        for top_k in (2, None):
+            # Both finite-k cutoff ties and top-p-only retain all three equal
+            # probabilities. Neither can fit through a two-entry wire row.
+            direct = generate(self.prefill_url, [10, 11, 12], True, 1, top_k=top_k)
+            self.assertEqual(direct.status_code, 400, direct.text)
+            self.assertIn("Sampling support exceeds", direct.text)
+            # Pair prefill and decode directly so each leg's response is checked
+            # without racing through the router's first-error short-circuit.
+            bootstrap = {
+                "bootstrap_host": self.base_host,
+                "bootstrap_port": int(self.bootstrap_port),
+                "bootstrap_room": uuid.uuid4().int & ((1 << 63) - 1),
+            }
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                prefill_future = pool.submit(
+                    generate,
+                    self.prefill_url,
+                    [10, 11, 12],
+                    True,
+                    3,
+                    top_k=top_k,
+                    bootstrap=bootstrap,
+                )
+                decode_future = pool.submit(
+                    generate,
+                    self.decode_url,
+                    [10, 11, 12],
+                    True,
+                    3,
+                    top_k=top_k,
+                    bootstrap=bootstrap,
+                )
+                prefill_overflow = prefill_future.result()
+                decode_overflow = decode_future.result()
+            self.assertEqual(prefill_overflow.status_code, 400, prefill_overflow.text)
+            self.assertIn("Sampling support exceeds", prefill_overflow.text)
+            self.assertNotIn("output_sampling_mask_logprobs", prefill_overflow.text)
+            self.assertEqual(decode_overflow.status_code, 500, decode_overflow.text)
+            self.assertNotIn("output_sampling_mask_logprobs", decode_overflow.text)
+
+            for mask in (False, True):
+                with self.subTest(mask=mask, top_k=top_k):
+                    response = generate(self.lb_url, [10, 11], mask, 3, top_k=top_k)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    result = response.json()
+                    self.assertEqual(len(result["output_ids"]), 3)
+                    meta = result["meta_info"]
+                    for token, logprob in zip(
+                        result["output_ids"],
+                        meta["output_token_sampling_logprobs"],
+                        strict=True,
+                    ):
+                        self.assertIn(token, [10, 11])
+                        self.assertAlmostEqual(logprob, -math.log(2), places=5)
+                    if not mask:
+                        self.assertNotIn("output_sampling_mask_logprobs", meta)
+                        continue
+                    rows = meta["output_sampling_mask_logprobs"]
+                    self.assertEqual(len(rows), 3)
+                    for row in rows:
+                        self.assertCountEqual([tid for _, tid in row], [10, 11])
+                        for value, _ in row:
+                            self.assertAlmostEqual(value, -math.log(2), places=5)
 
 
 @unittest.skipUnless(
