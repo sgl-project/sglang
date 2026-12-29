@@ -425,6 +425,10 @@ pub fn result_json(
         // Results.
         put("duration", serde_json::json!(duration_s));
         put("completed", serde_json::json!(metrics.completed));
+        put(
+            "failed",
+            serde_json::json!(outputs.len() - metrics.completed),
+        );
         put("total_input_tokens", serde_json::json!(metrics.total_input));
         put(
             "total_input_text_tokens",
@@ -673,6 +677,19 @@ mod tests {
             None
         );
         assert_eq!(accept_length_from_server_info(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn result_json_counts_failed_requests() {
+        let outputs = [
+            output(0.1, vec![], 0.1, 1),
+            RequestOutput::default(),
+            RequestOutput::default(),
+        ];
+        let metrics = calculate(&outputs, &[1, 0, 0], 1.0);
+        let result = result_json(&metrics, &Args::default(), 1.0, 1.0, None, None, &outputs);
+        assert_eq!(result["completed"], 1);
+        assert_eq!(result["failed"], 2);
     }
 
     /// The result names only the shaping args of the dataset that ran, so a
