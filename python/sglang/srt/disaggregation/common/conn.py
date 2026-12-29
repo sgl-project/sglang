@@ -2380,9 +2380,9 @@ class CommonKVManager(BaseKVManager):
             required_dst_info_num = 1
             required_prefill_response_num = 1
             target_tp_ranks = [target_tp_rank]
-            if info.enable_dsa_cache_layer_split:
-                # Cache layer split: every decode rank needs all prefill CP ranks'
-                # layers.
+            if info.enable_dsa_cache_layer_split and info.enable_cp_tp_group_sharing:
+                # Prefill CP ranks register as TP ranks, and every decode rank
+                # pulls from all of them.
                 required_dst_info_num = self.attn_tp_size
         elif self.attn_tp_size > info.attn_tp_size:
             if not self.is_mla_backend and not self.is_hybrid_mla_backend:

@@ -1238,6 +1238,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 return None
             if quant_algo == "NVFP4":
                 return ModelOptNvFp4EmbeddingMethod(self.nvfp4_config)
+            if quant_algo == "W4A16_NVFP4":
+                return ModelOptNvFp4EmbeddingMethod(self.nvfp4a16_config)
             return None
 
         if self.kv_cache_quant_algo and isinstance(layer, RadixAttention):

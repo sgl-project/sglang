@@ -2631,6 +2631,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     enable_host_receive: bool = False
     enable_staging: bool = False
     _metadata_sender: Optional[_AsyncMetadataSender] = None
+    _on_disagg_decode_commit = None
 
     def __init__(
         self,
@@ -2658,6 +2659,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             get_disagg().disaggregation_decode_host_receive_threshold < 1
         )
         self.tree_cache = tree_cache
+        kvcache = tree_cache.token_to_kv_pool_allocator.get_kvcache()
+        full_pool = getattr(kvcache, "full_kv_pool", kvcache)
+        ring = getattr(full_pool, "_indexpool_ring", None)
+        self._on_disagg_decode_commit = getattr(ring, "on_disagg_decode_commit", None)
         self.spec_algorithm = scheduler.spec_algorithm
         # Prefill layouts whose digests cannot be compared, logged once each.
         self._skipped_checksum_signatures: set = set()
@@ -2761,7 +2766,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             else 0
         )
 
-        if _is_fake_transfer(decode_req.req):
+        is_fake = _is_fake_transfer(decode_req.req)
+        if is_fake:
             pass
         elif actual_room == 0:
             # Should never happen: _poll_with_metadata_gate already confirmed
@@ -2802,6 +2808,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return
 
         self._commit_hicache_local_restore_to_req(decode_req)
+        if self._on_disagg_decode_commit is not None:
+            self._on_disagg_decode_commit(
+                slot=decode_req.req.kv.req_pool_idx,
+                seq_len=pre_alloc_fill_len(decode_req.req),
+                is_fake_transfer=is_fake,
+            )
 
         # Case 3: Success - commit the transfer
         # A rebootstrap resumes from its last output id, already committed; the
@@ -2810,7 +2822,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if resumes_output:
             assert len(decode_req.req.output_ids) > 0, decode_req.req.rid
         else:
-            if _is_fake_transfer(decode_req.req):
+            if is_fake:
                 committed_output_id = _generate_fake_prefill_handoff_output_id(
                     decode_req.req
                 )
