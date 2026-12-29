@@ -4774,6 +4774,12 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             if self._loop is not None:
                 if self._runner is not None:
                     self._loop.run_until_complete(self._runner.cleanup())
+                if self._background_tasks:
+                    for task in self._background_tasks:
+                        task.cancel()
+                    self._loop.run_until_complete(
+                        asyncio.gather(*self._background_tasks, return_exceptions=True)
+                    )
                 self._loop.close()
 
     def close(self):
