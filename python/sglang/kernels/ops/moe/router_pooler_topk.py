@@ -26,7 +26,10 @@ import triton.language as tl
 from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_quant_op
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.gemm.bf16_splitk_gemm import bf16_splitk_gemm_partials
+from sglang.kernels.ops.gemm.bf16_splitk_gemm import (
+    bf16_splitk_gemm_partials,
+    fixed_rows,
+)
 from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
     _bm,
     flydsl_gemm,
@@ -49,7 +52,7 @@ def _reduce_route(
     BIAS,
     SCORES,
     IDS,
-    M: tl.constexpr,
+    M,
     N: tl.constexpr,
     SK: tl.constexpr,
     MULT: tl.constexpr,
@@ -86,7 +89,7 @@ def _reduce_route(
     tl.store(IDS + m * 8 + ks, selected_ids)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _route_preproject_epilogue(
     RP,
     DP,
@@ -97,7 +100,8 @@ def _route_preproject_epilogue(
     Y,
     Q,
     QS,
-    M: tl.constexpr,
+    rows,
+    FIXED_M: tl.constexpr,
     DN: tl.constexpr,
     DS: tl.constexpr,
     RS: tl.constexpr,
@@ -107,6 +111,7 @@ def _route_preproject_epilogue(
     NORM_EPS: tl.constexpr,
     QUANT: tl.constexpr,
 ):
+    M = FIXED_M if FIXED_M else rows
     pid = tl.program_id(0)
     if pid < M:
         _reduce_route(RP, BIAS, SCORES, IDS, M, 256, RS, MULT, SCALE, 1e-15, False)
@@ -135,7 +140,7 @@ def _route_preproject_epilogue(
             )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _joint_epilogue(
     P,
     BIAS,
@@ -147,7 +152,8 @@ def _joint_epilogue(
     QS,
     XS,
     WS,
-    M: tl.constexpr,
+    rows,
+    FIXED_M: tl.constexpr,
     SK: tl.constexpr,
     MULT: tl.constexpr,
     SCALE: tl.constexpr,
@@ -155,6 +161,7 @@ def _joint_epilogue(
     QUANT: tl.constexpr,
     FP8: tl.constexpr,
 ):
+    M = FIXED_M if FIXED_M else rows
     pid = tl.program_id(0)
     s = tl.arange(0, SK)
     if pid < M:
@@ -264,6 +271,7 @@ def router_pooler_topk(
         expert_input,
         *(quant_out or (expert_input, expert_input)),
         m,
+        fixed_rows(m),
         n,
         8,
         64,
@@ -332,6 +340,7 @@ def _router_topk_completed_pooler(
         expert_input,
         *(quant_out or (expert_input, expert_input)),
         m,
+        fixed_rows(m),
         n,
         dp.shape[0] if dp.dim() == 3 else 1,
         64,
@@ -424,6 +433,7 @@ def _joint_finish(
         *(quant_out or (expert_input, expert_input)),
         *(fp8_scales or (expert_input, expert_input)),
         m,
+        fixed_rows(m),
         sk,
         multiplier,
         scale,

@@ -11,12 +11,20 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+def fixed_rows(m: int) -> int:
+    """``FIXED_M`` of the small-row kernels: the row count while a graph is captured (decode and verify replay a few
+    row counts), else 0. An eager prefill can have any row count, and compiling for each one would hold back every
+    running request; the kernel then reads ``rows`` at run time."""
+    return m if torch.cuda.is_current_stream_capturing() else 0
+
+
+@triton.jit(do_not_specialize=["rows"])
 def _dense_partial(
     X,
     W,
     P,
-    M: tl.constexpr,
+    rows,
+    FIXED_M: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
     BM: tl.constexpr,
@@ -25,6 +33,7 @@ def _dense_partial(
     SK: tl.constexpr,
     CACHE: tl.constexpr,
 ):
+    M = FIXED_M if FIXED_M else rows
     pn, pm, pk = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     m = pm * BM + tl.arange(0, BM)
     n = pn * BN + tl.arange(0, BN)
@@ -61,6 +70,7 @@ def bf16_splitk_gemm_partials(
         weight,
         partials,
         m,
+        fixed_rows(m),
         n,
         k,
         16,
