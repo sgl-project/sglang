@@ -1347,8 +1347,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if poll == KVPoll.Bootstrapping:
                 pass
             elif poll == KVPoll.WaitingForInput:
-                decode_req.waiting_for_input = True
-                decode_req.req.time_stats.set_bootstrap_done_time()
+                if not decode_req.waiting_for_input:
+                    decode_req.waiting_for_input = True
+                    decode_req.req.time_stats.set_bootstrap_done_time()
             elif poll == KVPoll.Failed:
                 error_message = f"Decode handshake failed for request rank={self.tp_rank} {decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
                 is_propagated = False
@@ -1558,20 +1559,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         failed_reqs = []
         preallocated_reqs = []
-        indices_to_remove = set()
 
-        # Sort by priority before any index-based bookkeeping so that both the
-        # abort-scan loop and the preallocation loop operate on the same order.
-        queue = list(self.queue.items())
+        queue = self.queue.items()
         if self.scheduler.enable_priority_scheduling:
+            queue = list(queue)
             priority_sign = (
                 1 if self.scheduler.schedule_low_priority_values_first else -1
             )
             queue.sort(key=lambda r: r.req.priority * priority_sign)
             self.queue.reorder(queue)
 
-        # First, remove all failed requests from the queue
-        for i, decode_req in enumerate(queue):
+        # Check every failure even if the first ready receiver will block.
+        # Keep the eligible receivers in queue order for the admission pass.
+        ready = []
+        for decode_req in queue:
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
             if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
@@ -1582,22 +1583,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.kv_receiver.clear()
                 decode_req.kv_receiver = None
                 failed_reqs.append(decode_req)
-                indices_to_remove.add(i)
+            elif decode_req.waiting_for_input:
+                ready.append(decode_req)
 
-        # Then, preallocate the remaining requests if possible
         scan = None
         running_loras = None
         self.host_pool_blocked = False
-        for i, decode_req in enumerate(queue):
-            if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
-                continue
-
-            if i in indices_to_remove:
-                continue
-
-            if not decode_req.waiting_for_input:
-                continue
-
+        for decode_req in ready:
             if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
                 break
 
@@ -1621,7 +1613,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     self.host_pool_blocked = True
                     break
                 preallocated_reqs.append(decode_req)
-                indices_to_remove.add(i)
                 if running_loras is not None:
                     running_loras.add(decode_req.req.lora_id)
                 continue
@@ -1674,7 +1665,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.kv_receiver.clear()
                 decode_req.kv_receiver = None
                 failed_reqs.append(decode_req)
-                indices_to_remove.add(i)
                 continue
 
             if self.scheduler.enable_decode_hicache:
@@ -1750,7 +1740,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 )
             scan.device_count += 1
             preallocated_reqs.append(decode_req)
-            indices_to_remove.add(i)
             if running_loras is not None:
                 running_loras.add(decode_req.req.lora_id)
 
