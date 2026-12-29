@@ -2,9 +2,6 @@ from __future__ import annotations
 
 import torch
 
-from sglang.kernels.jit.utils import (
-    is_arch_support_pdl,
-)
 from sglang.kernels.ops.elementwise.row_scale import _jit_row_scale_module
 
 
@@ -15,6 +12,6 @@ def row_compact_bf16(x: torch.Tensor, out: torch.Tensor | None = None) -> torch.
     reshape would otherwise run on such inputs."""
     if out is None:
         out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
-    module = _jit_row_scale_module(is_arch_support_pdl())
+    module = _jit_row_scale_module()
     module.run_compact(x, out)
     return out

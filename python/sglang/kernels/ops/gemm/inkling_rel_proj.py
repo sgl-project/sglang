@@ -1,8 +1,7 @@
-"""CUDA-JIT latency-lean rel_logits projection for SMALL token counts, with
+"""JIT latency-lean rel_logits projection for SMALL token counts, with
 the optional log-scaling tau prescale folded in registers. See
-csrc/tml/inkling_rel_proj.cuh; cuBLAS keeps everything above the measured
-small-t band (an earlier bandwidth-oriented custom kernel lost to it at every
-size)."""
+csrc/inkling/inkling_rel_proj.cuh; cuBLAS keeps everything above the measured
+small-t band."""
 
 from __future__ import annotations
 
@@ -12,7 +11,6 @@ import torch
 
 from sglang.kernels.jit.utils import (
     cache_once,
-    empty_sentinel,
     is_arch_support_pdl,
     load_jit,
     make_cpp_args,
@@ -23,8 +21,8 @@ if TYPE_CHECKING:
 
 
 @cache_once
-def _jit_rel_proj_module(d_rel: int, use_pdl: bool) -> Module:
-    args = make_cpp_args(d_rel, use_pdl)
+def _jit_rel_proj_module(d_rel: int) -> Module:
+    args = make_cpp_args(d_rel, is_arch_support_pdl())
     return load_jit(
         "inkling_rel_proj",
         *args,
@@ -47,7 +45,6 @@ def rel_proj_small_t(
         out = torch.empty(
             (r.shape[0], r.shape[1], proj.shape[1]), dtype=r.dtype, device=r.device
         )
-    module = _jit_rel_proj_module(r.shape[2], is_arch_support_pdl())
-    sh = tau if tau is not None else empty_sentinel(r.device, torch.float32)
-    module.run(r, sh, proj, out)
+    module = _jit_rel_proj_module(r.shape[2])
+    module.run(r, tau, proj, out)
     return out
