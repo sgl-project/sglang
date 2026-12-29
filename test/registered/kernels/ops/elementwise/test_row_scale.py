@@ -57,6 +57,20 @@ def test_dispatch_through_apply_log_scaling_tau():
         assert torch.equal(out, ref)
 
 
+def test_apply_log_scaling_tau_4d_inner_noncontig():
+    """Non-contiguous 4D inner dims in apply_log_scaling_tau do not misread
+    memory via as_strided."""
+    from sglang.kernels.ops.elementwise.row_scale import apply_log_scaling_tau
+
+    torch.manual_seed(0)
+    x4_base = torch.randn((4, 2, 3, 8), device="cuda", dtype=torch.bfloat16)
+    x4 = x4_base[:, :, :2, :]  # stride (48, 24, 8, 1): non-contiguous dim 1
+    tau4 = 1.0 + 0.1 * torch.rand((4, 1, 1, 1), device="cuda", dtype=torch.float32)
+    expected = (x4.float() * tau4).to(torch.bfloat16)
+    assert torch.equal(apply_log_scaling_tau(x4, tau4), expected)
+    assert torch.equal(apply_log_scaling_tau(x4, tau4.reshape(4)), expected)
+
+
 if __name__ == "__main__":
     import sys
 

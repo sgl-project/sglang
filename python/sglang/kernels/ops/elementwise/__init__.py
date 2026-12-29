@@ -33,11 +33,17 @@ for _op in (
     register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="qwen4_gate")
 del _op
 register_op(
-    "elementwise.row_scale_bf16", KernelBackend.JIT, spec.CUDA_ONLY, module="row_scale"
+    "elementwise.row_scale_bf16",
+    KernelBackend.JIT,
+    spec.CUDA_OR_HIP,
+    module="row_scale",
 )
 register_op("elementwise.row_sum", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op(
-    "elementwise.apply_log_scaling_tau", KernelBackend.TRITON, module="row_scale"
+    "elementwise.apply_log_scaling_tau",
+    KernelBackend.TRITON,
+    spec.CUDA_OR_HIP,
+    module="row_scale",
 )
 register_op("elementwise.sam_rel_pos_bias", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("elementwise.window_unpartition_add", KernelBackend.JIT, spec.CUDA_ONLY)

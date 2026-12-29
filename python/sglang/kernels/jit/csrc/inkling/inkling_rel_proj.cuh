@@ -1,3 +1,5 @@
+#pragma once
+
 // Latency-lean rel_logits projection for SMALL token counts:
 // out[t, h, :] = bf16(sum_d fp32(r[t, h, d]) * fp32(proj[d, :])) with an
 // optional per-token tau prescale folded in registers (the shipped prescale
@@ -12,7 +14,7 @@
 // dispatched inside its measured small-t band; large t stays on cuBLAS.
 
 #include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice
-#include <sgl_kernel/utils.h>   // For RuntimeCheck, div_ceil
+#include <sgl_kernel/utils.h>   // For CHECK_HOST, div_ceil
 
 #include <sgl_kernel/type.cuh>   // For bf16_t/fp32_t aliases
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel, PDL helpers
@@ -20,6 +22,7 @@
 
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/optional.h>
 
 #include <cstdint>
 
@@ -27,6 +30,7 @@ namespace sglang {
 
 constexpr uint32_t kRpVec = 8;  // bf16x8 = 16 B
 constexpr uint32_t kRpBlock = 256;
+constexpr int64_t kRpAlignBytes = sizeof(device::AlignedVector<bf16_t, kRpVec>);
 
 template <int kDRel, bool kUsePDL, bool kHasTau>
 __global__ __launch_bounds__(kRpBlock, 1) void rel_proj_small_t_kernel(
@@ -90,44 +94,57 @@ __global__ __launch_bounds__(kRpBlock, 1) void rel_proj_small_t_kernel(
 template <int kDRel, bool kUsePDL>
 void rel_proj_small_t(
     tvm::ffi::TensorView r,
-    tvm::ffi::TensorView tau,  // numel-0 sentinel = no prescale
+    tvm::ffi::Optional<tvm::ffi::TensorView> tau,
     tvm::ffi::TensorView proj,
     tvm::ffi::TensorView out) {
+  static_assert(kDRel % static_cast<int>(kRpVec) == 0, "d_rel must be a vector multiple (r loads are 16B)");
+
   using namespace host;
+
   auto T = SymbolicSize{"t"};
   auto H = SymbolicSize{"h"};
-  auto D = SymbolicSize{"d_rel"};
   auto E = SymbolicSize{"e"};
   auto dev = SymbolicDevice{};
   dev.set_options<kDLGPU>();
 
-  TensorMatcher({T, H, D}).with_dtype<bf16_t>().with_device(dev).with_strides({-1, D, 1}).verify(r);
-  TensorMatcher({D, E}).with_dtype<bf16_t>().with_device(dev).verify(proj);
-  TensorMatcher({T, H, E}).with_dtype<bf16_t>().with_device(dev).verify(out);
+  TensorMatcher({T, H, kDRel})  //
+      .with_dtype<bf16_t>()
+      .with_device(dev)
+      .with_strides({-1, kDRel, 1})
+      .ensure_alignment(kRpAlignBytes)
+      .verify(r);
+  TensorMatcher({kDRel, E})  //
+      .with_dtype<bf16_t>()
+      .with_device(dev)
+      .ensure_alignment(kRpAlignBytes)
+      .verify(proj);
+  TensorMatcher({T, H, E})  //
+      .with_dtype<bf16_t>()
+      .with_device(dev)
+      .ensure_alignment(kRpAlignBytes)
+      .verify(out);
 
-  const uint32_t t = static_cast<uint32_t>(T.unwrap());
-  const uint32_t h = static_cast<uint32_t>(H.unwrap());
-  const uint32_t e = static_cast<uint32_t>(E.unwrap());
-  RuntimeCheck(D.unwrap() == kDRel, "d_rel must be ", kDRel);
-  static_assert(kDRel % static_cast<int>(kRpVec) == 0, "d_rel must be a vector multiple (r loads are 16B)");
-  RuntimeCheck(e % kRpVec == 0, "e must be a multiple of ", kRpVec);
-  RuntimeCheck((r.stride(0) * 2) % 16 == 0, "r token stride must keep 16B alignment");
-  RuntimeCheck(std::bit_cast<intptr_t>(r.data_ptr()) % 16 == 0, "r not 16B aligned");
-  RuntimeCheck(std::bit_cast<intptr_t>(proj.data_ptr()) % 16 == 0, "proj not 16B aligned");
-
-  const bool has_tau = tau.numel() > 0;
+  const auto has_tau = tau.has_value();
   if (has_tau) {
-    TensorMatcher({T}).with_dtype<fp32_t>().with_device(dev).verify(tau);
+    TensorMatcher({T})  //
+        .with_dtype<fp32_t>()
+        .with_device(dev)
+        .verify(*tau);
   }
 
-  const uint32_t total = t * h * (e / kRpVec);
-  const uint32_t grid = div_ceil(total, kRpBlock);
+  const auto t = static_cast<uint32_t>(T.unwrap());
+  const auto h = static_cast<uint32_t>(H.unwrap());
+  const auto e = static_cast<uint32_t>(E.unwrap());
+  CHECK_HOST(e > 0 && e % kRpVec == 0) << e;
+
+  const auto total = t * h * (e / kRpVec);
+  const auto grid = div_ceil(total, kRpBlock);
   auto launch = [&](auto kernel) {
     LaunchKernel(grid, kRpBlock, dev.unwrap())
         .enable_pdl(kUsePDL)(
             kernel,
             static_cast<const bf16_t*>(r.data_ptr()),
-            has_tau ? static_cast<const fp32_t*>(tau.data_ptr()) : nullptr,
+            has_tau ? static_cast<const fp32_t*>(tau.value().data_ptr()) : nullptr,
             static_cast<const bf16_t*>(proj.data_ptr()),
             static_cast<bf16_t*>(out.data_ptr()),
             r.stride(0),
