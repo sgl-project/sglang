@@ -1,5 +1,6 @@
 """gfx942's row-major BF16 launches at Muse Spark's TP4 decode shapes (bf16_tiled_small_m_gemm): every launch
-against an FP32 reference, the joint router + pooler GEMM against the separate one, and the linear layers' dispatch."""
+against an FP32 reference, the joint router + pooler GEMM against the separate one, the linear layers' dispatch,
+CUDA-graph replay, and the batch-invariant mode, which must not use them."""
 
 import sys
 
@@ -51,15 +52,15 @@ def test_launch_matches_an_fp32_reference(shape, rows):
     assert _error(partials.sum(0), want) < 1e-5
 
 
-@pytest.mark.parametrize("rows", [1, 2, 7, 9, 16, 17, 31, 32])
+@pytest.mark.parametrize("rows", [1, 2, 7, 8, 9, 15, 16, 17, 24, 31, 32])
 def test_joint_router_pooler_matches_the_separate_gemms(rows):
     from sglang.kernels.ops.moe import router_pooler_topk as rp
 
     g = torch.Generator(device="cuda").manual_seed(3)
     router = torch.randn((8192, 256), device="cuda", generator=g) * 0.02
     pooler, x = _bf16(4096, 8192, seed=4, scale=0.02), _bf16(rows, 8192, seed=rows)
-    bias = torch.zeros(256, device="cuda")
-    norm = torch.ones(4096, dtype=torch.bfloat16, device="cuda")
+    bias = torch.randn(256, device="cuda", generator=g) * 0.01
+    norm = 1.0 + _bf16(4096, seed=6, scale=0.05)
     packed = rp.pack_joint_router_pooler_weight(router, pooler)
     assert rp.joint_router_pooler_applies(x, packed)
     args = bias, norm, 1.0, 1.0, 1e-6
@@ -73,8 +74,12 @@ def test_joint_router_pooler_matches_the_separate_gemms(rows):
 @pytest.mark.parametrize("shape", [QKV, O_PROJ])
 def test_linear_layers_use_the_launches_up_to_32_rows(shape, monkeypatch):
     from sglang.srt.layers.quantization import unquant
+    from sglang.srt.rocm_muse_spark import model as muse
 
-    monkeypatch.setattr(unquant, "_gfx950_rowmajor_weight_shapes", {shape})
+    monkeypatch.setattr(unquant, "_gfx950_rowmajor_weight_shapes", set())
+    unquant.register_gfx950_unquantized_gemm_shapes(
+        rowmajor_weights=muse._GFX942_ROWMAJOR_LINEAR_SHAPES
+    )
     calls, run = [], unquant.rowmajor_gemm
 
     def record(x, weight):
@@ -86,11 +91,39 @@ def test_linear_layers_use_the_launches_up_to_32_rows(shape, monkeypatch):
     layer.weight = torch.nn.Parameter(_bf16(*shape, seed=5, scale=0.02), False)
     method = unquant.UnquantizedLinearMethod()
     method.process_weights_after_loading(layer)
-    for rows in (1, 32, 33, 64):
+    for rows in (1, 16, 17, 32, 33, 64):
         x = _bf16(rows, shape[1], seed=rows)
         out = method.apply(layer, x)
         assert _error(out, x.float() @ layer.weight.float().T) < 3e-3
-    assert calls == [1, 32]
+    assert calls == [1, 16, 17, 32]
+
+
+@pytest.mark.parametrize("shape,rows", [(QKV, 8), (O_PROJ, 17), (UNPOOLER, 32)])
+def test_graph_replay_runs_the_launch_on_new_data(shape, rows):
+    from sglang.kernels.ops.gemm import bf16_tiled_small_m_gemm as gemm
+
+    weight, x = _bf16(*shape, seed=1, scale=0.02), _bf16(rows, shape[1], seed=2)
+    gemm.rowmajor_gemm(x, weight)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = gemm.rowmajor_gemm(x, weight)
+    x.copy_(_bf16(rows, shape[1], seed=3))
+    graph.replay()
+    assert torch.equal(out, gemm.rowmajor_gemm(x, weight))
+
+
+def test_batch_invariant_mode_does_not_use_the_launches(monkeypatch):
+    from sglang.kernels.ops.gemm import bf16_tiled_small_m_gemm as gemm
+    from sglang.kernels.ops.moe import router_pooler_topk as rp
+
+    cases = [(shape, m) for shape in (QKV, O_PROJ) for m in (1, 16, 17, 32)]
+    cases.append((UNPOOLER, 32))
+    operands = [(_bf16(m, s[1], seed=m), _bf16(*s, seed=1)) for s, m in cases]
+    assert all(gemm.rowmajor_gemm_applies(x, w) for x, w in operands)
+    monkeypatch.setattr(gemm, "is_batch_invariant_mode_enabled", lambda: True)
+    assert not any(gemm.rowmajor_gemm_applies(x, w) for x, w in operands)
+    x, packed = operands[0]
+    assert x.shape[0] == 1 and not rp.joint_router_pooler_applies(x, packed)
 
 
 if __name__ == "__main__":
