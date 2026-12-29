@@ -2351,9 +2351,12 @@ class UnifiedRadixCache(BasePrefixCache):
                 insert_params=insert_params,
             )
 
+        # token_ids already owns a snapshot of the checkpoint.
         radix_key = RadixKey.from_req(
             req,
-            token_ids[:effective_cache_len],
+            token_ids
+            if effective_cache_len == len(token_ids)
+            else token_ids[:effective_cache_len],
             is_bigram=self.tree_core.is_eagle,
         )
 
@@ -2467,19 +2470,19 @@ class UnifiedRadixCache(BasePrefixCache):
             # The second insert can deduplicate more of the state block.
             rebind_end = page_aligned_len
 
-        # Split the leaf at the prompt boundary so eviction can drop the output
-        # KV without the prompt. prev_prefix_len keeps the overlapping indices
-        # from being freed as duplicates.
-        prompt_key = RadixKey.from_req(
-            req,
-            req.origin_input_ids,
-            is_bigram=self.tree_core.is_eagle,
-        ).page_aligned(self.page_size)
+        # Only build a prompt key for an interior split. Since the insert
+        # ends on a page, rounding down the prompt cannot change this test.
+        prompt_len = len(req.origin_input_ids) - int(radix_key.is_bigram)
         if (
             len(self._components_tuple) == 1
             and self._components_tuple[0].component_type == BASE_COMPONENT_TYPE
-            and 0 < len(prompt_key) < len(radix_key)
+            and self.page_size <= prompt_len < len(radix_key)
         ):
+            prompt_key = RadixKey.from_req(
+                req,
+                req.origin_input_ids,
+                is_bigram=self.tree_core.is_eagle,
+            ).page_aligned(self.page_size)
             self.insert(
                 replace(
                     insert_params,
