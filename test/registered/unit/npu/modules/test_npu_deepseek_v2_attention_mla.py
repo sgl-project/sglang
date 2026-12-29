@@ -738,11 +738,11 @@ class TestForwardMlaCore(CustomTestCase):
 
 
 class TestForwardDsaPrepare(CustomTestCase):
-    def _run(self, m, prev_topk: Any = None):
+    def _run(self, m, prev_topk: Any = None, *, cp=False):
         with (
             patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
             patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
-            patch.object(mod, "dsa_use_prefill_cp", return_value=False),
+            patch.object(mod, "dsa_use_prefill_cp", return_value=cp),
             patch.object(
                 mod,
                 "batch_matmul_transpose",
@@ -785,7 +785,7 @@ class TestForwardDsaPrepare(CustomTestCase):
             _,
             zero_allocator,
             _,
-            mla_preprocess_used,
+            kv_cache_written,
         ) = self._run(m)
 
         assert isinstance(q_pe, torch.Tensor)
@@ -796,8 +796,33 @@ class TestForwardDsaPrepare(CustomTestCase):
         self.assertEqual(tuple(k_nope.shape), (_TOKENS, 1, _KV_LORA))
         self.assertEqual(topk_indices, "topk")
         self.assertEqual(zero_allocator, "zero")
-        self.assertFalse(mla_preprocess_used)
+        self.assertFalse(kv_cache_written)
         m.indexer.assert_called_once()
+
+    def test_cp_writes_kv_once(self):
+        for written in (True, False):
+            m = _module(indexer=MagicMock(return_value="topk"))
+            m.rebuild_cp_kv_cache = MagicMock(side_effect=lambda _, __, k, pe: (k, pe))
+            pool = SimpleNamespace(try_store_cp_dsa_kv=MagicMock(return_value=written))
+            with (
+                self.subTest(written=written),
+                patch.object(mod, "get_token_to_kv_pool", return_value=pool),
+                patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
+                patch.object(mod.forward_context, "get_attn_backend"),
+                patch.object(mod, "get_mla_dcp_backend", return_value=_dcp_backend()),
+                patch.object(mod, "forward_mla_attention_npu") as attention,
+                patch.object(
+                    mod,
+                    "batch_matmul_transpose",
+                    return_value=_zeros(_TOKENS, _HEADS, _V_DIM),
+                ),
+            ):
+                attention.return_value = _zeros(_TOKENS, _HEADS, _KV_LORA)
+                mod.forward_dsa_core_npu(m, *self._run(m, cp=True))
+                pool.try_store_cp_dsa_kv.assert_called_once()
+                self.assertEqual(m.rebuild_cp_kv_cache.called, not written)
+                attention.assert_called_once()
+                self.assertIs(attention.call_args.kwargs["save_kv_cache"], not written)
 
     def test_skip_topk_reuses_previous_indices(self):
         m = _module(skip_topk=True)
@@ -978,7 +1003,7 @@ class TestForwardDsaCore(CustomTestCase):
                 forward_batch=_forward_batch(attn_dcp_metadata=metadata),
                 zero_allocator="zero",
                 positions=torch.arange(_TOKENS),
-                mla_preprocess_used=False,
+                kv_cache_written=False,
             )
         return result, metadata, gather
 

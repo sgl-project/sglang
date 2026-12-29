@@ -38,6 +38,7 @@ if TYPE_CHECKING:
         HostKVPool,
     )
     from sglang.srt.layers.radix_attention import RadixAttention
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 if is_npu():
     import torch_npu
@@ -1737,6 +1738,24 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             dtype=self.dtype,
         )
 
+    def try_store_cp_dsa_kv(
+        self,
+        layer: "RadixAttention",
+        batch: "ForwardBatch",
+        k_nope: torch.Tensor,
+        k_pe: torch.Tensor,
+    ) -> bool:
+        if (
+            not self.dsa_kv_cache_store_c8
+            or self.enable_sparsity_driven_kv_offload
+            or getattr(self, "layer_shard_enabled", False)
+        ):
+            return False
+
+        loc, _, _ = unwrap_write_loc(batch.out_cache_loc)
+        self._set_kv_buffer_npu(layer, layer.layer_id, loc, k_nope, k_pe, cp_batch=batch)
+        return True
+
     def set_kv_buffer(
         self,
         layer: "RadixAttention",
@@ -1756,6 +1775,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         loc: torch.Tensor,
         cache_k: torch.Tensor,
         cache_v: Optional[torch.Tensor],
+        *,
+        cp_batch: Optional["ForwardBatch"] = None,
     ):
         """Write a layer's KV on the separated/combined/NZ ascend layouts."""
         if self.dsa_kv_cache_store_c8:
@@ -1764,6 +1785,14 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                     [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
                 )
             packed = self._pack_dsa_quant_kv_cache(cache_k, cache_v)
+            if cp_batch is not None:
+                from sglang.srt.layers.cp.base import get_cp_strategy
+
+                # Gather raw bytes, including BF16 RoPE and FP32 scales.
+                # The strategy discards padding and restores token order.
+                packed = get_cp_strategy().gather_kv_cache(
+                    packed.view(torch.uint8), cp_batch
+                ).view(self.dtype)
             self._scatter_cache(
                 self.k_buffer[self._kv_local_offset(layer_id)].view(
                     -1, 1, self.kv_cache_dim

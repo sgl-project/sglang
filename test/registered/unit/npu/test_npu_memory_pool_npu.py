@@ -1003,6 +1003,33 @@ class TestMLASetKvBuffer(CustomTestCase):
         self.assertIsNotNone(pool.kr_cache_dim)
         self.assertEqual(dst.shape[-1], pool.kv_cache_dim + pool.kr_cache_dim)
 
+    def test_cp_gathers_packed_kv_before_write(self):
+        from sglang.srt.layers.cp import base
+
+        pool = object.__new__(NPUMLATokenToKVPool)
+        pool.dsa_kv_cache_store_c8 = True
+        pool.enable_sparsity_driven_kv_offload = False
+        pool.start_layer, pool.kv_cache_dim, pool.dtype = 0, 4, torch.int8
+        pool.k_buffer = torch.empty(1, 2, 4, dtype=pool.dtype)
+        batch = SimpleNamespace(out_cache_loc=torch.tensor([1, 0]))
+        k, pe = torch.zeros(1, 2), torch.zeros(1, 2)
+        rows = torch.arange(8, dtype=torch.uint8).view(2, 4)
+        local = rows[:1].view(pool.dtype)
+        with (
+            patch.object(pool, "_pack_dsa_quant_kv_cache", return_value=local),
+            patch.object(base, "get_cp_strategy") as strategy,
+            patch.object(pool, "_scatter_cache") as write,
+        ):
+            gather = strategy.return_value.gather_kv_cache
+            gather.return_value = rows
+            self.assertTrue(pool.try_store_cp_dsa_kv(_layer(), batch, k, pe))
+
+        torch.testing.assert_close(gather.call_args.args[0], rows[:1])
+        write.assert_called_once()
+        _, loc, packed = write.call_args.args
+        torch.testing.assert_close(loc.flatten(), batch.out_cache_loc)
+        torch.testing.assert_close(packed.squeeze(1), rows.view(torch.int8))
+
     def test_fp8_pack_write(self):
         kv_lora_rank = 128
         kv_cache_dim = kv_lora_rank + kv_lora_rank // 128 * 4 + 8 * 2
