@@ -194,64 +194,64 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     ],
   };
 
-  // ==== 2. Style helper (dark-mode-aware) ====
-  const makeStyles = (isDark) => ({
+  // ==== 2. Styles. Colors, radii, and type sizes come from the --sg-* tokens in custom.css ====
+  const s = {
     container: { maxWidth: "900px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "3px" },
     card: {
       padding: "8px 12px",
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      borderRadius: "4px",
-      display: "flex", flexWrap: "wrap", alignItems: "center", gap: "10px",
-      background: isDark ? "#242424" : "#fff",
+      border: "1px solid var(--sg-line)",
+      borderRadius: "var(--sg-radius-card)",
+      display: "flex", flexWrap: "wrap", alignItems: "center", gap: "10px var(--sg-label-gap)",
+      background: "var(--sg-surface)",
     },
     cardColumn: {
       padding: "8px 12px",
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      borderRadius: "4px",
+      border: "1px solid var(--sg-line)",
+      borderRadius: "var(--sg-radius-card)",
       display: "flex", flexDirection: "column", gap: "8px",
-      background: isDark ? "#242424" : "#fff",
+      background: "var(--sg-surface)",
     },
-    title: { fontSize: "12px", fontWeight: "600", minWidth: "108px", flexShrink: 0, color: isDark ? "#ededed" : "#171717" },
-    vendorRow: { display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: "6px 10px" },
+    title: { fontSize: "var(--sg-text-md)", fontWeight: "600", minWidth: "var(--sg-label-col)", flexShrink: 0, color: "var(--sg-ink)" },
+    vendorRow: { display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: "6px var(--sg-label-gap)" },
     vendorRowSeparated: {
-      display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: "6px 10px",
+      display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: "6px var(--sg-label-gap)",
       paddingTop: "8px",
-      borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"}`,
+      borderTop: "1px solid var(--sg-hairline)",
     },
-    selectorRow: { display: "flex", alignItems: "flex-start", gap: "6px 10px", flexWrap: "wrap" },
+    selectorRow: { display: "flex", alignItems: "flex-start", gap: "6px var(--sg-label-gap)", flexWrap: "wrap" },
     selectorRowSeparated: {
-      display: "flex", alignItems: "flex-start", gap: "6px 10px", flexWrap: "wrap",
+      display: "flex", alignItems: "flex-start", gap: "6px var(--sg-label-gap)", flexWrap: "wrap",
       paddingTop: "8px",
-      borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"}`,
+      borderTop: "1px solid var(--sg-hairline)",
     },
     selectorRowLabel: {
       display: "flex", alignItems: "center",
-      fontSize: "11.5px", fontWeight: 600, lineHeight: "14px",
-      width: "108px", minHeight: "28px", flexShrink: 0,
+      fontSize: "var(--sg-text-md)", fontWeight: 500, lineHeight: "16px",
+      width: "var(--sg-label-col)", minHeight: "28px", flexShrink: 0,
       textWrap: "balance",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      color: "var(--sg-muted)",
     },
     fixedChoicePill: {
       display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: "4px 6px",
       maxWidth: "100%", minHeight: "28px", boxSizing: "border-box",
-      padding: "5px 10px", borderRadius: "6px",
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      background: isDark ? "#181818" : "#f5f5f5",
-      color: isDark ? "#ededed" : "#171717",
-      fontSize: "12px", fontWeight: 500, lineHeight: "16px",
+      padding: "5px 10px", borderRadius: "var(--sg-radius-control)",
+      border: "1px solid var(--sg-line)",
+      background: "var(--sg-well)",
+      color: "var(--sg-ink)",
+      fontSize: "var(--sg-text-md)", fontWeight: 500, lineHeight: "16px",
     },
     fixedChoiceDot: {
       width: "6px", height: "6px", borderRadius: "50%",
-      background: isDark ? "#E85D4D" : "#D45D44",
+      background: "var(--sg-dot)",
       alignSelf: "center", flexShrink: 0,
     },
     // Fixed width so every row's chips start at the same x regardless of the
     // group name ("BLACKWELL" is the widest).
     vendorLabel: {
       display: "flex", alignItems: "center",
-      fontSize: "10px", fontWeight: "600", lineHeight: "16px",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
-      width: "108px", minHeight: "28px", flexShrink: 0,
+      fontSize: "var(--sg-text-xs)", fontWeight: "600", lineHeight: "16px",
+      color: "var(--sg-muted)",
+      width: "var(--sg-label-col)", minHeight: "28px", flexShrink: 0,
       textTransform: "uppercase", letterSpacing: "0.05em",
     },
     hwItemsRow: {
@@ -261,101 +261,101 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       padding: "5px 10px",
       maxWidth: "100%", minHeight: "28px", boxSizing: "border-box",
       borderWidth: "1px", borderStyle: "solid",
-      borderRadius: "6px", cursor: "pointer",
+      borderRadius: "var(--sg-radius-control)", cursor: "pointer",
       display: "inline-flex", flexDirection: "row", flexWrap: "wrap",
       alignItems: "center", justifyContent: "flex-start", gap: "2px 6px",
-      fontWeight: "500", fontSize: "12px", lineHeight: "16px",
+      fontWeight: "500", fontSize: "var(--sg-text-md)", lineHeight: "16px",
       userSelect: "none", textAlign: "left",
     },
     multiChipBase: {
       padding: "5px 10px",
       maxWidth: "100%", minHeight: "28px", boxSizing: "border-box",
       borderWidth: "1px", borderStyle: "solid",
-      borderRadius: "6px", cursor: "pointer",
+      borderRadius: "var(--sg-radius-control)", cursor: "pointer",
       display: "inline-flex", flexDirection: "row", flexWrap: "wrap",
       alignItems: "center", justifyContent: "flex-start", gap: "2px 5px",
-      fontWeight: "500", fontSize: "12px", lineHeight: "16px",
+      fontWeight: "500", fontSize: "var(--sg-text-md)", lineHeight: "16px",
       userSelect: "none", textAlign: "left",
     },
     inlineTextInput: {
       width: "100%", maxWidth: "420px", height: "28px",
       padding: "4px 10px", boxSizing: "border-box",
-      borderRadius: "6px", fontSize: "12.5px", lineHeight: "18px",
+      borderRadius: "var(--sg-radius-control)", fontSize: "var(--sg-text-sm)", lineHeight: "18px",
       fontFamily: "var(--sg-mono)",
-      background: isDark ? "#181818" : "#fff",
-      color: isDark ? "#ededed" : "#171717",
-      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
+      background: "var(--sg-field)",
+      color: "var(--sg-ink)",
+      border: "1px solid var(--sg-ctrl-line)",
     },
     rowCaption: {
       flexBasis: "100%", margin: "2px 0 0",
-      fontSize: "12px", lineHeight: "1.5",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-sm)", lineHeight: "1.5",
+      color: "var(--sg-muted)",
     },
     cardNote: {
       display: "flex", alignItems: "flex-start", gap: "7px",
       paddingTop: "8px",
-      borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"}`,
-      fontSize: "12px", lineHeight: "1.5",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      borderTop: "1px solid var(--sg-hairline)",
+      fontSize: "var(--sg-text-sm)", lineHeight: "1.5",
+      color: "var(--sg-muted)",
     },
     commandFormatLabel: {
-      fontSize: "11px", fontWeight: 600, letterSpacing: "0.02em",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-xs)", fontWeight: 600, letterSpacing: "0.02em",
+      color: "var(--sg-muted)",
       padding: "2px 2px",
     },
     stackedChoiceBase: {
       padding: "6px 10px",
       maxWidth: "100%", boxSizing: "border-box",
       borderWidth: "1px", borderStyle: "solid",
-      borderRadius: "6px", cursor: "pointer",
+      borderRadius: "var(--sg-radius-control)", cursor: "pointer",
       display: "inline-flex", flexDirection: "column",
       alignItems: "flex-start", justifyContent: "flex-start", gap: "2px",
-      fontWeight: "500", fontSize: "12px", lineHeight: "1.3",
+      fontWeight: "500", fontSize: "var(--sg-text-md)", lineHeight: "1.3",
       userSelect: "none", textAlign: "left",
     },
     checked: { background: "#C54E36", color: "white", borderColor: "#C54E36" },
-    disabled: { cursor: "not-allowed", opacity: isDark ? 0.42 : 0.52 },
+    disabled: { cursor: "not-allowed", opacity: "var(--sg-disabled-opacity)" },
     hwSubtitle: {
-      fontSize: "10.5px", fontWeight: 400, lineHeight: "1.25",
+      fontSize: "var(--sg-text-xs)", fontWeight: 400, lineHeight: "1.25",
       whiteSpace: "normal", overflowWrap: "anywhere", flexShrink: 1, minWidth: 0,
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      color: "var(--sg-muted)",
     },
     commandWrap: {
       position: "relative", flex: "1 1 240px", minWidth: 0, maxWidth: "100%", boxSizing: "border-box",
-      background: isDark ? "#181818" : "#f5f5f5",
-      borderRadius: "6px",
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      background: "var(--sg-well)",
+      borderRadius: "var(--sg-radius-inner)",
+      border: "1px solid var(--sg-line)",
       overflow: "hidden",
     },
     commandHeader: {
       display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center",
       gap: "6px 10px",
       padding: "6px 10px",
-      borderBottom: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      background: isDark ? "#242424" : "#fafafa",
+      borderBottom: "1px solid var(--sg-line)",
+      background: "var(--sg-bar)",
     },
     commandFooter: {
       display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center",
       gap: "6px 12px",
       padding: "6px 10px",
-      borderTop: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      background: isDark ? "#242424" : "#fafafa",
-      fontSize: "12px",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      borderTop: "1px solid var(--sg-line)",
+      background: "var(--sg-bar)",
+      fontSize: "var(--sg-text-sm)",
+      color: "var(--sg-muted)",
     },
     ratingGroup: {
       display: "inline-grid",
       gridTemplateColumns: "minmax(50px, 1fr) 1px minmax(50px, 1fr)",
       alignItems: "center",
       borderRadius: "9999px",
-      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
-      background: isDark ? "#181818" : "#fff",
+      border: "1px solid var(--sg-ctrl-line)",
+      background: "var(--sg-field)",
     },
     ratingDivider: {
       width: "1px",
       height: "14px",
       alignSelf: "center",
-      background: isDark ? "#3f3f3f" : "#d4d4d4",
+      background: "var(--sg-ctrl-line)",
     },
     ratingButton: (vote, active, busy) => ({
       display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px",
@@ -366,14 +366,14 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       ...(active
         ? {
             background: vote === "up"
-              ? (isDark ? "#0f2e22" : "#d1fae5")
-              : (isDark ? "#431c10" : "#ffedd5"),
+              ? "var(--sg-ok-bg)"
+              : "var(--sg-down-bg)",
             color: vote === "up"
-              ? (isDark ? "#6ee7b7" : "#065f46")
-              : (isDark ? "#fdba74" : "#9a3412"),
+              ? "var(--sg-ok-ink)"
+              : "var(--sg-down-ink)",
           }
         : {}),
-      fontSize: "12px", fontWeight: active ? 600 : 500,
+      fontSize: "var(--sg-text-sm)", fontWeight: active ? 600 : 500,
       lineHeight: "1",
       cursor: busy ? "not-allowed" : "pointer",
       opacity: busy ? 0.6 : 1,
@@ -381,8 +381,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     commandPre: {
       padding: "12px 16px",
       fontFamily: "var(--sg-mono)",
-      fontSize: "12px", lineHeight: "1.5",
-      color: isDark ? "#ededed" : "#262626",
+      fontSize: "var(--sg-text-sm)", lineHeight: "1.5",
+      color: "var(--sg-ink)",
       whiteSpace: "pre-wrap", overflowX: "auto", margin: 0,
     },
     // Hanging indent: wrapped rows start at the flag column.
@@ -391,57 +391,29 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     // is on but --max-running-requests isn't set (SGLang then caps it at 48).
     mtpWarn: {
       display: "flex", alignItems: "flex-start", gap: "8px",
-      margin: "0 10px 10px", padding: "8px 12px", borderRadius: "8px",
-      fontSize: "12px", lineHeight: "1.65",
-      background: isDark ? "rgba(245, 158, 11, 0.14)" : "#fef3c7",
-      color: isDark ? "#fde68a" : "#92400e",
-      border: `1px solid ${isDark ? "rgba(245, 158, 11, 0.28)" : "#fcd34d"}`,
+      margin: "0 10px 10px", padding: "8px 12px", borderRadius: "var(--sg-radius-inner)",
+      fontSize: "var(--sg-text-sm)", lineHeight: "18px",
+      background: "var(--sg-warn-bg)",
+      color: "var(--sg-warn-ink)",
+      border: "1px solid var(--sg-warn-border)",
     },
     mtpError: {
       display: "flex", alignItems: "flex-start", gap: "8px",
-      margin: "0 10px 10px", padding: "8px 12px", borderRadius: "8px",
-      fontSize: "12px", lineHeight: "1.65",
-      background: isDark ? "rgba(239, 68, 68, 0.14)" : "#fef2f2",
-      color: isDark ? "#fecaca" : "#991b1b",
-      border: `1px solid ${isDark ? "rgba(248, 113, 113, 0.3)" : "#fca5a5"}`,
+      margin: "0 10px 10px", padding: "8px 12px", borderRadius: "var(--sg-radius-inner)",
+      fontSize: "var(--sg-text-sm)", lineHeight: "18px",
+      background: "var(--sg-err-bg)",
+      color: "var(--sg-err-ink)",
+      border: "1px solid var(--sg-err-border)",
     },
     mtpWarnIcon: {
-      display: "inline-flex", flexShrink: 0, marginTop: "2px",
+      display: "inline-flex", flexShrink: 0, marginTop: "1px", color: "var(--sg-warn-icon)",
     },
-    // Takes either a boolean (legacy `cell.verified`) or a status id — see
-    // VERIFY_LABEL / verifyStatusOf in section 3.
-    badge: (status) => ({
-      display: "inline-flex", alignItems: "center", gap: "6px",
-      minHeight: "22px", boxSizing: "border-box",
-      padding: "3px 8px", borderRadius: "10px",
-      background: {
-        verified:      isDark ? "#0f2e22" : "#d1fae5",
-        "in-progress": isDark ? "#1e3a8a" : "#dbeafe",
-        unverified:    isDark ? "#431c10" : "#fef3c7",
-        error:         isDark ? "#3b1114" : "#fee2e2",
-      }[verifyStatusOf(status)],
-      color: {
-        verified:      isDark ? "#6ee7b7" : "#065f46",
-        "in-progress": isDark ? "#bfdbfe" : "#1e40af",
-        unverified:    isDark ? "#fde68a" : "#92400e",
-        error:         isDark ? "#fca5a5" : "#991b1b",
-      }[verifyStatusOf(status)],
-      // The in-progress label is long; keep the pill on one line and let the
-      // header row wrap around it instead of breaking the text mid-badge.
-      fontSize: "11px", fontWeight: 600, lineHeight: "16px", whiteSpace: "nowrap",
-    }),
-    badgeDot: (status) => ({
-      width: "8px", height: "8px", borderRadius: "50%",
-      background: { verified: "#10b981", "in-progress": "#3b82f6", unverified: "#f59e0b", error: "#ef4444" }[
-        verifyStatusOf(status)
-      ],
-    }),
     iconButton: {
-      padding: "3px 10px",
+      minHeight: "26px", padding: "0 10px", boxSizing: "border-box",
       borderWidth: "1px", borderStyle: "solid",
-      borderRadius: "6px",
-      fontSize: "11px", fontWeight: 500, lineHeight: "16px", cursor: "pointer",
-      display: "inline-flex", alignItems: "center", gap: "5px",
+      borderRadius: "var(--sg-radius-control)",
+      fontSize: "var(--sg-text-sm)", fontWeight: 500, lineHeight: "16px", cursor: "pointer",
+      display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px",
     },
     copyLabelStack: {
       display: "inline-grid", alignItems: "center", justifyItems: "center",
@@ -457,10 +429,10 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     },
     runModeWrap: {
       display: "inline-flex", alignItems: "center",
-      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
-      borderRadius: "6px",
-      background: isDark ? "#181818" : "#f4f4f5",
-      fontSize: "11px",
+      border: "1px solid var(--sg-ctrl-line)",
+      borderRadius: "var(--sg-radius-control)",
+      background: "var(--sg-well)",
+      fontSize: "var(--sg-text-sm)",
       fontWeight: 600,
       userSelect: "none",
     },
@@ -468,8 +440,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       display: "inline-flex",
       alignItems: "center",
       justifyContent: "center",
-      height: "20px",
-      padding: "0 10px",
+      height: "24px",
+      padding: "0 8px",
       boxSizing: "border-box",
       border: "none",
       borderRadius: count === 1
@@ -480,17 +452,17 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             ? "0 5px 5px 0"
             : "0",
       ...(index < count - 1
-        ? { borderRight: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}` }
+        ? { borderRight: "1px solid var(--sg-ctrl-line)" }
         : {}),
       cursor: "pointer",
       lineHeight: "1",
-      fontSize: "11px",
+      fontSize: "var(--sg-text-sm)",
       fontWeight: 600,
       ...(active
         ? {
-            background: isDark ? "#333333" : "#ffffff",
-            color: isDark ? "#f5f5f5" : "#171717",
-            boxShadow: isDark ? "none" : "0 1px 2px rgba(0,0,0,0.06)",
+            background: "var(--sg-raised)",
+            color: "var(--sg-ink)",
+            boxShadow: "var(--sg-raised-shadow)",
           }
         : {}),
     }),
@@ -502,26 +474,26 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       zIndex: 9999,
     },
     modalBox: {
-      background: isDark ? "#242424" : "#fff",
-      color: isDark ? "#ededed" : "#171717",
-      borderRadius: "8px", padding: "20px",
+      background: "var(--sg-surface)",
+      color: "var(--sg-ink)",
+      borderRadius: "var(--sg-radius-surface)", padding: "20px",
       maxWidth: "720px", width: "92%", maxHeight: "min(85dvh, calc(100% - 24px))", overflowY: "auto",
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      border: "1px solid var(--sg-line)",
       boxShadow: "0 10px 25px rgba(0,0,0,0.25)",
       outline: "none",
     },
     modalHeader: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", marginBottom: "14px" },
-    modalTitle: { fontSize: "15px", fontWeight: 600, lineHeight: "1.3" },
+    modalTitle: { fontSize: "var(--sg-text-lg)", fontWeight: 600, lineHeight: "1.3" },
     modalSubtitle: {
-      fontSize: "11px", marginTop: "3px",
+      fontSize: "var(--sg-text-xs)", marginTop: "3px",
       fontFamily: "var(--sg-mono)",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      color: "var(--sg-muted)",
       wordBreak: "break-all",
     },
     modalCloseBtn: {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
       width: "28px", height: "28px", padding: 0, boxSizing: "border-box", lineHeight: 0,
-      borderWidth: "1px", borderStyle: "solid", borderRadius: "6px", cursor: "pointer", flexShrink: 0,
+      borderWidth: "1px", borderStyle: "solid", borderRadius: "var(--sg-radius-control)", cursor: "pointer", flexShrink: 0,
     },
     formGrid: {
       display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
@@ -530,58 +502,58 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     formField: { display: "flex", flexDirection: "column", justifyContent: "flex-start", gap: "5px" },
     formLabel: {
       display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px",
-      fontSize: "12px", fontWeight: 500, lineHeight: "1.4", color: isDark ? "#ededed" : "#171717",
+      fontSize: "var(--sg-text-sm)", fontWeight: 500, lineHeight: "1.4", color: "var(--sg-ink)",
     },
     formKeyBadge: {
       fontFamily: "var(--sg-mono)",
-      fontSize: "10.5px", fontWeight: 400,
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-xs)", fontWeight: 400,
+      color: "var(--sg-muted)",
     },
     formInput: {
-      height: "34px", padding: "0 10px", boxSizing: "border-box", fontSize: "13px", lineHeight: "normal",
-      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
-      borderRadius: "6px",
-      background: isDark ? "#181818" : "#fff",
-      color: isDark ? "#ededed" : "#171717",
+      height: "34px", padding: "0 10px", boxSizing: "border-box", fontSize: "var(--sg-text-md)", lineHeight: "normal",
+      border: "1px solid var(--sg-ctrl-line)",
+      borderRadius: "var(--sg-radius-control)",
+      background: "var(--sg-field)",
+      color: "var(--sg-ink)",
       fontFamily: "var(--sg-mono)",
     },
     sectionHeading: {
-      fontSize: "11px", fontWeight: 600, textTransform: "uppercase",
+      fontSize: "var(--sg-text-xs)", fontWeight: 600, textTransform: "uppercase",
       letterSpacing: "0.05em",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      color: "var(--sg-muted)",
       margin: "14px 0 8px 0",
     },
     modalFooter: {
       display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center",
       gap: "10px", marginTop: "16px", paddingTop: "12px",
-      borderTop: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      borderTop: "1px solid var(--sg-line)",
     },
     modalFooterCode: {
       fontFamily: "var(--sg-mono)",
-      fontSize: "11px", fontWeight: 500,
-      color: isDark ? "#d4d4d4" : "#262626",
+      fontSize: "var(--sg-text-xs)", fontWeight: 500,
+      color: "var(--sg-ink)",
     },
     modalFooterNote: {
-      fontSize: "11px", lineHeight: "1.4", color: isDark ? "#a1a1a1" : "#6b6b6b", margin: 0,
+      fontSize: "var(--sg-text-xs)", lineHeight: "1.4", color: "var(--sg-muted)", margin: 0,
     },
     modalActionGrid: {
       display: "inline-grid", gridAutoFlow: "column", gridAutoColumns: "1fr", gap: "8px",
     },
     modalActionBtn: {
-      minHeight: "28px", padding: "0 14px", boxSizing: "border-box", fontSize: "13px", lineHeight: "1", justifyContent: "center",
+      minHeight: "28px", padding: "0 14px", boxSizing: "border-box", fontSize: "var(--sg-text-sm)", lineHeight: "1", justifyContent: "center",
     },
     primaryBtn: {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
       minHeight: "28px", padding: "0 14px", boxSizing: "border-box", background: "#C54E36", color: "white",
-      border: "1px solid #C54E36", borderRadius: "6px", cursor: "pointer",
-      fontSize: "13px", fontWeight: 500, lineHeight: "1",
+      border: "1px solid #C54E36", borderRadius: "var(--sg-radius-control)", cursor: "pointer",
+      fontSize: "var(--sg-text-sm)", fontWeight: 500, lineHeight: "1",
     },
 
     benchCard: {
       padding: "8px 12px",
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      borderRadius: "4px",
-      background: isDark ? "#242424" : "#fff",
+      border: "1px solid var(--sg-line)",
+      borderRadius: "var(--sg-radius-card)",
+      background: "var(--sg-surface)",
       display: "flex", flexDirection: "column", gap: "8px",
       minWidth: 0, maxWidth: "100%", boxSizing: "border-box",
     },
@@ -590,13 +562,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       gap: "6px 12px", minWidth: 0,
     },
     benchTitle: {
-      fontSize: "13px", fontWeight: 600, lineHeight: "1.2",
-      color: isDark ? "#ededed" : "#171717",
+      fontSize: "var(--sg-text-md)", fontWeight: 600, lineHeight: "1.2",
+      color: "var(--sg-ink)",
     },
     benchVersion: {
       display: "inline-flex", alignItems: "center", flexWrap: "wrap", gap: "5px",
-      fontSize: "11px", lineHeight: "1.2",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-xs)", lineHeight: "1.2",
+      color: "var(--sg-muted)",
       minWidth: 0, maxWidth: "100%", overflowWrap: "anywhere",
     },
     benchHeaderRight: {
@@ -609,51 +581,51 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     },
     benchChip: {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
-      height: "24px", padding: "1px 9px 0", boxSizing: "border-box",
-      fontSize: "12px", lineHeight: 1, cursor: "pointer",
+      height: "28px", padding: "0 10px", boxSizing: "border-box",
+      fontSize: "var(--sg-text-md)", fontWeight: 500, lineHeight: 1, cursor: "pointer",
       borderWidth: "1px", borderStyle: "solid",
-      borderRadius: "6px",
+      borderRadius: "var(--sg-radius-control)",
     },
     benchChipActive: { background: "#C54E36", color: "white", borderColor: "#C54E36" },
     benchBlock: {
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      borderRadius: "6px",
+      border: "1px solid var(--sg-line)",
+      borderRadius: "var(--sg-radius-inner)",
       padding: "8px 10px",
-      background: isDark ? "#181818" : "#fafafa",
+      background: "var(--sg-well)",
     },
     benchBlockTitle: {
-      fontSize: "11px", fontWeight: 600, textTransform: "uppercase",
+      fontSize: "var(--sg-text-xs)", fontWeight: 600, textTransform: "uppercase",
       letterSpacing: "0.04em",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      color: "var(--sg-muted)",
       marginBottom: "4px",
     },
     benchWorkload: {
-      fontSize: "11px", fontStyle: "italic",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-xs)", fontStyle: "italic",
+      color: "var(--sg-muted)",
       marginBottom: "6px",
       lineHeight: "1.3",
     },
     benchRow: {
       display: "flex", justifyContent: "space-between",
-      fontSize: "12px", padding: "2px 0",
+      fontSize: "var(--sg-text-sm)", padding: "2px 0",
     },
-    benchKey: { color: isDark ? "#a1a1a1" : "#6b6b6b" },
+    benchKey: { color: "var(--sg-muted)" },
     benchVal: {
-      color: isDark ? "#ededed" : "#171717",
+      color: "var(--sg-ink)",
       fontWeight: 500,
     },
     benchNotes: {
-      fontSize: "11px", fontStyle: "italic",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-xs)", fontStyle: "italic",
+      color: "var(--sg-muted)",
     },
     benchLegend: {
-      fontSize: "11px", fontStyle: "italic",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-xs)", fontStyle: "italic",
+      color: "var(--sg-muted)",
       marginTop: "6px",
     },
     benchEmpty: {
-      fontSize: "12px", fontStyle: "italic",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-sm)", fontStyle: "italic",
+      color: "var(--sg-muted)",
     },
 
     // grid (not <table>) — Mintlify wraps <table> with scroll wrappers.
@@ -688,8 +660,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     },
     benchTableHead: {
       textAlign: "right",
-      fontWeight: 500, fontSize: "11px",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontWeight: 500, fontSize: "var(--sg-text-xs)",
+      color: "var(--sg-muted)",
       whiteSpace: "nowrap",
     },
     benchTableCornerHead: {
@@ -697,7 +669,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       // benchBlock's so scrolled-under values do not show through.
       position: "sticky",
       left: 0,
-      background: isDark ? "#181818" : "#fafafa",
+      background: "var(--sg-well)",
       zIndex: 1,
       alignSelf: "stretch",
     },
@@ -705,31 +677,31 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     benchTableSeparator: {
       gridColumn: "1 / -1",
       height: "1px",
-      background: isDark ? "#323232" : "#e5e5e5",
+      background: "var(--sg-line)",
       marginTop: "-3px", // negate the rowGap so it hugs the header row
     },
     benchTableLabel: {
-      textAlign: "left", fontSize: "12px",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      textAlign: "left", fontSize: "var(--sg-text-sm)",
+      color: "var(--sg-muted)",
       whiteSpace: "nowrap",
       // The table scrolls horizontally, so this column has to stay put:
       // scrolled to the right end the rows are otherwise four unlabeled
       // numbers in four different units. Inert when nothing overflows.
       position: "sticky",
       left: 0,
-      background: isDark ? "#181818" : "#fafafa",
+      background: "var(--sg-well)",
       zIndex: 1,
     },
     benchTableValue: {
-      textAlign: "right", fontSize: "12px",
-      color: isDark ? "#ededed" : "#171717",
+      textAlign: "right", fontSize: "var(--sg-text-sm)", fontVariantNumeric: "tabular-nums",
+      color: "var(--sg-ink)",
       fontWeight: 500,
       whiteSpace: "nowrap",
     },
     benchTableValueMissing: {
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      color: "var(--sg-muted)",
     },
-  });
+  };
 
   // ==== 3. Pure helpers (no React state) ====
   // Verification badge state. A cell's boolean `verified` is the baseline;
@@ -1786,24 +1758,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   };
 
   // ==== 4. React state + effects ====
-  const [isDark, setIsDark] = useState(false);
-  useEffect(() => {
-    const check = () => {
-      const html = document.documentElement;
-      setIsDark(
-        html.classList.contains("dark") ||
-          html.getAttribute("data-theme") === "dark" ||
-          html.style.colorScheme === "dark"
-      );
-    };
-    check();
-    const observer = new MutationObserver(check);
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["class", "data-theme", "style"],
-    });
-    return () => observer.disconnect();
-  }, []);
 
   const STORAGE_KEY = "sglang-deploy-env";
   const [env, setEnv] = useState(() => placeholderDefaults(config.placeholders));
@@ -2066,7 +2020,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const [builderAdvanced, setBuilderAdvanced] = useState(false);
   const [openTopologySelect, setOpenTopologySelect] = useState(null);
   const [topologyActiveIdx, setTopologyActiveIdx] = useState(0);
-  const [topologyAlignEnd, setTopologyAlignEnd] = useState(false);
+  const [topologyAlignEnd, setTopologyAlignEnd] = useState(true);
   const [topologyPlaceTop, setTopologyPlaceTop] = useState(false);
   const [topologyMenuMaxH, setTopologyMenuMaxH] = useState(220);
   const topologyFieldRefs = useRef({});
@@ -2142,7 +2096,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const trig = topologyTriggerRefs.current[key];
     if (!trig || typeof window === "undefined") return;
     const r = trig.getBoundingClientRect();
-    setTopologyAlignEnd(r.left + 220 > window.innerWidth - 16);
+    setTopologyAlignEnd(r.right >= 220 + 16);
     const nav = typeof document !== "undefined" ? document.getElementById("navbar") : null;
     const topSafe = Math.max(12, Math.ceil(nav ? Math.max(0, nav.getBoundingClientRect().bottom) : 0) + 8);
     // Menus stop above the floating assistant bar while it is on screen.
@@ -2225,7 +2179,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   }, []);
 
   // ==== 5. Derived values ====
-  const s = makeStyles(isDark);
   const cell = commandBuilder
     ? commandBuilder.resolveDeployment(sel)
     : findCell(config.cells, sel);
@@ -2430,18 +2383,17 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     fetchRecipeRating(recipeId, true);
   }, [recipeId]);
   const renderUiIcon = (name, size) => {
-    const dimNum = size || 14;
-    const dim = String(dimNum);
-    const sw = name === "check"
-      ? (dimNum <= 13 ? "1.45" : "1.3")
-      : (dimNum <= 12 ? "1.35" : dimNum <= 13 ? "1.25" : "1.15");
+    const defaultSizes = { warning: 16, info: 16, book: 13, minus: 13, plus: 13, chevron: 13, "chevrons-up-down": 13, "chevrons-down-up": 13 };
+    const dim = size || defaultSizes[name] || 14;
+    const box = name === "up" || name === "down" ? 18 : 16;
     const svgProps = {
       width: dim,
       height: dim,
-      viewBox: "0 0 16 16",
+      viewBox: `0 0 ${box} ${box}`,
       fill: "none",
       stroke: "currentColor",
-      strokeWidth: sw,
+      // A 1.25px line at every size.
+      strokeWidth: Number(((1.25 * box) / dim).toFixed(3)),
       strokeLinecap: "round",
       strokeLinejoin: "round",
       style: { display: "block", flexShrink: 0 },
@@ -2449,7 +2401,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     };
     if (name === "up") {
       return (
-        <svg {...svgProps} viewBox="0 0 18 18" strokeWidth="1.5">
+        <svg {...svgProps}>
           <path d="M5.25 8.244C5.25 7.764 5.423 7.3 5.736 6.937L10 2C10.854 2.427 11.25 3.428 10.92 4.324L9.75 7.5H14.152C15.465 7.5 16.421 8.743 16.085 10.012L14.894 14.512C14.662 15.389 13.868 16 12.961 16H7.25C6.145 16 5.25 15.105 5.25 14" />
           <path d="M4.25 7.5H2.75C2.19772 7.5 1.75 7.94772 1.75 8.5V15C1.75 15.5523 2.19772 16 2.75 16H4.25C4.80228 16 5.25 15.5523 5.25 15V8.5C5.25 7.94772 4.80228 7.5 4.25 7.5Z" />
         </svg>
@@ -2457,7 +2409,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     }
     if (name === "down") {
       return (
-        <svg {...svgProps} viewBox="0 0 18 18" strokeWidth="1.5">
+        <svg {...svgProps}>
           <path d="M5.25 9.756C5.25 10.236 5.423 10.7 5.736 11.063L10 16C10.854 15.573 11.25 14.572 10.92 13.676L9.75 10.5H14.152C15.465 10.5 16.421 9.257 16.085 7.988L14.894 3.488C14.662 2.611 13.868 2 12.961 2H7.25C6.145 2 5.25 2.895 5.25 4" />
           <path d="M4.25 2H2.75C2.19772 2 1.75 2.44772 1.75 3V9.5C1.75 10.0523 2.19772 10.5 2.75 10.5H4.25C4.80228 10.5 5.25 10.0523 5.25 9.5V3C5.25 2.44772 4.80228 2 4.25 2Z" />
         </svg>
@@ -2496,17 +2448,15 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     }
     if (name === "close") {
       return (
-        <svg {...svgProps} width="14" height="14" strokeWidth="1.25">
+        <svg {...svgProps}>
           <path d="M4.25 4.25 11.75 11.75" />
           <path d="M11.75 4.25 4.25 11.75" />
         </svg>
       );
     }
     if (name === "warning") {
-      const wNum = size || 16;
-      const wSize = String(wNum);
       return (
-        <svg {...svgProps} width={wSize} height={wSize} strokeWidth={wNum <= 13 ? "1.25" : "1.15"}>
+        <svg {...svgProps}>
           <path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" />
           <path d="M8 6.55v2.75" />
           <circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" />
@@ -2514,10 +2464,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       );
     }
     if (name === "info") {
-      const iNum = size || 16;
-      const iSize = String(iNum);
       return (
-        <svg {...svgProps} width={iSize} height={iSize} strokeWidth={iNum <= 13 ? "1.25" : "1.15"}>
+        <svg {...svgProps}>
           <circle cx="8" cy="8" r="5.25" />
           <path d="M8 7.55v3" />
           <circle cx="8" cy="5.5" r="0.68" fill="currentColor" stroke="none" />
@@ -2525,20 +2473,16 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       );
     }
     if (name === "book") {
-      const bNum = size || 13;
-      const bSize = String(bNum);
       return (
-        <svg {...svgProps} width={bSize} height={bSize} strokeWidth={bNum <= 12 ? "1.35" : "1.2"}>
+        <svg {...svgProps}>
           <path d="M3.25 12.25A1.5 1.5 0 0 1 4.75 10.75h8" />
           <path d="M4.75 2.5h8v11h-8a1.5 1.5 0 0 1-1.5-1.5v-8a1.5 1.5 0 0 1 1.5-1.5Z" />
         </svg>
       );
     }
     if (name === "arrow-right") {
-      const aNum = size || 14;
-      const aSize = String(aNum);
       return (
-        <svg {...svgProps} width={aSize} height={aSize} strokeWidth={aNum <= 12 ? "1.35" : aNum <= 13 ? "1.25" : "1.15"}>
+        <svg {...svgProps}>
           <path d="M2.75 8h10.5" />
           <path d="M9.5 4.25 13.25 8 9.5 11.75" />
         </svg>
@@ -2553,49 +2497,39 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       );
     }
     if (name === "minus") {
-      const mNum = size || 13;
-      const mSize = String(mNum);
       return (
-        <svg {...svgProps} width={mSize} height={mSize} strokeWidth={mNum <= 12 ? "1.45" : "1.3"}>
+        <svg {...svgProps}>
           <path d="M3.5 8h9" />
         </svg>
       );
     }
     if (name === "plus") {
-      const pNum = size || 13;
-      const pSize = String(pNum);
       return (
-        <svg {...svgProps} width={pSize} height={pSize} strokeWidth={pNum <= 12 ? "1.45" : "1.3"}>
+        <svg {...svgProps}>
           <path d="M8 3.5v9" />
           <path d="M3.5 8h9" />
         </svg>
       );
     }
     if (name === "chevrons-up-down") {
-      const cNum = size || 13;
-      const cSize = String(cNum);
       return (
-        <svg {...svgProps} width={cSize} height={cSize} strokeWidth={cNum <= 12 ? "1.35" : "1.25"}>
+        <svg {...svgProps}>
           <path d="M5.2 5.75 8 2.95l2.8 2.8" />
           <path d="M5.2 10.25 8 13.05l2.8-2.8" />
         </svg>
       );
     }
     if (name === "chevrons-down-up") {
-      const cNum = size || 13;
-      const cSize = String(cNum);
       return (
-        <svg {...svgProps} width={cSize} height={cSize} strokeWidth={cNum <= 12 ? "1.35" : "1.25"}>
+        <svg {...svgProps}>
           <path d="M5.2 3.15 8 6.15l2.8-3" />
           <path d="M5.2 12.85 8 9.85l2.8 3" />
         </svg>
       );
     }
     if (name === "chevron") {
-      const cNum = size || 13;
-      const cSize = String(cNum);
       return (
-        <svg {...svgProps} width={cSize} height={cSize} strokeWidth={cNum <= 12 ? "1.35" : "1.25"}>
+        <svg {...svgProps}>
           <path d="M4.5 6.25 8 9.75l3.5-3.5" />
         </svg>
       );
@@ -2634,7 +2568,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           <span>Copied</span>
         </span>
         {isFailed && (
-          <span style={{ ...s.copyLabelItem, color: isDark ? "#fca5a5" : "#b91c1c" }}>
+          <span style={{ ...s.copyLabelItem, color: "var(--sg-err-ink)" }}>
             {renderUiIcon("warning", 14)}
             <span>Failed</span>
           </span>
@@ -2644,6 +2578,33 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   };
 
   const castVote = (vote) => ratingActions.castVote(recipeId, vote, rating, ratingBusy, recipeFingerprint);
+  // This card owns rating state and requests. The Playground mirrors the row
+  // from this broadcast and sends its votes back here, so both cards agree.
+  const playgroundVoteRef = useRef(null);
+  playgroundVoteRef.current = (id, vote) => (id && id === recipeId ? castVote(vote) : null);
+  useEffect(() => {
+    const onVote = (e) => {
+      const { recipeId: id, vote } = (e && e.detail) || {};
+      if (vote === "up" || vote === "down") playgroundVoteRef.current(id, vote);
+    };
+    window.addEventListener("sglang-recipe-rating-vote", onVote);
+    return () => {
+      window.removeEventListener("sglang-recipe-rating-vote", onVote);
+      window.__sglangRecipeRating = null;
+    };
+  }, []);
+  useEffect(() => {
+    const detail = {
+      recipeId,
+      recipeFingerprint,
+      rating,
+      available: ratingAvailable,
+      busy: ratingBusy,
+      error: ratingError,
+    };
+    window.__sglangRecipeRating = detail;
+    window.dispatchEvent(new CustomEvent("sglang-recipe-rating-updated", { detail }));
+  }, [recipeId, recipeFingerprint, rating, ratingAvailable, ratingBusy, ratingError]);
 
   // Pin the calculator-computed ratio into the rendered command (before the
   // host/port tail); cells themselves stay ratio-free. Cells sizing the pool
@@ -2729,7 +2690,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const out = [];
     const re = /\[([^\]]+)\]\((#[^)]+|https:\/\/[^)]+)\)|\x60([^\x60]+)\x60/g;
     const linkStyle = {
-      color: isDark ? "#FDBA74" : "#C2410C",
+      color: "var(--sg-link)",
       fontWeight: 600,
       textDecoration: "underline",
       textUnderlineOffset: "0.34em",
@@ -3827,7 +3788,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               </p>
             )}
             {isCurrentSoft ? (
-              <p style={{ ...s.rowCaption, color: isDark ? "#fbbf24" : "#b45309" }}>{softNoteText}</p>
+              <p style={{ ...s.rowCaption, color: "var(--sg-warn-icon)" }}>{softNoteText}</p>
             ) : singleCaption ? (
               <p style={s.rowCaption}>{singleCaption}</p>
             ) : null}
@@ -3929,7 +3890,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     {showTopologyToggle && (
                       <button
                         type="button"
-                        className="sg-dep-disclosure-btn"
+                        className="sg-command-action-btn sg-dep-disclosure-btn"
+                        style={s.iconButton}
                         aria-expanded={builderAdvanced}
                         aria-controls={topoPanelId}
                         onClick={() => setBuilderAdvanced((open) => !open)}
@@ -3946,7 +3908,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     {showTopologyToggle && (
                       <button
                         type="button"
-                        className="sg-dep-disclosure-btn"
+                        className="sg-command-action-btn sg-dep-disclosure-btn"
+                        style={s.iconButton}
                         aria-expanded={builderAdvanced}
                         aria-controls={topoPanelId}
                         onClick={() => setBuilderAdvanced((open) => !open)}
@@ -4096,7 +4059,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                       })}
                       <button
                         type="button"
-                        className="sg-dep-disclosure-btn sg-dep-reset-btn"
+                        className="sg-command-action-btn sg-dep-reset-btn"
+                        style={s.iconButton}
                         disabled={sel.topology_mode === "auto"}
                         onClick={() => setSel((prev) => normalizeBuilderSelection({ ...prev, topology_mode: "auto" }))}
                       >
@@ -4122,7 +4086,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 <div className="sg-sel-choices" style={{ ...s.hwItemsRow, alignItems: "center" }}>
                   <button
                     type="button"
-                    className="sg-command-action-btn sg-dep-disclosure-pill"
+                    className="sg-command-action-btn sg-dep-disclosure-btn"
                     style={s.iconButton}
                     aria-expanded={isServerOpen}
                     aria-controls={serverPanelId}
@@ -4173,7 +4137,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 display: "flex",
                 alignItems: "center",
                 boxSizing: "border-box",
-                minHeight: "36px",
+                minHeight: "39px",
                 paddingTop: "1px",
                 lineHeight: "16px",
               }}
@@ -4184,11 +4148,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               <div className="sg-cmd-head" style={s.commandHeader}>
                 <div className="sg-cmd-head-left" style={s.headerLeft}>
                   <div
-                    style={s.badge(serveStatus)}
+                    className="sg-badge"
+                    data-status={serveStatus}
                     title={serveStatus === "in-progress" ? "Final verification in progress" : undefined}
                   >
-                    <span style={s.badgeDot(serveStatus)} />
-                    <span>{VERIFY_LABEL[verifyStatusOf(serveStatus)]}</span>
+                    <span>{VERIFY_LABEL[serveStatus]}</span>
                   </div>
                   {runModes.length > 1 ? (
                     <div style={s.runModeWrap} role="tablist" aria-label="Output format">
@@ -4301,7 +4265,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               </pre>
               {errors.length > 0 && (
                 <div className="sg-cmd-warn" role="alert" style={s.mtpError}>
-                  <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
+                  <span style={{ ...s.mtpWarnIcon, color: "inherit" }} aria-hidden="true">{renderUiIcon("warning")}</span>
                   <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
                     {errors.map((message, index) => <div key={index}>{message}</div>)}
                   </div>
@@ -4323,15 +4287,15 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             className="sg-dep-footer-note sg-dep-cli-tip"
             style={{
               padding: "6px 12px",
-              fontSize: "12px",
-              color: isDark ? "#a1a1a1" : "#6b6b6b",
+              fontSize: "var(--sg-text-sm)",
+              color: "var(--sg-muted)",
               display: "flex",
               flexWrap: "wrap",
               alignItems: "center",
               gap: "2px 5px",
             }}
           >
-            <strong style={{ color: isDark ? "#ededed" : "#171717" }}>Tip:</strong>
+            <strong style={{ color: "var(--sg-ink)" }}>Tip:</strong>
             <span>
               {requestDims.length > 0
                 ? "Customize request options inside cURL, or see the"
@@ -4341,7 +4305,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               href="/docs/sglang-diffusion/api/cli"
               className="sg-dep-cli-link"
               style={{
-                color: isDark ? "#FDBA74" : "#C2410C",
+                color: "var(--sg-link)",
                 fontWeight: 600,
                 textDecoration: "underline",
                 textUnderlineOffset: "0.34em",
@@ -4386,17 +4350,16 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 <div style={{ ...s.commandWrap, flex: "0 0 auto" }}>
                   <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "14px" }}>
                     <div style={{ display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: "8px", minWidth: 0 }}>
-                      <div style={s.badge(requestStatus)}>
-                        <span style={s.badgeDot(requestStatus)} />
-                        <span>{VERIFY_LABEL[verifyStatusOf(requestStatus)]}</span>
+                      <div className="sg-badge" data-status={requestStatus}>
+                        <span>{VERIFY_LABEL[requestStatus]}</span>
                       </div>
-                      <span style={{ fontFamily: "var(--sg-mono)", fontSize: 11, fontWeight: 600, lineHeight: 1.2, color: isDark ? "#a1a1a1" : "#6b6b6b" }}>
+                      <span style={{ fontFamily: "var(--sg-mono)", fontSize: "var(--sg-text-xs)", fontWeight: 600, lineHeight: 1.2, color: "var(--sg-muted)" }}>
                         {curlEndpointLabel}
                       </span>
                     </div>
                     <button
                       type="button"
-                      className="sg-command-action-btn"
+                      className="sg-command-action-btn sg-curl-head-copy"
                       disabled={invalid}
                       data-copied={curlCopied === "copied" || curlCopied === true ? "true" : undefined}
                       data-copy-failed={curlCopied === "failed" ? "true" : undefined}
@@ -4409,7 +4372,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   <pre className="sg-cmd-pre" style={s.commandPre}>{curlText}</pre>
                   {invalid && (
                     <div className="sg-cmd-warn" role="alert" style={s.mtpError}>
-                      <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
+                      <span style={{ ...s.mtpWarnIcon, color: "inherit" }} aria-hidden="true">{renderUiIcon("warning")}</span>
                       <div>{errors[0]}</div>
                     </div>
                   )}
@@ -4423,7 +4386,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   {curlFooterInfo.kind === "host-only" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>.</>)}
                   {curlFooterInfo.kind === "generic" && "Edit placeholder values in the Env panel."}
                 </p>
-                <div className="sg-curl-foot-actions" style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                <div className="sg-curl-foot-actions">
                   <button
                     type="button"
                     className="sg-command-action-btn sg-curl-foot-copy"
@@ -4699,7 +4662,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             boxSizing: "border-box",
             ...(((cell && cell.redirect) || isCommentOnlyCmd)
               ? { minHeight: "38px", paddingTop: "18px", lineHeight: "16px" }
-              : { minHeight: "36px", paddingTop: "1px", lineHeight: "16px" }),
+              : { minHeight: "39px", paddingTop: "1px", lineHeight: "16px" }),
           }}
         >
           <span>Command</span>
@@ -4724,10 +4687,10 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               <div className="sg-cmd-head-left" style={s.headerLeft}>
                 {showVerifyBadge && (
                   <div
-                    style={s.badge(verifyStatus)}
+                    className="sg-badge"
+                    data-status={verifyStatus}
                     title={verifyStatus === "in-progress" ? "Final verification in progress" : undefined}
                   >
-                    <span style={s.badgeDot(verifyStatus)} />
                     <span>{VERIFY_LABEL[verifyStatus]}</span>
                   </div>
                 )}
@@ -4852,7 +4815,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   </button>
                 </div>
                 {ratingError && (
-                  <span role="status" style={{ flexBasis: "100%", color: isDark ? "#fca5a5" : "#b91c1c" }}>
+                  <span role="status" style={{ flexBasis: "100%", color: "var(--sg-err-ink)" }}>
                     {ratingError}
                   </span>
                 )}
@@ -4868,18 +4831,18 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         return note ? (
           <div role="note" className="sg-dep-footer-note" style={{
             padding: "6px 12px",
-            fontSize: "12px",
-            color: isDark ? "#a1a1a1" : "#6b6b6b",
+            fontSize: "var(--sg-text-sm)",
+            color: "var(--sg-muted)",
             display: "flex",
             flexWrap: "wrap",
             alignItems: "center",
             gap: "2px 6px",
           }}>
-            <strong style={{ color: isDark ? "#ededed" : "#171717" }}>
+            <strong style={{ color: "var(--sg-ink)" }}>
               {note.text}
             </strong>{" "}
             <a href={note.href} style={{
-              color: isDark ? "#FDBA74" : "#C2410C",
+              color: "var(--sg-link)",
               fontWeight: 600,
               textDecoration: "underline",
               textUnderlineOffset: "0.34em",
@@ -4903,8 +4866,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           className="sg-dep-footer-note"
           style={{
             padding: "6px 12px",
-            fontSize: "12px",
-            color: isDark ? "#a1a1a1" : "#6b6b6b",
+            fontSize: "var(--sg-text-sm)",
+            color: "var(--sg-muted)",
             display: "flex",
             flexWrap: "wrap",
             alignItems: "center",
@@ -4922,9 +4885,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               background: "transparent",
               border: "none",
               padding: 0,
-              color: isDark ? "#FDBA74" : "#C2410C",
+              color: "var(--sg-link)",
               cursor: "pointer",
-              fontSize: "12px",
+              fontSize: "var(--sg-text-sm)",
               fontWeight: 600,
               display: "inline-flex",
               alignItems: "center",
@@ -4943,8 +4906,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           className="sg-dep-footer-note"
           style={{
             padding: "0 12px 6px",
-            fontSize: "12px",
-            color: isDark ? "#a1a1a1" : "#6b6b6b",
+            fontSize: "var(--sg-text-sm)",
+            color: "var(--sg-muted)",
             display: "flex",
             flexWrap: "wrap",
             alignItems: "center",
@@ -4962,9 +4925,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               background: "transparent",
               border: "none",
               padding: 0,
-              color: isDark ? "#FDBA74" : "#C2410C",
+              color: "var(--sg-link)",
               cursor: "pointer",
-              fontSize: "12px",
+              fontSize: "var(--sg-text-sm)",
               fontWeight: 600,
               lineHeight: "1.55",
               textAlign: "left",
@@ -5016,12 +4979,12 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             <div className="sg-modal-body">
               <div style={s.commandWrap}>
                 <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
-                  <span style={{ fontFamily: "var(--sg-mono)", fontSize: 11, fontWeight: 600, lineHeight: 1.2, color: isDark ? "#a1a1a1" : "#6b6b6b" }}>
+                  <span style={{ fontFamily: "var(--sg-mono)", fontSize: "var(--sg-text-xs)", fontWeight: 600, lineHeight: 1.2, color: "var(--sg-muted)" }}>
                     {curlEndpointLabel}
                   </span>
                   <button
                     type="button"
-                    className="sg-command-action-btn"
+                    className="sg-command-action-btn sg-curl-head-copy"
                     data-copied={curlCopied === "copied" || curlCopied === true ? "true" : undefined}
                     data-copy-failed={curlCopied === "failed" ? "true" : undefined}
                     style={s.iconButton}
@@ -5041,10 +5004,22 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 {curlFooterInfo.kind === "host-only" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>.</>)}
                 {curlFooterInfo.kind === "generic" && "Edit placeholder values in the Env panel."}
               </p>
-              <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => openModal("env")}>
-                {renderUiIcon("env")}
-                <span>Open Env</span>
-              </button>
+              <div className="sg-curl-foot-actions">
+                <button
+                  type="button"
+                  className="sg-command-action-btn sg-curl-foot-copy"
+                  data-copied={curlCopied === "copied" || curlCopied === true ? "true" : undefined}
+                  data-copy-failed={curlCopied === "failed" ? "true" : undefined}
+                  style={s.iconButton}
+                  onClick={copyCurl}
+                >
+                  {renderCopyLabel(curlCopied)}
+                </button>
+                <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => openModal("env")}>
+                  {renderUiIcon("env")}
+                  <span>Open Env</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -5173,7 +5148,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 </button>
               </div>
               <div className="sg-modal-body">
-              <p style={{ fontSize: 11, lineHeight: 1.65, color: isDark ? "#a1a1a1" : "#525252", margin: "0 0 12px" }}>
+              <p style={{ fontSize: "var(--sg-text-xs)", lineHeight: 1.65, color: "var(--sg-muted)", margin: "0 0 12px" }}>
                 For <code>{selSummary}</code>. Start the server with the Deploy command above, then run these against it.
               </p>
 
@@ -5182,7 +5157,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   <div style={s.sectionHeading}>Accuracy</div>
                   {bc.accuracy.length > 1 && (
                     <div style={s.benchChipRow}>
-                      <span style={{ fontSize: 11, opacity: 0.7 }}>Benchmark:</span>
+                      <span style={{ fontSize: "var(--sg-text-xs)", opacity: 0.7 }}>Benchmark:</span>
                       {bc.accuracy.map((a) => (
                         <button
                           key={a.key}
@@ -5199,7 +5174,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   )}
                   <div style={{ ...s.commandWrap, marginBottom: 6 }}>
                     <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
-                      <span style={{ fontSize: 11, lineHeight: 1.2, opacity: 0.7 }}>{selAcc.label}</span>
+                      <span style={{ fontSize: "var(--sg-text-xs)", lineHeight: 1.2, opacity: 0.7 }}>{selAcc.label}</span>
                       <button
                         type="button"
                         className="sg-command-action-btn"
@@ -5214,7 +5189,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     <pre className="sg-cmd-pre" style={s.commandPre}>{accCmd}</pre>
                   </div>
                   {bc.accuracy.length > 1 && (
-                    <p style={{ fontSize: 11, opacity: 0.7, margin: "0 0 4px" }}>
+                    <p style={{ fontSize: "var(--sg-text-xs)", opacity: 0.7, margin: "0 0 4px" }}>
                       Switch the benchmark chip to see each evaluation command.
                     </p>
                   )}
@@ -5226,7 +5201,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   <div style={s.sectionHeading}>Speed</div>
                   {bc.speed.concurrencies.length > 1 && (
                     <div style={s.benchChipRow}>
-                      <span style={{ fontSize: 11, opacity: 0.7 }}>Max concurrency:</span>
+                      <span style={{ fontSize: "var(--sg-text-xs)", opacity: 0.7 }}>Max concurrency:</span>
                       {bc.speed.concurrencies.map((c) => (
                         <button
                           key={c}
@@ -5243,7 +5218,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   )}
                   <div style={{ ...s.commandWrap, marginBottom: 6 }}>
                     <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
-                      <span style={{ fontSize: 11, lineHeight: 1.2, opacity: 0.7 }}>max-concurrency = {selConc}</span>
+                      <span style={{ fontSize: "var(--sg-text-xs)", lineHeight: 1.2, opacity: 0.7 }}>max-concurrency = {selConc}</span>
                       <button
                         type="button"
                         className="sg-command-action-btn"
@@ -5257,7 +5232,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     </div>
                     <pre className="sg-cmd-pre" style={s.commandPre}>{speedCmd}</pre>
                   </div>
-                  <p style={{ fontSize: 11, color: isDark ? "#a1a1a1" : "#525252", margin: "0 0 4px" }}>
+                  <p style={{ fontSize: "var(--sg-text-xs)", color: "var(--sg-muted)", margin: "0 0 4px" }}>
                     One command: switch the concurrency chip (or edit <code>--max-concurrency</code>) to reproduce each Speed column.
                   </p>
                 </div>
