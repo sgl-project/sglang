@@ -342,6 +342,23 @@ impl ChatFormatter {
         self.processor.as_ref()
     }
 
+    pub fn renders_image_chat(&self, tokenizer: &Tokenizer) -> bool {
+        match self.processor.as_ref() {
+            Some(
+                ProcessorFormatter::DeepSeekV4(Some(_)) | ProcessorFormatter::DeepSeekV41(Some(_)),
+            ) => tokenizer
+                .token_to_id("<｜deepseek_image｜>")
+                .ok()
+                .flatten()
+                .is_some(),
+            Some(formatter) => formatter.media_placeholders().image.is_some_and(|tok| {
+                super::MEDIA_TOKENS.contains(&tok)
+                    && tokenizer.token_to_id(tok).ok().flatten().is_some()
+            }),
+            None => false,
+        }
+    }
+
     /// Apply the workers' `--default-chat-template-kwargs`; they fill keys the
     /// request leaves unset, and a default `reasoning_effort` acts as the request's.
     pub fn with_defaults(mut self, defaults: &ChatTemplateKwargs) -> Self {
@@ -592,14 +609,25 @@ impl ChatFormatter {
         routing: bool,
         mistral_common: bool,
     ) -> Result<Vec<u32>> {
+        self.encode_for_worker_counted(tokenizer, request, routing, mistral_common)
+            .map(|(ids, _)| ids)
+    }
+
+    pub(super) fn encode_for_worker_counted(
+        &self,
+        tokenizer: &Tokenizer,
+        request: &JsonValue,
+        routing: bool,
+        mistral_common: bool,
+    ) -> Result<(Vec<u32>, usize)> {
         let (ids, images) = self.encode_rendered(tokenizer, request, mistral_common)?;
+        let untagged_len = ids.len();
         if !routing || images.is_empty() {
-            return Ok(ids);
+            return Ok((ids, untagged_len));
         }
-        Ok(super::tag_images(
-            ids,
-            &media_placeholders(tokenizer),
-            &images,
+        Ok((
+            super::tag_images(ids, &media_placeholders(tokenizer), &images),
+            untagged_len,
         ))
     }
 
@@ -634,7 +662,36 @@ impl ChatFormatter {
                 return encoded.context("render chat");
             }
         }
-        let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+        let (prompt, prefix, images) = match self.processor.as_ref() {
+            Some(formatter)
+                if sglang_processor::has_image_parts(&request["messages"])
+                    && formatter.media_placeholders().image.is_some_and(|tok| {
+                        super::MEDIA_TOKENS.contains(&tok)
+                            && tokenizer.token_to_id(tok).ok().flatten().is_some()
+                    }) =>
+            {
+                let media_prompt = formatter
+                    .render_request_with_media(request.clone(), &self.worker_defaults)
+                    .context("render chat")?;
+                if !media_prompt
+                    .media
+                    .iter()
+                    .all(|item| item.kind == sglang_processor::MediaKind::Image)
+                {
+                    anyhow::bail!("render chat: unsupported media modality");
+                }
+                let images = media_prompt
+                    .media
+                    .into_iter()
+                    .map(|item| item.source)
+                    .collect();
+                (media_prompt.prompt, media_prompt.prefix, images)
+            }
+            _ => {
+                let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+                (prompt, prefix, Vec::new())
+            }
+        };
         let mut ids = match prompt.encode_segments() {
             Some(segments) if self.is_kimi_k3() => super::kimi::encode(tokenizer, &segments)?,
             Some(segments) => tokenizer.encode_segments(&segments)?.into_token_ids(),
@@ -660,7 +717,7 @@ impl ChatFormatter {
             }
             ids.extend(suffix);
         }
-        Ok((ids, Vec::new()))
+        Ok((ids, images))
     }
 
     /// Use `encode` for token ids to preserve continuation boundaries.

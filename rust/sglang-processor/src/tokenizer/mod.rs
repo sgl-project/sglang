@@ -41,6 +41,8 @@ pub trait TextTokenizer: Send + Sync {
         Ok(ids)
     }
 
+    /// Encode pre-split segments into one token sequence; when `add_special_tokens`
+    /// is true, special tokens apply once to the whole sequence, not per segment.
     fn encode_segments(
         &self,
         segments: &[dynamo_tokenizers::EncodeSegment<'_>],
