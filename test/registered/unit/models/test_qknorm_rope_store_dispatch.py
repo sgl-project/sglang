@@ -321,45 +321,133 @@ def test_fa_skip_kv_shard_and_cp_skip_fused_store(
     assert cp_calls <= 1
 
 
-def test_torch_compile_fallback_keeps_backend_kv_write():
-    """Under torch.compile, fallback RoPE forward_native must not receive fused_set_kv_buffer_arg."""
+def test_torch_compile_and_deterministic_eager_fallbacks():
+    """torch.compile leaves KV write to backend; deterministic eager keeps CUDA RoPE's fused BF16 KV store."""
     T, nq, nk, D = 4, 4, 2, 64
+    cg_cfg = CudaGraphConfig()
     recorded_save_kv = []
+    rope_fused_args = []
+
+    with (
+        FakeTensorMode(),
+        torch.no_grad(),
+        get_context().override_server_args(cuda_graph_config=cg_cfg),
+        patch.object(rope_base_mod, "_is_cuda", True),
+    ):
+        with torch.device("cuda"):
+            rope = RotaryEmbedding(D, D, 128, 1000000, True, torch.float32)
+            qn = RMSNorm(D, eps=1e-6)
+            kn = RMSNorm(D, eps=1e-6)
+        qn.weight = torch.nn.Parameter(
+            torch.empty(D, device="cuda", dtype=torch.bfloat16), requires_grad=False
+        )
+        kn.weight = torch.nn.Parameter(
+            torch.empty(D, device="cuda", dtype=torch.bfloat16), requires_grad=False
+        )
+        qn._forward_method = qn.forward_native
+        kn._forward_method = kn.forward_native
+        rope._forward_method = rope.forward_cuda
+        assert rope.can_fuse_kv_store(D)
+
+        attn = RadixAttention(
+            nq, D, D**-0.5, nk, layer_id=0, rotary_emb=rope, q_norm=qn, k_norm=kn
+        )
+        qkv = torch.empty(T, (nq + 2 * nk) * D, device="cuda", dtype=torch.bfloat16)
+        q, k, v = qkv.split([nq * D, nk * D, nk * D], dim=-1)
+        pos = torch.empty(T, device="cuda", dtype=torch.int64)
+        loc = torch.empty(T, device="cuda", dtype=torch.int64)
+        k_buf = torch.empty((32, nk, D), device="cuda", dtype=torch.bfloat16)
+        v_buf = torch.empty_like(k_buf)
+        layer_kv = SimpleNamespace(key=lambda: k_buf, value=lambda: v_buf)
+        router = SimpleNamespace(
+            sub_pool=lambda _name: None, read=lambda _layer_id: layer_kv
+        )
+        pool = SimpleNamespace(
+            dtype=torch.bfloat16,
+            use_hnd=False,
+            kv_cache_layout="nhd",
+            layer_router=router,
+        )
+
+        class DummyBackend:
+            def forward(
+                self, q_in, k_in, v_in, layer, forward_batch, save_kv_cache, **kw
+            ):
+                recorded_save_kv.append((save_kv_cache, q_in.shape, k_in.shape))
+                return torch.empty(T, nq * D, device=q_in.device, dtype=q_in.dtype)
+
+        def _fake_rope_inplace(
+            *, positions, q, k, cos_sin_cache, is_neox, fused_args=None, q_out=None
+        ):
+            rope_fused_args.append(fused_args)
+
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            out_cache_loc=loc,
+            dcp_kv_mask=None,
+        )
+        with (
+            patch.object(fskb, "_is_cuda", True),
+            patch.object(fskb, "_is_hip", False),
+            patch.object(
+                fskb, "get_parallel", return_value=SimpleNamespace(dcp_enabled=False)
+            ),
+            patch.object(fskb, "is_cp_active", return_value=False),
+            patch.object(fskb, "get_token_to_kv_pool", return_value=pool),
+            patch.object(fskb, "get_kv_layers", return_value=router),
+            patch.object(ra_mod, "get_attn_backend", return_value=DummyBackend()),
+            patch.object(ra_mod, "padded_extend_real_tokens", return_value=None),
+            patch.object(
+                rope_base_mod,
+                "apply_rope_with_cos_sin_cache_inplace",
+                side_effect=_fake_rope_inplace,
+                create=True,
+            ),
+        ):
+            # 1) Deterministic eager mode on CUDA: keeps CUDA RoPE's fused BF16 KV store (save_kv_cache=False).
+            with get_context().override_server_args(
+                cuda_graph_config=cg_cfg, enable_deterministic_inference=True
+            ):
+                out_det = attn(q, k, v, fb, save_kv_cache=True, positions=pos)
+
+            # Verify enter_torch_compile immediately flips can_fuse_kv_store off even on CUDA tensors.
+            rope.enter_torch_compile(num_tokens=T)
+            assert rope._forward_method == rope.forward_native
+            assert not rope.can_fuse_kv_store(D)
+
+    assert out_det.shape == (T, nq * D)
+    assert len(rope_fused_args) == 1 and rope_fused_args[0] is not None
+
+    # 2) torch.compile mode end-to-end: forward_native runs without fused_set_kv_buffer_arg (save_kv_cache=True).
     with patch.object(rope_base_mod, "_is_cuda", True):
-        rope = RotaryEmbedding(D, D, 128, 1000000, True, torch.bfloat16)
-    qn = RMSNorm(D, eps=1e-6).to(torch.bfloat16)
-    kn = RMSNorm(D, eps=1e-6).to(torch.bfloat16)
-    rope.enter_torch_compile(num_tokens=T)
-    qn.enter_torch_compile(num_tokens=T)
-    kn.enter_torch_compile(num_tokens=T)
-    assert rope._forward_method == rope.forward_native
-
-    attn = RadixAttention(
-        nq, D, D**-0.5, nk, layer_id=0, rotary_emb=rope, q_norm=qn, k_norm=kn
+        rope_tc = RotaryEmbedding(D, D, 128, 1000000, True, torch.bfloat16)
+    qn_tc = RMSNorm(D, eps=1e-6).to(torch.bfloat16)
+    kn_tc = RMSNorm(D, eps=1e-6).to(torch.bfloat16)
+    rope_tc.enter_torch_compile(num_tokens=T)
+    qn_tc.enter_torch_compile(num_tokens=T)
+    kn_tc.enter_torch_compile(num_tokens=T)
+    attn_tc = RadixAttention(
+        nq, D, D**-0.5, nk, layer_id=0, rotary_emb=rope_tc, q_norm=qn_tc, k_norm=kn_tc
     )
-    qkv = torch.randn(T, (nq + 2 * nk) * D, dtype=torch.bfloat16)
-    q, k, v = qkv.split([nq * D, nk * D, nk * D], dim=-1)
-    pos = torch.arange(T, dtype=torch.int64)
-
-    class DummyBackend:
-        def forward(self, q_in, k_in, v_in, layer, forward_batch, save_kv_cache, **kw):
-            recorded_save_kv.append((save_kv_cache, q_in.shape, k_in.shape))
-            return torch.zeros(T, nq * D, dtype=q_in.dtype)
-
-    fb = SimpleNamespace(
-        forward_mode=ForwardMode.DECODE,
-        out_cache_loc=torch.arange(T, dtype=torch.int64),
-        dcp_kv_mask=None,
+    q_c, k_c, v_c = torch.randn(T, (nq + 2 * nk) * D, dtype=torch.bfloat16).split(
+        [nq * D, nk * D, nk * D], dim=-1
+    )
+    pos_c = torch.arange(T, dtype=torch.int64)
+    fb_c = SimpleNamespace(
+        forward_mode=ForwardMode.DECODE, out_cache_loc=pos_c, dcp_kv_mask=None
     )
     with (
         patch.object(fskb, "enable_fused_set_kv_buffer", return_value=True),
         patch.object(ra_mod, "get_attn_backend", return_value=DummyBackend()),
         patch.object(ra_mod, "padded_extend_real_tokens", return_value=None),
     ):
-        out = attn(q, k, v, fb, save_kv_cache=True, positions=pos)
+        out_tc = attn_tc(q_c, k_c, v_c, fb_c, save_kv_cache=True, positions=pos_c)
 
-    assert out.shape == (T, nq * D)
-    assert recorded_save_kv == [(True, (T, nq * D), (T, nk, D))]
+    assert out_tc.shape == (T, nq * D)
+    assert recorded_save_kv == [
+        (False, (T, nq * D), (T, nk, D)),
+        (True, (T, nq * D), (T, nk, D)),
+    ]
 
 
 def test_runtime_guards_and_kernel_registry():

@@ -221,6 +221,21 @@ class RadixAttention(nn.Module):
                 )
                 from sglang.kernels.ops.attention.rope import FusedSetKVBufferArg
 
+                backend = get_attn_backend()
+                resolve = getattr(backend, "resolve", None)
+                if resolve is not None:
+                    backend = resolve(forward_batch.forward_mode)
+                can_fuse_store = (
+                    self.allow_fused_kv_store
+                    and save_kv_cache
+                    and self.rope_output_dtype is None
+                    and v is not None
+                    and forward_batch.out_cache_loc is not None
+                    and not getattr(backend, "fa_skip_kv_cache", False)
+                    and getattr(backend, "_kv_shard_pool", None) is None
+                    and self.rotary_emb.can_fuse_kv_store(self.head_dim)
+                )
+
                 if (
                     q.is_cuda
                     and q.dtype in (torch.bfloat16, torch.float16)
@@ -233,20 +248,6 @@ class RadixAttention(nn.Module):
                     q_3d = q.view(batch_size, -1, self.head_dim)
                     k_3d = k.view(batch_size, -1, self.head_dim)
                     kv_dim = k_3d.shape[1] * self.head_dim
-                    backend = get_attn_backend()
-                    resolve = getattr(backend, "resolve", None)
-                    if resolve is not None:
-                        backend = resolve(forward_batch.forward_mode)
-                    can_fuse_store = (
-                        self.allow_fused_kv_store
-                        and save_kv_cache
-                        and self.rope_output_dtype is None
-                        and v is not None
-                        and forward_batch.out_cache_loc is not None
-                        and not getattr(backend, "fa_skip_kv_cache", False)
-                        and getattr(backend, "_kv_shard_pool", None) is None
-                        and self.rotary_emb.can_fuse_kv_store(self.head_dim)
-                    )
                     cp_active = is_cp_active(forward_batch) if can_fuse_store else False
                     fused_arg = None
                     if (
@@ -361,9 +362,31 @@ class RadixAttention(nn.Module):
                             self.q_norm, self.k_norm
                         ),
                     )
-                    # Leave KV store to the backend: torch.compile switches RoPE to
-                    # forward_native, which rejects fused_set_kv_buffer_arg.
-                    q, k = self.rotary_emb(positions, q, k)
+                    fused_arg = None
+                    if (
+                        q.is_cuda
+                        and can_fuse_store
+                        and self.k_scale is None
+                        and self.v_scale is None
+                        and enable_fused_set_kv_buffer(forward_batch)
+                        and get_fused_op_backend() is None
+                    ):
+                        cand = create_fused_set_kv_buffer_arg(v, self, forward_batch)
+                        if (
+                            not isinstance(cand, FusedSetKVBufferArg)
+                            or cand.k_buffer.dtype == k.dtype
+                        ):
+                            fused_arg = cand
+                    if fused_arg is not None:
+                        q, k = self.rotary_emb(
+                            positions,
+                            q,
+                            k,
+                            fused_set_kv_buffer_arg=fused_arg,
+                        )
+                        save_kv_cache = False
+                    else:
+                        q, k = self.rotary_emb(positions, q, k)
             elif (
                 self.allow_fused_kv_store
                 and save_kv_cache

@@ -155,6 +155,9 @@ class RotaryEmbedding(BaseFusedOp):
             and self.is_neox_style
             and not self._force_native
         )
+        self._supports_fused_kv_store = (
+            _is_cuda and not self.use_fallback_kernel
+        ) or _is_hip
 
         self.cos_sin_cache: torch.Tensor
         self.register_buffer("cos_sin_cache", cache, persistent=False)
@@ -172,8 +175,16 @@ class RotaryEmbedding(BaseFusedOp):
 
     def can_fuse_kv_store(self, head_dim: int) -> bool:
         """Whether forward() can also write K/V for heads of this size (fused_set_kv_buffer_arg)."""
-        # The fused store covers only the rotated part of each head.
-        return self.rotary_dim == head_dim
+        # The fused store covers only the rotated part of each head, and only
+        # forward_cuda's JIT / HIP paths accept fused_set_kv_buffer_arg.
+        return (
+            self.rotary_dim == head_dim
+            and self._supports_fused_kv_store
+            and (
+                self._forward_method is None
+                or self._forward_method == self.forward_cuda
+            )
+        )
 
     def try_bf16_rope_store(
         self,
