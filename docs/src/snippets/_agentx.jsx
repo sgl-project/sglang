@@ -128,11 +128,14 @@ export const AgentX = ({ data: input }) => {
   const kvTransform = (blocks, source, target, cellKv, router) => {
     if (source === target) return blocks;
     const mc = data.kvMooncake;
-    const sourceUsesStore = source === "mooncake" || blocks.some((b) =>
-      b.kind === "worker" && (b.args || []).some((a) => a[0] === "--hicache-storage-backend" && a[1] === "mooncake"));
+    const backends = new Set(blocks.flatMap((b) => (b.kind === "worker" ? (b.args || []) : [])
+      .filter((a) => a[0] === "--hicache-storage-backend" && a.length > 1).map((a) => a[1])));
+    const sourceUsesStore = source === "mooncake" || backends.has("mooncake");
+    // Processes of the measured HiCache L3 backend (Mooncake store, NIXL DRAM L3 pools) go with its tier.
+    const drop = new Set([...(sourceUsesStore ? ["mooncake-master", "mooncake-store"] : []), ...(backends.has("nixl_dram") ? ["nixl-dram-l3"] : [])]);
     const out = [];
     for (const b0 of blocks) {
-      if (sourceUsesStore && (b0.kind === "mooncake-master" || b0.kind === "mooncake-store")) continue;
+      if (drop.has(b0.kind)) continue;
       const b = { ...b0, args: (b0.args || []).map((a) => [...a]), env: { ...(b0.env || {}) } };
       if (b.kind === "worker") {
         b.args = b.args.filter((a) => !isKvFlag(a[0]));
@@ -271,6 +274,7 @@ export const AgentX = ({ data: input }) => {
     nats: "NATS (Dynamo KV-event plane)",
     "mooncake-master": "Mooncake master",
     "mooncake-store": "Mooncake store",
+    "nixl-dram-l3": "NIXL DRAM L3 pool",
     "dynamo-frontend": "Dynamo frontend (OpenAI API)",
     "sgl-router": "SGLang router (OpenAI API)",
     nginx: "nginx (optional frontend load balancer)",
@@ -311,6 +315,13 @@ export const AgentX = ({ data: input }) => {
         ? `Start on ${b.count_nodes || 1} separate node(s) that run no worker${per}. They add that node's host memory to the store.`
         : `Start on each of the ${b.count_nodes || 1} ${b.placement === "prefill" ? "prefill" : "decode"} node(s)${per}.`;
     }
+    if (b.kind === "nixl-dram-l3") {
+      // One pool per NUMA node of each decode node (InfX #5799); exceptions name the node that differs.
+      const numa = (b.placement || "").replace(/^numa/, "");
+      return [`Start one on each ${b.on || "decode"} node, bound to NUMA node ${numa}, before the workers (${b.count_nodes || 1} in all).`,
+        ...(b.exceptions || []).map((e) => (e.skip ? `Not on ${e.where}.` : `On ${e.where}, use ${e.args.map((a) => a.join(" ")).join(" ")}.`)),
+        "It serves that NUMA node's host memory to the workers' HiCache L3 tier over NVLink."].join(" ");
+    }
     if (b.kind === "dynamo-frontend") return (b.count > 1 ? `SA ran ${b.count} frontends on separate nodes behind nginx (previous tab, port 8180 each, nginx on 8000). One frontend on port 8000 also works.` : "Start once. Clients connect to port 8000.") + " It finds the workers through etcd, so it can start before them.";
     if (b.kind === "nginx") return "Optional scale-out in front of the frontends (next tab): hashes each session onto one frontend and listens on port 8000, with nginx.conf (below) in the working directory.";
     if (b.kind === "sgl-router") return "Start once after the workers. Clients connect to port 8000.";
@@ -318,11 +329,14 @@ export const AgentX = ({ data: input }) => {
   };
   const noteText = (S) => ({
     "rename-mamba-strategy": <>Flags are mirrored from the submission image: <code style={S.code}>--mamba-scheduler-strategy</code> is the older spelling of <code style={S.code}>--mamba-radix-cache-strategy</code> (<a style={S.a} href="https://github.com/sgl-project/sglang/pull/28151">#28151</a>). Current SGLang accepts only the new name.</>,
+    "rename-megakernel": <>Flags are mirrored from the submission image: <code style={S.code}>--enable-nvidia-megakernel</code> is renamed <code style={S.code}>--enable-megakernel</code> in the latest nightly images (<a style={S.a} href="https://github.com/sgl-project/sglang/pull/53202">#53202</a>), which accept only the new name.</>,
+    "rename-custom-mem-pool": <>Environment variables are mirrored from the submission image: <code style={S.code}>SGLANG_MOONCAKE_CUSTOM_MEM_POOL</code> is renamed <code style={S.code}>SGLANG_CUSTOM_MEM_POOL</code> in the latest nightly images (<a style={S.a} href="https://github.com/sgl-project/sglang/pull/38024">#38024</a>), which still accept the old name as deprecated.</>,
     "hicache-size": <><code style={S.code}>--hicache-size</code> is host DRAM per rank in GB, sized to SemiAnalysis's nodes. Scale it to your host memory.</>,
     efa: <><code style={S.code}>MOONCAKE_PROTOCOL=efa</code> reflects SemiAnalysis's AWS-EFA B300 cluster. Use <code style={S.code}>rdma</code> on InfiniBand.</>,
     "nixl-libfabric": <><code style={S.code}>SGLANG_DISAGGREGATION_NIXL_BACKEND=LIBFABRIC</code> reflects SemiAnalysis's AWS-EFA B300 cluster. On InfiniBand, leave it unset to use NIXL's default UCX backend.</>,
     "ib-devices": <>Set <code style={S.code}>IB_DEVICES</code> to your node's RDMA NICs (comma-separated, e.g. <code style={S.code}>mlx5_0,mlx5_1</code>).</>,
     "mooncake-segment": <><code style={S.code}>MOONCAKE_GLOBAL_SEGMENT_SIZE</code> is the host DRAM each worker process contributes to the Mooncake store. Size it to your host memory.</>,
+    "nixl-dram-registry": <>The NIXL DRAM L3 pools register in <code style={S.code}>/path/to/shared/nixl-dram-registry</code> (<code style={S.code}>--registry-dir</code>), and the workers find them there (<code style={S.code}>nixl_dram_registry_dir</code>): create it on a filesystem every node sees. <code style={S.code}>nixl_dram_expected_services</code> in the workers' config is the number of pools the deployment starts.</>,
     "engram-group-store": <><code style={S.code}>group_store</code> in <code style={S.code}>--engram-config</code> must be an empty directory that every worker of the Engram group can see (a shared filesystem across nodes), new for each deployment. SemiAnalysis used a fresh directory under its job log mount. Replace <code style={S.code}>/path/to/shared/engram-group-store</code>.</>,
     "sgl-router": <>The router command here is the recorded router flags translated to <code style={S.code}>sgl-router</code>, as the AgentX test harness launches it. Its <code style={S.code}>cache_aware</code> policy learns prefixes only from the workers' KV events, so the workers that hold the cache add <code style={S.code}>--kv-events-config</code> and <code style={S.code}>--load-publish-endpoint auto</code>.</>,
   });
@@ -332,6 +346,8 @@ export const AgentX = ({ data: input }) => {
     const text = JSON.stringify(blocks);
     return [
       names.has("--mamba-scheduler-strategy") && "rename-mamba-strategy",
+      names.has("--enable-nvidia-megakernel") && "rename-megakernel",
+      env.SGLANG_MOONCAKE_CUSTOM_MEM_POOL !== undefined && "rename-custom-mem-pool",
       names.has("--hicache-size") && "hicache-size",
       env.MOONCAKE_PROTOCOL === "efa" && "efa",
       env.SGLANG_DISAGGREGATION_NIXL_BACKEND === "LIBFABRIC" && "nixl-libfabric",
@@ -339,6 +355,7 @@ export const AgentX = ({ data: input }) => {
       text.includes("$IB_DEVICES") && "ib-devices",
       blocks.some((b) => b.kind === "sgl-router") && "sgl-router",
       text.includes("/path/to/shared/engram-group-store") && "engram-group-store",
+      text.includes("/path/to/shared/nixl-dram-registry") && "nixl-dram-registry",
     ].filter(Boolean);
   };
   const PLACEHOLDERS = {
@@ -373,6 +390,8 @@ export const AgentX = ({ data: input }) => {
     .replace(/\s*·\s*decode\s+/g, "-d-")
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
+  // Hardware ids are lower-case page ids ("gb300", "vr_nvl72"); show the page's label when it has one.
+  const hwName = (h) => (data.hardware.find((x) => x.id === h) || {}).label || h.toUpperCase();
   const ckptSlug = (k) => k.split("/").pop().toLowerCase();
   const cellSlugs = (() => {
     const out = {};
@@ -398,6 +417,7 @@ export const AgentX = ({ data: input }) => {
     : t.block.kind === "worker" ? (t.block.role === "agg" ? "worker" : t.block.role)
     : t.block.kind === "dynamo-sidecar" ? (t.block.role === "agg" ? "sidecar" : `${t.block.role}-sidecar`)
     : t.block.kind === "mooncake-store" && t.block.placement && t.block.placement !== "decode" ? `mooncake-store-${t.block.placement}`
+    : t.block.kind === "nixl-dram-l3" ? `nixl-dram-l3-${t.block.placement}`
     : { "dynamo-frontend": "frontend", "sgl-router": "router" }[t.block.kind] || t.block.kind);
 
   // Provenance: values shared by every point of a deployment live once in cell.prov, and GitHub
@@ -416,18 +436,6 @@ export const AgentX = ({ data: input }) => {
   };
 
   // ==== 4. State ====
-  const [isDark, setIsDark] = useState(false);
-  useEffect(() => {
-    const check = () => {
-      const html = document.documentElement;
-      setIsDark(html.classList.contains("dark") || html.getAttribute("data-theme") === "dark" || html.style.colorScheme === "dark");
-    };
-    check();
-    const observer = new MutationObserver(check);
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme", "style"] });
-    return () => observer.disconnect();
-  }, []);
-
   const hwList = data.hardware.map((h) => h.id);
   const [hw, setHw] = useState(hwList[0]);
   const ckptsFor = (h) => [...new Set(data.cells.filter((c) => c.hw === h).map((c) => c.ckpt))];
@@ -490,7 +498,8 @@ export const AgentX = ({ data: input }) => {
       }
       setHw(h); setCkpt(k); setCellIdx(ci); setPointIdx(p);
       setRouter(Object.keys(c.routers).includes(q.get("ax_router")) ? q.get("ax_router") : c.submitted);
-      setKvChoice(kvSelectable(c, c.points[p], q.get("ax_kv")) ? q.get("ax_kv") : null);
+      const linkedKv = q.get("ax_kv");
+      setKvChoice(linkedKv !== pointInfo(c, c.points[p]).kv && kvSelectable(c, c.points[p], linkedKv) ? linkedKv : null);
       setTab(q.get("ax_tab"));
       setLinked(true);
       // After the Deployment panel's own hash scroll, if any.
@@ -507,17 +516,32 @@ export const AgentX = ({ data: input }) => {
   const point = pointInfo(cell, cell.points[pi]);
   const kv = kvChoice && kvSelectable(cell, point, kvChoice) ? kvChoice : point.kv;
   const routerData = cell.routers[router];
-  const fileIds = ((cell.points[pi] || {}).files || {})[router] || routerData.files;
   const blocks = blocksFor(cellIdx, pi, router, kv);
+  const blockText = blocks.map(formatBlock);
+  // A derived KV tier can drop the process that names a file (the standalone stores' JSON configs,
+  // InfX #5721): show only the files a shown command still names.
+  const fileIds = (((cell.points[pi] || {}).files || {})[router] || routerData.files)
+    .filter((fid) => kv === point.kv || blockText.some((t) => t.includes(data.files[fid].name)));
   const status = router === cell.submitted && kv === point.kv ? point.status : "derived";
   const workerCount = blocks.filter((b) => b.kind === "worker").reduce((n, b) => n + (b.workers || 1), 0);
-  const blockText = blocks.map(formatBlock);
   const sidecars = blocks.some((b) => b.kind === "dynamo-sidecar");
   const blockTitle = (b) => (b.kind === "worker" ? ROLE_TITLE[b.role]
     : b.kind === "dynamo-sidecar" ? `${ROLE_TITLE[b.role]} (Dynamo sidecar)`
     : b.kind === "mooncake-store" && b.placement === "infra" ? "Mooncake store (own node)"
+    : b.kind === "nixl-dram-l3" ? `NIXL DRAM L3 pool (NUMA ${(b.placement || "").replace(/^numa/, "")})`
     : KIND_TITLE[b.kind] || b.kind);
-  const allText = blocks.map((b, i) => `# ${blockTitle(b)}\n${blockText[i]}`).join("\n\n");
+  const fileList = fileIds.map((fid) => data.files[fid]);
+  const looseFiles = fileList.filter((f) => !blockText.some((t) => t.includes(f.name)));
+  const allParts = blocks.map((b, i) => {
+    const countSuffix = b.count > 1 ? " ×" + b.count : ""
+    const heading = "# " + blockTitle(b) + countSuffix + "\n# " + where(b, router, workerCount, sidecars)
+    const attached = fileList.filter((f) => blockText[i].includes(f.name))
+      .map((f) => "# " + f.name + "\n" + f.content)
+      .join("\n\n")
+    return attached ? heading + "\n" + blockText[i] + "\n\n" + attached : heading + "\n" + blockText[i]
+  })
+  for (const f of looseFiles) allParts.push("# " + f.name + "\n" + f.content)
+  const allText = allParts.join("\n\n")
   const usedPlaceholders = [...new Set((allText + JSON.stringify(fileIds.map((f) => data.files[f]))).match(/\$[A-Z][A-Z0-9_]*/g) || [])]
     .map((p) => p.slice(1))
     .filter((p) => placeholderText(p));
@@ -528,13 +552,12 @@ export const AgentX = ({ data: input }) => {
     const base = b.kind === "worker" ? { agg: "Worker", prefill: "Prefill", decode: "Decode" }[b.role]
       : b.kind === "dynamo-sidecar" ? { agg: "Sidecar", prefill: "Prefill sidecar", decode: "Decode sidecar" }[b.role]
       : b.kind === "mooncake-store" && b.placement === "infra" ? "Store node"
+      : b.kind === "nixl-dram-l3" ? `L3 pool NUMA ${(b.placement || "").replace(/^numa/, "")}`
       : { etcd: "etcd", nats: "NATS", "mooncake-master": "Mooncake master", "mooncake-store": "Mooncake store", "dynamo-frontend": "Frontend", "sgl-router": "Router", nginx: "nginx (optional)" }[b.kind] || b.kind;
     const n = b.kind === "worker" || b.kind === "dynamo-sidecar" ? b.workers : b.count;
     return n > 1 ? `${base} ×${n}` : base;
   };
   // Config files sit in the tab of the process that reads them (nats.conf under NATS, ...).
-  const fileList = fileIds.map((fid) => data.files[fid]);
-  const looseFiles = fileList.filter((f) => !blockText.some((t) => t.includes(f.name)));
   const tabs = [
     ...(usedPlaceholders.length ? [{ id: "exports", label: "Env Vars" }] : []),
     ...blocks.map((b, i) => ({ id: `block:${b.kind}:${b.role || b.placement || ""}`, label: shortTitle(b), block: b, text: blockText[i], files: fileList.filter((f) => blockText[i].includes(f.name)) })),
@@ -575,10 +598,11 @@ export const AgentX = ({ data: input }) => {
     };
     update();
     el.addEventListener("scroll", update, { passive: true });
-    window.addEventListener("resize", update);
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
     return () => {
       el.removeEventListener("scroll", update);
-      window.removeEventListener("resize", update);
+      observer.disconnect();
     };
   }, [single, tabs.length, cellIdx, router, kv]);
 
@@ -625,98 +649,87 @@ export const AgentX = ({ data: input }) => {
   };
 
   // ==== 5. Styles ====
-  const accent = "#D45D44";
-  const border = isDark ? "#323232" : "#e5e5e5";
-  const ctrlBorder = isDark ? "#3f3f3f" : "#d4d4d4";
-  const muted = isDark ? "#a1a1a1" : "#6b6b6b";
-  const ink = isDark ? "#ededed" : "#171717";
-  const mono = "'Menlo', 'Monaco', 'Courier New', monospace";
+  // Colors, radii, and type sizes come from the --sg-* tokens in custom.css.
+  const border = "var(--sg-line)";
+  const muted = "var(--sg-muted)";
+  const ink = "var(--sg-ink)";
+  const mono = "var(--sg-mono)";
   const cleanAgentxText = (text) => (typeof text === "string" ? text.replace(/\s*\u00b7\s*/g, ", ") : text);
   const renderAgentxIcon = (kind) => {
-    const props = { width: 14, height: 14, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: kind === "check" ? 1.3 : 1.15, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", style: { flexShrink: 0, display: "block" } };
+    const props = { width: 14, height: 14, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: 1.429, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", style: { flexShrink: 0, display: "block" } };
     if (kind === "check") return <svg {...props}><path d="M2.75 8.65 6.15 12.05 13.25 3.95" /></svg>;
     if (kind === "warning") return <svg {...props}><path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" /><path d="M8 6.55v2.75" /><circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" /></svg>;
     if (kind === "copy") return <svg {...props}><rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" /><path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" /></svg>;
     if (kind === "copyAll") return <svg {...props}><rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" /><path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" /><path d="M5.08 8.33h3.1" /><path d="M5.08 10.43h3.1" /></svg>;
     return <svg {...props}><path d="M4.92 6.62 3.42 8.13A3.15 3.15 0 1 0 7.87 12.58L9.38 11.08" /><path d="M11.08 9.38 12.58 7.87A3.15 3.15 0 1 0 8.13 3.42L6.62 4.92" /><path d="M6.13 9.87 9.87 6.13" /></svg>;
   };
+  // Keeps a flag and a node count whole when an option wraps.
+  const noBreak = (text) => text.replace(/--(?=\w)/g, "-\u2060-\u2060").replace(/(\d) (?=nodes?\b)/g, "$1\u00a0");
+  const deployOptions = cellsFor(hw, ckpt).map(([c, i]) => ({
+    i,
+    id: c.id,
+    label: noBreak(cleanAgentxText(c.label)),
+    sub: `${noBreak(cleanAgentxText(c.detail))}, ${c.gpus} GPU${c.gpus === 1 ? "" : "s"}, c${c.points.flatMap((p) => p.concs).join(", ")}`,
+  }));
   const S = {
     wrap: { maxWidth: "900px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "6px" },
     card: {
       padding: "8px 12px", border: `1px solid ${border}`,
-      borderRadius: "8px", display: "flex", alignItems: "flex-start", gap: "12px",
-      background: isDark ? "#242424" : "#ffffff",
+      borderRadius: "var(--sg-radius-card)", display: "flex", alignItems: "flex-start", gap: "var(--sg-label-gap)",
+      background: "var(--sg-surface)",
     },
-    title: { display: "flex", alignItems: "center", minHeight: "28px", fontSize: "12px", fontWeight: 600, lineHeight: 1.25, minWidth: "108px", flexShrink: 0, color: ink },
+    rowLabel: { display: "flex", alignItems: "center", minHeight: "28px", fontSize: "var(--sg-text-md)", fontWeight: 500, lineHeight: "16px", width: "var(--sg-label-col)", flexShrink: 0, color: muted },
     chips: { display: "flex", flexWrap: "wrap", gap: "6px", flex: 1, minWidth: 0 },
     chip: (on, singleOpt) => (singleOpt ? {
-      display: "inline-flex", alignItems: "center", gap: "6px", minHeight: "28px", padding: "5px 10px",
-      border: `1px solid ${ctrlBorder}`, borderRadius: "6px", cursor: "default",
-      fontSize: "12px", fontWeight: 500, background: isDark ? "#181818" : "#fafafa", color: ink,
-      textAlign: "left", lineHeight: 1,
+      display: "inline-flex", alignItems: "center", gap: "6px", minHeight: "28px", padding: "5px 10px", boxSizing: "border-box",
+      border: `1px solid ${border}`, borderRadius: "var(--sg-radius-control)", cursor: "default",
+      fontSize: "var(--sg-text-md)", fontWeight: 500, background: "var(--sg-well)", color: ink,
+      textAlign: "left", lineHeight: "16px",
     } : {
       display: "inline-flex", flexDirection: "column", alignItems: "flex-start", justifyContent: "center", gap: "2px",
-      minHeight: "28px", padding: "5px 10px", boxSizing: "border-box", borderWidth: "1px", borderStyle: "solid", borderRadius: "6px",
-      cursor: "pointer", fontSize: "12px", fontWeight: 500,
+      minHeight: "28px", padding: "5px 10px", boxSizing: "border-box", borderWidth: "1px", borderStyle: "solid", borderRadius: "var(--sg-radius-control)",
+      cursor: "pointer", fontSize: "var(--sg-text-md)", fontWeight: 500,
       ...(on ? { background: "#C54E36", borderColor: "#C54E36", color: "#ffffff" } : {}),
-      textAlign: "left", lineHeight: 1.25,
+      textAlign: "left", lineHeight: "16px",
     }),
     deployChip: (on) => ({
       display: "flex", flexDirection: "column", alignItems: "flex-start", gap: "2px",
-      width: "100%", padding: "5px 11px", borderWidth: "1px", borderStyle: "solid",
-      borderRadius: "6px", cursor: "pointer", fontSize: "12px", fontWeight: 500,
+      minWidth: 0, padding: "5px 11px", boxSizing: "border-box", borderWidth: "1px", borderStyle: "solid",
+      borderRadius: "var(--sg-radius-control)", cursor: "pointer", fontSize: "var(--sg-text-md)", fontWeight: 500,
       ...(on ? { background: "#C54E36", borderColor: "#C54E36", color: "#ffffff" } : {}),
       textAlign: "left", lineHeight: 1.35,
     }),
-    chipLabel: { display: "inline-flex", alignItems: "center", gap: "5px", lineHeight: 1.25 },
-    staticDot: { width: "6px", height: "6px", borderRadius: "999px", background: accent, flexShrink: 0 },
-    sub: (on, disabled) => ({
-      display: "block", fontSize: "11px", fontWeight: 400, lineHeight: 1.35,
-      color: on ? "#ffffff" : disabled ? (isDark ? "#9e9e9e" : "#666666") : muted,
+    chipLabel: { display: "inline-flex", alignItems: "center", gap: "5px", lineHeight: "16px" },
+    staticDot: { width: "6px", height: "6px", borderRadius: "999px", background: "var(--sg-dot)", flexShrink: 0 },
+    sub: (on) => ({
+      display: "block", fontSize: "var(--sg-text-xs)", fontWeight: 400, lineHeight: 1.35,
+      color: on ? "#ffffff" : muted,
     }),
-    badge: (kind) => {
-      const palette = {
-        verified: isDark ? { fg: "#6ee7b7", bg: "rgba(16, 185, 129, 0.14)", bd: "rgba(16, 185, 129, 0.28)", dot: "#10b981" }
-          : { fg: "#065f46", bg: "#ecfdf5", bd: "#a7f3d0", dot: "#10b981" },
-        "verified-pr": isDark ? { fg: "#6ee7b7", bg: "rgba(16, 185, 129, 0.14)", bd: "rgba(16, 185, 129, 0.28)", dot: "#10b981" }
-          : { fg: "#065f46", bg: "#ecfdf5", bd: "#a7f3d0", dot: "#10b981" },
-        "in-progress": isDark ? { fg: "#fcd34d", bg: "rgba(245, 158, 11, 0.14)", bd: "rgba(245, 158, 11, 0.28)", dot: "#f59e0b" }
-          : { fg: "#92400e", bg: "#fffbeb", bd: "#fde68a", dot: "#f59e0b" },
-        derived: isDark ? { fg: "#d4d4d8", bg: "rgba(255, 255, 255, 0.06)", bd: ctrlBorder, dot: "#a1a1a1" }
-          : { fg: "#52525b", bg: "#f4f4f5", bd: "#d4d4d8", dot: "#71717a" },
-      }[kind];
-      return {
-        display: "inline-flex", alignItems: "flex-start", gap: "7px", padding: "4px 9px",
-        borderRadius: "6px", fontSize: "12px", fontWeight: 600, lineHeight: 1.35,
-        color: palette.fg, background: palette.bg, border: `1px solid ${palette.bd}`,
-        dot: palette.dot,
-      };
-    },
-    meta: { fontSize: "12px", color: muted, lineHeight: 1.75, overflowWrap: "anywhere" },
+    meta: { fontSize: "var(--sg-text-sm)", color: muted, lineHeight: 1.75, overflowWrap: "anywhere" },
     window: {
       border: `1px solid ${border}`,
-      borderRadius: "8px", overflow: "hidden", background: isDark ? "#181818" : "#fafafa",
+      borderRadius: "var(--sg-radius-card)", overflow: "hidden", background: "var(--sg-well)",
     },
     winBar: {
       display: "flex", alignItems: "flex-start", justifyContent: "space-between",
       flexWrap: "wrap", gap: "8px 12px", padding: "9px 12px",
-      background: isDark ? "#242424" : "#ffffff", borderBottom: `1px solid ${border}`,
+      background: "var(--sg-bar)", borderBottom: `1px solid ${border}`,
     },
     winTokens: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "5px", flex: "1 1 0%", minWidth: 0 },
     winToken: {
-      display: "inline-flex", alignItems: "center", minHeight: "26px", padding: "3px 7px", borderRadius: "5px",
-      fontSize: "11px", fontWeight: 500, fontFamily: mono, lineHeight: 1, boxSizing: "border-box",
-      background: isDark ? "#181818" : "#f4f4f5", border: `1px solid ${border}`, color: ink,
+      display: "inline-flex", alignItems: "center", minHeight: "26px", padding: "3px 7px", borderRadius: "var(--sg-radius-control)",
+      fontSize: "var(--sg-text-xs)", fontWeight: 500, fontFamily: mono, lineHeight: 1, boxSizing: "border-box",
+      background: "var(--sg-well)", border: `1px solid ${border}`, color: ink,
     },
     seg: {
-      display: "flex", flexWrap: "wrap", alignItems: "center", gap: "4px", padding: "8px 12px",
-      background: isDark ? "#1f1f21" : "#f4f4f5", borderBottom: `1px solid ${border}`,
+      display: "flex", alignItems: "center", gap: "4px", padding: "8px 12px",
+      background: "var(--sg-well)", borderBottom: `1px solid ${border}`,
     },
     segTab: (on) => ({
-      display: "inline-flex", alignItems: "center", gap: "6px",
-      minHeight: "28px", padding: "5px 10px", fontSize: "12px", fontWeight: on ? 600 : 500, lineHeight: 1,
+      display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "6px",
+      minHeight: "28px", padding: "4px 10px", fontSize: "var(--sg-text-sm)", fontWeight: on ? 600 : 500, lineHeight: 1,
       borderWidth: "1px", borderStyle: "solid", borderColor: on ? "#C54E36" : "transparent",
-      borderRadius: "6px", cursor: "pointer",
+      borderRadius: "var(--sg-radius-control)", cursor: "pointer",
       whiteSpace: "nowrap", flexShrink: 0, boxSizing: "border-box",
       ...(on ? { background: "#C54E36", color: "#ffffff" } : {}),
     }),
@@ -724,48 +737,42 @@ export const AgentX = ({ data: input }) => {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
       width: "18px", height: "18px", padding: 0, boxSizing: "border-box",
       borderRadius: "4px", flexShrink: 0,
-      fontSize: "11px", fontWeight: 700, lineHeight: "18px",
-      background: on ? "rgba(0, 0, 0, 0.22)" : isDark ? "rgba(255, 255, 255, 0.08)" : "rgba(0, 0, 0, 0.07)",
-      color: on ? "#ffffff" : isDark ? muted : "#525252",
+      fontSize: "var(--sg-text-xs)", fontWeight: 700, lineHeight: "18px",
+      background: on ? "rgba(0, 0, 0, 0.22)" : "var(--sg-fill)",
+      color: on ? "#ffffff" : muted,
     }),
     winActions: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px", flexShrink: 0 },
     winButton: {
       display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px",
-      minHeight: "26px", fontSize: "12px", fontWeight: 500, lineHeight: 1, padding: "4px 9px",
-      borderWidth: "1px", borderStyle: "solid", borderRadius: "6px", cursor: "pointer", boxSizing: "border-box",
+      minHeight: "26px", fontSize: "var(--sg-text-sm)", fontWeight: 500, lineHeight: 1, padding: "4px 9px",
+      borderWidth: "1px", borderStyle: "solid", borderRadius: "var(--sg-radius-control)", cursor: "pointer", boxSizing: "border-box",
       whiteSpace: "nowrap",
     },
     copyStack: { display: "inline-grid", alignItems: "center", justifyItems: "center" },
     copyLayer: { gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px" },
-    comment: { padding: "10px 14px 2px", fontFamily: mono, fontSize: "11px", lineHeight: 1.55, color: muted },
+    comment: { padding: "10px 14px 2px", fontFamily: mono, fontSize: "var(--sg-text-xs)", lineHeight: 1.55, color: muted },
     secHead: {
       display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px",
       margin: "4px 14px 0", padding: "8px 0 0", borderTop: `1px dashed ${border}`,
-      fontFamily: mono, fontSize: "11px", color: muted,
+      fontFamily: mono, fontSize: "var(--sg-text-xs)", color: muted,
     },
     secHeadFirst: {
       display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px",
-      margin: "0 14px", padding: "10px 0 0", fontFamily: mono, fontSize: "11px", color: muted,
-    },
-    miniButton: {
-      display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "4px",
-      minHeight: "22px", fontSize: "11px", fontWeight: 500, lineHeight: 1, padding: "2px 8px",
-      borderWidth: "1px", borderStyle: "solid", borderRadius: "5px", cursor: "pointer",
+      margin: "0 14px", padding: "10px 0 0", fontFamily: mono, fontSize: "var(--sg-text-xs)", color: muted,
     },
     pre: {
       padding: "8px 14px 12px", margin: 0, background: "transparent",
-      fontFamily: mono, fontSize: "12px", lineHeight: 1.55, whiteSpace: "pre",
+      fontFamily: mono, fontSize: "var(--sg-text-sm)", lineHeight: "18px", whiteSpace: "pre",
       overflowX: "auto", color: ink,
     },
-    list: { margin: "4px 0 0", paddingLeft: "18px", listStyleType: "disc", fontSize: "12px", lineHeight: 1.7, color: isDark ? "#d4d4d8" : "#3f3f46" },
+    list: { margin: "4px 0 0", paddingLeft: "18px", listStyleType: "disc", fontSize: "var(--sg-text-sm)", lineHeight: 1.7, color: ink },
     code: {
-      fontFamily: mono, fontSize: "11px", padding: "1px 5px", borderRadius: "4px",
-      background: isDark ? "rgba(255, 255, 255, 0.11)" : "rgba(0, 0, 0, 0.06)",
-      color: isDark ? "#f4f4f5" : "#171717",
+      fontFamily: mono, fontSize: "var(--sg-text-xs)", padding: "1px 5px", borderRadius: "4px",
+      background: "var(--sg-fill)", color: ink,
       boxDecorationBreak: "clone", WebkitBoxDecorationBreak: "clone",
       overflowWrap: "anywhere",
     },
-    a: { color: isDark ? "#f08a73" : "#c2410c", textDecoration: "underline", textUnderlineOffset: "0.34em", textDecorationThickness: "1px", textDecorationSkipInk: "none" },
+    a: { color: "var(--sg-link)", textDecoration: "underline", textUnderlineOffset: "0.34em", textDecorationThickness: "1px", textDecorationSkipInk: "none" },
   };
 
   const T = (data.hardwareText || {})[hw] || data.source.text || {};
@@ -775,8 +782,6 @@ export const AgentX = ({ data: input }) => {
     "in-progress": `In progress in SemiAnalysis InferenceX AgentX (PR #${point.pr})`,
     derived: T.derived || "Derived, not run in SemiAnalysis InferenceX AgentX",
   }[status];
-  const badgeStyle = S.badge(status);
-  const { dot: badgeDot, ...badgeCss } = badgeStyle;
   const routerLabel = { sglang: "SGLang", dynamo: "Dynamo + SGLang" };
   const concLabel = (p) => `c${p.concs.join(" / c")}`;
   const link = (href, text) => (href ? <a style={S.a} href={href} target="_blank" rel="noopener noreferrer">{text}</a> : null);
@@ -784,20 +789,20 @@ export const AgentX = ({ data: input }) => {
   const singleHw = data.hardware.length === 1;
   const singleCkpt = ckptOptions.length === 1;
   const singleConc = cell.points.length === 1;
-  const renderCopyStack = (id, iconKind, idleLabel, gap = "5px") => {
+  const renderCopyStack = (id, iconKind, idleLabel) => {
     const isCopied = copied === id;
     const isFailed = copied === `failed:${id}`;
     return (
       <span style={S.copyStack}>
-        <span style={{ ...S.copyLayer, gap, visibility: !isCopied && !isFailed ? "visible" : "hidden" }} aria-hidden={isCopied || isFailed || undefined}>
+        <span style={{ ...S.copyLayer, visibility: !isCopied && !isFailed ? "visible" : "hidden" }} aria-hidden={isCopied || isFailed || undefined}>
           {renderAgentxIcon(iconKind)}
           <span>{idleLabel}</span>
         </span>
-        <span style={{ ...S.copyLayer, gap, visibility: isCopied ? "visible" : "hidden" }} aria-hidden={!isCopied || undefined}>
+        <span style={{ ...S.copyLayer, visibility: isCopied ? "visible" : "hidden" }} aria-hidden={!isCopied || undefined}>
           {renderAgentxIcon("check")}
           <span>Copied</span>
         </span>
-        <span style={{ ...S.copyLayer, gap, visibility: isFailed ? "visible" : "hidden" }} aria-hidden={!isFailed || undefined}>
+        <span style={{ ...S.copyLayer, visibility: isFailed ? "visible" : "hidden" }} aria-hidden={!isFailed || undefined}>
           {renderAgentxIcon("warning")}
           <span>Failed</span>
         </span>
@@ -809,10 +814,10 @@ export const AgentX = ({ data: input }) => {
   return (
     <div style={S.wrap} className="not-prose sg-command-visualizer sg-agentx">
       <div style={S.card} className="sg-agentx-card">
-        <span style={S.title} className="sg-agentx-row sg-agentx-row-hw">Hardware</span>
-        <div style={S.chips}>
+        <span style={S.rowLabel} className="sg-agentx-row sg-agentx-row-hw">Hardware</span>
+        <div className="sg-sel-choices" style={S.chips}>
           {data.hardware.map((h) => (singleHw ? (
-            <span key={h.id} style={S.chip(true, true)}>
+            <span key={h.id} data-fixed="true" style={S.chip(true, true)}>
               <span style={S.staticDot} aria-hidden="true" />
               <span>{h.label}</span>
             </span>
@@ -831,10 +836,10 @@ export const AgentX = ({ data: input }) => {
         </div>
       </div>
       <div style={S.card} className="sg-agentx-card">
-        <span style={S.title} className="sg-agentx-row sg-agentx-row-ckpt">Checkpoint</span>
-        <div style={S.chips}>
+        <span style={S.rowLabel} className="sg-agentx-row sg-agentx-row-ckpt">Checkpoint</span>
+        <div className="sg-sel-choices" style={S.chips}>
           {ckptOptions.map((k) => (singleCkpt ? (
-            <span key={k} style={S.chip(true, true)}>
+            <span key={k} data-fixed="true" style={S.chip(true, true)}>
               <span style={S.staticDot} aria-hidden="true" />
               <span>{k}</span>
             </span>
@@ -853,33 +858,37 @@ export const AgentX = ({ data: input }) => {
         </div>
       </div>
       <div style={S.card} className="sg-agentx-card">
-        <span style={S.title} className="sg-agentx-row sg-agentx-row-cell">Deployment</span>
-        <div style={{ ...S.chips, flexDirection: "column", flexWrap: "nowrap" }}>
-          {cellsFor(hw, ckpt).map(([c, i]) => {
-            const on = cellIdx === i;
-            return (
+        <span style={S.rowLabel} className="sg-agentx-row sg-agentx-row-cell">Deployment</span>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div
+            className="sg-sel-choices sg-agentx-deploy-grid"
+            data-long={deployOptions.some((o) => o.label.length >= 70 || o.sub.length >= 96) ? "true" : undefined}
+          >
+            {deployOptions.map(({ i, id, label, sub }) => (
               <button
-                key={c.id}
+                key={id}
                 type="button"
                 className="sg-command-visualizer-choice"
-                aria-pressed={on}
-                value={c.id}
-                style={S.deployChip(on)}
+                aria-pressed={cellIdx === i}
+                value={id}
+                style={S.deployChip(cellIdx === i)}
                 onClick={() => pickCell(i)}
               >
-                <span>{cleanAgentxText(c.label)}</span>
-                <span style={S.sub(on)}>{cleanAgentxText(c.detail)}, {c.gpus} GPU{c.gpus === 1 ? "" : "s"}, c{c.points.flatMap((p) => p.concs).join(", ")}</span>
+                <span>{label}</span>
+                <span style={S.sub(cellIdx === i)}>{sub}</span>
               </button>
-            );
-          })}
-          <span style={{ ...S.sub(false), paddingTop: "2px" }}>Ordered from low latency (top) to high throughput (bottom).</span>
+            ))}
+          </div>
+          {deployOptions.length > 1 && (
+            <span style={{ ...S.sub(false), paddingTop: "6px" }}>Ordered from low latency to high throughput.</span>
+          )}
         </div>
       </div>
       <div style={S.card} className="sg-agentx-card">
-        <span style={S.title} className="sg-agentx-row sg-agentx-row-conc">Concurrency</span>
-        <div style={S.chips}>
+        <span style={S.rowLabel} className="sg-agentx-row sg-agentx-row-conc">Concurrency</span>
+        <div className="sg-sel-choices" style={S.chips}>
           {cell.points.map((p, i) => (singleConc ? (
-            <span key={i} style={S.chip(true, true)}>
+            <span key={i} data-fixed="true" style={S.chip(true, true)}>
               <span style={S.staticDot} aria-hidden="true" />
               <span>{concLabel(p)}</span>
             </span>
@@ -899,8 +908,8 @@ export const AgentX = ({ data: input }) => {
         </div>
       </div>
       <div style={S.card} className="sg-agentx-card">
-        <span style={{ ...S.title, minHeight: "44px" }} className="sg-agentx-row sg-agentx-row-kv">KV offload</span>
-        <div style={S.chips}>
+        <span style={{ ...S.rowLabel, minHeight: "44px" }} className="sg-agentx-row sg-agentx-row-kv">KV offload</span>
+        <div className="sg-sel-choices" style={S.chips}>
           {["none", "hicache", "mooncake"].map((t) => {
             const ok = kvSelectable(cell, point, t);
             const on = kv === t;
@@ -913,21 +922,21 @@ export const AgentX = ({ data: input }) => {
                 value={t}
                 disabled={!ok}
                 title={ok ? "" : cell.kv.unavailable[t]}
-                style={{ ...S.chip(on, false), ...(ok ? {} : { opacity: isDark ? 0.68 : 0.72, cursor: "not-allowed" }) }}
+                style={{ ...S.chip(on, false), ...(ok ? {} : { opacity: 0.7, cursor: "not-allowed" }) }}
                 onClick={() => ok && pick(setKvChoice)(t)}
               >
                 <span style={S.chipLabel}>
                   <span>{KV_LABEL[t]}</span>
                 </span>
-                <span style={S.sub(on, !ok)}>{t === point.kv ? "as measured" : ok ? "derived" : "not available"}</span>
+                <span style={S.sub(on)}>{t === point.kv ? "as measured" : ok ? "derived" : "not available"}</span>
               </button>
             );
           })}
         </div>
       </div>
       <div style={S.card} className="sg-agentx-card">
-        <span style={{ ...S.title, minHeight: "44px" }} className="sg-agentx-row sg-agentx-row-router">Router</span>
-        <div style={S.chips}>
+        <span style={{ ...S.rowLabel, minHeight: "44px" }} className="sg-agentx-row sg-agentx-row-router">Router</span>
+        <div className="sg-sel-choices" style={S.chips}>
           {Object.keys(cell.routers).sort().map((r) => {
             const on = router === r;
             return (
@@ -952,8 +961,7 @@ export const AgentX = ({ data: input }) => {
 
       <div style={{ ...S.card, flexDirection: "column", gap: "6px" }} className="sg-agentx-card">
         <div>
-          <span style={badgeCss}>
-            <span style={{ width: "6px", height: "6px", marginTop: "0.42em", borderRadius: "999px", background: badgeDot, flexShrink: 0 }} aria-hidden="true" />
+          <span className="sg-badge" data-status={status}>
             <span>{statusText}</span>
           </span>
         </div>
@@ -982,10 +990,10 @@ export const AgentX = ({ data: input }) => {
             )}
             {kv !== point.kv && kv === "none" && <li>KV offload: removed, so only the GPU KV cache is used.</li>}
             {kv !== point.kv && kv === "hicache" && (
-              <li>KV offload: HiCache settings from the verified <code style={S.code}>{cell.kv.hicache.donor}</code> launch{cell.kv.hicache.donorRef === "main" ? " on InferenceX main" : ""} ({cell.kv.hicache.donorHardware.toUpperCase()}), applied to the workers that hold the prefix cache ({blocks.some((b) => b.role === "prefill") ? "prefill" : "aggregated"}).</li>
+              <li>KV offload: HiCache settings from the verified <code style={S.code}>{cell.kv.hicache.donor}</code> launch{cell.kv.hicache.donorRef === "main" ? " on InferenceX main" : ""} ({hwName(cell.kv.hicache.donorHardware)}), applied to the workers that hold the prefix cache ({blocks.some((b) => b.role === "prefill") ? "prefill" : "aggregated"}).</li>
             )}
             {kv !== point.kv && kv === "mooncake" && (
-              <li>KV offload: Mooncake external-linker flags, store-client environment and <code style={S.code}>mooncake_master</code> from the verified <code style={S.code}>{data.kvMooncake.donor}</code> launch ({data.kvMooncake.donorHardware.toUpperCase()}). Its optional standalone Mooncake stores are not included.</li>
+              <li>KV offload: Mooncake external-linker flags, store-client environment and <code style={S.code}>mooncake_master</code> from the verified <code style={S.code}>{data.kvMooncake.donor}</code> launch ({hwName(data.kvMooncake.donorHardware)}). Its optional standalone Mooncake stores are not included.</li>
             )}
           </ul>
         )}
@@ -1132,10 +1140,10 @@ export const AgentX = ({ data: input }) => {
                   className="sg-command-action-btn"
                   data-copied={copied === id ? "true" : undefined}
                   data-copy-failed={copied === `failed:${id}` ? "true" : undefined}
-                  style={S.miniButton}
+                  style={S.winButton}
                   onClick={() => copy(text, id)}
                 >
-                  {renderCopyStack(id, "copy", "Copy", "4px")}
+                  {renderCopyStack(id, "copy", "Copy")}
                 </button>
               </div>
               <pre style={S.pre} className={className}>{text}</pre>

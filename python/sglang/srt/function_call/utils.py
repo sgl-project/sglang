@@ -10,7 +10,6 @@ from json.decoder import WHITESPACE
 from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
 from urllib.parse import unquote
 
-import meteorjson
 import partial_json_parser
 from jsonschema import Draft202012Validator
 from partial_json_parser.core.options import Allow
@@ -18,6 +17,7 @@ from pydantic import BaseModel
 from referencing import Registry
 
 from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
+from sglang.srt.utils.json_response import loads_json
 
 logger = logging.getLogger(__name__)
 
@@ -473,7 +473,7 @@ def _partial_json_loads(input_str: str, flags: Allow) -> Tuple[Any, int]:
 
 def _is_complete_json(input_str: str) -> bool:
     try:
-        meteorjson.loads(input_str)
+        loads_json(input_str)
         return True
     except JSONDecodeError:
         return False

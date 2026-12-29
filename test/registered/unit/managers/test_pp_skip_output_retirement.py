@@ -257,6 +257,9 @@ class _LoopStage(mock.Mock):
     """A stage in the PD prefill loop: the launch and the output exchange are the
     real ones, every other step is a no-op."""
 
+    gracefully_exit = False
+    _pp_may_launch = SchedulerPPMixin._pp_may_launch
+    _pp_should_exit = SchedulerPPMixin._pp_should_exit
     event_loop_pp_disagg_prefill = SchedulerPPMixin.event_loop_pp_disagg_prefill
     _pp_launch_batch = SchedulerPPMixin._pp_launch_batch
     _pp_commit_send_output_work_and_preprocess_output_tensors = (
@@ -270,6 +273,7 @@ class _LoopStage(mock.Mock):
     _pp_make_local_result = SchedulerPPMixin._pp_make_local_result
     _pp_make_skip_output_result = SchedulerPPMixin._pp_make_skip_output_result
     _pp_result_done_event = SchedulerPPMixin._pp_result_done_event
+    _pp_prefill_draft_async_d2h = SchedulerPPMixin._pp_prefill_draft_async_d2h
 
 
 def _run_loop(is_last_rank, kv_writes, hf_config=None):
@@ -596,7 +600,6 @@ class TestLocalResult(CustomTestCase):
             mla=False,
             kv_entries=2 * 2,
             layer_ids=[],
-            npu=False,
             kv_sources=None,
         )
 
@@ -634,7 +637,6 @@ class TestLocalResult(CustomTestCase):
             )
             with (
                 envs.SGLANG_ENABLE_PP_PD_LOCAL_RESULT.override(case["env"]),
-                mock.patch.object(scheduler_pp_mixin, "_is_npu", case["npu"]),
                 mock.patch.object(
                     scheduler_pp_mixin,
                     "get_parallel",
@@ -666,7 +668,6 @@ class TestLocalResult(CustomTestCase):
         for override in (
             dict(env=False),
             dict(pp_size=1),
-            dict(npu=True),
             # By position, a decode with draft pointers reads like one that runs PP,
             dict(kv_entries=2 * 2 + 2),
             # and so does one with compressed MLA's buffer groups or a page envelope.
@@ -755,32 +756,6 @@ class _BroadcastGroup:
 
 
 class TestLocalResultBootstrap(CustomTestCase):
-    def test_admission_uses_consensus_for_local_result_or_parked_requests(self):
-        for enabled in (False, True):
-            for policy in ("immediate", "prefill_complete"):
-                with self.subTest(enabled=enabled, policy=policy):
-                    stage = _Stage()
-                    stage._pp_pd_local_result_on = enabled
-                    stage.waiting_queue = []
-                    stage.disagg_prefill_bootstrap_queue = mock.Mock()
-                    stage.move_bootstrapped_and_resolve_parked_pp = mock.Mock()
-                    with mock.patch.object(
-                        scheduler_pp_mixin,
-                        "get_disagg",
-                        return_value=SimpleNamespace(
-                            disaggregation_decode_allocation_policy=policy
-                        ),
-                    ):
-                        stage.process_bootstrapped_queue()
-                    consensus = enabled or policy == "prefill_complete"
-                    self.assertEqual(
-                        stage.move_bootstrapped_and_resolve_parked_pp.called, consensus
-                    )
-                    self.assertEqual(
-                        stage.disagg_prefill_bootstrap_queue.move_bootstrapped.called,
-                        not consensus,
-                    )
-
     def _decisions(self, votes, *, pending=False, tp_cp_vote=True, enabled=True):
         """Each stage's choice for room 7, whose vote on PP stage i is votes[i]
         (None: that stage has no decode registration yet)."""
@@ -869,18 +844,17 @@ class TestLocalResultBootstrap(CustomTestCase):
             MooncakeKVManager.decode_pulls_last_pp_stage, manager
         )
         manager.is_mla_backend = False
-        manager.decode_kv_args_table = {
-            "decode": SimpleNamespace(dst_kv_layer_ids=list(range(8)))
-        }
-        info = SimpleNamespace(is_dummy=False, mooncake_session_id="decode")
-        # An MLA decode rank paired with another prefill TP rank takes neither KV
-        # nor aux from this one; it is skipped before its registration is read.
-        dummy = SimpleNamespace(is_dummy=True, mooncake_session_id="other")
-        manager.transfer_infos = {7: {"decode": info, "other": dummy}}
+        peer = mock.Mock()
+        peer.layout.kv_layer_ids = list(range(8))
+        info = SimpleNamespace(is_dummy=False)
+        # A dummy rank takes neither KV nor aux from this stage.
+        dummy = SimpleNamespace(is_dummy=True)
+        manager.transfer_infos = {7: {peer: info, mock.Mock(): dummy}}
         self.assertTrue(pulls_last(7, range(4, 8)))
-        manager.decode_kv_args_table["decode"].dst_kv_layer_ids = list(range(4))
+        peer.layout.kv_layer_ids = list(range(4))
         self.assertFalse(pulls_last(7, range(4, 8)))
-        manager.decode_kv_args_table.clear()
+        peer.layout.kv_layer_ids = []
+        peer.keys.kv = ()
         self.assertFalse(pulls_last(7, range(4, 8)))
         manager.transfer_infos.clear()
         self.assertFalse(pulls_last(7, range(4, 8)))
@@ -911,10 +885,12 @@ class TestLocalResultBootstrap(CustomTestCase):
                     return 0
 
                 with mock.patch.object(
-                    CommonKVManager, "_on_transfer_info_ready", side_effect=ready
+                    CommonKVManager,
+                    "_on_transfer_info_ready_locked",
+                    side_effect=ready,
                 ):
                     self.assertEqual(
-                        MooncakeKVManager._on_transfer_info_ready(manager, 7), 0
+                        MooncakeKVManager._on_transfer_info_ready_locked(manager, 7), 0
                     )
                 self.assertEqual(manager.decode_pulls_last_pp_stage.called, rank == 0)
 
@@ -926,9 +902,9 @@ class TestLocalResultBootstrap(CustomTestCase):
         )
         manager.request_status = {}
         with mock.patch.object(
-            CommonKVManager, "_on_transfer_info_ready", return_value=0
+            CommonKVManager, "_on_transfer_info_ready_locked", return_value=0
         ):
-            MooncakeKVManager._on_transfer_info_ready(manager, 7)
+            MooncakeKVManager._on_transfer_info_ready_locked(manager, 7)
         self.assertEqual(manager.request_status, {})
 
 

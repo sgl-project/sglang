@@ -44,7 +44,7 @@ test("every diffusion model uses one shared builder before model capabilities", 
     assert.ok(quick >= 0 && quick < builder && builder < capabilities, page);
     assert.equal(content.match(/<Deployment\b/g)?.length, 1, page);
     assert.ok(configs.get(page)?.commandBuilder, page);
-    assert.doesNotMatch(content, /snippets\/diffusion\/[^'"\n]*-deployment\.jsx|Interactive Command Generator/, page);
+    assert.doesNotMatch(content, /snippets\/diffusion\/[^\x27\x22\n]*-deployment\.jsx|Interactive Command Generator/, page);
   }
   assert.ok(!walk(join(docs, "src/snippets/diffusion")).some((path) => path.endsWith("-deployment.jsx")));
 });
@@ -83,10 +83,13 @@ test("action quick starts pair checkpoints with matching observations", () => {
 
 test("server builder has a footer link to the CLI reference", () => {
   const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
-  assert.match(shared, /builderScope === "serve" && \(\s*<p className="sgd-builder-docs-tip">/);
-  const tip = shared.indexOf('className="sgd-builder-docs-tip"');
-  assert.ok(tip > shared.indexOf('className="sgd-builder-output-rail"'));
-  const href = shared.slice(tip).match(/href="([^"]+)"/)[1];
+  const builderStart = shared.indexOf("\n  if (commandBuilder) {\n");
+  assert.ok(builderStart >= 0);
+  const builderSrc = shared.slice(builderStart, shared.indexOf("\n  const selectedHwDesc =", builderStart));
+  const cmdCard = builderSrc.indexOf('className="sg-dep-cmd-card"');
+  const tip = builderSrc.indexOf('className="sg-dep-footer-note sg-dep-cli-tip"');
+  assert.ok(cmdCard >= 0 && tip > cmdCard);
+  const href = builderSrc.slice(tip).match(/href=\x22([^\x22]+)\x22/)[1];
   assert.equal(href, "/docs/sglang-diffusion/api/cli");
   assert.match(readFileSync(join(docs, `${href}.mdx`), "utf8"), /title: CLI reference/);
 });
@@ -94,7 +97,7 @@ test("server builder has a footer link to the CLI reference", () => {
 test("migrated recipes retain unverified status, valid scopes and editable ports", () => {
   assert.equal(migrated.length, 23);
   const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
-  const builtInIds = new Set([...shared.matchAll(/\bid: "([^"]+)"/g)].map((match) => match[1]));
+  const builtInIds = new Set([...shared.matchAll(/\bid: \x22([^\x22]+)\x22/g)].map((match) => match[1]));
   for (const config of migrated) {
     for (const hw of config.supportedHardware) {
       assert.ok(builtInIds.has(hw) || config.hardware.some((entry) => entry.id === hw), `${config.modelName}: hidden ${hw}`);
@@ -316,7 +319,7 @@ test("H3-Image 4K verification stays within measured tasks and server settings",
 test("H3-Image request controls preserve reference order, seed and native canvas", () => {
   const config = get("/MiniMax/MiniMax-H3-Image.mdx");
   const command = curl(config, { mode: "edit", references: "two", size: "4096x4096", seed: 1234 });
-  assert.equal(command.match(/-F 'image=@/g).length, 2);
+  assert.equal(command.match(/-F \x27image=@/g).length, 2);
   assert.ok(command.indexOf("{{IMAGE_PATH}}") < command.indexOf("{{IMAGE_PATH_2}}"));
   assert.match(command, /seed=1234/);
   assert.match(command, /<Picture 1>.*<Picture 2>/);
@@ -562,29 +565,128 @@ test("H3-Image AMD recipes use AITER Auto placement and their measured 4K scope"
   assert.equal(resolve(config, { hw: "h200", size: "4736x3552" }).builder.resolvedSettings.attention, undefined);
 });
 
-test("Wan preserves standard, multi-GPU, Ascend and LoRA recipes", () => {
-  for (const version of ["1", "2"]) {
-    const config = get(`/Wan/Wan2.${version}.mdx`);
-    assert.equal(config.overlayDims.find((dim) => dim.id === "variant").options.length, 3);
-    for (const hw of config.supportedHardware.filter((id) => !["a2", "a3", "xeon"].includes(id))) {
-      const gpus = version === "2" && hw === "b300" ? 8 : 4;
-      const result = resolve(config, { hw, gpus_per_node: gpus });
+test("H3-Image Ascend A3 recipes use LaserAttention, resident fold, online AdaLN and measured scope", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const resource = config.commandBuilder.resource;
+  assert.ok(config.supportedHardware.includes("a3"));
+  assert.equal(config.hardware.find((entry) => entry.id === "a3").vendor, "npu");
+  const rec = resource.recommendedRecipe(selection(config, { hw: "a3", gpus_per_node: 4 }));
+  assert.equal(rec.tp_size, 2);
+  assert.equal(rec.ulysses_degree, 2);
+  assert.equal(rec.ring_degree, 1);
+  assert.equal(rec.placement, "resident");
+  assert.equal(rec.encoder, "fold");
+  assert.equal(rec.adaln, "online");
+  assert.equal(rec.unverified, undefined);
+  for (const [tp_size, ulysses_degree] of [[2, 2], [4, 1], [1, 4]]) {
+    const base = {
+      hw: "a3",
+      gpus_per_node: 4,
+      topology_mode: "manual",
+      tp_size,
+      ulysses_degree,
+      ring_degree: 1,
+      placement: "resident",
+      encoder: "fold",
+      adaln: "online",
+    };
+    for (const task of [
+      { size: "2048x2048" },
+      { size: "4736x3552" },
+      { mode: "edit", size: "2048x2048", references: "one" },
+      { mode: "edit", size: "2048x2048", references: "two" },
+    ]) {
+      const result = resolve(config, { ...base, ...task });
       assert.deepEqual(result.builder.errors, []);
-      for (const flag of [
-        "--dit-layerwise-offload true",
-        `--num-gpus ${gpus}`,
-        "--ulysses-degree 2",
-        "--enable-cfg-parallel",
-      ])
-        assert.ok(result.flags.includes(flag));
+      assert.equal(result.verified, true, JSON.stringify({ ...base, ...task }));
+      assert.equal(result.builder.resolvedSettings.attention, "LaserAttention");
+      assert.ok(result.flags.includes("--attention-backend laser_attn"));
     }
-    const ascend = resolve(config, { hw: "a3", gpus_per_node: 8 });
-    for (const flag of ["--tp-size 2", "--sp-degree 4", "--num-gpus 8", "--attention-backend laser_attn"])
-      assert.ok(ascend.flags.includes(flag));
-    assert.equal(body(config, { variant: "i2v-14b" }).input_reference, "{{INPUT_IMAGE}}");
+    for (const override of [
+      { size: "6272x2688" },
+      { mode: "edit", size: "4096x4096" },
+      { quality: "exact" },
+      { placement: "auto" },
+      { adaln: "resident" },
+      { warmup: "off" },
+    ]) assert.equal(resolve(config, { ...base, size: "4736x3552", ...override }).verified, false);
   }
-  assert.ok(resolve(get("/Wan/Wan2.1.mdx")).flags.includes("--lora-path NIVEDAN/wan2.1-lora"));
-  assert.ok(!resolve(get("/Wan/Wan2.2.mdx")).flags.some((flag) => flag.startsWith("--lora-path")));
+  const ring = resolve(config, {
+    hw: "a3",
+    gpus_per_node: 4,
+    topology_mode: "manual",
+    tp_size: 2,
+    ulysses_degree: 1,
+    ring_degree: 2,
+    placement: "resident",
+    encoder: "fold",
+    adaln: "online",
+  });
+  assert.match(ring.builder.errors.join(" "), /LaserAttention on Ascend A3 does not support Ring/);
+  const fp8 = resolve(config, {
+    hw: "a3",
+    gpus_per_node: 4,
+    placement: "resident",
+    encoder: "fold",
+    adaln: "online",
+    quantization: "fp8-all",
+  });
+  assert.match(fp8.builder.errors.join(" "), /Native BF16/);
+});
+
+test("Wan preserves standard, multi-GPU, Ascend and LoRA recipes", () => {
+  const wan21 = get("/Wan/Wan2.1.mdx");
+  assert.equal(wan21.overlayDims.find((dim) => dim.id === "variant").options.length, 3);
+  for (const hw of wan21.supportedHardware.filter((id) => !["a2", "a3", "xeon"].includes(id))) {
+    const result = resolve(wan21, { hw, gpus_per_node: 4 });
+    assert.deepEqual(result.builder.errors, []);
+    for (const flag of [
+      "--dit-layerwise-offload true",
+      "--num-gpus 4",
+      "--ulysses-degree 2",
+      "--enable-cfg-parallel",
+    ])
+      assert.ok(result.flags.includes(flag));
+  }
+  const ascend21 = resolve(wan21, { hw: "a3", gpus_per_node: 8 });
+  for (const flag of ["--tp-size 2", "--sp-degree 4", "--num-gpus 8", "--attention-backend laser_attn"])
+    assert.ok(ascend21.flags.includes(flag));
+  assert.equal(body(wan21, { variant: "i2v-14b" }).input_reference, "{{INPUT_IMAGE}}");
+  assert.ok(resolve(wan21).flags.includes("--lora-path NIVEDAN/wan2.1-lora"));
+
+  const wan22 = get("/Wan/Wan2.2.mdx");
+  assert.equal(wan22.overlayDims.find((dim) => dim.id === "variant").options.length, 3);
+  for (const hw of ["b200", "b300", "h200"]) {
+    for (const [gpus, cfg, ulysses] of [[1, 1, 1], [2, 2, 1], [4, 2, 2], [8, 2, 4]]) {
+      const result = resolve(wan22, { hw, gpus_per_node: gpus });
+      assert.deepEqual(result.builder.errors, []);
+      assert.ok(result.flags.includes("--performance-mode speed"));
+      assert.ok(!result.flags.some((flag) => flag.startsWith("--flow-shift")));
+      assert.ok(result.flags.includes("--warmup-resolutions 1280x720"));
+      if (gpus > 1) assert.ok(result.flags.includes(`--num-gpus ${gpus}`));
+      if (cfg > 1) assert.ok(result.flags.includes(`--cfg-parallel-size ${cfg}`));
+      if (ulysses > 1) assert.ok(result.flags.includes(`--ulysses-degree ${ulysses}`));
+    }
+  }
+  const h100g4 = resolve(wan22, { hw: "h100", gpus_per_node: 4 });
+  assert.deepEqual(h100g4.builder.errors, []);
+  for (const flag of ["--num-gpus 4", "--cfg-parallel-size 1", "--ulysses-degree 4", "--performance-mode speed"])
+    assert.ok(h100g4.flags.includes(flag));
+  const h100g8 = resolve(wan22, { hw: "h100", gpus_per_node: 8 });
+  assert.deepEqual(h100g8.builder.errors, []);
+  for (const flag of ["--num-gpus 8", "--cfg-parallel-size 2", "--ulysses-degree 4", "--warmup-num-frames 21", "--performance-mode speed"])
+    assert.ok(h100g8.flags.includes(flag));
+  for (const hw of ["mi300x", "mi325x", "mi355x"]) {
+    const result = resolve(wan22, { hw, gpus_per_node: 4 });
+    assert.deepEqual(result.builder.errors, []);
+    for (const flag of ["--dit-layerwise-offload true", "--num-gpus 4", "--ulysses-degree 2", "--enable-cfg-parallel"])
+      assert.ok(result.flags.includes(flag));
+  }
+  const ascend22 = resolve(wan22, { hw: "a3", gpus_per_node: 8 });
+  for (const flag of ["--tp-size 2", "--sp-degree 4", "--num-gpus 8", "--attention-backend laser_attn"])
+    assert.ok(ascend22.flags.includes(flag));
+  assert.equal(body(wan22, { variant: "i2v-14b" }).input_reference, "{{INPUT_IMAGE}}");
+  assert.ok(!resolve(wan22).flags.some((flag) => flag.startsWith("--lora-path")));
 });
 
 test("LTX request controls do not leak into startup and decoder loading is explicit", () => {
@@ -724,23 +826,25 @@ test("Vidu S3 verification follows the measured GPU and variant", () => {
   }
 });
 
-test("diffusion builder uses unified single-flow rows, dimension help, resolved settings, clean text, and header-placed Copy", () => {
+test("diffusion builder uses unified AR cards, vendor-grouped hardware, dimension help, resolved settings, clean text, and header-placed Copy", () => {
   const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
-  const builderStart = shared.indexOf("if (commandBuilder) {");
+  const builderStart = shared.indexOf("\n  if (commandBuilder) {\n");
   assert.ok(builderStart >= 0);
-  const builderSrc = shared.slice(builderStart);
+  const builderSrc = shared.slice(builderStart, shared.indexOf("\n  const selectedHwDesc =", builderStart));
 
-  assert.doesNotMatch(builderSrc, /sgd-builder-setting-layout|sgd-builder-request-direct|builderServerSetting/);
+  assert.doesNotMatch(builderSrc, /sgd-builder-setting-layout|sgd-builder-request-direct|builderServerSetting|sgd-builder-scope-tabs/);
+  assert.match(builderSrc, /className="not-prose sg-command-visualizer sgd-ar-builder"/);
+  assert.match(builderSrc, /\{hwGroups\.map\(\(g, groupIndex\) => \(/);
 
-  const rowStart = builderSrc.indexOf("const renderUnifiedRow =");
-  const rowEnd = builderSrc.indexOf("const renderServerScope =", rowStart);
+  const rowStart = builderSrc.indexOf("const renderBuilderRow =");
+  const rowEnd = builderSrc.indexOf("const summarizeOverrides =", rowStart);
   assert.ok(rowStart >= 0 && rowEnd > rowStart);
   const rowSrc = builderSrc.slice(rowStart, rowEnd);
   assert.match(rowSrc, /const resolvedValue = cleanBuilderText\(builderMeta\.resolvedSettings\?\.\[dim\.id\]\)/);
-  assert.match(rowSrc, /className="sgd-builder-resolved-val">\{resolvedValue\}/);
+  assert.match(rowSrc, /className="sg-dep-resolved-val">\{resolvedValue\}/);
   assert.match(rowSrc, /const dimDesc = cleanBuilderText\(dim\.description\)/);
-  assert.match(rowSrc, /\{dimDesc && <p>\{dimDesc\}<\/p>\}/);
-  assert.match(rowSrc, /\{showOptionDesc && <p>\{optionDesc\}<\/p>\}/);
+  assert.match(rowSrc, /const singleCaption = optionDesc \|\| dimDesc \|\| ""/);
+  assert.match(rowSrc, /singleCaption \? \(\s*<p style=\{s\.rowCaption\}>\{singleCaption\}<\/p>/);
 
   const minimax = get("/MiniMax/MiniMax-H3-Image.mdx");
   const minimaxRes = resolve(minimax);
@@ -764,21 +868,19 @@ test("diffusion builder uses unified single-flow rows, dimension help, resolved 
   assert.equal(cleanBuilderText(null), null);
   assert.doesNotMatch(builderSrc, /" \u00b7 "/);
 
-  const headerStart = builderSrc.indexOf("<header>");
-  const headerEnd = builderSrc.indexOf("</header>", headerStart);
-  const codeStart = builderSrc.indexOf('className="sgd-builder-code"', headerEnd);
-  assert.ok(headerStart >= 0 && headerEnd > headerStart && codeStart > headerEnd);
-  const headerSrc = builderSrc.slice(headerStart, headerEnd);
-  assert.match(headerSrc, /className="sgd-builder-output-actions"/);
-  assert.match(headerSrc, /className="sgd-builder-copy"/);
-  assert.doesNotMatch(builderSrc.slice(codeStart, codeStart + 200), /sgd-builder-copy/);
-  assert.match(builderSrc, /className="sgd-builder-hw-line"/);
-  assert.match(builderSrc, /recommendedInUse\s*\?\s*renderStatus\(recommendedIsVerified \? "verified" : "unverified"\)\s*:\s*<button/);
+  const cmdStart = builderSrc.indexOf('className="sg-cmd-head"');
+  const preStart = builderSrc.indexOf('className="sg-cmd-pre"', cmdStart);
+  assert.ok(cmdStart >= 0 && preStart > cmdStart);
+  const headSrc = builderSrc.slice(cmdStart, preStart);
+  assert.match(headSrc, /className="sg-cmd-head-actions"/);
+  assert.match(headSrc, /onClick=\{handleCopy\}/);
+  assert.match(headSrc, /openModal\("curl"/);
+  assert.match(builderSrc, /recommendedRecipe && !recommendedInUse/);
 });
 
-test("diffusion builder and bare bash blocks enforce neutral palette, edge alignment, flush corners, and overflow fade", () => {
+test("diffusion builder and bare bash blocks enforce neutral palette, frameless steppers, flush corners, and overflow fade", () => {
   const css = readFileSync(join(docs, "custom.css"), "utf8");
-  const start = css.indexOf("/* Premium responsive diffusion command builder.");
+  const start = css.indexOf("/* Unified AR-style Diffusion command builder controls");
   const end = css.indexOf("html.dark .sgc-dir-bar", start);
   assert.ok(start >= 0 && end > start);
   const builderCss = css.slice(start, end);
@@ -786,23 +888,16 @@ test("diffusion builder and bare bash blocks enforce neutral palette, edge align
   assert.doesNotMatch(builderCss, /oklch\([^)]*258\)/);
   assert.doesNotMatch(builderCss, /sgd-builder-setting-layout|sgd-builder-request-direct/);
   assert.match(builderCss, /--sgdb-brand:\s*#D45D44;/);
-  assert.match(builderCss, /\.sgd-builder-hardware\s*\{[^}]*align-items:\s*center;[^}]*justify-content:\s*center;/);
-  assert.match(builderCss, /\.sgd-builder-hw-line\s*\{[^}]*align-items:\s*baseline;/);
-  assert.match(builderCss, /\.sgd-builder-output-title\s*\{[^}]*align-items:\s*center;/);
-  assert.match(builderCss, /\.sgd-builder-output-title strong\s*\{[^}]*flex-shrink:\s*0;[^}]*line-height:\s*1;/);
-  assert.match(builderCss, /\.sgd-builder-output-title span\s*\{[^}]*line-height:\s*1;/);
-  assert.match(builderCss, /\.sgd-builder-status\s*\{[^}]*line-height:\s*1;/);
-  assert.doesNotMatch(builderCss, /\.sgd-builder-status > span\s*\{[^}]*transform:\s*translateY\(-1px\);/);
-  assert.match(builderCss, /\.sgd-builder-output\s*\{[^}]*width:\s*100%;[^}]*margin:\s*0;[^}]*border:\s*1px solid var\(--sgdb-line\);/);
-  assert.match(builderCss, /\.sgd-builder-code > pre\s*\{[^}]*white-space:\s*pre;/);
+  assert.match(builderCss, /\.sg-dep-stepper-field\s*\{[^}]*display:\s*inline-flex;/);
+  assert.match(builderCss, /\.sg-dep-stepper\s*\{[^}]*height:\s*26px;[^}]*border-radius:\s*var\(--sg-radius-control\);/);
+  assert.match(builderCss, /\.sgd-builder-select-menu\s*\{[^}]*top:\s*calc\(100% \+ 4px\);/);
   assert.doesNotMatch(builderCss, /overflow-wrap:\s*anywhere/);
-  assert.match(builderCss, /@container command-builder \(min-width: 560px\)\s*\{[\s\S]*\.sgd-builder-row-section\s*\{[^}]*grid-template-columns:\s*108px minmax\(0, 1fr\);/);
 
   const bashStart = css.indexOf('.code-block[data-has-floating-buttons][language="shellscript"]');
   assert.ok(bashStart >= 0);
   const bashCss = css.slice(bashStart);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]\s*\{[^}]*padding-top:\s*36px;[^}]*overflow:\s*hidden;/);
-  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]::before\s*\{[^}]*content:\s*"Command";[^}]*height:\s*36px;[^}]*box-sizing:\s*border-box;[^}]*font-size:\s*12px;[^}]*font-weight:\s*500;/);
+  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]::before\s*\{[^}]*content:\s*"Command";[^}]*height:\s*36px;[^}]*box-sizing:\s*border-box;[^}]*font-size:\s*var\(--sg-text-sm\);[^}]*font-weight:\s*500;/);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \[data-component-part="code-block-root"\]\s*\{[^}]*--code-padding-right:\s*16px;[^}]*border-top-left-radius:\s*0;[^}]*border-top-right-radius:\s*0;/);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \[data-floating-buttons="true"\]\s*\{[^}]*top:\s*5px;[^}]*right:\s*12px;[^}]*z-index:\s*2;/);
   assert.doesNotMatch(bashCss, /display:\s*none|visibility:\s*hidden/);
