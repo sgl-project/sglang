@@ -34,6 +34,10 @@ class MiniMaxHybridAttnBackend(AttentionBackend):
             dense_backend, "extend_dummy_seqs_capped_by_req_pool", False
         ) or getattr(sparse_backend, "extend_dummy_seqs_capped_by_req_pool", False)
 
+    @property
+    def requires_eager_prefill(self) -> bool:
+        return self.sparse.requires_eager_prefill or self.dense.requires_eager_prefill
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         # delegate so the dense (FlashInfer) backend keeps its own eager init.
         self.sparse.init_forward_metadata(forward_batch)

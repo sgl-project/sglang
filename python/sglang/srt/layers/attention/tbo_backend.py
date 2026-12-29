@@ -37,6 +37,10 @@ class TboAttnBackend(AttentionBackend):
         )
 
     @property
+    def requires_eager_prefill(self) -> bool:
+        return self.primary.requires_eager_prefill
+
+    @property
     def supports_prefill_cuda_graph_max_context_size(self) -> bool:
         return self.primary.supports_prefill_cuda_graph_max_context_size
 

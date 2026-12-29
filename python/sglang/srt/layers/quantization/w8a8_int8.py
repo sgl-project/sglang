@@ -23,7 +23,10 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from sglang.srt.layers.quantization.compressed_tensors.utils import should_ignore_layer
-from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedFusedMoEMethod,
+    UnquantizedLinearMethod,
+)
 from sglang.srt.layers.quantization.utils import register_w8a8_moe_weights
 from sglang.srt.utils import (
     cpu_has_amx_support,
@@ -37,6 +40,7 @@ from sglang.srt.utils.patch_torch import register_fake_if_exists
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
+    from sglang.srt.model_loader.auto_loader import WeightsMapper
 
 _is_cuda = is_cuda()
 _is_sail = is_sail()
@@ -103,6 +107,14 @@ class W8A8Int8Config(QuantizationConfig):
     def from_config(cls, config: Dict[str, Any]) -> W8A8Int8Config:
         return cls(config)
 
+    def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):
+        """Map checkpoint module names used by the quantization ignore list."""
+        if self.ignore:
+            self.ignore = list(
+                dict.fromkeys(hf_to_sglang_mapper.apply_list(self.ignore))
+            )
+            self.quant_description["ignore"] = self.ignore
+
     def get_quant_method(
         self,
         layer: torch.nn.Module,
@@ -114,6 +126,8 @@ class W8A8Int8Config(QuantizationConfig):
         if should_ignore_layer(
             prefix, ignore=self.ignore, fused_mapping=self.packed_modules_mapping
         ):
+            if isinstance(layer, FusedMoE):
+                return UnquantizedFusedMoEMethod()
             return UnquantizedLinearMethod()
         if isinstance(layer, LinearBase):
             return W8A8Int8LinearMethod(self)

@@ -269,6 +269,9 @@ class AttentionBackend(ABC):
     # (None: no backend-specific limit).
     prefill_cuda_graph_max_tokens: Optional[int] = None
 
+    # Opt out of prefill graph capture when the backend needs eager execution.
+    requires_eager_prefill: bool = False
+
     # Backends may keep MIXED prefill eager under DP attention when replaying
     # the EXTEND graph is a known serving-performance regression.
     prefer_eager_mixed_prefill_under_dp_attention: bool = False
