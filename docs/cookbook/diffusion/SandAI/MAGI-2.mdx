@@ -69,13 +69,27 @@ Start with a 2-second 720p clip and Cache-DiT off. The CUDA installation above i
   <tbody>
     <tr><td>4 × B300 or B200</td><td>Use BF16 for a reference, FP8 + FlashAttention for speed or <a href="#nvfp4-experts-on-blackwell">mixed NVFP4</a> to reduce GPU memory. The <a href="#nvfp4-on-blackwell">measurements</a> cover B300.</td></tr>
     <tr><td>4 or 8 × H200</td><td>Start with BF16 or FP8 in the picker. For four H200s with packed weights, see <a href="#gptq-int4-experts">GPTQ INT4</a>.</td></tr>
-    <tr><td>1 or 2 × H200</td><td>Use <a href="#single-gpu-bf16-with-flashattention">single-GPU BF16</a> with about 1 TiB of host RAM or supply a compatible GPTQ INT4 checkpoint.</td></tr>
-    <tr><td>1 × RTX PRO 6000 Blackwell or RTX 5090</td><td>Start with the <a href="#nvfp4-experts-on-blackwell">NVFP4 smoke test</a>. Check <a href="#nvfp4-on-blackwell">host memory use</a> before downloading weights.</td></tr>
+    <tr><td>2 × H200</td><td>Use <a href="#gptq-int4-experts">GPTQ INT4</a> if you already have a compatible checkpoint.</td></tr>
     <tr><td>AMD MI350X / MI355X or Ascend 950</td><td>Choose the platform in the picker and check the <a href="#launch-examples">launch examples</a>.</td></tr>
   </tbody>
 </table>
 
-Use the picker for 4 or 8 devices. For the 4-bit NVIDIA recipes, follow the commands linked above.
+**Single-GPU memory use**
+
+Each row covers a complete 720p clip with FlashAttention, 16 steps and Cache-DiT off. The RTX runs used the community NVFP4 checkpoint. The H200 run used the official BF16 checkpoint.
+
+<table>
+  <thead><tr><th>GPU</th><th>Recipe</th><th>Clip</th><th>Peak VRAM</th><th>Peak host RSS</th></tr></thead>
+  <tbody>
+    <tr><td>RTX PRO 6000 Blackwell (96 GiB)</td><td><a href="#nvfp4-experts-on-blackwell">NVFP4 W4A4</a>, dense layers on GPU</td><td>5 s</td><td>60.68 GiB</td><td>300.27 GiB</td></tr>
+    <tr><td>RTX 5090 (32 GiB)</td><td><a href="#nvfp4-experts-on-blackwell">NVFP4 W4A4</a>, layerwise offload</td><td>5 s</td><td>28.80 GiB</td><td>336.85 GiB</td></tr>
+    <tr><td>H200</td><td><a href="#single-gpu-options">BF16</a>, layerwise offload</td><td>2 s</td><td>54.47 GiB</td><td>739.73 GiB</td></tr>
+  </tbody>
+</table>
+
+VRAM is the NVML peak during generation. Process RSS includes mapped files. Loading BF16 on the H200 peaked at **764.58 GiB** of host RSS. Allow extra RAM for the OS and other processes.
+
+Use the picker for 4 or 8 devices. For one GPU, follow the [single-GPU instructions](#single-gpu-options).
 
 **Verified** on a command means that a server with this hardware, topology and profile handled a video request. The cURL badge also checks the input mode, duration, quality and cache schedule. **Offline tested** means the profile ran outside the HTTP server. **Not Verified** means we have no matching test for that selection.
 
@@ -173,15 +187,17 @@ For MAGI-2 Base, choose **BF16 dense**, **Lossless** and **Cache-DiT off**. Unde
 
 Keep SP4 for 10-second clips on four H200s. In one 720p text-to-video run with audio and 16 steps, SP4 took 511 s, TP2 × SP2 took 527 s and TP4 took 559 s with 12, 19 and 17 resident layers respectively. TP changes the reduction order and can change the output. Use TP 1 for exact comparisons, quantized weights, Sol attention or Cache-DiT.
 
-### Single-GPU BF16 with FlashAttention
+### Single-GPU options
 
-To run MAGI-2 on a single **H200 or RTX PRO 6000 Blackwell**, offload both Qwen and the DiT layer by layer. Keep **0 of 40 DiT layers** resident and prefetch **one layer** at a time. Budget about **1 TiB of host RAM**. On Hopper, SGLang automatically packs BF16 expert weights losslessly.
+For **RTX PRO 6000 Blackwell** and **RTX 5090**, start with the [NVFP4 W4A4 example](#nvfp4-experts-on-blackwell). Both cards stream experts from host memory. Keep dense layers on the PRO 6000 and offload them layer by layer on the 5090.
 
-If host RAM is limited, check the [GPTQ INT4 memory measurements](#gptq-int4-on-hopper-and-rtx-blackwell) before choosing a checkpoint.
+For **H200**, use the official BF16 checkpoint if you have about 1 TiB of host RAM. If you already have a compatible packed checkpoint, [GPTQ INT4](#gptq-int4-experts) uses less host memory.
 
-Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). Start with one denoising step to check memory, then set `--num-inference-steps 16` for a full generation.
+<Accordion title="Run BF16 on one H200 with FlashAttention and layerwise offload">
 
-```bash Single-GPU memory check (720p, 5 seconds)
+Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). Offload Qwen and the DiT layer by layer, keep zero DiT layers resident and prefetch one layer at a time. On Hopper, SGLang packs BF16 expert weights losslessly.
+
+```bash One H200, 720p, 2 seconds
 export MODEL_PATH=/data/MAGI-2
 export CUDA_VISIBLE_DEVICES=0
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
@@ -198,13 +214,15 @@ sglang generate \
       text_encoder=layerwise-offload dit=layerwise-offload \
   --dit-layerwise-resident-layers 0 --dit-offload-prefetch-size 1 \
   --quality lossless --enable-cache-dit false \
-  --seed 42 --guidance-scale 1 --num-inference-steps 1 \
-  --width 1280 --height 720 --num-frames 126 --fps 25 \
+  --seed 42 --guidance-scale 1 --num-inference-steps 16 \
+  --width 1280 --height 720 --num-frames 50 --fps 25 \
   --save-output \
   --prompt "An architect draws a precise line on paper."
 ```
 
-On one H200, the Python pipeline used **54.47 GiB** for 2 seconds (50 frames, 16 steps including decoding) and **65.46 GiB** for the first 6 steps of a 5-second clip (126 frames, before decoding). We sampled peaks with NVML under a 90 GiB PyTorch allocator limit.
+The Python pipeline completed 50 frames including decoding under a 90 GiB PyTorch allocator limit. A separate 126-frame test reached **65.46 GiB** of VRAM over six denoising steps and stopped before decoding.
+
+</Accordion>
 
 ### NVFP4 experts on Blackwell
 
@@ -242,7 +260,7 @@ On a 96 GiB RTX PRO 6000 Blackwell, use `dit=resident` and omit both DiT offload
 
 ### GPTQ INT4 experts
 
-This recipe requires an existing MAGI-2 Base GPTQ checkpoint. The checkpoint used for the measurements below is private. If you only have the official BF16 weights, use [BF16](#single-gpu-bf16-with-flashattention) or, on supported Blackwell GPUs, [NVFP4](#nvfp4-experts-on-blackwell).
+This recipe requires an existing MAGI-2 Base GPTQ checkpoint. The checkpoint used for the measurements below is private. If you only have the official BF16 weights, use [BF16 on H200](#single-gpu-options) or, on supported Blackwell GPUs, [NVFP4](#nvfp4-experts-on-blackwell).
 
 Set `SGLANG_MAGI2_BASE_TIER=gptq_int4` and `--quality high`. Use a separate model directory with the packed shards and index under `base/`. This tier requires asymmetric 4-bit expert weights with group size 64. It cannot quantize a BF16 checkpoint at startup.
 
@@ -767,7 +785,7 @@ For this 5-second text-to-video example with audio, [mixed NVFP4](#nvfp4-experts
 
 - **FP8 vs. mixed NVFP4** on the same build with S5 and 40 resident layers took 53.89 s and 55.05 s respectively. Mixed NVFP4 saved 42.53 GiB of allocated memory per GPU and took 1.16 s longer. The 55.02 s repeat in the table used a later build with identical raw video and audio.
 - **4 × B300** used the official BF16 checkpoint. NVFP4 quantized experts at load time and kept all 40 layers resident. The BF16 reference used an earlier build with 30 resident layers. Mixed uses `nvfp4_cost`. On a separate three-image request, Mixed + S5 took **64.13 s** versus **103.89 s** for BF16, with 136.38 GiB peak NVML per GPU, 17.49 dB PSNR, 0.3562 LPIPS and 0.9862 PCM cosine.
-- **Single RTX GPU** used the prequantized community checkpoint, which also quantizes some dense layers. Both cards streamed experts from host memory. The PRO 6000 kept dense layers resident and the 5090 offloaded them. Peak process RSS including file mappings reached 300 and 337 GiB respectively. Check speech and timing before choosing W4A4.
+- **Single RTX GPU** used the prequantized community checkpoint, which also quantizes some dense layers. Both cards streamed experts from host memory. The PRO 6000 kept dense layers resident and the 5090 offloaded them. Check speech and timing before choosing W4A4.
 - **Measurement** used 126 frames at 1280 × 720, 25 fps, FlashAttention and seed 17 for the text prompt. Timings include decoding and exclude loading and file encoding. B300 candidates used the second request and RTX used a short warm-up. Each comparison uses the corresponding B300 BF16 output, all raw frames for PSNR and AlexNet LPIPS, and stereo PCM without time alignment. Different checkpoints and layer placement limit direct hardware comparisons.
 
 ### GPTQ INT4 on Hopper and RTX Blackwell
