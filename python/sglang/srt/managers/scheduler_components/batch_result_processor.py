@@ -530,6 +530,7 @@ class SchedulerBatchResultProcessor:
         # Each generation row's KV work, queued in row order for _flush_prefill.
         kv_ops: List[Callable[[], None]] = []
         checkpoint_reqs: List[Req] = []
+        any_deferred_rollback = False
 
         if self.is_generation:
             if result.copy_done is not None:
@@ -682,13 +683,14 @@ class SchedulerBatchResultProcessor:
                         if discard_finish_reason is None:
                             self._maybe_collect_routed_experts(req)
                             self._maybe_collect_indexer_topk(req)
-                        if not self._defer_eviction_release_if_inflight(
+                        if self._defer_eviction_release_if_inflight(
                             req,
                             result,
                             i,
                             checkpoint=discard_finish_reason is None,
-                            committed=discard_finish_reason is None,
                         ):
+                            any_deferred_rollback = True
+                        else:
                             if batch.decoding_reqs and req in batch.decoding_reqs:
                                 kv_ops.append(
                                     partial(self._prepare_kv_cache_release, req)
@@ -834,11 +836,11 @@ class SchedulerBatchResultProcessor:
                 commits = self._build_auxiliary_commits(batch, auxiliary_output_starts)
                 run_release_ops(kv_ops)
                 auxiliary_output.consume(batch, commits)
-            stream_reqs = [
-                req
-                for req in self._reqs_still_in_batch(batch, still_in_batch_rows)
-                if req.pending_eviction_rollback is None
-            ]
+            stream_reqs = self._reqs_still_in_batch(batch, still_in_batch_rows)
+            if any_deferred_rollback:
+                stream_reqs = [
+                    req for req in stream_reqs if req.pending_eviction_rollback is None
+                ]
             self._flush_prefill(
                 batch,
                 stream_reqs,
@@ -1537,6 +1539,7 @@ class SchedulerBatchResultProcessor:
         if not is_spec and logits_output is not None:
             self.beam_coordinator.commit_decode(reqs_still_in_batch, batch.forward_iter)
 
+        any_deferred_rollback = False
         for i, req in enumerate(batch.reqs):
             req: Req
 
@@ -1606,12 +1609,13 @@ class SchedulerBatchResultProcessor:
                     if is_spec
                     else 1
                 )
-                if not self._defer_eviction_release_if_inflight(
-                    req, result, i, checkpoint=False, committed=False
+                if self._defer_eviction_release_if_inflight(
+                    req, result, i, checkpoint=False
                 ):
-                    self._release_uncommitted_abort(req, release_ops=release_ops)
-                else:
+                    any_deferred_rollback = True
                     req.time_stats.set_completion_time()
+                else:
+                    self._release_uncommitted_abort(req, release_ops=release_ops)
                 continue
 
             self._handle_finish_state_updated_req(
@@ -1624,6 +1628,8 @@ class SchedulerBatchResultProcessor:
                 result=result,
                 release_ops=release_ops,
             )
+            if req.pending_eviction_rollback is not None:
+                any_deferred_rollback = True
 
             if req.return_logprob:
                 self._apply_decode_logprobs(
@@ -1665,11 +1671,15 @@ class SchedulerBatchResultProcessor:
                     auxiliary_output,
                     auxiliary_output_starts,
                 )
-            reqs_to_stream = [
-                req
-                for req in reqs_still_in_batch
-                if req.pending_eviction_rollback is None
-            ]
+            reqs_to_stream = (
+                [
+                    req
+                    for req in reqs_still_in_batch
+                    if req.pending_eviction_rollback is None
+                ]
+                if any_deferred_rollback
+                else reqs_still_in_batch
+            )
             stream_then_release(
                 stream=lambda: self.output_streamer.stream_output(
                     reqs_to_stream, batch.return_logprob
@@ -1964,7 +1974,6 @@ class SchedulerBatchResultProcessor:
         row_idx: int,
         *,
         checkpoint: bool,
-        committed: bool,
     ) -> bool:
         """Defer release when an overlapped extra step still holds this eviction turn's slots."""
         if req.eviction_request is None or req.inflight_steps <= 1:
@@ -1974,7 +1983,6 @@ class SchedulerBatchResultProcessor:
         req.pending_eviction_rollback = PendingEvictionRollback(
             snapshot=snapshot,
             checkpoint=checkpoint,
-            committed=committed,
         )
         return True
 
@@ -2020,7 +2028,6 @@ class SchedulerBatchResultProcessor:
                 self._release_finished_req,
                 req,
                 checkpoint=pending.checkpoint,
-                committed=pending.committed,
             )
         )
 
@@ -2070,7 +2077,7 @@ class SchedulerBatchResultProcessor:
             self._maybe_collect_indexer_topk(req)
 
             if result is not None and self._defer_eviction_release_if_inflight(
-                req, result, i, checkpoint=checkpoint, committed=True
+                req, result, i, checkpoint=checkpoint
             ):
                 if not output_emitted:
                     req.time_stats.set_completion_time()

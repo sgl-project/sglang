@@ -5620,20 +5620,12 @@ class Scheduler(
         else:
             # Run decode (skip for prefill-only batches)
             if not running_batch.is_empty() and not running_batch.is_prefill_only:
-                if self._drain_for_eviction_decode_if_needed(running_batch):
-                    running_bs = running_batch.batch_size()
-                    running_batch.filter_batch()
-                    if running_batch.batch_size() < running_bs:
-                        running_batch.batch_is_full = False
-                if not running_batch.is_empty():
-                    decode_batch = self.update_running_batch(running_batch)
-                    ret = (
-                        decode_batch
-                        if decode_batch is not None and not decode_batch.is_empty()
-                        else None
-                    )
-                else:
-                    ret = None
+                decode_batch = self.update_running_batch(running_batch)
+                ret = (
+                    decode_batch
+                    if decode_batch is not None and not decode_batch.is_empty()
+                    else None
+                )
             else:
                 ret = None
 
@@ -6473,23 +6465,40 @@ class Scheduler(
             and not any(r.is_prefill_only for r in new_batch.reqs)
         ):
             finishing_reqs = self._reqs_finishing_inflight(running_batch)
-            if any(
-                self._eviction_req_needs_sync_before_decode(r)
-                for r in running_batch.reqs
-                if r not in finishing_reqs
-            ):
-                new_batch.decoding_reqs = None
-                return running_batch
             running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
             if finishing_reqs:
                 running_batch.batch_is_full = False
+            held_indices: Optional[List[int]] = None
+            mix_batch = running_batch
+            if running_batch.has_eviction_reqs:
+                held: List[int] = []
+                mix_indices: List[int] = []
+                for i, req in enumerate(running_batch.reqs):
+                    if self._eviction_req_needs_sync_before_decode(req):
+                        held.append(i)
+                    else:
+                        mix_indices.append(i)
+                if held:
+                    if not mix_indices:
+                        new_batch.decoding_reqs = None
+                        return running_batch
+                    # hold back only dependent eviction rows so regular running
+                    # requests still mix into this prefill step
+                    held_indices = held
+                    mix_batch = copy.copy(running_batch)
+                    if running_batch.spec_info is not None:
+                        mix_batch.spec_info = copy.copy(running_batch.spec_info)
+                    mix_batch.filter_batch(keep_indices=mix_indices)
             # The prefill admitted above may leave no KV room for the decode
             # rows. They then sit out this step and decode on the next decode
             # step, which fits them; a mixed step does not retract them.
-            if not running_batch.is_empty() and running_batch.check_decode_mem():
-                running_batch.prepare_for_decode()
-                new_batch.mix_with_running(running_batch)
-                new_batch.decoding_reqs = running_batch.reqs
+            if not mix_batch.is_empty() and mix_batch.check_decode_mem():
+                if held_indices is not None:
+                    running_batch.filter_batch(keep_indices=held_indices)
+                    running_batch.batch_is_full = False
+                mix_batch.prepare_for_decode()
+                new_batch.mix_with_running(mix_batch)
+                new_batch.decoding_reqs = mix_batch.reqs
                 if (
                     not get_schedule().launches_before_result
                     and not self.spec_algorithm.is_none()
@@ -6497,16 +6506,19 @@ class Scheduler(
                     # Non-overlap spec never writes the relay; stash the
                     # tails' pending tokens for the mixed input resolve.
                     last_tokens = torch.tensor(
-                        [r.output_ids[-1] for r in running_batch.reqs],
+                        [r.output_ids[-1] for r in mix_batch.reqs],
                         dtype=torch.int64,
                         device=self.device,
                     )
                     self.future_map.stash_bonus_tokens(
-                        running_batch.req_pool_indices, last_tokens
+                        mix_batch.req_pool_indices, last_tokens
                     )
-                running_batch = ScheduleBatch(
-                    reqs=[], batch_is_full=running_batch.batch_is_full
-                )
+                if held_indices is None:
+                    running_batch = ScheduleBatch(
+                        reqs=[], batch_is_full=running_batch.batch_is_full
+                    )
+            else:
+                new_batch.decoding_reqs = None
         else:
             new_batch.decoding_reqs = None
 
@@ -6691,7 +6703,6 @@ class Scheduler(
         mamba = get_exec().mamba
         return not supports_eviction_rollback_snapshot(
             req,
-            is_spec=False,
             enable_decode_tracking=mamba.enable_mamba_decode_tracking,
             lazy=mamba.enable_mamba_extra_buffer_lazy,
         )
@@ -6699,13 +6710,10 @@ class Scheduler(
     def _drain_for_eviction_decode_if_needed(
         self, running_batch: ScheduleBatch
     ) -> bool:
-        if not self.inflight_steps:
+        if not running_batch.has_eviction_reqs or not self.inflight_steps:
             return False
-        finishing = set(self._reqs_finishing_inflight(running_batch))
         if not any(
-            self._eviction_req_needs_sync_before_decode(r)
-            for r in running_batch.reqs
-            if r not in finishing
+            self._eviction_req_needs_sync_before_decode(r) for r in running_batch.reqs
         ):
             return False
         self._drain_overlap_results()
@@ -6715,7 +6723,7 @@ class Scheduler(
         self, batch: ScheduleBatch
     ) -> Optional[Dict[int, EvictionRollbackSnapshot]]:
         """Record per-row GDN rollback snapshots on forward_stream for eviction turns."""
-        if not batch.spec_algorithm.is_none():
+        if not batch.has_eviction_reqs or not batch.spec_algorithm.is_none():
             return None
         if batch.forward_mode.is_decode():
             plan = batch.decode_tracking
@@ -6741,7 +6749,6 @@ class Scheduler(
         for i, req in enumerate(batch.reqs):
             if req is batch.chunked_req or not needs_eviction_rollback_snapshot(
                 req,
-                is_spec=False,
                 enable_decode_tracking=mamba.enable_mamba_decode_tracking,
                 lazy=mamba.enable_mamba_extra_buffer_lazy,
             ):
@@ -6768,6 +6775,7 @@ class Scheduler(
         """Requests whose step in flight commits their last output by length or abort."""
         if not self.enable_skip_finishing_decode:
             return []
+        has_eviction = batch.has_eviction_reqs
         return [
             req
             for req in batch.reqs
@@ -6776,7 +6784,8 @@ class Scheduler(
             and (
                 req.next_output_finishes_by_length()
                 or (
-                    req.eviction_request is not None
+                    has_eviction
+                    and req.eviction_request is not None
                     and (
                         req.to_finish is not None
                         or req.discard_output_reason is not None
@@ -6804,6 +6813,12 @@ class Scheduler(
         if batch.is_empty():
             batch.batch_is_full = False
             return batch
+
+        if batch.has_eviction_reqs and self._drain_for_eviction_decode_if_needed(batch):
+            batch.filter_batch()
+            if batch.is_empty():
+                batch.batch_is_full = False
+                return batch
 
         if self.uocr_runtime is not None:
             # Retained document windows yield to running requests before retraction.

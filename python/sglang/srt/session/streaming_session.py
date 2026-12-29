@@ -423,10 +423,10 @@ class StreamingSession:
         self._trim_overshoot(req, finished_len, kv_end=kv_end)
 
         slot.publishes_prompt = False
-        # The request clock can lag an overlapping verify. DFLASH also samples
-        # a final bonus token that neither KV nor recurrent state has consumed.
+        # eviction turns never forward their last sampled token into KV or
+        # recurrent state (extend, decode, mixed tail, or DFLASH verify)
         commit_target = target - int(
-            req.eviction_request is not None and req.spec_verify_ct > 0
+            req.eviction_request is not None and finished_len > 0
         )
         slot.kv.commit_finished(commit_target)
         if req.eviction_request is not None:

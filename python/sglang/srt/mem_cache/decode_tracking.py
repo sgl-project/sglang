@@ -113,29 +113,28 @@ def prepare_decode_tracking(
     remainders = batch.seq_lens_cpu % interval
     mask = remainders == 0
     lazy = config.enable_mamba_extra_buffer_lazy
-    has_eviction_reqs = any(req.eviction_request is not None for req in batch.reqs)
-    track_positions: list[int | None] | None = None
-    if has_eviction_reqs:
+    eviction_track_positions: dict[int, int] = {}
+    if batch.has_eviction_reqs:
         # eviction turns skip radix tracking and instead alternate ping-pong slots
         # by step parity so an overlapped early stop can roll back one decode step
         launches_ahead = get_schedule().launches_before_result
-        track_positions = [req.kv.mamba_next_track_idx for req in batch.reqs]
         for i, req in enumerate(batch.reqs):
             if req.eviction_request is None:
                 continue
             if launches_ahead and needs_eviction_rollback_snapshot(
                 req,
-                is_spec=False,
                 enable_decode_tracking=True,
                 lazy=lazy,
             ):
                 mask[i] = True
-                track_positions[i] = req.decode_batch_idx & 1
+                eviction_track_positions[i] = req.decode_batch_idx & 1
             else:
                 mask[i] = False
     if (batch.has_bidir_reqs or not lazy) and mask.any():
         for i, (req, at_boundary) in enumerate(zip(batch.reqs, mask.tolist())):
-            if not at_boundary or req.eviction_request is not None:
+            if not at_boundary or (
+                batch.has_eviction_reqs and req.eviction_request is not None
+            ):
                 continue
             if batch.has_bidir_reqs and req.bidir_prefix_len >= 0:
                 mask[i] = False
@@ -153,7 +152,13 @@ def prepare_decode_tracking(
             indices = pool.empty_track_indices[:size]
             device_mask = pool.empty_track_mask[:size]
         else:
-            if track_positions is not None:
+            if eviction_track_positions:
+                # resolve regular rows after _reserve_boundary_slots so lazy
+                # rotations are reflected in the launch positions
+                track_positions = [
+                    eviction_track_positions.get(i, req.kv.mamba_next_track_idx)
+                    for i, req in enumerate(batch.reqs)
+                ]
                 slots = resolve_request_track_slots(
                     pool,
                     batch.req_pool_indices,
@@ -274,7 +279,7 @@ def prepare_verify_tracking(
         position = req.kv.mamba_next_track_idx
         if (
             position is None
-            or req.eviction_request is not None
+            or (batch.has_eviction_reqs and req.eviction_request is not None)
             or (batch.has_bidir_reqs and req.bidir_prefix_len >= 0)
         ):
             position = -1
@@ -295,7 +300,9 @@ def plan_verify_tracking(
     rows = []
     for i, req in enumerate(batch.reqs):
         assert req.kv.mamba_ping_pong_track_buffer is not None
-        if req.eviction_request is not None or req.bidir_prefix_len >= 0:
+        if (
+            batch.has_eviction_reqs and req.eviction_request is not None
+        ) or req.bidir_prefix_len >= 0:
             # No slot (-1): a verify must not overwrite the state-block checkpoint.
             track_positions.append(-1)
             continue

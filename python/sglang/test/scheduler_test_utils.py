@@ -37,6 +37,7 @@ class FakeReq(SimpleNamespace):
     owner_list = None
     session = None
     eviction_request = None
+    pending_eviction_rollback = None
     to_finish = None
     inflight_steps = 0
     media_prefix_identity = EMPTY_MEDIA_PREFIX

@@ -696,7 +696,7 @@ def test_eviction_decode_tracking_alternates_ping_pong_and_skips_radix():
             assert ckpts is not None and all(row.depth is None for row in ckpts.rows)
 
             # decode tracking alternates slots by decode_batch_idx & 1 on early-stoppable turns
-            batch = ScheduleBatch(reqs=[ev_early, ev_len_only])
+            batch = ScheduleBatch(reqs=[ev_early, ev_len_only], has_eviction_reqs=True)
             batch.req_to_token_pool = pool
             batch.token_to_kv_pool_allocator = alloc
             batch.tree_cache = tree
@@ -733,6 +733,71 @@ def test_eviction_decode_tracking_alternates_ping_pong_and_skips_radix():
             # verify tracking always skips eviction requests (-1)
             assert prepare_verify_tracking(batch, max_span=16).positions == (-1, -1)
             assert plan_verify_tracking(batch, 16, 16).positions == (-1, -1)
+
+        # extra_buffer_lazy: an eviction row in the same batch must not freeze a
+        # regular row's position before _reserve_boundary_slots rotates it
+        ev_lazy = _mk_req("ev-lazy", eviction=True, max_new=8, ignore_eos=False)
+        reg_lazy = _mk_req("reg-lazy", eviction=False, max_new=8, ignore_eos=False)
+        ev_lazy.kv.req_pool_idx = 0
+        reg_lazy.kv.req_pool_idx = 1
+        ev_lazy.kv.mamba_ping_pong_track_buffer = T([20, -1])
+        ev_lazy.kv.mamba_ping_pong_empty = [False, True]
+        ev_lazy.kv.mamba_next_track_idx = 0
+        reg_lazy.kv.mamba_ping_pong_track_buffer = T([30, -1])
+        reg_lazy.kv.mamba_ping_pong_empty = [False, True]
+        reg_lazy.kv.mamba_next_track_idx = 0
+        reg_lazy.kv.mamba_last_track_idx = 0
+        lazy_mapping = T([[20, -1], [30, -1]])
+
+        def _set_slot(req, idx, val):
+            req.kv.mamba_ping_pong_track_buffer[idx] = val
+            req.kv.mamba_ping_pong_empty[idx] = val == -1
+            lazy_mapping[req.kv.req_pool_idx, idx] = val
+
+        lazy_pool = NS(
+            req_index_to_mamba_ping_pong_track_buffer_mapping=lazy_mapping,
+            get_mamba_ping_pong_other_idx=lambda idx: 1 - idx,
+            set_mamba_ping_pong_slot=_set_slot,
+        )
+        lazy_storage = NS(
+            advance=lambda req, tracking=None: (
+                setattr(req.kv, "mamba_next_track_idx", tracking.next_position)
+                if tracking is not None and tracking.next_position is not None
+                else None
+            ),
+        )
+        lazy_alloc = NS(
+            storage=lazy_storage,
+            state=NS(tracks_decode_state=True),
+        )
+        lazy_batch = ScheduleBatch(reqs=[ev_lazy, reg_lazy], has_eviction_reqs=True)
+        lazy_batch.req_to_token_pool = lazy_pool
+        lazy_batch.token_to_kv_pool_allocator = lazy_alloc
+        lazy_batch.tree_cache = tree
+        lazy_batch.device = "cpu"
+        lazy_batch.req_pool_indices = T([0, 1], dtype=torch.int64)
+        # both sit on interval boundary 4; only reg_lazy rotates 0 -> 1
+        lazy_batch.seq_lens_cpu = T([4, 4], dtype=torch.int64)
+        with (
+            get_context().override_server_args(
+                mamba_radix_cache_strategy="extra_buffer_lazy",
+                disable_overlap_schedule=False,
+                mamba_track_interval=4,
+                _mamba_cache_chunk_size=4,
+            ),
+            patch.object(torch.Tensor, "pin_memory", lambda tensor: tensor),
+            patch(
+                "sglang.srt.mem_cache.decode_tracking._alloc_tracking_slots",
+                side_effect=lambda b, cands: [
+                    (_set_slot(r, pos, 31) or True) for r, pos in cands
+                ],
+            ),
+        ):
+            lazy_plan, lazy_meta = prepare_decode_tracking(lazy_batch)
+            assert lazy_plan.boundaries.mask == (False, True)
+            assert reg_lazy.kv.mamba_next_track_idx == 1
+            assert lazy_plan.positions == (0, 1)
+            assert lazy_meta.indices.tolist() == [20, 31]
     finally:
         reset_context()
 
@@ -832,7 +897,9 @@ def test_eviction_overlap_early_stop_rollback_and_zero_kv_leak(keep_turn, early_
             [10, 11, 12, 13],
             _pos(0, 4),
             evict_to=0,
-            keep_first_token_ids=[200],
+            keep_first_token_ids=(
+                [stop_tok] if (early_step == "prefill" and keep_turn) else [200]
+            ),
             prefill_only=False,
         )
         req = Req(
@@ -911,7 +978,7 @@ def test_eviction_overlap_early_stop_rollback_and_zero_kv_leak(keep_turn, early_
         b_k.extend_lens = [4]
         res_k = GenerationBatchResult(
             logits_output=LogitsProcessorOutput(next_token_logits=T([[0.0]])),
-            next_token_ids=T([stop_tok if early_step == "prefill" else stop_tok]),
+            next_token_ids=T([stop_tok]),
             eviction_rollback_snapshots={
                 0: EvictionRollbackSnapshot(
                     slot_pos=slot_pos, committed_len=committed_k
@@ -968,7 +1035,7 @@ def test_eviction_overlap_early_stop_rollback_and_zero_kv_leak(keep_turn, early_
         es = sess.eviction_state
         slot = cache.session.slots["ev-rb"]
         assert es.physical_tokens == committed_k
-        if keep_turn and early_step != "prefill":
+        if keep_turn:
             assert es.committed_len == committed_k
             assert slot.kv.kv_allocated_len == committed_k
             assert slot.kv.kv_committed_len == committed_k
@@ -980,6 +1047,51 @@ def test_eviction_overlap_early_stop_rollback_and_zero_kv_leak(keep_turn, early_
             assert freed_ranges == [(committed_k, committed_k + 1), (0, committed_k)]
     finally:
         reset_context()
+
+
+@pytest.mark.parametrize("keep_turn", [False, True])
+def test_dflash_mixed_tail_finish_without_verify_drops_unconsumed_token(keep_turn):
+    """DFlash + mixed chunking can finish a turn at max_new_tokens=2 before its
+    first verify (spec_verify_ct == 0) with over-allocated KV headroom; the
+    unconsumed last sampled token must not be committed or parked."""
+    cache = _FakeCache(page_size=1)
+    ss = StreamingSession(cache)
+    ss._storage = lambda: NS(park_row=lambda s: None, unpark_row=lambda s: None)
+
+    sess = Session(1024, "ev-dflash-mix", streaming=True, attention_eviction=True)
+    ev = sess.eviction_state.prepare(
+        [10, 11, 12, 13],
+        _pos(0, 4),
+        evict_to=0,
+        keep_first_token_ids=[42] if keep_turn else [999],
+        prefill_only=False,
+    )
+    # alloc_for_spec_decode over-allocated headroom to 20; GDN consumed prompt(4) + tok0(1) = 5
+    kv = ReqKvInfo(
+        req_pool_idx=0, kv_allocated_len=20, kv_committed_len=4, mamba_pool_idx=T(0)
+    )
+    req = Req(
+        "r-dmix", "", array("q", [10, 11, 12, 13]), SP(max_new_tokens=2), session=sess
+    )
+    req.eviction_request, req.kv, req.spec_verify_ct = ev, kv, 0
+    req.output_ids = array("q", [42, 43])
+    req.finished_len = 2
+    req.finished_reason = FINISH_LENGTH(length=2)
+    sess._inflight_req = req
+    ss.slots["ev-dflash-mix"] = SessionSlot(kv=kv, publishes_prompt=False)
+
+    assert ss.try_cache_finished_req(req) is True
+    es = sess.eviction_state
+    assert es.physical_tokens == 5
+    if keep_turn:
+        assert es.committed_len == 5
+        assert es.input_ids == (10, 11, 12, 13, 42, 43)
+        assert (kv.kv_allocated_len, kv.kv_committed_len) == (5, 5)
+        assert cache.freed_ranges == [(6, 20), (5, 6)]
+    else:
+        assert es.committed_len == 0
+        assert (kv.kv_allocated_len, kv.kv_committed_len) == (0, 0)
+        assert cache.freed_ranges == [(6, 20), (0, 6)]
 
 
 def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
@@ -1052,7 +1164,10 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
             spec_algorithm=SpeculativeAlgorithm.NONE,
         )
         assert (
-            Scheduler._reqs_finishing_inflight(sched_nonspec, NS(reqs=[ev_req])) == []
+            Scheduler._reqs_finishing_inflight(
+                sched_nonspec, NS(reqs=[ev_req], has_eviction_reqs=True)
+            )
+            == []
         )
         assert (
             Scheduler._eviction_req_needs_sync_before_decode(sched_nonspec, ev_req)
@@ -1061,9 +1176,9 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
 
         # client abort immediately excludes eviction req from next decode step
         ev_req.request_finish(FINISH_ABORT("cancelled"))
-        assert Scheduler._reqs_finishing_inflight(sched_nonspec, NS(reqs=[ev_req])) == [
-            ev_req
-        ]
+        assert Scheduler._reqs_finishing_inflight(
+            sched_nonspec, NS(reqs=[ev_req], has_eviction_reqs=True)
+        ) == [ev_req]
         ev_req.clear_requested_finish()
 
         # without ping-pong slots (e.g. --disable-radix-cache), early-stoppable req syncs
@@ -1098,8 +1213,10 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
             is True
         )
 
-        # _mix_prefill_with_running leaves in-flight DFlash2 eviction reqs unmixed so
-        # another session's prefill still overlaps with the in-flight verify step
+        # _mix_prefill_with_running holds back ONLY dependent eviction rows while
+        # letting regular running requests mix into the prefill step
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
+
         sched_dflash.is_mixed_chunk = True
         sched_dflash._reqs_finishing_inflight = lambda b: (
             Scheduler._reqs_finishing_inflight(sched_dflash, b)
@@ -1107,19 +1224,77 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
         sched_dflash._eviction_req_needs_sync_before_decode = lambda r: (
             Scheduler._eviction_req_needs_sync_before_decode(sched_dflash, r)
         )
-        new_batch = NS(
+
+        # 2a. all-held running batch: stays unmixed without mutating running_batch
+        new_batch_all = NS(
             input_embeds=None, reqs=[NS(is_prefill_only=False)], decoding_reqs="x"
         )
-        running_batch = NS(
-            reqs=[ev_len],
-            is_empty=lambda: False,
-            filter_batch=MagicMock(side_effect=AssertionError("must not mutate")),
+        running_all = ScheduleBatch(reqs=[ev_len], has_eviction_reqs=True)
+        running_all.model_config = NS(is_encoder_decoder=False)
+        returned_all = Scheduler._mix_prefill_with_running(
+            sched_dflash, new_batch=new_batch_all, running_batch=running_all
         )
-        returned_running = Scheduler._mix_prefill_with_running(
-            sched_dflash, new_batch=new_batch, running_batch=running_batch
+        assert returned_all is running_all
+        assert returned_all.reqs == [ev_len]
+        assert new_batch_all.decoding_reqs is None
+
+        # 2b. mixed running batch [reg_req, ev_len]: reg_req mixes, ev_len stays held
+        reg_req = Req(
+            "r-reg", "", array("q", [3, 4]), SP(max_new_tokens=8), vocab_size=128
         )
-        assert returned_running is running_batch
-        assert new_batch.decoding_reqs is None
+        reg_req.inflight_steps = 1
+        mixed_seen: list[list[Req]] = []
+        new_batch_part = NS(
+            input_embeds=None,
+            reqs=[NS(is_prefill_only=False)],
+            decoding_reqs=None,
+            mix_with_running=lambda mb: mixed_seen.append(list(mb.reqs)),
+        )
+
+        # use real DFlashDraftInputV2 so copy.copy(spec_info) drops scratch buffers
+        from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+
+        spec_info = DFlashDraftInputV2(
+            topk_p=torch.zeros((2, 1)),
+            topk_index=torch.zeros((2, 1), dtype=torch.int64),
+            bonus_tokens=T([100, 200]),
+            new_seq_lens=T([2, 2]),
+            hidden_states=torch.zeros((2, 1)),
+            nxt_kv_lens_cpu=T([10, 20], dtype=torch.int32),
+            _prepare_batch_seq_lens_cpu_buf=torch.zeros((4,), dtype=torch.int32),
+            _prepare_nxt_kv_lens_cpu_buf=torch.zeros((4,), dtype=torch.int32),
+        )
+        mix_spec_info_seen: list[DFlashDraftInputV2] = []
+        running_part = ScheduleBatch(
+            reqs=[reg_req, ev_len],
+            has_eviction_reqs=True,
+            device="cpu",
+            model_config=NS(is_encoder_decoder=False),
+            req_pool_indices=T([0, 1]),
+            req_pool_indices_cpu=T([0, 1]),
+            seq_lens=T([2, 2]),
+            seq_lens_cpu=T([2, 2]),
+            orig_seq_lens=T([2, 2], dtype=torch.int32),
+            spec_info=spec_info,
+        )
+        running_part.check_decode_mem = lambda: True
+        running_part.prepare_for_decode = lambda: None
+        new_batch_part.mix_with_running = lambda mb: (
+            mixed_seen.append(list(mb.reqs)),
+            mix_spec_info_seen.append(mb.spec_info),
+        )
+        returned_part = Scheduler._mix_prefill_with_running(
+            sched_dflash, new_batch=new_batch_part, running_batch=running_part
+        )
+        assert mixed_seen == [[reg_req]]
+        assert new_batch_part.decoding_reqs == [reg_req]
+        assert returned_part.reqs == [ev_len]
+        assert returned_part.has_eviction_reqs is True
+        assert returned_part.spec_info.bonus_tokens.tolist() == [200]
+        assert returned_part.spec_info.nxt_kv_lens_cpu.tolist() == [20]
+        assert mix_spec_info_seen[0].bonus_tokens.tolist() == [100]
+        assert mix_spec_info_seen[0]._prepare_batch_seq_lens_cpu_buf is None
+        assert mix_spec_info_seen[0]._prepare_nxt_kv_lens_cpu_buf is None
 
         # 3. Same-session vs multi-session serialization check:
         # same session drains pending inflight_steps; a different session does not.
@@ -1201,7 +1376,8 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
         assert req_a2.eviction_request.physical_start == 3
         assert req_a2.eviction_request.previous_committed_len == 0
 
-        # 4. _drain_for_eviction_decode_if_needed drains for DFlash2, skips for finishing reqs
+        # 4. _try_update_running_batch skips eviction drain on ordinary batches (O(1))
+        # and reuses finishing_reqs filtering before draining dependent eviction rows
         inflight2 = InflightSteps()
         inflight2.push(InflightStep(batch=NS(reqs=[ev_len]), result=NS()))
         drained2: list[str] = []
@@ -1209,7 +1385,10 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
             enable_skip_finishing_decode=True,
             spec_algorithm=SpeculativeAlgorithm.DFLASH,
             inflight_steps=inflight2,
+            uocr_runtime=None,
+            forward_ct=0,
             _drain_overlap_results=lambda: drained2.append("drained"),
+            _finish_running_batch=lambda batch, initial_bs: batch,
         )
         dflash_drain_sched._reqs_finishing_inflight = lambda b: (
             Scheduler._reqs_finishing_inflight(dflash_drain_sched, b)
@@ -1217,15 +1396,26 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
         dflash_drain_sched._eviction_req_needs_sync_before_decode = lambda r: (
             Scheduler._eviction_req_needs_sync_before_decode(dflash_drain_sched, r)
         )
+        dflash_drain_sched._drain_for_eviction_decode_if_needed = lambda b: (
+            Scheduler._drain_for_eviction_decode_if_needed(dflash_drain_sched, b)
+        )
+        # ordinary batch (has_eviction_reqs=False) -> O(1) skip, zero drain
         assert (
             Scheduler._drain_for_eviction_decode_if_needed(
-                dflash_drain_sched, NS(reqs=[ev_len])
+                dflash_drain_sched, NS(reqs=[reg_req], has_eviction_reqs=False)
             )
-            is True
+            is False
         )
+        assert drained2 == []
+
+        # eviction batch with non-finishing DFlash req -> drains via _try_update_running_batch
+        ev_batch = ScheduleBatch(reqs=[ev_len], has_eviction_reqs=True)
+        ev_batch.model_config = NS(is_encoder_decoder=False)
+        ev_batch.check_decode_mem = lambda: True
+        Scheduler._try_update_running_batch(dflash_drain_sched, ev_batch)
         assert drained2 == ["drained"]
 
-        # prefill-only (max_new_tokens=0) eviction req is already finishing -> no drain
+        # prefill-only (max_new_tokens=0) eviction req is filtered as finishing first -> no drain
         ev_pf0 = Req(
             "r-pf0",
             "",
@@ -1235,12 +1425,10 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
         )
         ev_pf0.eviction_request = EvictionRequest((1, 2), _pos(0, 2), 0, 0, 0)
         ev_pf0.inflight_steps = 1
-        assert (
-            Scheduler._drain_for_eviction_decode_if_needed(
-                dflash_drain_sched, NS(reqs=[ev_pf0])
-            )
-            is False
-        )
+        pf0_batch = ScheduleBatch(reqs=[ev_pf0], has_eviction_reqs=True)
+        pf0_batch.model_config = NS(is_encoder_decoder=False)
+        Scheduler._try_update_running_batch(dflash_drain_sched, pf0_batch)
+        assert pf0_batch.is_empty()
         assert drained2 == ["drained"]
     finally:
         reset_context()

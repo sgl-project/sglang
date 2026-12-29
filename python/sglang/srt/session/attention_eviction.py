@@ -25,7 +25,6 @@ class PendingEvictionRollback:
 
     snapshot: Optional[EvictionRollbackSnapshot]
     checkpoint: bool
-    committed: bool
 
 
 def eviction_can_stop_early(req: Req) -> bool:
@@ -43,12 +42,11 @@ def eviction_can_stop_early(req: Req) -> bool:
 def supports_eviction_rollback_snapshot(
     req: Req,
     *,
-    is_spec: bool,
     enable_decode_tracking: bool,
     lazy: bool,
 ) -> bool:
     """Whether two eager ping-pong slots are available to roll back an extra decode step."""
-    if is_spec or not enable_decode_tracking or lazy:
+    if not enable_decode_tracking or lazy:
         return False
     kv = req.kv
     return (
@@ -63,7 +61,6 @@ def supports_eviction_rollback_snapshot(
 def needs_eviction_rollback_snapshot(
     req: Req,
     *,
-    is_spec: bool,
     enable_decode_tracking: bool,
     lazy: bool,
 ) -> bool:
@@ -72,7 +69,6 @@ def needs_eviction_rollback_snapshot(
         req.eviction_request is not None
         and supports_eviction_rollback_snapshot(
             req,
-            is_spec=is_spec,
             enable_decode_tracking=enable_decode_tracking,
             lazy=lazy,
         )

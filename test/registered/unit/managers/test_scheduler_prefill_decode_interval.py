@@ -21,6 +21,7 @@ from sglang.srt.managers.prefill_delayer import (
     RecentPrefillBatchSizeTracker,
 )
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -164,6 +165,7 @@ def _make_dp_rank(group, *, min_bs, delayer, waiting=0) -> Scheduler:
     s.enable_fpm = False
     s.dllm_config = None
     s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+    s.inflight_steps = InflightSteps()
     s.enable_hisparse = False
     s.invariant_checker = Mock()
     s.spec_algorithm = SimpleNamespace(is_none=lambda: True)
