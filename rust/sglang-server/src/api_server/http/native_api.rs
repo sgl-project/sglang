@@ -657,13 +657,6 @@ fn stream_error_json(error: &CoreError, index: Option<u32>) -> String {
     }
 }
 
-/// The frame a native stream ends on in place of an abort's terminal frame,
-/// when the abort carries an `error_frame` (see
-/// [`abort_error_frame_from_reason`]).
-fn abort_error_frame(output: &CoreOutput, index: Option<u32>) -> Option<String> {
-    abort_error_frame_from_reason(abort_reason(output)?, index).map(|frame| json_string(&frame))
-}
-
 /// An abort's `error_frame` as a native stream frame: that object, its
 /// message the abort's own (which names the client's rid), as a unary
 /// response's is.
@@ -1261,6 +1254,10 @@ async fn generate_single(
 }
 
 impl NativeFrame {
+    pub(super) fn into_chat_response(self) -> api::GenerateResponse {
+        self.frame
+    }
+
     /// Whether the frame carries a prompt's worth of top logprobs, whose
     /// rendering scales with the prompt.
     fn has_prompt_rows(&self) -> bool {
@@ -1285,7 +1282,7 @@ impl GenerateItem {
 /// failed batch item is its own `{ "error": ... }` entry in the array).
 #[derive(Debug, serde::Serialize)]
 #[serde(untagged)]
-pub(super) enum GenerateItem {
+enum GenerateItem {
     // Boxed: a frame is ~300 bytes against the error's ~40, and a batch
     // array holds one per item.
     Frame(Box<NativeFrame>),
@@ -1295,7 +1292,7 @@ pub(super) enum GenerateItem {
 }
 
 /// Fold a unary request to its terminal HTTP result. Shared by single + batch.
-pub(super) async fn drain_unary(
+async fn drain_unary(
     call: &mut CoreCall,
     rid_str: &str,
     request: RequestState,
@@ -1399,37 +1396,83 @@ async fn generate_batch(
     }
 }
 
-/// Multiplex calls into SSE `data` strings + a final `[DONE]`; `with_index` tags
-/// each frame (batch only), `incremental` = delta vs cumulative. Each call
-/// aborts itself if the stream is dropped while it is unfinished.
-pub(super) fn generation_event_stream(
+/// Only native SSE replaces a terminal frame with the abort's custom `error_frame`.
+fn generation_event_stream(
     calls: Vec<(CoreCall, RequestState)>,
     incremental: bool,
     with_index: bool,
 ) -> impl futures::Stream<Item = String> {
-    event_stream(calls, incremental, with_index, stream_error_json, true)
+    let frames = generation_frame_stream(calls, incremental, with_index);
+    async_stream::stream! {
+        use futures::StreamExt;
+
+        futures::pin_mut!(frames);
+        while let Some(event) = frames.next().await {
+            let data = match event {
+                GenerationEvent::Frame(frame) => frame_json(frame).await,
+                GenerationEvent::Abort { terminal, reason } => {
+                    if let Some(error) = abort_error_frame_from_reason(&reason, terminal.frame.index) {
+                        json_string(&error)
+                    } else {
+                        frame_json(terminal).await
+                    }
+                }
+                GenerationEvent::Error { error, index } => stream_error_json(&error, index),
+            };
+            yield data;
+        }
+        yield "[DONE]".to_string();
+    }
 }
 
-/// [`generation_event_stream`], writing a failed call's frame with
-/// `error_frame`, and an abort's terminal frame as the frame.
-pub(super) fn generation_event_stream_with(
-    calls: Vec<(CoreCall, RequestState)>,
-    incremental: bool,
-    with_index: bool,
-    error_frame: impl Fn(&CoreError, Option<u32>) -> String,
-) -> impl futures::Stream<Item = String> {
-    event_stream(calls, incremental, with_index, error_frame, false)
+pub(super) enum GenerationEvent {
+    Frame(NativeFrame),
+    // The schema omits the native error override and cannot represent all abort fields.
+    Abort {
+        terminal: NativeFrame,
+        reason: Box<AbortReason>,
+    },
+    Error {
+        error: CoreError,
+        index: Option<u32>,
+    },
 }
 
-/// The streams' multiplexer; `abort_frames` ends an abort that carries an
-/// `error_frame` on it (see [`abort_error_frame`]).
-fn event_stream(
+impl GenerationEvent {
+    pub(super) fn into_chat_response(
+        self,
+    ) -> Result<api::GenerateResponse, api::GenerateStreamError> {
+        match self {
+            Self::Frame(frame) => Ok(frame.into_chat_response()),
+            Self::Error { error, index } => Err(error.stream_error(index)),
+            Self::Abort { terminal, reason } => {
+                let mut response = terminal.into_chat_response();
+                // Native frames keep aborts with extra keys as Unknown. Chat needs a typed abort
+                // to report its status even when the native stream uses a custom error frame.
+                if !reason.extra.is_empty()
+                    && let Some(meta) = &mut response.meta_info
+                {
+                    let abort = api::FinishAbort {
+                        message: reason.message,
+                        status_code: reason.status_code.map(u32::from),
+                        err_type: reason.err_type,
+                    };
+                    meta.finish_reason = Some(api::FinishReason {
+                        kind: Some(api::finish_reason::Kind::Abort(Box::new(abort))),
+                    });
+                }
+                Ok(response)
+            }
+        }
+    }
+}
+
+/// Errors end one batch item. Dropping the stream cancels all unfinished calls.
+pub(super) fn generation_frame_stream(
     calls: Vec<(CoreCall, RequestState)>,
     incremental: bool,
     with_index: bool,
-    error_frame: impl Fn(&CoreError, Option<u32>) -> String,
-    abort_frames: bool,
-) -> impl futures::Stream<Item = String> {
+) -> impl futures::Stream<Item = GenerationEvent> {
     async_stream::stream! {
         use futures::StreamExt;
 
@@ -1458,7 +1501,7 @@ fn event_stream(
                 // Defensive fallback: a premature runtime close is normally a
                 // Failed event produced by CoreCall. Keep this item's call
                 // armed if its semantic stream somehow ends unexpectedly.
-                yield json_string(&CoreError::ResponseTruncated.stream_error(idx(i)));
+                yield GenerationEvent::Error { error: CoreError::ResponseTruncated, index: idx(i) };
                 continue;
             }
 
@@ -1475,7 +1518,8 @@ fn event_stream(
                         accumulated[i].append_delta(&out);
                         if incremental {
                             let out = delta_output(out, &accumulated[i]);
-                            yield frame_json(requests[i].frame(out, FrameMode::Incremental, &rid_strs[i], idx(i), None)).await;
+                            let frame = requests[i].frame(out, FrameMode::Incremental, &rid_strs[i], idx(i), None);
+                            yield GenerationEvent::Frame(frame);
                         } else {
                             coalesced = true;
                         }
@@ -1493,36 +1537,34 @@ fn event_stream(
             }
 
             if let Some(error) = failed {
-                yield error_frame(&error, idx(i));
+                yield GenerationEvent::Error { error, index: idx(i) };
             } else if let Some(out) = terminal {
                 // The final frame carries the full cumulative state, so any
                 // coalesced non-terminal frames are moot.
                 let e2e_latency = Some(e2e_latency(&requests[i].timing));
-                // The terminal frame is the accumulated output's last use, so
-                // the cumulative form moves it out instead of cloning.
-                let (out, mode) = if incremental {
-                    (delta_output(out, &accumulated[i]), FrameMode::Incremental)
+                let cumulative = std::mem::take(&mut accumulated[i]);
+                let (out, mode, reason) = if incremental {
+                    (delta_output(out, &cumulative), FrameMode::Incremental, cumulative.finish_reason)
                 } else {
-                    (std::mem::take(&mut accumulated[i]), FrameMode::Cumulative)
+                    (cumulative, FrameMode::Cumulative, out.finish_reason)
                 };
-                let abort_frame = if abort_frames { abort_error_frame(&out, idx(i)) } else { None };
-                // Built either way: the hook sees the request finish.
-                let frame = requests[i].frame(out, mode, &rid_strs[i], idx(i), e2e_latency);
-                match abort_frame {
-                    Some(abort_frame) => yield abort_frame,
-                    None => yield frame_json(frame).await,
+                let terminal = requests[i].frame(out, mode, &rid_strs[i], idx(i), e2e_latency);
+                if let Some(FinishReason::Known(FinishKind::Abort(reason))) = reason {
+                    yield GenerationEvent::Abort { terminal, reason };
+                } else {
+                    yield GenerationEvent::Frame(terminal);
                 }
             } else {
                 if coalesced {
                     // An intermediate cumulative frame has to clone: the accumulated
                     // output stays behind for the next one.
                     let out = accumulated[i].clone();
-                    yield frame_json(requests[i].frame(out, FrameMode::Cumulative, &rid_strs[i], idx(i), None)).await;
+                    let frame = requests[i].frame(out, FrameMode::Cumulative, &rid_strs[i], idx(i), None);
+                    yield GenerationEvent::Frame(frame);
                 }
                 futs.push(recv_indexed(i, call)); // keep this item flowing
             }
         }
-        yield "[DONE]".to_string();
     }
 }
 
