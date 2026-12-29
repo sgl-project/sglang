@@ -334,6 +334,9 @@ class AscendFAImpl(AttentionImpl):
         self._is_cross_attention = bool(
             extra_impl_args.get("is_cross_attention", False)
         )
+        self._masked_fia_min_seq_len = (
+            envs.SGLANG_DIFFUSION_ASCEND_FIA_MASKED_MIN_SEQ_LEN
+        )
         if self._quant_scheme is not None:
             self._mxfp8_head_chunk_size = envs.SGLANG_DIFFUSION_MXFP8_FA_HEAD_CHUNK_SIZE
             self._rot_device: torch.Tensor | None = None
@@ -479,6 +482,49 @@ class AscendFAImpl(AttentionImpl):
         if return_softmax_lse:
             return output, lse.squeeze(-1)
         return output
+
+    def forward_masked(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        blocked_mask: torch.Tensor,
+        attn_metadata: AscendFAMetadata | None = None,
+    ) -> torch.Tensor | None:
+        if query.dtype not in (torch.float16, torch.bfloat16):
+            return None
+        # The quantized delegates take their mask from their own config, so an
+        # external mask would be dropped rather than applied.
+        if self._quant_scheme is not None:
+            return None
+        if self._get_sd_executor(self._resolve_metadata(attn_metadata)) is not None:
+            return None
+
+        # The gain is the grouped-query head expansion SDPA has to materialise,
+        # not the operator: measured on A3 / bf16, one KV head per query head
+        # loses at every shape tried, and a short sequence does not cover the
+        # mask conversion either.
+        num_heads, num_key_value_heads = query.shape[2], key.shape[2]
+        if num_heads == num_key_value_heads:
+            return None
+        if query.shape[1] < self._masked_fia_min_seq_len:
+            return None
+
+        # No causal mask is added even when self.causal: LocalAttention's masked
+        # path passes is_causal=False, so blocked_mask alone defines the pattern.
+        output, _ = fused_infer_attention_score(
+            query.transpose(1, 2),
+            key.transpose(1, 2).contiguous(),
+            value.transpose(1, 2).contiguous(),
+            num_heads=num_heads,
+            num_key_value_heads=num_key_value_heads,
+            scale=self.softmax_scale,
+            input_layout="BNSD",
+            softmax_lse_flag=False,
+            atten_mask=blocked_mask,
+        )
+        return output.transpose(1, 2)
 
     def forward_varlen(
         self,

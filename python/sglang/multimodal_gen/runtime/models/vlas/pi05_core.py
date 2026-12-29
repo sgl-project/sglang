@@ -491,6 +491,11 @@ class PiGemmaAttention(nn.Module):
             value_states.transpose(1, 2),
             attn_mask=attention_mask,
             native_masked_gqa=native_masked_gqa,
+            # prepare_attention_masks_4d builds every Pi0.5 mask as 0 or
+            # OPENPI_ATTENTION_MASK_VALUE, never a soft bias. A padded prefix row
+            # blocks every key, but it is garbage under SDPA too, is excluded as
+            # a key by prefix_pad_2d_masks, and sits outside the action readout.
+            mask_is_binary=True,
         )
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         return linear_forward(self.o_proj, attn_output), None

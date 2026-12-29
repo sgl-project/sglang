@@ -172,6 +172,7 @@ if TYPE_CHECKING:
     MINIMAX_H3_VAE_DECODER_VIT_FP32_NORM: bool
     MINIMAX_H3_VAE_DECODER_STREAM_TEMPORAL_CAT: bool
     SGLANG_DIFFUSION_MXFP8_FA_HEAD_CHUNK_SIZE: int
+    SGLANG_DIFFUSION_ASCEND_FIA_MASKED_MIN_SEQ_LEN: int
     SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE: bool
     SGLANG_DIFFUSION_ENABLE_COSMOS3_STEP_MIXED_PRECISION: bool
     SGLANG_DIFFUSION_COSMOS3_STEP_MIXED_PRECISION_FIRST_STEPS: int
@@ -275,6 +276,12 @@ _register_bool("SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION")
 # The default value set to 4 is better for video generation
 # For image generation task depends on image quality and the model config
 _register_number("SGLANG_DIFFUSION_MXFP8_FA_HEAD_CHUNK_SIZE", int, 4)
+# Shortest query sequence that routes a masked attention call to the Ascend
+# fused operator instead of SDPA; 0 always routes. The gain is the
+# grouped-query head expansion SDPA materialises, so a short sequence does not
+# cover the mask conversion. Measured on A3 / bf16 with 8 heads over 1 KV head:
+# break-even near 1000, a stable 1.1-1.3x from 1100 up. Retune per device.
+_register_number("SGLANG_DIFFUSION_ASCEND_FIA_MASKED_MIN_SEQ_LEN", int, 1100)
 # Breakable CUDA graph limits per runner; 0 lifts the limit. Past the entry
 # limit the oldest captured graph is evicted.
 _register_number("SGLANG_DIFFUSION_BCG_MAX_ENTRIES", int, 32)

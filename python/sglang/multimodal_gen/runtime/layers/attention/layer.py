@@ -335,6 +335,19 @@ def prepare_sdpa_mask(
     return (mask - 1.0) * torch.finfo(dtype).max
 
 
+def blocked_mask_from_sdpa_mask(mask: torch.Tensor) -> torch.Tensor:
+    """Invert an SDPA attention mask into the boolean mask fused backends take.
+
+    Boolean SDPA masks attend where True, additive masks attend at 0 and block
+    with a negative bias, and both become True-blocks-the-pair here. Valid only
+    for a mask that blocks or allows a pair outright: a soft bias would collapse
+    to "blocked" and change the scores.
+    """
+    if mask.dtype == torch.bool:
+        return ~mask
+    return mask != 0
+
+
 def build_varlen_mask_meta(
     key_mask: torch.Tensor,
 ) -> dict:
@@ -903,6 +916,7 @@ class LocalAttention(nn.Module):
         attn_mask: torch.Tensor | None = None,
         *,
         native_masked_gqa: bool = False,
+        mask_is_binary: bool = False,
     ) -> torch.Tensor:
         """
         Apply local attention between query, key and value tensors.
@@ -911,6 +925,11 @@ class LocalAttention(nn.Module):
             q (torch.Tensor): Query tensor of shape [batch_size, seq_len, num_heads, head_dim]
             k (torch.Tensor): Key tensor of shape [batch_size, seq_len, num_heads, head_dim]
             v (torch.Tensor): Value tensor of shape [batch_size, seq_len, num_heads, head_dim]
+            mask_is_binary (bool): Declares that ``attn_mask`` blocks or allows
+                each pair outright and carries no soft bias, letting a backend
+                serve it with a fused masked kernel instead of SDPA. Set it only
+                for a mask built that way, and only where query rows that block
+                every key are dropped or ignored downstream.
 
         Returns:
             torch.Tensor: Output tensor after local attention
@@ -929,6 +948,16 @@ class LocalAttention(nn.Module):
                 raise NotImplementedError(
                     "Skip Softmax does not support LocalAttention masks."
                 )
+            if mask_is_binary:
+                fused_output = self.attn_impl.forward_masked(
+                    q,
+                    k,
+                    v,
+                    blocked_mask=blocked_mask_from_sdpa_mask(attn_mask),
+                    attn_metadata=ctx_attn_metadata,
+                )
+                if fused_output is not None:
+                    return fused_output
             q_ = q.transpose(1, 2)
             k_ = k.transpose(1, 2)
             v_ = v.transpose(1, 2)
@@ -971,6 +1000,7 @@ class LocalAttention(nn.Module):
         attn_mask: torch.Tensor | None = None,
         *,
         native_masked_gqa: bool = False,
+        mask_is_binary: bool = False,
     ) -> torch.Tensor:
         return _new_attention_output(q, v)
 

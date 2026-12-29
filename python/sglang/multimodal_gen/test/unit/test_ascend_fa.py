@@ -760,3 +760,95 @@ def test_denoising_builds_scoped_fa_metadata(precision, ring_degree):
     )
     config["precision"] = "mxfp4"
     assert metadata.precision == precision
+
+
+def test_blocked_mask_conventions_agree_on_one_logical_mask():
+    """A boolean SDPA mask attends where True and an additive one attends at 0,
+    so collapsing the two branches silently inverts the boolean case.
+    """
+    from sglang.multimodal_gen.runtime.layers.attention.layer import (
+        blocked_mask_from_sdpa_mask,
+    )
+
+    allow = torch.tensor([[True, True, False], [True, False, False]])
+    blocked = blocked_mask_from_sdpa_mask(allow)
+    assert blocked.dtype == torch.bool
+    assert blocked.tolist() == [[False, False, True], [False, True, True]]
+    # Pi0.5 builds the same logical mask additively via prepare_attention_masks_4d.
+    for dtype in (torch.float32, torch.bfloat16):
+        additive = torch.where(allow, 0.0, -2.3819763e38).to(dtype)
+        assert torch.equal(blocked_mask_from_sdpa_mask(additive), blocked)
+
+
+def test_forward_masked_sends_blocked_mask_without_expanding_gqa(
+    monkeypatch, legacy_native
+):
+    _, sd, build, quant, native_mx, native_float = legacy_native
+    # Drop the length guard; this case is about what reaches the op.
+    monkeypatch.setenv("SGLANG_DIFFUSION_ASCEND_FIA_MASKED_MIN_SEQ_LEN", "0")
+    impl = build(num_kv_heads=2)
+    query = torch.randn(1, 8, 4, 64, dtype=torch.bfloat16)
+    key = torch.randn(1, 8, 2, 64, dtype=torch.bfloat16)
+    blocked = torch.zeros(1, 1, 8, 8, dtype=torch.bool)
+    blocked[..., -1] = True
+
+    out = impl.forward_masked(query, key, key, blocked_mask=blocked)
+
+    assert out is not None and out.shape == query.shape
+    sd.assert_not_called()
+    quant.assert_not_called()
+    native_mx.assert_not_called()
+    native_float.assert_called_once()
+    kwargs = native_float.call_args.kwargs
+    assert kwargs["atten_mask"] is blocked
+    assert kwargs["input_layout"] == "BNSD"
+    # Grouped-query inputs stay unexpanded; the op is told the head counts.
+    assert (kwargs["num_heads"], kwargs["num_key_value_heads"]) == (4, 2)
+    assert native_float.call_args.args[1].shape[1] == 2
+
+
+@pytest.mark.parametrize("case", ["fp32", "quantized"])
+def test_forward_masked_declines_rather_than_dropping_the_mask(legacy_native, case):
+    """An impl that cannot apply an external mask must return None so the caller
+    falls back to SDPA, instead of running unmasked attention.
+    """
+    _, sd, build, quant, native_mx, native_float = legacy_native
+    quant_config = type("MXFP8Config", (), {})() if case == "quantized" else None
+    impl = build(quant_config=quant_config)
+    dtype = torch.float32 if case == "fp32" else torch.bfloat16
+    query = torch.randn(1, 8, 4, 64, dtype=dtype)
+    blocked = torch.zeros(1, 1, 8, 8, dtype=torch.bool)
+
+    assert impl.forward_masked(query, query, query, blocked_mask=blocked) is None
+    sd.assert_not_called()
+    native_mx.assert_not_called()
+    native_float.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "num_kv_heads, seq_len, routed",
+    [
+        (4, 16, False),
+        (2, 15, False),
+        (2, 16, True),
+    ],
+)
+def test_forward_masked_declines_where_fia_measured_slower(
+    monkeypatch, legacy_native, num_kv_heads, seq_len, routed
+):
+    """FIA beats the SDPA fallback by skipping the grouped-query head expansion,
+    and only once the sequence amortises the mask conversion. A guard that
+    degraded to always-true would silently regress multi-head attention and
+    short sequences, which no other case covers.
+    """
+    _, _, build, _, _, native_float = legacy_native
+    monkeypatch.setenv("SGLANG_DIFFUSION_ASCEND_FIA_MASKED_MIN_SEQ_LEN", "16")
+    impl = build(num_kv_heads=num_kv_heads)
+    query = torch.randn(1, seq_len, 4, 64, dtype=torch.bfloat16)
+    key = torch.randn(1, seq_len, num_kv_heads, 64, dtype=torch.bfloat16)
+    blocked = torch.zeros(1, 1, seq_len, seq_len, dtype=torch.bool)
+
+    out = impl.forward_masked(query, key, key, blocked_mask=blocked)
+
+    assert (out is not None) == routed
+    assert native_float.called == routed
