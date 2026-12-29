@@ -39,6 +39,9 @@ register_op(
     module="gpu_tensor_hash_blake3",
 )
 register_op("memory.memcpy_triton", KernelBackend.TRITON)
+register_op(
+    "memory.memcpy_triton_with_zero_fill", KernelBackend.TRITON, module="memcpy_triton"
+)
 
 
 # Public entry points inventoried by logical operator group (RFC #29630).
