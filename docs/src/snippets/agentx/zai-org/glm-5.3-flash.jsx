@@ -760,6 +760,7 @@ export const agentx = {
         "args": {
          "--skip-server-warmup": [],
          "--request-plane": null,
+         "--freeze-gc-after-init": null,
          "--router-decode-active-request-weight": null,
          "--router-mode": null,
          "--router-replica-sync": null,
@@ -947,6 +948,7 @@ export const agentx = {
         "args": {
          "--skip-server-warmup": [],
          "--request-plane": null,
+         "--freeze-gc-after-init": null,
          "--router-decode-active-request-weight": null,
          "--router-mode": null,
          "--router-replica-sync": null,
@@ -1127,6 +1129,7 @@ export const agentx = {
         "args": {
          "--skip-server-warmup": [],
          "--request-plane": null,
+         "--freeze-gc-after-init": null,
          "--router-decode-active-request-weight": null,
          "--router-mode": null,
          "--router-replica-sync": null,
@@ -1309,6 +1312,7 @@ export const agentx = {
         "args": {
          "--skip-server-warmup": [],
          "--request-plane": null,
+         "--freeze-gc-after-init": null,
          "--router-decode-active-request-weight": null,
          "--router-mode": null,
          "--router-replica-sync": null,
@@ -1764,6 +1768,7 @@ export const agentx = {
         "args": {
          "--skip-server-warmup": [],
          "--request-plane": null,
+         "--freeze-gc-after-init": null,
          "--router-decode-active-request-weight": null,
          "--router-mode": null,
          "--router-replica-sync": null,

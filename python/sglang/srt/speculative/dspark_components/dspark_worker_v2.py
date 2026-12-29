@@ -49,6 +49,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
     build_draft_kv_ring,
+    draft_kv_ring_overhead_bytes,
 )
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import dspark_split_accept_group
@@ -250,6 +251,18 @@ class DSparkWorkerV2(BaseSpecWorker):
 
     def draft_model_runners(self) -> tuple[ModelRunner, ...]:
         return (self.draft_model_runner,) if self._hosts_draft else ()
+
+    def token_indexed_draft_runners(self) -> tuple[ModelRunner, ...]:
+        if not self._hosts_draft or get_spec().speculative_dflash_draft_kv_ring:
+            return ()
+        return (self.draft_model_runner,)
+
+    def fixed_kv_overhead_bytes(self, req_to_token_rows: int) -> int:
+        return draft_kv_ring_overhead_bytes(
+            self.draft_model_runner if self._hosts_draft else None,
+            draft_parallel_layout=self.draft_parallel_layout,
+            req_to_token_rows=req_to_token_rows,
+        )
 
     def refresh_weight_copies(self) -> None:
         if not self._hosts_draft:
