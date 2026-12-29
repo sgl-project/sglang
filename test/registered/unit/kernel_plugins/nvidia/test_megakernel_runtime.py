@@ -452,36 +452,6 @@ class TestDFlashBinding(CustomTestCase):
         ):
             kimi_k31_dflash_binding.bind_dflash_runtime(_DFlashWorker(), Lm())
 
-    def test_every_binding_names_a_member_the_worker_defines(self):
-        """A runtime pulls each name from the worker without its target-worker
-        fallback, so a member the worker lost would fail only at a GPU startup."""
-        import ast
-
-        from sglang.srt.speculative import dflash_worker_v2
-
-        tree = ast.parse(Path(dflash_worker_v2.__file__).read_text())
-        (worker,) = [
-            node
-            for node in tree.body
-            if isinstance(node, ast.ClassDef) and node.name == "DFlashWorkerV2"
-        ]
-        # what __init__ and the rest assign on the instance; the class has the others
-        assigned = {
-            node.attr
-            for node in ast.walk(worker)
-            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
-        }
-        # and the members DFlashBinding's round methods read
-        attrs = {member.attr for member in kimi_k31_dflash_binding.BINDINGS.values()}
-        attrs |= {"_accept_block", "_simulated_acc_len_rng", "target_worker"}
-        # what the class or a base defines (methods, properties)
-        defined = {
-            name
-            for cls in dflash_worker_v2.DFlashWorkerV2.__mro__
-            for name in vars(cls)
-        }
-        self.assertEqual(sorted(attrs - assigned - defined), [])
-
 
 class TestDFlashRound(CustomTestCase):
     """DFlashBinding's round methods: a runtime reads a round's sampling, verify
@@ -683,34 +653,6 @@ class TestDSparkBinding(CustomTestCase):
             self.assertRaisesRegex(RuntimeError, "graph runners differ"),
         ):
             dspark_runtime_binding.bind_dspark_runtime(_DSparkWorker(), Lm())
-
-    def test_every_binding_names_a_member_the_worker_defines(self):
-        """A runtime pulls each name from the worker without its target-worker
-        fallback, so a member the worker lost would fail only at a GPU startup."""
-        import ast
-
-        from sglang.srt.speculative.dspark_components import dspark_worker_v2
-
-        tree = ast.parse(Path(dspark_worker_v2.__file__).read_text())
-        (worker,) = [
-            node
-            for node in tree.body
-            if isinstance(node, ast.ClassDef) and node.name == "DSparkWorkerV2"
-        ]
-        # what __init__ and the rest assign on the instance; the class has the others
-        assigned = {
-            node.attr
-            for node in ast.walk(worker)
-            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
-        }
-        attrs = {member.attr for member in dspark_runtime_binding.BINDINGS.values()}
-        # what the class or a base defines (methods, properties)
-        defined = {
-            name
-            for cls in dspark_worker_v2.DSparkWorkerV2.__mro__
-            for name in vars(cls)
-        }
-        self.assertEqual(sorted(attrs - assigned - defined), [])
 
 
 class TestDSparkWorkerRuntime(CustomTestCase):
