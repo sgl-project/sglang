@@ -20,8 +20,8 @@ from .format import (
     decode_key,
     encode_path,
     encode_value,
-    first_paths,
     is_data_leaf,
+    is_named_tuple,
     leaf_key,
     path_str,
 )
@@ -42,20 +42,22 @@ def _encode_context(
             return built == ("v", leaf_key(value))
         return built[0] in ("c", "o", "g", "x", "y") and baseline.same(here, value)
 
-    # A list or dict the reader already holds somewhere (the one the model
-    # was built with) is referred to there; any other one, at its first place.
-    paths = first_paths(after)
-    for path, desc in reversed(list(after.values.items())):
+    # Plain objects and containers/NamedTuples the reader already holds at a
+    # kept path are referred to there; fresh mutable containers and rebuilt
+    # NamedTuples are registered at their first actual encoding so shadowed
+    # alias paths cannot hide a loaded value.
+    paths = after.first_paths.copy()
+    for path, desc in reversed(after.values.items()):
         if (
             desc[0] == "c"
-            and desc[1] in MUTABLE_CONTAINERS
+            and (desc[1] in MUTABLE_CONTAINERS or is_named_tuple(desc[1]))
             and baseline.same(path, after.objects[path])
         ):
             paths[desc[2]] = path
     return EncodeContext(
         tensor_ids=tensor_ids,
         first_paths=paths,
-        module_names={id(m): name for name, m in reversed(after.modules)},
+        module_names=after.module_names,
         device=device,
         keep=keep,
         addresses=sorted(
@@ -110,20 +112,33 @@ def _refill(old: tuple, new: tuple, path: tuple, after: Walk) -> bool:
         old_keys, new_keys = old[3], new[3]
         old_set, new_set = set(old_keys), set(new_keys)
         surviving = [k for k in old_keys if k in new_set]
-        # _apply_changes installs tensor/local places before replaying ops.
-        new_tensors = [
+        # _apply_changes installs tensor places (walk order), then local places
+        # (grouped by first-seen id(tensor) in after.local), then replays ops.
+        local_rank: Dict[int, int] = {}
+        for t in after.local.values():
+            local_rank.setdefault(id(t), len(local_rank))
+        new_ordinary = [
             k
             for k in new_keys
             if k not in old_set
-            and after.values.get(path + (("k", k),), ("",))[0] in ("t", "l")
+            and after.values.get(path + (("k", k),), ("",))[0] == "t"
         ]
+        new_locals = sorted(
+            (
+                k
+                for k in new_keys
+                if k not in old_set
+                and after.values.get(path + (("k", k),), ("",))[0] == "l"
+            ),
+            key=lambda k: local_rank[id(after.local[path + (("k", k),)])],
+        )
         new_others = [
             k
             for k in new_keys
             if k not in old_set
             and after.values.get(path + (("k", k),), ("",))[0] not in ("t", "l")
         ]
-        return tuple(surviving + new_tensors + new_others) != new_keys
+        return tuple(surviving + new_ordinary + new_locals + new_others) != new_keys
     return False
 
 
@@ -131,7 +146,6 @@ def _diff(
     baseline: Baseline,
     after: Walk,
     ctx: EncodeContext,
-    modules_now: Dict[str, int],
     problems: List[str],
 ) -> List[list]:
     """The operations that turn a model as built into ``after``: set a value
@@ -181,6 +195,15 @@ def _diff(
         if shadowed(path):
             continue
         old = before.get(path)
+        # Transformers runs post_init on the owner but skips weight
+        # initialization on meta. Replay its module marker even when loading
+        # left it unchanged. The validator compares this like any other field.
+        if (
+            len(path) == 2
+            and path[-1] == ("a", "_is_hf_initialized")
+            and type(after.objects[path]) is bool
+        ):
+            old = None
         if (
             path[-1][0] == "a"
             and path[:-1] in homes
@@ -211,7 +234,7 @@ def _diff(
             continue
         parent = path[:-1]
         if len(parent) == 1:
-            same_parent = parent[0] in modules_now and (
+            same_parent = parent[0] in after.modules and (
                 (parent[0], path[-1][1]) not in registered
             )
         else:
@@ -229,8 +252,8 @@ def _keep_paths(encoded: Any, path: tuple, out: Set[tuple]) -> Set[tuple]:
     if type(encoded) is list and encoded:
         if encoded[0] == "keep":
             out.add(path)
-        elif encoded[0] in ("tuple", "list"):
-            for i, item in enumerate(encoded[1]):
+        elif encoded[0] in ("tuple", "list", "ntuple"):
+            for i, item in enumerate(encoded[-1]):
                 _keep_paths(item, path + (("i", i),), out)
         elif encoded[0] in ("dict", "odict", "ddict"):
             for key, item in encoded[-1]:

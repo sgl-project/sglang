@@ -45,81 +45,113 @@ __global__ void build_tree_efficient(
     int depth,
     int draft_token_num,
     int tree_mask_mode) {
-  int bid = blockIdx.x;
-  int tid = threadIdx.x;
+  const int bid = blockIdx.x;
+  const int tid = threadIdx.x;
 
   if (tid >= draft_token_num) {
     return;
   }
-  int seq_tree_idx = draft_token_num * draft_token_num * bid;
-  for (int i = 0; i < bid; i++) {
-    seq_tree_idx += verified_seq_len[i] * draft_token_num;
-  }
-  int seq_len = verified_seq_len[bid];
-  int token_tree_idx;
+  const int sel_stride = draft_token_num - 1;
+  // parent_list is [bs, 0] when depth == 1 (there is no non-root parent), so the
+  // stride is zero and parent_tb_idx must never be dereferenced.
+  const int parent_stride = (depth > 1) ? (topk * (depth - 1) + 1) : 0;
+  const int64_t max_valid_sel = (depth > 1) ? (static_cast<int64_t>(parent_stride) * topk) : static_cast<int64_t>(topk);
+
+  // row/column indices of the tree_mask can exceed 2^31 once the mask passes
+  // 2 GiB, so memory offsets stay 64-bit while loop counters stay 32-bit.
+  const int64_t dtn = draft_token_num;
+  const int64_t seq_len = verified_seq_len[bid];
+  int64_t token_tree_idx;
   if (tree_mask_mode == FULL_MASK) {
-    token_tree_idx = seq_tree_idx + (seq_len + draft_token_num) * tid + seq_len + 1;
+    int64_t prefix_seq_len = 0;
+    for (int i = 0; i < bid; ++i) {
+      prefix_seq_len += verified_seq_len[i];
+    }
+    const int64_t seq_tree_idx = dtn * dtn * bid + prefix_seq_len * dtn;
+    token_tree_idx = seq_tree_idx + (seq_len + dtn) * tid + seq_len + 1;
   } else {
-    token_tree_idx = draft_token_num * draft_token_num * bid + draft_token_num * tid + 1;
+    token_tree_idx = dtn * dtn * bid + dtn * tid + 1;
   }
-  tree_mask[token_tree_idx - 1] = true;
-  for (int i = 0; i < draft_token_num - 1; i++) {
-    tree_mask[token_tree_idx + i] = false;
+  bool* token_tree_mask = tree_mask + token_tree_idx;
+  token_tree_mask[-1] = true;
+  for (int i = 0; i < sel_stride; ++i) {
+    token_tree_mask[i] = false;
   }
+
+  const int64_t req_token_offset = dtn * bid;
+  const int64_t* req_selected = selected_index + static_cast<int64_t>(bid) * sel_stride;
+  const int64_t* req_parent = parent_list + static_cast<int64_t>(bid) * parent_stride;
 
   int position = 0;
   if (tid == 0) {
-    positions[bid * draft_token_num] = seq_len;
+    positions[req_token_offset] = seq_len;
 
-    int retrive_index_offset = bid * draft_token_num;
+    int64_t* req_retrive_index = retrive_index + req_token_offset;
+    int64_t* req_retrive_next_token = retrive_next_token + req_token_offset;
+    int64_t* req_retrive_next_sibling = retrive_next_sibling + req_token_offset;
     for (int i = draft_token_num - 1; i > 0; --i) {
-      int current_token_idx = retrive_index_offset + i;
-      retrive_index[bid * draft_token_num + i] = current_token_idx;
-      int parent_tb_idx = selected_index[bid * (draft_token_num - 1) + i - 1] / topk;
+      req_retrive_index[i] = req_token_offset + i;
+      int64_t sel_val = req_selected[i - 1];
+      // A negative selected_index must not truncate toward zero and alias the
+      // root (parent_tb_idx == 0); clamp out-of-range values to -1 instead.
+      int parent_tb_idx = (sel_val >= 0 && sel_val < max_valid_sel) ? (static_cast<int>(sel_val) / topk) : -1;
+      bool found = (parent_tb_idx == 0);
       int parent_position = 0;
-      if (parent_tb_idx > 0) {
-        int parent_token_idx = parent_list[bid * (topk * (depth - 1) + 1) + parent_tb_idx];
-        for (; parent_position < draft_token_num; ++parent_position) {
-          if (selected_index[bid * (draft_token_num - 1) + parent_position] == parent_token_idx) {
-            ++parent_position;
+      if (parent_tb_idx > 0 && parent_tb_idx < parent_stride) {
+        int64_t parent_token_idx = req_parent[parent_tb_idx];
+        for (int pp = 0; pp < sel_stride; ++pp) {
+          if (req_selected[pp] == parent_token_idx) {
+            parent_position = pp + 1;
+            found = true;
             break;
           }
         }
       }
-      if (parent_position == draft_token_num) {
+      if (!found) {
         printf(
             "WARNING: invalid eagle tree!!! Detected a token with no parent token selected. "
             "Please check if the logprob has nan. The token will be ignored to keep proceeding.\n");
         continue;
       }
 
-      if (retrive_next_token[bid * draft_token_num + parent_position] == -1) {
-        retrive_next_token[bid * draft_token_num + parent_position] = i;
+      if (req_retrive_next_token[parent_position] == -1) {
+        req_retrive_next_token[parent_position] = i;
       } else {
-        int origin_next_token = retrive_next_token[bid * draft_token_num + parent_position];
-        retrive_next_token[bid * draft_token_num + parent_position] = i;
-        retrive_next_sibling[bid * draft_token_num + i] = origin_next_token;
+        int64_t origin_next_token = req_retrive_next_token[parent_position];
+        req_retrive_next_token[parent_position] = i;
+        req_retrive_next_sibling[i] = origin_next_token;
       }
     }
-    retrive_index[bid * draft_token_num] = bid * draft_token_num;
+    req_retrive_index[0] = req_token_offset;
   } else {
+    // cur_position stays in [0, sel_stride): it starts at tid - 1 and is only
+    // ever replaced by a match inside the same range.
     int cur_position = tid - 1;
-    while (true) {
+    // A valid root-ward walk is at most `depth` steps. The bound turns a cyclic
+    // or unresolvable parent_list into a warning-free stop instead of a hang.
+    while (position < depth) {
       position += 1;
-      tree_mask[token_tree_idx + cur_position] = true;
-      int parent_tb_idx = selected_index[bid * (draft_token_num - 1) + cur_position] / topk;
-      if (parent_tb_idx == 0) {
+      token_tree_mask[cur_position] = true;
+      int64_t sel_val = req_selected[cur_position];
+      int parent_tb_idx = (sel_val >= 0 && sel_val < max_valid_sel) ? (static_cast<int>(sel_val) / topk) : -1;
+      if (parent_tb_idx <= 0 || parent_tb_idx >= parent_stride) {
         break;
       }
 
-      int token_idx = parent_list[bid * (topk * (depth - 1) + 1) + parent_tb_idx];
-      for (cur_position = 0; cur_position < draft_token_num; ++cur_position) {
-        if (selected_index[bid * (draft_token_num - 1) + cur_position] == token_idx) {
+      int64_t token_idx = req_parent[parent_tb_idx];
+      int next_position = -1;
+      for (int cp = 0; cp < sel_stride; ++cp) {
+        if (req_selected[cp] == token_idx) {
+          next_position = cp;
           break;
         }
       }
+      if (next_position < 0) {
+        break;
+      }
+      cur_position = next_position;
     }
-    positions[bid * draft_token_num + tid] = position + seq_len;
+    positions[req_token_offset + tid] = position + seq_len;
   }
 }
 
@@ -144,71 +176,92 @@ __global__ void build_tree_efficient_partial_packed(
     int depth,
     int draft_token_num,
     size_t num_bytes_per_item) {
-  int bid = blockIdx.x;
-  int tid = threadIdx.x;
+  const int bid = blockIdx.x;
+  const int tid = threadIdx.x;
 
   if (tid >= draft_token_num) {
     return;
   }
-  int seq_len = verified_seq_len[bid];
-  int token_tree_idx = (bid * draft_token_num + tid) * num_bytes_per_item;
-  tree_mask[token_tree_idx] = 1;  // little endian
+  const int sel_stride = draft_token_num - 1;
+  const int parent_stride = (depth > 1) ? (topk * (depth - 1) + 1) : 0;
+  const int64_t max_valid_sel = (depth > 1) ? (static_cast<int64_t>(parent_stride) * topk) : static_cast<int64_t>(topk);
+
+  const int64_t dtn = draft_token_num;
+  const int64_t req_token_offset = dtn * bid;
+  const int64_t seq_len = verified_seq_len[bid];
+  const int64_t token_tree_idx = (req_token_offset + tid) * static_cast<int64_t>(num_bytes_per_item);
+  uint8_t* token_tree_mask = tree_mask + token_tree_idx;
+  token_tree_mask[0] = 1;  // little endian
+
+  const int64_t* req_selected = selected_index + static_cast<int64_t>(bid) * sel_stride;
+  const int64_t* req_parent = parent_list + static_cast<int64_t>(bid) * parent_stride;
 
   int position = 0;
   if (tid == 0) {
-    positions[bid * draft_token_num] = seq_len;
+    positions[req_token_offset] = seq_len;
 
-    int retrive_index_offset = bid * draft_token_num;
+    int64_t* req_retrive_index = retrive_index + req_token_offset;
+    int64_t* req_retrive_next_token = retrive_next_token + req_token_offset;
+    int64_t* req_retrive_next_sibling = retrive_next_sibling + req_token_offset;
     for (int i = draft_token_num - 1; i > 0; --i) {
-      int current_token_idx = retrive_index_offset + i;
-      retrive_index[bid * draft_token_num + i] = current_token_idx;
-      int parent_tb_idx = selected_index[bid * (draft_token_num - 1) + i - 1] / topk;
+      req_retrive_index[i] = req_token_offset + i;
+      int64_t sel_val = req_selected[i - 1];
+      int parent_tb_idx = (sel_val >= 0 && sel_val < max_valid_sel) ? (static_cast<int>(sel_val) / topk) : -1;
+      bool found = (parent_tb_idx == 0);
       int parent_position = 0;
-      if (parent_tb_idx > 0) {
-        int parent_token_idx = parent_list[bid * (topk * (depth - 1) + 1) + parent_tb_idx];
-        for (; parent_position < draft_token_num; ++parent_position) {
-          if (selected_index[bid * (draft_token_num - 1) + parent_position] == parent_token_idx) {
-            ++parent_position;
+      if (parent_tb_idx > 0 && parent_tb_idx < parent_stride) {
+        int64_t parent_token_idx = req_parent[parent_tb_idx];
+        for (int pp = 0; pp < sel_stride; ++pp) {
+          if (req_selected[pp] == parent_token_idx) {
+            parent_position = pp + 1;
+            found = true;
             break;
           }
         }
       }
-      if (parent_position == draft_token_num) {
+      if (!found) {
         printf(
             "WARNING: invalid eagle tree!!! Detected a token with no parent token selected. "
             "Please check if the logprob has nan. The token will be ignored to keep proceeding.\n");
         continue;
       }
 
-      if (retrive_next_token[bid * draft_token_num + parent_position] == -1) {
-        retrive_next_token[bid * draft_token_num + parent_position] = i;
+      if (req_retrive_next_token[parent_position] == -1) {
+        req_retrive_next_token[parent_position] = i;
       } else {
-        int origin_next_token = retrive_next_token[bid * draft_token_num + parent_position];
-        retrive_next_token[bid * draft_token_num + parent_position] = i;
-        retrive_next_sibling[bid * draft_token_num + i] = origin_next_token;
+        int64_t origin_next_token = req_retrive_next_token[parent_position];
+        req_retrive_next_token[parent_position] = i;
+        req_retrive_next_sibling[i] = origin_next_token;
       }
     }
-    retrive_index[bid * draft_token_num] = bid * draft_token_num;
+    req_retrive_index[0] = req_token_offset;
   } else {
     int cur_position = tid - 1;
-    while (true) {
+    while (position < depth) {
       position += 1;
       int byte_idx = (cur_position + 1) / 8;
       int bit_idx = (cur_position + 1) % 8;
-      tree_mask[token_tree_idx + byte_idx] |= (1 << bit_idx);
-      int parent_tb_idx = selected_index[bid * (draft_token_num - 1) + cur_position] / topk;
-      if (parent_tb_idx == 0) {
+      token_tree_mask[byte_idx] |= (1 << bit_idx);
+      int64_t sel_val = req_selected[cur_position];
+      int parent_tb_idx = (sel_val >= 0 && sel_val < max_valid_sel) ? (static_cast<int>(sel_val) / topk) : -1;
+      if (parent_tb_idx <= 0 || parent_tb_idx >= parent_stride) {
         break;
       }
 
-      int token_idx = parent_list[bid * (topk * (depth - 1) + 1) + parent_tb_idx];
-      for (cur_position = 0; cur_position < draft_token_num; ++cur_position) {
-        if (selected_index[bid * (draft_token_num - 1) + cur_position] == token_idx) {
+      int64_t token_idx = req_parent[parent_tb_idx];
+      int next_position = -1;
+      for (int cp = 0; cp < sel_stride; ++cp) {
+        if (req_selected[cp] == token_idx) {
+          next_position = cp;
           break;
         }
       }
+      if (next_position < 0) {
+        break;
+      }
+      cur_position = next_position;
     }
-    positions[bid * draft_token_num + tid] = position + seq_len;
+    positions[req_token_offset + tid] = position + seq_len;
   }
 }
 template <typename IdType, typename IdType2>
