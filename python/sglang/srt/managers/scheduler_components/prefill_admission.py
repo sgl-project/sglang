@@ -977,18 +977,28 @@ class PrefillAdder:
         return new_len, _rem_tokens
 
     @contextmanager
-    def _lock_node(self, last_node: TreeNode, *, lock_host: bool = False):
+    def _lock_node(
+        self,
+        last_node: TreeNode,
+        *,
+        lock_host: bool = False,
+        track_window_lock: bool = False,
+    ):
         host_lock_params = (
             self.tree_cache.inc_host_lock_ref(last_node).to_dec_params()
             if lock_host
             else None
         )
         try:
-            lock = self.tree_cache.lock(last_node)
-            try:
-                yield None
-            finally:
-                self.tree_cache.unlock(lock)
+            if track_window_lock and hasattr(self.memory_budget, "lock_prefix"):
+                with self.memory_budget.lock_prefix(last_node):
+                    yield None
+            else:
+                lock = self.tree_cache.lock(last_node)
+                try:
+                    yield None
+                finally:
+                    self.tree_cache.unlock(lock)
         finally:
             if host_lock_params is not None:
                 self.tree_cache.dec_host_lock_ref(last_node, host_lock_params)
@@ -1127,19 +1137,6 @@ class PrefillAdder:
         if self.tree_cache.buffer_pipeline is not None:
             self.tree_cache.buffer_pipeline.defer_staged_admission(req, pool)
 
-    @staticmethod
-    def release_request_slot(tree_cache, waiting_queue) -> bool:
-        """reclaim a cache-owned request row when admission has no free row"""
-        return False
-
-    def should_defer(self, req: Req) -> bool:
-        """whether admission must wait before staging cache transfers for this candidate"""
-        return False
-
-    def batch_is_full_after_no_token(self, req: Req) -> bool:
-        """whether running work must finish before another admission attempt"""
-        return bool(self.can_run_list) or not self.running_batch.is_empty()
-
     @capacity_decision
     def add_one_req(
         self,
@@ -1174,7 +1171,7 @@ class PrefillAdder:
 
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
-        with self._lock_node(req.last_node):
+        with self._lock_node(req.last_node, track_window_lock=req.prefix_len > 0):
             admission = self._select_prefill_admission(
                 req,
                 block=block,
