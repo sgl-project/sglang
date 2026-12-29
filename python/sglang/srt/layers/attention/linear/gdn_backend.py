@@ -23,12 +23,16 @@ from sglang.kernels.ops.mamba.gdn_prefill_track import (
     gdn_track_ssm_state,
 )
 from sglang.kernels.ops.mamba.kda_prefill_track import kda_track_ssm_state
+from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
+    unified_decode_state_indices,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
     MambaAttnBackendBase,
+    _validate_mamba_replay_state_indices,
 )
 from sglang.srt.layers.attention.linear.gdn_prefill_graph import (
     GDNPrefillGraphMetadata,
@@ -736,10 +740,33 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         return metadata.arena_verify_indices.layer(state.view_layer_id)
 
+    def _capture_decode_state(self, forward_batch: ForwardBatch) -> bool:
+        return (
+            forward_batch.forward_mode.is_decode()
+            and forward_batch.spec_info is None
+            and self._fused_state_indices_ok
+            and self._state_ids.read_v2p is not None
+            and self.replayssm_write_pos_list is None
+            and not self.request_rows_list
+            and not self.request_units_list
+            and not _validate_mamba_replay_state_indices
+        )
+
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         # Warmup and capture share one metadata object: drop the previous run's
         # build so the capture records its own.
         super().init_forward_metadata_in_graph(forward_batch)
+        if self._capture_decode_state(forward_batch):
+            metadata = self.forward_metadata
+            unified_decode_state_indices(
+                req_pool_indices=forward_batch.req_pool_indices,
+                mamba_index_mapping=self.req_to_token_pool.req_index_to_mamba_index_mapping,
+                v2p=self._state_ids.read_v2p,
+                track_indices=forward_batch.mamba_track_indices,
+                out_state_indices=metadata.mamba_cache_indices,
+                out_track_indices=metadata.mamba_track_indices,
+                query_start_loc=metadata.query_start_loc,
+            )
         if self.forward_metadata is not None:
             self.forward_metadata.arena_verify_indices = None
 
@@ -1047,7 +1074,21 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ):
         # Graph replay must not reuse an eager batch's schedule.
         self.kernel_prefill_metadata = None
-        super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
+        if self._capture_decode_state(forward_batch):
+            # Bind the same buffers at capture and replay. The in-graph node
+            # refreshes their contents before any recurrent layer reads them.
+            bs = forward_batch.batch_size
+            self.forward_metadata = ForwardMetadata(
+                query_start_loc=self.query_start_loc_list[bs - 1],
+                mamba_cache_indices=self.state_indices_list[bs - 1],
+                mamba_track_indices=self.mamba_track_indices_buf[:bs]
+                if forward_batch.mamba_track_indices is not None
+                else None,
+            )
+        else:
+            super().init_forward_metadata_out_graph(
+                forward_batch, in_capture=in_capture
+            )
         if not in_capture:
             self._fold_decode_ring_before_extend(forward_batch)
         self._init_target_verify_qkv_routing(forward_batch)
@@ -1594,6 +1635,39 @@ class GDNAttnBackend(MambaAttnBackendBase):
             value.view(1, seq_len, layer.num_v_heads, layer.head_v_dim),
         )
 
+    def _fused_prefill_prepare(
+        self,
+        layer: RadixLinearAttention,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        *,
+        strided_target_verify_qkv: bool,
+    ) -> Optional[tuple[torch.Tensor, ...]]:
+        """HIP only: (normalized q, normalized k, v, g, beta) from one launch, or None where
+        the separate kernels run. Captured and eager extend must both take it: its Q/K
+        norm sums in another order than l2norm_fwd, so mixing them changes the output."""
+        if not _use_fused_prefill_prepare(
+            layer,
+            self.kernel_dispatcher.extend_kernel,
+            own_prefill_gates=(
+                type(self)._prefill_gates is not GDNAttnBackend._prefill_gates
+            ),
+            strided_target_verify_qkv=strided_target_verify_qkv,
+        ):
+            return None
+        return fused_gdn_prefill_prepare(
+            mixed_qkv,
+            layer.A_log,
+            a,
+            b,
+            layer.dt_bias,
+            layer.num_k_heads,
+            layer.num_v_heads,
+            layer.head_k_dim,
+            layer.head_v_dim,
+        )
+
     def _forward_extend_in_graph(
         self,
         *,
@@ -1633,8 +1707,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
             activation=layer.activation,
             block_table=meta.conv_block_table,
         ).transpose(0, 1)
-        query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
-        g, beta = self._prefill_gates(layer, a, b)
+        prepared = None
+        if is_hip():
+            prepared = self._fused_prefill_prepare(
+                layer, mixed_qkv, a, b, strided_target_verify_qkv=False
+            )
+        if prepared is not None:
+            query, key, value, g, beta = prepared
+        else:
+            query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
+            g, beta = self._prefill_gates(layer, a, b)
         # As in eager forward_extend: a snapshot-capable kernel writes each tracked
         # row's FP32 chunk-boundary state, not the per-chunk states h.
         h_track = None
@@ -1657,6 +1739,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=meta.cu_seqlens,
             chunk_indices=meta.chunk_indices,
             chunk_offsets=meta.chunk_offsets,
+            use_qk_l2norm_in_kernel=prepared is None,
             track_state=h_track,
             needs_track_state=meta.track and h_track is None,
             track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
@@ -1702,26 +1785,17 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ):
         """Run non-verify prefill; platform subclasses may override this path."""
         forward_metadata = self.forward_metadata
-        use_fused_prepare = is_hip() and _use_fused_prefill_prepare(
-            layer,
-            self.kernel_dispatcher.extend_kernel,
-            own_prefill_gates=(
-                type(self)._prefill_gates is not GDNAttnBackend._prefill_gates
-            ),
-            strided_target_verify_qkv=self._use_strided_target_verify_qkv,
-        )
-        if use_fused_prepare:
-            query, key, value, g, beta = fused_gdn_prefill_prepare(
+        prepared = None
+        if is_hip():
+            prepared = self._fused_prefill_prepare(
+                layer,
                 mixed_qkv,
-                layer.A_log,
                 a,
                 b,
-                layer.dt_bias,
-                layer.num_k_heads,
-                layer.num_v_heads,
-                layer.head_k_dim,
-                layer.head_v_dim,
+                strided_target_verify_qkv=self._use_strided_target_verify_qkv,
             )
+        if prepared is not None:
+            query, key, value, g, beta = prepared
         else:
             query, key, value = self._split_eager_qkv(layer, mixed_qkv)
             if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
@@ -1760,7 +1834,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             output=kwargs.get("linear_attn_output"),
-            use_qk_l2norm_in_kernel=not use_fused_prepare,
+            use_qk_l2norm_in_kernel=prepared is None,
             prefill_metadata=self.kernel_prefill_metadata,
             layer_id=layer.layer_id,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
