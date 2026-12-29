@@ -10,6 +10,7 @@ export const config = (() => {
   };
 
   const residentLayersOf = (hw, n, profile) => {
+    if (hw === "ascend950") return profile === "mxfp8" ? 32 : 40;
     if (profile === "dense") {
       if (hw === "b300") return n === 8 ? 40 : 30;
       if (hw === "b200") return n === 8 ? 32 : 18;
@@ -28,6 +29,7 @@ export const config = (() => {
   };
 
   const profileSummaryOf = (hw, profile) => {
+    if (hw === "ascend950") return profile === "mixed" ? "MXFP8 + MXFP4 ×16" : "MXFP8";
     if (profile === "dense") return "BF16 dense";
     return profile === "fp8_sol" ? tierOf(hw, profile) + " + Sol" : tierOf(hw, profile);
   };
@@ -41,7 +43,8 @@ export const config = (() => {
 
   const config = {
     modelName: "MAGI-2",
-    supportedHardware: ["b300", "b200", "h200", "mi355x", "mi350x"],
+    supportedHardware: ["b300", "b200", "h200", "mi355x", "mi350x", "ascend950"],
+    hardware: [{ id: "ascend950", label: "Ascend 950", vendor: "npu", vram: "128GB / 96GB" }],
     groupHardware: true,
     matchDims: [],
     runModes: ["python"],
@@ -74,13 +77,27 @@ export const config = (() => {
         learnMore: "#4-choose-a-hardware-configuration",
         options: [
           {
+            id: "mxfp8",
+            showWhen: (s) => s.hw === "ascend950",
+            label: "MXFP8 streamed",
+            description: "Keep 32 of 40 DiT blocks resident and stream eight from host memory.",
+          },
+          {
+            id: "mixed",
+            showWhen: (s) => s.hw === "ascend950",
+            label: "MXFP8 + MXFP4 ×16",
+            description: "Keep the DiT resident and use MXFP4 for routed experts in blocks 10–25.",
+          },
+          {
             id: "dense",
+            showWhen: (s) => s.hw !== "ascend950",
             label: "BF16 dense",
             recommended: true,
-            description: "Exact or lossless BF16 reference path across all supported accelerators.",
+            description: "Exact or lossless BF16 reference on NVIDIA and AMD GPUs.",
           },
           {
             id: "fp8_dense",
+            showWhen: (s) => s.hw !== "ascend950",
             label: "FP8 experts",
             description: "Select W8-S5 for Balanced. NVIDIA uses FlashAttention. AMD keeps attention in BF16 for steps 0–3 before switching video attention to MXFP8.",
             disabled: (s) => !supportsFp8(s),
@@ -88,6 +105,7 @@ export const config = (() => {
           },
           {
             id: "fp8_sol",
+            showWhen: (s) => s.hw !== "ascend950",
             label: "FP8 + Sol",
             description: "For Fast on NVIDIA, set up Sol with LSE support and select W8-S5. Use a 10-second clip to check sparse execution.",
             disabled: (s) => !supportsSol(s),
@@ -95,6 +113,7 @@ export const config = (() => {
           },
           {
             id: "a8w4",
+            showWhen: (s) => s.hw !== "ascend950",
             label: "A8W4 experts",
             description: "Select W8-S5 for Fast on eight MI355Xs. MXFP4 experts use W4A16 for audio and text. Keep the DiT resident.",
             disabled: (s) => !AMD.has(s.hw),
@@ -200,11 +219,12 @@ export const config = (() => {
           gpus_per_node: {
             min: 4,
             max: 8,
-            allowedValues: () => [4, 8],
+            allowedValues: (s) => s.hw === "ascend950" ? [8] : [4, 8],
           },
         },
         // Supply per-hardware default shapes without claiming a live HTTP /v1/videos validation run.
         verifiedRecipes: [
+          { id: "ascend950-8", hw: "ascend950", profile: "mxfp8", nodes: 1, gpus_per_node: 8, ulysses_degree: 8, unverified: true },
           { id: "b300-4", hw: "b300", nodes: 1, gpus_per_node: 4, unverified: true },
           { id: "b200-4", hw: "b200", nodes: 1, gpus_per_node: 4, unverified: true },
           { id: "h200-8", hw: "h200", nodes: 1, gpus_per_node: 8, unverified: true },
@@ -222,6 +242,7 @@ export const config = (() => {
             Number(t.ring_degree) !== 1 ||
             Number(t.ulysses_degree) !== n
           ) {
+            if (s.hw === "ascend950") return ["Use one host with eight Ascend 950 NPUs, TP 1, Ring 1 and Ulysses 8."];
             return ["Use one host with 4 or 8 accelerators, TP 1, Ring 1 and one Ulysses/EP rank per device."];
           }
           return [];
@@ -231,8 +252,9 @@ export const config = (() => {
         const resource = config.commandBuilder.resource;
         const t = s.topology_mode === "manual" ? s : resource.autoTopology(s);
         const errors = resource.validateTopology(s, t);
-        if (!config.supportedHardware.includes(s.hw)) errors.push("Unsupported GPU.");
+        if (!config.supportedHardware.includes(s.hw)) errors.push("Unsupported accelerator.");
         const n = Number(s.gpus_per_node);
+        const ascend = s.hw === "ascend950";
         const amd = AMD.has(s.hw);
         const q = effectiveQuality(s);
         const sol = s.profile === "fp8_sol";
@@ -246,7 +268,8 @@ export const config = (() => {
         if (s.profile === "fp8_dense" && !supportsFp8(s)) {
           errors.push("FP8 experts require EP4 on Blackwell.");
         }
-        if (!config.overlayDims.find((dim) => dim.id === "profile").options.some((opt) => opt.id === s.profile)) {
+        const profiles = config.overlayDims.find((dim) => dim.id === "profile").options;
+        if (!profiles.some((opt) => opt.id === s.profile && opt.showWhen(s))) {
           errors.push("Unknown server profile. Select a supported profile.");
         }
         if (q === "exact" && (s.profile !== "dense" || s.cache !== "off")) {
@@ -255,9 +278,11 @@ export const config = (() => {
         if (q === "lossless" && s.profile !== "dense") {
           errors.push('Quantized profiles require quality="high" (or Auto).');
         }
-        const env = amd
-          ? ["SGLANG_USE_AITER=1"]
-          : ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"];
+        const env = ascend
+          ? ["OMP_NUM_THREADS=64", "HCCL_ALGO=mesh", "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True"]
+          : amd
+            ? ["SGLANG_USE_AITER=1"]
+            : ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"];
 
         if (s.hw === "mi355x" && n === 8) env.push("SGLANG_ROCM_MHA_V4=1");
 
@@ -265,7 +290,7 @@ export const config = (() => {
           '--model-path "$MODEL_PATH"',
           "--num-gpus " + n,
           "--ulysses-degree " + n,
-          "--attention-backend " + (amd ? "aiter" : sol ? "sol_attn" : "fa"),
+          "--attention-backend " + (ascend ? "ascend_sparse_attn" : amd ? "aiter" : sol ? "sol_attn" : "fa"),
           "--use-fsdp-inference false",
           "--warmup-mode off",
         ];
@@ -282,10 +307,22 @@ export const config = (() => {
         const layers = residentLayersOf(s.hw, n, s.profile);
         const offload = layers < 40;
 
-        flags.push(
-          "--component-residency all=component-offload text_encoder=layerwise-offload dit=" +
-            (offload ? "layerwise-offload" : "resident"),
-        );
+        if (ascend) {
+          if (s.profile === "mixed") env.push("SGLANG_MAGI2_EXPERT_MXFP4=gate_up_down:16");
+          flags.push(
+            "--pipeline-class-name Magi2BasePipeline",
+            "--attention-backend-config sparsity=0.8",
+            "--quantization mxfp8",
+            "--pin-cpu-memory false",
+            "--component-residency transformer=" + (offload ? "layerwise-offload" : "resident") +
+              " text_encoder=component-offload vae=component-offload turbo_vae=component-offload audio_vae=component-offload",
+          );
+        } else {
+          flags.push(
+            "--component-residency all=component-offload text_encoder=layerwise-offload dit=" +
+              (offload ? "layerwise-offload" : "resident"),
+          );
+        }
         if (offload) {
           flags.push(
             "--dit-layerwise-resident-layers " + layers,

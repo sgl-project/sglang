@@ -37,6 +37,7 @@ from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
 from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
+    compact_verify_max_top_k,
     eagle_prepare_for_verify,
     eagle_sample,
 )
@@ -142,6 +143,26 @@ def bind_eagle_runtime_hooks(
             is not STOCK_SPECULATIVE_RUNTIME_HOOKS.local_keys
         )
     return hooks
+
+
+def init_eagle_verify_runtime(
+    target_worker: TpModelWorker,
+    *,
+    topk: int,
+    enable_post_verify_graphs: bool,
+) -> tuple[Any, Optional[EaglePostVerifyGraphs], Optional[torch.Generator]]:
+    hooks = bind_eagle_runtime_hooks(target_worker, supports_sharded_verify=topk == 1)
+    if (
+        enable_post_verify_graphs
+        and envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get()
+    ):
+        post_verify_graphs, simulated_acc_len_rng = init_eagle_post_verify_graphs(
+            target_worker,
+            topk=topk,
+            speculative_runtime_hooks=hooks,
+        )
+        return hooks, post_verify_graphs, simulated_acc_len_rng
+    return hooks, None, None
 
 
 if TYPE_CHECKING:
@@ -379,7 +400,7 @@ def prepare_for_draft_extend(
         # On NPU with --disable-decode-cuda-graph --disable-prefill-cuda-graph, block_table shape won't match
         # after prepare_mlp_sync_batch padding; defer re-init to
         # forward_extend (post-pad) instead.
-        if not is_npu() or can_run_decode_cuda_graph:
+        if not _is_npu:
             forward_batch.mark_forward_metadata_ready()
     return forward_batch
 
@@ -388,7 +409,7 @@ def prepare_for_draft(
     draft_input: EagleDraftInput,
     req_to_token_pool: ReqToTokenPool,
     batch: ScheduleBatch,
-    cuda_graph_runner: EAGLEDraftCudaGraphRunner,
+    cuda_graph_runner: Optional[EAGLEDraftCudaGraphRunner],
     draft_model_runner: ModelRunner,
     topk: int,
     num_steps: int,
@@ -636,6 +657,69 @@ def build_eagle_verify_input(
         draft_probs=draft_probs,
         prepared_out_cache_loc=prepared_out_cache_loc,
         prepared_mrope_positions=prepared_mrope_positions,
+    )
+
+
+def build_trivial_verify_input(
+    batch: ScheduleBatch,
+    *,
+    attn_backend: Any,
+    topk: int,
+    device: torch.device | str,
+    req_to_token_pool: Optional[ReqToTokenPool] = None,
+) -> EagleVerifyInput:
+    """Build a 1-node EagleVerifyInput rooted at the previous bonus token.
+
+    Used when ``speculative_num_steps == 0`` to skip drafting while still
+    routing through the existing TARGET_VERIFY graph captured at
+    ``draft_token_num=1``: the kernel always accepts the root and samples
+    one new bonus token from target logits -- functionally a plain decode.
+    """
+    if batch.forward_mode.is_idle():
+        return EagleVerifyInput.create_idle_input(
+            topk=topk, spec_steps=0, num_verify_tokens=1, device=device
+        )
+
+    draft_input: EagleDraftInput = batch.spec_info
+    bs = batch.seq_lens.shape[0]
+
+    retrieve_index = torch.arange(bs, dtype=torch.long, device=device).unsqueeze(1)
+    retrieve_next_token = torch.full((bs, 1), -1, dtype=torch.long, device=device)
+    retrieve_next_sibling = torch.full((bs, 1), -1, dtype=torch.long, device=device)
+
+    verify_mask = attn_backend.verify_mask
+    # Every position in a 1-node tree is visible, so an all-True fill is
+    # correct under either layout.
+    if verify_mask is not None and verify_mask.fits(bs):
+        custom_mask = verify_mask.buffer
+        custom_mask.fill_(True)
+    else:
+        if batch.seq_lens_sum is not None:
+            seq_lens_sum = batch.seq_lens_sum
+        elif batch.seq_lens_cpu is not None:
+            seq_lens_sum = int(batch.seq_lens_cpu.sum())
+        else:
+            assert req_to_token_pool is not None
+            seq_lens_sum = bs * req_to_token_pool.row_width
+        custom_mask = torch.ones(seq_lens_sum + bs, dtype=torch.bool, device=device)
+
+    positions = batch.seq_lens.to(torch.int64)
+
+    return EagleVerifyInput(
+        # bonus_tokens is int32; both verify kernels take int64 candidates.
+        draft_token=draft_input.bonus_tokens.to(torch.int64),
+        custom_mask=custom_mask,
+        positions=positions,
+        retrieve_index=retrieve_index,
+        retrieve_next_token=retrieve_next_token,
+        retrieve_next_sibling=retrieve_next_sibling,
+        retrieve_cum_len=None,
+        spec_steps=0,
+        topk=topk,
+        draft_token_num=1,
+        capture_hidden_mode=CaptureHiddenMode.FULL,
+        seq_lens_sum=None,
+        seq_lens_cpu=None,
     )
 
 
@@ -1037,4 +1121,36 @@ def run_eagle_verify(
         kv_weight_version_record=forward_batch_output.kv_weight_version_record,
         extra_keep_alive_refs=[verify_forward_batch],
         prepared_draft_extend_inputs=prepared_draft_inputs,
+    )
+
+
+def run_eagle_worker_verify(
+    worker: Any,
+    batch: ScheduleBatch,
+    *,
+    pp_proxy_tensors: Optional[PPProxyTensors] = None,
+    finalize_tree_path: bool = True,
+    use_compact_verify: bool = True,
+    post_verify_graphs: Optional[EaglePostVerifyGraphs] = None,
+    simulated_acc_len_rng: Optional[torch.Generator] = None,
+) -> GenerationBatchResult:
+    max_top_k = compact_verify_max_top_k(batch) if use_compact_verify else None
+    return run_eagle_verify(
+        batch,
+        speculative_runtime_hooks=worker._speculative_runtime_hooks,
+        pp_proxy_tensors=pp_proxy_tensors,
+        target_worker=worker.target_worker,
+        req_to_token_pool=worker.req_to_token_pool,
+        token_to_kv_pool_allocator=worker.token_to_kv_pool_allocator,
+        plan_stream=worker.plan_stream,
+        plan_stream_ctx=worker.plan_stream_ctx,
+        topk=worker.topk,
+        num_draft_tokens=worker.speculative_num_draft_tokens,
+        device=worker.device,
+        finalize_tree_path=finalize_tree_path,
+        sampling_barrier=worker.target_worker.sampling_barrier,
+        uno_target_max_top_k=max_top_k,
+        post_verify_graphs=post_verify_graphs,
+        simulated_acc_len_rng=simulated_acc_len_rng,
+        sparse_bonus_argmax=max_top_k is not None,
     )

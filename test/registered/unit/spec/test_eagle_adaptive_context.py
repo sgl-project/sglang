@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 from sglang.srt.model_executor import graph_memory_usage
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative import eagle_worker_v2 as eagle
+from sglang.srt.speculative import spec_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -87,12 +88,17 @@ class TestEagleAdaptiveContext(CustomTestCase):
                 cuda_graph_bs_decode=[16, 32, 48, 64], disable_cuda_graph=False
             ),
             patch.object(
-                eagle,
+                spec_utils,
+                "draft_pp_context",
+                side_effect=lambda: self.scope("draft_pp"),
+            ),
+            patch.object(
+                spec_utils,
                 "draft_tp_context",
                 side_effect=self.draft_tp_scope,
             ),
             patch.object(
-                eagle,
+                spec_utils,
                 "draft_model_scope",
                 side_effect=lambda: self.scope("draft_model"),
             ),
@@ -130,7 +136,7 @@ class TestEagleAdaptiveContext(CustomTestCase):
                 with self.mocked_runtime():
                     self.worker.init_cuda_graphs()
                 draft_context = (
-                    ("worker_state",)
+                    ("worker_state", "draft_pp")
                     + (("draft_tp",) if separate_tp else ())
                     + ("draft_model",)
                 )

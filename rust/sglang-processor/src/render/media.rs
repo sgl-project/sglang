@@ -122,7 +122,7 @@ fn image_url(part: &Value) -> Option<&str> {
 /// The media fields in Python's ChatCompletionMessageContentPart. These
 /// checks apply even when supplied token IDs bypass media preprocessing.
 pub(super) fn valid_content_part(part: &Value, is_assistant: bool) -> bool {
-    use crate::chat_protocol::{optional, pydantic_int, text_part, thinking_part};
+    use crate::chat_protocol::{optional, pydantic_int, text_or_assistant_thinking_part};
 
     const PATCH_INT_FIELDS: [&str; 3] = [
         "max_dynamic_patch",
@@ -175,7 +175,7 @@ pub(super) fn valid_content_part(part: &Value, is_assistant: bool) -> bool {
             part["input_audio"]["data"].is_string()
                 && matches!(part["input_audio"]["format"].as_str(), Some("wav" | "mp3"))
         }
-        _ => text_part(part) || (is_assistant && thinking_part(part)),
+        _ => text_or_assistant_thinking_part(part, is_assistant),
     }
 }
 
