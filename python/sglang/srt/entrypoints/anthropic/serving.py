@@ -51,6 +51,7 @@ from sglang.srt.entrypoints.anthropic.protocol import (
     ToolDefinition,
     ToolReferenceBlock,
     ToolUseBlock,
+    VideoSource,
     WebFetchToolResultBlock,
     WebSearchToolResultBlock,
     is_server_tool,
@@ -197,6 +198,24 @@ def _block_types(request: AnthropicMessagesRequest) -> set[str]:
             if block.type == "tool_result" and isinstance(block.content, list):
                 types.update(item.type for item in block.content)
     return types
+
+
+def _content_has_video(content: Any) -> bool:
+    """Whether a content list carries a ``video`` block, tool results included."""
+    if not isinstance(content, list):
+        return False
+    for block in content:
+        if isinstance(block, dict):
+            block_type = block.get("type")
+            nested = block.get("content")
+        else:
+            block_type = getattr(block, "type", None)
+            nested = getattr(block, "content", None)
+        if block_type == "video":
+            return True
+        if block_type == "tool_result" and _content_has_video(nested):
+            return True
+    return False
 
 
 def _without_cleared_messages(
@@ -823,6 +842,14 @@ class AnthropicServing:
         anthropic_request = _declare_inline_tools(
             _without_cleared_messages(anthropic_request)
         )
+        if _content_has_video(anthropic_request.system):
+            raise ValueError("video blocks are not supported in system content")
+        for index, message in enumerate(anthropic_request.messages):
+            if message.role != "user" and _content_has_video(message.content):
+                raise ValueError(
+                    "video blocks are only supported in user messages; "
+                    f"messages.{index} has role {message.role!r}"
+                )
         block_types = _block_types(anthropic_request)
         if "tool_removal" in block_types:
             raise ValueError(
@@ -874,6 +901,14 @@ class AnthropicServing:
 
             return None
 
+        def _convert_anthropic_video_source_to_openai_part(source: Any) -> dict:
+            # Tool results may carry a raw source dict instead of a typed block.
+            video = VideoSource.model_validate(source)
+            return {
+                "type": "video_url",
+                "video_url": {"url": f"data:video/mp4;base64,{video.data}"},
+            }
+
         def _convert_tool_result_content(
             content: Any,
         ) -> tuple[list[Union[str, list[dict]]], str]:
@@ -904,6 +939,16 @@ class AnthropicServing:
                         )
                         if image_part is not None:
                             tool_content_parts.append(image_part)
+                    elif item_type == "video":
+                        tool_content_parts.append(
+                            _convert_anthropic_video_source_to_openai_part(
+                                item.get("source")
+                            )
+                        )
+                    elif item_type == "tool_result" and _content_has_video(
+                        item.get("content")
+                    ):
+                        raise ValueError("Nested tool results cannot contain video.")
                     elif item_type == "tool_reference":
                         # Anthropic uses `tool_name`; the SGLang chat template
                         # matches on `name`. Translate at the boundary.
@@ -1126,6 +1171,11 @@ class AnthropicServing:
                     )
                     if image_part is not None:
                         content_parts.append(image_part)
+
+                elif block.type == "video" and block.source:
+                    content_parts.append(
+                        _convert_anthropic_video_source_to_openai_part(block.source)
+                    )
 
                 elif block.type == "search_result":
                     search_text = _text_from_search_result(block.model_dump())
@@ -2377,19 +2427,24 @@ class AnthropicServing:
             )
 
         try:
-            is_multimodal = (
-                self.openai_serving_chat.tokenizer_manager.model_config.is_multimodal
-            )
-            processed = self.openai_serving_chat._process_messages(
-                chat_request, is_multimodal
-            )
-
-            if isinstance(processed.prompt_ids, list):
-                input_tokens = len(processed.prompt_ids)
+            chat = self.openai_serving_chat
+            manager = chat.tokenizer_manager
+            if "video" in _block_types(messages_request):
+                if error := chat._validate_request(chat_request):
+                    raise ValueError(error)
+                # Render just once, using the same prompt and media as generation.
+                adapted, _ = chat._convert_to_internal_request(
+                    chat_request, raw_request
+                )
+                input_tokens = await manager.count_video_prompt_tokens(adapted)
             else:
-                # prompt_ids is a string (multimodal case) — tokenize it
-                tokenizer = self.openai_serving_chat.tokenizer_manager.tokenizer
-                input_tokens = len(tokenizer.encode(processed.prompt_ids))
+                processed = chat._process_messages(
+                    chat_request, manager.model_config.is_multimodal
+                )
+                ids = processed.prompt_ids
+                input_tokens = len(
+                    ids if isinstance(ids, list) else manager.tokenizer.encode(ids)
+                )
 
             return JSONResponse(
                 content=AnthropicCountTokensResponse(

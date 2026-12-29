@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import unicodedata
 import uuid
@@ -599,6 +600,20 @@ class ChatCompletionMessageContentImageURL(BaseModel):
         from sglang.srt.multimodal.cache import parse_content_hash
 
         return parse_content_hash(value)
+
+
+_MP4_PREFIX = "data:video/mp4;base64,"
+_BASE64_PAYLOAD = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+
+
+def is_inline_mp4_data(data: str, *, data_uri: bool = False) -> bool:
+    """Check the envelope without copying or decoding the Base64 payload."""
+    if data_uri and not data.startswith(_MP4_PREFIX):
+        return False
+    start = len(_MP4_PREFIX) if data_uri else 0
+    return (len(data) - start) % 4 == 0 and _BASE64_PAYLOAD.fullmatch(
+        data, start
+    ) is not None
 
 
 class ChatCompletionMessageContentVideoURL(BaseModel):
@@ -2766,6 +2781,8 @@ class MessageProcessingResult:
         Callable[[], Optional[ToolCallConstraint]]
     ] = None
     uses_response_template: bool = False
+    video_config: Optional[Dict[str, Any]] = None
+    video_max_dynamic_patch: Optional[int] = None
 
 
 class ToolCallProcessingResult(NamedTuple):
