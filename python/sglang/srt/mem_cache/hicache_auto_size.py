@@ -192,7 +192,8 @@ def auto_size_hicache(
         * fraction
     )
     kv_budget = (budget - fixed_bytes) * (1 - _ALLOCATION_SLACK_FRACTION)
-    ratio = min(requested, kv_budget / device_bytes)
+    # A PP stage with only Mamba layers has no KV bytes and must not limit the others.
+    ratio = min(requested, kv_budget / max(device_bytes, 1))
     # One collective before any pool is built: PP stages own different pool
     # counts, so a per-pool collective could deadlock.
     if torch.distributed.is_initialized():

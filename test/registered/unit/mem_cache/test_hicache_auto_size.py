@@ -289,6 +289,11 @@ class TestHiCacheAutoSize(CustomTestCase):
             patch.object(sizing, "host_memory_budget_plain_hugetlb") as budget,
         ):
             budget.return_value = (5_000_000_000, 0)
+            # A PP stage without KV layers keeps the requested ratio.
+            kv.host_capacity_bytes = 0
+            with sizing.auto_size_hicache(params, None, enabled=True):
+                self.assertEqual(get_memory().hicache_ratio, 2.0)
+            kv.host_capacity_bytes = 2_000_000_000
             with sizing.auto_size_hicache(params, None, enabled=True):
                 # 80% of 5 GB minus 2 GB for state leaves 2 GB before KV slack.
                 self.assertAlmostEqual(get_memory().hicache_ratio, 0.95)
