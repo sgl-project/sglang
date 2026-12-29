@@ -5,7 +5,11 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.logits_processor import (
+    LogitsProcessorOutput,
+    SamplingMaskOutput,
+    SamplingMaskStatus,
+)
 from sglang.srt.speculative.spec_tp_sync import (
     SpecTpSync,
     SpecTpSyncSite,
@@ -42,38 +46,63 @@ class TestRequiredSpecTpSync(unittest.TestCase):
 
 
 class TestSampledTokenSync(unittest.TestCase):
-    def test_a_rank_that_drew_another_token_takes_its_logprobs_too(self):
-        rank0 = [torch.tensor([4, 5]), torch.tensor([-0.5, -0.7]), torch.tensor([-0.3])]
-        for spec, takes_rank0 in (("rng", True), ("init", False)):
-            with self.subTest(spec=spec), envs.SGLANG_SPEC_TP_SYNC.override(spec):
-                sent = iter(rank0)
-                sync = SpecTpSync(
-                    SimpleNamespace(
-                        world_size=2,
-                        rank_in_group=1,
-                        broadcast=lambda values, src: values.copy_(next(sent)),
+    @staticmethod
+    def _sampled(token, logprob, *, returns_logprobs):
+        """One rank's (tokens, output), and every tensor the two hold."""
+        tokens = torch.tensor([4, token])
+        output = LogitsProcessorOutput(next_token_logits=None)
+        values = [tokens]
+        if returns_logprobs:
+            output.next_token_logprobs = torch.tensor([-0.5, logprob])
+            output.sampling_mask_output = SamplingMaskOutput(
+                token_ids=torch.tensor([[token]]),
+                lengths=torch.tensor([1]),
+                selected_logprobs=torch.tensor([logprob]),
+                support_logprobs=torch.tensor([[logprob]]),
+                statuses=torch.tensor([int(SamplingMaskStatus.OK)]),
+            )
+            values.append(output.next_token_logprobs)
+            output.sampling_mask_output.map_device_tensors(
+                lambda value: values.append(value) or value
+            )
+        return tokens, output, values
+
+    def test_a_rank_that_drew_another_token_returns_rank0_output(self):
+        for spec, returns_logprobs in (
+            ("rng", True),
+            ("rng", False),
+            ("init", True),
+        ):
+            with (
+                self.subTest(spec=spec, returns_logprobs=returns_logprobs),
+                envs.SGLANG_SPEC_TP_SYNC.override(spec),
+            ):
+                sent = []
+
+                def send(values, src):
+                    self.assertEqual(src, 0)
+                    sent.append(values.clone())
+
+                def receive(values, src):
+                    self.assertEqual(src, 0)
+                    values.copy_(sent.pop(0))
+
+                held = []
+                for rank, (token, logprob, broadcast) in enumerate(
+                    ((5, -0.7, send), (6, -0.9, receive))
+                ):
+                    tokens, output, values = self._sampled(
+                        token, logprob, returns_logprobs=returns_logprobs
                     )
-                )
-                rank1 = [
-                    torch.tensor([4, 6]),
-                    torch.tensor([-0.5, -0.9]),
-                    torch.tensor([-0.4]),
-                ]
-                expected = rank0 if takes_rank0 else [value.clone() for value in rank1]
-                tokens, logprobs, selected_logprobs = rank1
-                sync.sync_sampled(
-                    SpecTpSyncSite.DFLASH_TARGET,
-                    tokens,
-                    LogitsProcessorOutput(
-                        next_token_logits=None,
-                        next_token_logprobs=logprobs,
-                        sampling_mask_output=SimpleNamespace(
-                            selected_logprobs=selected_logprobs
-                        ),
-                    ),
-                )
-                for value, want in zip(rank1, expected, strict=True):
-                    self.assertTrue(torch.equal(value, want))
+                    group = SimpleNamespace(
+                        world_size=2, rank_in_group=rank, broadcast=broadcast
+                    )
+                    SpecTpSync(group).sync_sampled(
+                        SpecTpSyncSite.DFLASH_TARGET, tokens, output
+                    )
+                    held.append([value.tolist() for value in values])
+                self.assertEqual(sent, [])
+                self.assertEqual(held[0] == held[1], spec == "rng")
 
 
 class TestSpecTpSyncGroupAll(unittest.TestCase):

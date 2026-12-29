@@ -162,15 +162,18 @@ class SpecTpSync:
         next_token_ids: torch.Tensor,
         logits_output: LogitsProcessorOutput,
     ) -> None:
-        """Rank 0's sampled tokens and their logprobs. A PP stage returns part of
-        the rows from each TP rank, so every rank needs both."""
+        """Rank 0's sampled tokens, their logprobs and their sampling masks. A PP
+        stage returns part of the rows from each TP rank, so every rank needs all
+        of them."""
         if not self.enabled(site):
             return
         self.sync(site, next_token_ids)
         if logits_output.next_token_logprobs is not None:
             self.sync(site, logits_output.next_token_logprobs)
         if logits_output.sampling_mask_output is not None:
-            self.sync(site, logits_output.sampling_mask_output.selected_logprobs)
+            logits_output.sampling_mask_output.map_device_tensors(
+                lambda values: self.sync(site, values)
+            )
 
     def available_memory_gb(self, site: SpecTpSyncSite, device, gpu_id, *, group):
         """Free GPU memory, reduced to the group minimum when ``site`` is on."""
