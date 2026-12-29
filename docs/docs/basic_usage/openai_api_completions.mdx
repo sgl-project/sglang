@@ -425,10 +425,7 @@ Chat completions require `stream: false`. The native `/generate` API takes the s
 
 The fields are returned only for a request that filters sampling with top-k, top-p or min-p; greedy sampling counts as `top_k: 1`. Without a filter each token is sampled from `softmax(logits / temperature)` and the fields are omitted. An unfiltered `return_sampling_logprobs: true` request requires `logprobs: true` (`return_logprob: true` on `/generate`), and the caller reads `output_token_sampling_logprobs` when present and the output token logprob otherwise. Read one entry per output token: a `max_new_tokens: 0` request has no output token but can still return one logprob entry.
 
-An unfiltered `return_sampling_logprobs: true` request is refused when the server sets `SGLANG_RETURN_ORIGINAL_LOGPROB=1` or the request is watermarked, because the output token logprob is then taken before temperature or before the watermark. Two cases are not refused, although the fallback may not be the logprob of the draw:
-
-- `--rl-on-policy-target` reports a BF16 log-softmax, and a batch that holds a filtered request is not drawn from it.
-- With tensor parallelism, synchronizing token ids across ranks (grammar-constrained requests, or `SGLANG_SYNC_TOKEN_IDS_ACROSS_TP`) can replace the token after its logprob was computed.
+An unfiltered `return_sampling_logprobs: true` request is refused when the server sets `SGLANG_RETURN_ORIGINAL_LOGPROB=1` or the request is watermarked, because the output token logprob is then taken before temperature or before the watermark. `--rl-on-policy-target` is not refused, although the fallback may not be the logprob of the draw: it reports a BF16 log-softmax, and a batch that holds a filtered request is not drawn from it.
 
 A filtered `return_sampling_mask` request must limit its candidates in one of two ways; `return_sampling_logprobs` alone has no such limit:
 
