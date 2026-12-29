@@ -567,6 +567,7 @@ class AITerImpl(AttentionImpl):
                 query,
                 key,
                 value,
+                softmax_scale=self.softmax_scale,
                 causal=self.causal,
                 dropout_p=self.dropout_p,
                 return_lse=False,
