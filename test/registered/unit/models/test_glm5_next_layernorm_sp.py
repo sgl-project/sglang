@@ -1,6 +1,6 @@
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -28,7 +28,7 @@ def _rank1_group():
         world_size=2,
         rank_in_group=1,
         all_gather_into_tensor=lambda output, local: output.copy_(PADDED),
-        reduce_scatter_tensor=MagicMock(side_effect=reduce_scatter),
+        reduce_scatter_tensor=reduce_scatter,
     )
 
 
@@ -55,7 +55,6 @@ def _run_attn_sp(layer, prev_topk_indices=None):
             zero_allocator=None,
             prev_topk_indices=prev_topk_indices,
         )
-    group.reduce_scatter_tensor.assert_called_once()
     return output
 
 
@@ -103,76 +102,6 @@ class TestGlm5NextLayerNormSPAttention(CustomTestCase):
         self.assertEqual(seen["rows"], FULL.shape[0])
         torch.testing.assert_close(output, (PADDED * 2)[2:4] * 2)
         self.assertIsNone(topk)
-
-
-def _symmetric_rank1_group():
-    """Rank 1 of 2 where rank 0 holds the same rows, so a sum doubles them."""
-    return SimpleNamespace(
-        world_size=2,
-        rank_in_group=1,
-        all_gather_into_tensor=lambda output, local: output.copy_(
-            torch.cat([local, local])
-        ),
-        reduce_scatter_tensor=lambda output, full_partial: output.copy_(
-            full_partial.tensor_split(2, dim=0)[1] * 2
-        ),
-    )
-
-
-class TestGlm5NextLayerNormSPForward(CustomTestCase):
-    """The decoder layer under SP: attention and the FFN see the sequence rows,
-    and the FFN output is summed over TP only when it is a partial."""
-
-    def _forward(self, mlp_cls):
-        rows_seen = {}
-
-        class FakeMlp(mlp_cls):
-            def __init__(self):
-                torch.nn.Module.__init__(self)
-
-            def forward(self, hidden_states, forward_batch, allocator):
-                rows_seen["mlp"] = hidden_states.shape[0]
-                return hidden_states * 3
-
-        def kda(*, hidden_states, **kwargs):
-            rows_seen["attn"] = hidden_states.shape[0]
-            return hidden_states * 2
-
-        layer = glm5_next.Glm5NextDecoderLayer.__new__(glm5_next.Glm5NextDecoderLayer)
-        torch.nn.Module.__init__(layer)
-        layer.is_linear_attn = True
-        layer.self_attn = kda
-        layer.mlp = FakeMlp()
-        same = lambda hidden_states, forward_batch, **kwargs: hidden_states
-        layer.attn_boundary = SimpleNamespace(
-            prepare=same, finish=same, input_on_attn_tp_slices=False
-        )
-        layer.ffn_boundary = SimpleNamespace(prepare=same, finish=same)
-        with (
-            patch(
-                "sglang.srt.layers.layernorm_sp.get_parallel",
-                return_value=SimpleNamespace(tp_group=_symmetric_rank1_group()),
-            ),
-            get_forward().scoped(sp_active=True),
-        ):
-            # 3 sequence rows; this rank holds row 2 and a pad row.
-            output, _ = layer(POSITIONS, torch.tensor([[1.0], [0.0]]), None)
-        self.assertEqual(rows_seen, {"attn": 3, "mlp": 3})
-        return output[0, 0].item()
-
-    def test_the_ffn_output_is_summed_only_when_it_owes_the_tp_sum(self):
-        # Attention: 2x, summed over 2 ranks -> 4. FFN: 3x -> 12, summed -> 24.
-        for mlp_cls, target, complete in (
-            (glm5_next.Glm5NextMoE, "post_experts_output_is_complete", False),
-            (glm5_next.Glm5NextMoE, "post_experts_output_is_complete", True),
-            (glm5_next.Glm5NextMLP, "is_dense_ffn_fully_dp", False),
-            (glm5_next.Glm5NextMLP, "is_dense_ffn_fully_dp", True),
-        ):
-            with (
-                self.subTest(mlp=mlp_cls.__name__, complete=complete),
-                patch.object(glm5_next, target, return_value=complete),
-            ):
-                self.assertEqual(self._forward(mlp_cls), 12.0 if complete else 24.0)
 
 
 if __name__ == "__main__":

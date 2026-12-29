@@ -48,7 +48,7 @@ import gc
 import math
 import unittest
 import unittest.mock
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import torch
@@ -103,6 +103,19 @@ def _check(rank, name, got, expect, atol=0.0):
     max_err = (got.float() - expect.float()).abs().max().item()
     print(f"[rank {rank}] {name}: max_err={max_err:.6f} {'OK' if ok else 'FAIL'}")
     assert ok, f"[rank {rank}] {name} mismatch (max_err={max_err})"
+
+
+def _without_multicast():
+    return unittest.mock.patch(
+        "sglang.srt.mem_cache.page_interleave_pool.has_multicast_support",
+        return_value=False,
+    )
+
+
+def _run_nccl_gather(rank, world, port, run):
+    # Probe device capabilities in the spawned worker, where the pool is built.
+    with _without_multicast():
+        run(rank, world, port, multicast=False)
 
 
 def _run_mla(rank, world, port, multicast=None, pool_patch=None):
@@ -445,17 +458,26 @@ def _run_qsa(rank, world, port):
         print("PASS: QSA hybrid pool over a page-interleave full pool")
 
 
+@contextmanager
+def _sync_debug_error():
+    torch.cuda.synchronize()
+    previous = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        yield
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
 class TestPageInterleaveNoHostSync(CustomTestCase):
     def test_extend_and_write_without_host_sync(self):
-        from test_page_interleave_shard import _sync_debug_error
-
         # Run rank 0 locally; keep communication out of the sync checks.
         group = SimpleNamespace(
             world_size=_GATHER_WORLD, rank_in_group=0, cpu_group=None, device="cuda"
         )
         with (
-            envs.SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER.override(False),
+            _without_multicast(),
             envs.SGLANG_DEBUG_MEMORY_POOL.override(False),
             unittest.mock.patch(
                 "sglang.srt.mem_cache.page_interleave_pool.PyNcclCommunicator"
@@ -491,7 +513,7 @@ class TestPageInterleaveNoHostSync(CustomTestCase):
         )
         kv = ((loc[:, None] + features) % 251).to(_GATHER_DTYPE).unsqueeze(1)
         layer = SimpleNamespace(layer_id=0)
-        with _sync_debug_error("cuda"):
+        with _sync_debug_error():
             pool.begin_shard_extend(table, indices[:1], [0], [span])
             pool.set_kv_buffer(layer, loc, kv, None)
 
@@ -509,7 +531,7 @@ class TestPageInterleaveNoHostSync(CustomTestCase):
         seq_lens = torch.tensor([span + 1, 2 * span], device="cpu")
         with (
             unittest.mock.patch.object(pool, "_prefetch_layer"),
-            _sync_debug_error("cuda"),
+            _sync_debug_error(),
         ):
             pool.begin_shard_extend(table, indices, [span] * 2, seq_lens)
         self.assertEqual(pool._send_pages.tolist(), [1, 0])
@@ -535,22 +557,20 @@ class TestPageInterleaveGatherMultiGpu(CustomTestCase):
         mp.spawn(_run_qsa, args=(_GATHER_WORLD, 29815), nprocs=_GATHER_WORLD, join=True)
 
     def test_nccl_gather_mla_shard_over_attention_tp(self):
-        with envs.SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER.override(False):
-            mp.spawn(
-                _run_mla,
-                args=(_GATHER_WORLD, 29815, False),
-                nprocs=_GATHER_WORLD,
-                join=True,
-            )
+        mp.spawn(
+            _run_nccl_gather,
+            args=(_GATHER_WORLD, 29815, _run_mla),
+            nprocs=_GATHER_WORLD,
+            join=True,
+        )
 
     def test_nccl_gather_mha_shard_over_attention_cp(self):
-        with envs.SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER.override(False):
-            mp.spawn(
-                _run_mha,
-                args=(_GATHER_WORLD, 29816, False),
-                nprocs=_GATHER_WORLD,
-                join=True,
-            )
+        mp.spawn(
+            _run_nccl_gather,
+            args=(_GATHER_WORLD, 29816, _run_mha),
+            nprocs=_GATHER_WORLD,
+            join=True,
+        )
 
 
 def _gather_gpu_activity(pool, req_to_token, prefix_len, seq_len):
@@ -705,13 +725,12 @@ class TestPageInterleaveMulticastGather(CustomTestCase):
 
     @staticmethod
     def _spawn(target, port, *args):
-        with envs.SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER.override(True):
-            mp.spawn(
-                target,
-                args=(_GATHER_WORLD, port, *args),
-                nprocs=_GATHER_WORLD,
-                join=True,
-            )
+        mp.spawn(
+            target,
+            args=(_GATHER_WORLD, port, *args),
+            nprocs=_GATHER_WORLD,
+            join=True,
+        )
 
     def test_gather_issues_no_nccl_kernels(self):
         self._spawn(_run_multicast_mla, 29817)
