@@ -47,6 +47,14 @@ _ONLINE_UPDATE_ERROR = (
 class DwdpWeights:
     """One DWDP weight family: per layer, a set of dense projections gathered into rotating slots."""
 
+    store_cls = ShardStore
+
+    @staticmethod
+    def _supports_projection(proj) -> bool:
+        return not isinstance(proj, LinearBase) or isinstance(
+            proj.quant_method, UnquantizedLinearMethod
+        )
+
     def __init__(
         self,
         name: str,
@@ -85,16 +93,13 @@ class DwdpWeights:
         kind: str,
         *,
         dtype: Optional[torch.dtype] = None,
+        tp_split: bool = False,
     ) -> Optional[int]:
         """Return ``row_blocks`` (``>= 1`` for 1D row-sharded, ``0`` for 2D
         column-sharded), or ``None`` if ``proj`` cannot be DWDP-sharded."""
         if kind not in ("col", "row", "replicated"):
             raise ValueError(f"Unknown DWDP projection kind: {kind!r}")
-        if proj is None:
-            return None
-        if isinstance(proj, LinearBase) and not isinstance(
-            proj.quant_method, UnquantizedLinearMethod
-        ):
+        if proj is None or not self._supports_projection(proj):
             return None
         w = proj.weight
         if not isinstance(w, torch.Tensor) or w.ndim != 2:
@@ -110,9 +115,8 @@ class DwdpWeights:
                 blocks = 1
             return blocks if w.shape[0] % (blocks * self._group_size) == 0 else None
         if kind == "row":
-            # Row-shard out_proj when rows divide group_size so every gather op
-            # is 1D contiguous (avoids strided cuMemcpy2DAsync).
-            if w.shape[0] % self._group_size == 0:
+            # The TP view needs columns. Otherwise prefer contiguous row gathers.
+            if not tp_split and w.shape[0] % self._group_size == 0:
                 return 1
             return 0 if w.shape[1] % self._group_size == 0 else None
         return 1 if w.shape[0] % self._group_size == 0 else None
@@ -212,20 +216,30 @@ class DwdpWeights:
     ) -> None:
         entries: List[Tuple[str, object, int]] = []
         for kind, proj in (("col", in_proj), ("row", out_proj)):
-            if isinstance(proj, LinearBase) and not isinstance(
-                proj.quant_method, UnquantizedLinearMethod
-            ):
-                raise ValueError(
-                    f"Dense DWDP shards unquantized weights only: layer "
-                    f"{layer_idx} {self.name} uses {type(proj.quant_method).__name__}"
-                )
-            blocks = self._proj_blocks(proj, kind)
-            if blocks is not None and kind == "row" and tp_in_proj is not None:
-                blocks = 0 if proj.weight.shape[1] % self._group_size == 0 else None
+            blocks = self._proj_blocks(proj, kind, tp_split=tp_in_proj is not None)
             if blocks is None:
+                method = getattr(proj, "quant_method", None)
+                unsupported_quant = (
+                    isinstance(proj, LinearBase)
+                    and not self._supports_projection(proj)
+                )
+
+                if unsupported_quant:
+                    if self._device.type == "npu":
+                        raise ValueError(
+                            f"DWDP {self.name}: layer {layer_idx} {kind} projection "
+                            f"uses unsupported quantization {type(method).__name__} "
+                            f"and cannot be sharded across {self._group_size} ranks "
+                            f"(supported: unquantized, ModelSlim dynamic W8A8, "
+                            f"ModelSlim MXFP8)"
+                        )
+                    raise ValueError(
+                        f"Dense DWDP shards unquantized weights only: layer "
+                        f"{layer_idx} {self.name} uses {type(method).__name__}"
+                    )
                 raise ValueError(
                     f"DWDP {self.name}: layer {layer_idx} {kind} projection "
-                    f"cannot be sharded across {self._group_size} ranks"
+                    f"({type(method).__name__}) cannot be sharded across {self._group_size} ranks"
                 )
             entries.append((kind, proj, blocks))
         self._bind_entries(layer_idx, owner=owner, entries=entries)
@@ -258,8 +272,10 @@ class DwdpWeights:
         )
         first_w = entries[0][1].weight
         if self._store is None:
-            store_type = ShardStore
-            if _is_npu:
+            store_type = self.store_cls
+            # NPU shared experts use their own HCCL-backed store; base
+            # DwdpWeights families (KDA/MLA/latent) use CANN VMM.
+            if store_type is ShardStore and _is_npu:
                 from sglang.srt.hardware_backend.npu.kda_vmm import NpuVmmShardStore
 
                 store_type = NpuVmmShardStore
@@ -452,17 +468,28 @@ class DenseDwdp:
                 tp_group.rank_in_group,
             )
         self._wait_min_tokens = _PURE_TP_WAIT_MIN_TOKENS if tp_only else 0
+        shared_cls = DwdpWeights
+        backend = "gloo"
+        if tp_group.device.type == "npu":
+            if tp_only:
+                from sglang.srt.hardware_backend.npu.dense_dwdp import NpuDwdpWeights
+
+                shared_cls = NpuDwdpWeights
+                # Keep shared-expert weight gathers off the TP activation communicator.
+                backend = "hccl"
+            # Non-tp_only NPU families (KDA/MLA/latent) use NpuVmmShardStore
+            # selected above; they keep the gloo metadata group.
         # Every rank creates every subgroup, in the same order (torch.distributed contract).
-        groups = [dist.new_group(m, backend="gloo") for m in group_members]
+        groups = [dist.new_group(m, backend=backend) for m in group_members]
         common = dict(
             group=groups[my_group],
             group_rank=group_rank,
             group_size=group_size,
-            device=torch.device("cuda", torch.cuda.current_device()),
+            device=tp_group.device,
             dummy_load=dummy_load,
         )
         self.shared = (
-            DwdpWeights("shared experts", shared_expert_layers, **common)
+            shared_cls("shared experts", shared_expert_layers, **common)
             if shared_expert_layers
             else None
         )
