@@ -43,6 +43,9 @@ class _FakeLinearAttnBackend:
     def is_intel_xpu(self):
         return False
 
+    def is_intel_amx(self):
+        return False
+
     def is_cutedsl(self):
         return False
 
