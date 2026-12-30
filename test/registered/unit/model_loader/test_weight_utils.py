@@ -24,6 +24,7 @@ from sglang.srt.model_loader.weight_utils import (
     filter_duplicate_safetensors_files,
     gguf_quant_weights_iterator,
     initialize_dummy_weights,
+    maybe_remap_kv_scale_name,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -501,6 +502,24 @@ class TestProbeRoutedExpertWeightDtype(CustomTestCase):
             )
             header = read_safetensors_header(shard)
         self.assertEqual(header[self._EXPERT_KEY]["dtype"], "F8_E4M3")
+
+
+class TestMaybeRemapKvScaleName(CustomTestCase):
+    def test_quark_scale_missing_from_params_returns_none(self):
+        name = "model.layers.0.self_attn.q_proj.output_scale"
+        self.assertIsNone(maybe_remap_kv_scale_name(name, {}))
+        self.assertIsNone(
+            maybe_remap_kv_scale_name(
+                name, {"model.layers.0.self_attn.attn.k_scale": object()}
+            )
+        )
+
+    def test_quark_scale_present_in_params_is_remapped(self):
+        name = "model.layers.0.self_attn.q_proj.output_scale"
+        expected = "model.layers.0.self_attn.attn.q_scale"
+        self.assertEqual(
+            maybe_remap_kv_scale_name(name, {expected: object()}), expected
+        )
 
 
 if __name__ == "__main__":
