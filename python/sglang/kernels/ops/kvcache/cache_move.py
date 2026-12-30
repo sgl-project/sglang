@@ -6,10 +6,8 @@ import triton.language as tl
 
 from sglang.srt.utils import is_cpu
 from sglang.srt.utils.custom_op import register_custom_op
-from sglang.srt.utils.device import is_hip
 
 _is_cpu = is_cpu()
-_is_hip = is_hip()
 
 if _is_cpu:
     from sgl_kernel import copy_all_layer_kv_cache_cpu
@@ -197,9 +195,6 @@ def _store_cache_fp8_kernel(
     DK: tl.constexpr,
     DV: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
-    IS_FNUZ: tl.constexpr,
-    SATURATE: tl.constexpr,
-    FP8_MAX: tl.constexpr,
     K_IS_SCALED: tl.constexpr,
     V_IS_SCALED: tl.constexpr,
     K_SCALE_IS_TENSOR: tl.constexpr,
@@ -220,6 +215,7 @@ def _store_cache_fp8_kernel(
     if V_SCALE_IS_TENSOR:
         v_scale = tl.load(v_scale)
 
+    # No clamp before the casts: Triton's e4m3 cast saturates on CUDA, as eager's.
     h = (tl.program_id(1) * HEADS + tl.arange(0, HEADS)).to(tl.int64)[:, None]
     if PAGE_SIZE > 1:
         page = loc // PAGE_SIZE
@@ -234,29 +230,13 @@ def _store_cache_fp8_kernel(
     k = tl.load(k_ptr + t * k_stride_t + h * k_stride_h + dk)
     if K_IS_SCALED:
         k = _div_kv_scale(k, k_scale, K_SCALE_IS_TENSOR, k_ptr.dtype.element_ty)
-    # Saturate on ROCm/FNUZ where casts can emit NaN on overflow; CUDA e4m3fn saturates natively.
-    if SATURATE:
-        k = _saturate_to_fp8_range(k, FP8_MAX, k_ptr.dtype.element_ty)
-    # Widen FNUZ via fp32: direct bf16->fp8e4b8 hits an LLVM intrinsic selection crash on gfx1100.
-    k = (
-        k.to(tl.float32).to(k_cache_ptr.dtype.element_ty)
-        if IS_FNUZ
-        else k.to(k_cache_ptr.dtype.element_ty)
-    )
-    tl.store(k_cache_ptr + k_base + dk, k)
+    tl.store(k_cache_ptr + k_base + dk, k.to(k_cache_ptr.dtype.element_ty))
 
     dv = tl.arange(0, DV)[None, :]
     v = tl.load(v_ptr + t * v_stride_t + h * v_stride_h + dv)
     if V_IS_SCALED:
         v = _div_kv_scale(v, v_scale, V_SCALE_IS_TENSOR, v_ptr.dtype.element_ty)
-    if SATURATE:
-        v = _saturate_to_fp8_range(v, FP8_MAX, v_ptr.dtype.element_ty)
-    v = (
-        v.to(tl.float32).to(v_cache_ptr.dtype.element_ty)
-        if IS_FNUZ
-        else v.to(v_cache_ptr.dtype.element_ty)
-    )
-    tl.store(v_cache_ptr + v_base + dv, v)
+    tl.store(v_cache_ptr + v_base + dv, v.to(v_cache_ptr.dtype.element_ty))
 
 
 # A custom op, so torch.compile sees K/V cache writes: traced as a raw Triton
@@ -275,16 +255,14 @@ def store_cache_fp8(
     v_scale_host: float = 1.0,
     size_limit: int = 0,
     page_size: int = 0,
-    is_fnuz: bool = False,
 ) -> None:
     """``store_cache`` for an e4m3 cache fed BF16/FP16 K/V: divide by the scale,
-    cast and scatter in one launch, byte-identical to the eager saturated e4m3
-    cast followed by ``store_cache``.
+    cast and scatter in one launch, byte-identical to the eager
+    ``x.div_(scale).to(float8_e4m3fn)`` followed by ``store_cache``.
 
-    Coverage: CUDA SM89+ (Triton has no FP8 conversion below) and ROCm
-    (``float8_e4m3fn`` or ``float8_e4m3fnuz``), e4m3 only (an eager e5m2 cast
-    overflows to inf, this one saturates), 2-D/3-D NHD slot rows or 4-D HND
-    pages with unit last-dim stride, power-of-two head dims.
+    Coverage: CUDA SM89+ (Triton has no FP8 conversion below), e4m3 only (an
+    eager e5m2 cast overflows to inf, this one saturates), 2-D/3-D NHD slot
+    rows or 4-D HND pages with unit last-dim stride, power-of-two head dims.
     ``set_kv_buffer_prefix_valid_tiled_fp8`` is the variant for a padded
     [batch, block] slot table; it has no padding slot, bounds check, strided
     source or asymmetric K/V width.
@@ -298,16 +276,14 @@ def store_cache_fp8(
             [pages, heads, page_size, DV] (HND).
         indices (torch.Tensor): Slot of each token (contiguous copy taken if
             not). Slot 0 is the reserved padding slot: writes to it are skipped.
-        k_scale (torch.Tensor): 0-dim device key scale; ``k_scale_host`` when None.
-        v_scale (torch.Tensor): 0-dim device value scale; ``v_scale_host`` when None.
+        k_scale (torch.Tensor): 0-dim CUDA key scale; ``k_scale_host`` when None.
+        v_scale (torch.Tensor): 0-dim CUDA value scale; ``v_scale_host`` when None.
         k_scale_host (float): Host key scale, 1.0 for no scale.
         v_scale_host (float): Host value scale, 1.0 for no scale.
         size_limit (int): Valid slot bound, the cache slot capacity when 0. A
             slot outside [0, size_limit) fails a device assert.
         page_size (int): Tokens per HND page (inferred from ``k_cache.shape[2]``
             when 0); must be 0 or 1 for NHD caches.
-        is_fnuz (bool): Treat byte-typed caches as ``float8_e4m3fnuz`` instead
-            of ``float8_e4m3fn``.
     """
     n, h, dk = k.shape
     dv = v.shape[-1]
@@ -342,18 +318,14 @@ def store_cache_fp8(
 
     if not indices.is_contiguous():
         indices = indices.contiguous()
-    use_fnuz = is_fnuz or k_cache.dtype == torch.float8_e4m3fnuz
-    cache_dtype = torch.float8_e4m3fnuz if use_fnuz else torch.float8_e4m3fn
-    saturate = _is_hip or use_fnuz
-    fp8_max = 240.0 if use_fnuz else 448.0
     # The largest power of two that divides the head count, in blocks of at most
     # 1024 elements: larger ones slow down small decode batches (few programs, each
     # with more to do), smaller ones long prefills (launch overhead).
     heads = min(h & -h, max(1, 1024 // max(dk, dv)))
     # Typed here, not by the caller: given a dtype view as the mutated argument,
     # torch.compile clones the cache again.
-    k_cache = k_cache.view(cache_dtype)
-    v_cache = v_cache.view(cache_dtype)
+    k_cache = k_cache.view(torch.float8_e4m3fn)
+    v_cache = v_cache.view(torch.float8_e4m3fn)
     _store_cache_fp8_kernel[(n, h // heads)](
         k,
         v,
@@ -377,9 +349,6 @@ def store_cache_fp8(
         DK=dk,
         DV=dv,
         PAGE_SIZE=page,
-        IS_FNUZ=use_fnuz,
-        SATURATE=saturate,
-        FP8_MAX=fp8_max,
         K_IS_SCALED=k_scale is not None or k_scale_host != 1.0,
         V_IS_SCALED=v_scale is not None or v_scale_host != 1.0,
         K_SCALE_IS_TENSOR=k_scale is not None,
