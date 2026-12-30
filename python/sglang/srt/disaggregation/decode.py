@@ -1341,31 +1341,34 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         bootstrap_timeout = envs.SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT.get()
         now = time.perf_counter()
         queue = list(self.queue.items())
-        timeout_flags = [
-            int(
-                0 < decode_req.req.time_stats.decode_prealloc_queue_entry_time
-                and now - decode_req.req.time_stats.decode_prealloc_queue_entry_time
-                > bootstrap_timeout
+        timeout_flags = []
+        for decode_req in queue:
+            entry_time = decode_req.req.time_stats.decode_prealloc_queue_entry_time
+            timeout_flags.append(
+                int(
+                    isinstance(entry_time, (int, float))
+                    and 0 < entry_time
+                    and now - entry_time > bootstrap_timeout
+                )
             )
-            for decode_req in queue
-        ]
-        timeout_flags = all_reduce_flags(
-            timeout_flags, self.gloo_group, op=dist.ReduceOp.MAX
-        )
-        if self.pp_size > 1:
-            # Sync this stage's TP group first; merge PP timeout results by rid
-            # so the decision does not depend on the local queue order.
-            timed_out_rids = {
-                decode_req.req.rid
-                for decode_req, flag in zip(queue, timeout_flags)
-                if flag
-            }
-            agreed_rids = set().union(
-                *self.scheduler.pp_group.all_gather_object(timed_out_rids)
+        if dist.is_available() and dist.is_initialized():
+            timeout_flags = all_reduce_flags(
+                timeout_flags, self.gloo_group, op=dist.ReduceOp.MAX
             )
-            timeout_flags = [
-                int(decode_req.req.rid in agreed_rids) for decode_req in queue
-            ]
+            if self.pp_size > 1:
+                # Sync this stage's TP group first; merge PP timeout results by
+                # rid so the decision does not depend on the local queue order.
+                timed_out_rids = {
+                    decode_req.req.rid
+                    for decode_req, flag in zip(queue, timeout_flags)
+                    if flag
+                }
+                agreed_rids = set().union(
+                    *self.scheduler.pp_group.all_gather_object(timed_out_rids)
+                )
+                timeout_flags = [
+                    int(decode_req.req.rid in agreed_rids) for decode_req in queue
+                ]
 
         for i, (decode_req, poll) in enumerate(zip(queue, polls)):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:

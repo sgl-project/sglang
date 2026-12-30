@@ -1094,34 +1094,37 @@ class PrefillBootstrapQueue:
 
         bootstrap_timeout = envs.SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT.get()
         now = time.perf_counter()
-        timeout_flags = [
-            int(
-                0 < req.time_stats.prefill_bootstrap_queue_entry_time
-                and now - req.time_stats.prefill_bootstrap_queue_entry_time
-                > bootstrap_timeout
+        timeout_flags = []
+        for req in queue:
+            entry_time = req.time_stats.prefill_bootstrap_queue_entry_time
+            timeout_flags.append(
+                int(
+                    isinstance(entry_time, (int, float))
+                    and 0 < entry_time
+                    and now - entry_time > bootstrap_timeout
+                )
             )
-            for req in queue
-        ]
-        timeout_flags = all_reduce_flags(
-            timeout_flags,
-            self.scheduler.attn_tp_cpu_group,
-            op=dist.ReduceOp.MAX,
-        )
-        timeout_flags = all_reduce_flags(
-            timeout_flags,
-            self.scheduler.attn_cp_cpu_group,
-            op=dist.ReduceOp.MAX,
-        )
-        if self.pp_size > 1:
-            # Every stage first agreed within its TP/CP group. Merge timeout
-            # results by request id so PP stages do not depend on queue order.
-            timed_out_rids = {
-                req.rid for req, flag in zip(queue, timeout_flags) if flag
-            }
-            agreed_rids = set().union(
-                *self.scheduler.pp_group.all_gather_object(timed_out_rids)
+        if dist.is_available() and dist.is_initialized():
+            timeout_flags = all_reduce_flags(
+                timeout_flags,
+                self.scheduler.attn_tp_cpu_group,
+                op=dist.ReduceOp.MAX,
             )
-            timeout_flags = [int(req.rid in agreed_rids) for req in queue]
+            timeout_flags = all_reduce_flags(
+                timeout_flags,
+                self.scheduler.attn_cp_cpu_group,
+                op=dist.ReduceOp.MAX,
+            )
+            if self.pp_size > 1:
+                # Every stage first agreed within its TP/CP group. Merge timeout
+                # results by request id so PP stages do not depend on queue order.
+                timed_out_rids = {
+                    req.rid for req, flag in zip(queue, timeout_flags) if flag
+                }
+                agreed_rids = set().union(
+                    *self.scheduler.pp_group.all_gather_object(timed_out_rids)
+                )
+                timeout_flags = [int(req.rid in agreed_rids) for req in queue]
 
         for i, (req, poll) in enumerate(zip(queue, polls)):
             if poll == KVPoll.Failed:
@@ -2156,34 +2159,39 @@ class SchedulerDisaggregationPrefillMixin:
         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
         transfer_timeout = envs.SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT.get()
         now = time.perf_counter()
-        timeout_flags = [
-            int(
-                poll in (KVPoll.WaitingForInput, KVPoll.Transferring)
-                and 0 < req.time_stats.prefill_transfer_queue_entry_time
-                and now - req.time_stats.prefill_transfer_queue_entry_time
-                > transfer_timeout
+        timeout_flags = []
+        for req, poll in zip(transfer_queue, polls):
+            entry_time = req.time_stats.prefill_transfer_queue_entry_time
+            timeout_flags.append(
+                int(
+                    poll in (KVPoll.WaitingForInput, KVPoll.Transferring)
+                    and isinstance(entry_time, (int, float))
+                    and 0 < entry_time
+                    and now - entry_time > transfer_timeout
+                )
             )
-            for req, poll in zip(transfer_queue, polls)
-        ]
-        timeout_flags = all_reduce_flags(
-            timeout_flags,
-            self.attn_tp_cpu_group,
-            op=dist.ReduceOp.MAX,
-        )
-        timeout_flags = all_reduce_flags(
-            timeout_flags,
-            self.attn_cp_cpu_group,
-            op=dist.ReduceOp.MAX,
-        )
-        if parallel.pp_size > 1:
-            # The PP poll above agreed the transfer polls; timeout results are
-            # merged by request id so a stage-local ordering difference cannot
-            # pair one request's timeout with another request.
-            timed_out_rids = {
-                req.rid for req, flag in zip(transfer_queue, timeout_flags) if flag
-            }
-            agreed_rids = set().union(*self.pp_group.all_gather_object(timed_out_rids))
-            timeout_flags = [int(req.rid in agreed_rids) for req in transfer_queue]
+        if dist.is_available() and dist.is_initialized():
+            timeout_flags = all_reduce_flags(
+                timeout_flags,
+                self.attn_tp_cpu_group,
+                op=dist.ReduceOp.MAX,
+            )
+            timeout_flags = all_reduce_flags(
+                timeout_flags,
+                self.attn_cp_cpu_group,
+                op=dist.ReduceOp.MAX,
+            )
+            if parallel.pp_size > 1:
+                # The PP poll above agreed the transfer polls; timeout results are
+                # merged by request id so a stage-local ordering difference cannot
+                # pair one request's timeout with another request.
+                timed_out_rids = {
+                    req.rid for req, flag in zip(transfer_queue, timeout_flags) if flag
+                }
+                agreed_rids = set().union(
+                    *self.pp_group.all_gather_object(timed_out_rids)
+                )
+                timeout_flags = [int(req.rid in agreed_rids) for req in transfer_queue]
         for i, (req, poll) in enumerate(zip(transfer_queue, polls)):
             if (
                 req.pending_bootstrap
