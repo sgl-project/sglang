@@ -577,14 +577,19 @@ class NanoNemotronVLImageProcessor(BaseMultimodalProcessor):
         audio_items: list[MultimodalDataItem] = []
         if all_audios and self.audio_extractor is not None:
             extractor = self.audio_extractor
-            for audio in all_audios:
-                num_tokens = extractor.audio_token_count(len(audio))
-                rendered = self.render_audio(num_tokens=num_tokens)
-                renders.setdefault(self.mm_tokens.audio_token_id, []).append(rendered)
+            rendered_audios = [
+                self.render_audio(num_tokens=extractor.audio_token_count(len(audio)))
+                for audio in all_audios
+            ]
+            renders[self.mm_tokens.audio_token_id] = rendered_audios
+            if token_ids is None:
                 if self.AUDIO_CONTEXT_TOKEN in prompt:
-                    prompt = prompt.replace(self.AUDIO_CONTEXT_TOKEN, rendered, 1)
+                    prompt = _splice_rendered(
+                        prompt, self.AUDIO_CONTEXT_TOKEN, rendered_audios
+                    )
                 else:
-                    prompt = prompt + rendered
+                    # Audio extracted from video may have no explicit placeholder.
+                    prompt += "".join(rendered_audios)
 
             extracted = extractor(
                 all_audios,
