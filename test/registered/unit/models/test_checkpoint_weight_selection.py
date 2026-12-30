@@ -330,6 +330,7 @@ class TestQwenMtpWeightLoadValidation(CustomTestCase):
             with self.subTest(model=cls.__name__):
                 # 1) Non-load_weights cold loaders mark readiness; 0-mtp reload passes.
                 model = cls(config)
+                model.get_parameter(omitted).data.fill_(3.0)
                 _mark_full_weight_load_complete(model)
                 orig_param = model.get_parameter(omitted).clone()
                 new_embed = torch.full((config.vocab_size, config.hidden_size), 7.0)
