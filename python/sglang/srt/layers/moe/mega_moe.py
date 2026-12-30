@@ -38,7 +38,7 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
 from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.utils import get_device_sm, is_hip, is_sm100_supported
 
 if TYPE_CHECKING:
@@ -320,6 +320,81 @@ def is_mega_moe_experts_ready(experts) -> bool:
     return _device_sm // 10 == 10
 
 
+def _mega_moe_dp_max_tokens_per_rank(hidden_states: torch.Tensor) -> int:
+    """Return the cross-rank maximum per-EP-rank token count for MegaMoE.
+
+    Uses purely host-side metadata (zero collectives, zero device syncs):
+    - Under ``require_mlp_tp_gather() == False`` (e.g. ``moe_dense_tp_size=1`` +
+      ``enable_dp_lm_head=True``), ``get_dp_global_num_tokens()`` carries only
+      ``[local_tokens]``, while ``get_forward().forward_batch.dp_all_num_tokens_cpu``
+      carries every DP rank's scheduler count (in request units under
+      speculative decoding).
+    - Under ``attn_tp_size > 1``, each EP rank within a DP group receives a
+      ``ceil(dp_tokens / attn_tp_size)`` slice unless the FFN stage explicitly
+      kept the full DP shard unsharded (``moe_input_attn_tp_sliced is False``).
+    """
+    local_tokens = int(hidden_states.shape[0])
+    if is_dsa_enable_prefill_cp():
+        return local_tokens
+
+    forward = get_forward()
+    forward_batch = (
+        None
+        if torch.compiler.is_compiling()
+        else getattr(forward, "forward_batch", None)
+    )
+    if getattr(forward_batch, "attn_cp_metadata", None) is not None:
+        return local_tokens
+
+    dp_counts = None
+    global_num_tokens = get_dp_global_num_tokens()
+    dp_all = getattr(forward_batch, "dp_all_num_tokens_cpu", None)
+    if dp_all:
+        spec_info = getattr(forward_batch, "spec_info", None)
+        coord_applied = getattr(
+            forward_batch, "dp_spec_prefill_coordination_applied", False
+        )
+        if spec_info is not None and not coord_applied:
+            raw_width = getattr(spec_info, "num_tokens_per_req", None)
+            try:
+                parsed_width = (
+                    int(raw_width)
+                    if raw_width is not None
+                    and not isinstance(raw_width, (bool, torch.Tensor))
+                    else 0
+                )
+            except (TypeError, ValueError):
+                parsed_width = 0
+            req_width = parsed_width if parsed_width > 0 else 1
+            scaled_dp_all = [int(t) * req_width for t in dp_all]
+        else:
+            # When coord_applied is True, DPSpecPrefillCoordinationPlan.apply
+            # already populated dp_all_num_tokens with phase-scaled per-rank
+            # token counts before any local_only slicing; do not rescale.
+            scaled_dp_all = dp_all
+
+        if not global_num_tokens or len(dp_all) > len(global_num_tokens):
+            dp_counts = scaled_dp_all
+        else:
+            dp_counts = [*scaled_dp_all, *global_num_tokens]
+    elif global_num_tokens:
+        dp_counts = global_num_tokens
+
+    if not dp_counts:
+        return local_tokens
+
+    max_dp_tokens = max(int(t) for t in dp_counts)
+    if getattr(forward, "moe_input_attn_tp_sliced", None) is False:
+        attn_tp_divisor = 1
+    else:
+        try:
+            attn_tp_divisor = max(1, int(get_parallel().attn_tp_size))
+        except Exception:
+            attn_tp_divisor = 1
+    max_ep_tokens = (max_dp_tokens + attn_tp_divisor - 1) // attn_tp_divisor
+    return max(max_ep_tokens, local_tokens)
+
+
 def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
     if _use_amd_flydsl_mega_moe(moe.moe_a2a_backend):
         from sglang.srt.layers.moe.mega_moe_flydsl import (
@@ -335,23 +410,22 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
     if get_is_capture_mode():
         return True
 
-    global_num_tokens = get_dp_global_num_tokens()
-    if global_num_tokens and not is_dsa_enable_prefill_cp():
-        max_tokens_per_rank = max(global_num_tokens)
-    else:
-        max_tokens_per_rank = hidden_states.shape[0]
+    max_tokens_per_rank = _mega_moe_dp_max_tokens_per_rank(hidden_states)
     cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     if max_tokens_per_rank <= cap:
         return True
-    assert not (
-        (_device_sm == 90 and moe.experts._mega_moe_sm90_mxfp4)
+    if (
+        (_device_sm == 90 and getattr(moe.experts, "_mega_moe_sm90_mxfp4", False))
         or getattr(moe.experts, "_mega_moe_weights_localized", False)
-    ), (
-        f"mega MoE: {max_tokens_per_rank} tokens per rank exceed "
-        f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK={cap}; repacked "
-        f"weights have no non-mega fallback — raise the env var to cover the "
-        f"per-rank rows"
-    )
+        or getattr(moe.experts, "_mega_moe_no_fallback", False)
+        or getattr(moe.experts, "_mega_moe_nvfp4", False)
+    ):
+        raise RuntimeError(
+            f"mega MoE: {max_tokens_per_rank} tokens per rank exceed "
+            f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK={cap}; repacked "
+            f"weights have no non-mega fallback — raise the env var to cover the "
+            f"per-rank rows"
+        )
     return False
 
 
@@ -708,17 +782,18 @@ def run_mega_routed_experts(
     # min_reserved_num_sms: SMs to leave for kernels the caller overlaps on another stream.
     # inputs_staged: the routing and the nvfp4 activations are already in `buf`
     # (megamoe_route_stage), so the pre-dispatch is skipped.
-    import deep_gemm
-
     num_max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     )
-    assert num_tokens <= num_max_tokens_per_rank, (
-        f"mega MoE: num_tokens={num_tokens} exceeds cap "
-        f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK="
-        f"{num_max_tokens_per_rank}; raise the env var or lower "
-        f"--cuda-graph-max-bs-decode / --chunked-prefill-size accordingly"
-    )
+    if num_tokens > num_max_tokens_per_rank:
+        raise RuntimeError(
+            f"mega MoE: num_tokens={num_tokens} exceeds cap "
+            f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK="
+            f"{num_max_tokens_per_rank}; raise the env var or lower "
+            f"--cuda-graph-max-bs-decode / --chunked-prefill-size accordingly"
+        )
+
+    import deep_gemm
 
     mma_type = _mega_moe_mma_type(experts)
     if buf is None:

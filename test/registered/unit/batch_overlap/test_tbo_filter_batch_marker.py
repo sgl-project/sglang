@@ -141,6 +141,15 @@ class TestTboFilterBatchMarker(CustomTestCase):
         child = _filter(parent, lo=0, hi=4)
         self.assertIsNone(child.aux_hidden_states_buffer)
 
+    def test_filter_batch_drops_dp_all_num_tokens_cpu(self):
+        """DP scheduler counts belong to the unsplit parent forward; TBO
+        children drop per-rank count lists just like global_num_tokens_cpu."""
+        parent = _make_target_verify_batch(8)
+        parent.dp_all_num_tokens_cpu = [4, 6]
+        child = _filter(parent, lo=0, hi=4)
+        self.assertIsNone(child.dp_all_num_tokens_cpu)
+        self.assertEqual(parent.dp_all_num_tokens_cpu, [4, 6])
+
 
 def _make_valued_batch(bs: int) -> ForwardBatch:
     # Distinct per-position values so a filtered slice is unambiguous.

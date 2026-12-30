@@ -1345,6 +1345,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             draft_batch.global_num_tokens_for_logprob = (
                 batch.global_num_tokens_for_logprob
             )
+            draft_batch.dp_all_num_tokens = getattr(batch, "dp_all_num_tokens", None)
         if draft_batch.spec_info is None:
             draft_batch.spec_info = self._create_idle_draft_input()
         plan.apply(draft_batch, "draft", rank, local_only=draft_local_only)
