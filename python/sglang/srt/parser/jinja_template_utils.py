@@ -305,6 +305,38 @@ def jinja_template_reads_reasoning_content(chat_template: str) -> bool:
     )
 
 
+def merge_developer_messages(
+    *, messages: list[dict], processed_messages: list[dict]
+) -> list[dict] | None:
+    """Fold plain instructions into one system turn, or decline a lossy retry."""
+    instructions = []
+    has_developer = False
+    # Inspect original parts because string templates can drop non-text content.
+    for i, msg in enumerate(messages):
+        role = msg["role"]
+        if role in ("user", "assistant", "tool"):
+            continue
+        if role == "developer":
+            has_developer = True
+        elif role != "system" or i != 0:
+            return None
+        if any(msg[k] is not None for k in msg.keys() - {"role", "content"}):
+            return None
+        content = msg["content"]
+        if isinstance(content, list):
+            if any(part["type"] not in ("text", "input_text") for part in content):
+                return None
+            content = "\n".join(part["text"] for part in content)
+        if content:
+            instructions.append(content)
+
+    if not has_developer:
+        return None
+    system = {"role": "system", "content": "\n\n".join(instructions)}
+    turns = [m for m in processed_messages if m["role"] not in ("system", "developer")]
+    return [system, *turns]
+
+
 def process_content_for_template_format(
     msg_dict: dict,
     content_format: str,

@@ -168,6 +168,7 @@ from sglang.srt.parser.jinja_template_utils import (
     MEDIA_URL_PART_TYPES,
     jinja_template_reads_reasoning_content,
     jinja_template_reads_variable,
+    merge_developer_messages,
     process_content_for_template_format,
 )
 from sglang.srt.parser.python_chat_template import render_chat_segments
@@ -3913,14 +3914,29 @@ class OpenAIServingChat(OpenAIServingBase):
                     decode_prompt=needs_prompt_text,
                     add_generation_prompt=add_generation_prompt is not False,
                 )
-            except Exception:
-                # If the first attempt fails, try with flat function-only format.
-                # Some templates (e.g. Mistral) expect tools without the OpenAI wrapper.
-                tools = (
-                    [t["function"] if "function" in t else t for t in tools]
-                    if tools
-                    else None
-                )
+            except Exception as exc:
+                # Qwen3.8 accepts a single leading system message. Keep the
+                # original tool schema when retrying a rejected developer role.
+                retry_messages = None
+                if (
+                    isinstance(exc, jinja2.TemplateError)
+                    and str(exc) == "Unexpected message role."
+                    and self.default_chat_template_kwargs.get("developer_role_fallback")
+                    is True
+                    and extra_template_kwargs.get("developer_role_fallback") is True
+                ):
+                    retry_messages = merge_developer_messages(
+                        messages=messages, processed_messages=openai_compatible_messages
+                    )
+                if retry_messages is not None:
+                    openai_compatible_messages = retry_messages
+                else:
+                    # Some templates (e.g. Mistral) expect tools without the OpenAI wrapper.
+                    tools = (
+                        [t["function"] if "function" in t else t for t in tools]
+                        if tools
+                        else None
+                    )
                 try:
                     prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
                         openai_compatible_messages,
