@@ -38,6 +38,7 @@ from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
+from sglang.srt.managers.scheduler_components.shm_tag_exchange import get_shm_exchange
 from sglang.srt.runtime_context import (
     get_disagg,
     get_spec,
@@ -745,6 +746,30 @@ def _all_reduce_polls(polls: List[int], group: dist.ProcessGroup) -> List[int]:
     return all_reduce_flags(flags=polls, group=group, op=dist.ReduceOp.MIN)
 
 
+_SHM_POLL_CAPACITY = 32
+
+
+def _reduce_decode_polls(polls: List[int], group: dist.ProcessGroup) -> List[int]:
+    if not polls:
+        return polls
+    exchange = get_shm_exchange(group, kind="pd", width=1 + _SHM_POLL_CAPACITY)
+    if exchange is None:
+        return _all_reduce_polls(polls, group)
+
+    # Rewrite every slot even for short queues so wrapped sequence tags cannot
+    # match stale polls. Agree on the length before falling back to Gloo.
+    n = len(polls)
+    row = [n, *polls[:_SHM_POLL_CAPACITY]] + [0] * (_SHM_POLL_CAPACITY - n)
+    rows = exchange.allgather(row)
+    if any(peer[0] != n for peer in rows):
+        raise RuntimeError(
+            f"Decode transfer queue lengths differ across ranks: {[r[0] for r in rows]}"
+        )
+    if n > _SHM_POLL_CAPACITY:
+        return _all_reduce_polls(polls, group)
+    return [min(states) for states in zip(*(peer[1 : n + 1] for peer in rows))]
+
+
 def poll_and_all_reduce(
     pollers,
     gloo_group: dist.ProcessGroup,
@@ -757,6 +782,7 @@ def poll_and_all_reduce(
     # Apply metadata gate on the decode requests to downgrade Success → Transferring for requests whose metadata hasn't landed.
     if decode_reqs is not None and metadata_buffers is not None:
         _apply_metadata_gate(polls, decode_reqs, metadata_buffers)
+        return _reduce_decode_polls(polls, gloo_group)
     return _all_reduce_polls(polls, gloo_group)
 
 
