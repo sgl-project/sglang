@@ -35,6 +35,7 @@ from sglang.multimodal_gen.runtime.models.vaes.magi2_ear import Magi2EarVAE
 from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import Magi2TurboVAE
 from sglang.multimodal_gen.runtime.models.vaes.magi2_wan import Magi2WanEncoder
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.server_args.server_args import VAELoadMode
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import (
     resolve_component_precision_override,
@@ -169,10 +170,14 @@ def _broadcast_tensors_bucketed(
         flush()
 
 
-def _ear_state(weights, stats):
+def _ear_state(weights, stats, *, load_decoder: bool = True):
     # The convolution stack has the same key layout as Stable Audio. The
     # separate two-layer latent transformer and statistics are specific to εar.
-    state = remap_stable_audio_decoder_state_dict(weights, num_blocks=5)
+    state = (
+        remap_stable_audio_decoder_state_dict(weights, num_blocks=5)
+        if load_decoder
+        else {}
+    )
     state["mean"] = stats["mean"].reshape(64)
     state["std"] = stats["std"].reshape(64)
     for name, tensor in weights.items():
@@ -188,7 +193,7 @@ def _ear_state(weights, stats):
                 tensor = tensor.reshape(1, -1, 1)
             state[key] = tensor
             continue
-        if name.startswith("decoder.layers."):
+        if not load_decoder or name.startswith("decoder.layers."):
             continue
         key = (
             name.removeprefix("transformers.")
@@ -226,8 +231,9 @@ class _BaseVAELoader(_Magi2WeightsLoader):
     ):
         server_args.model_paths[component_name] = component_model_path
         logger.info(
-            "Skipping VAE weight loading for %s (--vae-load-mode none)",
+            "Skipping VAE weight loading for %s (--vae-load-mode %s)",
             component_name,
+            server_args.vae_load_mode,
         )
         return SkippedVAEStub(component_name=component_name, dtype=self.dtype), 0.0
 
@@ -270,9 +276,9 @@ class _BaseVAELoader(_Magi2WeightsLoader):
             world.world_size,
         )
 
-    def _load_local(self, path, device):
+    def _load_local(self, path, device, *, encoder_only: bool = False):
         return (
-            self.load_vae(path)
+            self.load_vae(path, load_decoder=not encoder_only)
             .to(device=device, dtype=self.dtype)
             .eval()
             .requires_grad_(False)
@@ -296,6 +302,8 @@ class _BaseVAELoader(_Magi2WeightsLoader):
         device: torch.device,
         component_name: str,
         bcast_info: _BroadcastInfo,
+        *,
+        encoder_only: bool = False,
     ) -> nn.Module:
         bcast_group, bcast_device, ctrl_group, ctrl_device, rank, src_rank, ws = (
             bcast_info
@@ -312,7 +320,7 @@ class _BaseVAELoader(_Magi2WeightsLoader):
         tensors: list[torch.Tensor] = []
         if rank == 0:
             try:
-                model = self._load_local(path, device)
+                model = self._load_local(path, device, encoder_only=encoder_only)
                 m0, m1 = self._extract_broadcast_meta(model)
                 tensors, total_bytes, digest_i64 = _collect_state_layout(
                     model, component_name
@@ -404,6 +412,7 @@ class _BaseVAELoader(_Magi2WeightsLoader):
             and get_world_rank() != 0
         ):
             return nn.Identity()
+        encoder_only = server_args.vae_load_mode == VAELoadMode.ENCODER_ONLY.value
         device = self.target_device(
             server_args.should_start_component_on_cpu(component_name)
         )
@@ -411,10 +420,10 @@ class _BaseVAELoader(_Magi2WeightsLoader):
         bcast_info = self._resolve_world_broadcast(device)
         if bcast_info is not None:
             model = self._load_via_world_broadcast(
-                path, device, component_name, bcast_info
+                path, device, component_name, bcast_info, encoder_only=encoder_only
             )
         else:
-            model = self._load_local(path, device)
+            model = self._load_local(path, device, encoder_only=encoder_only)
         self._post_load_optimize(model, device)
         return model
 
@@ -440,6 +449,7 @@ class Magi2BaseWanLoader(_BaseVAELoader):
     # the pickle checkpoint once and broadcasts weights to peers.
     rank_zero_only = False
     supports_world_broadcast = True
+    supports_encoder_only_vae_load = True
     dtype = torch.float32
 
     @staticmethod
@@ -465,7 +475,8 @@ class Magi2BaseWanLoader(_BaseVAELoader):
         )
 
     @staticmethod
-    def load_vae(path):
+    def load_vae(path, *, load_decoder: bool = True):
+        del load_decoder
         checkpoint = path / "Wan2.2_VAE.pth"
         if not checkpoint.is_file():
             # Text and audio-only requests can use a decoder-only installation.
@@ -514,19 +525,19 @@ class Magi2EarLoader(_BaseVAELoader):
     # encoding on a light peer rank with Wan2.2 video encoding on heavy ranks.
     rank_zero_only = False
     supports_world_broadcast = True
+    supports_encoder_only_vae_load = True
     dtype = torch.float32
 
     @staticmethod
     def _extract_broadcast_meta(model: nn.Module) -> tuple[int, int]:
-        del model
-        return (0, 0)
+        return (1 if getattr(model, "decoder", None) is not None else 0, 0)
 
     def _build_empty_from_meta(
         self, meta0: int, meta1: int, device: torch.device
     ) -> nn.Module:
-        del meta0, meta1
+        del meta1
         with torch.device("meta"):
-            model = Magi2EarVAE()
+            model = Magi2EarVAE(load_decoder=bool(meta0))
         return (
             model.to(dtype=self.dtype)
             .to_empty(device=device)
@@ -535,7 +546,7 @@ class Magi2EarLoader(_BaseVAELoader):
         )
 
     @staticmethod
-    def load_vae(path):
+    def load_vae(path, *, load_decoder: bool = True):
         weights = torch.load(
             path / "pretrained_weight" / "ear_vae_44k.pyt",
             map_location="cpu",
@@ -543,8 +554,12 @@ class Magi2EarLoader(_BaseVAELoader):
         )
         stats = load_file(path.parent / "base" / "audio_latent_stats.safetensors")
         with torch.device("meta"):
-            model = Magi2EarVAE()
-        model.load_state_dict(_ear_state(weights, stats), strict=True, assign=True)
+            model = Magi2EarVAE(load_decoder=load_decoder)
+        model.load_state_dict(
+            _ear_state(weights, stats, load_decoder=load_decoder),
+            strict=True,
+            assign=True,
+        )
         return model
 
     @staticmethod
@@ -564,7 +579,13 @@ class Magi2EarLoader(_BaseVAELoader):
 class Magi2BaseTurboLoader(_BaseVAELoader):
     rank_zero_only = False
     supports_world_broadcast = True
+    supports_encoder_only_vae_load = True
     dtype = torch.bfloat16
+
+    def should_skip_component_load(self, server_args, component_name: str) -> bool:
+        del component_name
+        # Turbo VAE is decoder-only and unused during encode-only rollouts.
+        return server_args.vae_load_mode != VAELoadMode.FULL.value
 
     @staticmethod
     def _extract_broadcast_meta(model: nn.Module) -> tuple[int, int]:
@@ -587,7 +608,8 @@ class Magi2BaseTurboLoader(_BaseVAELoader):
         )
 
     @staticmethod
-    def load_vae(path):
+    def load_vae(path, *, load_decoder: bool = True):
+        del load_decoder
         # The architecture matches the preview Turbo decoder, but the weights
         # are already inference-only and the window sizes come from the release.
         config = Magi2TurboVAEConfig(use_parallel_decode=False)

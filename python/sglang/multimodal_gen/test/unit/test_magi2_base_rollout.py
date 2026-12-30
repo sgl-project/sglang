@@ -304,3 +304,58 @@ def test_zero_step_t2va_rollout_with_skipped_dit_matches_real_dit(args):
     bad_batch.extra["magi2_conditions"] = {}
     with pytest.raises(SkipLoadUnsupportedRequestError):
         denoise_stage(bad_batch, args)
+
+
+def test_zero_step_ref2va_rollout_with_skipped_dit_preserves_reference_rows(args):
+    """0-step Ref2VA rollout exports exact reference rows without touching DiT."""
+    from sglang.multimodal_gen.runtime.loader.skipped_component import SkippedDiTStub
+
+    conditions = {
+        "ref_images": [torch.ones(48, 1, 2, 1) * 3.0],
+        "ref_audios": [torch.ones(2, 64) * 5.0],
+        "audio_parents": [-1],
+    }
+    full, start, _ = run(args, conditions=conditions, **rollout_fields("ode"))
+
+    params = Magi2BaseSamplingParams(
+        width=896,
+        height=512,
+        num_frames=6,
+        num_inference_steps=STEPS,
+        seed=7,
+        **rollout_fields(
+            "ode",
+            rollout_stop_step_index=-1,
+            rollout_return_step_indices=[0],
+            rollout_return_generated_output=False,
+        ),
+    )
+    batch = Req(sampling_params=params)
+    batch.height, batch.width = 32, 48
+    batch.prompt_embeds = [torch.randn(3, 8, generator=torch.manual_seed(0))]
+    batch = Magi2BasePreparationStage().forward(batch, args)
+    batch.extra["magi2_conditions"] = conditions
+
+    dit_stub = SkippedDiTStub(
+        "transformer", config=args.pipeline_config.dit_config.arch_config
+    )
+    dit_stub.size = Velocity.size
+    with patch(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.denoising.get_attn_backend"
+    ):
+        denoise_stage = Magi2BaseDenoisingStage(dit_stub)
+
+    batch = denoise_stage(batch, args)
+    zero_data = batch.rollout_trajectory_data
+    full_data = full.rollout_trajectory_data
+    assert torch.equal(
+        zero_data.streams[PRIMARY_STREAM].dit_trajectory.latents[0, 0], start[0]
+    )
+    assert torch.equal(
+        zero_data.streams[AUDIO_STREAM].dit_trajectory.latents[0, 0], start[1]
+    )
+    zero_env = zero_data.denoising_env.pos_cond_kwargs["magi2_packed_sequence"]
+    full_env = full_data.denoising_env.pos_cond_kwargs["magi2_packed_sequence"]
+    assert zero_env["valid"] == full_env["valid"] == 30
+    for key in ("text", "coords", "modality", "time_ids", "static_rows"):
+        assert torch.equal(zero_env[key], full_env[key]), key
