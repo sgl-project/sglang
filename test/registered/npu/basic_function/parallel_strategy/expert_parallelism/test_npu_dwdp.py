@@ -68,9 +68,9 @@ def _read(tensor):
 
 def _run(rank):
     from sglang.srt.distributed.parallel_state import init_world_group
-    from sglang.srt.hardware_backend.npu.dwdp.manager import NpuDwdpManager
     from sglang.srt.hardware_backend.npu.utils import init_npu_backend
     from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
+    from sglang.srt.platforms import current_platform
     from sglang.srt.runtime_context import SpawnRanks, reset_context
     from sglang.srt.server_args import ServerArgs
     from sglang.test.parallel_groups import parallel_scope, publish
@@ -95,7 +95,8 @@ def _run(rank):
     try:
         with parallel_scope(tp_group=group, moe_ep_group=group), torch.no_grad():
             layers, references = zip(*(_make_layer(rank, i) for i in range(3)))
-            manager = NpuDwdpManager(args)
+            manager_cls = current_platform.get_dwdp_manager_cls()
+            manager = manager_cls(args)
             manager.setup(SimpleNamespace(layers=layers))
 
             def check(i):
