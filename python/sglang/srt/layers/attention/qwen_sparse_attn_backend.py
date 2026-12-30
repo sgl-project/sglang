@@ -330,6 +330,11 @@ def _has_insufficient_smem_for_fa4_sm80(device_index: Optional[int]) -> bool:
     return 0 < shared_mem < _FA4_SM80_MIN_SMEM_BYTES
 
 
+# Fixed split count for CUDA SM8x deterministic decode: keeps every row's
+# reduction order batch-invariant without collapsing small batches to one CTA.
+_DETERMINISTIC_SPLITK_DECODE_SPLITS = 16
+
+
 @lru_cache(maxsize=8)
 def _device_sm(device_index: Optional[int]) -> int:
     return get_device_sm(device_index)
@@ -354,6 +359,12 @@ def _use_triton_splitk_decode(
         return False
     # Triton has no native float8_e4m3fn support below SM89 (A100/SM86).
     return k_buffer.dtype != torch.float8_e4m3fn or _device_sm(q.device.index) >= 89
+
+
+def _splitk_decode_num_splits() -> Optional[int]:
+    if not is_hip() and is_batch_invariant_mode_enabled():
+        return _DETERMINISTIC_SPLITK_DECODE_SPLITS
+    return None
 
 
 def _use_triton_packed_decode(device: torch.device) -> bool:
@@ -2916,6 +2927,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 metadata.sequence_lengths,
                 layer.scaling,
+                num_splits=_splitk_decode_num_splits(),
             )
             return output.reshape(q.shape[0], -1)
 
