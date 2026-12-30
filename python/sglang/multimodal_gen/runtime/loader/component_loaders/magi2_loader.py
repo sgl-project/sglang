@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import json
 import math
 import os
@@ -23,7 +22,7 @@ from safetensors import safe_open
 from torch import nn
 from transformers import Qwen3_5TextConfig
 
-from sglang.kernels.ops.diffusion.common.platform import is_cuda_sm
+from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap, is_cuda_sm
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2BaseConfig,
@@ -58,6 +57,7 @@ from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors im
     checkpoint_metadata_check,
     open_for_read,
     page_cache_is_hot,
+    pread_into,
     read_safetensors_header,
     round_up,
 )
@@ -79,7 +79,10 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_base import (
     resolve_magi2_base_tier,
 )
 from sglang.multimodal_gen.runtime.models.dits.magi2_layers import Magi2ModalityRMSNorm
-from sglang.multimodal_gen.runtime.models.dits.magi2_moe import _PackedExperts
+from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
+    ExpertPrefetch,
+    _PackedExperts,
+)
 from sglang.multimodal_gen.runtime.models.dits.magi2_preview import Magi2PreviewDiT
 from sglang.multimodal_gen.runtime.models.dits.magi2_refiner import (
     Magi2BlockGridAttention,
@@ -709,19 +712,7 @@ def _pread_exact(
     path: str | None = None,
     is_direct: bool = False,
 ) -> None:
-    got = 0
-    while got < min_bytes:
-        try:
-            n = os.preadv(fd, [view[got:req_bytes]], offset + got)
-        except OSError as exc:
-            if not is_direct or exc.errno != errno.EINVAL or path is None:
-                raise
-            break
-        if n <= 0:
-            raise OSError(f"short read at byte {offset + got}: got {got} < {min_bytes}")
-        got += n
-        if is_direct and got % DIRECT_IO_ALIGN:
-            break
+    got = pread_into(fd, view[:req_bytes], offset, min_bytes, is_direct=is_direct)
     if got < min_bytes:
         # O_DIRECT EINVAL or an unaligned short read. Finish via buffered I/O.
         if path is None:
@@ -2278,6 +2269,9 @@ def load_magi2_base_dit(
     quant_tier: str | None = None,
     tier_spec: Magi2BaseTierSpec | None = None,
     auto_gptq_offload: bool = False,
+    expert_prefetch: bool = False,
+    pin_cpu_memory: bool = True,
+    dense_dir: str | None = None,
     quantization: str | None = None,
     hybrid_residency: tuple[float, str, str] | None = None,
 ) -> Magi2BaseDiT:
@@ -2402,6 +2396,8 @@ def load_magi2_base_dit(
                 "Prequantized MAGI-2 NVFP4 requires SGLANG_MAGI2_BASE_TIER="
                 "nvfp4_cost, nvfp4_w4a4 or nvfp4_w4a16"
             )
+        if nvfp4 and shard.ep_size == 2 and not comfy:
+            raise ValueError("SM120 EP2 requires prequantized NVFP4 experts")
         packed = gptq or (nvfp4 and shard.ep_size == 1) or comfy
         if not packed:
             plan = _base_read_plan(model, weights, shard, tp_widths=tp_widths)
@@ -2442,7 +2438,38 @@ def load_magi2_base_dit(
             reader = Magi2PackedCheckpoint(weights, shard, device)
             if gptq:
                 reader.stream_heads = stream_heads
+            if comfy and dense_dir:
+                reader.use_bf16_dense(_read_weight_map(dense_dir))
+            prefetch = (
+                expert_prefetch
+                and reader.stream_heads
+                and shard.ep_size in (1, 2, 4)
+                and is_cuda_cap(12, 0, reader.compute)
+            )
+            if prefetch and not pin_cpu_memory:
+                reader.expert_files = {}
+            headwise = (
+                shard.ep_size == 1
+                and device.type == "cpu"
+                and reader.expert_files is not None
+            )
             reader.load(model, resolved_tier, _base_checkpoint_key)
+            if prefetch:
+                experts = [
+                    model.blocks[i].mlp.moe_mlp.experts
+                    for i in sorted(model.config.moe_layers)
+                ]
+                model._expert_prefetch = ExpertPrefetch(
+                    [e._gptq_int4 if gptq else e._blackwell_fp4 for e in experts],
+                    expert_files=reader.expert_files,
+                    heads=shard.num_heads if headwise else 1,
+                )
+                logger.info(
+                    "[magi2] enabled expert prefetch (tier=%s, EP=%d, granularity=%s)",
+                    resolved_tier.name,
+                    shard.ep_size,
+                    "head" if headwise else "layer",
+                )
         except BaseException as exc:
             error = exc
         agree_on_read_success(
@@ -3262,8 +3289,17 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
         if hybrid is not None and quantization == "mxfp8":
             # A whole-model CPU move would undo the permanent block placement.
             self._native_load_manages_placement = True
+        # Streamed experts have separate buffers from the layerwise DiT weights.
+        prefetch, *_ = server_args.layerwise_tuning_for("experts", dit_group=False)
+        if prefetch not in (0, 1):
+            raise ValueError(
+                "MAGI-2 supports --layerwise-prefetch-size experts=0 or experts=1"
+            )
         model = load_magi2_base_dit(
             auto_gptq_offload=auto_gptq,
+            expert_prefetch=bool(prefetch),
+            pin_cpu_memory=server_args.pin_cpu_memory,
+            dense_dir=server_args.component_paths.get("dense"),
             hybrid_residency=hybrid,
             component_path=component_model_path,
             config=server_args.pipeline_config.dit_config,

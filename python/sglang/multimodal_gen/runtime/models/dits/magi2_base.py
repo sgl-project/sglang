@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Any, Literal
 
 import msgspec
@@ -70,6 +70,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
     SWIGLU7_ALPHA,
     SWIGLU7_LIMIT,
     Magi2MultiHeadMoE,
+    _is_graph_mode,
 )
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
@@ -225,8 +226,12 @@ class Magi2BaseTierSpec:
                 raise ValueError("NVFP4 and lazy FP8 experts are mutually exclusive")
             sm120 = is_cuda_cap(12, 0, None if device.type == "cpu" else device)
             if sm120:
-                if ep_size != 1:
-                    raise ValueError("SM120 NVFP4 experts require a single GPU")
+                if ep_size != 1 and not (
+                    ep_size == 2 and self.nvfp4_activation in ("w4a4", "mixed")
+                ):
+                    raise ValueError(
+                        "SM120 NVFP4 requires EP1, or EP2 with nvfp4_cost or nvfp4_w4a4"
+                    )
                 from flashinfer.fused_moe.cute_dsl import B12xMoEWrapper  # noqa: F401
 
                 return
@@ -4490,6 +4495,8 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.bands = freq_bands(self.config.rope_bands).to(self.bands.device)
 
     projection_pipeline = None
+    _expert_prefetch = None
+    _prefetched_cache_step = None
 
     def configure_projection_prefetch(self):
         from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
@@ -5432,25 +5439,39 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 rope_fn=_rope,
             )
         try:
-            for block in self.blocks:
-                hidden = block(
-                    hidden,
-                    sorted_ids,
-                    rope,
-                    valid,
-                    perm,
-                    inv_perm,
-                    reuse=reuse_streams,
-                    video_prefix_len=layout.video_prefix_len,
-                    moe_video_prefix_len=layout.moe_video_prefix_len,
-                    sol_modality_valid=sol_modality_valid,
-                    sol_force_mask_cache=sol_force_mask_cache,
-                    global_unsorted=layout.global_unsorted,
-                    force_dense_video_ranges=sol_anchor_ranges,
-                    has_nonvideo=layout.has_nonvideo,
-                    attn_nonvideo_span=layout.attn_nonvideo_span,
-                    moe_nonvideo_spans=layout.moe_nonvideo_spans,
-                )
+            prefetch = self._expert_prefetch
+            with (
+                prefetch.run(x.device)
+                if prefetch is not None
+                and x.is_cuda
+                and not torch.compiler.is_compiling()
+                and not _is_graph_mode()
+                else nullcontext()
+            ):
+                blocks = self.blocks
+                if self._prefetched_cache_step is not None:
+                    # Cache-DiT wraps the whole stack in one block during forward.
+                    (cached,) = blocks
+                    blocks = (partial(self._prefetched_cache_step, cached),)
+                for block in blocks:
+                    hidden = block(
+                        hidden,
+                        sorted_ids,
+                        rope,
+                        valid,
+                        perm,
+                        inv_perm,
+                        reuse=reuse_streams,
+                        video_prefix_len=layout.video_prefix_len,
+                        moe_video_prefix_len=layout.moe_video_prefix_len,
+                        sol_modality_valid=sol_modality_valid,
+                        sol_force_mask_cache=sol_force_mask_cache,
+                        global_unsorted=layout.global_unsorted,
+                        force_dense_video_ranges=sol_anchor_ranges,
+                        has_nonvideo=layout.has_nonvideo,
+                        attn_nonvideo_span=layout.attn_nonvideo_span,
+                        moe_nonvideo_spans=layout.moe_nonvideo_spans,
+                    )
         finally:
             if asym_ctrl is not None:
                 asym_ctrl.end_forward()

@@ -8,6 +8,10 @@ class DiffusionRuntimeError(RuntimeError):
     """The inference runtime failed and the generator must be recreated."""
 
 
+class FatalDistributedForward(SystemExit):
+    """Escape request-level recovery when ranks can no longer run in lockstep."""
+
+
 def exception_chain_has(
     error: BaseException,
     exc_type: type[BaseException] | tuple[type[BaseException], ...],
