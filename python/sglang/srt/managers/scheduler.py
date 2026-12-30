@@ -407,6 +407,7 @@ from sglang.srt.managers.utils import (
     GenerationBatchResult,
     PinnedSmallD2HRing,
     allocate_distinct_stream,
+    compute_num_reserved_tokens,
     get_preserve_last_token_id,
     is_health_check_generate_req,
     is_war_barrier_enabled,
@@ -525,7 +526,7 @@ from sglang.srt.utils import (
     triton_load_watch,
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
-from sglang.srt.utils.device import is_confidential_compute, is_npu
+from sglang.srt.utils.device import is_confidential_compute, is_npu, is_xpu
 from sglang.srt.utils.foundry_adapter import activate_foundry, get_foundry_adapter
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -608,6 +609,7 @@ def _accumulate_decode_moment(
 
 _is_npu = is_npu()
 _is_hip = is_hip()
+_is_xpu = is_xpu()
 
 
 class Scheduler(
@@ -1506,6 +1508,7 @@ class Scheduler(
             _,
             _,
         ) = self.tp_worker.get_worker_info()
+        self.num_reserved_tokens = compute_num_reserved_tokens()
         # Must precede resolve_min_free_slots, which sizes its threshold to it.
         if not get_parallel().pp_max_micro_batch_size:
             get_context().override(
@@ -2492,14 +2495,15 @@ class Scheduler(
 
         if self.device == "cpu":
             self.schedule_stream.synchronize = lambda: None  # No-op for CPU
-        elif (is_cuda() or _is_hip) and self.schedule_stream is not self.forward_stream:
-            # CUDA/HIP streams come from a fixed round-robin pool. Redraw if this
-            # stream aliases forward_stream, which would eliminate scheduler
-            # overlap. Only CUDA/HIP streams expose a ``cuda_stream`` handle;
-            # other accelerators (e.g. NPU/XPU) skip the alias check.
+        elif (
+            is_cuda() or _is_hip or _is_xpu
+        ) and self.schedule_stream is not self.forward_stream:
+            # CUDA/HIP and XPU streams come from a fixed round-robin pool. Redraw if
+            # this stream aliases forward_stream, which would eliminate scheduler
+            # overlap. Other accelerators skip the alias check.
             if self._gpu_work_on_forward_stream():
                 self.schedule_stream = self.forward_stream
-            elif self.schedule_stream.cuda_stream == self.forward_stream.cuda_stream:
+            elif self.schedule_stream.stream_id == self.forward_stream.stream_id:
                 self.schedule_stream = allocate_distinct_stream(
                     self.device_module, (self.forward_stream,)
                 )
@@ -3865,7 +3869,9 @@ class Scheduler(
                 )
             max_new_tokens = min(max_new_tokens, self.max_new_tokens_limit)
 
-        context_max_new_tokens = self.max_req_len - input_len
+        # The frontends leave omitted or defaulted output limits to us.
+        # Apply the same draft reservation to the full prompt, including history.
+        context_max_new_tokens = self.max_req_len - input_len - self.num_reserved_tokens
         max_new_tokens = max(
             0,
             min(
