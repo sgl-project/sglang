@@ -29,6 +29,7 @@ from sglang.srt.model_executor.runner import (
     PrefillCudaGraphRunner,
     get_batch_sizes_to_capture,
 )
+from sglang.srt.observability.profile_utils import build_step_span_name
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_spec
 from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
@@ -63,6 +64,7 @@ from sglang.srt.utils.device import (
     is_xpu,
 )
 from sglang.srt.utils.log_utils import log_info_on_rank0
+from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 
 _is_cpu = is_cpu()
 _is_npu = is_npu()
@@ -837,9 +839,14 @@ def draft_extend_for_decode(
 
     with _draft_canary_ctx(draft_runner, forward_batch):
         if can_run_decode_cuda_graph:
-            draft_logits_output = cuda_graph_runner_for_draft_extend.execute(
-                forward_batch, select_index
-            )
+            # Graph replay bypasses ModelRunner.forward, which emits the
+            # step[...] trace span on the eager path; emit it here.
+            with forward_nvtx_range(
+                build_step_span_name(forward_batch, is_draft_worker=True)
+            ):
+                draft_logits_output = cuda_graph_runner_for_draft_extend.execute(
+                    forward_batch, select_index
+                )
         else:
             draft_logits_output = draft_runner.forward(forward_batch).logits_output
 
