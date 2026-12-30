@@ -128,8 +128,8 @@ The maintained tests define the supported first-version scope:
   [`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py).
 - [`test/test_hicache_shared_l3.py`](test/test_hicache_shared_l3.py):
   cross-process shared L3 HiCache key store, `rank-suffix` / `unified`
-  deployment key scoping across folded TP/CP/DCP lanes, and `BLOCKING`
-  cross-instance KV cache reuse.
+  deployment key scoping across folded TP/CP/DCP lanes, and cross-instance
+  KV cache reuse.
 
 From `tools/sglang-simulator`:
 

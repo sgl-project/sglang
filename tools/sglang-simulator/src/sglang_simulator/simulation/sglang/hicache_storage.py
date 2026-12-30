@@ -204,7 +204,9 @@ class MockHiCacheStorage(HiCacheStorage):
 
         self._instance_id = os.path.realpath(Envs.output_dir())
         self._offline_coord_active = False
+        self._init_stage_clock = 0.0
         self._last_published_clock = -1.0
+        self._last_all_stages_clock = -1.0
         self._connections_lock = threading.Lock()
         self._conns_by_key: dict[tuple[int, int], sqlite3.Connection] = {}
         self._ensure_db_initialized()
@@ -417,6 +419,7 @@ class MockHiCacheStorage(HiCacheStorage):
         *,
         starting: bool = False,
         finished: bool = False,
+        all_stages: bool = False,
     ) -> None:
         if Envs.simulation_mode() != "OFFLINE":
             return
@@ -424,6 +427,7 @@ class MockHiCacheStorage(HiCacheStorage):
         pp_zero = stage_id == base_id
         if starting:
             self._last_published_clock = -1.0
+            self._last_all_stages_clock = -1.0
             conn = self._conn()
             with _write_tx(conn):
                 total = conn.execute(
@@ -444,15 +448,19 @@ class MockHiCacheStorage(HiCacheStorage):
                         (target_clock, os.getpid(), stage_id),
                     )
                     self._offline_coord_active = True
+                    self._init_stage_clock = target_clock
                     self._last_published_clock = target_clock
                 else:
                     self._offline_coord_active = False
+                    self._init_stage_clock = 0.0
             return
         if not self._offline_coord_active:
             return
         if finished:
             self._offline_coord_active = False
+            self._init_stage_clock = 0.0
             self._last_published_clock = -1.0
+            self._last_all_stages_clock = -1.0
             with _write_tx(self._conn()) as conn:
                 if pp_zero:
                     conn.execute(
@@ -474,18 +482,27 @@ class MockHiCacheStorage(HiCacheStorage):
                         "UPDATE hicache_entries SET ready_at = 0.0 WHERE ready_at > 0.0"
                     )
             return
-        conn = self._conn()
-        if not pp_zero and clock <= 0.0:
-            row = conn.execute(
-                "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ?",
-                (base_id,),
-            ).fetchone()
-            if row is None:
+        if all_stages and pp_zero:
+            if clock <= self._last_all_stages_clock:
                 return
-            clock = float(row[0])
+            pp_prefix = f"{base_id}#pp"
+            with _write_tx(self._conn()) as conn:
+                conn.execute(
+                    "UPDATE hicache_clock_frontier SET clock = MAX(clock, ?) "
+                    "WHERE instance_id = ? OR SUBSTR(instance_id, 1, ?) = ?",
+                    (clock, base_id, len(pp_prefix), pp_prefix),
+                )
+                conn.execute(
+                    "UPDATE hicache_clock_frontier SET owner_pid = ? "
+                    "WHERE instance_id = ?",
+                    (os.getpid(), stage_id),
+                )
+            self._last_all_stages_clock = clock
+            self._last_published_clock = max(self._last_published_clock, clock)
+            return
         if clock <= self._last_published_clock:
             return
-        with _write_tx(conn):
+        with _write_tx(self._conn()) as conn:
             conn.execute(
                 "UPDATE hicache_clock_frontier SET clock = MAX(clock, ?), owner_pid = ? "
                 "WHERE instance_id = ?",
@@ -499,11 +516,11 @@ class MockHiCacheStorage(HiCacheStorage):
         if not self._offline_coord_active:
             return None
         base_id, stage_id = self._stage_ids()
-        if stage_id == base_id:
-            return StateManager.get_global_clock()
+        if not for_read or stage_id == base_id:
+            return max(self._init_stage_clock, StateManager.get_global_clock())
         row = conn.execute(
             "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ?",
-            (base_id if for_read else stage_id,),
+            (base_id,),
         ).fetchone()
         return float(row[0]) if row is not None else None
 

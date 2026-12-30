@@ -274,10 +274,30 @@ def test_cross_process_live_visibility_and_clear(tmp_path: Path):
                         ).fetchone()[0]
                         == 20.0
                     )
+                    # An idle-pipeline jump on PP0 advances all #pp* stage clocks
+                    # without overwriting #pp1's owner_pid.
+                    conn.execute(
+                        "UPDATE hicache_clock_frontier SET owner_pid = 999999999 "
+                        "WHERE instance_id = ?",
+                        ("/tmp/rep_a#pp1",),
+                    )
+                parent_store.on_offline_clock(35.0, all_stages=True)
+                assert conn.execute(
+                    "SELECT clock, owner_pid FROM hicache_clock_frontier WHERE instance_id = ?",
+                    ("/tmp/rep_a#pp1",),
+                ).fetchone() == (35.0, 999999999)
+                with pytest.MonkeyPatch.context() as mp_ctx:
+                    mp_ctx.setattr(storage_mod, "get_pp_rank_and_size", lambda: (1, 2))
+                    mp_ctx.setattr(storage_mod, "is_pp_rank_zero", lambda: False)
+                    # Even after PP0 jumps #pp1's frontier to 35.0, a trailing #pp1
+                    # backup stamps ready_at from #pp1's own stage clock (0.02s).
+                    StateManager.set_global_clock(0.02)
+                    assert pp1_a.set("pp1_post_jump_backup")
                     pp1_a.on_offline_clock(0.0, finished=True)
-                parent_store.on_offline_clock(20.0, finished=True)
+                parent_store.on_offline_clock(35.0, finished=True)
                 StateManager.set_global_clock(5.0)
                 assert peer_store.exists("pp1_early_page")
+                assert peer_store.exists("pp1_post_jump_backup")
                 peer_store.on_offline_clock(5.0, finished=True)
                 conn.execute(
                     "UPDATE hicache_clock_frontier SET finished = 1 WHERE instance_id = ?",
