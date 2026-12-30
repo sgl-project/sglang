@@ -95,6 +95,19 @@ TMA_STORE_WARPS = 4
 TMA_BLOCK_QUOTA = 4
 
 
+@cache_once
+def hicache_host_link_block_quota() -> int:
+    """CTA quota of a CUDA register-copy kernel that reads or writes mapped host memory."""
+    # Two CTAs saturate B300 PCIe. NVLink-C2C needs eight: on GB300 with four
+    # GPUs loading at once, ~173 GB/s per GPU vs ~78 GB/s with two, close to the
+    # copy engine's ~185.
+    from cuda.bindings import driver
+
+    attr = driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES
+    err, c2c = driver.cuDeviceGetAttribute(attr, torch.cuda.current_device())
+    return 8 if err == driver.CUresult.CUDA_SUCCESS and c2c == 1 else 2
+
+
 def hicache_block_quota_from_env(env) -> int | None:
     """An env field's CTA quota; None keeps the stock one."""
     quota = env.get()
