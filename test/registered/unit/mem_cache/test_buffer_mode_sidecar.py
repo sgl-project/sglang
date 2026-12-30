@@ -421,6 +421,7 @@ class TestBufferModeSidecar(unittest.TestCase):
     def _launch_pipeline(tree, sidecar_pool_specs):
         cache = SimpleNamespace(
             tree_core=tree,
+            backup_skips_swa=lambda _: False,
             components={ComponentType.FULL: SimpleNamespace()},
             sidecar_pool_specs=sidecar_pool_specs,
             storage_existence_cache=StorageExistenceCache(),
@@ -501,6 +502,7 @@ class TestBufferModeSidecar(unittest.TestCase):
         )
 
         cache = MagicMock()
+        cache.backup_skips_swa.return_value = False
         cache.cache_controller = controller
         cache.page_size = page_size
         cache.enable_storage = True

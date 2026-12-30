@@ -95,13 +95,7 @@ def can_use_fused_qk_neox_rope(
     sin: torch.Tensor,
 ) -> bool:
     """whether inputs satisfy the fused NeoX vision RoPE Triton kernel contract"""
-    if not (
-        q.is_cuda
-        and k.is_cuda
-        and cos.is_cuda
-        and sin.is_cuda
-        and q.device == k.device == cos.device == sin.device
-    ):
+    if not (q.is_cuda and q.device == k.device == cos.device == sin.device):
         return False
     if not (q.ndim == 3 and k.ndim == 3 and cos.ndim == 2 and sin.ndim == 2):
         return False
