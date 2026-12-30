@@ -609,7 +609,13 @@ class HybridCacheController(BaseHiCacheController):
         if storage_attached and getattr(self.storage_host_pool, "dcp_size", 1) > 1:
             # Sidecars added after attach (e.g. the DFLASH draft) miss the
             # attach-time DCP check.
-            check_dcp_l3_extra_pool(entry, self.storage_host_pool)
+            check_dcp_l3_extra_pool(
+                entry,
+                self.storage_host_pool,
+                allow_replicated_draft=getattr(
+                    self.storage_backend, "supports_dcp_shards", False
+                ),
+            )
         self.mem_pool_host.add_entry(entry)
         if not entry.is_primary_index_anchor:
             self.extra_host_mem_release_queues.setdefault(entry.name, Queue())
@@ -2210,6 +2216,15 @@ class HybridCacheController(BaseHiCacheController):
             _finish_op_trace(operation)
 
     def should_backup(self, transfer: PoolTransfer) -> bool:
+        # Under DCP every first-group rank is a shard writer (backup_skip is
+        # False). A replicated DRAFT (dcp_size 1) has one shared copy, written
+        # by TP rank 0 only; a DCP-sharded DRAFT is written by each shard owner.
+        if transfer.name == PoolName.DRAFT and self.storage_config.dcp_size > 1:
+            entry = self.mem_pool_host.entry_map.get(transfer.name)
+            sharded = entry is not None and getattr(entry.host_pool, "dcp_size", 1) > 1
+            if not sharded:
+                return self.storage_config.tp_rank == 0
+
         if not self.backup_skip:
             return True
 
