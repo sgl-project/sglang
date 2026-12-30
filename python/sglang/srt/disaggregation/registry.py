@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import enum
 from functools import cache
 from typing import TYPE_CHECKING, Callable
 
@@ -17,14 +16,6 @@ if TYPE_CHECKING:
     )
 
 
-class TransportId(enum.IntEnum):
-    FAKE = 0
-    MOONCAKE = 1
-    NIXL = 2
-    MORI = 3
-    ASCEND = 4
-
-
 class TransferBackendClasses(msgspec.Struct, frozen=True, kw_only=True):
     manager: type[BaseKVManager]
     sender: type[BaseKVSender]
@@ -33,41 +24,19 @@ class TransferBackendClasses(msgspec.Struct, frozen=True, kw_only=True):
 
 
 TRANSFER_BACKEND_CHOICES: list[str] = []
-_transport_ids: dict[str, int] = {}
 _loaders: dict[str, Callable[[], TransferBackendClasses]] = {}
 
 
 def register_transfer_backend(
-    name: str,
-    loader: Callable[[], TransferBackendClasses],
-    *,
-    transport_id: int | None = None,
+    name: str, loader: Callable[[], TransferBackendClasses]
 ) -> None:
     """Register a CLI choice and load its classes once per process on first use."""
     if not name or name.strip() != name:
         raise ValueError(f"Invalid PD transfer backend name {name!r}")
     if name in TRANSFER_BACKEND_CHOICES:
         raise ValueError(f"PD transfer backend {name!r} is already registered")
-    if transport_id is not None:
-        if not isinstance(transport_id, TransportId) and (
-            not isinstance(transport_id, int) or not 128 <= transport_id <= 255
-        ):
-            raise ValueError("Plugin transport IDs must be integers in [128, 255]")
-        if transport_id in _transport_ids.values():
-            raise ValueError(f"PD transport ID {transport_id} is already registered")
-        _transport_ids[name] = transport_id
     _loaders[name] = cache(loader)
     TRANSFER_BACKEND_CHOICES.append(name)
-
-
-def get_transport_id(name: str) -> int:
-    try:
-        return _transport_ids[name]
-    except KeyError:
-        raise ValueError(
-            f"CommonKVManager requires a transport_id for backend {name!r}. "
-            "Pass transport_id when calling register_transfer_backend."
-        ) from None
 
 
 def get_transfer_backend_loader(name: str) -> Callable[[], TransferBackendClasses]:
@@ -132,10 +101,10 @@ def _load_mori() -> TransferBackendClasses:
     )
 
 
-register_transfer_backend("mooncake", _load_mooncake, transport_id=TransportId.MOONCAKE)
-register_transfer_backend("nixl", _load_nixl, transport_id=TransportId.NIXL)
-register_transfer_backend("ascend", _load_ascend, transport_id=TransportId.ASCEND)
-register_transfer_backend("fake", _load_fake, transport_id=TransportId.FAKE)
-register_transfer_backend("mori", _load_mori, transport_id=TransportId.MORI)
+register_transfer_backend("mooncake", _load_mooncake)
+register_transfer_backend("nixl", _load_nixl)
+register_transfer_backend("ascend", _load_ascend)
+register_transfer_backend("fake", _load_fake)
+register_transfer_backend("mori", _load_mori)
 # The config hook normalizes this CLI alias to Mooncake before resolution.
 TRANSFER_BACKEND_CHOICES.append("mooncake_tcp")

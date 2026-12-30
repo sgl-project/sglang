@@ -46,6 +46,7 @@ from sglang.srt.disaggregation.common.bootstrap import (
 )
 from sglang.srt.disaggregation.common.header import (
     MsgType,
+    TransportId,
     WireCodec,
     has_wire_header,
     peek_msg_type,
@@ -82,7 +83,6 @@ from sglang.srt.disaggregation.common.negotiation import (
 from sglang.srt.disaggregation.common.utils import AuxDataCodec, TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
-from sglang.srt.disaggregation.registry import get_transport_id
 from sglang.srt.disaggregation.utils import (
     ABORT_REASON_DECODE,
     ABORT_REASON_REQUEST,
@@ -445,7 +445,7 @@ class CommonKVManager(BaseKVManager):
             envs.SGLANG_DISAGGREGATION_MAX_HEADER_VER.get(),
         )
         self.wire_codec = WireCodec(
-            transport=get_transport_id(self.transfer_backend),
+            transport=TransportId.for_backend(self.transfer_backend),
             versions=self.supported_versions,
             bodies=self.wire_bodies,
         )
@@ -2195,9 +2195,11 @@ class CommonKVManager(BaseKVManager):
             return False
         # A mismatched prefill fails only the requests routed to it: in a
         # router pool, raising here would take down this whole decode.
-        if (
+        # Older bootstrap servers may omit the name. Only built-ins have
+        # distinct wire IDs that can identify them without it.
+        if info.transfer_backend != self.transfer_backend and (
             info.transfer_backend is not None
-            and info.transfer_backend != self.transfer_backend
+            or self.wire_codec.transport == TransportId.EXTERNAL
         ):
             logger.error(
                 f"Transfer backend mismatch: prefill server {bootstrap_addr} uses "

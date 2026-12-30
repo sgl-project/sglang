@@ -17,7 +17,6 @@ import numpy as np
 
 from sglang.srt.disaggregation.common.messages import Inbound, WireError
 from sglang.srt.disaggregation.common.negotiation import SupportedVersions, WireVersion
-from sglang.srt.disaggregation.registry import TransportId as TransportId
 
 # ======== hv1 header ========
 
@@ -25,6 +24,19 @@ WIRE_MARKER = 0xFF
 # Marker, Header Ver, Trans, Msg Type, Transport Ver, Reserved; big-endian.
 _HEADER = struct.Struct(">BBBBHH")
 HEADER_SIZE = _HEADER.size
+
+
+class TransportId(enum.IntEnum):
+    FAKE = 0
+    MOONCAKE = 1
+    NIXL = 2
+    MORI = 3
+    ASCEND = 4
+    EXTERNAL = 255
+
+    @classmethod
+    def for_backend(cls, name: str) -> TransportId:
+        return next((item for item in cls if item.name.lower() == name), cls.EXTERNAL)
 
 
 class MsgType(enum.IntEnum):
@@ -67,7 +79,7 @@ class WireCodec:
     def __init__(
         self,
         *,
-        transport: int,
+        transport: TransportId,
         versions: SupportedVersions,
         bodies: Dict[Tuple[MsgType, int], Type[msgspec.Struct]],
     ):
@@ -145,7 +157,9 @@ class WireCodec:
         if reserved != 0:
             raise WireError(f"reserved header field {reserved}")
         if transport != self.transport:
-            raise WireError(f"transport {transport}, expected {self.transport}")
+            raise WireError(
+                f"transport {transport}, expected {self.transport.name.lower()}"
+            )
         version = self._accepted.get((header_ver, transport_ver))
         if version is None:
             raise WireError(
