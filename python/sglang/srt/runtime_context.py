@@ -30,6 +30,7 @@ import logging
 import math
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
@@ -723,6 +724,16 @@ class Resources(_FlagGroupBase):
     # Accessors with bespoke semantics (grow-only, per-device keys) manage
     # their entries directly.
     buffers: dict = msgspec.field(default_factory=dict)
+    cpu_video_executor: ThreadPoolExecutor = msgspec.field(
+        default_factory=lambda: ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="sglang-cpu-video"
+        )
+    )
+    cpu_video_admission_executor: ThreadPoolExecutor = msgspec.field(
+        default_factory=lambda: ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="sglang-cpu-video-admission"
+        )
+    )
     # Persistent reusable CUDA events for non-EP DP TBO, keyed by
     # (kind, subbatch) — see dp_attention._tbo_event for why reuse matters.
     tbo_event_pool: dict = msgspec.field(default_factory=dict)
@@ -794,6 +805,8 @@ class ForwardFlags:
         "attn_tp_sequence_sharded": False,
         # Physical token rows in TP rank order for the current Ascend MoE call.
         "ascend_allgather_row_sizes": None,
+        # Scoped to one Ascend 950 MoE call, from routing through combine.
+        "npu_mega_moe_shared_args": None,
         # One-shot NPU router contract: TopK emits valid, distinct expert ids on
         # every row (including zero-weight padded rows). Consumed by ascend_ops.
         "npu_moe_valid_topk_ids": False,
@@ -823,6 +836,7 @@ class ForwardFlags:
             "sp_active",
             "attn_tp_sequence_sharded",
             "moe_input_attn_tp_sliced",
+            "npu_mega_moe_shared_args",
             "npu_moe_valid_topk_ids",
         }
     )
