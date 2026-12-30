@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import math
-
 import torch
 
 from sglang.kernels.ops.attention import ssa2_prepare
@@ -23,40 +21,13 @@ def gqa_video_attention(
     k: torch.Tensor,
     v: torch.Tensor,
     *,
-    grid: tuple[int, int, int],
-    sparsity: float,
+    partition: tuple[int, int, int],
     dense,
     sinks: torch.Tensor,
-) -> torch.Tensor | None:
+) -> torch.Tensor:
     """Run one KV group at a time, sharing the dense context across groups."""
-    frame_tokens = grid[1] * grid[2]
-    video_tokens = math.prod(grid)
-    blocks = video_tokens // 64
-    n = blocks * 64
-    keep = blocks - math.floor(sparsity * blocks)
+    n, keep, frame_tokens = partition
     group = 8
-    if (
-        not q.is_cuda
-        or any(t.device != q.device or t.dtype != torch.bfloat16 for t in (q, k, v))
-        or q.shape[-1] != 128
-        or k.shape != v.shape
-        or q.shape[::2] != k.shape[::2]
-        or q.shape[1] != group * k.shape[1]
-        or sinks.shape != (q.shape[1],)
-        or sinks.device != q.device
-        or video_tokens > q.shape[0]
-        or n >= q.shape[0]
-        or min(grid) < 1
-        or not 12 <= keep < blocks
-        or group * blocks * blocks >= 2**31
-    ):
-        return None
-    sm = torch.cuda.get_device_capability(q.device)
-    if sm not in ((9, 0), (10, 0), (10, 3), (12, 0)):
-        return None
-    if sm != (10, 3) and n * group * 384 >= 2**31:
-        return None
-
     with torch.cuda.device(q.device):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("SSA2 requires eager attention")
