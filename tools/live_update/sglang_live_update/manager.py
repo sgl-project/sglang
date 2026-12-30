@@ -226,6 +226,8 @@ class RankUpdater:
         if not journal or journal.plan != tx.plan or epoch and epoch != journal.id:
             raise RuntimeError("Lost rank undo journal")
         journal.undo()
+        if late_builds:
+            self.adapters["cuda_jit"].restore_late(late_builds)
         tx.kernels.clear()
 
     def _retire_graphs(self, tx, epoch):
@@ -591,7 +593,8 @@ class LiveUpdateManager:
             ]
             if not paths:
                 continue
-            batch = adapter.prepare(view, paths, update.loaded_kernels)
+            extra = {"deadline_s": _remaining(end)} if family == "cuda_jit" else {}
+            batch = adapter.prepare(view, paths, update.loaded_kernels, **extra)
             if not batch or any(b.family != family for b in batch):
                 raise _Failure("build_failed", f"No verified {family} builds")
             builds.extend(batch)
@@ -727,6 +730,23 @@ class LiveUpdateManager:
                 ):
                     raise _Failure("stale_history", "Invalid restart inverse")
                 return
+            paths = [
+                p for p, family in old.plan.kernel_families if family == "cuda_jit"
+            ]
+            inventory = _inventory(fresh)
+            if paths and inventory != old.loaded_kernels:
+                view = self.tree.stage_for_plan(_patch(change.new), self.digest)
+                late = self.adapters["cuda_jit"].prepare(
+                    view,
+                    paths,
+                    inventory,
+                    deadline_s=_remaining(end),
+                    undo_inventory=old.loaded_kernels,
+                )
+                view.verify_staged()
+                change.prepared = msgspec.structs.replace(
+                    old, kernel_builds=tuple(late)
+                )
             return
         checked = self._preview(
             change.new, change.roster, records, change.epoch, old.plan.reload_weights
@@ -900,6 +920,9 @@ class LiveUpdateManager:
                     )
                     and isinstance(exc, _Failure)
                     and exc.code == "swap_failed"
+                    and not any(
+                        b.family == "cuda_jit" for b in change.prepared.kernel_builds
+                    )
                 ):
                     try:
                         restored = self._restore_rejected(

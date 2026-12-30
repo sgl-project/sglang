@@ -181,6 +181,12 @@ def test_partial_configs_never_opt_in(cfg):
     assert live_update_enabled_of(NS(enable_live_update=True))
 
 
+def test_launch_registers_kernel_adapters():
+    from sglang_live_update.host import default_kernel_adapters
+
+    assert {a.family for a in default_kernel_adapters()} == {"triton.jit", "cuda_jit"}
+
+
 def test_worker_rebuilds_graphs_before_prewarming(monkeypatch):
     from sglang_live_update.worker import SchedulerAdapter
 

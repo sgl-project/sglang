@@ -8,6 +8,7 @@ from types import ModuleType, SimpleNamespace
 import msgspec
 import pytest
 import torch
+from sglang_live_update import cuda_jit_adapter as cuda
 from sglang_live_update import package_root, recorder, stages, swap
 from sglang_live_update.host import Admission, LiveUpdateMiddleware
 from sglang_live_update.kernels import KernelBuild, TritonKernelAdapter
@@ -332,6 +333,57 @@ def test_triton_does_not_execute_module_and_activation_is_atomic(tmp_path, monke
     assert modules[0].op.fn(2) == 11
     adapter.activate(undo)
     assert modules[0].op.fn(2) == 3
+
+
+def test_cached_cuda_export_follows_verified_binding_and_manifest(
+    tmp_path, monkeypatch
+):
+    runtime = cuda._Bindings()
+    monkeypatch.setattr(cuda, "_RUNTIME", runtime)
+    history = []
+    monkeypatch.setattr(
+        recorder, "replace_cuda_jit_spec", lambda sid, token: history.append(token)
+    )
+
+    def build(i):
+        f = tmp_path / f"kernel{i}.so"
+        f.write_bytes(bytes([i]))
+        sha = hashlib.sha256(f.read_bytes()).hexdigest()
+        return cuda.JitManifest(
+            spec_id="k",
+            spec_json="{}",
+            deps=(("test.cuh", "s"),),
+            digest=f"build:deps:{sha}",
+            so_path=str(f),
+            binary_sha256=sha,
+            exports=("run",),
+        )
+
+    old, new = build(1), build(2)
+    previous = cuda._write_manifest(tmp_path / "original.json", old)
+    b = cuda._ActiveBinding(
+        build=old.build(True),
+        manifest=old,
+        manifest_path=str(previous),
+        module=SimpleNamespace(run=lambda: 1),
+    )
+    runtime.active["k"] = runtime.resident["k", old.digest] = b
+    adapter = cuda.CudaJitKernelAdapter(
+        module_loader=lambda _: SimpleNamespace(run=lambda: 2)
+    )
+    fn = cuda._LiveJitModuleProxy("k").run
+    sidecar = cuda._sidecar_path(tmp_path / "kernel2.so")
+    cuda._write_manifest(
+        sidecar, msgspec.structs.replace(new, binary_sha256="tampered")
+    )
+    with pytest.raises(RuntimeError):
+        adapter.activate([new.build()])
+    assert fn() == 1
+    cuda._write_manifest(sidecar, new)
+    undo = adapter.activate([new.build()])
+    assert fn() == 2
+    adapter.activate(undo)
+    assert fn() == 1 and history[-1] == cuda.make_manifest_token("k", previous)
 
 
 def test_http_object_and_websocket_root_path():
@@ -1534,6 +1586,21 @@ def test_http_auto_deadline_and_explicit_restart_bound(engine, monkeypatch):
     assert mgr.restart().success and mgr.status().ready and budgets[-1] > 1000
 
 
+def test_jit_manifest_publish_failure_keeps_existing_file(tmp_path, monkeypatch):
+    target = tmp_path / "specialization.json"
+    target.write_bytes(b"original")
+
+    def failed_replace(src, dst):
+        assert dst == target
+        raise OSError("publication failed")
+
+    monkeypatch.setattr(cuda.os, "replace", failed_replace)
+    with pytest.raises(OSError, match="publication failed"):
+        cuda._write_manifest(target, {"version": 2})
+    assert target.read_bytes() == b"original"
+    assert list(tmp_path.iterdir()) == [target]
+
+
 def test_python_swap_compiles_once_and_rolls_back(monkeypatch):
     old = "def run(): return 1"
     new = "def run(): return 2"
@@ -1688,6 +1755,46 @@ def test_disk_reload_replaces_resolved_worker_source_only():
     assert resolution_result(args, "model_path") == "A"
     assert resolution_result(handles.server_args, "model_path") == "B"
     assert handles.disk_source == ("B", "safetensors", "version-B")
+
+
+def test_late_jit_undo_builds_only_new_dependent_variants(tmp_path, monkeypatch):
+    path = "kernels/jit/csrc/example.cuh"
+    tree = SourceTree(str(tmp_path / "pkg"))
+    tree.write({path: "new"})
+    view = tree.stage_for_plan({path: b"old"}, tree.digest())
+    adapter = cuda.CudaJitKernelAdapter()
+
+    def token(sid, dep):
+        m = cuda.JitManifest(
+            spec_id=sid,
+            spec_json="{}",
+            deps=((dep, "new"),),
+            digest="new",
+            so_path="",
+            binary_sha256="",
+            exports=("run",),
+        )
+        return cuda.make_manifest_token(sid, cuda._write_manifest(tmp_path / sid, m))
+
+    original = (cuda.CUDA_JIT_INVENTORY_TOKEN, token("early", path))
+    unrelated = (*original, token("other", "kernels/jit/csrc/other.cuh"))
+    assert adapter.prepare(view, [path], unrelated, undo_inventory=original) == []
+
+    def compile_late(live, staged, artifacts, jobs, deadline_s):
+        assert [job.spec_id for job in jobs] == ["late"]
+        assert (staged / "csrc/example.cuh").read_bytes() == b"old"
+        raise RuntimeError("stop before native compilation")
+
+    monkeypatch.setattr(adapter, "_compile_batch", compile_late)
+    with pytest.raises(RuntimeError, match="stop before native compilation"):
+        adapter.prepare(
+            view,
+            [path],
+            (*unrelated, token("late", path)),
+            undo_inventory=original,
+        )
+    with pytest.raises(RuntimeError, match="Incomplete CUDA JIT undo"):
+        adapter.prepare(view, [path], (), undo_inventory=original)
 
 
 def test_rmsnorm_rebuild_clears_derived_dispatch_only(monkeypatch):

@@ -790,6 +790,118 @@ def test_p1_1_nested_recorder_scopes_preserve_both_stages(tmp_path):
         recorder._STATE = old_state
 
 
+def test_p1_2_p1_3_p1_4_p1_5_p1_6_regressions(tmp_path):
+    # P1-3: new private helper with literal defaults preserves defaults!
+    old_h = "def f(x):\n    return x\n"
+    new_h = "def _scale(x, gain=3, *, bias=1):\n    return x * gain + bias\ndef f(x):\n    return _scale(x)\n"
+    hf = tmp_path / "helper_def.py"
+    hf.write_text(old_h, encoding="utf-8")
+    hmod = types.ModuleType("helper_def_mod")
+    hmod.__file__ = str(hf)
+    exec(compile(old_h, str(hf), "exec", dont_inherit=True), vars(hmod))
+    rep = swap.apply(hmod, old_h, new_h)
+    assert hmod.f(4) == 13
+    swap.rollback(rep)
+    assert hmod.f(4) == 4
+
+    # P1-4: _sglang_cache_clear (cache_once) invalidated on swap & rollback!
+    old_c = (
+        "from sglang.kernels.jit.utils.common import cache_once\n"
+        "@cache_once\n"
+        "def sched(n):\n"
+        "    return 128 if n < 128 else 256\n"
+    )
+    new_c = (
+        "from sglang.kernels.jit.utils.common import cache_once\n"
+        "@cache_once\n"
+        "def sched(n):\n"
+        "    return 256 if n < 256 else 512\n"
+    )
+    cf = tmp_path / "cache_once_mod.py"
+    cf.write_text(old_c, encoding="utf-8")
+    cmod = types.ModuleType("cache_once_test_mod")
+    cmod.__file__ = str(cf)
+    exec(compile(old_c, str(cf), "exec", dont_inherit=True), vars(cmod))
+    assert cmod.sched(64) == 128
+    rep_c = swap.apply(cmod, old_c, new_c)
+    assert cmod.sched(64) == 256
+    swap.rollback(rep_c)
+    assert cmod.sched(64) == 128
+
+    # P1-5: native .cuh edit with backend_certified=False must escalate to WARM_RESTART!
+    pkg = tmp_path / "sglang_p15"
+    cuh = pkg / "kernels/jit/csrc/elementwise/rmsnorm.cuh"
+    cuh.parent.mkdir(parents=True)
+    cuh.write_text("// v1\n", encoding="utf-8")
+    tree = SourceTree(str(pkg))
+    recs, roster = _make_records(rank_loaded=("srt/layers/layernorm.py",))
+    from sglang_live_update.cuda_jit_adapter import CudaJitKernelAdapter
+
+    p_uncert = plan.plan(
+        [
+            FileChange(
+                path="kernels/jit/csrc/elementwise/rmsnorm.cuh",
+                old="// v1\n",
+                new="// v2\n",
+            )
+        ],
+        recs,
+        tree,
+        (CudaJitKernelAdapter(),),
+        roster,
+        backend_certified=False,
+        allow_live_runtime=True,
+    )
+    assert not p_uncert.live_eligible and p_uncert.level == Level.WARM_RESTART
+
+    # P1-6: loaded multimodal processor escalates to FULL_RESTART!
+    mm_recs, mm_roster = _make_records(
+        http_loaded=("srt/multimodal/processors/llava.py",)
+    )
+    p_mm = plan.plan(
+        [
+            FileChange(
+                path="srt/multimodal/processors/llava.py",
+                old="def f():\n    return 1\n",
+                new="def f():\n    return 2\n",
+            )
+        ],
+        mm_recs,
+        expected_processes=mm_roster,
+        backend_certified=True,
+        allow_live_runtime=True,
+    )
+    assert not p_mm.live_eligible and p_mm.level == Level.FULL_RESTART
+
+    # P1-2: undo_covered rejects if previously unloaded file became loaded!
+    prev_plan = plan.plan(
+        [
+            FileChange(
+                path="srt/layers/lazy_mod.py",
+                old="def f():\n    return 1\n",
+                new="def f():\n    return 2\n",
+            )
+        ],
+        recs,
+        expected_processes=roster,
+        backend_certified=True,
+        allow_live_runtime=True,
+    )
+    assert prev_plan.level == Level.SWAP_ONLY
+    recs_after, roster_after = _make_records(
+        rank_loaded=("srt/layers/layernorm.py", "srt/layers/lazy_mod.py")
+    )
+    assert (
+        plan.undo_covered(
+            prev_plan,
+            {"srt/layers/lazy_mod.py": "def f():\n    return 2\n"},
+            recs_after,
+            roster_after,
+        )
+        is False
+    )
+
+
 def test_p0_1_p0_2_p0_3_p0_7_transaction_consistency(tmp_path):
     pkg = tmp_path / "sglang_tx"
     http_rel = "srt/entrypoints/http_tx.py"
