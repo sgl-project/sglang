@@ -91,6 +91,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
     UsageInfo,
+    has_answer_grammar,
 )
 from sglang.srt.entrypoints.openai.responses_adapters import (
     custom_tool_description,
@@ -983,16 +984,12 @@ class OpenAIServingResponses(OpenAIServingChat):
 
             assert len(generators) == 1
             (result_generator,) = generators
-            if (
-                processed_messages is not None
-                and processed_messages.uses_response_template
-            ):
-                try:
-                    self._set_turn_parser_context(
-                        request, adapted_request, processed_messages
-                    )
-                except ValueError as e:
-                    return self.create_error_response(str(e))
+            try:
+                self._set_turn_parser_context(
+                    request, adapted_request, processed_messages
+                )
+            except ValueError as e:
+                return self.create_error_response(str(e))
 
             # Store the input messages
             persist = self.enable_response_store and bool(request.store)
@@ -1130,22 +1127,30 @@ class OpenAIServingResponses(OpenAIServingChat):
         self,
         request: ResponsesRequest,
         adapted_request: GenerateReqInput,
-        processed_messages: MessageProcessingResult,
+        processed_messages: Optional[MessageProcessingResult],
     ) -> None:
-        """Hand the response-template parser the grammar one turn renders under."""
-        self._set_response_parser_context(
-            request,
-            adapted_request,
-            tool_call_constraint=processed_messages.tool_call_constraint,
-            tools=(
-                self._response_tools_to_chat_tools(request)
-                if self.tool_call_parser and request.tool_choice != "none"
-                else []
-            ),
-            template_tool_call_grammar=processed_messages.template_tool_call_grammar,
-            message_start_tool_call_constraint=(
-                processed_messages.message_start_tool_call_constraint
-            ),
+        """Hand the response parsers the grammar one turn renders under."""
+        if processed_messages is not None and processed_messages.uses_response_template:
+            self._set_response_parser_context(
+                request,
+                adapted_request,
+                tool_call_constraint=processed_messages.tool_call_constraint,
+                tools=(
+                    self._response_tools_to_chat_tools(request)
+                    if self.tool_call_parser and request.tool_choice != "none"
+                    else []
+                ),
+                template_tool_call_grammar=processed_messages.template_tool_call_grammar,
+                message_start_tool_call_constraint=(
+                    processed_messages.message_start_tool_call_constraint
+                ),
+            )
+        # Match the tokenizer manager's effective sampling parameters.
+        request._answer_grammar = has_answer_grammar(
+            {
+                **(get_serving().preferred_sampling_params or {}),
+                **adapted_request.sampling_params,
+            }
         )
 
     def _adapted_request(
@@ -1449,7 +1454,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                         request,
                         final_res["text"],
                     ),
-                    tokenizer,
                     output_logprobs=output_logprobs,
                     require_reasoning=require_reasoning,
                     output_ids=final_res.get("output_ids"),
@@ -1676,7 +1680,6 @@ class OpenAIServingResponses(OpenAIServingChat):
         self,
         request: ResponsesRequest,
         final_output: Any,
-        tokenizer: Any,
         output_logprobs: Optional[list] = None,
         *,
         require_reasoning: bool,
@@ -1697,6 +1700,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     self._tool_call_parsing_enabled(request, chat_tools)
                     and not required_json
                 ),
+                tools=chat_tools,
             )
             seg_fn = getattr(encoding_output, "parse_responses_segments", None)
             if not required_json and seg_fn is not None:
@@ -1762,9 +1766,12 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ),
                 request=request,
                 tokenizer=self.tokenizer_manager.tokenizer,
+                eos_token_ids=self.tokenizer_manager.model_config.hf_eos_token_id,
                 tool_call_parser_active=bool(self.tool_call_parser and tool_parsing),
             )
-            reasoning_content, content = reasoning_parser.parse_non_stream(final_output)
+            reasoning_content, content = reasoning_parser.parse_non_stream(
+                final_output, finish_reason=finish_reason
+            )
             tool_parsing = tool_parsing and not self._answer_started(reasoning_parser)
             response_unwrapped = (
                 self.reasoning_parser == "kimi_k3"
@@ -3209,7 +3216,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 sampling_params,
                 result_generator,
                 model_name,
-                tokenizer,
                 request_metadata,
                 created_time,
                 require_reasoning=require_reasoning,
@@ -3251,7 +3257,6 @@ class OpenAIServingResponses(OpenAIServingChat):
         sampling_params: Any,
         result_generator: AsyncIterator[Any],
         model_name: str,
-        tokenizer: Any,
         request_metadata: RequestResponseMetadata,
         created_time: Optional[int] = None,
         *,
@@ -3323,6 +3328,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     self._tool_call_parsing_enabled(request, chat_tools)
                     and not required_json
                 ),
+                tools=chat_tools,
             )
             if encoding_output is not None
             else None
@@ -3366,6 +3372,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ),
                 request=request,
                 tokenizer=self.tokenizer_manager.tokenizer,
+                eos_token_ids=self.tokenizer_manager.model_config.hf_eos_token_id,
                 tool_call_parser_active=isinstance(tool_parser, FunctionCallParser),
             )
         inline_think_splitter = (
@@ -3752,7 +3759,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         )
                         if flush:
                             end_reasoning, end_normal = (
-                                reasoning_parser_obj.parse_stream_end()
+                                reasoning_parser_obj.parse_stream_end(finish_reason)
                             )
                             if end_reasoning:
                                 reasoning_chunk = (
@@ -4602,10 +4609,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             background=False,
             require_reasoning=processed_messages.require_reasoning,
         )
-        if processed_messages.uses_response_template:
-            self._set_turn_parser_context(
-                turn_request, adapted_request, processed_messages
-            )
+        self._set_turn_parser_context(turn_request, adapted_request, processed_messages)
 
         final_res = None
         async for res in self.tokenizer_manager.generate_request(
@@ -4626,7 +4630,6 @@ class OpenAIServingResponses(OpenAIServingChat):
             self._settle_response_template_stop(
                 text, state.finish_reason, turn_request, text
             ),
-            tokenizer,
             output_logprobs=None,
             require_reasoning=processed_messages.require_reasoning,
             output_ids=final_res.get("output_ids"),

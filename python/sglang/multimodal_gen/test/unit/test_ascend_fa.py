@@ -48,7 +48,6 @@ def adapter(monkeypatch):
     sdk = ModuleType("mindiesd")
     sdk.quant_attention = provider
     monkeypatch.setitem(sys.modules, "mindiesd", sdk)
-    monkeypatch.setattr(AscendFAImpl, "_rot_matrices", {})
     monkeypatch.setattr(AscendQuantAttention, "_rot_matrices", {})
 
     with ExitStack() as contexts:
@@ -91,19 +90,21 @@ def test_dispatch_preserves_inputs_and_rotates_once(
 
 def test_offline_rotation_is_respected_and_conflicts_rejected(adapter):
     config, provider, build = adapter
-    offline = SimpleNamespace(use_offline_qk_rotation=True)
-    impl = build(quant_config=offline)
+    buffers = {}
+    impl = build(get_rotation_buffer=buffers.get)
+    buffers.update(q_rot=torch.eye(64), k_rot=-torch.eye(64))
     query = torch.randn(1, 7, 4, 64)
     impl.forward(query, query, query, None)
-    assert provider.call_args.args[0] is query
-    assert provider.call_args.kwargs["q_rot"] is None
+    assert provider.call_args.kwargs["q_rot"] is buffers["q_rot"]
+    assert provider.call_args.kwargs["k_rot"] is buffers["k_rot"]
+
     config["qk_rotation"] = True
-    impl = build(quant_config=offline)
+    impl = build(get_rotation_buffer=buffers.get)
     with pytest.raises(ValueError, match="offline"):
         impl.forward(query, query, query, None)
 
 
-def test_rotation_matches_ascend_fa_and_preserves_rng(adapter):
+def test_rotation_is_orthogonal_cached_and_preserves_rng(adapter):
     head_size = 64
     _, _, build = adapter
     state = torch.get_rng_state().clone()
@@ -111,9 +112,7 @@ def test_rotation_matches_ascend_fa_and_preserves_rng(adapter):
         get_forward_context().attn_metadata
     )
     assert torch.equal(state, torch.get_rng_state())
-    AscendFAImpl._ensure_rot_matrix(head_size)
     rotation = impl._rot_matrices[head_size]
-    assert torch.equal(rotation, AscendFAImpl._rot_matrices[head_size])
     torch.testing.assert_close(
         rotation @ rotation.T, torch.eye(head_size), atol=1e-6, rtol=1e-5
     )
@@ -472,32 +471,12 @@ def test_slicing_cannot_hide_extra_batches_or_tokens(adapter, packed, oversized)
 
 
 @pytest.fixture
-def legacy_native(monkeypatch, adapter):
+def native(monkeypatch, adapter):
     from sglang.multimodal_gen.runtime.layers.attention.backends import ascend_fa
 
     config, provider, build = adapter
     config.clear()
-    monkeypatch.setattr(ascend_fa.current_platform, "is_npu", lambda: True)
-    monkeypatch.setattr(
-        "sglang.srt.hardware_backend.npu.utils.is_ascend_950", lambda: True
-    )
-    monkeypatch.setenv("SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION", "true")
-    monkeypatch.setenv("SGLANG_DIFFUSION_MXFP8_FA_HEAD_CHUNK_SIZE", "4")
-    monkeypatch.setattr(torch, "float8_e8m0fnu", torch.uint8, raising=False)
-    quant = Mock(side_effect=lambda tensor, **kw: (tensor, torch.ones(1)))
-    native_mx = Mock(side_effect=lambda q, *a, **kw: (torch.zeros_like(q), None))
     native_float = Mock(side_effect=lambda q, *a, **kw: (torch.zeros_like(q), None))
-    monkeypatch.setattr(torch.ops.npu, "npu_dynamic_mx_quant", object(), raising=False)
-    monkeypatch.setattr(
-        torch.ops.npu, "npu_fused_infer_attention_score_v2", object(), raising=False
-    )
-    monkeypatch.setattr(
-        "sglang.srt.hardware_backend.npu.utils.is_npu_op_supported", lambda op: True
-    )
-    monkeypatch.setattr(ascend_fa, "dynamic_mx_quant", quant, raising=False)
-    monkeypatch.setattr(
-        ascend_fa, "fused_infer_attention_score_v2", native_mx, raising=False
-    )
     monkeypatch.setattr(
         ascend_fa, "fused_infer_attention_score", native_float, raising=False
     )
@@ -507,18 +486,16 @@ def legacy_native(monkeypatch, adapter):
         "fused_infer_attention_varlen",
         lambda q, k, v, *args, **kwargs: native_float(q, k, v, **kwargs)[0],
     )
-    return config, provider, build, quant, native_mx, native_float
+    return config, provider, build, native_float
 
 
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("scope", ["absent", "unrelated", "empty", "bf16", "cross"])
-def test_metadata_scope_preserves_native_dispatch(
-    monkeypatch, legacy_native, packed, scope
-):
+def test_metadata_scope_preserves_native_dispatch(monkeypatch, native, packed, scope):
     from sglang.multimodal_gen.runtime import server_args
     from sglang.multimodal_gen.runtime.layers.attention.backends import ascend_fa
 
-    config, sd, build, quant, native_mx, native_float = legacy_native
+    config, sd, build, native_float = native
     config["precision"] = "fp8"
     monkeypatch.setattr(
         server_args,
@@ -549,17 +526,14 @@ def test_metadata_scope_preserves_native_dispatch(
         else:
             actual = impl.forward(query[None], query[None], query[None], None)
     torch.testing.assert_close(actual, torch.zeros_like(actual))
-    expected_mx = scope in ("absent", "unrelated", "empty")
-    assert native_mx.call_count == int(expected_mx)
-    assert quant.call_count == 3 * int(expected_mx)
-    assert native_float.call_count == int(not expected_mx)
+    native_float.assert_called_once()
     sd.assert_not_called()
     loader.assert_not_called()
 
 
 @pytest.mark.parametrize("packed", [False, True])
-def test_metadata_changes_do_not_leak_between_calls(legacy_native, packed):
-    config, sd, build, _, native_mx, native_float = legacy_native
+def test_metadata_changes_do_not_leak_between_calls(native, packed):
+    config, sd, build, native_float = native
     config["precision"] = "mxfp8"
     impl = build()
     query = torch.randn(64, 4, 64)
@@ -595,60 +569,6 @@ def test_metadata_changes_do_not_leak_between_calls(legacy_native, packed):
                 actual, _reference(query[None], query[None], query[None], **options)[0]
             )
     native_float.assert_called_once()
-    native_mx.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "kind,packed,offline",
-    [("MXFP8Config", False, False), ("ModelSlimConfig", True, True)],
-)
-def test_legacy_mxfp8_stays_native_with_sdk_installed(
-    monkeypatch, legacy_native, kind, packed, offline
-):
-    from sglang.multimodal_gen.runtime.layers.attention.backends import ascend_fa
-
-    config, sd, build, quant, native_mx, native_float = legacy_native
-    loader = Mock(side_effect=AssertionError("Legacy FA must not load MindIE-SD"))
-    monkeypatch.setattr(ascend_fa, "load_mindiesd_quant_attention", loader)
-    qc = type(kind, (), {"use_offline_qk_rotation": offline})()
-    # Ulysses can reduce the head count passed to the kernel.
-    impl = build(num_heads=12, quant_config=qc)
-    assert impl._quant_scheme == "MXFP8" and impl._sd_executor is None
-    query = torch.randn(128, 6, 64)
-    original = query.clone()
-    if packed:
-        output = impl.forward_varlen(
-            query,
-            query,
-            query,
-            cu_seqlens=torch.tensor([0, 64, 128]),
-            cu_seqlens_host=(0, 64, 128),
-            max_seqlen=64,
-        )
-    else:
-        output = impl.forward(query[None], query[None], query[None], None)
-    assert output.shape == (query.shape if packed else query[None].shape)
-    assert [call.args[0].shape[1] for call in native_mx.call_args_list] == [4, 2]
-    lengths = [64, 128] if packed else [128]
-    for call in native_mx.call_args_list:
-        options = call.kwargs
-        assert (
-            options["num_query_heads"]
-            == options["num_key_value_heads"]
-            == call.args[0].shape[1]
-        )
-        assert options["actual_seq_qlen"] == options["actual_seq_kvlen"] == lengths
-        assert options["softmax_scale"] == impl.softmax_scale
-    expected = (
-        query if offline else query @ impl._get_rotation(query.device, query.dtype)
-    )
-    torch.testing.assert_close(quant.call_args_list[0].args[0], expected[:, :4])
-    torch.testing.assert_close(quant.call_args_list[3].args[0], expected[:, 4:])
-    torch.testing.assert_close(query, original)
-    assert quant.call_count == 6
-    loader.assert_not_called()
-    sd.assert_not_called()
-    native_float.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -658,8 +578,8 @@ def test_legacy_mxfp8_stays_native_with_sdk_installed(
         ("fp8", RuntimeError("operator execution failed")),
     ],
 )
-def test_sd_execution_failure_never_retries_native(legacy_native, precision, error):
-    config, sd, build, quant, native_mx, native_float = legacy_native
+def test_sd_execution_failure_never_retries_native(native, precision, error):
+    config, sd, build, native_float = native
     config.update(precision=precision)
     sd.side_effect = error
     impl = build(quant_config=type("MXFP8Config", (), {})())
@@ -669,38 +589,16 @@ def test_sd_execution_failure_never_retries_native(legacy_native, precision, err
     assert caught.value is error
     sd.assert_called_once()
     assert sd.call_args.kwargs["precision"] == precision
-    for native in (quant, native_mx, native_float):
-        native.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "case", ["disabled", "unquantized", "causal", "cross", "unaligned"]
-)
-def test_legacy_nonquantized_calls_remain_native_float(
-    monkeypatch, legacy_native, case
-):
-    _, sd, build, quant, native_mx, native_float = legacy_native
-    qc = None if case == "unquantized" else type("MXFP8Config", (), {})()
-    if case == "disabled":
-        monkeypatch.setenv("SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION", "false")
-    impl = build(
-        quant_config=qc, causal=case == "causal", is_cross_attention=case == "cross"
-    )
-    query = torch.randn(1, 65 if case == "unaligned" else 64, 4, 64)
-    impl.forward(query, query, query, None)
-    sd.assert_not_called()
-    quant.assert_not_called()
-    native_mx.assert_not_called()
-    native_float.assert_called_once()
+    native_float.assert_not_called()
 
 
 @pytest.mark.parametrize(
     "failure", [ImportError("missing SDK"), OSError("missing shared library")]
 )
-def test_sd_dependency_failure_never_falls_back(monkeypatch, legacy_native, failure):
+def test_sd_dependency_failure_never_falls_back(monkeypatch, native, failure):
     from sglang.multimodal_gen.runtime.layers.attention.backends import ascend_fa
 
-    config, sd, build, quant, native_mx, native_float = legacy_native
+    config, sd, build, native_float = native
     config["precision"] = "fp8"
     loader = Mock(side_effect=failure)
     monkeypatch.setattr(ascend_fa, "load_mindiesd_quant_attention", loader)
@@ -711,7 +609,7 @@ def test_sd_dependency_failure_never_falls_back(monkeypatch, legacy_native, fail
         impl.forward(query, query, query, None)
     assert caught.value is failure
     loader.assert_called_once()
-    for operator in (sd, quant, native_mx, native_float):
+    for operator in (sd, native_float):
         operator.assert_not_called()
 
 

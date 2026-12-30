@@ -3,10 +3,10 @@
 import unittest
 from types import SimpleNamespace
 
+import msgspec
 import torch
 from test_declared_parts import _build
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -137,11 +137,14 @@ class TestPLEStateCoordinates(unittest.TestCase):
                     )
                 )
             ),
-            envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.override(fast),
         ):
             batch = _prepare_ple_batch(
                 fb.input_ids, fb, ngram_size=4, ngram_eos_token_id=17
             )
+            self.assertTrue(batch.use_decode_fast_path)
+            if not fast:
+                # Exercise the general state update with the same one-token rows.
+                batch = msgspec.structs.replace(batch, use_decode_fast_path=False)
             torch.testing.assert_close(
                 batch.ngram_context, torch.cat((history, fb.input_ids[:, None]), 1)
             )

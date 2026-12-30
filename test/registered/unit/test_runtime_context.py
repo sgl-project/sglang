@@ -108,6 +108,7 @@ GROUP_STAMPS = {
     "moe_dp_group": "_MOE_DP",
     "moe_tp_group": "_MOE_TP",
     "attn_tp_group": "_ATTN_TP",
+    "dp_lane_group": "_DP_LANE",
     "attn_cp_group": "_ATTN_CP",
     "shared_experts_tp_group": "_SHARED_EXPERTS_TP",
     "lm_head_vp_group": "_LM_HEAD_VP",
@@ -1999,6 +2000,7 @@ class TestDerivedWidths(_IsolatedOverrides):
         ):
             mock_world_group.return_value = Mock(device_group=Mock(), local_rank=0)
             parallel_state.initialize_model_parallel()
+            self.assertIsNone(get_parallel().dp_lane_group)
             for name, global_name in GROUP_STAMPS.items():
                 built = getattr(parallel_state, global_name)
                 if built is not None:
@@ -2468,6 +2470,8 @@ class TestWhoAnswersDuringADraftScope(CustomTestCase):
         self.assertEqual(get_parallel().attn_dp_size, 2)
         self.assertEqual(get_parallel().attn_tp_size, 2)
 
+        lane = self._group(world_size=2, rank=0)
+        get_parallel().override_permanently(dp_lane_group=lane)
         group = self._group(world_size=2, rank=1)
         with parallel_state.patch_tensor_parallel_group(group, owns_attention=True):
             parallel = get_parallel()
@@ -2478,6 +2482,7 @@ class TestWhoAnswersDuringADraftScope(CustomTestCase):
             self.assertEqual(parallel.attn_dp_rank, 0)
             self.assertEqual(parallel.attn_cp_size, 1)
             self.assertEqual(parallel.attn_cp_rank, 0)
+            self.assertIsNone(parallel.dp_lane_group)
             # The scope leaves the deployment's DP rank count alone.
             self.assertEqual(parallel.num_dp_ranks, 2)
             self.assertEqual(
@@ -2486,6 +2491,7 @@ class TestWhoAnswersDuringADraftScope(CustomTestCase):
             )
         self.assertEqual(get_parallel().attn_dp_size, 2)
         self.assertEqual(get_parallel().num_dp_ranks, 2)
+        self.assertIs(get_parallel().dp_lane_group, lane)
 
     def test_a_full_width_swap_leaves_the_attention_layout_alone(self):
         from sglang.srt.distributed import parallel_state

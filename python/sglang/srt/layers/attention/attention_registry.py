@@ -281,6 +281,11 @@ def create_ascend_backend(runner):
 
 @register_attention_backend("dsa")
 def create_dsa_backend(runner):
+    if getattr(runner.model_config, "ling_sparse_config", None) is not None:
+        from sglang.srt.layers.attention.ling.csa_attention import LingCSABackend
+
+        return LingCSABackend(runner)
+
     if _is_sail:
         from sglang.srt.hardware_backend.sail.attention.dsa_backend import (
             SailDeepseekSparseAttnBackend,
@@ -300,6 +305,13 @@ def create_qsa_backend(runner):
     )
 
     return QwenSparseAttnBackend(runner)
+
+
+@register_attention_backend("sparse_mqa")
+def create_sparse_mqa_backend(runner):
+    from sglang.srt.layers.attention.sparse_mqa_backend import SparseMqaAttnBackend
+
+    return SparseMqaAttnBackend(runner)
 
 
 @register_attention_backend("dsv4")
@@ -749,6 +761,14 @@ def create_intel_xpu_backend(runner):
 @register_attention_backend("mlu")
 def create_mlu_backend(runner):
     if runner.use_mla_backend:
+        from sglang.srt.configs.model_config import is_deepseek_dsa
+
+        if is_deepseek_dsa(runner.model_config.hf_config):
+            from sglang.srt.hardware_backend.mlu.attention.dsa_backend import (
+                MLUDSABackend,
+            )
+
+            return MLUDSABackend(runner)
         from sglang.srt.hardware_backend.mlu.attention.mla_backend import (
             MLUMLABackend,
         )

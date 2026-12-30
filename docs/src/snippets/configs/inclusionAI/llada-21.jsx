@@ -73,7 +73,7 @@ export const config = (() => {
       args.push(`--attention-backend flashinfer`);
     }
 
-    let cmd = 'python -m sglang.launch_server \\\n';
+    let cmd = 'sglang serve \\\n';
     cmd += `  ${args.join(' \\\n  ')}`;
 
     return cmd;

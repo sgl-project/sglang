@@ -27,6 +27,11 @@ class TorchFlexAttnBackend(AttentionBackend):
         torch._dynamo.config.cache_size_limit = 1024
         torch._dynamo.config.accumulated_cache_size_limit = 1024
 
+    def get_cuda_graph_seq_len_fill_value(self):
+        # No CUDA graph here; the eager warmup still sizes its dummy decode
+        # buffers with this value.
+        return 1
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
         # TODO: find a more elegant way to save memory
@@ -179,7 +184,6 @@ class TorchFlexAttnBackend(AttentionBackend):
         seq_lens: torch.Tensor,
         scaling=None,
         enable_gqa=False,
-        causal=False,
     ):
         """Run the decode forward by using torch flex attention op.
 
@@ -193,7 +197,6 @@ class TorchFlexAttnBackend(AttentionBackend):
             seq_lens: [num_seqs]
             scaling: float or None
             enable_gqa: bool
-            causal: bool
 
         Returns:
             output: [num_tokens, num_heads, head_size]
@@ -322,7 +325,6 @@ class TorchFlexAttnBackend(AttentionBackend):
             forward_batch.seq_lens,
             scaling=layer.scaling,
             enable_gqa=use_gqa,
-            causal=False,
         )
 
         return o
