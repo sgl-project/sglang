@@ -56,6 +56,12 @@ def allocate_decode_receive(
             (req.kv.req_pool_idx, slice(0, prefix_len)), prefix_indices
         )
 
+    if total_prefix_len > prefix_len:
+        # A recycled request row must not expose the old slots during load-back.
+        memory.requests.write(
+            (req.kv.req_pool_idx, slice(prefix_len, total_prefix_len)), 0
+        )
+
     # TODO(retraction): when retraction is implemented with radix cache
     # awareness, a retracted request should re-match the tree here
     # instead of re-allocating from scratch. See move_resumed.

@@ -79,6 +79,7 @@ def _decode_probe(page_size, kv_events, batch_exists, consumes_kv_hints=True):
     cache.tree_core = SimpleNamespace(
         enable_storage=True, is_eagle=False, kv_events=kv_events
     )
+    cache.is_mamba_enabled = cache.request_mamba_only = False
     cache.page_size = cache.prefetch_threshold = page_size
     cache._all_reduce_attn_groups = Mock()
     cache.prefix_device_indices = lambda req: torch.arange(page_size)
@@ -210,6 +211,7 @@ class TestDecodeHiCacheTreeCore(CustomTestCase):
 
     def test_stale_prefetch_anchor_degrades_to_l2(self):
         tree_cache = SimpleNamespace(
+            page_size=2,
             tree_core=SimpleNamespace(is_eagle=False),
             hicache_storage_pass_prefix_keys=True,
             ongoing_prefetch={},
@@ -232,10 +234,12 @@ class TestDecodeHiCacheTreeCore(CustomTestCase):
             l3_storage_hit_length=2,
             last_device_node=11,
             last_host_node=22,
+            align_size=tree_cache.page_size,
         )
 
         DecodeHiCachePreallocMixin._start_hicache_prefetch(harness, req, prefix_match)
 
+        self.assertEqual(prefix_match.l2_host_hit_length, 2)
         self.assertEqual(prefix_match.l3_storage_hit_length, 0)
         self.assertFalse(prefix_match.prefetch_registered)
         tree_cache.get_prefix_hash_values.assert_not_called()
