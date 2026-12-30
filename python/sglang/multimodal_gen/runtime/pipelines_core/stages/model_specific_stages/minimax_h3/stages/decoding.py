@@ -333,7 +333,6 @@ def _to_pinned_cpu(tensor: torch.Tensor) -> torch.Tensor:
     return buf
 
 
-
 class MiniMaxH3DecodingStage(DecodingStage):
     def __init__(self, video_vae, audio_vae) -> None:
         """``audio_vae=None`` selects the audio-free image release output."""
