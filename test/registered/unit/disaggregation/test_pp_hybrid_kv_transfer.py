@@ -775,6 +775,104 @@ class TestMoriMhaKvKeySlices(CustomTestCase):
         manager._local_keys = SimpleNamespace(kv=src)
         return self.manager_cls._get_mha_kv_key_slices(manager, dst)
 
+    def test_grouped_stage_writes_only_its_layers_and_requested_heads(self):
+        """The draft page can be twice as wide as a target page. Both must
+        land on the correct head group, layer and nonzero destination page."""
+        for window in (False, True):
+            with self.subTest(window=window):
+                self._check_grouped_stage(window)
+
+    def _check_grouped_stage(self, window):
+        from sglang.srt.environ import envs
+        from sglang.srt.rocm_muse_spark.kv_head_groups import (
+            build_kv_head_groups,
+            grouped_layer_ids,
+        )
+
+        def write(remote, src, dst, ranges):
+            for a, b, size in ranges.tolist():
+                dst[b : b + size] = src[a : a + size]
+
+        def buffers(first, width=2):
+            return [bytes(width) + bytes([n]) * width for n in range(first, first + 4)]
+
+        def empty(count, width=2):
+            return [bytearray(3 * width) for _ in range(count)]
+
+        class InMemorySender(self.manager_cls):
+            def __init__(self):
+                self.kv_args = KVArgs()
+                self.is_mla_backend = self.is_hybrid_mla_backend = False
+                self.pp_size, self.attn_tp_size = 2, 1
+                self._submission_local = SimpleNamespace(statuses=None)
+                self.transport = SimpleNamespace(write=write)
+                self._local_keys = SimpleNamespace(kv=buffers(1), state=[buffers(5)])
+                draft = buffers(9, width=4)
+                if window:
+                    self._local_keys.state.append(draft)
+                else:
+                    self._local_keys.kv.extend(draft)
+
+        manager = InMemorySender()
+        args = manager.kv_args
+        args.kv_data_ptrs = manager._local_keys.kv
+        args.kv_item_lens = [2] * 4 + ([] if window else [4] * 4)
+        args.state_types = [StateType.SWA] * len(manager._local_keys.state)
+        args.state_data_ptrs = manager._local_keys.state
+        args.state_item_lens = [[2] * 4] + ([[4] * 4] if window else [])
+        args.state_dim_per_tensor = args.state_layer_ids = []
+        draft = SimpleNamespace(head_groups=2, layer_num=2)
+        with envs.SGLANG_ROCM_MUSE_PP_KV_GROUPS.override(2):
+            args.kv_head_groups = build_kv_head_groups(
+                args,
+                token_to_kv_pool=SimpleNamespace(
+                    full_kv_pool=SimpleNamespace(
+                        model_layer_ids=grouped_layer_ids([3], 2)
+                    ),
+                    swa_kv_pool=SimpleNamespace(
+                        model_layer_ids=grouped_layer_ids([2], 2)
+                    ),
+                ),
+                draft_kv_pool=None if window else draft,
+                draft_window_pool=draft if window else None,
+                model_config=SimpleNamespace(
+                    num_hidden_layers=4,
+                    full_attention_layer_ids=[1, 3],
+                    swa_attention_layer_ids=[0, 2],
+                ),
+            )
+
+        src, dst = np.array([1], dtype=np.int32), np.array([2], dtype=np.int32)
+        for rank in range(2):
+            draft_dst = empty(2, width=4)
+            keys = SimpleNamespace(kv=empty(4), state=[empty(4)])
+            if window:
+                keys.state.append(draft_dst)
+            else:
+                keys.kv.extend(draft_dst)
+            manager._peers = {rank: SimpleNamespace(keys=keys, remote=None)}
+            peer = SimpleNamespace(
+                engine_key=rank,
+                decode_tp_size=2,
+                decode_tp_rank=rank,
+                dst_kv_item_len=2,
+                dst_kv_layer_ids=[],
+                dst_state_layer_ids=[],
+                dst_state_dim_per_tensor=[],
+                dst_state_mem_descs=keys.state,
+                dst_state_item_lens=[[2] * 4] + ([[4] * 2] if window else []),
+            )
+            manager.send_kvcache(peer, src, dst)
+            manager.send_state(peer, [src] * len(keys.state), [dst] * len(keys.state))
+            for actual, expected in (
+                (keys.kv[:4], [0, 1 + rank, 0, 3 + rank]),
+                (keys.state[0], [0, 5 + rank, 0, 7 + rank]),
+            ):
+                self.assertEqual(actual, [bytes(4) + bytes([n, n]) for n in expected])
+            self.assertEqual(
+                draft_dst, [bytes(8) + bytes([n + rank]) * 4 for n in (9, 11)]
+            )
+
     def test_uneven_stages_and_decode_draft_kv(self):
         for model_layers, stages, draft_layers, hidden_layers in (
             (32, [10, 11, 11], 0, None),

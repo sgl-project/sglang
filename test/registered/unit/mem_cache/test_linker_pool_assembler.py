@@ -827,6 +827,61 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             self.assertTrue(indexer.dcp_sharded)
             self.assertEqual(indexer.page_size, 1)
 
+    def test_grouped_layers_load_and_wait_in_stage_order(self):
+        from sglang.srt.mem_cache.registry import linker_layer_wait_counter
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+        from sglang.srt.rocm_muse_spark.kv_head_groups import (
+            HeadGroupedMHATokenToKVPool,
+            grouped_layer_ids,
+        )
+
+        common = dict(
+            size=6,
+            page_size=2,
+            dtype=torch.bfloat16,
+            head_num=1,
+            head_dim=3,
+            device="cpu",
+            enable_alt_stream=False,
+            kv_cache_layout="nhd",
+        )
+        swa = grouped_layer_ids([4, 6], 2)
+        full = grouped_layer_ids([5], 2)
+        pool = SWAKVPool(
+            size_swa=6,
+            swa_attention_layer_ids=swa,
+            full_attention_layer_ids=full,
+            **common,
+        )
+        draft = HeadGroupedMHATokenToKVPool(
+            layer_num=2, head_groups=2, enable_memory_saver=False, **common
+        )
+        draft.follows_target_swa_ids = True
+        waits = []
+        with envs.SGLANG_ROCM_MUSE_PP_KV_GROUPS.override(2):
+            group = resolve_hybrid_device_pool_group(
+                kvcache=pool,
+                page_size=2,
+                params=SimpleNamespace(
+                    mtp_draft_device_pools=(), sidecar_draft_device_pools=(draft,)
+                ),
+                components={ComponentType.FULL, ComponentType.SWA},
+            )
+            pool.register_layer_transfer_counter(
+                linker_layer_wait_counter(SimpleNamespace(wait_until=waits.append))
+            )
+        self.assertEqual(group.num_layers, 3)
+        self.assertEqual(group.entry_map[PoolName.KV].layer_mapping, {1: (0, 1, 2, 3)})
+        # Both groups of K and V travel together. The final window layer
+        # also carries both groups of the draft on the same slots.
+        self.assertEqual(
+            group.entry_map[PoolName.SWA].layer_mapping,
+            {0: (0, 2, 4, 6), 2: (1, 3, 5, 7, 8, 9, 10, 11)},
+        )
+        for layer in swa + full:
+            pool.get_key_buffer(layer)
+        self.assertEqual(waits, [0, 2, 0, 2, 1, 1])
+
     def test_mha_swa_direct_linker_pool_group(self):
         from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
         from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool

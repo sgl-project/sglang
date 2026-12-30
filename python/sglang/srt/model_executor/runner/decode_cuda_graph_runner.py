@@ -579,6 +579,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             hc_hidden_size=getattr(
                 self.model_runner.model_config, "hc_hidden_size", None
             ),
+            pp_proxy_dtypes=(
+                getattr(self.model_runner.model, "pp_proxy_dtypes", None)
+                if self.pp_size > 1
+                else None
+            ),
             pp_proxy_topk_size=self.model_runner.get_pp_proxy_topk_size(),
             pp_proxy_residual_num_blocks=(
                 self.model_runner.get_pp_proxy_residual_num_blocks()

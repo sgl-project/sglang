@@ -8,8 +8,10 @@ from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import Any, Callable
 
+import numpy as np
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
@@ -331,6 +333,19 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             )
             self.storage.kv_rank_suffix = rank_suffix
             self.storage.mha_suffix = rank_suffix
+            # PP0 publishes the restorable length with the request. Its store
+            # query must therefore cover the objects of every pipeline stage.
+            self._lookup_suffixes = ()
+            if params.pp_size > 1 and params.pp_rank == 0:
+                self._lookup_suffixes = tuple(
+                    _storage_suffix(
+                        rank_replicated=rank_replicated,
+                        tp_rank=tp_rank,
+                        attn_cp_rank=params.attn_cp_rank,
+                        pp_rank=stage,
+                    )
+                    for stage in range(params.pp_size)
+                )
             self._register_buffers()
             # Report the mode rather than asserting it in the text: the line is
             # what every acceptance check greps to prove the linker attached at
@@ -395,10 +410,13 @@ class UMBPDirectLinker(UnifiedCacheLinker):
                 self._registered.append(allocation)
 
     def _object_keys_for_pages(
-        self, page_keys: list[str], transfer: PoolTransfer
+        self,
+        page_keys: list[str],
+        transfer: PoolTransfer,
+        rank_suffix: str | None = None,
     ) -> tuple[list[str], int]:
         component_keys, multiplier = self.storage._get_hybrid_page_component_keys(
-            page_keys, transfer
+            page_keys, transfer, rank_suffix=rank_suffix
         )
         entry = self.pools[transfer.name]
         # One key names one stored object.
@@ -413,6 +431,8 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         return component_keys, multiplier
 
     def _page_exists(self, page_keys: list[str], transfer: PoolTransfer) -> list[bool]:
+        if self._lookup_suffixes:
+            return self._page_exists_on_every_stage(page_keys, transfer)
         objects_per_page = self.pools[transfer.name].objects_per_page
         max_objects = CHUNK_PAGES * self.num_layers
         pages_per_call = max(1, max_objects // objects_per_page)
@@ -430,6 +450,39 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             page_exists.extend(
                 all(exists[index : index + objects_per_page])
                 for index in range(0, len(exists), objects_per_page)
+            )
+        return page_exists
+
+    def _page_exists_on_every_stage(
+        self, page_keys: list[str], transfer: PoolTransfer
+    ) -> list[bool]:
+        """A page is restorable only if every stage has all its objects."""
+        objects_per_page = self.pools[transfer.name].objects_per_page
+        suffixes = self._lookup_suffixes
+        per_page = objects_per_page * len(suffixes)
+        pages_per_call = max(1, envs.UMBP_PP_EXISTS_KEYS_PER_CALL.get() // per_page)
+
+        page_exists = []
+        for start in range(0, len(page_keys), pages_per_call):
+            chunk_pages = page_keys[start : start + pages_per_call]
+            object_keys = [
+                key
+                for suffix in suffixes
+                for key in self._object_keys_for_pages(chunk_pages, transfer, suffix)[0]
+            ]
+            exists = np.fromiter(
+                self.storage.client.batch_exists(object_keys), dtype=bool
+            )
+            if len(exists) != len(object_keys):
+                raise RuntimeError(
+                    f"UMBP exists result-size mismatch for pool {transfer.name}: "
+                    f"expected={len(object_keys)} actual={len(exists)}."
+                )
+            # stage-major, then page, then the page's objects
+            page_exists.extend(
+                exists.reshape(len(suffixes), len(chunk_pages), objects_per_page)
+                .all(axis=(0, 2))
+                .tolist()
             )
         return page_exists
 

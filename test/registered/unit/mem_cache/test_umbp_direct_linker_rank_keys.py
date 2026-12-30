@@ -9,8 +9,9 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolEntry
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.storage.umbp import umbp_direct_linker, umbp_store
@@ -102,12 +103,11 @@ class TestPackedDraftRanges(CustomTestCase):
 
 
 class TestUnifiedKeys(CustomTestCase):
-    def _make_linker(self, head_partition, client=None):
-        pool = MHATokenToKVPool(
+    def _make_linker(self, head_partition, client=None, *, pp_size=1):
+        common = dict(
             size=10,
             page_size=2,
             dtype=torch.bfloat16,
-            layer_num=3,
             device="cpu",
             enable_memory_saver=False,
             head_num=4,
@@ -115,11 +115,25 @@ class TestUnifiedKeys(CustomTestCase):
             kv_cache_layout="nhd",
             enable_alt_stream=False,
         )
+        components = {ComponentType.FULL}
+        if pp_size > 1:
+            from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+            components.add(ComponentType.SWA)
+            pool = SWAKVPool(
+                size_swa=10,
+                swa_attention_layer_ids=[0, 2],
+                full_attention_layer_ids=[1],
+                **common,
+            )
+        else:
+            pool = MHATokenToKVPool(layer_num=3, **common)
         params = CacheInitParams(
             disable=False,
             req_to_token_pool=None,
             token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: pool),
             page_size=pool.page_size,
+            pp_size=pp_size,
         )
         config = SimpleNamespace(
             dram=SimpleNamespace(capacity_bytes=0),
@@ -143,7 +157,7 @@ class TestUnifiedKeys(CustomTestCase):
             mock.patch.dict(os.environ, UMBP_LAYER_GROUP="2"),
             get_context().override_server_args(
                 served_model_name="model",
-                hicache_storage_key_scheme="unified",
+                hicache_storage_key_scheme="rank-suffix" if pp_size > 1 else "unified",
                 hicache_storage_head_partition=head_partition,
             ),
             get_parallel().override(attn_tp_rank=0, attn_dcp_rank=0),
@@ -151,11 +165,43 @@ class TestUnifiedKeys(CustomTestCase):
             linker = UMBPDirectLinker(
                 None,
                 params,
-                components={ComponentType.FULL},
+                components=components,
                 extra_config={"extra_backend_tag": "tenant"},
             )
         self.addCleanup(linker.close)
         return linker, pool
+
+    def test_pipeline_prefix_requires_all_stages_and_only_the_final_window(self):
+        missing = set()
+        mode = Enum("DeploymentMode", "Local StandaloneProcess")
+        client = SimpleNamespace(
+            get_deployment_mode=lambda: mode.Local,
+            supports_ranged_io=lambda: True,
+            register_memory=lambda ptr, size: True,
+            batch_exists=lambda keys: [
+                not any(key.endswith(suffix) for suffix in missing) for key in keys
+            ],
+        )
+        linker, _ = self._make_linker(None, client, pp_size=3)
+        transfers = [
+            PoolTransfer(name=PoolName.KV, keys=list("abcde")),
+            PoolTransfer(
+                name=PoolName.SWA,
+                keys=list("de"),
+                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+            ),
+        ]
+        # Two pages per call. Only the middle stage lacks a full-attention
+        # page, and only the last stage lacks part of the trailing window.
+        with envs.UMBP_PP_EXISTS_KEYS_PER_CALL.override(6):
+            missing.add("e_tp0_cp0_pp1_kv")
+            self.assertEqual(linker.lookup("r", transfers), [1, 2, 3, 4])
+            missing.add("d_tp0_cp0_pp2_swa")
+            self.assertEqual(linker.lookup("r", transfers), [1, 2, 3])
+            missing.add("a_tp0_cp0_pp2_swa")
+            self.assertEqual(linker.lookup("r", transfers), [3])
+            missing.add("a_tp0_cp0_pp0_kv")
+            self.assertEqual(linker.lookup("r", transfers), [])
 
     def test_mori_rejects_several_head_groups_per_rank(self):
         with self.assertRaisesRegex(ValueError, "one KV head group per rank"):
