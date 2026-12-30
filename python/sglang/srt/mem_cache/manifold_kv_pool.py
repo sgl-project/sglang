@@ -10,6 +10,8 @@ from typing import Optional
 import torch
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.layers.attention.manifold.format import (
+    ANCHOR_PAGE_SIZE,
+    anchor_page_slot_size,
     get_manifold_preset,
     slot_size,
 )
@@ -56,9 +58,15 @@ class MHATokenToKVPoolManifold(MHATokenToKVPool):
         self.manifold_dtype = manifold_dtype
         self.manifold_preset = get_manifold_preset(manifold_dtype)
         eff_head_dim = swa_head_dim if swa_head_dim is not None else head_dim
-        self.slot_bytes = slot_size(
-            eff_head_dim, self.manifold_preset, block_size=page_size
-        )
+        self.is_anchor_page_16 = int(page_size) == ANCHOR_PAGE_SIZE
+        if self.is_anchor_page_16:
+            self.slot_bytes = anchor_page_slot_size(
+                eff_head_dim, self.manifold_preset, page_size=ANCHOR_PAGE_SIZE
+            )
+        else:
+            self.slot_bytes = slot_size(
+                eff_head_dim, self.manifold_preset, block_size=page_size
+            )
         self.kv_buffer: list[torch.Tensor] = []
         super().__init__(
             size=size,
@@ -130,6 +138,21 @@ class MHATokenToKVPoolManifold(MHATokenToKVPool):
                 self.v_buffer = self.k_buffer
                 self.k_data_ptrs = [buf.data_ptr() for buf in self.kv_buffer]
                 self.v_data_ptrs = self.k_data_ptrs
+        # Pre-allocate the single shared bounded BF16 prefill scratch slab
+        # (<= 16 MiB default, <= 32 MiB ceiling — already charged in
+        # DefaultPoolConfigurator._fixed_overhead_bytes) so first chunked prefill
+        # performs zero extra VRAM allocations even at mem_fraction_static >= 0.95.
+        if self.head_dim <= 256:
+            from sglang.srt.layers.attention.manifold_backend import (
+                reserve_scratch_kv,
+            )
+
+            reserve_scratch_kv(
+                self.device,
+                self.head_num,
+                self.head_dim,
+                block_size=self.page_size,
+            )
 
     def _clear_buffers(self):
         self.kv_buffer = []

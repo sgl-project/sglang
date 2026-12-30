@@ -386,6 +386,21 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             kvc,
             include_mtp=bool(kvc.draft_runners) and kvc.spec_algorithm.is_eagle(),
         )
+        # ManifoldKV reserves one single shared bounded BF16 prefill scratch slab
+        # per device (<= 16 MiB default, <= 32 MiB hard cap, NEVER O(context_len));
+        # charge it before token sizing so mem_fraction_static >= 0.95 never OOMs.
+        if kvc.kv_cache_dtype_str.startswith("manifold_") and not kvc.use_mla_backend:
+            from sglang.srt.layers.attention.manifold.format import (
+                manifold_prefill_scratch_bytes,
+            )
+
+            self._fixed_overhead_bytes += manifold_prefill_scratch_bytes(
+                num_kv_heads=kvc.model_config.get_num_kv_heads(
+                    get_parallel().attn_tp_size, dcp_size
+                ),
+                head_dim=kvc.model_config.head_dim,
+                block_size=int(kvc.page_size),
+            )
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
             is_fused_sparse_kv_offload_enabled,
         )
@@ -791,15 +806,30 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 )
             elif kvc.kv_cache_dtype_str.startswith("manifold_"):
                 from sglang.srt.layers.attention.manifold.format import (
+                    ANCHOR_PAGE_SIZE,
+                    anchor_page_amortized_bytes_per_head_per_token,
+                    is_anchor_page_16_enabled,
                     slot_size as manifold_slot_size,
                 )
 
-                eff_blk = max(64, int(kvc.page_size))
-                ss = manifold_slot_size(
-                    model_config.head_dim,
-                    kvc.kv_cache_dtype_str,
-                    block_size=eff_blk,
-                )
+                ps = int(kvc.page_size)
+                if ps == ANCHOR_PAGE_SIZE or is_anchor_page_16_enabled():
+                    ss = int(
+                        round(
+                            anchor_page_amortized_bytes_per_head_per_token(
+                                model_config.head_dim,
+                                kvc.kv_cache_dtype_str,
+                                page_size=ANCHOR_PAGE_SIZE,
+                            )
+                        )
+                    )
+                else:
+                    eff_blk = max(64, ps)
+                    ss = manifold_slot_size(
+                        model_config.head_dim,
+                        kvc.kv_cache_dtype_str,
+                        block_size=eff_blk,
+                    )
                 cell_size = n * ss * effective_num_layers
             elif self.kv_cache_dtype_str == "mxfp8":
                 scale_block_size = 32

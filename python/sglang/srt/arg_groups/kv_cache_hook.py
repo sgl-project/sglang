@@ -127,8 +127,15 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
 
 
 def handle_manifold_kv_cache_compatibility(server_args: Any) -> None:
-    """Resolve ManifoldKV dtypes (`manifold_2b2b`, `manifold_4b4b`,
-    `manifold_5b5b_fp16`) to the `manifold` attention backend and 64-token pages."""
+    """Resolve ManifoldKV dtypes (`manifold_2b2b`, `manifold_s4d_2b2b`,
+    `manifold_4b_s4d2b`, `manifold_4b4b`, `manifold_5b5b_fp16`) to the `manifold`
+    attention backend and 64-token pages (or 16-token Causal Anchor-Pages when
+    requested)."""
+    from sglang.srt.layers.attention.manifold.format import (
+        ANCHOR_PAGE_SIZE,
+        is_anchor_page_16_enabled,
+    )
+
     cfg = resolving_view(server_args)
     kv_cache_dtype = cfg.kv_cache_dtype
     if not (isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("manifold_")):
@@ -157,11 +164,23 @@ def handle_manifold_kv_cache_compatibility(server_args: Any) -> None:
         "prefill_attention_backend": "manifold",
         "decode_attention_backend": "manifold",
     }
-    if cfg.page_size is None or cfg.page_size < 64 or cfg.page_size % 64 != 0:
+    anchor16 = is_anchor_page_16_enabled() or cfg.page_size == ANCHOR_PAGE_SIZE
+    if anchor16:
+        if cfg.page_size is None or cfg.page_size != ANCHOR_PAGE_SIZE:
+            if cfg.page_size is not None and cfg.page_size != 1:
+                logger.warning(
+                    "ManifoldKV Causal Anchor-Page mode uses page_size=%d; "
+                    "overriding page_size=%d to %d.",
+                    ANCHOR_PAGE_SIZE,
+                    cfg.page_size,
+                    ANCHOR_PAGE_SIZE,
+                )
+            updates["page_size"] = ANCHOR_PAGE_SIZE
+    elif cfg.page_size is None or cfg.page_size < 64 or cfg.page_size % 64 != 0:
         if cfg.page_size is not None and cfg.page_size != 1:
             logger.warning(
-                "ManifoldKV requires page_size to be a multiple of 64; "
-                "overriding page_size=%d to 64.",
+                "ManifoldKV requires page_size to be a multiple of 64 (or 16 for "
+                "Causal Anchor-Pages); overriding page_size=%d to 64.",
                 cfg.page_size,
             )
         updates["page_size"] = 64

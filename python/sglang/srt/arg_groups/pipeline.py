@@ -283,6 +283,9 @@ def run_resolution_pipeline(server_args: Any) -> None:
         handle_model_specific_adjustments,
     )
 
+    # Resolve ManifoldKV backend before model-specific overrides (e.g. Gemma-4)
+    # so model defaults like `triton` do not clobber `--kv-cache-dtype manifold_*`.
+    run_hook(handle_manifold_kv_cache_compatibility, server_args)
     run_hook(handle_model_specific_adjustments, server_args)
 
     from sglang.srt.kernel_plugins.megakernel import (
@@ -307,7 +310,6 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(handle_deterministic_inference, server_args)
     run_hook(handle_nvfp4_prefill_kv_dequant_dtype, server_args)
-    run_hook(handle_manifold_kv_cache_compatibility, server_args)
     run_hook(handle_attention_backend_compatibility, server_args)
     # Platform fallbacks must settle before Mamba chooses its cache strategy.
     from sglang.srt.arg_groups.model_hook import handle_mamba_radix_cache

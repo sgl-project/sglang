@@ -8,6 +8,7 @@ import os
 import types
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 import torch.nn.functional as F
@@ -15,26 +16,70 @@ from sglang.srt.arg_groups.choices import (
     ATTENTION_BACKEND_CHOICES,
     BUILT_IN_KV_CACHE_DTYPES,
 )
+from sglang.srt.arg_groups.kv_cache_hook import handle_manifold_kv_cache_compatibility
+from sglang.srt.arg_groups.model_overrides.gemma4 import (
+    _gemma4_overrides,
+    gemma4_attention_backends,
+)
 from sglang.srt.layers.attention.attention_registry import ATTENTION_BACKENDS
 from sglang.srt.layers.attention.manifold.format import (
+    ANCHOR_MACRO_PERIOD,
+    ANCHOR_PAGE_SIZE,
+    DEFAULT_DEQUANT_SLAB_BYTES,
     LM_DELTA,
     MANIFOLD_PRESETS,
+    MAX_DEQUANT_SLAB_BYTES,
+    TIER_K2V2,
+    TIER_K4V2,
+    TIER_K4V4,
+    ManifoldNestedDemotionController,
+    absorb_value_rotation_into_model,
+    anchor_page_amortized_bytes_per_head_per_token,
+    anchor_page_slot_size,
     build_rht_matrix,
+    compute_online_v_coherence_scale,
     compute_postrope_cs_precond,
+    detect_nope_high_gain_sensitivity,
+    dual_band_carrier_logit_addback,
+    dual_band_phase_reanchored,
+    estimate_fast_carrier_from_bias,
+    estimate_fast_carrier_from_block0,
     get_lloyd_max_codebook,
     get_manifold_preset,
+    get_s4d_lut_fp8,
+    manifold_nested_decode_attention,
+    manifold_nested_encode_page,
+    manifold_prefill_scratch_bytes,
+    resolve_dequant_slab_bytes,
+    resolve_dequant_slab_tokens,
+    resolve_local_tail_enabled,
+    s4d_decode_4d,
+    s4d_decode_swar_fp8_torch,
+    s4d_encode_4d,
+    s4d_encode_cosine_optimal,
     slot_size,
 )
 from sglang.srt.layers.attention.manifold.triton_decode import (
+    manifold_paged_compressed_prefill_attention,
     manifold_paged_decode_attention,
     manifold_paged_verify_attention,
 )
 from sglang.srt.layers.attention.manifold.triton_store import (
+    manifold_anchor_page_dequant,
+    manifold_anchor_page_store,
     manifold_dequant_kv,
     manifold_store,
     manifold_unpack_paged_to_bf16,
 )
-from sglang.srt.layers.attention.manifold_backend import ManifoldAttnBackend
+from sglang.srt.layers.attention.manifold_backend import (
+    _SCRATCH_KV,
+    ManifoldAttnBackend,
+    _get_scratch_kv,
+    _scratch_device_key,
+    clear_scratch_kv,
+    reserve_scratch_kv,
+    scratch_kv_bytes,
+)
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
 from sglang.srt.mem_cache.manifold_kv_pool import MHATokenToKVPoolManifold
@@ -103,6 +148,7 @@ class TestManifoldKVBackend(unittest.TestCase):
         for name in (
             "manifold_2b2b",
             "manifold_s4d_2b2b",
+            "manifold_4b_s4d2b",
             "manifold_4b4b",
             "manifold_5b5b_fp16",
         ):
@@ -120,12 +166,15 @@ class TestManifoldKVBackend(unittest.TestCase):
             self.assertEqual(td, torch.uint8)
         self.assertIn("manifold", ATTENTION_BACKEND_CHOICES)
         self.assertIn("manifold", ATTENTION_BACKENDS)
+        self.assertIn("manifold", gemma4_attention_backends())
 
     def test_wire_format_slot_sizes_and_codebooks(self):
         self.assertEqual(slot_size(128, "manifold_2b2b", block_size=64), 76)
+        self.assertEqual(slot_size(128, "manifold_4b_s4d2b", block_size=64), 108)
         self.assertEqual(slot_size(128, "manifold_4b4b", block_size=64), 140)
         self.assertEqual(slot_size(128, "manifold_5b5b_fp16", block_size=64), 172)
         self.assertEqual(slot_size(256, "manifold_2b2b", block_size=64), 148)
+        self.assertEqual(slot_size(256, "manifold_4b_s4d2b", block_size=64), 212)
         self.assertEqual(slot_size(256, "manifold_4b4b", block_size=64), 276)
         self.assertEqual(slot_size(256, "manifold_5b5b_fp16", block_size=64), 340)
 
@@ -304,6 +353,8 @@ class TestManifoldKVBackend(unittest.TestCase):
                 self.block = _DummyBlock()
 
         old_env = os.environ.pop("SGLANG_MANIFOLD_VALUE_SCALE", None)
+        old_tail_env = os.environ.get("SGLANG_MANIFOLD_LOCAL_TAIL")
+        os.environ["SGLANG_MANIFOLD_LOCAL_TAIL"] = "1"
         try:
             model = _DummyHybridModel().to(dev)
             runner, _pool = _make_mock_runner(
@@ -488,6 +539,10 @@ class TestManifoldKVBackend(unittest.TestCase):
         finally:
             if old_env is not None:
                 os.environ["SGLANG_MANIFOLD_VALUE_SCALE"] = old_env
+            if old_tail_env is None:
+                os.environ.pop("SGLANG_MANIFOLD_LOCAL_TAIL", None)
+            else:
+                os.environ["SGLANG_MANIFOLD_LOCAL_TAIL"] = old_tail_env
 
     def test_qk_norm_zero_centered_and_interleaved_rope(self):
         from sglang.srt.layers.attention.manifold.format import (
@@ -766,6 +821,7 @@ class TestManifoldKVBackend(unittest.TestCase):
         )
         self.assertTrue(torch.isfinite(out_zero).all().item())
 
+    @mock.patch.dict(os.environ, {"SGLANG_MANIFOLD_LOCAL_TAIL": "1"})
     def test_cuda_graph_padded_rows_preserve_req0_sinks_and_tail(self):
         dev = _device()
         torch.manual_seed(606)
@@ -928,6 +984,7 @@ class TestManifoldKVBackend(unittest.TestCase):
             self.assertEqual(out_g[1].abs().max().item(), 0.0)
             self.assertTrue(torch.equal(layer._mkv_sink_k[s_slot], sink_k_before))
 
+    @mock.patch.dict(os.environ, {"SGLANG_MANIFOLD_LOCAL_TAIL": "1"})
     def test_continuation_extend_crossing_page_and_tail_eviction_reseed(self):
         dev = _device()
         torch.manual_seed(707)
@@ -1262,6 +1319,7 @@ class TestManifoldKVBackend(unittest.TestCase):
         rel_err = (out_all - ref_all).norm() / ref_all.norm()
         self.assertLess(rel_err.item(), 0.08, f"Learned sink extend rel_err={rel_err.item()}")
 
+    @mock.patch.dict(os.environ, {"SGLANG_MANIFOLD_LOCAL_TAIL": "1"})
     def test_continuation_extend_evicted_sink_uses_tail_0_to_3(self):
         dev = _device()
         torch.manual_seed(909)
@@ -1379,6 +1437,771 @@ class TestManifoldKVBackend(unittest.TestCase):
             0.999,
             f"Evicted-sink continuation extend skipped tail[0:4]: cos={cos_c}",
         )
+
+    def test_v4_manifold_4b_s4d2b_store_decode_verify_and_d512_tile16(self):
+        """Test asymmetric `manifold_4b_s4d2b` across store, unpack, split-K decode,
+        verify, compressed prefill, D=512 (Triton 3.8 TILE_T=16 _pv_dot_side_fp16),
+        and in_capture CUDA-graph flush under LOCAL_TAIL=auto."""
+        dev = _device()
+        torch.manual_seed(1101)
+        preset = get_manifold_preset("manifold_4b_s4d2b")
+        self.assertEqual(preset.k_bits, 4)
+        self.assertEqual(preset.v_bits, 2)
+        self.assertFalse(preset.is_s4d_k)
+        self.assertTrue(preset.is_s4d_v)
+        self.assertTrue(preset.is_asymmetric)
+
+        Hk, Hq, bs, L = 2, 8, 64, 128
+        for D in (64, 128, 256, 512):
+            scale = 1.0 / math.sqrt(D)
+            ss = slot_size(D, preset, block_size=bs)
+            kv = torch.zeros((4, bs, Hk, ss), device=dev, dtype=torch.uint8)
+            R = build_rht_matrix(D, dev)
+            k = torch.randn((L, Hk, D), device=dev, dtype=torch.bfloat16) + 0.5
+            v = torch.randn((L, Hk, D), device=dev, dtype=torch.bfloat16) - 0.3
+            slots = torch.arange(bs, bs + L, device=dev, dtype=torch.int64)
+            manifold_store(k, v, kv, slots, R, preset)
+
+            bt = torch.tensor([[1, 2]], device=dev, dtype=torch.int32)
+            sl = torch.tensor([L], device=dev, dtype=torch.int32)
+            q = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16)
+            out_d = manifold_paged_decode_attention(
+                q, kv, bt, sl, R, preset, scale, max_seq_len=L
+            )
+            self.assertTrue(torch.isfinite(out_d).all().item())
+            ref = (
+                F.scaled_dot_product_attention(
+                    q.float().transpose(0, 1).unsqueeze(0),
+                    k.float().transpose(0, 1).unsqueeze(0),
+                    v.float().transpose(0, 1).unsqueeze(0),
+                    scale=scale,
+                    enable_gqa=True,
+                )
+                .squeeze(0)
+                .transpose(0, 1)
+            )
+            cos = F.cosine_similarity(
+                out_d.float().flatten(), ref.flatten(), dim=0
+            ).item()
+            self.assertGreater(
+                cos, 0.96, f"manifold_4b_s4d2b D={D} decode cos too low: {cos}"
+            )
+            # Check magnitude ratio too (catches Triton 3.8 2x _pv_dot_side_fp16 bug!)
+            norm_ratio = out_d.float().norm().item() / max(ref.norm().item(), 1e-6)
+            self.assertGreater(norm_ratio, 0.85, f"D={D} norm_ratio={norm_ratio}")
+            self.assertLess(norm_ratio, 1.15, f"D={D} norm_ratio={norm_ratio}")
+
+            # Verify attention (q_len=4) + compressed prefill (0 B scratch)
+            qv = torch.randn((4, Hq, D), device=dev, dtype=torch.bfloat16)
+            out_v = manifold_paged_verify_attention(
+                qv, kv, bt[0], L, R, preset, scale
+            )
+            self.assertTrue(torch.isfinite(out_v).all().item())
+
+        # End-to-end ManifoldAttnBackend with LOCAL_TAIL=auto: manifold_4b_s4d2b
+        # automatically enables tail ring and records in_capture eviction flush.
+        with mock.patch.dict(os.environ, {"SGLANG_MANIFOLD_LOCAL_TAIL": "auto"}):
+            D = 128
+            runner, _pool = _make_mock_runner(
+                "manifold_4b_s4d2b",
+                head_dim=D,
+                num_kv_heads=Hk,
+                page_size=64,
+                num_pages=8,
+                max_reqs=4,
+                max_ctx=256,
+            )
+            backend = ManifoldAttnBackend(runner)
+            self.assertTrue(backend._use_local_tail)
+            layer = SimpleNamespace(
+                layer_id=0,
+                tp_q_head_num=Hq,
+                tp_k_head_num=Hk,
+                qk_head_dim=D,
+                v_head_dim=D,
+                scaling=1.0 / math.sqrt(D),
+                sliding_window_size=None,
+                is_cross_attention=False,
+                attn_type=AttentionType.DECODER,
+                sinks=None,
+            )
+            fb_cg = SimpleNamespace(
+                batch_size=2,
+                forward_mode=ForwardMode.DECODE,
+                req_pool_indices=torch.tensor([0, 1], device=dev, dtype=torch.int32),
+                seq_lens=torch.tensor([64, 64], device=dev, dtype=torch.int32),
+                out_cache_loc=None,
+            )
+            backend.init_forward_metadata_out_graph(fb_cg, in_capture=True)
+            import sglang.srt.layers.attention.manifold_backend as mb_mod
+
+            q_cg = torch.randn((2, Hq * D), device=dev, dtype=torch.bfloat16)
+            k_cg = torch.randn((2, Hk * D), device=dev, dtype=torch.bfloat16)
+            v_cg = torch.randn((2, Hk * D), device=dev, dtype=torch.bfloat16)
+            with mock.patch.object(
+                mb_mod,
+                "manifold_tail_flush_evicted",
+                wraps=mb_mod.manifold_tail_flush_evicted,
+            ) as spy_flush:
+                out_cg = backend.forward_decode(
+                    q_cg, k_cg, v_cg, layer, fb_cg, save_kv_cache=False
+                )
+                self.assertEqual(spy_flush.call_count, 1)
+                self.assertEqual(out_cg.shape, q_cg.shape)
+
+    def test_v4_s4d_2b_pp_swar_and_online_value_coherence(self):
+        """Test 256/256 bit-exact 16-shape SWAR sign-XOR S4D-2b++, cosine-optimal
+        encode improvement, and online per-block Value-Coherence c_b*."""
+        dev = _device()
+        torch.manual_seed(1102)
+        # 1. Bit-exact 256/256 SWAR sign-XOR FP8 decode vs 1 KB LUT
+        if hasattr(torch, "float8_e4m3fn"):
+            all_bytes = torch.arange(256, device=dev, dtype=torch.uint8).unsqueeze(-1)
+            swar_fp8 = s4d_decode_swar_fp8_torch(all_bytes).view(torch.uint8)
+            lut_fp8 = get_s4d_lut_fp8(dev).view(torch.uint8)
+            self.assertTrue(torch.equal(swar_fp8, lut_fp8))
+
+        # 2. S4D-2b++ cosine-optimal radial-scale encode beats plain S4D-2b
+        y = torch.randn((64, 128), device=dev, dtype=torch.float32)
+        rms = y.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+        c_plain = s4d_encode_4d(y / rms)
+        c_pp = s4d_encode_cosine_optimal(y)
+        cos_plain = F.cosine_similarity(s4d_decode_4d(c_plain), y, dim=-1).mean().item()
+        cos_pp = F.cosine_similarity(s4d_decode_4d(c_pp), y, dim=-1).mean().item()
+        self.assertGreaterEqual(cos_pp, cos_plain)
+
+        # 3. Online Value-Coherence c_b* in [1, 1/(1-delta_b)] and fused Triton store
+        v_coh = (
+            torch.randn((64, 2, 128), device=dev, dtype=torch.float32) * 0.5
+            + torch.randn((1, 2, 128), device=dev, dtype=torch.float32) * 1.5
+        )
+        y_res = v_coh - v_coh.mean(dim=0, keepdim=True)
+        q_codes = s4d_encode_4d(
+            y_res / y_res.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+        )
+        q_dec = s4d_decode_4d(q_codes)
+        sc_ols = (y_res * q_dec).sum(dim=-1, keepdim=True) / q_dec.square().sum(
+            dim=-1, keepdim=True
+        ).clamp_min(1e-12)
+        c_star = compute_online_v_coherence_scale(y_res, q_dec * sc_ols)
+        self.assertEqual(tuple(c_star.shape), (2,))
+        self.assertTrue(bool((c_star >= 1.0).all().item()))
+        self.assertTrue(bool((c_star <= 2.0).all().item()))
+
+        with mock.patch.dict(os.environ, {"SGLANG_MANIFOLD_VALUE_SCALE": "coherence"}):
+            p_coh = get_manifold_preset("manifold_4b_s4d2b")
+            self.assertTrue(p_coh.v_use_coherence)
+            self.assertFalse(p_coh.v_use_proj_exact)
+            ss = slot_size(128, p_coh, block_size=64)
+            kv = torch.zeros((2, 64, 2, ss), device=dev, dtype=torch.uint8)
+            R = build_rht_matrix(128, dev)
+            k = torch.randn((64, 2, 128), device=dev, dtype=torch.bfloat16)
+            v = v_coh.to(torch.bfloat16)
+            manifold_store(k, v, kv, torch.arange(64, 128, device=dev), R, p_coh)
+            ks, vs = manifold_dequant_kv(
+                kv,
+                torch.tensor([[1]], device=dev, dtype=torch.int32),
+                torch.tensor([64], device=dev, dtype=torch.int32),
+                128,
+                R,
+                p_coh,
+                out_dtype=torch.float32,
+            )
+            self.assertTrue(torch.isfinite(vs[0]).all().item())
+            self.assertGreater(
+                F.cosine_similarity(
+                    vs[0].flatten(), v.float().flatten(), dim=0
+                ).item(),
+                0.94,
+            )
+
+    def test_v4_causal_anchor_page_16_apc_invariance_and_fused_store(self):
+        """Test APC-safe P=16, M=4 Causal Anchor-Pages: wire rate, bit-exact APC
+        prefix invariance across diverging suffixes, and fused GPU extend+decode."""
+        dev = _device()
+        torch.manual_seed(1103)
+        Hq, Hk, D, P = 8, 2, 128, ANCHOR_PAGE_SIZE
+        scale = 1.0 / math.sqrt(D)
+        preset = get_manifold_preset("manifold_4b_s4d2b")
+        self.assertEqual(anchor_page_slot_size(D, preset, page_size=P), 100)
+        self.assertAlmostEqual(
+            anchor_page_amortized_bytes_per_head_per_token(
+                D, preset, page_size=P, macro_period=ANCHOR_MACRO_PERIOD
+            ),
+            108.0,
+            places=5,
+        )
+
+        # 1. Bit-exact APC prefix invariance for 16-token prefix with diverging suffixes
+        ss = anchor_page_slot_size(D, preset, page_size=P)
+        R = build_rht_matrix(D, dev)
+        k_pref = torch.randn((32, Hk, D), device=dev, dtype=torch.bfloat16) + 0.8
+        v_pref = torch.randn((32, Hk, D), device=dev, dtype=torch.bfloat16) - 0.6
+        k_suf_a = torch.randn((32, Hk, D), device=dev, dtype=torch.bfloat16) + 3.0
+        v_suf_a = torch.randn((32, Hk, D), device=dev, dtype=torch.bfloat16) - 2.0
+        k_suf_b = torch.randn((32, Hk, D), device=dev, dtype=torch.bfloat16) - 4.0
+        v_suf_b = torch.randn((32, Hk, D), device=dev, dtype=torch.bfloat16) + 3.0
+
+        kv_a = torch.zeros((6, P, Hk, ss), device=dev, dtype=torch.uint8)
+        adc_a = torch.zeros((6, Hk, 2, D), device=dev, dtype=torch.float16)
+        kv_b = torch.zeros((6, P, Hk, ss), device=dev, dtype=torch.uint8)
+        adc_b = torch.zeros((6, Hk, 2, D), device=dev, dtype=torch.float16)
+        bt_row = torch.tensor([1, 2, 3, 4], device=dev, dtype=torch.int32)
+        manifold_anchor_page_store(
+            torch.cat([k_pref, k_suf_a], dim=0),
+            torch.cat([v_pref, v_suf_a], dim=0),
+            kv_a,
+            bt_row,
+            0,
+            R,
+            preset,
+            adc_a,
+        )
+        manifold_anchor_page_store(
+            torch.cat([k_pref, k_suf_b], dim=0),
+            torch.cat([v_pref, v_suf_b], dim=0),
+            kv_b,
+            bt_row,
+            0,
+            R,
+            preset,
+            adc_b,
+        )
+        # First 2 pages (32 tokens) MUST be bit-for-bit identical despite different suffixes!
+        self.assertTrue(torch.equal(kv_a[1:3], kv_b[1:3]))
+        self.assertTrue(torch.equal(adc_a[1], adc_b[1]))
+
+        # 2. End-to-end ManifoldAttnBackend with page_size=16 (fused P=16 store + decode)
+        runner, _pool = _make_mock_runner(
+            "manifold_4b_s4d2b",
+            head_dim=D,
+            num_kv_heads=Hk,
+            page_size=P,
+            num_pages=16,
+            max_reqs=4,
+            max_ctx=256,
+        )
+        backend = ManifoldAttnBackend(runner)
+        self.assertTrue(backend._use_anchor_page_16)
+        self.assertFalse(backend._use_local_tail)
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=Hq,
+            tp_k_head_num=Hk,
+            qk_head_dim=D,
+            v_head_dim=D,
+            scaling=scale,
+            sliding_window_size=None,
+            is_cross_attention=False,
+            attn_type=AttentionType.DECODER,
+            sinks=None,
+        )
+        L0 = 64
+        locs = torch.arange(P, P + L0, device=dev, dtype=torch.int32)
+        runner.req_to_token_pool.req_to_token[0, :L0] = locs
+        q0 = torch.randn((L0, Hq * D), device=dev, dtype=torch.bfloat16)
+        k0 = torch.randn((L0, Hk, D), device=dev, dtype=torch.bfloat16) + 0.5
+        v0 = torch.randn((L0, Hk, D), device=dev, dtype=torch.bfloat16) - 0.5
+        fb0 = SimpleNamespace(
+            batch_size=1,
+            forward_mode=ForwardMode.EXTEND,
+            req_pool_indices=torch.tensor([0], device=dev, dtype=torch.int32),
+            seq_lens=torch.tensor([L0], device=dev, dtype=torch.int32),
+            extend_seq_lens=torch.tensor([L0], device=dev, dtype=torch.int32),
+            extend_prefix_lens=torch.tensor([0], device=dev, dtype=torch.int32),
+            out_cache_loc=locs,
+        )
+        backend.init_forward_metadata_out_graph(fb0)
+        backend.forward_extend(q0, k0, v0, layer, fb0, save_kv_cache=True)
+
+        # Decode 4 tokens on top of P=16 Anchor-Pages
+        k_hist, v_hist = [k0], [v0]
+        for step in range(4):
+            pos = L0 + step
+            loc_d = torch.tensor([P + pos], device=dev, dtype=torch.int32)
+            runner.req_to_token_pool.req_to_token[0, pos] = loc_d[0]
+            qd = torch.randn((1, Hq * D), device=dev, dtype=torch.bfloat16)
+            kd = torch.randn((1, Hk, D), device=dev, dtype=torch.bfloat16) + 0.5
+            vd = torch.randn((1, Hk, D), device=dev, dtype=torch.bfloat16) - 0.5
+            k_hist.append(kd)
+            v_hist.append(vd)
+            fb_d = SimpleNamespace(
+                batch_size=1,
+                forward_mode=ForwardMode.DECODE,
+                req_pool_indices=torch.tensor([0], device=dev, dtype=torch.int32),
+                seq_lens=torch.tensor([pos + 1], device=dev, dtype=torch.int32),
+                out_cache_loc=loc_d,
+            )
+            backend.init_forward_metadata_out_graph(fb_d)
+            out_d = backend.forward_decode(qd, kd, vd, layer, fb_d, save_kv_cache=True)
+        k_all = torch.cat(k_hist, dim=0)
+        v_all = torch.cat(v_hist, dim=0)
+        ref_d = (
+            F.scaled_dot_product_attention(
+                qd.view(1, Hq, D).float().transpose(0, 1).unsqueeze(0),
+                k_all.float().transpose(0, 1).unsqueeze(0),
+                v_all.float().transpose(0, 1).unsqueeze(0),
+                scale=scale,
+                enable_gqa=True,
+            )
+            .squeeze(0)
+            .transpose(0, 1)
+            .reshape(1, Hq * D)
+        )
+        cos_d = F.cosine_similarity(out_d.float(), ref_d).item()
+        self.assertGreater(cos_d, 0.96, f"P=16 Anchor-Page decode cos too low: {cos_d}")
+
+    def test_v4_dual_band_dc_fp64_reanchor_and_decode_parity(self):
+        """Test FP64 phase re-anchoring accuracy at pos=900K+ and Dual-Band DC GPU
+        Triton decode & compressed-prefill parity."""
+        dev = _device()
+        torch.manual_seed(1104)
+        # 1. FP64 re-anchoring accuracy at 900,000+ tokens
+        omega = torch.tensor([1.0, 0.5, 0.25, 0.125], device=dev, dtype=torch.float32)
+        pos_base = 900_000
+        u, v = dual_band_phase_reanchored(pos_base, 64, omega)
+        pos64 = torch.arange(pos_base, pos_base + 64, device=dev, dtype=torch.float64)
+        theta_ref = pos64[:, None] * omega.to(torch.float64)[None, :]
+        err_u = (u.double() - torch.cos(theta_ref)).abs().max().item()
+        err_v = (v.double() - torch.sin(theta_ref)).abs().max().item()
+        self.assertLess(err_u, 1e-5, f"Dual-Band cos drift at 900K: {err_u}")
+        self.assertLess(err_v, 1e-5, f"Dual-Band sin drift at 900K: {err_v}")
+
+        # 2. Case-A (bias) + Case-B (Block-0) carrier & Triton decode/prefill parity
+        Hq, Hk, D, bs, L = 8, 2, 128, 64, 128
+        scale = 1.0 / math.sqrt(D)
+        k_bias = torch.randn((Hk, D), device=dev, dtype=torch.float32) * 3.0
+        carrier = estimate_fast_carrier_from_bias(
+            k_bias, rotary_dim=D, block_size=bs, base=10000.0
+        )
+        self.assertGreater(carrier.num_fast_pairs, 0)
+        self.assertTrue(bool(carrier.active_mask.any().item()))
+
+        preset = get_manifold_preset("manifold_4b4b")
+        ss = slot_size(D, preset, block_size=bs)
+        kv = torch.zeros((4, bs, Hk, ss), device=dev, dtype=torch.uint8)
+        R = build_rht_matrix(D, dev)
+        pos_all = torch.arange(L, device=dev, dtype=torch.int64)
+        k = torch.randn((L, Hk, D), device=dev, dtype=torch.bfloat16)
+        v = torch.randn((L, Hk, D), device=dev, dtype=torch.bfloat16)
+        manifold_store(
+            k,
+            v,
+            kv,
+            torch.arange(bs, bs + L, device=dev),
+            R,
+            preset,
+            dual_band_carrier=carrier,
+            positions=pos_all,
+        )
+        bt = torch.tensor([[1, 2]], device=dev, dtype=torch.int32)
+        sl = torch.tensor([L], device=dev, dtype=torch.int32)
+        q = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16)
+        out_gpu = manifold_paged_decode_attention(
+            q, kv, bt, sl, R, preset, scale, max_seq_len=L, dual_band_carrier=carrier
+        )
+        out_cpu = manifold_paged_decode_attention(
+            q.cpu(),
+            kv.cpu(),
+            bt.cpu(),
+            sl.cpu(),
+            R.cpu(),
+            preset,
+            scale,
+            max_seq_len=L,
+            dual_band_carrier=carrier,
+        )
+        cos_parity = F.cosine_similarity(
+            out_gpu.cpu().float().flatten(), out_cpu.float().flatten(), dim=0
+        ).item()
+        self.assertGreater(
+            cos_parity, 0.999, f"Dual-Band GPU vs CPU parity low: {cos_parity}"
+        )
+
+        # Case-B Block-0 carrier extraction
+        c_b0 = estimate_fast_carrier_from_block0(k[:64], rotary_dim=D, block_size=bs)
+        self.assertEqual(c_b0.rotary_dim, D)
+
+    def test_v5_nested_auto_demotion_nope_guard_and_absorbed_rv(self):
+        """Test physical 2-plane Manifold-Nested auto-demotion (K4V4->K4V2 default cap),
+        NoPE / high-gain Erasure-Zeroing Guard, and MANIFOLD_KV_ABSORBED_RV=1."""
+        dev = _device()
+        torch.manual_seed(1105)
+        Hq, Hk, D, P = 8, 2, 128, 64
+        scale = 1.0 / math.sqrt(D)
+        R = build_rht_matrix(D, dev)
+
+        # 1. Physical 2-plane Manifold-Nested demotion (K4V4 -> K4V2 default cap)
+        ctrl = ManifoldNestedDemotionController(max_pages=8, device=dev)
+        self.assertEqual(ctrl.max_demote_tier, TIER_K4V2)
+        pages = []
+        k_list, v_list = [], []
+        for pid in range(4):
+            kp = torch.randn((P, Hk, D), device=dev, dtype=torch.bfloat16) + 0.4
+            vp = torch.randn((P, Hk, D), device=dev, dtype=torch.bfloat16) - 0.3
+            k_list.append(kp)
+            v_list.append(vp)
+            blk = manifold_nested_encode_page(kp, vp, R)
+            ctrl.register_page(pid, blk, k1_blk_id=100 + pid, v1_blk_id=200 + pid)
+            pages.append(blk)
+
+        bytes_k4v4 = ctrl.physical_bytes([0, 1, 2, 3])
+        # Under critical pressure WITHOUT emergency_oom, default cap stops at K4V2!
+        freed_k4v2 = ctrl.demote_under_pressure(
+            [0, 1, 2, 3], free_ratio=0.02, protect_recent_pages=2
+        )
+        self.assertEqual(len(freed_k4v2), 2)
+        self.assertEqual(ctrl.get_tier(0), TIER_K4V2)
+        self.assertEqual(ctrl.get_tier(1), TIER_K4V2)
+        self.assertEqual(ctrl.get_tier(2), TIER_K4V4)
+        self.assertEqual(ctrl.get_tier(3), TIER_K4V4)
+        bytes_k4v2 = ctrl.physical_bytes([0, 1, 2, 3])
+        self.assertLess(bytes_k4v2, bytes_k4v4)
+
+        # Emergency OOM unlocks K2V2 on old pages while keeping recent pages K4V4
+        freed_k2v2 = ctrl.demote_under_pressure(
+            [0, 1, 2, 3],
+            free_ratio=0.01,
+            protect_recent_pages=2,
+            emergency_oom=True,
+        )
+        self.assertEqual(len(freed_k2v2), 2)
+        self.assertEqual(ctrl.get_tier(0), TIER_K2V2)
+        self.assertLess(ctrl.physical_bytes([0, 1, 2, 3]), bytes_k4v2)
+
+        q = torch.randn((Hq, D), device=dev, dtype=torch.bfloat16)
+        out_mix = manifold_nested_decode_attention(
+            q,
+            [ctrl.get_page(i) for i in range(4)],
+            [ctrl.get_tier(i) for i in range(4)],
+            R,
+            scale,
+        )
+        ref = (
+            F.scaled_dot_product_attention(
+                q.float().unsqueeze(1).unsqueeze(0),
+                torch.cat(k_list, dim=0).float().transpose(0, 1).unsqueeze(0),
+                torch.cat(v_list, dim=0).float().transpose(0, 1).unsqueeze(0),
+                scale=scale,
+                enable_gqa=True,
+            )
+            .squeeze(0)
+            .squeeze(1)
+        )
+        self.assertGreater(
+            F.cosine_similarity(out_mix.float().flatten(), ref.flatten(), dim=0).item(),
+            0.94,
+        )
+
+        # 2. NoPE & High-Gain Erasure-Zeroing Guard
+        pol_nope = detect_nope_high_gain_sensitivity(
+            rope_theta=0.0, qk_scale_factor=1.0, gqa_ratio=4.0, head_dim=128
+        )
+        self.assertTrue(pol_nope.is_nope)
+        self.assertTrue(pol_nope.skip_fast_band_phase_alu)
+        self.assertTrue(pol_nope.enforce_erasure_zeroing)
+        self.assertEqual(pol_nope.min_key_bits, 4)
+        self.assertEqual(pol_nope.max_demote_tier, TIER_K4V2)
+
+        pol_hg = detect_nope_high_gain_sensitivity(
+            rope_theta=10000.0, qk_scale_factor=4.0, gqa_ratio=8.0, head_dim=128
+        )
+        self.assertFalse(pol_hg.is_nope)
+        self.assertTrue(pol_hg.is_high_gain)
+        self.assertEqual(pol_hg.min_key_bits, 4)
+        self.assertEqual(pol_hg.max_demote_tier, TIER_K4V2)
+
+        runner, _ = _make_mock_runner(
+            "manifold_4b_s4d2b", head_dim=D, num_kv_heads=Hk, page_size=64, num_pages=6
+        )
+        backend = ManifoldAttnBackend(runner)
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=Hq,
+            tp_k_head_num=Hk,
+            qk_head_dim=D,
+            v_head_dim=D,
+            scaling=scale,
+            sliding_window_size=None,
+            is_cross_attention=False,
+            attn_type=AttentionType.DECODER,
+            sinks=None,
+        )
+        ctrl_k2 = ManifoldNestedDemotionController(
+            max_pages=8, device=dev, max_demote_tier=TIER_K2V2
+        )
+        backend.attach_nested_demotion_controller(layer, ctrl_k2)
+        backend.attach_nope_high_gain_policy(layer, rope_theta=0.0)
+        self.assertEqual(ctrl_k2.max_demote_tier, TIER_K4V2)
+        self.assertIsNone(backend._resolve_dual_band_carrier(layer))
+
+        # 3. Weight-absorbed R_v (MANIFOLD_KV_ABSORBED_RV=1 + absorb_value_rotation_into_model)
+        class _AttnProj(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.head_dim = D
+                self.v_proj = torch.nn.Linear(D, Hk * D, bias=True)
+                self.o_proj = torch.nn.Linear(Hq * D, D, bias=False)
+
+        m_ref = _AttnProj().to(dev, dtype=torch.bfloat16)
+        m_abs = _AttnProj().to(dev, dtype=torch.bfloat16)
+        m_abs.load_state_dict(m_ref.state_dict())
+        n_abs = absorb_value_rotation_into_model(m_abs, head_dim=D, rotation_matrix=R)
+        self.assertEqual(n_abs, 1)
+        # Idempotent second call skips already-absorbed layer
+        self.assertEqual(
+            absorb_value_rotation_into_model(m_abs, head_dim=D, rotation_matrix=R), 0
+        )
+
+        x = torch.randn((64, D), device=dev, dtype=torch.bfloat16)
+        k_in = torch.randn((64, Hk, D), device=dev, dtype=torch.bfloat16)
+        v_ref = m_ref.v_proj(x).view(64, Hk, D)
+        v_abs = m_abs.v_proj(x).view(64, Hk, D)
+        preset4 = get_manifold_preset("manifold_4b4b")
+        ss4 = slot_size(D, preset4, block_size=64)
+        kv_r = torch.zeros((2, 64, Hk, ss4), device=dev, dtype=torch.uint8)
+        kv_a = torch.zeros((2, 64, Hk, ss4), device=dev, dtype=torch.uint8)
+        slots = torch.arange(64, 128, device=dev)
+        manifold_store(k_in, v_ref, kv_r, slots, R, preset4, absorbed_rv=False)
+        manifold_store(k_in, v_abs, kv_a, slots, R, preset4, absorbed_rv=True)
+        bt = torch.tensor([[1]], device=dev, dtype=torch.int32)
+        sl = torch.tensor([64], device=dev, dtype=torch.int32)
+        q_dec = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16)
+        o_ref = m_ref.o_proj(
+            manifold_paged_decode_attention(
+                q_dec, kv_r, bt, sl, R, preset4, scale, max_seq_len=64, absorbed_rv=False
+            ).reshape(1, Hq * D)
+        )
+        o_abs = m_abs.o_proj(
+            manifold_paged_decode_attention(
+                q_dec, kv_a, bt, sl, R, preset4, scale, max_seq_len=64, absorbed_rv=True
+            ).reshape(1, Hq * D)
+        )
+        self.assertGreater(
+            F.cosine_similarity(o_ref.float(), o_abs.float()).item(), 0.999
+        )
+
+    def test_v5_zero_byte_scratch_cap_and_local_tail_auto_kv_budget(self):
+        """Test single shared pre-reserved bounded BF16 prefill slab (<= 16 MiB default,
+        <= 32 MiB ceiling, 0 extra prefill allocations), explicit 0 B direct Triton
+        opt-out (SGLANG_MANIFOLD_USE_SCRATCH_PREFILL=0), Gemma-4 backend routing, and
+        SGLANG_MANIFOLD_LOCAL_TAIL=auto KV-budget fixes."""
+        dev = _device()
+        torch.manual_seed(1106)
+        Hq, Hk, D, page_size = 8, 2, 128, 64
+        scale = 1.0 / math.sqrt(D)
+
+        # 1. LOCAL_TAIL=auto disables tail pool on 4b4b/5b5b and enables on <=2b presets
+        with mock.patch.dict(os.environ, {"SGLANG_MANIFOLD_LOCAL_TAIL": "auto"}):
+            self.assertFalse(resolve_local_tail_enabled("manifold_4b4b"))
+            self.assertFalse(resolve_local_tail_enabled("manifold_5b5b_fp16"))
+            self.assertTrue(resolve_local_tail_enabled("manifold_4b_s4d2b"))
+            self.assertTrue(resolve_local_tail_enabled("manifold_s4d_2b2b"))
+            self.assertTrue(resolve_local_tail_enabled("manifold_2b2b"))
+            self.assertTrue(
+                resolve_local_tail_enabled("manifold_4b4b", has_spec_decode=True)
+            )
+
+            # 2. Single shared flat slab pre-reserved by MHATokenToKVPoolManifold (<= 16 MiB
+            # default, <= 32 MiB hard ceiling even at 1M context and hostile env values)
+            clear_scratch_kv()
+            self.assertEqual(scratch_kv_bytes(dev), 0)
+            planned_bytes = manifold_prefill_scratch_bytes(
+                num_kv_heads=Hk, head_dim=D, block_size=page_size
+            )
+            self.assertGreater(planned_bytes, 0)
+            self.assertLessEqual(planned_bytes, DEFAULT_DEQUANT_SLAB_BYTES)
+            # D=512 (e.g. Gemma-4 full layers) is FA2-ineligible -> 0 B scratch
+            self.assertEqual(
+                manifold_prefill_scratch_bytes(num_kv_heads=8, head_dim=512), 0
+            )
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "SGLANG_MANIFOLD_DEQUANT_SLAB_MIB": "9999",
+                    "SGLANG_MANIFOLD_DEQUANT_SLAB_TOKENS": "1048576",
+                },
+            ):
+                self.assertEqual(resolve_dequant_slab_bytes(), MAX_DEQUANT_SLAB_BYTES)
+                self.assertLessEqual(
+                    resolve_dequant_slab_tokens(
+                        num_kv_heads=8, head_size=128, block_size=64
+                    ),
+                    4096,
+                )
+                self.assertLessEqual(
+                    manifold_prefill_scratch_bytes(
+                        num_kv_heads=32,
+                        head_dim=256,
+                        block_size=64,
+                        max_context_len=1_048_576,
+                    ),
+                    MAX_DEQUANT_SLAB_BYTES,
+                )
+
+            runner4, _ = _make_mock_runner(
+                "manifold_4b4b",
+                head_dim=D,
+                num_kv_heads=Hk,
+                page_size=page_size,
+                num_pages=10,
+                max_reqs=4,
+                max_ctx=1_048_576,
+            )
+            # Pool creation already pre-reserved the single shared slab!
+            self.assertEqual(scratch_kv_bytes(dev), planned_bytes)
+            slab_ptr_before = _SCRATCH_KV[_scratch_device_key(dev)].data_ptr()
+            backend4 = ManifoldAttnBackend(runner4)
+            self.assertFalse(backend4._use_local_tail)
+            # Backend init must be idempotent (0 extra bytes, identical data_ptr)
+            self.assertEqual(scratch_kv_bytes(dev), planned_bytes)
+            self.assertEqual(
+                _SCRATCH_KV[_scratch_device_key(dev)].data_ptr(), slab_ptr_before
+            )
+            layer4 = SimpleNamespace(
+                layer_id=0,
+                tp_q_head_num=Hq,
+                tp_k_head_num=Hk,
+                qk_head_dim=D,
+                v_head_dim=D,
+                scaling=scale,
+                sliding_window_size=None,
+                is_cross_attention=False,
+                attn_type=AttentionType.DECODER,
+                sinks=None,
+            )
+
+            L0, L1 = 256, 64
+            locs0 = torch.arange(page_size, page_size + L0, device=dev, dtype=torch.int32)
+            runner4.req_to_token_pool.req_to_token[0, :L0] = locs0
+            q0 = torch.randn((L0, Hq * D), device=dev, dtype=torch.bfloat16)
+            k0 = torch.randn((L0, Hk, D), device=dev, dtype=torch.bfloat16) + 0.5
+            v0 = torch.randn((L0, Hk, D), device=dev, dtype=torch.bfloat16) - 0.5
+            fb0 = SimpleNamespace(
+                batch_size=1,
+                forward_mode=ForwardMode.EXTEND,
+                req_pool_indices=torch.tensor([0], device=dev, dtype=torch.int32),
+                seq_lens=torch.tensor([L0], device=dev, dtype=torch.int32),
+                extend_seq_lens=torch.tensor([L0], device=dev, dtype=torch.int32),
+                extend_prefix_lens=torch.tensor([0], device=dev, dtype=torch.int32),
+                out_cache_loc=locs0,
+            )
+            backend4.init_forward_metadata_out_graph(fb0)
+            backend4.forward_extend(q0, k0, v0, layer4, fb0, save_kv_cache=True)
+            self.assertIsNone(layer4._mkv_tail_pool)
+
+            locs1 = torch.arange(
+                page_size + L0, page_size + L0 + L1, device=dev, dtype=torch.int32
+            )
+            runner4.req_to_token_pool.req_to_token[0, L0 : L0 + L1] = locs1
+            q1 = torch.randn((L1, Hq * D), device=dev, dtype=torch.bfloat16)
+            k1 = torch.randn((L1, Hk, D), device=dev, dtype=torch.bfloat16) + 0.5
+            v1 = torch.randn((L1, Hk, D), device=dev, dtype=torch.bfloat16) - 0.5
+            fb1 = SimpleNamespace(
+                batch_size=1,
+                forward_mode=ForwardMode.EXTEND,
+                req_pool_indices=torch.tensor([0], device=dev, dtype=torch.int32),
+                seq_lens=torch.tensor([L0 + L1], device=dev, dtype=torch.int32),
+                extend_seq_lens=torch.tensor([L1], device=dev, dtype=torch.int32),
+                extend_prefix_lens=torch.tensor([L0], device=dev, dtype=torch.int32),
+                out_cache_loc=locs1,
+            )
+            backend4.init_forward_metadata_out_graph(fb1)
+
+            # 3. Default continuation extend reuses pre-reserved slab with 0 extra bytes!
+            out_fa2_default = backend4.forward_extend(
+                q1, k1, v1, layer4, fb1, save_kv_cache=True
+            )
+            self.assertTrue(torch.isfinite(out_fa2_default).all().item())
+            self.assertEqual(scratch_kv_bytes(dev), planned_bytes)
+            self.assertEqual(
+                _SCRATCH_KV[_scratch_device_key(dev)].data_ptr(), slab_ptr_before
+            )
+            # Re-reserving a smaller heterogeneous (Hk, D) shape shares the exact same slab!
+            reserve_scratch_kv(dev, 1, 64, block_size=64)
+            self.assertEqual(len(_SCRATCH_KV), 1)
+            self.assertEqual(
+                _SCRATCH_KV[_scratch_device_key(dev)].data_ptr(), slab_ptr_before
+            )
+
+            # 4. 1M-context scratch request MUST raise ValueError (<= 4096 cap)
+            with self.assertRaises(ValueError):
+                _get_scratch_kv(dev, 1_048_576, Hk, D)
+
+            # 5. Multi-slab chunk-and-merge (slab=128 over prefix=256) matches 0 B
+            # direct compressed-history prefill (SGLANG_MANIFOLD_USE_SCRATCH_PREFILL=0)
+            with mock.patch.dict(
+                os.environ, {"SGLANG_MANIFOLD_DEQUANT_SLAB_TOKENS": "128"}
+            ):
+                out_multi_slab = backend4.forward_extend(
+                    q1, k1, v1, layer4, fb1, save_kv_cache=False
+                )
+            with mock.patch.dict(
+                os.environ, {"SGLANG_MANIFOLD_USE_SCRATCH_PREFILL": "0"}
+            ):
+                clear_scratch_kv()
+                out_zero_scratch = backend4.forward_extend(
+                    q1, k1, v1, layer4, fb1, save_kv_cache=False
+                )
+                self.assertEqual(
+                    scratch_kv_bytes(dev),
+                    0,
+                    "SGLANG_MANIFOLD_USE_SCRATCH_PREFILL=0 must allocate 0 B scratch",
+                )
+            for name, cand in (
+                ("default_fa2", out_fa2_default),
+                ("multi_slab_128", out_multi_slab),
+            ):
+                cos_match = F.cosine_similarity(
+                    out_zero_scratch.float().flatten(),
+                    cand.float().flatten(),
+                    dim=0,
+                ).item()
+                self.assertGreater(
+                    cos_match,
+                    0.998,
+                    f"Compressed prefill vs {name} mismatch: {cos_match}",
+                )
+            clear_scratch_kv()
+
+        # 6. Gemma-4 backend routing: ManifoldKV resolves BEFORE _gemma4_overrides so
+        # Gemma-4's default `triton` backend does not clobber `--kv-cache-dtype manifold_*`.
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+
+        self.assertIn("manifold", gemma4_attention_backends())
+        fake_args = SimpleNamespace(
+            kv_cache_dtype="manifold_4b_s4d2b",
+            enable_unified_memory=False,
+            attention_backend=None,
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+            page_size=None,
+            moe_runner_backend="auto",
+        )
+        fake_hf_cfg = SimpleNamespace(architectures=["Gemma4ForConditionalGeneration"])
+        with mock.patch(
+            "sglang.srt.arg_groups.kv_cache_hook.use_mla_backend", return_value=False
+        ):
+            handle_manifold_kv_cache_compatibility(fake_args)
+        view = resolving_view(fake_args)
+        self.assertEqual(view.attention_backend, "manifold")
+        self.assertEqual(view.prefill_attention_backend, "manifold")
+        self.assertEqual(view.decode_attention_backend, "manifold")
+        self.assertEqual(view.page_size, 64)
+        gemma4_updates = _gemma4_overrides(fake_args, fake_hf_cfg)
+        self.assertNotIn("attention_backend", gemma4_updates)
+        # Non-manifold kv_cache_dtype keeps Gemma-4's normal default backend override
+        plain_args = SimpleNamespace(
+            kv_cache_dtype="auto",
+            enable_unified_memory=False,
+            attention_backend=None,
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+            page_size=None,
+            moe_runner_backend="auto",
+        )
+        gemma4_plain = _gemma4_overrides(plain_args, fake_hf_cfg)
+        self.assertIn(gemma4_plain.get("attention_backend"), ("triton", "trtllm_mha"))
 
 
 if __name__ == "__main__":

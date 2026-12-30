@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 _BUILTIN_ATTENTION_BACKENDS = (
     "trtllm_mha",
     "triton",
+    "manifold",
     "fa4",
     "fa3",
     "ascend",
