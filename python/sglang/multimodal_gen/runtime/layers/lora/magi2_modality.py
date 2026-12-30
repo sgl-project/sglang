@@ -9,10 +9,11 @@ from torch.distributed.tensor import DTensor
 
 from sglang.multimodal_gen.runtime.layers.lora.linear import (
     BaseLayerWithLoRA,
-    _add_lora_delta_in_gemm,
-    _can_add_lora_delta_in_gemm,
-    _compute_lora_delta,
+    LinearWithLoRA,
     _lora_compute_dtype,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
+    has_offload_cpu_view,
 )
 from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     Magi2ModalityLinear,
@@ -52,6 +53,150 @@ def prepare_magi2_lora_adapter(
     return adapter
 
 
+def _expected_lora_dims(
+    layer: BaseLayerWithLoRA,
+) -> tuple[int, set[int], set[int], bool] | None:
+    if isinstance(layer, Magi2ModalityLinearWithLoRA):
+        valid_in = {layer.in_features}
+        valid_out = {layer.out_features}
+        spec = layer.base_layer._tp_shard_spec
+        if spec is not None:
+            tp_size, _, parts = spec
+            if parts:
+                valid_out.add(tp_size * sum(parts))
+            else:
+                valid_in.add(tp_size * layer.in_features)
+        return layer.num_modality, valid_in, valid_out, True
+    if isinstance(layer, LinearWithLoRA):
+        return 1, {layer.in_features}, {layer.out_features}, False
+    return None
+
+
+def _layer_lora_shape_mismatch(
+    layer: BaseLayerWithLoRA,
+    lora_a: torch.Tensor,
+    lora_b: torch.Tensor,
+    output_offset: torch.Tensor | None = None,
+) -> str | None:
+    expected = _expected_lora_dims(layer)
+    if expected is None:
+        return None
+    num_mod, valid_in, valid_out, allow_3d = expected
+    valid_flat_out = {num_mod * out_f for out_f in valid_out}
+    if lora_a.dim() == 2 and lora_b.dim() == 2:
+        if lora_a.shape[0] != lora_b.shape[1]:
+            return f"rank mismatch A={tuple(lora_a.shape)} vs B={tuple(lora_b.shape)}"
+        if lora_a.shape[1] not in valid_in:
+            return f"A width {lora_a.shape[1]} not in {sorted(valid_in)}"
+        if lora_b.shape[0] not in valid_flat_out:
+            return f"B rows {lora_b.shape[0]} not in {sorted(valid_flat_out)}"
+    elif allow_3d and lora_a.dim() == 3 and lora_b.dim() == 3:
+        if lora_a.shape[0] != num_mod or lora_b.shape[0] != num_mod:
+            return (
+                f"modality axis A={lora_a.shape[0]}, B={lora_b.shape[0]} != {num_mod}"
+            )
+        if lora_a.shape[1] != lora_b.shape[2]:
+            return f"rank mismatch A={tuple(lora_a.shape)} vs B={tuple(lora_b.shape)}"
+        if lora_a.shape[2] not in valid_in:
+            return f"A width {lora_a.shape[2]} not in {sorted(valid_in)}"
+        if lora_b.shape[1] not in valid_out:
+            return f"B rows {lora_b.shape[1]} not in {sorted(valid_out)}"
+    else:
+        dims_desc = "matching 2-D or 3-D" if allow_3d else "2-D"
+        return (
+            f"expected {dims_desc} A/B, got "
+            f"{tuple(lora_a.shape)} and {tuple(lora_b.shape)}"
+        )
+    if output_offset is not None and (
+        output_offset.dim() != 1 or output_offset.shape[0] not in valid_flat_out
+    ):
+        return (
+            f"output_offset shape {tuple(output_offset.shape)} not in "
+            f"{sorted(valid_flat_out)}"
+        )
+    return None
+
+
+def _score_adapter_for_stage(
+    adapter: dict[str, torch.Tensor],
+    lora_layers: dict[str, BaseLayerWithLoRA],
+) -> tuple[int, list[str]]:
+    matched = 0
+    mismatches: list[str] = []
+    for name, layer in lora_layers.items():
+        a_key = name + ".lora_A"
+        b_key = name + ".lora_B"
+        if a_key not in adapter or b_key not in adapter:
+            continue
+        matched += 1
+        err = _layer_lora_shape_mismatch(
+            layer,
+            adapter[a_key],
+            adapter[b_key],
+            adapter.get(name + ".lora_output_offset"),
+        )
+        if err is not None:
+            mismatches.append(f"{name} ({err})")
+    return matched, mismatches
+
+
+def resolve_magi2_lora_target_modules(
+    adapter: dict[str, torch.Tensor],
+    nickname: str,
+    target: str,
+    candidate_modules: list[tuple[str, dict[str, BaseLayerWithLoRA]]],
+) -> list[tuple[str, dict[str, BaseLayerWithLoRA]]]:
+    """Validate shapes and resolve the compatible MAGI-2 stage before installing LoRA."""
+    scored = [
+        (module_name, layers, *_score_adapter_for_stage(adapter, layers))
+        for module_name, layers in candidate_modules
+    ]
+    if len(scored) == 1:
+        module_name, layers, _, mismatches = scored[0]
+        if mismatches:
+            examples = "; ".join(mismatches[:4])
+            raise ValueError(
+                f"LoRA adapter {nickname!r} is incompatible with MAGI-2 target "
+                f"{module_name!r}: {examples}"
+            )
+        return [(module_name, layers)]
+
+    compatible = [
+        (module_name, layers, matched)
+        for module_name, layers, matched, mismatches in scored
+        if matched > 0 and not mismatches
+    ]
+    if len(compatible) == 1:
+        module_name, layers, _ = compatible[0]
+        return [(module_name, layers)]
+    if not compatible:
+        reasons = [
+            f"{module_name}: {'; '.join(mismatches[:2])}"
+            for module_name, _, _, mismatches in scored
+            if mismatches
+        ]
+        if reasons:
+            raise ValueError(
+                f"LoRA adapter {nickname!r} is incompatible with all MAGI-2 stages "
+                f"for target {target!r} ({' | '.join(reasons)})"
+            )
+        return candidate_modules
+
+    best_count = max(matched for _, _, matched in compatible)
+    best = [
+        (module_name, layers)
+        for module_name, layers, matched in compatible
+        if matched == best_count
+    ]
+    if len(best) == 1:
+        return best
+    stage_names = ", ".join(name for name, _ in best)
+    raise ValueError(
+        f"LoRA adapter {nickname!r} matches multiple MAGI-2 stages ({stage_names}) "
+        f"for target {target!r}; specify target='transformer' or target='transformer_2'."
+    )
+
+
 def _resolve_modality_runs(
     modality_ids: torch.Tensor | None, rows: int
 ) -> list[tuple[int, int, int]]:
@@ -76,7 +221,7 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
     - Exact tensor-parallel slicing matching ``Magi2BaseDiTLoader``'s
       ``_tp_projections`` layout (row-parallel and multi-section column-parallel).
     - Safe coordination with ``_Attention``'s in-place QKV subgroup permutation
-      and ROCm's lazy ``_w_bf16x3`` split cache on weight mutation.
+      and ROCm's lazy BF16x3 split cache on weight mutation.
     """
 
     base_layer: Magi2ModalityLinear
@@ -105,10 +250,6 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
     def _w8a16_bypass_modalities(self):
         return self.base_layer._w8a16_bypass_modalities
 
-    @property
-    def _w_bf16x3(self):
-        return self.base_layer._w_bf16x3
-
     def _can_run_fp8(self, x: torch.Tensor) -> bool:
         return self.base_layer._can_run_fp8(x)
 
@@ -124,17 +265,8 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
     def clear_quant_cache(self) -> None:
         self.base_layer.clear_quant_cache()
 
-    def refresh_bf16x3_cache(self) -> None:
-        self.base_layer.refresh_bf16x3_cache()
-
     def quantize_fp8(self, *args, **kwargs) -> None:
         self.base_layer.quantize_fp8(*args, **kwargs)
-
-    def offload_derived_weights_to_pinned_cpu(self) -> None:
-        self.base_layer.offload_derived_weights_to_pinned_cpu()
-
-    def release_workspaces(self) -> None:
-        self.base_layer.release_workspaces()
 
     @property
     def can_merge_base_weight(self) -> bool:
@@ -143,10 +275,8 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
             return False
         if base.weight.numel() == 0:
             return False
-        if base.weight.numel() == 1:
-            packed = getattr(base, "_packed_weight_cpu", None)
-            if packed is None or packed.numel() <= 1:
-                return False
+        if base.weight.numel() == 1 and not has_offload_cpu_view(base):
+            return False
         return super().can_merge_base_weight
 
     def _prepare_for_base_weight_mutation(self) -> None:
@@ -224,6 +354,12 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
         return super().merge_rounding_norms(max_rows=max_rows)
 
     def slice_lora_a_weights(self, A: torch.Tensor) -> torch.Tensor:
+        if self.num_modality == 1 and A.dim() == 3:
+            if A.shape[0] != 1:
+                raise ValueError(
+                    f"Expected 3-D LoRA A modality axis 1, got {A.shape[0]}"
+                )
+            A = A.squeeze(0)
         spec = self.base_layer._tp_shard_spec
         if spec is None:
             return A
@@ -242,6 +378,13 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
         return A[..., start : start + self.in_features].contiguous()
 
     def slice_lora_b_weights(self, B: torch.Tensor) -> torch.Tensor:
+        num_mod = self.num_modality
+        if num_mod == 1 and B.dim() == 3:
+            if B.shape[0] != 1:
+                raise ValueError(
+                    f"Expected 3-D LoRA B modality axis 1, got {B.shape[0]}"
+                )
+            B = B.squeeze(0)
         spec = self.base_layer._tp_shard_spec
         if spec is None:
             return B
@@ -249,7 +392,6 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
         if not parts:
             return B
         local_out = sum(parts)
-        num_mod = self.num_modality
         if B.dim() == 2:
             if B.shape[0] == num_mod * local_out:
                 return B
@@ -290,9 +432,6 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
         self,
         out: torch.Tensor,
         modality_ids: torch.Tensor | None,
-        *,
-        col_start: int = 0,
-        col_width: int | None = None,
     ) -> torch.Tensor:
         offset = self._active_lora_output_offset()
         if offset is None:
@@ -304,24 +443,17 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
             return out
         if not self.merged:
             offset = offset * self._runtime_lora_scale()
-        width = self.out_features if col_width is None else col_width
         offset = offset.to(device=out.device, dtype=out.dtype)
         if self.num_modality == 1:
-            if col_start != 0 or width != self.out_features:
-                offset = offset.narrow(0, col_start, width)
             return out + offset
         offset_2d = offset.view(self.num_modality, self.out_features)
-        out_2d = out.reshape(-1, width)
-        rows = out_2d.shape[0]
-        runs = _resolve_modality_runs(modality_ids, rows)
+        out_2d = out.reshape(-1, self.out_features)
+        runs = _resolve_modality_runs(modality_ids, out_2d.shape[0])
         if len(runs) == 1:
-            mod_off = offset_2d[runs[0][2]].narrow(0, col_start, width)
-            return (out_2d + mod_off).view(*out.shape)
+            return (out_2d + offset_2d[runs[0][2]]).view(*out.shape)
         result = out_2d.clone()
         for start, count, mod in runs:
-            result[start : start + count].add_(
-                offset_2d[mod].narrow(0, col_start, width)
-            )
+            result[start : start + count].add_(offset_2d[mod])
         return result.view(*out.shape)
 
     def _add_single_modality_lora_delta(
@@ -335,18 +467,11 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
         rank: int | None,
         alpha: float | int | None,
         strength: float,
-        *,
-        col_start: int = 0,
-        col_width: int | None = None,
     ) -> torch.Tensor:
-        if x.numel() == 0:
-            return out
         if isinstance(lora_B, DTensor):
             lora_B = lora_B.to_local()
             lora_A = lora_A.to_local()
 
-        width = self.out_features if col_width is None else col_width
-        is_sliced = col_start != 0 or width != self.out_features
         dtype = _lora_compute_dtype(x, lora_A.dtype)
         a_local = self.slice_lora_a_weights(
             lora_A.to(device=x.device, dtype=dtype, non_blocking=True)
@@ -355,30 +480,7 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
             lora_B.to(device=x.device, dtype=dtype, non_blocking=True)
         )
 
-        if self.num_modality == 1:
-            if a_local.dim() == 3 and b_local.dim() == 3 and a_local.shape[0] == 1:
-                a_local = a_local.squeeze(0)
-                b_local = b_local.squeeze(0)
-            if is_sliced:
-                if b_local.dim() != 2:
-                    raise ValueError(
-                        "Column-sliced Magi2ModalityLinear LoRA requires 2-D B, "
-                        f"got {tuple(b_local.shape)}"
-                    )
-                b_local = b_local.narrow(0, col_start, width)
-            x_lora = x.to(dtype=dtype)
-            if _can_add_lora_delta_in_gemm(out, a_local, b_local):
-                scale = strength * runtime_lora_scale
-                if alpha is not None and rank is not None and alpha != rank:
-                    scale *= alpha / rank
-                return _add_lora_delta_in_gemm(out, x_lora, a_local, b_local, scale)
-            delta = _compute_lora_delta(x_lora, a_local, b_local)
-            delta = self._scale_lora_delta(
-                delta, runtime_lora_scale, rank, alpha, strength
-            )
-            return out + delta.to(dtype=out.dtype)
-
-        out_2d = out.reshape(-1, width)
+        out_2d = out.reshape(-1, self.out_features)
         x_2d = x.reshape(-1, self.in_features).to(dtype=dtype)
         rows = x_2d.shape[0]
         if rows == 0:
@@ -393,30 +495,11 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
                 )
             b_3d = b_local.view(self.num_modality, self.out_features, -1)
             hidden = x_2d @ a_local.T
-            if len(runs) == 1:
-                b_mod = b_3d[runs[0][2]]
-                if is_sliced:
-                    b_mod = b_mod.narrow(0, col_start, width)
-                delta = self._scale_lora_delta(
-                    hidden @ b_mod.T, runtime_lora_scale, rank, alpha, strength
-                )
-                return (out_2d + delta.to(dtype=out_2d.dtype)).view(*out.shape)
-            result = out_2d.clone()
-            for start, count, mod in runs:
-                b_mod = b_3d[mod]
-                if is_sliced:
-                    b_mod = b_mod.narrow(0, col_start, width)
-                delta = self._scale_lora_delta(
-                    hidden.narrow(0, start, count) @ b_mod.T,
-                    runtime_lora_scale,
-                    rank,
-                    alpha,
-                    strength,
-                )
-                result[start : start + count].add_(delta.to(dtype=out_2d.dtype))
-            return result.view(*out.shape)
 
-        if a_local.dim() == 3 and b_local.dim() == 3:
+            def _run_delta(start: int, count: int, mod: int) -> torch.Tensor:
+                return hidden.narrow(0, start, count) @ b_3d[mod].T
+
+        elif a_local.dim() == 3 and b_local.dim() == 3:
             if (
                 a_local.shape[0] != self.num_modality
                 or b_local.shape[0] != self.num_modality
@@ -425,38 +508,37 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
                     f"Expected 3-D LoRA A/B modality axis {self.num_modality}, got "
                     f"{tuple(a_local.shape)} and {tuple(b_local.shape)}"
                 )
-            if len(runs) == 1:
-                mod = runs[0][2]
-                b_mod = b_local[mod]
-                if is_sliced:
-                    b_mod = b_mod.narrow(0, col_start, width)
-                delta = self._scale_lora_delta(
-                    (x_2d @ a_local[mod].T) @ b_mod.T,
-                    runtime_lora_scale,
-                    rank,
-                    alpha,
-                    strength,
-                )
-                return (out_2d + delta.to(dtype=out_2d.dtype)).view(*out.shape)
-            result = out_2d.clone()
-            for start, count, mod in runs:
-                b_mod = b_local[mod]
-                if is_sliced:
-                    b_mod = b_mod.narrow(0, col_start, width)
-                delta = self._scale_lora_delta(
-                    (x_2d.narrow(0, start, count) @ a_local[mod].T) @ b_mod.T,
-                    runtime_lora_scale,
-                    rank,
-                    alpha,
-                    strength,
-                )
-                result[start : start + count].add_(delta.to(dtype=out_2d.dtype))
-            return result.view(*out.shape)
 
-        raise ValueError(
-            "Magi2ModalityLinear LoRA A/B must both be 2-D or both be 3-D, got "
-            f"{tuple(a_local.shape)} and {tuple(b_local.shape)}"
-        )
+            def _run_delta(start: int, count: int, mod: int) -> torch.Tensor:
+                return (x_2d.narrow(0, start, count) @ a_local[mod].T) @ b_local[mod].T
+
+        else:
+            raise ValueError(
+                "Magi2ModalityLinear LoRA A/B must both be 2-D or both be 3-D, got "
+                f"{tuple(a_local.shape)} and {tuple(b_local.shape)}"
+            )
+
+        if len(runs) == 1:
+            start, count, mod = runs[0]
+            delta = self._scale_lora_delta(
+                _run_delta(start, count, mod),
+                runtime_lora_scale,
+                rank,
+                alpha,
+                strength,
+            )
+            return (out_2d + delta.to(dtype=out_2d.dtype)).view(*out.shape)
+        result = out_2d.clone()
+        for start, count, mod in runs:
+            delta = self._scale_lora_delta(
+                _run_delta(start, count, mod),
+                runtime_lora_scale,
+                rank,
+                alpha,
+                strength,
+            )
+            result[start : start + count].add_(delta.to(dtype=out_2d.dtype))
+        return result.view(*out.shape)
 
     def _add_modality_lora_delta(
         self,
@@ -464,10 +546,11 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
         x: torch.Tensor,
         modality_ids: torch.Tensor | None,
         runtime_lora_scale: float,
-        *,
-        col_start: int = 0,
-        col_width: int | None = None,
     ) -> torch.Tensor:
+        if x.numel() == 0:
+            return out
+        if self.num_modality == 1:
+            return super()._add_lora_delta(out, x, runtime_lora_scale)
         if len(self.lora_weights_list) <= 1:
             return self._add_single_modality_lora_delta(
                 out,
@@ -479,8 +562,6 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
                 self.lora_rank,
                 self.lora_alpha,
                 self.strength,
-                col_start=col_start,
-                col_width=col_width,
             )
         for lora_A, lora_B, _, strength, rank, alpha, _ in self.lora_weights_list:
             out = self._add_single_modality_lora_delta(
@@ -493,8 +574,6 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
                 rank,
                 alpha,
                 strength,
-                col_start=col_start,
-                col_width=col_width,
             )
         return out
 
@@ -578,33 +657,17 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
         out_dtype: torch.dtype = torch.bfloat16,
         x_bf16: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        out = self.base_layer.forward_prequant_fp8_col_slice(
-            x_q, x_s, start, width, modality_ids, out_dtype=out_dtype, x_bf16=x_bf16
-        )
-        if not self.lora_active:
-            return out
-        if not self.merged:
-            runtime_lora_scale = self._runtime_lora_scale()
-            if runtime_lora_scale == 0.0:
-                return out
-            x_for_lora = (
-                x_bf16
-                if x_bf16 is not None
-                else (
-                    x_q.reshape(-1, self.in_features).to(torch.float32)
-                    * x_s.reshape(-1, 1)
-                )
-                .view(*x_q.shape)
-                .to(out_dtype)
+        if self.lora_active:
+            raise RuntimeError(
+                "forward_prequant_fp8_col_slice does not support active dynamic "
+                "LoRA; callers must guard with has_active_lora_delta()."
             )
-            out = self._add_modality_lora_delta(
-                out,
-                x_for_lora,
-                modality_ids,
-                runtime_lora_scale,
-                col_start=start,
-                col_width=width,
-            )
-        return self._add_modality_output_offset(
-            out, modality_ids, col_start=start, col_width=width
+        return self.base_layer.forward_prequant_fp8_col_slice(
+            x_q,
+            x_s,
+            start,
+            width,
+            modality_ids,
+            out_dtype=out_dtype,
+            x_bf16=x_bf16,
         )

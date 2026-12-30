@@ -7,6 +7,9 @@ from typing import Any
 from sglang.multimodal_gen.configs.pipeline_configs.magi2 import Magi2PipelineConfig
 from sglang.multimodal_gen.configs.sample.magi2 import Magi2SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+    resolve_magi2_lora_target_modules,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import (
     Magi2AudioVAELoader,
     Magi2PreviewDiTLoader,
@@ -96,6 +99,11 @@ class Magi2Pipeline(LoRAPipeline, ComposedPipelineBase):
             ),
             "audio_vae": ["diffusers", "Magi2AudioVAE"],
         }
+
+    def _resolve_adapter_target_modules(self, nickname, target, candidate_modules):
+        return resolve_magi2_lora_target_modules(
+            self.lora_adapters[nickname], nickname, target, candidate_modules
+        )
 
     def _resolve_component_path(self, server_args, module_name, load_module_name):
         return super()._resolve_component_path(

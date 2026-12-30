@@ -20,6 +20,59 @@ def refresh_layerwise_targets(module: torch.nn.Module) -> None:
         manager.refresh_named_targets()
 
 
+def bind_layerwise_lora_views(module: torch.nn.Module) -> int:
+    """Bind wrapped LoRA base layers to their offload manager CPU views."""
+    if not is_layerwise_offloaded_module(module):
+        return 0
+    from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
+
+    cpu_weights: dict[str, torch.Tensor] = {}
+    for manager in module.layerwise_offload_managers:
+        if not manager.enabled:
+            continue
+        for name, tensor in manager.iter_cpu_weights():
+            cpu_weights[name] = tensor
+    if not cpu_weights:
+        return 0
+
+    bound = 0
+    for name, sub in module.named_modules():
+        if not isinstance(sub, BaseLayerWithLoRA):
+            continue
+        for prefix in (f"{name}.base_layer", name):
+            weight = cpu_weights.get(f"{prefix}.weight")
+            if weight is not None:
+                base = sub.base_layer
+                base._offload_root = module
+                base._offload_param_prefix = prefix
+                base._packed_weight_cpu = weight.detach()
+                bound += 1
+                break
+    return bound
+
+
+def unbind_layerwise_lora_views(module: torch.nn.Module) -> None:
+    """Clear offload CPU views from wrapped LoRA base layers after offload removal."""
+    from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
+
+    for sub in module.modules():
+        if not isinstance(sub, BaseLayerWithLoRA):
+            continue
+        base = sub.base_layer
+        for attr in ("_offload_root", "_offload_param_prefix", "_packed_weight_cpu"):
+            if attr in vars(base):
+                delattr(base, attr)
+
+
+def has_offload_cpu_view(layer: torch.nn.Module) -> bool:
+    """True when ``layer`` has a materialized CPU view backing an offloaded weight."""
+    packed = vars(layer).get("_packed_weight_cpu")
+    if packed is None or is_offload_placeholder(packed):
+        _refresh_packed_from_manager(layer)
+        packed = vars(layer).get("_packed_weight_cpu")
+    return packed is not None and not is_offload_placeholder(packed)
+
+
 def _refresh_packed_from_manager(layer: torch.nn.Module) -> None:
     """Re-bind ``_packed_weight_cpu`` after the manager store is replaced."""
     root = getattr(layer, "_offload_root", None)

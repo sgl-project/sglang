@@ -38,7 +38,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
     is_layerwise_offloaded_module,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
-    iter_materialized_weights,
+    bind_layerwise_lora_views,
     refresh_layerwise_targets,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot import (
@@ -121,6 +121,13 @@ def merge_rounding_loss(lora_layers: dict) -> float | None:
         if norms is not None:
             lost += norms[0]
             total += norms[1]
+    if dist.is_initialized():
+        group = get_replica_group()
+        if group.world_size > 1:
+            totals = torch.tensor([lost, total], dtype=torch.float64, device="cpu")
+            dist.all_reduce(totals, op=dist.ReduceOp.SUM, group=group.cpu_group)
+            dist.broadcast(totals, src=group.ranks[0], group=group.cpu_group)
+            lost, total = float(totals[0].item()), float(totals[1].item())
     return (lost / total) ** 0.5 if total > 0 else None
 
 
@@ -612,11 +619,6 @@ class LoRAPipeline(ComposedPipelineBase):
             The number of layers converted.
         """
         converted_count = 0
-        materialized = (
-            dict(iter_materialized_weights(module))
-            if is_layerwise_offloaded_module(module)
-            else {}
-        )
         for name, layer in module.named_modules():
             if not self.is_target_layer(name):
                 continue
@@ -634,30 +636,13 @@ class LoRAPipeline(ComposedPipelineBase):
                 lora_alpha=self.lora_alpha,
             )
             if lora_layer is not None:
-                self._bind_lora_offload_view(
-                    module,
-                    name,
-                    lora_layer,
-                    materialized,
-                )
                 target_lora_layers[name] = lora_layer
                 replace_submodule(self.modules[module_name], name, lora_layer)
                 converted_count += 1
 
         if converted_count and is_layerwise_offloaded_module(module):
             refresh_layerwise_targets(module)
-            materialized = dict(iter_materialized_weights(module))
-            bound = 0
-            for name, lora_layer in target_lora_layers.items():
-                self._bind_lora_offload_view(
-                    module,
-                    name,
-                    lora_layer,
-                    materialized,
-                )
-                packed = getattr(lora_layer.base_layer, "_packed_weight_cpu", None)
-                if packed is not None and packed.numel() > 1:
-                    bound += 1
+            bound = bind_layerwise_lora_views(module)
             logger.info(
                 "Layerwise LoRA bind: %d/%d layers have a CPU view after wrap",
                 bound,
@@ -665,25 +650,6 @@ class LoRAPipeline(ComposedPipelineBase):
             )
 
         return converted_count
-
-    def _bind_lora_offload_view(
-        self,
-        module: torch.nn.Module,
-        name: str,
-        lora_layer: BaseLayerWithLoRA,
-        materialized: dict[str, torch.Tensor],
-    ) -> None:
-        """Bind LoRA to the manager CPU view, not the (1,) GPU placeholder."""
-        if not materialized:
-            return
-        weight = materialized.get(f"{name}.weight")
-        if weight is None:
-            return
-        data = weight.detach()
-        base = lora_layer.base_layer
-        base._offload_root = module
-        base._offload_param_prefix = name
-        base._packed_weight_cpu = data
 
     def _reject_lora_on_packed_weights(self) -> None:
         """Fail before any layer is replaced if a target has no plain weight.
@@ -1319,6 +1285,16 @@ class LoRAPipeline(ComposedPipelineBase):
         self.loaded_adapter_alphas[lora_nickname] = adapter_lora_alpha
         logger.debug("Rank %d: read LoRA adapter %s", rank, lora_path)
 
+    def _resolve_adapter_target_modules(
+        self,
+        nickname: str,
+        target: str,
+        candidate_modules: list[tuple[str, dict[str, BaseLayerWithLoRA]]],
+    ) -> list[tuple[str, dict[str, BaseLayerWithLoRA]]]:
+        """Resolve which candidate modules should receive ``nickname`` for ``target``."""
+        del nickname, target
+        return candidate_modules
+
     def _check_adapter_matches_lora_layers(
         self,
         nickname: str,
@@ -1413,17 +1389,19 @@ class LoRAPipeline(ComposedPipelineBase):
         if not self.lora_initialized:
             self.convert_to_lora_layers()
 
-        target_to_indices = {}
         modules_by_target = {}
-        for idx, tgt in enumerate(targets):
+        for tgt in targets:
             if tgt not in modules_by_target:
                 modules_by_target[tgt], error = self._get_target_lora_layers(tgt)
                 if error:
                     raise ValueError(error)
-            target_to_indices.setdefault(tgt, []).append(idx)
 
         rank = get_replica_group().rank_in_group if dist.is_initialized() else 0
         updated = set()
+        resolved_target_to_indices: dict[tuple[str, ...], list[int]] = {}
+        resolved_modules_by_key: dict[
+            tuple[str, ...], list[tuple[str, dict[str, BaseLayerWithLoRA]]]
+        ] = {}
         # loaders replace cache entries; keep their old references (not tensor copies)
         # until every adapter in the request has been validated for its selected target
         with ExitStack() as rollback:
@@ -1455,19 +1433,25 @@ class LoRAPipeline(ComposedPipelineBase):
                         path or cached_path, nickname, rank, lora_alpha=alpha
                     )
                     updated.add(nickname)
-            for nickname, tgt in zip(lora_nicknames, targets):
+            for idx, (nickname, tgt) in enumerate(zip(lora_nicknames, targets)):
+                resolved = self._resolve_adapter_target_modules(
+                    nickname, tgt, modules_by_target[tgt]
+                )
                 self._check_adapter_matches_lora_layers(
                     nickname,
                     tgt,
-                    modules_by_target[tgt],
+                    resolved,
                     report_unused=rank == 0 and nickname in updated,
                 )
+                resolved_key = tuple(module_name for module_name, _ in resolved)
+                resolved_modules_by_key[resolved_key] = resolved
+                resolved_target_to_indices.setdefault(resolved_key, []).append(idx)
             rollback.pop_all()
 
         self._invalidate_lora_conditioning()
         adapted_count = 0
-        for tgt, idx_list in target_to_indices.items():
-            target_modules = modules_by_target[tgt]
+        for resolved_key, idx_list in resolved_target_to_indices.items():
+            target_modules = resolved_modules_by_key[resolved_key]
 
             tgt_nicknames = [lora_nicknames[i] for i in idx_list]
             tgt_paths = [
@@ -1989,23 +1973,31 @@ class LoRAPipeline(ComposedPipelineBase):
 
         modules, _ = self._get_target_lora_layers("all")
         report = get_replica_group().rank_in_group == 0
+        resolved_by_adapter: list[set[str]] = []
         for adapter, nickname in zip(adapters, nicknames):
+            candidates = [
+                (name, layers)
+                for name, layers in modules
+                if adapter.target in ("all", name)
+            ]
+            resolved = self._resolve_adapter_target_modules(
+                nickname, adapter.target, candidates
+            )
             self._check_adapter_matches_lora_layers(
                 nickname,
                 adapter.target,
-                [
-                    (name, layers)
-                    for name, layers in modules
-                    if adapter.target in ("all", name)
-                ],
+                resolved,
                 report_unused=report and nickname in newly_loaded,
             )
+            resolved_by_adapter.append({name for name, _ in resolved})
         plan = []
         for module_name, layers in modules:
             chosen = [
                 (nickname, adapter.scale)
-                for adapter, nickname in zip(adapters, nicknames)
-                if adapter.target in ("all", module_name)
+                for adapter, nickname, resolved_names in zip(
+                    adapters, nicknames, resolved_by_adapter
+                )
+                if module_name in resolved_names
             ]
             plan.append(
                 (
