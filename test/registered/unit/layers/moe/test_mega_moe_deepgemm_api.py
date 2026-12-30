@@ -18,7 +18,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.layers.moe import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.layers.moe import mega_gate as mega_gate_runtime
-from sglang.srt.layers.moe import mega_moe
+from sglang.srt.layers.moe import mega_moe, mega_moe_sm90
 from sglang.srt.layers.moe import topk as topk_module
 from sglang.srt.layers.moe.fused_moe_triton import layer as fused_moe_layer_module
 from sglang.srt.layers.moe.topk import TopK
@@ -66,8 +66,258 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         self.addCleanup(self._max_num_sms_patcher.stop)
 
     def tearDown(self):
+        mega_moe_sm90.clear_sm90_migration_states()
         mega_moe._MEGA_MOE_SYMM_BUFFER.clear()
         super().tearDown()
+
+    def test_sm90_migration_compatibility(self):
+        from sglang.srt.arg_groups import mega_moe_hook
+
+        cfg = SimpleNamespace(
+            moe_a2a_backend="megamoe",
+            enable_two_batch_overlap=False,
+            enable_single_batch_overlap=False,
+            nnodes=1,
+            tp_size=8,
+            ep_size=1,  # Adjusted to TP by the subsequent A2A resolution.
+            enable_eplb=False,
+            init_expert_location="static.json",
+        )
+        platform = SimpleNamespace(is_cuda=True, is_sm90=True)
+        with patch.object(mega_moe_hook, "get_platform", return_value=platform):
+            for slots, minimum, error in (
+                (-1, 512, "SLOTS"),
+                (1, 512, "SLOTS"),
+                (3, 512, "SLOTS"),
+                (4, -1, "MIN_TOKENS"),
+            ):
+                with (
+                    envs.SGLANG_OPT_DEEPGEMM_SM90_MIGRATION_SLOTS.override(slots),
+                    envs.SGLANG_OPT_DEEPGEMM_SM90_MIGRATION_MIN_TOKENS.override(
+                        minimum
+                    ),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    mega_moe_hook.check_mega_moe_compat(cfg)
+            with envs.SGLANG_OPT_DEEPGEMM_SM90_MIGRATION_SLOTS.override(2):
+                for size in (2, 4, 8):
+                    with patch.object(cfg, "tp_size", size):
+                        mega_moe_hook.check_mega_moe_compat(cfg)
+                for obj, name, val, error in (
+                    (platform, "is_cuda", False, "CUDA SM90"),
+                    (platform, "is_sm90", False, "CUDA SM90"),
+                    (cfg, "tp_size", 1, "EP"),
+                    (cfg, "tp_size", 16, "EP"),
+                    (cfg, "nnodes", 2, "single-node"),
+                    (cfg, "enable_eplb", True, "enable-eplb"),
+                ):
+                    with (
+                        patch.object(obj, name, val),
+                        self.assertRaisesRegex(ValueError, error),
+                    ):
+                        mega_moe_hook.check_mega_moe_compat(cfg)
+                with patch.object(cfg, "moe_a2a_backend", "none"):
+                    mega_moe_hook.check_mega_moe_compat(cfg)
+
+    def test_sm90_migration_buffer_key_and_legacy_wheel(self):
+        dg = self.deep_gemm
+        dg.get_symm_buffer_for_mega_moe = MagicMock(
+            side_effect=lambda *a, **kw: object()
+        )
+        dg.get_symm_buffer_for_sm90_mega_moe = MagicMock(
+            side_effect=lambda *a, **kw: object()
+        )
+        group = object()
+        with (
+            patch.dict(sys.modules, {"deep_gemm": dg}),
+            patch.object(mega_moe, "_device_sm", 90),
+        ):
+            for mma in ("fp8xfp4", "fp8xfp8"):
+                buffers = {}
+                for slots in (0, 2, 4, 0, 2, 4):
+                    with envs.SGLANG_OPT_DEEPGEMM_SM90_MIGRATION_SLOTS.override(slots):
+                        buf = mega_moe._get_mega_moe_symm_buffer(
+                            group, 384, 8192, 6, 5120, 2304, mma_type=mma
+                        )
+                        self.assertIs(buf, buffers.setdefault(slots, buf))
+                self.assertEqual(len(set(buffers.values())), 3)
+        dg.get_symm_buffer_for_mega_moe.assert_called_once_with(
+            group,
+            384,
+            8192,
+            6,
+            5120,
+            2304,
+            num_shared_experts=0,
+            mma_type="fp8xfp8",
+            activation="swiglu",
+        )
+        self.assertEqual(
+            dg.get_symm_buffer_for_sm90_mega_moe.call_args_list,
+            [
+                call(
+                    group,
+                    384,
+                    8192,
+                    6,
+                    5120,
+                    2304,
+                    use_fp8_fp4=True,
+                    activation="swiglu",
+                    **({"num_borrowed_slots": q} if q else {}),
+                )
+                for q in (0, 2, 4, 2, 4)
+            ],
+        )
+
+    def test_sm90_migration_collectives_and_bounds(self):
+        for mx in (False, True):
+            for slots in (0, 2, 4):
+                with self.subTest(mx=mx, slots=slots):
+                    self._check_sm90_migration(mx, slots)
+
+    def _check_sm90_migration(self, mx, slots):
+        dg = self.deep_gemm
+        dg.mega_moe_pre_dispatch_sm90 = MagicMock()
+        dg.fp8_mega_moe = MagicMock()
+        dg.fp8_mxfp4_mega_moe = MagicMock()
+        kernel = dg.fp8_mxfp4_mega_moe if mx else dg.fp8_mega_moe
+        dg.SM90DynamicMigrationState = MagicMock()
+        state = dg.SM90DynamicMigrationState.return_value
+        state.storage.nbytes = 16
+        state.planner.storage.nbytes = 64
+        buf = SimpleNamespace(
+            group=SimpleNamespace(size=lambda: 8),
+            num_max_tokens_per_rank=8192,
+            buffer=torch.empty(1),
+            x=None,
+            x_sf=None,
+            topk_idx=None,
+            topk_weights=None,
+        )
+        if slots:
+            buf.num_borrowed_slots = slots
+            buf.buffer = torch.empty(36, dtype=torch.uint8)
+            buf.native_buffer_bytes = 4
+            buf.migration_extra_bytes = 32
+
+        def layer():
+            w = torch.empty(1, dtype=torch.uint8 if mx else torch.float8_e4m3fn)
+            experts = SimpleNamespace(
+                w13_weight=w,
+                _mega_moe_nvfp4=False,
+                _mega_moe_w4a4=False,
+                _mega_moe_weights_built=True,
+                _mega_moe_sm90_mxfp4=mx,
+                _mega_moe_sm90_fp8_weights=not mx,
+                mega_l1_weights=(w, torch.ones(1)) + ((torch.ones(1),) if mx else ()),
+                mega_l2_weights=(w, torch.ones(1)) + ((torch.ones(1),) if mx else ()),
+            )
+            return SimpleNamespace(experts=experts, mega_moe_buffer=lambda: buf)
+
+        layers = [layer(), layer()]
+        if slots and not mx:
+            del layers[1].mega_moe_buffer
+            layers[1]._use_mega_moe = True
+            layers[1]._mega_hidden_size = 8
+            layers[1]._mega_intermediate_size = 16
+            layers[1]._mega_top_k = 2
+        model = SimpleNamespace(modules=lambda: iter(layers))
+        experts = layers[0].experts
+        counts = [0, 256, 2048, 0, 0, 0, 0, 0]
+        with (
+            patch.object(mega_moe, "_device_sm", 90),
+            patch.object(mega_moe_sm90, "_device_sm", 90),
+            patch.dict(sys.modules, {"deep_gemm": dg}),
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+            envs.SGLANG_OPT_DEEPGEMM_SM90_MIGRATION_SLOTS.override(slots),
+            envs.SGLANG_OPT_DEEPGEMM_SM90_MIGRATION_MIN_TOKENS.override(512),
+            patch.object(mega_moe, "get_is_capture_mode") as capture,
+            patch.object(mega_moe, "get_dp_global_num_tokens") as global_counts,
+            patch.object(mega_moe, "is_dsa_enable_prefill_cp") as cp,
+            patch.object(mega_moe, "mega_moe_symm_buffer", return_value=buf) as lazy,
+            patch.object(mega_moe.logger, "info") as log_info,
+        ):
+            mega_moe.allocate_mega_moe_buffers(model)
+            # Both layers share one buffer and one migration state.
+            total = 116 if slots else 4
+            self.assertIn(f"({total} bytes)", log_info.call_args.args[0])
+            if slots:
+                self.assertEqual(log_info.call_args_list[-2].args[1:], (4, 32, 80))
+            if slots and not mx:
+                lazy.assert_called_once_with(
+                    layers[1].experts, hidden_size=8, intermediate_size=16, top_k=2
+                )
+            else:
+                lazy.assert_not_called()
+            mega_moe.allocate_mega_moe_buffers(model)
+            if slots:
+                dg.SM90DynamicMigrationState.assert_called_once_with(
+                    buf.group,
+                    buf,
+                    experts.mega_l1_weights,
+                    experts.mega_l2_weights,
+                    num_borrowed_slots=slots,
+                    min_tokens=512,
+                )
+                for mod in layers:
+                    self.assertIs(
+                        mega_moe_sm90.get_sm90_migration_state(mod.experts, buf), state
+                    )
+            else:
+                dg.SM90DynamicMigrationState.assert_not_called()
+            gathers = [
+                call(mod.experts.mega_l1_weights[2], mod.experts.mega_l2_weights[2])
+                for mod in layers
+                if slots and mx
+            ]
+            self.assertEqual(state.gather_secondary_scales.call_args_list, gathers)
+            for graph, m, dp, use_cp, expected in (
+                (True, 0, None, False, 1),
+                (True, 1, None, False, 1),
+                (True, 64, counts, False, 64),
+                (True, 512, None, True, 512),
+                (False, 0, counts, False, 2048),
+                (False, 256, counts, False, 2048),
+                (False, 2048, counts, False, 2048),
+                (False, 0, [0] * 8, False, 1),
+                (False, 8, [9000] * 8, False, 8192),
+                (False, 0, counts, True, None),
+                (False, 8, [32] * 2, False, None),
+                (False, 8, None, False, None),
+            ):
+                capture.return_value = graph
+                global_counts.return_value = dp
+                cp.return_value = use_cp
+                kernel.reset_mock()
+                dg.mega_moe_pre_dispatch_sm90.reset_mock()
+                out = mega_moe.run_mega_routed_experts(
+                    experts,
+                    torch.empty(m, 8),
+                    torch.zeros(m, 2),
+                    torch.ones(m, 2),
+                    hidden_size=8,
+                    intermediate_size=16,
+                    top_k=2,
+                    num_tokens=m,
+                    buf=buf,
+                )
+                self.assertEqual(out.shape, (m, 8))
+                self.assertEqual(kernel.call_args.args[0].shape, (max(1, m), 8))
+                for op in (dg.mega_moe_pre_dispatch_sm90, kernel):
+                    op.assert_called_once()
+                    kwargs = op.call_args.kwargs
+                    if slots:
+                        self.assertIs(kwargs["migration"], state)
+                        self.assertEqual(kwargs["num_tokens_bound"], expected)
+                    else:
+                        self.assertNotIn("migration", kwargs)
+                        self.assertNotIn("num_tokens_bound", kwargs)
+            self.assertEqual(state.gather_secondary_scales.call_args_list, gathers)
+            mega_moe_sm90.clear_sm90_migration_states()
+            if slots:
+                with self.assertRaisesRegex(RuntimeError, "allocate_mega_moe_buffers"):
+                    mega_moe_sm90.get_sm90_migration_state(experts, buf)
 
     def test_buffer_allocation_failure_restores_sm_budget(self):
         deep_gemm = self.deep_gemm

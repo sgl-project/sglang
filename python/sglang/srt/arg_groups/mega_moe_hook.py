@@ -39,6 +39,25 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
             "--enable-single-batch-overlap."
         )
     platform = get_platform()
+    slots = envs.SGLANG_OPT_DEEPGEMM_SM90_MIGRATION_SLOTS.get()
+    if slots:
+        if slots not in (2, 4):
+            raise ValueError(
+                "SGLANG_OPT_DEEPGEMM_SM90_MIGRATION_SLOTS must be 0, 2 or 4"
+            )
+        if envs.SGLANG_OPT_DEEPGEMM_SM90_MIGRATION_MIN_TOKENS.get() < 0:
+            raise ValueError(
+                "SGLANG_OPT_DEEPGEMM_SM90_MIGRATION_MIN_TOKENS must be >= 0"
+            )
+        if not (platform.is_cuda and platform.is_sm90):
+            raise ValueError("MegaMoE migration requires CUDA SM90")
+        # _a2a_ep_size resolves megamoe's EP size to TP after this hook.
+        if cfg.nnodes != 1 or cfg.tp_size not in (2, 4, 8):
+            raise ValueError("MegaMoE migration requires single-node EP2, EP4 or EP8")
+        if cfg.enable_eplb:
+            raise ValueError(
+                "MegaMoE migration cannot refresh secondary scales with --enable-eplb"
+            )
     if not (
         (platform.is_cuda and (platform.is_sm90 or platform.is_sm100))
         or platform.is_hip
