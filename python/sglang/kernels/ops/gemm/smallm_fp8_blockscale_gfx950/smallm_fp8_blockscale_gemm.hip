@@ -1,5 +1,5 @@
 // gfx950 small-M FP8 block-scale linear with aiter's 1x128 activation quant fused, 16 * MT rows/block:
-//   xs = max(amax, 1e-10) * (1 / 448), q = fp8(x * (1 / xs))   (exactly dynamic_per_group_scaled_quant)
+//   xs = max(amax, 1e-10) * (1 / 448), q = fp8(x * (1 / xs))   (exactly dynamic_per_group_scaled_quant on finite x)
 //   out[m, n] = bf16(sum_kb xs[m, kb] * ws[n / 128, kb] * sum_{k in kb} q[m, k] * w[n, k])
 // w is aiter shuffle_weight(layout=(16, 16)): per 16-row tile, K/16 chunks of [16 rows x 16 bytes]. Lane l holds row
 // l % 16, k chunk l / 16 of each 64-wide step, in both operands, so the k permutation cancels in the MFMA. One
@@ -88,7 +88,7 @@ __device__ __forceinline__ void gemm_body(const Args& a) {
                 for (int r = 0; r < 4; ++r) acc[t][mt][r] += p[r] * (xsv[mt][b][r] * wsv[t][b]);
             }
 
-    // s_red[w][t * TILE + (mt * 4 + r) * 64 + l] = C[mt * 16 + (l / 16) * 4 + r][(nb + t) * 16 + l % 16]
+    // s_red[w][t * TILE + (mt * 4 + r) * 64 + l] = C[m0 + mt * 16 + (l / 16) * 4 + r][(nb + t) * 16 + l % 16]
     for (int t = 0; t < NT; ++t)
         for (int mt = 0; mt < MT; ++mt)
             for (int r = 0; r < 4; ++r) s_red[wave][t * TILE + (mt * 4 + r) * 64 + lane] = acc[t][mt][r];
@@ -108,19 +108,17 @@ __device__ __forceinline__ void gemm_body(const Args& a) {
         Args a) { gemm_body<MT, NT, STEPS, WAVES>(a); }
 SMALLM_FP8_BS(1, 1, 2, 4)   // K = 512, NT = 1
 SMALLM_FP8_BS(1, 2, 2, 4)   // K = 512, NT = 2
-SMALLM_FP8_BS(1, 2, 2, 6)   // K = 768
 SMALLM_FP8_BS(1, 1, 2, 8)   // K = 1024, M <= 16
 SMALLM_FP8_BS(2, 1, 2, 8)   // K = 1024, 17 <= M <= 32
-SMALLM_FP8_BS(1, 2, 2, 12)  // K = 1536, M <= 16
-SMALLM_FP8_BS(2, 2, 2, 12)  // K = 1536, 17 <= M <= 48
+SMALLM_FP8_BS(1, 2, 2, 12)  // K = 1536, MT = 1
+SMALLM_FP8_BS(2, 2, 2, 12)  // K = 1536, MT = 2
 SMALLM_FP8_BS(1, 1, 4, 8)   // K = 2048, NT = 1, M <= 8
 SMALLM_FP8_BS(1, 1, 2, 16)  // K = 2048, NT = 1
 SMALLM_FP8_BS(2, 1, 4, 8)   // K = 2048, NT = 1, 17 <= M <= 32
 SMALLM_FP8_BS(1, 2, 2, 16)  // K = 2048, NT = 2
 SMALLM_FP8_BS(2, 2, 2, 16)  // K = 2048, NT = 2, 17 <= M <= 32
-SMALLM_FP8_BS(1, 2, 4, 12)  // K = 3072, M <= 12
-SMALLM_FP8_BS(1, 2, 6, 8)   // K = 3072, 13 <= M <= 16
-SMALLM_FP8_BS(2, 2, 4, 12)  // K = 3072, 17 <= M <= 32
+SMALLM_FP8_BS(1, 1, 4, 12)  // K = 3072, NT = 1
+SMALLM_FP8_BS(1, 2, 6, 8)   // K = 3072, NT = 2
 SMALLM_FP8_BS(1, 1, 4, 16)  // K = 4096, NT = 1
 SMALLM_FP8_BS(2, 1, 4, 16)  // K = 4096, NT = 1, 17 <= M <= 32
 SMALLM_FP8_BS(1, 2, 4, 16)  // K = 4096, NT = 2

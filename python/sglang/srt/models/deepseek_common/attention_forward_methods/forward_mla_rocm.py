@@ -38,6 +38,10 @@ from sglang.srt.layers.dcp.layout import (
 from sglang.srt.layers.dcp.prefill_route import DcpOwnedRoute
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
+from sglang.srt.layers.quantization.fp8_activation import (
+    aiter_prefers_bf16_input,
+    aiter_takes_fp8_group_input,
+)
 from sglang.srt.layers.quantization.fp8_utils import (
     emit_transposed_bpreshuffle_scale,
     materialize_bpreshuffle_fp8_scale_tuple,
@@ -423,7 +427,10 @@ def rocm_absorb_v_bmm(
         # _bmm_buf is already (batch, heads, dim) contiguous
         if attn.o_proj.weight.dtype == torch.uint8:
             attn_bmm_output = fused_flatten_mxfp4_quant(_bmm_buf)
-        elif _is_block_scale_fp8(attn.o_proj):
+        elif _is_block_scale_fp8(attn.o_proj) and not (
+            aiter_takes_fp8_group_input(attn.o_proj)
+            and aiter_prefers_bf16_input(attn.o_proj, _bmm_buf.shape[0])
+        ):
             # No-copy fp8 scale: emit the bpreshuffle scale already transposed and
             # reinterpret it with a stride swap, instead of relaying out a copy.
             # Falls back to the materialize (copy) path at M == 1 / non-gfx95.
@@ -905,7 +912,14 @@ class DeepseekMLARocmForwardMixin:
                     self.kv_a_layernorm.weight,
                     self.kv_a_layernorm.variance_epsilon,
                 )
-            elif _use_aiter_gfx95 and _is_block_scale_fp8(self.q_b_proj):
+            elif (
+                _use_aiter_gfx95
+                and _is_block_scale_fp8(self.q_b_proj)
+                and not (
+                    aiter_takes_fp8_group_input(self.q_b_proj)
+                    and aiter_prefers_bf16_input(self.q_b_proj, q.shape[0])
+                )
+            ):
                 emit_transposed_scale = emit_transposed_bpreshuffle_scale(
                     q.shape[0],
                     on_bpreshuffle_gfx95=_use_aiter_bpreshuffle_gfx95,

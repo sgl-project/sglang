@@ -1,5 +1,6 @@
 import os
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -91,22 +92,35 @@ class TestSmallMFp8BlockscaleGfx950(CustomTestCase):
         e5 = wq.view(torch.float8_e5m2)
         e5.is_shuffled = True
         wide_w = _w(torch.zeros(4096, 4096, device="cuda"))
+        w3d = wq.unsqueeze(-1)
+        w3d.is_shuffled = True
+        cpu_w = wq.cpu()
+        cpu_w.is_shuffled = True
         ws = torch.ones(32, 16, device="cuda")
         x = _x(4, 2048)
         unaligned = torch.randn(4, 2052, device="cuda").bfloat16()[:, :2048]
         for bad_x, bad_w, bad_ws in (
+            (_x(0, 2048), wq, ws),
             (_x(33, 2048), wq, ws),
+            (x.unsqueeze(0), wq, ws),
+            (x.cpu(), cpu_w, ws.cpu()),
+            (x, cpu_w, ws),
             (x.half(), wq, ws),
             (unaligned, wq, ws),
             (x, wq.view(torch.uint8).view(wq.dtype), ws),
             (x, e5, ws),
             (x, wide_w, ws),
+            (x, w3d, ws),
             (x, wq, ws.double()),
             (x, wq, ws[:-1]),
         ):
             self.assertIsNone(B.try_smallm_fp8_bs_linear(bad_x, bad_w, bad_ws))
         with mock.patch.dict(os.environ, {"SGLANG_ROCM_SMALLM_FP8_BS": "0"}):
             self.assertIsNone(B.try_smallm_fp8_bs_linear(x, wq, ws))
+        self.assertTrue(B.prefers_bf16_input(4, 4096, 2048))
+        gfx942 = SimpleNamespace(hip=SimpleNamespace(gcn_arch="gfx942"))
+        with mock.patch.object(B, "current_arch", return_value=gfx942):
+            self.assertFalse(B.prefers_bf16_input(4, 4096, 2048))
 
     def test_graph_replay(self):
         wq = _w(torch.randn(5120, 4096, device="cuda") * 0.5)

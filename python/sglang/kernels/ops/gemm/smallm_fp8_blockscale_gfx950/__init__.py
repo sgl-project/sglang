@@ -19,7 +19,7 @@ from sglang.srt.environ import envs
 _SRC = os.path.join(os.path.dirname(__file__), "smallm_fp8_blockscale_gemm.hip")
 # (N, K) -> ((max M, M tiles/block, N tiles/block, K steps/wave, waves), ...), first match wins.
 SHAPES = {
-    # Qwen3.5 / Qwen3.8-Flash-Next (TP4 & TP8)
+    # Qwen3.5-397B (TP2/TP4/TP8) & Qwen3-235B (TP4/TP8)
     (5120, 4096): ((16, 1, 2, 4, 16), (32, 2, 2, 4, 16)),
     (4608, 4096): ((16, 1, 2, 4, 16), (32, 2, 2, 4, 16)),
     (4096, 2048): ((8, 1, 1, 4, 8), (16, 1, 1, 2, 16), (32, 2, 1, 4, 8)),
@@ -28,19 +28,19 @@ SHAPES = {
     (1280, 4096): ((48, 1, 1, 4, 16), (64, 1, 2, 4, 16)),
     (4096, 1024): ((16, 1, 1, 2, 8), (32, 2, 1, 2, 8)),
     (4096, 512): ((16, 1, 1, 2, 4), (64, 1, 2, 2, 4)),
-    # GLM-5.3 (TP8)
+    # GLM-5.3-Flash (TP4 & TP8; also shares (4096, 512) above)
+    (6144, 4096): ((16, 1, 2, 4, 16),),
+    (4096, 3072): ((16, 1, 1, 4, 12), (32, 1, 2, 6, 8)),
+    (3072, 4096): ((16, 1, 1, 4, 16), (64, 1, 2, 4, 16)),
+    (4096, 1536): ((32, 1, 2, 2, 12), (64, 2, 2, 2, 12)),
+    (1024, 4096): ((64, 1, 1, 4, 16),),
+    # GLM-5.3 / GLM-5.2 (TP8; wq_b shares (4096, 2048) above)
     (2624, 6144): ((12, 1, 1, 6, 16),),
     (2048, 2048): ((32, 1, 1, 2, 16), (64, 1, 2, 2, 16)),
     (6144, 2048): ((16, 1, 2, 2, 16), (32, 2, 2, 2, 16)),
     (128, 6144): ((64, 1, 1, 6, 16),),
     (3072, 6144): ((16, 1, 1, 6, 16), (32, 1, 2, 8, 12)),
     (6144, 1536): ((16, 1, 2, 2, 12), (48, 2, 2, 2, 12)),
-    # MiniMax-M3.1-Flash (TP4)
-    (2560, 6144): ((16, 1, 1, 6, 16), (64, 1, 2, 8, 12)),
-    (1536, 6144): ((32, 1, 1, 6, 16), (64, 1, 2, 8, 12)),
-    (6144, 768): ((64, 1, 2, 2, 6),),
-    (6144, 3072): ((12, 1, 2, 4, 12), (16, 1, 2, 6, 8), (32, 2, 2, 4, 12)),
-    (2304, 6144): ((16, 1, 1, 6, 16), (64, 1, 2, 8, 12)),
 }
 _mod = None
 _fns = {}
@@ -54,7 +54,7 @@ class Args(ctypes.Structure):
 
 
 # (N, K) -> max M at which this kernel on a bf16 input beats the bpreshuffle GEMM
-# on an input its producer already quantized (fused RMSNorm or SiLU-and-mul).
+# on an input its producer already quantized (fused RMSNorm, flatten, or SiLU-and-mul).
 # Measured on MI355X; re-measure when either GEMM or the shape table changes.
 _BEATS_PREQUANTIZED_MAX_M = {
     (5120, 4096): 4,
@@ -65,18 +65,23 @@ _BEATS_PREQUANTIZED_MAX_M = {
     (1280, 4096): 64,
     (4096, 1024): 16,
     (4096, 512): 12,
+    (6144, 4096): 16,
+    (4096, 3072): 32,
+    (3072, 4096): 64,
+    (4096, 1536): 64,
+    (1024, 4096): 64,
     (2624, 6144): 4,
     (2048, 2048): 64,
-    (6144, 2048): 16,
+    (6144, 2048): 24,
     (128, 6144): 12,
     (3072, 6144): 32,
     (6144, 1536): 24,
-    (2560, 6144): 64,
-    (1536, 6144): 64,
-    (6144, 768): 24,
-    (6144, 3072): 16,
-    (2304, 6144): 64,
 }
+
+
+def _is_gfx950() -> bool:
+    hip = current_arch().hip
+    return hip is not None and hip.gcn_arch == "gfx950"
 
 
 def _config(M, N, K):
@@ -91,6 +96,7 @@ def prefers_bf16_input(M, N, K) -> bool:
     it, and this pair is faster than the pre-quantized one."""
     return (
         _mod is not False
+        and _is_gfx950()
         and envs.SGLANG_ROCM_SMALLM_FP8_BS.get()
         and _config(M, N, K) is not None
         and M <= _BEATS_PREQUANTIZED_MAX_M.get((N, K), 0)
@@ -100,27 +106,33 @@ def prefers_bf16_input(M, N, K) -> bool:
 def try_smallm_fp8_bs_linear(x, WQ, w_scale):
     """Run the fused kernel, or return None for fallback.
 
-    Covers gfx950 only, the (N, K) of SHAPES up to their max M rows: a bf16 ``x``, an
-    e4m3fn weight in aiter's ``shuffle_weight(W, (16, 16))`` layout and fp32 128x128
-    block scales of ceil(N / 128) rows. Rejects every other shape, dtype and scale
-    layout, an unaligned row stride or base pointer, and torch.compile tracing.
+    Covers gfx950 only, the (N, K) of SHAPES up to their max M rows: a finite 2D bf16
+    ``x``, a 2D e4m3fn weight in aiter's ``shuffle_weight(W, (16, 16))`` layout and fp32
+    128x128 block scales of ceil(N / 128) rows on the same HIP device. Rejects every
+    other shape, dtype, device and scale layout, an unaligned row stride or base
+    pointer, and torch.compile tracing.
     """
     global _mod
+    if _mod is False or x.ndim != 2 or WQ.ndim != 2:
+        return None
     (M, K), N = x.shape, WQ.shape[0]
     cfg = _config(M, N, K)
     if not (
-        _mod is not False
-        and cfg is not None
+        cfg is not None
         and envs.SGLANG_ROCM_SMALLM_FP8_BS.get()
+        and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.stride(1) == 1
         and x.stride(0) % 8 == 0
+        and x.stride(0) <= 0x7FFFFFFF
         and x.data_ptr() % 16 == 0
+        and WQ.device == x.device
         and WQ.dtype == torch.float8_e4m3fn
         and WQ.shape[1] == K
         and WQ.is_contiguous()
         and WQ.data_ptr() % 16 == 0
         and getattr(WQ, "is_shuffled", False)
+        and w_scale.device == x.device
         and w_scale.dtype == torch.float32
         # ceil: a layer fused from two checkpoint matrices can end on a partial block
         and w_scale.shape == ((N + 127) // 128, K // 128)
@@ -129,8 +141,7 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
     ):
         return None
     if _mod is None:
-        hip = current_arch().hip
-        if hip is None or hip.gcn_arch != "gfx950":
+        if not _is_gfx950():
             _mod = False
             return None
         try:
