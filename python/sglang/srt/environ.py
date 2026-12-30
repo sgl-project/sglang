@@ -1434,6 +1434,10 @@ class Envs:
     # power of two no larger than SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR.
     SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR = EnvInt(0)
     SGLANG_AMD_FLYDSL_MEGA_QUANT = EnvStr("")
+    # gfx1250 MegaMoE dispatch: "mori" (bf16 wire) or "compact", aiter's own dispatch,
+    # which needs only mori's cco library. compact quantizes on the sender: fp4, or fp8
+    # with SGLANG_AMD_FLYDSL_MEGA_QUANT=a8w4.
+    SGLANG_AMD_FLYDSL_MEGA_DISPATCH = EnvStr("mori")
     SGLANG_AITER_MEGA_RANK_SYNC = EnvBool(False)
     SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY = EnvBool(False)
     SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD = EnvBool(False)

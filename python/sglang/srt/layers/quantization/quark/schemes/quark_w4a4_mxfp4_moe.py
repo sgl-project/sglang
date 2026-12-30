@@ -1354,8 +1354,13 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             )
 
         from sglang.srt.layers.moe.gluon_backend import prepare_gluon_moe_weights
+        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 
         prepare_gluon_moe_weights(layer)
+        if _is_gfx1250 and get_moe_a2a_backend().is_megamoe():
+            from sglang.srt.layers.moe.mega_moe import build_mega_moe_experts_weights
+
+            build_mega_moe_experts_weights(layer)
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
@@ -1371,7 +1376,12 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         if _use_triton_w4a16:
             return
         moe_runner_backend = get_moe_runner_backend()
-        if moe_runner_backend.is_auto() and get_moe_a2a_backend().supports_aiter():
+        a2a_backend = get_moe_a2a_backend()
+        if moe_runner_backend.is_auto() and (
+            a2a_backend.supports_aiter()
+            # MegaMoEGfx1250 reads the layout this scheme preshuffles for aiter.
+            or (_is_gfx1250 and a2a_backend.is_megamoe())
+        ):
             moe_runner_backend = MoeRunnerBackend.AITER
 
         if moe_runner_backend.is_gluon():

@@ -28,13 +28,14 @@ from sglang.srt.layers.moe.mega_moe_dsv4_router import (
 )
 from sglang.srt.layers.moe.topk import megamoe_routing, megamoe_topk_masks_padded_rows
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.models.deepseek_common.amd.deepseek_v2_hip_moe import (
     batch_has_images,
     forward_gate,
 )
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
-from sglang.srt.runtime_context import get_flags, get_parallel
+from sglang.srt.runtime_context import get_exec, get_flags, get_parallel
 from sglang.srt.utils import is_gfx1250_supported
 
 if TYPE_CHECKING:
@@ -223,6 +224,15 @@ def _ensure_mori_shmem() -> None:
     _MORI_SHMEM_READY = True
 
 
+def _weight_scale(layer, name: str) -> torch.Tensor:
+    """An expert weight's scale: Quark names it ``<name>_scale``, fp8.py adds ``_inv``."""
+    for attr in (f"{name}_scale", f"{name}_scale_inv"):
+        scale = getattr(layer, attr, None)
+        if scale is not None:
+            return scale
+    raise AttributeError(f"Aiter MegaMoE weight scale {name}_scale is missing")
+
+
 def build_mega_moe_experts_weights(layer) -> None:
     if getattr(layer, "_mega_moe_weights_built", False):
         return
@@ -233,7 +243,7 @@ def build_mega_moe_experts_weights(layer) -> None:
                 "gfx1250 aiter MegaMoE needs interleaved gate/up experts; "
                 "unset SGLANG_USE_AITER_MOE_GU_ITLV=0."
             )
-        # Only the native-MXFP4 aiter arm in fp8.py produces the shuffled, padded layout.
+        # Only the native-MXFP4 aiter arms (fp8.py, Quark) produce this layout.
         if not (
             getattr(layer.w13_weight, "is_shuffled", False)
             and hasattr(layer, "hidden_pad")
@@ -248,14 +258,6 @@ def build_mega_moe_experts_weights(layer) -> None:
 
     backend = _import_aiter_megamoe()
 
-    def scale_param(name):
-        scale = getattr(layer, name, None)
-        if scale is None:
-            scale = getattr(layer, name + "_inv", None)
-        if scale is None:
-            raise AttributeError(f"Aiter MegaMoE weight scale {name} is missing")
-        return scale
-
     def shuffle_existing(weight, scale, *, gate_up):
         experts = weight.shape[0]
         shuffled_weight = backend.shuffle_weight(weight, 16, gate_up).contiguous()
@@ -267,8 +269,8 @@ def build_mega_moe_experts_weights(layer) -> None:
             shuffled_scale.view(torch.uint8).contiguous(),
         )
 
-    w13_scale = scale_param("w13_weight_scale")
-    w2_scale = scale_param("w2_weight_scale")
+    w13_scale = _weight_scale(layer, "w13_weight")
+    w2_scale = _weight_scale(layer, "w2_weight")
     layer._mega_w1, layer._mega_w1_scale = shuffle_existing(
         layer.w13_weight.data, w13_scale.data, gate_up=True
     )
@@ -344,6 +346,87 @@ def _get_or_build_mega_moe(
     return _MEGA_MOE_INSTANCE[(*shape_key, mtpr)]
 
 
+def _gfx1250_dispatch() -> str:
+    dispatch = envs.SGLANG_AMD_FLYDSL_MEGA_DISPATCH.get()
+    if dispatch not in ("mori", "compact"):
+        raise ValueError(
+            "SGLANG_AMD_FLYDSL_MEGA_DISPATCH must be 'mori' or 'compact', "
+            f"got {dispatch!r}"
+        )
+    return dispatch
+
+
+def _build_compact_gfx1250(
+    layer,
+    *,
+    rank,
+    world,
+    model_dim,
+    inter_dim,
+    experts,
+    topk,
+    activation,
+    swiglu_limit,
+    mtpr,
+):
+    """MegaMoEGfx1250 without a mori dispatch or combine: aiter's compact plan (with
+    the dispatch and gate/up GEMM in one kernel where aiter can) and its fused
+    scatter combine, over one mori.cco window."""
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
+        CombineKind,
+        DispatchKind,
+        ExpertComputeConfig,
+        MegaMoEGeometry,
+        MegaMoEGfx1250,
+        MegaMoERecipe,
+    )
+
+    from sglang.srt.layers.moe.token_dispatcher.moriep import _init_cco_communicator
+
+    recipe = MegaMoERecipe(
+        dispatch=DispatchKind.COMPACT,
+        combine=CombineKind.FUSED_SCATTER,
+        # The wire is also the expert GEMM's input precision.
+        dispatch_wire=(
+            "fp8" if envs.SGLANG_AMD_FLYDSL_MEGA_QUANT.get() == "a8w4" else "fp4"
+        ),
+        compute=ExpertComputeConfig(
+            activation=activation,
+            hidden_pad=layer.hidden_pad,
+            intermediate_pad=layer.intermediate_pad,
+            swiglu_limit=swiglu_limit,
+        ),
+    )
+    geometry = MegaMoEGeometry(
+        rank=rank,
+        world_size=world,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        experts=experts,
+        topk=topk,
+        max_tokens_per_rank=mtpr,
+    )
+    arena_bytes = MegaMoEGfx1250.required_vmm_bytes(recipe, geometry)
+    comm = _init_cco_communicator(
+        group=get_parallel().moe_ep_group,
+        instance_id=0,
+        # One spare GiB of address space for cco's own allocations.
+        per_rank_vmm_gb=-(-arena_bytes // (1 << 30)) + 1,
+    )
+    mega = MegaMoEGfx1250.from_recipe(recipe, geometry, communicator=comm)
+    logger.info(
+        "Aiter MegaMoEGfx1250: compact dispatch, wire=%s, world=%d, experts=%d, "
+        "topk=%d, max_tokens_per_rank=%d, arena=%.2f GiB",
+        recipe.dispatch_wire,
+        world,
+        experts,
+        topk,
+        mtpr,
+        arena_bytes / (1 << 30),
+    )
+    return comm, mega
+
+
 def _get_or_build_mega_moe_gfx1250(
     layer, *, model_dim: int, experts: int, topk: int, swiglu_limit: float, mtpr: int
 ):
@@ -358,7 +441,9 @@ def _get_or_build_mega_moe_gfx1250(
     # Padded intermediate size of the stored [E, 2 * inter, model_dim // 2] w13.
     inter_dim = layer.w13_weight.shape[1] // 2
     activation = _aiter_activation(layer.moe_runner_config)
+    dispatch = _gfx1250_dispatch()
     key = (
+        dispatch,
         rank,
         world,
         model_dim,
@@ -372,7 +457,22 @@ def _get_or_build_mega_moe_gfx1250(
         mtpr,
     )
     mega = _MEGA_MOE_INSTANCE.get(key)
-    if mega is None:
+    if mega is None and dispatch == "compact":
+        comm, mega = _build_compact_gfx1250(
+            layer,
+            rank=rank,
+            world=world,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            experts=experts,
+            topk=topk,
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            mtpr=mtpr,
+        )
+        comm.barrier()
+        _MEGA_MOE_INSTANCE[key] = mega
+    elif mega is None:
         # Dispatch window plus fused-combine staging, doubled for headroom;
         # this aiter has no required_vmm_bytes().
         arena_bytes = 2 * (world + topk) * mtpr * model_dim * 2 + (1 << 28)
@@ -415,15 +515,24 @@ def _recv_token_bound(num_tokens: int, ep_world: int, max_recv: int) -> int | No
     # captured from one rank's bucket can drop rows its peers send.
     if get_flags().dp.capturing_prefill_graph:
         return None
+    # The compact dispatch lays rows out by the bound, so all ranks must pass the same
+    # one: a rank replaying a prefill graph passes none, whatever its eager peers know.
+    if (
+        _gfx1250_dispatch() == "compact"
+        and get_exec().graph.cuda_graph_config.prefill.backend != Backend.DISABLED
+    ):
+        return None
     global_num_tokens = get_dp_global_num_tokens()
+    # The counts are per DP group; its attention TP ranks split the rows between them.
+    attn_tp = get_parallel().attn_tp_size
     if (
         not isinstance(global_num_tokens, (list, tuple))
-        or len(global_num_tokens) != ep_world
+        or len(global_num_tokens) * attn_tp != ep_world
         or not all(isinstance(n, int) for n in global_num_tokens)
         or is_dsa_enable_prefill_cp()
     ):
         return None
-    bound = max(sum(max(n, 1) for n in global_num_tokens), num_tokens)
+    bound = max(sum(max(n, attn_tp) for n in global_num_tokens), num_tokens)
     return bound if bound < max_recv else None
 
 
@@ -446,7 +555,17 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
         max_tokens = max(global_num_tokens)
     else:
         max_tokens = hidden_states.shape[0]
-    return max_tokens <= _mtpr()
+    if max_tokens <= _mtpr():
+        return True
+    if _is_gfx1250 and get_parallel().attn_dp_size > 1:
+        # The rows were not gathered for the plain MoE path, which would run them
+        # through this rank's experts only.
+        raise RuntimeError(
+            f"{max_tokens} tokens on one DP rank exceed "
+            f"SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR={_mtpr()}; raise it to a power of two "
+            "of at least --chunked-prefill-size / --attn-dp-size."
+        )
+    return False
 
 
 def forward_mega_moe(
@@ -457,14 +576,17 @@ def forward_mega_moe(
 ) -> torch.Tensor:
     num_tokens = hidden_states.shape[0]
     if _is_gfx1250:
-        # MegaMoEGfx1250 has no fused small-/large-input route to plan.
+        # MegaMoEGfx1250 has no small-/large-input route to plan, but its compact
+        # dispatch shares one kernel with the gate/up GEMM.
         plan = None
-        fused_route = False
+        fused_route = _gfx1250_dispatch() == "compact"
     else:
         plan = _mega_call_plan(moe, num_tokens, forward_batch)
         fused_route = _takes_fused_route(plan[0], plan[2])
     shared_in = (
-        _shared_expert_input(moe, plan[0], hidden_states) if fused_route else None
+        _shared_expert_input(moe, plan[0], hidden_states)
+        if fused_route and plan is not None
+        else None
     )
     if shared_in is not None:
         # aiter returns routed + shared.
@@ -502,7 +624,7 @@ def _should_overlap_shared_and_routed(
 ) -> bool:
     if envs.SGLANG_AITER_MEGA_RANK_SYNC.get():
         return False
-    # The fused small-/large-input kernels need their whole grid resident while they
+    # The fused-route kernels need their whole grid resident while they
     # wait on the peer ranks; a shared-expert kernel beside them on the other stream
     # can keep CTAs out and deadlock the call.
     if fused_route:
@@ -704,8 +826,8 @@ def _run_mega_routed(
             topk_ids,
             w1=moe.experts.w13_weight,
             w2=moe.experts.w2_weight,
-            w1_scale=moe.experts.w13_weight_scale_inv,
-            w2_scale=moe.experts.w2_weight_scale_inv,
+            w1_scale=_weight_scale(moe.experts, "w13_weight"),
+            w2_scale=_weight_scale(moe.experts, "w2_weight"),
             recv_token_bound=_recv_token_bound(
                 x_in.shape[0], ep_world, ep_world * selected_mtpr
             ),
