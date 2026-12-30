@@ -703,6 +703,7 @@ def run_mega_routed_experts(
     min_reserved_num_sms: int = 0,
     combine_epilogue=None,
     inputs_staged: bool = False,
+    sm90_workspace: Optional[tuple[int, int]] = None,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     # min_reserved_num_sms: SMs to leave for kernels the caller overlaps on another stream.
@@ -721,6 +722,17 @@ def run_mega_routed_experts(
     )
 
     mma_type = _mega_moe_mma_type(experts)
+    common_rows = None
+    if sm90_workspace is not None:
+        if _device_sm != 90 or mma_type != "fp8xfp8" or buf is not None:
+            raise ValueError("Expected SM90 FP8 MegaMoE with an internal workspace")
+        capacity, common_rows = sm90_workspace
+        if not (
+            0 < capacity <= num_max_tokens_per_rank
+            and num_tokens <= common_rows <= num_max_tokens_per_rank
+        ):
+            raise ValueError("Invalid SM90 MegaMoE workspace or source extent")
+        num_max_tokens_per_rank = capacity
     if buf is None:
         buf = mega_moe_symm_buffer(
             experts,
@@ -760,6 +772,7 @@ def run_mega_routed_experts(
             hidden_size=hidden_size,
             activation_clamp=activation_clamp,
             routed_scaling_factor=routed_scaling_factor,
+            common_rows=common_rows,
         )
 
     # Both FP8 types go through the JIT pre-dispatch below, which folds the scale

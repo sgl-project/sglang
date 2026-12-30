@@ -101,6 +101,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
+| `SGLANG_QWEN35_SM90_MOE_WORKSPACE_ROWS` | Request a per-rank symmetric workspace in rows for Qwen3.5 block-FP8 MegaMoE on SM90 with TP equal to EP, separate shared experts and no DP, CP or PP. Set the same value on every rank. DeepGEMM can round the allocation up. Inputs above the allocated capacity run in multiple tiles, which can increase latency. Keep the value within `SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK`. Zero keeps the original allocation. | `0` |
 | `SGLANG_ENABLE_JIT_DEEPGEMM` | Enable Just-In-Time compilation of DeepGEMM kernels (enabled by default on NVIDIA Hopper (SM90) and Blackwell (SM100) GPUs when the DeepGEMM package is installed; set to `"0"` to disable) | `"true"` |
 | `SGLANG_JIT_DEEPGEMM_PRECOMPILE` | Enable precompilation of DeepGEMM kernels | `"true"` |
 | `SGLANG_IN_DEEPGEMM_PRECOMPILE_STAGE` | Indicator flag used during the DeepGEMM precompile script | `"false"` |
