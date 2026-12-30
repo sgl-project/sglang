@@ -570,6 +570,12 @@ class TestQwen3OmniTowerPrefixes(CustomTestCase):
         )
         patcher.start()
         self.addCleanup(patcher.stop)
+        # A GPU-less runner detects no platform, so RoPE would import vllm's kernel.
+        rope_patcher = mock.patch(
+            "sglang.srt.layers.rotary_embedding.base._is_cpu", True
+        )
+        rope_patcher.start()
+        self.addCleanup(rope_patcher.stop)
 
     def _build(self, tower_cls, tower_config, prefix, tp_size):
         publish(
