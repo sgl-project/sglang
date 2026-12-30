@@ -136,12 +136,12 @@ skip these weights. To test image inputs, remove `--language-model-only` and add
 `--enable-multimodal --mm-attention-backend ascend_attn --image-processor-backend auto`.
 Start without speculative decoding to check image handling independently.
 
-On Ascend 910C, use the W4A8 checkpoint with its BF16 vision weights. To distribute image
+On A3, use the W4A8 checkpoint with its BF16 vision weights. To distribute image
 encoding across four ranks per attention group on a single node, use
 `--tp-size 16 --attn-dp-size 4 --ep-size 16 --mm-enable-dp-encoder` without context parallelism.
 With `--attn-dp-size 16`, each attention group has only one rank.
 
-For the 64-head checkpoint, the Ascend 950 MQSMLA backend requires all 64 query heads on each
+For the 64-head checkpoint, the 950DT MQSMLA backend requires all 64 query heads on each
 rank. With eight ranks and no context parallelism, use `--tp-size 8 --attn-dp-size 8`.
 This leaves one rank per attention TP group. Enabling `--mm-enable-dp-encoder` only distributes
 images when that group has more than one rank.
@@ -175,14 +175,31 @@ response.raise_for_status()
 print(response.json()["choices"][0]["message"]["content"])
 ```
 
-Compatible images can share one attention call. Each image keeps its own attention
-boundaries and rotary coordinates. With attention TP and `--mm-enable-dp-encoder`,
-ranks can process whole images in parallel or split a large grid across ranks.
-
 ### Tune image processing
 
-With the `auto` backend, set `SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU=1` before launch to
-move eligible resize and patch preparation to the NPU. Large images can fall back to CPU.
+Set these variables before starting the server. Both ViT options are off by default.
+
+| Variable | Effect |
+| --- | --- |
+| `SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU=1` | With the `auto` backend, move eligible resize and patch preparation to the NPU. Large inputs can fall back to CPU. |
+| `SGLANG_NPU_VIT_FUSION=1` | Use fused BF16 vision blocks on supported layouts. When resizing on the NPU, also use the fixed-point row filter if the installed wheel supports it. |
+| `SGLANG_NPU_VIT_GRAPH_CAPACITY` | Set the maximum number of vision graphs per rank. Local and tensor-parallel graphs share the limit. Use `0` to disable capture. |
+
+Install a wheel that provides the vision operators in `sgl_kernel_npu.operators.multimodal`.
+SGLang checks the row filter separately from the block kernels. If the wheel lacks
+a filter for the current architecture, resizing uses native operations. Update
+SGLang before upgrading the wheel so sharded images retain the original reduction order.
+
+Choose the settings based on how often image sizes repeat.
+
+- **Varied image sizes**. Start with graph capture disabled. Compatible images
+  can share a vision attention call while retaining separate attention boundaries
+  and rotary coordinates. With attention TP, ranks can process whole images in
+  parallel or split a large grid across ranks.
+- **Repeated image sizes**. Try a small graph capacity and measure both the first
+  requests and steady state. Local graphs become eligible after two warmup runs.
+  Sharded graphs require agreement across ranks and warm up for six runs on
+  A3 or two on 950DT. Capture adds latency and retains device buffers.
 
 With PIL on Ascend, the processor sends byte patches to the NPU for normalization.
 This also applies when `auto` falls back to PIL and device resizing is disabled.

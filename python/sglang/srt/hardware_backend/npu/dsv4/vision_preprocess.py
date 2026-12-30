@@ -3,7 +3,7 @@
 
 import asyncio
 import struct
-from functools import lru_cache, partial
+from functools import cache, lru_cache, partial
 
 import numpy as np
 import torch
@@ -218,7 +218,9 @@ def _bicubic_coefficients(src: int, dst: int):
 
 
 @lru_cache(maxsize=_RESIZE_FILTER_CACHE_SIZE)
-def _resize_filters(horizontal, vertical, device, _stream_id, *, horizontal_dim=1):
+def _resize_filters(
+    horizontal, vertical, device, _stream_id, *, horizontal_dim=1, packed=False
+):
     """Upload both axes together and reuse their views on the producing stream."""
     # Each distinct resize needs one pair of [taps, output size] tables.
     # Skip unchanged axes and share a single pair for identical scales and sizes.
@@ -237,6 +239,9 @@ def _resize_filters(horizontal, vertical, device, _stream_id, *, horizontal_dim=
         axis: part.view(table.shape).unbind(0)
         for (axis, table), part in zip(tables.items(), parts)
     }
+
+    if packed:
+        return filters.get(horizontal), filters.get(vertical)
 
     # Build the per-tap views once, with weights broadcast along the right
     # image dimension. Identical axes share storage but use different shapes.
@@ -276,8 +281,44 @@ def _resize_axis(pixels, dim, filters, arch22):
     return _round_pixels(acc, arch22)
 
 
+@cache
+def _row_filter():
+    # Some wheels export the operator but only register it on arch22.
+    try:
+        from sgl_kernel_npu.operators.multimodal import resample_rows_u8
+        from sgl_kernel_npu.operators.utils.registry import (
+            UnsupportedGenerationError,
+            get_impl,
+        )
+    except ImportError:
+        return None
+    try:
+        get_impl(resample_rows_u8, "auto")
+    except UnsupportedGenerationError:
+        return None
+    return resample_rows_u8
+
+
+def _filter_rows(pixels, filters, resample):
+    indices, weights = filters
+    rows = resample(
+        pixels.flatten(1), indices, weights, precision_bits=_PIL_PRECISION_BITS
+    )
+    return rows.view(-1, *pixels.shape[1:])
+
+
+def _transpose_rgb(pixels, arch22):
+    if not arch22:
+        return pixels.transpose(0, 1).contiguous()
+    # FP16 represents every byte exactly. Transposing three half channels
+    # on arch22 saves more time than the two casts cost on large images.
+    return pixels.half().transpose(0, 1).contiguous().byte()
+
+
 def _resize_image(pixels, height, width, arch22):
     """Apply Pillow's horizontal pass before the vertical pass."""
+    from sglang.srt.environ import envs
+
     device = pixels.device
     stream_id = (
         torch.npu.current_stream(device).npu_stream if device.type == "npu" else None
@@ -285,13 +326,25 @@ def _resize_image(pixels, height, width, arch22):
     # On 910C, each horizontal gather would read groups of just three
     # bytes. Transpose once so every filter tap can copy contiguous rows.
     transpose = arch22 and pixels.shape[1] != width
+    resample = None
+    if device.type == "npu" and envs.SGLANG_NPU_VIT_FUSION.get():
+        resample = _row_filter()
     horizontal, vertical = _resize_filters(
         (pixels.shape[1], width),
         (pixels.shape[0], height),
         device,
         stream_id,
         horizontal_dim=0 if transpose else 1,
+        packed=resample is not None,
     )
+    if resample is not None:
+        if horizontal is not None:
+            columns = _filter_rows(_transpose_rgb(pixels, arch22), horizontal, resample)
+            pixels = _transpose_rgb(columns, arch22)
+        if vertical is not None:
+            pixels = _filter_rows(pixels, vertical, resample)
+        return pixels
+
     if transpose:
         x = _resize_axis(pixels.transpose(0, 1).contiguous(), 0, horizontal, arch22)
         x = x.transpose(0, 1).contiguous()

@@ -23,6 +23,7 @@ from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE, MoEGate
 from sglang.srt.models.deepseek_v4 import (
+    DeepseekV4ForCausalLM,
     _v41_vision_a2a_supported,
 )
 from sglang.srt.multimodal.modality import Modality
@@ -265,6 +266,35 @@ def _recording_tower(seen, layers):
 
 
 class TestAscendVisionIntegration(CustomTestCase):
+    def test_padding_warmup_only_for_fused_ascend_vision(self):
+        precompile = DeepseekV4ForCausalLM.precompile_kernels_after_loading
+        model = torch.nn.Module()
+        proj = torch.nn.Linear(12, 8, dtype=torch.bfloat16)
+        tower = SimpleNamespace(
+            patch_embed=SimpleNamespace(proj=proj),
+            fused_blocks=None,
+            graph_runner=SimpleNamespace(capacity=0),
+        )
+        with patch("torch.nn.functional.pad", wraps=torch.nn.functional.pad) as pad:
+            with patch(f"{MODEL}._is_npu", True):
+                precompile(model)  # DSpark draft without a vision attribute.
+                model.vision = None
+                precompile(model)
+                model.vision = tower
+                precompile(model)
+            tower.fused_blocks = Mock()
+            with patch(f"{MODEL}._is_npu", False):
+                precompile(model)
+            pad.assert_not_called()
+            with patch(f"{MODEL}._is_npu", True):
+                precompile(model)
+            pad.assert_called_once()
+            grid, padding = pad.call_args.args
+            self.assertEqual(grid.shape, (1, 1, proj.out_features))
+            self.assertEqual(grid.dtype, proj.weight.dtype)
+            self.assertEqual(padding, (0, 0, 0, 1, 0, 1))
+            tower.fused_blocks.assert_not_called()
+
     def test_aligner_patch_order_and_zero_padding(self):
         # Include two transposed grids, a single cell and an offset into packed rows.
         for h, w in [(1, 1), (6, 9), (5, 9), (9, 5), (7, 8), (31, 41)]:

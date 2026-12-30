@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from sglang.srt.hardware_backend.npu import utils as npu_utils
 from sglang.srt.hardware_backend.npu.dsv4.vision import (
     use_native_row_sharding,
+    vision_execution,
 )
 from sglang.srt.layers.attention import vision as vision_attention
 from sglang.srt.layers.linear import QKVParallelLinear, RowParallelLinear
@@ -220,12 +221,20 @@ class AscendViT(ViT):
     def __init__(self, args):
         super().__init__(args)
         self.pending_image_plans: list[torch.distributed.Work] = []
+        self.graph_runner = None
+        self.fused_blocks = None
         self.uses_ascend_attention = (
             bool(self.blocks) and self.blocks[0].attn.qkv_backend_name == "ascend_attn"
         )
-        self._use_rotary_mul = (
-            self.uses_ascend_attention and not self.blocks[0].attn._rl_on_policy_target
-        )
+        self._use_rotary_mul = False
+        if self.uses_ascend_attention:
+            attn = self.blocks[0].attn
+            self.graph_runner, self.fused_blocks = vision_execution(attn)
+            # Fused QKV consumes compact tables. On-policy attention casts
+            # tables to the activation dtype and must keep its own arithmetic.
+            self._use_rotary_mul = (
+                self.fused_blocks is None and not attn._rl_on_policy_target
+            )
 
     def forward(self, patches: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
         if patches.shape[0] != n_h * n_w:
@@ -233,7 +242,23 @@ class AscendViT(ViT):
         return self._encode(patches, ((n_h, n_w),))
 
     def can_pack_images(self):
-        return self._use_rotary_mul and self._can_inline_blocks()
+        fused = self.fused_blocks is not None
+        if fused and npu_utils.is_npu_arch35():
+            return True
+        return (
+            (self._use_rotary_mul or fused)
+            and not self.graph_runner.capacity
+            and self._can_inline_blocks()
+        )
+
+    def can_shard_image(self, patches):
+        # Only grids that fit a local graph benefit from staying whole.
+        runner = self.graph_runner
+        return (
+            self._use_rotary_mul
+            and not (runner.capacity and patches <= runner.max_patches)
+            and self._can_inline_blocks()
+        )
 
     def _can_inline_blocks(self):
         # Both packing and sharding bypass module calls with forward hooks.
@@ -250,6 +275,13 @@ class AscendViT(ViT):
         return self._encode(torch.cat(patches), grids).split(sizes)
 
     def _encode(self, patches, grids):
+        if (
+            self.graph_runner is not None
+            and patches.device.type == "npu"
+            and not torch.is_grad_enabled()
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            return self.graph_runner.run(self, patches, grids)
         return self._run_blocks(patches, *self.prepare_grids(grids, patches.device))
 
     def prepare_grids(self, grids, device):
@@ -340,6 +372,15 @@ class AscendViT(ViT):
                 x = x + _project_images(block.mlp, normed, projection_sizes)
             return _vision_norm(self.norm, x, norm_sizes)
 
+        if (
+            self.fused_blocks is not None
+            and x.dtype == torch.bfloat16
+            and x.device.type == "npu"
+            and not torch.is_grad_enabled()
+        ):
+            return self.fused_blocks(
+                self, x, cos, sin, metadata, projection_sizes=projection_sizes
+            )
         if self._use_rotary_mul:
             # The generic attention module takes one table per half-head.
             cos = cos[0, ..., : self.rope_dim]

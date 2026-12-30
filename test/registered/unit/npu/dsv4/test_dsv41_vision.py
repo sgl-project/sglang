@@ -11,6 +11,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4 import vision, vision_tower
 from sglang.srt.hardware_backend.npu.dsv4.vision_inputs import get_fixed_image_spans
+from sglang.srt.hardware_backend.npu.graph_runner.dsv41_vit_graph import GraphAction
 from sglang.srt.managers import mm_schedule as mm_utils
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
@@ -34,6 +35,8 @@ def _vision_model():
         config=NS(vision_dim=1024, vision_downsample_ratio=3),
         vision=Mock(pending_image_plans=[]),
     )
+    model.vision.graph_runner.eager_inputs.return_value = ()
+    model.vision.graph_runner.plan_shard.return_value = None
     return model
 
 
@@ -48,8 +51,103 @@ def npu():
 @pytest.fixture
 def native_model(npu):
     model = _vision_model()
-    model.vision.can_pack_images.return_value = True
+    model.vision.fused_blocks = None
+    model.vision.can_shard_image.return_value = True
     return model
+
+
+def _attention(**overrides):
+    settings = {
+        "q_size": 1024,
+        "kv_size": 1024,
+        "num_attention_heads_per_partition": 16,
+        "_rl_on_policy_target": False,
+    }
+    return NS(**(settings | overrides))
+
+
+@pytest.mark.parametrize(
+    "attn,supported",
+    [
+        pytest.param(_attention(), True, id="supported"),
+        pytest.param(_attention(q_size=2048, kv_size=2048), False, id="too-wide"),
+        pytest.param(
+            _attention(q_size=768, kv_size=768), False, id="non-power-of-two-width"
+        ),
+        pytest.param(_attention(kv_size=512), False, id="unequal-q-kv"),
+        pytest.param(
+            _attention(num_attention_heads_per_partition=12),
+            False,
+            id="non-power-of-two-heads",
+        ),
+        pytest.param(
+            _attention(num_attention_heads_per_partition=512),
+            False,
+            id="short-rotary-head",
+        ),
+        pytest.param(_attention(_rl_on_policy_target=True), False, id="on-policy"),
+    ],
+)
+def test_fused_vision_layout(attn, supported):
+    assert vision._supports_fused_blocks(attn) == supported
+
+
+def test_vision_options_require_supported_device_for_fusion():
+    attn = _attention()
+    blocks = Mock()
+    with (
+        patch.object(vision.npu_utils, "is_npu_arch35") as arch35,
+        patch.object(vision.npu_utils, "is_npu_arch22", return_value=False) as arch22,
+        patch.object(
+            vision, "_load_fused_blocks", return_value=blocks.forward_vision_blocks
+        ),
+        envs.SGLANG_NPU_VIT_GRAPH_CAPACITY.override(2),
+        envs.SGLANG_NPU_VIT_FUSION.override(True),
+    ):
+        arch35.return_value = False
+        cache, fused = vision.vision_execution(attn)
+        assert cache.capacity == 2
+        assert cache.max_patches == 3072
+        assert fused is None
+        arch22.return_value = True
+        cache, fused = vision.vision_execution(attn)
+        assert cache.max_patches == 3072
+        assert fused is blocks.forward_vision_blocks
+        arch22.return_value = False
+        arch35.return_value = True
+        cache, fused = vision.vision_execution(attn)
+        assert cache.max_patches == 4096
+        assert fused is blocks.forward_vision_blocks
+        with envs.SGLANG_NPU_VIT_FUSION.override(False):
+            assert vision.vision_execution(attn)[1] is None
+
+
+@pytest.mark.parametrize("error", [None, ValueError, RuntimeError])
+def test_vision_falls_back_with_older_kernel_wheel(caplog, error):
+    # Simulate an absent module or a wheel missing the second kernel.
+    registry = NS(
+        ImplementationNotFoundError=ValueError,
+        UnsupportedGenerationError=RuntimeError,
+        get_impl_by_name=Mock(side_effect=[Mock(), error]),
+    )
+    with (
+        patch.object(vision.npu_utils, "is_npu_arch35", return_value=True),
+        patch(
+            "sglang.srt.layers.attention.vision.fused_infer_attention_score",
+            create=True,
+        ),
+        # Loading the real registry queries ACL even on CPU test workers.
+        patch.dict(
+            "sys.modules",
+            {
+                "sgl_kernel_npu.operators.utils.registry": registry,
+                "sgl_kernel_npu.operators.multimodal": NS() if error else None,
+            },
+        ),
+        envs.SGLANG_NPU_VIT_FUSION.override(True),
+    ):
+        assert vision.vision_execution(_attention())[1] is None
+        assert "Using native vision blocks" in caplog.text
 
 
 @pytest.mark.parametrize("lengths", [(2, 3), (2, 3, 1, 2)])
@@ -261,6 +359,7 @@ def test_parallel_images_preserve_order_with_idle_rank(rank, world_size, grids, 
     values = [torch.full((rows, 4), float(i)) for i, rows in enumerate(spans)]
     group = Mock(world_size=world_size, rank_in_group=rank)
     model = _vision_model()
+    model.vision.fused_blocks = None
     model.config.vision_downsample_ratio = 3
     calls = []
 
@@ -284,6 +383,33 @@ def test_parallel_images_preserve_order_with_idle_rank(rank, world_size, grids, 
         encode.assert_not_called()
     assert calls == [(0, spans[1]), (1, spans[0])]
     assert all(torch.equal(a, b) for a, b in zip(result, values, strict=True))
+
+
+@pytest.mark.parametrize(
+    "limit", [vision.MAX_GRAPH_PATCHES_910C, vision.MAX_GRAPH_PATCHES_950]
+)
+def test_native_sharding_preserves_local_graphs(limit):
+    tower = vision_tower.AscendViT(
+        NS(
+            vision_dim=64,
+            vision_n_heads=1,
+            vision_n_layers=0,
+            vision_patch_size=14,
+            vision_rope_theta=10000,
+        )
+    )
+    tower._use_rotary_mul = True
+    tower.graph_runner = NS(capacity=1, max_patches=limit)
+
+    assert not tower.can_pack_images()
+    assert not tower.can_shard_image(limit)
+    assert tower.can_shard_image(limit + 1)
+    with tower.register_forward_hook(lambda *args: None):
+        assert not tower.can_shard_image(limit + 1)
+
+    tower.graph_runner.capacity = 0
+    assert tower.can_pack_images()
+    assert tower.can_shard_image(limit)
 
 
 @pytest.mark.parametrize(
@@ -317,13 +443,14 @@ def test_native_attention_checks_the_shared_plan(native_model, agree):
     span = vision.num_image_tokens(26, 37)
     image = _image(0, h, w)
     patches = torch.empty(0)
-    tower.prepare_grids.return_value = ("cos", "sin", "metadata")
+    tower.graph_runner.eager_inputs.return_value = ("cos", "sin", "metadata")
     encode = Mock()
     with patch.object(vision, "_exchange_image_plan", return_value=lambda: agree):
         vision.encode_images_parallel(group, native_model, encode, [image], [span])
-        tower.can_pack_images.assert_called_once_with()
+        tower.can_shard_image.assert_called_once_with(h * w)
         shard = encode.call_args.kwargs["vision_forward"]
         shard(patches, h, w)
+        tower.graph_runner.plan_shard.assert_not_called()
         if agree:
             tower._run_blocks.assert_called_once_with(
                 patches, "cos", "sin", "metadata", shard=shard
@@ -331,7 +458,7 @@ def test_native_attention_checks_the_shared_plan(native_model, agree):
         else:
             tower.assert_called_once_with(patches, h, w)
             tower._run_blocks.assert_not_called()
-        tower.can_pack_images.return_value = False
+        tower.can_shard_image.return_value = False
         assert not vision._query_shard_layout(native_model, [h * w], group.world_size)
 
 
@@ -389,6 +516,39 @@ def test_parallel_image_plan_only_waits_for_shardable_misses():
         assert not model.vision.pending_image_plans
 
 
+@pytest.mark.parametrize(
+    "actions, expected",
+    [
+        ([GraphAction.REPLAY, GraphAction.CAPTURE], GraphAction.CAPTURE),
+        (
+            [GraphAction.REPLAY, GraphAction.CAPTURE, GraphAction.EAGER],
+            GraphAction.EAGER,
+        ),
+        ([GraphAction.REPLAY, GraphAction.REPLAY], GraphAction.REPLAY),
+    ],
+)
+@pytest.mark.parametrize("different_image", [False, True])
+def test_shard_graph_consensus(actions, expected, different_image):
+    group = Mock(world_size=len(actions))
+    model = _vision_model()
+
+    def exchange(peers, local, group, async_op):
+        peers.copy_(local)
+        peers[:, -1] = torch.tensor(actions, dtype=peers.dtype)
+        if different_image:
+            peers[-1, 0] ^= 1
+        return Mock()
+
+    with patch("torch.distributed.all_to_all_single", side_effect=exchange):
+        for action in actions:
+            graph_plan = Mock(action=action)
+            matches = vision._exchange_image_plan(
+                group, model.vision, [(b"a", 6, 6)], (12,) * len(actions), graph_plan
+            )
+            assert matches() == (not different_image)
+            assert graph_plan.action == (action if different_image else expected)
+
+
 @pytest.mark.parametrize("arch22", [False, True])
 def test_medium_image_plan_exchange(npu, arch22):
     # 64 x 96 patches produce 22 rows of 32 tokens plus newlines and bounds.
@@ -417,6 +577,87 @@ def test_medium_image_plan_exchange(npu, arch22):
 
 
 @pytest.mark.parametrize(
+    "world_size,agree,split",
+    [
+        (2, True, True),
+        (4, True, True),
+        (4, False, False),
+        (8, True, True),
+        (8, False, False),
+        (16, True, False),
+    ],
+)
+def test_parallel_images_split_one_remaining_miss(npu, world_size, agree, split):
+    # A 96 × 88 grid produces 32 rows of 30 tokens, row separators and two bounds.
+    image = _image(2, 96, 88)
+    group = Mock(world_size=world_size, rank_in_group=0)
+    model = _vision_model()
+    work = Mock()
+    patches = torch.empty(0)
+
+    def run(items, vision_forward=None):
+        work.wait.assert_not_called()
+        if vision_forward is not None:
+            vision_forward(patches, 96, 88)
+
+    encode = Mock(side_effect=run)
+
+    def exchange(peers, local, group, async_op):
+        def finish():
+            model.vision.patch_embed.assert_called_once_with(patches)
+            peers.copy_(local)
+            if not agree:
+                peers[-1, 0] ^= 1
+
+        work.wait.side_effect = finish
+        return work
+
+    with patch("torch.distributed.all_to_all_single", side_effect=exchange) as sync:
+        vision.encode_images_parallel(group, model, encode, [image], [4, 994])
+    sync.assert_called_once()
+    encode.assert_called_once()
+    assert encode.call_args.args == ([image],)
+    if world_size in (2, 4, 8):
+        work.wait.assert_called_once()
+        shard = model.vision.fused_blocks.call_args.kwargs["shard"]
+        if split:
+            assert shard.lengths == (96 * 88 // world_size,) * world_size
+        else:
+            assert shard is None
+    else:
+        assert not encode.call_args.kwargs
+    group.broadcast.assert_not_called()
+
+
+@pytest.mark.parametrize("world_size", [4, 8])
+@pytest.mark.parametrize("agree", [False, True])
+def test_large_pair_shares_one_plan_and_preserves_order(npu, world_size, agree):
+    grids = [(88, 64), (96, 88)]
+    images = [_image(i, *grid) for i, grid in enumerate(grids)]
+    group = Mock(world_size=world_size, rank_in_group=0)
+    model = _vision_model()
+
+    def encode(items, vision_forward):
+        index = images.index(items[0])
+        h, w = grids[index]
+        vision_forward(torch.empty(0), h, w)
+        shard = model.vision.fused_blocks.call_args.kwargs["shard"]
+        if agree:
+            assert shard.lengths == (h * w // world_size,) * world_size
+        else:
+            assert shard is None
+        return [index]
+
+    with _exchange_plan(agree, peer=-1) as sync:
+        spans = [692, 994]
+        result = vision.encode_images_parallel(group, model, encode, images, spans)
+    assert result == [0, 1]
+    sync.assert_called_once()
+    sync.return_value.wait.assert_called_once()
+    group.broadcast.assert_not_called()
+
+
+@pytest.mark.parametrize(
     "sizes,world_size,targets",
     [
         ([], 4, ()),
@@ -426,37 +667,71 @@ def test_medium_image_plan_exchange(npu, arch22):
         ([5632], 4, (0,)),
         ([5631], 8, ()),
         ([5632], 8, (0,)),
-        ([1564, 8580, 1564], 8, ()),
-        ([8580, 7200], 4, ()),
+        ([1564, 8580, 1564], 8, (1,)),
+        ([8580, 7200], 8, (0, 1)),
+        ([8580] + [1024] * 8, 8, (0,)),
+        ([8580] + [1024] * 9, 8, ()),
+        ([8580, 3456], 2, ()),
+        ([3456, 8580, 3672], 4, (1,)),
+        ([7200, 1024], 4, ()),
+        ([7799, 1024], 4, ()),
+        ([7800, 3704], 4, ()),
+        ([3456, 7800], 4, (1,)),
+        ([7905, 3456, 3672], 4, (0,)),
+        ([8192, 4096], 4, ()),
+        ([8192, 3072], 4, (0,)),
+        ([8580, 7200], 4, (0, 1)),
+        ([7800, 5632], 2, ()),
+        ([7799, 7799], 4, ()),
+        ([7800, 5631], 4, ()),
+        ([5632, 7800], 4, (0, 1)),
+        ([7800, 7800, 1564], 4, ()),
+        ([8580] + [1024] * 4, 4, (0,)),
+        ([8580] + [1024] * 5, 4, ()),
     ],
 )
-def test_query_shard_targets(sizes, world_size, targets):
+def test_fused_950_query_shard_targets(sizes, world_size, targets):
     with patch.object(vision.npu_utils, "is_npu_arch22", return_value=False):
-        assert vision._query_shard_targets(sizes, world_size) == targets
+        assert (
+            vision._query_shard_targets(NS(fused_blocks=True), sizes, world_size)
+            == targets
+        )
 
 
 @pytest.mark.parametrize("world_size", [2, 4, 8])
 def test_910c_multi_image_sharding_thresholds(world_size):
     with patch.object(vision.npu_utils, "is_npu_arch22", return_value=True):
+        tower = NS(fused_blocks=True)
 
         def targets(*sizes):
-            return vision._query_shard_targets(list(sizes), world_size)
+            return vision._query_shard_targets(tower, list(sizes), world_size)
 
         pair = (0, 1) if world_size in (4, 8) else ()
         assert targets(70 * 70 - 1, 75 * 75) == ()
-        assert targets(70 * 70, 5631) == ()
-        assert targets(70 * 70, 5632) == pair
+        assert targets(70 * 70, 75 * 75) == pair
+        assert targets(75 * 75, 75 * 75) == pair
         assert targets(64 * 64, 72 * 54) == ()
-        assert targets(1564, 75 * 75, 1564) == ()
+        assert targets(1564, 75 * 75, 1564) == (1,)
         assert targets(1564, 8580, 1564) == (1,)
-        assert targets(7799, 5632, 1564) == ()
-        assert targets(7800, 5632, 1564) == pair
         assert targets(8580, 8192) == pair
         assert targets(8580, 1564, 8192) == ((0, 2) if pair else ())
         assert targets(1564, 8580, 8192) == ((1, 2) if pair else ())
         assert targets(8580, 8192, 1564, 2304) == pair
         assert targets(8580, 8192, 6400) == ()
         assert targets(1564, 1564) == ()
+
+
+@pytest.mark.parametrize("arch22", [True, False])
+def test_native_multi_image_sharding(arch22):
+    with patch.object(vision.npu_utils, "is_npu_arch22", return_value=arch22):
+
+        def targets(*sizes):
+            return vision._query_shard_targets(NS(fused_blocks=None), list(sizes), 4)
+
+        assert targets(4900, 5631) == ()
+        assert targets(4900, 5632) == ((0, 1) if arch22 else ())
+        assert targets(7799, 5632, 1564) == ()
+        assert targets(7800, 5632, 1564) == ((0, 1) if arch22 else ())
 
 
 def test_whole_images_keep_request_indices_around_two_shards():
@@ -469,10 +744,129 @@ def test_whole_images_keep_request_indices_around_two_shards():
         assert local == {0: [2], 3: [0]}.get(rank, [])
 
 
+@pytest.mark.parametrize("agree", [False, True])
+@pytest.mark.parametrize("graph", [False, True])
+@pytest.mark.parametrize("world_size", [4, 8])
+def test_parallel_images_shard_middle_image_before_broadcast(
+    npu, agree, graph, world_size
+):
+    sizes = [4, 994, 5]
+    images = [_image(1, 3, 3), _image(2, 96, 88), _image(3, 3, 6)]
+    values = [torch.full((n, 4), i, dtype=torch.bfloat16) for i, n in enumerate(sizes)]
+    group = Mock(world_size=world_size, rank_in_group=world_size - 1)
+    model = _vision_model()
+    runner = model.vision.graph_runner
+    if graph:
+        runner.plan_shard.return_value = Mock(action=GraphAction.REPLAY)
+    encoded = []
+
+    def encode(items, vision_forward=None):
+        if vision_forward is not None:
+            assert items == [images[1]]
+            side.wait_stream.assert_called_once_with(current)
+            vision_forward(torch.empty(0), 96, 88)
+        elif items == [images[2]]:
+            current.wait_stream.assert_called_once_with(side)
+        else:
+            current.wait_stream.assert_not_called()
+        encoded.extend(images.index(item) for item in items)
+        return [values[images.index(item)] for item in items]
+
+    def broadcast(rows, src):
+        current.wait_stream.assert_called_once_with(side)
+        record.assert_called_once_with(current)
+        if src == 0:
+            rows.copy_(values[2])
+
+    group.broadcast.side_effect = broadcast
+    with (
+        patch.object(vision, "_image_stream") as stream,
+        patch.object(values[1], "record_stream") as record,
+        _exchange_plan(agree) as sync,
+    ):
+        current = npu.current_stream.return_value
+        side = stream.return_value
+        result = vision.encode_images_parallel(group, model, encode, images, sizes)
+    sync.assert_called_once()
+    sync.return_value.wait.assert_called_once()
+    npu.stream.assert_called_once_with(side)
+    current.wait_stream.assert_called_once_with(side)
+    record.assert_called_once_with(current)
+    if graph and agree:
+        runner.plan_shard.return_value.run.assert_called_once()
+    else:
+        assert (
+            model.vision.fused_blocks.call_args.kwargs["shard"] is not None
+        ) == agree
+    assert encoded == ([1, 0] if agree else [1, 0, 2])
+    assert [call.kwargs["src"] for call in group.broadcast.call_args_list] == (
+        [0, world_size - 1] if agree else []
+    )
+    torch.testing.assert_close(result, values)
+
+
+@pytest.mark.parametrize("tp", [2, 4, 8])
+def test_small_image_sharding_respects_eager_and_replay_thresholds(npu, tp):
+    model = _vision_model()
+    tower = model.vision
+    tower.graph_runner.capacity = 1
+    tower.blocks = [NS(attn=_attention())]
+    patches = 39 * 39
+
+    with (
+        patch.object(
+            vision, "_head_exchange", return_value=None if tp == 2 else Mock()
+        ) as exchange,
+        patch.object(vision, "_uneven_gather") as gather,
+        patch.object(vision.npu_utils, "is_npu_arch22", return_value=True),
+        patch.object(vision_tower, "supports_local_projections", return_value=True),
+    ):
+        layout = partial(vision._query_shard_layout, model)
+        assert layout([patches], tp)
+        assert not layout([patches - 1], tp)
+        assert not layout([patches, patches], tp)
+
+        tower.graph_runner.capacity = 0
+        minimum = 48 * 48
+        assert not layout([minimum - 1], tp)
+        assert layout([minimum], tp)
+
+        tower.graph_runner.capacity = 1
+        exchange.return_value = None
+        assert bool(layout([patches], tp)) == (tp == 2)
+        gather.return_value = None
+        assert not layout([patches], tp)
+        assert not layout([48 * 48], tp)
+        # The large-grid path also supports the all-to-all fallback.
+        assert not layout([52 * 52 - 1], tp)
+        assert layout([52 * 52], tp)
+        tower.fused_blocks = None
+        assert not layout([patches], tp)
+        tower.can_shard_image.return_value = True
+        assert bool(layout([minimum], tp)) == (tp == 4)
+
+
+def test_single_image_shard_graph_stays_on_caller_stream(npu):
+    image = _image(1, 96, 88)
+    group = Mock(world_size=4, rank_in_group=0)
+    model = _vision_model()
+    runner = model.vision.graph_runner
+    expected = torch.arange(994 * 4).reshape(994, 4)
+    runner.plan_shard.return_value = Mock(run=Mock(return_value=expected))
+
+    def encode(items, *, vision_forward):
+        return [vision_forward(torch.empty(0), 96, 88)]
+
+    with patch.object(vision, "_exchange_image_plan"):
+        result = vision.encode_images_parallel(group, model, encode, [image], [994])
+    torch.testing.assert_close(result, [expected])
+    npu.stream.assert_not_called()
+
+
 @pytest.mark.parametrize("world_size", [2, 4, 8])
 @pytest.mark.parametrize("width", [256, 512, 1024])
 def test_query_lengths_preserve_attention_and_norm_alignment(world_size, width):
-    for patches in range(vision._MIN_QUERY_PATCHES_910C, 96 * 96 + 1):
+    for patches in range(vision._MIN_SHARD_GRAPH_PATCHES, 96 * 96 + 1):
         parts = vision._query_lengths(patches, width, world_size)
         # At width 256 each full tile spans 16 rows. An odd tile count
         # cannot give every rank an odd share when the group size is even.
@@ -534,6 +928,41 @@ def test_native_gather_sends_local_rows_once():
         result, local, list(lengths), group=group.device_group, async_op=True
     )
     gather.return_value.wait.assert_called_once_with()
+
+
+@pytest.mark.parametrize("missing", ["gather", "head_exchange", "fusion"])
+def test_mixed_collectives_disable_sharding(missing):
+    group = Mock(world_size=4)
+    plans = []
+
+    def exchange(peers, local, group, async_op):
+        plans.append((peers, local))
+        return Mock()
+
+    checks = []
+    for rank in range(group.world_size):
+        # All ranks must agree on the kind of payload and collective.
+        available = rank != group.world_size - 1
+        fused = Mock() if available or missing != "fusion" else None
+        gather = Mock() if available or missing != "gather" else None
+        heads = Mock() if available or missing != "head_exchange" else None
+        with (
+            patch.object(vision, "_uneven_gather", return_value=gather),
+            patch.object(vision, "_head_exchange", return_value=heads),
+            patch("torch.distributed.all_to_all_single", side_effect=exchange),
+        ):
+            checks.append(
+                vision._exchange_image_plan(
+                    group,
+                    NS(pending_image_plans=[], fused_blocks=fused),
+                    [(b"a", 6, 6)],
+                    (9,) * group.world_size,
+                )
+            )
+    for peers, _ in plans:
+        for rank, (_, local) in enumerate(plans):
+            peers[rank].copy_(local[rank])
+    assert [check() for check in checks] == [False] * group.world_size
 
 
 def test_parallel_images_divergent_cache_falls_back_on_every_rank():

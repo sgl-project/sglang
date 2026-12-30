@@ -5860,6 +5860,14 @@ class DeepseekV4ForCausalLM(
             should_fuse_mega_moe_shared_experts,
         )
 
+        # DSpark reuses this hook without constructing a vision tower.
+        if _is_npu and getattr(self, "vision", None) is not None:
+            from sglang.srt.hardware_backend.npu.dsv4.vision import (
+                warmup_vision_padding,
+            )
+
+            warmup_vision_padding(self.vision)
+
         # The only deployments whose fused-collective gates can fire; registration
         # must happen eagerly here, before graph capture.
         if get_platform().is_blackwell and mhc.fused_mhc_tp_ok(get_parallel().tp_size):
@@ -5960,6 +5968,9 @@ class DeepseekV4ForCausalLM(
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
+        # Captures retain device addresses of the original vision weights.
+        if _is_npu and self.vision is not None and self.vision.graph_runner is not None:
+            self.vision.graph_runner.clear()
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
 
