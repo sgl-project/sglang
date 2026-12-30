@@ -55,10 +55,27 @@ _EXPORT_ERROR = (
 )
 
 
+def _check_every_rank(
+    error: Exception | None,
+    what: str,
+    group: torch.distributed.ProcessGroup,
+    rank: int,
+    device: torch.device,
+) -> None:
+    """Collective: raises on every rank of the group if one of them has an error, so that no rank goes on and waits for it."""
+    ok = torch.tensor([error is None], dtype=torch.int32, device=device)
+    torch.distributed.all_reduce(ok, op=torch.distributed.ReduceOp.MIN, group=group)
+    if not bool(ok.item()):
+        why = f"rank {rank}: {error!r}" if error is not None else "on another rank"
+        raise RuntimeError(
+            f"DeepSeek-V4.1 fused-communication MoE: {what} ({why}). To run without it, choose another --moe-a2a-backend."
+        ) from error
+
+
 class Workspace:
     """Symmetric buffers of the kernels: gathered rows, staging of the partial sums and flags (130 MiB per rank), and the
     compiled kernels. Collective: every rank of the EP group builds it once, in the same order. A rank that cannot allocate
-    the buffers makes every rank raise (no rank waits for a peer that has given up)."""
+    the buffers or compile the kernels makes every rank raise (no rank waits for a peer that has given up)."""
 
     def __init__(
         self,
@@ -77,15 +94,14 @@ class Workspace:
             error = None
         except Exception as e:  # reported on every rank below
             error = e
-        ok = torch.tensor([error is None], dtype=torch.int32, device=device)
-        torch.distributed.all_reduce(ok, op=torch.distributed.ReduceOp.MIN, group=group)
-        if not bool(ok.item()):
-            why = f"rank {rank}: {error!r}" if error is not None else "on another rank"
-            raise RuntimeError(
-                "DeepSeek-V4.1 fused-communication MoE: the symmetric-memory workspace could not be allocated "
-                f"({why}). It needs CUDA symmetric memory over NVLink between the 4 GPUs of one node; to run "
-                "without it, choose another --moe-a2a-backend."
-            ) from error
+        _check_every_rank(
+            error,
+            "the symmetric-memory workspace could not be allocated; it needs CUDA symmetric memory over NVLink "
+            "between the 4 GPUs of one node",
+            group,
+            rank,
+            device,
+        )
         flags.zero_()
         torch.cuda.synchronize(device)
         handles = [symm_mem.rendezvous(t, group.group_name) for t in (xg, stg, flags)]
@@ -106,7 +122,14 @@ class Workspace:
         self.flags = flags
         self.work_d = {}  # scratch bytes per row count
         self._keep = (xg, stg, handles)
-        kernels.build()
+        try:
+            kernels.build()
+            error = None
+        except Exception as e:  # reported on every rank below
+            error = e
+        _check_every_rank(
+            error, "the kernels could not be compiled", group, rank, device
+        )
         torch.cuda.synchronize(device)
 
 
