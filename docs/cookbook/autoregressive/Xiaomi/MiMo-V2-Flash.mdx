@@ -66,9 +66,10 @@ The NPU recipe uses the W8A8 INT8 weights [MiMo-V2-Flash-W8A8](https://www.model
 
 Use the configuration selector below to automatically generate the appropriate deployment command.
 
-import { MiMoV2FlashDeployment } from "/src/snippets/autoregressive/mimo-v2-flash-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/XiaomiMiMo/mimo-v2-flash.jsx";
 
-<MiMoV2FlashDeployment />
+<Deployment config={config} />
 
 MI355X (ROCm) is validated in the selector above with `--tp-size 4`, Triton attention, and `--disable-custom-all-reduce`. `--tp-size 8` hit a QKV sharding error during validation. EAGLE speculative decoding is still WIP on MI355X.
 

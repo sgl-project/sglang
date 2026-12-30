@@ -59,7 +59,10 @@ runtime:
     kv_cache_dtype: fp8_e4m3
     prefill_mem_fraction_static: 0.88
     decode_mem_fraction_static: 0.85
-    prefill_chunked_prefill_size: 131072
+    # The two-stage FP8 MoE uses a BF16 intermediate [rows, 6, 3072].
+    # Keep it below 2 GiB. With 131072 padded rows on gfx950, valid
+    # outputs starting at row 14564 can be zero. Size dispatch to match.
+    prefill_chunked_prefill_size: 32768
     prefill_max_running_requests: 1024
     decode_max_running_requests: 1024
     common_extra_flags: "--moe-dense-tp-size 1 --enable-dp-lm-head --decode-log-interval 100 --watchdog-timeout 3600 --load-balance-method round_robin"
@@ -73,7 +76,7 @@ runtime:
     prefill_extra_env:
       MORI_MAX_DISPATCH_TOKENS_PREFILL: 8192
       MORI_MAX_DISPATCH_TOKENS_DECODE: 256
-      SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK: 16384
+      SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK: 4096  # 32768 / DP8
     # MTP decode capture drives the MoE dispatch to cuda_graph_bs * draft_tokens
     # tokens/rank, so the decode buffers must clear that; 512/2048/1024 validated
     # on mi355x (undersized values abort during decode cuda-graph capture).

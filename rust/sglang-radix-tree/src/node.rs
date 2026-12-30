@@ -629,22 +629,22 @@ impl<K: ChildKeyType> Node<K> {
     // ==== Internal slot-keyed lookups ====
 
     /// The slot's value state (internal slot-keyed lookup).
-    pub fn state_(&self, slot: ValueSlotIdx) -> &ValueState {
+    pub(crate) fn state_(&self, slot: ValueSlotIdx) -> &ValueState {
         &self.values[slot.idx()]
     }
 
     /// The slot's mutable value state (internal slot-keyed lookup).
-    pub fn state_mut_(&mut self, slot: ValueSlotIdx) -> &mut ValueState {
+    pub(crate) fn state_mut_(&mut self, slot: ValueSlotIdx) -> &mut ValueState {
         &mut self.values[slot.idx()]
     }
 
     /// The slot's value, or None when unset (internal slot-keyed lookup).
-    pub fn try_value_(&self, slot: ValueSlotIdx) -> Option<&Tensor> {
+    pub(crate) fn try_value_(&self, slot: ValueSlotIdx) -> Option<&Tensor> {
         self.state_(slot).value.as_ref()
     }
 
     /// The slot's value; panics if no value is set (internal slot-keyed lookup).
-    pub fn value_(&self, slot: ValueSlotIdx) -> &Tensor {
+    pub(crate) fn value_(&self, slot: ValueSlotIdx) -> &Tensor {
         self.try_value_(slot).unwrap_or_else(|| {
             panic!(
                 "value: {:?}/{} slot has no value on node {}",
@@ -656,12 +656,12 @@ impl<K: ChildKeyType> Node<K> {
     }
 
     /// Whether the slot's value is present (internal slot-keyed lookup).
-    pub fn has_value_(&self, slot: ValueSlotIdx) -> bool {
+    pub(crate) fn has_value_(&self, slot: ValueSlotIdx) -> bool {
         self.state_(slot).value.is_some()
     }
 
     /// The slot's value length, or 0 when value-less (internal slot-keyed lookup).
-    pub fn value_len_(&self, slot: ValueSlotIdx) -> usize {
+    pub(crate) fn value_len_(&self, slot: ValueSlotIdx) -> usize {
         self.state_(slot)
             .value
             .as_ref()
@@ -669,7 +669,7 @@ impl<K: ChildKeyType> Node<K> {
     }
 
     /// Set the slot's value; panics if a value is already set (internal slot-keyed lookup).
-    pub fn set_value_(&mut self, slot: ValueSlotIdx, value: Tensor) {
+    pub(crate) fn set_value_(&mut self, slot: ValueSlotIdx, value: Tensor) {
         if slot.component_type().single_value_per_node() {
             assert_eq!(
                 value.size()[0],
@@ -702,7 +702,7 @@ impl<K: ChildKeyType> Node<K> {
 
     /// Take the slot's value, leaving it value-less; panics if no value is set
     /// (internal slot-keyed lookup).
-    pub fn take_value_(&mut self, slot: ValueSlotIdx) -> Tensor {
+    pub(crate) fn take_value_(&mut self, slot: ValueSlotIdx) -> Tensor {
         let node_id = self.id;
         self.state_mut_(slot).value.take().unwrap_or_else(|| {
             panic!(
@@ -716,7 +716,7 @@ impl<K: ChildKeyType> Node<K> {
     /// Split the slot's value on `child_node` at `split_len`: the deep-copied head
     /// rows land on `parent_node`, the tail rows replace the value on `child_node`
     /// (internal slot-keyed lookup).
-    pub fn redistribute_child_value_(
+    pub(crate) fn redistribute_child_value_(
         parent_node: &mut Node<K>,
         child_node: &mut Node<K>,
         slot: ValueSlotIdx,
@@ -737,23 +737,23 @@ impl<K: ChildKeyType> Node<K> {
     }
 
     /// The slot's lock refcount (internal slot-keyed lookup).
-    pub fn lock_ref_(&self, slot: ValueSlotIdx) -> u32 {
+    pub(crate) fn lock_ref_(&self, slot: ValueSlotIdx) -> u32 {
         self.state_(slot).lock_ref
     }
 
     /// Set the slot's lock refcount (internal slot-keyed lookup).
-    pub fn set_lock_ref_(&mut self, slot: ValueSlotIdx, lock_ref: u32) {
+    pub(crate) fn set_lock_ref_(&mut self, slot: ValueSlotIdx, lock_ref: u32) {
         self.state_mut_(slot).lock_ref = lock_ref;
     }
 
     /// Bump the slot's lock refcount by one (internal slot-keyed lookup).
-    pub fn inc_lock_ref_(&mut self, slot: ValueSlotIdx) {
+    pub(crate) fn inc_lock_ref_(&mut self, slot: ValueSlotIdx) {
         self.state_mut_(slot).lock_ref += 1;
     }
 
     /// Drop the slot's lock refcount by one; panics on an unlocked node
     /// (internal slot-keyed lookup).
-    pub fn dec_lock_ref_(&mut self, slot: ValueSlotIdx) {
+    pub(crate) fn dec_lock_ref_(&mut self, slot: ValueSlotIdx) {
         let node_id = self.id;
         let state = self.state_mut_(slot);
         state.lock_ref = state.lock_ref.checked_sub(1).unwrap_or_else(|| {
@@ -773,9 +773,9 @@ impl<K: ChildKeyType> Node<K> {
 /// alias a later allocation (the arena's id map is the ABA guard).
 pub type NodeId = usize;
 
-/// Internal arena slot index; recycled by the freelist and never crosses the FFI.
+/// A reusable arena slot; store `NodeId` to identify a node across edits.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct NodeIdx_(pub(crate) usize);
+pub struct NodeIdx_(pub(crate) usize);
 
 impl std::fmt::Display for NodeIdx_ {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1559,6 +1559,15 @@ pub fn split_node_hash_value(
 
 // Node arena storage.
 
+/// Observer of a tree's issued access ticks and Full device evictions.
+pub trait AccessEvents: Send {
+    /// A tick range starting at `first_tick` was issued; ticks restart at 1 when the tree resets.
+    fn issued(&mut self, first_tick: i64);
+    /// A node last accessed at tick `last_access` was evicted from the device (demoted or deleted), freeing `tokens`
+    /// Full device tokens (the driver's reclaimable length); replacements, duplicates and reset are not reported.
+    fn full_device_release(&mut self, last_access: i64, tokens: usize);
+}
+
 /// Owns every `Node`; parent/children/LRU hold `NodeIdx_`s into it, with a freelist
 /// and a single root; child edges are keyed by (namespace, page key).
 pub struct NodeArena<K: ChildKeyType> {
@@ -1575,6 +1584,8 @@ pub struct NodeArena<K: ChildKeyType> {
     root: NodeIdx_,
     /// Monotonic counter stamped into `Node::last_access_counter`.
     access_counter: i64,
+    /// Optional observer of issued ticks and Full device evictions; kept across `reset`.
+    pub(crate) access_events: Option<Box<dyn AccessEvents>>,
     /// The component types this tree runs (every root is locked for each).
     component_types: Vec<ComponentType>,
     /// Atoms per radix page; children are keyed by their key's first page.
@@ -1591,6 +1602,7 @@ impl<K: ChildKeyType> NodeArena<K> {
             next_id: 0,
             root: NodeIdx_(0),
             access_counter: 0,
+            access_events: None,
             component_types,
             page_size,
         };
@@ -1606,6 +1618,20 @@ impl<K: ChildKeyType> NodeArena<K> {
         self.id_map.clear();
         self.access_counter = 0;
         self.root = self.alloc_root();
+    }
+
+    /// Attach `events` to an untouched, unobserved tree, reporting the root's tick 1 to it first.
+    pub(crate) fn set_access_events(&mut self, mut events: Box<dyn AccessEvents>) {
+        assert!(
+            self.access_events.is_none(),
+            "set_access_events: an observer is already attached"
+        );
+        assert_eq!(
+            self.access_counter, 1,
+            "set_access_events: the tree must be untouched"
+        );
+        events.issued(1);
+        self.access_events = Some(events);
     }
 
     /// The live slot for an external handle.
@@ -2067,14 +2093,16 @@ impl<K: ChildKeyType> NodeArena<K> {
             delta > 0,
             "get_and_batch_bump_access_counter: delta {delta} must be positive"
         );
+        if let Some(events) = &mut self.access_events {
+            events.issued(self.access_counter + 1);
+        }
         self.access_counter += delta;
         self.access_counter
     }
 
     /// Bump the access counter and return the new tick (for stamping `last_access_counter`).
     pub fn get_and_bump_access_counter(&mut self) -> i64 {
-        self.access_counter += 1;
-        self.access_counter
+        self.get_and_batch_bump_access_counter(1)
     }
 }
 

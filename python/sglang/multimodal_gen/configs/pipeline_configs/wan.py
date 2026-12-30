@@ -32,7 +32,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     LAYERWISE_OFFLOAD,
 )
 from sglang.multimodal_gen.runtime.utils.condition_expansion import (
@@ -61,7 +61,7 @@ def _wan_whitespace_clean(text: str) -> str:
     return text.strip()
 
 
-def _make_wan_s2v_text_encoder_config() -> T5Config:
+def _make_wan_umt5_config() -> T5Config:
     config = T5Config()
     arch = config.arch_config
     arch.vocab_size = 256384
@@ -505,14 +505,6 @@ class Wan_Animate_2_14B_Config(WanI2V720PConfig):
                 "the flag; the text encoder still takes "
                 "--component-attention-backends text_encoder=<backend>."
             )
-        # The parent block applies the offline Q/K rotation inside its own attention
-        # path; forward_ref / forward_gen never do, so a rotated checkpoint would load
-        # and produce wrong output without a message.
-        if envs.SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION:
-            raise ValueError(
-                "Wan-Animate-2 does not support SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION "
-                "(offline Q/K rotation); unset it for this model."
-            )
         super().validate_server_args(server_args)
 
 
@@ -535,7 +527,7 @@ class Wan_Animate_2_14B_Distilled_Config(Wan_Animate_2_14B_Config):
 class Wan2_2_S2V_14B_Config(WanT2V480PConfig, WanI2VCommonConfig):
     dit_config: DiTConfig = field(default_factory=WanS2VConfig)
     text_encoder_configs: tuple[EncoderConfig, ...] = field(
-        default_factory=lambda: (_make_wan_s2v_text_encoder_config(),)
+        default_factory=lambda: (_make_wan_umt5_config(),)
     )
     preprocess_text_funcs: tuple[Callable[[str], str], ...] = field(
         default_factory=lambda: (_wan_whitespace_clean,)
