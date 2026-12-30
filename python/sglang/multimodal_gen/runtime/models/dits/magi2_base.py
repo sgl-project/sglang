@@ -1881,29 +1881,26 @@ class _Attention(nn.Module):
         ):
             fc = get_forward_context_or_none()
             batch = fc.forward_batch if fc is not None else None
-            partition = batch.extra.get("_magi2_ssa2") if batch is not None else None
-            if partition is not None:
+            routing = batch.extra.get("_magi2_ssa2") if batch is not None else None
+            if routing is not None and q.dtype == k.dtype == v.dtype == torch.bfloat16:
                 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.ssa2_gqa import (
                     gqa_video_attention,
                 )
 
-                grid, sparsity, backend = partition
+                partition, backend = routing
                 sparse = gqa_video_attention(
                     q_valid[0],
                     k_valid[0],
                     v_valid[0],
-                    grid=grid,
-                    sparsity=sparsity,
+                    partition=partition,
                     backend=backend,
                     dense=self.impl,
                     sinks=sink,
                 )
-                if sparse is not None:
-                    return (
-                        F.pad(sparse.unsqueeze(0), (0, 0, 0, 0, 0, q.size(1) - valid))
-                        if valid != q.size(1)
-                        else sparse.unsqueeze(0)
-                    )
+                out = sparse.unsqueeze(0)
+                if valid != q.size(1):
+                    out = F.pad(out, (0, 0, 0, 0, 0, q.size(1) - valid))
+                return out
 
         # Exclude the entire padded tail. FA and AITer fixed-length LSE is [1, H, S].
         out, lse = self.impl.forward(q_valid, k_valid, v_valid, return_softmax_lse=True)

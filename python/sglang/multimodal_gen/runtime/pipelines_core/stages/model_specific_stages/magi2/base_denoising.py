@@ -61,6 +61,31 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 
+def _ssa2_partition(
+    grid: list[int], *, valid: int, sparsity: float, device: torch.device
+) -> tuple[int, int, int] | None:
+    """Resolve the sparse video prefix, selected block count and frame stride."""
+    video_tokens = math.prod(grid)
+    blocks = video_tokens // 64
+    n = blocks * 64
+    keep = blocks - math.floor(sparsity * blocks)
+    if (
+        device.type != "cuda"
+        or min(grid) < 1
+        or video_tokens > valid
+        or n >= valid
+        or not 12 <= keep < blocks
+        or 8 * blocks * blocks >= 2**31
+    ):
+        return None
+    sm = torch.cuda.get_device_capability(device)
+    if sm not in ((9, 0), (10, 0), (10, 3), (12, 0)):
+        return None
+    if sm != (10, 3) and n * 8 * 384 >= 2**31:
+        return None
+    return n, keep, grid[1] * grid[2]
+
+
 def _generator(seed: int, stream: str, device="cpu") -> torch.Generator:
     digest = hashlib.sha256(f"{seed}:{stream}".encode()).digest()
     return torch.Generator(device).manual_seed(
@@ -917,7 +942,8 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             ),
             dim=1,
         )
-        dim = server_args.pipeline_config.dit_config.arch_config.time_channel_dim
+        arch = server_args.pipeline_config.dit_config.arch_config
+        dim = arch.time_channel_dim
         features = sinusoidal_embedding_1d(dim, times.to(video.device) * 1000.0)
         sampler = batch.scheduler
         dt_v_all = dt_a_all = None
@@ -940,15 +966,23 @@ class Magi2BaseDenoisingStage(DenoisingStage):
         ):
             raise ValueError("MAGI-2 DiT TP requires non-exact BF16 with Cache-DiT off")
         self._maybe_enable_cache_dit(len(times), batch)
-        # Sparse routing is defined only for a single unanchored video prefix.
-        ssa2 = (
-            server_args.pipeline_config.ssa2_config
-            if batch.sampling_params.quality == "high"
+        ssa2 = server_args.pipeline_config.ssa2_config
+        partition = None
+        # Each Ulysses rank must see the complete unanchored video sequence.
+        if (
+            ssa2 is not None
+            and ssa2[1] < len(times)
+            and batch.sampling_params.quality == "high"
             and not refs
             and first_frame is None
             and not rollout
-            else None
-        )
+            and server_args.ring_degree == 1
+            and arch.head_dim == 128
+            and arch.num_attention_heads == 8 * arch.num_query_groups
+        ):
+            partition = _ssa2_partition(
+                grid, valid=valid, sparsity=ssa2[0], device=video.device
+            )
         if sol_anchor_ranges:
             batch.extra["_magi2_sol_anchor_ranges"] = tuple(sol_anchor_ranges)
         batch.extra["_magi2_has_video_ref"] = bool(conditions.get("ref_videos"))
@@ -974,7 +1008,7 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                 )
                 bcg_runner = (
                     self._maybe_get_bcg_runner(transformer)
-                    if ssa2 is None
+                    if partition is None
                     and self._can_use_bcg(
                         transformer,
                         step_plan=step_plan,
@@ -991,10 +1025,9 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                 )
                 for i in range(len(times)):
                     self.check_cancelled(batch)
-                    if ssa2 is not None and i == ssa2[1]:
+                    if partition is not None and i == ssa2[1]:
                         batch.extra["_magi2_ssa2"] = (
-                            tuple(grid),
-                            ssa2[0],
+                            partition,
                             server_args.attention_backend_config.get(
                                 "ssa2_backend", "sage"
                             ),
