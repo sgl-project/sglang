@@ -225,6 +225,23 @@ class AscendRunnerCore(MoeRunnerCore):
             and config.swiglu_limit > 0
             else None
         )
+        # Clamp-after-SiLU (Ling-3.1-flash layers with expert_swiglu_limit_list)
+        # for INT8 MoE methods, scoped to BailingMoE-v3 so other NPU models
+        # (e.g. Step-3.5) keep their existing activation path unchanged.
+        clamp_after_silu_limit = (
+            config.gemm1_clamp_limit
+            if swiglu_limit is None
+            and isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
+            and config.activation == "silu"
+            and config.is_gated
+            and config.gemm1_alpha is None
+            and config.gemm1_beta is None
+            and config.gemm1_clamp_limit is not None
+            and config.gemm1_clamp_limit > 0
+            and getattr(process_model_config().hf_config, "model_type", None)
+            in ("bailing_hybrid", "bailing_moe_v3")
+            else None
+        )
 
         # W13 decides fusion; W2 determines the separate activation's format.
         if _uses_fused_gmm1(w13_kernel, config):
@@ -293,12 +310,16 @@ class AscendRunnerCore(MoeRunnerCore):
                     # DSV4 only: clamps as min(silu(g), limit), not clip-before-SiLU.
                     fused_limit=swiglu_limit is not None
                     and process_model_config().hf_config.model_type != "deepseek_v41",
+                    clamp_after_silu_limit=clamp_after_silu_limit,
                 )
         else:
             # Non-DeepEP, no-A2A routing path
             # 1. Choose the base activation according to the quant method
             if isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)):
-                inner = NPUSwigluQuant(swiglu_limit=swiglu_limit)
+                inner = NPUSwigluQuant(
+                    swiglu_limit=swiglu_limit,
+                    clamp_limit=clamp_after_silu_limit,
+                )
             elif config.activation == "situ":
                 # Grouped SiTU (Kimi-K3). need_quant=False: the MXFP4 / BF16
                 # gmm2 requantizes the activations itself, so no quant is
