@@ -228,3 +228,79 @@ def test_skip_decode_returns_trajectory_without_running_vaes(args):
         11,
         64,
     )
+
+
+def test_zero_step_t2va_rollout_with_skipped_dit_matches_real_dit(args):
+    """0-step rollout skips DiT activation; non-zero-step fails closed."""
+    from sglang.multimodal_gen.runtime.loader.skipped_component import (
+        SkipLoadUnsupportedRequestError,
+        SkippedDiTStub,
+    )
+
+    full, start, _ = run(args, **rollout_fields("ode"))
+
+    params = Magi2BaseSamplingParams(
+        width=896,
+        height=512,
+        num_frames=6,
+        num_inference_steps=STEPS,
+        seed=7,
+        **rollout_fields(
+            "ode",
+            rollout_stop_step_index=-1,
+            rollout_return_step_indices=[0],
+            rollout_return_generated_output=False,
+        ),
+    )
+    batch = Req(sampling_params=params)
+    batch.height, batch.width = 32, 48
+    batch.prompt_embeds = [torch.randn(3, 8, generator=torch.manual_seed(0))]
+    batch = Magi2BasePreparationStage().forward(batch, args)
+    batch.extra["magi2_conditions"] = {}
+
+    dit_stub = SkippedDiTStub(
+        "transformer", config=args.pipeline_config.dit_config.arch_config
+    )
+    dit_stub.size = Velocity.size
+    with patch(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.denoising.get_attn_backend"
+    ):
+        denoise_stage = Magi2BaseDenoisingStage(dit_stub)
+
+    batch = denoise_stage(batch, args)
+
+    zero_data = batch.rollout_trajectory_data
+    full_data = full.rollout_trajectory_data
+    assert torch.equal(
+        zero_data.streams[PRIMARY_STREAM].dit_trajectory.latents[0, 0], start[0]
+    )
+    assert torch.equal(
+        zero_data.streams[AUDIO_STREAM].dit_trajectory.latents[0, 0], start[1]
+    )
+    for name in (PRIMARY_STREAM, AUDIO_STREAM):
+        zero_traj = zero_data.streams[name].dit_trajectory
+        full_traj = full_data.streams[name].dit_trajectory
+        assert torch.equal(zero_traj.uncut_sigmas, full_traj.sigmas)
+        assert torch.equal(zero_traj.uncut_timesteps, full_traj.timesteps[:-1])
+
+    zero_env = zero_data.denoising_env.pos_cond_kwargs["magi2_packed_sequence"]
+    full_env = full_data.denoising_env.pos_cond_kwargs["magi2_packed_sequence"]
+    assert zero_env["valid"] == full_env["valid"]
+    for key in ("text", "coords", "modality", "time_ids", "static_rows"):
+        assert torch.equal(zero_env[key], full_env[key]), key
+
+    bad_params = Magi2BaseSamplingParams(
+        width=896,
+        height=512,
+        num_frames=6,
+        num_inference_steps=STEPS,
+        seed=7,
+        **rollout_fields("ode", rollout_stop_step_index=0),
+    )
+    bad_batch = Req(sampling_params=bad_params)
+    bad_batch.height, bad_batch.width = 32, 48
+    bad_batch.prompt_embeds = [torch.randn(3, 8, generator=torch.manual_seed(0))]
+    bad_batch = Magi2BasePreparationStage().forward(bad_batch, args)
+    bad_batch.extra["magi2_conditions"] = {}
+    with pytest.raises(SkipLoadUnsupportedRequestError):
+        denoise_stage(bad_batch, args)
