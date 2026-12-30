@@ -265,7 +265,6 @@ class TestGRPagedGraphMetadata(CustomTestCase):
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
             batch_size=4,
-            beam=None,
             gr_paged_metadata=meta,
         )
         for _ in range(2):
