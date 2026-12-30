@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
+import time
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
@@ -16,6 +17,7 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.attention.mqa_logits_utils import mqa_logits_static_budget_bytes
 from sglang.srt.mem_cache.kv_cache_configurator import (
     KVCacheConfigurator,
+    build_kv_cache_configurator,
     mm_runtime_reservation_gb,
 )
 from sglang.srt.mem_cache.state_vmm_backing import SlotStateVmmOwner
@@ -33,8 +35,9 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils.device import get_available_gpu_memory, get_device_memory_capacity
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.tp_worker import BaseTpWorker
+    from sglang.srt.mem_cache.kv_cache_configurator import MemoryPoolConfig
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 
 logger = logging.getLogger(__name__)
 
@@ -268,15 +271,6 @@ def compute_post_capture_kv_resize(
         is_multimodal=model_runner.model_config.is_multimodal,
         mm_feature_transport=get_mm().mm_feature_transport,
     )
-    # Sequential target/draft forwards reuse workspace at unchanged capacities.
-    canary_workspace_bytes = max(
-        (
-            runner.canary_manager.per_forward_workspace_bytes()
-            for runner in (model_runner, *draft_runners)
-            if runner.canary_manager is not None
-        ),
-        default=0,
-    )
     # Long-context indexer logits sit outside every pool and the replay.
     indexer_logits_bytes = _dsa_indexer_logits_reserve_bytes(model_runner)
     if indexer_logits_bytes:
@@ -302,7 +296,6 @@ def compute_post_capture_kv_resize(
         + pool.post_capture_backed_bytes
         + sum(draft_pool.post_capture_backed_bytes for draft_pool, _ in draft_pools)
         + sum(req_pool.mamba_backed_bytes for req_pool in state_pools)
-        - canary_workspace_bytes
         - indexer_logits_bytes
     )
     if state_pools:
@@ -320,11 +313,6 @@ def compute_post_capture_kv_resize(
     model_runner.req_to_token_pool.reset_aux_cache_allocator()
     for runner in (model_runner, *draft_runners):
         refresh_megakernel_pool_view(runner.model)
-    if canary_workspace_bytes:
-        logger.info(
-            "Post-capture KV sizing: KV-canary per-forward workspace %.2f GB",
-            canary_workspace_bytes / (1 << 30),
-        )
 
     capped_max_running_requests = None
     if model_runner.max_running_requests is not None:
@@ -378,3 +366,41 @@ def compute_post_capture_kv_resize(
         unified_memory_pool_bytes=config.unified_memory_pool_bytes,
         capped_max_running_requests=capped_max_running_requests,
     )
+
+
+def finalize_post_capture_kv(
+    *,
+    tp_worker: BaseTpWorker,
+    spec_worker=None,
+) -> float:
+    model_runner = tp_worker.model_runner
+    if not model_runner.token_to_kv_pool.post_capture_active:
+        return 0.0
+    tic = time.perf_counter()
+    # Charge only draft pools that resize with the target after capture; eager
+    # draft pools and fixed per-request pools are already deducted from free_gb.
+    resized_draft_runners = (
+        tuple(
+            r
+            for r in spec_worker.token_indexed_draft_runners()
+            if r.token_to_kv_pool is not None and r.token_to_kv_pool.post_capture_active
+        )
+        if spec_worker is not None
+        else ()
+    )
+    configurator = build_kv_cache_configurator(
+        model_runner,
+        draft_parallel_layout=(
+            spec_worker.draft_parallel_layout if spec_worker is not None else None
+        ),
+        draft_runners=resized_draft_runners,
+    )
+    resize = compute_post_capture_kv_resize(
+        model_runner,
+        kv_cache_configurator=configurator,
+        draft_runners=(
+            spec_worker.draft_model_runners() if spec_worker is not None else ()
+        ),
+    )
+    model_runner.apply_post_capture_kv_resize(resize)
+    return time.perf_counter() - tic

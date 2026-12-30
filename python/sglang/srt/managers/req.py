@@ -99,6 +99,7 @@ from sglang.srt.utils.weight_versions import (
 
 if TYPE_CHECKING:
     from sglang.srt.dllm.config import DllmConfig
+    from sglang.srt.kv_canary.prefix import ExpectedPrefix
     from sglang.srt.managers.scheduler_components.request_list import ReqList
     from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import UocrReqState
@@ -196,8 +197,8 @@ class ReqKvInfo:
     window_evict_floor: int = 0  # [0, here) never window-evicted (prefill-aware SWA)
     window_evicted_seqlens: dict[str, int] = dataclasses.field(default_factory=dict)
     # Window rows the request still owns below a window's cursor: the window
-    # behind each interior resume point of an unpublished span
-    # (SGLANG_SWA_RETAIN_WINDOWS_ONLY). Per sub-pool, ascending disjoint
+    # behind each interior resume point of an unpublished span.
+    # Per sub-pool, ascending disjoint
     # half-open [start, end) row positions; they go to the tree with the point
     # or back to the allocator (`UnifiedRadixCache`), never by the cursor.
     retained_windows: dict[str, list[tuple[int, int]]] = dataclasses.field(
@@ -773,6 +774,8 @@ class Req(ReqDllmMixin):
         self.spec_cap_lens_histogram: List[int] = []
 
         # The number of times this request has been retracted / preempted.
+        self.canary_prefix: ExpectedPrefix | None = None
+        self.session_kv_end: int | None = None
         self.retraction_count = 0
         self.retraction_mb_id = None
 
@@ -920,6 +923,12 @@ class Req(ReqDllmMixin):
 
     def reprefill_action(self) -> RetractionAction:
         if self.eviction_request is not None:
+            return RetractionAction.ABORT
+        from sglang.srt.hardware_backend.npu.ring_swa import ring_swa_requested
+
+        if ring_swa_requested():
+            # The ring keeps only the window, so a re-prefill would have to
+            # rebuild it; abort instead of resuming with stale KV.
             return RetractionAction.ABORT
         # Only prompt tokens have embedding rows for replay.
         if self.input_embeds is None:
@@ -1852,6 +1861,8 @@ class Req(ReqDllmMixin):
         self.lock = None
         self.swa_branching_seqlen = None
         self.extend_end = None
+        self.canary_prefix = None
+        self.session_kv_end = None
         self.is_retracted = True
         self.retracted_stain = True
         # A retracted request's age caps count from its return, not its first stay.

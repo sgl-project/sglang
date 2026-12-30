@@ -153,10 +153,14 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 "ClearHiCacheReqInput",
                 "DetachHiCacheStorageReqInput",
                 "AttachHiCacheStorageReqInput",
+                "HealthCheckReq",
             },
         )
+        # Answered by a peer listener; never reaches the Python scheduler.
+        rust_only = {"HealthCheckReq"}
         for name, body in messages:
-            self._assert_lockstep(getattr(io_struct, name), self._rust_fields(body))
+            if name not in rust_only:
+                self._assert_lockstep(getattr(io_struct, name), self._rust_fields(body))
 
     def test_input_logprob_temperature_wire_round_trip(self):
         req = TokenizedGenerateReqInput(
