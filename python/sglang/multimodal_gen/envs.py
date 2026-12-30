@@ -4,6 +4,7 @@
 # Adapted from vllm: https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/envs.py
 
 import os
+import sys
 import warnings
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -76,6 +77,20 @@ if TYPE_CHECKING:
     # Set identically on every rank. Uneven sequence shards retain their transport.
     SGLANG_DIFFUSION_FLASHINFER_ULYSSES: bool
     SGLANG_DIFFUSION_FLASHINFER_ULYSSES_BACKEND: str
+    # ROCm: the Ulysses all-to-all on the SDMA copy engines instead of RCCL;
+    # engages only when every peer link has its own engine. Unset enables it for
+    # models that opt in (MAGI-2 Base), 1 for every model, 0 for none.
+    SGLANG_DIFFUSION_SDMA_A2A: bool | None
+    # ROCm: number of SDMA engines per peer link (1 or 2; 2 stripes large
+    # copies across two distinct engines when >= 2 * (world - 1) engines exist)
+    SGLANG_DIFFUSION_SDMA_ENGINES_PER_PEER: int
+    # ROCm: pairing order when striping across 2 SDMA engines per peer
+    # ("strided" pairs (i, i + n_peers); "adjacent" pairs (2*i, 2*i + 1))
+    SGLANG_DIFFUSION_SDMA_STRIPE_PAIRING: str
+    # ROCm: minimum per-peer copy size (bytes) before splitting across 2 engines
+    SGLANG_DIFFUSION_SDMA_STRIPE_MIN_BYTES: int
+    # ROCm: bounded wait timeout (ms) for SDMA GPU/host waits (0 disables)
+    SGLANG_DIFFUSION_SDMA_TIMEOUT_MS: float
     # head groups for pipelining the Ulysses exchange against dense attention
     # over the copy-engine transport (MiniMax-H3, and USPAttention's plain path),
     # or over the collective one for MiniMax-H3 on aiter, and for USPAttention's
@@ -182,13 +197,49 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_COSMOS3_STEP_MIXED_PRECISION_FIRST_STEPS: int
     SGLANG_DIFFUSION_COSMOS3_STEP_MIXED_PRECISION_LAST_STEPS: int
     SGLANG_DIFFUSION_VAE_CHANNELS_LAST_3D: str
+    SGLANG_MAGI2_SM103_BF16X3_ROUTER: bool
     SGLANG_USE_ROCM_VAE: bool
+    SGLANG_MAGI2_ROCM_VAE_WARMUP: bool
     SGLANG_USE_ROCM_CUDNN_BENCHMARK: bool
     SGLANG_USE_ROCM_VAE_CONV2D: bool
     SGLANG_USE_ROCM_VAE_CONV2D_BF16: bool
     SGLANG_USE_ROCM_AITER_TGEMM: bool
     SGLANG_ROCM_MHA_V4: bool
     SGLANG_DIFFUSION_AITER_FP8_ATTN: bool
+    SGLANG_MAGI2_FP8_ATTN: str
+    SGLANG_MAGI2_SM90_EP_OVERLAP: bool
+    SGLANG_MAGI2_SM90_EP_DIRECT: bool
+    SGLANG_MAGI2_SOL_ATTN_BETA: str
+    SGLANG_MAGI2_SM103_EP_OVERLAP: bool
+    SGLANG_MAGI2_BASE_TIER: str
+    SGLANG_MAGI2_SM103_FP8_MOE: bool
+    SGLANG_MAGI2_FAST_LOAD: bool
+    SGLANG_MAGI2_CPU_PARALLEL_LOAD: bool
+    SGLANG_MAGI2_LOAD_THREADS: int
+    SGLANG_MAGI2_LOAD_DIRECT_IO: str
+    SGLANG_MAGI2_AUDIO_OVERLAP: bool
+    SGLANG_MAGI2_QWEN_FAST: bool
+    SGLANG_MAGI2_QWEN_FLA_GDN: bool
+    SGLANG_MAGI2_QWEN_PREFIX_CACHE: bool
+    SGLANG_MAGI2_QWEN_PREFIX_POLICY: str
+    SGLANG_MAGI2_QWEN_PREFIX_CACHE_MAX_MB: float | None
+    SGLANG_MAGI2_TURBO_VAE_FAST: bool
+    SGLANG_MAGI2_EAR_FAST: bool
+    SGLANG_MAGI2_ASYM_KV_MAX_GIB: str | None
+    SGLANG_MAGI2_EXPERT_MXFP4: str
+    SGLANG_MAGI2_MHMOE: str
+    SGLANG_MAGI2_MXFP8_ULYSSES: bool
+    SGLANG_MAGI2_NPU_MHC_BACKEND: str
+    SGLANG_MAGI2_NPU_PACKED_QKV: bool
+    SGLANG_MAGI2_NPU_QKV_FUSION: bool
+    SGLANG_MAGI2_PROJECTION_PREFETCH: bool
+    SGLANG_MAGI2_QWEN_NPU_GDN: str
+    SGLANG_MAGI2_SHARD_TEXT: bool
+    SGLANG_MAGI2_SHARED_EXPERT_OVERLAP: bool
+    SGLANG_MAGI2_STRIPED_PREFETCH: bool
+    SGLANG_MAGI2_W4A8: bool
+    SGLANG_MAGI2_ASYM_KV_HEADROOM_GIB: str | None
+    SGLANG_MAGI2_ASYM_KV_OFFLOAD: str
     SGLANG_USE_ROCM_FLYDSL: bool
     SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT: bool
     SGLANG_ROCM_VAE_NATIVE_CONV3D: bool
@@ -403,6 +454,11 @@ _register_bool("SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT", "true")
 _register_bool("SGLANG_DIFFUSION_FLASHINFER_ULYSSES")
 _register_str("SGLANG_DIFFUSION_FLASHINFER_ULYSSES_BACKEND", "auto")
 _register_bool("SGLANG_DIFFUSION_IPC_A2A_MULTI", None)
+_register_bool("SGLANG_DIFFUSION_SDMA_A2A", None)
+_register_number("SGLANG_DIFFUSION_SDMA_ENGINES_PER_PEER", int, 1)
+_register_str("SGLANG_DIFFUSION_SDMA_STRIPE_PAIRING", "strided")
+_register_number("SGLANG_DIFFUSION_SDMA_STRIPE_MIN_BYTES", int, 262144)
+_register_number("SGLANG_DIFFUSION_SDMA_TIMEOUT_MS", float, 60000.0)
 _register_number("SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", int, -1)
 _register_bool("SGLANG_DIFFUSION_ULYSSES_PIPELINE_SERIALIZE_ATTN", None)
 _register_number("SGLANG_DIFFUSION_IPC_A2A_TIMEOUT_MS", float, 10000.0)
@@ -508,6 +564,22 @@ _register_bool("SGLANG_DIFFUSION_ENABLE_COSMOS3_STEP_MIXED_PRECISION", "true")
 # below). When neither is set, the checkpoint fully owns the behavior.
 _register_number("SGLANG_DIFFUSION_COSMOS3_STEP_MIXED_PRECISION_FIRST_STEPS", int, 3)
 _register_number("SGLANG_DIFFUSION_COSMOS3_STEP_MIXED_PRECISION_LAST_STEPS", int, 3)
+# MAGI-2 Ascend loading, precision and kernel selection.
+_register_str("SGLANG_MAGI2_EXPERT_MXFP4", "off")
+_register_str("SGLANG_MAGI2_MHMOE", "auto")
+_register_bool("SGLANG_MAGI2_MXFP8_ULYSSES")
+_register_str("SGLANG_MAGI2_NPU_MHC_BACKEND", "torch")
+_register_bool("SGLANG_MAGI2_NPU_PACKED_QKV")
+_register_bool("SGLANG_MAGI2_NPU_QKV_FUSION")
+_register_bool("SGLANG_MAGI2_PROJECTION_PREFETCH")
+_register_str("SGLANG_MAGI2_QWEN_NPU_GDN", "auto")
+_register_bool("SGLANG_MAGI2_SHARD_TEXT", "true")
+_register_bool("SGLANG_MAGI2_SHARED_EXPERT_OVERLAP")
+_register_bool("SGLANG_MAGI2_STRIPED_PREFETCH")
+_register_bool("SGLANG_MAGI2_W4A8")
+
+# MAGI-2 Base high quality only. Gate reduction order and expert selection may differ.
+_register_bool("SGLANG_MAGI2_SM103_BF16X3_ROUTER", default=False)
 # ROCm: use AITer GroupNorm in VAE for improved performance
 _register_bool("SGLANG_USE_ROCM_VAE")
 # ROCm: enable cudnn.benchmark (MIOpen auto-tuning) for VAE conv layers
@@ -523,6 +595,65 @@ _register_bool("SGLANG_USE_ROCM_AITER_TGEMM")
 _register_bool("SGLANG_ROCM_MHA_V4")
 # ROCm: quantize eligible DiT attention to FP8 before the aiter FMHA FP8 kernel
 _register_bool("SGLANG_DIFFUSION_AITER_FP8_ATTN")
+# ROCm (gfx950): opt-in quantized mha_v4 attention for MAGI-2-Base in quality="high"
+# (with exact softmax LSE sink scaling). Off when unset/empty/0/false/bf16;
+# 1/true selects "mxfp8"; explicit values: mxfp8, fp8, bf16fp8, i8fp8, mxfp6,
+# mxfp6_all, f6f4, bf16_v3.
+_register_str("SGLANG_MAGI2_FP8_ATTN", "")
+# MAGI-2 Base: overlap NCCL all-to-all with independent experts on Hopper EP8
+# or B300 EP4. Enable the corresponding flag on all ranks.
+_register_bool("SGLANG_MAGI2_SM90_EP_OVERLAP")
+_register_bool("SGLANG_MAGI2_SM90_EP_DIRECT")
+# ROCm (gfx950): opt-in AITER Sol-Attn (arXiv 2607.24027) sparse+pooled routing
+# threshold beta for MAGI-2-Base in quality="high" (exact/lossless always stay
+# dense). Empty/0/false/off disables sparse routing; 1/true selects beta=1.0;
+# finite numeric string (e.g. "0.0", "0.8", "1.0", "1.2") selects blocks above
+# mean + beta * std with pooled tail approximation and full dense protection on
+# non-video (audio/text) tokens via force_block_mask.
+_register_str("SGLANG_MAGI2_SOL_ATTN_BETA", "")
+_register_bool("SGLANG_MAGI2_SM103_EP_OVERLAP")
+# MAGI-2 Base precision tier. Empty/bf16 keeps the default BF16 behavior.
+# B300 fp8_experts streams FP8 experts. fp8_experts_fast also enables BF16x3
+# gating, which can change top-k selection. Both require high quality requests.
+_register_str("SGLANG_MAGI2_BASE_TIER", "")
+# Experimental W8A8 for high-quality Base requests. Retains BF16 weights and
+# caches FP8 per block (~109 GiB/rank extra at EP4). Requires immutable weights.
+_register_bool("SGLANG_MAGI2_SM103_FP8_MOE", default=False)
+# Parallel pinned-buffer preadv + async H2D + rank-striped broadcast loader for MAGI-2 Base.
+_register_bool("SGLANG_MAGI2_FAST_LOAD", default=True)
+# Parallel buffered reads into CPU-resident BF16 weights for layerwise offload.
+_register_bool(
+    "SGLANG_MAGI2_CPU_PARALLEL_LOAD",
+    default=sys.platform.startswith("linux") and hasattr(os, "preadv"),
+)
+# Reader threads per rank for MAGI-2 Base parallel loader (0 = auto: 8 for EP>=4, 16 otherwise).
+_register_number("SGLANG_MAGI2_LOAD_THREADS", int, default=0)
+# Direct I/O mode for MAGI-2 Base parallel loader: "auto" (O_DIRECT when cold,
+# buffered when page cache is hot), "never", or "always".
+_register_str("SGLANG_MAGI2_LOAD_DIRECT_IO", "auto")
+# MAGI-2 Base: Decode audio and video concurrently outside quality="exact".
+_register_bool("SGLANG_MAGI2_AUDIO_OVERLAP", "true")
+# MAGI-2 Base: Triton Conv1d and gated-delta kernels in the Qwen3.5 text encoder (CUDA and ROCm).
+_register_bool("SGLANG_MAGI2_QWEN_FAST", "true")
+# MAGI-2 Base: Use the FLA gated-delta kernel within the fast text-encoder path.
+_register_bool("SGLANG_MAGI2_QWEN_FLA_GDN", "true")
+# MAGI-2 Base: Hybrid KV + GatedDeltaNet radix prefix cache for Qwen3.5 LM
+# (disabled automatically for quality="exact" and when conditioning cache is off).
+_register_bool("SGLANG_MAGI2_QWEN_PREFIX_CACHE", "true")
+# MAGI-2 Base Qwen3.5 prefix cache policy: "aligned" (single-pass 64-token
+# per-slot boundaries) or "canonical" (2-segment deterministic prompt-only split).
+_register_str("SGLANG_MAGI2_QWEN_PREFIX_POLICY", "aligned")
+# MAGI-2 Base Qwen3.5 prefix cache host RAM cap in MiB (None = auto up to 4096 MiB).
+_register_number("SGLANG_MAGI2_QWEN_PREFIX_CACHE_MAX_MB", float, None)
+# MAGI-2 Base: Fused Triton TurboVAE decode kernels (CUDA and ROCm).
+_register_bool("SGLANG_MAGI2_TURBO_VAE_FAST", "true")
+# MAGI-2 Base: Fused Triton Snake activation in the EAR audio VAE (CUDA and ROCm).
+_register_bool("SGLANG_MAGI2_EAR_FAST", "true")
+# MAGI-2 Base asymmetric Cache-DiT video KV: GiB budget and free-memory headroom
+# (empty/auto = derived from the device), and host spill ("fallback"/"always").
+_register_str("SGLANG_MAGI2_ASYM_KV_MAX_GIB")
+_register_str("SGLANG_MAGI2_ASYM_KV_HEADROOM_GIB")
+_register_str("SGLANG_MAGI2_ASYM_KV_OFFLOAD", "")
 # ROCm: FlyDSL fused (residual +) norm + scale/shift
 _register_bool("SGLANG_USE_ROCM_FLYDSL")
 # ROCm: FP32-compute Triton LayerNorm + scale/shift
@@ -530,6 +661,9 @@ _register_bool("SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT")
 # ROCm: keep the Conv3d weight so the VAE runs one native conv3d instead of the
 # temporal unfold
 _register_bool("SGLANG_ROCM_VAE_NATIVE_CONV3D")
+# ROCm: pre-compile MIOpen conv plans for MAGI-2 VAEs at load time to avoid cold
+# first-request spikes.
+_register_bool("SGLANG_MAGI2_ROCM_VAE_WARMUP", default="true")
 # Use NVENC to accelerate video output encoding on the GPU.
 _register_bool("SGLANG_USE_NVENC")
 

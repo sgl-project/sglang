@@ -1004,6 +1004,12 @@ def destroy_model_parallel() -> None:
     IPC_A2A_MULTI.reset()
     import sys
 
+    sdma_mod = sys.modules.get(
+        "sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a"
+    )
+    if sdma_mod is not None:
+        sdma_mod.SDMA_A2A.reset()
+
     prepared_sage = sys.modules.get(
         "sglang.multimodal_gen.runtime.distributed.device_communicators.sage_ulysses"
     )
