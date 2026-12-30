@@ -124,6 +124,7 @@ async fn pd_generate_merges_prefill_input_logprobs() {
     for (flag, enabled, expected) in [
         ("return_logprob", true, &merged),
         ("return_sampling_logprobs", true, &merged),
+        ("return_sampling_mask", true, &merged),
         ("return_logprob", false, &json!([[-0.25, 3, null]])),
     ] {
         let body = json!({"input_ids": [1, 2, 3], flag: enabled});

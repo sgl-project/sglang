@@ -449,7 +449,6 @@ class TestSamplingMaskValidation(CustomTestCase):
                 req = GenerateReqInput(
                     input_ids=[1, 2, 3],
                     sampling_params=params,
-                    return_sampling_logprobs=True,
                     return_sampling_mask=True,
                     return_flat_raw_sampling_mask=True,
                 )

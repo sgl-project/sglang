@@ -499,9 +499,11 @@ impl Preprocessor {
         body: Bytes,
     ) -> Result<PreparedRequest, ApiError> {
         let value = Value::Object(serde_json::from_slice(&body).map_err(|_| invalid_request())?);
-        // The engine turns `return_logprob` on for `return_sampling_logprobs`.
-        let input_logprobs =
-            value["return_logprob"] == true || value["return_sampling_logprobs"] == true;
+        // The engine turns `return_logprob` on for `return_sampling_logprobs`, which
+        // `return_sampling_mask` turns on.
+        let input_logprobs = value["return_logprob"] == true
+            || value["return_sampling_logprobs"] == true
+            || value["return_sampling_mask"] == true;
         let routed_experts_start = (value["return_routed_experts"] == true)
             .then(|| routed_experts_start_len(&value["routed_experts_start_len"]))
             .flatten();

@@ -423,7 +423,7 @@ idx = np.frombuffer(
 
 Chat completions require `stream: false`. The native `/generate` API takes the same two flags.
 
-Neither flag needs a top-k, top-p or min-p filter (greedy sampling counts as `top_k: 1`). Without one, `output_token_sampling_logprobs` still describes the draw, from `softmax(logits / temperature)`. Every token is then a candidate, so `return_sampling_mask` is ignored and its field omitted.
+Neither flag needs a top-k, top-p or min-p filter (greedy sampling counts as `top_k: 1`). Without one, `output_token_sampling_logprobs` still describes the draw, from `softmax(logits / temperature)`. Every token is then a candidate, so the mask is omitted; a `return_sampling_mask` request still returns `output_token_sampling_logprobs`.
 
 A filtered `return_sampling_mask` request must limit its candidates in one of two ways; `return_sampling_logprobs` alone has no such limit:
 
