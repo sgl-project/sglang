@@ -8,7 +8,9 @@
 #include <sgl_kernel/vec.cuh>
 #include <sgl_kernel/warp.cuh>
 
+#ifndef USE_ROCM
 #include <sgl_kernel/deepseek_v4/fp8_utils.cuh>
+#endif
 
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/optional.h>
@@ -114,6 +116,9 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
   static_assert(!kAddend || kFusedAdd, "the addend joins the residual add");
   static_assert(!kMxfp8G32 || (!kQuant && std::is_same_v<T, bf16_t>), "the 1x32 mxfp8 quant reads the bf16 output");
   static_assert(!kSkipBf16Out || kMxfp8G32, "kSkipBf16Out requires kMxfp8G32");
+#ifdef USE_ROCM
+  static_assert(!kQuant && !kMxfp8G32, "fp8 and mxfp8 quant modes are CUDA-only");
+#endif
   constexpr uint32_t kG32Lanes = 32 / Tile::kVecElems;
   static_assert(
       !kMxfp8G32 || (kThreadsPerRow % kG32Lanes == 0 && Tile::kDim % 128 == 0), "whole 32-groups per lane run");
@@ -279,6 +284,7 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
           out.store(output_ptr, i * kThreadsPerRow + tid);
         }
       }
+#ifndef USE_ROCM
       if constexpr (kMxfp8G32) {
         constexpr uint32_t kColBlocks = Tile::kDim / 128;
         T2 amax2 = math::abs(out[0]);
@@ -332,7 +338,9 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
           }
         }
       }
+#endif
     }
+#ifndef USE_ROCM
     if constexpr (kMxfp8G32) {
       constexpr uint32_t kColBlocks = Tile::kDim / 128;
       device::fp8::zero_padded_mxfp8_scales(
@@ -342,6 +350,7 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
           static_cast<uint64_t>(blockIdx.x) * Tile::kNumThreads + threadIdx.x,
           static_cast<uint64_t>(gridDim.x) * Tile::kNumThreads);
     }
+#endif
   }
 
   PDLTriggerSecondary<kUsePDL>();
@@ -366,7 +375,7 @@ struct RMSNormKernel {
   static constexpr bool kFusedAdd = (kMode == RMSNormMode::FUSED_ADD || kMode == RMSNormMode::FUSED_ADD_QUANT);
   static constexpr bool kQuant = (kMode == RMSNormMode::QUANT || kMode == RMSNormMode::FUSED_ADD_QUANT);
 #ifdef USE_ROCM
-  static_assert(!kQuant, "fp8 quant modes are CUDA-only");
+  static_assert(!kQuant && !kMxfp8G32, "fp8 and mxfp8 quant modes are CUDA-only");
 #endif
   static_assert(kVecBytes <= device::kMaxVecBytes, "vector width exceeds this arch");
   using Tile = RMSNormTile<T, kDim, kVecBytes, kThreadsPerRow, kRowsPerCTA>;
@@ -496,6 +505,8 @@ struct RMSNormKernel {
         .enable_pdl(kUsePDL)(kernel, params);
   }
 };
+
+#ifndef USE_ROCM
 
 struct DualRMSNormMxfp8G32Params {
   const void* __restrict__ q_input;
@@ -1218,5 +1229,7 @@ struct FusedAddRMSNormMegaG32Kernel {
         .enable_pdl(kUsePDL)(fused_add_rmsnorm_mega_g32_kernel<Tile, kUsePDL>, params);
   }
 };
+
+#endif  // !USE_ROCM
 
 }  // namespace sglang
