@@ -17,7 +17,7 @@ from transformers import (
 
 from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
 from sglang.srt.configs.model_config import (
-    _MLA_DRAFT_LINEARS,
+    _MTP_DRAFT_LINEARS,
     ModelConfig,
     get_hybrid_layer_ids,
     is_embedding_gemma,
@@ -233,7 +233,7 @@ class TestDraftModelConfig(CustomTestCase):
             ),
         )
         experts = "model.layers.78.mlp.experts.0.gate_proj"
-        dense = [f"model.layers.78{suffix}" for suffix in _MLA_DRAFT_LINEARS]
+        dense = [f"model.layers.78{suffix}" for suffix in _MTP_DRAFT_LINEARS]
         bf16_layer = [experts, *dense]  # GLM-5.2 MXFP4 excludes all of layer 78
         no_kv_b = [n for n in bf16_layer if not n.endswith(".kv_b_proj")]
         fp8 = {"dtype": "fp8_e4m3", "qscheme": "per_block"}
@@ -244,9 +244,12 @@ class TestDraftModelConfig(CustomTestCase):
             # GLM-5.3 MXFP4: MXFP4 experts, block-FP8 attention.
             (["model.layers.78.eh_proj", "model.layers.78.mlp.gate"], {}, True, False),
             ([experts], {}, True, False),  # the dense projections keep quark
+            # One linear left out inherits a scheme: eh_proj is not an MLA
+            # projection, but online MXFP4 unquantizes it just the same.
+            ([n for n in bf16_layer if not n.endswith(".eh_proj")], {}, True, False),
             (dense, {}, True, False),  # nothing to requantize
-            ([f"model.layers.5{s}" for s in _MLA_DRAFT_LINEARS], {}, True, False),
-            ([f"model.layers.780{s}" for s in _MLA_DRAFT_LINEARS], {}, True, False),
+            ([f"model.layers.5{s}" for s in _MTP_DRAFT_LINEARS], {}, True, False),
+            ([f"model.layers.780{s}" for s in _MTP_DRAFT_LINEARS], {}, True, False),
             ([], {}, True, False),
             (None, {}, True, False),
             # A projection exclude leaves out inherits a scheme, whatever its
@@ -288,7 +291,7 @@ class TestDraftModelConfig(CustomTestCase):
                 False,
             ),
             (
-                [f"model.language_model.layers.78{s}" for s in _MLA_DRAFT_LINEARS]
+                [f"model.language_model.layers.78{s}" for s in _MTP_DRAFT_LINEARS]
                 + ["model.language_model.layers.78.mlp.experts.0.gate_proj"],
                 {},
                 True,

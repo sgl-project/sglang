@@ -811,14 +811,23 @@ def get_dsa_index_kpool_compress(config: PretrainedConfig) -> bool:
 
 REQUANTIZATION_METHODS = ["quark_mxfp4"]
 
-# The dense linears of an MLA draft layer. Online MXFP4 unquantizes all of them,
-# so each one has to be BF16 in the checkpoint before the draft can take it.
-_MLA_DRAFT_LINEARS = (
+# Every linear of an MTP draft layer beside its experts. Online MXFP4 unquantizes
+# all of them, so each has to be BF16 in the checkpoint before the draft can take
+# it; a block that does not carry one of these keeps its quark schemes.
+_MTP_DRAFT_LINEARS = (
+    ".eh_proj",
+    ".mlp.gate",
+    ".mlp.shared_experts.gate_proj",
+    ".mlp.shared_experts.up_proj",
+    ".mlp.shared_experts.down_proj",
     ".self_attn.q_a_proj",
     ".self_attn.q_b_proj",
     ".self_attn.kv_a_proj_with_mqa",
     ".self_attn.kv_b_proj",
     ".self_attn.o_proj",
+    ".self_attn.indexer.wq_b",
+    ".self_attn.indexer.wk",
+    ".self_attn.indexer.weights_proj",
 )
 
 
@@ -2390,12 +2399,12 @@ class ModelConfig:
             if name.startswith(draft_prefixes)
         ]
         bf16_experts = [name for name in draft_excluded if ".mlp.experts." in name]
-        # mxfp4 unquantizes every draft linear, and a projection exclude does not
-        # name keeps the layer-type or global quark scheme, so it would reach the
-        # BF16 loader without its scale. Require the whole MLA block instead.
+        # mxfp4 unquantizes every draft linear, and one exclude does not name
+        # keeps the layer-type or global quark scheme, so it would reach the BF16
+        # loader without its scale. Require the whole block, experts aside.
         bf16_dense = all(
             any(name.endswith(suffix) for name in draft_excluded)
-            for suffix in _MLA_DRAFT_LINEARS
+            for suffix in _MTP_DRAFT_LINEARS
         )
 
         def names_a_draft_layer(pattern: str) -> bool:
