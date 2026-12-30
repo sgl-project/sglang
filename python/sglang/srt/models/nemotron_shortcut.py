@@ -718,8 +718,12 @@ class NemotronShortcutMoE(nn.Module):
             latent, _ = self.fc1_latent_proj(routed_input)
         return self.experts(latent, topk_output)
 
-    def finish_routed(self, routed: torch.Tensor) -> torch.Tensor:
+    def finish_routed(self, routed: torch.Tensor, *, comm=None) -> torch.Tensor:
         if self.reduce_routed:
+            normed = _try_fused_latent_ar_norm(routed, self.fc2_norm, comm)
+            if normed is not None:
+                out, _ = self.fc2_latent_proj(normed)
+                return out
             routed = tensor_model_parallel_all_reduce(routed)
         out, _ = self.fc2_latent_proj(self.fc2_norm(routed))
         return out
@@ -812,6 +816,52 @@ def _wide_ar_two_shot(world_size: int, hidden_size: int, num_tokens: int) -> boo
     return num_tokens >= 64
 
 
+def _latent_ar_push_max_bytes(world_size: int) -> int:
+    # Empirical 1-shot push AR + RMSNorm cap on Blackwell NVLink
+    # (<= 128 tokens at H=1536, <= 256 at H=768 on TP4).
+    if world_size >= 8:
+        return 192 * 1024
+    return 384 * 1024
+
+
+def _try_fused_latent_ar_norm(
+    routed: torch.Tensor, norm: RMSNorm, comm
+) -> Optional[torch.Tensor]:
+    if (
+        comm is None
+        or not routed.is_cuda
+        or routed.dtype != torch.bfloat16
+        or routed.ndim != 2
+        or not routed.is_contiguous()
+        or routed.data_ptr() % 16 != 0
+    ):
+        return None
+    tokens, hidden = routed.shape
+    if tokens == 0:
+        return None
+    weight = norm.weight
+    if (
+        weight.dtype != torch.bfloat16
+        or not weight.is_contiguous()
+        or weight.shape != (hidden,)
+    ):
+        return None
+    cluster_size = _wide_ar_cluster_size(hidden)
+    if cluster_size == 0:
+        return None
+    max_bytes = min(comm.push.slot_bytes, _latent_ar_push_max_bytes(comm.world_size))
+    if routed.nbytes > max_bytes:
+        return None
+    return fused_all_reduce.push.all_reduce_norm_prefix(
+        comm,
+        routed,
+        weight,
+        norm.variance_epsilon,
+        num_norm_rows=tokens,
+        cluster_size=cluster_size,
+    )
+
+
 def _request_mistral5_ar_workspace(hidden_size: int):
     """Lease TP symmetric push slots for fused AR + wide-residual boundaries."""
     if not torch.cuda.is_available() or _wide_ar_cluster_size(hidden_size) == 0:
@@ -896,7 +946,7 @@ class ShortcutMoELayer(nn.Module):
             connection=self.mixer_residual_connection,
         )
         if alt is None:
-            extra = self.moe.finish_routed(self.moe.routed_local(routed))
+            extra = self.moe.finish_routed(self.moe.routed_local(routed), comm=comm)
             return self.moe.shared_experts(
                 shared, skip_all_reduce=comm is not None
             ), extra
@@ -914,7 +964,7 @@ class ShortcutMoELayer(nn.Module):
             with torch.cuda.stream(alt):
                 if mixer_done is not None:
                     alt.wait_event(mixer_done)
-                extra = self.moe.finish_routed(local)
+                extra = self.moe.finish_routed(local, comm=comm)
             main.wait_stream(alt)
             extra.record_stream(main)
         return update, extra
