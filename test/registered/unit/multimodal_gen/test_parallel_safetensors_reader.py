@@ -351,6 +351,28 @@ class TestParallelSafetensorsParity(CustomTestCase):
                     self.assertIsInstance(loaded, dict, loaded)
                     self.assert_matches_safetensors(loaded, expected)
 
+    def test_one_file_stages_through_one_buffer_and_exact_pinned_chunks(self):
+        """The second buffer only prefetches a next file, and a pinned chunk one byte
+        over a power of two takes twice its size. The loop holds up to two tensors."""
+        path = self.files[0]
+        torch.cuda.empty_cache()
+        torch.accelerator.empty_host_cache()
+        torch.cuda.reset_peak_memory_stats()
+        torch.cuda.reset_peak_host_memory_stats()
+        device_before = torch.cuda.memory_allocated()
+        pinned_before = torch.cuda.host_memory_stats()["allocated_bytes.current"]
+
+        for _ in stage_safetensors_on_gpu([path], None, num_threads=2):
+            pass
+
+        device_peak = torch.cuda.max_memory_allocated() - device_before
+        pinned_peak = torch.cuda.host_memory_stats()["allocated_bytes.peak"]
+        self.assertEqual(pinned_peak - pinned_before, 2 * READ_CHUNK_BYTES)
+        largest = max(
+            tensor.nbytes for name, tensor in self.expected.items() if name[1] == "0"
+        )
+        self.assertLess(device_peak, os.path.getsize(path) + 2 * largest)
+
     def test_yielded_tensors_own_aligned_storage(self):
         """A view into the staging buffer pins the whole buffer for the life of the
         model, and its safetensors offset breaks kernels that need 16-byte alignment."""

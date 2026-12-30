@@ -244,12 +244,13 @@ class ShardReader:
             stream = torch.cuda.Stream(device=self.device)
             copy_done = torch.cuda.Event()
             copy_done.record(stream)
-            padded = torch.empty(
-                READ_CHUNK_BYTES + DIRECT_IO_ALIGN, dtype=torch.uint8, pin_memory=True
-            )
+            # The pinned allocator rounds up to a power of two, so padding for
+            # alignment would double the buffer.
+            staging = torch.empty(READ_CHUNK_BYTES, dtype=torch.uint8, pin_memory=True)
             # O_DIRECT needs an aligned destination address.
-            align_offset = -padded.data_ptr() % DIRECT_IO_ALIGN
-            staging = padded[align_offset : align_offset + READ_CHUNK_BYTES]
+            align_offset = -staging.data_ptr() % DIRECT_IO_ALIGN
+            staging = staging[align_offset:]
+            chunk_capacity = staging.numel() // DIRECT_IO_ALIGN * DIRECT_IO_ALIGN
             staging_view = memoryview(staging.numpy())
         except BaseException as error:
             self.errors.append(error)
@@ -266,7 +267,7 @@ class ShardReader:
                     lead_bytes = (
                         (offset + position) % DIRECT_IO_ALIGN if is_direct else 0
                     )
-                    chunk_bytes = min(READ_CHUNK_BYTES - lead_bytes, length - position)
+                    chunk_bytes = min(chunk_capacity - lead_bytes, length - position)
                     request_bytes = (
                         round_up(lead_bytes + chunk_bytes, DIRECT_IO_ALIGN)
                         if is_direct
@@ -502,7 +503,10 @@ def stage_safetensors_on_gpu(
         for tensors in staged_tensors
         for _, entry, _ in tensors
     )
-    buffer_count = agree_on_buffer_count(buffer_bytes, retained_bytes, device, group)
+    buffer_count = min(
+        agree_on_buffer_count(buffer_bytes, retained_bytes, device, group),
+        len(hf_weights_files),
+    )
     if buffer_count == 0:
         logger.warning(
             "parallel_safetensors needs %.1f GB of free GPU memory to stage the "
