@@ -155,6 +155,7 @@ from sglang.srt.hf_transformers import (
     get_tokenizer,
     get_tokenizer_from_processor,
 )
+from sglang.srt.kernel_plugins.amd.binding import monokernel_needs_one_stream
 from sglang.srt.kernel_plugins.nvidia.binding import install_megakernel_hooks
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
@@ -2115,17 +2116,20 @@ class Scheduler(
             self.schedule_stream = self.forward_stream
 
     def _gpu_work_on_forward_stream(self) -> bool:
-        # Muse Spark's monokernel launches need every one of their workgroups resident
-        # at once (they wait on each other); a kernel on another stream that takes a CU
-        # while one is dispatched can leave it waiting forever. Keep the scheduler's GPU
-        # work and the result readback on the forward stream (the host side still
-        # overlaps; its kernels queue behind the forward's).
+        # Muse Spark's monokernel launches, and those of a build that asks for one stream,
+        # need every one of their workgroups resident at once (they wait on each other);
+        # a kernel on another stream that takes a CU while one is dispatched can leave it
+        # waiting forever. Keep the scheduler's GPU work and the result readback on the
+        # forward stream (the host side still overlaps; its kernels queue behind the
+        # forward's).
         architectures = self.model_config.hf_config.architectures
         return bool(
             _is_hip
             and get_exec().kernel.enable_amd_monokernel
-            and architectures
-            and is_muse_spark_architecture(architectures[0])
+            and (
+                (architectures and is_muse_spark_architecture(architectures[0]))
+                or monokernel_needs_one_stream(self.tp_worker.model_runner.model)
+            )
         )
 
     def init_overlap(self):

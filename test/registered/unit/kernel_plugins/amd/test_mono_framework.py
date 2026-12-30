@@ -624,6 +624,13 @@ class TestMonokernelFramework(CustomTestCase):
         self.assertIsNone(bound.binding.pull("verify_epilogue"))
         self.assertEqual(bound.binding.pull("verify_executor"), "executor")
 
+    def test_a_build_can_ask_for_one_stream(self):
+        lm, built = switched()
+        self.assertFalse(binding.monokernel_needs_one_stream(Lm()))
+        self.assertFalse(binding.monokernel_needs_one_stream(lm))
+        built.needs_one_stream = True
+        self.assertTrue(binding.monokernel_needs_one_stream(lm))
+
     def test_the_runtime_reads_the_published_config(self):
         graphs = with_phase(default_cuda_graph_config(), Phase.DECODE, bs=[1, 2, 8])
         publish(

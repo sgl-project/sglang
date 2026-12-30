@@ -22,6 +22,7 @@ from sglang.kernels.plugin_kernels.amd.spec import (
     BuiltMonokernels,
     Feature,
     MonoSpec,
+    NeedsOneStream,
     NumericsKind,
     Plan,
     ShapeKey,
@@ -407,6 +408,12 @@ def is_metadata_unread(
 def built_monokernel(model: Optional[torch.nn.Module]) -> Optional[BuiltMonokernels]:
     """The object the spec built for this model, or None."""
     return getattr(model, "__dict__", {}).get("_monokernel_built")
+
+
+def monokernel_needs_one_stream(model: torch.nn.Module) -> bool:
+    """Whether another stream's kernel could take a CU that the build's launches need."""
+    built = built_monokernel(model)
+    return isinstance(built, NeedsOneStream) and built.needs_one_stream
 
 
 def install_monokernel_forward(
