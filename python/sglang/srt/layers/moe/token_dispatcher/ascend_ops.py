@@ -294,7 +294,8 @@ class AscendOpsDispatcher(BaseDispatcher):
         topk_weights, topk_ids, _ = topk_output
         # Capture forces is_extend_in_batch False; the scope term keeps a
         # prefill graph on the prefill path instead of the decode MC2 path.
-        is_prefill = get_is_extend_in_batch() or is_in_prefill_graph_scope()
+        in_prefill_graph = is_in_prefill_graph_scope()
+        is_prefill = get_is_extend_in_batch() or in_prefill_graph
         mode = (
             self.moe_ascend_ops_config.prefill
             if is_prefill
@@ -305,9 +306,17 @@ class AscendOpsDispatcher(BaseDispatcher):
                 hidden_states, topk_weights, topk_ids, is_prefill
             )
         if is_prefill:
-            if self.moe_ascend_ops_config.prefill == "allgather":
+            if mode == "allgather":
                 return self._dispatch_allgather(
                     hidden_states, topk_weights, topk_ids, self.tp_group
+                )
+            # The graph backend sees global fused_op even when a BF16 draft
+            # falls back to alltoallv.
+            if in_prefill_graph:
+                raise ValueError(
+                    "breakable NPU prefill graph cannot capture ascend_ops "
+                    "prefill=alltoallv because it reads expert counts on the host. "
+                    "Use --cuda-graph-backend-prefill disabled."
                 )
             return self._dispatch_alltoallv(
                 hidden_states, topk_weights, topk_ids, self.tp_group

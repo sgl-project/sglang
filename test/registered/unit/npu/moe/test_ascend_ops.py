@@ -24,6 +24,7 @@ from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
 )
 from sglang.srt.layers.moe.utils import AscendOpsConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
 from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -413,7 +414,7 @@ class TestDispatcherInit(CustomTestCase):
         self.enterContext(_NpuAllocationsOnCpu())
 
     def test_arch22_bf16_draft_uses_padded_mc2(self):
-        """A BF16 draft needs its own GMM paths and a working MC2 padding mask."""
+        """A BF16 draft needs padded MC2 decode and cannot capture alltoallv prefill."""
         config = AscendOpsConfig(prefill="fused_op", decode="fused_op")
         layer = SimpleNamespace(
             is_draft=True, w13_weight=torch.ones(2, 8, 4, dtype=torch.bfloat16)
@@ -438,8 +439,16 @@ class TestDispatcherInit(CustomTestCase):
         draft = d.moe_ascend_ops_config
         self.assertEqual((draft.prefill, draft.decode), ("alltoallv", "low_latency"))
         self.assertEqual((config.prefill, config.decode), ("fused_op", "fused_op"))
-        *_, mask = d._pad_batch(*_topk(2), num_tokens=2, padded_bs=4)
+        hidden, ids, weights = _topk(2)
+        *_, mask = d._pad_batch(hidden, ids, weights, num_tokens=2, padded_bs=4)
         self.assertEqual(mask.tolist(), [True, True, False, False])
+
+        with (
+            prefill_graph_scope(full_graph=False),
+            get_forward().scoped(is_extend_in_batch=False),
+            self.assertRaisesRegex(ValueError, "prefill=alltoallv"),
+        ):
+            d.dispatch(hidden, (weights, ids, None))
 
     def test_default_prefill(self):
         with patch(
