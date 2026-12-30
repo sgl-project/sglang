@@ -4,6 +4,7 @@ import re
 from typing import List
 
 from sglang.srt.entrypoints.openai.protocol import Tool
+from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
@@ -120,6 +121,16 @@ class DeepSeekV31Detector(BaseFormatDetector):
                 func_name = partial_match.group(1).strip()
                 func_args_raw = partial_match.group(2).strip()
                 is_tool_end = partial_match.group(3)
+
+                tool_indices = self._get_tool_indices(tools)
+                if (
+                    func_name not in tool_indices
+                    and not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
+                ):
+                    if is_tool_end:
+                        logger.warning(f"Invalid tool name: {func_name}")
+                        self._buffer = current_text[partial_match.end(3) :]
+                    return StreamingParseResult()
 
                 # Initialize state if this is the first tool call
                 if self.current_tool_id == -1:
