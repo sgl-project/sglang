@@ -2142,7 +2142,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         if fp4_kv is not None and not save_kv_cache:
             raise NotImplementedError("FP4 QSA KV is read back from the cache")
         max_seqlen = max(sequence_lens, default=1)
-        has_prefix = any(prefix_lens)
         # Only a fresh, unpadded SM120 prefill of more than 512 rows takes the kernel.
         is_fresh_unpadded = (
             not has_prefix

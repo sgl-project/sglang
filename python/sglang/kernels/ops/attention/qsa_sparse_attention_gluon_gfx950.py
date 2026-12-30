@@ -3,8 +3,7 @@
 #   tokenspeed_kernel_amd/ops/gfx950/attention/qsa/sparse_attention.py
 #   (built from lightseekorg commit 60509dc6a9b4945090c5b6097d72e03140a5866c).
 # Changes: imports upstream Triton instead of the tokenspeed_triton vendor build,
-# replaces gl.cumsum, which upstream Gluon lacks, with an associative scan, and calls
-# the shared-memory descriptor's _reinterpret, which upstream keeps private.
+# and replaces gl.cumsum, which upstream Gluon lacks, with an associative scan.
 #
 # Copyright (c) 2026 LightSeek Foundation
 #
@@ -46,18 +45,13 @@ import triton
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 
+from sglang.kernels.jit.utils.gluon_gfx950.triton_compat import cumsum
+
+# Triton before 3.9 only has the private _reinterpret.
+if not hasattr(gl.shared_memory_descriptor, "reinterpret"):
+    gl.shared_memory_descriptor.reinterpret = gl.shared_memory_descriptor._reinterpret
+
 cdna4 = gl.amd.cdna4
-
-
-@gluon.jit
-def _add_combine(a, b):
-    return a + b
-
-
-@gluon.jit
-def _cumsum0(x):
-    return gl.associative_scan(x, 0, _add_combine)
-
 
 __all__ = ["launch_gluon_qsa_sparse_attention_gfx950"]
 
@@ -346,7 +340,7 @@ def gluon_qsa_sparse_attention_gfx950(
     head_cols = gl.arange(0, WIDTH_HEAD, layout=head_layout)
     head = cdna4.buffer_load(slot_row, head_cols)
     head_valid = (head > 0).to(gl.int32)
-    head_before = _cumsum0(head_valid) - head_valid
+    head_before = cumsum(head_valid, 0) - head_valid
     num_head_valid = gl.sum(head_valid, axis=0)
     num_valid = num_head_valid
     slots_smem = gl.allocate_shared_memory(gl.int32, [WIDTH_HEAD], slots_layout)
@@ -361,7 +355,7 @@ def gluon_qsa_sparse_attention_gfx950(
             other=-1,
         )
         tail_valid = (tail > 0).to(gl.int32)
-        tail_before = _cumsum0(tail_valid) - tail_valid
+        tail_before = cumsum(tail_valid, 0) - tail_valid
         num_tail_valid = gl.sum(tail_valid, axis=0)
         num_valid = num_head_valid + num_tail_valid
         tail_pos = gl.where(
@@ -392,9 +386,9 @@ def gluon_qsa_sparse_attention_gfx950(
     k_tile_layout: gl.constexpr = _tile_layouts(HEAD_DIM, BLOCK_N, KV_BITS)
     v_tile_layout: gl.constexpr = _tile_layouts(VALUE_DIM, BLOCK_N, KV_BITS)
     k_smem = gl.allocate_shared_memory(kv_dtype, [BLOCK_N, HEAD_DIM], k_tile_layout[0])
-    k_word_smem = k_smem._reinterpret(gl.int32, [BLOCK_N, K_WORDS], k_tile_layout[1])
+    k_word_smem = k_smem.reinterpret(gl.int32, [BLOCK_N, K_WORDS], k_tile_layout[1])
     v_smem = gl.allocate_shared_memory(kv_dtype, [BLOCK_N, VALUE_DIM], v_tile_layout[0])
-    v_word_smem = v_smem._reinterpret(gl.int32, [BLOCK_N, V_WORDS], v_tile_layout[1])
+    v_word_smem = v_smem.reinterpret(gl.int32, [BLOCK_N, V_WORDS], v_tile_layout[1])
 
     # Caches as 32-bit words; the launcher checks 16-byte aligned rows and
     # heads.
