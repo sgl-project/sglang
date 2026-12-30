@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import socket
+import weakref
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -549,8 +550,17 @@ def acquire_experts(experts):
 class ExpertPrefetch:
     """Overlap uploads of CPU-backed INT4 or NVFP4 experts with MoE compute."""
 
-    def __init__(self, experts):
+    def __init__(self, experts, *, expert_files=None):
         self.experts = experts
+        # The single upload worker can share a cursor per shard. Keep the same
+        # file open across steps even if the checkpoint path is replaced.
+        files = {}
+        self._expert_files = {}
+        for tensor, (path, offset) in (expert_files or {}).items():
+            if path not in files:
+                files[path] = open(path, "rb")
+                weakref.finalize(self, files[path].close)
+            self._expert_files[tensor] = files[path], offset
         self._lock = Lock()
         self._staging = None
         self._inflight = [None, None]
@@ -561,6 +571,10 @@ class ExpertPrefetch:
         with torch.cuda.device(stream.device), torch.cuda.stream(stream):
             stream.wait_event(free)
             for cpu, gpu in zip(src.host, dst, strict=True):
+                source = self._expert_files.get(cpu)
+                if source is not None:
+                    file, start = source
+                    file.seek(start)
                 buf = cpu.view(torch.uint8).view(-1).numpy()
                 target = gpu.view(torch.uint8).view(-1)
                 for offset in range(0, buf.size, _PREFETCH_CHUNK):
@@ -572,7 +586,12 @@ class ExpertPrefetch:
                         self._inflight[i] = torch.cuda.Event()
                     part = buf[offset : offset + _PREFETCH_CHUNK]
                     host = self._staging[i, : part.size]
-                    np.copyto(host.numpy(), part, casting="no")
+                    if source is None:
+                        np.copyto(host.numpy(), part, casting="no")
+                    elif file.readinto(host.numpy()) != part.size:
+                        raise OSError(
+                            f"Short read in {file.name} at byte {start + offset}"
+                        )
                     target[offset : offset + part.size].copy_(host, non_blocking=True)
                     self._inflight[i].record(stream)
             return stream.record_event(), dst

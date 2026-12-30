@@ -2280,6 +2280,7 @@ def load_magi2_base_dit(
     tier_spec: Magi2BaseTierSpec | None = None,
     auto_gptq_offload: bool = False,
     expert_prefetch: bool = False,
+    pin_cpu_memory: bool = True,
     dense_dir: str | None = None,
     quantization: str | None = None,
     hybrid_residency: tuple[float, str, str] | None = None,
@@ -2447,19 +2448,23 @@ def load_magi2_base_dit(
                 reader.stream_heads = stream_heads
             if comfy and dense_dir:
                 reader.use_bf16_dense(_read_weight_map(dense_dir))
-            reader.load(model, resolved_tier, _base_checkpoint_key)
-            if (
+            prefetch = (
                 expert_prefetch
                 and reader.stream_heads
                 and shard.ep_size in (2, 4)
                 and is_cuda_cap(12, 0, reader.compute)
-            ):
+            )
+            if prefetch and not pin_cpu_memory:
+                reader.expert_files = {}
+            reader.load(model, resolved_tier, _base_checkpoint_key)
+            if prefetch:
                 experts = [
                     model.blocks[i].mlp.moe_mlp.experts
                     for i in sorted(model.config.moe_layers)
                 ]
                 model._expert_prefetch = ExpertPrefetch(
-                    [e._gptq_int4 if gptq else e._blackwell_fp4 for e in experts]
+                    [e._gptq_int4 if gptq else e._blackwell_fp4 for e in experts],
+                    expert_files=reader.expert_files,
                 )
                 logger.info(
                     "[magi2] enabled expert prefetch (tier=%s, EP=%d)",
@@ -3287,6 +3292,7 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
         model = load_magi2_base_dit(
             auto_gptq_offload=auto_gptq,
             expert_prefetch=bool(prefetch),
+            pin_cpu_memory=server_args.pin_cpu_memory,
             dense_dir=server_args.component_paths.get("dense"),
             hybrid_residency=hybrid,
             component_path=component_model_path,

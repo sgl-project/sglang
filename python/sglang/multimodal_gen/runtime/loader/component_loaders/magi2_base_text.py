@@ -727,6 +727,8 @@ class _Magi2BaseTextEncoder(LayerwiseOffloadableModuleMixin, nn.Module):
         self._visual_offloaded = False
 
     def configure_layerwise_offload(self, server_args, **kwargs):
+        # Avoid a second, pageable copy of the decoder when weights aren't pinned.
+        self.layerwise_prefer_mapped = not server_args.pin_cpu_memory
         # Detach visual weights onto host before LayerwiseOffload's self.to(device)
         # so the ~879 MiB vision tower never occupies GPU HBM at startup or during
         # plain T2V / DiT denoising.

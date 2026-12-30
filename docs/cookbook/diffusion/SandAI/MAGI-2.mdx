@@ -372,7 +372,11 @@ Install [Sol with LSE support](#try-sol-on-nvidia-gpus). In the [command builder
 
 [Offline runs and commands](https://github.com/sgl-project/sglang/pull/62942) cover one 720p clip through decoding, excluding loading and MP4 packaging. Memory shows peak VRAM per GPU and combined process PSS. PRO results use historical FA baselines with on-demand transfers. The NVFP4 run also switches W4A4 to mixed and restores BF16 projections from the [INT4 V1](#gptq-int4-experts) dense shards.
 
-Both 5090 runs use prefetch. S6 skips audio and video together and nearly fills 32 GiB. Disable Cache-DiT for more headroom. If transfers stall, remove `--layerwise-prefetch-size experts=1`.
+Both 5090 runs use prefetch. S6 skips audio and video together and nearly fills 32 GiB. Disable Cache-DiT for more VRAM headroom.
+
+**Lower host RAM.** For the RTX recipes above, keep `--layerwise-prefetch-size experts=1` and add `--pin-cpu-memory false` to the server command. This streams packed experts from checkpoint files and maps text encoder weights where possible. Use local NVMe. Cache misses can make each step much slower.
+
+In a 50-frame, 720p, one-step INT4 check with Cache-DiT off, peak combined process PSS was **53.9 GiB on 2× PRO 6000** and **117.4 GiB on 4× 5090**. PSS includes mapped files and excludes unmapped filesystem cache. Allow extra RAM for the OS and longer clips.
 
 <a id="sol-mi355x" />
 
