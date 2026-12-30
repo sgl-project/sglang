@@ -56,8 +56,8 @@ class _ProbeTreeCache(SimpleNamespace):
 
 def _all_runners(scheduler: Scheduler) -> list:
     runners = [scheduler.tp_worker.model_runner]
-    if scheduler.draft_worker is not None:
-        runners.extend(scheduler.draft_worker.draft_model_runners())
+    if scheduler.spec_worker is not None:
+        runners.extend(scheduler.spec_worker.draft_model_runners())
     return runners
 
 
@@ -134,11 +134,10 @@ def _backed_slots_ctx(
 
 def _prepare_launch(batch: ScheduleBatch, model_runner) -> None:
     """As the scheduler does at each launch."""
-    batch.sampling_info.set_launch_state(
+    batch.sampling_info = model_runner.sampling_params_pool.gather(
         batch.reqs,
-        model_runner.sampling_params_pool.gather(
-            batch.req_pool_indices, batch.req_pool_indices_cpu
-        ),
+        batch.req_pool_indices,
+        batch.req_pool_indices_cpu,
         num_prefill_rows=batch.num_prefill_rows(),
     )
     if require_mlp_sync():
@@ -213,7 +212,7 @@ def _speculative_step(scheduler: Scheduler) -> int:
         spec_algorithm=scheduler.spec_algorithm,
         device=model_runner.device,
     )
-    worker = scheduler.draft_worker
+    worker = scheduler.spec_worker
     try:
         batch.prepare_for_extend()
         model_runner.sampling_params_pool.write(reqs)
@@ -286,7 +285,7 @@ def measure_post_capture_transient(scheduler: Scheduler) -> None:
                 )
             )
     if (
-        scheduler.draft_worker is not None
+        scheduler.spec_worker is not None
         and get_disagg().disaggregation_mode != "prefill"
     ):
         decode_label, decode = "speculative step", _speculative_step(scheduler)

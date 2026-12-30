@@ -425,7 +425,18 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
             spec_algorithm=SimpleNamespace(
                 is_eagle=lambda: True, is_dflash_family=lambda: False
             ),
-            spec_aux_config=SimpleNamespace(eagle_draft_num_layers=1),
+            draft_runners=(
+                SimpleNamespace(
+                    model_config=model,
+                    layer_info=SimpleNamespace(num_effective_layers=1),
+                    kv_cache_dtype=torch.float8_e4m3fn,
+                    kv_cache_dtype_str="fp8_e4m3",
+                    use_mla_backend=True,
+                    spec_algorithm=SimpleNamespace(
+                        is_eagle=lambda: True, is_dflash_family=lambda: False
+                    ),
+                ),
+            ),
             fused_entry_bytes=lambda _: None,
         )
 
