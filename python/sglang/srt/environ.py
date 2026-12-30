@@ -2808,6 +2808,13 @@ class Envs:
     SGLANG_OPT_ERNIE5_5_FUSE_INEXACT = EnvBool(True)
 
     # ===================================================================
+    # Mistral 5 / Nemotron Shortcut
+    # ===================================================================
+    # JSON string or path overriding ShortcutMoEOverlapPolicy fields, or "off"
+    # to disable overlap scheduling.
+    SGLANG_SHORTCUT_MOE_OVERLAP_CONFIG = EnvStr("")
+
+    # ===================================================================
     # Symmetric memory
     # ===================================================================
     SGLANG_SYMM_MEM_PREALLOC_GB_SIZE = EnvInt(-1)

@@ -358,6 +358,19 @@ class MistralLarge5ForConditionalGeneration(nn.Module):
     def get_embed_and_head(self):
         return self.model.language_model.embed_tokens.weight, self.lm_head.weight
 
+    def cuda_graph_capture_context(
+        self,
+        *,
+        num_tokens: int,
+        is_full_graph: bool,
+        default_stream: torch.cuda.Stream,
+    ):
+        return self.model.language_model.cuda_graph_capture_context(
+            num_tokens=num_tokens,
+            is_full_graph=is_full_graph,
+            default_stream=default_stream,
+        )
+
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 
@@ -465,6 +478,19 @@ class MistralLarge5MTP(nn.Module):
         )
         self.lm_head: Optional[nn.Module] = None
         self.logits_processor = LogitsProcessor(text_config)
+
+    def cuda_graph_capture_context(
+        self,
+        *,
+        num_tokens: int,
+        is_full_graph: bool,
+        default_stream: torch.cuda.Stream,
+    ):
+        return self.mtp.block.cuda_graph_capture_context(
+            num_tokens=num_tokens,
+            is_full_graph=is_full_graph,
+            default_stream=default_stream,
+        )
 
     @torch.no_grad()
     def forward(

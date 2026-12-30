@@ -68,6 +68,10 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
+    override_cutedsl_clc,
+    override_cutedsl_sm_count,
+)
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
@@ -101,6 +105,10 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.mistral_large_5_indexer import MistralLarge5Indexer
+from sglang.srt.models.nemotron_shortcut_overlap import (
+    ShortcutMoEOverlapController,
+    resolve_w4a8_overlap_policy,
+)
 from sglang.srt.models.nemotron_shortcut_vision import (
     NemotronShortcutMultiModalProjector,
     nemotron_shortcut_image_features,
@@ -877,17 +885,36 @@ class ShortcutMoELayer(nn.Module):
         update = self.moe(routed_input, shared_input, forward_batch)
         return self.moe_residual_connection.write(streams, update)
 
-    def forward_wide(self, streams, first, routed, forward_batch, comm, alt):
+    def forward_wide(self, streams, first, routed, forward_batch, comm, overlap):
+        fork_stream, clc_override, sm_count, run_epilogue_on_side = (
+            overlap.resolve_step(
+                num_tokens=routed.shape[0],
+                has_tp_reduce=self.moe.reduce_routed,
+                has_push_comm=comm is not None,
+            )
+        )
         # A breakable graph can end a segment inside the mixer. Fork after
         # that boundary so the reduction and both expert branches still overlap.
-        defer_route = alt is not None and is_in_breakable_cuda_graph()
-        if alt is not None and not defer_route:
-            local = _route_async(self.moe, routed, alt)
+        defer_route = fork_stream is not None and is_in_breakable_cuda_graph()
+        if fork_stream is not None and not defer_route:
+            local = _route_async(
+                self.moe,
+                routed,
+                fork_stream,
+                clc_override=clc_override,
+                sm_count=sm_count,
+            )
 
         mixer = self.mixer if self.uses_gdp else self.self_attn
         partial = mixer(first, forward_batch, skip_all_reduce=comm is not None)
         if defer_route:
-            local = _route_async(self.moe, routed, alt)
+            local = _route_async(
+                self.moe,
+                routed,
+                fork_stream,
+                clc_override=clc_override,
+                sm_count=sm_count,
+            )
         shared, _ = _wide_step(
             streams,
             (self.moe_residual_connection.read_weight, self.pre_moe_layernorm),
@@ -895,7 +922,7 @@ class ShortcutMoELayer(nn.Module):
             update=partial,
             connection=self.mixer_residual_connection,
         )
-        if alt is None:
+        if fork_stream is None:
             extra = self.moe.finish_routed(self.moe.routed_local(routed))
             return self.moe.shared_experts(
                 shared, skip_all_reduce=comm is not None
@@ -904,18 +931,20 @@ class ShortcutMoELayer(nn.Module):
         # Mixer, latent and shared reductions reuse the same push plane. Only
         # the latent reduction waits here, so it can run alongside shared GEMMs.
         main = torch.cuda.current_stream()
-        mixer_done = main.record_event() if comm is not None else None
+        mixer_done = (
+            main.record_event() if (comm is not None and run_epilogue_on_side) else None
+        )
         update = self.moe.shared_experts(shared, skip_all_reduce=comm is not None)
-        if comm is None and self.moe.reduce_routed:
-            main.wait_stream(alt)
+        if not run_epilogue_on_side:
+            main.wait_stream(fork_stream)
             local.record_stream(main)
             extra = self.moe.finish_routed(local)
         else:
-            with torch.cuda.stream(alt):
+            with torch.cuda.stream(fork_stream):
                 if mixer_done is not None:
-                    alt.wait_event(mixer_done)
+                    fork_stream.wait_event(mixer_done)
                 extra = self.moe.finish_routed(local)
-            main.wait_stream(alt)
+            main.wait_stream(fork_stream)
             extra.record_stream(main)
         return update, extra
 
@@ -950,6 +979,22 @@ class NemotronShortcutMoEAttentionLayer(nn.Module):
             and not batch_invariant_or_deterministic()
             else None
         )
+        self._moe_overlap = _make_moe_overlap_controller(
+            self._alt_stream, self.moe, quant_config
+        )
+
+    def cuda_graph_capture_context(
+        self,
+        *,
+        num_tokens: int,
+        is_full_graph: bool,
+        default_stream: torch.cuda.Stream,
+    ):
+        return self._moe_overlap.cuda_graph_capture_context(
+            num_tokens=num_tokens,
+            is_full_graph=is_full_graph,
+            default_stream=default_stream,
+        )
 
     def forward(
         self,
@@ -964,15 +1009,24 @@ class NemotronShortcutMoEAttentionLayer(nn.Module):
             else self.shortcut_input_layernorm(residual)
         )
         mode = forward_batch.forward_mode
-        alt = (
-            self._alt_stream
-            if not mode.is_idle() and not is_in_breakable_cuda_graph()
-            else None
-        )
+        if not mode.is_idle() and not is_in_breakable_cuda_graph():
+            fork_stream, clc_override, sm_count, _ = self._moe_overlap.resolve_step(
+                num_tokens=residual.shape[0],
+                has_tp_reduce=self.moe.reduce_routed,
+                has_push_comm=False,
+            )
+        else:
+            fork_stream, clc_override, sm_count = None, None, None
         # Nano routes the pre-attention residual. Flash must wait for attention
         # and can only overlap the two expert branches.
-        if alt is not None and routed_input is not None:
-            local = _route_async(self.moe, routed_input, alt)
+        if fork_stream is not None and routed_input is not None:
+            local = _route_async(
+                self.moe,
+                routed_input,
+                fork_stream,
+                clc_override=clc_override,
+                sm_count=sm_count,
+            )
         if not mode.is_idle():
             residual = residual + self.self_attn(
                 self.input_layernorm(hidden_states),
@@ -980,24 +1034,70 @@ class NemotronShortcutMoEAttentionLayer(nn.Module):
                 output_rows=output_rows,
             )
         shared = self.pre_moe_layernorm(residual)
-        if alt is None:
+        if fork_stream is None:
             return residual + self.moe(
                 shared if routed_input is None else routed_input, shared, forward_batch
             )
         if routed_input is None:
-            local = _route_async(self.moe, shared, alt)
+            local = _route_async(
+                self.moe,
+                shared,
+                fork_stream,
+                clc_override=clc_override,
+                sm_count=sm_count,
+            )
         # All TP collectives stay on the main stream in the same order on every rank.
         update = self.moe.shared_experts(shared)
         main = torch.cuda.current_stream()
-        main.wait_stream(alt)
+        main.wait_stream(fork_stream)
         local.record_stream(main)
         return residual + (self.moe.finish_routed(local) + update)
 
 
-def _route_async(moe, x, alt):
+def _make_moe_overlap_controller(
+    alt_stream: Optional[torch.cuda.Stream],
+    moe: Optional[NemotronShortcutMoE],
+    quant_config: Optional[QuantizationConfig],
+) -> ShortcutMoEOverlapController:
+    policy = None
+    if (
+        alt_stream is not None
+        and moe is not None
+        and get_moe_runner_backend().is_flashinfer_cutedsl()
+        and isinstance(quant_config, Mistral5MxConfig)
+        and not quant_config.use_marlin()
+        and not batch_invariant_or_deterministic()
+    ):
+        experts = moe.experts
+        top_k = (
+            experts.top_k
+            if getattr(experts, "top_k", None) is not None
+            else experts.moe_runner_config.top_k
+        )
+        policy = resolve_w4a8_overlap_policy(
+            num_experts=experts.num_experts,
+            top_k=top_k,
+            hidden_size=experts.hidden_size,
+            intermediate_size_per_partition=experts.intermediate_size_per_partition,
+        )
+    return ShortcutMoEOverlapController(alt_stream=alt_stream, policy=policy)
+
+
+def _route_async(
+    moe,
+    x,
+    alt,
+    *,
+    clc_override: Optional[bool] = None,
+    sm_count: Optional[int] = None,
+):
     x.record_stream(alt)
     alt.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(alt):
+    with (
+        torch.cuda.stream(alt),
+        override_cutedsl_clc(clc_override),
+        override_cutedsl_sm_count(sm_count),
+    ):
         return moe.routed_local(x)
 
 
@@ -1108,6 +1208,26 @@ class NemotronShortcutTextModel(nn.Module):
             and get_moe_a2a_backend().is_none()
             else None
         )
+        first_moe = next(
+            (layer.moe for layer in self.layers if isinstance(layer, ShortcutMoELayer)),
+            None,
+        )
+        self._moe_overlap = _make_moe_overlap_controller(
+            self._alt_stream, first_moe, quant_config
+        )
+
+    def cuda_graph_capture_context(
+        self,
+        *,
+        num_tokens: int,
+        is_full_graph: bool,
+        default_stream: torch.cuda.Stream,
+    ):
+        return self._moe_overlap.cuda_graph_capture_context(
+            num_tokens=num_tokens,
+            is_full_graph=is_full_graph,
+            default_stream=default_stream,
+        )
 
     @torch.no_grad()
     def prepare_inference_gates(self):
@@ -1133,7 +1253,7 @@ class NemotronShortcutTextModel(nn.Module):
             extra = None
             if isinstance(layer, ShortcutMoELayer):
                 update, extra = layer.forward_wide(
-                    streams, first, routed, forward_batch, comm, self._alt_stream
+                    streams, first, routed, forward_batch, comm, self._moe_overlap
                 )
                 connection = layer.moe_residual_connection
             else:
@@ -1356,6 +1476,19 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
 
     def get_embed_and_head(self):
         return self.model.language_model.embed_tokens.weight, self.lm_head.weight
+
+    def cuda_graph_capture_context(
+        self,
+        *,
+        num_tokens: int,
+        is_full_graph: bool,
+        default_stream: torch.cuda.Stream,
+    ):
+        return self.model.language_model.cuda_graph_capture_context(
+            num_tokens=num_tokens,
+            is_full_graph=is_full_graph,
+            default_stream=default_stream,
+        )
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
