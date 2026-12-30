@@ -2475,6 +2475,16 @@ class KVCache(abc.ABC):
 
     # Unified pools set this: their write doors take physical ids only.
     requires_physical_write_loc = False
+    _delegated_transfer_guard: Optional[Tuple[Any, Dict[int, int]]] = None
+
+    def _verify_delegated_layer_wait(self, local_layer_idx: int) -> None:
+        guard = self._delegated_transfer_guard
+        if guard is None:
+            return
+        counter, thresholds = guard
+        threshold = thresholds.get(local_layer_idx)
+        if threshold is not None:
+            counter.verify_waited_until(threshold, caller=type(self).__name__)
 
     def _check_physical_write_loc(self, loc_info, where: str) -> None:
         # A flag read, no device sync: cheap enough to run on every write-door
@@ -3455,6 +3465,8 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         # same applies to get_value_buffer and get_kv_buffer
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+        elif self._delegated_transfer_guard is not None:
+            self._verify_delegated_layer_wait(layer_id - self.start_layer)
         return self._get_key_buffer(layer_id)
 
     def _get_value_buffer(self, layer_id: int):
@@ -3476,6 +3488,8 @@ class MHATokenToKVPool(KVCache, MHAKVView):
     def get_value_buffer(self, layer_id: int):
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+        elif self._delegated_transfer_guard is not None:
+            self._verify_delegated_layer_wait(layer_id - self.start_layer)
         return self._get_value_buffer(layer_id)
 
     def get_v_head_dim(self):
@@ -5135,6 +5149,20 @@ class HybridLinearKVPool(KVCache):
         # The layer-wise wait logic is executed at the Hybrid LinearPool level;
         # no additional wait is needed in the full_kv_pool
         self.full_kv_pool.register_layer_transfer_counter(None)
+        from sglang.srt.managers.cache_controller import (
+            LayerDoneCounter as _HiCacheLayerDoneCounter,
+        )
+
+        if isinstance(layer_transfer_counter, _HiCacheLayerDoneCounter):
+            self.full_kv_pool._delegated_transfer_guard = (
+                layer_transfer_counter,
+                {
+                    sub_id: global_id - self.start_layer
+                    for global_id, sub_id in self.full_attention_layer_id_mapping.items()
+                },
+            )
+        else:
+            self.full_kv_pool._delegated_transfer_guard = None
 
     def _wait_for_layer(self, layer_id: int):
         if self.layer_transfer_counter is not None:
@@ -5860,6 +5888,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     def get_key_buffer(self, layer_id: int):
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+        elif self._delegated_transfer_guard is not None:
+            self._verify_delegated_layer_wait(layer_id - self.start_layer)
 
         if self.store_dtype != self.dtype:
             return self._read_buffer(layer_id).view(self.dtype)
@@ -5869,6 +5899,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     def get_value_buffer(self, layer_id: int):
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+        elif self._delegated_transfer_guard is not None:
+            self._verify_delegated_layer_wait(layer_id - self.start_layer)
 
         if self.store_dtype != self.dtype:
             return self._read_buffer(layer_id)[..., : self.kv_lora_rank].view(
@@ -6402,6 +6434,8 @@ class MLATokenToKVPoolFP4(MLATokenToKVPool):
     def get_key_buffer(self, layer_id: int):
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+        elif self._delegated_transfer_guard is not None:
+            self._verify_delegated_layer_wait(layer_id - self.start_layer)
 
         if self.store_dtype != self.dtype:
             cache_k_nope_fp4 = self.kv_buffer[layer_id - self.start_layer].view(
@@ -7333,6 +7367,8 @@ class MHATokenToKOnlyPool(KVCache):
     def get_key_buffer(self, layer_id: int):
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+        elif self._delegated_transfer_guard is not None:
+            self._verify_delegated_layer_wait(layer_id - self.start_layer)
         return self._get_key_buffer(layer_id)
 
     def set_k_buffer(

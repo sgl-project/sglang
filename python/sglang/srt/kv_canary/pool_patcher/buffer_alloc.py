@@ -85,3 +85,25 @@ def make_row_source(
             read_bytes=clipped,
         ),
     )
+
+
+def make_boundary_row_sources(
+    *,
+    layer_buffers: Tuple[torch.Tensor, ...] | list[torch.Tensor],
+    read_bytes: int,
+) -> Tuple[RealKvSource, ...]:
+    if not layer_buffers or read_bytes == 0:
+        return ()
+    first_buf = layer_buffers[0]
+    num_slots = int(first_buf.shape[0])
+    if num_slots == 0:
+        return ()
+    num_bytes_per_token = int(first_buf.view(torch.uint8).view(num_slots, -1).shape[1])
+    if num_bytes_per_token <= 0 or num_bytes_per_token % _REAL_KV_READ_ALIGN != 0:
+        return ()
+    sources = make_row_source(layer_buffer=first_buf, read_bytes=read_bytes)
+    if len(layer_buffers) > 1:
+        sources = sources + make_row_source(
+            layer_buffer=layer_buffers[-1], read_bytes=read_bytes
+        )
+    return sources

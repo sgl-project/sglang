@@ -206,6 +206,25 @@ class SWAKVPool(BaseSWAKVPool):
         self.layer_transfer_counter = layer_transfer_counter
         self.full_kv_pool.register_layer_transfer_counter(None)
         self.swa_kv_pool.register_layer_transfer_counter(None)
+        from sglang.srt.managers.cache_controller import LayerDoneCounter
+
+        if isinstance(layer_transfer_counter, LayerDoneCounter):
+            full_thresholds = {}
+            swa_thresholds = {}
+            for global_id, (sub_id, is_swa) in self.layers_mapping.items():
+                target = swa_thresholds if is_swa else full_thresholds
+                target[sub_id] = global_id - self.start_layer
+            self.full_kv_pool._delegated_transfer_guard = (
+                layer_transfer_counter,
+                full_thresholds,
+            )
+            self.swa_kv_pool._delegated_transfer_guard = (
+                layer_transfer_counter,
+                swa_thresholds,
+            )
+        else:
+            self.full_kv_pool._delegated_transfer_guard = None
+            self.swa_kv_pool._delegated_transfer_guard = None
 
     def _wait_for_layer(self, layer_id: int):
         if self.layer_transfer_counter is not None:
