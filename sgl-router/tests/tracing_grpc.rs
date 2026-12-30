@@ -98,6 +98,7 @@ async fn a_call_to_an_engine_over_grpc_records_the_status_of_the_rpc() {
                 supports_inline_system: false,
                 prefill_answers_alone: false,
                 media_url_policy: None,
+                modality_support: Default::default(),
                 server_info_missing: false,
             },
         )

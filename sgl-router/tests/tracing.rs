@@ -105,6 +105,7 @@ async fn exported_spans_join_the_callers_trace_and_reach_the_worker() {
                 supports_inline_system: false,
                 prefill_answers_alone: false,
                 media_url_policy: None,
+                modality_support: Default::default(),
                 server_info_missing: false,
             },
         )
