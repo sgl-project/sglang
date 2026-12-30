@@ -118,7 +118,7 @@ ROW_MAJOR_ROT = {
 # the sum, vs hipBLASLt at 1 / 8 / 32 rows). Two stages keep the largest tile within its 64 KiB of LDS. The joint
 # pooler + split router and the unpooler have these shapes at every TP size, QKV and the O projection at TP4.
 _GFX942_ROW_MAJOR = {
-    # QKV (20.1 / 21.6 / 24.1 vs 23.9 / 24.8 / 25.7), and the joint pooler + split router except at 8, 16 and 24 rows
+    # QKV (20.1 / 21.6 / 24.1 vs 23.9 / 24.8 / 25.7), and the joint pooler + split router except at 8 and 16 rows
     (4608, 8192, 16): (64, 64, 8, 4, 2),
     (4608, 8192, 32): (128, 128, 8, 8, 2),
     # attention O projection (10.9 / 12.0 / 13.3 vs 13.6 / 13.7 / 14.1)

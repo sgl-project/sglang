@@ -71,6 +71,25 @@ def test_joint_router_pooler_matches_the_separate_gemms(rows):
     assert _error(y, want_y.float()) < 3e-3
 
 
+def test_joint_router_pooler_runs_24_rows_on_the_row_major_launch(monkeypatch):
+    from sglang.kernels.ops.moe import router_pooler_topk as rp
+
+    calls, run = [], rp.rowmajor_gemm_partials
+
+    def record(x, weight):
+        calls.append(x.shape[0])
+        return run(x, weight)
+
+    monkeypatch.setattr(rp, "rowmajor_gemm_partials", record)
+    packed = _bf16(4608, 8192, seed=1, scale=0.02)
+    bias = torch.zeros(256, device="cuda")
+    norm = torch.ones(4096, device="cuda", dtype=torch.bfloat16)
+    for rows in (17, 24, 32):
+        x = _bf16(rows, 8192, seed=rows)
+        rp.joint_router_pooler_topk(x, packed, bias, norm, 1.0, 1.0, 1e-6)
+    assert calls == [17, 24, 32]
+
+
 @pytest.mark.parametrize("shape", [QKV, O_PROJ])
 def test_linear_layers_use_the_launches_up_to_32_rows(shape, monkeypatch):
     from sglang.srt.layers.quantization import unquant
