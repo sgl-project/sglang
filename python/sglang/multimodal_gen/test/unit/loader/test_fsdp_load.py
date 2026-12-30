@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import pytest
 import torch
@@ -49,6 +49,11 @@ class _ReplicatedLinearModel(_UniformDtypeModel):
     def __init__(self) -> None:
         super().__init__()
         self.proj = ReplicatedLinear(4, 4, bias=False)
+
+
+class _PreprocessedModel(_ReplicatedLinearModel):
+    def preprocess_loaded_state_dict(self, weights):
+        return weights
 
 
 class _TransposedReplicatedLinear(ReplicatedLinear):
@@ -215,7 +220,7 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
         )
         return model.proj.weight, checkpoint_weight
 
-    def test_direct_device_loading_skips_rank_local_cpu_checkpoint(self):
+    def _direct_device_iterator_call(self, model_cls: type[nn.Module]):
         load_plan = WeightLoadPlan(
             checkpoint_load_device=torch.device("cuda:0"),
             load_full_state_dict_on_device=True,
@@ -232,9 +237,10 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
                 return_value=iter(()),
             ) as weight_iterator,
             patch.object(fsdp_load, "load_model_from_full_model_state_dict"),
+            patch.object(fsdp_load, "finalize_loaded_model"),
         ):
             fsdp_load.maybe_load_fsdp_model(
-                model_cls=_UniformDtypeModel,
+                model_cls=model_cls,
                 init_params={},
                 weight_dir_list=["model.safetensors"],
                 device=torch.device("cuda:0"),
@@ -251,7 +257,17 @@ class TestOrdinaryWeightLoading(unittest.TestCase):
             key_filter=None,
             weight_load_plan=load_plan,
             load_group=None,
+            target_dtype=ANY,
         )
+        return weight_iterator.call_args.kwargs["target_dtype"]
+
+    def test_direct_device_loading_skips_rank_local_cpu_checkpoint(self):
+        target_dtype = self._direct_device_iterator_call(_ReplicatedLinearModel)
+        self.assertEqual(target_dtype("proj.weight"), torch.bfloat16)
+        self.assertIsNone(target_dtype("not.in.the.model"))
+
+    def test_preprocessor_receives_the_checkpoint_dtype(self):
+        self.assertIsNone(self._direct_device_iterator_call(_PreprocessedModel))
 
     def test_tp1_unquantized_linear_adopts_cpu_checkpoint_storage(self):
         model_weight, checkpoint_weight = self._load_replicated_weight(

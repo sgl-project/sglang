@@ -271,6 +271,13 @@ def register_fsdp_entrypoints(model: torch.nn.Module) -> None:
         register_fsdp_forward_method(model, name)
 
 
+def _checkpoint_target_dtype(
+    model: nn.Module, param_names_mapping: Callable[[str], tuple[str, Any, Any]]
+) -> Callable[[str], torch.dtype | None]:
+    dtypes = {name: tensor.dtype for name, tensor in model.state_dict().items()}
+    return lambda name: dtypes.get(param_names_mapping(name)[0])
+
+
 # TODO(PY): add compile option
 def maybe_load_fsdp_model(
     model_cls: type[nn.Module],
@@ -466,6 +473,12 @@ def maybe_load_fsdp_model(
                 key_filter=checkpoint_key_filter,
                 weight_load_plan=weight_load_plan,
                 load_group=None if use_fsdp else replicated_group,
+                # A preprocessor or bitsandbytes reads the values in the file dtype.
+                target_dtype=(
+                    None
+                    if preprocess_loaded_state_dict is not None or is_bnb_quantized
+                    else _checkpoint_target_dtype(model, param_names_mapping_fn)
+                ),
             )
         else:
             weight_iterator = safetensors_weights_iterator(

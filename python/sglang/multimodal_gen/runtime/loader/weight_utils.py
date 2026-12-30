@@ -239,11 +239,13 @@ def safetensors_weights_iterator(
     clone_streamed_tensors: bool = True,
     weight_load_plan: WeightLoadPlan | None = None,
     load_group: torch.distributed.ProcessGroup | None = None,
+    target_dtype: Callable[[str], torch.dtype | None] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files.
 
     `load_group` names ranks that all load these files now; a reader may split the
-    reads across them.
+    reads across them. `target_dtype` maps a checkpoint name to the dtype its
+    parameter has. A reader may convert to it while loading.
     """
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
@@ -301,6 +303,7 @@ def safetensors_weights_iterator(
         clone_tensors=clone_streamed_tensors,
         show_progress=enable_tqdm,
         load_group=load_group,
+        target_dtype=target_dtype,
     )
 
 

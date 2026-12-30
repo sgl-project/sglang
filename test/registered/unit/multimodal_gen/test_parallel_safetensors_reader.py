@@ -2,9 +2,13 @@
 
 import errno
 import fcntl
+import gc
+import itertools
 import os
+import shutil
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import contextmanager
 from unittest import mock
@@ -22,8 +26,10 @@ from sglang.multimodal_gen.runtime.loader.weight_readers import (
 )
 from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
     DIRECT_IO_ALIGN,
-    READ_CHUNK_BYTES,
-    plan_rank_reads,
+    FileRange,
+    plan_reads,
+    plan_stream,
+    plan_window,
     stage_safetensors_on_gpu,
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
@@ -39,55 +45,120 @@ register_cuda_ci(
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 
-class TestPlanRankReads(CustomTestCase):
-    def test_rank_slabs_tile_the_file_on_aligned_boundaries(self):
-        """A gap or overlap between rank slabs silently corrupts the gathered file."""
-        for file_size in (1, DIRECT_IO_ALIGN - 1, 3 * READ_CHUNK_BYTES + 12345):
+@contextmanager
+def tiny_sizes(chunk_blocks: int = 4):
+    """Shrink the chunks and the window so that small files cross every boundary."""
+    chunk_bytes = chunk_blocks * DIRECT_IO_ALIGN
+    with mock.patch.multiple(
+        parallel_safetensors,
+        PINNED_CHUNK_BYTES=chunk_bytes,
+        READ_AHEAD_BYTES=50 * chunk_bytes,
+        WINDOW_BYTES=25 * chunk_bytes,
+    ):
+        yield
+
+
+def gpu_delay():
+    """Return a function that keeps the current stream busy for a few milliseconds."""
+    operand = torch.ones(4096, 4096, device="cuda")
+    product = torch.empty_like(operand)
+
+    def delay_current_stream():
+        for _ in range(3):
+            torch.mm(operand, operand, out=product)
+
+    return delay_current_stream
+
+
+class TestPlanReads(CustomTestCase):
+    def test_only_uniform_neighbors_share_a_range(self):
+        """Tensors next to each other in a file cannot be read as one range when the
+        stream pads between them or only one of them is cast."""
+        header = {
+            "a": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]},
+            "b": {"dtype": "F32", "shape": [3], "data_offsets": [16, 28]},
+            "c": {"dtype": "F16", "shape": [4], "data_offsets": [28, 36]},
+            "d": {"dtype": "U8", "shape": [8], "data_offsets": [36, 44]},
+            "e": {"dtype": "U8", "shape": [3], "data_offsets": [44, 47]},
+            "f": {"dtype": "U8", "shape": [2], "data_offsets": [47, 49]},
+        }
+        tensors, ranges = plan_stream([(100, header)], None, lambda _: torch.bfloat16)
+        self.assertEqual(
+            [(tensor.begin, tensor.end) for tensor in tensors],
+            [(0, 8), (8, 14), (16, 24), (24, 32), (32, 35), (40, 42)],
+        )
+        self.assertEqual(
+            ranges,
+            [
+                FileRange(0, 100, 0, 14, torch.float32, torch.bfloat16),
+                FileRange(0, 128, 16, 24, torch.float16, torch.bfloat16),
+                FileRange(0, 136, 24, 35),
+                FileRange(0, 147, 40, 42),
+            ],
+        )
+
+    def test_rank_shares_tile_the_stream(self):
+        """A gap or overlap between ranks silently corrupts the gathered window, and a
+        read longer than its pinned buffer cannot start on an O_DIRECT block."""
+        ranges = [
+            FileRange(0, 137, 0, 5_000_003),
+            FileRange(0, 6_000_000, 5_000_003, 5_000_016),
+            FileRange(1, 8194, 5_000_016, 9_000_016, torch.float32, torch.bfloat16),
+            FileRange(1, 8_008_194, 9_000_016, 9_000_021),
+        ]
+        stream_bytes = ranges[-1].end
+        with tiny_sizes():
+            chunk_bytes = parallel_safetensors.PINNED_CHUNK_BYTES
+            window_bytes = parallel_safetensors.WINDOW_BYTES
             for world_size in (1, 2, 3, 8):
-                for num_threads in (1, 16):
-                    covered = []
+                covered = 0
+                for index in range(-(-stream_bytes // window_bytes)):
+                    begin, end, share = plan_window(stream_bytes, index, world_size)
+                    self.assertEqual(begin, covered)
+                    self.assertGreaterEqual(share * world_size, end - begin)
                     for rank in range(world_size):
-                        slab_bytes, reads = plan_rank_reads(
-                            file_size, world_size, rank, num_threads
-                        )
-                        self.assertEqual(slab_bytes % DIRECT_IO_ALIGN, 0)
-                        self.assertGreaterEqual(slab_bytes * world_size, file_size)
-                        for offset, length in reads:
-                            self.assertEqual(offset % DIRECT_IO_ALIGN, 0)
-                            self.assertGreaterEqual(offset, rank * slab_bytes)
-                            self.assertLessEqual(
-                                offset + length, (rank + 1) * slab_bytes
+                        share_begin = min(begin + rank * share, end)
+                        share_end = min(share_begin + share, end)
+                        for read in plan_reads(ranges, share_begin, share_end):
+                            self.assertEqual(read.begin, covered)
+                            covered = read.end
+                            source = next(
+                                item
+                                for item in ranges
+                                if item.begin <= read.begin < item.end
                             )
-                        covered += reads
-                    covered.sort()
-                    end = 0
-                    for offset, length in covered:
-                        self.assertEqual(offset, end)
-                        end = offset + length
-                    self.assertEqual(end, file_size)
+                            self.assertEqual(read.file_index, source.file_index)
+                            self.assertEqual(
+                                read.file_offset - source.file_offset,
+                                (read.begin - source.begin)
+                                * source.file_dtype.itemsize
+                                // source.dtype.itemsize,
+                            )
+                            lead_bytes = read.file_offset % DIRECT_IO_ALIGN
+                            self.assertLessEqual(
+                                lead_bytes + read.length,
+                                chunk_bytes - DIRECT_IO_ALIGN,
+                            )
+                self.assertEqual(covered, stream_bytes)
 
 
 class TestReaderSetup(CustomTestCase):
-    def test_staging_budget_reserves_retained_weights(self):
+    def test_windows_leave_room_for_the_loaded_tensors(self):
         gib = 1 << 30
-        with mock.patch.object(
-            torch.cuda, "mem_get_info", return_value=(22 * gib, 32 * gib)
+        with (
+            mock.patch.object(
+                torch.cuda, "mem_get_info", return_value=(22 * gib, 32 * gib)
+            ),
+            mock.patch.object(parallel_safetensors.dist, "all_reduce"),
         ):
-            for retained, expected in [(18, 0), (15, 1), (12, 2)]:
+            for retained, expected in [(18, False), (16, False), (15, True)]:
                 with self.subTest(retained=retained):
                     self.assertEqual(
-                        parallel_safetensors.agree_on_buffer_count(
-                            3 * gib, retained * gib, torch.device("cuda"), None
+                        parallel_safetensors.ranks_can_stage(
+                            3 * gib, retained * gib, torch.device("cpu"), None
                         ),
                         expected,
                     )
-
-    def test_worker_setup_error_reaches_caller(self):
-        with mock.patch.object(
-            torch.cuda, "set_device", side_effect=RuntimeError("worker setup")
-        ):
-            with self.assertRaisesRegex(RuntimeError, "worker setup"):
-                parallel_safetensors.ShardReader(torch.device("cuda"), 2)
 
 
 class TestSelection(CustomTestCase):
@@ -183,6 +254,8 @@ class TestParallelSafetensorsParity(CustomTestCase):
                     0, 255, (300_001,), generator=generator, dtype=torch.uint8
                 ),
             }
+            if file_index == 3:
+                tensors["f3.d"] = torch.empty(0)
             path = f"{cls.tmp.name}/model-{file_index}.safetensors"
             save_file(tensors, path)
             cls.files.append(path)
@@ -197,11 +270,22 @@ class TestParallelSafetensorsParity(CustomTestCase):
         cls.tmp.cleanup()
 
     def assert_matches_safetensors(
-        self, loaded: dict[str, torch.Tensor], keep=lambda name: True
+        self,
+        loaded: dict[str, torch.Tensor],
+        keep=lambda name: True,
+        float_dtype: torch.dtype | None = None,
     ) -> None:
         self.assertEqual(set(loaded), {name for name in self.expected if keep(name)})
         for name, tensor in loaded.items():
-            self.assertTrue(torch.equal(tensor.cpu(), self.expected[name]), name)
+            expected = self.expected[name]
+            if float_dtype is not None and expected.is_floating_point():
+                expected = expected.to(float_dtype)
+            self.assertEqual(tensor.dtype, expected.dtype, name)
+            self.assertTrue(torch.equal(tensor.cpu(), expected), name)
+
+    @staticmethod
+    def as_bfloat16(name: str) -> torch.dtype:
+        return torch.bfloat16
 
     @staticmethod
     def keep(name: str) -> bool:
@@ -231,54 +315,56 @@ class TestParallelSafetensorsParity(CustomTestCase):
         with mock.patch.object(parallel_safetensors.os, "preadv", counting_preadv):
             yield read_bytes
 
-    def test_retained_tensors_match_safetensors(self):
-        """A caller that keeps every yielded tensor must not see a staging buffer
-        refilled under it, with one or two buffers and either read path."""
-        for buffer_count in (0, 1, 2):
-            for direct_io in ("always", "never"):
-                with self.subTest(buffer_count=buffer_count, direct_io=direct_io):
-                    with mock.patch.object(
-                        parallel_safetensors,
-                        "agree_on_buffer_count",
-                        return_value=buffer_count,
-                    ):
-                        retained = dict(
-                            stage_safetensors_on_gpu(
-                                self.files, None, direct_io=direct_io
-                            )
-                        )
-                    self.assert_matches_safetensors(retained)
+    def test_tensors_match_safetensors_across_every_boundary(self):
+        """Tensors that straddle chunks and windows, filtered or converted, must keep
+        the values and the order of the default reader. A filtered load reads no byte
+        of the rest."""
 
-    def test_key_filter_reads_only_the_kept_tensors(self):
-        """A filtered load must yield exactly the kept tensors and read no byte of
-        the rest, with one or two buffers, either read path, and the fallback."""
-        for buffer_count in (0, 1, 2):
-            for direct_io in ("always", "never"):
-                with self.subTest(buffer_count=buffer_count, direct_io=direct_io):
-                    with (
-                        mock.patch.object(
-                            parallel_safetensors,
-                            "agree_on_buffer_count",
-                            return_value=buffer_count,
-                        ),
-                        self.count_read_bytes() as read_bytes,
-                    ):
-                        loaded = dict(
+        def keep_all(name: str) -> bool:
+            return True
+
+        for key_filter, target_dtype, direct_io, world_size in itertools.product(
+            (None, self.keep), (None, self.as_bfloat16), ("always", "never"), (1, 2, 3)
+        ):
+            with self.subTest(
+                filtered=key_filter is not None,
+                converted=target_dtype is not None,
+                direct_io=direct_io,
+                world_size=world_size,
+            ):
+                ranks = ThreadRanks(world_size)
+                with tiny_sizes(), self.count_read_bytes() as read_bytes:
+                    loaded_per_rank = ranks.run(
+                        lambda: list(
                             stage_safetensors_on_gpu(
                                 self.files,
-                                None,
-                                key_filter=self.keep,
+                                ranks if world_size > 1 else None,
+                                key_filter=key_filter,
+                                target_dtype=target_dtype,
+                                num_threads=3,
                                 direct_io=direct_io,
                             )
                         )
-                    self.assert_matches_safetensors(loaded, self.keep)
-                    # O_DIRECT reads whole blocks around the kept bytes
-                    if buffer_count and direct_io == "never":
-                        self.assertEqual(sum(read_bytes), self.kept_bytes(self.keep))
+                    )
+                keep = key_filter or keep_all
+                for loaded in loaded_per_rank:
+                    self.assertIsInstance(loaded, list, loaded)
+                    self.assertEqual(
+                        [name for name, _ in loaded],
+                        [name for name in self.expected if keep(name)],
+                    )
+                    self.assert_matches_safetensors(
+                        dict(loaded),
+                        keep,
+                        torch.bfloat16 if target_dtype is not None else None,
+                    )
+                # O_DIRECT reads whole blocks around the kept bytes
+                if direct_io == "never":
+                    self.assertEqual(sum(read_bytes), self.kept_bytes(keep))
 
     def test_ranks_split_a_filtered_read(self):
-        """Ranks must cut their slabs from the same kept bytes, each reading its share
-        once; ranks whose filters differ cannot share slabs and read their own."""
+        """Ranks must cut their shares from the same kept bytes, each reading its share
+        once. Ranks whose filters differ cannot share and read their own."""
 
         def keep_on_rank_1(name: str) -> bool:
             return name.endswith(".a")
@@ -286,12 +372,7 @@ class TestParallelSafetensorsParity(CustomTestCase):
         for filters in ((self.keep, self.keep), (self.keep, keep_on_rank_1)):
             with self.subTest(same_filter=filters[0] is filters[1]):
                 ranks = ThreadRanks(world_size=2)
-                with (
-                    mock.patch.object(
-                        parallel_safetensors, "agree_on_buffer_count", return_value=2
-                    ),
-                    self.count_read_bytes() as read_bytes,
-                ):
+                with self.count_read_bytes() as read_bytes:
                     loaded_per_rank = ranks.run(
                         lambda: dict(
                             stage_safetensors_on_gpu(
@@ -343,39 +424,179 @@ class TestParallelSafetensorsParity(CustomTestCase):
                         )
                     )
 
-                with mock.patch.object(
-                    parallel_safetensors, "agree_on_buffer_count", return_value=2
-                ):
-                    loaded_per_rank = ranks.run(load)
+                loaded_per_rank = ranks.run(load)
                 for (_, _, expected), loaded in zip(rank_loads, loaded_per_rank):
                     self.assertIsInstance(loaded, dict, loaded)
                     self.assert_matches_safetensors(loaded, expected)
 
-    def test_one_file_stages_through_one_buffer_and_exact_pinned_chunks(self):
-        """The second buffer only prefetches a next file, and a pinned chunk one byte
-        over a power of two takes twice its size. The loop holds up to two tensors."""
-        path = self.files[0]
-        torch.cuda.empty_cache()
-        torch.accelerator.empty_host_cache()
-        torch.cuda.reset_peak_memory_stats()
-        torch.cuda.reset_peak_host_memory_stats()
-        device_before = torch.cuda.memory_allocated()
-        pinned_before = torch.cuda.host_memory_stats()["allocated_bytes.current"]
+    def test_staging_memory_is_bounded(self):
+        """One GPU needs no staging buffer, and neither do ranks without room for the
+        window. A load group needs one window and a conversion two small buffers. No
+        tensor exists in its file dtype, and a pinned chunk one byte over a power of two
+        would take twice its size."""
+        for world_size, target_dtype, fits in (
+            (1, None, True),
+            (2, None, True),
+            (2, None, False),
+            (1, self.as_bfloat16, True),
+            (2, self.as_bfloat16, True),
+        ):
+            converted = target_dtype is not None
+            with (
+                self.subTest(world_size=world_size, converted=converted, fits=fits),
+                tiny_sizes(),
+                mock.patch.object(
+                    parallel_safetensors, "ranks_can_stage", return_value=fits
+                ),
+            ):
+                ranks = ThreadRanks(world_size)
+                gc.collect()
+                torch.cuda.empty_cache()
+                torch.accelerator.empty_host_cache()
+                torch.cuda.reset_peak_memory_stats()
+                torch.cuda.reset_peak_host_memory_stats()
+                # Requested bytes leave out how the allocator rounds its blocks.
+                device_before = torch.cuda.memory_stats()["requested_bytes.all.current"]
+                pinned_before = torch.cuda.host_memory_stats()[
+                    "allocated_bytes.current"
+                ]
+                loaded_per_rank = ranks.run(
+                    lambda: dict(
+                        stage_safetensors_on_gpu(
+                            self.files,
+                            ranks if world_size > 1 else None,
+                            target_dtype=target_dtype,
+                            num_threads=2,
+                        )
+                    )
+                )
+                device_peak = (
+                    torch.cuda.memory_stats()["requested_bytes.all.peak"]
+                    - device_before
+                )
+                pinned = torch.cuda.host_memory_stats()
+                self.assertIsInstance(loaded_per_rank[0], dict, loaded_per_rank)
+                self.assertLess(
+                    pinned["allocated_bytes.peak"] - pinned_before,
+                    world_size * 3 * parallel_safetensors.PINNED_CHUNK_BYTES,
+                )
+                self.assertLessEqual(pinned["allocated_bytes.current"], pinned_before)
+                kept = sum(tensor.nbytes for tensor in loaded_per_rank[0].values())
+                staging = 0
+                if world_size > 1 and fits:
+                    staging += parallel_safetensors.WINDOW_BYTES
+                if converted:
+                    staging += 2 * parallel_safetensors.PINNED_CHUNK_BYTES
+                self.assertLess(
+                    device_peak, world_size * (kept + staging + 4 * DIRECT_IO_ALIGN)
+                )
+                del loaded_per_rank
 
-        for _ in stage_safetensors_on_gpu([path], None, num_threads=2):
-            pass
+    def test_late_gpu_work_does_not_corrupt_weights(self):
+        """Copies into a tensor may still be queued when it is yielded, and work on it
+        may still be queued when its memory or its window is filled again."""
+        delay_current_stream = gpu_delay()
+        real_read = parallel_safetensors.StreamReader._read
+        calls = itertools.count()
 
-        device_peak = torch.cuda.max_memory_allocated() - device_before
-        pinned_peak = torch.cuda.host_memory_stats()["allocated_bytes.peak"]
-        self.assertEqual(pinned_peak - pinned_before, 2 * READ_CHUNK_BYTES)
-        largest = max(
-            tensor.nbytes for name, tensor in self.expected.items() if name[1] == "0"
-        )
-        self.assertLess(device_peak, os.path.getsize(path) + 2 * largest)
+        def delayed_read(reader, source, staging_view):
+            if next(calls) % 2:
+                delay_current_stream()
+            return real_read(reader, source, staging_view)
+
+        def load(group, target_dtype, late_side):
+            loaded = {}
+            for name, tensor in stage_safetensors_on_gpu(
+                self.files, group, target_dtype=target_dtype, num_threads=3
+            ):
+                if late_side == "consumer":
+                    delay_current_stream()
+                loaded[name] = tensor.clone()
+            return loaded
+
+        # Delaying both sides at once would hide a missing wait.
+        for late_side, (world_size, target_dtype) in itertools.product(
+            ("reader", "consumer"),
+            ((1, None), (1, self.as_bfloat16), (2, None), (2, self.as_bfloat16)),
+        ):
+            converted = target_dtype is not None
+            with (
+                self.subTest(
+                    late_side=late_side, world_size=world_size, converted=converted
+                ),
+                tiny_sizes(chunk_blocks=16),
+                mock.patch.object(
+                    parallel_safetensors.StreamReader,
+                    "_read",
+                    delayed_read if late_side == "reader" else real_read,
+                ),
+            ):
+                ranks = ThreadRanks(world_size)
+                group = ranks if world_size > 1 else None
+                for loaded in ranks.run(lambda: load(group, target_dtype, late_side)):
+                    self.assertIsInstance(loaded, dict, loaded)
+                    self.assert_matches_safetensors(
+                        loaded, float_dtype=torch.bfloat16 if converted else None
+                    )
+
+    def test_stopped_load_leaves_no_work_behind(self):
+        """The tensors of a stopped load are freed, so nothing may still fill them, and
+        a thread that waits for a tensor which is never allocated must end."""
+        delay_current_stream = gpu_delay()
+        real_read = parallel_safetensors.StreamReader._read
+        real_stream = torch.cuda.Stream
+        streams = []
+
+        def recorded_stream(*args, **kwargs):
+            streams.append(real_stream(*args, **kwargs))
+            return streams[-1]
+
+        def delayed_read(reader, source, staging_view):
+            delay_current_stream()
+            return real_read(reader, source, staging_view)
+
+        finished = []
+
+        # Freeing pinned memory can wait for the GPU, so the streams are checked first.
+        def check_streams():
+            finished.append(all(stream.query() for stream in streams))
+
+        with (
+            tiny_sizes(),
+            mock.patch.object(torch.accelerator, "empty_host_cache", check_streams),
+            mock.patch.object(torch.cuda, "Stream", recorded_stream),
+            mock.patch.object(parallel_safetensors.StreamReader, "_read", delayed_read),
+        ):
+            # more threads than the allocated tensors have chunks
+            weights = stage_safetensors_on_gpu(
+                self.files,
+                None,
+                key_filter=lambda name: not name.endswith(".b"),
+                num_threads=32,
+            )
+            next(weights)
+            weights.close()
+        self.assertEqual(finished, [True])
+
+    def test_worker_setup_error_reaches_caller(self):
+        with mock.patch.object(
+            torch.cuda, "set_device", side_effect=RuntimeError("worker setup")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "worker setup"):
+                dict(stage_safetensors_on_gpu(self.files, None, num_threads=2))
+
+    def test_truncated_file_is_reported(self):
+        path = f"{self.tmp.name}/truncated.safetensors"
+        shutil.copyfile(self.files[0], path)
+        os.truncate(path, os.path.getsize(path) - 100_001)
+        for direct_io in ("always", "never"):
+            with self.subTest(direct_io=direct_io):
+                with self.assertRaisesRegex(OSError, "short read"):
+                    dict(stage_safetensors_on_gpu([path], None, direct_io=direct_io))
 
     def test_yielded_tensors_own_aligned_storage(self):
-        """A view into the staging buffer pins the whole buffer for the life of the
-        model, and its safetensors offset breaks kernels that need 16-byte alignment."""
+        """A view into a staging window pins the window for the life of the model, and
+        a safetensors offset breaks kernels that need 16-byte alignment."""
         for name, tensor in stage_safetensors_on_gpu(self.files, None):
             self.assertEqual(tensor.untyped_storage().nbytes(), tensor.nbytes, name)
             self.assertEqual(tensor.data_ptr() % 16, 0, name)
@@ -384,8 +605,12 @@ class TestParallelSafetensorsParity(CustomTestCase):
         """A rank that raised alone would leave its peers hung in the all-gather."""
         real_preadv = os.preadv
 
-        def failing_slab_read(fd, buffers, offset):
-            if offset > 0:  # rank 1's slab; rank 0 reads from byte 0
+        rank_1_descriptors = set()
+
+        def failing_share_read(fd, buffers, offset):
+            # after the first window, once rank 0's threads wait for a free window
+            if fd in rank_1_descriptors and offset > 500_000:
+                time.sleep(0.2)
                 raise OSError(errno.EIO, "simulated read error")
             return real_preadv(fd, buffers, offset)
 
@@ -409,12 +634,13 @@ class TestParallelSafetensorsParity(CustomTestCase):
                         if failure == "open" and ranks.local.rank == 1
                         else real_open
                     )
-                    return opener(path, use_direct_io)
+                    opened = opener(path, use_direct_io)
+                    if ranks.local.rank == 1:
+                        rank_1_descriptors.add(opened[0])
+                    return opened
 
                 with (
-                    mock.patch.object(
-                        parallel_safetensors, "agree_on_buffer_count", return_value=2
-                    ),
+                    tiny_sizes(),
                     mock.patch.object(
                         parallel_safetensors, "read_safetensors_header", header_for_rank
                     ),
@@ -424,7 +650,7 @@ class TestParallelSafetensorsParity(CustomTestCase):
                     mock.patch.object(
                         parallel_safetensors.os,
                         "preadv",
-                        failing_slab_read if failure == "read" else real_preadv,
+                        failing_share_read if failure == "read" else real_preadv,
                     ),
                 ):
                     rank0_error, rank1_error = ranks.run(
