@@ -378,14 +378,17 @@ def agree_on_buffer_count(
     return buffer_count
 
 
-def ranks_stage_the_same_ranges(
-    staged_ranges: list[list[tuple[int, int]]],
+def ranks_share_a_plan(
+    files: list[str],
+    plans: list[tuple[list[tuple[int, int]], list[tuple[str, dict, int]]]],
     device: torch.device,
     group: dist.ProcessGroup,
 ) -> bool:
-    """Whether every rank of the group planned the same ranges of every file; the
-    all-gather assembles one image from the ranks' slabs, so their layouts must match."""
-    digest = zlib.crc32(repr(staged_ranges).encode())
+    """Whether every rank of the group planned the same tensors from the same ranges of
+    the same files; the all-gather assembles one image from the ranks' slabs, so their
+    layouts must match. Every rank must call this, or its peers wait for it."""
+    digest = zlib.crc32(repr([os.path.basename(path) for path in files]).encode())
+    digest = zlib.crc32(repr(plans).encode(), digest)
     lowest_and_highest = torch.tensor([digest, -digest], device=device)
     dist.all_reduce(lowest_and_highest, op=dist.ReduceOp.MIN, group=group)
     return lowest_and_highest[0].item() == -lowest_and_highest[1].item()
@@ -466,8 +469,6 @@ def stage_safetensors_on_gpu(
     """
     hf_weights_files = sorted(hf_weights_files)
     device = torch.device("cuda", torch.cuda.current_device())
-    if not hf_weights_files:
-        return
     with checkpoint_metadata_check(device, group):
         plans = [
             plan_staged_ranges(
@@ -477,16 +478,16 @@ def stage_safetensors_on_gpu(
         ]
     staged_ranges = [ranges for ranges, _ in plans]
     staged_tensors = [tensors for _, tensors in plans]
-    if (
-        group is not None
-        and key_filter is not None
-        and not ranks_stage_the_same_ranges(staged_ranges, device, group)
+    if group is not None and not ranks_share_a_plan(
+        hf_weights_files, plans, device, group
     ):
         logger.warning(
             "parallel_safetensors: the ranks of the load group keep different "
             "tensors; every rank reads its own"
         )
         group = None
+    if not hf_weights_files:
+        return
     world_size = dist.get_world_size(group) if group is not None else 1
     rank = dist.get_rank(group) if group is not None else 0
     staged_sizes = [

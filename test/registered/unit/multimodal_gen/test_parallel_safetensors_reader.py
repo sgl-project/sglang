@@ -313,6 +313,44 @@ class TestParallelSafetensorsParity(CustomTestCase):
                     else sum(self.kept_bytes(keep) for keep in filters),
                 )
 
+    def test_every_rank_takes_part_in_the_plan_check(self):
+        """A rank without a filter, or without files, must join the check that its peers
+        run, or they wait for it; ranks with other files cannot share slabs even when
+        the byte ranges agree."""
+        cases = {
+            "no filter": (
+                (self.files, self.keep, self.keep),
+                (self.files, None, lambda name: True),
+            ),
+            "no files": (
+                (self.files, None, lambda name: True),
+                ([], None, lambda name: False),
+            ),
+            "other files": (
+                (self.files[:1], None, lambda name: name.startswith("f0.")),
+                (self.files[1:2], None, lambda name: name.startswith("f1.")),
+            ),
+        }
+        for case, rank_loads in cases.items():
+            with self.subTest(case=case):
+                ranks = ThreadRanks(world_size=2)
+
+                def load():
+                    files, key_filter, _ = rank_loads[ranks.local.rank]
+                    return dict(
+                        stage_safetensors_on_gpu(
+                            files, ranks, key_filter=key_filter, num_threads=2
+                        )
+                    )
+
+                with mock.patch.object(
+                    parallel_safetensors, "agree_on_buffer_count", return_value=2
+                ):
+                    loaded_per_rank = ranks.run(load)
+                for (_, _, expected), loaded in zip(rank_loads, loaded_per_rank):
+                    self.assertIsInstance(loaded, dict, loaded)
+                    self.assert_matches_safetensors(loaded, expected)
+
     def test_yielded_tensors_own_aligned_storage(self):
         """A view into the staging buffer pins the whole buffer for the life of the
         model, and its safetensors offset breaks kernels that need 16-byte alignment."""
