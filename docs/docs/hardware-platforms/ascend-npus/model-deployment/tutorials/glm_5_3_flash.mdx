@@ -1,7 +1,6 @@
 ---
 title: "GLM-5.3-Flash"
-metatags:
-  description: "Deploy GLM-5.3-Flash with SGLang on A3 and 950PR/DT Series NPUs, including single-node and PD disaggregation modes."
+description: "Deploy GLM-5.3-Flash with SGLang on A3 and 950PR/DT Series NPUs, including single-node and PD disaggregation modes."
 ---
 
 ## Introduction
@@ -13,7 +12,7 @@ for speculative decoding.
 
 This document demonstrates the deployment of GLM-5.3-Flash on Ascend NPUs using SGLang v0.5.20 or later, including
 single-node prefill-decode mixed deployment, prefill-decode disaggregation, feature configuration, and performance tuning.
-The examples use ModelSlim W8A8 weights on A3 Series and W8A8_MXFP8 weights on 950PR/DT Series.
+The examples use ModelSlim W8A8 weights on A3 Series and W8A8_MXFP8 or W4A4C8 weights on 950PR/DT Series.
 
 ## Supported features
 
@@ -102,7 +101,7 @@ For image tags, see [Docker image versions](/docs/hardware-platforms/ascend-npus
 #   MODEL_DIR: model weights directory on the host
 # ============================================================
 
-IMAGE="swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060"
+IMAGE="swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091"
 NAME=sglang-glm53-flash-a3
 MODEL_DIR=/path/to/GLM-5.3-Flash-w8a8
 
@@ -136,7 +135,7 @@ docker exec -it "$NAME" bash
 #   MODEL_DIR: model weights directory on the host
 # ============================================================
 
-IMAGE="swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060"
+IMAGE="swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B091"
 NAME=sglang-glm53-flash-950
 MODEL_DIR=/path/to/GLM-5.3-Flash-w8a8-mxfp8
 
@@ -277,6 +276,57 @@ sglang serve \
 
   </Tab>
 </Tabs>
+
+### HiF8 DSA on Ascend 950PR/DT
+
+Use `--kv-cache-dtype hif8` with a calibrated ModelSlim checkpoint. SGLang quantizes the DSA query and
+latent KV to HiF8. The KPool indexer uses token-wise FP8 keys. KDA and convolution states keep their original precision.
+
+#### Requirements and limitations
+
+- The reference setup uses eight Ascend 950DT NPUs on one Linux node, Python 3.12, CANN 9.2.0,
+  PyTorch 2.13.0, `torch_npu` 2.13.0, and Triton Ascend. Use a build of SGLang that supports `hif8`.
+- Install a build of `sgl-kernel-npu` that includes [PR #1373](https://github.com/sgl-project/sgl-kernel-npu/pull/1373)
+  ([reference revision](https://github.com/sgl-project/sgl-kernel-npu/commit/d7010499ddfe335b062401e5a205ea688557de2e)).
+  It provides `prepare_hif8_qsmla` and the paired `quant_sparse_flash_mla` and
+  `quant_sparse_flash_mla_metadata` operators. Keep the CANN SDK environment active.
+- Use BF16 compute and compressed KPool DSA with `index_kpool > 1`, `index_kpool_compress=true`,
+  `qk_rope_head_dim=0` (NoPE), and `kv_lora_rank=512`. Each HiF8 DSA layer needs
+  `self_attn.quant_type=QK_HIF8_PER_TENSOR` in `quant_model_description.json` and calibrated
+  `self_attn.fa_q.scale` and `self_attn.fa_k.scale` tensors in the checkpoint.
+- Use the native row-major KV pool. HiF8 rejects prefill and decode context parallelism (PCP and DCP),
+  sparse KV offload, and the FIA NZ layout. Leave `--indexer-kv-cache-dtype` unset.
+
+#### Launch with NEXTN
+
+Mount the calibrated W4A4C8 checkpoint in the container and set `MODEL_PATH` to its local directory.
+This example uses TP8 and assumes the NEXTN layer also has HiF8 scales. If only the target model has
+scales, add `--speculative-draft-kv-cache-dtype bf16`.
+
+```bash
+MODEL_PATH=/path/to/GLM-5.3-Flash-W4A4C8-HiF8
+
+unset TORCH_TRANSFER_TO_NPU SGLANG_USE_FIA_NZ
+export ASCEND_USE_FIA=1 HCCL_BUFFSIZE=256
+export TORCHINDUCTOR_NPU_BACKEND=ascendc
+export SGLANG_OPT_USE_TILELANG_MHC_PRE=False SGLANG_OPT_USE_TILELANG_MHC_POST=False
+
+sglang serve \
+    --model-path "$MODEL_PATH" \
+    --served-model-name GLM-5.3-Flash \
+    --device npu --attention-backend ascend \
+    --quantization modelslim --dtype bfloat16 --kv-cache-dtype hif8 \
+    --tp-size 8 --trust-remote-code \
+    --mem-fraction-static 0.83 --page-size 64 \
+    --chunked-prefill-size 8192 --max-prefill-tokens 8192 \
+    --max-running-requests 16 --mamba-track-interval 512 \
+    --speculative-draft-model-path "$MODEL_PATH" \
+    --speculative-algorithm NEXTN --speculative-num-steps 3 \
+    --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
+    --host 127.0.0.1 --port 30000
+```
+
+After startup, run the [verification request](#functional-verification) on port `30000` instead of `8810`.
 
 ### Prefill-decode disaggregation deployment
 
@@ -596,7 +646,7 @@ When serving multimodal input, the benchmark uses the multimodal image dataset:
 
 MODEL_PATH=/path/to/GLM-5.3-Flash-w8a8
 
-python -m sglang.benchmark.server_traffic \
+python -m sglang.benchmark.serving \
     --dataset-name image \
     --backend sglang-oai-chat \
     --model "${MODEL_PATH}" \

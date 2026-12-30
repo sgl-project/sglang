@@ -142,6 +142,36 @@ configure_environment() {
     mark_step_done "${FUNCNAME[0]}"
 }
 
+# A host whose GPU driver has wedged makes nvidia-smi block forever, sometimes
+# unkillably, and the job then dies at the step timeout with no clue why
+# (#58029, #60109). Poll it against a deadline instead of waiting on it, and
+# fail fast with a message that names the runner. Prints nothing when
+# nvidia-smi is absent, and ignores its exit status, as the callers expect.
+# Call it inside $(...): it turns off xtrace for the shell it runs in.
+query_nvidia_smi() {
+    command -v nvidia-smi >/dev/null 2>&1 || return 0
+    local limit=${NVIDIA_SMI_TIMEOUT_S:-60} out pid waited=0
+    out=$(mktemp)
+    # Redirect to a file, not a pipe: a caller's $(...) would otherwise wait
+    # for a hung nvidia-smi to close its stdout.
+    nvidia-smi "$@" >"$out" 2>/dev/null &
+    pid=$!
+    { set +x; } 2>/dev/null
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$((limit * 10))" ]; then
+            kill -9 "$pid" 2>/dev/null || true
+            rm -f "$out"
+            echo "::error::Unhealthy runner ${RUNNER_NAME:-$(hostname)}: 'nvidia-smi $*' did not respond within ${limit}s. The GPU driver on this host is likely wedged; ask the CI admins to drain it." >&2
+            return 1
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    wait "$pid" || true
+    cat "$out"
+    rm -f "$out"
+}
+
 detect_host() {
     ARCH=$(uname -m)
     echo "Detected architecture: ${ARCH}"
@@ -151,15 +181,15 @@ detect_host() {
         echo "IS_BLACKWELL=${IS_BLACKWELL} (manually set via environment)"
     else
         IS_BLACKWELL=0
-        if command -v nvidia-smi >/dev/null 2>&1; then
-            while IFS= read -r cap; do
-                major="${cap%%.*}"
-                if [ "${major:-0}" -ge 10 ] 2>/dev/null; then
-                    IS_BLACKWELL=1
-                    break
-                fi
-            done <<< "$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null || true)"
-        fi
+        local caps
+        caps=$(query_nvidia_smi --query-gpu=compute_cap --format=csv,noheader)
+        while IFS= read -r cap; do
+            major="${cap%%.*}"
+            if [ "${major:-0}" -ge 10 ] 2>/dev/null; then
+                IS_BLACKWELL=1
+                break
+            fi
+        done <<< "$caps"
         echo "IS_BLACKWELL=${IS_BLACKWELL} (auto-detected via nvidia-smi)"
     fi
 
@@ -283,13 +313,9 @@ install_gdrcopy() {
         case "$INSTALL_GDRCOPY" in 1 | true | yes) install=1 ;; esac
         echo "INSTALL_GDRCOPY=${INSTALL_GDRCOPY} (manually set via environment)"
     else
-        local gpu_count=0
-        if command -v nvidia-smi >/dev/null 2>&1; then
-            gpu_count=$(
-                (nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null || true) |
-                    awk 'NF {count++} END {print count + 0}'
-            )
-        fi
+        local gpus gpu_count
+        gpus=$(query_nvidia_smi --query-gpu=name --format=csv,noheader)
+        gpu_count=$(awk 'NF {count++} END {print count + 0}' <<< "$gpus")
         echo "${gpu_count}-GPU runner"
         if [ "${gpu_count}" -ge 4 ]; then
             install=1
@@ -508,6 +534,8 @@ remove_stale_cuda12_nvidia_wheels() {
     for spec in "${INSTALLED_NVIDIA_WHEELS[@]}"; do
         package_name="${spec%%==*}"
         case "$package_name" in
+            # nvidia-cutlass-dsl[cu13] requires both runtimes in separate cu12/ and cu13/ directories.
+            nvidia-cutlass-dsl-libs-cu12) continue ;;
             *-cu12) STALE_CUDA12_NVIDIA_WHEELS+=("$package_name") ;;
             *) NVIDIA_WHEELS_TO_RESTORE+=("$spec") ;;
         esac
@@ -877,26 +905,7 @@ stabilize_flashinfer_jit_paths() {
     fi
 
     # Copy source files to stable path and symlink venv copies there
-    STABLE_CACHE_STATE=ok
     if [ ! -e "$STABLE_FI_DIR" ]; then
-        STABLE_CACHE_STATE=missing
-    elif [ ! -d "$STABLE_FI_DIR/tvm-ffi-include" ]; then
-        STABLE_CACHE_STATE=incomplete
-    else
-        # A same-version cache can still be incomplete (e.g. a runner lost a
-        # packaged file); accepting it would delete the freshly installed
-        # tree below and replace it with the broken cache. Require every
-        # file of the fresh install to exist in the cache, otherwise fall
-        # through and copy the missing files in from the fresh install.
-        while IFS= read -r rel_file; do
-            if [ ! -e "$STABLE_FI_DIR/flashinfer-data/$rel_file" ]; then
-                echo "Stable flashinfer source cache is missing packaged file: $rel_file"
-                STABLE_CACHE_STATE=incomplete
-                break
-            fi
-        done < <(cd "$FI_DATA" && find . \( -type f -o -type l \) | sed 's|^\./||')
-    fi
-    if [ "$STABLE_CACHE_STATE" = "missing" ]; then
         STAGING_DIR=$(mktemp -d "${STABLE_FI_DIR}.tmp.XXXXXX")
         cp -a "$FI_DATA" "$STAGING_DIR/flashinfer-data"
         cp -a "$TVM_INC" "$STAGING_DIR/tvm-ffi-include"
@@ -911,26 +920,37 @@ stabilize_flashinfer_jit_paths() {
             echo "Failed to publish $STABLE_FI_DIR" >&2
             exit 1
         fi
-    elif [ "$STABLE_CACHE_STATE" = "incomplete" ]; then
-        # Copy in each missing file under a temporary name and rename it into
-        # place, so no job ever reads a partial file.
-        while IFS= read -r rel_file; do
-            dst="$STABLE_FI_DIR/flashinfer-data/$rel_file"
-            if [ ! -e "$dst" ]; then
-                mkdir -p "$(dirname "$dst")"
-                cp -a "$FI_DATA/$rel_file" "$dst.tmp.$$"
-                mv -f "$dst.tmp.$$" "$dst"
-            fi
-        done < <(cd "$FI_DATA" && find . \( -type f -o -type l \) | sed 's|^\./||')
-        if [ ! -d "$STABLE_FI_DIR/tvm-ffi-include" ]; then
-            STAGING_DIR=$(mktemp -d "${STABLE_FI_DIR}.tmp.XXXXXX")
-            cp -a "$TVM_INC" "$STAGING_DIR/tvm-ffi-include"
-            mv -T "$STAGING_DIR/tvm-ffi-include" "$STABLE_FI_DIR/tvm-ffi-include"
-            rmdir "$STAGING_DIR"
-        fi
-        echo "Restored missing flashinfer source files in stable path: $STABLE_FI_DIR"
     else
-        echo "Stable flashinfer source path up to date: $STABLE_FI_DIR"
+        # repair missing files in both trees without replacing any active reader's files
+        local source_dir cache_dir rel_file dst repaired=0
+        for source_dir in "$FI_DATA" "$TVM_INC"; do
+            if [ "$source_dir" = "$FI_DATA" ]; then
+                cache_dir="$STABLE_FI_DIR/flashinfer-data"
+            else
+                cache_dir="$STABLE_FI_DIR/tvm-ffi-include"
+            fi
+            if [ ! -d "$cache_dir" ]; then
+                STAGING_DIR=$(mktemp -d "${STABLE_FI_DIR}.tmp.XXXXXX")
+                cp -a "$source_dir/." "$STAGING_DIR"
+                mv -T "$STAGING_DIR" "$cache_dir"
+                repaired=1
+                continue
+            fi
+            while IFS= read -r -d '' rel_file; do
+                dst="$cache_dir/$rel_file"
+                if [ ! -e "$dst" ]; then
+                    mkdir -p "$(dirname "$dst")"
+                    cp -a "$source_dir/$rel_file" "$dst.tmp.$$"
+                    mv -f "$dst.tmp.$$" "$dst"
+                    repaired=1
+                fi
+            done < <(cd "$source_dir" && find . \( -type f -o -type l \) -print0)
+        done
+        if [ "$repaired" = 1 ]; then
+            echo "Restored missing flashinfer source files in stable path: $STABLE_FI_DIR"
+        else
+            echo "Stable flashinfer source path up to date: $STABLE_FI_DIR"
+        fi
     fi
 
     # Each copy is about 0.5 GB: mark this version as used, and drop versions
