@@ -16,6 +16,7 @@ from sglang.srt.layers.moe.ep_remap import (
     resolve_ep_remap_policy,
 )
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher.standard import (
     StandardDispatcher,
 )
@@ -32,6 +33,7 @@ from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
 )
 from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
@@ -865,6 +867,95 @@ class TestEpStandardDispatcherRemapFusion(CustomTestCase):
         )
         self.assertIsNone(dispatcher.local_expert_mapping)
         self.assertTrue(torch.equal(out_after_dwdp.topk_output.topk_ids, local_ids))
+
+    def test_eplb_disables_fused_remap_and_keeps_contiguous_mapping_consistent(self):
+        cfg = TopKConfig(
+            top_k=2,
+            runner_backend=MoeRunnerBackend.TRITON,
+            allow_routed_experts_capture=False,
+            layer_id=0,
+        )
+        logits = torch.empty((4, 4), dtype=torch.bfloat16)
+        for override_kwargs in (
+            {"enable_eplb": True},
+            {"init_expert_location": "custom_placement.json"},
+            {"ep_num_redundant_experts": 2},
+        ):
+            with self.subTest(**override_kwargs), get_exec().moe.override(
+                **override_kwargs
+            ):
+                self.assertTrue(topk_module.is_expert_remapping_enabled())
+                policy = resolve_ep_remap_policy(
+                    topk_config=cfg,
+                    is_cuda=True,
+                    use_aiter=False,
+                    is_xpu=False,
+                    is_expert_remapping_enabled_fn=topk_module.is_expert_remapping_enabled,
+                )
+                self.assertFalse(policy.can_fuse_static)
+                kwargs, _, remapped = prepare_softmax_topk_kwargs(
+                    policy=policy,
+                    topk_config=cfg,
+                    router_logits=logits,
+                    scoring_func="softmax",
+                    top_k_for_gate=2,
+                    num_shared_topk_slots_for_gate=0,
+                    num_token_non_padded=None,
+                    expert_location_dispatch_info=None,
+                    routing_overridden=False,
+                )
+                self.assertFalse(remapped)
+                self.assertNotIn("ep_start", kwargs)
+                self.assertNotIn("ep_end", kwargs)
+
+        # EP=2, 4 experts, EPLB placement update [0, 1, 2, 3] -> [1, 0, 2, 3]:
+        # physical slots stay contiguous ([0, 1] on rank 0, [2, 3] on rank 1)
+        # across both FusedMoE loader and StandardDispatcher.
+        logical_to_physical = torch.tensor([1, 0, 2, 3], dtype=torch.int32)
+        logical_ids = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+        physical_ids = logical_to_physical[logical_ids]
+        method = UnquantizedFusedMoEMethod()
+        expected_by_rank = {
+            0: ([0, 1, -1, -1], torch.tensor([[1, 0], [-1, -1]], dtype=torch.int32)),
+            1: ([-1, -1, 0, 1], torch.tensor([[-1, -1], [0, 1]], dtype=torch.int32)),
+        }
+        with get_exec().moe.override(enable_eplb=True), patch.object(
+            method, "create_weights"
+        ):
+            for ep_rank, (expected_map, expected_local) in expected_by_rank.items():
+                with self.subTest(ep_rank=ep_rank), get_parallel().override(
+                    tp_rank=ep_rank,
+                    attn_tp_rank=ep_rank,
+                    moe_ep_rank=ep_rank,
+                ):
+                    layer = FusedMoE(
+                        num_experts=4,
+                        top_k=2,
+                        hidden_size=4,
+                        intermediate_size=96,
+                        layer_id=0,
+                        quant_method=method,
+                    )
+                    loader_map = [
+                        layer._map_global_expert_id_to_local_expert_id(e)
+                        for e in range(4)
+                    ]
+                    self.assertEqual(loader_map, expected_map)
+                    self.assertEqual(
+                        layer.dispatcher._build_local_expert_mapping().tolist(),
+                        expected_map,
+                    )
+                    out = layer.dispatcher.dispatch(
+                        torch.ones((2, 4)),
+                        StandardTopKOutput(
+                            torch.ones((2, 2), dtype=torch.float32) * 0.5,
+                            physical_ids.clone(),
+                            torch.ones((2, 4)),
+                        ),
+                    )
+                    self.assertTrue(
+                        torch.equal(out.topk_output.topk_ids, expected_local)
+                    )
 
 
 if __name__ == "__main__":
