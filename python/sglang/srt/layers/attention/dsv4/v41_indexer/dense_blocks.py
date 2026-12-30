@@ -130,6 +130,10 @@ class DenseBlocksBackend:
         self.use_deep_gemm_consume = use_deep_gemm_consume
         self.use_sm90_deep_gemm_consume = use_sm90_deep_gemm_consume
         self.selector = selector
+        platform = get_platform()
+        if candidate_topk_blocks > 0 and (platform.is_sm90 or platform.is_sm120):
+            # Paged decode selects, masks and maps blocks of this size only.
+            assert candidate_block_size == CANDIDATE_BLOCK_SIZE
 
     def publish_prefill(self, inputs: PrefillInputs):
         if self.use_deep_gemm_publish:
@@ -173,9 +177,16 @@ class DenseBlocksBackend:
         if d is None:
             return None
         if isinstance(d, PagedDecodeScores):
-            assert self.block_size == 8
+            nblocks, _ = candidate_row_lens(
+                seq_lens=d.lens,
+                topk_blocks=self.topk_blocks,
+                block_size=self.block_size,
+            )
             blocks = self.selector.amax_blocks(
-                d.scores, d.lens, (d.lens + 7) // 8, self.topk_blocks
+                logits=d.scores,
+                seq_lens=d.lens,
+                nblocks=nblocks,
+                topk_blocks=self.topk_blocks,
             )
             # Paged consumers read the blocks only through decode_mask, so order is free.
             published = BlockIds(
