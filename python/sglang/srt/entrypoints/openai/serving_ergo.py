@@ -658,9 +658,6 @@ class ErgoOutputParser:
             elif tid in (p.reasoning_open_id, p.function_open_id):
                 self._add(segs, "content", *self._flush())
                 if tid == p.reasoning_open_id:
-                    # The scheduler ignores adjacent leading blocks only.
-                    if self._stop_start and self._stop_start == pos:
-                        self._stop_start = None
                     self._in_reasoning = True
                 else:
                     self._payload_ids, self._ppos = [], []
