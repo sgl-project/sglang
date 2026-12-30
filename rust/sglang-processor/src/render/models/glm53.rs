@@ -7,7 +7,7 @@ use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
 use super::pydantic_dump::{
-    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+    continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
 };
 use super::template_context::{
     decline_unrepresentable_numbers, join_text_parts, prepare_model_jinja_args, render_model_jinja,
@@ -15,6 +15,7 @@ use super::template_context::{
 };
 use crate::render::RenderError;
 use crate::render::media::MediaRef;
+use crate::render::template::ChatInput;
 
 pub(crate) const IMAGE_PLACEHOLDER: &str = "<|image|>";
 
@@ -41,9 +42,11 @@ pub(crate) fn render(
     request: &Value,
     defaults: &HashMap<String, Value>,
     mut media: Option<&mut Vec<MediaRef>>,
+    input: ChatInput,
 ) -> Result<(String, String), RenderError> {
-    let args = prepare_model_jinja_args(request, defaults, Default::default(), false)?;
-    let tools = template_tools(request)?;
+    let format = input.format();
+    let args = prepare_model_jinja_args(request, defaults, input, Default::default(), false)?;
+    let tools = template_tools(request, input)?;
     let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
@@ -53,7 +56,7 @@ pub(crate) fn render(
         .collect::<Result<Vec<_>, _>>()?;
     let rendered_images = media.as_deref().map_or(0, Vec::len);
     let continuing = continues_final_message(request)?;
-    let prefix = split_continuation(&mut messages, continuing);
+    let prefix = split_jinja_continuation(&mut messages, continuing, format);
     if rendered_images > 0 && !prefix.is_empty() {
         return Err(RenderError::Declined(
             "images with continue_final_message".into(),
@@ -76,7 +79,14 @@ pub(crate) fn render(
             "text that spells the image placeholder".into(),
         ));
     }
-    let prompt = render_model_jinja(formatter, Some(message_context), messages, tools, args)?;
+    let prompt = render_model_jinja(
+        formatter,
+        Some(message_context),
+        messages,
+        tools,
+        args,
+        format,
+    )?;
     if media.is_some() && prompt.matches(IMAGE_PLACEHOLDER).count() != rendered_images {
         return Err(RenderError::Declined(
             "image placeholders that do not match the images".into(),
@@ -120,7 +130,7 @@ fn template_message(
                 Some("thinking" | "reasoning") => {
                     return Err(RenderError::Declined("thinking content parts".into()));
                 }
-                Some("image_url" | "input_image") if media.is_some() => {
+                Some("image_url") if media.is_some() => {
                     let Some(item) = MediaRef::from_image_url(&part["image_url"]) else {
                         return Err(RenderError::Declined("an image part with no url".into()));
                     };
@@ -217,6 +227,7 @@ mod tests {
             args: std::collections::HashMap::from([("__sglang_glm53_messages".into(), json!([]))]),
             messages: None,
             tools: None,
+            add_generation_prompt: None,
         };
         assert_eq!(
             formatter.render_prompt(&request).unwrap().as_str(),
@@ -271,7 +282,7 @@ mod tests {
         let req = json!({"messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
             {"type": "text", "text": " and "},
-            {"type": "input_image", "image_url": "https://example.com/b.png"},
+            {"type": "image_url", "image_url": "https://example.com/b.png"},
         ]}]});
         assert!(matches!(
             formatter.render_request(req.clone(), &HashMap::new()),

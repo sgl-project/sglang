@@ -30,7 +30,7 @@ CAUSAL_CONV1D_FWD_BLOCK_M = 16
 CAUSAL_CONV1D_FWD_BLOCK_N = 256
 
 
-@triton.jit(do_not_specialize=["num_cache_lines"])
+@triton.jit(do_not_specialize=["total_tokens", "num_cache_lines"])
 def _causal_conv1d_fwd_kernel(  # continuous batching
     # Pointers to matrices
     x_ptr,  # (dim, cu_seqlen) holding `batch` of actual sequences + padded sequences
@@ -679,7 +679,9 @@ def _causal_conv1d_fn_triton(
     elif out.dim() == 2:
         stride_o_seq = 0
         stride_o_dim = out.stride(0)
-        stride_o_token = out.stride(1)
+        # empty_like keeps the pitch of x for a single token and packs the rest;
+        # a kernel is compiled per pitch.
+        stride_o_token = out.stride(1) if cu_seqlen > 1 else dim
     else:
         stride_o_seq = out.stride(0)
         stride_o_dim = out.stride(1)

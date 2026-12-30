@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.fused_op import get_fused_op_backend
+from sglang.kernels.ops.gemm.fused_a_gemm import fp8_small_m_max_tokens
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
@@ -137,13 +138,14 @@ def norm_read_uses_sp(
 def deepgemm_prefers_bf16_input(linear, num_tokens: int) -> bool:
     """Whether ``linear`` should keep a BF16 input instead of pre-quantizing:
     sequence-parallel column projections all-gather BF16 first, and small-M
-    W8A16 projections bypass FP8 activation quantization for M <= 16."""
+    W8A16 projections bypass FP8 activation quantization within the shape's
+    small-M token budget."""
     if get_forward().sp_active:
         return True
     return bool(
         getattr(linear, "small_m_w8a16", False)
         and linear.bias is None
-        and 1 <= num_tokens <= 16
+        and 1 <= num_tokens <= fp8_small_m_max_tokens(linear)
     )
 
 
@@ -399,7 +401,7 @@ class DenseSiluAndMulQuant:
             or (
                 getattr(down_proj, "small_m_w8a16", False)
                 and down_proj.bias is None
-                and x.shape[0] <= 16
+                and x.shape[0] <= fp8_small_m_max_tokens(down_proj)
             )
             or not x.is_contiguous()
             or x.data_ptr() % 32 != 0

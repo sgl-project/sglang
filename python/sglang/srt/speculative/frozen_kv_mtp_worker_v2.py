@@ -172,6 +172,9 @@ class FrozenKVMTPWorkerV2(BaseSpecWorker):
     def draft_model_runners(self) -> tuple[ModelRunner, ...]:
         return (self.draft_runner,)
 
+    def token_indexed_draft_runners(self) -> tuple[ModelRunner, ...]:
+        return ()
+
     @property
     def spec_v2_attn_backends(self) -> tuple:
         # Frozen draft touches no draft-extend backend; only target + draft.

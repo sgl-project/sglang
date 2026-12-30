@@ -170,15 +170,14 @@ class TestGgufMoeWeights(CustomTestCase):
         """Weights round per slot before summation; dropped NaNs contribute zero."""
         device = "musa" if is_musa() else "cuda"
         providers = {}
-        native = resolve_gguf_moe_weights(device)
         if device == "musa":
+            native = resolve_gguf_moe_weights(device)
             self.assertIsNotNone(native, "MUSA kernel tests require a rebuilt provider")
+            providers["aot"] = native
         else:
             from sglang.kernels.ops.moe.gguf_moe_weights import apply_gguf_moe_weights
 
             providers["triton"] = apply_gguf_moe_weights
-        if native is not None:
-            providers["aot"] = native
         generator = torch.Generator(device=device).manual_seed(836)
         for provider, apply_weights in providers.items():
             for dtype in (torch.float16, torch.bfloat16, torch.float32):
@@ -231,9 +230,8 @@ class TestGgufMoeWeights(CustomTestCase):
     @unittest.skipIf(is_musa(), "CUDA fast-math regression")
     def test_subnormal_operands_and_products(self):
         """A tiny score can produce a normal result even in the SM90 fast-math build."""
-        native = resolve_gguf_moe_weights("cuda")
-        if native is None:
-            self.skipTest("Native GGUF weighting requires a rebuilt kernel provider")
+        from sglang.kernels.ops.moe.gguf_moe_weights import apply_gguf_moe_weights
+
         for dtype in (torch.float32, torch.bfloat16):
             for weight_dtype in (torch.float32, torch.bfloat16):
                 for strided in (False, True):
@@ -272,7 +270,7 @@ class TestGgufMoeWeights(CustomTestCase):
                         self.assertGreater(float(expected[0, 0]), 1e-3)
                         self.assertGreater(float(expected[3, 0]), 1e-3)
                         self.assertNotEqual(float(expected[4, 0]), 0.0)
-                        native(outputs, weights, ids)
+                        apply_gguf_moe_weights(outputs, weights, ids)
                         torch.testing.assert_close(outputs, expected, rtol=0, atol=0)
                         self.assertTrue(
                             torch.equal(outputs.signbit(), expected.signbit())

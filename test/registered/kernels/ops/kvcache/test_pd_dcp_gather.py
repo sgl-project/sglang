@@ -47,6 +47,28 @@ class TestPdDcpGather(CustomTestCase):
         torch.testing.assert_close(packed0, kv0[row_indices], rtol=0, atol=0)
         torch.testing.assert_close(packed1, kv1[row_indices], rtol=0, atol=0)
 
+    def test_aligned_and_unaligned_rows(self):
+        # An odd row count puts the layer after the 10-byte rows off alignment.
+        rows = torch.arange(33, device="cuda") * 17 % 64
+        widths = [576, 64, 64, 64, 10, 64]
+        strides = [576, 256, 65, 64, 16, 64]
+        sources = []
+        for stride, shift in zip(strides, [0, 0, 0, 1, 0, 0]):
+            data = torch.arange(64 * stride + shift, device="cuda")
+            sources.append((data % 251).byte()[shift:].view(64, stride))
+        expected = torch.cat([s[rows, :w].flatten() for s, w in zip(sources, widths)])
+        for offset in (0, 1):
+            buf = torch.full(
+                (expected.numel() + 9,), 222, dtype=torch.uint8, device="cuda"
+            )
+            pack = buf.narrow(0, offset, expected.numel())
+            copy_mla_rows_into_pack(
+                [s.data_ptr() for s in sources], rows, pack, widths, strides
+            )
+            self.assertTrue(torch.equal(pack, expected))
+            self.assertTrue((buf[:offset] == 222).all())
+            self.assertTrue((buf[offset + expected.numel() :] == 222).all())
+
     def test_packed_tp2_pp2_to_dcp4_preserves_kv(self):
         """Packing must preserve both target rows and draft head shards across PP stages."""
         for custom_pool in (False, True):

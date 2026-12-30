@@ -39,7 +39,7 @@ test("every diffusion model uses one shared builder before model capabilities", 
   for (const page of models) {
     const content = readFileSync(page, "utf8");
     const quick = content.indexOf("## 1. Quick start");
-    const builder = content.indexOf("<Deployment config={config} />");
+    const builder = content.search(/<Deployment\s+config=\{config\}(?:\s|\/)/);
     const capabilities = content.indexOf("## 2. Model capabilities");
     assert.ok(quick >= 0 && quick < builder && builder < capabilities, page);
     assert.equal(content.match(/<Deployment\b/g)?.length, 1, page);
@@ -662,12 +662,35 @@ test("Wan preserves standard, multi-GPU, Ascend and LoRA recipes", () => {
       assert.deepEqual(result.builder.errors, []);
       assert.ok(result.flags.includes("--performance-mode speed"));
       assert.ok(!result.flags.some((flag) => flag.startsWith("--flow-shift")));
+      assert.ok(!result.flags.some((flag) => flag.startsWith("--quantization")));
       assert.ok(result.flags.includes("--warmup-resolutions 1280x720"));
       if (gpus > 1) assert.ok(result.flags.includes(`--num-gpus ${gpus}`));
       if (cfg > 1) assert.ok(result.flags.includes(`--cfg-parallel-size ${cfg}`));
       if (ulysses > 1) assert.ok(result.flags.includes(`--ulysses-degree ${ulysses}`));
+
+      const fp8 = resolve(wan22, { hw, gpus_per_node: gpus, precision: "fp8" });
+      assert.deepEqual(fp8.builder.errors, []);
+      assert.ok(fp8.flags.includes("--quantization fp8"));
+      assert.equal(fp8.verified, hw === "b200" || hw === "b300");
     }
   }
+  const h3 = get("/MiniMax/MiniMax-H3.mdx");
+  assert.equal(
+    resolve(h3, { hw: "b200", gpus_per_node: 4 }).builder.resolvedSettings.attention,
+    "FlashInfer cute-dsl (main) / cuDNN / FA (auto)",
+  );
+  assert.equal(
+    resolve(h3, { hw: "gb200", gpus_per_node: 4 }).builder.resolvedSettings.attention,
+    "FlashInfer cute-dsl (main) / cuDNN / FA (auto)",
+  );
+  assert.equal(
+    resolve(h3, { hw: "b300", gpus_per_node: 8 }).builder.resolvedSettings.attention,
+    "Dynamic cuDNN / FA (auto)",
+  );
+  assert.equal(
+    resolve(h3, { hw: "gb300", gpus_per_node: 4 }).builder.resolvedSettings.attention,
+    "Dynamic cuDNN / FA (auto)",
+  );
   const h100g4 = resolve(wan22, { hw: "h100", gpus_per_node: 4 });
   assert.deepEqual(h100g4.builder.errors, []);
   for (const flag of ["--num-gpus 4", "--cfg-parallel-size 1", "--ulysses-degree 4", "--performance-mode speed"])
@@ -780,8 +803,8 @@ test("structured prompts and realtime protocols remain model-specific", () => {
 test("Motubrain 2.0 VLA builder preserves locked single-GPU limits, MXFP8 gating, and quoted paths", async () => {
   const page = readFileSync(join(docs, "cookbook/diffusion/GensPI/Motubrain-2.0.mdx"), "utf8")
   assert.match(page, /href="\/cookbook\/browse\/by-modality\?tag=wam">WAM</)
-  assert.ok(page.indexOf("## 1. Quick start") < page.indexOf("<Deployment config={config} />"))
-  assert.ok(page.indexOf("<Deployment config={config} />") < page.indexOf("## 2. Model capabilities"))
+  assert.ok(page.indexOf("## 1. Quick start") < page.search(/<Deployment\s+config=\{config\}(?:\s|\/)/))
+  assert.ok(page.search(/<Deployment\s+config=\{config\}(?:\s|\/)/) < page.indexOf("## 2. Model capabilities"))
   const src = readFileSync(join(docs, "src/snippets/configs/GensPI/motubrain2.jsx"), "utf8")
   const { config: mb } = await import("data:text/javascript," + encodeURIComponent(src))
   for (const [key, bounds] of Object.entries(mb.commandBuilder.resource.limits)) {
@@ -889,7 +912,7 @@ test("diffusion builder and bare bash blocks enforce neutral palette, frameless 
   assert.doesNotMatch(builderCss, /sgd-builder-setting-layout|sgd-builder-request-direct/);
   assert.match(builderCss, /--sgdb-brand:\s*#D45D44;/);
   assert.match(builderCss, /\.sg-dep-stepper-field\s*\{[^}]*display:\s*inline-flex;/);
-  assert.match(builderCss, /\.sg-dep-stepper\s*\{[^}]*height:\s*28px;[^}]*border-radius:\s*6px;/);
+  assert.match(builderCss, /\.sg-dep-stepper\s*\{[^}]*height:\s*26px;[^}]*border-radius:\s*var\(--sg-radius-control\);/);
   assert.match(builderCss, /\.sgd-builder-select-menu\s*\{[^}]*top:\s*calc\(100% \+ 4px\);/);
   assert.doesNotMatch(builderCss, /overflow-wrap:\s*anywhere/);
 
@@ -897,10 +920,156 @@ test("diffusion builder and bare bash blocks enforce neutral palette, frameless 
   assert.ok(bashStart >= 0);
   const bashCss = css.slice(bashStart);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]\s*\{[^}]*padding-top:\s*36px;[^}]*overflow:\s*hidden;/);
-  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]::before\s*\{[^}]*content:\s*"Command";[^}]*height:\s*36px;[^}]*box-sizing:\s*border-box;[^}]*font-size:\s*12px;[^}]*font-weight:\s*500;/);
+  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]::before\s*\{[^}]*content:\s*"Command";[^}]*height:\s*36px;[^}]*box-sizing:\s*border-box;[^}]*font-size:\s*var\(--sg-text-sm\);[^}]*font-weight:\s*500;/);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \[data-component-part="code-block-root"\]\s*\{[^}]*--code-padding-right:\s*16px;[^}]*border-top-left-radius:\s*0;[^}]*border-top-right-radius:\s*0;/);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \[data-floating-buttons="true"\]\s*\{[^}]*top:\s*5px;[^}]*right:\s*12px;[^}]*z-index:\s*2;/);
   assert.doesNotMatch(bashCss, /display:\s*none|visibility:\s*hidden/);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \.code-block-fade-overlay\s*\{[^}]*top:\s*36px;[^}]*bottom:\s*0;[^}]*height:\s*auto;[^}]*width:\s*48px;[^}]*border-top-right-radius:\s*0;[^}]*opacity:\s*0;/);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]:has\(> \[data-component-part="code-block-root"\]\[data-overflow-x-end\]\) > \.code-block-fade-overlay\s*\{[^}]*opacity:\s*1;/);
+});
+
+test("MAGI-2 builder exposes official, GPTQ INT4 and NVFP4 derivative checkpoints with strict hardware guards", () => {
+  const magi = get("SandAI/MAGI-2.mdx");
+  assert.ok(magi.supportedHardware.includes("rtxpro6000"));
+  assert.ok(magi.supportedHardware.includes("rtx5090"));
+
+  // H200 GPTQ INT4 uses runtime auto-placement (omits redundant --component-residency).
+  const h200Gptq2 = resolve(magi, {
+    hw: "h200",
+    gpus_per_node: 2,
+    checkpoint: "gptq_int4",
+    profile: "gptq_int4",
+  });
+  assert.equal(h200Gptq2.builder.errors.length, 0);
+  assert.ok(h200Gptq2.env.includes("SGLANG_MAGI2_BASE_TIER=gptq_int4"));
+  assert.ok(!h200Gptq2.flags.some((f) => f.startsWith("--component-residency")));
+
+  // RTX PRO 6000 keeps dense layers resident; RTX 5090 streams 0/40 layers.
+  const pro6000Gptq = resolve(magi, {
+    hw: "rtxpro6000",
+    gpus_per_node: 1,
+    checkpoint: "gptq_int4",
+    profile: "gptq_int4",
+  });
+  assert.equal(pro6000Gptq.builder.errors.length, 0);
+  assert.ok(pro6000Gptq.flags.some((f) => f.includes("dit=resident")));
+
+  const rtx5090Nvfp4 = resolve(magi, {
+    hw: "rtx5090",
+    gpus_per_node: 1,
+    checkpoint: "nvfp4_prequant",
+    profile: "nvfp4_w4a4",
+  });
+  assert.equal(rtx5090Nvfp4.builder.errors.length, 0);
+  assert.equal(rtx5090Nvfp4.builder.verification.serve, "offline");
+  assert.ok(rtx5090Nvfp4.env.includes("SGLANG_MAGI2_BASE_TIER=nvfp4_w4a4"));
+  assert.ok(rtx5090Nvfp4.flags.includes("--dit-layerwise-resident-layers 0"));
+
+  // B300 EP4 supports load-time NVFP4 from official checkpoint without SM103 FP8 overlap flag.
+  const b300Nvfp4 = resolve(magi, {
+    hw: "b300",
+    gpus_per_node: 4,
+    checkpoint: "official",
+    profile: "nvfp4_cost",
+  });
+  assert.equal(b300Nvfp4.builder.errors.length, 0);
+  assert.equal(b300Nvfp4.builder.verification.serve, "offline");
+  assert.ok(b300Nvfp4.env.includes("SGLANG_MAGI2_BASE_TIER=nvfp4_cost"));
+  assert.ok(!b300Nvfp4.env.includes("SGLANG_MAGI2_SM103_EP_OVERLAP=1"));
+
+  // Illegal combos must error cleanly.
+  const badB300Gptq = resolve(magi, {
+    hw: "b300",
+    gpus_per_node: 4,
+    checkpoint: "gptq_int4",
+    profile: "gptq_int4",
+  });
+  assert.ok(badB300Gptq.builder.errors.length > 0);
+  const bad5090MultiNvfp4 = resolve(magi, {
+    hw: "rtx5090",
+    gpus_per_node: 2,
+    checkpoint: "nvfp4_prequant",
+    profile: "nvfp4_w4a4",
+  });
+  assert.ok(bad5090MultiNvfp4.builder.errors.length > 0);
+  const bad5090Official = resolve(magi, {
+    hw: "rtx5090",
+    gpus_per_node: 1,
+    checkpoint: "official",
+    profile: "dense",
+  });
+  assert.ok(bad5090Official.builder.errors.length > 0);
+  const badPro6000Official = resolve(magi, {
+    hw: "rtxpro6000",
+    gpus_per_node: 1,
+    checkpoint: "official",
+    profile: "dense",
+  });
+  assert.ok(badPro6000Official.builder.errors.length > 0);
+});
+
+test("diffusion benchmark & quality card stays config-driven and validates MAGI-2 entries and playback invariants", async () => {
+  const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
+  const start = shared.indexOf("const renderDiffusionBenchmarkCard =");
+  const end = shared.indexOf("const buildBenchCommands =", start);
+  assert.ok(start >= 0 && end > start);
+  const diffBenchSrc = shared.slice(start, end);
+  // Shared renderer must remain model-agnostic (zero hardcoded model profile/cache IDs).
+  assert.doesNotMatch(diffBenchSrc, /sel\.profile\s*===|sel\.cache\s*===|"a8w4"|"fp8_dense"|"fp8_sol"/);
+  assert.match(diffBenchSrc, /benchmarks\.referenceMatch/);
+  assert.match(diffBenchSrc, /sgd-spinner/);
+  assert.match(diffBenchSrc, /NotAllowedError/);
+  assert.match(diffBenchSrc, /onPeerWaiting/);
+  assert.match(diffBenchSrc, /onPeerCanPlay/);
+  assert.match(diffBenchSrc, /diffStartingPlayRef/);
+  assert.match(diffBenchSrc, /diffTargetTimeRef/);
+  assert.match(diffBenchSrc, /onSyncFrameReady/);
+  assert.match(diffBenchSrc, /syncDiffVideoEl/);
+  assert.match(diffBenchSrc, /onSeeked=\{onSyncFrameReady\}/);
+  assert.match(diffBenchSrc, /onLoadedData=\{onSyncFrameReady\}/);
+  assert.match(diffBenchSrc, /topology_mode\s*=\s*"auto"/);
+  assert.doesNotMatch(diffBenchSrc, /activeComparison\.kind\s*[!=]==\s*"exact"/);
+  assert.match(diffBenchSrc, /refEl\.load\(\)/);
+  assert.match(diffBenchSrc, /diffSeekSeqRef/);
+
+  const magiCfg = get("SandAI/MAGI-2.mdx");
+  const benchSrc = readFileSync(join(docs, "src/snippets/configs/SandAI/magi-2-base-benchmarks.jsx"), "utf8");
+  const { benchmarks } = await import("data:text/javascript," + encodeURIComponent(benchSrc));
+  assert.equal(benchmarks.kind, "diffusion");
+  assert.ok(Array.isArray(benchmarks.entries) && benchmarks.entries.length > 0);
+  assert.ok(Array.isArray(benchmarks.qualitySamples) && benchmarks.qualitySamples.length >= 2);
+  for (const dimId of benchmarks.workloadDims) {
+    assert.ok(magiCfg.overlayDims.some((d) => d.id === dimId), `unknown workloadDim ${dimId}`);
+  }
+
+  const matchesPartial = (state, spec) =>
+    Object.entries(spec).every(([k, expected]) =>
+      Array.isArray(expected)
+        ? expected.some((v) => String(v) === String(state[k]))
+        : String(state[k]) === String(expected),
+    );
+  const findEntry = (sel) => benchmarks.entries.find((e) => matchesPartial(sel, e.match)) || null;
+
+  for (const entry of benchmarks.entries) {
+    const scalarMatch = Object.fromEntries(
+      Object.entries(entry.match).map(([k, v]) => [k, Array.isArray(v) ? v[0] : v]),
+    );
+    const res = resolve(magiCfg, scalarMatch);
+    assert.equal(res.builder.errors.length, 0, `invalid benchmark entry ${entry.label}: ${res.builder.errors}`);
+    assert.ok(entry.match.quality, `${entry.label} must declare quality gate`);
+    assert.ok(entry.match.checkpoint, `${entry.label} must declare checkpoint`);
+  }
+
+  // Exact quality, TP > 1, and derivative checkpoints must NOT falsely match lossless TP=1 official rows.
+  const b300Base = { hw: "b300", gpus_per_node: 4, checkpoint: "official", tp_size: 1, profile: "dense", mode: "text", clip: "full", cache: "off", quality: "lossless" };
+  assert.ok(findEntry(b300Base));
+  assert.equal(findEntry({ ...b300Base, quality: "exact" }), null);
+  assert.equal(findEntry({ ...b300Base, tp_size: 2 }), null);
+  assert.equal(findEntry({ ...b300Base, checkpoint: "gptq_int4" }), null);
+
+  for (const qs of benchmarks.qualitySamples) {
+    for (const key of ["refVideo", "candVideo", "refPoster", "candPoster"]) {
+      assert.match(qs.comparison[key], /^https:\/\//, `qualitySample ${qs.id} ${key} must use external HTTPS media`);
+    }
+  }
 });
