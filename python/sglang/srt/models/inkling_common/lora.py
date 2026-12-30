@@ -18,7 +18,7 @@ class InklingBatchDenseMLPWithLoRA(InklingBatchDenseMLP):
     def initialize_lora(self, lora_backend: BaseLoRABackend) -> None:
         problems = []
         if (
-            lora_backend.max_loras_per_batch > 1
+            lora_backend.max_device_loras > 1
             and getattr(lora_backend, "name", None) != "triton"
         ):
             problems.append("multi-slot dense LoRA requires the Triton backend")
@@ -237,7 +237,7 @@ class InklingBatchDenseMLPWithLoRA(InklingBatchDenseMLP):
                 use_reduce_scatter,
             )
 
-        from sglang.srt.lora.trtllm_lora_temp.inkling_dense import forward_with_lora
+        from sglang.srt.models.inkling_common.sink_lora import forward_with_lora
 
         return forward_with_lora(
             self,

@@ -11,7 +11,7 @@ It should just work for most official models such as Llama-2/Llama-3.
 If needed, you can also override the chat template when launching the server:
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-2-7b-chat-hf \
   --port 30000 \
   --chat-template llama-2
@@ -35,10 +35,10 @@ You can load the JSON format, which is defined by `conversation.py`.
 }
 ```
 
-For `ADD_COLON_TWO`, set both `sep` and `sep2`. For example, `"sep": " "` adds a space after each user message and `"sep2": "</s>"` adds `</s>` after each completed assistant message.
+For `ADD_COLON_TWO`, set both `sep` and `sep2`. With `"sep": " "` and `"sep2": "</s>"`, each user message ends with a space and each completed assistant message ends with `</s>`.
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-2-7b-chat-hf \
   --port 30000 \
   --chat-template ./my_model_template.json
@@ -49,7 +49,7 @@ python -m sglang.launch_server \
 You can also use the [Jinja template format](https://huggingface.co/docs/transformers/main/en/chat_templating) as defined by Hugging Face Transformers.
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-2-7b-chat-hf \
   --port 30000 \
   --chat-template ./my_model_template.jinja

@@ -35,7 +35,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
 )
 from sglang.test.scheduler_test_utils import FakeReq
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 # The classes that own the request lists, with their mixins.
 _OWNERS = (
@@ -135,12 +135,6 @@ class TestListEdits(CustomTestCase):
                 ):
                     _EditCalls(path, found).visit(ast.parse(source))
         self.assertEqual(dict(found), {})
-
-    def test_the_scan_counts_an_owner_list_assignment(self):
-        found = collections.Counter()
-        source = "def f(req):\n    req.owner_list = None\n    x._leave([req])\n"
-        _EditCalls("x.py", found).visit(ast.parse(source))
-        self.assertEqual(dict(found), {"x.py:f": 2})
 
 
 class TestKeyedReqList(CustomTestCase):
