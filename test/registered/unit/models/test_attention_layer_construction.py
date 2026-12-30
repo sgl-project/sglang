@@ -1,17 +1,19 @@
 """What small real models hand their attention and linear layers at construction."""
 
+import math
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from transformers import Gemma2Config, GPT2Config
+from transformers import Gemma2Config, GPT2Config, Ministral3Config
 
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.models.gemma2 import Gemma2Model
 from sglang.srt.models.gpt2 import GPT2Attention
+from sglang.srt.models.ministral3 import Ministral3Model
 from sglang.srt.runtime_context import get_parallel, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -129,6 +131,38 @@ class TestGpt2KvHeadsUnderTp(_ContextTestCase):
                 attn = GPT2Attention(layer_id=0, config=config)
                 self.assertEqual(attn.attn.tp_k_head_num, attn.c_attn.num_kv_heads)
                 self.assertEqual(attn.attn.tp_v_head_num, attn.c_attn.num_kv_heads)
+
+
+class TestMinistral3QueryScale(_ContextTestCase):
+    def test_query_scale_steps_at_the_checkpoint_original_length(self):
+        """Queries grow by llama_4_scaling_beta at each multiple of the original
+        length in rope_parameters, 8192 for Devstral Small 2."""
+        config = Ministral3Config(
+            hidden_size=32,
+            intermediate_size=48,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            vocab_size=64,
+            max_position_embeddings=32768,
+            rope_parameters={
+                "rope_type": "yarn",
+                "rope_theta": 10000.0,
+                "factor": 4.0,
+                "original_max_position_embeddings": 8192,
+                "llama_4_scaling_beta": 0.1,
+            },
+        )
+        attn = Ministral3Model(config).layers[0].self_attn
+        torch.nn.init.ones_(attn.qkv_proj.weight)
+        queries = []
+        attn.attn.forward = lambda q, k, v, forward_batch: queries.append(q) or q
+        attn.o_proj.forward = lambda x: (x, None)
+        attn.rotary_emb.forward = lambda positions, q, k: (q, k)
+        attn(torch.tensor([8191, 8192]), torch.ones(2, 32), None)
+        before, after = queries[0].flatten(1).float().mean(dim=1).tolist()
+        self.assertAlmostEqual(after / before, 1 + 0.1 * math.log(2), places=2)
 
 
 if __name__ == "__main__":
