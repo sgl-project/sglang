@@ -145,6 +145,11 @@ _EXPORTS: dict[str, str] = {
     "rmsnorm_cast_before_weight_scale_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
     "rmsnorm_cast_before_weight_modulate_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
     "rmsnorm_cast_before_weight_rope_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
+    "can_use_autoencoder_dc_glu_silu_mul_npu": "norm.autoencoder_dc_npu_triton",
+    "can_use_autoencoder_dc_rmsnorm_npu": "norm.autoencoder_dc_npu_triton",
+    "autoencoder_dc_glu_silu_mul_npu": "norm.autoencoder_dc_npu_triton",
+    "autoencoder_dc_rmsnorm_npu": "norm.autoencoder_dc_npu_triton",
+    "is_ascend_950_device": "norm.autoencoder_dc_npu_triton",
     "can_use_wan_norm_silu_post": "norm.wan_norm_silu_post",
     "wan_norm_silu_post": "norm.wan_norm_silu_post",
     "can_use_wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
@@ -731,6 +736,11 @@ _register(
     KernelBackend.TORCH_NPU,
     frozenset({CapabilityRequirement.NPU}),
 )
+for _symbol in (
+    "autoencoder_dc_rmsnorm_npu",
+    "autoencoder_dc_glu_silu_mul_npu",
+):
+    _register(_symbol, KernelBackend.TRITON, frozenset({CapabilityRequirement.NPU}))
 _register("magi2_unpack_bf16", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 _register("usp_merge_heads", KernelBackend.JIT)
 _register(
