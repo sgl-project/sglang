@@ -227,13 +227,15 @@ class DecodePreallocator:
 
     def _window_reach(self, req: Req) -> int:
         """The most rows of a window ``req`` can ever hold: its whole sequence,
-        with the allocation a decode step runs ahead, in whole pages."""
+        with the allocation a decode step runs ahead, in whole pages, plus the
+        headroom pages a speculative step may take past its need."""
+        page_size = self.allocator.page_size
         return ceil_align(
             len(req.origin_input_ids)
             + req.sampling_params.max_new_tokens
             + get_decode_ahead(),
-            self.allocator.page_size,
-        )
+            page_size,
+        ) + get_spec_decode_headroom(page_size)
 
     def demand(
         self,

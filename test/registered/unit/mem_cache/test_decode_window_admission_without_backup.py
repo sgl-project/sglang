@@ -24,11 +24,11 @@ SHORT = 2 * 128
 
 
 @contextmanager
-def _decode_server(backup, page_size=128, draft_tokens=8):
+def _decode_server(backup, page_size=128, draft_tokens=8, algorithm="EAGLE"):
     speculative = {}
     if draft_tokens:
         speculative = dict(
-            speculative_algorithm="EAGLE",
+            speculative_algorithm=algorithm,
             speculative_num_steps=draft_tokens - 1,
             speculative_eagle_topk=1,
             speculative_num_draft_tokens=draft_tokens,
@@ -168,6 +168,30 @@ class TestDecodeWindowAdmissionWithoutBackup(unittest.TestCase):
             # A take of this pass, counted before it is listed, grows to the ceiling.
             decode = _Decode(pool, 64, taking=1)
             self.assertEqual(decode.admit_requests(100, 16), (pool - CEILING) // SHORT)
+
+    def test_headroom_pages_a_speculative_step_may_take_are_charged(self):
+        # DFlash extends a decoding request past its need by the headroom pages
+        # on a step that allocates anyway, whatever its length. The ceiling
+        # counts them; so must a held request's reach, or admission
+        # under-reserves for it where a retraction aborts.
+        pool, headroom = 40 * TAIL, 2 * 128
+        with (
+            envs.SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES.override(2),
+            _decode_server("none", algorithm="DFLASH"),
+        ):
+            decode = _Decode(pool, 64)
+            memory = decode.memory
+            self.assertEqual(
+                memory._decode_window_ceilings()["swa"], CEILING + headroom
+            )
+            self.assertEqual(
+                memory._window_reach(decode._request(100, 16)), SHORT + headroom
+            )
+            self.assertEqual(decode.admit_requests(100, 16, limit=64), 64)
+            self.assertEqual(
+                decode.admit_requests(),
+                (pool - 64 * (SHORT + headroom)) // (CEILING + headroom),
+            )
 
     def test_the_ceiling_covers_what_the_capacity_check_counts(self):
         # The check precedes the step's retirement, so it counts more rows than a
