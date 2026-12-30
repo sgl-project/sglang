@@ -774,13 +774,16 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
         answer_frame: Optional[str] = None,
     ) -> Tuple[str, str]:
         key_type, key_string = key
-        if not self._is_framed(key_type):
+        variants = []
+        if self._is_framed(key_type):
+            if answer_frame == ANSWER_FRAME_OFF:
+                return (f"{key_type}:{_UNFRAMED_VARIANT}", key_string)
+            if self._answer_frame.ends_in_open_answer_block(input_ids):
+                return (f"{key_type}:{_OPEN_ANSWER_VARIANT}", key_string)
+            if answer_frame == ANSWER_FRAME_ALLOWS_TOOLS:
+                variants.append(_TOOLS_VARIANT)
+        elif not self._may_cap_tag(key_type):
             return key
-        if answer_frame == ANSWER_FRAME_OFF:
-            return (f"{key_type}:{_UNFRAMED_VARIANT}", key_string)
-        if self._answer_frame.ends_in_open_answer_block(input_ids):
-            return (f"{key_type}:{_OPEN_ANSWER_VARIANT}", key_string)
-        variants = [_TOOLS_VARIANT] if answer_frame == ANSWER_FRAME_ALLOWS_TOOLS else []
         # Mirrors the strict wrapper, which applies a request budget only while filtering.
         if self.enable_token_filter and thinking_budget is not None:
             budget = max(thinking_budget, -1)
@@ -794,6 +797,13 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
         return (
             self._answer_frame is not None
             and key_type in self._answer_frame.framed_key_types
+        )
+
+    def _may_cap_tag(self, key_type: str) -> bool:
+        return (
+            key_type == "structural_tag"
+            and self._answer_frame is not None
+            and self._answer_frame.caps_owned_tags
         )
 
     def get_cached_or_future_value(
@@ -841,28 +851,29 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
             and self._answer_frame is not None
             and self._answer_frame.owns_turn(key[1])
         )
+        if owns_turn and self._may_cap_tag(key[0]):
+            # The tag names the reasoning messages, so it carries their cap. A count
+            # outside of it would also run through a turn that skips the reasoning.
+            tag = self._answer_frame.cap_thinking(key[1], self._thinking_cap(variant))
+            if tag == key[1]:
+                return ret
+            return self.grammar_backend._init_value_dispatch((key[0], tag), reasoning)
         if owns_turn and not self.enable_strict_thinking:
             return ret
-        obj = self._make_grammar_object(ret, reasoning)
-        if owns_turn:
-            # Strict thinking still filters the reasoning that the tag describes.
-            obj.set_reasoning_in_grammar()
-        return obj
+        return self._make_grammar_object(ret, reasoning)
+
+    def _thinking_cap(self, variant: str) -> int:
+        for part in variant.split(","):
+            if part.startswith(_THINK_BUDGET_VARIANT):
+                return int(part.removeprefix(_THINK_BUDGET_VARIANT))
+        return self.max_think_tokens if self.enable_strict_thinking else -1
 
     def _frame_answer(
         self, grammar: BaseGrammarObject, variant: str
     ) -> Optional[BaseGrammarObject]:
         variants = variant.split(",") if variant else []
         in_answer_block = _OPEN_ANSWER_VARIANT in variants
-        budget = next(
-            (v for v in variants if v.startswith(_THINK_BUDGET_VARIANT)), None
-        )
-        if budget is not None:
-            max_think_tokens = int(budget.removeprefix(_THINK_BUDGET_VARIANT))
-        elif self.enable_strict_thinking:
-            max_think_tokens = self.max_think_tokens
-        else:
-            max_think_tokens = -1
+        max_think_tokens = self._thinking_cap(variant)
         return self.grammar_backend.compile_framed_grammar(
             grammar,
             lambda content: self._answer_frame.structural_tag(

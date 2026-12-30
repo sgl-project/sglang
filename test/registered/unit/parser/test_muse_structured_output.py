@@ -111,10 +111,10 @@ def reasoner():
     return _reasoner()
 
 
-def _accepts(reasoner, mode, turn, key=KEY):
+def _accepts(reasoner, mode, turn, key=KEY, budget=None):
     """Whether the request grammar for ``mode`` admits ``turn``, then <|eot|>."""
     key = reasoner.get_request_grammar_key(
-        key, input_ids=[], thinking_budget=None, answer_frame=mode
+        key, input_ids=[], thinking_budget=budget, answer_frame=mode
     )
     grammar = reasoner._init_value_dispatch(key, reasoning=True)
     for token_id in _encode(turn) + [MUSE_SPECIAL_TOKEN_IDS[EOT]]:
@@ -240,6 +240,51 @@ def test_forced_tool_choice_admits_only_calls(
     ):
         assert key is not None, "forced choice produced no grammar"
         assert _accepts(forced_reasoner, None, turn, key) is admitted
+
+
+@pytest.fixture(scope="module")
+def capped_reasoner():
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setenv("SGLANG_MAX_THINK_TOKENS", str(len("Plan.")))
+        return _reasoner(strict_thinking=True)
+
+
+@pytest.mark.parametrize(
+    ("private", "budget", "admitted"),
+    [
+        # No reasoning at all: the call is longer than any of these caps.
+        ("", None, True),
+        ("", 0, True),
+        # The cap holds for the body of each message, not for the header.
+        (REASONING, None, True),
+        (REASONING + REASONING, None, True),
+        (REASONING.replace("Plan.", "Plans."), None, False),
+        (REASONING + REASONING.replace("Plan.", "Plans."), None, False),
+        (COMMENTARY, None, False),
+        # A request budget replaces the server's cap.
+        (COMMENTARY, len("Working."), True),
+        (COMMENTARY, -1, True),
+        (REASONING, len("Plan"), False),
+    ],
+)
+def test_thinking_cap_limits_messages_before_forced_calls_not_the_calls(
+    capped_reasoner, private, budget, admitted
+):
+    """A turn may skip the reasoning; a cap that counts the call instead leaves
+    <|eom|> as its only end and forces another call."""
+    for key, more_calls in (
+        (_forced_calls_key("required"), True),
+        (_forced_calls_key("f"), True),
+        (_forced_calls_key("required", parallel=False), False),
+    ):
+        for turn, allowed in (
+            (private + _call("f"), True),
+            (_call("f") + NEXT + private + _call("f"), more_calls),
+        ):
+            accepted = _accepts(capped_reasoner, None, turn, key, budget)
+            assert accepted is (admitted and allowed)
+    # The JSON answer frame caps the same messages.
+    assert _accepts(capped_reasoner, None, private + ANSWER, budget=budget) is admitted
 
 
 @pytest.mark.parametrize("name", ["R&D", "user"])

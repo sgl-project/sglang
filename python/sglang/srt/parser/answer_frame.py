@@ -41,6 +41,9 @@ class AnswerFrame:
     # serving layer passes it to the template, and leaves a request unframed when
     # the template does not read it.
     reads_format_from_template: bool = False
+    # Whether a structural tag that owns the turn takes the thinking cap itself,
+    # through ``cap_thinking``, instead of leaving it to strict thinking.
+    caps_owned_tags: bool = False
 
     def framing_token_ids(self) -> List[int]:
         """Token IDs that may only match as frame tokens, never as content text."""
@@ -65,6 +68,10 @@ class AnswerFrame:
 
     def owns_turn(self, structural_tag: str) -> bool:
         """Whether this structural tag already frames the whole turn itself."""
+        raise NotImplementedError()
+
+    def cap_thinking(self, structural_tag: str, max_think_tokens: int) -> str:
+        """A tag that owns the turn, with its thinking capped as in the frame's own."""
         raise NotImplementedError()
 
 
@@ -290,6 +297,11 @@ def muse_forced_calls_structural_tag(names: Sequence[str], *, parallel: bool) ->
     return _structural_tag(elements)
 
 
+def _drop_nulls(fields: dict) -> dict:
+    # Serializing a tag adds its unset fields as nulls.
+    return {k: v for k, v in fields.items() if v is not None}
+
+
 class MuseAnswerFrame(AnswerFrame):
     """Any number of ``to=self`` (reasoning) and ``to=commentary`` (visible
     preamble) messages, then the ``to=user`` answer holding the constrained
@@ -298,6 +310,7 @@ class MuseAnswerFrame(AnswerFrame):
 
     framed_key_types = ("json", "regex", "ebnf")
     reads_format_from_template = True
+    caps_owned_tags = True
 
     def framing_token_ids(self) -> List[int]:
         return [
@@ -365,10 +378,18 @@ class MuseAnswerFrame(AnswerFrame):
 
     def owns_turn(self, structural_tag: str) -> bool:
         # The tag of forced calls also describes the reasoning before them.
-        # Serializing a tag adds its unset fields as nulls.
-        tag = json.loads(
-            structural_tag,
-            object_hook=lambda d: {k: v for k, v in d.items() if v is not None},
-        )
+        tag = json.loads(structural_tag, object_hook=_drop_nulls)
         elements = tag.get("format", {}).get("elements")
         return bool(elements) and elements[0] == _muse_private_messages()
+
+    def cap_thinking(self, structural_tag: str, max_think_tokens: int) -> str:
+        if max_think_tokens < 0:
+            return structural_tag
+        uncapped = _muse_private_messages()
+        capped = _muse_private_messages(max_think_tokens)
+
+        def cap(fields: dict) -> dict:
+            fields = _drop_nulls(fields)
+            return capped if fields == uncapped else fields
+
+        return json.dumps(json.loads(structural_tag, object_hook=cap))
