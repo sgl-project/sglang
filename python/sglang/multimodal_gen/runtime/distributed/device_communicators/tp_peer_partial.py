@@ -35,12 +35,17 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_mult
     _member_devices,
     _StreamMemOps,
 )
+from sglang.multimodal_gen.runtime.distributed.rank_wire import (
+    export_peer_tensor,
+    open_peer_tensor,
+)
 from sglang.multimodal_gen.runtime.layers.linear import (
     RowParallelLinear,
     UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.device_errors import is_out_of_memory_error
+from sglang.srt.utils.media_collectives import gather_values
 
 logger = logging.getLogger(__name__)
 
@@ -56,31 +61,21 @@ def _open_peer(t: torch.Tensor | None, group, rank: int) -> torch.Tensor:
     local error is raised only after it: a rank that left early would pair its
     next collective with the peer's exchange.
     """
-    from torch.multiprocessing.reductions import reduce_tensor
 
     handle, error = None, None
     try:
         if t is None:
             raise _Unsupported("this rank has no buffer to export")
-        handle = reduce_tensor(t)
+        handle = export_peer_tensor(t)
     except Exception as e:
         error = e
     handles: list = [None, None]
-    dist.all_gather_object(handles, handle, group=group)
+    gather_values(handles, handle, group=group)
     if error is not None:
         raise error
     if handles[1 - rank] is None:
         raise _Unsupported("the peer rank could not export its buffer")
-    fn, args = handles[1 - rank]
-    dev = torch.cuda.current_device()
-    args = list(args)
-    for i, v in enumerate(args):
-        if isinstance(v, torch.device):
-            args[i] = torch.device(f"cuda:{dev}")
-        elif isinstance(v, int) and i == 6:
-            # rebuild_cuda_tensor positional device index
-            args[i] = dev
-    return fn(*args)
+    return open_peer_tensor(handles[1 - rank])
 
 
 # How long a rank waits for the peer's probe write before giving up on the path.

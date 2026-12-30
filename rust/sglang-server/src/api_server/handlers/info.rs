@@ -174,6 +174,7 @@ impl CoreHandle {
                 .map(|endpoint| DpListener {
                     dp_rank: endpoint.dp_rank,
                     url: endpoint.endpoint.clone(),
+                    tls_url: endpoint.tls_endpoint.clone(),
                 })
                 .collect()
         } else {
