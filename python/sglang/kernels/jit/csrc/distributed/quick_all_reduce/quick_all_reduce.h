@@ -1,5 +1,5 @@
-// JIT copy of sgl-kernel's kernels/aot/csrc/allreduce/quick_all_reduce.h: the same DeviceComms and
-// buffers, launching the INT4 / INT8 TP4 two-shot of quick_all_reduce.cuh.
+// JIT copy of sgl-kernel's kernels/aot/csrc/allreduce/quick_all_reduce.h: the same DeviceComms,
+// but with buffers of the message limit, launching the INT4 / INT8 TP4 two-shot of quick_all_reduce.cuh.
 #pragma once
 
 #include <hip/hip_runtime.h>

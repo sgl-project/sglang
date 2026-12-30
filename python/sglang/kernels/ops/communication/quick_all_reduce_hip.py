@@ -1,7 +1,7 @@
 """JIT build of sgl-kernel's ROCm quick all-reduce ``qr_*`` calls, for INT4 and INT8 at TP4.
 
 The two-shot kernel (kernels/jit/csrc/distributed/quick_all_reduce/) is laid out for latency but
-keeps sgl-kernel's buffer sizes, flags and arithmetic, so on bf16 cast to fp16 its outputs
+keeps sgl-kernel's flags and arithmetic, so on bf16 cast to fp16 its outputs
 match bitwise. Asked for INT4, it runs the all-reduces below
 SGLANG_ROCM_QUICK_REDUCE_INT8_BELOW_MB (64 MiB) in INT8. A group it does not serve (not gfx950,
 another world size or level, no bf16 -> fp16 cast) gets sgl-kernel's quick all-reduce. It reduces

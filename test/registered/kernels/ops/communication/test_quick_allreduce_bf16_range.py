@@ -50,9 +50,14 @@ def _run_bf16_range_test(rank: int, world_size: int, port: int) -> None:
         ]
         for quant_mode in ("FP", "INT8", "INT6", "INT4"):
             os.environ["ROCM_QUICK_REDUCE_QUANTIZATION"] = quant_mode
+            # Every rank has let go of the last group's buffers.
+            dist.barrier()
+            free = torch.cuda.mem_get_info()[0]
             quick_all_reduce = QuickAllReduce(group=dist.group.WORLD, device=device)
             assert not quick_all_reduce.disabled
             assert quick_all_reduce.use_fp16_kernels
+            # Allocated before the KV pool, which gets that much less.
+            assert free - torch.cuda.mem_get_info()[0] < 256 << 20, f"{quant_mode=}"
             try:
                 for case_name, value, mixed in cases:
                     inp = torch.full(
@@ -76,6 +81,12 @@ def _run_bf16_range_test(rank: int, world_size: int, port: int) -> None:
                             atol=0,
                             msg=lambda msg: f"{quant_mode=} {case_name=}\n{msg}",
                         )
+                # 4096 tiles of 32 KB, more than one for each workgroup and its buffer slot.
+                tiles = 2.0 ** (torch.arange(4096, device=device) % 7)
+                inp = tiles.to(torch.bfloat16).repeat_interleave(1 << 14)
+                dist.barrier()
+                out = quick_all_reduce.quick_all_reduce(inp)
+                assert torch.equal(out, inp * world_size), f"{quant_mode=}"
             finally:
                 quick_all_reduce.close()
     finally:

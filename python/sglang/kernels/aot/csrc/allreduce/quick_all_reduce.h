@@ -67,7 +67,7 @@ __global__ __quickreduce_launch_bounds_two_shot__ static void allreduce_prototyp
         dbuffer_list,                                                     \
         data_offset,                                                      \
         d_flag_counters,                                                  \
-        this->kMaxProblemSize);                                           \
+        kPhaseBytes);                                                     \
   } else if (world_size == 4) {                                           \
     using LineCodec = __codec<T, 4>;                                      \
     using AllReduceKernel = AllReduceTwoshot<T, LineCodec, cast_bf2half>; \
@@ -85,7 +85,7 @@ __global__ __quickreduce_launch_bounds_two_shot__ static void allreduce_prototyp
         dbuffer_list,                                                     \
         data_offset,                                                      \
         d_flag_counters,                                                  \
-        this->kMaxProblemSize);                                           \
+        kPhaseBytes);                                                     \
   } else if (world_size == 8) {                                           \
     using LineCodec = __codec<T, 8>;                                      \
     using AllReduceKernel = AllReduceTwoshot<T, LineCodec, cast_bf2half>; \
@@ -103,7 +103,7 @@ __global__ __quickreduce_launch_bounds_two_shot__ static void allreduce_prototyp
         dbuffer_list,                                                     \
         data_offset,                                                      \
         d_flag_counters,                                                  \
-        this->kMaxProblemSize);                                           \
+        kPhaseBytes);                                                     \
   }
 
 enum QuickReduceQuantLevel {
@@ -116,6 +116,10 @@ enum QuickReduceQuantLevel {
 struct DeviceComms {
   // Max problem size is 2GB (in bytes) or half of uint32_t max value.
   int64_t kMaxProblemSize = static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1;
+
+  // A workgroup sends all of its tiles through one slot, so a phase needs kMaxNumBlocks
+  // slots whatever the message size.
+  static constexpr int64_t kPhaseBytes = int64_t{kMaxNumBlocks} * kTileSize;
 
   // Max TP-8
   static int constexpr kMaxWorldSize = 8;
@@ -144,10 +148,8 @@ struct DeviceComms {
     if (max_problem_size.has_value() && max_problem_size.value() > 0) {
       this->kMaxProblemSize = max_problem_size.value();
     }
-    // Allocate buffer size for worst case: F16 2-stage buffer.
     uint32_t flags_buffer_size = 2 * world_size * kMaxNumBlocks * sizeof(uint32_t);
-    static int64_t data_buffer_size = 2 * this->kMaxProblemSize;
-    int64_t total_buffer_size = flags_buffer_size + data_buffer_size;
+    int64_t total_buffer_size = flags_buffer_size + 2 * kPhaseBytes;
     data_offset = flags_buffer_size;
     HIP_CHECK(hipExtMallocWithFlags((void**)&dbuffer, total_buffer_size, hipDeviceMallocUncached));
 
