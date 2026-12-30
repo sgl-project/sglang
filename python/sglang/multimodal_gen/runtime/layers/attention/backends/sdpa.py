@@ -653,7 +653,9 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             extra_impl_args.get("packed_trailing_padding", False)
         )
         capability = (
-            torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+            torch.cuda.get_device_capability()
+            if torch.cuda.is_available() and torch.version.hip is None
+            else None
         )
         self._is_sm100 = capability is not None and capability[0] == 10
         self._is_sm100_b200 = capability == (10, 0)
@@ -680,7 +682,7 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             if self._is_sm100_b200
             else None
         )
-        if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+        if capability is not None and capability[0] >= 10:
             set_fa_ver(4)
         self.cudnn_impl = CudnnSDPAImpl(
             num_heads=num_heads,

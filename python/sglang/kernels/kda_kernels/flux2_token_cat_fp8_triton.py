@@ -92,7 +92,8 @@ def try_flux2_token_cat_fp8(
     ):
         return None
     if (
-        torch.cuda.is_current_stream_capturing()
+        torch.version.hip is not None
+        or torch.cuda.is_current_stream_capturing()
         or torch.cuda.get_device_capability(attention.device)[0] < 10
     ):
         return None

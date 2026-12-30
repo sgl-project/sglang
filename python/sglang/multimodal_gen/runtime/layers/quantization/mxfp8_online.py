@@ -124,6 +124,7 @@ class MXFP8OnlineLinearMethod(Fp8LinearMethod):
         layer.mxfp8 = (
             not self.use_marlin
             and can_use_mxfp8_swizzled(layer.weight)
+            and torch.version.hip is None
             and torch.cuda.get_device_capability(layer.weight.device)[0] >= 10
             and layer.weight.shape[0] % 16 == 0
         )

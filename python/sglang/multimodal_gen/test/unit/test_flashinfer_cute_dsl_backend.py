@@ -228,6 +228,7 @@ def _make_dynamic_impl(
     with (
         patch("torch.cuda.is_available", return_value=True),
         patch("torch.cuda.get_device_capability", return_value=cap),
+        patch.object(torch.version, "hip", None),
         patch(
             "sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn.set_fa_ver"
         ),

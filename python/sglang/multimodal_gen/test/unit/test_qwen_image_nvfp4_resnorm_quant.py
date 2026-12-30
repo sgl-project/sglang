@@ -20,6 +20,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ("capability", "cuda_version", "separate_bias", "expected"),
     [
         ((12, 0), None, False, False),
+        ((10, 3), None, True, False),
         ((12, 0), "13.0", False, True),
         ((12, 0), "13.0", True, False),
         ((10, 3), "13.0", False, False),
