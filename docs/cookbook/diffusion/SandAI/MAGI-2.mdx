@@ -159,7 +159,7 @@ Start with one Ulysses rank per device on a single node. The picker uses this la
     <tr><td>8 × H200</td><td>fa</td><td>24/40</td><td><code>fp8_experts_sm90</code></td><td>40/40</td></tr>
     <tr><td>8 × MI355X</td><td>aiter</td><td>40/40</td><td><code>fp8_mxfp8attn</code></td><td>40/40</td></tr>
     <tr><td>4 × MI350X</td><td>aiter</td><td>30/40</td><td><code>fp8_mxfp8attn</code></td><td>40/40</td></tr>
-    <tr><td><a href="#launch-examples">8 × Ascend 950</a></td><td>ascend_sparse_attn</td><td>—</td><td><code>{"--quantization mxfp8"}</code></td><td>30/40</td></tr>
+    <tr><td><a href="#launch-examples">8 × Ascend 950</a></td><td>ascend_sparse_attn</td><td>12/40</td><td><code>{"--quantization mxfp8"}</code></td><td>30/40</td></tr>
   </tbody>
 </table>
 
@@ -227,7 +227,7 @@ Select the server profile in the picker and restart the server when you change i
 <table>
   <thead><tr><th>Profile</th><th>4 × B300 or 4/8 × H200</th><th>8 × MI355X</th><th>8 × Ascend 950</th><th>Request settings</th></tr></thead>
   <tbody>
-    <tr><td>Reference</td><td>BF16 dense</td><td>BF16 dense</td><td>—</td><td><code>lossless</code>, cache off</td></tr>
+    <tr><td>Reference</td><td>BF16 dense</td><td>BF16 dense</td><td>Streamed BF16</td><td>Cache off. Use <code>high</code> on Ascend and <code>lossless</code> on GPUs.</td></tr>
     <tr><td>Balanced</td><td>FP8 experts + FlashAttention (FA)</td><td>FP8 experts + AITER MXFP8 attention</td><td>MXFP8 streamed</td><td><code>high</code></td></tr>
     <tr><td>Fast</td><td>FP8 + Sol</td><td>A8W4 experts (MXFP4) + AITER MXFP8 attention</td><td>MXFP8 + MXFP4 ×16</td><td><code>high</code></td></tr>
   </tbody>
@@ -235,7 +235,7 @@ Select the server profile in the picker and restart the server when you change i
 
 On NVIDIA and AMD, use `"scm_preset": "magi2_s5"` for Balanced and Fast. The cache alias `"fast"` selects a different schedule with six skipped steps.
 
-- **Ascend 950** uses sparse attention with sparsity 0.8. Start with Cache-DiT off, then try the [adaptive threshold request](#ascend-request).
+- **Ascend 950** uses sparse attention with sparsity 0.8. For the BF16 reference, use [Streamed BF16](#launch-examples) with `"quality": "high"`. Start with Cache-DiT off, then try the [optional adaptive settings](#ascend-request).
 - **NVIDIA Fast** uses [Sol](#try-sol-on-nvidia-gpus) with `tau=1.0`. Keep the first 3 steps dense on four B300s, 4 on eight H200s or 2 on four H200s. The four-H200 configuration uses 16 resident layers.
 - **MI355X Fast** uses `mxfp4_fast` to reduce expert memory. If memory is not a limit, [Sol on 8× MI355X](#sol-mi355x) was faster on our 10-second text clip. Both AMD profiles use MXFP8 video attention with BF16 for audio and text. Balanced (`fp8_mxfp8attn`) also keeps attention in BF16 for the first four steps. Prefer it for speech.
 
@@ -461,6 +461,42 @@ sglang serve \
 ```
 
 </Tab>
+<Tab title="Streamed BF16">
+
+**8 × Ascend 950 · BF16 reference**
+
+Keep 12 of 40 DiT blocks on each NPU and stream the remaining 28 from host memory. Use the [waterfall request](#ascend-request) for the 250-frame reference.
+
+```bash
+OMP_NUM_THREADS=64 \
+HCCL_ALGO=mesh \
+PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
+SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1 \
+SGLANG_MAGI2_BASE_TIER=bf16 \
+SGLANG_MAGI2_EXPERT_MXFP4=off \
+sglang serve \
+  --pipeline-class-name Magi2BasePipeline \
+  --model-path "$MODEL_PATH" \
+  --num-gpus 8 \
+  --ulysses-degree 8 \
+  --attention-backend ascend_sparse_attn \
+  --attention-backend-config sparsity=0.8 \
+  --dit-layerwise-offload true \
+  --dit-layerwise-resident-layers 12 \
+  --dit-layerwise-residency-lifetime permanent \
+  --dit-layerwise-residency-policy strided \
+  --dit-offload-prefetch-size 1 \
+  --component-residency text_encoder=component-offload \
+    vae=component-offload \
+    turbo_vae=component-offload \
+    audio_vae=component-offload \
+  --use-fsdp-inference false \
+  --pin-cpu-memory false \
+  --warmup-mode off \
+  2>&1 | tee magi2_ascend_bf16_offload.log
+```
+
+</Tab>
 <Tab title="Resident MXFP4 ×16">
 
 **8 × Ascend 950 · Resident mixed precision**
@@ -526,7 +562,7 @@ sglang serve \
 
 The Ascend defaults shard the text encoder across ranks and leave projection prefetch, striped prefetch and shared expert overlap disabled. To change these defaults, pass a JSON file with `--pipeline-config-path`. Set `npu_shard_text` at the top level and `npu_projection_prefetch`, `npu_striped_prefetch` or `npu_shared_expert_overlap` under `dit_config`. Projection prefetch requires BF16 CPU offload on multiple NPUs.
 
-Use the [waterfall request](#ascend-request) to reproduce the [Ascend measurements](#ascend-950-with-and-without-cache-dit).
+Use the [waterfall request](#ascend-request) to reproduce the [Ascend measurements](#ascend-950-cache-dit-comparison).
 
 </Accordion>
 
@@ -715,7 +751,7 @@ The `magi2_*` presets require 16 steps. For a different step count, omit the pre
 
 ### Ascend request
 
-Generate a 10-second clip at 720p and 25 fps with 16 steps and adaptive Cache-DiT. Quantized Ascend weights require `"quality": "high"`. Use streamed MXFP8 or resident mixed precision for this request. For resident MXFP8, set `num_frames` to `102`.
+Use this request for the three uncached rows in the [Ascend comparison](#ascend-950-cache-dit-comparison). It runs all 16 steps with Cache-DiT disabled. For resident MXFP8, set `num_frames` to `102`.
 
 ```bash
 curl -fsS http://127.0.0.1:30000/v1/videos \
@@ -728,24 +764,28 @@ curl -fsS http://127.0.0.1:30000/v1/videos \
     "fps": 25,
     "num_inference_steps": 16,
     "seed": 42,
-    "enable_cache_dit": true,
-    "cache_dit_params": {
-      "enable_adaptive_rdt": true,
-      "residual_diff_threshold": 0.4,
-      "Fn_compute_blocks": 2,
-      "Bn_compute_blocks": 1,
-      "max_warmup_steps": 4,
-      "enable_taylorseer": true,
-      "taylorseer_order": 2
-    }
+    "enable_cache_dit": false
   }'
 ```
 
-To compare settings on the same prompt and seed, change one option at a time.
+For the cached rows, merge these fields into the request and restart the server before timing the first request.
 
-- **Fixed threshold** — Set `enable_adaptive_rdt` to `false` to keep the threshold at 0.4.
-- **Cache-DiT off** — Set `enable_cache_dit` to `false` and omit `cache_dit_params`.
-- **MXFP8 Ulysses** — Add `"ulysses_comm_quantization": "fp8"` at the top level to quantize communication between ranks. Keep `quality` set to `high`.
+```json
+{
+  "enable_cache_dit": true,
+  "cache_dit_params": {
+    "enable_adaptive_rdt": true,
+    "residual_diff_threshold": 0.4,
+    "Fn_compute_blocks": 2,
+    "Bn_compute_blocks": 1,
+    "max_warmup_steps": 4,
+    "enable_taylorseer": true,
+    "taylorseer_order": 2
+  }
+}
+```
+
+To test FP8 Ulysses, add `"ulysses_comm_quantization": "fp8"` at the top level and keep `quality` set to `high`.
 
 ### Reference image to video with audio (Ref2VA)
 
@@ -758,7 +798,7 @@ In the [Ascend request](#ascend-request), replace the prompt and add `reference_
 }
 ```
 
-For a controlled comparison, keep the image, prompt and seed identical across cache settings. See the [Ref2VA measurements](#ref2va-on-ascend-950).
+For a controlled comparison, keep the image, prompt and seed identical across cache settings.
 
 ## 6. Check speed and quality
 
@@ -766,8 +806,7 @@ For a controlled comparison, keep the image, prompt and seed identical across ca
 
 Each run generated 10 seconds of video with audio at 1280 × 720 and 25 fps (250 frames), using 16 Euler steps and seed 42. Compare profiles on the same hardware. The GPU and NPU runs used different prompts, timers and memory counters.
 
-- **NVIDIA and AMD** used MAGI-2 Base revision `3cd23d8b` and the airport departure board prompt. Speedup and quality metrics use BF16 on the same hardware as the reference. On NVIDIA, BF16 streams some DiT layers from host memory. D2, D3 and D4 indicate the number of initial dense steps.
-- **Ascend 950** used the [waterfall request](#ascend-request) with adaptive Cache-DiT and attention sparsity 0.8. The server reported pipeline time and peak reserved memory for one warm run per profile. Dashes indicate missing BF16 comparisons.
+**NVIDIA and AMD** used MAGI-2 Base revision `3cd23d8b` and the airport departure board prompt. Speedup and quality metrics use BF16 on the same hardware as the reference. On NVIDIA, BF16 streams some DiT layers from host memory. D2, D3 and D4 indicate the number of initial dense steps.
 
 <table>
   <thead><tr><th>Hardware</th><th>Profile</th><th>Time (speedup)</th><th>Peak GiB/device</th><th>PSNR ↑</th><th>LPIPS ↓</th><th>PCM cosine ↑</th></tr></thead>
@@ -784,8 +823,6 @@ Each run generated 10 seconds of video with audio at 1280 × 720 and 25 fps (250
     <tr><td>8 × MI355X</td><td>BF16</td><td>132.99 s (1.00×)</td><td>154.38</td><td>Reference</td><td>0</td><td>1</td></tr>
     <tr><td>8 × MI355X</td><td>FP8 + MXFP8 attention</td><td>68.50 s (1.94×)</td><td>225.80</td><td>19.74 dB</td><td>0.2670</td><td>0.9832</td></tr>
     <tr><td>8 × MI355X</td><td>A8W4 + AITER</td><td>56.58 s (2.35×)</td><td>88.98</td><td>18.62 dB</td><td>0.2977</td><td>0.4133</td></tr>
-    <tr><td>8 × Ascend 950</td><td>Streamed MXFP8</td><td>111.82 s</td><td>85.60</td><td>—</td><td>—</td><td>—</td></tr>
-    <tr><td>8 × Ascend 950</td><td>Resident MXFP8 + MXFP4 ×16</td><td>88.39 s</td><td>88.33</td><td>—</td><td>—</td><td>—</td></tr>
   </tbody>
 </table>
 
@@ -793,44 +830,36 @@ On four B300s, D2 finished in 119.36 s with PCM cosine 0.8255. D3 retained more 
 
 On eight MI355Xs, Fast reduced peak allocation from 225.80 to 88.98 GiB per GPU and saved 11.92 s over Balanced. PCM cosine fell from 0.9832 to 0.4133 on this prompt. Listen to both clips to assess speech quality. Balanced exceeded BF16 peak memory because it retained a BF16 copy of the experts for non-video tokens.
 
-### Ascend 950 with and without Cache-DiT
+<Accordion title="GPU measurement method and warmup">
+- **Software** used Transformers 5.19.0 and PyTorch 2.15.0+cu134 on NVIDIA or 2.11.0+rocm10.0.0 on AMD. The eight-GPU MI355X runs enabled `SGLANG_ROCM_MHA_V4=1`.
+- **Timing** measures the slowest rank from pipeline entry through audio and video decoding. It excludes model loading, HTTP and MP4 encoding. Each row is a single observation following a shorter request. The B300 Sol row uses a repeat (144.47 s on the first request after reloading). Four H200s ran D2 first. Eight H200s ran D4 after D2. Warm each configuration separately before comparing steady-state latency.
+- **Memory** is the highest `torch.cuda.max_memory_allocated()` across ranks. It excludes unused allocator reservations and external buffers. Caching video KV can increase memory use even with smaller weights.
+- **Quality** compares against the same input on the same hardware in BF16 before encoding. PSNR uses global RGB error over all frames. LPIPS uses AlexNet v0.1 on 25 evenly spaced full-resolution frames. PCM cosine compares aligned stereo waveforms. These metrics measure similarity to one output. Listen to the audio and check identity and motion separately.
+</Accordion>
 
-The text-to-video runs used the [waterfall request](#ascend-request) on eight Ascend 950 NPUs with 16 steps and FP8 Ulysses disabled. Qwen and the VAEs used component offload. Streamed MXFP8 kept 30 of 40 DiT blocks resident. The mixed profiles kept all 40 blocks resident and used MXFP4 for routed experts in the indicated number of blocks.
+### Ascend 950 Cache-DiT comparison
 
-**Cache-DiT skipped full computation on 8 of 16 steps** in these cached runs. Reuse depends on the prompt. At 250 frames, adaptive caching reduced warm latency from 153.31 s to 88.39 s with 16 mixed-precision blocks.
+All six runs used eight Ascend 950 NPUs, the [waterfall request](#ascend-request), seed 42, 250 frames at 1280 × 720 and 25 fps, 16 Euler steps and attention sparsity 0.8. Each measurement covers the first request after a fresh server start with warmup disabled.
 
-**102 frames**
+**Cache speedup** compares each profile with its own uncached time. **Quality scores** use the same uncached BF16 clip as the reference for all six runs.
 
 <table>
-  <thead><tr><th>DiT</th><th>Cache-DiT</th><th>Cold (s)</th><th>Warm (s)</th><th>Cold peak (GiB)</th><th>Warm peak (GiB)</th></tr></thead>
+  <thead><tr><th>Profile</th><th>Cache-DiT</th><th>Cold time</th><th>Cache speedup</th><th>Peak GiB/NPU</th><th>PSNR ↑</th><th>LPIPS ↓</th><th>PCM cosine ↑</th></tr></thead>
   <tbody>
-    <tr><td>Resident MXFP8</td><td>Off</td><td>70.97</td><td>50.91</td><td>83.77</td><td>83.78</td></tr>
-    <tr><td>Resident MXFP8</td><td>Adaptive</td><td>50.30</td><td>29.93</td><td>84.29</td><td>84.30</td></tr>
-    <tr><td>Streamed MXFP8</td><td>Off</td><td>100.81</td><td>92.76</td><td>68.95</td><td>68.96</td></tr>
-    <tr><td>Streamed MXFP8</td><td>Adaptive</td><td>72.62</td><td>57.16</td><td>68.95</td><td>70.56</td></tr>
-    <tr><td>Resident MXFP4 ×16</td><td>Off</td><td>63.74</td><td>50.35</td><td>71.68</td><td>71.72</td></tr>
-    <tr><td>Resident MXFP4 ×16</td><td>Adaptive</td><td>44.91</td><td>30.86</td><td>72.77</td><td>72.78</td></tr>
+    <tr><td>Streamed BF16</td><td>Off</td><td>443.62 s</td><td>1.00×</td><td>63.00</td><td>Reference</td><td>0</td><td>1</td></tr>
+    <tr><td>Streamed BF16</td><td>On</td><td>248.09 s</td><td>1.79×</td><td>79.23</td><td>31.08 dB</td><td>0.0918</td><td>0.9883</td></tr>
+    <tr><td>Streamed MXFP8</td><td>Off</td><td>208.26 s</td><td>1.00×</td><td>69.77</td><td>20.45 dB</td><td>0.3835</td><td>0.9891</td></tr>
+    <tr><td>Streamed MXFP8</td><td>On</td><td>128.04 s</td><td>1.63×</td><td>85.59</td><td>20.53 dB</td><td>0.3880</td><td>0.9749</td></tr>
+    <tr><td>Resident MXFP8 + MXFP4 ×16</td><td>Off</td><td>166.39 s</td><td>1.00×</td><td>72.50</td><td>20.55 dB</td><td>0.3852</td><td>0.9880</td></tr>
+    <tr><td>Resident MXFP8 + MXFP4 ×16</td><td>On</td><td>101.47 s</td><td>1.64×</td><td>88.32</td><td>20.51 dB</td><td>0.3927</td><td>0.9768</td></tr>
   </tbody>
 </table>
 
-**250 frames**
+Streamed BF16 kept 12 of 40 DiT blocks on each NPU, streamed MXFP8 kept 30 and mixed precision kept all 40. All runs used Ulysses degree 8 with FP8 communication disabled and component offload for the text encoder and VAEs. Peak memory is reserved memory per NPU.
 
-<table>
-  <thead><tr><th>DiT</th><th>Cache-DiT</th><th>Cold (s)</th><th>Warm (s)</th><th>Cold peak (GiB)</th><th>Warm peak (GiB)</th></tr></thead>
-  <tbody>
-    <tr><td>Streamed MXFP8</td><td>Off</td><td>208.26</td><td>195.03</td><td>69.77</td><td>69.78</td></tr>
-    <tr><td>Streamed MXFP8</td><td>Adaptive</td><td>128.04</td><td>111.82</td><td>85.59</td><td>85.60</td></tr>
-    <tr><td>Resident MXFP4 ×16</td><td>Off</td><td>166.39</td><td>153.31</td><td>72.50</td><td>72.51</td></tr>
-    <tr><td>Resident MXFP4 ×16</td><td>Adaptive</td><td>101.47</td><td>88.39</td><td>88.32</td><td>88.33</td></tr>
-    <tr><td>Resident MXFP4 ×12</td><td>Fast</td><td>91.33</td><td>78.13</td><td>88.48</td><td>86.65</td></tr>
-  </tbody>
-</table>
+Both cached quantized runs skipped full computation on **8 of 16 steps**. The cached BF16 run has no recorded skip count.
 
-To reproduce the timings, start a fresh server with warmup disabled for each configuration. Send the same request twice. The first request is cold and the second is warm.
-
-- **Off** runs all 16 steps. Set `enable_cache_dit` to `false` and omit `cache_dit_params`.
-- **Adaptive** uses the [Ascend request](#ascend-request) with four warmup steps and a threshold of 0.4.
-- **Fast** changes both the expert precision and the cache settings. Launch the mixed profile with `SGLANG_MAGI2_EXPERT_MXFP4=gate_up_down:12`. Set `Fn_compute_blocks` to `1`, `Bn_compute_blocks` to `0`, `max_warmup_steps` to `1` and `residual_diff_threshold` to `0.23`. Keep adaptive RDT and second-order TaylorSeer enabled. This configuration differs from the fixed `"fast"` preset.
+We measured global RGB PSNR over all 250 decoded frames, AlexNet LPIPS v0.1 on 25 evenly spaced full-resolution frames and PCM cosine over 10 seconds of aligned 44.1 kHz stereo audio. These scores include MP4 compression. The NVIDIA and AMD scores use outputs before encoding.
 
 <Accordion title="Verify Ascend mixed precision in the server log">
 
@@ -844,29 +873,6 @@ grep -E 'routed experts in|using mhMoE|declined input|using EagleQBSA|packed MXF
 - `using EagleQBSA mix` reports the sparse attention settings and how many KV blocks each row keeps.
 - `packed MXFP8 Ulysses executed` appears only when you opt into FP8 communication and the packed path runs.
 
-</Accordion>
-
-#### Ref2VA on Ascend 950
-
-These warm requests used one reference image, eight Ascend 950 NPUs, 1280 × 720 at 25 fps, seed 42 and 16 steps. **Cache-DiT skipped full computation on 7 of 16 steps** in each cached run. The uncached and Fast requests used a longer prompt than Adaptive, so the timings reflect both prompt and configuration differences.
-
-<table>
-  <thead><tr><th>Frames</th><th>DiT</th><th>Off (s)</th><th>Adaptive (s)</th><th>Fast (s)</th><th>Peak with cache (GiB)</th></tr></thead>
-  <tbody>
-    <tr><td>102</td><td>Resident MXFP8</td><td>55.76</td><td>36.69</td><td>—</td><td>85.24</td></tr>
-    <tr><td>102</td><td>Streamed MXFP8</td><td>84.16</td><td>56.33</td><td>—</td><td>70.97</td></tr>
-    <tr><td>102</td><td>Resident MXFP4 ×16</td><td>52.30</td><td>34.83</td><td>—</td><td>73.13</td></tr>
-    <tr><td>250</td><td>Streamed MXFP8</td><td>199.04</td><td>116.85</td><td>—</td><td>86.05</td></tr>
-    <tr><td>250</td><td>Resident MXFP4 ×16</td><td>161.92</td><td>111.05</td><td>—</td><td>87.45</td></tr>
-    <tr><td>250</td><td>Resident MXFP4 ×12</td><td>—</td><td>—</td><td>90.76</td><td>88.04</td></tr>
-  </tbody>
-</table>
-
-<Accordion title="GPU measurement method and warmup">
-- **Software** used Transformers 5.19.0 and PyTorch 2.15.0+cu134 on NVIDIA or 2.11.0+rocm10.0.0 on AMD. The eight-GPU MI355X runs enabled `SGLANG_ROCM_MHA_V4=1`.
-- **Timing** measures the slowest rank from pipeline entry through audio and video decoding. It excludes model loading, HTTP and MP4 encoding. Each row is a single observation following a shorter request. The B300 Sol row uses a repeat (144.47 s on the first request after reloading). Four H200s ran D2 first. Eight H200s ran D4 after D2. Warm each configuration separately before comparing steady-state latency.
-- **Memory** is the highest `torch.cuda.max_memory_allocated()` across ranks. It excludes unused allocator reservations and external buffers. Caching video KV can increase memory use even with smaller weights.
-- **Quality** compares against the same input on the same hardware in BF16 before encoding. PSNR uses global RGB error over all frames. LPIPS uses AlexNet v0.1 on 25 evenly spaced full-resolution frames. PCM cosine compares aligned stereo waveforms. These metrics measure similarity to one output. Listen to the audio and check identity and motion separately.
 </Accordion>
 
 ### NVFP4 on Blackwell
