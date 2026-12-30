@@ -1173,7 +1173,8 @@ def resolve_mxfp8_dense_gemm_backend() -> Mxfp8DenseGemmBackend:
             )
         return Mxfp8DenseGemmBackend.XPU_SCALED_MM
 
-    if _is_hip and _is_gfx95_supported:
+    # gfx1250 runs the same Triton dot_scaled kernel as gfx950.
+    if _is_hip and (_is_gfx95_supported or _is_gfx1250_supported):
         return Mxfp8DenseGemmBackend.GFX95_DOT_SCALED
 
     if _is_xpu:
@@ -1194,7 +1195,7 @@ def _unsupported_mxfp8_linear(*args, **kwargs) -> torch.Tensor:
     raise RuntimeError(
         "No MXFP8 dense GEMM kernel is available on this device. MXFP8 dense linear "
         "requires Blackwell (SM100/SM103/SM110/SM120) with FlashInfer, Hopper (SM90) "
-        "with DeepGEMM, ROCm gfx95, or Intel XPU."
+        "with DeepGEMM, ROCm gfx95 / gfx1250, or Intel XPU."
     )
 
 

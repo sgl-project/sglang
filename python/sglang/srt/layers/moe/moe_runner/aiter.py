@@ -23,7 +23,7 @@ from sglang.srt.layers.moe.moe_runner.base import (
 )
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.runtime_context import get_context, get_exec
-from sglang.srt.utils import get_bool_env_var, is_gfx95_supported
+from sglang.srt.utils import get_bool_env_var, is_gfx95_supported, is_gfx1250_supported
 
 _SMALLM_MOE_ON = envs.SGLANG_ROCM_SMALLM_MOE.get()
 
@@ -121,8 +121,8 @@ _AITER_SWIGLU_OAI_BETA = 1.0
 
 
 def aiter_swiglu_oai_limit(config: MoeRunnerConfig) -> Optional[float]:
-    """Return the clamp limit for matching SwiGLU-OAI configs on gfx95."""
-    if not is_gfx95_supported():
+    """Return the clamp limit for matching SwiGLU-OAI configs on gfx95 and gfx1250."""
+    if not (is_gfx95_supported() or is_gfx1250_supported()):
         return None
     if config.activation != "silu" or not config.is_gated:
         return None
