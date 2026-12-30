@@ -2549,6 +2549,16 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         # Prefill layouts whose digests cannot be compared, logged once each.
         self._skipped_checksum_signatures: set = set()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+        # A second poll must be local and must not advance staging, cache
+        # restores or host admission outside the regular queue pass.
+        self.poll_after_launch = (
+            get_parallel().attn_tp_size == 1
+            and get_disagg().disaggregation_decode_polling_interval == 1
+            and not self.enable_staging
+            and not self.enable_host_receive
+            and not scheduler.enable_decode_hicache
+            and not scheduler.enable_hisparse
+        )
         self.staging_handler = None
         self.enable_deferred_kv_release = (
             envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get()
@@ -3402,8 +3412,12 @@ class SchedulerDisaggregationDecodeMixin:
                     self._preallocate_new_requests()
                 self._sched_idled = True
 
-            # Process the last batch
+            # A receive can finish during batch selection or launch. Commit it
+            # before result processing blocks on the previous GPU step.
             if process_after_launch:
+                transfers = self.disagg_decode_transfer_queue
+                if transfers.poll_after_launch and transfers.queue:
+                    transfers.move_transferred(self.waiting_queue)
                 self._process_previous_decode_step()
             elif self.last_batch is None and batch is None:
                 self.on_idle()

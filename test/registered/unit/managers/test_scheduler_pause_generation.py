@@ -731,6 +731,9 @@ class TestSchedulerPauseGeneration(CustomTestCase):
                 scheduler.ingest_requests = stop_after_iteration
                 scheduler.increment_scheduler_iterations = MagicMock()
                 scheduler.disagg_decode_prealloc_queue = MagicMock()
+                scheduler.disagg_decode_transfer_queue = SimpleNamespace(
+                    poll_after_launch=True, queue=[]
+                )
                 scheduler.process_decode_queue = MagicMock(return_value=False)
                 scheduler.should_process_last_batch_early = lambda last: early
                 scheduler.ngram_embedding_manager = MagicMock()
