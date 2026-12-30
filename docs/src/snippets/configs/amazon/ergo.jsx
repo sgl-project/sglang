@@ -541,7 +541,7 @@ sgl-eval run gsm8k \\
 
     const vrMegaMoeEnv = mnnvl([
       "NCCL_MIN_NCHANNELS=64",
-      "SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE=1",
+      "SGLANG_OPT_MOE_LOCALITY_DOMAIN=1",
     ]);
 
     return [
