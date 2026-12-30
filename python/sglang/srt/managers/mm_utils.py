@@ -3,6 +3,7 @@ Multi-modality utils
 """
 
 import copy
+import errno
 import hashlib
 import logging
 import mmap
@@ -12,7 +13,7 @@ from abc import abstractmethod
 from array import array
 from collections import defaultdict
 from multiprocessing import resource_tracker, shared_memory
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import msgspec
 import numpy as np
@@ -415,6 +416,31 @@ def _fill_mm_placeholder_token_ids_from_pad_values(
     )
 
 
+def _active_mm_items(
+    mm_inputs: MultimodalInputs, extend_prefix_len: int
+) -> List[MultimodalDataItem]:
+    """Items still eligible for embedding on this chunk, skipping committed
+    items whose payloads were evicted by a streaming session."""
+    if mm_inputs.released_mm_before_pos <= 0:
+        return [item for item in mm_inputs.mm_items if item is not None]
+    if extend_prefix_len >= mm_inputs.released_mm_before_pos:
+        return [
+            item
+            for item in mm_inputs.mm_items
+            if item is not None and not item.session_mm_released
+        ]
+    return [
+        item
+        for item in mm_inputs.mm_items
+        if item is not None
+        and not (
+            item.session_mm_released
+            and item.offsets
+            and max(stop for _, stop in item.offsets) < extend_prefix_len
+        )
+    ]
+
+
 def embed_mm_inputs(
     mm_inputs_list: List[MultimodalInputs],
     extend_prefix_lens: List[int],
@@ -426,6 +452,7 @@ def embed_mm_inputs(
     placeholder_tokens: dict[Modality, List[int]] = None,
     use_deepstack: Dict[Modality, bool] = {},
     owner_rids: Optional[List[str]] = None,
+    per_req_items: Optional[List[List[MultimodalDataItem]]] = None,
 ) -> Optional[torch.Tensor]:
     """
     Embed multimodal inputs and integrate them with text token embeddings.
@@ -449,8 +476,15 @@ def embed_mm_inputs(
     # 1. Calculate the multimodal data which exists in input_ids, with the help of pad_values
     # we assume that multimodal data are represented with its pad_values in input_ids
     item_flatten_list = []
-    for mm_inputs in mm_inputs_list:
-        item_flatten_list += [item for item in mm_inputs.mm_items if item is not None]
+    if per_req_items is None:
+        per_req_items = []
+        for mm_inputs, prefix_len in zip(mm_inputs_list, extend_prefix_lens):
+            req_items = _active_mm_items(mm_inputs, prefix_len)
+            per_req_items.append(req_items)
+            item_flatten_list.extend(req_items)
+    else:
+        for req_items in per_req_items:
+            item_flatten_list.extend(req_items)
 
     # deepstack_embeddings: per-modality
     modalities, embeddings, masks, deepstack_embeddings = [], [], [], []
@@ -478,11 +512,9 @@ def embed_mm_inputs(
             # calculate per request items length offset
             items_size = [0]
             items_offsets = []
-            for mm_inputs in mm_inputs_list:
+            for req_items in per_req_items:
                 mm_items = [
-                    item
-                    for item in mm_inputs.mm_items
-                    if item.is_modality(modality=modality)
+                    item for item in req_items if item.is_modality(modality=modality)
                 ]
                 items_size.append(items_size[-1] + len(mm_items))
                 items_offsets.append(
@@ -579,8 +611,11 @@ def _embed_mm_inputs_with_split(
     """Split batch into precomputed vs non-precomputed, embed each group, merge back."""
     precomputed_req_indices = []
     non_precomputed_req_indices = []
-    for idx, mm_input in enumerate(mm_inputs_list):
-        items = [item for item in mm_input.mm_items if item is not None]
+    active_items_per_req = [
+        _active_mm_items(mm_input, extend_prefix_lens[idx])
+        for idx, mm_input in enumerate(mm_inputs_list)
+    ]
+    for idx, items in enumerate(active_items_per_req):
         if items and all(
             getattr(item, "precomputed_embeddings", None) is not None for item in items
         ):
@@ -603,6 +638,7 @@ def _embed_mm_inputs_with_split(
             extend_seq_lens=extend_seq_lens,
             input_ids=input_ids,
             owner_rids=owner_rids,
+            per_req_items=active_items_per_req,
             **embed_kwargs,
         )
 
@@ -652,6 +688,7 @@ def _embed_mm_inputs_with_split(
                 if owner_rids is None
                 else [owner_rids[i] for i in group_req_indices]
             ),
+            per_req_items=[active_items_per_req[i] for i in group_req_indices],
             **embed_kwargs,
         )
 
@@ -1423,7 +1460,13 @@ class ShmPointerMMData:
     This acts as a "pointer" to the tensor data across process boundaries.
     """
 
-    def __init__(self, tensor: torch.Tensor, precomputed_hash: Optional[int] = None):
+    def __init__(
+        self,
+        tensor: torch.Tensor,
+        precomputed_hash: Optional[int] = None,
+        *,
+        use_pwrite: bool = False,
+    ):
         self._shm_handle = None
         self.tensor = None
         self._materialization_error = None
@@ -1436,7 +1479,10 @@ class ShmPointerMMData:
         self.precomputed_hash = precomputed_hash
         nbytes = tensor.numel() * tensor.element_size()
         if shared_memory._USE_POSIX:
-            self._create_posix_segment(tensor, nbytes)
+            if use_pwrite and sys.platform == "linux":
+                self._pwrite_posix_segment(tensor, nbytes)
+            else:
+                self._create_posix_segment(tensor, nbytes)
             return
         shm = shared_memory.SharedMemory(
             create=True, size=nbytes, name=make_shm_name("mm")
@@ -1500,6 +1546,42 @@ class ShmPointerMMData:
                     )
             if fd >= 0:
                 os.close(fd)
+
+    def _pwrite_posix_segment(self, tensor: torch.Tensor, nbytes: int) -> None:
+        """Write the segment with pwrite, for callers off the main thread.
+
+        A torch copy there starts an OpenMP pool per calling thread. pwrite needs
+        no mapping, so a full /dev/shm raises ENOSPC instead of SIGBUS.
+        """
+        if nbytes <= 0:
+            raise ValueError("Shared memory features must not be empty")
+        self.shm_name = make_shm_name("mm")
+        name = f"/{self.shm_name}"
+        resource_tracker.ensure_running()
+        fd = shared_memory._posixshmem.shm_open(
+            name, os.O_CREAT | os.O_EXCL | os.O_RDWR, mode=0o600
+        )
+        registered = False
+        try:
+            resource_tracker.register(name, "shared_memory")
+            registered = True
+            source = memoryview(tensor.detach().reshape(-1).view(torch.uint8).numpy())
+            offset = 0
+            while offset < nbytes:
+                written = os.pwrite(fd, source[offset:], offset)
+                if written <= 0:
+                    raise OSError(errno.EIO, "Short pwrite to shared memory segment")
+                offset += written
+        except BaseException:
+            try:
+                shared_memory._posixshmem.shm_unlink(name)
+            except FileNotFoundError:
+                pass
+            if registered:
+                resource_tracker.unregister(name, "shared_memory")
+            raise
+        finally:
+            os.close(fd)
 
     def __getstate__(self):
         return {
@@ -1683,29 +1765,45 @@ def _wrap_shm_or_inline(
     """Wrap a tensor in ShmPointerMMData, falling back to inline (pickled)
     transport when shared memory cannot be allocated, e.g. /dev/shm is full
     under a burst of multimodal requests."""
+    pointer = try_wrap_shm(
+        tensor, precomputed_hash=precomputed_hash, pending_handles=pending_handles
+    )
+    return _compact_inline_tensors(tensor) if pointer is None else pointer
+
+
+def try_wrap_shm(
+    tensor: torch.Tensor,
+    *,
+    precomputed_hash: Optional[int] = None,
+    pending_handles: Optional[list] = None,
+    use_pwrite: bool = False,
+) -> Optional[ShmPointerMMData]:
+    """The tensor's segment, or None when shared memory cannot be allocated."""
     try:
-        pointer = ShmPointerMMData(tensor, precomputed_hash=precomputed_hash)
-        if pending_handles is not None:
-            try:
-                pending_handles.append(pointer)
-            except BaseException:
-                pointer.close_and_unlink()
-                raise
-        return pointer
+        pointer = ShmPointerMMData(
+            tensor, precomputed_hash=precomputed_hash, use_pwrite=use_pwrite
+        )
     except OSError as e:
         print_warning_once(
             f"Failed to allocate shared memory for multimodal feature transport "
             f"({e}); falling back to inline transport. "
             f"Consider increasing /dev/shm size."
         )
-        return _compact_inline_tensors(tensor)
+        return None
+    if pending_handles is not None:
+        try:
+            pending_handles.append(pointer)
+        except BaseException:
+            pointer.close_and_unlink()
+            raise
+    return pointer
 
 
-def _wrap_tensor_or_list(
-    value,
-    precomputed_hash: Optional[int] = None,
-    pending_handles: Optional[list] = None,
-):
+# Takes (tensor, precomputed_hash) and returns what replaces the tensor.
+_WrapOne = Callable[[torch.Tensor, Optional[int]], Any]
+
+
+def _wrap_tensor_or_list(value, wrap_one: _WrapOne, precomputed_hash=None):
     """Wrap a CPU tensor (or list of CPU tensors) in ShmPointerMMData.
 
     ``precomputed_hash`` is only forwarded for the single-tensor case.
@@ -1713,16 +1811,10 @@ def _wrap_tensor_or_list(
     so per-element hashes are not applicable.
     """
     if isinstance(value, torch.Tensor) and value.is_cpu:
-        return _wrap_shm_or_inline(
-            value, precomputed_hash=precomputed_hash, pending_handles=pending_handles
-        )
+        return wrap_one(value, precomputed_hash)
     elif isinstance(value, (list, tuple)):
         wrapped = [
-            (
-                _wrap_shm_or_inline(t, pending_handles=pending_handles)
-                if isinstance(t, torch.Tensor) and t.is_cpu
-                else t
-            )
+            (wrap_one(t, None) if isinstance(t, torch.Tensor) and t.is_cpu else t)
             for t in value
         ]
         return type(value)(wrapped) if isinstance(value, tuple) else wrapped
@@ -1758,64 +1850,123 @@ def _placeholder_crop(tensor: torch.Tensor) -> torch.Tensor:
 _SHM_MODEL_DATA_MIN_BYTES = 1 << 20
 
 
-def _wrap_model_specific_data(item, pending_handles: Optional[list] = None) -> None:
+def _model_data_to_wrap(item):
+    """Yield the ``model_specific_data`` entries wrapping touches, and whether each
+    is a placeholder crop that is replaced rather than written."""
+    data = item.model_specific_data
+    if not data:
+        return
+    placeholder = _is_placeholder_crop(item)
+    for key, value in data.items():
+        if not isinstance(value, torch.Tensor) or not value.is_cpu:
+            continue
+        if value.numel() * value.element_size() < _SHM_MODEL_DATA_MIN_BYTES:
+            continue
+        yield key, value, placeholder and key == "images_crop"
+
+
+def _wrap_model_specific_data(item, wrap_one: _WrapOne) -> None:
     """Wrap large ``model_specific_data`` tensors, in a fresh dict.
 
     The dict is replaced rather than mutated: ``copy.copy`` on an item shares
     it, so writing in place would alias two requests onto one segment and the
     first unlink would pull it out from under the second.
     """
-    data = item.model_specific_data
-    if not data:
-        return
-    placeholder = _is_placeholder_crop(item)
     wrapped = None
-    for key, value in data.items():
-        if not isinstance(value, torch.Tensor) or not value.is_cpu:
-            continue
-        if value.numel() * value.element_size() < _SHM_MODEL_DATA_MIN_BYTES:
-            continue
+    for key, value, is_placeholder in _model_data_to_wrap(item):
         if wrapped is None:
-            wrapped = dict(data)
-        if placeholder and key == "images_crop":
-            wrapped[key] = _placeholder_crop(value)
-        else:
-            wrapped[key] = _wrap_shm_or_inline(value, pending_handles=pending_handles)
+            wrapped = dict(item.model_specific_data)
+        wrapped[key] = (
+            _placeholder_crop(value) if is_placeholder else wrap_one(value, None)
+        )
     if wrapped is not None:
         item.model_specific_data = wrapped
 
 
-def wrap_shm_features(obj, *, pending_handles: Optional[list] = None):
+def _uses_shm_transport() -> bool:
+    return not (_get_is_default_transport() or get_serving().skip_tokenizer_init)
+
+
+def _wraps_model_specific_data(mm_inputs) -> bool:
+    return bool(mm_inputs.shm_model_specific_data)
+
+
+def _unique_mm_items(mm_inputs):
+    # The write plan and in-place wrapping must visit each object once, even
+    # when a failed SHM allocation leaves a CPU tensor on the item.
+    seen = set()
+    for item in mm_inputs.mm_items:
+        if id(item) not in seen:
+            seen.add(id(item))
+            yield item
+
+
+def shm_feature_writes(obj) -> List[Tuple[torch.Tensor, Optional[int]]]:
+    """The (tensor, precomputed hash) pairs ``wrap_shm_features`` writes to
+    shared memory for ``obj``, in the order it writes them."""
+    if not obj.mm_inputs or not _uses_shm_transport():
+        return []
+    writes = []
+
+    def record(tensor, precomputed_hash):
+        writes.append((tensor, precomputed_hash))
+
+    wrap_model_data = _wraps_model_specific_data(obj.mm_inputs)
+    for item in _unique_mm_items(obj.mm_inputs):
+        for value in (item.feature, item.precomputed_embeddings):
+            if value is not None:
+                _wrap_tensor_or_list(value, record, item.hash)
+        if wrap_model_data:
+            for _key, value, is_placeholder in _model_data_to_wrap(item):
+                if not is_placeholder:
+                    record(value, None)
+    return writes
+
+
+def wrap_shm_features(
+    obj,
+    *,
+    pending_handles: Optional[list] = None,
+    written: Optional[Iterator] = None,
+    force_inline: bool = False,
+):
     """
     Wrap multimodal features in SHM pointers, or compact inline CPU storage.
+
+    ``written`` yields, in ``shm_feature_writes`` order, the results of
+    ``try_wrap_shm`` already run for this request's tensors. ``force_inline``
+    skips shared memory allocation and compacts CPU features for inline
+    transport while preserving crop-free placeholder compaction.
     """
-    use_shm = not (_get_is_default_transport() or get_serving().skip_tokenizer_init)
+    use_shm = not force_inline and _uses_shm_transport()
+
+    def wrap_one(tensor, precomputed_hash):
+        if force_inline:
+            return _compact_inline_tensors(tensor)
+        if written is not None:
+            pointer = next(written)
+            return _compact_inline_tensors(tensor) if pointer is None else pointer
+        return _wrap_shm_or_inline(
+            tensor, precomputed_hash=precomputed_hash, pending_handles=pending_handles
+        )
 
     if obj.mm_inputs:
         inline_memo = {}
-        wrap_model_data = (
-            use_shm
-            and obj.mm_inputs.shm_model_specific_data
-            and envs.SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA.get()
+        wrap_model_data = _uses_shm_transport() and _wraps_model_specific_data(
+            obj.mm_inputs
         )
-        for item in obj.mm_inputs.mm_items:
+        for item in _unique_mm_items(obj.mm_inputs):
             item_hash = item.hash
             if item.feature is not None:
                 item.feature = (
-                    _wrap_tensor_or_list(
-                        item.feature,
-                        precomputed_hash=item_hash,
-                        pending_handles=pending_handles,
-                    )
+                    _wrap_tensor_or_list(item.feature, wrap_one, item_hash)
                     if use_shm
                     else _compact_inline_tensors(item.feature, inline_memo)
                 )
             if item.precomputed_embeddings is not None:
                 item.precomputed_embeddings = (
                     _wrap_tensor_or_list(
-                        item.precomputed_embeddings,
-                        precomputed_hash=item_hash,
-                        pending_handles=pending_handles,
+                        item.precomputed_embeddings, wrap_one, item_hash
                     )
                     if use_shm
                     else _compact_inline_tensors(
@@ -1823,7 +1974,7 @@ def wrap_shm_features(obj, *, pending_handles: Optional[list] = None):
                     )
                 )
             if wrap_model_data:
-                _wrap_model_specific_data(item, pending_handles=pending_handles)
+                _wrap_model_specific_data(item, wrap_one)
             # Compact remaining inline tensors after the optional SHM wrapping.
             # SHM pointers and shape-only placeholder crops stay unchanged.
             item.model_specific_data = _compact_inline_tensors(

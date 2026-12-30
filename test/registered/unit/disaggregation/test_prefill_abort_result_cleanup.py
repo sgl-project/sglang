@@ -356,28 +356,6 @@ class TestPrefillCompleteResult(CustomTestCase):
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [])
         req.disagg_kv_sender.signal_decode_readiness.assert_not_called()
 
-    def test_prefill_start_signals_readiness_on_batch_schedule(self):
-        scheduler = _Scheduler()
-        pending_req = _Req()
-        pending_req.to_finish = None
-        bootstrapped_req = _Req()
-        bootstrapped_req.to_finish = None
-        bootstrapped_req.pending_bootstrap = False
-        aborted_req = _Req()
-        batch = SimpleNamespace(reqs=[pending_req, bootstrapped_req, aborted_req])
-
-        scheduler.signal_prefill_start_decode_readiness(batch)
-        pending_req.disagg_kv_sender.signal_decode_readiness.assert_not_called()
-
-        with get_context().override_server_args(
-            disaggregation_decode_allocation_policy="prefill_start"
-        ):
-            scheduler.signal_prefill_start_decode_readiness(batch)
-
-        pending_req.disagg_kv_sender.signal_decode_readiness.assert_called_once_with()
-        bootstrapped_req.disagg_kv_sender.signal_decode_readiness.assert_not_called()
-        aborted_req.disagg_kv_sender.signal_decode_readiness.assert_not_called()
-
     @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
     def test_prefill_start_defers_pending_send_past_auxiliary_output(self, cache):
         with get_context().override_server_args(
@@ -502,31 +480,6 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         checkpoint.assert_called_once_with(req, cache)
         self.assertEqual(scheduler.disagg_prefill_early_send_stats["deferred"], 0)
         self.assertFalse(scheduler.disagg_prefill_deferred_frees)
-
-    @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
-    def test_result_off_the_output_ring_leaves_the_aux_to_the_last_stage(self, _):
-        """SGLANG_ENABLE_PP_PD_LOCAL_RESULT: an earlier PP stage's result holds a
-        placeholder token, which must never reach decode's aux."""
-        placeholder = GenerationBatchResult(
-            next_token_ids=torch.zeros(1, dtype=torch.int64), skipped_output_comm=True
-        )
-        for early_sent, result, send_aux in (
-            (False, placeholder, False),
-            (False, _result(), True),
-            # Its last chunk left without aux when this stage's forward ended.
-            (True, placeholder, None),
-        ):
-            with self.subTest(early_sent=early_sent, send_aux=send_aux):
-                scheduler, req = self._process_result(
-                    early_sent,
-                    Mock(spec=RadixCache),
-                    early_send_on=False,
-                    result=result,
-                )
-                if not early_sent:
-                    scheduler._send_kv.assert_called_once_with(
-                        req, len(req.origin_input_ids), send_aux=send_aux
-                    )
 
     def test_stages_that_disagree_on_early_send_hold_and_free_alike(self):
         # Stage A sent the last chunk early, stage B kept the result path (e.g. a

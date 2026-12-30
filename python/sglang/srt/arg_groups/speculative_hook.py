@@ -310,6 +310,12 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
         from sglang.srt.speculative.spec_registry import CustomSpecAlgo
 
         algo = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+        if cfg.device == "mlu":
+            from sglang.srt.hardware_backend.mlu.speculative.config import (
+                validate_speculative_config,
+            )
+
+            validate_speculative_config(cfg)
 
         # TODO: move the per-algorithm validation below into spec module hooks.
         if isinstance(algo, CustomSpecAlgo) and algo.validate_server_args is not None:
@@ -1136,6 +1142,14 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
         )
 
+    from sglang.srt.speculative.dspark_components.dspark_draft_ring_hip import (
+        resolve_rocm_dspark_draft_kv_ring,
+    )
+
+    resolve_rocm_dspark_draft_kv_ring(
+        server_args=server_args, load_draft_hf_config=_load_draft_hf_config
+    )
+
     from sglang.srt.speculative.ragged_verify import (
         RaggedVerifyMode,
         read_ragged_verify_mode,
@@ -1159,7 +1173,8 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             "will be a no-op."
         )
 
-    _resolve_dspark_draft_kv_ring(server_args)
+    if not cfg.speculative_dflash_draft_kv_ring:
+        _resolve_dspark_draft_kv_ring(server_args)
 
 
 def _load_draft_hf_config(cfg):
@@ -1371,7 +1386,7 @@ def _resolve_dflash_mla_draft_window(server_args: ServerArgs) -> None:
         window_size=window_size,
         dcp_size=cfg.dcp_size,
         page_size=cfg.page_size,
-        megakernel=bool(cfg.enable_nvidia_megakernel),
+        megakernel=cfg.enable_megakernel and current_platform.is_cuda(),
     )
     if kept is None:
         logger.warning(

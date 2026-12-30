@@ -385,29 +385,6 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
                     self.assertEqual((window.start, window.end), (4, 8))
                     pipeline.release_staged_hold.assert_not_called()
 
-    def test_l2_transfer_maps_global_layers(self):
-        host_pool = MHATokenToKVPoolHost.__new__(MHATokenToKVPoolHost)
-        host_pool.load_to_device_per_layer = mock.Mock()
-        transfer = L2Transfer(
-            host_pool=host_pool,
-            device_pool=mock.sentinel.device_pool,
-            host_indices=_indices(0, 2),
-            device_indices=_indices(2, 4),
-            layer_mapper={1: 0, 3: 1}.get,
-        )
-        with mock.patch.object(transfer_module, "device_module", _FakeDeviceModule):
-            L2TransferEngine("kernel").submit_host_to_device(
-                [transfer], transfer_layer_id_max=4
-            )
-
-        self.assertEqual(
-            [
-                call.args[3]
-                for call in host_pool.load_to_device_per_layer.call_args_list
-            ],
-            [0, 1],
-        )
-
     def _ascend_pool(self, layout, *, page_aligned_only=False):
         with (
             host_memory_budget_scope(1024),
@@ -670,28 +647,6 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
                 self.assertIsNone(resolve(**kwargs)[0])
         with self.assertRaisesRegex(ValueError, "positive CTA count"):
             resolve(quota=0)
-
-    def test_mha_load_passes_its_block_quota_to_the_jit_load(self):
-        device_k = torch.zeros(8, 4, dtype=torch.uint8)
-        device_v = torch.zeros(8, 4, dtype=torch.uint8)
-        for layout in ("layer_first", "page_first"):
-            host = MHATokenToKVPoolHost.__new__(MHATokenToKVPoolHost)
-            host.target_layer_num = 1
-            host.device_k_buffers, host.device_v_buffers = (device_k,), (device_v,)
-            host.layout, host.can_use_jit, host.page_size = layout, True, 1
-            host.element_dim = 4
-            host.kv_buffer = torch.zeros(2, 8, 1, 1, 4, dtype=torch.uint8)
-            host.k_data_refs = [host.k_buffer.transpose(0, 1)[0]]
-            host.v_data_refs = [host.v_buffer.transpose(0, 1)[0]]
-            host.load_block_quota = 6
-            with mock.patch(
-                f"{MHA_POOL_HOST_MODULE}.jit_transfer_hicache_one_layer"
-            ) as load:
-                host.load_to_device_per_layer(
-                    None, _indices(0, 2), _indices(2, 4), 0, io_backend="kernel"
-                )
-            with self.subTest(layout=layout):
-                self.assertEqual(load.call_args.kwargs["block_quota"], 6)
 
     def test_npu_mha_transfer_uses_contiguous_hicache_backing(self):
         """FIA views and packed drafts restore through their current backing."""

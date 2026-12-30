@@ -91,6 +91,10 @@ class TestStandardDispatcherPrebuild(CustomTestCase):
 
 class TestLayerRunnerDispatch(CustomTestCase):
     def setUp(self):
+        self.enterContext(patch.object(topk_module, "_is_xpu", False))
+        self.enterContext(
+            patch.object(topk_module, "grouped_topk", topk_module.grouped_topk_gpu)
+        )
         self.enterContext(
             patch(
                 "sglang.srt.layers.moe.token_dispatcher.standard.get_device",

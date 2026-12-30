@@ -127,7 +127,7 @@ _NO_HIP_GLUE = SimpleNamespace(
 )
 
 
-def _run(fp8, mode=ForwardMode.DECODE, cp=False, fused_verify=True):
+def _run(fp8, mode=ForwardMode.DECODE, cp=False):
     layer = _Harness()
     layer.dsa_enable_prefill_cp = cp
     backend = _RecordingBackend()
@@ -139,7 +139,6 @@ def _run(fp8, mode=ForwardMode.DECODE, cp=False, fused_verify=True):
 
     with (
         envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.override(False),
-        envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY.override(fused_verify),
         patch.object(unified_kv_gate, "is_unified_kv_triton", return_value=True),
         patch.object(unified_kv_gate, "is_unified_kv_fp8", return_value=fp8),
         patch.object(deepseek_v4, "get_token_to_kv_pool", return_value=_Pool(fp8)),

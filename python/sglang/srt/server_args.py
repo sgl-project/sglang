@@ -231,8 +231,9 @@ REMOVED_FLAGS = {
     "--enable-dp-attention": "use --attn-dp-size <N> instead of "
     "--dp-size <N> --enable-dp-attention",
     "--monokernel-backend": "use --enable-amd-monokernel instead of "
-    "--monokernel-backend amd, and --enable-nvidia-megakernel instead of "
+    "--monokernel-backend amd, and --enable-megakernel instead of "
     "--monokernel-backend msa",
+    "--enable-nvidia-megakernel": "use --enable-megakernel",
     "--enable-flashinfer-allreduce-fusion": "use "
     "--flashinfer-allreduce-fusion-backend auto",
     "--disable-fast-image-processor": "use --image-processor-backend pil",
@@ -408,6 +409,16 @@ class ServerArgs:
     def add_cli_args(parser: argparse.ArgumentParser):
 
         add_cli_args_from_dataclass(parser, ServerArgs)
+
+        # Keep the positive flag as store_true so existing YAML configs still
+        # treat false as omission (auto). Both flags set the same tri-state field.
+        parser.add_argument(
+            "--no-enable-lean-attention",
+            action="store_false",
+            dest="enable_lean_attention",
+            default=argparse.SUPPRESS,
+            help="Always use standard Triton decode.",
+        )
 
         # --- Fields with dynamic choices (computed at add_cli_args time) ---
         sampling_backend_choices = set(SAMPLING_BACKEND_CHOICES)

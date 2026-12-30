@@ -24,6 +24,7 @@ import torch
 
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.storage.supernode.peer import PeerTier, create_peer_tier
+from sglang.srt.mem_cache.unified_cache.linker_config import parse_supernode_fallbacks
 from sglang.srt.mem_cache.unified_cache.linker_factory import (
     create_unified_cache_linker,
 )
@@ -38,34 +39,6 @@ logger = logging.getLogger(__name__)
 # Arbitrary concurrency bounds for background peer/fallback lookup probes.
 _LOOKUP_WORKER_THREADS = 4
 _MAX_INFLIGHT_LOOKUPS = 32
-
-
-def _parse_fallback_specs(config: dict[str, Any]) -> list[dict[str, Any]]:
-    has_mooncake = config.get("mooncake") is not None
-    has_single = config.get("fallback_linker") is not None
-    has_list = config.get("fallback_linkers") is not None
-    if sum((has_mooncake, has_single, has_list)) > 1:
-        raise ValueError(
-            "Configure at most one of 'mooncake', 'fallback_linker', or 'fallback_linkers'"
-        )
-    if has_mooncake:
-        mooncake_cfg = config["mooncake"]
-        if not isinstance(mooncake_cfg, dict):
-            raise ValueError("Supernode 'mooncake' config must be a JSON object")
-        return [{"backend": "mooncake", "config": dict(mooncake_cfg)}]
-    if has_single:
-        spec = config["fallback_linker"]
-        if not isinstance(spec, dict):
-            raise ValueError("Supernode 'fallback_linker' must be a JSON object")
-        return [spec]
-    if has_list:
-        specs = config["fallback_linkers"]
-        if not isinstance(specs, list) or not all(isinstance(s, dict) for s in specs):
-            raise ValueError(
-                "Supernode 'fallback_linkers' must be a list of JSON objects"
-            )
-        return list(specs)
-    return []
 
 
 def _create_fallback_linkers(
@@ -144,7 +117,7 @@ class SupernodeLinker(UnifiedCacheLinker):
             record_transfer_ready=self.record_transfer_ready,
             forward_stream=forward_stream,
         )
-        fallback_specs = _parse_fallback_specs(config)
+        fallback_specs = parse_supernode_fallbacks(config)
         self.fallback_linkers, self.offload_linker = _create_fallback_linkers(
             server_args,
             params,

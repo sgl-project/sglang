@@ -108,7 +108,7 @@ If your code changes the model output, run the accuracy tests. A quick sanity ch
 
 ```bash
 # Launch a server
-python3 -m sglang.launch_server --model Qwen/Qwen2-7B-Instruct
+sglang serve --model Qwen/Qwen2-7B-Instruct
 
 # Evaluate. --base-url must point at the server launched above.
 # The default SGLang server port is 30000; change it if you launched

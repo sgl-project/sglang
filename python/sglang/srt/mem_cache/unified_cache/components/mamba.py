@@ -79,6 +79,9 @@ class MambaComponent(TreeComponent):
     family = TREE_STATE
     # Subclasses that skip this __init__ (MLX auxiliary state) keep the LRU walk.
     state_cost: Optional[StateCostStrategy] = None
+    # Nothing parked, for the same subclasses (they reach _try_alloc_mamba_slot).
+    _parked: Sequence = ()
+    _step = 0
 
     def __init__(
         self, cache: UnifiedRadixCache, params: CacheInitParams, slot: TreeSlot
@@ -116,6 +119,10 @@ class MambaComponent(TreeComponent):
         )
 
         self.host_only_checkpoint = host_only_mamba_checkpoint()
+        # (scheduler step, tracking slot, copy done event) of finished requests'
+        # checkpoints still being copied to host; see reap_parked_slots.
+        self._parked: list = []
+        self._step = 0
         # HiCache state
         self._mamba_pool_host = None  # set to host mamba pool when HiCache enabled
 
@@ -288,17 +295,64 @@ class MambaComponent(TreeComponent):
                 "Not enough host memory for a mamba host-only checkpoint"
             )
         device_indices = slot.reshape(-1).to(dtype=torch.int64)
+        # A finished request's tracking slot is parked, not freed, until its copy lands;
+        # when the host waits for the copy anyway, the slot is freed at once.
+        park = (
+            insert_params.mamba_host_src_freed
+            and insert_params.mamba_host_src_keep_idx is not None
+            and not self._host_waits_for_copy()
+        )
         try:
-            self._backup_mamba_slot(host_indices, device_indices)
+            done = self._backup_mamba_slot(
+                host_indices,
+                device_indices,
+                source_freed=insert_params.mamba_host_src_freed and not park,
+                parked=park,
+            )
         except Exception:
             self.free_host_values([host_indices])
             raise
+        insert_params.mamba_host_copy_done = done
+        if park:
+            self._parked.append((self._step, slot.reshape(-1).clone(), done))
+            insert_params.mamba_keep_idx = insert_params.mamba_host_src_keep_idx
+            insert_params.mamba_host_parked = True
         insert_params.mamba_host_value = host_indices
         insert_params.mamba_host_src = None
 
+    def parked_slot_count(self) -> int:
+        return sum(int(slot.numel()) for _, slot, _ in self._parked)
+
+    def reap_parked_slots(self, *, force: bool = False) -> None:
+        """Free parked slots two scheduler steps after their copy was queued; counting
+        steps, not polling events, frees the same slots on every rank."""
+        if not force:
+            self._step += 1
+        if not self._parked:
+            return
+        keep = []
+        storage, sub_pool = self._state()
+        for step, slot, done in self._parked:
+            if force or step <= self._step - 2:
+                done.synchronize()
+                storage.free_state_slots(sub_pool, slot)
+            else:
+                keep.append((step, slot, done))
+        self._parked = keep
+
+    def _host_waits_for_copy(self) -> bool:
+        # The write-back fence's rule: without it some reader or writer of the slots
+        # (a CPU thread, another stream) does not follow the streams that wait.
+        return not self.cache._can_fence_write_back_on_streams()
+
     def _backup_mamba_slot(
-        self, host_indices: torch.Tensor, device_indices: torch.Tensor
-    ) -> None:
+        self,
+        host_indices: torch.Tensor,
+        device_indices: torch.Tensor,
+        *,
+        source_freed: bool,
+        parked: bool = False,
+    ):
         from sglang.srt.managers.cache_controller import CacheOperation
 
         controller = self.cache.cache_controller
@@ -307,6 +361,7 @@ class MambaComponent(TreeComponent):
                 "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT requires the hicache "
                 "transfer engine"
             )
+        engine = controller.l2_transfer_engine
         transfer = PoolTransfer(
             name=PoolName.MAMBA,
             host_indices=host_indices,
@@ -317,17 +372,36 @@ class MambaComponent(TreeComponent):
         write_host, write_device, write_pools = controller._move_write_operation(
             operation
         )
-        completion = controller.l2_transfer_engine.submit_device_to_host(
-            controller._l2_transfers(write_host, write_device, write_pools)
-        )
-        # The transfer engine owns the layout lease. Finish before the host
-        # index is stored or the source slot is freed.
-        completion.finish_event.synchronize()
+        transfers = controller._l2_transfers(write_host, write_device, write_pools)
+        completion = engine.submit_device_to_host(transfers)
+        done = completion.finish_event
+        if controller.kv_storage is not None:
+            # A unified-pool page move reuses the slot's old bytes only after this read.
+            controller.kv_storage.record_host_transfer(done, transfers, writes=False)
+        if source_freed or self._host_waits_for_copy():
+            # The slot is freed next, or nothing orders its next writer.
+            done.synchronize()
+            return done
+        # Loads of the host slot, and the next forward of a request that keeps the
+        # slot, wait on the copy on the GPU; a parked slot is freed only after its
+        # reap waits on the host, so no stream writes it earlier.
+        if not parked:
+            for stream in self.cache._write_back_wait_streams():
+                stream.wait_event(done)
+        engine.host_to_device_stream.wait_event(done)
+        return done
 
     def _stash_host_checkpoint_source(
-        self, insert_params: InsertParams, slot: torch.Tensor
+        self,
+        insert_params: InsertParams,
+        slot: torch.Tensor,
+        *,
+        is_finished: bool,
+        keep_idx: Optional[int] = None,
     ) -> None:
         insert_params.mamba_host_src = slot.reshape(-1).to(dtype=torch.int64)
+        insert_params.mamba_host_src_freed = is_finished
+        insert_params.mamba_host_src_keep_idx = keep_idx
 
     def materialize_host_only_checkpoint(
         self, insert_params: InsertParams, key
@@ -368,6 +442,9 @@ class MambaComponent(TreeComponent):
             return
         inserted = insert_result is not None and not insert_result.mamba_exist
         if not inserted:
+            if insert_params.mamba_host_copy_done is not None:
+                # Rare: the copy may still be writing the slot that is freed here.
+                insert_params.mamba_host_copy_done.synchronize()
             self.free_host_values([insert_params.mamba_host_value])
 
     def _commit_host_only_checkpoint(
@@ -880,6 +957,10 @@ class MambaComponent(TreeComponent):
                         ),
                     )
                     lock.receipt.skipped_lock_components += (ct,)
+            if self._parked:
+                self.reap_parked_slots(force=True)
+                slot = storage.take_state_slots(sub_pool, 1)
+        if slot is None:
             self.cache.evict_for_alloc(KVDemand(state_slots=1))
             slot = storage.take_state_slots(sub_pool, 1)
         return slot
@@ -1095,9 +1176,12 @@ class MambaComponent(TreeComponent):
                     req.kv.mamba_ping_pong_track_buffer[keep_idx].unsqueeze(-1).clone()
                 )
             else:
+                keep_idx = None
                 active_value = req.kv.mamba_pool_idx.unsqueeze(-1).clone()
             if self._mamba_host_only_checkpoint():
-                self._stash_host_checkpoint_source(insert_params, active_value)
+                self._stash_host_checkpoint_source(
+                    insert_params, active_value, is_finished=True, keep_idx=keep_idx
+                )
                 return cache_len
             if self.quantizes_checkpoints:
                 insert_params.mamba_value = self._commit_int8_checkpoint(active_value)
@@ -1126,7 +1210,9 @@ class MambaComponent(TreeComponent):
                     empty = int(src_slot.reshape(-1)[0].item()) < 0
                 if empty:
                     return 0
-                self._stash_host_checkpoint_source(insert_params, src_slot)
+                self._stash_host_checkpoint_source(
+                    insert_params, src_slot, is_finished=False
+                )
                 return cache_len
             # Donate the mamba index to the radix cache instead of copying.
             if self.quantizes_checkpoints:
@@ -1208,6 +1294,9 @@ class MambaComponent(TreeComponent):
                     insert_params.mamba_keep_idx if insert_params is not None else None
                 )
                 keep_idx = prepared_keep_idx if mamba_value_inserted else None
+                if insert_params is not None and insert_params.mamba_host_parked:
+                    # Host-only: parked until its D2H copy lands (reap_parked_slots).
+                    keep_idx = prepared_keep_idx
                 storage, sub_pool = self._state()
                 storage.release_state(sub_pool, req, keep=keep_idx)
                 return

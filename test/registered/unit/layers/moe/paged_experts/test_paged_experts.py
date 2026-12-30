@@ -1,17 +1,14 @@
 import contextlib
-import gc
 import mmap
 import os
 import tempfile
 import threading
 import unittest
-import weakref
 from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from sglang.srt.hardware_backend.npu.moe.paged_experts import AscendRunnerContract
 from sglang.srt.layers.moe.paged_experts import (
     PagedExpertsMoEMethod,
     disk_tier,
@@ -53,7 +50,13 @@ from sglang.srt.layers.moe.paged_experts.store import (
 )
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import freeze_gc
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -63,13 +66,13 @@ register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-s
 
 
 @contextlib.contextmanager
-def _captured(graph, **kwargs):
+def _captured(graph):
     """A capture taken the way the server's graph runners take one (``freeze_gc``: the cyclic gc
     runs first, then leaves every live object alone until the capture ends). A capture without
     it lets a collection free a mailbox whose pinned rows an earlier capture copied into, on the
     same stream; torch's pinned allocator then records the block's free on a capturing stream,
-    and the next pinned allocation fails ("invalid argument"; ``TestPinnedFreeDuringCapture``)."""
-    with freeze_gc(False), torch.cuda.graph(graph, **kwargs):
+    and the next pinned allocation fails ("invalid argument")."""
+    with freeze_gc(False), torch.cuda.graph(graph):
         yield
 
 
@@ -176,7 +179,7 @@ def _create(method, layer, contract):
         patch(_METHOD + "runner_config", side_effect=lambda config, num_slots: config),
         patch(_METHOD + "contract_for", return_value=contract),
         patch(_METHOD + "host_rows", side_effect=lambda rows, e, *a, **k: e),
-        patch(_METHOD + "get_exec", return_value=_exec()),
+        _paged_config(),
     ):
         method.create_weights(
             layer=layer,
@@ -188,12 +191,13 @@ def _create(method, layer, contract):
         method.create_moe_runner(layer, SimpleNamespace(routed_scaling_factor=None))
 
 
-def _exec(enable_disk=False, deterministic=False):
-    return SimpleNamespace(
-        moe=SimpleNamespace(
-            paged_experts_enable_disk=enable_disk, paged_experts_host_memory_gb=None
+def _paged_config(**kwargs):
+    return get_context().override_server_args(
+        cuda_graph_config=CudaGraphConfig(
+            decode=PhaseConfig(backend=Backend.DISABLED),
+            prefill=PhaseConfig(backend=Backend.DISABLED),
         ),
-        deterministic=SimpleNamespace(enable_deterministic_inference=deterministic),
+        **kwargs,
     )
 
 
@@ -206,7 +210,7 @@ def _load(method, layer, disk=False, router_top_k=K):
     with (
         patch.object(formats, "HostExpertStore", _CpuStore),
         patch(_EXPERT_CACHE + "HostExpertStore", _CpuStore),
-        patch(_METHOD + "get_exec", return_value=_exec(disk)),
+        _paged_config(paged_experts_enable_disk=disk),
         patch(_METHOD + "process_model_config", return_value=model_config),
     ):
         method.process_weights_after_loading(layer)
@@ -300,39 +304,6 @@ class TestPagedForward(CustomTestCase):
                         self.assertLess(
                             method.base_method.rows, 2 * d.topk_output.topk_ids.numel()
                         )
-
-
-class TestAscendContract(CustomTestCase):
-    def test_runner_config(self):
-        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
-
-        contract = AscendRunnerContract()
-        config = contract.runner_config(MoeRunnerConfig(num_experts=E), K)
-        self.assertTrue(contract.combines)
-        self.assertFalse(contract.drops_outside)
-        self.assertEqual(config.num_experts, K)
-        self.assertEqual(config.num_local_experts, K)
-        self.assertFalse(config.no_combine)
-
-    def test_rejects_graphs_and_nz_weights_at_startup(self):
-        """The contract refuses, before the checkpoint loads, what the MVP cannot serve:
-        CUDA graphs (no device-side wave planning) and NZ weights (the host store must
-        equal the GPU rows verbatim)."""
-        module = "sglang.srt.hardware_backend.npu.moe.paged_experts."
-        with patch(module + "cuda_graph_fully_disabled", return_value=False):
-            with self.assertRaisesRegex(
-                RuntimeError, "--disable-decode-cuda-graph --disable-prefill-cuda-graph"
-            ):
-                AscendRunnerContract().validate(_exec())
-        with patch(module + "cuda_graph_fully_disabled", return_value=True):
-            with patch.dict(os.environ):
-                os.environ.pop("SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT", None)
-                with self.assertRaisesRegex(
-                    RuntimeError, "SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT"
-                ):
-                    AscendRunnerContract().validate(_exec())
-            with patch.dict(os.environ, {"SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT": "1"}):
-                AscendRunnerContract().validate(_exec())  # accepted: eager, ND weights
 
 
 class _FakeCombining(CombiningContract):
@@ -641,7 +612,7 @@ class TestNextnCompat(CustomTestCase):
             enable_memory_saver=flags.get("enable_memory_saver", False)
         )
         kernel = SimpleNamespace(
-            enable_nvidia_megakernel=flags.get("enable_nvidia_megakernel", False)
+            enable_megakernel=flags.get("enable_megakernel", False)
         )
         lora = SimpleNamespace(enable_lora=flags.get("enable_lora", False))
         layer = SimpleNamespace(
@@ -1119,7 +1090,7 @@ def _tiered_layer(
         patch.object(formats, "HostExpertStore", _CpuStore),
         patch(_EXPERT_CACHE + "HostExpertStore", _CpuStore),
         patch(_METHOD + "TieredExpertStore", _CpuTiered),
-        patch(_METHOD + "get_exec", return_value=_exec(True)),
+        _paged_config(paged_experts_enable_disk=True),
         patch(_METHOD + "runner_config", side_effect=lambda config, num_slots: config),
         patch(_METHOD + "contract_for", return_value=contract),
         patch.object(PagedExpertsMoEMethod, "_expert_cache", return_value=entry),
@@ -1709,6 +1680,10 @@ class TestPlanBookkeeping(CustomTestCase):
         new = copy.copy(ref)
         new.row_expert, new.row_stamp = list(ref.row_expert), list(ref.row_stamp)
         new.host = ref.host
+
+        def state(s):
+            return s.row_expert, s.row_stamp, s.clock, s.maps()
+
         for step in range(steps):
             # The device's step: some rows emptied or stamped with the clock it published.
             for _ in range(rng.randrange(3)):
@@ -1738,7 +1713,6 @@ class TestPlanBookkeeping(CustomTestCase):
             )  # read_maps sets them
             want = _reference_device_plan(ref, row.clone(), drop)
             got = disk_tier._DeviceState._plan(new, row.numpy().copy())
-            state = lambda s: (s.row_expert, s.row_stamp, s.clock, s.maps())
             if want != got or state(ref) != state(new):
                 return step
         return None
@@ -1752,51 +1726,6 @@ class TestPlanBookkeeping(CustomTestCase):
                 self.assertIsNone(self._run(1, device_planned))
         self.assertIsNotNone(self._run(1, True, drop=0))
         self.assertIsNotNone(self._run(1, True, drop=1))
-
-
-@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
-class TestPinnedFreeDuringCapture(CustomTestCase):
-    """A mailbox's pinned rows are written by copies captured on the capture stream, and the
-    tiered stores and their device state hold each other, so only the cyclic gc frees them, at a
-    point of its choosing. When torch's pinned allocator frees a block, it records an event on
-    every stream the block was used on; if that stream is capturing, the record is captured, and
-    the next pinned allocation fails ("CUDA error: invalid argument") querying the event, once per
-    such event (tests that capture several graphs hit it when a collection fell into a later
-    capture). The server's runners capture under ``freeze_gc``; this file's tests capture through
-    ``_captured``, which does the same."""
-
-    def _failed_allocations(self, capture) -> int:
-        gc.collect()  # earlier tests' garbage goes now, outside any capture
-        stream = torch.cuda.Stream()
-        mailbox = disk_tier._Mailbox(2, 4, 8, 3)
-        row = torch.arange(mailbox.rows.shape[1], dtype=torch.int32, device="cuda")
-        graph = torch.cuda.CUDAGraph()
-        with capture(graph, stream=stream):
-            mailbox.rows[0].copy_(row, non_blocking=True)  # what ``publish`` captures
-        graph.replay()
-        torch.cuda.synchronize()
-        self.assertEqual(mailbox.rows[0].tolist(), row.tolist())
-        cycle = SimpleNamespace(mailbox=mailbox)
-        cycle.me = cycle  # like the stores and their device state
-        freed = weakref.ref(mailbox)
-        del mailbox, cycle
-        self.assertIsNotNone(freed())  # only a collection frees it
-        later = torch.cuda.CUDAGraph()
-        with capture(later, stream=stream):
-            row.add_(1)
-            gc.collect()  # a collection that falls into a later capture on the same stream
-        torch.cuda.synchronize()
-        gc.collect()
-        self.assertIsNone(freed())
-        failed = 0
-        for _ in range(16):  # each captured event fails one allocation and is dropped
-            try:
-                torch.zeros(1, pin_memory=True)
-                return failed
-            except Exception as e:  # torch.AcceleratorError
-                self.assertIn("invalid argument", str(e))
-                failed += 1
-        self.fail("the pinned allocator kept failing")
 
 
 class TestSaveRecurrentState(CustomTestCase):

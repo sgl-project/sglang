@@ -18,8 +18,10 @@ from sglang.srt.speculative.adaptive_runtime_state import (
     SpecRuntimeState,
 )
 from sglang.srt.speculative.base_spec_worker import EagleDraftWorkerBase
+from sglang.srt.speculative.clover_worker import CloverWorker
 from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
+from sglang.srt.speculative.dmtp_worker import DMTPWorkerV2
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
 from sglang.srt.speculative.frozen_kv_mtp_worker_v2 import (
@@ -125,8 +127,25 @@ CASES = {
     ),
     "dflash": (
         DFlashWorkerV2,
-        lambda: {"_draft_worker": _tp_worker(_model_runner(decode="draft decode"))},
-        ["draft decode"],
+        lambda: {
+            "_draft_worker": _tp_worker(_model_runner(decode="draft decode")),
+            "_aux_graph_runner": "draft aux",
+        },
+        ["draft decode", "draft aux"],
+    ),
+    "dmtp": (
+        DMTPWorkerV2,
+        lambda: {
+            "_draft_worker": _tp_worker(_model_runner(decode="draft decode")),
+            "_aux_graph_runner": "draft aux",
+            "_mtp": _eagle_draft(EagleDraftWorker),
+        },
+        ["draft decode", "draft aux", *EAGLE_DRAFT],
+    ),
+    "clover": (
+        CloverWorker,
+        lambda: {"_draft_worker": None, "draft_graph": "clover draft"},
+        ["clover draft"],
     ),
     "dspark_last_pp_stage": (
         DSparkWorkerV2,

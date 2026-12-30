@@ -165,7 +165,7 @@ export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
 
 MODEL_PATH="/path/to/Hy3"
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path ${MODEL_PATH} \
     --attention-backend ascend \
     --reasoning-parser auto \

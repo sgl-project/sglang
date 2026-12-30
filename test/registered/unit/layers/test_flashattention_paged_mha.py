@@ -112,6 +112,27 @@ class TestFlashAttentionPagedMHA(unittest.TestCase):
         key_cache, _ = backend.get_paged_mha_kv_cache(layer)
         self.assertEqual(key_cache.shape, (slots, 1, H, D))
 
+    def test_fp8_query_dtype_is_decode_only(self):
+        # A prefill graph captured on text is replayed for image batches, which
+        # run FA4 on an unquantized q, so only decode takes fp8 q from RoPE.
+        backend = _backend()
+        backend.kv_cache_dtype = torch.float8_e4m3fn
+        backend.use_mla = False
+        swa = SimpleNamespace(head_dim=256, v_head_dim=256, is_cross_attention=False)
+        full = SimpleNamespace(head_dim=512, v_head_dim=512, is_cross_attention=False)
+        decode = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        extend = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+        spec = SimpleNamespace(speculative_algorithm=None)
+        with patch.object(flashattention_backend, "get_spec", return_value=spec):
+            self.assertEqual(backend.fp8_query_dtype(swa, decode), torch.float8_e4m3fn)
+            self.assertIsNone(backend.fp8_query_dtype(swa, extend))
+            self.assertIsNone(backend.fp8_query_dtype(full, decode))
+            backend.kv_cache_dtype = torch.float8_e5m2
+            self.assertIsNone(backend.fp8_query_dtype(swa, decode))
+            backend.kv_cache_dtype = torch.float8_e4m3fn
+            spec.speculative_algorithm = "EAGLE"
+            self.assertIsNone(backend.fp8_query_dtype(swa, decode))
+
     def test_an_auto_draft_over_an_fp8_target_passes_no_descales(self):
         """BUG REGRESSION. A draft whose own `auto` KV cache dtype resolves to
         its compute dtype under an FP8 target holds a BF16 cache, and its layers

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 from types import MappingProxyType
 from typing import (
     Dict,
@@ -322,12 +323,25 @@ class Model(msgspec.Struct):
         Arg(
             help=(
                 "Quantization recipe for the DSA lightning-indexer KV cache "
-                "(Ascend NPU only). None disables the quantized indexer cache "
-                'and keeps the default indexer behavior. "int8" stores the '
-                "indexer keys in INT8 with FP16 scales to speed up the "
-                "lightning indexer."
+                "(Ascend NPU only). None inherits from --kv-cache-dtype: an "
+                "FP8 KV cache uses block-32 MXFP8 with E8M0 scales "
+                "(quant_lightning_indexer quant_mode 3, the default behavior); "
+                "an INT8 KV cache uses the INT8 indexer (v1 "
+                "npu_quant_lightning_indexer, quant_mode 0); any other KV "
+                "cache dtype leaves the quantized indexer disabled. "
+                '"int8" stores the indexer keys in INT8 with FP16 scales and '
+                "requires a non-FP8 main KV cache (e.g. the A2 INT8 DSA "
+                'record); "fp8_e4m3" selects token-wise FP8 E4M3 with FP32 '
+                'scales (quant_mode 1); "mxfp8" selects block-32 MXFP8 with '
+                'E8M0 scales (quant_mode 3); "fp4_e2m1" selects block-32 '
+                "MXFP4 with E8M0 scales (quant_mode 5). The fp8_e4m3/mxfp8/"
+                "fp4_e2m1 recipes require an arch35 NPU; they pair with "
+                "--kv-cache-dtype=fp8_e4m3 and may also be combined with a "
+                "bf16 main cache, where only the indexer cache is "
+                "quantized."
             ),
-            choices=["int8"],
+            choices=["int8", "fp8_e4m3", "mxfp8", "fp4_e2m1"],
+            resolvable=True,
         ),
     ] = None
     qsa_indexer_dtype: A[
@@ -412,9 +426,12 @@ class Model(msgspec.Struct):
         "Disable mmap while loading weight using safetensors.",
     ] = False
     weight_loader_prefetch_checkpoints: A[
-        bool,
-        "Prefetch checkpoint files into OS page cache before loading. Each rank prefetches a fraction of the shards, reducing total network I/O on shared filesystems (NFS/Lustre) from N*checkpoint to 1*checkpoint. Recommended for models on network storage. When enabled, multi-threaded safetensors loading is disabled by default to avoid I/O oversubscription with the prefetch threads; set enable_multithread_load=true in --model-loader-extra-config to keep multi-threaded loading (e.g. on local NVMe where prefetch is a no-op).",
-    ] = False
+        Optional[bool],
+        Arg(
+            help="Prefetch checkpoint files into OS page cache before loading. Each rank prefetches a fraction of the shards, reducing total network I/O on shared filesystems from N*checkpoint to 1*checkpoint. When unset, auto-enables on shared filesystems when the checkpoint fits in available RAM; pass --weight-loader-prefetch-checkpoints or --no-weight-loader-prefetch-checkpoints to override. When enabled, multi-threaded safetensors loading is disabled by default; set enable_multithread_load=true in --model-loader-extra-config to keep it.",
+            action=argparse.BooleanOptionalAction,
+        ),
+    ] = None
     weight_loader_prefetch_num_threads: A[
         int, "Number of threads per rank for checkpoint prefetching (default: 4)."
     ] = 4

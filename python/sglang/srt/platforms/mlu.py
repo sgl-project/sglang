@@ -92,6 +92,10 @@ class MluSRTPlatform(MluDeviceMixin, SRTPlatform):
             )
 
             return MLUMHATokenToKVPool
+        if kind == "dsa":
+            from sglang.srt.hardware_backend.mlu.memory_pool import MLUDSATokenToKVPool
+
+            return MLUDSATokenToKVPool
         if kind == "mla":
             from sglang.srt.hardware_backend.mlu.memory_pool import (
                 MLUMLATokenToKVPool,

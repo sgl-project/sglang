@@ -39,7 +39,7 @@ def _worker(monkeypatch, draft_config, target_pool, draft_pools):
     )
     worker = SimpleNamespace(
         target_worker=SimpleNamespace(model_runner=target),
-        _draft_model_runners=lambda: runners,
+        draft_model_runners=lambda: runners,
     )
     return worker, target, runners
 

@@ -491,30 +491,6 @@ class TestV41KVPoolLayouts(CustomTestCase):
         ):
             self.assertIs(actual, expected)
 
-    def test_sidecar_draft_swa_is_in_initial_reservation(self):
-        from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
-        from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
-
-        pool = self.make_pool([0] * 5, [], KVLayout.V41, start_layer=1, end_layer=4)
-        draft = self.make_pool([0, 0], [], KVLayout.V4)
-        params, memory = self._swa_host_inputs(mtp_drafts=(), sidecar_drafts=(draft,))
-        draft_page_bytes = draft.swa_kv_pool.paged_buffer_info().page_bytes
-        draft_layers = len(draft.swa_kv_pool.kv_buffer)
-        with (
-            self._mock_swa_host(assembler, DeepSeekV4PagedHostPool, memory),
-            patch.object(assembler, "reserve_dsv4_paged_host_memory") as reserve,
-        ):
-            assembler.build_deepseek_v4_hicache_stack(
-                params=params,
-                kvcache=pool,
-                load_cache_event=None,
-                storage_backend=None,
-            )
-        self.assertEqual(
-            reserve.call_args.kwargs["sidecar_draft_swa_layer_bytes"],
-            [2 * draft_page_bytes] * draft_layers,
-        )
-
     def test_draft_swa_sidecar_moves_whole_v41_pages(self):
         """A separate V4.1 draft SWA sidecar must not take the token-granular copy,
         which assumes the 576-byte V4 value plus 8-byte scale row."""

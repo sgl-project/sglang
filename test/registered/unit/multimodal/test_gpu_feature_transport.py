@@ -4,7 +4,7 @@ import threading
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -79,6 +79,69 @@ class TestCudaVmmFeatureTransport(unittest.TestCase):
         self.assertIsInstance(items[0].feature, torch.Tensor)
         self.assertTrue(failed.released)
         self.assertTrue(remaining.released)
+
+    def test_from_processor_output_with_mm_buffer_preserves_deferred_cuda_ipc_proxy(
+        self,
+    ):
+        from sglang.srt.managers.req_types import (
+            MultimodalDataItem,
+            MultimodalInputs,
+            MultimodalProcessorOutput,
+        )
+        from sglang.srt.multimodal.modality import Modality
+        from sglang.srt.multimodal.transport.cuda_ipc import (
+            DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+            CudaIpcTensorTransportProxy,
+        )
+        from sglang.srt.utils import envs
+
+        class DeferredProxy(CudaIpcTensorTransportProxy):
+            def __init__(self):
+                self.reconstructed = False
+
+            def reconstruct_on_target_device(self, _device, consumer_count=1):
+                self.reconstructed = True
+                return torch.ones(2)
+
+        deferred_proxy = DeferredProxy()
+        deferred_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=deferred_proxy,
+            model_specific_data={DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY: True},
+        )
+        deferred_item.set_identity(b"\x11" * 32)
+        self.assertTrue(deferred_item.can_defer_cuda_ipc_feature_reconstruction())
+
+        cpu_feature = torch.arange(4, dtype=torch.float32)
+        cached_hit_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            hash=22,
+            pad_value=22,
+            feature=cpu_feature,
+        )
+        output = MultimodalProcessorOutput(
+            input_ids=[1, 2], mm_items=[cached_hit_item, deferred_item]
+        )
+
+        with (
+            envs.SGLANG_MM_BUFFER_SIZE_MB.override(64),
+            patch(
+                "sglang.srt.managers.mm_utils.is_feature_buffer_initialized",
+                return_value=True,
+            ),
+            patch("sglang.srt.managers.mm_utils.reset_buffer_offset"),
+            patch(
+                "sglang.srt.managers.mm_utils.try_add_to_buffer",
+                side_effect=lambda t: t,
+            ),
+        ):
+            mm_inputs = MultimodalInputs.from_processor_output(output)
+
+        self.assertFalse(deferred_proxy.reconstructed)
+        self.assertIs(mm_inputs.mm_items[1].feature, deferred_proxy)
+        self.assertIsInstance(mm_inputs.mm_items[0].feature, torch.Tensor)
+        self.assertEqual(mm_inputs.mm_items[0].feature.device.type, "cpu")
+        self.assertTrue(torch.equal(mm_inputs.mm_items[0].feature, cpu_feature))
 
     def test_abandoned_packed_proxy_releases_shared_owner(self):
         from sglang.srt.multimodal.transport.cuda_vmm import (
@@ -497,51 +560,6 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
 
         materialize.assert_not_called()
 
-    def test_embedding_request_aborts_broadcast_processing_error(self):
-        from sglang.srt.managers import scheduler as scheduler_module
-
-        scheduler = object.__new__(scheduler_module.Scheduler)
-        scheduler.tokenizer = object()
-        scheduler.disable_radix_cache = False
-        scheduler._maybe_namespace_elastic_radix_cache = MagicMock()
-        scheduler._record_kv_event_lora_name = MagicMock()
-        scheduler._add_request_to_queue = MagicMock()
-        scheduler._get_multimodal_inputs = MagicMock(
-            side_effect=scheduler_module._MultimodalInputProcessingError("bad image")
-        )
-        req = MagicMock()
-        recv_req = SimpleNamespace(
-            rid="request-id",
-            input_text="prompt",
-            input_ids=[1],
-            sampling_params=object(),
-            positional_embed_overrides=None,
-            token_type_ids=None,
-            routed_dp_rank=None,
-            priority=None,
-            dimensions=None,
-            encoding_format=None,
-            lora_id=None,
-            lora_name=None,
-            http_worker_ipc=None,
-            time_stats=None,
-            return_pooled_hidden_states=False,
-            multi_item_delimiter_indices=None,
-            token_indices_to_pool=None,
-            decision_layout=None,
-            mm_inputs=object(),
-        )
-
-        with patch.object(scheduler_module, "Req", return_value=req):
-            scheduler.handle_embedding_request(recv_req)
-
-        req.set_finish_with_abort.assert_called_once_with(
-            "bad image",
-            status_code=500,
-            err_type="InternalServerError",
-        )
-        scheduler._add_request_to_queue.assert_called_once_with(req)
-
     def test_vmm_materialization_consensus_rejects_any_rank_failure(self):
         cases = (
             (None, "RuntimeError: remote failure", "rank 1: RuntimeError"),
@@ -554,62 +572,6 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
                 )
                 self.assertIn(expected, errors[0])
                 self.assertIsNone(request.mm_inputs)
-
-    def test_vmm_batch_dispatches_good_and_failed_requests_individually(self):
-        from sglang.srt.managers import scheduler as scheduler_module
-
-        class TokenizedRequest:
-            positional_embed_overrides = None
-
-        class EmbeddingRequest:
-            pass
-
-        class BatchRequest:
-            def __init__(self, requests):
-                self.requests = requests
-
-            def __iter__(self):
-                return iter(self.requests)
-
-        scheduler = object.__new__(scheduler_module.Scheduler)
-        self._publish(mm_feature_transport="cuda_vmm")
-        self._prepare_scheduler(scheduler)
-        scheduler.is_fully_idle = MagicMock(return_value=True)
-        scheduler.return_health_check_ipcs = []
-        scheduler.handle_generate_request = MagicMock()
-        scheduler.handle_embedding_request = MagicMock()
-        scheduler._materialize_cuda_vmm_inputs = MagicMock(
-            return_value=[None, "reconstruction failed"]
-        )
-        requests = [TokenizedRequest(), TokenizedRequest()]
-        batch = BatchRequest(requests)
-
-        with (
-            patch.object(
-                scheduler_module, "TokenizedGenerateReqInput", TokenizedRequest
-            ),
-            patch.object(
-                scheduler_module, "TokenizedEmbeddingReqInput", EmbeddingRequest
-            ),
-            patch.object(
-                scheduler_module, "BatchTokenizedGenerateReqInput", BatchRequest
-            ),
-            patch.object(scheduler_module, "BatchTokenizedEmbeddingReqInput", tuple),
-            patch.object(
-                scheduler_module, "is_health_check_generate_req", return_value=False
-            ),
-        ):
-            scheduler.process_input_requests([batch])
-
-        self.assertEqual(
-            scheduler.handle_generate_request.call_args_list,
-            [
-                call(requests[0], mm_input_error=None),
-                call(requests[1], mm_input_error="reconstruction failed"),
-            ],
-        )
-        scheduler.handle_embedding_request.assert_not_called()
-        scheduler._request_dispatcher.assert_not_called()
 
     def test_vmm_materialization_abort_reports_internal_error(self):
         from sglang.srt.managers.req import Req

@@ -62,6 +62,10 @@ on:
         description: 'Git ref (branch, tag, or SHA) to test. If not provided, uses the event SHA.'
         type: string
         default: ''
+      use_image_sglang:
+        description: 'Test the sglang preinstalled in the image instead of the sglang source checked out at ref.'
+        type: boolean
+        default: false
       github-token:
         description: 'GitHub token for API calls'
         type: string
@@ -84,7 +88,7 @@ env:
   SKIP_PR_TEST_HEALTH_CHECK: ${{ inputs.skip_pr_test_health_check }}
 
 concurrency:
-  group: ascend-nightly-e2e-singlenode-${{ github.workflow_ref }}-${{ github.ref }}-${{ inputs.test_suite }}
+  group: ascend-nightly-e2e-singlenode-${{ github.workflow_ref }}-${{ inputs.ref || github.ref }}-${{ inputs.test_suite }}
   cancel-in-progress: true
 
 jobs:
@@ -223,8 +227,16 @@ jobs:
           GITHUB_PROXY_URL: "https://gh-proxy.test.osinfra.cn/"
         run: |
           bash scripts/ci/npu/npu_ci_install_dependency.sh ${{ inputs.device_type_for_deps }}
+
+      # Runs for every caller: the test images do not ship the datasets under /tmp,
+      # and the install-deps step above is skipped when the image already provides
+      # the environment (nightly single-node jobs, image-sglang mode).
+      - name: Prepare test datasets
+        shell: bash
+        run: |
           cp ~/.cache/modelscope/hub/datasets/otavia/ShareGPT_Vicuna_unfiltered/ShareGPT_V3_unfiltered_cleaned_split.json /tmp
-          curl -o /tmp/test.jsonl -L https://gh-proxy.test.osinfra.cn/https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl
+          curl -fSL --retry 3 --retry-delay 5 \
+            -o /tmp/test.jsonl https://gh-proxy.test.osinfra.cn/https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl
 
       - name: Run test
         timeout-minutes: ${{ fromJson(inputs.test_timeout_minutes) }}
@@ -351,8 +363,33 @@ jobs:
           echo "SGLANG_SET_CPU_AFFINITY: $SGLANG_SET_CPU_AFFINITY"
 
 
-          # Run the checkout's sglang; the image only supplies the environment.
-          export PYTHONPATH="${sglang_source_path}/python${PYTHONPATH:+:${PYTHONPATH}}"
+          # Use the checked-out sglang unless the caller asked for the image's
+          # preinstalled one.
+          if [ "${{ inputs.use_image_sglang }}" != "true" ]; then
+            export PYTHONPATH="${sglang_source_path}/python${PYTHONPATH:+:${PYTHONPATH}}"
+          else
+            # Keep the image's sglang but overlay the checked-out test helpers and
+            # benchmark scripts, so changes under python/sglang/{test,benchmark}
+            # in the ref still take effect.
+            IMAGE_SGLANG_PKG="$(python3 -c 'import sglang, os; print(os.path.dirname(sglang.__file__))')"
+            for subdir in test benchmark; do
+              src_dir="${sglang_source_path}/python/sglang/${subdir}"
+              if [ -d "${src_dir}" ]; then
+                echo "Syncing checked-out sglang/${subdir} -> ${IMAGE_SGLANG_PKG}/${subdir}"
+                mkdir -p "${IMAGE_SGLANG_PKG}/${subdir}"
+                cp -r "${src_dir}/." "${IMAGE_SGLANG_PKG}/${subdir}/"
+              fi
+            done
+            python3 - <<'PY'
+          import sglang
+          import sglang.test
+          import sglang.benchmark
+
+          print("sglang:", sglang.__file__)
+          print("test:", sglang.test.__file__)
+          print("benchmark:", sglang.benchmark.__file__)
+          PY
+          fi
 
           # External env scripts may reference unset shell vars (e.g. ZSH_VERSION),
           # which abort the whole script under `set -u`. Temporarily disable -u.

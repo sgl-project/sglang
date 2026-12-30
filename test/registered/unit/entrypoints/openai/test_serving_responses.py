@@ -1328,7 +1328,6 @@ class OutputItemsTestCase(CustomTestCase):
                 output_items = serving._make_response_output_items(
                     request,
                     "work</ifm|think_faster>\nanswer",
-                    tokenizer=tokenizer,
                     require_reasoning=True,
                 )
                 self.assertEqual(output_items[0].content[0].text, "work")
@@ -1384,7 +1383,7 @@ class OutputItemsTestCase(CustomTestCase):
         h = [m["content"] for m in srv._construct_input_messages(fup)]
         q = "<tool_call>\n<function=get_weather>\n<parameter=c>P</parameter></think>OK"
         req._inline_reasoning_open = True
-        ns = srv._make_response_output_items(req, q, tok, require_reasoning=False)[0]
+        ns = srv._make_response_output_items(req, q, require_reasoning=False)[0]
         ch = [engine_chunk(q[:-6]), engine_chunk(q, finish=True)]
         st = event_payloads(StreamFixture(srv, req).run(ch))[-1]["response"]
         t1, t2 = ns.content[0].text, st["output"][0]["content"][0]["text"]

@@ -245,6 +245,7 @@ class EagleDraftWorkerBase(ABC):
 class BaseSpecWorker(ABC):
     _hicache_draft_plan = HiCacheDraftPlan()
     draft_parallel_layout: DraftParallelLayout | None = None
+    draft_weight_update_error: Optional[str] = None
 
     def __init__(self) -> None:
         self._additional_graph_memory_usage: dict[str, float] = {}
@@ -259,6 +260,10 @@ class BaseSpecWorker(ABC):
         """Reader reaches from committed length, keyed by actual storage band."""
         return {}
 
+    def refresh_weight_copies(self) -> None:
+        """Re-derive weights the draft copied from the target, after an online update."""
+        return
+
     def weight_update_runners(self) -> list[tuple[str, ModelRunner]]:
         """(role, runner) pairs weight ops apply to; [] when the draft owns no weights."""
         # NGRAM and UNO have no draft model
@@ -266,7 +271,7 @@ class BaseSpecWorker(ABC):
             return []
         return [("draft", runner) for runner in self.draft_worker.draft_runners]
 
-    def _draft_model_runners(self) -> tuple[ModelRunner, ...]:
+    def draft_model_runners(self) -> tuple[ModelRunner, ...]:
         spec_algorithm = self.target_worker.model_runner.spec_algorithm
         draft_worker = self.draft_worker
         if (
@@ -282,7 +287,7 @@ class BaseSpecWorker(ABC):
 
     @property
     def primary_draft_kv_pool(self) -> Optional[object]:
-        draft_runners = self._draft_model_runners()
+        draft_runners = self.draft_model_runners()
         if not draft_runners:
             return None
         # A fused draft's KV lives in the target's pool: it has none of its own.
@@ -369,7 +374,7 @@ class BaseSpecWorker(ABC):
         ):
             return HiCacheDraftPlan()
 
-        draft_runners = self._draft_model_runners()
+        draft_runners = self.draft_model_runners()
         if not draft_runners:
             return HiCacheDraftPlan()
         draft_pools = tuple(runner.token_to_kv_pool for runner in draft_runners)
@@ -477,7 +482,7 @@ class BaseSpecWorker(ABC):
         ):
             # Multi-layer EAGLE needs every runner.
             draft_pools = tuple(
-                runner.token_to_kv_pool for runner in self._draft_model_runners()
+                runner.token_to_kv_pool for runner in self.draft_model_runners()
             )
             if draft_pools:
                 token_to_kv_pool_allocator.register_cpu_retraction_draft_pools(

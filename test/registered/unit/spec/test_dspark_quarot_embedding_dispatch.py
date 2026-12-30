@@ -141,6 +141,7 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
                 proposer._draft_sampler = None
                 proposer._dp_moe_sync = False
                 proposer._num_token_non_padded = None
+                proposer.draft_kv_ring = None
                 target = SimpleNamespace(
                     get_input_embeddings=Mock(
                         side_effect=AssertionError("target embedding must not be used")

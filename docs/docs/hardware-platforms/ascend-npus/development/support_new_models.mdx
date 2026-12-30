@@ -312,7 +312,7 @@ Now, when we call `python run.py`, we will get the outputs of our newly created 
 
 ## Serving External Models via the Standard CLI
 
-The previous sections show how to register a model programmatically via `ModelRegistry` and serve it through the Offline Engine. Similar to vLLM model plugin, there is an alternative that lets you keep using the standard `python -m sglang.launch_server` CLI without modifying any SGLang source code: you can register your model using the `SGLANG_EXTERNAL_MODEL_PACKAGE` environment variable.
+The previous sections show how to register a model programmatically via `ModelRegistry` and serve it through the Offline Engine. Similar to vLLM model plugin, there is an alternative that lets you keep using the standard `sglang serve` CLI without modifying any SGLang source code: you can register your model using the `SGLANG_EXTERNAL_MODEL_PACKAGE` environment variable.
 
 <Tip>
 On Ascend NPU, `--device` and `--attention-backend` are auto-detected and can be omitted from the launch command.
@@ -419,7 +419,7 @@ Set the environment variable before running the CLI:
 
 ```bash Command
 export SGLANG_EXTERNAL_MODEL_PACKAGE=custom_llm
-python -m sglang.launch_server \
+sglang serve \
     --model-path /path/to/Llama-3.1-8B-Instruct \
     --port 8000
 ```
@@ -509,7 +509,7 @@ export SGLANG_EXTERNAL_MODEL_PACKAGE=custom_vlm
 export SGLANG_EXTERNAL_MM_MODEL_ARCH=CustomQwen2VL
 export SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE=custom_vlm
 
-python -m sglang.launch_server \
+sglang serve \
     --model-path /path/to/Qwen2-VL-2B-Instruct \
     --port 8000 \
     --enable-multimodal

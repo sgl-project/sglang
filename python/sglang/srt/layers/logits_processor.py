@@ -16,7 +16,6 @@
 import dataclasses
 import functools
 import logging
-import os
 from contextlib import contextmanager
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -164,9 +163,7 @@ def _gfx1250_lmhead_applies(x: torch.Tensor, w: torch.Tensor) -> bool:
     global _GFX1250_LMHEAD
     if _GFX1250_LMHEAD is None:
         try:
-            _GFX1250_LMHEAD = os.environ.get(
-                "SGLANG_ROCM_MUSE_GFX1250_LMHEAD", "1"
-            ) == "1" and (
+            _GFX1250_LMHEAD = (
                 "gfx1250" in torch.cuda.get_device_properties(x.device).gcnArchName
             )
         except Exception:
@@ -310,6 +307,7 @@ class LogitsProcessorOutput:
     # Per sequence, the [rows, k] float32 host spans of its input candidate
     # selector's weights; None when the batch has no such request.
     input_top_logprobs_weights: Optional[List[List[torch.Tensor]]] = None
+    input_logprob_columns: Optional[List[dict[str, List[torch.Tensor]]]] = None
     # The logprobs and ids of the requested token ids in input positions. shape: [#seq, n] (n is the number of requested token ids)
     # Can contain either lists or GPU tensors (for delayed GPU-to-CPU transfer optimization)
     input_token_ids_logprobs_val: Optional[List[Union[List[float], torch.Tensor]]] = (
@@ -2277,11 +2275,9 @@ class LogitsProcessor(nn.Module):
                 offset += length
             pooled_indices = async_h2d_tensor(torch.cat(pooled), device)
             processor = self.input_logprob_processor
-            chunk_size = (
-                processor.logprobs_chunk_size
-                if processor.enable_logprobs_chunk
-                else total
-            )
+            chunk_size = processor.logprobs_chunk_size
+            if chunk_size <= 0:
+                chunk_size = total
             # LoRA prepares separate routing metadata for each LM head pass.
             use_lora_pass = total > chunk_size and hasattr(lm_head, "set_lm_head_pass")
             for pass_idx, start in enumerate(range(0, total, chunk_size)):

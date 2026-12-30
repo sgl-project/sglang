@@ -754,13 +754,17 @@ def handle_elastic_ep(server_args: Any):
         )
         assert not (
             cfg.ep_join_mode == "recover"
+            and cfg.ep_join_rank_offset == 0
             and cfg.moe_a2a_backend == "mooncake"
             and should_use_elastic_mooncake_ep(
                 max_ep_size=cfg.max_ep_size,
                 elastic_ep_initial_size=cfg.elastic_ep_initial_size,
                 tp_size=cfg.tp_size,
             )
-        ), "Elastic Mooncake EP Buffer does not support --elastic-ep-join-mode recover."
+        ), (
+            "Elastic Mooncake EP recover requires --elastic-ep-join-rank-offset > 0; "
+            "bare-fault recovery requires peer disconnect and reconnect coordination."
+        )
         if cfg.ep_join_mode == "scale":
             assert cfg.node_rank == 1, (
                 "Elastic EP scale-up requires one joining TP group at "
@@ -786,9 +790,16 @@ def handle_elastic_ep(server_args: Any):
         assert cfg.elastic_ep_backend is not None, (
             "--elastic-ep-reuse-cuda-graph requires --elastic-ep-backend to be set."
         )
-        # Only NIXL takes a dispatch width wider than the live cohort.
-        assert cfg.moe_a2a_backend == "nixl", (
+        assert cfg.moe_a2a_backend == "nixl" or (
+            cfg.moe_a2a_backend == "mooncake"
+            and should_use_elastic_mooncake_ep(
+                max_ep_size=cfg.max_ep_size,
+                elastic_ep_initial_size=cfg.elastic_ep_initial_size,
+                tp_size=cfg.tp_size,
+            )
+        ), (
             "--elastic-ep-reuse-cuda-graph requires --moe-a2a-backend nixl "
+            "or elastic mooncake "
             f"(got {cfg.moe_a2a_backend})."
         )
         # A shrink rebuilds the LPLB solvers, and a kept graph replays the old ones.

@@ -21,7 +21,6 @@ from sglang.kernels.ops.moe.gate_topk import (
 from sglang.kernels.ops.moe.inkling_gate_topk_renorm import (
     inkling_gate_topk_renorm_v2,
 )
-from sglang.srt.environ import envs
 
 
 @triton.jit
@@ -189,7 +188,6 @@ def sigmoid_gate_topk_renorm(
         and logits.stride(0) % 8 == 0
         and logits.data_ptr() % 32 == 0
         and torch.version.hip is None
-        and envs.SGLANG_OPT_USE_GATE_TOPK_JIT.get()
     ):
         return inkling_gate_topk_renorm_v2(
             logits,

@@ -8,11 +8,10 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, patch
 
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from sglang.srt.weight_cache.coordinator import RankMessage, sync_ranks
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
@@ -92,7 +91,7 @@ class TestWeightCacheCoordinator(CustomTestCase):
     def test_subgroup_agrees_or_reports_the_same_global_ranks(self):
         with TemporaryDirectory() as directory:
             init_method = (Path(directory) / "gloo-init").as_uri()
-            mp.spawn(_run_rank, args=(init_method,), nprocs=3, join=True)
+            fork_ranks(_run_rank, args=(init_method,), nprocs=3)
 
     def test_local_errors_need_no_collective(self):
         for group, rank in ((None, 0), (Mock(world_size=1, ranks=[7]), 7)):

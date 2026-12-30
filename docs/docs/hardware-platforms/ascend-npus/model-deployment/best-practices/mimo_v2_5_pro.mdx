@@ -111,7 +111,7 @@ do
         export GLOO_SOCKET_IFNAME=<network-interface>
         export HCCL_SOCKET_IFNAME=<network-interface>
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -146,7 +146,7 @@ do
         export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
         export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -290,7 +290,7 @@ do
         export GLOO_SOCKET_IFNAME=<network-interface>
         export HCCL_SOCKET_IFNAME=<network-interface>
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -325,7 +325,7 @@ do
         export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
         export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -469,7 +469,7 @@ do
         export GLOO_SOCKET_IFNAME=<network-interface>
         export HCCL_SOCKET_IFNAME=<network-interface>
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -504,7 +504,7 @@ do
         export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
         export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -648,7 +648,7 @@ do
         export GLOO_SOCKET_IFNAME=<network-interface>
         export HCCL_SOCKET_IFNAME=<network-interface>
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -683,7 +683,7 @@ do
         export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
         export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \

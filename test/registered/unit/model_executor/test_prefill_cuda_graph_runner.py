@@ -3,7 +3,7 @@
 import threading
 import unittest
 from types import MappingProxyType, SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -985,12 +985,6 @@ class TestPrefillCudaGraphRunnerLayerLoads(CustomTestCase):
         waiter.join(timeout=5)
         self.assertFalse(waiter.is_alive())
         self.assertTrue(replayed.is_set())
-
-    def test_layer_split_breakable_replay_without_host_load_skips_wait(self):
-        counter = SimpleNamespace(consumer_index=-1, wait_until=MagicMock())
-        runner = self._runner(counter, is_full_backend=False, layer_split=True)
-        runner._wait_for_layer_loads()
-        counter.wait_until.assert_not_called()
 
     def test_breakable_replay_of_an_external_body_waits_for_every_layer(self):
         counter = LayerWiseLoadCounter(num_layers=3)

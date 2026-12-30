@@ -28,7 +28,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
     sequence_model_parallel_all_gather,
 )
-from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.pipeline import (
     run_stage_blocks,
 )
 from sglang.multimodal_gen.runtime.layers.attention import (
@@ -59,7 +59,7 @@ from sglang.multimodal_gen.runtime.layers.mlp import MLP
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4LinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
@@ -77,7 +77,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     request_allows_lossless,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -102,8 +102,24 @@ if _is_cuda:
         can_use_fused_rmsnorm_interleaved_rope,
         fused_rmsnorm_interleaved_rope_,
         fused_rmsnorm_interleaved_rope_into_blocks,
+        fused_rmsnorm_interleaved_rope_into_head_blocks,
         rmsnorm_interleaved_rope_block_cols,
     )
+
+_ZERO_SCALARS: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _get_zero_scalar(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Return a cached 1-element zero tensor without allocating per block call."""
+    key = (device, dtype)
+    zero = _ZERO_SCALARS.get(key)
+    if zero is not None:
+        return zero
+    tensor = torch.zeros((1,), device=device, dtype=dtype)
+    if not is_device_stream_capturing(device):
+        _ZERO_SCALARS[key] = tensor
+    return tensor
+
 
 if USE_AITER:
     from aiter.ops.rope import rope_cached_2c_fwd_inplace
@@ -1143,31 +1159,42 @@ class WanTransformerBlock(nn.Module):
         def fill_all(blocks, part: int) -> None:
             x, norm = ((q2d, self.norm_q), (k2d, self.norm_k))[part]
             tables = self._qk_block_tables(blocks, block_cols, q2d.shape[-1])
-            if tables is None:
-                # blocks the kernel cannot address: norm in place, then copy them
-                fused_rmsnorm_interleaved_rope_(
+            if tables is not None:
+                fused_rmsnorm_interleaved_rope_into_blocks(
                     x,
                     norm.weight,
                     rope_cos_sin_cache,
                     norm.variance_epsilon,
                     self.dim_head,
+                    tables[part],
                 )
-                for block in blocks:
-                    head_start, head_count, dst = block[0], block[1], block[2 + part]
-                    cols = slice(
-                        head_start * self.dim_head,
-                        (head_start + head_count) * self.dim_head,
-                    )
-                    dst.copy_(x[:, cols].view_as(dst))
                 return
-            fused_rmsnorm_interleaved_rope_into_blocks(
+            head_tables = self._qk_head_tables(blocks, block_cols)
+            if head_tables is not None:
+                fused_rmsnorm_interleaved_rope_into_head_blocks(
+                    x,
+                    norm.weight,
+                    rope_cos_sin_cache,
+                    norm.variance_epsilon,
+                    self.dim_head,
+                    head_tables[part],
+                )
+                return
+            # blocks the kernel cannot address: norm in place, then copy them
+            fused_rmsnorm_interleaved_rope_(
                 x,
                 norm.weight,
                 rope_cos_sin_cache,
                 norm.variance_epsilon,
                 self.dim_head,
-                tables[part],
             )
+            for block in blocks:
+                head_start, head_count, dst = block[0], block[1], block[2 + part]
+                cols = slice(
+                    head_start * self.dim_head,
+                    (head_start + head_count) * self.dim_head,
+                )
+                dst.copy_(x[:, cols].view_as(dst))
 
         return self.attn1.forward_qk_filled(
             *(
@@ -1204,6 +1231,57 @@ class WanTransformerBlock(nn.Module):
                 )
                 for i in (2, 3)
             )
+        return tables
+
+    def _qk_head_tables(
+        self, blocks, block_cols: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        # Per-head packed [base_ptr[0..nh-1], row_stride_bytes[0..nh-1]] table
+        # for arbitrary Ulysses head groupings (2-head, 1-head, non-uniform).
+        if not blocks or self.dim_head % 8 != 0 or block_cols % self.dim_head != 0:
+            return None
+        ordered = sorted(blocks, key=lambda block: block[0])
+        expected_head = 0
+        for head_start, head_count, q_dst, k_dst in ordered:
+            if (
+                head_start != expected_head
+                or head_count <= 0
+                or not (q_dst.is_contiguous() and k_dst.is_contiguous())
+                or q_dst.data_ptr() % 16 != 0
+                or k_dst.data_ptr() % 16 != 0
+            ):
+                return None
+            expected_head += head_count
+        if expected_head != self.local_num_heads:
+            return None
+        device = ordered[0][2].device
+        key = tuple((hs, hc, q.data_ptr(), k.data_ptr()) for hs, hc, q, k in ordered)
+        cache = self.__dict__.setdefault("_qk_head_tables_cache", {})
+        tables = cache.get(key)
+        if tables is not None:
+            return tables
+        if is_device_stream_capturing(device):
+            return None
+        elem_bytes = ordered[0][2].element_size()
+        head_bytes = self.dim_head * elem_bytes
+        q_ptrs: list[int] = []
+        q_strides: list[int] = []
+        k_ptrs: list[int] = []
+        k_strides: list[int] = []
+        for _, head_count, q_dst, k_dst in ordered:
+            row_stride_bytes = head_count * head_bytes
+            q_base = q_dst.data_ptr()
+            k_base = k_dst.data_ptr()
+            for local_h in range(head_count):
+                q_ptrs.append(q_base + local_h * head_bytes)
+                q_strides.append(row_stride_bytes)
+                k_ptrs.append(k_base + local_h * head_bytes)
+                k_strides.append(row_stride_bytes)
+        tables = (
+            torch.tensor(q_ptrs + q_strides, dtype=torch.int64, device=device),
+            torch.tensor(k_ptrs + k_strides, dtype=torch.int64, device=device),
+        )
+        cache[key] = tables
         return tables
 
     def _norm_qk(
@@ -1259,8 +1337,8 @@ class WanTransformerBlock(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         attn_output, _ = self.to_out(attn_output)
         attn_output = attn_output.squeeze(1)
-        null_shift = null_scale = torch.zeros(
-            (1,), device=hidden_states.device, dtype=hidden_states.dtype
+        null_shift = null_scale = _get_zero_scalar(
+            hidden_states.device, hidden_states.dtype
         )
         norm_hidden_states, hidden_states = self.self_attn_residual_norm(
             hidden_states, attn_output, gate_msa, null_shift, null_scale
@@ -1772,54 +1850,90 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
 
         self.layer_names = ["blocks"]
 
+    def _can_cache_text_kvs(self, req, source: object) -> bool:
+        projections = (ColumnParallelLinear, ColumnParallelLinearWithLoRA)
+        return (
+            req is not None
+            and isinstance(source, torch.Tensor)
+            and not self.layerwise_offload_managers
+            and not torch.compiler.is_compiling()
+            and self._plain_blocks()
+            and all(
+                type(block.attn2) is WanT2VCrossAttention
+                and type(block.attn2.to_k) in projections
+                and type(block.attn2.to_v) in projections
+                for block in self.blocks
+            )
+        )
+
+    def _lookup_cached_text_state(
+        self, source: object, device: torch.device, orig_dtype: torch.dtype
+    ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]] | None:
+        req = get_forward_context().forward_batch
+        if not WanTransformer3DModel._can_cache_text_kvs(self, req, source):
+            return None
+        loop_state = req.extra.get(DENOISING_LOOP_STATE)
+        if not loop_state:
+            return None
+        cached = loop_state.get(_TEXT_KV_STATE)
+        if not cached:
+            return None
+        key = (id(self), id(source), req.runtime_lora_scale)
+        entry = cached.get(key)
+        if (
+            entry is not None
+            and len(entry) == 3
+            and entry[0] is source
+            and entry[1].device == device
+            and entry[1].dtype == orig_dtype
+            and entry[2]
+            and entry[2][0][0].device == device
+        ):
+            if not is_device_stream_capturing(device):
+                cached.pop(key)
+                cached[key] = entry
+            return entry[1], entry[2]
+        return None
+
     def _text_kvs(
         self, source: torch.Tensor, context: torch.Tensor
     ) -> list[tuple[torch.Tensor, torch.Tensor]] | None:
         """Every block's cross-attention (K, V) of ``context``, the embedding of ``source``.
 
         The denoising stage hands the same prompt tensor to every step of a loop, so the
-        K/V are projected once per (model, prompt tensor, LoRA scale) and kept in the request's
-        DENOISING_LOOP_STATE, which the stage drops when the loop ends; the module holds
-        none of them. Holding the tensor keeps its id from being reused while cached.
-        The adapter set is fixed for a denoising loop, but its runtime scale may
-        change between steps. Never reuse projections across those changes.
+        embedded context and K/V are projected once per (model, prompt tensor, LoRA scale)
+        and kept in the request's DENOISING_LOOP_STATE, which the stage drops when the loop
+        ends; the module holds none of them. Holding the tensor keeps its id from being
+        reused while cached. Pre-populated cache hits are also returned during CUDA graph
+        capture without mutating the cache.
         """
         req = get_forward_context().forward_batch
-        projections = (ColumnParallelLinear, ColumnParallelLinearWithLoRA)
-        if (
-            req is None
-            or not isinstance(source, torch.Tensor)
-            or self.layerwise_offload_managers
-            or torch.compiler.is_compiling()
-            or is_device_stream_capturing(context.device)
-            or not self._plain_blocks()
-            or not all(
-                type(block.attn2) is WanT2VCrossAttention
-                and type(block.attn2.to_k) in projections
-                and type(block.attn2.to_v) in projections
-                for block in self.blocks
-            )
-        ):
+        if not WanTransformer3DModel._can_cache_text_kvs(self, req, source):
+            return None
+        capturing = is_device_stream_capturing(context.device)
+        loop_state = req.extra.get(DENOISING_LOOP_STATE)
+        cached = loop_state.get(_TEXT_KV_STATE) if loop_state else None
+        key = (id(self), id(source), req.runtime_lora_scale)
+        if cached is not None:
+            entry = cached.get(key)
+            if entry is not None and entry[0] is source and len(entry) in (2, 3):
+                cached_kvs = entry[-1]
+                if cached_kvs and cached_kvs[0][0].device == context.device:
+                    if not capturing:
+                        cached.pop(key)
+                        cached[key] = entry
+                    return cached_kvs
+        if capturing:
             return None
         cached = req.extra.setdefault(DENOISING_LOOP_STATE, {}).setdefault(
             _TEXT_KV_STATE, {}
         )
-        key = (id(self), id(source), req.runtime_lora_scale)
-        entry = cached.pop(key, None)
-        if (
-            entry is not None
-            and entry[0] is source
-            and entry[1][0][0].device == context.device
-        ):
-            cached[key] = entry
-            return entry[1]
         # the other expert is done with its K/V; keep this model's other CFG branch
         mine = [k for k in cached if k[0] == id(self)]
         for stale in [k for k in cached if k[0] != id(self)] + mine[:-1]:
             del cached[stale]
-        del entry
         kvs = [block.attn2.project_context_kv(context) for block in self.blocks]
-        cached[key] = (source, kvs)
+        cached[key] = (source, context, kvs)
         return kvs
 
     def _plain_blocks(self) -> bool:
@@ -1895,6 +2009,50 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             local_len, rank, frame_stride_local, width_local, device
         )
 
+    def _derived_rope_tensors(
+        self,
+        freqs_cos: torch.Tensor | None,
+        freqs_sin: torch.Tensor | None,
+    ) -> tuple[
+        tuple[torch.Tensor, torch.Tensor] | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        """Cache derived RoPE views (complex_freqs, rope_cos_sin_cache) across steps."""
+        if freqs_cos is None or freqs_sin is None:
+            return None, None, None
+        cache = self.__dict__.setdefault("_rope_derived_cache", {})
+        key = (
+            freqs_cos.data_ptr(),
+            freqs_sin.data_ptr(),
+            freqs_cos.shape,
+            freqs_cos.device,
+            _is_cuda,
+        )
+        entry = cache.get(key)
+        if entry is not None and entry[0] is freqs_cos and entry[1] is freqs_sin:
+            return entry[2], entry[3], entry[4]
+        cos_f = freqs_cos.float()
+        sin_f = freqs_sin.float()
+        freqs_cis = (cos_f, sin_f)
+        complex_freqs = torch.complex(cos_f, sin_f).unsqueeze(-2)
+        rope_cos_sin_cache = (
+            torch.cat([cos_f.contiguous(), sin_f.contiguous()], dim=-1)
+            if _is_cuda
+            else None
+        )
+        if not is_device_stream_capturing(freqs_cos.device):
+            if len(cache) >= 2:
+                cache.pop(next(iter(cache)))
+            cache[key] = (
+                freqs_cos,
+                freqs_sin,
+                freqs_cis,
+                complex_freqs,
+                rope_cos_sin_cache,
+            )
+        return freqs_cis, complex_freqs, rope_cos_sin_cache
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1935,6 +2093,7 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         post_patch_height = height // p_h
         post_patch_width = width // p_w
 
+        rope_cos_sin_cache = None
         if not sequence_shard_enabled:
             # The rotary embedding layer correctly handles SP offsets internally.
             freqs_cos, freqs_sin = self.rotary_emb.forward_from_grid(
@@ -1949,15 +2108,8 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             )
             assert freqs_cos.dtype == torch.float32
             assert freqs_cos.device == hidden_states.device
-            freqs_cis = (
-                (freqs_cos.float(), freqs_sin.float())
-                if freqs_cos is not None
-                else None
-            )
-            complex_freqs = (
-                torch.complex(freqs_cos.float(), freqs_sin.float()).unsqueeze(-2)
-                if freqs_cos is not None
-                else None
+            freqs_cis, complex_freqs, rope_cos_sin_cache = self._derived_rope_tensors(
+                freqs_cos, freqs_sin
             )
 
         # token-major straight from the patchify GEMM, no [B, C, T, H, W] round trip
@@ -1990,10 +2142,9 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 post_patch_width,
                 hidden_states.device,
             )
-            freqs_cis = (freqs_cos.float(), freqs_sin.float())
-            complex_freqs = torch.complex(
-                freqs_cos.float(), freqs_sin.float()
-            ).unsqueeze(-2)
+            freqs_cis, complex_freqs, rope_cos_sin_cache = self._derived_rope_tensors(
+                freqs_cos, freqs_sin
+            )
 
         # timestep shape: batch_size, or batch_size, seq_len (wan 2.2 ti2v)
         if timestep.dim() == 2:
@@ -2003,17 +2154,45 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         else:
             ts_seq_len = None
 
-        (
-            temb,
-            timestep_proj,
-            encoder_hidden_states,
-            encoder_hidden_states_image,
-        ) = self.condition_embedder(
-            timestep,
-            encoder_hidden_states,
-            encoder_hidden_states_image,
-            timestep_seq_len=ts_seq_len,
+        can_skip_text_embed = (
+            encoder_hidden_states_image is None
+            and type(self.condition_embedder) is WanTimeTextImageEmbedding
+            and type(self.condition_embedder.text_embedder) is MLP
+            and type(self.condition_embedder.text_embedder.fc_in)
+            is ColumnParallelLinear
+            and type(self.condition_embedder.text_embedder.fc_out) is RowParallelLinear
+            and not self.condition_embedder._forward_pre_hooks
+            and not self.condition_embedder._forward_hooks
+            and not self.condition_embedder.text_embedder._forward_pre_hooks
+            and not self.condition_embedder.text_embedder._forward_hooks
+            and not any(b._forward_pre_hooks or b._forward_hooks for b in self.blocks)
+            and not self.enable_teacache
+            and not enable_spectrum
         )
+        cached_text = (
+            self._lookup_cached_text_state(
+                text_source, hidden_states.device, orig_dtype
+            )
+            if can_skip_text_embed
+            else None
+        )
+        if cached_text is not None:
+            encoder_hidden_states, text_kvs = cached_text
+            temb = self.condition_embedder.time_embedder(timestep, ts_seq_len)
+            timestep_proj = self.condition_embedder.time_modulation(temb)
+        else:
+            (
+                temb,
+                timestep_proj,
+                encoder_hidden_states,
+                encoder_hidden_states_image,
+            ) = self.condition_embedder(
+                timestep,
+                encoder_hidden_states,
+                encoder_hidden_states_image,
+                timestep_seq_len=ts_seq_len,
+            )
+            text_kvs = None
         if ts_seq_len is not None:
             # batch_size, seq_len, 6, inner_dim
             timestep_proj = timestep_proj.unflatten(2, (6, -1))
@@ -2095,17 +2274,8 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 # Preserve the projection GEMMs. Masked I2V timesteps can still use
                 # per-frame modulation in every block after one exact comparison.
                 timestep_proj = _framewise_temb(timestep_proj, post_patch_num_frames)
-            rope_cos_sin_cache = None
-            if _is_cuda and freqs_cis is not None:
-                cos, sin = freqs_cis
-                rope_cos_sin_cache = torch.cat(
-                    [
-                        cos.to(dtype=torch.float32).contiguous(),
-                        sin.to(dtype=torch.float32).contiguous(),
-                    ],
-                    dim=-1,
-                )
-            text_kvs = self._text_kvs(text_source, encoder_hidden_states)
+            if text_kvs is None:
+                text_kvs = self._text_kvs(text_source, encoder_hidden_states)
             text_kv_kwargs = [
                 {} if text_kvs is None else {"text_kv": kv}
                 for kv in (text_kvs or [None] * len(self.blocks))

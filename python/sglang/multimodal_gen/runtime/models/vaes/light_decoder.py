@@ -185,7 +185,7 @@ def load_light_decoder(
 ) -> LightDecoder:
     """``latents_mean``/``latents_std`` are the model's VAE latent statistics,
     needed by the VAE-space architectures."""
-    from sglang.multimodal_gen.runtime.weights.source import (
+    from sglang.multimodal_gen.runtime.loader.weights.source import (
         materialize_weight,
         resolve_weight,
     )

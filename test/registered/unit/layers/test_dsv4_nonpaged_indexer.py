@@ -50,13 +50,10 @@ class TestDSV4NonPagedIndexer(CustomTestCase):
             use_prefill_cuda_graph=overrides.get("prefill_graph", False)
         )
         with (
-            envs.SGLANG_OPT_DSV4_NONPAGED_INDEXER.override(
-                overrides.get("enabled", True)
-            ),
             envs.SGLANG_OPT_USE_TILELANG_INDEXER.override(False),
             envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(False),
-            patch(f"{_INDEXER}.is_cuda", return_value=True),
-            patch(f"{_INDEXER}.is_hip", return_value=False),
+            patch(f"{_INDEXER}.is_cuda", return_value=overrides.get("cuda", True)),
+            patch(f"{_INDEXER}.is_hip", return_value=overrides.get("hip", False)),
             get_parallel().override(attn_cp_size=1),
             patch(
                 f"{_INDEXER}.is_in_tc_piecewise_cuda_graph",
@@ -75,7 +72,8 @@ class TestDSV4NonPagedIndexer(CustomTestCase):
     def test_eligibility_is_fail_closed(self):
         self.assertTrue(self._is_eligible())
         for case in (
-            {"enabled": False},
+            {"cuda": False},
+            {"hip": True},
             {"mode": ForwardMode.DECODE},
             {"original_mode": ForwardMode.DECODE},
             {"batch_size": 2},
@@ -304,6 +302,31 @@ class TestPagedIndexerMetadataChunking(CustomTestCase):
         self.assertEqual(
             [r.shape[0] for r in plan_rows[1:]], [c.stop - c.start for c in chunks]
         )
+
+    def test_torch_low_ratio_selector_consumes_prepared_plans(self):
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+        from sglang.srt.layers.attention.dsv4.v41_indexer import selector
+
+        topk = selector.TopKSelector(DSATopKBackend.TORCH)
+        metadata, _, _ = self._build(
+            num_rows=4,
+            budget=None,
+            use_topk_v2=topk.backend.should_use_topk_v2(),
+            compress_ratio=2,
+        )
+        logits = torch.empty(4, 16)
+        out = torch.empty(4, 8, dtype=torch.int32)
+        with patch.object(selector, "topk_transform_paged_v2") as transform:
+            topk.paged_from_metadata(logits, metadata, out)
+            self.assertIs(transform.call_args.args[-1], metadata.topk_metadata)
+            rows = slice(0, 2)
+            with self.assertRaisesRegex(AssertionError, "missing top-k"):
+                topk.paged_from_metadata(logits[rows], metadata, out, rows=rows)
+            chunk_plan = torch.empty((3, 2), dtype=torch.int32)
+            topk.paged_from_metadata(
+                logits[rows], metadata, out, rows=rows, plan=chunk_plan
+            )
+            self.assertIs(transform.call_args.args[-1], chunk_plan)
 
     def test_varlen_schedules_take_per_row_lens_and_chunk_indices(self):
         num_rows, group = 4096, 2

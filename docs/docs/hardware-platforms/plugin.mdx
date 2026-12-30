@@ -165,7 +165,7 @@ The loader is called at these SRT entry points:
   </tbody>
 </table>
 
-With `--enable-nvidia-megakernel`, `run_scheduler_process()` then calls
+For a native NVIDIA launch with `--enable-megakernel`, `run_scheduler_process()` then calls
 `install_megakernel_hooks()` (`kernel_plugins/nvidia/binding.py`), still before
 `Scheduler()` construction: the served megakernel spec's `register_hooks` registers
 its hooks under the plugin's source and `HookRegistry.apply_hooks()` applies them.

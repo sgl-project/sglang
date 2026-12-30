@@ -226,6 +226,9 @@ class SchedulerPPMixin:
     # The KV-sharing sources the model splits its PP stages along; set by the PD
     # prefill loop.
     _pp_kv_source_layers: Optional[List[int]] = None
+    pp_comm_stream = None
+    pp_comm_stream_ctx = nullcontext()
+    _pp_stage_capacity_initialized: bool = False
 
     @DynamicGradMode()
     def event_loop_pp(self: Scheduler):
@@ -1107,10 +1110,9 @@ class SchedulerPPMixin:
         # With SGLANG_PP_COMM_OVERLAP, PP tensor sends/recvs run on a dedicated
         # stream so async sends do not fence the next forward through the
         # scheduler stream. Otherwise they stay on the current stream.
-        self.pp_comm_stream = None
-        self.pp_comm_stream_ctx = nullcontext()
         if (
-            envs.SGLANG_PP_COMM_OVERLAP.get()
+            self.pp_comm_stream is None
+            and envs.SGLANG_PP_COMM_OVERLAP.get()
             and torch.cuda.is_available()
             and str(self.device).startswith("cuda")
         ):
@@ -1131,7 +1133,9 @@ class SchedulerPPMixin:
         # Like the bootstrap poll forwards, the transfer-queue release decision
         # forwards stay un-waited for the PP loop's depth.
         self.pp_transfer_poll_send_window = PPSyncSendWindow(self.pp_loop_size)
-        self._pp_init_stage_capacity()
+        if not self._pp_stage_capacity_initialized:
+            self._pp_init_stage_capacity()
+            self._pp_stage_capacity_initialized = True
 
     def _pp_init_stage_capacity(self: Scheduler) -> None:
         """Under unified memory, share the stages' geometry (sized after capture) so
