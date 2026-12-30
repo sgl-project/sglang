@@ -7,10 +7,10 @@ from sglang.srt.layers.quantization.awq import AWQXPUConfig
 from sglang.srt.layers.quantization.gptq import GPTQXPUConfig
 from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Method
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_xpu_ci(est_time=5, suite="extra-test-1-gpu-xpu")
 
 PREFIX = "model.layers.0.mlp.experts"
 GPTQ_CONFIG = {

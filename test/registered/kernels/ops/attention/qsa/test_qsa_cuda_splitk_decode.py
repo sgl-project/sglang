@@ -108,14 +108,12 @@ class TestQsaSplitkDecodeGate(CustomTestCase):
         kv_shape=(4, 1, 256),
         kv_scales=None,
         cuda_env=True,
-        hip_env=True,
         device="cuda",
     ):
         with (
             mock.patch.object(backend, "is_hip", return_value=hip),
             mock.patch.object(backend, "_cuda_capability", return_value=capability),
             envs.SGLANG_QSA_CUDA_SPLITK_DECODE.override(cuda_env),
-            envs.SGLANG_QSA_HIP_SPLITK_DECODE.override(hip_env),
         ):
             return backend._use_splitk_decode(
                 torch.device(device, 0),
@@ -155,9 +153,8 @@ class TestQsaSplitkDecodeGate(CustomTestCase):
             ):
                 self.assertEqual(backend._splitk_decode_num_splits(), want)
 
-    def test_hip_follows_its_own_switch(self):
+    def test_hip_ignores_the_cuda_switch(self):
         self.assertTrue(self._gate(hip=True, capability=(9, 4), cuda_env=False))
-        self.assertFalse(self._gate(hip=True, hip_env=False))
 
 
 class TestQsaSplitkDecodeDispatch(CustomTestCase):
