@@ -98,8 +98,13 @@ def install_model_forward(
         tokens -= 1
     widths = tuple(range(tokens, spec.max_rows + 1, tokens))
     built = _on_every_rank(build)
-    # a draft may supply only a sampler
-    entries_only = is_draft and not built.widths and bool(_offered_entries(built))
+    # a draft may supply only a sampler; max_rows=0 plans steps without listing widths
+    entries_only = (
+        is_draft
+        and spec.max_rows > 0
+        and not built.widths
+        and bool(_offered_entries(built))
+    )
     check_build(spec, built, widths, entries_only=entries_only)
     binding = _ModelForwardBinding()
     dispatch = _Dispatch(built=built, original=model.forward, binding=binding)

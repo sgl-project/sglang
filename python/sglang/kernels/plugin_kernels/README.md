@@ -85,8 +85,8 @@ The plugin registers one `MegakernelSpec` per target architecture with
 
 Startup logs the decode graph batch sizes that run the provider. It fails if:
 - the ranks build different widths or entries;
-- no decode graph runs the provider, unless a draft offers only entries such as
-  `draft_sampler`;
+- no decode graph runs the provider, unless a draft with `max_rows` above 0 builds no
+  width and offers only entries such as `draft_sampler`;
 - a prefill graph would run SGLang's layers, as an EAGLE or DMTP draft's would;
 - the spec has a `prepare` hook, or `--use-ray` is set.
 
