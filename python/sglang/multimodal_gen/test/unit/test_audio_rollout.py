@@ -682,6 +682,7 @@ def _patch_served_pipeline_and_forward(
         pipeline_class_name=override,
         model_path="test",
         model_id=None,
+        revision=None,
         backend="sglang",
         attention_backend_config={},
         enable_trace=False,
