@@ -31,6 +31,7 @@ from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import (
     eagle_post_verify_graphs,
@@ -608,6 +609,69 @@ class TestCompactVerifyDefault(CustomTestCase):
                 self.assertEqual(eagle_utils.compact_verify_max_top_k(batch), 64)
                 with patch.object(eagle_utils, "_COMPACT_VERIFY_SAMPLING_SET", True):
                     self.assertIsNone(eagle_utils.compact_verify_max_top_k(batch))
+
+    def test_greedy_requests_do_not_send_a_sampled_batch_dense(self):
+        """A greedy request is a top-k of 1 on the compact support. An all-greedy batch
+        takes the argmax, and a top-k beyond the limit still needs the dense branch."""
+        limit = SimpleNamespace(_SPARSE_TOP_K_LIMIT=128)
+        cases = (
+            ((1, 20), 20),
+            ((1, 1, 128), 128),
+            ((20,), 20),
+            ((1, 1), None),
+            ((1, 20, 129), None),
+            ((1, 20, TOP_K_ALL), None),
+            ((), None),
+        )
+        with (
+            patch.dict("sys.modules", {"sglang.srt.speculative.uno_utils": limit}),
+            patch.object(eagle_utils, "_COMPACT_VERIFY_SAMPLING", True),
+        ):
+            for top_ks, want in cases:
+                reqs = [
+                    SimpleNamespace(sampling_params=SimpleNamespace(top_k=k))
+                    for k in top_ks
+                ]
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.TARGET_VERIFY, reqs=reqs
+                )
+                with self.subTest(top_ks=top_ks):
+                    self.assertEqual(eagle_utils.compact_verify_max_top_k(batch), want)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class TestGreedyRowsOnTheCompactSupport(CustomTestCase):
+    def test_greedy_rows_take_the_argmax_and_sampled_rows_stay_in_their_top_k(self):
+        from sglang.srt.speculative.uno_utils import sample_uno_tree_target_tokens
+
+        generator = torch.Generator(device="cuda").manual_seed(0)
+        top_ks = torch.tensor([1, TOP_K, 1, 5], dtype=torch.int32, device="cuda")
+        bs = len(top_ks)
+        info = SimpleNamespace(
+            facts=SamplingFacts(any_greedy=True, need_top_k=True, need_top_p=True),
+            temperatures=torch.ones((bs, 1), device="cuda"),
+            top_ks=top_ks,
+            top_ps=torch.full((bs,), 0.95, device="cuda"),
+        )
+        # bf16 logits tie, as in serving: any token at the maximum is an argmax
+        logits = torch.randn(
+            (bs * TOKENS, SAMPLED_VOCAB), device="cuda", generator=generator
+        ).bfloat16()
+        kth = (
+            logits.float()
+            .sort(dim=-1, descending=True)
+            .values.gather(1, (top_ks.long() - 1).repeat_interleave(TOKENS)[:, None])
+        )
+        for _ in range(20):
+            tokens = sample_uno_tree_target_tokens(
+                next_token_logits=logits,
+                sampling_info=info,
+                batch_size=bs,
+                verify_width=TOKENS,
+                max_top_k=TOP_K,
+            )
+            picked = logits.float().gather(1, tokens.reshape(-1, 1).long())
+            self.assertTrue(torch.all(picked >= kth))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")

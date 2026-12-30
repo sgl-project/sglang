@@ -787,7 +787,8 @@ def _apply_top_k(probs, sampling_info, draft_token_num, top_k_renorm_prob):
 def compact_verify_max_top_k(batch: ScheduleBatch) -> Optional[int]:
     """The top-k support for eagle_sample's top-k branches, or None for dense. On when
     SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING is set, or unset with rejection sampling
-    on the AITER path. Every request needs a finite top-k within the compact limit."""
+    on the AITER path. Every request needs a finite top-k within the compact limit; a
+    greedy request is a top-k of 1, and an all-greedy batch takes the argmax instead."""
     enabled = _COMPACT_VERIFY_SAMPLING or (
         _use_aiter
         and not _COMPACT_VERIFY_SAMPLING_SET
@@ -798,9 +799,10 @@ def compact_verify_max_top_k(batch: ScheduleBatch) -> Optional[int]:
     from sglang.srt.speculative.uno_utils import _SPARSE_TOP_K_LIMIT
 
     top_ks = [req.sampling_params.top_k for req in batch.reqs]
-    if not top_ks or any(k <= 1 or k > _SPARSE_TOP_K_LIMIT for k in top_ks):
+    if not top_ks or any(k < 1 for k in top_ks):
         return None
-    return max(top_ks)
+    max_top_k = max(top_ks)
+    return max_top_k if 1 < max_top_k <= _SPARSE_TOP_K_LIMIT else None
 
 
 def _sharded_tokens(
