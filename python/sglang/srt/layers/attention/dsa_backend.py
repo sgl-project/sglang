@@ -1035,6 +1035,27 @@ class DeepseekSparseAttnBackend(
         DSAPagedMQALogitsBackend.DEEPGEMM
     )
     _paged_mqa_num_heads: int | None = None
+    _is_draft_worker: bool = False
+    _skip_prefill: bool = False
+    _verify_mask: Optional[VerifyMask] = None
+    speculative_num_draft_tokens: int = 0
+    physical_page_size: int = 1
+    real_page_span: int = 1
+    dsa_index_kpool: int = 1
+    dsa_index_topk: int | None = None
+    dsa_topk_backend: DSATopKBackend = DSATopKBackend.TORCH
+    use_fused_topk: bool = False
+    dsa_drop_wide_page_table: bool = False
+    hisparse_coordinator = None
+    dsa_shards_index_k: bool = False
+    attn_dcp_size: int = 1
+    attn_dcp_rank: int = 0
+    attn_dp_size: int = 1
+    device_capability: tuple[int, int] = (0, 0)
+    max_kv_len: int = 0
+    device: torch.device | str = "cpu"
+    _trtllm_fused_q: bool = False
+    _flashmla_kv_pad_q_in_place: bool = False
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
         from sglang.kernels.ops.attention.flash_mla_interface import (

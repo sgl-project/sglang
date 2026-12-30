@@ -393,6 +393,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     _filter_topk = False
     # One measured budget per device for the process lifetime.
     _mqa_logits_budget_bytes: Dict[int, int] = {}
+    sm_count: int | None = None
+    paged_mqa_logits_backend = DSAPagedMQALogitsBackend.DEEPGEMM
+    skip_rope: bool = False
+    rotary_emb = None
 
     def __init__(
         self,
