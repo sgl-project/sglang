@@ -9,7 +9,10 @@ ARG MSA_COMMIT=1e7bf76f26a5f53cfc2d4d297e1ec2e40955e431
 # matches; its cubin store must list exactly FLASHINFER_CUBIN_LIST_SHA256 (sha256 of the sorted "path size" lines).
 ARG FLASHINFER_REPO=https://github.com/flashinfer-ai/flashinfer.git
 ARG FLASHINFER_REF=78157a9d6116d75ba0a55915d4dcaffabbcf6ddf
+# The downloaded cubin set differs by build architecture: FLASHINFER_CUBIN_LIST_SHA256 is the arm64 list and
+# FLASHINFER_CUBIN_LIST_SHA256_AMD64 the amd64 one.
 ARG FLASHINFER_CUBIN_LIST_SHA256=79ec14c71949bd54f1327168112d23f283bdd48ea38b7d1c19e5a7fb66917b85
+ARG FLASHINFER_CUBIN_LIST_SHA256_AMD64=f2025353fd70536df7233f7413dcbb6b57021ad2697fb6be528007c4964a0217
 # AI Dynamo main 28d33ae480 + ai-dynamo/dynamo#19772 (the prefill router closes the response at decode EOF).
 ARG DYNAMO_REPO=https://github.com/nvjullin/dynamo.git
 ARG DYNAMO_REF=97b111eb14faf13d893d595e787032cc3b1451dc
@@ -336,6 +339,8 @@ FROM torch_deps AS flashinfer_cache
 ARG FLASHINFER_REPO
 ARG FLASHINFER_REF
 ARG FLASHINFER_CUBIN_LIST_SHA256
+ARG FLASHINFER_CUBIN_LIST_SHA256_AMD64
+ARG TARGETARCH
 ARG INSTALL_FLASHINFER_JIT_CACHE
 
 # No NIXL-EP library and no installs from FlashInfer's build hooks (BUILD_NIXL_EP=0, FLASHINFER_BUILD_NO_PIP=1): the
@@ -362,8 +367,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         python3 -c "from flashinfer.artifacts import download_artifacts; download_artifacts()" \
     && got="$(cd /flashinfer_jit_output/cubins && find . -type f -printf '%P %s\n' | LC_ALL=C sort | sha256sum | cut -c1-64)" \
     && echo "FlashInfer ${FLASHINFER_REF} cubin store: $(find /flashinfer_jit_output/cubins -type f | wc -l) files, list sha256 ${got}" \
-    && if [ -n "${FLASHINFER_CUBIN_LIST_SHA256}" ] && [ "${got}" != "${FLASHINFER_CUBIN_LIST_SHA256}" ]; then \
-        echo "The cubin store differs from the validated one (${FLASHINFER_CUBIN_LIST_SHA256})" && exit 1; \
+    && want="${FLASHINFER_CUBIN_LIST_SHA256}" \
+    && if [ "${TARGETARCH:-$(dpkg --print-architecture)}" = "amd64" ]; then want="${FLASHINFER_CUBIN_LIST_SHA256_AMD64}"; fi \
+    && if [ -n "${want}" ] && [ "${got}" != "${want}" ]; then \
+        echo "The cubin store differs from the validated one (${want})" && exit 1; \
     fi
 
 ########################################################

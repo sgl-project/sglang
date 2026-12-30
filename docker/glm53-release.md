@@ -8,7 +8,7 @@ prefill and decode workers) run, with no runtime overlay. Target: `framework_fin
 | SGLang | this branch (build context, `BRANCH_TYPE=local`) | the checked-out commit |
 | sgl-nvidia-mega | `GLM53_MEGA_REPO` (default github.com/nvjullin/sgl-nvidia-mega) | `docker/mega-release-ref.txt` (see `mega-release.md`) |
 | FlashInfer (`flashinfer-python`) | wheel built from `FLASHINFER_REPO` at `FLASHINFER_REF` (main 78157a9d, version 0.7.8; the 0.7.8 release is a different commit) | `FLASHINFER_REF` |
-| FlashInfer cubins | that commit's artifact download, in `/opt/flashinfer-cubins/<FLASHINFER_REF>` (`FLASHINFER_CUBIN_DIR`, `FLASHINFER_NO_DOWNLOAD=1`) | file list sha256 `FLASHINFER_CUBIN_LIST_SHA256` |
+| FlashInfer cubins | that commit's artifact download, in `/opt/flashinfer-cubins/<FLASHINFER_REF>` (`FLASHINFER_CUBIN_DIR`, `FLASHINFER_NO_DOWNLOAD=1`) | file list sha256 `FLASHINFER_CUBIN_LIST_SHA256` (arm64) / `FLASHINFER_CUBIN_LIST_SHA256_AMD64` (amd64) |
 | AI Dynamo (`ai-dynamo`, `ai-dynamo-runtime` 1.9.0) | wheels built from `DYNAMO_REPO` (default github.com/nvjullin/dynamo) | `DYNAMO_REF`: main 28d33ae480 + ai-dynamo/dynamo#19772 |
 | Python dependencies | PyPI and the indexes the Dockerfile names | `docker/release-constraints.txt`, applied to every `uv pip install` of the build (not at runtime; kept in the image as `/opt/release-constraints.txt`) |
 | CUDA user-mode driver | `cuda-compat-13-5` from NVIDIA's CUDA apt repository | `CUDA_COMPAT_VERSION` (620.70.06) |
