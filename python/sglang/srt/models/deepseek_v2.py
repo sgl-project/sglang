@@ -283,7 +283,7 @@ elif _is_npu:
         init_modelslim_mla_kv,
         prepare_dcp_extend_metadata_npu,
     )
-    from sglang.srt.hardware_backend.npu.moe.topk import try_mega_gate
+    from sglang.srt.hardware_backend.npu.moe import topk as npu_topk
 else:
     pass
 
@@ -1895,7 +1895,7 @@ class DeepseekV2MoE(nn.Module):
         if hidden_states.shape[0] > 0:
             topk_output = None
             if _is_npu and self.moe_a2a_backend.is_ascend_ops():
-                topk_output = try_mega_gate(
+                topk_output = npu_topk.try_mega_gate(
                     self, hidden_states, input_ids_global, forward_batch
                 )
             if topk_output is None:

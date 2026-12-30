@@ -20,6 +20,7 @@ from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import get_device_sm, is_npu
 
 _device_sm = get_device_sm()
+_is_npu = is_npu()
 
 # Per-forward cache of the gate's row masks, installed by mega_gate_forward_scope.
 _ROW_MASKS_ATTR = "_mega_gate_row_masks"
@@ -33,7 +34,7 @@ class MegaGateRouting(NamedTuple):
 
 
 def mega_gate_supported(moe) -> bool:
-    if is_npu():
+    if _is_npu:
         from sglang.srt.hardware_backend.npu.moe.topk import supports_mega_gate
 
         if not supports_mega_gate():
@@ -152,20 +153,10 @@ def mega_gate_forward_scope(forward_batch):
 
 def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_batch):
     """(valid-row mask, image-token mask) for the gate, built once per forward."""
-    if is_npu():
-        from sglang.srt.hardware_backend.npu.moe.mega_moe import (
-            _get_active_mask,
-            get_image_mask,
-        )
+    if _is_npu:
+        from sglang.srt.hardware_backend.npu.moe.mega_moe import mega_gate_row_masks
 
-        valid = image = None
-        if bound is not None:
-            valid = _get_active_mask(num_tokens, bound.flatten(), dtype=torch.bool)
-        if image_input_ids is not None:
-            image = get_image_mask(
-                num_tokens, image_input_ids, moe.config.image_token_id
-            )
-        return valid, image
+        return mega_gate_row_masks(moe, num_tokens, bound, image_input_ids)
 
     cache = getattr(forward_batch, _ROW_MASKS_ATTR, None)
     key = (
@@ -278,7 +269,7 @@ def run_mega_gate(
         )
         return MegaGateRouting(None, None, 1.0, True)
 
-    if is_npu():
+    if _is_npu:
         from sglang.srt.hardware_backend.npu.moe.topk import finalize_mega_gate_ids
 
         ids = finalize_mega_gate_ids(moe, ids, valid, dispatch_info)
