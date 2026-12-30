@@ -79,7 +79,7 @@ def request_top_p_renorm(
     if sampling_info.sampling_mask_batch_indices is not None:
         # The kernel's rounded prefix sums can drop the tail of a top_p=1 row, whose
         # sampled token would then have no probability to return.
-        filtered = torch.where(top_ps.view(-1, 1) < 1, filtered, probs)
+        torch.where(top_ps.view(-1, 1) < 1, filtered, probs, out=filtered)
     rows = sampling_info.request_filtered_rows
     if rows is None:
         return filtered
