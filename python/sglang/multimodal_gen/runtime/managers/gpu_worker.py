@@ -169,6 +169,9 @@ from sglang.multimodal_gen.runtime.server_args.auto_tune import (
 )
 from sglang.multimodal_gen.runtime.utils.common import set_cuda_arch, set_musa_arch
 from sglang.multimodal_gen.runtime.utils.device_errors import (
+    FatalDistributedForward as _FatalDistributedForward,
+)
+from sglang.multimodal_gen.runtime.utils.device_errors import (
     is_out_of_memory_error,
     is_unrecoverable_device_error,
 )
@@ -307,10 +310,6 @@ def _probe_workload_units(req: Req) -> int:
         * max(1, int(req.height or 1))
         * max(1, int(req.num_frames or 1))
     )
-
-
-class _FatalDistributedForward(SystemExit):
-    """Escape request-level recovery when ranks can no longer run in lockstep."""
 
 
 class _FatalDeviceError(SystemExit):
@@ -1043,6 +1042,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 output_batch = OutputBatch()
             output_batch.error = str(e)
             output_batch.cancelled = True
+        except _FatalDistributedForward:
+            measure_server_warmup = False
+            raise
         except Exception as e:
             if SdmaTransferError.caused(e):
                 measure_server_warmup = False
@@ -2634,6 +2636,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
+            self._ensure_host_pin_budget()
             self._restore_server_lora()
             self.pipeline.set_lora(
                 lora_nickname,
@@ -2664,6 +2667,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
+            self._ensure_host_pin_budget()
             self._restore_server_lora()
             self.pipeline.merge_lora_weights(target, strength)
         finally:
@@ -2687,6 +2691,11 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             self._update_lora_metrics()
             self._drop_breakable_cuda_graphs("LoRA changed")
         return OutputBatch()
+
+    def _ensure_host_pin_budget(self) -> None:
+        # a merge snapshots device-resident weights against the worker's host pin
+        # budget, which the residency manager owns and the first request creates
+        get_global_component_residency_manager(self.pipeline, self.server_args)
 
     def _drop_breakable_cuda_graphs(self, reason: str) -> None:
         # captured graphs replay the weights and LoRA branches of capture time
