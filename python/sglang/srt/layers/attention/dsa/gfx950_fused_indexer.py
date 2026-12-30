@@ -28,7 +28,7 @@ CACHE_TOK_STRIDE = 132  # paged_mqa_logits.cuh: TOK_STRIDE (128 K bytes + 4 scal
 Q_LORA_RANK = 2048  # dual_gemv_bf16.cuh: Kq
 HIDDEN_SIZE = 6144  # dual_gemv_bf16.cuh: Kk
 QUANT_BLOCK = 128  # qk_rope_hadamard_quant.cuh: quant block == HEAD_DIM
-MAX_ROWS = 48  # bs 8 x num_draft_tokens 6; dual_gemv_bf16.cuh kMaxRows matches it
+MAX_ROWS = 64  # bs 16 x 4 verify rows; dual_gemv_bf16.cuh kMaxRows matches it
 
 
 def supported_hardware() -> bool:

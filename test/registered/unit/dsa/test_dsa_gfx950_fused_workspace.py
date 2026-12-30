@@ -15,6 +15,9 @@ NUM_LAYERS = 79
 register_amd_ci(est_time=0, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
+_REAL_WORKSPACE = fd._Workspace
+
+
 class CountingWorkspace:
     made = 0
 
@@ -76,6 +79,88 @@ class TestFusedIndexerWorkspace(unittest.TestCase):
         self.assertIn("131072", "".join(cm.output))
         self.assertIn("1048576", "".join(cm.output))
         self.assertEqual(CountingWorkspace.made, 1)
+
+    def test_workspace_row_cap_covers_64_not_65(self):
+        """Real _Workspace buffers must accommodate 64 verify rows (B16 EAGLE
+        3/1/4) and remain bounded below 65 rows."""
+        import torch
+
+        class _FakeTopk:
+            @staticmethod
+            def hist_stride():
+                return 4160
+
+        max_cols = 4096
+        with mock.patch.object(
+            fd.loader, "modules", return_value=(None, None, None, _FakeTopk())
+        ):
+            ws = _REAL_WORKSPACE(
+                device=torch.device("cpu"),
+                max_cols=max_cols,
+                fp8_dtype=torch.float8_e4m3fn,
+            )
+
+        for tensor in (
+            ws.logits,
+            ws.q_fp8,
+            ws.head_gate,
+            ws.q_proj,
+            ws.kw,
+            ws.ghist,
+            ws.cursor,
+            ws.cand_idx,
+            ws.cand_val,
+        ):
+            self.assertEqual(tensor.shape[0], 64)
+        self.assertEqual(ws.page_table.numel(), 64 * (max_cols // fd.PAGE_SIZE))
+
+    def test_row_guard_accepts_64_and_rejects_65(self):
+        """hist_topk_paged enforces MAX_ROWS before launching kernels: 65 rows
+        must return None while 64 rows passes the row-count guard."""
+        from types import SimpleNamespace
+
+        import torch
+
+        from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+
+        class _DummyPool:
+            index_page_size = fd.PAGE_SIZE
+
+        def _call(rows: int):
+            q_fp8 = torch.zeros(
+                rows, fd.N_HEADS, fd.HEAD_DIM, dtype=torch.float8_e4m3fn
+            )
+            weights = torch.zeros(rows, fd.N_HEADS, dtype=torch.float32)
+            seqlens = torch.full((rows,), fd.PAGE_SIZE, dtype=torch.int32)
+            mode = SimpleNamespace(
+                is_decode_or_idle=lambda: True, is_target_verify=lambda: False
+            )
+            fb = SimpleNamespace(forward_mode=mode)
+            meta = SimpleNamespace(
+                force_unfused_topk=False,
+                get_page_table_64=lambda: torch.zeros(rows, 1, dtype=torch.int32),
+            )
+            indexer = SimpleNamespace(n_heads=fd.N_HEADS, head_dim=fd.HEAD_DIM)
+            ws = SimpleNamespace(
+                max_cols=fd.PAGE_SIZE,
+                page_table=torch.zeros(64, dtype=torch.int32),
+            )
+            with (
+                mock.patch(
+                    "sglang.srt.model_executor.forward_context.get_token_to_kv_pool",
+                    return_value=_DummyPool(),
+                ),
+                mock.patch.object(
+                    fd.loader, "modules", side_effect=RuntimeError("reached_launch")
+                ),
+            ):
+                return dsa_indexer_hip.hist_topk_paged(
+                    indexer, ws, fb, 0, q_fp8, weights, seqlens, meta
+                )
+
+        with self.assertRaisesRegex(RuntimeError, "reached_launch"):
+            _call(64)
+        self.assertIsNone(_call(65))
 
 
 if __name__ == "__main__":

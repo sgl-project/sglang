@@ -30,7 +30,7 @@ typedef float float4_t __attribute__((ext_vector_type(4)));
 constexpr int kThreads = 256;
 constexpr int kKq = 2048;
 constexpr int kKk = 6144;
-constexpr int kMaxRows = 48;  // fused_decode.MAX_ROWS
+constexpr int kMaxRows = 64;  // gfx950_fused_indexer.MAX_ROWS
 constexpr int kQCols = 16;
 constexpr int kQSteps = kKq / 128;
 constexpr int kQStageRows = 16;
