@@ -828,12 +828,14 @@ class GatedResidual(nn.Module):
         hyper_input_normed = residuals[1]
         if (
             _is_npu
-            and self._npu_hc_impl == "triton"
             and partials is None
             and next_norm is not None
             and next_norm.group_size == self.hidden_size
-            and (block_output.shape[0], self.hc_count, self.hidden_size)
-            == (64, 4, 2048)
+            and 16 < block_output.shape[0] <= 128
+            and self.hc_count in (1, 2, 4, 8)
+            and 256 <= self.hidden_size <= 4096
+            and self.hidden_size & (self.hidden_size - 1) == 0
+            and block_output.dtype == torch.bfloat16
             and next_norm.weight.dtype == torch.bfloat16
             and next_norm.weight.is_contiguous()
         ):

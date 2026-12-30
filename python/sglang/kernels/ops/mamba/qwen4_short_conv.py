@@ -66,16 +66,16 @@ def can_fuse_qwen4_short_conv_state(
     """Return whether decode state movement can use the exact fused kernel."""
 
     return (
-        state.is_cuda
+        state.device.type in ("cuda", "npu")
         and state.dtype in (torch.bfloat16, torch.float16)
         and state.dim() == 3
         and state.is_contiguous()
         and 0 < state.shape[2] <= _QWEN4_MAX_SHORT_CONV_STATE_LEN
-        and state_indices.is_cuda
+        and state_indices.device == state.device
         and state_indices.dtype == torch.long
         and state_indices.dim() == 1
         and state_indices.is_contiguous()
-        and x.is_cuda
+        and x.device == state.device
         and x.dtype == state.dtype
         and x.dim() == 2
         and x.is_contiguous()
@@ -92,13 +92,7 @@ def fused_qwen4_short_conv_state(
 
     if not can_fuse_qwen4_short_conv_state(state, state_indices, x):
         raise ValueError("unsupported input for fused Qwen4 short-conv state")
-    if (
-        state.device.type == "npu"
-        and 250 <= torch.npu.get_soc_version() < 260
-        and state.dtype == torch.bfloat16
-        and state.shape[1:] == (8192, 9)
-        and x.shape[0] == 64
-    ):
+    if state.device.type == "npu" and x.shape[0]:
         window = torch.cat(
             (state.index_select(0, state_indices), x.unsqueeze(-1)), dim=-1
         )

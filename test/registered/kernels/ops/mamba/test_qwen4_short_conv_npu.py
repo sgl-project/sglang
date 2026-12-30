@@ -162,6 +162,37 @@ def test_ple_short_conv(monkeypatch, mode, fast, capture):
         torch.testing.assert_close(scratch.cpu(), expected_scratch, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize(
+    "rows,channels,width,dtype",
+    [
+        (1, 256, 1, torch.float16),
+        (8, 1024, 16, torch.bfloat16),
+        (64, 8192, 9, torch.bfloat16),
+    ],
+)
+@torch.no_grad()
+def test_decode_state_replay(rows, channels, width, dtype):
+    from sglang.kernels.ops.mamba.qwen4_short_conv import fused_qwen4_short_conv_state
+
+    state = torch.randn(rows + 1, channels, width, device="npu", dtype=dtype)
+    x = torch.randn(rows, channels, device="npu", dtype=dtype)
+    ids = torch.arange(1, rows + 1, device="npu", dtype=torch.long)
+    fused_qwen4_short_conv_state(state, ids, x)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        window = fused_qwen4_short_conv_state(state, ids, x)
+    for count in (rows, rows // 2, 0):
+        ids[count:] = 0
+        x.normal_()
+        expected = state.cpu()
+        selected = ids.cpu()
+        ref = torch.cat((expected[selected], x.cpu().unsqueeze(-1)), dim=-1)
+        expected[selected[:count]] = ref[:count, :, 1:]
+        graph.replay()
+        torch.testing.assert_close(window.cpu(), ref, atol=0, rtol=0)
+        torch.testing.assert_close(state.cpu(), expected, atol=0, rtol=0)
+
+
 @torch.no_grad()
 def test_ple_grouped_norm():
     torch.manual_seed(7)
