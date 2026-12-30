@@ -9,11 +9,11 @@ approximate path, including when layout/pooling fusion is disabled.
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
     SubBlockRouter,
 )
@@ -175,9 +175,7 @@ class PreparedSubBlockSageAttention:
         self.query_block_mask = query_block_mask
         self._dense = dense
         self.router = SubBlockRouter(n_k=schedule.n_k, n_q=schedule.n_q)
-        self._fused_prepost = (
-            os.environ.get("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", "1") != "0"
-        )
+        self._fused_prepost = envs.SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST
 
     def _route_fused(self, operands: UlyssesQKV) -> _BlockSelection:
         from .cake_prepost_kernels import mixed_row_indices, route_prequantized

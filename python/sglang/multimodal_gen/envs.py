@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     # Set identically on every rank. Uneven sequence shards retain their transport.
     SGLANG_DIFFUSION_FLASHINFER_ULYSSES: bool
     SGLANG_DIFFUSION_FLASHINFER_ULYSSES_BACKEND: str
+    SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST: bool
     # ROCm: the Ulysses all-to-all on the SDMA copy engines instead of RCCL;
     # engages only when every peer link has its own engine. Unset enables it for
     # models that opt in (MAGI-2 Base), 1 for every model, 0 for none.
@@ -447,6 +448,7 @@ _register_bool("SGLANG_DIFFUSION_IPC_A2A", "true")
 _register_bool("SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT", "true")
 _register_bool("SGLANG_DIFFUSION_FLASHINFER_ULYSSES")
 _register_str("SGLANG_DIFFUSION_FLASHINFER_ULYSSES_BACKEND", "auto")
+_register_bool("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", "true")
 _register_bool("SGLANG_DIFFUSION_IPC_A2A_MULTI", None)
 _register_bool("SGLANG_DIFFUSION_SDMA_A2A", None)
 _register_number("SGLANG_DIFFUSION_SDMA_ENGINES_PER_PEER", int, 1)
