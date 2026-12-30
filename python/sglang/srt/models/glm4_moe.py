@@ -979,6 +979,12 @@ class Glm4MoeModel(nn.Module):
 
 
 class Glm4MoeForCausalLM(nn.Module):
+    # Quark excludes name the checkpoint's own projections, not the fused ones.
+    packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+
     def __init__(
         self,
         config: PretrainedConfig,
