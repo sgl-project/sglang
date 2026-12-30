@@ -545,13 +545,6 @@ def _local_expert_ids(ids, local_start, num_local):
     return out
 
 
-# SP prefill / verify MoE dispatch as MXFP8 rows (aiter's own input-quant rule) widened back to BF16 after the gather
-# (exact): half the bytes of the BF16 gather, while aiter keeps quantizing its own BF16 input (no pre-quantized handoff).
-GFX1250_SP_MX_GATHER = (
-    os.environ.get("SGLANG_ROCM_MUSE_GFX1250_SP_MX_GATHER", "1") == "1"
-)
-
-
 def run_gfx1250_a8w4(
     x,
     scores,
