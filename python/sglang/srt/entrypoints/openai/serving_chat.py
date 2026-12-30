@@ -2093,6 +2093,14 @@ class OpenAIServingChat(OpenAIServingBase):
                 remaining_logprobs = None
 
             reasoning_parser = reasoning_parser_dict.get(index)
+            # Harmony emits complete calls with their closing marker. Re-parsing
+            # plain text can turn an answer starting with "Analysis" into reasoning.
+            if (
+                reasoning_parser is not None
+                and self.reasoning_parser == self.tool_call_parser == "gpt-oss"
+                and "<|call|>" not in delta
+            ):
+                tool_call_parsing_active = False
             if reasoning_parser is not None and wire.ends_reasoning(
                 index,
                 reasoning_parser.detector,

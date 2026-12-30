@@ -3105,6 +3105,22 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(result.prompt_ids, [1])
         self.assertIsNone(result.tool_call_constraint)
 
+    def test_harmony_final_text_with_tools(self):
+        """A final answer starting with Analysis must stay visible with tools enabled."""
+        self.tm._config_overrides.update(
+            reasoning_parser="gpt-oss", tool_call_parser="gpt-oss"
+        )
+        self.chat = OpenAIServingChat(self.tm, self.template_manager)
+        request = _user_request(stream=True, tools=[_WEATHER_TOOL])
+        start = "<|channel|>final<|message|>Analysis"
+        first = self._stopped_on_token(start, None)
+        first["meta_info"]["finish_reason"] = None
+        last = self._stopped_on_token(start + " complete.", 200002)
+        self.assertEqual(
+            self._chat_outcome(None, request, first, last),
+            ([], "", "Analysis complete.", ["stop"]),
+        )
+
     def test_hunyuan_reasoning_stream_finishes_with_tool_calls(self):
         self._use_hunyuan_parsers()
         req = _user_request(
