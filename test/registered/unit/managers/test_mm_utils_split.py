@@ -276,6 +276,22 @@ class TestMMPadding(CustomTestCase):
                 self.assertIs(pad(input_ids, mm_inputs), input_ids)
                 self.assertEqual(mm_inputs.data_offsets, [])
 
+    def test_no_token_pairs_returns_input_and_resets_offsets(self):
+        # A processor without delimiter ids passes no token pairs; padding must
+        # be skipped and stale item offsets cleared, not raise on None.
+        mm_inputs = MultimodalInputs(
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE, pad_value=1000)]
+        )
+        for pad in (
+            partial(pad_mm_token_pairs, data_token_pairs=None),
+            partial(pad_mm_token_pairs, data_token_pairs=None, data_start_token_ids=[]),
+        ):
+            with self.subTest(pad=pad):
+                mm_inputs.data_offsets = [999]
+                input_ids = array("q", [1, 0, 2])
+                self.assertIs(pad(input_ids, mm_inputs), input_ids)
+                self.assertEqual(mm_inputs.data_offsets, [])
+
     def test_token_pairs_with_optional_none_pair(self):
         # minicpmo passes a (None, None) pair when a tokenizer lacks the
         # optional audio start/end tokens (see models/minicpmo.py); the
