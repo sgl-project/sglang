@@ -1,6 +1,6 @@
 """Explicit input layout for a linear consuming prequantized MXFP8 activations."""
 
-from typing import Tuple, Union
+from typing import NamedTuple, Tuple, Union
 
 import torch
 
@@ -9,6 +9,21 @@ from sglang.kernels.ops.quantization.mxfp8_input import (
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.runtime_context import get_context, get_exec
+
+
+class Mxfp8Block128Input(NamedTuple):
+    """E4M3 activations [M, K] and per-128 UE8M0 scales whose (M, K // 128) view
+    holds column-major (K // 128, M) bytes: the gfx1250 mx128 GEMM A operand."""
+
+    data: torch.Tensor
+    scales: torch.Tensor
+
+    def head_rows(self, n: int) -> "Mxfp8Block128Input":
+        m = self.data.shape[0]
+        if n == m:
+            return self
+        scales = self.scales.view(-1, m)[:, :n].contiguous()
+        return Mxfp8Block128Input(self.data[:n], scales.view(n, -1))
 
 
 def accepts_mxfp8_swizzled_input(linear, qm=None) -> bool:
