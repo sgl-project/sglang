@@ -4,7 +4,6 @@ from sglang.srt.debug_utils.comparator.preset import PRESETS, expand_preset
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=8, stage="weekly", runner_config="cpu")
-register_cpu_ci(est_time=0, stage="nightly", runner_config="cpu-intel-ut")
 
 
 class TestExpandPreset:
