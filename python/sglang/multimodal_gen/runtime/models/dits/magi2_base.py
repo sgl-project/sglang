@@ -51,6 +51,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
+from sglang.multimodal_gen.runtime.models.dits import magi2_npu
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     MAGI2_MODALITY_AUDIO,
@@ -505,7 +506,7 @@ def _swiglu(x):
         from sglang.kernels.ops.diffusion import magi2_swiglu7_contiguous
 
         return magi2_swiglu7_contiguous(x, alpha=SWIGLU7_ALPHA, limit=SWIGLU7_LIMIT)
-    if x.device.type == "npu" and x.ndim == 2 and x.shape[0] > 4096:
+    if magi2_npu.is_npu_tensor(x) and x.ndim == 2 and x.shape[0] > 4096:
         out = x.new_empty((x.shape[0], x.shape[1] // 2))
         for part, target in zip(x.split(4096), out.split(4096)):
             target.copy_(_swiglu(part))
@@ -698,7 +699,7 @@ def _pre_norm(norm, x, ids):
             eps=norm.eps,
             out_dtype=x.dtype,
         )
-    if x.device.type == "npu" and len(x) > 4096 and not torch.is_grad_enabled():
+    if magi2_npu.is_npu_tensor(x) and len(x) > 4096 and not torch.is_grad_enabled():
         # Bound the FP32 square, normalization and modality weight gather.
         out = torch.empty_like(x)
         for start in range(0, len(x), 4096):
@@ -737,7 +738,7 @@ def _rms(x):
             rows.mul_(torch.rsqrt(rows.square().mean(-1, keepdim=True) + 1e-6))
         return out
     if (
-        x.device.type == "npu"
+        magi2_npu.is_npu_tensor(x)
         and x.dtype == torch.bfloat16
         and not torch.is_grad_enabled()
     ):
@@ -770,7 +771,7 @@ def _chunked_rms_proj(
 
 
 def _adapter_chunk_rows(x: torch.Tensor, rows: int, can_chunk: bool) -> int:
-    if x.device.type == "npu" and rows > 2048:
+    if magi2_npu.is_npu_tensor(x) and rows > 2048:
         return 2048
     return (
         _LONG_SEQ_FP32_CHUNK_ROWS
@@ -1025,18 +1026,17 @@ class _HyperConnection(nn.Module):
             )
 
         n = self.streams
-        npu_mhc = streams.device.type == "npu" and n == 4 and len(streams) > 0
+        on_npu = magi2_npu.is_npu_tensor(streams)
+        npu_mhc = on_npu and n == 4 and len(streams) > 0
         ops = gates = None
         if npu_mhc and request_allows("high"):
-            from sglang.multimodal_gen.runtime.models.dits import magi2_npu
-
             ops = magi2_npu.mhc_ops(streams)
             if ops is not None:
                 gates = magi2_npu.try_mhc_projection(
                     ops, streams, self.proj.weight, self.bias
                 )
         if gates is None:
-            if streams.device.type == "npu":
+            if on_npu:
                 logits = _chunked_rms_proj(
                     streams, self.proj, self.bias, ids, chunk_rows=2048
                 )
@@ -1103,7 +1103,7 @@ class _HyperConnection(nn.Module):
                 )
             else:
                 _launch_pre_mix_1d(streams.contiguous(), pre_weight.contiguous(), x)
-        elif streams.device.type == "npu":
+        elif on_npu:
             x = streams.new_empty((len(streams), streams.shape[-1]))
             for rows in range(0, len(streams), 2048):
                 part = slice(rows, rows + 2048)
@@ -1151,7 +1151,7 @@ class _HyperConnection(nn.Module):
                 y.contiguous(),
                 post_weight.float(),
             )
-        if streams.device.type == "npu":
+        if on_npu:
             result = (
                 streams
                 if reuse_streams
@@ -1453,14 +1453,11 @@ class _Attention(nn.Module):
             )
             self._backend = backend.get_enum()
             if self._backend is AttentionBackendEnum.ASCEND_SPARSE_ATTN:
-                from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
-                    magi2_mix_sparsity,
-                )
                 from sglang.multimodal_gen.runtime.server_args import (
                     get_global_server_args,
                 )
 
-                self.sparsity = magi2_mix_sparsity(
+                self.sparsity = magi2_npu.magi2_mix_sparsity(
                     get_global_server_args().attention_backend_config
                 )
             if self._backend is not preferred:
@@ -1752,19 +1749,16 @@ class _Attention(nn.Module):
         has_nonvideo: bool = False,
     ):
         q_valid, k_valid, v_valid = q[:, :valid], k[:, :valid], v[:, :valid]
-        if q.device.type == "npu" and self.impl is None:
+        on_npu = magi2_npu.is_npu_tensor(q)
+        if on_npu and self.impl is None:
             self._ensure_impl(q.dtype, q.size(2), k.size(2))
         if (
-            q.device.type == "npu"
+            on_npu
             and getattr(self, "_backend", None)
             is AttentionBackendEnum.ASCEND_SPARSE_ATTN
             and request_allows("high")
         ):
-            from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
-                full_attention,
-            )
-
-            out = full_attention(
+            out = magi2_npu.full_attention(
                 q_valid, k_valid, v_valid, sink, sparsity=self.sparsity
             )
             if out is not None:
@@ -2870,8 +2864,9 @@ class _Attention(nn.Module):
                 return self._packed_rccl_exchange(
                     q, k, v, valid, plan=plan, **attn_kwargs
                 )
+            on_npu = magi2_npu.is_npu_tensor(q)
             if (
-                q.device.type == "npu"
+                on_npu
                 and q.dtype == k.dtype == v.dtype == torch.bfloat16
                 and q.shape[-1] % 64 == 0
                 and request_allows("high")
@@ -2887,7 +2882,7 @@ class _Attention(nn.Module):
                 logger.info_once("[magi2] MXFP8 Ulysses executed")
                 return output
             packed_gqa = (
-                q.device.type == "npu"
+                on_npu
                 and q.shape[0] == 1
                 and q.shape[2] % self.size == 0
                 and k.shape[2] % self.size == 0
@@ -2943,7 +2938,7 @@ class _Attention(nn.Module):
         ) and sol_force_mask_cache is None:
             sol_force_mask_cache = {}
         npu_fuse = (
-            x.device.type == "npu"
+            magi2_npu.is_npu_tensor(x)
             and self.dim == 128
             and request_allows("high")
             and x.dtype == torch.bfloat16
@@ -3054,11 +3049,7 @@ class _Attention(nn.Module):
                 and self.num_heads == 64
                 and self.num_kv_heads == 8
             ):
-                from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
-                    try_norm_rope,
-                )
-
-                projected = try_norm_rope(qkv, self.q_norm, self.k_norm, rope)
+                projected = magi2_npu.try_norm_rope(qkv, self.q_norm, self.k_norm, rope)
             if projected is None:
                 projected = magi2_qkv_norm_rope_perm(
                     qkv,
@@ -3176,7 +3167,7 @@ class _Dense(nn.Module):
     def forward(self, x, ids):
         chunk_rows = self.chunk_rows
         if (
-            x.device.type == "npu"
+            magi2_npu.is_npu_tensor(x)
             and not torch.is_grad_enabled()
             and self.gate_up_proj._npu_quant_scheme is not None
             and self.down_proj._npu_quant_scheme is not None
@@ -3277,7 +3268,7 @@ class _MoE(nn.Module):
     ):
         x = _pre_norm(self.pre_norm, x, ids)
         if (
-            x.device.type == "npu"
+            magi2_npu.is_npu_tensor(x)
             and not torch.is_grad_enabled()
             and self.split_linear._npu_quant_scheme == "mxfp8"
             and ids is not None
@@ -3323,7 +3314,7 @@ class _MoE(nn.Module):
             2048
             # NPU routing chunks the expanded tokens locally, after HCCL.
             if (
-                split.device.type != "npu"
+                not magi2_npu.is_npu_tensor(split)
                 and not unchunked
                 and not self.unchunked
                 and request_allows("high")
@@ -3527,7 +3518,7 @@ class _Block(nn.Module):
                 reuse_streams=reuse,
             )
             # Cache-DiT retains the block input, not the private attention result.
-            if hidden_states.device.type == "npu":
+            if magi2_npu.is_npu_tensor(hidden_states):
                 reuse = True
             if isinstance(self.mlp, _MoE):
                 return self.mhc_mlp(
@@ -3735,11 +3726,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
     _prefetched_cache_step = None
 
     def configure_projection_prefetch(self):
-        from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
-            ProjectionPipeline,
-        )
-
-        self.projection_pipeline = ProjectionPipeline(
+        self.projection_pipeline = magi2_npu.ProjectionPipeline(
             self.blocks,
             self.group,
             self.rank,

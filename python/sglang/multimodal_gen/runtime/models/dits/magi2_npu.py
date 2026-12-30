@@ -12,6 +12,8 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from sglang.multimodal_gen.runtime.platforms import current_platform
+
 logger = logging.getLogger(__name__)
 _BLOCK_SIZE = 128
 _failed = set()
@@ -51,11 +53,15 @@ def _nd(x, *others):
     )
 
 
+def is_npu_tensor(x: torch.Tensor) -> bool:
+    return current_platform.is_npu() and current_platform.tensor_on_device(x)
+
+
 def _eligible(x):
     from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 
     return (
-        x.device.type == "npu"
+        is_npu_tensor(x)
         and x.dtype == torch.bfloat16
         and not torch.compiler.is_compiling()
         and not torch.is_grad_enabled()
@@ -363,8 +369,6 @@ def full_attention(q, k, v, sink, *, sparsity=0.0):
 @lru_cache(maxsize=3)
 def _mh_ops(kind):
     # The optional local expert operator requires a matching device plugin.
-    from sglang.multimodal_gen.runtime.platforms import current_platform
-
     if not current_platform.is_npu():
         return None
     from sglang.srt.hardware_backend.npu.utils import is_ascend_950
@@ -395,7 +399,9 @@ def _mh_ops(kind):
 
 
 def try_mhmoe_route(router, tokens):
-    # Keep the existing EP exchange and MXFP8 split/merge projections.
+    if not _eligible(tokens) or not _mindiesd_available():
+        return None
+
     def run():
         from mindiesd.layers.mhmoe import MHMoEConfig
         from mindiesd.layers.mhmoe.routing import route_heads_fused
