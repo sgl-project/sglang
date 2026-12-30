@@ -82,6 +82,28 @@ These tests are written but have not been executed. Only code generation and
 static checks have run; compilation, CPU execution, live engine restart and GPU
 validation remain pending. Tracking: https://github.com/sgl-project/sglang/issues/38075.
 
+## Watching a listener during weight updates
+
+Call `sglang.api.v1.SglangService/WatchEngineState` on each native gRPC listener.
+The first snapshot includes the same runtime UUID as `GetServerInfo`. Each
+stream numbers its snapshots from 1. Discard the last snapshot on disconnect.
+For a fresh check before routing, read the first snapshot on a new stream.
+
+Pause and update events wake the stream. Changes can coalesce. Each subscriber
+also refreshes after five idle seconds. A serving listener reads its local
+scheduler without generating tokens. A read that exceeds the shorter of the
+health and gRPC response timeouts ends the stream. On a DP peer, a slow
+`retract` pause can hold the read behind the pause request. Treat a stream
+that ends with `DEADLINE_EXCEEDED` as unready until a new stream confirms
+readiness.
+
+A paused listener or an open weight update reports `ready=false` without a
+version. If finalization fails, the listener stays unready until every
+affected runner finalizes successfully or a full disk reload succeeds.
+The controller still needs the trainer's success result and matching
+version on every target listener. A snapshot gives no guarantee that
+earlier requests have drained.
+
 ## Chat completions and tokenize rendering (`sglang-processor`)
 
 `RenderedChat` aliases `sglang_processor::PreparedChat`, and both `/v1/chat/completions` (lowered and non-lowered/fallback paths) and `/v1/tokenize` chat requests render through `sglang-processor`'s strict chat preparation pipeline (`ChatPrepareOptions { allow_unverified_schema_regex: true }` for standalone serving without a Python fallback engine):

@@ -102,8 +102,9 @@ control_messages! {
     /// reaches the Python scheduler, which has no such message.
     HealthCheckReq {}
 
-    /// `/server_info`'s control request: a bare `BaseReq` with no extra fields.
-    GetInternalStateReq {}
+    GetInternalStateReq {
+        engine_state_only: bool,
+    }
 
     /// `/flush_cache`'s control request: the scheduler flushes its caches in
     /// its own loop, waiting up to `timeout_s` for running requests to drain.
@@ -994,7 +995,17 @@ impl AttachHiCacheStorageReqInput {
 
 impl GetInternalStateReq {
     pub fn new(rid: String) -> Self {
-        Self { rid }
+        Self {
+            rid,
+            engine_state_only: false,
+        }
+    }
+
+    pub fn engine_state(rid: String) -> Self {
+        Self {
+            rid,
+            engine_state_only: true,
+        }
     }
 }
 

@@ -53,6 +53,7 @@ struct FactsCache {
 pub(crate) struct FrontendState {
     /// Python's `is_pause`: generates wait here before admission.
     paused: watch::Sender<bool>,
+    state_changed: watch::Sender<()>,
     /// What else keeps this rank from serving inference, for health.
     gate: watch::Sender<Gate>,
     /// Python's `model_update_lock`, writer side: one weight update at a
@@ -72,6 +73,7 @@ impl FrontendState {
     pub(super) fn new(metadata: &CoreMetadata, metrics: Option<Arc<FrontendMetrics>>) -> Self {
         Self {
             paused: watch::Sender::new(false),
+            state_changed: watch::Sender::new(()),
             gate: watch::Sender::new(Gate::default()),
             update_lock: tokio::sync::Mutex::new(()),
             opening_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -109,6 +111,15 @@ impl FrontendState {
 
     pub(super) fn set_paused(&self, paused: bool) {
         self.paused.send_replace(paused);
+        self.notify_state_changed();
+    }
+
+    pub(super) fn state_changes(&self) -> watch::Receiver<()> {
+        self.state_changed.subscribe()
+    }
+
+    pub(super) fn notify_state_changed(&self) {
+        self.state_changed.send_replace(());
     }
 
     /// Wait until generation is not paused.
@@ -123,6 +134,8 @@ impl FrontendState {
     pub(super) fn invalidate(&self) {
         let mut cache = self.cache.lock().unwrap();
         cache.generation = cache.generation.wrapping_add(1);
+        drop(cache);
+        self.notify_state_changed();
     }
 
     /// Record a committed `/pd_role_switch`: bump generation and sync metrics
@@ -134,6 +147,8 @@ impl FrontendState {
         if let Some(metrics) = &self.metrics {
             metrics.set_prefill(new_role == "prefill");
         }
+        drop(cache);
+        self.notify_state_changed();
     }
 
     #[cfg(test)]
@@ -400,6 +415,7 @@ impl Drop for BlockingOp<'_> {
 pub(crate) enum RelayedEffect {
     None,
     SetPaused(bool),
+    NotifyStateChanged,
     Invalidate,
     /// Hold the listener for the update while the scheduler runs it
     /// (see [`FrontendState::hold_for_update`]).
@@ -413,6 +429,9 @@ impl RelayedEffect {
         match tag {
             "PauseGenerationReqInput" => Self::SetPaused(true),
             "ContinueGenerationReqInput" => Self::SetPaused(false),
+            "ReleaseMemoryOccupationReqInput" | "ResumeMemoryOccupationReqInput" => {
+                Self::NotifyStateChanged
+            }
             "PdRoleSwitchReqInput"
             | "UpdateWeightVersionReqInput"
             | "LoadLoRAAdapterReqInput"

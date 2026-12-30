@@ -17,7 +17,13 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReqOutput,
 )
 from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
-from sglang.srt.runtime_context import get_context, get_exec, get_lora, get_parallel
+from sglang.srt.runtime_context import (
+    get_context,
+    get_exec,
+    get_lora,
+    get_parallel,
+    get_serving,
+)
 from sglang.srt.server_args import compute_world_size, redact_server_args_secrets
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 
@@ -47,6 +53,18 @@ class SchedulerInternalStateController:
     # ---------------------------------------------------------------- readback
 
     def get_internal_state(self, recv_req: GetInternalStateReq):
+        if recv_req.engine_state_only:
+            ready = (
+                self.scheduler.pause_state.may_launch()
+                and self.scheduler.weight_updater.weights_available
+            )
+            return GetInternalStateReqOutput(
+                internal_state={
+                    "ready": ready,
+                    "weight_version": get_serving().weight_version if ready else None,
+                }
+            )
+
         # Resolved config (pristine server_args + post-publish overrides) so a
         # readback reflects values changed via /set_internal_state, not startup.
         # Every reader reports it (`internal_states` in `/server_info` and

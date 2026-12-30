@@ -4209,6 +4209,37 @@ class HealthCheckResponse(msgspec.Struct, kw_only=True, frozen=True):
         return encode_HealthCheckResponse(self)
 
 
+class WatchEngineStateRequest(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.WatchEngineStateRequest: JSON object (unknown keys ignored)."""
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "WatchEngineStateRequest":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_WatchEngineStateRequest(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_WatchEngineStateRequest(self)
+
+
+class EngineStateSnapshot(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.EngineStateSnapshot: JSON object (unknown keys ignored)."""
+
+    instance_id: str = ""
+    revision: int = 0
+    ready: bool = False
+    weight_version: Optional[str] = None
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "EngineStateSnapshot":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_EngineStateSnapshot(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_EngineStateSnapshot(self)
+
+
 class GetModelInfoRequest(msgspec.Struct, kw_only=True, frozen=True):
     """sglang.api.v1.GetModelInfoRequest: JSON object (unknown keys ignored)."""
 
@@ -12087,6 +12118,41 @@ def decode_HealthCheckResponse(value: Any) -> HealthCheckResponse:
 def encode_HealthCheckResponse(v: HealthCheckResponse) -> Dict[str, Any]:
     d: Dict[str, Any] = {}
     d["healthy"] = v.healthy
+    return d
+
+
+def decode_WatchEngineStateRequest(value: Any) -> WatchEngineStateRequest:
+    m = _expect_map(value, expected="struct WatchEngineStateRequest")
+    return WatchEngineStateRequest()
+
+
+def encode_WatchEngineStateRequest(v: WatchEngineStateRequest) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    return d
+
+
+def decode_EngineStateSnapshot(value: Any) -> EngineStateSnapshot:
+    m = _expect_map(value, expected="struct EngineStateSnapshot")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "instance_id":
+            kw["instance_id"] = _expect_str(x, expected="a string")
+        elif key == "revision":
+            kw["revision"] = _expect_uint(x, expected="u64")
+        elif key == "ready":
+            kw["ready"] = _expect_bool(x, expected="a boolean")
+        elif key == "weight_version":
+            kw["weight_version"] = None if x is None else _expect_str(x, expected="a string")
+    return EngineStateSnapshot(**kw)
+
+
+def encode_EngineStateSnapshot(v: EngineStateSnapshot) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    d["instance_id"] = v.instance_id
+    d["revision"] = v.revision
+    d["ready"] = v.ready
+    if v.weight_version is not None:
+        d["weight_version"] = v.weight_version
     return d
 
 

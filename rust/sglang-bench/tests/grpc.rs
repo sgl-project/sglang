@@ -80,6 +80,15 @@ impl SglangService for Mock {
         Ok(Response::new(api::HealthCheckResponse { healthy: true }))
     }
 
+    type WatchEngineStateStream = ItemStreamOf<api::EngineStateSnapshot>;
+
+    async fn watch_engine_state(
+        &self,
+        _: Request<api::WatchEngineStateRequest>,
+    ) -> Result<Response<Self::WatchEngineStateStream>, Status> {
+        Err(Status::unimplemented("WatchEngineState"))
+    }
+
     async fn get_model_info(
         &self,
         _: Request<api::GetModelInfoRequest>,
