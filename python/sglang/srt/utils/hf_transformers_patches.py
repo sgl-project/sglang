@@ -22,11 +22,16 @@ Call ``apply_all_hf_patches()`` before any ``from_pretrained`` call; it is
 idempotent.
 """
 
+import errno
 import importlib.abc
 import importlib.util
 import inspect
 import logging
+import os
+import shutil
 import sys
+import uuid
+from pathlib import Path
 
 # Plain logger: importing sglang.srt.utils here would pull torch and triton
 # into every importer of this module.
@@ -58,6 +63,7 @@ def apply_all_hf_patches():
 
     # v5 general patches
     _ensure_is_torch_fx_available_compat()
+    _patch_dynamic_module_atomic_copy()
 
     # CI-only: neutralize HF API calls inside tokenizer from_pretrained
     patch_is_base_mistral_in_ci()
@@ -394,6 +400,106 @@ def _ensure_is_torch_fx_available_compat() -> None:
         return
 
     _import_utils.is_torch_fx_available = lambda: True
+
+
+_FSYNC_UNSUPPORTED_ERRNOS = frozenset(
+    code
+    for name in ("EINVAL", "EROFS", "EOPNOTSUPP", "ENOTSUP", "ENOSYS")
+    if (code := getattr(errno, name, None)) is not None
+)
+
+
+def _atomic_copyfile(src, dst, *, follow_symlinks=True):
+    """Copy ``src`` to ``dst`` atomically via a same-directory temp file and ``os.replace``.
+
+    Backport of ``huggingface/transformers#51412`` (fixes ``transformers#50843``):
+    ``transformers.dynamic_module_utils.get_cached_module_file`` copies remote
+    module files into ``HF_MODULES_CACHE`` with ``shutil.copyfile``, which opens
+    the destination in-place and truncates it before writing. Concurrent worker
+    processes importing or comparing that module can observe an empty or
+    half-written file.
+    """
+    if not follow_symlinks and os.path.islink(src):
+        return shutil.copyfile(src, dst, follow_symlinks=False)
+    try:
+        same_file = os.path.exists(dst) and os.path.samefile(src, dst)
+    except OSError:
+        same_file = False
+    if same_file:
+        raise shutil.SameFileError(f"{src!r} and {dst!r} are the same file")
+
+    dst_path = Path(dst)
+    with open(src, "rb") as src_file:
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        # Create the temp file directly with mode 0o666 so the OS applies the
+        # process umask without mutating umask process-wide (thread-unsafe).
+        while True:
+            tmp_name = str(
+                dst_path.parent
+                / f".{dst_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+            )
+            try:
+                fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                break
+            except FileExistsError:
+                continue
+        try:
+            with os.fdopen(fd, "wb") as tmp_file:
+                fd = None
+                shutil.copyfileobj(src_file, tmp_file)
+                tmp_file.flush()
+                try:
+                    os.fsync(tmp_file.fileno())
+                except OSError as exc:
+                    # Only ignore errors indicating fsync is unsupported on the
+                    # filesystem; let writeback errors (e.g. ENOSPC, EIO) abort
+                    # before os.replace so the previous cache file stays intact.
+                    if exc.errno not in _FSYNC_UNSUPPORTED_ERRNOS:
+                        raise
+            os.replace(tmp_name, dst_path)
+        except BaseException:
+            if fd is not None:
+                os.close(fd)
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    return dst
+
+
+class _AtomicCopyfileShutil:
+    """Module-local ``shutil`` proxy for ``transformers.dynamic_module_utils``."""
+
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
+
+    def copyfile(self, src, dst, *, follow_symlinks=True):
+        return _atomic_copyfile(src, dst, follow_symlinks=follow_symlinks)
+
+    def __getattr__(self, name):
+        return getattr(self._wrapped, name)
+
+
+def _patch_dynamic_module_atomic_copy() -> None:
+    """Make ``transformers.dynamic_module_utils`` publish copied modules atomically.
+
+    TODO(upstream): remove once ``huggingface/transformers#51412`` is merged and
+    included in the minimum supported ``transformers`` version.
+    """
+    try:
+        import transformers.dynamic_module_utils as dynamic_module_utils
+    except ImportError:
+        logger.debug(
+            "_patch_dynamic_module_atomic_copy: dynamic_module_utils not importable, patch skipped"
+        )
+        return
+
+    if hasattr(dynamic_module_utils, "_copy_file_to_cache"):
+        return
+    if isinstance(dynamic_module_utils.shutil, _AtomicCopyfileShutil):
+        return
+    dynamic_module_utils.shutil = _AtomicCopyfileShutil(dynamic_module_utils.shutil)
 
 
 # ---------------------------------------------------------------------------

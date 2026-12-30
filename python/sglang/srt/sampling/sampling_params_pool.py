@@ -1,6 +1,7 @@
 """Each request's sampling state, one table entry per request slot, addressed by
 its `req_pool_idx`: its sampler params (temperature, top_p, top_k, min_p), its
-penalty index, its seed, and the watermark algorithm's per-request values.
+penalty index, its seed, where its logit_bias entries are, and the watermark
+algorithm's per-request values.
 
 - `write` fills a request's entry at each admission; a launch reads its rows with
   one `gather`, so a step with no admission copies none of them to the device.
@@ -15,14 +16,15 @@ penalty index, its seed, and the watermark algorithm's per-request values.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, NamedTuple, Optional, Sequence
+from typing import TYPE_CHECKING, Sequence
 
 import numpy as np
 import torch
 
 from sglang.srt.runtime_context import get_exec, get_spec
-from sglang.srt.sampling.penalties import PenaltyStatusPool, StepPenalties
-from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.logit_bias import LogitBiasStore
+from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatePool
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.watermarking.runtime import (
     build_watermark_rows,
@@ -33,51 +35,7 @@ from sglang.srt.utils.device import async_h2d_tensor
 from sglang.srt.utils.log_utils import print_warning_once
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
-    from sglang.srt.sampling.watermarking.interface import WatermarkRows
-
-
-class SamplingRows(NamedTuple):
-    """One launch's state read from its rows of `SamplingParamsPool`, in batch
-    order; field names match `SamplingBatchInfo`'s."""
-
-    temperatures: torch.Tensor  # [bs, 1] fp32
-    top_ps: torch.Tensor  # [bs] fp32
-    top_ks: torch.Tensor  # [bs] int32
-    min_ps: torch.Tensor  # [bs] fp32
-    facts: SamplingFacts
-    # [bs] int64 seeds, or None to sample unseeded; deterministic mode seeds every row.
-    sampling_seed: Optional[torch.Tensor]
-    # The penalized rows, None when no row is penalized.
-    step_penalties: Optional[StepPenalties]
-    # The watermark policy, None unless some row is a candidate.
-    watermark: Optional[WatermarkRows]
-
-    @classmethod
-    def empty(cls, device) -> SamplingRows:
-        return cls(
-            temperatures=torch.empty((0, 1), dtype=torch.float32, device=device),
-            top_ps=torch.empty(0, dtype=torch.float32, device=device),
-            top_ks=torch.empty(0, dtype=torch.int32, device=device),
-            min_ps=torch.empty(0, dtype=torch.float32, device=device),
-            facts=SamplingFacts(
-                all_greedy=True,
-                any_greedy=False,
-                need_top_p=False,
-                need_top_k=False,
-                need_min_p=False,
-                npu_top_k_top_p_eligible=True,
-                max_top_k=None,
-            ),
-            # A deterministic idle batch still seeds, with no rows.
-            sampling_seed=(
-                torch.empty(0, dtype=torch.int64, device=device)
-                if _deterministic()
-                else None
-            ),
-            step_penalties=None,
-            watermark=None,
-        )
+    from sglang.srt.managers.req import Req
 
 
 class SamplingParamsTable:
@@ -86,10 +44,21 @@ class SamplingParamsTable:
     `SamplingParamsPool` writes them at admission."""
 
     # One row per field, floats as fp32 bits and int64 values as (low, high)
-    # int32 halves: one int32 gather reads them all, top_k exact.
-    TEMPERATURE, TOP_P, TOP_K, MIN_P, PENALTY_INDEX, SEED_LO, SEED_HI = range(7)
+    # int32 halves: one int32 gather reads them all, top_k exact. The logit_bias
+    # offset and count locate the request's run in `LogitBiasStore`.
+    (
+        TEMPERATURE,
+        TOP_P,
+        TOP_K,
+        MIN_P,
+        PENALTY_INDEX,
+        SEED_LO,
+        SEED_HI,
+        LOGIT_BIAS_OFFSET,
+        LOGIT_BIAS_COUNT,
+    ) = range(9)
     # The first of the watermark algorithm's fields, which end the table.
-    WATERMARK = 7
+    WATERMARK = LOGIT_BIAS_COUNT + 1
 
     def __init__(self, num_rows: int, device):
         self.num_watermark_fields = num_watermark_fields()
@@ -124,9 +93,11 @@ class SamplingParamsTable:
 
 class SamplingParamsPool:
     def __init__(self, num_rows: int, vocab_size: int, device):
+        self.vocab_size = vocab_size
         self.table = SamplingParamsTable(num_rows, device)
+        self.logit_bias_store = LogitBiasStore(num_rows, device)
         # The pool the table's penalty indices point into.
-        self.penalty_status_pool = PenaltyStatusPool(vocab_size, device)
+        self.penalty_state_pool = PenaltyStatePool(vocab_size, device)
         self.top_ks_host = np.full(num_rows, TOP_K_ALL, dtype=np.int64)
         self.uses_top_p_host = np.zeros(num_rows, dtype=bool)
         self.uses_min_p_host = np.zeros(num_rows, dtype=bool)
@@ -135,19 +106,21 @@ class SamplingParamsPool:
         self.watermark_candidates_host = np.zeros(num_rows, dtype=bool)
 
     def admit(self, reqs: Sequence[Req]) -> None:
-        self.penalty_status_pool.alloc(reqs)
-        self.penalty_status_pool.reset_history(reqs)
+        self.penalty_state_pool.alloc(reqs)
+        self.penalty_state_pool.reset_history(reqs)
         self.write(reqs)
 
     def release(self, req: Req) -> None:
         """Free the penalty index `admit` gave an ended request."""
-        self.penalty_status_pool.free(req)
+        self.penalty_state_pool.free(req)
 
     def write(self, reqs: Sequence[Req]) -> None:
         """Fill each request's entry; runs after its penalty index is allocated."""
         slots = [r.kv.req_pool_idx for r in reqs]
         params = [r.sampling_params for r in reqs]
-        top_ks = [p.top_k for p in params]
+        # SamplingParams already caps top_k at TOP_K_ALL; cap again so one
+        # request can never overflow the int32 table and crash the scheduler.
+        top_ks = [min(p.top_k, TOP_K_ALL) for p in params]
         penalty_indices = [
             -1 if r.penalty_index is None else r.penalty_index for r in reqs
         ]
@@ -156,6 +129,17 @@ class SamplingParamsPool:
         self.uses_min_p_host[slots] = [p.min_p > 0 for p in params]
         self.has_seed_host[slots] = [p.sampling_seed is not None for p in params]
         self.penalty_indices_host[slots] = penalty_indices
+        store = self.logit_bias_store
+        moved = store.write(slots, [r.logit_bias_entries for r in reqs])
+        if moved.size:
+            # A compaction moved these slots' runs: rewrite their offsets.
+            host_moved = np.stack([moved, store.offsets_host[moved]])
+            moved_values = async_h2d_tensor(
+                torch.from_numpy(host_moved.astype(np.int32)), self.table.values.device
+            )
+            self.table.values[self.table.LOGIT_BIAS_OFFSET].index_copy_(
+                0, moved_values[0].long(), moved_values[1]
+            )
 
         # The table's fields, then the slots in a last row: one copy writes them.
         host_values = np.empty(
@@ -173,6 +157,8 @@ class SamplingParamsPool:
         host_values[self.table.SEED_LO : self.table.SEED_HI + 1] = (
             seeds.view(np.int32).reshape(-1, 2).T
         )
+        host_values[self.table.LOGIT_BIAS_OFFSET] = store.offsets_host[slots]
+        host_values[self.table.LOGIT_BIAS_COUNT] = store.counts_host[slots]
         if self.table.num_watermark_fields:
             candidates, values = zip(*(watermark_pool_values(r) for r in reqs))
             self.watermark_candidates_host[slots] = candidates
@@ -183,11 +169,17 @@ class SamplingParamsPool:
         self.table.values.index_copy_(1, values[-1].long(), values[:-1])
 
     def gather(
-        self, req_pool_indices: torch.Tensor, req_pool_indices_cpu: torch.Tensor
-    ) -> SamplingRows:
+        self,
+        reqs: Sequence[Req],
+        req_pool_indices: torch.Tensor,
+        req_pool_indices_cpu: torch.Tensor,
+        *,
+        num_prefill_rows: int = 0,
+    ) -> SamplingBatchInfo:
         slots = req_pool_indices_cpu.numpy()
+        device = self.table.values.device
         if slots.size == 0:
-            return SamplingRows.empty(self.table.values.device)
+            return SamplingBatchInfo.empty(vocab_size=self.vocab_size, device=device)
         top_ks = self.top_ks_host[slots]
         lo, hi = int(top_ks.min()), int(top_ks.max())
         # Each row of the [rows, bs] result is a contiguous [bs] tensor.
@@ -198,28 +190,34 @@ class SamplingParamsPool:
             seeds = _join_seed_halves(
                 values[self.table.SEED_LO], values[self.table.SEED_HI]
             )
-        return SamplingRows(
+        return SamplingBatchInfo.for_launch(
+            reqs,
+            vocab_size=self.vocab_size,
+            device=device,
+            num_prefill_rows=num_prefill_rows,
             temperatures=floats[self.table.TEMPERATURE].view(-1, 1),
             top_ps=floats[self.table.TOP_P],
             top_ks=values[self.table.TOP_K],
             min_ps=floats[self.table.MIN_P],
-            facts=SamplingFacts(
-                all_greedy=hi <= 1,
-                any_greedy=lo <= 1,
+            facts=SamplingFacts.from_top_ks(
+                lo,
+                hi,
                 need_top_p=bool(self.uses_top_p_host[slots].any()),
-                need_top_k=(lo, hi) != (TOP_K_ALL, TOP_K_ALL),
                 need_min_p=bool(self.uses_min_p_host[slots].any()),
-                npu_top_k_top_p_eligible=lo >= 1 and hi <= 1024,
-                max_top_k=hi if lo >= 1 and hi < TOP_K_ALL else None,
             ),
-            sampling_seed=seeds,
-            step_penalties=StepPenalties.build(
-                self.penalty_status_pool,
+            sampling_seeds=seeds,
+            penalties=PenaltyRows.build(
+                self.penalty_state_pool,
                 values[self.table.PENALTY_INDEX],
                 self.penalty_indices_host[slots],
             ),
             watermark=build_watermark_rows(
                 values[self.table.WATERMARK :], self.watermark_candidates_host[slots]
+            ),
+            logit_bias=self.logit_bias_store.gather(
+                slots,
+                values[self.table.LOGIT_BIAS_OFFSET],
+                values[self.table.LOGIT_BIAS_COUNT],
             ),
         )
 
