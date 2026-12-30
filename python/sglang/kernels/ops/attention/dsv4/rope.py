@@ -6,8 +6,24 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.attention.dsv4_rope_headroom import (  # noqa: F401
+    POSITION_HEADROOM,
+)
+
 # This module is imported during model-registry discovery. Keep it free of
 # TileLang imports so discovery does not load TileLang's native CUDA stubs.
+
+
+def rope_rows(freqs_cis: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    """The `positions` rows of a RoPE table, clamped into the table.
+
+    Every indexed gather of `freqs_cis` in the V4.1 attention path goes through
+    here. The clamp keeps a verify slot that lands past the last row from
+    tripping `vectorized_gather_kernel`'s device-side assert; with
+    `POSITION_HEADROOM` rows of headroom it never fires in practice, so it only
+    guards a caller that hands in an unclamped position.
+    """
+    return freqs_cis[positions.clamp(max=freqs_cis.shape[0] - 1)]
 
 
 @lru_cache(2)

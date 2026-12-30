@@ -1220,7 +1220,10 @@ class MqaAttentionBase(nn.Module):
             parallel_group="attn_tp",
         )
 
-        from sglang.kernels.ops.attention.dsv4.rope import precompute_freqs_cis
+        from sglang.kernels.ops.attention.dsv4.rope import (
+            POSITION_HEADROOM,
+            precompute_freqs_cis,
+        )
 
         rope_theta, rope_scaling = get_rope_config(config)
         self.rope_scaling = dict(rope_scaling) if rope_scaling else None
@@ -1253,7 +1256,10 @@ class MqaAttentionBase(nn.Module):
         # are unchanged.
         self.rope_kwargs = dict(
             dim=self.qk_rope_head_dim,
-            seqlen=get_req_to_token_row_width(config.max_position_embeddings),
+            seqlen=max(
+                get_req_to_token_row_width(config.max_position_embeddings),
+                config.max_position_embeddings + POSITION_HEADROOM,
+            ),
             original_seq_len=original_seq_len,
             base=self.rope_base,
             factor=scaling.get("factor", 1.0),
