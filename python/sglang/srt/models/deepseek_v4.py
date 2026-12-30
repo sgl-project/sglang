@@ -43,6 +43,13 @@ from sglang.kernels.ops.gemm.dsv4_wo_a import (
     wo_a_bf16_small_batch,
     wo_a_bf16_small_batch_mxfp8,
 )
+from sglang.kernels.ops.gemm.dsv4_wo_a_einsum_sm103 import (
+    can_use_wo_a_einsum_sm103,
+    is_wo_a_einsum_sm103_supported,
+    precompile_wo_a_einsum_sm103,
+    pretranspose_wo_a_weight_scales,
+    wo_a_einsum_mxfp8_sm103,
+)
 from sglang.kernels.ops.quantization.fp8_group_major_quant_ue8m0 import (
     sglang_per_token_group_quant_fp8_dsv4_wo_a,
     sglang_per_token_group_quant_fp8_dsv4_wo_a_with_rope,
@@ -76,6 +83,7 @@ from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
     DeepseekV41Compressor,
     DeepseekV41Indexer,
 )
+from sglang.srt.layers.attention.dsv4.hip_attn_block import take_q_norm_quant
 from sglang.srt.layers.attention.dsv4.indexer import C4Indexer
 from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import index_q_and_weights
 from sglang.srt.layers.attention.graph_utils import (
@@ -132,6 +140,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
 )
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
+    batch_invariant_or_deterministic,
     deepgemm_mxfp8_linear_input,
     deepgemm_pair_takes_flashinfer,
     zero_deepgemm_mxfp8_scale_rows,
@@ -621,6 +630,11 @@ def _apply_wo_a_bf16_matmul(
 
 
 def _fused_rmsnorm_fp8_quant(hidden_states, weight, eps, e8m0: bool = False):
+    if not e8m0:
+        # q_lora's norm + quant, when the gfx950 attention-block q front already made it
+        fused = take_q_norm_quant(hidden_states, weight, eps)
+        if fused is not None:
+            return fused
     if e8m0:
         # Consumers run the e8m0 mxscale GEMM (SGLANG_DSV4_DENSE_MXSCALE).
         from sglang.kernels.ops.layernorm.rmsnorm_fp8_e8m0 import (
@@ -788,13 +802,11 @@ if TYPE_CHECKING:
         Fp8GridActivation,
         Mxfp8Activation,
     )
-    from sglang.srt.layers.attention.deepseek_v4_backend import (
-        DeepseekV4AttnBackend,
-        LateLayerTail,
-    )
+    from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
     from sglang.srt.layers.attention.deepseek_v4_backend_hip_radix import (
         DeepseekV4HipRadixBackend,
     )
+    from sglang.srt.layers.attention.dsv4.late_layer_tail import LateLayerTail
     from sglang.srt.layers.quantization import QuantizationConfig
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -1027,6 +1039,8 @@ class MqaAttentionBase(nn.Module):
     # Class-level defaults for subclasses that read them without running __init__.
     wo_a_fp8: bool = False
     wo_a_fp8_block128: bool = False
+    # wo_a.weight holds the gfx950 (16, 16) shuffle (SGLANG_HIP_DSV4_O_PROJ_GEMM).
+    wo_a_preshuffled: bool = False
     use_mega_attention: bool = False
     enable_decode_dp_for_prefill_cp: bool = False
     # ROCm q_norm state, read by _normalize_q_lora through _hip.q_norm_for_wq_b.
@@ -1322,7 +1336,19 @@ class MqaAttentionBase(nn.Module):
             assert not getattr(meta, "q_pad_captured", False), (
                 "the padded query buffer grew after a CUDA graph captured it"
             )
-            buf = x.new_zeros(x.shape[0], kernel_num_heads, self.head_dim)
+            pool = getattr(meta, "q_pad_pool", None)
+            if pool is None:
+                buf = x.new_zeros(x.shape[0], kernel_num_heads, self.head_dim)
+            else:
+                # Keep prior buffers alive so captured CUDA graphs stay valid.
+                buffers = pool.setdefault(
+                    (kernel_num_heads, self.head_dim, x.dtype, x.device), []
+                )
+                if not buffers or buffers[-1].shape[0] < x.shape[0]:
+                    buffers.append(
+                        x.new_zeros(x.shape[0], kernel_num_heads, self.head_dim)
+                    )
+                buf = buffers[-1][: x.shape[0]]
             if meta is not None:
                 try:
                     meta.q_pad_buffer = buf
@@ -1640,6 +1666,13 @@ class MQALayer(MqaAttentionBase):
 
             self.mega_cos_sin_cache = precompute_cos_sin_table(**self.rope_kwargs)
         self.mega_wo_a = None
+        self.mega_wo_a_sf_t: Optional[torch.Tensor] = None
+        self.use_sm103_wo_a_einsum = (
+            self.use_mega_attention
+            and envs.SGLANG_OPT_DSV41_SM103_WO_A_EINSUM.get()
+            and not batch_invariant_or_deterministic()
+            and is_wo_a_einsum_sm103_supported()
+        )
         self.mega_wq_b_permuted = False
         if self.use_mega_attention:
             self.wo_b.deepgemm_mxfp8_input = (
@@ -1719,6 +1752,15 @@ class MQALayer(MqaAttentionBase):
                 method.weight_block_size = [16, block_k]
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         self.mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a))
+        if (
+            self.use_sm103_wo_a_einsum
+            and self.mega_wo_a[0].shape == (8, 1024, 4096)
+            and self.mega_wo_a[1].shape == (8, 1024, 32)
+            and self.mega_wo_a[1].dtype == torch.int32
+        ):
+            self.use_sm103_wo_a_einsum = precompile_wo_a_einsum_sm103()
+            if self.use_sm103_wo_a_einsum:
+                self.mega_wo_a_sf_t = pretranspose_wo_a_weight_scales(self.mega_wo_a[1])
 
     def accepts_deepgemm_mxfp8_input(self) -> bool:
         return self.fuse_wqa_wkv and self.wqkv_a.deepgemm_mxfp8_input
@@ -1809,13 +1851,26 @@ class MQALayer(MqaAttentionBase):
             )
         if isinstance(out, tuple):
             y, y_sf = out
-            _fp8_wo_a_einsum(
-                o_fp8,
-                o_s,
-                *self.mega_wo_a,
-                recipe=(1, 1, 32),
-                out=(y.view(rows, groups, -1), y_sf),
-            )
+            if self.use_sm103_wo_a_einsum and can_use_wo_a_einsum_sm103(
+                o_fp8, o_s, self.mega_wo_a[0], self.mega_wo_a_sf_t, y, y_sf
+            ):
+                wo_a_einsum_mxfp8_sm103(
+                    o_fp8,
+                    o_s,
+                    self.mega_wo_a[0],
+                    self.mega_wo_a_sf_t,
+                    y,
+                    y_sf,
+                    use_pdl=True,
+                )
+            else:
+                _fp8_wo_a_einsum(
+                    o_fp8,
+                    o_s,
+                    *self.mega_wo_a,
+                    recipe=(1, 1, 32),
+                    out=(y.view(rows, groups, -1), y_sf),
+                )
             return deepgemm_mxfp8_linear_input(y, y_sf)
         return _fp8_wo_a_einsum(o_fp8, o_s, *self.mega_wo_a, recipe=(1, 1, 32), out=out)
 
@@ -3200,6 +3255,7 @@ class MQALayer(MqaAttentionBase):
                 *o,
                 self.wo_a.weight.view(G, self.o_lora_rank, -1),
                 self.wo_a.weight_scale_inv.data,
+                preshuffled=self.wo_a_preshuffled,
             )
         elif (
             self.wo_a_fp8
@@ -3220,8 +3276,10 @@ class MQALayer(MqaAttentionBase):
                 G,
                 self.wo_a.weight.view(G, self.o_lora_rank, -1),
                 self.wo_a.weight_scale_inv.data,
+                preshuffled=self.wo_a_preshuffled,
             )
         else:
+            assert not self.wo_a_preshuffled
             # Grouped wo_a reads the weight directly, bypassing the linear
             # wrapper. Its adapter needs the inverse-rotated input and BF16 output.
             wo_a_lora = getattr(self.wo_a, "lora_active", False)
@@ -5706,6 +5764,11 @@ class DeepseekV4ForCausalLM(
                     "DSV4 wo_a was B-preshuffled by the fp8 linear method; the "
                     "aiter mxscale absorb GEMM needs the row-major weight"
                 )
+                # prepare_attn_proj_gemms shuffles after this and then rejects reloads
+                assert not attn.wo_a_preshuffled, (
+                    "DSV4 wo_a holds the gfx950 (16, 16) shuffle; the e8m0 convert "
+                    "reads it row-major"
+                )
                 weight, scale = _wo_a_weight_scale_to_e8m0(
                     attn.wo_a.weight.data,
                     attn.wo_a.weight_scale_inv.data,
@@ -5792,6 +5855,9 @@ class DeepseekV4ForCausalLM(
             # only MQALayer routes wo_b through _hip.fused_wo_b
             _hip.prepare_fused_wo_b(
                 [m.wo_b for m in self.modules() if isinstance(m, MQALayer)]
+            )
+            _hip.prepare_attn_proj_gemms(
+                [m for m in self.modules() if isinstance(m, MQALayer)]
             )
 
     def _prewarm_mhc_kernels(self) -> None:
