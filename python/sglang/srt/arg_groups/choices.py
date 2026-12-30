@@ -80,6 +80,7 @@ BUILT_IN_KV_CACHE_DTYPES = (
     "bf16",
     "bfloat16",
     "int8",
+    "hif8",
     "nvfp4",
     "fp4_mx_block16",
     "fp4_e4m3_block16",
@@ -229,10 +230,10 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "gluon",
     "megamoe",
     "intel_xpu",
+    "mlu",
 ]
 
 MXFP8_MOE_RUNNER_BACKEND_CHOICES = [
-    "cutlass",
     "deep_gemm",
     "flashinfer_cutedsl",
     "flashinfer_megamoe",

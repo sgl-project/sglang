@@ -19,6 +19,7 @@ import enum
 from transformers.configuration_utils import PretrainedConfig
 from transformers.utils import logging
 
+from sglang.srt.configs.draft_model_config import register_draft_model_arch
 from sglang.srt.configs.mamba_utils import (
     Mamba2CacheParams,
     Mamba2StateShape,
@@ -311,3 +312,8 @@ class Qwen3NextConfig(PretrainedConfig):
         return Mamba2CacheParams(
             shape=shape, layers=self.linear_layer_ids, dtype=mamba2_state_dtype(self)
         )
+
+
+register_draft_model_arch(
+    "Qwen3NextForCausalLM", "Qwen3NextForCausalLMMTP", single_nextn_layer=True
+)

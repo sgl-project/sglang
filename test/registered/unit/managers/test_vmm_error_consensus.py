@@ -115,6 +115,49 @@ class TestVmmErrorExchangeAtStartup(CustomTestCase):
         self.assertIsNone(scheduler.mm_feature_receive_budget)
 
 
+def _agree_on_cp_errors(rank: int, init_file: str) -> None:
+    """When attention DP+CP leaves dp_tp_cpu_group at size 1, CP peers still vote."""
+    os.environ["TORCH_DISTRIBUTED_DEFAULT_TIMEOUT"] = "60"
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=Path(init_file).as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    cp_group = torch.distributed.group.WORLD
+    # Size-1 attn_tp group per rank, matching TP=4 / DP=2 / CP=2.
+    single_tp_group = torch.distributed.new_group(ranks=[rank], backend="gloo")
+
+    def materialize(mm_inputs, **_kwargs):
+        if rank == 1 and mm_inputs == "bad":
+            raise RuntimeError("copy failed")
+        return mm_inputs
+
+    class _CpConsensusScheduler(scheduler_module.Scheduler):
+        def __init__(self):
+            self.dp_tp_cpu_group = single_tp_group
+            self.attn_cp_cpu_group = cp_group
+            self.tp_cpu_group = None
+            self.model_config = SimpleNamespace(requires_mm_token_modalities=False)
+            self.mm_feature_receive_budget = SimpleNamespace(materialize=materialize)
+
+    scheduler = _CpConsensusScheduler()
+
+    try:
+        with (
+            envs.SGLANG_OPT_SCHEDULER_SHM_SYNC.override(False),
+            patch.object(scheduler_module, "TokenizedGenerateReqInput", _Request),
+        ):
+            got = [
+                scheduler._materialize_cuda_vmm_inputs(_Request(mm_inputs))
+                for mm_inputs in ("good", "bad")
+            ]
+        assert got == [[None], [_FAILED]], (rank, got)
+    finally:
+        torch.distributed.destroy_process_group()
+
+
 class TestVmmErrorConsensus(CustomTestCase):
     def _spawn(self, shm_sync: bool) -> None:
         with TemporaryDirectory() as directory:
@@ -129,6 +172,14 @@ class TestVmmErrorConsensus(CustomTestCase):
 
     def test_one_rank_failure_rejects_the_request_on_every_rank_over_shm(self):
         self._spawn(shm_sync=True)
+
+    def test_one_cp_peer_failure_rejects_across_cp_when_attn_tp_size_is_one(self):
+        with TemporaryDirectory() as directory:
+            fork_ranks(
+                _agree_on_cp_errors,
+                args=(str(Path(directory) / "gloo-cp-init"),),
+                nprocs=2,
+            )
 
 
 if __name__ == "__main__":

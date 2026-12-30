@@ -669,7 +669,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                         _record_kv_event_lora_name=noop,
                         validate_dllm_request=lambda r: dllm_cfg.validate_request(r),
                         spec_algorithm=SpeculativeAlgorithm.from_string(None),
-                        draft_worker=None,
+                        spec_worker=None,
                         uocr_runtime=None,
                         _embedding_preserve_last_token_id=False,
                         _lacks_decode_peer=lambda _r: False,
