@@ -39,7 +39,7 @@ test("every diffusion model uses one shared builder before model capabilities", 
   for (const page of models) {
     const content = readFileSync(page, "utf8");
     const quick = content.indexOf("## 1. Quick start");
-    const builder = content.indexOf("<Deployment config={config} />");
+    const builder = content.search(/<Deployment\s+config=\{config\}(?:\s|\/)/);
     const capabilities = content.indexOf("## 2. Model capabilities");
     assert.ok(quick >= 0 && quick < builder && builder < capabilities, page);
     assert.equal(content.match(/<Deployment\b/g)?.length, 1, page);
@@ -780,8 +780,8 @@ test("structured prompts and realtime protocols remain model-specific", () => {
 test("Motubrain 2.0 VLA builder preserves locked single-GPU limits, MXFP8 gating, and quoted paths", async () => {
   const page = readFileSync(join(docs, "cookbook/diffusion/GensPI/Motubrain-2.0.mdx"), "utf8")
   assert.match(page, /href="\/cookbook\/browse\/by-modality\?tag=wam">WAM</)
-  assert.ok(page.indexOf("## 1. Quick start") < page.indexOf("<Deployment config={config} />"))
-  assert.ok(page.indexOf("<Deployment config={config} />") < page.indexOf("## 2. Model capabilities"))
+  assert.ok(page.indexOf("## 1. Quick start") < page.search(/<Deployment\s+config=\{config\}(?:\s|\/)/))
+  assert.ok(page.search(/<Deployment\s+config=\{config\}(?:\s|\/)/) < page.indexOf("## 2. Model capabilities"))
   const src = readFileSync(join(docs, "src/snippets/configs/GensPI/motubrain2.jsx"), "utf8")
   const { config: mb } = await import("data:text/javascript," + encodeURIComponent(src))
   for (const [key, bounds] of Object.entries(mb.commandBuilder.resource.limits)) {
@@ -983,4 +983,62 @@ test("MAGI-2 builder exposes official, GPTQ INT4 and NVFP4 derivative checkpoint
     profile: "dense",
   });
   assert.ok(badPro6000Official.builder.errors.length > 0);
+});
+
+test("diffusion benchmark & quality card stays config-driven and validates MAGI-2 entries and playback invariants", async () => {
+  const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
+  const start = shared.indexOf("const renderDiffusionBenchmarkCard =");
+  const end = shared.indexOf("const buildBenchCommands =", start);
+  assert.ok(start >= 0 && end > start);
+  const diffBenchSrc = shared.slice(start, end);
+  // Shared renderer must remain model-agnostic (zero hardcoded model profile/cache IDs).
+  assert.doesNotMatch(diffBenchSrc, /sel\.profile\s*===|sel\.cache\s*===|"a8w4"|"fp8_dense"|"fp8_sol"/);
+  assert.match(diffBenchSrc, /benchmarks\.referenceMatch/);
+  assert.match(diffBenchSrc, /sgd-spinner/);
+  assert.match(diffBenchSrc, /NotAllowedError/);
+  assert.match(diffBenchSrc, /onPeerWaiting/);
+  assert.match(diffBenchSrc, /onPeerCanPlay/);
+  assert.match(diffBenchSrc, /refEl\.load\(\)/);
+  assert.match(diffBenchSrc, /diffSeekSeqRef/);
+
+  const magiCfg = get("SandAI/MAGI-2.mdx");
+  const benchSrc = readFileSync(join(docs, "src/snippets/configs/SandAI/magi-2-base-benchmarks.jsx"), "utf8");
+  const { benchmarks } = await import("data:text/javascript," + encodeURIComponent(benchSrc));
+  assert.equal(benchmarks.kind, "diffusion");
+  assert.ok(Array.isArray(benchmarks.entries) && benchmarks.entries.length > 0);
+  assert.ok(Array.isArray(benchmarks.qualitySamples) && benchmarks.qualitySamples.length >= 2);
+  for (const dimId of benchmarks.workloadDims) {
+    assert.ok(magiCfg.overlayDims.some((d) => d.id === dimId), `unknown workloadDim ${dimId}`);
+  }
+
+  const matchesPartial = (state, spec) =>
+    Object.entries(spec).every(([k, expected]) =>
+      Array.isArray(expected)
+        ? expected.some((v) => String(v) === String(state[k]))
+        : String(state[k]) === String(expected),
+    );
+  const findEntry = (sel) => benchmarks.entries.find((e) => matchesPartial(sel, e.match)) || null;
+
+  for (const entry of benchmarks.entries) {
+    const scalarMatch = Object.fromEntries(
+      Object.entries(entry.match).map(([k, v]) => [k, Array.isArray(v) ? v[0] : v]),
+    );
+    const res = resolve(magiCfg, scalarMatch);
+    assert.equal(res.builder.errors.length, 0, `invalid benchmark entry ${entry.label}: ${res.builder.errors}`);
+    assert.ok(entry.match.quality, `${entry.label} must declare quality gate`);
+    assert.ok(entry.match.checkpoint, `${entry.label} must declare checkpoint`);
+  }
+
+  // Exact quality, TP > 1, and derivative checkpoints must NOT falsely match lossless TP=1 official rows.
+  const b300Base = { hw: "b300", gpus_per_node: 4, checkpoint: "official", tp_size: 1, profile: "dense", mode: "text", clip: "full", cache: "off", quality: "lossless" };
+  assert.ok(findEntry(b300Base));
+  assert.equal(findEntry({ ...b300Base, quality: "exact" }), null);
+  assert.equal(findEntry({ ...b300Base, tp_size: 2 }), null);
+  assert.equal(findEntry({ ...b300Base, checkpoint: "gptq_int4" }), null);
+
+  for (const qs of benchmarks.qualitySamples) {
+    for (const key of ["refVideo", "candVideo", "refPoster", "candPoster"]) {
+      assert.match(qs.comparison[key], /^https:\/\//, `qualitySample ${qs.id} ${key} must use external HTTPS media`);
+    }
+  }
 });
