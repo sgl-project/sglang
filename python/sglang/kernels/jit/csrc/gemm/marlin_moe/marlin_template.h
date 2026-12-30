@@ -355,8 +355,9 @@ __global__ void Marlin(
     bool has_bias,
     bool use_atomic_add,   // whether to use atomic add to reduce
     bool use_fp32_reduce,  // whether to use fp32 global reduce
-#ifdef SGL_MARLIN_MOE_HOST_COPY
     int max_shared_mem,
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+    bool whole_k_per_block,                       // one threadblock reduces each output tile over all of K
     int64_t B_host_delta,                         // host weight table - B, in int4 units
     int64_t scales_host_delta,                    // host scale table - scales_ptr, in int4 units
     const uint16_t* __restrict__ scale2_host,     // host global scale table (NVFP4)
@@ -365,7 +366,7 @@ __global__ void Marlin(
     // [1] experts this launch reads from the host
     const int32_t* __restrict__ missing_expert_count_ptr) {
 #else
-    int max_shared_mem) {
+    bool whole_k_per_block) {  // one threadblock reduces each output tile over all of K
 #endif
   // Each threadblock processes one "stripe" of the B matrix with (roughly) the
   // same size, which might involve multiple column "slices" (of width 16 *
@@ -508,6 +509,11 @@ __global__ void Marlin(
       // in the middle of group.
       iters = (group_blocks / thread_k_blocks) * div_ceil(iters, (group_blocks / thread_k_blocks));
     }
+  }
+  if (whole_k_per_block) {
+    // Deterministic inference: stripes of whole columns, so no tile is split over K across
+    // threadblocks and a row's sums do not depend on how many routing blocks the launch has.
+    iters = k_tiles * div_ceil(n_tiles * parallel, gridDim.x);
   }
 
   int slice_row = (iters * blockIdx.x) % k_tiles;
