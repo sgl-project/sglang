@@ -6,7 +6,7 @@ AllGather, AllToAllV and MC2 communication paths and selects the fused MegaMoE p
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import torch
@@ -156,10 +156,10 @@ class _MegaMoEState:
     # registers peermem per process group, so a second buffer on the same group
     # makes the MegaMoE tiling fail with "Failed to get peermem base".
     buffer_capacity: int
+    deepgemm: Optional[DeepGemmMegaMoE] = field(default=None, kw_only=True)
+    max_rows: int = field(default=0, kw_only=True)
     valid_topk_ids: bool = False
     ep_size: int = 0
-    deepgemm: Optional[DeepGemmMegaMoE] = None
-    max_rows: int = 0
 
 
 AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
