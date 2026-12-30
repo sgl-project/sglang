@@ -444,6 +444,14 @@ class TritonAttnBackend(AttentionBackend):
         self.enable_deterministic = (
             get_exec().deterministic.enable_deterministic_inference
         )
+        self.deterministic_eagle3_chain = (
+            _is_cuda
+            and self.enable_deterministic
+            and self.topk == 1
+            and model_runner.spec_algorithm.is_eagle3()
+            and not model_runner.is_draft_worker
+            and not self.use_mla
+        )
 
         if self.enable_deterministic:
             # Fixed split tile size for batch invariance
@@ -2941,6 +2949,24 @@ class TritonAttnBackend(AttentionBackend):
                 allow_identity_indices=False,
             )
         )
+        # EAGLE3 with topk=1 builds a single causal chain, even on graph
+        # capture batches that have no spec_info.
+        chain_decode_split_tile_size = 0
+        if (
+            self.deterministic_eagle3_chain
+            and forward_batch.forward_mode.is_target_verify()
+            and layer.tp_q_head_num > layer.tp_k_head_num
+            and layer.qk_head_dim == layer.v_head_dim in (64, 128, 256)
+            and q.dtype == k_buffer.dtype == v_buffer.dtype
+            and q.dtype in (torch.bfloat16, torch.float16)
+            and causal
+            and sliding_window_size == -1
+            and score_mod is None
+            and sinks is None
+            and layer.xai_temperature_len <= 0
+        ):
+            chain_decode_split_tile_size = self.split_tile_size
+
         self.extend_attention_fwd_unified(
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
             o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
@@ -2966,6 +2992,7 @@ class TritonAttnBackend(AttentionBackend):
             score_mod=score_mod,
             aux_tensors=aux_tensors,
             lse=lse,
+            chain_decode_split_tile_size=chain_decode_split_tile_size,
         )
 
         return o

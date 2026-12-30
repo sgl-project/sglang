@@ -83,6 +83,7 @@ def _rotate_batch(batch: int, uneven_batch: Optional[torch.Tensor]) -> bool:
 
 # heads per stage-1 tile, shared so the budget's head_tiles cannot drift from the launch
 _GROUPED_BLOCK_H = 16
+_GROUPED_BLOCK_N = 32
 
 
 # gfx950 wants 32 where the HIP path otherwise takes 16. That is the model it was picked
@@ -904,7 +905,7 @@ def _decode_grouped_att_m_fwd(
     forced_kv_splits: int = 0,
     uneven_batch=None,
 ):
-    BLOCK = 32
+    BLOCK = _GROUPED_BLOCK_N
     Lk = k_buffer.shape[-1]
     Lv = v_buffer.shape[-1]
 

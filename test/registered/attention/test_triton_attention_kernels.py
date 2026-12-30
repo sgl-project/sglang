@@ -1501,6 +1501,74 @@ class TestTritonAttention(CustomTestCase):
                     B, N_CTX, H_Q, H_KV, D
                 )
 
+    @unittest.skipUnless(torch.version.cuda, "CUDA grouped decode")
+    def test_unified_chain_verify_matches_decode(self):
+        # A redundant bool mask must not change rounding on a linear chain.
+        width, heads, kv_heads, dim = 5, 16, 8, 128
+        split_tile = 256
+
+        def offsets(*values):
+            return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+        for seed, length, rows in (
+            (0, 113, 113),
+            (1, 241, 260),
+            (2, 160, 260),
+            (3, 259, 259),
+        ):
+            with self.subTest(seed=seed, length=length):
+                rng = torch.Generator().manual_seed(seed)
+                q, k, v = [
+                    torch.randn(rows, h, dim, generator=rng).bfloat16()[:length].cuda()
+                    for h in (heads, kv_heads, kv_heads)
+                ]
+                q = q[-width:]
+                slots = torch.arange(length, dtype=torch.int64, device="cuda")
+                mask = (slots[None, :] <= slots[-width:, None]).flatten()
+                args = (
+                    k,
+                    v,
+                    1.0,
+                    1.0,
+                    offsets(0, width),
+                    offsets(0, length),
+                    slots,
+                    offsets(length - width),
+                    width,
+                    mask,
+                    offsets(0, mask.numel()),
+                )
+                actual = torch.empty_like(q)
+                extend_attention_fwd_unified(
+                    q, actual, *args, chain_decode_split_tile_size=split_tile
+                )
+
+                # Keep ordinary unified attention for rows past the first split.
+                expected = torch.empty_like(q)
+                extend_attention_fwd_unified(q, expected, *args)
+                partial = torch.empty(1, heads, 1, dim, device="cuda")
+                lse = torch.empty(1, heads, 1, device="cuda")
+                for i, n in enumerate(range(length - width + 1, length + 1)):
+                    if n <= split_tile:
+                        decode_attention_fwd(
+                            q[i : i + 1],
+                            k,
+                            v,
+                            expected[i : i + 1],
+                            offsets(0, n),
+                            slots,
+                            partial,
+                            lse,
+                            offsets(1),
+                            1,
+                            dim**-0.5,
+                            1.0,
+                            1.0,
+                            enable_lean=False,
+                            stop_at_request_splits=True,
+                        )
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     def test_extend_attention_unified_gfx950_tile_bitwise(self):
         """Deterministic mode relies on the gfx950 unified-kernel tile keeping the reduction
         order: its output must equal the default tile's output bit for bit."""
