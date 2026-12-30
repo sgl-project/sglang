@@ -468,6 +468,10 @@ class HostKVCache(abc.ABC):
     # default allocator's no-op index hooks.
     allocator: HostTensorAllocator = HostTensorAllocator()
 
+    @property
+    def storage_rank_sharded(self) -> bool:
+        return False
+
     def __init__(
         self,
         *,
