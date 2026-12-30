@@ -358,7 +358,7 @@ class MambaComponent(TreeComponent):
         source_freed: bool,
         parked: bool = False,
     ):
-        from sglang.srt.managers.cache_controller import CacheOperation
+        from sglang.srt.managers.cache_controller import CacheOperation, HiCacheAck
 
         controller = self.cache.cache_controller
         if controller is None or controller.l2_transfer_engine is None:
@@ -386,6 +386,10 @@ class MambaComponent(TreeComponent):
         if source_freed or self._host_waits_for_copy():
             # The slot is freed next, or nothing orders its next writer.
             done.synchronize()
+            if self.cache.metrics_collector is not None:
+                self.cache._log_write_ack_metrics(
+                    HiCacheAck.from_transfer(controller, operation, completion)
+                )
             return done
         # Loads of the host slot, and the next forward of a request that keeps the
         # slot, wait on the copy on the GPU; a parked slot is freed only after its
@@ -394,6 +398,11 @@ class MambaComponent(TreeComponent):
             for stream in self.cache._write_back_wait_streams():
                 stream.wait_event(done)
         engine.host_to_device_stream.wait_event(done)
+        if self.cache.metrics_collector is not None:
+            # Direct checkpoints bypass the tree's write-through queue.
+            self.cache._fenced_write_acks.append(
+                HiCacheAck.from_transfer(controller, operation, completion)
+            )
         return done
 
     def _stash_host_checkpoint_source(
