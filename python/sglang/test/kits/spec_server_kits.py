@@ -753,7 +753,11 @@ class SpecSamplingMaskKit:
             logprobs = meta_info.get("output_token_sampling_logprobs")
             mask_rows = meta_info.get("output_sampling_mask_logprobs")
             self.assertEqual(len(output_ids), 7)
-            self.assertEqual(logprobs is not None, returns_logprobs[request_idx])
+            # A mask request returns the sampling logprobs as well.
+            self.assertEqual(
+                logprobs is not None,
+                returns_logprobs[request_idx] or returns_mask[request_idx],
+            )
             self.assertEqual(mask_rows is not None, returns_mask[request_idx])
             if logprobs is not None:
                 self.assertEqual(len(logprobs), len(output_ids))
