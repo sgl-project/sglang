@@ -690,7 +690,7 @@ class SchedulerPPMixin:
             self._pp_chunk_limit = ceiling
             if self.pp_group.is_first_rank:
                 self._pp_chunk_model = PPChunkBudget(
-                    parallel.pp_size, ceiling, alignment
+                    stages=parallel.pp_size, ceiling=ceiling, alignment=alignment
                 )
                 logger.info(
                     "Adaptive PP prefill enabled (ceiling=%d, alignment=%d)",
@@ -810,11 +810,11 @@ class SchedulerPPMixin:
                 if self._pp_may_launch():
                     if model is not None:
                         self._pp_chunk_limit = model.choose(
-                            self.mbs,
-                            mb_id,
-                            len(self.waiting_queue),
-                            self.chunked_req,
-                            self.dynamic_chunk_sizer,
+                            batches=self.mbs,
+                            slot=mb_id,
+                            waiting=len(self.waiting_queue),
+                            owner=self.chunked_req,
+                            predictor=self.dynamic_chunk_sizer,
                         )
                     prefill_plan = self.get_new_batch_prefill(self.running_batch)
                     batch = prefill_plan.batch_to_run
@@ -873,8 +873,10 @@ class SchedulerPPMixin:
                         meta = self.mb_metadata[next_mb_id]
                         if meta.chunk_start is not None and meta.forward_done.query():
                             model.observe(
-                                self.mbs[next_mb_id].extend_num_tokens,
-                                meta.chunk_start.elapsed_time(meta.forward_done),
+                                tokens=self.mbs[next_mb_id].extend_num_tokens,
+                                elapsed_ms=meta.chunk_start.elapsed_time(
+                                    meta.forward_done
+                                ),
                             )
                     if early_send:
                         # Its early sends must be made first; the queue is in

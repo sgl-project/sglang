@@ -61,6 +61,7 @@ class PPChunkBudget:
 
     def choose(
         self,
+        *,
         batches: list[ScheduleBatch | None],
         slot: int,
         waiting: int,
@@ -104,7 +105,6 @@ class PPChunkBudget:
                 owner.retracted_stain
                 or total != len(owner.origin_input_ids)
                 or not 0 < history == owner.extend_end < total
-                or not isinstance(owner.cached_tokens, int)
                 or not 0 <= owner.cached_tokens <= history
             ):
                 return self.ceiling

@@ -1,6 +1,7 @@
 """Adaptive PP prefill budgets, their relay and planner reservations."""
 
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -33,70 +34,78 @@ def _owner(history, cached=0):
 class TestPPChunkBudget(CustomTestCase):
     def setUp(self):
         self.model = PPChunkBudget(stages=8, ceiling=8192, alignment=256)
+        self.choose = partial(
+            self.model.choose, batches=[], slot=0, owner=None, predictor=None
+        )
         for _ in range(4):
-            self.model.observe(1024, 45.48)
-            self.model.observe(2048, 65.96)
+            self.model.observe(tokens=1024, elapsed_ms=45.48)
+            self.model.observe(tokens=2048, elapsed_ms=65.96)
 
     def test_fit_and_expiration(self):
         model = self.model
         self.assertAlmostEqual(model.fixed_tokens, 1250)
         for invalid in (0, -1, float("nan"), float("inf")):
-            model.observe(1024, invalid)
+            model.observe(tokens=1024, elapsed_ms=invalid)
         for i in range(32):
-            model.observe(1024, 40 + i % 3)
+            model.observe(tokens=1024, elapsed_ms=40 + i % 3)
         self.assertIsNone(model.fixed_tokens)
-        self.assertEqual(model.choose([], 0, 1, None, None), 8192)
+        self.assertEqual(self.choose(waiting=1), 8192)
 
     def test_load_and_full_retry(self):
         full = SimpleNamespace(extend_num_tokens=8192)
         small = SimpleNamespace(extend_num_tokens=256)
-        model = self.model
-        self.assertEqual(model.choose([full], 0, 1, None, None), 1024)
-        self.assertLess(model.choose([small] * 8, 0, 1, None, None), 8192)
-        self.assertEqual(model.choose([full] * 8, 0, 1, None, None), 8192)
-        self.assertEqual(model.choose([], 0, 8, None, None), 8192)
-        model.retry_full = True
-        self.assertEqual(model.choose([], 0, 1, None, None), 8192)
+        self.assertEqual(self.choose(batches=[full], waiting=1), 1024)
+        self.assertLess(self.choose(batches=[small] * 8, waiting=1), 8192)
+        self.assertEqual(self.choose(batches=[full] * 8, waiting=1), 8192)
+        self.assertEqual(self.choose(waiting=8), 8192)
+        self.model.retry_full = True
+        self.assertEqual(self.choose(waiting=1), 8192)
 
     def test_use_original_miss_even_near_the_end(self):
         predictor = Mock()
         for history in (2048, 24576, 30720):
             self.assertEqual(
-                self.model.choose([], 0, 0, _owner(history), predictor), 2048
+                self.choose(waiting=0, owner=_owner(history), predictor=predictor), 2048
             )
         cached = _owner(24576, cached=24576)
-        self.assertEqual(self.model.choose([], 0, 0, cached, predictor), 1024)
+        self.assertEqual(
+            self.choose(waiting=0, owner=cached, predictor=predictor), 1024
+        )
         predictor.predict.assert_not_called()
 
     def test_stage_load_prices_repeated_launches(self):
         light = SimpleNamespace(extend_num_tokens=1024)
-        model = self.model
-        single = model.choose([], 0, 1, None, None)
-        busy = model.choose([light] * 8, 0, 1, None, None)
+        single = self.choose(waiting=1)
+        busy = self.choose(batches=[light] * 8, waiting=1)
         self.assertGreater(busy, single)
-        self.assertLess(busy, model.ceiling)
+        self.assertLess(busy, self.model.ceiling)
 
     def test_queued_continuation_uses_history_across_load_levels(self):
         predictor = Mock()
         owner = _owner(1024)
         predictor.predict.return_value = 6400
-        self.assertEqual(self.model.choose([], 0, 0, owner, predictor), 2048)
+        self.assertEqual(self.choose(waiting=0, owner=owner, predictor=predictor), 2048)
         predictor.predict.assert_not_called()
         for waiting in (1, 7, 12):
-            self.assertEqual(self.model.choose([], 0, waiting, owner, predictor), 6400)
+            self.assertEqual(
+                self.choose(waiting=waiting, owner=owner, predictor=predictor), 6400
+            )
         for invalid in (None, 10, 16384):
             predictor.predict.return_value = invalid
-            self.assertEqual(self.model.choose([], 0, 1, owner, predictor), 8192)
-        self.assertEqual(self.model.choose([], 0, 1, owner, None), 8192)
+            self.assertEqual(
+                self.choose(waiting=1, owner=owner, predictor=predictor), 8192
+            )
+        self.assertEqual(self.choose(waiting=1, owner=owner), 8192)
 
     def test_startup_prediction_and_alignment(self):
-        model = PPChunkBudget(4, 4096, 512)
+        model = PPChunkBudget(stages=4, ceiling=4096, alignment=512)
         predictor = Mock()
         predictor.predict.return_value = 2500
-        self.assertEqual(model.choose([], 0, 0, _owner(4096), predictor), 2048)
+        choose = partial(model.choose, batches=[], slot=0, predictor=predictor)
+        self.assertEqual(choose(waiting=0, owner=_owner(4096)), 2048)
         predictor.predict.assert_called_once_with(4096)
-        self.assertEqual(model.choose([], 0, 0, _owner(30464), predictor), 2048)
-        self.assertEqual(model.choose([], 0, 3, _owner(4096), predictor), 2048)
+        self.assertEqual(choose(waiting=0, owner=_owner(30464)), 2048)
+        self.assertEqual(choose(waiting=3, owner=_owner(4096)), 2048)
 
     def test_startup_agreement(self):
         stage = SchedulerPPMixin()
