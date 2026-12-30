@@ -22,10 +22,9 @@ sees them. Hooks: admission (validate_and_init), selection at the forward's
 relay point, and lifecycle (member spawn at the leader's prefill relay,
 finalize at group finish).
 
-All rows decode in lockstep over [prompt_len, leader_allocated), but
-share-on-fork lets several of them reference the same slot, so the group --
-not the individual row -- owns that region: it is freed once, deduped, at
-group finish.
+The group owns the decode suffix. Ordinary groups reparent slots in
+req_to_token and deduplicate them at release. Paged GR groups reserve the
+suffix up front and track ancestry separately from the leader's prompt.
 
 Every tick splits in two, and the whole file follows the naming. select_* is
 the launch half (tensor-side, no D2H) and must run before the next forward
@@ -54,6 +53,7 @@ from sglang.srt.beam_search.fork import (
     remap_kv_mapping,
 )
 from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
+from sglang.srt.beam_search.paged_kv import GRPagedKVState
 from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
 from sglang.srt.environ import envs
@@ -73,6 +73,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
     get_schedule,
+    get_serving,
 )
 from sglang.srt.utils.device import async_h2d
 
@@ -130,6 +131,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     future_map: FutureMap
 
     trie_constraint: Optional[BeamTrieConstraint] = None
+    gr_paged_enabled: bool = False
     # Live (non-retired) groups; the O(1) gate for the per-forward relay hook.
     _num_live_groups: int = 0
     _trie_selection_graph_cache: Optional[TrieSelectionGraphCache] = None
@@ -159,18 +161,19 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         """beam_width of an incoming request (1 = not a beam request)."""
         return getattr(recv_req.sampling_params, "beam_width", None) or 1
 
-    def validate_and_init(self, req: Req, recv_req) -> Optional[str]:
-        """Validate a beam request and attach its group; returns an error or
-        None. On success the leader's row params are neutralized."""
+    def _validate_beam_request(
+        self, req: Req, recv_req, *, num_candidates: int, gr_paged: bool
+    ) -> Optional[str]:
         user_params = req.sampling_params
         beam_width = user_params.beam_width
-
         if not self.spec_algorithm.is_none():
             return "Beam search is not supported with speculative decoding."
         if get_disagg().disaggregation_mode != "null":
             return "Beam search is not supported with PD disaggregation."
-        if get_schedule().page_size > 1:
-            return "Beam search currently requires --page-size 1."
+        if get_schedule().page_size > 1 and not gr_paged:
+            return (
+                "Beam search currently requires --page-size 1 unless GR uses gr_paged."
+            )
         if self.dllm_enabled:
             return "Beam search is not supported with diffusion LLM."
         if get_memory().enable_hisparse:
@@ -216,7 +219,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return f"n ({user_params.n}) cannot exceed beam_width ({beam_width})."
         if (
             self.trie_constraint is None
-            and 2 * beam_width > self.model_config.vocab_size
+            and num_candidates > self.model_config.vocab_size
         ):
             return f"beam_width ({beam_width}) is too large for the vocabulary."
         if beam_width > self.req_to_token_pool.size:
@@ -225,6 +228,55 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 f"but the pool holds only {self.req_to_token_pool.size}. Reduce "
                 f"beam_width or raise --max-running-requests."
             )
+        return None
+
+    def _init_gr_paged_kv(
+        self, *, prompt_len: int, beam_width: int, max_new_tokens: int
+    ) -> GRPagedKVState:
+        schedule = get_schedule()
+        page_size = schedule.page_size
+        state = GRPagedKVState(
+            context_len=prompt_len,
+            beam_width=beam_width,
+            output_len=max_new_tokens,
+            page_size=page_size,
+        )
+        context_slots = (prompt_len + page_size - 1) // page_size * page_size
+        capacity = self.token_to_kv_pool_allocator.size // page_size * page_size
+        required = context_slots + state.arena_slots
+        if required > capacity:
+            raise ValueError(
+                f"GR paged beam request needs {required} KV slots "
+                f"(context {context_slots}, beam arena {state.arena_slots}) "
+                f"but the pool holds {capacity}."
+            )
+        if prompt_len > schedule.max_prefill_tokens:
+            raise ValueError(
+                "GR paged attention requires the full prompt to fit --max-prefill-tokens."
+            )
+        return state
+
+    def validate_and_init(self, req: Req, recv_req) -> Optional[str]:
+        """Validate a beam request and attach its group; returns an error or
+        None. On success the leader's row params are neutralized."""
+        user_params = req.sampling_params
+        beam_width = user_params.beam_width
+        enable_gr = get_serving().enable_gr
+        gr_paged = enable_gr and self.gr_paged_enabled
+        if enable_gr:
+            # Also enforce policy for requests delivered directly to the scheduler.
+            try:
+                user_params.apply_gr_policy()
+            except ValueError as exc:
+                return str(exc)
+        # Fixed-length GR never needs replacements for stopped candidates.
+        num_candidates = beam_width if enable_gr else 2 * beam_width
+
+        error = self._validate_beam_request(
+            req, recv_req, num_candidates=num_candidates, gr_paged=gr_paged
+        )
+        if error is not None:
+            return error
 
         # Effective generation budget: keep budget + member margin within the
         # scheduler's context clamp so member-side length can never truncate first.
@@ -242,6 +294,18 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 f"Beam search needs at least 1 generated token within the "
                 f"context budget (prompt_len={prompt_len}, max_req_len={self.max_req_len})."
             )
+
+        paged_state = None
+        if gr_paged:
+            try:
+                paged_state = self._init_gr_paged_kv(
+                    prompt_len=prompt_len,
+                    beam_width=beam_width,
+                    max_new_tokens=max_new_tokens,
+                )
+            except ValueError as exc:
+                return str(exc)
+
         stop_token_ids = self._collect_stop_token_ids(
             req, user_params, vocab_size=self.model_config.vocab_size
         )
@@ -258,7 +322,10 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 + beam_width * max(max_new_tokens - 1, 0)
                 + self.token_to_kv_pool_allocator.page_size
             )
-            if required_kv_slots >= self.token_to_kv_pool_allocator.size:
+            if (
+                paged_state is None
+                and required_kv_slots >= self.token_to_kv_pool_allocator.size
+            ):
                 return (
                     f"beam_width ({beam_width}) with prompt length {prompt_len} and "
                     f"max_new_tokens {max_new_tokens} needs up to {required_kv_slots} "
@@ -281,13 +348,14 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 )
         group = BeamGroup(
             beam_width=beam_width,
+            # Fixed-length GR returns the cumulative SID log-probability.
+            length_penalty=0.0 if enable_gr else 1.0,
             stop_token_ids=stop_token_ids,
             max_new_tokens=max_new_tokens,
             num_return=user_params.n,
-            # Frontier state lives on device: selection consumes device top-2k
-            # tensors in place; only k-sized results ever reach the host.
+            num_candidates=num_candidates,
             device=self.req_to_token_pool.device,
-            device_history=self.trie_constraint is not None,
+            device_history=self.trie_constraint is not None or gr_paged,
         )
         if self.trie_constraint is not None:
             group.trie_prefix_codes = torch.empty(
@@ -297,6 +365,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             )
         group.leader = req
         group.prompt_len = prompt_len
+        group.gr_enabled = enable_gr
+        group.gr_paged_kv = paged_state
 
         # Neutralize the leader's row params (raw log_softmax scoring, no
         # self-finish path); the user's semantics now live on the group.
@@ -305,9 +375,10 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         neutral.no_stop_trim = user_params.no_stop_trim
         req.sampling_params = neutral
         req.beam_group = group
-        # The leader's decode suffix is a beam path, never a tree entry; this
-        # also skips the prefill-time unfinished insert.
-        req.skip_radix_cache_insert = True
+        # Only paged GR keeps Req.kv prompt-only. Preserve the request's
+        # prefix-cache policy there, including exclusions for embed overrides.
+        if not gr_paged:
+            req.skip_radix_cache_insert = True
         self._num_live_groups += 1
         return None
 
@@ -406,7 +477,9 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             ),
         )
         final = group.next_step_is_final()
-        next_tokens, _ = self.select_group(group, top_logprobs, top_tokens, tick)
+        next_tokens, _ = self.select_group(
+            group, top_logprobs, top_tokens, tick, preserve_prefill_order=True
+        )
         if final:
             # Prefill-terminated (max_new_tokens == 1): no spawn, but the relay
             # slot still needs a token so an overshoot step has a valid input.
@@ -416,10 +489,12 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 device=self.req_to_token_pool.device,
             )
             self._stash_next_tokens(rows, next_tokens[:1])
-            return
-        self._spawn_member_rows(group, req)
-        req.output_ids.append(0)  # length placeholder; DAG owns history
-        self._stash_next_tokens(group.all_rows, next_tokens)
+        else:
+            self._spawn_member_rows(group, req)
+            req.output_ids.append(0)  # length placeholder; DAG owns history
+            self._stash_next_tokens(group.all_rows, next_tokens)
+        if group.gr_paged_kv is not None:
+            group.gr_paged_kv.record_selection_ready()
 
     def commit_prefill(self, req: Req, up_to_tick: Optional[int] = None) -> None:
         """Deferred half of the leader's prefill tick: fold the staged selection
@@ -519,13 +594,24 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         top_logprobs: torch.Tensor,
         top_tokens: torch.Tensor,
         tick: int,
+        *,
+        preserve_prefill_order: bool = False,
     ):
         k = group.beam_width
+        preserve_prefill_order = (
+            preserve_prefill_order
+            and group.num_candidates == k
+            and group.stop_token_ids.numel() == 0
+        )
         if group.next_step_is_final():
             # parent_idx is None on a final step: every selection finishes, so
             # no row moves onto another's slots.
             fsel = select_final_topk(
-                group.frontier_cum_logprobs, top_logprobs, top_tokens, k
+                group.frontier_cum_logprobs,
+                top_logprobs,
+                top_tokens,
+                k,
+                preserve_prefill_order=preserve_prefill_order,
             )
             group.advance_final_frontier(fsel, tick)
             return fsel.tokens, None
@@ -535,6 +621,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             top_tokens,
             group.stop_token_ids,
             k,
+            preserve_prefill_order=preserve_prefill_order,
             num_output_candidates=(
                 k if self.trie_constraint is not None else group.num_candidates
             ),
@@ -574,7 +661,8 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return _rows_topk_logprobs(
                 pieces,
                 group.num_candidates,
-                use_row_logsumexp_kernel=self._use_fast_vocab_selection,
+                use_row_logsumexp_kernel=self._use_fast_vocab_selection
+                and not group.gr_enabled,
             )
         # Admission pins max_new_tokens to num_codebooks, and launch-complete
         # groups leave the batch, so selection depth is always a valid codebook.
@@ -598,20 +686,24 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if parent_idx is not None:
             # Final steps skip this: their KV is never read again. Orphans are
             # staged, not freed here -- the set difference must not block launch.
-            old_map, new_map = remap_kv_mapping(
-                self.req_to_token_pool.req_to_token,
-                rows=rows,
-                parent_idx=parent_idx,
-                prefix_len=group.prompt_len,
-                # All rows are synchronized; the leader's committed length
-                # covers the KV computed through this step.
-                seq_len=group.leader.kv.kv_committed_len,
-            )
-            group.pending_orphans.append(StagedOrphans(tick, old_map, new_map))
+            if group.gr_paged_kv is not None:
+                group.gr_paged_kv.advance(parent_idx)
+            else:
+                old_map, new_map = remap_kv_mapping(
+                    self.req_to_token_pool.req_to_token,
+                    rows=rows,
+                    parent_idx=parent_idx,
+                    prefix_len=group.prompt_len,
+                    # Ordinary beams keep their history in the request map.
+                    seq_len=group.leader.kv.kv_committed_len,
+                )
+                group.pending_orphans.append(StagedOrphans(tick, old_map, new_map))
             # Length placeholder only; the DAG owns history and member rows
             # have no host state.
             group.leader.output_ids.append(0)
         self._stash_next_tokens(rows, next_tokens)
+        if group.gr_paged_kv is not None:
+            group.gr_paged_kv.record_selection_ready()
 
     def _reclaim_orphans(
         self, group: BeamGroup, up_to_tick: Optional[int] = None
@@ -640,7 +732,6 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 storage.free_tokens(orphans)
 
     def _finish_group(self, group: BeamGroup) -> None:
-        # The leader carries the best sequence's finish reason.
         leader = group.leader
         if group.device_history:
             # Device-history groups are fixed-length and never end on stop tokens.
@@ -691,6 +782,9 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             # Staged orphans are referenced by no row, so the retract-abort
             # path's direct fork.free_member_rows cannot see them.
             self._reclaim_orphans(group)
+            state = group.gr_paged_kv
+            if state is not None and not state.released:
+                state.release(self._storage().free_tokens)
             group.retired = True
             # Drops overshoot selections staged after the terminal commit.
             group.clear_staged()

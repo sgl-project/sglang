@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_parallel,
     get_schedule,
 )
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
@@ -71,6 +72,7 @@ from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.capacity import capacity_decision
+from sglang.srt.mem_cache.common import evict_from_tree_cache
 from sglang.srt.mem_cache.decode_tracking import (
     DecodeTracking,
     prepare_decode_tracking,
@@ -103,6 +105,10 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 if TYPE_CHECKING:
     from typing import Any
 
+    from sglang.srt.beam_search.paged_kv import (
+        GRPagedBatchMetadata,
+        GRPagedForwardMetadata,
+    )
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.dllm.config import DllmConfig
     from sglang.srt.layers.engram_staging import StagedRows
@@ -114,6 +120,10 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 
 logger = logging.getLogger(__name__)
+
+
+class GRPagedReservationError(MemoryError):
+    """At least one TP rank could not reserve the batch's beam pages."""
 
 
 def get_batch_return_hidden_states_mode(reqs: List[Req]) -> CaptureHiddenMode:
@@ -608,6 +618,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # Member rows riding one forward; None whenever reqs and rows are 1:1.
     beam_tail: Optional[BeamTail] = None
+    gr_paged_metadata: GRPagedForwardMetadata | GRPagedBatchMetadata | None = None
 
     # === Compound crossing to ForwardBatch (carry their own device tensors) ===
     # Sampling info
@@ -913,6 +924,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
             self
         )
+        self._reserve_gr_paged_arena()
 
         # Set fields
         input_embeds = []
@@ -1258,6 +1270,42 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.decoding_reqs = self.reqs
         self.is_prefill_only = False
 
+    def _reserve_gr_paged_arena(self):
+        states = [
+            r.beam_group.gr_paged_kv
+            for r in self.reqs
+            if r.beam_group is not None and r.beam_group.gr_paged_kv is not None
+        ]
+        if not states:
+            return
+        assert len(states) == len(self.reqs)
+        # At this point every request owns its context and can release it normally.
+        failure = None
+        try:
+            evict_from_tree_cache(
+                self.tree_cache, sum(state.arena_slots for state in states)
+            )
+            for state in states:
+                state.reserve(self.token_to_kv_pool_allocator)
+        except Exception as exc:
+            # Even a rank that failed metadata preparation must join the vote.
+            failure = exc
+        succeeded = failure is None
+        if torch.distributed.is_initialized():
+            group = get_parallel().tp_group
+            if group.world_size > 1:
+                ok = torch.tensor([int(succeeded)], dtype=torch.int32)
+                torch.distributed.all_reduce(
+                    ok, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+                )
+                succeeded = bool(ok.item())
+        if not succeeded:
+            for state in states:
+                state.release(self.token_to_kv_pool_allocator.free)
+            raise GRPagedReservationError(
+                "Unable to reserve the GR beam arena on every TP rank."
+            ) from failure
+
     def new_tokens_required_next_decode(
         self, selected_indices: Optional[List[int]] = None
     ):
@@ -1268,6 +1316,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             else [self.reqs[i] for i in selected_indices]
         )
 
+        # Paged groups have already reserved their complete decode arenas.
+        requests = [
+            r
+            for r in requests
+            if r.beam_group is None or r.beam_group.gr_paged_kv is None
+        ]
         allocated_lens, target_lens, _ = decode_alloc_targets(
             requests, page_size=page_size
         )
@@ -1351,7 +1405,22 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         # Allocate memory (DSV4-NPU c{4,128}_state alloc lens are computed inside
         # the allocator, triggered from mem_cache/common.py.)
-        self.out_cache_loc = alloc_for_decode(self, token_per_req=1)
+        self.gr_paged_metadata = None
+        group = self.reqs[0].beam_group if self.reqs else None
+        if group is not None and group.gr_paged_kv is not None:
+            from sglang.srt.beam_search.paged_kv import GRPagedBatchMetadata
+
+            metadata = []
+            for req in self.reqs:
+                group = req.beam_group
+                context_locs = self.req_to_token_pool.req_to_token[
+                    group.leader.kv.req_pool_idx, : group.prompt_len
+                ]
+                metadata.append(group.gr_paged_kv.prepare_decode(context_locs))
+            self.gr_paged_metadata = GRPagedBatchMetadata.from_groups(metadata)
+            self.out_cache_loc = self.gr_paged_metadata.out_cache_loc
+        else:
+            self.out_cache_loc = alloc_for_decode(self, token_per_req=1)
 
         for req in self.reqs:
             req.decode_batch_idx += 1
@@ -1557,6 +1626,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             model_config=self.model_config,
             forward_mode=self.forward_mode,
             out_cache_loc=self.out_cache_loc,
+            gr_paged_metadata=self.gr_paged_metadata,
             return_logprob=self.return_logprob,
             has_grammar=self.has_grammar,
             has_bidir_reqs=self.has_bidir_reqs,

@@ -17,6 +17,8 @@ Members are not requests: each is one physical req_to_token row spawned
 decode-ready after the leader's prefill -- no member prefill; its first
 decode step computes the selected token's KV like normal decode.
 
+Paged GR tracks decode ancestry in its own arena. For ordinary groups:
+
 - alias: members share the leader's prompt KV mapping read-only; each member
   owns only its decode suffix, which standard alloc_for_decode extends.
 - reparent: a survivor's history IS its parent's, so reparenting only remaps
@@ -84,12 +86,16 @@ def free_member_rows(group, storage) -> None:
     """Release the decode-suffix KV plus the member row slots through the KV
     storage. Idempotent; must run while the leader's kv info still carries the
     lockstep allocated length."""
+    paged_state = group.gr_paged_kv
+    if paged_state is not None:
+        # Reservation precedes prefill/member spawn, including D=1 and errors.
+        paged_state.release(storage.free_tokens)
     if group.member_rows is None:
         return
     leader = group.leader
     start = group.prompt_len
     end = leader.kv.kv_allocated_len
-    if end > start:
+    if paged_state is None and end > start:
         # The rewind below is required: without it the leader's own per-Req
         # release frees this decode region a second time.
         slots = storage.requests.req_to_token[group.all_rows, start:end]

@@ -282,6 +282,7 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.managers.schedule_batch import (
     DecodePressure,
+    GRPagedReservationError,
     NextBatchPlan,
     ScheduleBatch,
     retract_all,
@@ -3754,6 +3755,7 @@ class Scheduler(
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             tree_cache=self.tree_cache,
             future_map=self.future_map,
+            gr_paged_enabled=get_exec().kernel.attention_backend == "gr_paged",
         )
 
     def init_request_retirer(self) -> None:
@@ -4286,6 +4288,14 @@ class Scheduler(
                     recv_req.session_id
                 )
 
+            if get_exec().kernel.attention_backend == "gr_paged" and not is_beam:
+                prepare_abort(
+                    req,
+                    "gr_paged requires a GR beam-search request (beam_width > 1).",
+                    status_code=HTTPStatus.BAD_REQUEST,
+                )
+                self.request_retirer.retire_unadmitted(req)
+                return
             if is_beam:
                 error_msg = self.beam_coordinator.validate_and_init(req, recv_req)
                 if error_msg:
@@ -6290,10 +6300,12 @@ class Scheduler(
         self, *, req: Req, adder: PrefillAdder, running_batch: ScheduleBatch
     ) -> bool:
         running_bs = len(running_batch.reqs)
-        candidate_beam_width = (
-            req.beam_group.beam_width if req.beam_group is not None else None
-        )
+        group = req.beam_group
+        candidate_beam_width = group.beam_width if group is not None else None
         counted_reqs = adder.counted_reqs
+        # Every GR group has the same width. The row-budget division already
+        # charges the member rows of the groups picked in this pass.
+        paged_gr = group is not None and group.gr_paged_kv is not None
         num_held_rows = sum(r.kv.holds_kv for r in counted_reqs)
         num_held_rows += self._holds_or_borrows_req_row(req)
         return len(counted_reqs) < self.get_num_allocatable_reqs(
@@ -6301,7 +6313,7 @@ class Scheduler(
             candidate_beam_width,
             running_batch=running_batch,
             num_held_rows=num_held_rows,
-            admitted_reqs=counted_reqs,
+            admitted_reqs=() if paged_gr else counted_reqs,
         )
 
     def _prefetch_ready(self, req: Req) -> bool:
@@ -6375,11 +6387,16 @@ class Scheduler(
         batch_chunked_req = (
             self.chunked_req if self.chunked_req in can_run_set else None
         )
-        new_batch = self._build_prefill_batch(
-            adder=adder,
-            running_batch=running_batch,
-            batch_chunked_req=batch_chunked_req,
-        )
+        try:
+            new_batch = self._build_prefill_batch(
+                adder=adder,
+                running_batch=running_batch,
+                batch_chunked_req=batch_chunked_req,
+            )
+        except GRPagedReservationError as exc:
+            for req in can_run_list:
+                self._abort_unavailable(req, message=str(exc))
+            return None, running_batch
         running_batch = self._mix_prefill_with_running(
             new_batch=new_batch,
             running_batch=running_batch,

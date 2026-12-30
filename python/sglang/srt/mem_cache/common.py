@@ -326,6 +326,14 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
         # output KV committed; inserting it would protect slots the finish frees.
         up_to = min(up_to, len(req.origin_input_ids))
     if not req.skip_radix_cache_insert:
+        group = req.beam_group
+        if (
+            group is not None
+            and group.gr_paged_kv is not None
+            and tree_cache.supports_prefix_sharing()
+        ):
+            # A later decode can still read the pre-checkpoint context pages.
+            group.gr_paged_kv.wait_selection_ready()
         tree_cache.checkpoint(req, up_to=up_to)
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end

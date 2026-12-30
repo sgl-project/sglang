@@ -201,15 +201,18 @@ class TestBeamGroup(CustomTestCase):
 
         # max_new_tokens reached: host decides, final top-k all finish.
         self.assertTrue(group.next_step_is_final())
+        self.assertFalse(group.launch_complete())
         fsel = select_final_topk(
             group.frontier_cum_logprobs,
             T([[-0.1, -0.9], [-0.05, -0.9]], torch.float32),
             T([[12, 13], [14, 15]], torch.int64),
             2,
         )
-        group.advance_final_frontier(fsel)
+        group.advance_final_frontier(fsel, tick=3)
         self.assertTrue(group.launch_complete())
-        self.assertTrue(group.commit_pending())
+        self.assertFalse(group.commit_pending(up_to_tick=2))
+        self.assertTrue(group.launch_complete())
+        self.assertTrue(group.commit_pending(up_to_tick=3))
 
         results = group.finalize()
         self.assertEqual(len(results), 2)
@@ -233,6 +236,80 @@ class TestBeamGroup(CustomTestCase):
         self.assertEqual(len(results), 2)
         self.assertEqual(results[0].tokens, [5])
         self.assertAlmostEqual(results[0].beam_score, -0.1, places=5)
+
+    def test_device_history_matches_deferred_dag_with_reused_logits(self):
+        from sglang.srt.beam_search.output import pack_beam_search_output
+
+        for steps in (1, 3, 16):
+            for penalty in (0.0, 1.0):
+                for num_return in (1, 4):
+                    with self.subTest(steps=steps, penalty=penalty, n=num_return):
+                        groups = [
+                            self._make_group(
+                                beam_width=4,
+                                stop_token_ids=(),
+                                max_new_tokens=steps,
+                                num_return=num_return,
+                                length_penalty=penalty,
+                                device_history=device_history,
+                            )
+                            for device_history in (False, True)
+                        ]
+                        generator = torch.Generator().manual_seed(42)
+                        logits_buffer = torch.empty(4, 16)
+                        previous = []
+                        for tick in range(steps):
+                            logits_buffer.copy_(
+                                torch.randn(4, 16, generator=generator) * 1e-6
+                            )
+                            logits = logits_buffer[: 1 if tick == 0 else 4]
+                            values, tokens = logits.log_softmax(-1).topk(4, dim=-1)
+                            if tick == steps - 1:
+                                sel = select_final_topk(
+                                    groups[0].frontier_cum_logprobs, values, tokens, 4
+                                )
+                                selected = sel.tokens
+                            else:
+                                sel = joint_select(
+                                    groups[0].frontier_cum_logprobs,
+                                    values,
+                                    tokens,
+                                    groups[0].stop_token_ids,
+                                    4,
+                                )
+                                selected = sel.next_tokens
+                            previous.append((selected, selected.clone()))
+                            for group in groups:
+                                if tick == steps - 1:
+                                    group.advance_final_frontier(sel, tick)
+                                else:
+                                    group.advance_frontier(sel, tick)
+                                self.assertFalse(group.commit_pending(tick - 1))
+                            # Model graph output storage is reused before deferred
+                            # commit; selection and all past history must own it.
+                            logits_buffer.fill_(float("nan"))
+                            for actual, expected in previous:
+                                self.assertTrue(torch.equal(actual, expected))
+                        for group in groups:
+                            self.assertTrue(group.commit_pending(steps - 1))
+                        expected = groups[0].finalize()
+                        self.assertEqual(groups[1].finalize(), expected)
+                        for group in groups:
+                            group.final_results = group.finalize()
+                        outputs = [
+                            pack_beam_search_output(SimpleNamespace(beam_group=group))
+                            for group in groups
+                        ]
+                        self.assertEqual(outputs[0], outputs[1])
+                        self.assertEqual(len(outputs[1].sequences), num_return)
+
+    def test_device_history_preserves_full_vocab_decode_budget(self):
+        group = self._make_group(stop_token_ids=(), device_history=True)
+        self.assertIsNone(group.decode_slot_budget())
+        group.trie_prefix_codes = torch.empty(1, 0, dtype=torch.int64)
+        self.assertEqual(group.decode_slot_budget(), 4)
+        group.retired = True
+        self.assertIsNone(group.decode_slot_budget())
 
     def test_out_of_vocab_stop_ids_are_dropped(self):
         """Out-of-vocab stop ids never match and must not break the group's tensor."""

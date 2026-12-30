@@ -2807,6 +2807,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             custom_params["thinking_budget"] = obj.max_thinking_tokens
             sampling_kwargs["custom_params"] = custom_params
         sampling_params = self.sampling_params_class(**sampling_kwargs)
+        if isinstance(obj, GenerateReqInput) and get_serving().enable_gr:
+            sampling_params.apply_gr_policy()
         sampling_params.normalize(self.tokenizer)
         sampling_params.verify(self.model_config.token_id_vocab_size)
         _validate_watermark_request(sampling_params)

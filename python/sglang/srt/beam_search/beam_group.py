@@ -41,6 +41,7 @@ from sglang.srt.beam_search.types import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.paged_kv import GRPagedKVState
     from sglang.srt.managers.req import Req
 
 
@@ -79,11 +80,16 @@ class BeamGroup:
         stop_token_ids: Sequence[int] = (),
         max_new_tokens: int,
         num_return: Optional[int] = None,
+        num_candidates: Optional[int] = None,
         device: torch.device | str = "cpu",
         device_history: bool = False,
     ):
         self.beam_width = beam_width
-        self.num_candidates = 2 * beam_width
+        self.num_candidates = (
+            num_candidates if num_candidates is not None else 2 * beam_width
+        )
+        if self.num_candidates < beam_width:
+            raise ValueError("num_candidates must be at least beam_width.")
         self.length_penalty = length_penalty
         self.max_new_tokens = max_new_tokens
         self.num_return = num_return if num_return is not None else beam_width
@@ -116,6 +122,9 @@ class BeamGroup:
         # Scheduler wiring, filled in from outside the search core. Members have
         # no Req, so their seq len and KV lengths are implied by the leader's.
         self._leader: Optional[weakref.ref] = None
+        self.gr_enabled = False
+        # Optional request-owned compact beam arena. Context stays on Req.kv.
+        self.gr_paged_kv: Optional[GRPagedKVState] = None
         # Device [k-1] member row indices, and the same rows on host (for
         # row-slot free). None until the post-prefill spawn / after free.
         self.member_rows: Optional[torch.Tensor] = None
@@ -146,6 +155,8 @@ class BeamGroup:
     def extra_uncached_tokens(self) -> int:
         """Uncached KV the group holds beyond the leader's own window, which the
         generic per-req sum already counts."""
+        if self.gr_paged_kv is not None:
+            return self.gr_paged_kv.reserved_slots
         if self.all_rows is None:
             return 0
         end = self.leader.kv.kv_allocated_len
@@ -156,10 +167,13 @@ class BeamGroup:
         return held - (end - start)
 
     def decode_slot_budget(self) -> Optional[int]:
-        """Unallocated decode slots needed to finish, for fixed-length (trie)
-        groups that never stop early; None defers to the generic estimate,
-        also once the group has retired."""
-        if not self.device_history or self.retired:
+        """Unallocated decode slots for fixed-length groups, or None for an estimate."""
+        if self.retired:
+            return None
+        if self.gr_paged_kv is not None:
+            state = self.gr_paged_kv
+            return 0 if state.has_reservation else state.arena_slots
+        if not self.device_history or self.trie_prefix_codes is None:
             return None
         generated_floor = max(self.num_committed, 1)
         remaining_steps = max(self.max_new_tokens - generated_floor, 0)
