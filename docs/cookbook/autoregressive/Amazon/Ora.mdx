@@ -773,7 +773,9 @@ Measurements below ran on two verified Blackwell platforms using the recipes in 
 
 ### 4.1 Single-robot latency (real and abc-sim) vs. TensorRT-LLM and legacy SGLang
 
-#### B200 (SM100) — `real` preset (batch 1)
+<AccordionGroup>
+
+<Accordion title="B200 (SM100): real preset (batch 1)">
 
 Measured over 35 steady-state action turns and 12 reasoning turns. Published B200 TensorRT-LLM BF16 + DFlash2 numbers (`ora-omni.github.io`) are shown for reference.
 
@@ -874,7 +876,9 @@ Measured over 35 steady-state action turns and 12 reasoning turns. Published B20
   </tbody>
 </table>
 
-#### B200 (SM100) — `abc-sim` preset (batch 1)
+</Accordion>
+
+<Accordion title="B200 (SM100): abc-sim preset (batch 1)">
 
 Single-station (`C=1`) latency on the `abc-sim` camera geometry (`3× 450×600` JPEG q85, 798 visual tokens, mean 914.6 prefill tokens; 35 action turns and 12 64-token `<think>` turns after warmup). Resizing 16:9 YAM frames to 4:3 `abc-sim` probes slightly lowers speculative acceptance (`tau` `5.06–5.48` vs. `6.58–6.98` on native 16:9 `real` frames).
 
@@ -957,7 +961,9 @@ Single-station (`C=1`) latency on the `abc-sim` camera geometry (`3× 450×600` 
   </tbody>
 </table>
 
-#### RTX PRO 6000 Blackwell (SM120) — `real` preset and 131K-context VRAM
+</Accordion>
+
+<Accordion title="RTX PRO 6000 Blackwell (SM120): real preset and 131K-context VRAM">
 
 Measured with `SGLANG_VIT_ENABLE_CUDA_GRAPH=1`, `SGLANG_VLM_CACHE_SIZE_MB=0`, `--attention-backend flashinfer`, `--linear-attn-prefill-backend triton`, `--linear-attn-decode-backend triton`, `--mm-attention-backend fa4`, `--mm-preprocessing-device cuda`, `--mm-feature-transport cuda_vmm`, `--mm-preprocess-cache-size-mb 0`, `--context-length 131072`, `--max-total-tokens 131072`, `--max-running-requests 8`, `--cuda-graph-max-bs-decode 8`, `--disable-radix-cache`, and `--fp4-gemm-backend flashinfer_cutedsl` (NVFP4).
 
@@ -1083,7 +1089,9 @@ SGLang beats Ora's published RTX PRO 6000 TensorRT-LLM reference (`135 ms` / `41
 
 Standalone `Ora-NVFP4` (`82.67–83.84 ms` E2E, `77.23 ms` model-only, `20.4–21.3 GB` VRAM) and `Ora-FP8` (`106.92–108.67 ms` E2E, `22.4–23.3 GB` VRAM) beat TRT-LLM's `97 ms` / `135 ms` even without speculative decoding, keeping action-turn latency below budget when discrete action tokens see low speculative acceptance. With `Ora-DFlash2-NVFP4`, GPU model time drops to `66.60 ms` (`1.46×` faster than TRT-LLM's `97 ms` `graph_ms`), reasoning decode accelerates `3.41×` (`418.6 → 123.8 ms`), and total 131K-context VRAM (`27.6 GB`) remains below both TRT-LLM (`30 GB`) and the 32 GB RTX 5090 ceiling.
 
-#### RTX PRO 6000 Blackwell (SM120) — `abc-sim` preset vs. Ora SGLang `fast` profile
+</Accordion>
+
+<Accordion title="RTX PRO 6000 Blackwell (SM120): abc-sim preset vs. Ora SGLang fast profile">
 
 Head-to-head single-station (`C=1`) comparison on the `abc-sim` camera preset (`3× 450×600` JPEG q85, 798 visual tokens, 917 prefill tokens; 35 action turns and 12 64-token `<think>` turns) against Ora's published RTX PRO 6000 SGLang `fast` profile (`125 ms`, `docs/launch-sim-playground.md`). Native SGLang `Ora-NVFP4 + Ora-DFlash2-NVFP4` reaches **`72.72 ms`** standalone and **`81.09 ms`** under streaming KV eviction (**1.54×–1.72× faster** than Ora's published `125 ms` `fast` reference).
 
@@ -1170,11 +1178,17 @@ Head-to-head single-station (`C=1`) comparison on the `abc-sim` camera preset (`
 **Published NVIDIA H200 upstream reference (not yet verified on native SGLang; H200 remains Not Verified in the Deployment selector):** In `amazon-far/Ora`, TensorRT-LLM FP8 (`131K` ctx, `real` preset) reports **57 ms** action median and **40 GB** VRAM, while Ora's legacy patched SGLang (`0.5.23+miles.de700e69`, `16K` ctx, FP8, `real`) reports plain action p50 of **126 / 163 / 190 / 224 / 290 ms** for **1 / 2 / 3 / 4 / 6** robots, legacy DFlash2 action p50 of **165 / 205 / 344 ms** for **1 / 2 / 6** robots (reflecting an older `+36–40 ms` action-turn overhead removed in native SGLang), and reasoning latency dropping from **589 ms → 254 ms** (`6.07` average accepted tokens).
 </Note>
 
+</Accordion>
+
+</AccordionGroup>
+
 ### 4.2 Multi-robot shared-GPU scaling (B200 and RTX PRO 6000)
 
 All concurrency sweeps below run closed-loop 100%-duty-cycle streaming eviction (`StreamingSession(streaming=True, attention_eviction=True, evict_attention_to=0)`, explicit gapped M-RoPE, 2 warmup + 16 measured 5-token action steps per robot, verified `max_cached_tokens == 0` and **0 errors / 0 CUDA IMA** across every row — including concurrent `Ora-NVFP4 + Ora-DFlash2-NVFP4` and `Ora-FP8 + Ora-DFlash2-FP8` with all drafter CUDA graphs enabled).
 
-#### 1× B200 (SM100) — `real` preset (`C = 1..16`, 950 visual tokens / ~1,069 prefill tokens)
+<AccordionGroup>
+
+<Accordion title="1× B200 (SM100): real preset (C = 1..16, 950 visual tokens / ~1,069 prefill tokens)">
 
 On `real`, `Ora-NVFP4` sustains **6 concurrent robots at `6.60 Hz/robot` (`39.59 steps/s`, `141.40 ms` p50)** and scales to **`50.18 steps/s`** at `C=16` (`Ora-FP8`: `38.23 steps/s` / `6.37 Hz/bot` at `C=6`, `45.08 steps/s` at `C=16`; `Ora-BF16`: `39.57 steps/s` at `C=16`; peak VRAM `151,187–158,259 MiB`).
 
@@ -1212,7 +1226,9 @@ On `real`, `Ora-NVFP4` sustains **6 concurrent robots at `6.60 Hz/robot` (`39.59
   </tbody>
 </table>
 
-#### 1× B200 (SM100) — `abc-sim` preset (`C = 1..16`, 798 visual tokens / ~917 prefill tokens)
+</Accordion>
+
+<Accordion title="1× B200 (SM100): abc-sim preset (C = 1..16, 798 visual tokens / ~917 prefill tokens)">
 
 On `abc-sim`, `Ora-NVFP4` sustains **8 concurrent stations at `6.08 Hz/station` (`48.61 steps/s`, `157.25 ms` p50)**, delivers **`52.95 steps/s` at `C=12`** (matching Ora's 12 stations/B200 headless evaluation layout = 96 stations across 8 GPUs), and peaks at **`56.40 steps/s`** at `C=16`. Concurrent `Ora-NVFP4 + Ora-DFlash2-NVFP4` runs cleanly through `C=12` (`50.22 steps/s`) with **0 CUDA IMA** (peak VRAM `155,753–161,675 MiB`).
 
@@ -1242,7 +1258,9 @@ On `abc-sim`, `Ora-NVFP4` sustains **8 concurrent stations at `6.08 Hz/station` 
   </tbody>
 </table>
 
-#### 1× RTX PRO 6000 Blackwell (SM120) — `abc-sim` and `real` presets (`C = 1..8`)
+</Accordion>
+
+<Accordion title="1× RTX PRO 6000 Blackwell (SM120): abc-sim and real presets (C = 1..8)">
 
 Closed-loop 100%-duty-cycle streaming eviction (`0 ms` client think/render gap; all drafter CUDA graphs ON with **0 CUDA IMA** through `C=6`; peak VRAM stays `< 39 GiB`, under 41% of the 96 GB GPU). On `abc-sim` at `C=4`, zero-think-time saturation reaches **`203.33–204.79 ms` p50 (`19.55 steps/s`)**, which beats Ora's published H200 legacy SGLang FP8 4-robot latency (`224 ms`). In Ora's interactive `sim-clock lockstep` playground (`~170 ms` at 4 stations/GPU), MuJoCo physics and 3-camera rendering introduce inter-step gaps that lower simultaneous GPU queue depth to `~2.5–3.0`, matching our synchronized `C=3` measurement of **`160.73 ms`** in Section 4.3 below.
 
@@ -1272,6 +1290,10 @@ Closed-loop 100%-duty-cycle streaming eviction (`0 ms` client think/render gap; 
     <tr><td style={{padding: "8px 10px"}}><code>real</code> · <code>Ora-FP8</code></td><td style={{textAlign: "right", padding: "8px 10px"}}>1 / 2 / 4 / 6</td><td style={{textAlign: "right", padding: "8px 10px"}}>114.14 / 174.44 / 263.65 / 363.54</td><td style={{textAlign: "right", padding: "8px 10px"}}>114.98 / 180.07 / 264.87 / 366.74</td><td style={{textAlign: "right", padding: "8px 10px"}}>8.76 / 11.50 / 15.17 / 16.48</td><td style={{textAlign: "right", padding: "8px 10px"}}>100% / 6.2% / 0% / 0%</td><td style={{textAlign: "right", padding: "8px 10px"}}>35,078–37,422 MiB</td></tr>
   </tbody>
 </table>
+
+</Accordion>
+
+</AccordionGroup>
 
 ### 4.3 6 Hz real-time pacing SLA: staggered vs. synchronized micro-batching
 
