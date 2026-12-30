@@ -177,6 +177,56 @@ def test_rejected_config_preserves_code_undo(engine, phase, config):
     assert tree.digest() == original
 
 
+@pytest.mark.parametrize("evict", [True, False])
+def test_fast_undo_votes_before_any_rank_rebuilds(engine, evict, monkeypatch):
+    tree, group, mgr = engine
+    digest = tree.digest()
+    bound = [r.modules[MODEL].Model().forward for r in group.ranks]
+    prep = mgr.prepare({MODEL: OLD.replace("+1", "*3")}, digest)
+    assert prep.success and [f(3) for f in bound] == [4, 4]
+    commit = mgr.commit(digest, tx_id=prep.tx_id)
+    assert commit.success and commit.graph_action == "recapture"
+    assert [f(3) for f in bound] == [9, 9]
+    if evict:
+        group.ranks[1].stashed_graph_epoch = ""
+    group.steps.clear()
+    monkeypatch.setattr(
+        "sglang_live_update.manager.make_plan",
+        lambda *a, **k: pytest.fail("replanned"),
+    )
+    undo = mgr.rollback()
+    assert undo.success and undo.tree_digest == digest
+    assert undo.graph_action == ("recapture" if evict else "restore")
+    assert [f(3) for f in bound] == [4, 4]
+    assert [r.captures for r in group.ranks] == [1 + evict] * 2
+    assert group.steps.count(RankStep.UNDO) == 1
+    assert (RankStep.REBUILD_AND_VERIFY in group.steps) == evict
+    assert mgr.rollback().error_code == "no_rollback_history"
+
+
+def test_repeated_payload_keeps_pending_trial_and_graph_undo(engine):
+    tree, group, mgr = engine
+    base = tree.digest()
+    files = {MODEL: OLD.replace("+1", "+2")}
+    trial = mgr.commit(base, files=files)
+    assert trial.success
+    current = trial.tree_digest
+    pending = mgr.prepare({MODEL: OLD.replace("+1", "+3")}, current)
+    assert pending.success
+    group.steps.clear()
+    assert mgr.check(files).success
+    assert mgr.commit(base, files=files).error_code == "stale_base_digest"
+    assert mgr.commit(current, tx_id=trial.tx_id).error_code == "unknown_tx_id"
+    for repeated in (files, {}, None):
+        assert mgr.prepare(repeated, current).error_code == "no_changes"
+        assert mgr.commit(current, files=repeated).error_code == "no_changes"
+    assert not group.steps and mgr.status().updates == 1
+    assert mgr.rollback(tx_id=pending.tx_id, base_digest=current).success
+    assert mgr.rollback(base_digest=current).graph_action == "restore"
+    assert tree.digest() == base
+    assert all(r.modules[MODEL].Model().forward(1) == 2 for r in group.ranks)
+
+
 def test_noop_and_runtime_inverse_preserve_identity(engine, monkeypatch):
     tree, group, mgr = engine
     d = tree.digest()
@@ -766,6 +816,206 @@ def test_metadata_capture_receives_key_and_reset_recovers(monkeypatch):
     assert keys == ["key"]
 
 
+def test_peer_pointer_rows_and_managers_recycle(monkeypatch):
+    from sglang.srt.distributed.device_communicators import custom_all_reduce_v2 as ar
+
+    class Handle:
+        def __init__(self, **kw):
+            self.closed = False
+
+        def close(self):
+            assert not self.closed
+            self.closed = True
+
+        destroy = close
+
+    monkeypatch.setattr(ar, "IPCManager", Handle)
+    monkeypatch.setattr(ar, "VmmGraphInputManager", Handle)
+    monkeypatch.setattr(ar, "_MAX_GRAPH_INPUTS", 8)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    from sglang_live_update.all_reduce import LiveUpdateAllReduce
+
+    monkeypatch.setattr(ar, "can_use_custom_all_reduce_v2", lambda **_: False)
+    comm = LiveUpdateAllReduce(group=None, device=torch.device("cpu"))
+    comm.disabled = False
+    comm._supports_graph_inputs = True
+    comm._in_capture = False
+    comm._saved_inputs = None
+    comm._pending_graph_inputs = []
+    comm.rank, comm.world_size, comm.group, comm.device = 0, 2, None, "cpu"
+    comm._peer_ptr_table = torch.zeros((8, 2), dtype=torch.uint64)
+    comm._all_graph_rows = comm._peer_ptr_table
+    comm._init_graph_inputs()
+    try:
+        data = torch.zeros(4)
+        row = comm._allocate_graph_row(data, 16)
+        comm.register_peer_mapped_inputs([[11, 12]])
+        baseline = comm._ipc_manager
+        for i in range(5):
+            comm.stash_graph_inputs()
+            assert comm._peer_ptr_table.data_ptr() == comm._all_graph_rows[4].data_ptr()
+            tmp = comm._allocate_graph_row(data, 16)
+            assert tmp.data_ptr() != row.data_ptr()
+            comm.register_peer_mapped_inputs([[33, 34]])
+            candidate = comm._ipc_manager
+            comm.reset_graph_inputs()
+            assert candidate.closed and not baseline.closed
+            comm.restore_stashed_graph_inputs()
+            assert (
+                comm._peer_ptr_table.data_ptr() == row.data_ptr()
+                and comm._num_registered_rows == 1
+            )
+            assert row.tolist() == [11, 12]
+        comm.stash_graph_inputs()
+        comm.evict_stashed_graph_inputs()
+        assert baseline.closed
+    finally:
+        comm.disabled = True
+
+
+@pytest.mark.parametrize("slot", [None, 0])
+def test_stash_round_trip_keeps_stream_pool_buffers_and_pins(monkeypatch, slot):
+    from sglang_live_update import worker
+
+    events = []
+    old_pool = object()
+    old_stream = SimpleNamespace(device="cuda", cuda_stream=7)
+    registry = SimpleNamespace(
+        graph_memory_pool=old_pool,
+        graph_pool_borrow=None,
+        stream=old_stream,
+        graph_tms_slot=slot,
+    )
+    graph = SimpleNamespace(
+        backend=SimpleNamespace(cleanup=lambda: events.append("baseline freed"))
+    )
+    runner = SimpleNamespace(
+        model=torch.nn.Linear(3, 2),
+        decode_cuda_graph_runner=graph,
+        prefill_cuda_graph_runner=None,
+        eager_runner=object(),
+        attn_backend=object(),
+        graph_shared_output=object(),
+    )
+    saver = SimpleNamespace(
+        pause=lambda tag: events.append(("pause", tag)),
+        resume=lambda tag: events.append(("resume", tag)),
+    )
+    adapter = worker.SchedulerAdapter(
+        SimpleNamespace(
+            tp_worker=SimpleNamespace(model_runner=runner), memory_saver_adapter=saver
+        )
+    )
+    tables = {0: torch.ones(2)}
+    old_table = tables[0]
+    compiled = object()
+    monkeypatch.setattr(adapter, "snapshot_kernels", lambda: [compiled])
+    monkeypatch.setattr(worker, "_drain", lambda: None)
+    monkeypatch.setattr(worker, "get_resources", lambda: registry)
+    monkeypatch.setattr(worker, "get_stream", lambda name: registry.stream)
+    monkeypatch.setattr(
+        worker, "set_stream", lambda name, v: setattr(registry, "stream", v)
+    )
+    monkeypatch.setattr(
+        worker,
+        "_bind_pool",
+        lambda value, borrow=None: setattr(registry, "graph_memory_pool", value),
+    )
+    monkeypatch.setattr(worker.pool, "get_resources", lambda: registry)
+    monkeypatch.setattr(worker.pool, "_teardown_borrow_pool", lambda: None)
+    monkeypatch.setattr(worker.pool, "graph_pool_borrow_enabled", lambda: False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        torch.cuda, "Stream", lambda **kw: SimpleNamespace(cuda_stream=9)
+    )
+    monkeypatch.setattr(stages, "named_buffers_signature", lambda: {"buf": (8, 4)})
+    monkeypatch.setattr(stages, "rounding_tables", lambda: tables)
+    monkeypatch.setattr(stages, "clear_sglang_lru_caches", lambda **kw: None)
+    sig = adapter.capture_model_signature()
+    adapter.stash_cuda_graphs("old", sig)
+    assert adapter.matching_graph_epoch(sig) == "old"
+    assert not adapter.matching_graph_epoch(b"changed")
+    assert (
+        registry.stream is not old_stream
+        and not tables
+        and registry.graph_memory_pool is None
+    )
+    assert registry.graph_tms_slot == (None if slot is None else 1)
+    runner.decode_cuda_graph_runner = SimpleNamespace(
+        backend=SimpleNamespace(cleanup=lambda: events.append("candidate freed"))
+    )
+    adapter.release_cuda_graphs(evict_stash=False)
+    assert adapter.restore_stashed_cuda_graphs("old") == sig
+    assert tables[0] is old_table and compiled in adapter._pins
+    assert registry.stream is old_stream and registry.graph_memory_pool is old_pool
+    assert runner.decode_cuda_graph_runner is graph and not adapter.stashed_graph_epoch
+    assert "candidate freed" in events and "baseline freed" not in events
+    if slot is not None:
+        assert events == [
+            ("pause", "cuda_graph_slot_0"),
+            "candidate freed",
+            ("resume", "cuda_graph_slot_0"),
+        ]
+
+
+def test_stash_vote_and_serving_headroom_include_real_reserves(monkeypatch):
+    from sglang_live_update import worker
+
+    from sglang.srt.environ import envs
+    from sglang.srt.mem_cache import host_memory
+
+    mib = 1 << 20
+    runner = SimpleNamespace(
+        sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=60 * mib),
+        post_capture_transient_bytes=20 * mib,
+        eager_runner=None,
+        decode_cuda_graph_runner=object(),
+    )
+    scheduler = SimpleNamespace(
+        tp_worker=SimpleNamespace(model_runner=runner),
+        tp_group=SimpleNamespace(world_size=2),
+        memory_saver_adapter=SimpleNamespace(enabled=True),
+    )
+    adapter = worker.SchedulerAdapter(scheduler)
+    res = SimpleNamespace(
+        graph_tms_slot=None,
+        graph_memory_pool=object(),
+        graph_memory_pool_holders=None,
+    )
+    monkeypatch.setattr(worker, "get_resources", lambda: res)
+    monkeypatch.setattr(worker.pool, "get_resources", lambda: res)
+    monkeypatch.setattr(worker.pool, "estimate_graph_pool_bytes", lambda _: 100 * mib)
+    monkeypatch.setattr(worker.pool, "graph_pool_borrow_enabled", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (50 * mib, 1000 * mib))
+    with (
+        envs.SGLANG_LIVE_UPDATE_CAPTURE_MIB.override(80),
+        envs.SGLANG_LIVE_UPDATE_MIN_FREE_MIB.override(10),
+    ):
+        assert not adapter.can_stash_cuda_graphs()
+        with pytest.raises(RuntimeError, match="headroom"):
+            stages.verify_serving_headroom(scheduler)
+        with monkeypatch.context() as check:
+            check.setattr(torch.cuda, "mem_get_info", lambda: (100 * mib, 1000 * mib))
+            assert stages.verify_serving_headroom(scheduler)[0] == 100 * mib
+            with pytest.raises(RuntimeError, match="capture headroom"):
+                stages.verify_serving_headroom(scheduler, before_capture=True)
+            check.setattr(torch.cuda, "mem_get_info", lambda: (140 * mib, 1000 * mib))
+            assert (
+                stages.verify_serving_headroom(scheduler, before_capture=True)[0]
+                == 140 * mib
+            )
+        res.graph_tms_slot = 1
+        monkeypatch.setattr(host_memory, "host_memory_headroom_bytes", lambda: 10 << 30)
+        assert adapter.can_stash_cuda_graphs()
+        monkeypatch.setattr(host_memory, "host_memory_headroom_bytes", lambda: 1)
+        assert not adapter.can_stash_cuda_graphs()
+        monkeypatch.setattr(worker.pool, "graph_pool_borrow_enabled", lambda: True)
+        assert stages.serving_reserve(runner) == 20 * mib
+        with envs.SGLANG_LIVE_UPDATE_MIN_FREE_MIB.override(100):
+            assert stages.serving_reserve(runner) == 100 * mib
+
+
 @pytest.mark.parametrize("mode", ["off", "daemon", "client"])
 def test_worker_restart_preserves_snapshot_until_explicit_refresh(mode):
     from sglang_live_update.warm_restart import (
@@ -977,6 +1227,50 @@ def test_late_parent_reference_rejects_stale_prepare(tmp_path):
     assert not any(r.closed for r in host.ranks)
 
 
+@pytest.mark.parametrize("runtime", [True, False])
+@pytest.mark.parametrize("missing", [True, False])
+def test_superseded_graph_evicted_only_after_success(engine, runtime, missing):
+    tree, group, mgr = engine
+    graph = {MODEL: OLD.replace("+1", "+7")}
+    assert mgr.commit(tree.digest(), files=graph).success
+    d = tree.digest()
+    change = (
+        {SAMPLER: SAMPLE.replace("+1", "+3")}
+        if runtime
+        else {MODEL: graph[MODEL] + "# noop\n"}
+    )
+    # A failed quiesce must keep the original undo path on all the ranks.
+    group.ranks[1].busy = True
+    assert not mgr.commit(d, files=change).success
+    assert all(r.stashed_graph_epoch and not r.closed for r in group.ranks)
+    group.ranks[1].busy = False
+    if missing:
+        group.ranks[1].stashed_graph_epoch = ""
+    assert mgr.commit(d, files=change).success
+    assert all(r.evictions == 1 and not r.stashed_graph_epoch for r in group.ranks)
+    assert mgr.rollback().success and tree.digest() == d
+    assert mgr.status().rollback_depth == 0
+    assert mgr.rollback().error_code == "no_rollback_history"
+    assert all(
+        r.evictions == 1 and r.captures == 1 and not r.closed for r in group.ranks
+    )
+
+
+def test_runtime_failure_preserves_previous_graph(engine, monkeypatch):
+    tree, group, mgr = engine
+    assert mgr.commit(tree.digest(), files={MODEL: OLD.replace("+1", "+2")}).success
+    with monkeypatch.context() as m:
+        # The original flush fails once. A successful abort must flush every
+        # rank again before the previous graph can safely be restored.
+        transient = iter((False, True))
+        m.setattr(group.ranks[0], "flush_cache", lambda: next(transient))
+        assert not mgr.commit(
+            tree.digest(), files={SAMPLER: SAMPLE.replace("+1", "+2")}
+        ).success
+    assert all(r.stashed_graph_epoch for r in group.ranks)
+    assert mgr.rollback().graph_action == "restore"
+
+
 def test_prepared_commit_observer_refresh_and_rank_vote(engine, monkeypatch):
     tree, group, mgr = engine
     d = tree.digest()
@@ -993,6 +1287,20 @@ def test_prepared_commit_observer_refresh_and_rank_vote(engine, monkeypatch):
     assert mgr.commit(d, tx_id=prep.tx_id).success
     assert calls == [1]
     assert mgr.rollback().success
+
+
+def test_failed_retirement_requires_group_recovery(engine, monkeypatch):
+    tree, group, mgr = engine
+    assert mgr.commit(tree.digest(), files={MODEL: OLD.replace("+1", "+2")}).success
+    d = tree.digest()
+
+    def fail():
+        raise RuntimeError("eviction failed")
+
+    monkeypatch.setattr(group.ranks[1], "evict_stashed_cuda_graphs", fail)
+    r = mgr.commit(d, files={MODEL: tree.read(MODEL) + "# new\n"})
+    assert not r.success and r.error_code == "recovered_via_warm_restart"
+    assert group.restarts and tree.digest() == d
 
 
 def test_preview_hash_cache_is_not_an_evidence_cache(engine, monkeypatch):
@@ -1428,6 +1736,90 @@ def _reject_verified(monkeypatch, rank):
         return result
 
     monkeypatch.setattr(rank.updater, "_verified", reject)
+
+
+def test_rejected_recapture_uses_current_journal_and_restores_all_ranks(
+    engine, monkeypatch
+):
+    tree, group, mgr = engine
+    # A -> B was committed. Rejection of C must return to B, never to A.
+    assert mgr.commit(tree.digest(), files={MODEL: OLD.replace("+1", "+2")}).success
+    assert RankStep.RECOVERY_VOTE not in group.steps
+    base = tree.digest()
+    _reject_verified(monkeypatch, group.ranks[1])
+    prep = mgr.prepare({MODEL: OLD.replace("+1", "+3")}, base)
+    rejected = mgr.commit(base, tx_id=prep.tx_id)
+    assert not rejected.success and rejected.error_code == "recovered_via_fast_undo"
+    assert rejected.graph_action == "fast_undo" and "fast_undo" in rejected.seconds
+    assert group.steps[-3:] == [
+        RankStep.RECOVERY_VOTE,
+        RankStep.FAST_UNDO,
+        RankStep.FINALIZE,
+    ]
+    assert not group.restarts and mgr.status().ready
+    assert mgr.status().updates == 1 and mgr.status().rollback_depth == 0
+    assert rejected.tree_digest == tree.digest() == base
+    assert mgr.commit(base, tx_id=prep.tx_id).error_code == "unknown_tx_id"
+    for rank in group.ranks:
+        assert rank.modules[MODEL].Model().forward(7) == 9
+        assert rank.captures == 2 and rank.flushes == 3
+        assert not rank.closed and not rank.stashed_graph_epoch
+        assert rank.updater._tx is rank.updater._last is None
+    monkeypatch.undo()
+    assert mgr.commit(base, files={MODEL: OLD}).success
+    assert mgr.rollback().success and tree.digest() == base
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing", "epoch", "capture", "weight", "quorum", "restore", "finalize"]
+)
+def test_rejected_recapture_never_serves_a_partial_restore(engine, monkeypatch, fault):
+    tree, group, mgr = engine
+    base = tree.digest()
+    first, other = group.ranks
+    _reject_verified(monkeypatch, other)
+    if fault in ("missing", "epoch"):
+        monkeypatch.setattr(
+            first,
+            "matching_graph_epoch",
+            lambda sig: "" if fault == "missing" else "stale",
+        )
+    if fault == "capture":
+        first.fail = True
+    if fault == "weight":
+        first.damage = True
+    if fault == "restore":
+        monkeypatch.setattr(
+            first, "restore_stashed_cuda_graphs", lambda epoch: b"wrong"
+        )
+    if fault == "finalize":
+
+        def fail_open(closed):
+            if not closed:
+                raise RuntimeError("cannot reopen gate")
+
+        monkeypatch.setattr(first, "set_live_update_gate", fail_open)
+    if fault == "quorum":
+        run = group.run_rank_step
+
+        def lose_vote(**kwargs):
+            replies = run(**kwargs)
+            return replies[:1] if kwargs["step"] == RankStep.RECOVERY_VOTE else replies
+
+        monkeypatch.setattr(group, "run_rank_step", lose_vote)
+    prepared = mgr.prepare({MODEL: OLD.replace("+1", "+2")}, base)
+    result = mgr.commit(base, tx_id=prepared.tx_id)
+    assert result.error_code == "recovered_via_warm_restart"
+    assert tree.digest() == base and len(group.restarts) == 1
+    assert mgr.commit(base, tx_id=prepared.tx_id).error_code == "unknown_tx_id"
+    assert group.restarts[0]["reload_weights"] is (
+        fault in ("weight", "quorum", "restore", "finalize")
+    )
+    assert (RankStep.FAST_UNDO in group.steps) is (fault in ("restore", "finalize"))
+    if fault == "weight":
+        assert RankStep.RECOVERY_VOTE not in group.steps
+    if fault != "finalize":
+        assert RankStep.FINALIZE not in group.steps
 
 
 @pytest.mark.parametrize(

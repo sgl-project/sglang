@@ -716,6 +716,7 @@ class Resources(_FlagGroupBase):
     # A peer kept this pool alive across a breakable backend's cleanup.
     graph_pool_had_bcg_cleanup: bool = False
     graph_pool_borrow: GraphPoolBorrowState | None = None
+    graph_tms_slot: int | None = None
     # EPLB: per-process recorder and the publish-once location metadata
     # (owning accessors live in sglang.srt.eplb).
     expert_distribution_recorder: Any = None

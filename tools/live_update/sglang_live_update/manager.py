@@ -230,14 +230,26 @@ class RankUpdater:
 
     def _retire_graphs(self, tx, epoch):
         sc = self._scheduler
-        if tx.plan.invalidate_graph_archive:
+        plan = tx.plan
+        if plan.invalidate_graph_archive:
             sc.invalidate_cuda_graph_archive()
+        reuse = (
+            not plan.rebuild_backends
+            and not plan.kernel_families
+            and bool(plan.functions)
+            and bool(plan.semantic_files)
+            and all(p.startswith("srt/models/") for p in plan.semantic_files)
+            and all(
+                f.function.endswith(".forward") and recorder.Stage.GRAPHS in f.stages
+                for f in plan.functions
+            )
+        )
         if not epoch:
-            sc.release_cuda_graphs()
+            sc.release_cuda_graphs(reuse=reuse)
         elif tx.reversing:
             sc.release_cuda_graphs(evict_stash=False)
         else:
-            sc.stash_cuda_graphs(epoch, tx.signature)
+            sc.stash_cuda_graphs(epoch, tx.signature, reuse=reuse)
 
     def _check_scheduler(self, tx):
         if self.raw:

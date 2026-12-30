@@ -53,6 +53,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_resources,
     get_schedule,
     get_serving,
     get_spec,
@@ -1467,6 +1468,12 @@ class Scheduler(
         # Before KV sizing, whose free-memory reading must exclude the staging.
         self.maybe_init_pp_copy_engine()
         self.init_memory_pools()
+        if (
+            live_update_enabled_of(get_exec().features)
+            and get_exec().features.enable_memory_saver
+            and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+        ):
+            get_resources().graph_tms_slot = 0
         self.init_all_attention_backends()
         self.init_all_cuda_graphs()
 

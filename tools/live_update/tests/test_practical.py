@@ -477,6 +477,68 @@ def test_frontend_failure_after_rank_verify_preserves_clean_weights(tmp_path):
     assert restarts[-1]["reload_weights"] is False
 
 
+def test_stale_rebuild_marker_drained_before_fast_undo(tmp_path):
+    from sglang_live_update.manager import (
+        LiveUpdateManager,
+        PreparedUpdate,
+        RankStep,
+        RankStepReply,
+        _Change,
+        _Failure,
+    )
+    from sglang_live_update.plan import Plan
+    from sglang_live_update.source_tree import SourceTree
+
+    tree = SourceTree(str(tmp_path))
+    tree.write({PATH: "def f(): return 1\n"})
+    d0 = tree.digest()
+    drained = []
+
+    class Host:
+        def expected_processes(self):
+            return [(Role.RANK, 0, 10, 0)]
+
+        def run_rank_step(self, tx_id, step, **kw):
+            return [
+                RankStepReply(
+                    rank=0,
+                    pid=10,
+                    generation=0,
+                    tx_id=tx_id,
+                    step=step,
+                    ok=False,
+                    error="rebuild rejected",
+                    weights_corrupted=False,
+                )
+            ]
+
+        def drain_failure_corruption(self, tx_id):
+            drained.append(tx_id)
+            return False
+
+    mgr = LiveUpdateManager(
+        tree, Host(), backend_certified=True, allow_live_runtime=True
+    )
+    mgr.seconds = {}
+    p = Plan(
+        level=Level.MODEL_FORWARD,
+        target_roles=(Role.RANK,),
+        role_files={Role.RANK: (PATH,)},
+    )
+    prep = PreparedUpdate(
+        tx_id="tx-drain",
+        base_digest=d0,
+        candidate_digest=d0,
+        forward_digest=mgr.forward,
+        plan=p,
+    )
+    chg = _Change(prep, {}, {}, ((Role.RANK, 0, 10, 0),), [])
+    with pytest.raises(_Failure) as ei:
+        mgr._step(chg, RankStep.REBUILD_AND_VERIFY, 1e18)
+    assert ei.value.code == "swap_failed" and not ei.value.corrupt
+    assert drained == ["tx-drain"]
+
+
 def test_warm_restart_rollback_rejects_freshly_pinned_http_coroutine(tmp_path):
     from sglang_live_update.manager import (
         LiveUpdateManager,

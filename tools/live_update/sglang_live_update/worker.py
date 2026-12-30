@@ -1,4 +1,4 @@
-"""Rank admission, resource validation and graph recapture."""
+"""Rank admission, resource validation, and one reversible graph generation."""
 
 from __future__ import annotations
 
@@ -13,9 +13,21 @@ from sglang_live_update.source_tree import _module
 
 from sglang.srt.live_update.scheduler import LiveUpdateLoopReentry
 from sglang.srt.model_executor.runner_utils import pool
-from sglang.srt.runtime_context import get_resources
+from sglang.srt.runtime_context import get_resources, get_stream, set_stream
 
 _RUNNERS = ("decode_cuda_graph_runner", "prefill_cuda_graph_runner")
+_FIELDS = (
+    *_RUNNERS,
+    "eager_runner",
+    "attn_backend",
+    "graph_shared_output",
+    "decode_cuda_graph_captured",
+    "decode_cuda_graph_capture_bs",
+    "graph_memory_usage",
+    "graph_time_usage",
+    "prefill_attention_backend_str",
+    "decode_attention_backend_str",
+)
 _DETOK_STEPS = frozenset(
     {
         "detokenizer_snapshot",
@@ -25,6 +37,20 @@ _DETOK_STEPS = frozenset(
         "detokenizer_undo",
     }
 )
+
+
+class _Slot(msgspec.Struct):
+    epoch: str
+    signature: bytes
+    buffers: dict
+    runner: dict
+    pool: object
+    borrow: object
+    stream: object
+    tag: int | None
+    tables: dict
+    pins: list
+    backup_bytes: int
 
 
 def _bind_pool(handle, borrow=None):
@@ -78,6 +104,11 @@ class SchedulerAdapter:
         self.scheduler = scheduler
         self.closed = self.reenter = False
         self.held = []
+        self._stash = None
+        self._spare_stream = None
+        self._reuse_runners = False
+        self._backup_bytes = 0
+        self._pins = []
 
     @property
     def runner(self):
@@ -180,24 +211,178 @@ class SchedulerAdapter:
             getattr(comm, operation)()
         _drain()
 
+    @property
+    def stashed_graph_epoch(self):
+        return (
+            self.matching_graph_epoch(self.capture_model_signature())
+            if self._stash
+            else ""
+        )
+
     def matching_graph_epoch(self, signature):
-        # This adapter rebuilds graphs on undo.
+        slot = self._stash
+        if (
+            slot
+            and slot.buffers.items() <= stages.named_buffers_signature().items()
+            and signature == slot.signature
+        ):
+            return slot.epoch
         return ""
 
-    def _detach(self):
+    def can_stash_cuda_graphs(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
+
+        runner = self.runner
+        if len(getattr(self.scheduler.tp_worker, "model_runner_list", ())) > 1:
+            return False
+        if not any(
+            getattr(runner, k, None) not in (None, runner.eager_runner)
+            for k in _RUNNERS
+        ):
+            return False
+        if not all(c.can_stash_graph_inputs() for c in self._communicators()):
+            return False
+        usage = getattr(runner, "graph_memory_usage", 0) or 0
+        size = int(
+            (sum(usage.values()) if isinstance(usage, dict) else usage) * (1 << 30)
+        )
+        override = envs.SGLANG_LIVE_UPDATE_CAPTURE_MIB.get() << 20
+        required = (
+            override if override > 0 else max(size * 3 // 2, 512 << 20)
+        ) + stages.serving_reserve(runner)
+        free = torch.cuda.mem_get_info()[0]
+        if get_resources().graph_tms_slot is None:
+            return free >= required
+        if not self.scheduler.memory_saver_adapter.enabled:
+            return False
+        saved = self._backup_bytes = pool.estimate_graph_pool_bytes(
+            pool.get_global_graph_memory_pool()
+        )
+        host = saved * self.scheduler.tp_group.world_size * 6 // 5 + (2 << 30)
+        return (
+            saved > 0
+            and free + saved >= required
+            and host_memory_headroom_bytes() >= host
+        )
+
+    def evict_stashed_cuda_graphs(self):
+        self._retire("evict_stashed_graph_inputs")
+        if not self._stash:
+            return
+        _dispose(self._stash.runner)
+        self._stash = None
+        _collect_retired_graphs()
+
+    def _reuse_allowed(self):
+        runner = self.runner
+        return (
+            get_resources().graph_tms_slot is None
+            and runner.eager_runner is not None
+            and runner.attn_backend is not None
+            and runner.decode_cuda_graph_runner is not None
+            and runner.graph_shared_output is not None
+            and self.scheduler.spec_worker is None
+            and runner.device == "cuda"
+        )
+
+    def _detach(self, *, reuse=False, backend=None):
         pool._teardown_borrow_pool()
         _reset_glue(self.runner.decode_cuda_graph_runner)
-        for name in (*_RUNNERS, "graph_shared_output", "attn_backend", "eager_runner"):
+        for name in _RUNNERS:
             setattr(self.runner, name, None)
+        self._reuse_runners = reuse
+        self.runner.attn_backend = backend
+        if not reuse:
+            self.runner.eager_runner = self.runner.graph_shared_output = None
+        self._pins = []
         _bind_pool(None)
         stages.rounding_tables().clear()
 
-    def release_cuda_graphs(self):
+    def snapshot_kernels(self):
+        from sglang_live_update.kernels import snapshot_triton_compiled_kernels
+
+        return snapshot_triton_compiled_kernels()
+
+    def stash_cuda_graphs(self, epoch, baseline_sig, *, reuse=False):
+        reuse = reuse and self._reuse_allowed()
+        # Capture overwrites backend metadata. Only recycle the evicted graph's
+        # backend, never the one used by the rollback slot.
+        spare = None
+        if (
+            reuse
+            and self._stash
+            and self._stash.runner["eager_runner"] is self.runner.eager_runner
+        ):
+            spare = self._stash.runner["attn_backend"]
+        self.evict_stashed_cuda_graphs()
+        self._retire("stash_graph_inputs")
+        resources = get_resources()
+        stream = get_stream(pool._CAPTURE_STREAM_NAME)
+        pins = self._pins or self.snapshot_kernels()
+        stages.clear_sglang_lru_caches(pinned_cuda_tensors=None if self._pins else pins)
+        state = {k: getattr(self.runner, k) for k in _FIELDS if hasattr(self.runner, k)}
+        slot = self._stash = _Slot(
+            epoch,
+            baseline_sig,
+            stages.named_buffers_signature(),
+            state,
+            resources.graph_memory_pool,
+            resources.graph_pool_borrow,
+            stream,
+            resources.graph_tms_slot,
+            stages.rounding_tables().copy(),
+            pins,
+            self._backup_bytes,
+        )
+        self._detach(reuse=reuse, backend=spare)
+        if slot.tag is not None:
+            self.scheduler.memory_saver_adapter.pause(pool.get_graph_memory_saver_tag())
+            resources.graph_tms_slot = 1 - slot.tag
+        other = self._spare_stream
+        while other is None or other.cuda_stream == stream.cuda_stream:
+            other = torch.cuda.Stream(device=stream.device)
+        set_stream(pool._CAPTURE_STREAM_NAME, other)
+        self._spare_stream = None
+
+    def release_cuda_graphs(self, *, evict_stash=True, reuse=False):
+        reuse = reuse and self._reuse_allowed()
+        if evict_stash:
+            self.evict_stashed_cuda_graphs()
         self._retire("reset_graph_inputs")
         _dispose(vars(self.runner))
-        self._detach()
+        self._detach(reuse=reuse, backend=self.runner.attn_backend if reuse else None)
         stages.clear_sglang_lru_caches()
         _collect_retired_graphs()
+
+    def restore_stashed_cuda_graphs(self, expected_epoch):
+        slot = self._stash
+        if (
+            not slot
+            or expected_epoch != slot.epoch
+            or not slot.buffers.items() <= stages.named_buffers_signature().items()
+        ):
+            raise RuntimeError("Stashed graph epoch or buffer identity changed")
+        if slot.tag is not None:
+            if slot.backup_bytes and torch.cuda.mem_get_info()[0] < slot.backup_bytes:
+                raise RuntimeError("Insufficient HBM to resume paused graphs")
+            get_resources().graph_tms_slot = slot.tag
+            self.scheduler.memory_saver_adapter.resume(
+                pool.get_graph_memory_saver_tag()
+            )
+        self._spare_stream = get_stream(pool._CAPTURE_STREAM_NAME)
+        set_stream(pool._CAPTURE_STREAM_NAME, slot.stream)
+        _bind_pool(slot.pool, slot.borrow)
+        torch.cuda.synchronize()
+        for comm in self._communicators():
+            comm.restore_stashed_graph_inputs()
+        for name, value in slot.runner.items():
+            setattr(self.runner, name, value)
+        stages.rounding_tables().update(slot.tables)
+        self._pins = slot.pins
+        self._stash = None
+        self._prewarm()
+        return slot.signature
 
     def flush_cache(self):
         if not self.scheduler.flush_cache():
@@ -217,7 +402,12 @@ class SchedulerAdapter:
     def init_all_cuda_graphs(self):
         if getattr(self.runner, "attn_backend", ...) is None:
             self.init_all_attention_backends()
-        self.scheduler.init_all_cuda_graphs()
+        with pool.recapture_scope(self.runner):
+            if self._reuse_runners:
+                self.runner.init_prefill_cuda_graph()
+                self.runner.recapture_decode_cuda_graph()
+            else:
+                self.scheduler.init_all_cuda_graphs()
         self._prewarm()
 
 
@@ -237,7 +427,7 @@ def init_rank(scheduler, rank):
         if (
             getattr(comm, "_supports_graph_inputs", False)
             and not getattr(comm, "disabled", True)
-            and not hasattr(comm, "reset_graph_inputs")
+            and not hasattr(comm, "stash_graph_inputs")
         ):
             raise RuntimeError("Live update requires isolated all-reduce graph inputs")
     adapter.rank = rank

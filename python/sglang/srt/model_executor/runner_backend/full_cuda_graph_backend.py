@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 import torch
 
-from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
@@ -45,9 +44,11 @@ from sglang.srt.model_executor.runner_backend_utils.skippable_graph_nodes import
 )
 from sglang.srt.model_executor.runner_utils.pool import (
     GraphPoolPrecarve,
+    get_graph_memory_saver_tag,
     get_or_create_global_graph_memory_pool,
     graph_pool_capture_scope,
     graph_pool_replay_scope,
+    graph_warmup_steps,
     release_global_graph_memory_pool,
     sync_graph_pool_reader_events,
 )
@@ -224,15 +225,17 @@ class FullCudaGraphBackend(BaseGraphBackend):
             else None
         )
 
-        # Two warmups so kernels are loaded and one-time setup is paid before capture.
         # post_warmup_hook lets the attention backend reset state that warmup mutated.
         warmup_output = None
-        for warmup_step in range(2):
+        steps = graph_warmup_steps(
+            runner, ready=bool(self._graphs) and not foundry.enabled
+        )
+        for warmup_step in range(steps):
             self._device_module.synchronize()
             self._tp_group.barrier()
             with self._precarve.measure():
                 output = forward_fn()
-            if self._reuse_output_buffer and warmup_step == 1:
+            if self._reuse_output_buffer and warmup_step == steps - 1:
                 warmup_output = output
             del output
             if profiler is not None:
@@ -262,7 +265,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
         ):
             graph_ctx = partial(
                 self._memory_saver_adapter.cuda_graph,
-                tag=GPU_MEMORY_TYPE_CUDA_GRAPH,
+                tag=get_graph_memory_saver_tag(),
                 # replays read capture-time state from the pool, so a pause must back it up
                 enable_cpu_backup=True,
             )
