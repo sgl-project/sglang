@@ -63,12 +63,7 @@ class SamplingFacts(msgspec.Struct, frozen=True):
 
     @classmethod
     def from_top_ks(
-        cls,
-        lo: int,
-        hi: int,
-        *,
-        need_top_p: bool,
-        need_min_p: bool,
+        cls, lo: int, hi: int, *, need_top_p: bool, need_min_p: bool
     ) -> SamplingFacts:
         """The param facts of rows whose top_ks span [lo, hi]."""
         return cls(
