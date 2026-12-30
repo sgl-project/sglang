@@ -20,6 +20,7 @@ import math
 import os
 import struct
 import threading
+import time
 from typing import (
     Callable,
     Dict,
@@ -47,10 +48,10 @@ from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
 logger = logging.getLogger(__name__)
 
-# 64 MiB ranges saturate S3 CRT multipart GETs and NVMe O_DIRECT while a 512 MiB
-# host ring (8 slots) pipelines reads and copies without risking CPU OOM.
+# 64 MiB chunks with a 1 GiB host ring pack 16 exact slots without waste
+# (under RunAI's default 18-buffer ring target) while bounding host RAM.
 _CPU_SLICE_CHUNK_BYTES = 64 * 1024 * 1024
-_CPU_SLICE_MEMORY_LIMIT = 512 * 1024 * 1024
+_CPU_SLICE_MEMORY_LIMIT = 1024 * 1024 * 1024
 _MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
 
 
@@ -531,6 +532,43 @@ def _stream_cpu_slices(
                 before_close()
 
 
+class _OverlapTimings(msgspec.Struct):
+    gpu_start: float
+    cpu_start: Optional[float] = None
+    cpu_done: Optional[float] = None
+    gpu_done: Optional[float] = None
+    join_done: Optional[float] = None
+
+
+def _log_overlap_summary(
+    timings: _OverlapTimings,
+    cpu_slices: Dict[str, Tuple[str, RunaiCpuSliceLoadSpec]],
+) -> None:
+    if (
+        timings.gpu_done is None
+        or timings.cpu_start is None
+        or timings.cpu_done is None
+    ):
+        return
+    gpu_sec = timings.gpu_done - timings.gpu_start
+    cpu_sec = timings.cpu_done - timings.cpu_start
+    tail_side = "CPU" if timings.cpu_done >= timings.gpu_done else "GPU"
+    tail_sec = abs(timings.cpu_done - timings.gpu_done)
+    total_sec = (
+        timings.join_done - timings.gpu_start
+        if timings.join_done is not None
+        else max(gpu_sec, cpu_sec)
+    )
+    cpu_gib = sum(spec.dst.nbytes for _, spec in cpu_slices.values()) / (1024**3)
+    cpu_rate = cpu_gib / cpu_sec if cpu_sec > 0 else 0.0
+    rank0_log(
+        f"[RunAI Streamer] Overlapped load finished in {total_sec:.2f}s: "
+        f"GPU pass={gpu_sec:.2f}s, "
+        f"CPU slices={cpu_sec:.2f}s ({cpu_gib:.2f} GiB, {cpu_rate:.2f} GiB/s), "
+        f"tail={tail_side} (+{tail_sec:.2f}s)"
+    )
+
+
 def _overlap_gpu_and_cpu_streams(
     plan: _CpuOffloadPlan,
     *,
@@ -547,13 +585,18 @@ def _overlap_gpu_and_cpu_streams(
     gpu_drained = threading.Event()
     cpu_results: List[Tuple[str, torch.Tensor]] = []
     cpu_error: List[BaseException] = []
+    timings = _OverlapTimings(gpu_start=time.perf_counter())
+
+    def _wait_gpu_before_close() -> None:
+        timings.cpu_done = time.perf_counter()
+        gpu_drained.wait()
 
     def _run_cpu_stream() -> None:
         try:
             cpu_results.extend(
                 _stream_cpu_slices(
                     plan.cpu_slices,
-                    before_close=gpu_drained.wait,
+                    before_close=_wait_gpu_before_close,
                     on_error=cpu_error.append,
                 )
             )
@@ -563,12 +606,18 @@ def _overlap_gpu_and_cpu_streams(
 
     cpu_thread = threading.Thread(target=_run_cpu_stream, name="runai-cpu-slice-stream")
 
+    def _start_cpu_stream() -> None:
+        timings.cpu_start = time.perf_counter()
+        cpu_thread.start()
+
     # Coordinate teardown so pre-#543 S3Stop cannot cancel an active peer
     # streamer while the other is still reading.
     def _close_gpu_after_cpu() -> None:
+        timings.gpu_done = time.perf_counter()
         gpu_drained.set()
         if cpu_thread.ident is not None:
             cpu_thread.join()
+        timings.join_done = time.perf_counter()
 
     # Start the CPU thread only after stream_files() finishes rank discovery on
     # the main thread, avoiding a setenv/getenv race on PROCESS_GROUP_SIZE.
@@ -578,7 +627,7 @@ def _overlap_gpu_and_cpu_streams(
         target_device,
         load_group=load_group,
         exclude_tensor_names=plan.exclude_tensor_names,
-        after_stream_start=cpu_thread.start,
+        after_stream_start=_start_cpu_stream,
         before_close=_close_gpu_after_cpu,
     )
     try:
@@ -594,6 +643,7 @@ def _overlap_gpu_and_cpu_streams(
 
     if cpu_error:
         raise cpu_error[0]
+    _log_overlap_summary(timings, plan.cpu_slices)
     yield from cpu_results
 
 
