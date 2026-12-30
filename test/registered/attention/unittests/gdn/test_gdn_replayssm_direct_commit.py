@@ -11,9 +11,12 @@ chain of verify/commit steps, calibrated against the snapshot path (recurrent
 verify + per-draft snapshot scatter) on the same inputs. Track slots must hold
 the state of the tracked step, non-finite rejected drafts must not reach
 accepted outputs or the committed state, the request cursors must move only
-for rows with a state slot, and CUDA graph replay must match eager.
+for rows with a state slot, and CUDA graph replay must match eager. The generic
+spec commit must fold a 16-bit checkpoint every commit unless the lazy fold is
+opted in and the batch is large enough.
 """
 
+import itertools
 import math
 import unittest
 from types import SimpleNamespace
@@ -23,6 +26,8 @@ import torch
 import torch.nn.functional as F
 
 from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+    REPLAYSSM_LAZY_FOLD_MIN_STATES,
+    GDNReplaySSMDispatcher,
     commit_gdn_replayssm_after_verify,
     commit_gdn_replayssm_spec,
     gdn_replayssm_spec_decode,
@@ -36,10 +41,14 @@ from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNKernelDispatcher,
 )
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
-from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+from sglang.srt.layers.attention.mamba.mamba2_metadata import (
+    ForwardMetadata,
+    ForwardStateSlots,
+)
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -1038,6 +1047,118 @@ class TestGDNReplaySSMSpecCursors(CustomTestCase):
                 raw.view(rows, entry_bytes)[mask],
                 untouched.view(rows, entry_bytes)[mask],
             )
+        )
+
+
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
+class TestGDNReplaySSMGenericCommit(CustomTestCase):
+    def test_lazy_fold_needs_the_opt_in_and_the_size(self):
+        """The generic spec commit folds a bf16 checkpoint every commit unless the
+        lazy fold is opted in and the batch has at least
+        REPLAYSSM_LAZY_FOLD_MIN_STATES request states; a lazy commit keeps the
+        accepted records in the ring and leaves the checkpoint as it was."""
+        torch.manual_seed(0)
+        # The smallest batch with enough request states, and one request fewer.
+        lazy_from = -(-REPLAYSSM_LAZY_FOLD_MIN_STATES // V_HEADS)
+        for lazy_fold, num_requests in itertools.product(
+            (False, True), (lazy_from - 1, lazy_from)
+        ):
+            with self.subTest(lazy_fold=lazy_fold, num_requests=num_requests):
+                self._check_commit(
+                    lazy_fold,
+                    num_requests,
+                    lazy=lazy_fold and num_requests == lazy_from,
+                )
+
+    def _check_commit(self, lazy_fold, num_requests, lazy):
+        spec_len = 3
+        rows = torch.arange(num_requests, device="cuda")
+        # Request 1 has no state slot; requests accept 2, 1, 2, ... tokens.
+        slots = rows.int()
+        slots[1] = -1
+        accept_lens = (2 - rows % 2).int()
+        steps = torch.arange(spec_len, device="cuda")
+        accept_index = torch.where(
+            steps < accept_lens[:, None], spec_len * rows[:, None] + steps, -1
+        ).int()
+
+        def ring(heads, *last, dtype=torch.bfloat16):
+            return _randn(NUM_LAYERS, num_requests, heads, RING, *last, dtype=dtype)
+
+        d, k = ring(V_HEADS, HEAD_DIM), ring(HEADS, HEAD_DIM)
+        state = MambaPool.SpeculativeState(
+            conv=[_randn(NUM_LAYERS, num_requests, DIM, CONV_WIDTH - 1)],
+            temporal=_randn(NUM_LAYERS, num_requests, V_HEADS, HEAD_DIM, HEAD_DIM),
+            intermediate_ssm=None,
+            intermediate_conv_window=[
+                _randn(NUM_LAYERS, num_requests, spec_len, DIM, CONV_WIDTH - 1)
+            ],
+            replayssm_d=d,
+            replayssm_k=k,
+            # Log decays, <= 0.
+            replayssm_g=ring(V_HEADS, dtype=torch.float32).abs().neg(),
+            replayssm_rawv=torch.zeros_like(d),
+            replayssm_rawk=torch.zeros_like(k),
+        )
+        checkpoint = state.temporal.clone()
+
+        def cursor(dtype):
+            return torch.zeros(num_requests, device="cuda", dtype=dtype)
+
+        pool = SimpleNamespace(
+            replayssm_is_kda=False,
+            replayssm_is_mamba2=False,
+            verify_scratch_by_request_unit=False,
+            replayssm_spec_fold=False,
+            replayssm_spec_write_pos=cursor(torch.int32),
+            replayssm_cache_base=cursor(torch.int32),
+            replayssm_is_flush=cursor(torch.int8),
+            get_speculative_mamba2_params_all_layers=lambda: state,
+        )
+        model_runner = SimpleNamespace(
+            model_config=None,
+            model=None,
+            token_to_kv_pool=SimpleNamespace(
+                layer_router=SimpleNamespace(
+                    part_view=lambda part: pool if part == STATE_PART else None
+                )
+            ),
+            attn_backend=SimpleNamespace(replayssm_dispatcher=GDNReplaySSMDispatcher),
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            req_pool_indices=rows,
+            mamba_track_indices=None,
+        )
+        with (
+            envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(lazy_fold),
+            patch(
+                "sglang.srt.speculative.spec_utils.mambaish_config",
+                return_value=True,
+            ),
+        ):
+            commit_mamba_states_after_verify(
+                SimpleNamespace(model_runner=model_runner),
+                batch,
+                accept_lens,
+                accept_index,
+                draft_token_num=spec_len,
+                state_slots=ForwardStateSlots(slots, None, rows),
+            )
+
+        # A fold moves each slotted row's records into its checkpoint and
+        # retires them from the ring; a lazy commit keeps them pending. Request
+        # 1 keeps its cursors, and slot 1 belongs to no request.
+        committed = torch.where(slots >= 0, accept_lens, 0).tolist()
+        zeros = [0] * num_requests
+        write_pos = pool.replayssm_spec_write_pos.tolist()
+        cache_base = pool.replayssm_cache_base.tolist()
+        self.assertEqual(write_pos, committed if lazy else zeros)
+        self.assertEqual(cache_base, zeros if lazy else committed)
+        folded = (state.temporal != checkpoint).flatten(2).any(2)
+        self.assertEqual(
+            folded.tolist(),
+            [[not lazy and s >= 0 for s in slots.tolist()]] * NUM_LAYERS,
         )
 
 
