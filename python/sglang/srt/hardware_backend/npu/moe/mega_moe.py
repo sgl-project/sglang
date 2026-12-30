@@ -39,7 +39,7 @@ _COMPACT_INDEX_SOC_VERSION_LIMIT = 260
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
 _DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
 _STATIC_ACTIVE_MASKS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
-_MASK_CACHE: dict[tuple, Optional[torch.Tensor]] = {}
+_MASK_CACHE: dict[tuple, torch.Tensor | tuple | None] = {}
 _MASK_CACHE_OWNER: Optional[weakref.ReferenceType] = None
 _MASK_CACHE_CAPTURING = False
 
@@ -609,6 +609,9 @@ def get_image_mask(
     skip_text_only: bool = False,
 ) -> Optional[torch.Tensor]:
     cache = _mask_cache_for_current_forward()
+    if cache is None:
+        return input_ids[:rows] == image_token_id
+
     if skip_text_only:
         from sglang.srt.model_executor.runner_utils.prefill_graph import (
             is_in_prefill_graph_scope,
@@ -616,21 +619,28 @@ def get_image_mask(
 
         # Replay can change image positions. Only eager CANN may skip a gate.
         skip_text_only = (
-            cache is not None
-            and not _MASK_CACHE_CAPTURING
+            not _MASK_CACHE_CAPTURING
             and not torch.compiler.is_compiling()
             and not is_in_prefill_graph_scope()
         )
     key = ("image", rows, input_ids, image_token_id, skip_text_only)
-    if cache is not None and key in cache:
-        return cache[key]
+    if key not in cache:
+        mask = input_ids[:rows] == image_token_id
+        if skip_text_only:
+            has_image = mask.any().to("cpu", non_blocking=True)
+            ready = None if mask.is_cpu else torch.npu.current_stream().record_event()
+            cache[key] = (mask, has_image, ready)
+        else:
+            cache[key] = mask
 
-    mask = (input_ids[:rows] == image_token_id).contiguous()
-    if skip_text_only and not mask.any().item():
-        mask = None
-    if cache is not None:
-        cache[key] = mask
-    return mask
+    entry = cache[key]
+    if isinstance(entry, tuple):
+        mask, has_image, ready = entry
+        # Use both biases until the host flag is ready. Never wait for it.
+        if ready is not None and not ready.query():
+            return mask
+        cache[key] = mask if has_image else None
+    return cache[key]
 
 
 def mega_gate_row_masks(moe, rows, bound, image_input_ids):
