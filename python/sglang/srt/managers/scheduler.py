@@ -1538,6 +1538,10 @@ class Scheduler(
         # Print debug info
         # The server's device, not the runner's: MLX runs its Torch side on the host.
         memory_device = get_device().device
+        if memory_device == "xpu":
+            from sglang.srt.platforms.xpu import cap_xpu_caching_allocator
+
+            cap_xpu_caching_allocator(get_device().gpu_id)
         self.startup_available_gpu_memory_gb = get_available_gpu_memory(
             memory_device, get_device().gpu_id, empty_cache=False
         )

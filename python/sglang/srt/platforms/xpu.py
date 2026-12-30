@@ -39,6 +39,20 @@ def query_xpu_memory_info(device_id: int) -> tuple[int, int]:
     return min(int(device_free), process_free), int(device_total)
 
 
+# Kernel submission fails with UR OUT_OF_RESOURCES when the caching allocator
+# fills the card; 0.3 GiB kept a 25 min BF16 120B load stable on Arc Pro B70.
+_DRIVER_HEADROOM_BYTES = int(0.3 * (1 << 30))
+
+
+def cap_xpu_caching_allocator(device_id: int) -> None:
+    """Keep _DRIVER_HEADROOM_BYTES of the currently free memory out of torch's reach."""
+    torch.xpu.empty_cache()
+    free, total = query_xpu_memory_info(device_id)
+    limit = torch.xpu.memory_reserved(device_id) + free - _DRIVER_HEADROOM_BYTES
+    torch.xpu.set_per_process_memory_fraction(limit / total, device_id)
+    logger.info("XPU caching allocator capped at %.2f GiB", limit / (1 << 30))
+
+
 class XpuDeviceMixin(DeviceMixin):
     """XPU implementation of the shared device operations."""
 
