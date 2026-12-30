@@ -849,8 +849,9 @@ class Envs:
     # Run PP tensor communication on a dedicated stream so asynchronous sends
     # do not fence the next forward through the scheduler stream.
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
-    # Copy sampled IDs and draft rows before result processing. Local results
-    # wait only for their own forward, while ring results also wait for the receive.
+    # Copy sampled IDs and draft rows before result processing. A local result waits
+    # only for its own forward. A result from the ring waits for its receive and for
+    # all work queued on the schedule stream.
     SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H = EnvBool(True)
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).

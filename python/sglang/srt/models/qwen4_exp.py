@@ -1606,7 +1606,8 @@ class Qwen4ExpPLELayer(nn.Module):
             get_parallel().pp_size > 1
             and _get_ple_forward_mode(forward_batch) == ForwardMode.EXTEND
         ):
-            # A PP stage queues several prefills; a side stream would wait behind them all.
+            # A PP stage queues several prefills. A side stream would stay parked behind
+            # them, and on H100 and H200 a parked stream delays every kernel start.
             stream = current_stream
         else:
             stream = self._prefetch_stream
