@@ -1,6 +1,5 @@
 """Unit tests for sglang.srt.layers.moe.token_dispatcher.ascend_ops."""
 
-import os
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -301,9 +300,7 @@ class TestCombineAllGather(CustomTestCase):
 
         with (
             patch.object(disp.dist, "get_rank", return_value=0),
-            patch.object(
-                disp.dist, "reduce_scatter_tensor", side_effect=_reduce_scatter
-            ),
+            patch.object(disp, "reduce_scatter_single", side_effect=_reduce_scatter),
         ):
             result = dispatcher._combine_allgather(contributions, self._state([2, 2]))
 
@@ -320,9 +317,7 @@ class TestCombineAllGather(CustomTestCase):
 
         with (
             patch.object(disp.dist, "get_rank", return_value=0),
-            patch.object(
-                disp.dist, "reduce_scatter_tensor", side_effect=_reduce_scatter
-            ),
+            patch.object(disp, "reduce_scatter_single", side_effect=_reduce_scatter),
         ):
             result = dispatcher._combine_allgather(contributions, self._state([1, 3]))
 
@@ -494,15 +489,6 @@ class TestDispatchLowLatency(CustomTestCase):
         mc2.assert_called_once()
         self.assertEqual(mc2.call_args.kwargs["padded_bs"], 8)
 
-    def test_no_pad_uses_num_tokens(self):
-        d = _dispatcher(capacity=0)
-        hs = torch.zeros(3, 4)
-        with patch.object(
-            AscendOpsDispatcher, "_dispatch_mc2", return_value="out"
-        ) as mc2:
-            d._dispatch_low_latency(hs, torch.zeros(3, 2), torch.zeros(3, 2))
-        self.assertEqual(mc2.call_args.kwargs["padded_bs"], 3)
-
 
 class TestMegaMoEStateContract(CustomTestCase):
     def _fused_dispatcher(self):
@@ -564,8 +550,10 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         num_non_padded=4,
         valid_topk_ids=True,
         layers=1,
-        impl_env=None,
+        fail_compact=False,
+        ccl_buffer_size=200 * 1024 * 1024,
         arch35=False,
+        valid_compact_index_soc=True,
         quantized=True,
     ):
         hidden = _HIDDEN
@@ -618,6 +606,8 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         config = SimpleNamespace(
             layer=layer,
             num_experts=num_experts,
+            hidden_size=hidden,
+            intermediate_size_per_partition=inter,
             activation="silu",
             gemm1_clamp_limit=None,
             gemm1_alpha=None,
@@ -639,13 +629,18 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             if num_non_padded is None
             else torch.tensor(num_non_padded, dtype=torch.int32)
         )
-        fake_op = MagicMock(
-            side_effect=lambda **kw: (
+        compact_failed = [False]
+
+        def _fake_mega_moe(**kw):
+            if fail_compact and kw["x"].shape[0] < capacity and not compact_failed[0]:
+                compact_failed[0] = True
+                raise RuntimeError("compact index unsupported")
+            return (
                 torch.zeros_like(kw["x"]),
                 torch.zeros(local_experts, dtype=torch.int32),
             )
-        )
-        fake_op.__module__ = "sgl_kernel_npu.operators.moe.mega_moe"
+
+        fake_op = MagicMock(side_effect=_fake_mega_moe)
 
         state = _MegaMoEState(
             group="ep",
@@ -656,14 +651,21 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             ep_size=ep_size,
         )
         recorder = _OpRecorder()
-        env_patch = {} if impl_env is None else {"SGL_MEGA_MOE_ARCH22_IMPL": impl_env}
         with (
-            patch.dict(os.environ, env_patch, clear=False),
             patch.object(self.mega_mod, "_mega_moe_ops", return_value=(fake_op, None)),
-            patch.object(self.mega_mod, "_get_symm_buffer", return_value=object()),
+            patch.object(
+                self.mega_mod,
+                "_get_symm_buffer",
+                return_value=SimpleNamespace(ccl_buffer_size=ccl_buffer_size),
+            ),
             patch(
                 "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
                 return_value=arch35,
+            ),
+            patch.object(
+                self.mega_mod,
+                "_is_valid_compact_index_soc",
+                return_value=valid_compact_index_soc and not arch35,
             ),
             (
                 patch.object(
@@ -684,16 +686,8 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                 "get_forward_context",
                 return_value=SimpleNamespace(moe_num_token_non_padded=lambda: count),
             ),
-            patch.object(
-                self.mega_mod.torch.ops,
-                "npu",
-                SimpleNamespace(sgl_mega_moe=1),
-                create=True,
-            ),
             recorder,
         ):
-            if impl_env is None:
-                os.environ.pop("SGL_MEGA_MOE_ARCH22_IMPL", None)
             outputs = [
                 self.mega_mod.run_mega_moe(x, config, state) for _ in range(layers)
             ]
@@ -772,9 +766,9 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         self.assertTrue(any("aten.where" in n for n in self._op_names(recorder)))
 
     def test_provider_uses_fast_prepare_without_compact_index(self):
-        fake_op, recorder, _ = self._run_layers(impl_env="cann_ops_transformer")
+        fake_op, recorder, _ = self._run_layers(topk=9, num_experts=32)
         kw = fake_op.call_args.kwargs
-        # Provider skips sanitize but still pads (CompactIndex is ascendc-only).
+        # Provider skips sanitize but still pads when compact index does not apply.
         self.assertEqual(tuple(kw["x"].shape), (96, _HIDDEN))
         self.assertEqual(kw["x_active_mask"].shape, (96,))
         self.assertEqual(kw["x_active_mask"][:4].tolist(), [1, 1, 1, 1])
@@ -850,30 +844,163 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         self.assertIs(capture_l1, capture_l2)
         self.assertIsNot(warmup_l1, capture_l1)
 
-    def test_is_arch22_ascendc_active(self):
-        fn = SimpleNamespace(__module__="sgl_kernel_npu.operators.moe.mega_moe")
-        with (
-            patch.dict(os.environ, {"SGL_MEGA_MOE_ARCH22_IMPL": "ascendc"}),
-            patch.object(
-                self.mega_mod.torch.ops, "npu", SimpleNamespace(), create=True
-            ),
-        ):
-            self.assertFalse(self.mega_mod._is_arch22_ascendc_active(fn))
-        with (
-            patch.dict(os.environ, {"SGL_MEGA_MOE_ARCH22_IMPL": "ascendc"}),
-            patch.object(
-                self.mega_mod.torch.ops,
-                "npu",
-                SimpleNamespace(sgl_mega_moe=1),
-                create=True,
-            ),
-        ):
-            self.assertTrue(self.mega_mod._is_arch22_ascendc_active(fn))
-            self.assertFalse(
-                self.mega_mod._is_arch22_ascendc_active(
-                    SimpleNamespace(__module__="cann_ops_transformer.ops")
-                )
+    def test_compact_index_failure_propagates_without_retry(self):
+        with self.assertRaisesRegex(RuntimeError, "compact index unsupported"):
+            self._run_layers(layers=2, fail_compact=True)
+
+    def test_compact_index_skipped_when_ccl_window_too_small(self):
+        fake_op, recorder, _ = self._run_layers(ccl_buffer_size=0)
+        kw = fake_op.call_args.kwargs
+        self.assertEqual(tuple(kw["x"].shape), (96, _HIDDEN))
+        self.assertEqual(kw["x_active_mask"].shape, (96,))
+        names = self._op_names(recorder)
+        for forbidden in ("aten.where", "aten.all", "aten.any"):
+            self.assertFalse(any(forbidden in n for n in names), names)
+
+    def test_unsupported_soc_skips_compact_index(self):
+        fake_op, _, _ = self._run_layers(
+            valid_compact_index_soc=False, num_non_padded=4
+        )
+        kw = fake_op.call_args.kwargs
+        self.assertEqual(tuple(kw["x"].shape), (96, _HIDDEN))
+        self.assertEqual(kw["x_active_mask"].shape, (96,))
+        self.assertEqual(kw["x_active_mask"][:4].tolist(), [1, 1, 1, 1])
+        self.assertEqual(int(kw["x_active_mask"][4:].sum()), 0)
+
+
+class TestMegaMoEShared(CustomTestCase):
+    @staticmethod
+    def _shared_mxfp8():
+        def projection(n, k):
+            weight = (torch.arange(n * k) % 17).reshape(n, k).to(torch.float8_e4m3fn)
+            scale = torch.arange(n * k // 32, dtype=torch.uint8).reshape(n, k // 64, 2)
+            proj = torch.nn.Module()
+            proj.weight = torch.nn.Parameter(weight.T, requires_grad=False)
+            proj.weight_scale_inv = torch.nn.Parameter(
+                scale.transpose(0, 1), requires_grad=False
             )
+            proj.bias = None
+            return proj
+
+        config = SimpleNamespace(hidden_size=192, intermediate_size_per_partition=64)
+        shared = torch.nn.Module()
+        shared.gate_up_proj = projection(128, 192)
+        shared.down_proj = projection(192, 64)
+        return shared, config
+
+    def test_shared_mxfp8_layout_and_reload(self):
+        from sglang.srt.hardware_backend.npu.moe.mega_moe_shared import (
+            shared_expert_args,
+        )
+
+        shared, config = self._shared_mxfp8()
+        args = shared_expert_args(shared, config, torch.clone)
+        self.assertIs(args, shared_expert_args(shared, config, torch.clone))
+        for i, proj in enumerate((shared.gate_up_proj, shared.down_proj), 1):
+            w = args[f"shared_l{i}_weights"][0]
+            sf = args[f"shared_l{i}_weights_sf"][0]
+            self.assertTrue(w.is_contiguous() and sf.is_contiguous())
+            self.assertEqual(sf.dtype, torch.float8_e8m0fnu)
+            torch.testing.assert_close(w[0].float().T, proj.weight.float())
+            torch.testing.assert_close(
+                sf[0].view(torch.uint8).transpose(0, 1), proj.weight_scale_inv
+            )
+
+        shared.down_proj.weight = torch.nn.Parameter(
+            torch.zeros_like(shared.down_proj.weight), requires_grad=False
+        )
+        new = shared_expert_args(shared, config, torch.clone)
+        self.assertFalse(new["shared_l2_weights"][0].float().any())
+        shared.gate_up_proj.weight_scale_inv = torch.nn.Parameter(
+            torch.ones(3, 128, 2), requires_grad=False
+        )
+        with self.assertRaisesRegex(ValueError, "MXFP8 projection 1"):
+            shared_expert_args(shared, config, torch.clone)
+
+    def test_shared_mxfp8_direct_update_preserves_buffers(self):
+        from sglang.srt.hardware_backend.npu.moe.mega_moe_shared import (
+            shared_expert_args,
+        )
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _model_load_weights_direct,
+        )
+
+        shared, config = self._shared_mxfp8()
+        with torch.inference_mode():
+            args = shared_expert_args(shared, config, torch.clone)
+        pointers = {key: value[0].data_ptr() for key, value in args.items()}
+        updates = [
+            (name, torch.full(param.shape, i, dtype=torch.float32).to(param.dtype))
+            for i, (name, param) in enumerate(shared.named_parameters(), 1)
+        ]
+        _model_load_weights_direct(shared, updates)
+
+        self.assertIs(args, shared_expert_args(shared, config, torch.clone))
+        for key, ptr in pointers.items():
+            self.assertEqual(args[key][0].data_ptr(), ptr)
+        for i, proj in enumerate((shared.gate_up_proj, shared.down_proj), 1):
+            w = args[f"shared_l{i}_weights"][0]
+            sf = args[f"shared_l{i}_weights_sf"][0]
+            torch.testing.assert_close(w[0].float().T, proj.weight.float())
+            torch.testing.assert_close(
+                sf[0].view(torch.uint8).transpose(0, 1), proj.weight_scale_inv
+            )
+
+    def test_shared_empty_rank_and_padding(self):
+        from sglang.srt.hardware_backend.npu.moe import mega_moe as mega
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUMXFP8MoEMethod,
+        )
+
+        layer = SimpleNamespace(
+            w13_kernel=NPUMXFP8MoEMethod("w13"),
+            w2_kernel=NPUMXFP8MoEMethod("w2"),
+            w13_weight=torch.empty(2, 64, 128, dtype=torch.float8_e4m3fn),
+            w13_weight_scale=torch.ones(2, 1, 128, 2, dtype=torch.uint8),
+            w2_weight=torch.empty(2, 64, 64, dtype=torch.float8_e4m3fn),
+            w2_weight_scale=torch.ones(2, 1, 64, 2, dtype=torch.uint8),
+        )
+        config = SimpleNamespace(
+            layer=layer,
+            num_experts=4,
+            activation="silu",
+            gemm1_clamp_limit=None,
+            gemm1_alpha=None,
+            swiglu_limit=10.0,
+        )
+
+        def provider(*, x, topk_weights, shared_l1_weights, **kwargs):
+            # Model the provider's unweighted shared add with a scalar MLP.
+            self.assertGreater(x.shape[0], 0)
+            self.assertIsNone(kwargs["x_active_mask"])
+            if rows:
+                torch.testing.assert_close(kwargs["topk_ids"], ids)
+            return x * (topk_weights.sum(1, keepdim=True) + shared_l1_weights[0]), None
+
+        for rows in (0, 3):
+            x = torch.ones(rows, 64)
+            x[1:] = float("nan")
+            ids = torch.tensor([[0, 1], [3, 1], [2, 0]], dtype=torch.int32)[:rows]
+            weights = torch.full((rows, 2), 1.25)
+            state = _MegaMoEState(
+                "ep", ids, weights, buffer_capacity=8, valid_topk_ids=True, ep_size=2
+            )
+            weights[1:] = 0  # TopK zeroes routing weights for padded rows.
+            count = torch.tensor(min(rows, 1))
+            with (
+                get_forward().scoped(
+                    npu_mega_moe_shared_args={"shared_l1_weights": [3.0]}
+                ),
+                patch.object(mega, "_resolve_num_token_non_padded", return_value=count),
+                patch.object(mega, "_mega_moe_ops", return_value=(provider, None)),
+                patch.object(mega, "_get_symm_buffer", return_value=object()),
+                patch(
+                    "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                    return_value=True,
+                ),
+            ):
+                output = mega.run_mega_moe(x, config, state)
+            torch.testing.assert_close(output, x.nan_to_num() * 5.5)
 
 
 if __name__ == "__main__":

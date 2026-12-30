@@ -1,5 +1,6 @@
 """Streaming admission with the radix cache's forced-miss debug setting."""
 
+import sys
 from array import array
 from types import SimpleNamespace
 
@@ -54,3 +55,7 @@ def test_force_miss_changes_reported_prefix_but_keeps_the_private_row(eviction):
     assert turn.kv is slot.kv and turn.kv.req_pool_idx == 0
     assert turn.kv.kv_committed_len == 12
     assert not cache.token_to_kv_pool_allocator.freed
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
