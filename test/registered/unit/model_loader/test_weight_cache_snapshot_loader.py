@@ -625,7 +625,7 @@ class TestWeightSnapshotLoader(CustomTestCase):
             contextlib.closing(publisher.get_export_transport()) as export,
             mock.patch.object(peer_mod, "_read", read),
             mock.patch.object(
-                peer_mod, "qwen3_snapshot_support", config.snapshot_support
+                peer_mod, "peer_snapshot_support", config.snapshot_support
             ),
         ):
             manifest = _manifest(spec_digest=tag, storages=metadata)

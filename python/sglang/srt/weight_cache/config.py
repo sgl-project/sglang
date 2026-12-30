@@ -415,10 +415,10 @@ def snapshot_support(spec: LoadSpec) -> Optional[str]:
 
 def vmm_snapshot_support(spec: LoadSpec) -> Optional[str]:
     """Restrict local VMM publications and readers to the verified layout."""
-    return qwen3_snapshot_support(spec)
+    return _qwen3_layout_error(spec) or snapshot_support(spec)
 
 
-def qwen3_snapshot_support(spec: LoadSpec) -> Optional[str]:
+def peer_snapshot_support(spec: LoadSpec) -> Optional[str]:
     return _qwen3_layout_error(spec) or snapshot_support(spec)
 
 
