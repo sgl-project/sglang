@@ -55,6 +55,17 @@ except ImportError:
     # DMD calibrator requires cache-dit >= 1.5.0; guarded at enable time
     DMDCalibratorConfig = None
 
+try:
+    from cache_dit import (
+        BRACECalibratorConfig,
+        FoCaCalibratorConfig,
+        HiCacheCalibratorConfig,
+    )
+except ImportError:
+    FoCaCalibratorConfig = None
+    HiCacheCalibratorConfig = None
+    BRACECalibratorConfig = None
+
 from sglang.multimodal_gen.runtime.cache.adaptive_rdt import AdaptiveRDT
 
 _original_similarity = None
@@ -440,6 +451,11 @@ _DB_CACHE_KEYS = frozenset(
         "dmd_rank",
         "dmd_ridge",
         "dmd_svd_precision",
+        "calibrator_type",
+        "hicache_order",
+        "hicache_sigma",
+        "brace_capacity",
+        "brace_gamma",
     }
 )
 _MODALITY_KEYS = frozenset(
@@ -450,6 +466,7 @@ _MODALITY_KEYS = frozenset(
         "modality_audio_schedule_shift",
         "modality_text_calibrator",
         "audio_never_skip",
+        "asym_kv_dtype",
     }
 )
 CACHE_DIT_REQUEST_KNOB_KEYS = _DB_CACHE_KEYS | _MODALITY_KEYS
@@ -603,9 +620,18 @@ class CacheDitConfig:
     modality_audio_schedule_shift: float = 3.0
     modality_text_calibrator: Optional[str] = None
     # Asymmetric video-skip / audio-compute mode for Magi2BaseDiT: on cached
-    # steps, video tokens skip middle blocks via TaylorSeer while audio+text
-    # tokens execute all middle blocks against cached post-RoPE video KV.
+    # steps, video tokens skip middle blocks via the active calibrator while
+    # audio+text tokens execute middle blocks against cached post-RoPE video KV.
     audio_never_skip: bool = False
+    # Optional calibrator selector ("taylorseer", "foca", "hicache", "brace", "plain").
+    # When None, falls back to enable_taylorseer / enable_dmd.
+    calibrator_type: Optional[str] = None
+    hicache_order: int = 2
+    hicache_sigma: float = 0.5
+    brace_capacity: int = 3
+    brace_gamma: float = 0.7
+    # Storage dtype for Magi2AsymCacheController cached video KV ("bf16" or "fp8").
+    asym_kv_dtype: str = "bf16"
 
 
 @dataclass(frozen=True)
@@ -911,17 +937,62 @@ def enable_cache_on_transformer(
         steps_computation_policy=config.steps_computation_policy,
     )
 
-    # Build calibrator config. DMD and TaylorSeer are mutually exclusive
+    # Build calibrator config. DMD and other calibrators are mutually exclusive
     # (validated above); DMD takes the calibrator slot when enabled.
     calibrator_config = None
+    cal_type = (config.calibrator_type or "").strip().lower() or None
     if config.enable_dmd:
+        if cal_type is not None:
+            raise ValueError(
+                f"DMD and calibrator_type={config.calibrator_type!r} are mutually "
+                f"exclusive on {model_name}."
+            )
         calibrator_config = DMDCalibratorConfig(
             dmd_history=config.dmd_history,
             dmd_rank=config.dmd_rank,
             dmd_ridge=config.dmd_ridge,
             dmd_svd_precision=config.dmd_svd_precision,
         )
-    elif config.enable_taylorseer:
+    elif cal_type == "plain":
+        # Keep a lightweight calibrator hook mounted when modality-split overrides
+        # request non-plain audio/text calibration; magi2_cache honors video="plain".
+        wants_split = (
+            config.modality_audio_calibrator not in (None, "same", "plain")
+            or config.modality_text_calibrator not in (None, "same", "plain")
+        )
+        calibrator_config = (
+            TaylorSeerCalibratorConfig(taylorseer_order=1) if wants_split else None
+        )
+    elif cal_type == "foca":
+        if FoCaCalibratorConfig is None:
+            raise ValueError(
+                "calibrator_type='foca' requires a cache-dit build exporting FoCaCalibratorConfig."
+            )
+        calibrator_config = FoCaCalibratorConfig()
+    elif cal_type == "hicache":
+        if HiCacheCalibratorConfig is None:
+            raise ValueError(
+                "calibrator_type='hicache' requires a cache-dit build exporting HiCacheCalibratorConfig."
+            )
+        calibrator_config = HiCacheCalibratorConfig(
+            hicache_order=config.hicache_order,
+            hicache_sigma=config.hicache_sigma,
+        )
+    elif cal_type == "brace":
+        if BRACECalibratorConfig is None:
+            raise ValueError(
+                "calibrator_type='brace' requires a cache-dit build exporting BRACECalibratorConfig."
+            )
+        calibrator_config = BRACECalibratorConfig(
+            brace_capacity=config.brace_capacity,
+            brace_gamma=config.brace_gamma,
+        )
+    elif cal_type not in (None, "taylorseer"):
+        raise ValueError(
+            f"Unsupported calibrator_type={config.calibrator_type!r}; "
+            "expected one of ['taylorseer', 'foca', 'hicache', 'brace', 'plain']."
+        )
+    elif config.enable_taylorseer or cal_type == "taylorseer":
         calibrator_config = TaylorSeerCalibratorConfig(
             taylorseer_order=config.taylorseer_order,
         )

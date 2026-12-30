@@ -16,8 +16,21 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _VALID_MODALITY_CALIBRATORS = frozenset(
-    {None, "same", "plain", "ts_o1", "ts_o2", "time_o1", "never_skip"}
+    {
+        None,
+        "same",
+        "plain",
+        "ts_o1",
+        "ts_o2",
+        "time_o1",
+        "foca",
+        "hicache",
+        "brace",
+        "never_skip",
+    }
 )
+_VALID_ASYM_KV_DTYPES = frozenset({"bf16", "fp8"})
+_FP8_E4M3_MAX = 448.0
 
 _MODALITY_VIDEO_ID = 0
 _MODALITY_AUDIO_ID = 1
@@ -48,6 +61,9 @@ class _ModalitySliceCalibrator:
         fp32_state: bool = False,
         num_steps: int = 16,
         schedule_shift: float = 3.0,
+        hicache_sigma: float = 0.5,
+        brace_capacity: int = 3,
+        brace_gamma: float = 0.7,
     ) -> None:
         self.mode = mode
         self.order = order
@@ -55,16 +71,39 @@ class _ModalitySliceCalibrator:
         self.beta2 = beta2
         self.fp32_state = fp32_state
         self.schedule_shift = schedule_shift
+        self.hicache_sigma = hicache_sigma
+        self.brace_capacity = brace_capacity
+        self.brace_gamma = brace_gamma
         self.reset(num_steps=num_steps)
+
+    def _build_ext_state(self):
+        if self.mode == "foca":
+            from cache_dit.caching.cache_contexts.calibrators.foca import FoCaState
+
+            return FoCaState()
+        if self.mode == "hicache":
+            from cache_dit.caching.cache_contexts.calibrators.hicache import (
+                HiCacheState,
+            )
+
+            return HiCacheState(n_derivatives=self.order, sigma=self.hicache_sigma)
+        if self.mode == "brace":
+            from cache_dit.caching.cache_contexts.calibrators.brace import BRACEState
+
+            return BRACEState(capacity=self.brace_capacity, gamma=self.brace_gamma)
+        return None
 
     def reset(self, *, num_steps: Optional[int] = None) -> None:
         if num_steps is not None:
             self.tau = _shifted_flow_timesteps(num_steps, self.schedule_shift)
         self._ts_state = None
+        self._ext_state = self._build_ext_state()
         self._last_y: Optional[torch.Tensor] = None
         self._snaps: deque[tuple[int, torch.Tensor]] = deque(maxlen=2)
 
     def mark_step_begin(self) -> None:
+        if self._ext_state is not None:
+            self._ext_state.mark_step_begin()
         if self._ts_state is not None:
             self._ts_state.mark_step_begin()
 
@@ -79,6 +118,9 @@ class _ModalitySliceCalibrator:
             if self._snaps and self._snaps[-1][1].shape != y_store.shape:
                 self._snaps.clear()
             self._snaps.append((step, y_store))
+            return
+        if self._ext_state is not None:
+            self._ext_state.update(y_store)
             return
         if self._ts_state is None:
             from cache_dit.caching.cache_contexts.calibrators.taylorseer import (
@@ -105,6 +147,8 @@ class _ModalitySliceCalibrator:
                 return current.to(out_dtype)
             a1 = self.alpha1 * (ts - t0) / dt
             return (current * (1.0 + a1) + previous * (-a1)).to(out_dtype)
+        if self._ext_state is not None:
+            return self._ext_state.approximate().to(out_dtype)
         assert self._ts_state is not None
         if self.alpha1 == 1.0 and self.beta2 == 1.0:
             return self._ts_state.approximate().to(out_dtype)
@@ -133,15 +177,29 @@ class _Magi2ModalitySplitCalibrator:
         self,
         *,
         video_order: int,
+        video_mode: Optional[str] = None,
         audio_mode: Optional[str],
         audio_alpha1: float = 1.0,
         audio_beta2: float = 0.5,
         audio_schedule_shift: float = 3.0,
         text_mode: Optional[str] = None,
         num_steps: int = 16,
+        hicache_order: int = 2,
+        hicache_sigma: float = 0.5,
+        brace_capacity: int = 3,
+        brace_gamma: float = 0.7,
     ) -> None:
         self.video_order = video_order
-        self.audio_mode = audio_mode if audio_mode not in (None, "same") else "ts"
+        self.video_mode = (
+            video_mode if video_mode not in (None, "same", "taylorseer") else "ts"
+        )
+        self.hicache_order = hicache_order
+        self.hicache_sigma = hicache_sigma
+        self.brace_capacity = brace_capacity
+        self.brace_gamma = brace_gamma
+        self.audio_mode = (
+            audio_mode if audio_mode not in (None, "same") else self.video_mode
+        )
         self.audio_alpha1 = audio_alpha1
         self.audio_beta2 = audio_beta2
         self.audio_schedule_shift = audio_schedule_shift
@@ -166,15 +224,20 @@ class _Magi2ModalitySplitCalibrator:
     def _make_slice_calibrator(
         self, mode: str, *, is_video: bool, is_audio: bool
     ) -> _ModalitySliceCalibrator:
-        # Video always follows stock TaylorSeer. Only explicitly selected
-        # audio modes apply tuned coefficients; text uses unit coefficients.
-        mode = "ts" if is_video else mode
-        order = {"plain": 0, "time_o1": 1, "ts_o1": 1, "ts_o2": 2}.get(
-            mode, self.video_order
-        )
+        mode = self.video_mode if is_video else mode
+        order = {
+            "plain": 0,
+            "time_o1": 1,
+            "ts_o1": 1,
+            "ts_o2": 2,
+            "hicache": self.hicache_order,
+        }.get(mode, self.video_order)
         tuned = is_audio and mode in ("time_o1", "ts_o1", "ts_o2")
+        eff_mode = (
+            mode if mode in ("plain", "time_o1", "foca", "hicache", "brace") else "ts"
+        )
         return _ModalitySliceCalibrator(
-            mode if mode in ("plain", "time_o1") else "ts",
+            eff_mode,
             order=order,
             fp32_state=not is_video,
             num_steps=self.num_steps,
@@ -185,14 +248,23 @@ class _Magi2ModalitySplitCalibrator:
             if tuned and mode == "ts_o2"
             else 1.0,
             schedule_shift=self.audio_schedule_shift if mode == "time_o1" else 3.0,
+            hicache_sigma=self.hicache_sigma,
+            brace_capacity=self.brace_capacity,
+            brace_gamma=self.brace_gamma,
         )
 
     def _get_trackers(self, name: str):
         if name not in self._trackers:
-            self._trackers[name] = tuple(
+            trackers = tuple(
                 self._make_slice_calibrator(mode, is_video=i == 0, is_audio=i == 1)
-                for i, mode in enumerate(("ts", self.audio_mode, self.text_mode))
+                for i, mode in enumerate(
+                    (self.video_mode, self.audio_mode, self.text_mode)
+                )
             )
+            for _ in range(self.current_step + 1):
+                for tracker in trackers:
+                    tracker.mark_step_begin()
+            self._trackers[name] = trackers
         return self._trackers[name]
 
     def _ensure_layout(self, seq_len: int) -> None:
@@ -290,7 +362,7 @@ class _Magi2ModalitySplitCalibrator:
 
     def __repr__(self) -> str:
         return (
-            f"Magi2ModalitySplitCalibrator(video=TS_O({self.video_order}), "
+            f"Magi2ModalitySplitCalibrator(video={self.video_mode}({self.video_order}), "
             f"audio={self.audio_mode}(a1={self.audio_alpha1}, b2={self.audio_beta2}), "
             f"text={self.text_mode})"
         )
@@ -385,6 +457,7 @@ class _Magi2AsymCacheController:
         max_warmup_steps: int = 0,
         steps_computation_mask: Optional[List[int]] = None,
         steps_computation_policy: str = "dynamic",
+        kv_dtype: str = "bf16",
     ) -> None:
         self._num_steps = int(num_steps)
         self._max_warmup_steps = int(max_warmup_steps)
@@ -392,8 +465,15 @@ class _Magi2AsymCacheController:
             list(steps_computation_mask) if steps_computation_mask is not None else None
         )
         self._policy = str(steps_computation_policy or "dynamic")
+        self._kv_dtype = str(kv_dtype or "bf16").strip().lower()
+        if self._kv_dtype not in _VALID_ASYM_KV_DTYPES:
+            raise ValueError(
+                f"Unsupported asym_kv_dtype {kv_dtype!r}; "
+                f"expected one of {sorted(_VALID_ASYM_KV_DTYPES)}."
+            )
         self.current_step: int = -1
-        self._kv_by_block: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        # Stores (k_buf, v_buf) for bf16, or (k_q, v_q, k_scale, v_scale) for fp8.
+        self._kv_by_block: dict[int, tuple[torch.Tensor, ...]] = {}
         self._fwd: Optional[dict[str, Any]] = None
         self._kv_mode: Optional[str] = None
         self._kv_budget_v_len: Optional[int] = None
@@ -532,30 +612,37 @@ class _Magi2AsymCacheController:
             self._kv_budget_v_len = v_len
             return self._kv_mode
 
+        store_dtype = torch.float8_e4m3fn if self._kv_dtype == "fp8" else dtype
         # Drop stale mismatched-shape buffers before measuring available HBM.
         stale = [
             blk_idx
-            for blk_idx, (k_buf, _v_buf) in self._kv_by_block.items()
-            if k_buf.size(1) != v_len or k_buf.dtype != dtype
+            for blk_idx, entry in self._kv_by_block.items()
+            if entry[0].size(1) != v_len or entry[0].dtype != store_dtype
         ]
         for blk_idx in stale:
             del self._kv_by_block[blk_idx]
 
-        elem_size = torch.empty((), dtype=dtype).element_size()
+        elem_size = torch.empty((), dtype=store_dtype).element_size()
+        scale_bytes_per_token_head = 4 if self._kv_dtype == "fp8" else 0
         kv_bytes_needed = 0
         additional_bytes = 0
         for blk in mn_blocks:
             attn = blk.attention
             h_kv_local = attn.num_kv_heads // attn.size
             head_dim = attn.dim
-            blk_bytes = 2 * v_len * h_kv_local * head_dim * elem_size
+            blk_bytes = (
+                2
+                * v_len
+                * h_kv_local
+                * (head_dim * elem_size + scale_bytes_per_token_head)
+            )
             kv_bytes_needed += blk_bytes
             entry = self._kv_by_block.get(blk.layer_idx)
             target_shape = (1, v_len, h_kv_local, head_dim)
             if (
                 entry is None
                 or entry[0].shape != target_shape
-                or entry[0].dtype != dtype
+                or entry[0].dtype != store_dtype
                 or entry[0].device != dev
             ):
                 additional_bytes += blk_bytes
@@ -637,24 +724,56 @@ class _Magi2AsymCacheController:
             captured_slots.add(kv0)
             target_shape = (1, v_len, h_kv_local, k.size(-1))
             target_device = torch.device("cpu") if offload_cpu else k.device
+            use_fp8 = self._kv_dtype == "fp8"
+            store_dtype = torch.float8_e4m3fn if use_fp8 else k.dtype
             entry = self._kv_by_block.get(block_idx)
             if (
                 entry is None
                 or entry[0].shape != target_shape
-                or entry[0].dtype != k.dtype
+                or entry[0].dtype != store_dtype
                 or entry[0].device != target_device
             ):
                 options = dict(
                     device=target_device, pin_memory=offload_cpu and k.is_cuda
                 )
-                entry = (
-                    torch.empty(target_shape, dtype=k.dtype, **options),
-                    torch.empty(target_shape, dtype=v.dtype, **options),
-                )
+                if use_fp8:
+                    scale_shape = (1, v_len, h_kv_local, 1)
+                    entry = (
+                        torch.empty(target_shape, dtype=torch.float8_e4m3fn, **options),
+                        torch.empty(target_shape, dtype=torch.float8_e4m3fn, **options),
+                        torch.empty(scale_shape, dtype=torch.float32, **options),
+                        torch.empty(scale_shape, dtype=torch.float32, **options),
+                    )
+                else:
+                    entry = (
+                        torch.empty(target_shape, dtype=k.dtype, **options),
+                        torch.empty(target_shape, dtype=v.dtype, **options),
+                    )
                 self._kv_by_block[block_idx] = entry
-            k_buf, v_buf = entry
-            k_buf[:, :, kv0 : kv0 + kvc, :].copy_(k[:, :v_len])
-            v_buf[:, :, kv0 : kv0 + kvc, :].copy_(v[:, :v_len])
+            if use_fp8:
+                k_buf, v_buf, k_sc, v_sc = entry
+                ks = k[:, :v_len]
+                vs = v[:, :v_len]
+                ks_amax = ks.abs().amax(dim=-1, keepdim=True).float().clamp_min(1e-12)
+                vs_amax = vs.abs().amax(dim=-1, keepdim=True).float().clamp_min(1e-12)
+                kq = (
+                    (ks * (_FP8_E4M3_MAX / ks_amax).to(ks.dtype))
+                    .clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX)
+                    .to(torch.float8_e4m3fn)
+                )
+                vq = (
+                    (vs * (_FP8_E4M3_MAX / vs_amax).to(vs.dtype))
+                    .clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX)
+                    .to(torch.float8_e4m3fn)
+                )
+                k_buf[:, :, kv0 : kv0 + kvc, :].copy_(kq)
+                v_buf[:, :, kv0 : kv0 + kvc, :].copy_(vq)
+                k_sc[:, :, kv0 : kv0 + kvc, :].copy_(ks_amax / _FP8_E4M3_MAX)
+                v_sc[:, :, kv0 : kv0 + kvc, :].copy_(vs_amax / _FP8_E4M3_MAX)
+            else:
+                k_buf, v_buf = entry
+                k_buf[:, :, kv0 : kv0 + kvc, :].copy_(k[:, :v_len])
+                v_buf[:, :, kv0 : kv0 + kvc, :].copy_(v[:, :v_len])
 
         return _capture
 
@@ -739,10 +858,21 @@ class _Magi2AsymCacheController:
         h_nv = h_nv_native[perm_nv]
         dev = h_nv.device
         for blk in mn_blocks:
-            k_vid, v_vid = self._kv_by_block[blk.layer_idx]
-            if k_vid.device != dev:
-                k_vid = k_vid.to(dev, non_blocking=True)
-                v_vid = v_vid.to(dev, non_blocking=True)
+            entry = self._kv_by_block[blk.layer_idx]
+            if len(entry) == 4:
+                k_q, v_q, k_sc, v_sc = entry
+                if k_q.device != dev:
+                    k_q = k_q.to(dev, non_blocking=True)
+                    v_q = v_q.to(dev, non_blocking=True)
+                    k_sc = k_sc.to(dev, non_blocking=True)
+                    v_sc = v_sc.to(dev, non_blocking=True)
+                k_vid = k_q.to(h_nv.dtype) * k_sc.to(h_nv.dtype)
+                v_vid = v_q.to(h_nv.dtype) * v_sc.to(h_nv.dtype)
+            else:
+                k_vid, v_vid = entry
+                if k_vid.device != dev:
+                    k_vid = k_vid.to(dev, non_blocking=True)
+                    v_vid = v_vid.to(dev, non_blocking=True)
             # Enter the block through nn.Module so layerwise offload loads and
             # releases its weights on cached steps too.
             h_nv = blk(
@@ -984,29 +1114,39 @@ def on_mount(
         if config.modality_audio_calibrator == "never_skip"
         else config.modality_audio_calibrator
     )
-    wants_modality_split = (
-        config.enable_taylorseer
-        and not config.enable_dmd
-        and (
-            eff_audio_cal not in (None, "same")
-            or config.modality_text_calibrator not in (None, "same")
+    video_cal = (config.calibrator_type or "").strip().lower() or None
+    has_calibrator = bool(
+        (
+            config.enable_taylorseer
+            or video_cal in ("taylorseer", "foca", "hicache", "brace", "plain")
         )
+        and not config.enable_dmd
+    )
+    wants_modality_split = has_calibrator and (
+        eff_audio_cal not in (None, "same")
+        or config.modality_text_calibrator not in (None, "same")
     )
     if wants_modality_split and hasattr(context_manager, "get_calibrator"):
         modality_calibrator = _Magi2ModalitySplitCalibrator(
             video_order=config.taylorseer_order,
+            video_mode=video_cal,
             audio_mode=eff_audio_cal,
             audio_alpha1=config.modality_audio_alpha1,
             audio_beta2=config.modality_audio_beta2,
             audio_schedule_shift=config.modality_audio_schedule_shift,
             text_mode=config.modality_text_calibrator,
             num_steps=config.num_inference_steps,
+            hicache_order=config.hicache_order,
+            hicache_sigma=config.hicache_sigma,
+            brace_capacity=config.brace_capacity,
+            brace_gamma=config.brace_gamma,
         )
         _attach_modality_split_calibrator(
             transformer, context_manager, modality_calibrator
         )
         if (
             not use_audio_never_skip
+            and video_cal in (None, "taylorseer")
             and transformer.size == 1
             and transformer._expert_prefetch is not None
             and transformer.config.num_stream == 4
@@ -1019,11 +1159,22 @@ def on_mount(
         logger.info("Attached %s on %s", modality_calibrator, model_name)
 
     if use_audio_never_skip:
+        kv_dtype = config.asym_kv_dtype
+        if getattr(transformer, "layerwise_offload_managers", None):
+            logger.warning(
+                "Magi2AsymCacheController (audio_never_skip=True) is active on a "
+                "layerwise-offloaded %s: replaying middle blocks for audio/text "
+                "tokens still streams offloaded weights on skipped video steps. "
+                "Consider audio_never_skip=False with modality-split FoCa/BRACE "
+                "calibration for full offload speedup.",
+                model_name,
+            )
         asym_ctrl = _Magi2AsymCacheController(
             num_steps=config.num_inference_steps,
             max_warmup_steps=config.max_warmup_steps,
             steps_computation_mask=config.steps_computation_mask,
             steps_computation_policy=config.steps_computation_policy,
+            kv_dtype=kv_dtype,
         )
         _attach_magi2_asym_cache_controller(
             transformer,
@@ -1033,7 +1184,8 @@ def on_mount(
             bn_blocks=config.Bn_compute_blocks,
         )
         logger.info(
-            "Attached Magi2AsymCacheController (audio_never_skip=True) on %s",
+            "Attached Magi2AsymCacheController (audio_never_skip=True, kv_dtype=%s) on %s",
+            kv_dtype,
             model_name,
         )
 
@@ -1049,6 +1201,12 @@ def prepare(transformer: torch.nn.Module, config: "CacheDitConfig", sp_group: An
         if mode not in _VALID_MODALITY_CALIBRATORS:
             choices = sorted(_VALID_MODALITY_CALIBRATORS - {None})
             raise ValueError(f"Unsupported {name} {mode!r}; expected one of {choices}.")
+    kv_dtype = str(config.asym_kv_dtype or "bf16").strip().lower()
+    if kv_dtype not in _VALID_ASYM_KV_DTYPES:
+        raise ValueError(
+            f"Unsupported asym_kv_dtype {config.asym_kv_dtype!r}; "
+            f"expected one of {sorted(_VALID_ASYM_KV_DTYPES)}."
+        )
     if sp_group is None and transformer.size > 1:
         return transformer.group
     return sp_group
