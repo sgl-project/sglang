@@ -116,6 +116,8 @@ class KVArgs:
     # PD sends a full copy of this Index-K state to each Decode DCP rank.
     dsa_index_k_replicated_on_decode: bool = False
     dsa_index_k_token_bytes: Optional[Tuple[int, int]] = None
+    # Index-K page layout chosen by this process; None without DSA index-K.
+    dsa_index_k_layout: Optional[str] = None
     ib_device: str
     gpu_id: int
     kv_head_num: int

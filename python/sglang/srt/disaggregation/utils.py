@@ -585,6 +585,29 @@ def check_state_wire(
     )
 
 
+def dsa_index_k_layout_mismatch(
+    prefill_layout: Optional[str], decode_layout: Optional[str]
+) -> Optional[str]:
+    """Reject PD roles that chose different DSA index-K page layouts.
+
+    DCP index-K relayout addresses individual keys, so a preshuffled prefill
+    feeding a token-major decode (or vice versa) transfers valid bytes that
+    decode reads as scrambled keys. A None layout marks a peer that predates
+    the registration field and is admitted as before.
+    """
+    if not prefill_layout or not decode_layout or prefill_layout == decode_layout:
+        return None
+    return (
+        f"DSA index-K layout mismatch: prefill={prefill_layout}, "
+        f"decode={decode_layout}. A preshuffled page tiles index-K keys "
+        "differently from the legacy token-major layout, so both roles must "
+        "make the same AITER preshuffle decision: use the same ROCm/AITER "
+        "image, Triton version, SGLANG_USE_AITER and "
+        "AITER_ENABLE_AOT_GLUON_PA_MQA_LOGITS settings on both sides "
+        "(same --page-size too)."
+    )
+
+
 def check_stage_state_wires(
     stage_wires: List[Optional[List[List[Optional[str]]]]],
     decode_wire: Optional[List[List[Optional[str]]]],
@@ -2113,6 +2136,7 @@ def setup_state_kv_args(
 
     kv_args.state_types = []
     kv_args.dsa_index_k_token_bytes = None
+    kv_args.dsa_index_k_layout = None
     kv_args.state_sub_pools = []
     kv_args.state_wire_keys = []
     kv_args.state_data_ptrs = []
@@ -2162,16 +2186,18 @@ def setup_state_kv_args(
         kv_args.dsa_kv_format = (
             f"{encoding}:{owner_view.kv_lora_rank}:{owner_view.qk_rope_head_dim}"
         )
-    if (
-        StateType.DSA in kv_args.state_types
-        and isinstance(owner_view, DSATokenToKVPool)
-        and owner_view.index_kpool == 1
+    if StateType.DSA in kv_args.state_types and isinstance(
+        owner_view, DSATokenToKVPool
     ):
-        key_bytes = owner_view.index_key_bytes_per_token
-        kv_args.dsa_index_k_token_bytes = (
-            key_bytes,
-            owner_view.index_bytes_per_token - key_bytes,
-        )
+        from sglang.srt.layers.attention.dsa.utils import dsa_index_k_layout
+
+        kv_args.dsa_index_k_layout = dsa_index_k_layout()
+        if owner_view.index_kpool == 1:
+            key_bytes = owner_view.index_key_bytes_per_token
+            kv_args.dsa_index_k_token_bytes = (
+                key_bytes,
+                owner_view.index_bytes_per_token - key_bytes,
+            )
     if corrector_context is not None:
         append_state_component(
             kv_args, StateType.CORRECTOR_RING, *corrector_context.buf_infos()

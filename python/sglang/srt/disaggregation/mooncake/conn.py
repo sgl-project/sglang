@@ -117,6 +117,7 @@ from sglang.srt.disaggregation.utils import (
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     draft_kv_ring_row_pairs,
+    dsa_index_k_layout_mismatch,
     first_kv_item_len,
     is_elided_entry,
     pp_local_result_key,
@@ -278,7 +279,8 @@ def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
-    supported_versions = {0: (0, 0), 1: (1, 1)}
+    # tv2 adds the DSA index-K layout to the REGISTER export.
+    supported_versions = {0: (0, 0), 1: (1, 2)}
     wire_bodies = mooncake_v1.BODIES
 
     # Implements teardown() below, so runtime PD role switching is supported.
@@ -1137,7 +1139,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """Keep the layout verdict on the registration used by each room."""
         kv_mismatch = self._kv_layout_mismatch(peer)
         fully_checked, state_mismatch = self._validate_peer_state_layout(peer)
-        mismatch = kv_mismatch or state_mismatch
+        index_k_mismatch = dsa_index_k_layout_mismatch(
+            getattr(self.kv_args, "dsa_index_k_layout", None),
+            peer.layout.dsa_index_k_layout,
+        )
+        mismatch = index_k_mismatch or kv_mismatch or state_mismatch
         self.check_peer_aux_buffer_count(peer.session_id, len(peer.keys.aux))
         return msgspec.structs.replace(
             peer,
@@ -4528,6 +4534,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 needs_full_draft_kv=self.decode_enable_radix_cache,
                 staging_total_size=staging_total_size,
                 staging_slot_layer_ids=list(staging_slots.get("slot_layer_ids") or []),
+                dsa_index_k_layout=getattr(self.kv_args, "dsa_index_k_layout", None),
             ),
         )
 
@@ -4537,7 +4544,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         if version.header_ver == 0:
             return self.build_receiver_registration_message()
-        body, blobs = mooncake_v1.encode_register(self._registration())
+        body, blobs = mooncake_v1.encode_register(
+            self._registration(), version.transport_ver
+        )
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_transfer_frames(

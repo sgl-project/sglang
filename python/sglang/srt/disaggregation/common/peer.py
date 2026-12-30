@@ -42,6 +42,9 @@ class PeerLayout(msgspec.Struct, frozen=True):
     # Decode with a radix cache reuses draft KV beyond the sliding window;
     # a decode that does not say otherwise gets every draft page.
     needs_full_draft_kv: bool = True
+    # Decode's DSA index-K page layout ("token_major" / "preshuffle16"); None
+    # when the peer predates the field or has no DSA index-K.
+    dsa_index_k_layout: Optional[str] = None
 
 
 class Peer(msgspec.Struct, frozen=True, eq=False, weakref=True):

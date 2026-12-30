@@ -94,6 +94,7 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
+    dsa_index_k_layout_mismatch,
     pp_sync_polls,
     should_send_replicated_state,
 )
@@ -3524,6 +3525,37 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
         self.assertEqual(kv_ptrs, [0x1000, 0x2000])
 
 
+class TestDsaIndexKLayoutAgreement(CustomTestCase):
+    """PD rejects roles whose DSA index-K page layouts differ."""
+
+    def test_matching_layouts_pass(self):
+        for layout in ("token_major", "preshuffle16"):
+            with self.subTest(layout=layout):
+                self.assertIsNone(dsa_index_k_layout_mismatch(layout, layout))
+
+    def test_mismatch_names_both_layouts_and_causes(self):
+        for prefill, decode in (
+            ("preshuffle16", "token_major"),
+            ("token_major", "preshuffle16"),
+        ):
+            with self.subTest(prefill=prefill, decode=decode):
+                reason = dsa_index_k_layout_mismatch(prefill, decode)
+                self.assertIsNotNone(reason)
+                self.assertIn(f"prefill={prefill}", reason)
+                self.assertIn(f"decode={decode}", reason)
+                self.assertIn("AITER_ENABLE_AOT_GLUON_PA_MQA_LOGITS", reason)
+                self.assertIn("--page-size", reason)
+
+    def test_missing_legacy_layout_is_admitted(self):
+        for prefill, decode in (
+            ("preshuffle16", None),
+            (None, "token_major"),
+            (None, None),
+        ):
+            with self.subTest(prefill=prefill, decode=decode):
+                self.assertIsNone(dsa_index_k_layout_mismatch(prefill, decode))
+
+
 class TestMooncakePPStaging(unittest.TestCase):
     @staticmethod
     def _send_two_layer_stage(
@@ -3629,6 +3661,7 @@ class _RegistrationWireTests:
     """REGISTER and TRANSFER behavior shared by the Mooncake and NIXL listeners."""
 
     HV1_TV1 = WireVersion(header_ver=1, transport_ver=1)
+    HV1_TV2 = WireVersion(header_ver=1, transport_ver=2)
 
     def _receive(self, prefill, frames):
         parsed = prefill._parse_prefill_inbound(frames)
@@ -3877,7 +3910,7 @@ class TestMooncakeWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
             with self.subTest(staging=staging):
                 manager = self._manager(staging=staging)
                 infos = []
-                for version in (LEGACY_WIRE, self.HV1_TV1):
+                for version in (LEGACY_WIRE, self.HV1_TV1, self.HV1_TV2):
                     frames = manager.build_registration_frames(version=version)
                     info = manager._parse_prefill_inbound(frames)
                     self.assertIsInstance(info, KVArgsRegisterInfo)
@@ -3886,6 +3919,7 @@ class TestMooncakeWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
                     )
                     infos.append(info)
                 self.assertEqual(infos[0], infos[1])
+                self.assertEqual(infos[0], infos[2])
                 info = infos[1]
                 self.assertEqual(info.session_id, "10.0.0.2:16000")
                 self.assertEqual(info.layout.aux_item_lens, [64])
@@ -3925,6 +3959,44 @@ class TestMooncakeWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
             strategy, chunk, req, peer, chunk.prefill_kv_indices, None, FastQueue()
         )
         self.assertEqual(result, (-1, True) if deferred else (0, False))
+
+    def test_registration_carries_index_k_layout_in_tv2(self):
+        decode = self._manager()
+        decode.kv_args.dsa_index_k_layout = "preshuffle16"
+
+        legacy = decode._parse_prefill_inbound(
+            decode.build_registration_frames(version=LEGACY_WIRE)
+        )
+        tv1 = decode._parse_prefill_inbound(
+            decode.build_registration_frames(version=self.HV1_TV1)
+        )
+        tv2 = decode._parse_prefill_inbound(
+            decode.build_registration_frames(version=self.HV1_TV2)
+        )
+
+        self.assertEqual(legacy.layout.dsa_index_k_layout, "preshuffle16")
+        # tv1 predates the field: negotiate down and the old peer sees no change.
+        self.assertIsNone(tv1.layout.dsa_index_k_layout)
+        self.assertEqual(tv2.layout.dsa_index_k_layout, "preshuffle16")
+        # A decode that predates the field omits the trailing legacy frame.
+        legacy_frames = decode.build_registration_frames(version=LEGACY_WIRE)
+        old_decode = decode._parse_prefill_inbound(legacy_frames[:-1])
+        self.assertIsNone(old_decode.layout.dsa_index_k_layout)
+
+    def test_registration_rejects_mismatched_index_k_layout(self):
+        decode = self._manager()
+        decode.kv_args.dsa_index_k_layout = "preshuffle16"
+        prefill = self._prefill_manager()
+        prefill.kv_args.dsa_index_k_layout = "token_major"
+
+        frames = decode.build_registration_frames(version=self.HV1_TV2)
+        prefill._on_prefill_inbound(prefill._parse_prefill_inbound(frames))
+
+        (peer,) = prefill._peers.values()
+        self.assertIsNotNone(peer.layout_rejection)
+        self.assertIn("prefill=token_major", peer.layout_rejection)
+        self.assertIn("decode=preshuffle16", peer.layout_rejection)
+        self.assertFalse(peer.state_strides_validated)
 
     def test_encode_register_rejects_mismatched_exported_bases(self):
         keys = BufferKeys.for_buffers([0, 0], [0], [[0]])

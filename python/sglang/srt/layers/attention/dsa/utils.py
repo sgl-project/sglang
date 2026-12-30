@@ -151,6 +151,20 @@ def hadamard_preserved(indexer) -> bool:
 INDEXER_K_CACHE_PRESHUFFLE_TILE = 16
 
 
+def dsa_index_k_layout() -> str:
+    """Name the index-K page layout this runtime allocates and relays.
+
+    A preshuffled page tiles keys as
+    ``[token / tile][byte / tile][token % tile][tile bytes]`` instead of the
+    legacy token-major order. The choice is local to each process's AITER /
+    Triton build, so PD roles publish this value and reject a peer whose
+    layout differs.
+    """
+    if aiter_can_use_preshuffle_paged_mqa():
+        return f"preshuffle{INDEXER_K_CACHE_PRESHUFFLE_TILE}"
+    return "token_major"
+
+
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 

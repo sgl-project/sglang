@@ -6,7 +6,7 @@ TransferInfo, AuxData), as ``wire.legacy`` does for legacy frames.
 
 from __future__ import annotations
 
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import msgspec
 
@@ -27,11 +27,15 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 )
 from sglang.srt.disaggregation.mooncake.wire.legacy import AuxData
 
+# TV2 adds the DSA index-K layout to the REGISTER export. All message bodies
+# and the TV1 export remain byte-compatible with their original versions.
 TRANSPORT_VER = 1
 
 BODIES = {
     **common_v1.shared_bodies(TRANSPORT_VER),
+    **common_v1.shared_bodies(2),
     (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
+    (MsgType.AUX_DATA, 2): WireAuxData,
 }
 
 
@@ -50,17 +54,23 @@ class MooncakeExport(
     bases: List[int]
 
 
+class MooncakeExportV2(MooncakeExport):
+    dsa_index_k_layout: Optional[str] = None
+
+
 _export_encoder = msgspec.msgpack.Encoder()
 _export_decoder = msgspec.msgpack.Decoder(MooncakeExport)
+_export_v2_decoder = msgspec.msgpack.Decoder(MooncakeExportV2)
 
 
 def encode_export(export: MooncakeExport) -> bytes:
     return _export_encoder.encode(export)
 
 
-def decode_export(buf: bytes) -> MooncakeExport:
+def decode_export(buf: bytes, transport_ver: int = 1) -> MooncakeExport:
     try:
-        return _export_decoder.decode(buf)
+        decoder = _export_v2_decoder if transport_ver == 2 else _export_decoder
+        return decoder.decode(buf)
     except ValueError as e:
         raise WireError(f"REGISTER export does not decode: {e}") from e
 
@@ -69,7 +79,7 @@ def decode_export(buf: bytes) -> MooncakeExport:
 
 
 def encode_register(
-    registration: KVArgsRegisterInfo,
+    registration: KVArgsRegisterInfo, transport_ver: int = 1
 ) -> Tuple[WireRegister, List[bytes]]:
     """The decode rank's own registration: the body and its export blob."""
     layout = registration.layout
@@ -108,8 +118,15 @@ def encode_register(
         staging_total_size=layout.staging_total_size,
         staging_slot_layer_ids=layout.staging_slot_layer_ids,
     )
-    export = MooncakeExport(
-        session_id=registration.desc.session_id, bases=registration.desc.bases
+    export_type = MooncakeExportV2 if transport_ver == 2 else MooncakeExport
+    export = export_type(
+        session_id=registration.desc.session_id,
+        bases=registration.desc.bases,
+        **(
+            {"dsa_index_k_layout": layout.dsa_index_k_layout}
+            if transport_ver == 2
+            else {}
+        ),
     )
     return register, [encode_export(export)]
 
@@ -118,7 +135,7 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
     """Raises WireError when the export does not decode or its bases do not
     match the WireRegister's counts."""
     register: WireRegister = inbound.body
-    export = decode_export(inbound.blob(register.export))
+    export = decode_export(inbound.blob(register.export), inbound.version.transport_ver)
     bases = common_v1.split_register_bases(register, export.bases)
     return KVArgsRegisterInfo(
         endpoint=register.host,
@@ -144,6 +161,11 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
             num_draft_entries=register.num_draft_entries,
             needs_full_draft_kv=register.needs_full_draft_kv,
             staging_slot_layer_ids=register.staging_slot_layer_ids,
+            dsa_index_k_layout=(
+                export.dsa_index_k_layout
+                if isinstance(export, MooncakeExportV2)
+                else None
+            ),
         ),
     )
 
