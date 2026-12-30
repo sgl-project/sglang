@@ -358,14 +358,15 @@ inline void quantize_row_uint8_asym_avx512(
 
   int64_t k = 0;
   for (; k + 32 <= K; k += 32) {
-    __m512i va = _mm512_loadu_si512((const void*)(A + k));
+    __m256i h0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + k));
+    __m256i h1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + k + 16));
     __m512 va0, va1;
     if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
-      va0 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(va, 0));
-      va1 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(va, 1));
+      va0 = CVT_BF16_TO_FP32(h0);
+      va1 = CVT_BF16_TO_FP32(h1);
     } else {
-      va0 = CVT_FP16_TO_FP32(_mm512_extracti32x8_epi32(va, 0));
-      va1 = CVT_FP16_TO_FP32(_mm512_extracti32x8_epi32(va, 1));
+      va0 = CVT_FP16_TO_FP32(h0);
+      va1 = CVT_FP16_TO_FP32(h1);
     }
     vmin0 = _mm512_min_ps(vmin0, va0);
     vmin1 = _mm512_min_ps(vmin1, va1);
@@ -391,22 +392,22 @@ inline void quantize_row_uint8_asym_avx512(
 
   k = 0;
   for (; k + 32 <= K; k += 32) {
-    __m512i va = _mm512_loadu_si512((const void*)(A + k));
+    __m256i h0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + k));
+    __m256i h1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(A + k + 16));
     __m512 va0, va1;
     if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
-      va0 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(va, 0));
-      va1 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(va, 1));
+      va0 = CVT_BF16_TO_FP32(h0);
+      va1 = CVT_BF16_TO_FP32(h1);
     } else {
-      va0 = CVT_FP16_TO_FP32(_mm512_extracti32x8_epi32(va, 0));
-      va1 = CVT_FP16_TO_FP32(_mm512_extracti32x8_epi32(va, 1));
+      va0 = CVT_FP16_TO_FP32(h0);
+      va1 = CVT_FP16_TO_FP32(h1);
     }
-    va0 = _mm512_roundscale_ps(_mm512_fmadd_ps(va0, vd, vzp), (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-    va1 = _mm512_roundscale_ps(_mm512_fmadd_ps(va1, vd, vzp), (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-    __m512i vi0 = _mm512_max_epi32(_mm512_cvtps_epi32(va0), vzero);
-    __m512i vi1 = _mm512_max_epi32(_mm512_cvtps_epi32(va1), vzero);
-    __m128i i0 = _mm512_cvtusepi32_epi8(vi0);
-    __m128i i1 = _mm512_cvtusepi32_epi8(vi1);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(Aq + k), _mm256_set_m128i(i1, i0));
+    __m512i vi0 = _mm512_max_epi32(
+        _mm512_cvt_roundps_epi32(_mm512_fmadd_ps(va0, vd, vzp), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), vzero);
+    __m512i vi1 = _mm512_max_epi32(
+        _mm512_cvt_roundps_epi32(_mm512_fmadd_ps(va1, vd, vzp), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), vzero);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(Aq + k), _mm512_cvtusepi32_epi8(vi0));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(Aq + k + 16), _mm512_cvtusepi32_epi8(vi1));
   }
   for (; k < K; ++k) {
     const float q = std::nearbyint(static_cast<float>(A[k]) * inv_scale + zp_f);
@@ -719,6 +720,15 @@ inline __attribute__((always_inline)) __m512 _mm512_fexp_u20_ps(const __m512 val
   return _mm512_castsi512_ps(casted_integer);
 }
 
+// Full-precision (23-bit) reciprocal via rcp14 + 1 Newton-Raphson step (~2x faster than vdivps).
+// Keeps plain rcp14 on non-finite/zero lanes where 2 - x * r would produce NaN (e.g. inf * 0).
+inline __attribute__((always_inline)) __m512 _mm512_rcp14_nr_ps(__m512 x) {
+  __m512 r = _mm512_rcp14_ps(x);
+  __m512 corr = _mm512_fnmadd_ps(x, r, _mm512_set1_ps(2.0f));
+  __mmask16 valid = _mm512_cmp_ps_mask(corr, _mm512_setzero_ps(), _CMP_GT_OQ);
+  return _mm512_mask_mul_ps(r, valid, r, corr);
+}
+
 // sigmoid(x) = 1 / (1 + exp(-x)); avoid vdivps via rcp14
 inline __attribute__((always_inline)) __m512 _mm512_rcp14_sigmoid_ps(__m512 x) {
   __m512 minus_x = _mm512_xor_ps(_mm512_set1_ps(-0.f), x);
@@ -764,6 +774,16 @@ inline at::vec::Vectorized<float> fast_gelu(const at::vec::Vectorized<float>& x)
   return half * x * (one + (x * inv_sqrt2).erf());
 }
 
+// tanh-approximated gelu, matching torch.nn.functional.gelu(approximate="tanh"):
+// 0.5 * x * (1 + tanh(u)) = x * sigmoid(2 * u), where 2 * u = x * (c0 + c1 * x^2)
+inline at::vec::Vectorized<float> fast_gelu_tanh(const at::vec::Vectorized<float>& x) {
+  using fVec = at::vec::Vectorized<float>;
+  const fVec c0(1.5957691216057308f);   // 2 * sqrt(2 / pi)
+  const fVec c1(0.07135481627260025f);  // 2 * sqrt(2 / pi) * 0.044715
+  fVec two_u = x * at::vec::fmadd(c1, x * x, c0);
+  return x * fast_sigmoid(two_u);
+}
+
 inline at::vec::Vectorized<float>
 fast_sigmoid_glu(const at::vec::Vectorized<float>& x, const at::vec::Vectorized<float>& alpha) {
 #if defined(CPU_CAPABILITY_AVX512)
@@ -771,6 +791,19 @@ fast_sigmoid_glu(const at::vec::Vectorized<float>& x, const at::vec::Vectorized<
 #else
   return x * fast_sigmoid(x * alpha);
 #endif
+}
+
+inline float fast_softplus(float x, float threshold = 20.f) {
+  return x <= threshold ? std::log1p(std::exp(x)) : x;
+}
+
+inline at::vec::Vectorized<float> fast_softplus(const at::vec::Vectorized<float>& x, float threshold = 20.f) {
+  using fVec = at::vec::Vectorized<float>;
+  const fVec mask_hi = x > fVec(threshold);
+  const fVec mask_lo = x < fVec(-threshold);
+  const fVec expx = x.exp_u20();
+  const fVec log1pex = (expx + fVec(1.f)).log();
+  return fVec::blendv(fVec::blendv(log1pex, expx, mask_lo), x, mask_hi);
 }
 
 }  // anonymous namespace

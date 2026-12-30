@@ -132,11 +132,34 @@ When running `sglang.multimodal_gen.benchmarks.bench_serving`, pass `--api-key`
 or set `OPENAI_API_KEY` for inference requests. Profiling with `--profile` also
 requires `--admin-api-key` or `SGLANG_ADMIN_API_KEY`.
 
-Keep internal scheduler ports on a trusted network: they use Python pickle,
-not an authenticated public API. On a monolithic scheduler, malformed payloads
-in valid request envelopes receive an error without discarding other requests
-received in the same poll.
-This isolation does not make untrusted pickle safe or recover from GPU failures.
+Keep internal scheduler ports on a trusted network. The scheduler accepts
+versioned MessagePack messages without peer authentication. Drain pending work
+and upgrade the frontend, scheduler, and workers together. Old pickle messages
+are rejected. A monolithic scheduler returns a per-request error for a malformed
+payload in a valid envelope and continues processing other requests in that poll.
+
+For `/update_weights_from_tensor`, encode each rank's named tensors with
+`encode_named_tensors(named_tensors, output_str=True)` from
+`sglang.multimodal_gen.runtime.post_training.weight_wire`. Pass the resulting
+base64 strings in the `serialized_named_tensors` JSON array. Use one entry for
+weights shared within a single replica (`dp_size=1`), or call the encoder
+separately for each GPU (passing `payload_gpu_uuids` when `dp_size > 1`).
+
+On the same host, CUDA weights use PyTorch CUDA IPC. Only the handle and tensor
+metadata travel in MessagePack, and shared replica broadcasts stream one tensor
+at a time to bound extra GPU memory to the largest tensor. Keep the producer
+process alive and the weights unchanged until the authenticated update returns.
+Encode a fresh payload for each update, including retries. A single CUDA IPC
+payload cannot be shared across `dp_size > 1` replicas; supply one payload per
+GPU or pass `use_cuda_ipc=False`. If a request fails before any worker opens a
+handle (for example, an HTTP 400 response with `cuda_ipc_handles_opened: false`
+or a client send failure), call `release_unopened_cuda_weights(payload)` from
+`sglang.multimodal_gen.runtime.post_training.weight_wire` on the producer so
+unconsumed IPC references do not keep allocations pinned. See [PyTorch CUDA tensor sharing](https://docs.pytorch.org/docs/stable/multiprocessing.html#sharing-cuda-tensors).
+
+For remote workers or environments without CUDA IPC, pass `use_cuda_ipc=False`.
+This sends the tensor bytes inline and incurs a host copy and base64 expansion.
+CPU weights always travel inline.
 
 ### Disaggregated serving
 
@@ -369,7 +392,10 @@ only be used for smaller validated shapes.
 
 ### Offline action-conditioned video
 
-For ABot-World Iris, use `WASD` for movement and `IJKL` for the camera.
+ABot-World Iris generates video from one initial image and a sequence of
+keyboard actions. Use `WASD` for movement and `IJKL` for the camera.
+Keep the checkpoint defaults of four denoising steps and guidance scale 1.
+The offline pipeline requires TP and SP of 1 and does not support CFG parallelism.
 Supply one string of held keys per action block. Each block
 adds 12 video frames after the initial image. Use `""` to release all keys or
 combine simultaneous keys, for example `"WD"`. The following `iris.yaml`
@@ -826,6 +852,18 @@ For Wan2.1, LightX2V's `lightx2v/Autoencoders/lighttaew2_1_v2.safetensors`
 with `--light-decoder-arch lighttaew2_1` is closer to the VAE than `taew2_1`.
 Its checkpoints read the latents before the model's normalization, so they
 need their own architecture name; loading one under `taew2_1` decodes garbage.
+
+MiniMax-H3 also supports the pruned [LightVAE](https://github.com/ModelTC/LightVAE)
+video decoder:
+
+```bash
+--light-decoder-arch lightvae --light-decoder-path lightx2v/LightVAE/lightvae-lite-h3-decoder.safetensors
+```
+
+Select it with `"vae_decoder": "light"` in the request. The full H3 VAE remains
+available with `"vae_decoder": "full"`. LightVAE uses the model's video VAE
+configuration and decode precision, retains the native temporal/spatial tiling,
+and does not require the LightVAE Python package. Use the non-INT8 decoder file.
 
 Other architectures need `--light-decoder-arch`: `taesd`, `taesdxl`, `taesd3`,
 `taeqi2_1` and `taehv1_5`. A pipeline whose decoding stage cannot use a light
