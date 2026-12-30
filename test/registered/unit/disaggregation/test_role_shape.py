@@ -617,13 +617,13 @@ class OneRank(Stubbed):
         )
 
         def capture():
-            LOG.append(("draft graphs", s.draft_worker._decode_graph_allowed))
+            LOG.append(("draft graphs", s.spec_worker._decode_graph_allowed))
             runner.decode_cuda_graph_runner = object()
 
-        s.draft_worker = types.SimpleNamespace(
+        s.spec_worker = types.SimpleNamespace(
             _decode_graph_allowed=False,
             init_cuda_graphs=capture,
-            _draft_model_runners=lambda: (runner, types.SimpleNamespace(model=None)),
+            draft_model_runners=lambda: (runner, types.SimpleNamespace(model=None)),
         )
         self.assertEqual(shape._draft_runners(s), [runner])
         for phase in ("stage", "commit"):

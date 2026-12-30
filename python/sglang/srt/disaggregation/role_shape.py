@@ -638,13 +638,11 @@ def activate(scheduler, face) -> None:
 
 def _draft_runners(scheduler) -> List[Any]:
     """The model runners of the draft models, if the engine decodes speculatively with any."""
-    worker = getattr(scheduler, "draft_worker", None)
+    worker = getattr(scheduler, "spec_worker", None)
     if worker is None:
         return []
     return [
-        r
-        for r in worker._draft_model_runners()
-        if getattr(r, "model", None) is not None
+        r for r in worker.draft_model_runners() if getattr(r, "model", None) is not None
     ]
 
 
@@ -959,7 +957,7 @@ def _draft_graphs(scheduler) -> None:
     inside the draft's scopes). Once: a captured graph stays. Without this the engine that changed role decodes
     slower than one launched as decode."""
     worker, runners = (
-        getattr(scheduler, "draft_worker", None),
+        getattr(scheduler, "spec_worker", None),
         _draft_runners(scheduler),
     )
     if not runners or not hasattr(worker, "_decode_graph_allowed"):
