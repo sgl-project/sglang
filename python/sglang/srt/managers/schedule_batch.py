@@ -1395,12 +1395,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 reqs_to_exclude = [reqs_to_exclude]
             elif reqs_to_exclude is None:
                 reqs_to_exclude = []
+            # reqs_to_exclude is a list; membership checks below are O(len) each.
+            # Req uses identity equality, so an id set keeps filtering O(n + m).
+            exclude_ids = {id(r) for r in reqs_to_exclude} if reqs_to_exclude else None
             keep_indices = [
                 i
                 for i in range(len(self.reqs))
                 if not self.reqs[i].finished()
                 and not beam_launch_complete(self.reqs[i])
-                and self.reqs[i] not in reqs_to_exclude
+                and (exclude_ids is None or id(self.reqs[i]) not in exclude_ids)
             ]
             unchanged = len(keep_indices) == len(self.reqs)
         else:
