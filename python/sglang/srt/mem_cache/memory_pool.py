@@ -6328,6 +6328,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 and n <= cfg["num_locs_upper"]
                 and tgt.device == src.device == ptrs.device
             ):
+                if cfg["bytes_per_tile"] == 128 and n > 64:
+                    cfg = {**cfg, "num_warps": 8}
                 copy_all_layer_kv_cache_func(
                     ptrs,
                     strides,

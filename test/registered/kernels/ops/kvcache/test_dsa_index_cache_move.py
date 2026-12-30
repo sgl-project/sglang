@@ -88,10 +88,22 @@ def test_dsa_cache_move(source_slots, use_fp4_indexer):
     torch.testing.assert_close(pool.get_index_k_with_scale_buffer(0), expected)
 
 
-@pytest.mark.parametrize("fp4, vmm", [(False, False), (False, True), (True, False)])
-def test_mla_move_cycle(fp4, vmm):
+@pytest.mark.parametrize(
+    "fp4, vmm, kv_dim, tile, base_warps",
+    [
+        (False, False, 576, 128, 4),
+        (False, True, 576, 128, 4),
+        (True, False, 576, 128, 4),
+        (False, False, 2048, 256, 4),
+        (False, False, 4096, 512, 8),
+    ],
+    ids=["bf16", "bf16-vmm", "fp4", "bf16-4096B", "bf16-8192B"],
+)
+def test_mla_move_cycle(fp4, vmm, kv_dim, tile, base_warps):
+    """Padded slots count toward launch size, and warp overrides must stay local."""
     from unittest.mock import patch
 
+    from sglang.kernels.ops.kvcache import cache_move
     from sglang.srt.mem_cache import memory_pool as mp
 
     cls = mp.MLATokenToKVPoolFP4 if fp4 else mp.MLATokenToKVPool
@@ -99,7 +111,7 @@ def test_mla_move_cycle(fp4, vmm):
         size=256,
         page_size=64,
         dtype=torch.float4_e2m1fn_x2 if fp4 else torch.bfloat16,
-        kv_lora_rank=512,
+        kv_lora_rank=kv_dim - 64,
         qk_rope_head_dim=64,
         layer_num=2,
         device="cuda",
@@ -109,18 +121,38 @@ def test_mla_move_cycle(fp4, vmm):
     buffers = pool.kv_buffer + (pool.kv_scale_buffer or [])
     for buf in buffers:
         buf.view(torch.uint8).random_(256)
-    # Splitting after 128 would overwrite slot 129 before the final read.
-    for n, calls in ((128, 1), (129, 0)):
-        src = torch.arange(1, n + 1, device="cuda", dtype=torch.int32)
+    kernel = cache_move.copy_all_layer_kv_cache_tiled
+    if tile == 128:
+        cases = (
+            (64, 64, 64, base_warps),
+            (32, 65, 128, 8),
+            (65, 65, 128, 8),
+            (128, 128, 128, 8),
+            (129, 129, None, None),
+            (64, 64, 64, base_warps),
+        )
+    else:
+        cases = ((64, 64, 64, base_warps), (65, 65, None, None))
+    for real, n, upper, warps in cases:
+        src = torch.arange(1, real + 1, device="cuda", dtype=torch.int32)
         dst = src.roll(-1).long()
         expected = [buf.view(torch.uint8).clone() for buf in buffers]
         for buf in expected:
             buf[dst] = buf[src]
-        with patch.object(
-            mp, "copy_all_layer_kv_cache_func", wraps=mp.copy_all_layer_kv_cache_func
-        ) as move:
+        if real < n:
+            src = torch.cat((src, src.new_zeros(n - real)))
+            dst = torch.cat((dst, dst.new_zeros(n - real)))
+        with patch.object(kernel, "run", wraps=kernel.run) as launch:
             pool.move_kv_cache(dst, src)
-            assert move.call_count == calls
+        if warps is None:
+            launch.assert_not_called()
+        else:
+            launch.assert_called_once()
+            args, kwargs = launch.call_args
+            assert args[4:6] == (n, upper)
+            assert kwargs["BYTES_PER_TILE"] == tile
+            assert kwargs["num_warps"] == warps
+            assert kwargs["SNAPSHOT"] is True
         for buf, want in zip(buffers, expected, strict=True):
             assert torch.equal(buf.view(torch.uint8), want)
 
