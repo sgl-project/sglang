@@ -131,23 +131,21 @@ class SGLangCheckpointEngineWorkerExtensionImpl(SGLangCheckpointEngineWorkerExte
         """Get the post-processing hook after weight loading."""
 
         def post_hook():
-            # Perform post-processing after weight loading similar to DefaultModelLoader
+            # Perform post-processing after weight loading in the canonical
+            # DefaultModelLoader / end_weight_update order: model post-load
+            # (before kernel repacking) followed by quantization post-processing.
             try:
-                from sglang.srt.model_loader.loader import device_loading_context
+                from sglang.srt.model_loader.loader import (
+                    DefaultModelLoader,
+                    flush_deferred_post_load,
+                )
 
-                # Process quantization methods after loading weights
-                for _, module in self.model_runner.model.named_modules():
-                    quant_method = getattr(module, "quant_method", None)
-                    if quant_method is not None:
-                        # Move parameters to device if needed for quantization processing
-                        target_device = torch.device(
-                            get_device(), get_device_module().current_device()
-                        )
-                        with device_loading_context(module, target_device):
-                            quant_method.process_weights_after_loading(module)
-                # Call model-specific post-loading hook if available
-                if hasattr(self.model_runner.model, "post_load_weights"):
-                    self.model_runner.model.post_load_weights()
+                model = self.model_runner.model
+                target_device = torch.device(
+                    get_device(), get_device_module().current_device()
+                )
+                flush_deferred_post_load(model, force_root=True)
+                DefaultModelLoader.postprocess_weights(model, target_device)
             except Exception as e:
                 logger.warning(f"Post-hook processing failed: {e}")
 
