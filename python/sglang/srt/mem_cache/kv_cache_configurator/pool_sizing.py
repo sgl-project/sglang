@@ -447,11 +447,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             )
 
         if is_deepseek_dsa(draft_mc.hf_config):
-            if (
-                self._fused_sparse_kv
-                or draft_dtype != kvc.kv_cache_dtype
-                or (draft_dtype_str == "mxfp4") != (self.kv_cache_dtype_str == "mxfp4")
-            ):
+            if self._fused_sparse_kv or draft_dtype != kvc.kv_cache_dtype:
                 # Size full draft rows when the target stores only index-K or
                 # the KV dtypes differ.
                 draft_kv_size = (
