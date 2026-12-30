@@ -1719,9 +1719,9 @@ class EngramEmbedding(nn.Module):
         dst = param.data[rows] if self._shared else param.data
         return rows, dst
 
-    def cpu_row_slice_target(
+    def cpu_offload_target(
         self, param: nn.Parameter
-    ) -> Optional[tuple[tuple[int, int], torch.Tensor]]:
+    ) -> Optional[tuple[Optional[tuple[int, int]], torch.Tensor]]:
         if (
             self.weight.device.type != "cpu"
             or self.weight.dtype == torch.int8
@@ -1729,7 +1729,13 @@ class EngramEmbedding(nn.Module):
         ):
             return None
         rows, dst = self._local_row_slice_and_dst(param)
-        return (rows.start, rows.stop), dst
+        is_full_table = (
+            rows.start == 0
+            and rows.stop == param.shape[0]
+            and (self._shared or self.tp_size == 1)
+        )
+        row_slice = None if is_full_table else (rows.start, rows.stop)
+        return row_slice, dst
 
     def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         rows, dst = self._local_row_slice_and_dst(param)

@@ -1,15 +1,18 @@
-"""RunAI Model Streamer orchestration for CPU-offloaded row-sharded tables.
+"""RunAI Model Streamer orchestration for CPU-offloaded tensors.
 
-Layers with contiguous CPU row-sharded tables (e.g. ``EngramEmbedding``) expose
-``cpu_row_slice_target(param) -> ((row_start, row_end), dst)`` without importing
-any model loader. When ``RunaiModelStreamerLoader`` runs, it discovers those
-parameters on demand and:
+Layers with CPU-offloaded parameters (e.g. ``EngramEmbedding`` in per-rank
+sharded or ``per_node`` mode) expose
+``cpu_offload_target(param) -> (row_slice, dst)`` without importing any model
+loader, where ``row_slice`` is a dim-0 ``(row_start, row_end)`` range or
+``None`` for the entire tensor. When ``RunaiModelStreamerLoader`` runs, it
+discovers those parameters on demand and:
 
 * drops CPU-only shards from the GPU (distributed) ``SafetensorsStreamer`` pass
   and passes ``exclude_tensor_names`` on mixed shards, so giant CPU tables never
   inflate the GPU ring sizing floor;
-* streams only this rank's dim-0 row range via ``SafetensorsStreamer`` with
-  ``tensor_slices`` into the caller's CPU buffer, concurrently with the GPU pass.
+* streams each rank's CPU targets via ``SafetensorsStreamer`` (with
+  ``tensor_slices`` when sliced, or whole-tensor ``tensor_names`` otherwise)
+  into the caller's CPU buffer, concurrently with the GPU pass.
 """
 
 import json
@@ -42,14 +45,15 @@ from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
 
 @runtime_checkable
-class CpuRowSliceProvider(Protocol):
-    def cpu_row_slice_target(
+class CpuOffloadTargetProvider(Protocol):
+    def cpu_offload_target(
         self, param: nn.Parameter
-    ) -> Optional[Tuple[Tuple[int, int], torch.Tensor]]: ...
+    ) -> Optional[Tuple[Optional[Tuple[int, int]], torch.Tensor]]: ...
 
 
-class RunaiCpuSliceLoadSpec(msgspec.Struct, frozen=True):
-    row_slice: Tuple[int, int]
+class RunaiCpuLoadSpec(msgspec.Struct, frozen=True):
+    # Dim-0 [start, end) row range to read, or None for the entire tensor.
+    row_slice: Optional[Tuple[int, int]]
     # View of the parameter's CPU storage; must stay valid while loading.
     dst: torch.Tensor
 
@@ -59,7 +63,7 @@ class _CpuOffloadPlan(msgspec.Struct, frozen=True):
     gpu_files: Tuple[str, ...]
     exclude_tensor_names: Optional[Tuple[str, ...]]
     # CPU pass inputs are rank-local: ckpt_name -> (shard_path, spec).
-    cpu_slices: Dict[str, Tuple[str, RunaiCpuSliceLoadSpec]]
+    cpu_targets: Dict[str, Tuple[str, RunaiCpuLoadSpec]]
 
 
 def _load_index_weight_map(
@@ -103,17 +107,17 @@ def _resolve_indexed_entries(
     return entries, indexed_paths
 
 
-def _collect_cpu_slice_params(
+def _collect_cpu_load_params(
     model: Optional[nn.Module],
-) -> Dict[str, RunaiCpuSliceLoadSpec]:
+) -> Dict[str, RunaiCpuLoadSpec]:
     if model is None:
         return {}
-    specs: Dict[str, RunaiCpuSliceLoadSpec] = {}
+    specs: Dict[str, RunaiCpuLoadSpec] = {}
     for mod_name, module in model.named_modules():
-        if not isinstance(module, CpuRowSliceProvider):
+        if not isinstance(module, CpuOffloadTargetProvider):
             continue
         for param_name, param in module.named_parameters(recurse=False):
-            target = module.cpu_row_slice_target(param)
+            target = module.cpu_offload_target(param)
             if target is None:
                 continue
             row_slice, dst = target
@@ -123,26 +127,28 @@ def _collect_cpu_slice_params(
                 or not dst.is_contiguous()
             ):
                 continue
-            row_start, row_end = row_slice
-            if (
-                row_start < 0
-                or row_end < row_start
-                or (row_end - row_start) != dst.shape[0]
-            ):
-                raise ValueError(
-                    f"Invalid RunAI CPU row slice {row_slice} for "
-                    f"destination shape {tuple(dst.shape)}"
-                )
+            if row_slice is not None:
+                row_start, row_end = row_slice
+                if (
+                    dst.ndim == 0
+                    or row_start < 0
+                    or row_end < row_start
+                    or (row_end - row_start) != dst.shape[0]
+                ):
+                    raise ValueError(
+                        f"Invalid RunAI CPU row slice {row_slice} for "
+                        f"destination shape {tuple(dst.shape)}"
+                    )
             full_name = f"{mod_name}.{param_name}" if mod_name else param_name
-            specs[full_name] = RunaiCpuSliceLoadSpec(row_slice=row_slice, dst=dst)
+            specs[full_name] = RunaiCpuLoadSpec(row_slice=row_slice, dst=dst)
     return specs
 
 
-def _match_cpu_slice_spec(
+def _match_cpu_load_spec(
     ckpt_name: str,
     prefix: str,
-    specs: Dict[str, RunaiCpuSliceLoadSpec],
-) -> Optional[RunaiCpuSliceLoadSpec]:
+    specs: Dict[str, RunaiCpuLoadSpec],
+) -> Optional[RunaiCpuLoadSpec]:
     prefixed = prefix + ckpt_name
     spec = specs.get(prefixed)
     if spec is not None:
@@ -182,7 +188,7 @@ def _plan_cpu_offload(
     hf_weights_files: Sequence[str],
     entries: Sequence[Tuple[str, str]],
     indexed_paths: Set[str],
-    local_cpu: Dict[str, Tuple[str, RunaiCpuSliceLoadSpec]],
+    local_cpu: Dict[str, Tuple[str, RunaiCpuLoadSpec]],
     excluded_names: Set[str],
 ) -> _CpuOffloadPlan:
     # Keep unindexed sidecar shards (e.g. auto-added mtp.safetensors) intact.
@@ -200,30 +206,36 @@ def _plan_cpu_offload(
     return _CpuOffloadPlan(
         gpu_files=tuple(p for p in hf_weights_files if p in gpu_files_set),
         exclude_tensor_names=tuple(shared_excluded) if shared_excluded else None,
-        cpu_slices=local_cpu,
+        cpu_targets=local_cpu,
     )
 
 
-def _stream_cpu_slices(
-    cpu_slices: Dict[str, Tuple[str, RunaiCpuSliceLoadSpec]],
+def _stream_cpu_targets(
+    cpu_targets: Dict[str, Tuple[str, RunaiCpuLoadSpec]],
 ) -> List[Tuple[str, torch.Tensor]]:
     from runai_model_streamer import SafetensorsStreamer
 
-    unique_paths = list(dict.fromkeys(path for path, _ in cpu_slices.values()))
-    tensor_slices = {name: spec.row_slice for name, (_, spec) in cpu_slices.items()}
-    if tensor_slices:
+    unique_paths = list(dict.fromkeys(path for path, _ in cpu_targets.values()))
+    tensor_names = tuple(cpu_targets)
+    tensor_slices = {
+        name: spec.row_slice
+        for name, (_, spec) in cpu_targets.items()
+        if spec.row_slice is not None
+    }
+    if tensor_names:
+        stream_kwargs: Dict[str, object] = {
+            "device": "cpu",
+            "is_distributed": False,
+            "tensor_names": tensor_names,
+            "owned": False,
+            "memory_limit": 0,
+        }
+        if tensor_slices:
+            stream_kwargs["tensor_slices"] = tensor_slices
         with SafetensorsStreamer() as streamer:
-            streamer.stream_files(
-                unique_paths,
-                device="cpu",
-                is_distributed=False,
-                tensor_names=tuple(tensor_slices),
-                owned=False,
-                memory_limit=0,
-                tensor_slices=tensor_slices,
-            )
+            streamer.stream_files(unique_paths, **stream_kwargs)
             for name, tensor in streamer.get_tensors():
-                dst = cpu_slices[name][1].dst
+                dst = cpu_targets[name][1].dst
                 if tensor.dtype != dst.dtype:
                     raise ValueError(
                         f"Checkpoint tensor {name!r} has dtype {tensor.dtype}, "
@@ -235,7 +247,7 @@ def _stream_cpu_slices(
                         f"{tuple(tensor.shape)}, expected {tuple(dst.shape)}"
                     )
                 dst.copy_(tensor)
-    return [(name, spec.dst) for name, (_, spec) in cpu_slices.items()]
+    return [(name, spec.dst) for name, (_, spec) in cpu_targets.items()]
 
 
 class _OverlapTimings(msgspec.Struct):
@@ -248,7 +260,7 @@ class _OverlapTimings(msgspec.Struct):
 
 def _log_overlap_summary(
     timings: _OverlapTimings,
-    cpu_slices: Dict[str, Tuple[str, RunaiCpuSliceLoadSpec]],
+    cpu_targets: Dict[str, Tuple[str, RunaiCpuLoadSpec]],
 ) -> None:
     if (
         timings.gpu_done is None
@@ -265,7 +277,7 @@ def _log_overlap_summary(
         if timings.join_done is not None
         else max(gpu_sec, cpu_sec)
     )
-    cpu_gib = sum(spec.dst.nbytes for _, spec in cpu_slices.values()) / (1024**3)
+    cpu_gib = sum(spec.dst.nbytes for _, spec in cpu_targets.values()) / (1024**3)
     cpu_rate = cpu_gib / cpu_sec if cpu_sec > 0 else 0.0
     rank0_log(
         f"[RunAI Streamer] Overlapped load finished in {total_sec:.2f}s: "
@@ -282,9 +294,9 @@ def _overlap_gpu_and_cpu_streams(
     target_device: str,
     load_group: Optional[LoadGroup],
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
-    cpu_shard_count = len({path for path, _ in plan.cpu_slices.values()})
+    cpu_shard_count = len({path for path, _ in plan.cpu_targets.values()})
     rank0_log(
-        f"[RunAI Streamer] Streaming {len(plan.cpu_slices)} CPU slice tensor(s) "
+        f"[RunAI Streamer] Streaming {len(plan.cpu_targets)} CPU tensor(s) "
         f"from {cpu_shard_count} shard(s) concurrently with the GPU pass "
         f"({len(plan.gpu_files)} shard(s))"
     )
@@ -294,13 +306,15 @@ def _overlap_gpu_and_cpu_streams(
 
     def _run_cpu_stream() -> None:
         try:
-            cpu_results.extend(_stream_cpu_slices(plan.cpu_slices))
+            cpu_results.extend(_stream_cpu_targets(plan.cpu_targets))
         except BaseException as exc:
             cpu_error.append(exc)
         finally:
             timings.cpu_done = time.perf_counter()
 
-    cpu_thread = threading.Thread(target=_run_cpu_stream, name="runai-cpu-slice-stream")
+    cpu_thread = threading.Thread(
+        target=_run_cpu_stream, name="runai-cpu-offload-stream"
+    )
 
     def _start_cpu_stream() -> None:
         timings.cpu_start = time.perf_counter()
@@ -330,7 +344,7 @@ def _overlap_gpu_and_cpu_streams(
 
     if cpu_error:
         raise cpu_error[0]
-    _log_overlap_summary(timings, plan.cpu_slices)
+    _log_overlap_summary(timings, plan.cpu_targets)
     yield from cpu_results
 
 
@@ -349,8 +363,8 @@ def _run_cpu_offload_plan_serially(
             load_group=load_group,
             exclude_tensor_names=plan.exclude_tensor_names,
         )
-    if plan.cpu_slices:
-        yield from _stream_cpu_slices(plan.cpu_slices)
+    if plan.cpu_targets:
+        yield from _stream_cpu_targets(plan.cpu_targets)
 
 
 def stream_runai_weights_for_model(
@@ -364,25 +378,25 @@ def stream_runai_weights_for_model(
     target_device: str,
     load_group: Optional[LoadGroup] = _DEFAULT_LOAD_GROUP,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
-    """Stream model weights with RunAI, offloading opted-in CPU row slices out of
-    the GPU pass into ``SafetensorsStreamer`` ``tensor_slices`` reads."""
-    slice_specs = _collect_cpu_slice_params(model)
+    """Stream model weights with RunAI, offloading opted-in CPU tensors out of
+    the GPU pass into a concurrent ``SafetensorsStreamer`` CPU pass."""
+    load_specs = _collect_cpu_load_params(model)
     distributed = _is_distributed_stream(is_distributed, load_group)
     # Every rank in a distributed load must enter _all_gather_names together,
     # even PP stages whose local layers hold no opted-in CPU tables.
     weight_map = (
         _load_index_weight_map(hf_folder, index_file)
-        if (slice_specs or distributed)
+        if (load_specs or distributed)
         else None
     )
     if weight_map is not None:
         entries, indexed_paths = _resolve_indexed_entries(
             hf_folder, hf_weights_files, weight_map
         )
-        local_cpu: Dict[str, Tuple[str, RunaiCpuSliceLoadSpec]] = {}
-        if slice_specs:
+        local_cpu: Dict[str, Tuple[str, RunaiCpuLoadSpec]] = {}
+        if load_specs:
             for ckpt_name, full_path in entries:
-                spec = _match_cpu_slice_spec(ckpt_name, prefix, slice_specs)
+                spec = _match_cpu_load_spec(ckpt_name, prefix, load_specs)
                 if spec is not None:
                     local_cpu[ckpt_name] = (full_path, spec)
 
@@ -399,7 +413,7 @@ def stream_runai_weights_for_model(
                 local_cpu=local_cpu,
                 excluded_names=excluded_names,
             )
-            if plan.cpu_slices and plan.gpu_files:
+            if plan.cpu_targets and plan.gpu_files:
                 return _overlap_gpu_and_cpu_streams(
                     plan,
                     is_distributed=is_distributed,

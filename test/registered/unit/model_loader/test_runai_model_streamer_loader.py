@@ -421,7 +421,13 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
 
     @staticmethod
     def _make_host_engram_embedding(
-        *, total_rows: int, dim: int, layer_id: int, row_start: int, rows: int
+        *,
+        total_rows: int,
+        dim: int,
+        layer_id: int,
+        row_start: int,
+        rows: int,
+        tp_size: int = 2,
     ):
         class _UnpinnedHostTable:
             def __init__(self, repl, nbytes, _name, _group):
@@ -430,7 +436,9 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                 self.bytes = torch.zeros(nbytes, dtype=torch.uint8)
                 self.device_ptr = 0
 
-        parallel = SimpleNamespace(tp_size=2, tp_rank=1, tp_group=None)
+        parallel = SimpleNamespace(
+            tp_size=tp_size, tp_rank=0 if tp_size == 1 else 1, tp_group=None
+        )
         config = EngramConfig(
             placement=EngramPlacement.CPU, replication=EngramReplication.PER_NODE
         )
@@ -450,22 +458,24 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
             )
 
     @staticmethod
-    def _make_slice_provider_model(
+    def _make_cpu_offload_model(
         param_entries: list[
             tuple[str, torch.nn.Parameter, tuple[int, int] | None, torch.Tensor | None]
         ],
     ) -> torch.nn.Module:
-        class _LeafSliceModule(torch.nn.Module):
+        class _LeafOffloadModule(torch.nn.Module):
             def __init__(self):
                 super().__init__()
-                self._targets: dict[int, tuple[tuple[int, int], torch.Tensor]] = {}
+                self._targets: dict[
+                    int, tuple[tuple[int, int] | None, torch.Tensor]
+                ] = {}
 
             def add_target(self, attr, param, row_slice, dst) -> None:
                 self.register_parameter(attr, param)
-                if row_slice is not None and dst is not None:
+                if dst is not None:
                     self._targets[id(param)] = (row_slice, dst)
 
-            def cpu_row_slice_target(self, param: torch.nn.Parameter):
+            def cpu_offload_target(self, param: torch.nn.Parameter):
                 return self._targets.get(id(param))
 
         root = torch.nn.Module()
@@ -477,15 +487,15 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                     cur.add_module(part, torch.nn.Module())
                 cur = cur._modules[part]
             if parts[-2] not in cur._modules:
-                cur.add_module(parts[-2], _LeafSliceModule())
+                cur.add_module(parts[-2], _LeafOffloadModule())
             cur._modules[parts[-2]].add_target(parts[-1], param, row_slice, dst)
         return root
 
-    def test_cpu_slice_split_and_streaming_end_to_end(self):
+    def test_cpu_offload_split_and_streaming_end_to_end(self):
         """Pure CPU shards drop from the GPU pass, mixed shards exclude via
-        exclude_tensor_names, unindexed sidecar shards stay intact, and
-        tensor_slices fills only this rank's Engram rows byte-identically."""
-        total_rows, dim, row_start, rows = 8, 64, 3, 3
+        exclude_tensor_names, unindexed sidecar shards stay intact, and both
+        row-sliced and full-table per_node Engram tables populate byte-identically."""
+        total_rows, dim = 8, 64
         raw_w = torch.arange(total_rows * dim, dtype=torch.uint8).reshape(
             total_rows, dim
         )
@@ -495,120 +505,139 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
         weight_t = raw_w.view(torch.float8_e4m3fn)
         scale_t = raw_s.view(torch.float8_e8m0fnu)
 
-        with tempfile.TemporaryDirectory() as model_path:
-            mixed = os.path.join(model_path, "model-00001-of-00002.safetensors")
-            engram = os.path.join(model_path, "model-00002-of-00002.safetensors")
-            sidecar = os.path.join(model_path, "mtp.safetensors")
-            self._write_index(
-                model_path,
-                {
-                    "layers.0.attn.weight": os.path.basename(mixed),
-                    "layers.1.engram.embed.scale": os.path.basename(mixed),
-                    "layers.1.engram.embed.weight": os.path.basename(engram),
-                },
-            )
-            embed = self._make_host_engram_embedding(
-                total_rows=total_rows,
-                dim=dim,
-                layer_id=1,
-                row_start=row_start,
-                rows=rows,
-            )
-            model = torch.nn.Module()
-            model.add_module("model", torch.nn.Module())
-            layers = torch.nn.ModuleList([torch.nn.Module(), torch.nn.Module()])
-            wrap = torch.nn.Module()
-            wrap.add_module("embed", embed)
-            layers[1].add_module("engram", wrap)
-            model.model.add_module("layers", layers)
-
-            fake_mod, slice_calls = self._make_fake_slice_streamer_module(
-                {
-                    mixed: {"layers.1.engram.embed.scale": scale_t},
-                    engram: {"layers.1.engram.embed.weight": weight_t},
-                }
-            )
-            gpu_calls = []
-
-            def fake_gpu_iter(
-                files,
-                _is_dist,
-                _dev,
-                load_group=_DEFAULT_LOAD_GROUP,
-                *,
-                exclude_tensor_names=None,
-                after_stream_start=None,
-            ):
-                gpu_calls.append((list(files), exclude_tensor_names))
-                if after_stream_start is not None:
-                    after_stream_start()
-                yield "layers.0.attn.weight", torch.ones(2, 2)
-                yield "mtp.0.norm.weight", torch.full((2,), 3.0)
-
-            with (
-                patch.dict(sys.modules, {"runai_model_streamer": fake_mod}),
-                patch.object(
-                    runai_streamer,
-                    "runai_safetensors_weights_iterator",
-                    side_effect=fake_gpu_iter,
-                ),
-            ):
-                yielded = dict(
-                    runai_streamer.stream_runai_weights_for_model(
-                        model_path,
-                        [mixed, engram, sidecar],
-                        index_file="model.safetensors.index.json",
-                        prefix="",
-                        model=model,
-                        is_distributed=False,
-                        target_device="cuda:0",
-                    )
+        cases = (
+            ("sliced_tp2", 2, 3, 3),
+            ("full_per_node_tp1", 1, 0, total_rows),
+        )
+        for label, tp_size, row_start, rows in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as model_path:
+                mixed = os.path.join(model_path, "model-00001-of-00002.safetensors")
+                engram = os.path.join(model_path, "model-00002-of-00002.safetensors")
+                sidecar = os.path.join(model_path, "mtp.safetensors")
+                self._write_index(
+                    model_path,
+                    {
+                        "layers.0.attn.weight": os.path.basename(mixed),
+                        "layers.1.engram.embed.scale": os.path.basename(mixed),
+                        "layers.1.engram.embed.weight": os.path.basename(engram),
+                    },
                 )
+                embed = self._make_host_engram_embedding(
+                    total_rows=total_rows,
+                    dim=dim,
+                    layer_id=1,
+                    row_start=row_start,
+                    rows=rows,
+                    tp_size=tp_size,
+                )
+                model = torch.nn.Module()
+                model.add_module("model", torch.nn.Module())
+                layers = torch.nn.ModuleList([torch.nn.Module(), torch.nn.Module()])
+                wrap = torch.nn.Module()
+                wrap.add_module("embed", embed)
+                layers[1].add_module("engram", wrap)
+                model.model.add_module("layers", layers)
 
-            self.assertEqual(
-                gpu_calls,
-                [([mixed, sidecar], ("layers.1.engram.embed.scale",))],
-            )
-            self.assertEqual(
-                slice_calls[0][1],
-                {
-                    "is_distributed": False,
-                    "owned": False,
-                    "memory_limit": 0,
-                    "tensor_slices": {
+                fake_mod, cpu_calls = self._make_fake_slice_streamer_module(
+                    {
+                        mixed: {"layers.1.engram.embed.scale": scale_t},
+                        engram: {"layers.1.engram.embed.weight": weight_t},
+                    }
+                )
+                gpu_calls = []
+
+                def fake_gpu_iter(
+                    files,
+                    _is_dist,
+                    _dev,
+                    load_group=_DEFAULT_LOAD_GROUP,
+                    *,
+                    exclude_tensor_names=None,
+                    after_stream_start=None,
+                ):
+                    gpu_calls.append((list(files), exclude_tensor_names))
+                    if after_stream_start is not None:
+                        after_stream_start()
+                    yield "layers.0.attn.weight", torch.ones(2, 2)
+                    yield "mtp.0.norm.weight", torch.full((2,), 3.0)
+
+                with (
+                    patch.dict(sys.modules, {"runai_model_streamer": fake_mod}),
+                    patch.object(
+                        runai_streamer,
+                        "runai_safetensors_weights_iterator",
+                        side_effect=fake_gpu_iter,
+                    ),
+                ):
+                    yielded = dict(
+                        runai_streamer.stream_runai_weights_for_model(
+                            model_path,
+                            [mixed, engram, sidecar],
+                            index_file="model.safetensors.index.json",
+                            prefix="",
+                            model=model,
+                            is_distributed=False,
+                            target_device="cuda:0",
+                        )
+                    )
+
+                expected_slices = (
+                    None
+                    if tp_size == 1
+                    else {
                         "layers.1.engram.embed.scale": (row_start, row_start + rows),
                         "layers.1.engram.embed.weight": (row_start, row_start + rows),
+                    }
+                )
+                self.assertEqual(
+                    gpu_calls,
+                    [([mixed, sidecar], ("layers.1.engram.embed.scale",))],
+                )
+                self.assertEqual(
+                    cpu_calls[0][1],
+                    {
+                        "is_distributed": False,
+                        "owned": False,
+                        "memory_limit": 0,
+                        "tensor_slices": expected_slices,
                     },
-                },
-            )
-            self.assertFalse(
-                getattr(
-                    yielded["layers.1.engram.embed.weight"],
-                    weight_utils.RUNAI_STREAMER_TENSOR_ATTR,
-                    False,
                 )
-            )
-            embed._load_rows(embed.weight, yielded["layers.1.engram.embed.weight"])
-            embed._load_rows(embed.scale, yielded["layers.1.engram.embed.scale"])
-            self.assertTrue(embed.host_table.dirty)
-            self.assertTrue(
-                torch.equal(
-                    embed.weight.data[row_start : row_start + rows].view(torch.uint8),
-                    raw_w[row_start : row_start + rows],
+                self.assertFalse(
+                    getattr(
+                        yielded["layers.1.engram.embed.weight"],
+                        weight_utils.RUNAI_STREAMER_TENSOR_ATTR,
+                        False,
+                    )
                 )
-            )
-            self.assertTrue(
-                torch.equal(
-                    embed.scale.data[row_start : row_start + rows].view(torch.uint8),
-                    raw_s[row_start : row_start + rows],
+                embed._load_rows(embed.weight, yielded["layers.1.engram.embed.weight"])
+                embed._load_rows(embed.scale, yielded["layers.1.engram.embed.scale"])
+                self.assertTrue(embed.host_table.dirty)
+                self.assertTrue(
+                    torch.equal(
+                        embed.weight.data[row_start : row_start + rows].view(
+                            torch.uint8
+                        ),
+                        raw_w[row_start : row_start + rows],
+                    )
                 )
-            )
-            self.assertEqual(
-                embed.weight.data[:row_start].view(torch.uint8).sum().item(), 0
-            )
-            self.assertEqual(
-                embed.weight.data[row_start + rows :].view(torch.uint8).sum().item(), 0
-            )
+                self.assertTrue(
+                    torch.equal(
+                        embed.scale.data[row_start : row_start + rows].view(
+                            torch.uint8
+                        ),
+                        raw_s[row_start : row_start + rows],
+                    )
+                )
+                self.assertEqual(
+                    embed.weight.data[:row_start].view(torch.uint8).sum().item(), 0
+                )
+                self.assertEqual(
+                    embed.weight.data[row_start + rows :]
+                    .view(torch.uint8)
+                    .sum()
+                    .item(),
+                    0,
+                )
 
     def test_cpu_slice_plan_is_rank_consistent_under_pp(self):
         """PP stages with different Engram layers (including none) must submit
@@ -686,7 +715,7 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                         side_effect=fake_gpu,
                     ),
                     patch.object(
-                        runai_streamer, "_stream_cpu_slices", side_effect=fake_cpu
+                        runai_streamer, "_stream_cpu_targets", side_effect=fake_cpu
                     ),
                 ):
                     list(
@@ -695,7 +724,7 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                             files,
                             index_file="model.safetensors.index.json",
                             prefix="",
-                            model=self._make_slice_provider_model(entries),
+                            model=self._make_cpu_offload_model(entries),
                             is_distributed=True,
                             target_device="cuda:0",
                         )
@@ -731,7 +760,7 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
             )
             p_w = torch.nn.Parameter(torch.zeros(4, 2), requires_grad=False)
             dst_w = p_w.data[0:2]
-            model = self._make_slice_provider_model(
+            model = self._make_cpu_offload_model(
                 [("model.layers.1.engram.embed.weight", p_w, (0, 2), dst_w)]
             )
 
@@ -744,8 +773,8 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                     ),
                     patch.object(
                         runai_streamer,
-                        "_stream_cpu_slices",
-                        side_effect=cpu_fn or runai_streamer._stream_cpu_slices,
+                        "_stream_cpu_targets",
+                        side_effect=cpu_fn or runai_streamer._stream_cpu_targets,
                     ),
                 ):
                     return list(
@@ -832,16 +861,16 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
             with self.assertRaisesRegex(RuntimeError, "boom-cpu-slice"):
                 run_stream(gpu_wait_fail, failing_cpu)
             self.assertFalse(
-                any(t.name == "runai-cpu-slice-stream" for t in threading.enumerate())
+                any(t.name == "runai-cpu-offload-stream" for t in threading.enumerate())
             )
 
-    def test_cpu_slice_validation_and_iterator_hooks(self):
+    def test_cpu_offload_validation_and_iterator_hooks(self):
         """Reject dtype/shape mismatches and invalid slice specs loudly, skip
         non-contiguous targets, and run iterator lifecycle hooks in order."""
         non_contig = torch.nn.Parameter(torch.zeros((4, 4)), requires_grad=False)
         self.assertEqual(
-            runai_streamer._collect_cpu_slice_params(
-                self._make_slice_provider_model(
+            runai_streamer._collect_cpu_load_params(
+                self._make_cpu_offload_model(
                     [("engram.weight", non_contig, (0, 4), non_contig.data[:, ::2])]
                 )
             ),
@@ -849,11 +878,20 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
         )
         bad_p = torch.nn.Parameter(torch.zeros((4, 4)), requires_grad=False)
         with self.assertRaisesRegex(ValueError, "Invalid RunAI CPU row slice"):
-            runai_streamer._collect_cpu_slice_params(
-                self._make_slice_provider_model(
+            runai_streamer._collect_cpu_load_params(
+                self._make_cpu_offload_model(
                     [("engram.weight", bad_p, (0, 2), bad_p.data)]
                 )
             )
+        scalar_p = torch.nn.Parameter(torch.zeros(()), requires_grad=False)
+        self.assertIn(
+            "engram.bias",
+            runai_streamer._collect_cpu_load_params(
+                self._make_cpu_offload_model(
+                    [("engram.bias", scalar_p, None, scalar_p.data)]
+                )
+            ),
+        )
 
         shard = "/unused/engram.safetensors"
         fake_mod, _ = self._make_fake_slice_streamer_module(
@@ -861,11 +899,11 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
         )
         with patch.dict(sys.modules, {"runai_model_streamer": fake_mod}):
             empty_dst = torch.empty((0, 8), dtype=torch.float8_e4m3fn)
-            res = runai_streamer._stream_cpu_slices(
+            res = runai_streamer._stream_cpu_targets(
                 {
                     "engram.weight": (
                         shard,
-                        runai_streamer.RunaiCpuSliceLoadSpec((2, 2), empty_dst),
+                        runai_streamer.RunaiCpuLoadSpec((2, 2), empty_dst),
                     )
                 }
             )
@@ -875,11 +913,11 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                 (torch.zeros((2, 4), dtype=torch.float8_e4m3fn), "shape"),
             ):
                 with self.assertRaisesRegex(ValueError, err_pat):
-                    runai_streamer._stream_cpu_slices(
+                    runai_streamer._stream_cpu_targets(
                         {
                             "engram.weight": (
                                 shard,
-                                runai_streamer.RunaiCpuSliceLoadSpec((0, 2), dst),
+                                runai_streamer.RunaiCpuLoadSpec((0, 2), dst),
                             )
                         }
                     )
