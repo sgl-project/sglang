@@ -11,6 +11,7 @@ import shlex
 import subprocess
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
 import requests
@@ -134,9 +135,38 @@ class TestElasticRecover4To4(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         cls.base_url = f"http://127.0.0.1:{PRIMARY_PORT}"
-        cls.processes: list[subprocess.Popen] = []
+        cls.processes: dict[str, subprocess.Popen] = {}
         cls.log_files = []
         cls.log_paths: dict[str, Path] = {}
+        with cls._log_on_failure("startup"):
+            cls._start_servers()
+
+    @classmethod
+    @contextmanager
+    def _log_on_failure(cls, phase: str):
+        try:
+            yield
+        except Exception:
+            for name, process in cls.processes.items():
+                path = cls.log_paths[name]
+                status = process.poll()
+                print(
+                    f"[{phase}] {name} pid={process.pid} "
+                    f"status={'running' if status is None else status} log={path}",
+                    flush=True,
+                )
+                try:
+                    with path.open("rb") as log:
+                        limit = 16 * 1024
+                        size = log.seek(0, os.SEEK_END)
+                        log.seek(max(0, size - limit))
+                        print(log.read(limit).decode(errors="replace"), flush=True)
+                except OSError as error:
+                    print(f"Cannot read {path}: {error}", flush=True)
+            raise
+
+    @classmethod
+    def _start_servers(cls):
         visible_devices = _visible_device_ids()
 
         cls.primary = cls._launch(
@@ -179,15 +209,19 @@ class TestElasticRecover4To4(CustomTestCase):
             stdout=log_file,
             stderr=subprocess.STDOUT,
         )
-        cls.processes.append(process)
+        cls.processes[name] = process
         cls.log_files.append(log_file)
         cls.log_paths[name] = log_path
-        print(f"Started {name}; log: {log_path}")
+        print(
+            f"Started {name} pid={process.pid} GPUs={env['CUDA_VISIBLE_DEVICES']} "
+            f"log={log_path}",
+            flush=True,
+        )
         return process
 
     @classmethod
     def tearDownClass(cls):
-        for process in reversed(getattr(cls, "processes", [])):
+        for process in reversed(getattr(cls, "processes", {}).values()):
             if process.poll() is None:
                 kill_process_tree(process.pid, wait_timeout=60)
         for log_file in getattr(cls, "log_files", []):
@@ -273,6 +307,10 @@ class TestElasticRecover4To4(CustomTestCase):
         )
 
     def test_recover_four_ranks(self):
+        with self._log_on_failure("recovery"):
+            self._recover_four_ranks()
+
+    def _recover_four_ranks(self):
         self._generate_ok("initial service")
 
         kill_process_tree(self.initial_joiner.pid, wait_timeout=60)
