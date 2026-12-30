@@ -11,10 +11,10 @@ import torch
 
 from sglang.srt.platforms import current_platform
 
-from .protocol import PROTOCOL_VERSION, handshake_with_daemon, recv_msg, send_msg
-from .schema import SnapshotManifest, StorageMeta
-from .transport import VMM_FD_BACKEND, VmmWeightStorage, WeightTransport
-from .vmm_layout import validate_vmm_layout
+from ..protocol import PROTOCOL_VERSION, handshake_with_daemon, recv_msg, send_msg
+from ..schema import SnapshotManifest, StorageMeta
+from ..transport import VMM_FD_BACKEND, VmmWeightStorage, WeightTransport
+from ..vmm_layout import validate_vmm_layout
 
 
 def _shared(meta: StorageMeta) -> bool:

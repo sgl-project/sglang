@@ -901,7 +901,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
 
     def test_vmm_snapshot_replays_load_diff_through_daemon(self):
         from sglang.srt.weight_cache import snapshot_loader
-        from sglang.srt.weight_cache.vmm_transport import VmmTransport
+        from sglang.srt.weight_cache.transports.vmm import VmmTransport
 
         # Use host byte copies in place of CUDA FDs. Run real publication,
         # socket discovery, load-diff preflight/install and validation.
@@ -943,7 +943,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
             ),
             mock.patch.object(VmmTransport, "check_manifest"),
             mock.patch("torch.cuda.current_device", return_value=0),
-            mock.patch("sglang.srt.weight_cache.vmm_transport.current_platform"),
+            mock.patch("sglang.srt.weight_cache.transports.vmm.current_platform"),
             mock.patch(
                 "sglang.srt.weight_cache.sources.local_daemon.start_daemon_liveness_watchdog"
             ) as watch,
