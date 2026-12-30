@@ -2,7 +2,6 @@ name: Release Docker Images
 #
 # Builds and publishes framework Docker images (full development environment):
 #   - lmsysorg/sglang:v{version}, lmsysorg/sglang:latest (cuda 13)
-#   - lmsysorg/sglang:v{version}-cu130, lmsysorg/sglang:latest-cu130
 #
 on:
   push:
@@ -43,6 +42,7 @@ jobs:
     needs: resolve-version
     uses: ./.github/workflows/_docker-build-and-publish.yml
     with:
+      docker_target: framework_final
       sgl_version: ${{ needs.resolve-version.outputs.version }}
       # Manual rebuilds must read the pin from the release tag, not the run branch.
       checkout_ref: refs/tags/v${{ needs.resolve-version.outputs.version }}
@@ -51,6 +51,6 @@ jobs:
       image_repo: ${{ inputs.image_repo || 'lmsysorg/sglang' }}
       tag_config: |
         [
-          {"cuda": "cu130", "tags": ["v${{ needs.resolve-version.outputs.version }}", "latest", "v${{ needs.resolve-version.outputs.version }}-cu130", "latest-cu130"]}
+          {"cuda": "cu134", "tags": ["v${{ needs.resolve-version.outputs.version }}", "latest"]}
         ]
     secrets: inherit

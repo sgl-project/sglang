@@ -49,7 +49,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} --tokenizer {{MODEL_NAME}} \\
@@ -147,7 +147,7 @@ export const config = {
         { id: null,       label: "None (host memory)" },
         { id: "file",     label: "File" },
         { id: "mooncake", label: "Mooncake" },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       writePolicies: [
         { id: "auto",                    label: "Auto" },
@@ -177,7 +177,7 @@ export const config = {
     },
     {
       match: { hw: "h200", quant: "fp8", strategy: "high-throughput" },
-      verified: false,
+      verified: true,
       nnodes: 1,
       env: [],
       flags: [
@@ -185,6 +185,7 @@ export const config = {
         "--tp 8",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
+        "--max-running-requests 512",
         "--served-model-name {{MODEL_NAME}}",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -208,7 +209,7 @@ export const config = {
     },
     {
       match: { hw: "gb300", quant: "fp8", strategy: "high-throughput" },
-      verified: false,
+      verified: true,
       nnodes: 1,
       env: [],
       flags: [
@@ -216,6 +217,7 @@ export const config = {
         "--tp 4",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
+        "--max-running-requests 512",
         "--served-model-name {{MODEL_NAME}}",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",

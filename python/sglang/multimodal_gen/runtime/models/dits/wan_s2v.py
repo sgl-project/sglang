@@ -44,7 +44,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 )
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
@@ -1134,7 +1134,6 @@ class WanModelS2V(ModelMixin, ConfigMixin):
         else:
             audio_emb = audio_emb_res
         self.merged_audio_emb = audio_emb[:, motion_frames[1] :, :]
-        num_frames = self.merged_audio_emb.shape[1]
         x = [self.patch_embedding(u.unsqueeze(0)) for u in x]
         cond = [self.cond_encoder(c.unsqueeze(0)) for c in cond_states]
         x = [x_ + pose for x_, pose in zip(x, cond)]

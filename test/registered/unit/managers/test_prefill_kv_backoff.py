@@ -8,21 +8,26 @@ raise "Prefill out of memory".
 """
 
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
-from sglang.srt.managers.schedule_policy import (
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
+from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
     prefill_kv_backoff_stats,
 )
 from sglang.srt.mem_cache.allocation import alloc_paged_token_slots_extend
-from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle, EvictParams
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.common import evict_from_tree_cache
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.hicache_write_back_fixtures import (
@@ -92,32 +97,15 @@ class _PrefillKvBackoffSuite:
         return cache, allocator, child, anchor, chain
 
     def _req(self, rid, num_tokens, cache):
-        req = mock.MagicMock(spec=Req)
-        req.kv = ReqKvInfo()
-        req.rid = str(rid)
-        req.cache_request_handle = CacheRequestHandle(req.rid, 0)
-        req.priority = 0
-        req.prefix_len = 0
-        type(req).extend_len = Req.extend_len
-        req.extend_end = None
-        req.full_untruncated_fill_ids = list(range(num_tokens))
-        req.output_ids = []
-        req.sampling_params = SimpleNamespace(max_new_tokens=1, ignore_eos=False)
-        req.retracted_stain = False
-        req.host_hit_length = 0
-        req.window_host_hit_lengths = {}
-        req.mamba_host_hit_length = 0
-        req.storage_hit_length = 0
-        req.storage_hit_start = None
-        req.host_hit_is_storage = False
-        req.host_loaded_length = 0
-        req.materialized_host_hit_len.return_value = 0
-        req.fulfilled_storage_hit_len.return_value = 0
-        req.finished.return_value = False
-        req.needs_host_load_back.return_value = False
+        req = Req(
+            rid=str(rid),
+            origin_input_text="",
+            origin_input_ids=array("q", range(num_tokens)),
+            sampling_params=SamplingParams(max_new_tokens=1),
+            priority=0,
+        )
+        req.refresh_fill_ids()
         req.last_node = cache.root_node_handle()
-        req.lock = None
-        req.beam_group = None
         return req
 
     def _adder(self, cache, allocator, *, rem_chunk_tokens=None):
@@ -126,13 +114,15 @@ class _PrefillKvBackoffSuite:
             tree_cache=cache,
             token_to_kv_pool_allocator=allocator,
             running_batch=SimpleNamespace(reqs=[]),
-            new_token_ratio=1.0,
+            estimator=DecodeTokenEstimator.fixed(1.0),
             rem_input_tokens=1024,
             rem_chunk_tokens=rem_chunk_tokens,
         )
 
     def _add(self, adder, req):
-        return adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        return adder.add_one_req(
+            req, has_chunked_req=False, truncation_align_size=None
+        ).scan_verdict
 
     def _alloc_batch(self, cache, reqs):
         """The KV allocation prepare_for_extend runs for an admitted batch."""
@@ -161,7 +151,7 @@ class _PrefillKvBackoffSuite:
             adder = self._adder(cache, allocator)
         req = self._req(1, 16, cache)
         self._add(adder, req)
-        # The budget trusts available + evictable (8 + 32) and admits.
+        # The budget trusts the sum of available and evictable tokens.
         self.assertEqual(adder.can_run_list, [req])
         with self.assertRaisesRegex(RuntimeError, "Prefill out of memory"):
             self._alloc_batch(cache, adder.can_run_list)
@@ -196,7 +186,9 @@ class _PrefillKvBackoffSuite:
         chunked = self._req(1, 64, cache)
         adder = self._adder(cache, allocator, rem_chunk_tokens=32)
         # Two free pages, one kept for page rounding: a one-page chunk.
-        self.assertIs(adder.add_chunked_req(chunked), chunked)
+        self.assertIs(
+            adder.add_chunked_req(chunked, adder.chunk_budget(chunked)), chunked
+        )
         self.assertEqual(adder.can_run_list, [chunked])
         self.assertEqual(chunked.extend_end, PAGE)
         self._alloc_batch(cache, adder.can_run_list)
@@ -205,7 +197,9 @@ class _PrefillKvBackoffSuite:
         # Not one page left: the continuation waits, and no new request starts.
         chunked.prefix_len, chunked.extend_end = chunked.extend_end, None
         adder = self._adder(cache, allocator, rem_chunk_tokens=32)
-        self.assertIs(adder.add_chunked_req(chunked), chunked)
+        self.assertIs(
+            adder.add_chunked_req(chunked, adder.chunk_budget(chunked)), chunked
+        )
         self.assertEqual(adder.can_run_list, [])
         self.assertEqual(
             self._add(adder, self._req(2, 4, cache)), AddReqResult.NO_TOKEN

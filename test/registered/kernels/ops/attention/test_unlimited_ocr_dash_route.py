@@ -19,7 +19,7 @@ from sglang.kernels.ops.attention.unlimited_ocr_dash.route import (
     route_prefill_triton,
     win_bounds_decode,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.unlimited_ocr_dash import (
     block_scores_reference,
     entmax_route_reference,
@@ -28,6 +28,7 @@ from sglang.test.kernels.unlimited_ocr_dash import (
 )
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 BS, D, NUM_PAGES = 128, 128, 8192
 ROUTER = dict(idx_scale=0.37, prior_floor=1e-2, sigma=1.3)
@@ -50,10 +51,9 @@ def _decode_inputs(width, seq_lens, dql, density, gen):
     return idx_q, k_bar, bt, allow.cuda()
 
 
-def _decode_reference(idx_q, k_bar, bt, seq, allow, width, dql, budget, out_slots):
-    seq_t = torch.tensor(seq, device="cuda")
-    row_req = torch.arange(len(seq), device="cuda").repeat_interleave(dql)
-    pos = seq_t[row_req] - dql + torch.arange(len(row_req), device="cuda") % dql
+def _route_reference(
+    idx_q, k_bar, bt, seq_t, row_req, pos, width, allow, budget, out_slots
+):
     scores = block_scores_reference(
         idx_q=idx_q,
         k_bar=k_bar,
@@ -71,6 +71,15 @@ def _decode_reference(idx_q, k_bar, bt, seq, allow, width, dql, budget, out_slot
         budget=budget,
         out_slots=out_slots,
         **ROUTER,
+    )
+
+
+def _decode_reference(idx_q, k_bar, bt, seq, allow, width, dql, budget, out_slots):
+    seq_t = torch.tensor(seq, device="cuda")
+    row_req = torch.arange(len(seq), device="cuda").repeat_interleave(dql)
+    pos = seq_t[row_req] - dql + torch.arange(len(row_req), device="cuda") % dql
+    return _route_reference(
+        idx_q, k_bar, bt, seq_t, row_req, pos, width, allow, budget, out_slots
     )
 
 
@@ -260,23 +269,8 @@ def test_prefill_route(with_img, q_chunk):
         torch.tensor(q_lens, device="cuda")
     )
     pos = torch.cat([c + torch.arange(n) for c, n in zip(ctx, q_lens)]).cuda()
-    scores = block_scores_reference(
-        idx_q=idx_q,
-        k_bar=k_bar,
-        block_table=bt,
-        seq_lens=seq_t,
-        row_req=row_req,
-        query_pos=pos,
-        width=width,
-        block_size=BS,
-        local_blocks=1,
-    )
-    ref = entmax_route_reference(
-        scores=scores,
-        image_allow=allow if with_img else None,
-        budget=6,
-        out_slots=M,
-        **ROUTER,
+    ref = _route_reference(
+        idx_q, k_bar, bt, seq_t, row_req, pos, width, allow if with_img else None, 6, M
     )
     _assert_routes(out_idx, out_bias, *ref)
 
@@ -317,6 +311,20 @@ def test_kbar_refresh_summarizes_planned_pages_only():
     untouched = torch.ones(NUM_PAGES, dtype=torch.bool, device="cuda")
     untouched[pages[live].long()] = False
     assert bool((k_bar[untouched] == 5.0).all())
+
+
+@pytest.mark.parametrize("q_lens", [[5], [3, 0, 7, 1], [0, 0, 4]])
+def test_prefill_row2req_with_host_row_count(q_lens):
+    """A host-known row count gives the same map, with or without graph storage."""
+    cu = torch.tensor([0] + q_lens).cumsum(0).to(torch.int32).cuda()
+    expected = torch.arange(len(q_lens)).repeat_interleave(torch.tensor(q_lens))
+    total = sum(q_lens)
+    got = prefill_row2req(cu_seqlens_q=cu, device="cuda", total_q=total)
+    assert torch.equal(got.cpu(), expected.to(torch.int32))
+    out = torch.full((total + 4,), -1, dtype=torch.int32, device="cuda")
+    got = prefill_row2req(cu_seqlens_q=cu, device="cuda", out=out, total_q=total)
+    assert torch.equal(got.cpu(), expected.to(torch.int32))
+    assert got.data_ptr() == out.data_ptr()
 
 
 if __name__ == "__main__":
