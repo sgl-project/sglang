@@ -14,8 +14,8 @@ use sglang_api_types::api::v1::{
 };
 
 use super::request::{
-    OneOrList, ResponseFormat, StreamOptions, custom_labels, default_model, format_json_schema,
-    format_json_schema_value, lora_path, one, usage_flags, yes,
+    OneOrList, ResponseFormat, StreamOptions, custom_labels, default_model, lora_path, one,
+    take_format_json_schema, usage_flags, validate_response_format, yes,
 };
 use super::tag::kimi_k3::{kimi_k3_answer_tool_tag, kimi_k3_none_tag};
 use super::tag::{is_xgrammar_json_schema_supported, json_contains_nul};
@@ -613,16 +613,13 @@ pub fn lower_chat_value(
     else {
         unreachable!("one sampling configuration")
     };
+    let mut response_json_schema =
+        take_format_json_schema(request.response_format.take(), model.is_kimi_k3())?;
     if reasoning_parser.is_some_and(|name| name.eq_ignore_ascii_case("beam")) {
         if request.continue_final_message {
             return Err(Unsupported("continue_final_message"));
         }
-        if sampling.structural_tag.is_none()
-            && sampling
-                .json_schema
-                .as_deref()
-                .is_some_and(|s| !s.is_empty())
-        {
+        if sampling.structural_tag.is_none() && response_json_schema.is_some() {
             return Err(Unsupported("response_format"));
         }
         sampling.spaces_between_special_tokens = Some(false);
@@ -636,10 +633,7 @@ pub fn lower_chat_value(
     let has_non_json_constraint = [&sampling.regex, &sampling.ebnf, &sampling.structural_tag]
         .iter()
         .any(|value| value.as_deref().is_some_and(|value| !value.is_empty()));
-    let has_json_schema = sampling
-        .json_schema
-        .as_deref()
-        .is_some_and(|value| !value.is_empty());
+    let has_json_schema = response_json_schema.is_some();
     let kimi_k3_none_tools = model.is_kimi_k3()
         && tool_call_parser == Some("kimi_k3")
         && reasoning_parser.is_some_and(|name| name.eq_ignore_ascii_case("kimi_k3"))
@@ -657,9 +651,9 @@ pub fn lower_chat_value(
             && !settings.constrained_json_disable_any_whitespace
             && max_ws.is_none_or(|n| n > 0);
         let answer_schema = if can_compose {
-            format_json_schema_value(request.response_format.as_ref(), model.is_kimi_k3())?.filter(
-                |schema| !json_contains_nul(schema) && is_xgrammar_json_schema_supported(schema),
-            )
+            response_json_schema.take().filter(|schema| {
+                !json_contains_nul(schema) && is_xgrammar_json_schema_supported(schema)
+            })
         } else {
             None
         }
@@ -678,7 +672,6 @@ pub fn lower_chat_value(
                 &strip,
             )?
         };
-        sampling.json_schema = None;
         sampling.structural_tag = Some(python_json(&tag, true));
         tool_call_constraint_covers_answer = true;
     } else if let Some(tools) = &tools {
@@ -691,14 +684,14 @@ pub fn lower_chat_value(
             &strip,
         )? {
             Some(ToolConstraint::JsonSchema(schema)) => {
-                sampling.json_schema = Some(python_json(&schema, true));
+                response_json_schema = Some(schema);
             }
             Some(ToolConstraint::StructuralTag {
                 tag,
                 clear_json_schema,
             }) => {
                 if clear_json_schema {
-                    sampling.json_schema = None;
+                    response_json_schema = None;
                 }
                 sampling.structural_tag = Some(python_json(&tag, true));
             }
@@ -713,6 +706,9 @@ pub fn lower_chat_value(
         // `serving_chat.py`: K3's prompt still lists the tools under
         // `tool_choice="none"`, so forbid the tools section unless constrained.
         sampling.structural_tag = Some(python_json(&kimi_k3_none_tag(), true));
+    }
+    if let Some(schema) = response_json_schema {
+        sampling.json_schema = Some(python_json(&schema, true));
     }
     if let Some(stop) = tool_call_stop.filter(|_| !tool_call_constraint_covers_answer) {
         let mut stops = match sampling.stop.take().and_then(|s| s.value) {
@@ -944,7 +940,7 @@ fn validate(
             return invalid;
         }
     }
-    format_json_schema(request.response_format.as_ref(), false)?;
+    validate_response_format(request.response_format.as_ref())?;
     Ok(())
 }
 
@@ -1003,7 +999,7 @@ fn generate_body(
             1.0,
         )?),
         regex: request.regex.clone(),
-        json_schema: format_json_schema(request.response_format.as_ref(), model.is_kimi_k3())?,
+        json_schema: None,
         ebnf: request.ebnf.clone(),
         n: Some(request.n),
         no_stop_trim: Some(request.no_stop_trim),
@@ -1987,7 +1983,7 @@ mod tests {
     #[test]
     fn auto_tools_with_json_response_format_falls_back_to_python() {
         let schema = json!({"type": "object", "properties": {"count": {"type": "integer"}}});
-        let body = tools_rf_body("auto", schema.clone());
+        let body = tools_rf_body("auto", schema);
         let k3 = ChatModel {
             chat_encoding_spec: Some("kimi_k3".into()),
             ..ChatModel::default()
@@ -2000,50 +1996,40 @@ mod tests {
             f(&mut s);
             s
         };
-        let expected = Some(Unsupported("tools_with_json_schema"));
+        let mut with_regex = body.clone();
+        with_regex["regex"] = json!(".*");
+        let nul_body = tools_rf_body(
+            "auto",
+            json!({"type": "object", "properties": {"a\u{0000}b": {"type": "string"}}}),
+        );
+        let qwen_settings = OpenAiSettings {
+            tool_call_parser: Some("qwen3_coder".into()),
+            ..OpenAiSettings::default()
+        };
         for (req, settings, model) in [
+            (&body, qwen_settings, &ChatModel::default()),
             (
-                body.clone(),
-                OpenAiSettings {
-                    tool_call_parser: Some("qwen3_coder".into()),
-                    ..OpenAiSettings::default()
-                },
-                &ChatModel::default(),
-            ),
-            (
-                body.clone(),
+                &body,
                 k3_set(|s| s.grammar_backend = Some("outlines".into())),
                 &k3,
             ),
             (
-                body.clone(),
+                &body,
                 k3_set(|s| s.constrained_json_disable_any_whitespace = true),
                 &k3,
             ),
             (
-                body.clone(),
+                &body,
                 k3_set(|s| s.constrained_json_max_whitespace_cnt = Some(0)),
                 &k3,
             ),
-            (
-                tools_rf_body(
-                    "auto",
-                    json!({"type": "object", "properties": {"a\u{0000}b": {"type": "string"}}}),
-                ),
-                k3_set(|_| {}),
-                &k3,
-            ),
-            (
-                {
-                    let mut r = body.clone();
-                    r["regex"] = json!(".*");
-                    r
-                },
-                k3_set(|_| {}),
-                &k3,
-            ),
+            (&nul_body, k3_set(|_| {}), &k3),
+            (&with_regex, k3_set(|_| {}), &k3),
         ] {
-            assert_eq!(lower_sampling(&req, &settings, model).err(), expected);
+            assert_eq!(
+                lower_sampling(req, &settings, model).err(),
+                Some(Unsupported("tools_with_json_schema"))
+            );
         }
         // Positive max_whitespace_cnt propagates into answer_format and ws regex.
         let (sp, _) = lower_sampling(
@@ -2053,10 +2039,14 @@ mod tests {
         )
         .unwrap();
         assert!(sp.json_schema.is_none());
-        let stag = sp.structural_tag.unwrap();
-        assert!(
-            stag.contains(r#""max_whitespace_cnt": 2"#) && stag.contains(r"[ \\t\\r\\n]{0,2}"),
-            "{stag}"
+        let stag: Value = serde_json::from_str(sp.structural_tag.as_deref().unwrap()).unwrap();
+        let answer_elems =
+            &stag["format"]["elements"][0]["elements"][0]["elements"][0]["content"]["elements"];
+        assert_eq!(answer_elems[0]["pattern"], r"[ \t\r\n]{0,2}");
+        assert_eq!(answer_elems[1]["max_whitespace_cnt"], 2);
+        assert_eq!(
+            stag["format"]["elements"][1]["elements"][0]["content"]["elements"][0]["content"]["pattern"],
+            r"[ \t\r\n]{0,2}"
         );
     }
 

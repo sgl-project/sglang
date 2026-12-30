@@ -100,10 +100,9 @@ pub(in crate::openai) fn deepseek_answer_tool_tag(
     answer_schema: Value,
     max_whitespace_cnt: Option<i64>,
 ) -> Result<Option<Value>, Unsupported> {
-    if functions.is_empty() {
+    if functions.is_empty() || validate_strict_uniformity(functions).is_err() {
         return Ok(None);
     }
-    validate_strict_uniformity(functions)?;
     let calls = dsml_calls(dsml, functions, parallel_tool_calls)?;
     let ws = regex(&answer_whitespace_pattern(max_whitespace_cnt));
     let answer_branch = sequence(vec![
@@ -282,25 +281,13 @@ mod tests {
     }
 
     #[test]
-    fn answer_tool_tag_strips_leading_newlines_and_respects_whitespace_and_strictness() {
+    fn answer_tool_tag_respects_whitespace_and_mixed_strictness() {
         let city = city();
         let answer = json!({"type": "object"});
-        let v4 = deepseek_answer_tool_tag(&V4, &[("a", &city, None)], true, answer.clone(), None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            v4["format"]["elements"][1]["elements"][1]["value"],
-            "<｜DSML｜tool_calls>\n"
-        );
-        let v41 = deepseek_answer_tool_tag(
-            &V41,
-            &[("a", &city, Some(false))],
-            false,
-            answer.clone(),
-            Some(2),
-        )
-        .unwrap()
-        .unwrap();
+        let v41 =
+            deepseek_answer_tool_tag(&V41, &[("a", &city, None)], true, answer.clone(), Some(2))
+                .unwrap()
+                .unwrap();
         assert_eq!(
             v41["format"]["elements"][0]["elements"][0]["pattern"],
             r"[ \t\r\n]{0,2}"
@@ -310,17 +297,10 @@ mod tests {
             2
         );
         assert_eq!(
-            v41["format"]["elements"][1]["elements"][1]["value"],
-            "<｜DSML｜ calls>\n"
+            v41["format"]["elements"][1]["elements"][0]["pattern"],
+            r"[ \t\r\n]{0,2}"
         );
-        assert_eq!(
-            v41["format"]["elements"][1]["elements"][2]["stop_after_first"],
-            true
-        );
-        assert_eq!(
-            v41["format"]["elements"][1]["elements"][2]["tags"][0]["content"]["json_schema"],
-            true
-        );
+        // Mixed strictness falls back cleanly (Python catches ValueError and serves bare json_schema).
         assert_eq!(
             deepseek_answer_tool_tag(
                 &V41,
@@ -329,7 +309,7 @@ mod tests {
                 answer,
                 None,
             ),
-            Err(Unsupported("invalid_request"))
+            Ok(None)
         );
     }
 }

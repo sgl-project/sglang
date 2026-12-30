@@ -145,11 +145,26 @@ pub(super) struct JsonSchemaFormat {
     strict: Option<bool>,
 }
 
-/// The JSON Schema `Value` a `response_format` imposes, or `None` when
-/// unconstrained (`text`, or `strict: false` when the renderer states
-/// `response_format` in the prompt).
-pub(super) fn format_json_schema_value(
-    format: Option<&ResponseFormat>,
+/// Validates `response_format` without cloning or serializing its schema.
+pub(super) fn validate_response_format(format: Option<&ResponseFormat>) -> Result<(), Unsupported> {
+    if let Some(format) = format
+        && matches!(format.kind, FormatKind::JsonSchema)
+        && format
+            .json_schema
+            .as_ref()
+            .and_then(|json_schema| json_schema.schema.as_ref())
+            .is_none()
+    {
+        return Err(Unsupported("invalid_request"));
+    }
+    Ok(())
+}
+
+/// Consumes `response_format` and returns the JSON Schema `Value` it imposes,
+/// or `None` when unconstrained (`text`, or `strict: false` when the renderer
+/// states `response_format` in the prompt).
+pub(super) fn take_format_json_schema(
+    format: Option<ResponseFormat>,
     renderer_handles_response_format: bool,
 ) -> Result<Option<Value>, Unsupported> {
     let Some(format) = format else {
@@ -157,12 +172,10 @@ pub(super) fn format_json_schema_value(
     };
     Ok(match format.kind {
         FormatKind::JsonSchema => {
-            let json_schema = format.json_schema.as_ref();
-            let schema = json_schema
-                .and_then(|json_schema| json_schema.schema.clone())
-                .ok_or(Unsupported("invalid_request"))?;
-            let unconstrained = renderer_handles_response_format
-                && json_schema.is_some_and(|json_schema| json_schema.strict == Some(false));
+            let json_schema = format.json_schema.ok_or(Unsupported("invalid_request"))?;
+            let schema = json_schema.schema.ok_or(Unsupported("invalid_request"))?;
+            let unconstrained =
+                renderer_handles_response_format && json_schema.strict == Some(false);
             (!unconstrained).then_some(Value::Object(schema))
         }
         FormatKind::JsonObject => Some(serde_json::json!({"type": "object"})),
@@ -172,11 +185,11 @@ pub(super) fn format_json_schema_value(
 
 /// The `json_schema` sampling param a `response_format` sets.
 pub(super) fn format_json_schema(
-    format: Option<&ResponseFormat>,
+    format: Option<ResponseFormat>,
     renderer_handles_response_format: bool,
 ) -> Result<Option<String>, Unsupported> {
     Ok(
-        format_json_schema_value(format, renderer_handles_response_format)?
+        take_format_json_schema(format, renderer_handles_response_format)?
             .map(|schema| python_json(&schema, true)),
     )
 }

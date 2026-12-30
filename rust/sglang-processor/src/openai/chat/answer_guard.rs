@@ -348,6 +348,16 @@ mod tests {
             }
             assert_eq!(out, expected, "{chunks:?}");
         }
+        // With `strip_answer_framing: false`, streaming leaves already-stripped
+        // JSON answers untouched while still suppressing embedded tool markers.
+        let mut raw_detector = AnswerOrToolsDetector::new(
+            tool_detector("kimi_k3", &tools).unwrap(),
+            kimi_guard(false),
+        );
+        let (a, c1) = raw_detector.parse_stream(r#"{"note":"<|open|>tools"#, false);
+        let (b, c2) = raw_detector.parse_stream(r#"<|sep|>"}"#, true);
+        assert!(c1.is_empty() && c2.is_empty());
+        assert_eq!(a + &b, r#"{"note":"<|open|>tools<|sep|>"}"#);
     }
 
     /// An empty response block followed by a tools block routes to the tool

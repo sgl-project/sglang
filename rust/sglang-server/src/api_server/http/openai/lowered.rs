@@ -1469,13 +1469,29 @@ mod tests {
         );
         let default_chat = OpenAiChat::new(&ServerArgs::default(), &formatter, dyn_tok.clone());
         assert_eq!(default_chat.settings.grammar_backend, None);
+        assert!(
+            !default_chat
+                .settings
+                .constrained_json_disable_any_whitespace
+        );
+        assert_eq!(
+            default_chat.settings.constrained_json_max_whitespace_cnt,
+            None
+        );
         let args = ServerArgs {
             launch_server_info: crate::message::config::JsonObject(Arc::new(
-                serde_json::from_value(json!({"grammar_backend": "outlines"})).unwrap(),
+                serde_json::from_value(json!({
+                    "grammar_backend": "outlines",
+                    "constrained_json_disable_any_whitespace": true,
+                    "constrained_json_max_whitespace_cnt": 2,
+                }))
+                .unwrap(),
             )),
             ..Default::default()
         };
         let chat = OpenAiChat::new(&args, &formatter, dyn_tok);
         assert_eq!(chat.settings.grammar_backend.as_deref(), Some("outlines"));
+        assert!(chat.settings.constrained_json_disable_any_whitespace);
+        assert_eq!(chat.settings.constrained_json_max_whitespace_cnt, Some(2));
     }
 }

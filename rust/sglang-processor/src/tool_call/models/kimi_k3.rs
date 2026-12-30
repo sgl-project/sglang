@@ -16,7 +16,7 @@ use crate::kimi_k3_format::{
     TOOLS_CLOSE, TOOLS_OPEN, partial_suffix_len, strip_partial_marker_suffix,
     strip_response_wrappers,
 };
-use crate::py::{python_dict, python_json, python_json_reencode};
+use crate::py::{py_space, python_dict, python_json, python_json_reencode};
 use crate::tool_call::{Parsed, ToolCallItem, ToolDetector};
 
 const SEP: &str = "<|sep|>";
@@ -191,9 +191,4 @@ fn attr(attrs: &str, name: &str) -> Option<String> {
         .filter(|c| &c[1] == name)
         .last()
         .map(|c| c[2].replace("&quot;", "\"").replace("&amp;", "&"))
-}
-
-/// Python's `re` `\s` (`str.isspace`), which also matches U+001C..U+001F.
-fn py_space(c: char) -> bool {
-    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }

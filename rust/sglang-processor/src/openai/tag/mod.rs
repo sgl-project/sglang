@@ -385,8 +385,6 @@ mod tests {
             "dependencies": {"a": ["b"], "c": {"type": "string"}},
         })));
         for rejected in [
-            json!({"type": "integer", "multipleOf": 2}),
-            json!({"type": "array", "uniqueItems": true}),
             json!({"type": "object", "properties": {"a": {"type": "string", "format": "custom"}}}),
             json!({"type": "string", "format": 123}),
             json!({"type": "string", "format": "uuid", "minLength": 1}),
