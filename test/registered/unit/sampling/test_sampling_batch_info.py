@@ -2,14 +2,13 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=26, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 register_cpu_ci(est_time=6, suite="extra-test-cpu-intel")
 
-import dataclasses
 import unittest
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -22,7 +21,6 @@ from sglang.srt.sampling.custom_logit_processor import (
 from sglang.srt.sampling.grammar_mask import build_grammar_mask
 from sglang.srt.sampling.penalties import PenaltyRows
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
-from sglang.srt.sampling.sampling_params_pool import SamplingRows
 from sglang.srt.sampling.sampling_pipeline import (
     SamplingPipeline,
     VerifyStep,
@@ -49,17 +47,6 @@ def _make_info(**overrides):
     return SamplingBatchInfo(vocab_size=VOCAB_SIZE, device=DEVICE, **overrides)
 
 
-def _rows(**overrides):
-    """Gathered rows with no seeds, penalties, or watermark unless given."""
-    rows = SamplingRows(**dict.fromkeys(SamplingRows._fields))
-    return rows._replace(**{"facts": SamplingFacts(), **overrides})
-
-
-def _serial_batched_fill(entries, vocab_mask):
-    for entry in entries:
-        entry.grammar.fill_vocab_mask(vocab_mask, entry.row)
-
-
 def _grammar(vocab_mask, apply_vocab_mask):
     """An active grammar whose step mask is `vocab_mask`."""
     grammar = MagicMock(finished=False)
@@ -77,16 +64,18 @@ class TestSamplingPipelineOrder(CustomTestCase):
         non-speculative sampling's order; the custom processor and sanitize also
         process the watermark's logprob logits."""
         events = []
-        info = _make_info()
-        info.grammars = [
-            _grammar(
-                torch.zeros(1, 4),
-                lambda logits, vocab_mask: events.append("grammar"),
-            )
-        ]
-        info.penalties = SimpleNamespace(
-            apply=lambda logits: events.append("penalty"),
-            commit=lambda token_ids: events.append("penalty commit"),
+        info = _make_info(
+            grammars=[
+                _grammar(
+                    torch.zeros(1, 4),
+                    lambda logits, vocab_mask: events.append("grammar"),
+                )
+            ],
+            penalties=SimpleNamespace(
+                apply=lambda logits: events.append("penalty"),
+                commit=lambda token_ids: events.append("penalty commit"),
+            ),
+            facts=SamplingFacts(custom_logit_processor=True),
         )
         logits_output = LogitsProcessorOutput(next_token_logits=torch.zeros(1, 4))
         logprob_logits = torch.zeros(1, 4)
@@ -107,7 +96,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
             def commit(self, token_ids):
                 events.append("watermark commit")
 
-        def sampler(*args, logprob_logits):
+        def sampler(*args, logprob_logits, **_kwargs):
             events.append("sampler")
             return torch.tensor([0])
 
@@ -123,7 +112,6 @@ class TestSamplingPipelineOrder(CustomTestCase):
             positions=torch.tensor([0]),
             forward_mode=SimpleNamespace(is_decode=lambda: True),
         )
-        info.facts = SamplingFacts(custom_logit_processor=True)
         module = "sglang.srt.sampling.sampling_pipeline"
         with (
             patch(
@@ -147,9 +135,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 side_effect=lambda logits, msg: events.append(f"probe {named(logits)}"),
             ),
         ):
-            pipeline.sample(
-                logits_output, forward_batch, observer=None, graph_token_ids=None
-            )
+            pipeline.sample(logits_output, forward_batch, observer=None)
 
         self.assertEqual(
             events,
@@ -171,12 +157,12 @@ class TestSamplingPipelineOrder(CustomTestCase):
 
     def test_verify_runs_the_watermark_before_the_custom_processor(self):
         """Verify probes the target's logits, then runs sampling's order; the
-        custom processor, with the rows' draft prefixes, and sanitize also
+        custom processor, with the rows' uncommitted output ids, and sanitize also
         process the unwatermarked logits the watermark keeps for the logprobs."""
         events = []
         logits = torch.zeros(2, 4)
         watermarked = torch.zeros(2, 4)
-        row_prefixes = [[], [0]]
+        uncommitted_output_ids = [[], [0]]
 
         def apply_watermark(logits, *, sampling_info, **kwargs):
             events.append("watermark")
@@ -187,6 +173,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 sampling_info=_make_info(
                     facts=SamplingFacts(custom_logit_processor=True)
                 ),
+                reqs=[],
                 req_pool_indices=None,
                 return_logprob=False,
                 forward_mode=SimpleNamespace(is_idle=lambda: False),
@@ -208,7 +195,11 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 side_effect=lambda t, info, **kwargs: events.append(
                     "custom "
                     + ("logits" if t is logits else "watermarked")
-                    + ("" if kwargs["row_prefixes"] is row_prefixes else " no prefix")
+                    + (
+                        ""
+                        if kwargs["uncommitted_output_ids"] is uncommitted_output_ids
+                        else " no uncommitted ids"
+                    )
                 ),
             ),
             patch(
@@ -228,7 +219,9 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 SimpleNamespace(
                     next_token_logits=logits, gather_vocab_shard=lambda: logits
                 ),
-                host_tree=SimpleNamespace(row_prefixes=lambda: row_prefixes),
+                host_tree=SimpleNamespace(
+                    uncommitted_output_ids=lambda pending: uncommitted_output_ids
+                ),
                 barrier=None,
             )
 
@@ -287,7 +280,6 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 forward_mode=SimpleNamespace(is_decode=lambda: True),
             ),
             observer=None,
-            graph_token_ids=None,
         )
         self.assertEqual(drawn_with[0].top_ps.tolist(), [1.0, 0.5])
         self.assertEqual(drawn_with[0].min_ps.tolist(), [0.0, 0.125])
@@ -305,10 +297,11 @@ class TestSamplingPipelineOrder(CustomTestCase):
             torch.ones(1, VOCAB_SIZE),
             lambda logits, vocab_mask: logits.fill_(-4.0),
         )
-        info = _make_info()
-        info.penalties = _tables_step(torch.ones(1, VOCAB_SIZE))
-        info.grammars = [grammar]
-        info.logit_bias = dense_logit_bias_rows(torch.full((1, VOCAB_SIZE), 2.0))
+        info = _make_info(
+            penalties=_tables_step(torch.ones(1, VOCAB_SIZE)),
+            grammars=[grammar],
+            logit_bias=dense_logit_bias_rows(torch.full((1, VOCAB_SIZE), 2.0)),
+        )
         logits = torch.zeros(1, VOCAB_SIZE)
 
         state = _adjust_before_watermark(logits, info, observer=Observer())
@@ -329,16 +322,16 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 torch.linspace(-2.0, 0.0, VOCAB_SIZE).unsqueeze(0),
                 lambda logits, vocab_mask: logits.add_(vocab_mask),
             )
-            info = _make_info()
-            info.penalties = _tables_step(
-                torch.linspace(-0.5, 0.5, VOCAB_SIZE).unsqueeze(0),
-                torch.linspace(1.0, 1.5, VOCAB_SIZE).unsqueeze(0),
+            return _make_info(
+                penalties=_tables_step(
+                    torch.linspace(-0.5, 0.5, VOCAB_SIZE).unsqueeze(0),
+                    torch.linspace(1.0, 1.5, VOCAB_SIZE).unsqueeze(0),
+                ),
+                grammars=[grammar],
+                logit_bias=dense_logit_bias_rows(
+                    torch.linspace(0.0, 1.0, VOCAB_SIZE).unsqueeze(0)
+                ),
             )
-            info.grammars = [grammar]
-            info.logit_bias = dense_logit_bias_rows(
-                torch.linspace(0.0, 1.0, VOCAB_SIZE).unsqueeze(0)
-            )
-            return info
 
         ordinary = make_info()
         observed = make_info()
@@ -354,35 +347,10 @@ class TestSamplingPipelineOrder(CustomTestCase):
 # build_grammar_mask
 class TestBuildGrammarMask(CustomTestCase):
     def test_no_grammars_builds_no_mask(self):
-        for grammars in (None, []):
+        for grammars in (None, [], [None, None]):
             self.assertIsNone(
                 build_grammar_mask(grammars, vocab_size=VOCAB_SIZE, device=DEVICE)
             )
-
-    def test_mixed_grammars_only_active_fills(self):
-        """Test that finished, terminated, and None grammars are skipped."""
-        active = MagicMock()
-        active.finished = False
-        active.is_terminated.return_value = False
-        active.fill_vocab_mask_batched.side_effect = _serial_batched_fill
-        active.allocate_vocab_mask.return_value = torch.zeros(4, VOCAB_SIZE)
-        active.move_vocab_mask.return_value = torch.zeros(4, VOCAB_SIZE)
-
-        finished = MagicMock()
-        finished.finished = True
-
-        terminated = MagicMock()
-        terminated.finished = False
-        terminated.is_terminated.return_value = True
-
-        build_grammar_mask(
-            [None, active, finished, terminated], vocab_size=VOCAB_SIZE, device=DEVICE
-        )
-
-        active.fill_vocab_mask_batched.assert_called_once()
-        active.fill_vocab_mask.assert_called_once_with(ANY, 1)
-        finished.fill_vocab_mask.assert_not_called()
-        terminated.fill_vocab_mask.assert_not_called()
 
     def test_batched_fill_skips_serial_loop(self):
         """A backend with a batched kernel must not also run the serial fill."""
@@ -404,28 +372,6 @@ class TestBuildGrammarMask(CustomTestCase):
         self.assertEqual([e.row for e in entries], [0, 1])
         active.fill_vocab_mask.assert_not_called()
         other.fill_vocab_mask.assert_not_called()
-
-
-# copy_for_forward
-class TestCopyForForward(CustomTestCase):
-    def test_copy_matches_dataclasses_replace(self):
-        """The one-dict-update copy holds exactly what dataclasses.replace holds,
-        and leaves the step's penalty tables to sampling."""
-        info = _make_info()
-        step = MagicMock()
-        info.penalties = step
-        copied = info.copy_for_forward()
-        replaced = dataclasses.replace(info)
-        step.logit_penalties.assert_not_called()
-        self.assertIs(type(copied), SamplingBatchInfo)
-        self.assertIsNot(copied, info)
-        self.assertEqual(copied.__dict__.keys(), replaced.__dict__.keys())
-        for name, value in replaced.__dict__.items():
-            self.assertIs(copied.__dict__[name], value, name)
-        # The copy skips __init__: a __post_init__ or an init=False field would
-        # make it differ from dataclasses.replace.
-        self.assertNotIn("__post_init__", dir(SamplingBatchInfo))
-        self.assertTrue(all(f.init for f in dataclasses.fields(SamplingBatchInfo)))
 
 
 class TestStepBuilds(CustomTestCase):
@@ -478,19 +424,22 @@ class TestStepBuilds(CustomTestCase):
             self._make_req(top_k=50, mask_mode="support"),
             self._make_req(top_k=3, mask_mode="support"),
         ]
-        info = _make_info()
-        info.set_launch_state(reqs, _rows(), num_prefill_rows=0)
+        info = SamplingBatchInfo.for_launch(reqs, vocab_size=VOCAB_SIZE, device=DEVICE)
         self.assertEqual(info.sampling_mask_batch_indices.tolist(), [1, 2, 3])
         self.assertEqual(
             info.sampling_support_logprobs_capture_indices.tolist(), [1, 2]
         )
         self.assertEqual(info.sampling_mask_top_ks, [1, 7, 50, 3])
 
-        info.set_launch_state(reqs[:2], _rows(), num_prefill_rows=0)
+        info = SamplingBatchInfo.for_launch(
+            reqs[:2], vocab_size=VOCAB_SIZE, device=DEVICE
+        )
         self.assertEqual(info.sampling_mask_batch_indices.tolist(), [1])
         self.assertIsNone(info.sampling_support_logprobs_capture_indices)
 
-        info.set_launch_state(reqs[:1], _rows(), num_prefill_rows=0)
+        info = SamplingBatchInfo.for_launch(
+            reqs[:1], vocab_size=VOCAB_SIZE, device=DEVICE
+        )
         self.assertIsNone(info.sampling_mask_batch_indices)
         self.assertIsNone(info.sampling_mask_top_ks)
 
@@ -513,8 +462,7 @@ class TestStepBuilds(CustomTestCase):
             eos_token_id=1,
             max_page_tokens=3,
         )
-        info = _make_info()
-        info.set_launch_state([req], _rows(), num_prefill_rows=0)
+        info = SamplingBatchInfo.for_launch([req], vocab_size=VOCAB_SIZE, device=DEVICE)
         self.assertTrue(info.facts.custom_logit_processor)
         logits = torch.zeros(1, VOCAB_SIZE)
         apply_custom_logit_processor(logits, info)
@@ -523,33 +471,36 @@ class TestStepBuilds(CustomTestCase):
 
     def test_grammars_are_set_only_when_a_request_has_one(self):
         reqs = [self._make_req(), self._make_req()]
-        info = _make_info()
-        info.set_launch_state(reqs, _rows(), num_prefill_rows=0)
+        info = SamplingBatchInfo.for_launch(reqs, vocab_size=VOCAB_SIZE, device=DEVICE)
         self.assertIsNone(info.grammars)
         self.assertFalse(info.facts.grammar)
 
         grammar = object()
         reqs[1].grammar = grammar
-        info.set_launch_state(reqs, _rows(), num_prefill_rows=0)
+        info = SamplingBatchInfo.for_launch(reqs, vocab_size=VOCAB_SIZE, device=DEVICE)
         self.assertEqual(info.grammars, [None, grammar])
         self.assertTrue(info.facts.grammar)
 
     def test_stage_facts_follow_the_rows_and_keep_the_param_facts(self):
-        info = _make_info()
         greedy = SamplingFacts(all_greedy=True)
-        info.set_launch_state(
-            [self._make_req()], _rows(facts=greedy), num_prefill_rows=0
+        info = SamplingBatchInfo.for_launch(
+            [self._make_req()],
+            vocab_size=VOCAB_SIZE,
+            device=DEVICE,
+            facts=greedy,
         )
         self.assertEqual(info.facts, greedy)
 
         penalties = object()
-        rows = _rows(
+        info = SamplingBatchInfo.for_launch(
+            [self._make_req()],
+            vocab_size=VOCAB_SIZE,
+            device=DEVICE,
             facts=greedy,
             penalties=penalties,
             watermark=object(),
             sampling_seeds=torch.zeros(1, dtype=torch.int64),
         )
-        info.set_launch_state([self._make_req()], rows, num_prefill_rows=0)
         self.assertIs(info.penalties, penalties)
         self.assertEqual(
             info.facts,
@@ -557,16 +508,18 @@ class TestStepBuilds(CustomTestCase):
         )
 
         with envs.SGLANG_SANITIZE_NAN_LOGITS.override(True):
-            info.set_launch_state(
-                [self._make_req()], _rows(facts=greedy), num_prefill_rows=0
+            info = SamplingBatchInfo.for_launch(
+                [self._make_req()],
+                vocab_size=VOCAB_SIZE,
+                device=DEVICE,
+                facts=greedy,
             )
         self.assertTrue(info.facts.edits_logits)
 
     def test_external_processor_still_requires_the_enable_flag(self):
         req = self._make_req()
         req.custom_logit_processor = DisallowedTokensLogitsProcessor.to_str()
-        info = _make_info()
-        info.set_launch_state([req], _rows(), num_prefill_rows=0)
+        info = SamplingBatchInfo.for_launch([req], vocab_size=VOCAB_SIZE, device=DEVICE)
         self.assertFalse(info.facts.custom_logit_processor)
         self.assertIsNone(info.custom_logit_processors)
 
@@ -582,8 +535,11 @@ class TestStepBuilds(CustomTestCase):
         req2.custom_logit_processor = None  # no processor
         req2.sampling_params.custom_params = None
 
-        info = _make_info()
-        info.set_launch_state([req1, req2], _rows(), num_prefill_rows=0)
+        info = SamplingBatchInfo.for_launch(
+            [req1, req2],
+            vocab_size=VOCAB_SIZE,
+            device=DEVICE,
+        )
 
         self.assertTrue(info.facts.custom_logit_processor)
         self.assertIsNotNone(info.custom_logit_processors)

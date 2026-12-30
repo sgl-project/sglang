@@ -10,7 +10,7 @@ from sglang.srt.layers.attention.dsa.utils import (
 )
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_schedule, get_spec
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.utils.device import async_h2d_stack
 
@@ -148,7 +148,7 @@ def build_eagle_disagg_draft_input(
     )
     spec_info.capture_hidden_mode = CaptureHiddenMode.LAST
 
-    if batch.enable_overlap:
+    if get_schedule().launches_before_result:
         spec_info.future_dsa_topk_indices_available = dsa_topk_indices is not None
         spec_info.future_indices = batch.req_pool_indices
         # Seed the relay buf with the known seq_lens; publish's chained record
