@@ -113,14 +113,18 @@ class TestLateTransferInfo(CustomTestCase):
                 peers=("peer-0", "old-peer"),
             )
         if manager_class is self.mori_manager_class:
+            from sglang.test.mori_utils import mori_peer
+
             mgr.transfer_lock = threading.Lock()
+            mgr._peers = {name: mori_peer(name) for name in ("peer-0", "old-peer")}
         return mgr
 
-    @staticmethod
-    def _peer_key(mgr, name):
+    def _peer_key(self, mgr, name):
         return (
             mgr._peers[name]
-            if isinstance(mgr, (MooncakeKVManager, NixlKVManager))
+            if isinstance(
+                mgr, (MooncakeKVManager, NixlKVManager, self.mori_manager_class)
+            )
             else name
         )
 

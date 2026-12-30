@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
+import time
 from typing import Dict, List, Optional, Sequence
 
 import numpy as np
@@ -19,6 +21,7 @@ from mori.io import (
     StatusCode,
 )
 
+from sglang.srt.disaggregation.mori.buffers import MoriBufferDesc
 from sglang.srt.disaggregation.transport.base import (
     BufferKey,
     Copy,
@@ -34,34 +37,54 @@ from sglang.srt.utils.common import run_with_deadline
 logger = logging.getLogger(__name__)
 
 _DONE = Result(Status.DONE)
-_PENDING = Result(Status.PENDING)
 
 
 class MoriRemoteBuffers(RemoteBuffers):
-    def __init__(self, descs: Dict[BufferKey, Optional[MemoryDesc]]):
+    def __init__(self, engine_key: str, descs: Dict[BufferKey, Optional[MemoryDesc]]):
+        # The peer engine this import registered, released by release_remote().
+        self.engine_key = engine_key
         # Mori addresses a peer write by the peer's MemoryDesc and an offset in it.
         self.descs = descs
+        self.released = False
+
+
+class _RemoteEngine:
+    """A peer engine registered with the local IOEngine, and how many live
+    imports use it."""
+
+    def __init__(self, packed: bytes, desc: EngineDesc):
+        self.packed = packed
+        self.desc = desc
+        self.imports = 0
+
+
+class MoriDrain:
+    """Retain the engine's status objects after a bounded wait returns early."""
+
+    def __init__(self, statuses: List[TransferStatus]):
+        self._statuses = statuses
+
+    def wait(self) -> bool:
+        # A failed entry can precede other entries that are still in flight.
+        for status in self._statuses:
+            if status.InProgress():
+                status.Wait()
+        return all(status.Succeeded() for status in self._statuses)
+
+
+class MoriFailure(Result, frozen=True, kw_only=True):
+    drain: Optional[MoriDrain] = None
+    # Only an SLA expiry can still lead to a successful drain and abort ACK.
+    timed_out: bool = False
 
 
 class MoriHandle(Handle):
-    def __init__(self, transfer_status: TransferStatus):
-        self.transfer_status = transfer_status
-
-
-class _ConvertedRanges(threading.local):
-    # The ranges array this thread last converted for batch_write, a copy of its
-    # values to catch an in-place change, and the converted lists.
-    ranges: Optional[np.ndarray] = None
-    snapshot: Optional[np.ndarray] = None
-    lists: Optional[List[List[int]]] = None
+    def __init__(self, result: Result):
+        self.result = result
 
 
 class MoriTransport(Transport):
-    """Transport over a Mori IOEngine made by create().
-
-    write() and write_all() post without waiting and status() does not block;
-    wait_all() and wait() block in the engine.
-    """
+    """Synchronous batch writes over a Mori IOEngine shared by the workers."""
 
     def __init__(self, *, engine):
         # One engine per KVManager, owned here: close() drops it.
@@ -69,9 +92,11 @@ class MoriTransport(Transport):
         self._engine_desc = engine.get_engine_desc()
         # The MemoryDesc each key is registered with; None for a zero-length key.
         self._registrations: Dict[BufferKey, Optional[MemoryDesc]] = {}
-        # The protocol writes one ranges array to every layer, and Mori offsets
-        # are relative to each buffer, so the lists converted from it are reused.
-        self._converted = _ConvertedRanges()
+        # Peer engines registered by import_buffers(), by engine key. Imports
+        # come from the control thread; release_remote() may come from others.
+        self._remote_engines: Dict[str, _RemoteEngine] = {}
+        self._remote_lock = threading.Lock()
+        self._wait_poll_ms = envs.SGLANG_MORI_WAIT_POLL_MS.get()
 
     @classmethod
     def create(
@@ -118,10 +143,6 @@ class MoriTransport(Transport):
     def engine_key(self) -> str:
         return self._engine_desc.key
 
-    @property
-    def engine_desc_blob(self) -> bytes:
-        return self._engine_desc.pack()
-
     def register(self, key: BufferKey, ptr: int, length: int, device: int) -> None:
         """Register one engine region per key: the registration message carries
         a MemoryDesc for every buffer."""
@@ -145,25 +166,55 @@ class MoriTransport(Transport):
             if desc is not None:
                 self._engine.deregister_memory(desc)
 
-    def mem_desc_blobs(self, keys: Sequence[BufferKey]) -> List[Optional[bytes]]:
-        """Packed MemoryDesc of each key; None for a zero-length key."""
+    def export_buffers(self, keys: Sequence[BufferKey]) -> MoriBufferDesc:
+        """This engine and the packed MemoryDesc of each key; None for a
+        zero-length key."""
         descs = [self._registrations[key] for key in keys]
-        return [None if desc is None else desc.pack() for desc in descs]
+        return MoriBufferDesc(
+            engine_key=self.engine_key,
+            engine_desc=self._engine_desc.pack(),
+            mem_descs=[None if desc is None else desc.pack() for desc in descs],
+        )
 
-    def import_registration(
-        self,
-        *,
-        engine_desc: bytes,
-        descs: Dict[BufferKey, Optional[bytes]],
+    def import_buffers(
+        self, desc: MoriBufferDesc, keys: Sequence[BufferKey]
     ) -> MoriRemoteBuffers:
-        """Unpack and register the peer's engine and MemoryDesc of each peer key."""
-        unpacked_engine = EngineDesc.unpack(engine_desc)
-        unpacked_descs = {
+        """Register the peer engine on its first import. Later imports of the
+        same engine share that registration, which release_remote() drops
+        only with the last of them, so a re-registered decode's queued rooms
+        keep writing through the engine their import set up."""
+        # Unpack everything before touching the engine, so a corrupt descriptor
+        # leaves no remote engine behind.
+        engine_desc = EngineDesc.unpack(desc.engine_desc)
+        descs = {
             key: None if blob is None else MemoryDesc.unpack(blob)
-            for key, blob in descs.items()
+            for key, blob in zip(keys, desc.mem_descs, strict=True)
         }
-        self._engine.register_remote_engine(unpacked_engine)
-        return MoriRemoteBuffers(descs=unpacked_descs)
+        with self._remote_lock:
+            remote_engine = self._remote_engines.get(desc.engine_key)
+            if remote_engine is None:
+                self._engine.register_remote_engine(engine_desc)
+                remote_engine = _RemoteEngine(desc.engine_desc, engine_desc)
+                self._remote_engines[desc.engine_key] = remote_engine
+            elif remote_engine.packed != desc.engine_desc:
+                raise ValueError(
+                    f"Mori engine {desc.engine_key!r} was imported again with a "
+                    "different EngineDesc"
+                )
+            remote_engine.imports += 1
+        return MoriRemoteBuffers(engine_key=desc.engine_key, descs=descs)
+
+    def release_remote(self, remote: MoriRemoteBuffers) -> None:
+        """Deregister the peer engine once no import of it is left."""
+        with self._remote_lock:
+            if remote.released:
+                raise ValueError(f"Mori import of {remote.engine_key!r} released twice")
+            remote_engine = self._remote_engines[remote.engine_key]
+            if remote_engine.imports == 1:
+                self._engine.deregister_remote_engine(remote_engine.desc)
+                del self._remote_engines[remote.engine_key]
+            remote_engine.imports -= 1
+            remote.released = True
 
     def write(
         self,
@@ -177,69 +228,89 @@ class MoriTransport(Transport):
         )[0]
 
     def write_all(
-        self, remote: MoriRemoteBuffers, copies: Sequence[Copy]
+        self,
+        remote: MoriRemoteBuffers,
+        copies: Sequence[Copy],
+        *,
+        deadline: Optional[float] = None,
     ) -> List[MoriHandle]:
-        """Post the copies in one batch_write, with a transfer uid and a handle
-        per copy."""
-        uids = [self._engine.allocate_transfer_uid() for _ in copies]
-        lists = [self._batch_lists(c.ranges) for c in copies]
-        statuses = self._engine.batch_write(
-            [self._registrations[c.src] for c in copies],
-            [src_offsets for src_offsets, _, _ in lists],
-            [remote.descs[c.dst] for c in copies],
-            [dst_offsets for _, dst_offsets, _ in lists],
-            [lengths for _, _, lengths in lists],
-            uids,
-        )
-        return [MoriHandle(status) for status in statuses]
+        """Complete one batch, optionally bounded by the chunk's monotonic deadline."""
+        if not copies:
+            return []
+        # Many layers share one offsets array. Convert it once per batch.
+        converted = {}
+        lists = []
+        for copy in copies:
+            key = id(copy.ranges)
+            if key not in converted:
+                converted[key] = copy.ranges.T.tolist()
+            lists.append(converted[key])
+        src = [self._registrations[c.src] for c in copies]
+        dst = [remote.descs[c.dst] for c in copies]
+        src_offsets, dst_offsets, lengths = zip(*lists)
+        if deadline is not None and time.monotonic() >= deadline:
+            return [
+                MoriHandle(
+                    MoriFailure(
+                        Status.FAILED,
+                        reason="KV transfer exceeded SLA before submission",
+                        timed_out=True,
+                    )
+                )
+            ]
 
-    def _batch_lists(self, ranges: np.ndarray) -> List[List[int]]:
-        """ranges.T.tolist(), reusing this thread's last conversion when the same
-        array comes back unchanged."""
-        converted = self._converted
-        if converted.ranges is not ranges or not np.array_equal(
-            ranges, converted.snapshot
-        ):
-            converted.ranges = ranges
-            converted.snapshot = ranges.copy()
-            converted.lists = ranges.T.tolist()
-        return converted.lists
+        uids = [self._engine.allocate_transfer_uid() for _ in copies]
+        try:
+            statuses = self._engine.batch_write(
+                src, src_offsets, dst, dst_offsets, lengths, uids
+            )
+        except Exception as exc:
+            # A partial post can raise before the binding returns its statuses.
+            result = MoriFailure(
+                Status.FAILED, reason=f"Mori batch write failed: {exc}"
+            )
+        else:
+            result = self._wait_for_batch(statuses, deadline)
+        return [MoriHandle(result)]
+
+    def _wait_for_batch(
+        self, statuses: List[TransferStatus], deadline: Optional[float]
+    ) -> Result:
+        try:
+            while True:
+                timeout_ms = self._wait_poll_ms
+                if deadline is not None:
+                    remaining = max(0, math.ceil((deadline - time.monotonic()) * 1000))
+                    if timeout_ms < 0 or timeout_ms > remaining:
+                        timeout_ms = remaining
+                rc = self._engine.wait_all(statuses, timeout_ms=timeout_ms)
+                if rc == StatusCode.SUCCESS:
+                    return _DONE
+                if rc != StatusCode.IN_PROGRESS:
+                    reason = next(
+                        (s.Message() for s in statuses if s.Failed()), str(rc)
+                    )
+                    return MoriFailure(
+                        Status.FAILED,
+                        reason=f"KV transfer failed: {reason}",
+                        drain=MoriDrain(statuses),
+                    )
+                if deadline is not None and time.monotonic() >= deadline:
+                    return MoriFailure(
+                        Status.FAILED,
+                        reason="KV transfer exceeded SLA",
+                        drain=MoriDrain(statuses),
+                        timed_out=True,
+                    )
+        except Exception as exc:
+            return MoriFailure(
+                Status.FAILED,
+                reason=f"Transfer completion failed: {exc!r}",
+                drain=MoriDrain(statuses),
+            )
 
     def status(self, handle: MoriHandle) -> Result:
-        status = handle.transfer_status
-        if status.InProgress():
-            return _PENDING
-        if status.Failed():
-            return Result(
-                Status.FAILED, reason=f"KV transfer failed: {status.Message()}"
-            )
-        return _DONE
-
-    def wait_all(self, handles: Sequence[MoriHandle], *, timeout_ms: int) -> Result:
-        """Block up to timeout_ms for every handle to settle. As with
-        status_all(), FAILED can leave other handles PENDING."""
-        statuses = [handle.transfer_status for handle in handles]
-        rc = self._engine.wait_all(statuses, timeout_ms=timeout_ms)
-        if rc == StatusCode.IN_PROGRESS:
-            return _PENDING
-        if rc == StatusCode.SUCCESS:
-            return _DONE
-        return Result(
-            Status.FAILED, reason=self._collect_transfer_failure_reason(statuses)
-        )
-
-    @staticmethod
-    def _collect_transfer_failure_reason(statuses: List[TransferStatus]) -> str:
-        for status in statuses:
-            if status.Failed():
-                return f"KV transfer failed: {status.Message()}"
-        return "KV transfer failed due to unknown reason"
-
-    def wait(self, handles: Sequence[MoriHandle]) -> None:
-        """Block until no handle is PENDING."""
-        for handle in handles:
-            if handle.transfer_status.InProgress():
-                handle.transfer_status.Wait()
+        return handle.result
 
     def close(self) -> None:
         try:
@@ -252,4 +323,5 @@ class MoriTransport(Transport):
                     pass
         finally:
             self._registrations.clear()
+            self._remote_engines.clear()
             self._engine = None

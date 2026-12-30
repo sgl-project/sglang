@@ -39,11 +39,11 @@ def mori_stub():
         "IOEngine",
         "IOEngineConfig",
         "MemoryDesc",
-        "MemoryLocationType",
         "PollCqMode",
         "RdmaBackendConfig",
     ):
         setattr(io, name, type(name, (), {}))
+    io.MemoryLocationType = IntEnum("MemoryLocationType", ["CPU", "GPU"])
     io.StatusCode = _StatusCode
     package.cpp, package.io = cpp, io
     return patch.dict(sys.modules, {"mori": package, "mori.cpp": cpp, "mori.io": io})
