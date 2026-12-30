@@ -2349,7 +2349,20 @@ class MMReceiverBase(ABC):
         current_time = time.time()
         local_status = []
         for waiting_req in self.selective_waiting_list:
-            waiting_req.try_recv_mm_data()
+            req = waiting_req.req
+            if waiting_req.status in (
+                WaitingMMRequestStatus.PENDING,
+                WaitingMMRequestStatus.SUCCESS,
+            ) and (
+                (callable(getattr(req, "finished", None)) and req.finished())
+                or getattr(req, "finished_reason", None) is not None
+            ):
+                waiting_req._fail_and_release(
+                    "Request already finished before selective embedding completion",
+                    error_code=int(HTTPStatus.BAD_REQUEST),
+                )
+            else:
+                waiting_req.try_recv_mm_data()
             if (
                 waiting_req.status == WaitingMMRequestStatus.PENDING
                 and current_time - waiting_req.start_time > self.recv_timeout

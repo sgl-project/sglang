@@ -191,6 +191,14 @@ class WaitingSelectiveRequestBase(ABC):
         """Return one 2D ``[num_tokens, hidden_dim]`` tensor per handoff slot."""
 
     def _attach_selective_embeddings(self) -> bool:
+        if (
+            callable(getattr(self.req, "finished", None)) and self.req.finished()
+        ) or getattr(self.req, "finished_reason", None) is not None:
+            self._fail_and_release(
+                "Request already finished before selective embedding attach",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+            return True
         try:
             if not self._prepare_embedding_buffer():
                 return False
