@@ -85,6 +85,7 @@ class TestSchedulerHiCacheAttach(CustomTestCase):
             for policy, allowed in (
                 ("prefill_complete", False),
                 ("prefill_start", False),
+                ("just_in_time", False),
                 ("early", True),
             ):
                 with self.subTest(mode=mode, policy=policy):
