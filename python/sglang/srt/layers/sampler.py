@@ -158,6 +158,8 @@ class Sampler(nn.Module):
         positions: torch.Tensor,
         *,
         logprob_logits: Optional[torch.Tensor] = None,
+        rids_int: Optional[torch.Tensor] = None,
+        bootstrap_room_ids_int: Optional[torch.Tensor] = None,
     ):
         """Run a sampler & compute logprobs and update logits_output accordingly.
 

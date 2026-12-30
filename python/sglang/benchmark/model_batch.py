@@ -109,6 +109,7 @@ from sglang.srt.runtime_context import (
     publish,
     spawn_world_rank,
 )
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -575,11 +576,13 @@ def decode(input_token_ids, batch, model_runner):
 
 def _set_sampling_launch_state(batch: ScheduleBatch, model_runner):
     """As the scheduler does at each launch."""
-    batch.sampling_info.set_launch_state(
+    batch.sampling_info = SamplingBatchInfo.for_launch(
         batch.reqs,
         model_runner.sampling_params_pool.gather(
             batch.req_pool_indices, batch.req_pool_indices_cpu
         ),
+        vocab_size=model_runner.model_config.vocab_size,
+        device=batch.device,
         num_prefill_rows=batch.num_prefill_rows(),
     )
 

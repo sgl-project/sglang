@@ -86,13 +86,6 @@ class SamplingRows(NamedTuple):
             logit_bias=None,
         )
 
-    def for_another_launch(self) -> SamplingRows:
-        """The same rows for another launch of the same requests in the same
-        slots; only `penalties` holds per-launch state."""
-        if self.penalties is None:
-            return self
-        return self._replace(penalties=self.penalties.for_another_launch())
-
 
 class SamplingParamsTable:
     """Each request slot's sampling state on the device, one column per slot,

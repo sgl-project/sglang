@@ -14,6 +14,7 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 POOL = "sglang.srt.sampling.sampling_params_pool"
+INFO = "sglang.srt.sampling.sampling_batch_info"
 
 
 def _req(slot, temperature=1.0, penalty_index=None):
@@ -26,16 +27,16 @@ def _req(slot, temperature=1.0, penalty_index=None):
             min_p=0.0,
             sampling_seed=None,
             watermark=None,
+            custom_params=None,
         ),
         filler_seed=0,
         penalty_index=penalty_index,
         logit_bias_entries=None,
+        grammar=None,
+        custom_logit_processor=None,
+        return_sampling_mask=False,
+        sampling_logprobs_mode=None,
     )
-
-
-class _SamplingInfo:
-    def set_launch_state(self, reqs, rows, *, num_prefill_rows):
-        self.rows = rows
 
 
 def _batch(reqs, slots=None, forward_mode=ForwardMode.DECODE):
@@ -43,7 +44,9 @@ def _batch(reqs, slots=None, forward_mode=ForwardMode.DECODE):
         reqs=list(reqs),
         forward_mode=forward_mode,
         num_prefill_rows=lambda: 0,
-        sampling_info=_SamplingInfo(),
+        device="cpu",
+        model_config=SimpleNamespace(vocab_size=8),
+        sampling_info=None,
         decode_rows=None,
     )
     _set_slots(batch, slots or [r.kv.req_pool_idx for r in reqs])
@@ -56,17 +59,21 @@ def _set_slots(batch, slots):
 
 
 class TestDecodeRows(CustomTestCase):
-    """A running batch's decode steps share one gather while its requests and
-    their slots stay the same."""
+    """A running batch's decode steps share one gather and SamplingBatchInfo
+    while its requests and their slots stay the same."""
 
     def setUp(self):
         super().setUp()
         exec_ns = SimpleNamespace(
             deterministic=SimpleNamespace(enable_deterministic_inference=False),
-            features=SimpleNamespace(watermark_algorithm=None),
+            features=SimpleNamespace(
+                watermark_algorithm=None,
+                enable_custom_logit_processor=False,
+            ),
         )
         for target, value in (
             (f"{POOL}.get_exec", exec_ns),
+            (f"{INFO}.get_exec", exec_ns),
             (f"{POOL}.get_spec", SimpleNamespace(speculative_algorithm=None)),
             (f"{POOL}.num_watermark_fields", 0),
         ):
@@ -81,9 +88,12 @@ class TestDecodeRows(CustomTestCase):
         self.addCleanup(p.stop)
 
     def launch(self, batch):
-        scheduler = SimpleNamespace(sampling_params_pool=self.pool)
+        scheduler = SimpleNamespace(
+            sampling_params_pool=self.pool,
+            model_config=SimpleNamespace(vocab_size=8),
+        )
         Scheduler._set_sampling_launch_state(scheduler, batch)
-        return batch.sampling_info.rows
+        return batch.sampling_info
 
     def test_an_unchanged_step_gathers_nothing(self):
         batch = _batch(self.reqs)
@@ -91,10 +101,11 @@ class TestDecodeRows(CustomTestCase):
         decode_rows = batch.decode_rows
         self.pool.gather.reset_mock()
 
-        rows = self.launch(batch)
+        second = self.launch(batch)
 
         self.pool.gather.assert_not_called()
-        self.assertIs(rows.temperatures, first.temperatures)
+        self.assertIs(second, first)
+        self.assertIs(second.temperatures, first.temperatures)
         self.assertIs(batch.decode_rows, decode_rows)
 
     def test_each_key_change_gathers_again(self):

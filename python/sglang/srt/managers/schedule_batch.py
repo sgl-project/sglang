@@ -1113,11 +1113,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if self.model_config.is_encoder_decoder:
             self.prepare_encoder_info_extend(input_ids, seq_lens)
 
-        # Per-request sampling state is built at each launch.
-        self.sampling_info = SamplingBatchInfo(
-            vocab_size=self.model_config.vocab_size, device=self.device
-        )
-
     def _prepare_prefill_tracking(self) -> None:
         self._clear_tracking()
         checkpoints = prepare_prefill_checkpoints(
@@ -1320,12 +1315,13 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.req_pool_indices_cpu = torch.empty(0, dtype=torch.int64)
         self.seq_lens_sum = 0
         self.extend_num_tokens = 0
-        self.sampling_info = SamplingBatchInfo(
-            vocab_size=self.model_config.vocab_size, device=self.device
-        )
         # Workers launch some idle batches themselves, without the scheduler's builds.
-        self.sampling_info.set_launch_state(
-            [], SamplingRows.empty(self.device), num_prefill_rows=0
+        self.sampling_info = SamplingBatchInfo.for_launch(
+            [],
+            SamplingRows.empty(self.device),
+            vocab_size=self.model_config.vocab_size,
+            device=self.device,
+            num_prefill_rows=0,
         )
 
     def prepare_for_decode(self):

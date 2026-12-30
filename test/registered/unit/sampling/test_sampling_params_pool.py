@@ -1,8 +1,8 @@
-import dataclasses
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import torch
 
 from sglang.srt.sampling.logit_bias import LogitBiasEntries, apply_logit_bias
@@ -197,10 +197,8 @@ class TestSamplerParams(_PoolTestCase):
         self.assertEqual(rest.facts.max_top_k, 20)
 
     def test_rows_fields_are_sampling_batch_info_fields(self):
-        """set_launch_state sets the rows by name and copy_for_forward copies only
-        dataclass fields, so a SamplingRows field SamplingBatchInfo does not
-        declare would not reach the forward."""
-        fields = {f.name for f in dataclasses.fields(SamplingBatchInfo)}
+        """Every SamplingRows field has a matching field on SamplingBatchInfo."""
+        fields = {f.name for f in msgspec.structs.fields(SamplingBatchInfo)}
         self.assertLessEqual(set(SamplingRows._fields), fields)
 
 

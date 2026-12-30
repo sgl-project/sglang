@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, List, Optional
 
 import torch
 
@@ -35,6 +35,10 @@ class CustomizedInfoSampler(Sampler):
         top_logprobs_nums: List[int],
         token_ids_logprobs: List[List[int]],
         positions: torch.Tensor,
+        *,
+        logprob_logits: Optional[torch.Tensor] = None,
+        rids_int: Optional[torch.Tensor] = None,
+        bootstrap_room_ids_int: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         batch_next_token_ids = super().forward(
             logits_output,
@@ -43,6 +47,9 @@ class CustomizedInfoSampler(Sampler):
             top_logprobs_nums,
             token_ids_logprobs,
             positions,
+            logprob_logits=logprob_logits,
+            rids_int=rids_int,
+            bootstrap_room_ids_int=bootstrap_room_ids_int,
         )
 
         if logits_output.customized_info is None:
