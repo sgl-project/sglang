@@ -235,6 +235,12 @@ register_op(
 )
 register_op("moe.w4a16_expert_routing", KernelBackend.TRITON, spec.HIP_ONLY)
 register_op("moe.w4a16_small_batch", KernelBackend.TRITON, spec.HIP_ONLY)
+register_op(
+    "moe.w4a16_grouped_experts",
+    KernelBackend.FLYDSL,
+    spec.HIP_ONLY,
+    module="w4a16_grouped",
+)
 register_op("moe.gemma4_fused_routing", KernelBackend.TRITON, module="gemma4_routing")
 for _op, _caps in (
     ("moe.mask_topk_ids", spec.CUDA_OR_HIP),

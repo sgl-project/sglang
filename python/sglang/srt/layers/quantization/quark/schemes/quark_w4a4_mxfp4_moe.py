@@ -356,8 +356,10 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self.with_bias = False
         # Set where the W4A16 weights are processed, on gfx942, for a covered layer.
         self._w4a16_experts = None
-        # The most rows moe.w4a16_small_batch takes of this layer; 0 when it is not used.
+        # The most rows moe.w4a16_small_batch takes from the triton_kernels weights.
         self._w4a16_small_batch_rows = 0
+        # The weights in AITER's layout, for a layer moe.w4a16_grouped takes whole.
+        self._w4a16_grouped = None
 
         if not self.is_checkpoint_mxfp4_serialized:
             if not is_gfx95_supported():
@@ -394,7 +396,6 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
-
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 
         # Set by process_weights_after_loading when it preshuffles w13 gate/up-interleaved.
@@ -1517,6 +1518,17 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # A change of the w13 row order below names its order here: the kernel reads
         # the rows in place and cannot tell one order from another.
         w13_rows = _W4A16_W13_ROWS
+        self._w4a16_grouped = self._prepare_w4a16_grouped_gfx942(
+            layer, w13_rows=w13_rows
+        )
+        if self._w4a16_grouped is not None:
+            # Every batch runs from that copy: nothing is left for triton_kernels.
+            layer._derived_weight_cache_error = (
+                "Online weight updates are not supported for Quark MXFP4 experts in "
+                "AITER's preshuffled layout."
+            )
+            self._drop_loaded_w4a16_weights(layer)
+            return
         precision_configs = []
         for name in ("w13", "w2"):
             weight, flex, scale = _swizzle_mxfp4(
@@ -1543,10 +1555,48 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self._w4a16_small_batch_rows = self._small_batch_rows_gfx942(
             layer, w13_rows=w13_rows
         )
-        # The swizzled copies above own the data now; drop the loaded tensors.
+        # The swizzled copies above own the data now.
+        self._drop_loaded_w4a16_weights(layer)
+
+    def _drop_loaded_w4a16_weights(self, layer: torch.nn.Module) -> None:
         for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
             delattr(layer, name)
         torch.cuda.empty_cache()
+
+    def _prepare_w4a16_grouped_gfx942(self, layer: torch.nn.Module, *, w13_rows: str):
+        # The kernels apply unclamped SiLU and read an expert's gate rows before its
+        # up rows. Which kernel serves a row depends on the batch size, so
+        # deterministic inference keeps triton_kernels.
+        if (
+            _arch != "gfx942"
+            or self._w4a16_clamp_limit
+            or w13_rows != _W4A16_W13_ROWS
+            or batch_invariant_or_deterministic()
+        ):
+            return None
+        from sglang.kernels.ops.moe import w4a16_grouped
+
+        cfg = self.moe_runner_config
+        # The switch points and the memory for the padding depend on the expert count,
+        # and the kernels take no index of another rank's expert.
+        if (
+            self.num_experts - (cfg.num_fused_shared_experts or 0) != 512
+            or cfg.num_local_experts != cfg.num_experts
+        ):
+            return None
+        experts = w4a16_grouped.prepare(
+            w13=layer.w13_weight.data,
+            s13=layer.w13_weight_scale.data,
+            w2=layer.w2_weight.data,
+            s2=layer.w2_weight_scale.data,
+        )
+        if experts is not None:
+            w4a16_grouped.build(experts, cfg.top_k)
+            logger.info_once(
+                "Quark MXFP4 W4A16 on gfx942: batches of more than "
+                f"{experts.small_rows} rows run in AITER's a16w4 grouped GEMMs."
+            )
+        return experts
 
     def _prepare_w4a16_experts_gfx942(self, layer: torch.nn.Module, *, w13_rows: str):
         cfg = self.moe_runner_config
@@ -1639,6 +1689,14 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             # view(num_tokens, top_k, -1) cannot infer the hidden dim. Return the
             # empty combine input before the grouped GEMMs. x is (0, hidden_size).
             return StandardCombineInput(hidden_states=x)
+
+        if self._w4a16_grouped is not None:
+            from sglang.kernels.ops.moe.w4a16_grouped import w4a16_grouped_experts
+
+            out = w4a16_grouped_experts(
+                self._w4a16_grouped, x.to(torch.bfloat16), topk_ids, topk_weights
+            )
+            return StandardCombineInput(hidden_states=out.to(x.dtype))
 
         # A batch of up to 64 rows, a decode step or a prefill that short,
         # runs on gfx942 in a hand-written kernel over the same weights.

@@ -73,9 +73,20 @@ def _route(rows, num_experts, top_k, seed):
     return ids.to(torch.int32).cuda(), weights.cuda()
 
 
-def _run(experts, x, ids, weights, inter):
+def _run(experts, x, ids, weights, inter, padded=0):
     from sglang.kernels.ops.moe.w4a16_small_batch import w4a16_small_batch
 
+    if padded:
+        pytest.importorskip("aiter")
+        from sglang.kernels.ops.moe.w4a16_grouped import _pad, preshuffle
+
+        w13, s13, w2, s2 = _pad(
+            *(experts[k] for k in ("w13", "s13", "w2", "s2")), padded
+        )
+        shuffled = (*preshuffle(w13, s13), *preshuffle(w2, s2))
+        return w4a16_small_batch(
+            x, ids, weights, *shuffled, inter, preshuffled_intermediate=padded
+        )
     v = _views(experts)
     return w4a16_small_batch(
         x, ids, weights, v["w13"], v["s13"], v["w2"], v["s2"], inter
@@ -98,6 +109,23 @@ def test_matches_float64_reference(hidden, inter, rows, top_k):
     got = _run(experts, x, ids, weights, inter)
     assert got.dtype == torch.bfloat16 and got.shape == x.shape
     _assert_close(got, _reference(experts, x, ids, weights, inter))
+
+
+# With the same blocks, the same weights in AITER's layout give the same sums in the
+# same order.
+@pytest.mark.parametrize("inter,padded", [(160, 256), (320, 384), (256, 256)])
+@pytest.mark.parametrize("rows", [1, 2, 8])
+def test_preshuffled_weights_are_bit_identical(inter, padded, rows):
+    import sglang.kernels.ops.moe.w4a16_small_batch as kernels
+
+    hidden, num_experts, top_k = 2560, 16, 11
+    experts = _experts(num_experts, hidden, inter, seed=rows)
+    ids, weights = _route(rows, num_experts, top_k, seed=rows)
+    x = (torch.randn(rows, hidden, device="cuda") * 0.5).to(torch.bfloat16)
+    got = _run(experts, x, ids, weights, inter, padded)
+    _assert_close(got, _reference(experts, x, ids, weights, inter))
+    with mock.patch.object(kernels, "_launch_config", kernels._shuffled_launch_config):
+        assert torch.equal(got, _run(experts, x, ids, weights, inter))
 
 
 def test_other_rank_and_repeated_experts():
@@ -233,13 +261,16 @@ def _needs_gfx942_scheme():
     ],
 )
 def test_scheme_serves_small_batches_here(
-    routed_experts, hidden, inter, top_k, shared, max_rows
+    routed_experts, hidden, inter, top_k, shared, max_rows, monkeypatch
 ):
     _needs_gfx942_scheme()
     import sglang.kernels.ops.moe.w4a16_small_batch as kernels
+    from sglang.kernels.ops.moe import w4a16_grouped
     from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
     from sglang.srt.layers.moe.topk import StandardTopKOutput
 
+    # An AITER without the grouped GEMMs, which otherwise take Qwen3.8's experts.
+    monkeypatch.setattr(w4a16_grouped, "_aiter_has_grouped_gemms", lambda: False)
     num_experts = routed_experts + (shared or 0)
     scheme, layer = _scheme(
         num_experts, hidden, inter, top_k, num_fused_shared_experts=shared
@@ -287,6 +318,7 @@ def test_scheme_keeps_other_layers_on_triton_kernels(reason):
         num_experts = 16 if reason == "another expert count" else 512
         scheme, _ = _scheme(num_experts, 2560, inter, 10, **clamp)
     assert scheme._w4a16_small_batch_rows == 0
+    assert scheme._w4a16_grouped is None
 
 
 if __name__ == "__main__":

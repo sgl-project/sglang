@@ -1,5 +1,6 @@
 """The routed experts of a Quark MXFP4 W4A16 MoE layer for small batches, in two
-Triton launches that read the triton_kernels weights in place.
+Triton launches that read the weights in place, in one of two layouts: the row-major
+one of triton_kernels, or AITER's preshuffled one (``w4a16_grouped``).
 
 ``gate_up``: one program a (token, top-k slot) pair and block of intermediate
 columns computes ``silu(x @ W13_gate[e]) * (x @ W13_up[e])`` for its expert.
@@ -33,11 +34,76 @@ MAX_SCALE_CODE = 254 - 14
 
 
 @triton.jit
-def _dot_rows(w_ptrs, s_ptrs, a_even, a_odd, mask_w, mask_s):
-    """sum_k W[n, k] * a[k] for MXFP4 rows: w_ptrs [N, G, 16] bytes, s_ptrs [N, G]
+def _expert_ptrs(
+    w_ptr,
+    s_ptr,
+    expert,
+    ROWS: tl.constexpr,
+    K_BYTES: tl.constexpr,
+    SHUFFLED: tl.constexpr,
+):
+    """An expert's weights and scales, ROWS rows (a multiple of 32) of K_BYTES."""
+    if SHUFFLED:
+        SCALES: tl.constexpr = ROWS // 32 * 64 * ((K_BYTES + 127) // 128)
+    else:
+        SCALES: tl.constexpr = ROWS * K_BYTES // 16
+    return w_ptr + expert * (ROWS * K_BYTES), s_ptr + expert * SCALES
+
+
+@triton.jit
+def _row_ptrs(w_ptr, rows, g, K_BYTES: tl.constexpr, SHUFFLED: tl.constexpr):
+    """The 16 bytes of K 32 g .. 32 g + 31 of each row: pointers [N, G, 16].
+    AITER's layout (shuffle_weight 16 x 16) keeps 16 rows x 32 K together."""
+    offs_b = tl.arange(0, 16)[None, None, :]
+    if SHUFFLED:
+        at = (rows // 16 * 16 * K_BYTES + rows % 16 * 16)[:, None] + g[None, :] * 256
+    else:
+        at = rows[:, None] * K_BYTES + g[None, :] * 16
+    return w_ptr + at[:, :, None] + offs_b
+
+
+@triton.jit
+def _scale_codes(
+    s_ptr,
+    rows,
+    g0,
+    mask,
+    N: tl.constexpr,
+    G: tl.constexpr,
+    K_BYTES: tl.constexpr,
+    SHUFFLED: tl.constexpr,
+):
+    """The E8M0 codes of K groups g0 .. g0 + G - 1 of each row, int32 [N, G]."""
+    if SHUFFLED:
+        # AITER's shuffle_scale keeps 32 rows x 256 K in 64 dwords: a dword has K
+        # groups q and q + 4 of rows r and r + 16, in bytes 0 and 2, 1 and 3.
+        tl.static_assert(G % 8 == 0)
+        PAIRS: tl.constexpr = (K_BYTES + 127) // 128
+        row = (rows // 32 * 64 * PAIRS + rows % 16)[:, None, None]
+        pair = (g0 // 8 + tl.arange(0, G // 8))[None, :, None]
+        words = tl.load(
+            s_ptr + row + pair * 64 + tl.arange(0, 4)[None, None, :] * 16,
+            mask=mask[:, None, None] & (pair < PAIRS),
+            other=0,
+        )
+        shift = tl.arange(0, 2)[None, None, :, None] * 16
+        shift = shift + (rows // 16 % 2 * 8)[:, None, None, None]
+        codes = tl.reshape((words[:, :, None, :] >> shift) & 0xFF, (N, G))
+    else:
+        offs_g = g0 + tl.arange(0, G)
+        codes = tl.load(
+            s_ptr + rows[:, None] * (K_BYTES // 16) + offs_g[None, :],
+            mask=mask[:, None] & (offs_g < K_BYTES // 16)[None, :],
+            other=0,
+        ).to(tl.int32)
+    return codes
+
+
+@triton.jit
+def _dot_rows(w_ptrs, s, a_even, a_odd, mask_w):
+    """sum_k W[n, k] * a[k] for MXFP4 rows: w_ptrs [N, G, 16] bytes, s [N, G]
     E8M0 codes, a_even / a_odd [G, 16] the even / odd k of each byte."""
     w = tl.load(w_ptrs, mask=mask_w, other=0).to(tl.int32)
-    s = tl.load(s_ptrs, mask=mask_s, other=0).to(tl.int32)
     # e2m1 placed in an fp16's low exponent bits and top mantissa bit reads 2^-14
     # times the fp4 value (0.5 lands on a subnormal); the scale takes the 2^14.
     lo = ((w & 7) << 9) | ((w & 8) << 12)
@@ -61,6 +127,8 @@ def _gate_up_kernel(
     TOP_K: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    PADDED: tl.constexpr,
+    SHUFFLED: tl.constexpr,
 ):
     pair = tl.program_id(0)
     token = pair // TOP_K
@@ -75,23 +143,11 @@ def _gate_up_kernel(
     offs_g = tl.arange(0, G)
     offs_b = tl.arange(0, 16)
 
-    w_gate = (
-        w_ptr
-        + expert * (2 * INTER * HIDDEN // 2)
-        + offs_n[:, None, None] * (HIDDEN // 2)
-        + offs_g[None, :, None] * 16
-        + offs_b[None, None, :]
-    )
-    s_gate = (
-        s_ptr
-        + expert * (2 * INTER * HIDDEN // 32)
-        + offs_n[:, None] * (HIDDEN // 32)
-        + offs_g[None, :]
-    )
-    up_w: tl.constexpr = INTER * HIDDEN // 2
-    up_s: tl.constexpr = INTER * HIDDEN // 32
+    # An expert's gate rows, then its up rows, each padded to PADDED.
+    row_u = offs_n + PADDED
     mask_w = mask_n[:, None, None]
-    mask_s = mask_n[:, None]
+    KB: tl.constexpr = HIDDEN // 2
+    w_ptr, s_ptr = _expert_ptrs(w_ptr, s_ptr, expert, 2 * PADDED, KB, SHUFFLED)
 
     x_row = x_ptr + token.to(tl.int64) * HIDDEN
     offs_x = offs_g[:, None] * 32 + offs_b[None, :] * 2
@@ -100,17 +156,13 @@ def _gate_up_kernel(
     for k0 in tl.static_range(0, HIDDEN, BLOCK_K):
         a_even = tl.load(x_row + k0 + offs_x).to(tl.float32)
         a_odd = tl.load(x_row + k0 + offs_x + 1).to(tl.float32)
-        wk = k0 // 2
-        sk = k0 // 32
-        acc_g += _dot_rows(w_gate + wk, s_gate + sk, a_even, a_odd, mask_w, mask_s)
-        acc_u += _dot_rows(
-            w_gate + up_w + wk,
-            s_gate + up_s + sk,
-            a_even,
-            a_odd,
-            mask_w,
-            mask_s,
-        )
+        g0 = k0 // 32
+        w = _row_ptrs(w_ptr, offs_n, g0 + offs_g, KB, SHUFFLED)
+        sc = _scale_codes(s_ptr, offs_n, g0, mask_n, BLOCK_N, G, KB, SHUFFLED)
+        acc_g += _dot_rows(w, sc, a_even, a_odd, mask_w)
+        w = _row_ptrs(w_ptr, row_u, g0 + offs_g, KB, SHUFFLED)
+        sc = _scale_codes(s_ptr, row_u, g0, mask_n, BLOCK_N, G, KB, SHUFFLED)
+        acc_u += _dot_rows(w, sc, a_even, a_odd, mask_w)
 
     gate = acc_g.to(act_ptr.dtype.element_ty).to(tl.float32)
     up = acc_u.to(act_ptr.dtype.element_ty).to(tl.float32)
@@ -135,6 +187,8 @@ def _down_kernel(
     TOP_K: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_G: tl.constexpr,
+    PADDED: tl.constexpr,
+    SHUFFLED: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     NUM_G: tl.constexpr = INTER // 32
@@ -150,6 +204,7 @@ def _down_kernel(
         valid = expert >= 0
         expert = tl.maximum(expert, 0).to(tl.int64)
         a_row = act_ptr + pair * INTER
+        w_e, s_e = _expert_ptrs(w_ptr, s_ptr, expert, HIDDEN, PADDED // 2, SHUFFLED)
         mask_n = mask_h & valid
         y = tl.zeros([BLOCK_H], dtype=tl.float32)
         for g0 in tl.static_range(0, NUM_G, BLOCK_G):
@@ -158,26 +213,14 @@ def _down_kernel(
             offs_a = offs_g[:, None] * 32 + offs_b[None, :] * 2
             a_even = tl.load(a_row + offs_a, mask=mask_g[:, None], other=0.0)
             a_odd = tl.load(a_row + offs_a + 1, mask=mask_g[:, None], other=0.0)
-            w_ptrs = (
-                w_ptr
-                + expert * (HIDDEN * INTER // 2)
-                + offs_h[:, None, None] * (INTER // 2)
-                + offs_g[None, :, None] * 16
-                + offs_b[None, None, :]
-            )
-            s_ptrs = (
-                s_ptr
-                + expert * (HIDDEN * INTER // 32)
-                + offs_h[:, None] * NUM_G
-                + offs_g[None, :]
-            )
             y += _dot_rows(
-                w_ptrs,
-                s_ptrs,
+                _row_ptrs(w_e, offs_h, offs_g, PADDED // 2, SHUFFLED),
+                _scale_codes(
+                    s_e, offs_h, g0, mask_n, BLOCK_H, BLOCK_G, PADDED // 2, SHUFFLED
+                ),
                 a_even.to(tl.float32),
                 a_odd.to(tl.float32),
                 mask_n[:, None, None] & mask_g[None, :, None],
-                mask_n[:, None] & mask_g[None, :],
             )
         acc += tl.where(valid, y * weight, 0.0)
     tl.store(
@@ -232,20 +275,30 @@ def w4a16_small_batch(
     w2: torch.Tensor,
     s2: torch.Tensor,
     intermediate_size: int,
+    *,
+    preshuffled_intermediate: int = 0,
 ) -> torch.Tensor:
     """``out[t] = sum_j topk_weights[t, j] * W2[e] @ silu_and_mul(W13[e] @ x[t])``,
     e = topk_ids[t, j]; a negative id (an expert of another rank) adds nothing.
     The weights are the triton_kernels ``.storage.data`` tensors that
-    ``can_use_w4a16_small_batch`` accepted, an expert's gate rows before its up rows."""
+    ``can_use_w4a16_small_batch`` accepted, an expert's gate rows before its up rows.
+    With ``preshuffled_intermediate`` they are ``w4a16_grouped.preshuffle``'s, the
+    intermediate columns padded to that many."""
     num_tokens, hidden = x.shape
     top_k = topk_ids.shape[1]
-    w13, s13, w2, s2 = (t.transpose(1, 2) for t in (w13, s13, w2, s2))
+    shuffled = preshuffled_intermediate > 0
+    padded = preshuffled_intermediate or intermediate_size
+    if shuffled:
+        s13, s2 = s13.view(-1).view(torch.int32), s2.view(-1).view(torch.int32)
+    else:
+        w13, s13, w2, s2 = (t.transpose(1, 2) for t in (w13, s13, w2, s2))
     ids = topk_ids.contiguous()
     act = x.new_empty((num_tokens * top_k, intermediate_size))
     out = x.new_empty((num_tokens, hidden))
     if num_tokens == 0:
         return out
-    cfg = _launch_config(num_tokens, hidden, intermediate_size)
+    launch_config = _shuffled_launch_config if shuffled else _launch_config
+    cfg = launch_config(num_tokens, hidden, intermediate_size)
     block_n = cfg["block_n"]
     _gate_up_kernel[(num_tokens * top_k, triton.cdiv(intermediate_size, block_n))](
         x.contiguous(),
@@ -258,6 +311,8 @@ def w4a16_small_batch(
         TOP_K=top_k,
         BLOCK_N=block_n,
         BLOCK_K=math.gcd(512, hidden),
+        PADDED=padded,
+        SHUFFLED=shuffled,
         num_warps=cfg["gate_up_warps"],
     )
     block_h = cfg["block_h"]
@@ -273,9 +328,25 @@ def w4a16_small_batch(
         TOP_K=top_k,
         BLOCK_H=block_h,
         BLOCK_G=triton.next_power_of_2(intermediate_size // 32),
+        PADDED=padded,
+        SHUFFLED=shuffled,
         num_warps=cfg["down_warps"],
     )
     return out
+
+
+def _shuffled_launch_config(rows: int, hidden: int, inter: int) -> dict:
+    # Fastest on MI300X for Qwen3.8-Flash-Next's experts in AITER's layout, where a
+    # 128-byte cache line has 8 rows, so blocks of 8 and 16 rows read whole lines.
+    if inter > 160:
+        block_h = 4 if rows == 1 else 8 if rows == 2 else 16
+        block_n = 8 if rows <= 2 else 16
+        return dict(block_n=block_n, gate_up_warps=4, block_h=block_h, down_warps=4)
+    if rows == 1:
+        return dict(block_n=4, gate_up_warps=1, block_h=4, down_warps=1)
+    if rows <= 3:
+        return dict(block_n=8, gate_up_warps=4, block_h=4, down_warps=1)
+    return dict(block_n=16, gate_up_warps=4, block_h=8, down_warps=1)
 
 
 def _launch_config(rows: int, hidden: int, inter: int) -> dict:
