@@ -180,6 +180,7 @@ class TestMultiLayerEagleEagerAndGraphCanary(CustomTestCase):
                 MultiLayerEagleWorkerV2._make_eager_step_forward_batch
             )
             _draft_step_capture_mode = MultiLayerEagleWorkerV2._draft_step_capture_mode
+            _finish_staged_reads = MultiLayerEagleWorkerV2._finish_staged_reads
 
         worker = EagerDraft()
         worker.speculative_num_steps = num_steps

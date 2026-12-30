@@ -50,13 +50,12 @@ class _PPStage:
 
         s = Scheduler.__new__(Scheduler)
         s._war_barrier_enabled = True
+        s._canary_managers = ()
         s.token_to_kv_pool_allocator = None  # not unified memory
         s.schedule_stream = schedule_stream
         s.forward_stream = forward_stream
         s.tp_worker = SimpleNamespace(
-            last_shared_read_runner=SimpleNamespace(
-                shared_read_done_event=None, canary_manager=None
-            )
+            last_shared_read_runner=SimpleNamespace(shared_read_done_event=None)
         )
         s.spec_worker = None
         s.spec_algorithm = SpeculativeAlgorithm.NONE
