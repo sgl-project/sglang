@@ -296,9 +296,7 @@ class TestFdfoAbortRelease(CustomTestCase):
         # The tree keeps the committed block, unlocked; the request holds nothing.
         self.assertEqual(self.cache.protected_size(), 0)
         self.assertEqual(self.cache.evictable_size(), BLOCK)
-        self.assertEqual(
-            self.allocator.available_size(), self.free_kv_at_start - BLOCK
-        )
+        self.assertEqual(self.allocator.available_size(), self.free_kv_at_start - BLOCK)
         self.drain_cache()
         self.assert_everything_returned()
 
