@@ -531,9 +531,9 @@ class TestDeepGemmTiles(CustomTestCase):
             events.append(len(x))
             out.copy_(x + ids * weights)
 
-        def barrier(group):
-            events.append(group)
-
+        adapter = SimpleNamespace(
+            geometry={"hidden": 1}, group=group, _run_tile=run_tile
+        )
         stream = SimpleNamespace(synchronize=lambda: events.append("sync"))
         npu = SimpleNamespace(
             is_current_stream_capturing=lambda: False,
@@ -541,7 +541,7 @@ class TestDeepGemmTiles(CustomTestCase):
         )
         with (
             patch.object(torch, "npu", npu, create=True),
-            patch.object(deepgemm.dist, "barrier", barrier),
+            patch.object(deepgemm.dist, "barrier", lambda group: events.append(group)),
         ):
             for rows, longest, expected in (
                 (5, 5, [4, "sync", group, 1, "sync", group]),
@@ -552,21 +552,14 @@ class TestDeepGemmTiles(CustomTestCase):
             ):
                 with self.subTest(rows=rows, longest=longest):
                     events.clear()
-                    x = torch.arange(rows, dtype=torch.float32)[:, None]
+                    x = torch.arange(rows, dtype=torch.bfloat16)[:, None]
                     state = _MegaMoEState(
                         group="ep",
                         topk_ids=x.int() + 1,
                         topk_weights=x + 2,
                         buffer_capacity=4,
                     )
-                    out = deepgemm._run_tiles(
-                        x,
-                        state,
-                        longest,
-                        device_group=group,
-                        buffer=None,
-                        run_tile=run_tile,
-                    )
+                    out = deepgemm.DeepGemmMegaMoE.run(adapter, x, None, state, longest)
                     self.assertEqual(events, expected)
                     self.assertTrue(torch.equal(out, x + (x + 1) * (x + 2)))
 
