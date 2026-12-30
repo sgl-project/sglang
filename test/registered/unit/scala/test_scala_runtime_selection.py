@@ -682,6 +682,7 @@ class TestScalaServerArgsSelection(unittest.TestCase):
             ),
             ({"enable_unified_memory": True}, "unified memory"),
             ({"enable_kv_cache_sharding": True}, "KV cache sharding"),
+            ({"kv_canary": "log"}, "--kv-canary"),
             ({"enable_megakernel": True}, "megakernel"),
             ({"enable_amd_monokernel": True}, "monokernel"),
             ({"enable_unified_cache_external_linker": True}, "external KV cache"),

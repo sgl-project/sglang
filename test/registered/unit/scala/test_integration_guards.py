@@ -636,6 +636,7 @@ class TestScalaIntegrationGuards(unittest.TestCase):
             enable_unified_cache_external_linker=False,
             enable_hisparse=False,
             enable_kv_cache_sharding=False,
+            kv_canary="none",
             enable_megakernel=False,
             enable_amd_monokernel=False,
             enable_paged_experts=False,
