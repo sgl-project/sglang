@@ -564,7 +564,7 @@ pub fn lower_chat_value(
         },
         _ => None,
     };
-    let previous_content = match request.messages.last() {
+    let (previous_content, continued_tool_prefix) = match request.messages.last() {
         Some(last)
             // Roles are compared lowercased, as Pydantic normalizes them.
             if request.continue_final_message
@@ -579,12 +579,27 @@ pub fn lower_chat_value(
             if last["content"].is_array() && parser.is_some() {
                 return Err(Unsupported("continue_final_message"));
             }
-            Some(last["content"].as_str().unwrap_or_default().to_owned())
+            let may_start_tool_call = last["content"].is_array()
+                || last["content"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("<tool_call>"));
+            (
+                Some(last["content"].as_str().unwrap_or_default().to_owned()),
+                may_start_tool_call,
+            )
         }
-        _ => None,
+        _ => (None, false),
     };
 
     let mut lowered = generate_body(&request, &kwargs, model, thinking, headers, settings)?;
+    // `serving_chat.py::_continued_tool_call` replays a continued assistant
+    // `<tool_call>` prefix into `qwen3_coder` under `auto` tools.
+    if continued_tool_prefix
+        && tool_call_parser == Some("qwen3_coder")
+        && tools.as_ref().is_some_and(RequestTools::is_auto)
+    {
+        return Err(Unsupported("continue_final_message"));
+    }
     if request.ignore_stop_in_reasoning
         && let (Some(config), Some(prev)) = (parser, previous_content.as_deref())
     {
@@ -2164,6 +2179,90 @@ mod tests {
             )
             .err(),
             Some(Unsupported("continue_final_message"))
+        );
+    }
+
+    /// `serving_chat.py::_continued_tool_call` only re-parses continued assistant
+    /// `<tool_call>` prefixes for `qwen3_coder` under `auto` tools; prose,
+    /// `tool_choice="none"`, and `step3p5` stay lowered, and 400 checks run first.
+    #[test]
+    fn continued_auto_tools_decline_for_qwen3_coder_and_allow_step3p5() {
+        let tools = json!([{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]);
+        let run = |req: &Value, parser: &str, reasoning: Option<&str>| {
+            let settings = OpenAiSettings {
+                tool_call_parser: Some(parser.into()),
+                reasoning_parser: reasoning.map(str::to_owned),
+                ..Default::default()
+            };
+            lower_chat_value(
+                req,
+                &OpenAiHeaders::default(),
+                &settings,
+                &ChatModel::default(),
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+        };
+        let mut cont = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "<tool_call>"}],
+            "tools": tools,
+            "continue_final_message": true,
+        });
+        let mut prefix = cont.clone();
+        prefix
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("continue_final_message");
+        prefix["messages"][1]["prefix"] = json!(true);
+        let mut parts = cont.clone();
+        parts["messages"][1]["content"] = json!([{"type": "text", "text": "<tool_call>"}]);
+        for req in [&cont, &prefix, &parts] {
+            assert_eq!(
+                run(req, "qwen3_coder", None).err(),
+                Some(Unsupported("continue_final_message"))
+            );
+        }
+        // `step3p5` stays lowered and actively parses Qwen3-Coder XML calls.
+        let (_, step_resp) = run(&cont, "step3p5", None).unwrap();
+        let frame: GenerateResponse = serde_json::from_value(json!({
+            "text": "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",
+            "output_ids": [2],
+            "meta_info": {"id": "r", "finish_reason": {"type": "stop"}, "prompt_tokens": 2, "completion_tokens": 1},
+        }))
+        .unwrap();
+        let body: Value =
+            serde_json::from_str(&step_resp.unary(vec![frame]).unwrap().body).unwrap();
+        assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(
+            body["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "get_weather"
+        );
+        // Prose continuations and `tool_choice="none"` stay lowered for `qwen3_coder`.
+        let mut prose = cont.clone();
+        prose["messages"][1]["content"] = json!("The answer is ");
+        let (_, prose_resp) = run(&prose, "qwen3_coder", None).unwrap();
+        assert!(
+            matches!(prose_resp.parsing, OutputParsing::Text { tools: Some((ref p, _)), .. } if p == "qwen3_coder")
+        );
+        let mut none_choice = cont.clone();
+        none_choice["tool_choice"] = json!("none");
+        let (_, none_resp) = run(&none_choice, "qwen3_coder", None).unwrap();
+        assert!(matches!(
+            none_resp.parsing,
+            OutputParsing::Text { tools: None, .. }
+        ));
+        // Definite 400 checks still run before `continue_final_message` decline.
+        let mut bad_kw = cont.clone();
+        bad_kw["chat_template_kwargs"] = json!({"spaces_between_special_tokens": "bad"});
+        assert_eq!(
+            run(&bad_kw, "qwen3_coder", None).err(),
+            Some(Unsupported("invalid_request"))
+        );
+        cont["messages"][1]["content"] = Value::Null;
+        assert_eq!(
+            run(&cont, "qwen3_coder", Some("qwen3")).err(),
+            Some(Unsupported("invalid_request"))
         );
     }
 }
