@@ -6572,16 +6572,24 @@ class UnifiedRadixCache(BasePrefixCache):
                 remove_from_load_queue=False,
             )
 
-    def drain_decode_stage_loads(self) -> None:
-        """Drain only this PP stage's loads. Other stages admit on different ticks."""
+    def drain_decode_stage_acks(self) -> None:
+        """PP stages admit on different ticks, so each owns its completion counts."""
         cc = self.cache_controller
-        if cc is None or not cc.ack_load_queue:
+        if cc is None:
             return
-        ready = torch.tensor(
-            [self._count_ready_acks(cc.ack_load_queue)], dtype=torch.int64, device="cpu"
-        )
-        self._all_reduce_attn_groups(ready, torch.distributed.ReduceOp.MIN)
-        self.loading_check(finish_count=int(ready.item()))
+
+        writes = self._count_ready_acks(cc.ack_write_queue)
+        loads = self._count_ready_acks(cc.ack_load_queue)
+        if self._has_attn_collective_groups():
+            # A peer can still have pending work when both local queues are empty.
+            ready = torch.tensor([writes, loads], dtype=torch.int64, device="cpu")
+            self._all_reduce_attn_groups(ready, torch.distributed.ReduceOp.MIN)
+            writes, loads = ready.tolist()
+
+        if writes:
+            self.writing_check(finish_count=writes)
+        if loads:
+            self.loading_check(finish_count=loads)
 
     def loading_check(self, finish_count: Optional[int] = None) -> None:
         """Poll load-back completions."""

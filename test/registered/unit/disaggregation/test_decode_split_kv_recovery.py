@@ -1096,12 +1096,29 @@ def _pp_staggered_admission_worker(rank, store):
         case.cache.attn_tp_group = None
         case.cache.attn_cp_group = None
         case.queue.gloo_group = None
-        case._seed_l1_and_l2(l1_len=128, l1_plus_l2_len=256)
-        case.cache.enable_storage = True
 
         if rank == 0:
-            # Stage 0 MUST complete admission + prefetch + restore while Stage 1
-            # is parked at the barrier below (any pp_group collective would deadlock).
+            # Stage 1 is parked at the barrier. An empty transfer queue must still
+            # retire this stage's host backup before its next request can hit L2.
+            l1 = case._insert(128)
+            case.addCleanup(case.cache.unlock, case.cache.lock(l1))
+            node = case._insert(256)
+            action = case.cache.tree_core.build_backup_kv_action(node)
+            case.cache._execute_and_commit_kv_backup(action)
+            transfer = case._make_transfer_queue()
+            write_event = case.controller.ack_write_queue[0].finish_event
+            write_event.done = False
+            transfer.poll_hicache_transfers_for_pp()
+            case.assertEqual(
+                case.cache.evict(EvictParams(num_tokens=128)).num_tokens_evicted, 0
+            )
+            write_event.done = True
+            transfer.poll_hicache_transfers_for_pp()
+            case.assertEqual(
+                case.cache.evict(EvictParams(num_tokens=128)).num_tokens_evicted, 128
+            )
+
+            case.cache.enable_storage = True
             req = case._make_req(rid="pp-stage0-req", length=384)
             res = match_kv_cache(req, case.cache, req.origin_input_ids)
             req.lock = case.cache.lock(res.last_device_node)
