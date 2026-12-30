@@ -94,6 +94,8 @@ class DPMSolverMultistepScheduler(SchedulerMixin, ConfigMixin, BaseScheduler):
 
     def set_shift(self, shift: float) -> None:
         self._flow_shift = shift
+        self._inner.register_to_config(flow_shift=shift)
+        self.register_to_config(flow_shift=shift)
 
     def set_begin_index(self, begin_index: int = 0) -> None:
         self._begin_index = begin_index
