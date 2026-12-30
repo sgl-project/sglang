@@ -117,5 +117,36 @@ def test_eager_and_captured_launches_give_the_same_bits(case, rows, num_kernels)
             assert same, f"output {i} differs at {m} rows"
 
 
+@pytest.mark.parametrize(
+    "case,m",
+    [(_joint_finish, 16), (_router_pooler, 9), (_router_pooler, 25), (_unpool, 9)],
+)
+def test_a_compiled_launch_is_one_graph_from_warmup_to_capture(case, m):
+    """--enable-torch-compile: two warmups and the capture run the compiled forward. It must trace without a graph
+    break, and the capture must not compile it again."""
+    compiled = []
+
+    def backend(graph_module, example_inputs):
+        compiled.append(graph_module)
+        return graph_module
+
+    torch.compiler.reset()
+    launch = case(m)
+    eager = launch()
+    run = torch.compile(launch, backend=backend, fullgraph=True, dynamic=False)
+    for _ in range(2):
+        run()
+    assert len(compiled) == 1
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    assert len(compiled) == 1
+    graph.replay()
+    torch.cuda.synchronize()
+    for i, (a, b) in enumerate(zip(eager, captured, strict=True)):
+        same = torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+        assert same, f"output {i} differs"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

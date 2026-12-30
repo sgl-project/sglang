@@ -14,7 +14,10 @@ import triton.language as tl
 def fixed_rows(m: int) -> int:
     """``FIXED_M`` of the small-row kernels: the row count while a graph is captured (decode and verify replay a few
     row counts), else 0. An eager prefill can have any row count, and compiling for each one would hold back every
-    running request; the kernel then reads ``rows`` at run time."""
+    running request; the kernel then reads ``rows`` at run time. Under torch.compile it is 0 too: Dynamo cannot trace
+    the stream query, and a value that changes at the capture would compile the warmed-up graph again."""
+    if torch.compiler.is_compiling():
+        return 0
     return m if torch.cuda.is_current_stream_capturing() else 0
 
 
