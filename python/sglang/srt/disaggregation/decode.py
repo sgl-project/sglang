@@ -38,6 +38,7 @@ from typing import (
     Optional,
     Protocol,
     Sequence,
+    Set,
     Tuple,
 )
 
@@ -1319,9 +1320,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         rids_to_check: Optional[List[str]] = None,
         pp_good_rids: Optional[List[str]] = None,
         pp_bad_rids: Optional[List[str]] = None,
-    ) -> None:
+    ) -> Set[str]:
+        timed_out_rids: Set[str] = set()
         if not self.queue:
-            return
+            if self.pp_size > 1 and dist.is_available() and dist.is_initialized():
+                # Keep the PP timeout collective matched when one stage's queue
+                # is empty but a peer stage still has handshake waiters.
+                self.scheduler.pp_group.all_gather_object(set())
+            return timed_out_rids
 
         # Receiver polling observes asynchronous failures while KV allocation
         # is blocked.
@@ -1369,6 +1375,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 timeout_flags = [
                     int(decode_req.req.rid in agreed_rids) for decode_req in queue
                 ]
+                timed_out_rids = agreed_rids
+            else:
+                timed_out_rids = {
+                    decode_req.req.rid
+                    for decode_req, flag in zip(queue, timeout_flags)
+                    if flag
+                }
 
         for i, (decode_req, poll) in enumerate(zip(queue, polls)):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
@@ -1392,6 +1405,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 )
                 if self.scheduler.metrics_reporter.enable_metrics:
                     self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
+                timed_out_rids.add(decode_req.req.rid)
                 continue
             if poll is None:
                 continue
@@ -1422,6 +1436,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
             else:
                 raise ValueError(f"Unexpected poll case: {poll}")
+
+        return timed_out_rids
 
     def _ensure_prefill_info(
         self, addr_to_reqs: Dict[str, List[DecodeRequest]]
@@ -1589,8 +1605,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             raise ValueError("PP consensus is required when pp_size > 1")
 
         self._resolve_pending_reqs()
-        self._update_handshake_waiters(None, pp_good_rids, pp_bad_rids)
-        rids_to_check = set(pp_good_rids) | set(pp_bad_rids) if is_pp_mode else None
+        timed_out_rids = self._update_handshake_waiters(None, pp_good_rids, pp_bad_rids)
+        rids_to_check = (
+            set(pp_good_rids) | set(pp_bad_rids) | timed_out_rids
+            if is_pp_mode
+            else None
+        )
         if not self.queue:
             # Nothing to preallocate: skip the capacity budgets below.
             return [], []
