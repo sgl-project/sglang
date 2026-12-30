@@ -640,16 +640,20 @@ def state_indices_per_entry(
     sub-pool's pages, any other entry its state type's payload (or None)."""
     from sglang.srt.disaggregation.base.conn import StateType
 
-    return [
-        (
-            window_payload(sub_pool)
-            if sub_pool is not None and st == StateType.SWA
-            else payloads[st]()
-            if st in payloads
-            else None
-        )
-        for st, sub_pool in zip(state_types, kv_args.state_sub_pools)
-    ]
+    cached_payloads = {}
+    results = []
+    for st, sub_pool in zip(state_types, kv_args.state_sub_pools):
+        if sub_pool is not None and st == StateType.SWA:
+            results.append(window_payload(sub_pool))
+            continue
+        builder = payloads.get(st)
+        if builder is None:
+            results.append(None)
+            continue
+        if builder not in cached_payloads:
+            cached_payloads[builder] = builder()
+        results.append(cached_payloads[builder])
+    return results
 
 
 def all_reduce_flags(
