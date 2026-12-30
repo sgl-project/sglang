@@ -50,7 +50,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.device_errors import (
-    UnsynchronizedDistributedForwardError,
     is_out_of_memory_error,
     is_unrecoverable_device_error,
 )
@@ -72,9 +71,7 @@ def _forward_error_ends_the_replica(error: Exception) -> bool:
     """
     if SdmaTransferError.caused(error):
         return True
-    if is_out_of_memory_error(error) or UnsynchronizedDistributedForwardError.caused(
-        error
-    ):
+    if is_out_of_memory_error(error):
         return get_replica_group().world_size > 1
     # Only RuntimeError messages are matched: a request error may quote the
     # caller's text (e.g. a Cosmos3 domain name) that contains a marker.

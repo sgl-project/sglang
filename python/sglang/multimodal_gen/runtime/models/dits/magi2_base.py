@@ -1224,9 +1224,16 @@ class _RingSdmaAgreement(msgspec.Struct):
     agreed_device: Any = None
     send_scratch_ref: Any = None
     recv_ref: Any = None
+    agreed_groups: int | None = None
     all_failed: bool = False
     verified: set = msgspec.field(default_factory=set)
     mismatched: set = msgspec.field(default_factory=set)
+
+    def mark_mismatched(self, sdma, check) -> None:
+        sdma.verified.discard(check)
+        sdma.mismatched.add(check)
+        self.verified.discard(check)
+        self.mismatched.add(check)
 
     def clear_buffers(self) -> None:
         self.agreed_send_bytes = 0
@@ -2749,10 +2756,14 @@ class _Attention(nn.Module):
         )
 
         ring_state = self._ring_sdma_agreement(SDMA_A2A)
-        if check is not None and check in ring_state.mismatched:
+        if ring_state.all_failed or (
+            check is not None and check in ring_state.mismatched
+        ):
             return False, True
 
-        layout = self._sdma_layout(plan, dtype) if plan is not None else None
+        layout = (
+            None if buffers_ready or plan is None else self._sdma_layout(plan, dtype)
+        )
         bufs_covered = buffers_ready or (
             layout is not None
             and ring_state.buffers_cover(
@@ -2789,10 +2800,7 @@ class _Attention(nn.Module):
         dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.ring_group)
         all_eligible, all_verified, all_check_ok = (bool(v) for v in vote.tolist())
         if check is not None and not all_check_ok:
-            SDMA_A2A.verified.discard(check)
-            SDMA_A2A.mismatched.add(check)
-            ring_state.verified.discard(check)
-            ring_state.mismatched.add(check)
+            ring_state.mark_mismatched(SDMA_A2A, check)
         if not all_eligible:
             if not bufs_covered:
                 ring_state.clear_buffers()
@@ -2820,10 +2828,7 @@ class _Attention(nn.Module):
         if self._ring_all_agree(check in SDMA_A2A.verified, device):
             ring_state.verified.add(check)
         else:
-            SDMA_A2A.verified.discard(check)
-            SDMA_A2A.mismatched.add(check)
-            ring_state.verified.discard(check)
-            ring_state.mismatched.add(check)
+            ring_state.mark_mismatched(SDMA_A2A, check)
 
     def _can_sdma_pipeline(
         self, x: torch.Tensor, tokens: int, *, dtype: torch.dtype | None = None
@@ -2844,10 +2849,10 @@ class _Attention(nn.Module):
         from sglang.multimodal_gen import envs
 
         groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
-        if groups in (0, 1) or envs.SGLANG_DIFFUSION_SDMA_A2A is False:
-            return False
-        if groups < 0 and self.size * tokens < 4096:
-            return False
+        local_enabled = (
+            groups not in (0, 1) and envs.SGLANG_DIFFUSION_SDMA_A2A is not False
+        )
+        seq_ok = not (groups < 0 and self.size * tokens < 4096)
         from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
             SDMA_A2A,
             sdma_a2a_ready,
@@ -2856,34 +2861,57 @@ class _Attention(nn.Module):
             get_sp_group,
         )
 
-        ready = sdma_a2a_ready(get_sp_group().ulysses_group, opt_in=True)
         if self.ring_size == 1:
-            return ready
+            if not (local_enabled and seq_ok):
+                return False
+            return sdma_a2a_ready(get_sp_group().ulysses_group, opt_in=True)
+
         ring_state = self._ring_sdma_agreement(SDMA_A2A)
         if ring_state.all_failed:
             return False
+        if ring_state.agreed_groups is not None and not seq_ok:
+            return False
+
+        ready = (
+            sdma_a2a_ready(get_sp_group().ulysses_group, opt_in=True)
+            if local_enabled and seq_ok
+            else False
+        )
         req_dtype = x.dtype if dtype is None else dtype
         plan = self._sdma_pipeline_plan(tokens) if ready else None
         layout = self._sdma_layout(plan, req_dtype) if plan is not None else None
-        if layout is not None and ring_state.buffers_cover(
-            SDMA_A2A, layout.send_bytes, layout.recv_bytes, x.device
+        if (
+            ring_state.agreed_groups is not None
+            and layout is not None
+            and ring_state.buffers_cover(
+                SDMA_A2A, layout.send_bytes, layout.recv_bytes, x.device
+            )
         ):
             return True
+
         buf_ok = (
             ready
             and layout is not None
             and self._prepare_sdma_buffers(layout, x.device)
         )
+        local_alive = local_enabled and not SDMA_A2A.failed and (not seq_ok or ready)
+        groups_key = -1 if groups < 0 else min(int(groups), 1 << 20)
         vote = torch.tensor(
-            [int(not SDMA_A2A.failed), int(buf_ok)], dtype=torch.int32, device=x.device
+            [int(local_alive), int(buf_ok), groups_key, -groups_key],
+            dtype=torch.int32,
+            device=x.device,
         )
         dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.ring_group)
-        all_alive, all_ready = (bool(v) for v in vote.tolist())
+        all_alive_v, all_ready_v, min_g, min_neg_g = vote.tolist()
+        all_alive = bool(all_alive_v) and min_g == -min_neg_g
+        all_ready = bool(all_ready_v)
         if not all_alive:
-            SDMA_A2A.failed = True
+            # Keep SDMA_A2A.failed local so a healthy node's intra-node MoE
+            # exchanges stay on SDMA when a remote Ring peer opts out or fails.
             ring_state.all_failed = True
             ring_state.clear_buffers()
             return False
+        ring_state.agreed_groups = min_g
         if all_ready:
             assert layout is not None
             ring_state.record_buffers(

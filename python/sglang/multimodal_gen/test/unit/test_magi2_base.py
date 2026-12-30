@@ -1400,6 +1400,7 @@ def test_ring_ulysses_review_invariants_and_failure_guards(monkeypatch):
         _Magi2BaseTextEncoder,
         _Magi2BaseVisionPeer,
     )
+    from sglang.multimodal_gen.runtime.managers import gpu_worker as gpu_worker_mod
     from sglang.multimodal_gen.runtime.managers.forward_context import (
         set_forward_context,
     )
@@ -1407,9 +1408,6 @@ def test_ring_ulysses_review_invariants_and_failure_guards(monkeypatch):
     from sglang.multimodal_gen.runtime.models.dits.magi2_base import (
         Magi2BaseDiT,
         _Attention,
-    )
-    from sglang.multimodal_gen.runtime.pipelines_core.executors.pipeline_executor import (
-        _forward_error_ends_the_replica,
     )
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
         base_denoising,
@@ -1746,12 +1744,80 @@ def test_ring_ulysses_review_invariants_and_failure_guards(monkeypatch):
     assert sp_bcast_calls[1] == 1
     assert peer_exc.value.__cause__ is compile_err
 
-    with patch(
-        "sglang.multimodal_gen.runtime.pipelines_core.executors.pipeline_executor.get_replica_group",
-        return_value=SimpleNamespace(world_size=4),
-    ):
-        assert _forward_error_ends_the_replica(rank0_exc.value)
-        assert _forward_error_ends_the_replica(peer_exc.value)
+    # Shared cycle-safe exception-chain predicate backs both fatal distributed error types.
+    for exc_cls in (UnsynchronizedDistributedForwardError, sdma_a2a.SdmaTransferError):
+        leaf = exc_cls("fatal")
+        assert exc_cls.caused(leaf)
+        try:
+            raise RuntimeError("explicit wrap") from leaf
+        except RuntimeError as explicit_wrap:
+            assert exc_cls.caused(explicit_wrap)
+        try:
+            try:
+                raise leaf
+            except exc_cls:
+                raise RuntimeError("implicit wrap")
+        except RuntimeError as implicit_wrap:
+            assert exc_cls.caused(implicit_wrap)
+        cyc_a, cyc_b = RuntimeError("a"), RuntimeError("b")
+        cyc_a.__cause__ = cyc_b
+        cyc_b.__cause__ = cyc_a
+        assert not exc_cls.caused(cyc_a)
+
+    # Fatal distributed forward handling runs through GPUWorker.execute_forward:
+    # multi-rank replicas exit (_FatalDistributedForward), single-rank returns OutputBatch.
+    def _run_worker_raising(err: Exception, replica_world_size: int):
+        worker = gpu_worker_mod.GPUWorker.__new__(gpu_worker_mod.GPUWorker)
+        worker.is_output_rank = True
+        worker.server_args = SimpleNamespace(
+            pipeline_config=SimpleNamespace(supports_auto_residency=False)
+        )
+        worker._realtime_sessions = SimpleNamespace(attach=lambda _req: None)
+        worker._release_warmup_pool = lambda _req: None
+        worker._record_output_peak_memory = lambda *args, **kwargs: None
+
+        def _raise_forward(_req):
+            raise err
+
+        worker.forward_request = _raise_forward
+        req = SimpleNamespace(
+            request_id="req",
+            is_warmup=False,
+            extra={},
+            metrics=None,
+            trace_ctx=None,
+            log=lambda **kwargs: None,
+        )
+        with (
+            patch.object(
+                gpu_worker_mod,
+                "current_platform",
+                SimpleNamespace(
+                    is_cpu=lambda: True, is_mps=lambda: False, is_cuda=lambda: False
+                ),
+            ),
+            patch.object(
+                gpu_worker_mod,
+                "get_replica_group",
+                return_value=SimpleNamespace(world_size=replica_world_size),
+            ),
+        ):
+            return worker.execute_forward([req])
+
+    wrapped_rank0 = RuntimeError("outer")
+    wrapped_rank0.__cause__ = rank0_exc.value
+    for err in (rank0_exc.value, peer_exc.value, wrapped_rank0):
+        with pytest.raises(
+            gpu_worker_mod._FatalDistributedForward, match="mid-collective"
+        ) as fatal_exc:
+            _run_worker_raising(err, replica_world_size=4)
+        assert fatal_exc.value.__cause__ is err
+
+    single_rank_out = _run_worker_raising(rank0_exc.value, replica_world_size=1)
+    assert (
+        single_rank_out.error
+        and "Triton GDN kernel failed to compile" in single_rank_out.error
+    )
 
     # Pre-dispatch validation error (unsupported embed dtype) still broadcasts to all
     # SP ranks (including idle Ring peers) instead of aborting the replica.
@@ -1810,9 +1876,9 @@ def test_ring_ulysses_review_invariants_and_failure_guards(monkeypatch):
         idx = tls_node.idx
         vote_calls[idx] += 1
         ring_votes[idx] = tensor.clone()
-        ring_barrier.wait()
+        ring_barrier.wait(timeout=5.0)
         merged = torch.minimum(ring_votes[0], ring_votes[1])
-        ring_barrier.wait()
+        ring_barrier.wait(timeout=5.0)
         tensor.copy_(merged)
 
     shared_ring_group = object()
@@ -1845,10 +1911,14 @@ def test_ring_ulysses_review_invariants_and_failure_guards(monkeypatch):
 
     def _run_two_nodes(fn):
         out: list[object] = [None, None]
+        errs: list[BaseException | None] = [None, None]
 
         def _worker(idx: int):
             tls_node.idx = idx
-            out[idx] = fn(idx)
+            try:
+                out[idx] = fn(idx)
+            except BaseException as exc:
+                errs[idx] = exc
 
         ts = [threading.Thread(target=_worker, args=(i,)) for i in range(2)]
         for t in ts:
@@ -1856,6 +1926,9 @@ def test_ring_ulysses_review_invariants_and_failure_guards(monkeypatch):
         for t in ts:
             t.join(timeout=10.0)
             assert not t.is_alive()
+        for exc in errs:
+            if exc is not None:
+                raise exc
         return out
 
     fake_states = [sdma_a2a.SdmaA2AState(), sdma_a2a.SdmaA2AState()]
@@ -1886,6 +1959,9 @@ def test_ring_ulysses_review_invariants_and_failure_guards(monkeypatch):
     class _PerThreadSDMA:
         def __getattr__(self, name):
             return getattr(fake_states[tls_node.idx], name)
+
+        def __setattr__(self, name, value):
+            setattr(fake_states[tls_node.idx], name, value)
 
     with (
         patch.object(torch.distributed, "all_reduce", side_effect=_ring_min_all_reduce),
@@ -1968,6 +2044,36 @@ def test_ring_ulysses_review_invariants_and_failure_guards(monkeypatch):
             assert res_steady == [(True, True), (True, True)]
         assert vote_calls == votes_after_first
 
+        # Verified and unverified fused callers with buffers_ready=True never rebuild _sdma_layout.
+        check_fused = (("sdma_fused_gqa", plan, torch.bfloat16), ("sig_fused",))
+        with patch.object(
+            _Attention,
+            "_sdma_layout",
+            side_effect=AssertionError(
+                "_sdma_layout must be skipped when buffers_ready=True"
+            ),
+        ):
+            assert _run_two_nodes(
+                lambda idx: node_attns[idx]._agree_ring_sdma_attempt(
+                    plan=plan,
+                    dtype=torch.bfloat16,
+                    device=torch.device("cpu"),
+                    check=check_ok,
+                    buffers_ready=True,
+                )
+            ) == [(True, True), (True, True)]
+            assert vote_calls == votes_after_first
+            assert _run_two_nodes(
+                lambda idx: node_attns[idx]._agree_ring_sdma_attempt(
+                    plan=plan,
+                    dtype=torch.bfloat16,
+                    device=torch.device("cpu"),
+                    check=check_fused,
+                    buffers_ready=True,
+                )
+            ) == [(True, False), (True, False)]
+        votes_after_first = list(vote_calls)
+
         # Dropping _send_scratch (as _release_denoising_workspaces does) re-triggers agreement.
         for st in fake_states:
             st._send_scratch = None
@@ -1992,30 +2098,114 @@ def test_ring_ulysses_review_invariants_and_failure_guards(monkeypatch):
         for st in fake_states:
             st._send_scratch = None
             st._ring_agreements.clear()
-        votes_before_can = list(vote_calls)
+        per_node_groups = [2, 2]
+        per_node_sdma = [True, True]
+        ready_calls = [0, 0]
+        ready_results = [True, True]
+
+        def _fake_sdma_ready(_group, *, opt_in: bool = False) -> bool:
+            idx = tls_node.idx
+            ready_calls[idx] += 1
+            if not ready_results[idx]:
+                fake_states[idx].failed = True
+                return False
+            return True
+
+        def _run_can_case(
+            *,
+            groups: list[int],
+            sdma_env: list[bool | None],
+            ready: list[bool],
+            expected: list[bool],
+            tokens: int = 8,
+        ) -> None:
+            for st in fake_states:
+                st.failed = False
+                st._send_scratch = None
+                st._ring_agreements.clear()
+            per_node_groups[:] = groups
+            per_node_sdma[:] = sdma_env
+            ready_calls[:] = [0, 0]
+            ready_results[:] = ready
+            votes_before = list(vote_calls)
+            assert (
+                _run_two_nodes(
+                    lambda idx: node_attns[idx]._can_sdma_pipeline(
+                        _FakeCudaInput(), tokens
+                    )
+                )
+                == expected
+            )
+            assert vote_calls == [v + 1 for v in votes_before]
+            for _ in range(3):
+                assert (
+                    _run_two_nodes(
+                        lambda idx: node_attns[idx]._can_sdma_pipeline(
+                            _FakeCudaInput(), tokens
+                        )
+                    )
+                    == expected
+                )
+            assert vote_calls == [v + 1 for v in votes_before]
+
         with (
             patch.object(current_platform, "is_rocm", return_value=True),
             patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
-            patch.object(
-                magi2_base_mod.envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", 2
+            patch.dict(
+                magi2_base_mod.envs.environment_variables,
+                {
+                    "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS": lambda: per_node_groups[
+                        tls_node.idx
+                    ],
+                    "SGLANG_DIFFUSION_SDMA_A2A": lambda: per_node_sdma[tls_node.idx],
+                },
             ),
-            patch.object(magi2_base_mod.envs, "SGLANG_DIFFUSION_SDMA_A2A", True),
-            patch.object(sdma_a2a, "sdma_a2a_ready", return_value=True),
+            patch.object(sdma_a2a, "sdma_a2a_ready", side_effect=_fake_sdma_ready),
             patch(
                 "sglang.multimodal_gen.runtime.distributed.parallel_state.get_sp_group",
                 return_value=SimpleNamespace(ulysses_group=object()),
             ),
             patch.object(_Attention, "_sdma_pipeline_plan", return_value=plan),
         ):
-            assert _run_two_nodes(
-                lambda idx: node_attns[idx]._can_sdma_pipeline(_FakeCudaInput(), 8)
-            ) == [True, True]
-            assert vote_calls == [v + 1 for v in votes_before_can]
-            for _ in range(3):
-                assert _run_two_nodes(
-                    lambda idx: node_attns[idx]._can_sdma_pipeline(_FakeCudaInput(), 8)
-                ) == [True, True]
-            assert vote_calls == [v + 1 for v in votes_before_can]
+            _run_can_case(
+                groups=[2, 2],
+                sdma_env=[True, True],
+                ready=[True, True],
+                expected=[True, True],
+            )
+
+            # Asymmetric node-local SDMA opt-out (0 on node 0, default None on node 1)
+            # agrees in one Ring vote without hanging, keeps node 1's SDMA healthy,
+            # and caches the opt-out with zero steady-state votes.
+            _run_can_case(
+                groups=[2, 2],
+                sdma_env=[False, None],
+                ready=[True, True],
+                expected=[False, False],
+            )
+            assert ready_calls[0] == 0
+            assert not fake_states[0].failed and not fake_states[1].failed
+
+            # Asymmetric pipeline group settings also agree once without hanging.
+            _run_can_case(
+                groups=[-1, 2],
+                sdma_env=[None, None],
+                ready=[True, True],
+                expected=[False, False],
+            )
+            assert not fake_states[0].failed and not fake_states[1].failed
+
+            # Remote SDMA init failure disables Ring attention on both nodes without
+            # marking the healthy node's shared SDMA_A2A transport failed (so its local
+            # MoE exchanges continue using SDMA).
+            _run_can_case(
+                groups=[2, 2],
+                sdma_env=[None, None],
+                ready=[True, False],
+                expected=[False, False],
+            )
+            assert not fake_states[0].failed
+            assert fake_states[1].failed
 
     # Ring=1 _try_sdma_pipeline skips all Ring agreement and stride bookkeeping.
     single_ring_attn = _Attention(arch, 1, 2, 0, layer_idx=0, ring_size=1)
