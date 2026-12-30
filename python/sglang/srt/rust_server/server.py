@@ -135,7 +135,11 @@ def _pack_input_logprob_columns(columns, batch_size: int, buffers: list) -> list
         if request and len(request) > 32:
             raise ValueError("at most 32 prompt columns per request")
         for key, values in (request or {}).items():
-            name = key.removeprefix(PACKED_PROMPT_COLUMN_PREFIX) if isinstance(key, str) else key
+            name = (
+                key.removeprefix(PACKED_PROMPT_COLUMN_PREFIX)
+                if isinstance(key, str)
+                else key
+            )
             if not isinstance(name, str) or not 1 <= len(name.encode("utf-8")) <= 128:
                 raise ValueError("prompt column names must be 1 to 128 UTF-8 bytes")
             if not is_prompt_column_name(name):

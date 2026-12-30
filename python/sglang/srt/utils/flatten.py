@@ -14,7 +14,6 @@ from array import array
 from itertools import chain, compress
 from typing import List
 
-
 # Extension producers may request packed base64 JSON for a column without changing
 # the Python, IPC or HTTP representation of existing named columns.
 PACKED_PROMPT_COLUMN_PREFIX = "base64:"
