@@ -161,6 +161,41 @@ The B300 **Low-Latency** recipe serves batch-size-1 decode through the MSA-V1 Mo
 - **`--prefill-decode-interval 16`** runs 16 decode steps after each prefill batch before the next prefill. With 64 concurrent sessions and HiCache on MI350X, it lowered P90 inter-token latency by about 10% at the cost of about 3% throughput.
 - **High-Throughput on MI355X** sets `--hicache-size 180 --hicache-write-policy write_back` and `HSA_USERPTR_FOR_PAGED_MEM=0`, and keeps the default bf16 draft KV cache. The environment variable backs the HiCache host pools with `hipHostMalloc`; without it the first HiCache write fails with a HIP illegal memory access. 180 GB per rank lets two TP4 servers share one host. With 64 concurrent sessions it reached 90,168 tokens/s per GPU with a P90 TTFT of 1.21 s.
 
+### MI300X MXFP4 deployment with the AMD monokernel
+
+Quark MXFP4 checkpoint with DSpark and the AMD monokernel on four MI300X GPUs (TP4); the monokernel serves the decode steps of one to four requests. **Validation in progress:** the gfx942 monokernel of this model is [sgl-amd-mono#352](https://github.com/sgl-project/sgl-amd-mono/pull/352), which is not merged yet. The plugin in an image is the commit SGLang pins, and that commit has no gfx942 kernels for this model yet. Treat the recipe as a preview until an image carries that PR.
+
+{/* TODO before this leaves Draft: (1) name the first MI30x image whose SGLang pins an sgl-amd-mono commit that contains #352 (after #352 merges, the plugin pin is bumped and the image is rebuilt); (2) quote the AgentX numbers of #352 in the Measured item; (3) start the printed command once in that image; (4) if the page has an MI300X Low-Latency recipe by then, say how this command differs from it; (5) confirm on a card that the server refuses `--attention-backend aiter` at startup and quote its message; (6) say how `triton_kernels` gets into the image named in (1) and confirm what the server does without it: the ROCm 7.2 MI30x images install it, and the ROCm 10 ones that #352's servers ran on had the 1.0.0 wheel installed separately. */}
+
+- **Container image.** Use an MI30x image whose SGLang pins an sgl-amd-mono commit that contains #352; it will be named here once it is built. With an earlier image, leave `--enable-amd-monokernel` out: no earlier plugin commit has gfx942 kernels for this model.
+- **Monokernel.** `--enable-amd-monokernel` runs the target model's DSpark verify step on the gfx942 monokernel when one to four requests decode together (8 to 32 tokens a step), and the draft's steps for the same requests. Prefill and steps of five or more requests take the normal forward, so the kernel serves fewer steps as concurrency grows. It serves `--tp 4` and the Quark MXFP4 checkpoint with DSpark at the draft's own block of 7 tokens only.
+- **Attention backend and KV cache.** Leave `--attention-backend` and `--kv-cache-dtype` unset: the monokernel reads the KV layout of the Triton attention backend, which the model selects on ROCm, and a bf16 KV cache. With `--attention-backend aiter` or another KV dtype the server stops at startup and lists what it refused.
+- **`triton_kernels`.** On gfx942 SGLang converts the MXFP4 expert weights to the layouts of `triton_kernels` at load, with or without the flag, and the checkpoint does not load without it. The ROCm 7.2 MI30x images install it; on an image that does not carry it, install the `triton-kernels` 1.0.0 wheel first.
+- **Measured.** Benchmark data for this recipe is pending: sgl-amd-mono#352 measures it with the InferenceX AgentX harness at concurrency 1, 2 and 4 on four MI300X, and the numbers will be quoted here.
+- **Command.** The AMD Low-Latency command of the panel (MI355X / MXFP4) with `--enable-amd-monokernel` and the batch limits of concurrency 2, twice the concurrency. At concurrency 1 set `--max-running-requests` and `--cuda-graph-max-bs-decode` to 2, at concurrency 4 to 8; with 8 running requests a step can hold more than four, and those steps take the normal forward.
+
+```bash MI300X TP4 with the AMD monokernel (concurrency 2)
+SGLANG_USE_AITER=1 \
+sglang serve \
+  --trust-remote-code \
+  --model-path amd/MiniMax-M3.1-Flash-Quark-MXFP4 \
+  --reasoning-parser minimax-m3 \
+  --tool-call-parser minimax-m3 \
+  --tp 4 \
+  --speculative-algorithm DSPARK \
+  --speculative-use-block-verification \
+  --enable-amd-monokernel \
+  --cuda-graph-backend-prefill breakable \
+  --fp8-gemm-backend aiter \
+  --chunked-prefill-size 32768 \
+  --max-running-requests 4 \
+  --cuda-graph-max-bs-decode 4 \
+  --mem-fraction-static 0.8 \
+  --tokenizer-worker-num 8 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
 ## 3. Advanced Usage
 
 ### 3.1 Reasoning
