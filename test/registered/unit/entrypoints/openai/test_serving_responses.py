@@ -681,6 +681,7 @@ class InputMessageConstructionTestCase(CustomTestCase):
         kw_a = dict(tokenizer=dtok, reasoning_parser="ergo", tool_call_parser="ergo")
         adp = serving_ergo.ErgoChatEncodingAdapter(**kw_a, chat_hooks=None)
         kw_p = dict(request=None, require_reasoning=False, parse_tool_calls=True)
+        kw_p["tools"] = []
         fr_s, lps = {"type": "stop", "matched": "STOP"}, [f"lp{i}" for i in range(5)]
         ps_kw = {**kw_p, "output_ids": [3, 10, 11, 12, 13], "finish_reason": fr_s}
         segs = adp.parse_responses_segments(**ps_kw, output_logprobs=lps)
