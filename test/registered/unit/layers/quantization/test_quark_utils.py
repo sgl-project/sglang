@@ -109,6 +109,19 @@ class TestShouldIgnoreLayerFusedNames(CustomTestCase):
             should_ignore_layer(layer, ignore=ignore, fused_mapping=QKV_MAPPING)
         )
 
+    def test_excludes_of_wrapped_linears_ignore_the_fused_module(self):
+        # Gemma-4's vision tower: every entry is spelled "<projection>.linear".
+        layer = "model.vision_tower.encoder.layers.0"
+        mapping = QKV_MAPPING | {"gate_up_proj": ["gate_proj", "up_proj"]}
+        for fused in ("self_attn.qkv_proj", "mlp.gate_up_proj"):
+            block, proj = fused.split(".")
+            ignore = [f"{layer}.{block}.{p}.linear" for p in mapping[proj]]
+            with self.subTest(fused=fused):
+                name = f"{layer}.{fused}"
+                self.assertTrue(should_ignore_layer(name, ignore, mapping))
+                with self.assertRaisesRegex(ValueError, "different quantization"):
+                    should_ignore_layer(name, ignore[:1], mapping)
+
     # ---- Guards: behavior that must NOT change -----------------------------
 
     def test_unrelated_moe_layer_is_not_ignored(self):
