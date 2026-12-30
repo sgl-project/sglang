@@ -1,6 +1,6 @@
 import inspect
 import re
-from typing import Dict, List, Optional, Tuple, Type
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Type
 
 from transformers import PreTrainedTokenizerBase
 
@@ -58,6 +58,9 @@ from sglang.srt.parser.response_template import (
     ResponseTemplateReasoningDetector,
     grammar_holds_calls,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.parser.template_detection import ReasoningToggleConfig
 
 
 class StreamingParseResult:
@@ -2065,11 +2068,40 @@ class DeepSeekV4Detector(BaseReasoningFormatDetector):
 
 
 class _MimoDetector(Qwen3Detector):
-    """MIMO reuses Qwen3 tokens but requires explicit enable_thinking=True to enable."""
+    """MiMo templates differ in whether thinking is enabled by default."""
 
-    def __init__(self, **kwargs):
+    def __init__(
+        self,
+        *,
+        enable_thinking: bool | None = None,
+        tool_call_parser_active: bool = False,
+        **kwargs,
+    ):
         super().__init__(**kwargs)
         self.reasoning_default = "explicit_enable_thinking"
+        self._answer_only = enable_thinking is False and not self.in_reasoning
+        self._check_tool_prefix = (
+            tool_call_parser_active
+            and enable_thinking is None
+            and not self.in_reasoning
+            and not self.previous_content
+        )
+        if self._answer_only:
+            # Keep buffering partial <tool_call> markers for the tool parser.
+            self.stripped_think_start = True
+
+    def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
+        if self._answer_only:
+            return StreamingParseResult(normal_text=text)
+        return super()._detect_and_parse_impl(text)
+
+    def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
+        if self._check_tool_prefix:
+            pending = self._buffer + new_text
+            if pending.startswith(self.tool_start_token):
+                self.stripped_think_start = True
+            self._check_tool_prefix = self.tool_start_token.startswith(pending)
+        return super()._parse_streaming_increment_impl(new_text)
 
 
 class _PoolsideV1Detector(Qwen3Detector):
@@ -2885,6 +2917,7 @@ class ReasoningParser:
         tokenizer=None,
         tool_call_parser_active: bool = False,
         prefix: str | None = None,
+        reasoning_config: Optional["ReasoningToggleConfig"] = None,
     ):
         if not model_type:
             raise ValueError("Model type must be specified")
@@ -2919,6 +2952,17 @@ class ReasoningParser:
         kwargs = {"stream_reasoning": stream_reasoning}
         if force_reasoning is not None:
             kwargs["force_reasoning"] = force_reasoning
+
+        if detector_class is _MimoDetector:
+            default = (
+                reasoning_config.default_enabled
+                if reasoning_config
+                and reasoning_config.toggle_param == "enable_thinking"
+                else None
+            )
+            kwargs["enable_thinking"] = chat_template_kwargs.get(
+                "enable_thinking", default
+            )
 
         if (
             request is not None

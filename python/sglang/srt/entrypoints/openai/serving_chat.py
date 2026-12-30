@@ -4835,6 +4835,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         request=request,
                         tokenizer=self.tokenizer_manager.tokenizer,
                         tool_call_parser_active=self._tool_call_parsing_active(request),
+                        reasoning_config=self.template_manager.reasoning_config,
                     )
                     reasoning_text, text = parser.parse_non_stream(text)
                     answer_started = self._answer_started(parser)
@@ -5288,6 +5289,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 request,
                 tokenizer=self.tokenizer_manager.tokenizer,
                 tool_call_parser_active=self._tool_call_parsing_active(request),
+                reasoning_config=self.template_manager.reasoning_config,
             )
         reasoning_parser = reasoning_parser_dict[index]
         if reasoning_parser is None:
