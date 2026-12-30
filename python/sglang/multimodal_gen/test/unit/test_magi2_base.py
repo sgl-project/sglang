@@ -897,7 +897,7 @@ def _tiny_qwen35_config(num_layers: int = 4):
     )
 
 
-def test_qwen_tp_size_resolution_and_env_gate(monkeypatch):
+def test_qwen_tp_size_resolution_and_encoder_parallel_gate():
     from types import SimpleNamespace
 
     from sglang.multimodal_gen.runtime.models.encoders.magi2_qwen_tp import (
@@ -914,14 +914,13 @@ def test_qwen_tp_size_resolution_and_env_gate(monkeypatch):
     assert resolve_qwen_tp_size(3) == 1
 
     _WARNED_UNSUPPORTED_TP_WORLDS.clear()
-    monkeypatch.delenv("SGLANG_MAGI2_QWEN_TP", raising=False)
-    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=4))
-    monkeypatch.setenv("SGLANG_MAGI2_QWEN_TP", "1")
-    assert is_qwen_tp_enabled(SimpleNamespace(world_size=2))
-    assert is_qwen_tp_enabled(SimpleNamespace(world_size=4))
-    assert is_qwen_tp_enabled(SimpleNamespace(world_size=8))
-    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=3))
-    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=1))
+    for policy in ("auto", "dp", "replicate"):
+        assert not is_qwen_tp_enabled(SimpleNamespace(world_size=4), policy)
+    assert is_qwen_tp_enabled(SimpleNamespace(world_size=2), "fold")
+    assert is_qwen_tp_enabled(SimpleNamespace(world_size=4), "fold")
+    assert is_qwen_tp_enabled(SimpleNamespace(world_size=8), "fold")
+    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=3), "fold")
+    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=1), "fold")
 
 
 @pytest.mark.parametrize("tp_size", [2, 4])
@@ -1298,13 +1297,13 @@ def test_ring_ulysses_cross_node_validation_layout_and_attention_parity(monkeypa
         assert _ulysses_peer_devices(_args(8, 4, 2, nnodes=2), 4) == {}
 
     # Intra-node Qwen3.5 TP selects ulysses_world_size when ring_world_size > 1.
-    monkeypatch.setattr(envs, "SGLANG_MAGI2_QWEN_TP", True)
     g_u4r2 = SimpleNamespace(world_size=8, ulysses_world_size=4, ring_world_size=2)
     g_u8r2 = SimpleNamespace(world_size=16, ulysses_world_size=8, ring_world_size=2)
     g_u1r2 = SimpleNamespace(world_size=2, ulysses_world_size=1, ring_world_size=2)
-    assert qwen_tp_world_size(g_u4r2) == 4 and is_qwen_tp_enabled(g_u4r2)
-    assert qwen_tp_world_size(g_u8r2) == 8 and is_qwen_tp_enabled(g_u8r2)
-    assert qwen_tp_world_size(g_u1r2) == 1 and not is_qwen_tp_enabled(g_u1r2)
+    assert qwen_tp_world_size(g_u4r2) == 4 and is_qwen_tp_enabled(g_u4r2, "fold")
+    assert qwen_tp_world_size(g_u8r2) == 8 and is_qwen_tp_enabled(g_u8r2, "fold")
+    assert qwen_tp_world_size(g_u1r2) == 1 and not is_qwen_tp_enabled(g_u1r2, "fold")
+    assert not is_qwen_tp_enabled(g_u4r2, "auto")
 
     # Per-Ring-node MoE non-video slicing for U=2, R=2 (total=16, valid=14,
     # video=10, audio=2, text=2, pad=2): node 0 [0:8] is 100% video; node 1 [8:16]

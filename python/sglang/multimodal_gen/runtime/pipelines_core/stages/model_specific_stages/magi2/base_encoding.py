@@ -938,7 +938,7 @@ class Magi2BaseTextEncodingStage(PipelineStage):
             if not _LOGGED_TP_ACTIVE:
                 _LOGGED_TP_ACTIVE = True
                 logger.info(
-                    "SGLANG_MAGI2_QWEN_TP=1 active (tp_size=%d): running tensor-parallel "
+                    "--encoder-parallel fold active (tp_size=%d): running tensor-parallel "
                     "Qwen3.5 62L LM with ViT cache and multi-rank DP ViT preserved",
                     self.text_encoder.tp_size,
                 )

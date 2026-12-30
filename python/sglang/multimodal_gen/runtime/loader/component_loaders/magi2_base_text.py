@@ -1081,7 +1081,7 @@ class Magi2BaseTextLoader(_Magi2WeightsLoader):
             return encoder.eval().requires_grad_(False)
 
         sp_group = get_tp_sp_group()
-        if is_qwen_tp_enabled(sp_group):
+        if is_qwen_tp_enabled(sp_group, server_args.encoder_parallel):
             rank = sp_group.rank_in_group
             ring_ws = getattr(sp_group, "ring_world_size", 1)
             if ring_ws > 1:

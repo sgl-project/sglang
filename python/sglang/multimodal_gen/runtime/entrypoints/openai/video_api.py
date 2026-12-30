@@ -132,7 +132,6 @@ _MULTIPART_EXTRA_FORM_FIELDS = (
     "skip_softmax_params",
     "step_precision",
     "ulysses_comm_quantization",
-    "use_diffusion_decoder",
     "vae_decoder",
 )
 
@@ -350,7 +349,6 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         "max_sequence_length": request.max_sequence_length,
         "flow_shift": request.flow_shift,
         "enable_teacache": request.enable_teacache,
-        "use_diffusion_decoder": request_extra_value(request, "use_diffusion_decoder"),
         "enable_cache_dit": request_extra_value(request, "enable_cache_dit"),
         "vae_decoder": request_extra_value(request, "vae_decoder"),
         "preview_interval": request_extra_value(request, "preview_interval"),
