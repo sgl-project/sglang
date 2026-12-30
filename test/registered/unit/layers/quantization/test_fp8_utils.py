@@ -326,10 +326,11 @@ class TestBlockFp8AsMxfp8(CustomTestCase):
                     return_value=b12x_supported,
                 ),
             ):
-                method = object.__new__(Fp8LinearMethod)
-                method.weight_block_size = [32, 32]
-                method.mxfp8_dense_backend = Mxfp8DenseGemmBackend.FLASHINFER_CUTLASS
-                method._process_mxfp8_linear_weight_scale = MagicMock()
+                method = SimpleNamespace(
+                    weight_block_size=[32, 32],
+                    mxfp8_dense_backend=Mxfp8DenseGemmBackend.FLASHINFER_CUTLASS,
+                    _process_mxfp8_linear_weight_scale=MagicMock(),
+                )
 
                 n = 64
                 layer = SimpleNamespace(
@@ -338,7 +339,7 @@ class TestBlockFp8AsMxfp8(CustomTestCase):
                         (n // 32, k // 32), dtype=torch.float32
                     ),
                 )
-                method._prepare_block_fp8_as_mxfp8(layer)
+                Fp8LinearMethod._prepare_block_fp8_as_mxfp8(method, layer)
                 self.assertEqual(layer.block_fp8_mxfp8_ready, expected_ready)
                 self.assertEqual(
                     method._process_mxfp8_linear_weight_scale.called, expected_ready
