@@ -407,6 +407,7 @@ from sglang.srt.managers.utils import (
     GenerationBatchResult,
     PinnedSmallD2HRing,
     allocate_distinct_stream,
+    compute_num_reserved_tokens,
     get_preserve_last_token_id,
     is_health_check_generate_req,
     is_war_barrier_enabled,
@@ -489,7 +490,6 @@ from sglang.srt.rust_server.server import (
     claim_sigterm_before_compiles,
     drain_notify_name,
 )
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_mask_validation import validate_sampling_mask_request
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
@@ -1507,6 +1507,7 @@ class Scheduler(
             _,
             _,
         ) = self.tp_worker.get_worker_info()
+        self.num_reserved_tokens = compute_num_reserved_tokens()
         # Must precede resolve_min_free_slots, which sizes its threshold to it.
         if not get_parallel().pp_max_micro_batch_size:
             get_context().override(
@@ -2266,6 +2267,26 @@ class Scheduler(
             f"--enable-deterministic-inference); with the flashinfer backend "
             f"under deterministic inference, lowering "
             f"SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE also helps."
+        )
+
+    def _spec_min_p_error(self) -> Optional[str]:
+        # CUDA EAGLE chains filter every target row, including the bonus
+        # token, in _tree_accept. NEXTN resolves to EAGLE.
+        algo = self.spec_algorithm
+        if algo in (SpeculativeAlgorithm.EAGLE, SpeculativeAlgorithm.EAGLE3):
+            if (
+                self.device == "cuda"
+                and is_cuda()
+                and get_spec().speculative_eagle_topk == 1
+            ):
+                return None
+            return (
+                f"min_p with {algo.name} speculative decoding requires CUDA "
+                "and --speculative-eagle-topk 1. Otherwise, disable min_p."
+            )
+        return (
+            f"min_p is not supported with {algo.name} speculative decoding; "
+            "disable min_p or speculative decoding."
         )
 
     def _validate_bidir_prompt_cut(self, req: Req) -> Optional[str]:
@@ -3867,7 +3888,9 @@ class Scheduler(
                 )
             max_new_tokens = min(max_new_tokens, self.max_new_tokens_limit)
 
-        context_max_new_tokens = self.max_req_len - input_len
+        # The frontends leave omitted or defaulted output limits to us.
+        # Apply the same draft reservation to the full prompt, including history.
+        context_max_new_tokens = self.max_req_len - input_len - self.num_reserved_tokens
         max_new_tokens = max(
             0,
             min(
@@ -4463,12 +4486,8 @@ class Scheduler(
             isinstance(self.spec_algorithm, SpeculativeAlgorithm)
             and self.spec_algorithm.is_some()
             and req.sampling_params.min_p > 0
+            and (error_msg := self._spec_min_p_error()) is not None
         ):
-            error_msg = (
-                f"min_p is not supported with {self.spec_algorithm.name} "
-                "speculative decoding; "
-                "disable min_p or speculative decoding."
-            )
             if req.eviction_request is not None:
                 self._reject_bad_request(req, error_msg)
                 return
@@ -5463,9 +5482,6 @@ class Scheduler(
             batch.top_logprobs_nums = [r.logprob.top_logprobs_num for r in reqs]
             batch.token_ids_logprobs = [list(r.origin_input_ids) for r in reqs]
 
-        batch.sampling_info = SamplingBatchInfo(
-            vocab_size=self.model_config.vocab_size, device=batch.device
-        )
         # todo hisparse, maybe other info to contain for the new batch
         return batch
 
@@ -6799,16 +6815,12 @@ class Scheduler(
         """Make SB transactional across one forward (overlap and non-overlap).
 
         1. Snapshot SB fields so V2's mid-forward mutations (forward_mode /
-           input_ids / seq_lens / spec_info / ...) can be undone. V1 / non-spec
-           only need sampling_info restored - V1 carries spec_info forward as
-           next-iter draft input.
-        2. Substitute sampling_info with a forward-only copy, so the forward's
-           edits to it do not reach the scheduler's.
-        3. (overlap=True only) Pin (batch, snapshot) into batch_record_buf
+           input_ids / seq_lens / spec_info / ...) can be undone. Non-spec
+           mutates no SB fields during forward (sampling_info is frozen).
+        2. (overlap=True only) Pin (batch, snapshot) into batch_record_buf
            for 2 iters so GPU tensors in the snapshot survive the caching
-           allocator past the forward stream. Must run AFTER the sampling_info
-           swap so the forward-only copy gets pinned. The non-overlap (sync) path
-           runs on a single stream and doesn't allocate batch_record_buf, so it
+           allocator past the forward stream. The non-overlap (sync) path runs
+           on a single stream and doesn't allocate batch_record_buf, so it
            passes overlap=False.
         """
         # 1. snapshot
@@ -6823,13 +6835,8 @@ class Scheduler(
             if snapshot_v2_full
             else None
         )
-        sched_sampling_info = batch.sampling_info
 
-        # 2. sampling_info substitute
-        if sched_sampling_info is not None:
-            batch.sampling_info = sched_sampling_info.copy_for_forward()
-
-        # 3. pin for 2-iter tensor lifetime (overlap path only)
+        # 2. pin for 2-iter tensor lifetime (overlap path only)
         if overlap:
             self.record_batch_in_overlap(batch)
 
@@ -6839,8 +6846,6 @@ class Scheduler(
             if snapshot_v2_full:
                 # Plain dataclass fields (no descriptors, no __setattr__ hook).
                 batch.__dict__.update(sched_snapshot)
-            else:
-                batch.sampling_info = sched_sampling_info
 
     def _record_unified_forward(
         self,
@@ -6870,16 +6875,15 @@ class Scheduler(
         if batch.forward_mode.is_decode():
             if batch.decode_rows is None or not batch.decode_rows.matches(batch):
                 batch.decode_rows = DecodeRows.build(batch, self.sampling_params_pool)
-            rows = batch.decode_rows.sampling_rows.for_another_launch()
-        else:
-            # A beam tail's member rows follow the requests' rows; they take no params.
-            num_reqs = len(batch.reqs)
-            rows = self.sampling_params_pool.gather(
-                batch.req_pool_indices[:num_reqs],
-                batch.req_pool_indices_cpu[:num_reqs],
-            )
-        batch.sampling_info.set_launch_state(
-            batch.reqs, rows, num_prefill_rows=batch.num_prefill_rows()
+            batch.sampling_info = batch.decode_rows.sampling_info.for_another_launch()
+            return
+        # A beam tail's member rows follow the requests' rows; they take no params.
+        num_reqs = len(batch.reqs)
+        batch.sampling_info = self.sampling_params_pool.gather(
+            batch.reqs,
+            batch.req_pool_indices[:num_reqs],
+            batch.req_pool_indices_cpu[:num_reqs],
+            num_prefill_rows=batch.num_prefill_rows(),
         )
 
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
