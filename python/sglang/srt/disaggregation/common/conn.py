@@ -2097,6 +2097,15 @@ class CommonKVManager(BaseKVManager):
         """
         if self.attn_tp_rank != 0 or self.attn_cp_rank != 0 or self.pp_rank != 0:
             return
+        if self.check_status(kv_receiver.bootstrap_room) == KVPoll.Failed:
+            # A heartbeat can fail the room after its metadata went out, and the
+            # bound route would still let the POST land. Without deferred KV
+            # release the decode may already have given those pages away.
+            self._fail_prefill_recompute(
+                kv_receiver,
+                "PD retract rebootstrap: the room failed before its /generate.",
+            )
+            return
         prefill_url = self._resolve_rebootstrap_prefill_url(kv_receiver)
         if not prefill_url:
             logger.error(

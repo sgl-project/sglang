@@ -417,6 +417,35 @@ class TestReceiverControlMessages(CustomTestCase):
             "http://prefill:30001",
         )
 
+    def test_a_failed_room_skips_the_rebootstrap_post(self):
+        """A heartbeat can fail the room after its metadata went out. The route
+        is still bound, so the POST would reach the prefill and have it write
+        pages the decode may already have given to another request."""
+        mgr = _manager()
+        mgr.attn_tp_rank = mgr.attn_cp_rank = mgr.pp_rank = 0
+        mgr.request_status = {7: KVPoll.Failed}
+        mgr.failure_records, mgr.failure_lock = {}, threading.Lock()
+        posted = []
+        mgr._ensure_prefill_recompute_executor = lambda: SimpleNamespace(
+            submit=lambda *args: posted.append(args)
+        )
+        aborted = []
+        receiver = SimpleNamespace(
+            bootstrap_room=7,
+            bootstrap_addr="prefill:8998",
+            prefill_info=SimpleNamespace(prefill_http_port=30000),
+            _lifecycle_lock=threading.Lock(),
+            _owns_bootstrap_room=True,
+            conclude_state=KVPoll.Failed,
+            abort=lambda: aborted.append(7),
+        )
+
+        CommonKVManager.submit_prefill_recompute(mgr, receiver, {"rid": "r"})
+
+        self.assertEqual(posted, [])
+        self.assertEqual(aborted, [7])
+        self.assertIn("failed before its /generate", mgr.failure_records[7])
+
     def test_mori_validates_aux_layout_once_per_peer(self):
         sender, _ = self._make_receiver("mori")
         prefill = sender.kv_mgr
