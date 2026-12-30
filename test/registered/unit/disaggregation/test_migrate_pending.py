@@ -497,6 +497,8 @@ class EngineA(Case):
         }
         entries = [waiting(a, rid, **more) for rid, more in stays.items()]
         waiting(a, "mamba", published=False).req.kv.mamba_pool_idx = 3
+        # queued for the metadata sender's thread, which has not begun to send its rows
+        waiting(a, "queued").kv_receiver._sent_metadata = None
         waiting(a, "other"), waiting(a, "ok")
         before = queues(a)
         reply = out(a, tm.command(b, rids=["ok", "grammar", "gone"]))
@@ -507,7 +509,7 @@ class EngineA(Case):
         reply = out(a, tm.command(c))
         self.assertEqual(
             (reply.pending_migrated, sorted(reply.skipped)),
-            (["other"], sorted([*stays, "mamba"])),
+            (["other"], sorted([*stays, "mamba", "queued"])),
         )
         for rid, text in (
             ("arrived", "has arrived"),
@@ -519,6 +521,7 @@ class EngineA(Case):
             ("mamba", "Mamba"),
             ("unpublished", "not given to the prefill engine"),
             ("held", "not given to the prefill engine"),
+            ("queued", "not given to the prefill engine"),
         ):
             self.assertIn(text, reply.skipped[rid])
         self.assertEqual(

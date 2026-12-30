@@ -680,10 +680,14 @@ def _waiting_stays(decode_req, published: bool) -> Optional[str]:
     if published and decode_req.host_staged:
         return "its KV is received into host memory"
     if published and (
-        decode_req.awaiting_publish or decode_req.pending_metadata is not None
+        decode_req.awaiting_publish
+        or decode_req.pending_metadata is not None
+        or getattr(receiver, "_sent_metadata", True) is None
     ):
         # Its rows are allocated and no prefill rank has their ids yet (a deferred publish, a send held for the
-        # forward in flight): a turn of the loop later it is published, and the next command finds it.
+        # forward in flight, one the metadata sender's thread has not begun, with
+        # SGLANG_ENABLE_DISAGG_DECODE_ASYNC_SEND_METADATA): a turn of the loop later it is published, and the next
+        # command finds it.
         return "its rows are not given to the prefill engine yet"
     if not published and not decode_req.waiting_for_input:
         return "its handshake with the prefill engine is not done"
