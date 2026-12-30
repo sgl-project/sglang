@@ -720,6 +720,11 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             return None
         draft_token_num = int(spec_info.draft_token_num)
         kv_len_arr_cpu = seq_lens_cpu[:bs].to(torch.int32)
+        window = spec_info.draft_context_window_size
+        if window is not None:
+            # Host lengths include the entire draft block. Apply the window
+            # only to the prefix, as on the GPU.
+            kv_len_arr_cpu = kv_len_arr_cpu.clamp(max=window + draft_token_num)
         kv_indptr_cpu = torch.zeros(bs + 1, dtype=torch.int32)
         torch.cumsum(kv_len_arr_cpu, dim=0, out=kv_indptr_cpu[1:])
         qo_indptr_cpu = torch.arange(
