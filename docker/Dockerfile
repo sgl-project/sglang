@@ -922,6 +922,16 @@ ENV LD_LIBRARY_PATH="/opt/amazon/efa/lib:${LD_LIBRARY_PATH}" \
 
 WORKDIR /sgl-workspace/sglang
 
+# Keep the default runtime image small. Compile only common LLM startup paths
+# without importing the server or requiring a GPU on the builder.
+ARG PRECOMPILE_PYTHON=0
+RUN if [ "$PRECOMPILE_PYTHON" = "1" ]; then \
+        site=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))') && \
+        python3 -m compileall -q -j 4 -x '/(tests?|testing|benchmarks?|transformers/models)/' \
+            "$PWD/python/sglang/srt" "$PWD/python/sglang/kernels" \
+            "$site/torch" "$site/sympy" "$site/transformers"; \
+    fi
+
 # Keep build provenance at the end so metadata changes do not invalidate build layers.
 ARG SGLANG_BUILD_COMMIT=unknown
 ARG SGLANG_BUILD_URL=

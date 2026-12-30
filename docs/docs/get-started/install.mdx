@@ -74,6 +74,20 @@ If your rolling tag has a CUDA suffix, switch to `lmsysorg/sglang-nightly:dev` f
 
 For reproducible deployments, use a specific release or dated nightly tag from [Docker Hub](https://hub.docker.com/r/lmsysorg/sglang/tags).
 
+<Accordion title="Precompile Python bytecode for frequent container starts">
+
+If your nodes already cache the runtime image, you can trade a larger image for less Python compilation on each fresh container start. From the root of an SGLang checkout, run
+
+```bash
+docker build -f docker/Dockerfile --target runtime \
+  --build-arg BRANCH_TYPE=local --build-arg PRECOMPILE_PYTHON=1 \
+  -t sglang-runtime:precompiled .
+```
+
+The default is off. This option precompiles the SGLang runtime and kernels, PyTorch, SymPy, and Transformers Python modules, skipping test directories and Transformers model implementations. It leaves GPU kernel compilation and CUDA graph capture unchanged. If nodes pull the image on every start, include the extra download and unpack time in your measurements.
+
+</Accordion>
+
 <a id="docker-image-repositories"></a>
 **Docker image repositories**
 
