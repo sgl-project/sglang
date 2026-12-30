@@ -4,6 +4,7 @@ import unittest
 from itertools import product
 from unittest.mock import patch
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
@@ -77,12 +78,18 @@ class TestMLUSampler(CustomTestCase):
                 if bs > 1:
                     mask_cases.append([1])
                 for mask_rows in mask_cases:
-                    if mask_rows:
-                        info.sampling_mask_batch_indices = seeds.new_tensor(mask_rows)
-                        info.sampling_support_logprobs_capture_indices = torch.arange(
-                            len(mask_rows), device="mlu"
+                    step_info = (
+                        msgspec.structs.replace(
+                            info,
+                            sampling_mask_batch_indices=seeds.new_tensor(mask_rows),
+                            sampling_support_logprobs_capture_indices=torch.arange(
+                                len(mask_rows), device="mlu"
+                            ),
                         )
-                    ids, out = _sample(sampler, row.repeat(bs, 1), info, positions)
+                        if mask_rows
+                        else info
+                    )
+                    ids, out = _sample(sampler, row.repeat(bs, 1), step_info, positions)
                     self.assertEqual(ids[0].item(), 7, f"top_ks={ks}")
                     if not mask_rows:
                         self.assertIsNone(out.sampling_mask_output)
@@ -137,10 +144,16 @@ class TestMLUSampler(CustomTestCase):
                         with self.subTest(
                             deterministic=deterministic, bs=bs, capture=capture
                         ):
-                            if capture:
-                                info.sampling_mask_batch_indices = seeds.new_tensor([0])
+                            step_info = (
+                                msgspec.structs.replace(
+                                    info,
+                                    sampling_mask_batch_indices=seeds.new_tensor([0]),
+                                )
+                                if capture
+                                else info
+                            )
                             ids, out = _sample(
-                                sampler, row.repeat(bs, 1), info, positions
+                                sampler, row.repeat(bs, 1), step_info, positions
                             )
                             self.assertEqual(ids.tolist(), [2900] * bs)
                             if capture:
@@ -178,15 +191,21 @@ class TestMLUSampler(CustomTestCase):
             positions = torch.zeros_like(ks, dtype=torch.int64)
             sampler = Sampler()
             for seeded, mask_rows in product((False, True), ([], [0, 1, 2, 3], [0, 2])):
-                info.sampling_seeds = torch.full_like(positions, 42) if seeded else None
-                info.facts = SamplingFacts(
-                    any_greedy=True, need_top_k=True, need_top_p=True, seeded=seeded
-                )
-                info.sampling_mask_batch_indices = (
-                    torch.tensor(mask_rows, device="mlu") if mask_rows else None
+                step_info = msgspec.structs.replace(
+                    info,
+                    sampling_seeds=(torch.full_like(positions, 42) if seeded else None),
+                    facts=SamplingFacts(
+                        any_greedy=True,
+                        need_top_k=True,
+                        need_top_p=True,
+                        seeded=seeded,
+                    ),
+                    sampling_mask_batch_indices=(
+                        torch.tensor(mask_rows, device="mlu") if mask_rows else None
+                    ),
                 )
                 ids, out = _sample(
-                    sampler, logits.clone(), info, positions, return_logprob=True
+                    sampler, logits.clone(), step_info, positions, return_logprob=True
                 )
                 self.assertEqual(ids.shape, (4,))
                 if seeded:

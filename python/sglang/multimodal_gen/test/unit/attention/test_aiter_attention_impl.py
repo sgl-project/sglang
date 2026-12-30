@@ -41,6 +41,27 @@ def test_rejects_kv_heads_that_do_not_divide_the_query_heads():
         _build(32, 5)
 
 
+@pytest.mark.skipif(
+    not (torch.version.hip and torch.cuda.is_available()), reason="needs a ROCm GPU"
+)
+def test_fp8_gqa_fallback_skips_quantization():
+    """GQA must produce the same BF16 output without advancing the FP8 quantizer."""
+    impl = _build(4, 2)
+    from sglang.multimodal_gen.runtime.layers.attention.backends import aiter as backend
+
+    q, k, v = (
+        torch.randn(1, 256, heads, HEAD_SIZE, device="cuda", dtype=torch.bfloat16)
+        for heads in (4, 2, 2)
+    )
+    with patch.object(backend, "_use_fp8_attn", False):
+        expected = impl.forward(q, k, v)
+    generation = backend._quant_gen.get(q.device)
+    with patch.object(backend, "_use_fp8_attn", True):
+        out = impl.forward(q, k, v)
+    assert torch.equal(out, expected)
+    assert backend._quant_gen.get(q.device) == generation
+
+
 @pytest.mark.parametrize("racy", [True, False])
 def test_mha_v4_needs_the_aiter_race_fix(racy):
     """ROCm/aiter#6841 fixed the BF16 kernel's races and dropped ``sparse`` here."""

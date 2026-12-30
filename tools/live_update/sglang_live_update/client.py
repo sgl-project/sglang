@@ -41,11 +41,13 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("action", choices=("init", "check", "apply", "undo", "restart"))
     cli.add_argument("--reload-weights", action="store_true")
-    cli.add_argument("--config", help="JSON object for a config-only apply or restart")
+    cli.add_argument(
+        "--config", help="JSON object for a config-only check, apply or restart"
+    )
     args = cli.parse_args()
     if args.config is not None:
-        if args.action not in ("apply", "restart") or args.reload_weights:
-            cli.error("--config needs apply or restart without --reload-weights")
+        if args.action not in ("check", "apply", "restart") or args.reload_weights:
+            cli.error("--config needs check, apply or restart without --reload-weights")
         try:
             config = json.loads(args.config)
         except ValueError as exc:
@@ -94,9 +96,9 @@ def main():
         if args.config is not None:
             if delta:
                 cli.error("Submit source and configuration separately")
-            phase = "restart" if args.action == "restart" else "commit"
+            phase = "commit" if args.action == "apply" else args.action
             reply = request(phase, base_digest=base, config=config)
-            if reply["graph_action"] == "restart":
+            if reply["graph_action"] in ("restart", "recapture"):
                 journal.unlink(missing_ok=True)
             print(reply["level"], reply["graph_action"], config)
             return
