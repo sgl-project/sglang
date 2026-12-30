@@ -47,7 +47,6 @@ from sglang.srt.managers.io_struct import (
     ConfigureLoggingReq,
     DetokenizeReleaseReq,
     FreezeGCReq,
-    LiveUpdateWorkerReqInput,
     row_output_ids,
     sock_recv,
     sock_send,
@@ -170,6 +169,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
 
         if self._live_update:
             from sglang_live_update import recorder
+            from sglang_live_update.ipc import LiveUpdateWorkerReqInput
             from sglang_live_update.worker import handle_detokenizer_live_update
 
             self._request_dispatcher += TypeBasedDispatcher(

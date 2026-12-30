@@ -23,7 +23,7 @@ from sglang_live_update.plan import Level
 from sglang_live_update.recorder import ProcessRole, Stage, StageRecord
 from sglang_live_update.source_tree import SourceTree
 
-from sglang.srt.managers.io_struct import parse_live_update_http_json
+from sglang.srt.live_update.manager import parse_live_update_http_json
 
 MODEL = "srt/models/example.py"
 SAMPLER = "srt/layers/sampler.py"

@@ -15,6 +15,7 @@ from sglang_live_update.source_tree import SourceTree
 
 from sglang.srt.environ import envs
 
+_CUSTOM_AR = "sglang.srt.distributed.device_communicators.custom_all_reduce"
 _ROOT = "SGLANG_LIVE_UPDATE_PKG_ROOT"
 _RECORDS = "SGLANG_LIVE_UPDATE_RECORD_DIR"
 
@@ -74,7 +75,28 @@ def launch_from_copy(argv, *, module="sglang.launch_server"):
         )
 
 
+def _select_all_reduce(selected, *args, **kwargs):
+    from sglang.srt.runtime_context import get_context, get_exec, live_update_enabled_of
+    from sglang.srt.utils import is_cuda
+
+    # Only the V2 branch of the original dispatcher imports the JIT module.
+    v2 = sys.modules.get(f"{_CUSTOM_AR}_v2")
+    if (
+        v2 is not None
+        and selected is v2.CustomAllReduceV2
+        and is_cuda()
+        and get_context().is_config_namespace_published("exec")
+        and live_update_enabled_of(get_exec().features)
+    ):
+        from sglang_live_update.all_reduce import LiveUpdateAllReduce
+
+        return LiveUpdateAllReduce
+    return selected
+
+
 def arm_from_copy():
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
     root = Path(find_spec("sglang").origin).resolve().parent
     work = root.parent
     if (
@@ -87,4 +109,10 @@ def arm_from_copy():
         raise RuntimeError("Invalid live update environment")
     if (work / ".owner").read_text() == str(os.getpid()):
         atexit.register(shutil.rmtree, work, ignore_errors=True)
+    # load_plugins applies this in each worker before process groups are built.
+    HookRegistry.register(
+        f"{_CUSTOM_AR}.dispatch_custom_allreduce",
+        _select_all_reduce,
+        HookType.AFTER,
+    )
     recorder.arm(envs.SGLANG_LIVE_UPDATE_RECORD_DIR.get())

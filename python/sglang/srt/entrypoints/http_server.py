@@ -1739,7 +1739,7 @@ async def pd_role_switch(
 async def live_update(request: Request):
     """Check, prepare, commit, roll back, or warm-restart a live code update (#55337).
     Requires --enable-live-update and --admin-api-key; strictly decoded via msgspec."""
-    from sglang.srt.managers.io_struct import parse_live_update_http_json
+    from sglang.srt.live_update.manager import parse_live_update_http_json
     from sglang.srt.utils.auth import AuthLevel, decide_request_auth
 
     # A root_path like /metrics may be exempt from the shared middleware.

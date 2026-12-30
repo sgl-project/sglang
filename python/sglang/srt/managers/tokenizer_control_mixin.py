@@ -59,7 +59,6 @@ from sglang.srt.managers.io_struct import (
     InitWeightsUpdateGroupReqOutput,
     ListExternalCorporaReqInput,
     ListExternalCorporaReqOutput,
-    LiveUpdateWorkerReqOutput,
     LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterFromTensorsReqOutput,
     LoadLoRAAdapterReqInput,
@@ -239,10 +238,6 @@ class TokenizerControlMixin:
 
     def init_communicators(self: TokenizerManager):
         dispatch_pairs = []
-        if live_update_enabled_of(getattr(self, "server_args", None)):
-            dispatch_pairs.append(
-                (LiveUpdateWorkerReqOutput, self._receive_live_update)
-            )
         self._control_communicator_by_type = {}
         for spec in _COMMUNICATOR_SPECS:
             name, resp_type = spec[0], spec[1]
@@ -1153,10 +1148,6 @@ class TokenizerControlMixin:
             new_role=obj.new_role,
             safe_to_restore=safe_to_restore,
         )
-
-    def _receive_live_update(self, reply):
-        if transport := self.live_update_transport:
-            transport.receive(reply)
 
     def get_live_update_status(self: TokenizerManager) -> dict[str, Any]:
         from sglang.srt.live_update.manager import LiveUpdateStatus
