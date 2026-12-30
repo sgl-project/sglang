@@ -12,6 +12,7 @@ from sglang.srt.distributed.device_communicators import custom_all_reduce_v2 as 
 
 def test_scope_resets_on_failure(monkeypatch):
     from sglang.srt.model_executor.runner_utils import pool
+    from sglang.srt.runtime_context import get_forward
 
     monkeypatch.setattr(pool, "is_cuda", lambda: True)
     model = object()
@@ -23,7 +24,7 @@ def test_scope_resets_on_failure(monkeypatch):
 
     def fail():
         assert steps() == 1
-        with pool.recapture_scope(object()):
+        with get_forward().scoped(recapturing_model=object()):
             assert steps() == 2
         assert steps() == 1
         monkeypatch.setattr(pool, "is_cuda", lambda: False)

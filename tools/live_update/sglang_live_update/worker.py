@@ -13,7 +13,12 @@ from sglang_live_update.source_tree import _module
 
 from sglang.srt.live_update.scheduler import LiveUpdateLoopReentry
 from sglang.srt.model_executor.runner_utils import pool
-from sglang.srt.runtime_context import get_resources, get_stream, set_stream
+from sglang.srt.runtime_context import (
+    get_forward,
+    get_resources,
+    get_stream,
+    set_stream,
+)
 
 _RUNNERS = ("decode_cuda_graph_runner", "prefill_cuda_graph_runner")
 _FIELDS = (
@@ -51,6 +56,15 @@ class _Slot(msgspec.Struct):
     tables: dict
     pins: list
     backup_bytes: int
+
+
+def _graph_pool_bytes(pool_id) -> int:
+    if pool_id is None:
+        return 0
+    return sum(
+        int(segment.get("total_size", 0))
+        for segment in torch.cuda.memory_snapshot(pool_id, include_traces=False)
+    )
 
 
 def _bind_pool(handle, borrow=None):
@@ -260,7 +274,7 @@ class SchedulerAdapter:
             return free >= required
         if not self.scheduler.memory_saver_adapter.enabled:
             return False
-        saved = self._backup_bytes = pool.estimate_graph_pool_bytes(
+        saved = self._backup_bytes = _graph_pool_bytes(
             pool.get_global_graph_memory_pool()
         )
         host = saved * self.scheduler.tp_group.world_size * 6 // 5 + (2 << 30)
@@ -406,7 +420,7 @@ class SchedulerAdapter:
     def init_all_cuda_graphs(self):
         if getattr(self.runner, "attn_backend", ...) is None:
             self.init_all_attention_backends()
-        with pool.recapture_scope(self.runner):
+        with get_forward().scoped(recapturing_model=self.runner):
             if self._reuse_runners:
                 self.runner.init_prefill_cuda_graph()
                 self.runner.recapture_decode_cuda_graph()

@@ -787,6 +787,8 @@ class ForwardFlags:
         "attn_inputs": None,
         # Set while PrefillCudaGraphRunner.execute replays a prefill graph.
         "prefill_graph_replay": False,
+        # Shorten repeated warmups only for the model currently being recaptured.
+        "recapturing_model": None,
         # Only set while capturing the paired DSpark target on Ascend.
         "npu_dspark_graph_pair": None,
         # Sticky across forwards: every ForwardBatch construction writes it;

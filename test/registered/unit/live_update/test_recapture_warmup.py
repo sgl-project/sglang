@@ -11,6 +11,7 @@ from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend import breakable_cuda_graph_backend as bcg
 from sglang.srt.model_executor.runner_backend import full_cuda_graph_backend as full
 from sglang.srt.model_executor.runner_utils import pool
+from sglang.srt.runtime_context import get_forward
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -50,7 +51,7 @@ def test_capture_warmups(monkeypatch, kind, live, profile, passes):
         b = bcg.BreakableCudaGraphBackend(runner)
     b._precarve = SimpleNamespace(measure=nullcontext, mint=Mock())
     reset = Mock()
-    with pool.recapture_scope(model) if live else nullcontext():
+    with get_forward().scoped(recapturing_model=model) if live else nullcontext():
         for size in (8, 4):
             key = ShapeKey(size=size)
             forward = Mock(side_effect=lambda: torch.full((size, 3), 7.0))

@@ -984,7 +984,7 @@ def test_stash_vote_and_serving_headroom_include_real_reserves(monkeypatch):
     )
     monkeypatch.setattr(worker, "get_resources", lambda: res)
     monkeypatch.setattr(worker.pool, "get_resources", lambda: res)
-    monkeypatch.setattr(worker.pool, "estimate_graph_pool_bytes", lambda _: 100 * mib)
+    monkeypatch.setattr(worker, "_graph_pool_bytes", lambda _: 100 * mib)
     monkeypatch.setattr(worker.pool, "graph_pool_borrow_enabled", lambda: False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (50 * mib, 1000 * mib))
