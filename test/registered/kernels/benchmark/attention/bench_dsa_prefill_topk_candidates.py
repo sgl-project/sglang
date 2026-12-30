@@ -6,7 +6,8 @@ import torch
 from sglang.kernels.jit.benchmark import marker
 from sglang.kernels.ops.attention.dsa.litetopk_prefill.topk_candidates import (
     TOPK_CANDIDATES_CAP,
-    topk_candidates,
+    topk_candidates_bf16,
+    topk_candidates_fp32,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -57,13 +58,13 @@ def benchmark(rows: int, k: int, mean_count: int, dtype: str):
             live, scores_bf16.float(), torch.full_like(scores, float("inf"))
         ).amin(dim=1)
         thr = (low - 1.0).to(torch.bfloat16).float()
-        fn = lambda scores_bf16, indices, count, thr, out: topk_candidates(
+        fn = lambda scores_bf16, indices, count, thr, out: topk_candidates_bf16(
             scores_bf16, indices, count, thr, out
         )
         args = (scores_bf16, indices, count, thr, out)
         mem = (scores_bf16, indices)
     else:
-        fn = lambda scores, indices, count, thr, out: topk_candidates(
+        fn = lambda scores, indices, count, thr, out: topk_candidates_fp32(
             scores, indices, count, thr, out
         )
         args = (scores, indices, count, thr, out)

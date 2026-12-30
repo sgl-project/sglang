@@ -18,6 +18,12 @@ class LingBotWorldSamplingParams(Wan2_2_I2V_A14B_SamplingParam):
     num_frames: int = 117
     fps: int = 16
 
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return super().video_request_extra_fields() | frozenset(
+            {"actions", "chunk_size"}
+        )
+
     def _adjust(self, server_args):
         enable_sequence_shard = self.enable_sequence_shard
         if enable_sequence_shard is None or enable_sequence_shard:
