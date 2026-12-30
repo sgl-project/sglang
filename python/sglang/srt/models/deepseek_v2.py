@@ -912,6 +912,12 @@ class DeepseekV2MoE(nn.Module):
                 **experts_kwargs
                 | dict(prefix=add_prefix("experts_local", prefix), moe_tp_shard=(1, 0))
             )
+            # A direct update writes only the names it is given: the sharded set alone.
+            self._direct_weight_update_error = (
+                "Direct weight updates are not supported with "
+                "SGLANG_DSV4_TOKEN_PARALLEL_LOCAL_MOE_LAYERS: the unsharded experts of "
+                "token-parallel prefill would keep serving the old weights."
+            )
 
         if self.is_hash and not (is_nextn and is_deepseek_v4):
             self.topk = HashTopK(

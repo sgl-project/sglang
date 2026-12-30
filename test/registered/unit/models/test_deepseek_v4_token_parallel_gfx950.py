@@ -21,6 +21,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from sglang.srt.environ import envs
 from sglang.srt.models.deepseek_common.amd import deepseek_v4_token_parallel as tp
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -308,6 +309,33 @@ class _FakeFlyQuickAllReduce:
         self.preflighted = True
 
 
+def _model(
+    *, local_layers, late_layer_start, num_layers, start_layer=0, end_layer=None
+):
+    """What the start-up check reads of a model: its decoder layers (the slots of
+    other pipeline stages are placeholders without an mlp) and the region's end."""
+    end_layer = num_layers if end_layer is None else end_layer
+    layers = [
+        (
+            SimpleNamespace(
+                mlp=SimpleNamespace(
+                    experts_local=object() if i in local_layers else None
+                )
+            )
+            if start_layer <= i < end_layer
+            else SimpleNamespace()
+        )
+        for i in range(num_layers)
+    ]
+    return SimpleNamespace(
+        config=SimpleNamespace(hidden_size=4096, model_type="deepseek_v41"),
+        layers=layers,
+        start_layer=start_layer,
+        end_layer=end_layer,
+        late_layer_start=late_layer_start,
+    )
+
+
 class TestReduceScatterStartUp(unittest.TestCase):
     def setUp(self):
         quick_allreduce = ModuleType("aiter.ops.flydsl.quick_allreduce")
@@ -331,7 +359,7 @@ class TestReduceScatterStartUp(unittest.TestCase):
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.model = SimpleNamespace(config=SimpleNamespace(hidden_size=4096))
+        self.model = _model(local_layers=(), late_layer_start=1, num_layers=2)
 
     def test_engine_builds_with_the_mesh_algorithm(self):
         """#7444's constructor requires algorithm: without it the build raised
@@ -359,6 +387,126 @@ class TestReduceScatterStartUp(unittest.TestCase):
         with mock.patch.object(tp, "_static_ineligible", return_value=None):
             tp.check_at_start_up(self.model)
         self.assertTrue(tp._COMM._engine.preflighted)
+
+    def test_a_local_expert_copy_at_the_region_end_stops_the_start(self):
+        """Copies are placed from the config before the model exists; one at or after
+        the built model's late_layer_start would never run."""
+        with mock.patch.object(tp, "_static_ineligible", return_value=None):
+            tp.check_at_start_up(
+                _model(local_layers={3}, late_layer_start=4, num_layers=6)
+            )
+            with self.assertRaisesRegex(RuntimeError, r"layers \[4\]"):
+                tp.check_at_start_up(
+                    _model(local_layers={3, 4}, late_layer_start=4, num_layers=6)
+                )
+
+    def test_a_refused_pipeline_stage_declines_without_reading_other_stages(self):
+        """A refused model must only decline: with pipeline parallelism the layer
+        list holds placeholders for the other stages, with or without the
+        local-experts switch."""
+        stage = _model(local_layers=(), late_layer_start=4, num_layers=6, start_layer=3)
+        for num_local in (0, 20):
+            with (
+                self.subTest(num_local=num_local),
+                envs.SGLANG_DSV4_TOKEN_PARALLEL_LOCAL_MOE_LAYERS.override(num_local),
+                mock.patch.object(tp, "_static_ineligible", return_value="tp 1"),
+                mock.patch.object(tp, "local_experts_refusal", return_value="tp 1"),
+            ):
+                tp.check_at_start_up(stage)
+        self.assertIsNone(tp._COMM)
+
+
+class TestLocalExpertsPlacement(unittest.TestCase):
+    """A copy costs a layer's experts on every rank: none may be built for a launch
+    whose every prefill falls back."""
+
+    CONFIG = SimpleNamespace(model_type="deepseek_v41", kv_source_layer_ids=[4, 12, 20])
+
+    def _keeps(self, layer_id, *, num_local=20, **changes):
+        launch = dict(
+            prefill=True,
+            gfx950=True,
+            model_type="deepseek_v41",
+            attn_dp_size=1,
+            attn_cp_size=1,
+            moe_ep_size=1,
+            pp_size=1,
+            a2a_none=True,
+            bounded_replay=True,
+            shared_expert_fusion=True,
+            mega_mhc_prefill=True,
+            moe_quant_once=False,
+        )
+        launch.update(changes)
+        tp_size = WORLD
+        attn_tp_size = tp_size // launch["attn_dp_size"] // launch["attn_cp_size"]
+        runtime_context = ModuleType("sglang.srt.runtime_context")
+        runtime_context.get_parallel = lambda: SimpleNamespace(
+            tp_size=tp_size,
+            attn_tp_size=attn_tp_size,
+            attn_dp_size=launch["attn_dp_size"],
+            attn_cp_size=launch["attn_cp_size"],
+            moe_tp_size=tp_size // launch["moe_ep_size"],
+            moe_ep_size=launch["moe_ep_size"],
+            pp_group=SimpleNamespace(world_size=launch["pp_size"]),
+        )
+        runtime_context.get_exec = lambda: SimpleNamespace(
+            features=SimpleNamespace(
+                enable_decoder_swa_bounded_replay=launch["bounded_replay"]
+            ),
+            moe=SimpleNamespace(
+                enforce_shared_experts_fusion=launch["shared_expert_fusion"]
+            ),
+        )
+        moe = ModuleType("sglang.srt.layers.moe")
+        moe.get_moe_a2a_backend = lambda: SimpleNamespace(
+            is_none=lambda: launch["a2a_none"]
+        )
+        utils = ModuleType("sglang.srt.utils")
+        utils.is_hip = utils.is_gfx95_supported = lambda: launch["gfx950"]
+        modules = {
+            "sglang.srt.runtime_context": runtime_context,
+            "sglang.srt.layers.moe": moe,
+            "sglang.srt.utils": utils,
+        }
+        config = SimpleNamespace(
+            **vars(self.CONFIG) | {"model_type": launch["model_type"]}
+        )
+        with (
+            mock.patch.dict(sys.modules, modules),
+            envs.SGLANG_DSV4_TOKEN_PARALLEL_PREFILL.override(launch["prefill"]),
+            envs.SGLANG_DSV4_TOKEN_PARALLEL_LOCAL_MOE_LAYERS.override(num_local),
+            envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.override(launch["mega_mhc_prefill"]),
+            envs.SGLANG_OPT_MOE_QUANT_ONCE.override(launch["moe_quant_once"]),
+        ):
+            return tp.keeps_local_experts(config, layer_id)
+
+    def test_copies_cover_the_requested_layers_of_the_region(self):
+        self.assertTrue(self._keeps(0))
+        self.assertTrue(self._keeps(19))
+        self.assertFalse(self._keeps(20))
+        self.assertTrue(self._keeps(5, num_local=6))
+        self.assertFalse(self._keeps(6, num_local=6))
+        self.assertFalse(self._keeps(0, num_local=0))
+
+    def test_no_copy_for_a_launch_that_always_falls_back(self):
+        refusals = [
+            dict(prefill=False),
+            dict(gfx950=False),
+            dict(model_type="deepseek_v4"),
+            dict(attn_dp_size=WORLD),
+            dict(attn_cp_size=2),
+            dict(moe_ep_size=2),
+            dict(pp_size=2),
+            dict(a2a_none=False),
+            dict(bounded_replay=False),
+            dict(shared_expert_fusion=False),
+            dict(mega_mhc_prefill=False),
+            dict(moe_quant_once=True),
+        ]
+        for refusal in refusals:
+            with self.subTest(refusal=refusal):
+                self.assertFalse(self._keeps(0, **refusal))
 
 
 class TestStaticCheck(unittest.TestCase):

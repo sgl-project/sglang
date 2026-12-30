@@ -303,12 +303,18 @@ def check_at_start_up(model) -> None:
         ) from e
 
 
+def _owned_layers(model):
+    """(index, layer) of the decoder layers this pipeline stage holds; the other
+    stages' slots are placeholders without an mlp."""
+    return [(i, model.layers[i]) for i in range(model.start_layer, model.end_layer)]
+
+
 def _check_local_experts_in_region(model) -> None:
     """keeps_local_experts bounds the copies by max(kv_source_layer_ids) from the
     config, the forward by the built model's late_layer_start: they must agree."""
     outside = [
         i
-        for i, layer in enumerate(model.layers)
+        for i, layer in _owned_layers(model)
         if layer.mlp.experts_local is not None and i >= model.late_layer_start
     ]
     if outside:
@@ -338,9 +344,16 @@ def check_local_experts_loaded(unloaded_params, loaded_params) -> None:
 
 
 def _warn_unused_local_experts(model, reason: str) -> None:
-    """keeps_local_experts decides from the config before the model exists; the static
-    check can still refuse the built model, and the copies then only take memory."""
-    num_layers = sum(layer.mlp.experts_local is not None for layer in model.layers)
+    """The switch asked for local experts on a model that never runs them: say whether
+    copies were built (the static check refused the built model; they only take
+    memory) or not (local_experts_refusal held them back)."""
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_DSV4_TOKEN_PARALLEL_LOCAL_MOE_LAYERS.get() <= 0:
+        return
+    num_layers = sum(
+        layer.mlp.experts_local is not None for _, layer in _owned_layers(model)
+    )
     if num_layers:
         logger.warning(
             "%s %d layers hold unsharded experts "
@@ -349,6 +362,13 @@ def _warn_unused_local_experts(model, reason: str) -> None:
             LOG_PREFIX,
             num_layers,
             reason,
+        )
+    else:
+        logger.warning(
+            "%s SGLANG_DSV4_TOKEN_PARALLEL_LOCAL_MOE_LAYERS is ignored, no unsharded "
+            "experts were built: %s",
+            LOG_PREFIX,
+            local_experts_refusal(model.config) or reason,
         )
 
 
@@ -546,26 +566,52 @@ def keeps_local_experts(config, layer_id: int) -> bool:
     the switch covers it, and it lies in the region a pure-TP gfx950 server with
     decoder SWA bounded replay can run token-parallel."""
     from sglang.srt.environ import envs
+
+    num_layers = envs.SGLANG_DSV4_TOKEN_PARALLEL_LOCAL_MOE_LAYERS.get()
+    if num_layers <= 0 or local_experts_refusal(config) is not None:
+        return False
+    return layer_id < min(num_layers, max(config.kv_source_layer_ids))
+
+
+def local_experts_refusal(config) -> Optional[str]:
+    """Why this server never runs the local MoE, from what is fixed before the model
+    is built: a copy costs a layer's experts per rank, so none is built for a launch
+    whose every prefill would fall back."""
+    from sglang.srt.environ import envs
     from sglang.srt.layers.moe import get_moe_a2a_backend
     from sglang.srt.runtime_context import get_exec, get_parallel
     from sglang.srt.utils import is_gfx95_supported, is_hip
 
-    num_layers = envs.SGLANG_DSV4_TOKEN_PARALLEL_LOCAL_MOE_LAYERS.get()
-    if num_layers <= 0 or not envs.SGLANG_DSV4_TOKEN_PARALLEL_PREFILL.get():
-        return False
+    if not envs.SGLANG_DSV4_TOKEN_PARALLEL_PREFILL.get():
+        return "needs SGLANG_DSV4_TOKEN_PARALLEL_PREFILL=1"
     if not (is_hip() and is_gfx95_supported()):
-        return False
+        return "needs ROCm gfx950"
     if config.model_type not in _MODEL_TYPES:
-        return False
+        return f"model_type {config.model_type}"
     par = get_parallel()
+    if (
+        par.attn_tp_size != par.tp_size
+        or par.attn_dp_size != 1
+        or par.attn_cp_size != 1
+    ):
+        return "DP / CP attention"
     # Under expert parallelism a rank's module holds only its slice of the experts.
     if par.moe_tp_size < 2 or par.moe_ep_size != 1:
-        return False
+        return "needs tensor-parallel experts (no expert parallelism)"
+    if par.pp_group.world_size != 1:
+        return "pipeline parallel"
     if not get_moe_a2a_backend().is_none():
-        return False
-    if not get_exec().features.enable_decoder_swa_bounded_replay:
-        return False
-    return layer_id < min(num_layers, max(config.kv_source_layer_ids))
+        return "a2a MoE"
+    exec_config = get_exec()
+    if not exec_config.features.enable_decoder_swa_bounded_replay:
+        return "needs decoder SWA bounded replay (--enable-decoder-swa-bounded-replay)"
+    if not exec_config.moe.enforce_shared_experts_fusion:
+        return "shared expert not fused (--enforce-shared-experts-fusion)"
+    if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get():
+        return "needs Mega-mHC prefill (SGLANG_OPT_DSV41_MEGA_MHC_PREFILL=1)"
+    if envs.SGLANG_OPT_MOE_QUANT_ONCE.get():
+        return "SGLANG_OPT_MOE_QUANT_ONCE (the MoE takes a pre-quantized bf16 input)"
+    return None
 
 
 def _static_ineligible(model) -> Optional[str]:
