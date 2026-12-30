@@ -1086,7 +1086,7 @@ def _sparse_mla_fused_kernel(
             scores += tl.dot(q3, tl.trans(kv3))
         scores += tl.dot(q_tail, tl.trans(kv_tail))
         scores = scores * qk_scale
-        scores = tl.where(valid[None, :], scores, neg_large)
+        scores = tl.where(valid[None, :], scores, float("-inf"))
 
         m_block = tl.max(scores, axis=1)
         m_new = tl.maximum(m_i, m_block)
@@ -1128,8 +1128,7 @@ def _sparse_mla_fused_kernel(
 
     if STORE_LSE:
         if NATURAL_LSE:
-            # A row whose keys are all masked keeps m_i at the -3.4e38 sentinel.
-            lse = tl.where(m_i > -1.0e38, (m_i + tl.log2(denom)) * _LN2, float("-inf"))
+            lse = tl.where(l_i > 0.0, (m_i + tl.log2(denom)) * _LN2, float("-inf"))
         else:
             # Finite floor: the DCP merge weights an empty rank by exp2(lse - max),
             # so an all-masked row must not come back as -inf.
