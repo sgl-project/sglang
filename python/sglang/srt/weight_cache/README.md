@@ -175,12 +175,11 @@ directly.
 
 ## Final-state validation (Part E1, draft)
 
-Snapshot support covers unquantized `Qwen3ForCausalLM` and
-`Qwen3MoeForCausalLM` targets.
-Legacy ModelOpt requests and other model classes load raw. Before enabling
-another model, exercise its checkpoint loader and post-processing, then
-check export, installation on meta, and validation against the raw model.
-An object can be readable by the validator but impossible to replay.
+[`SNAPSHOT_MODELS`](model_support.py) maps the exact resolved
+`LoadSpec.model_class` to a snapshot profile. A profile pairs supported
+quantization methods, VMM dtypes and layout checks with a lazy factory for
+the validator's extra handlers. Unregistered implementations remain
+ineligible, even if they use the same Hugging Face architecture name.
 
 The owner calls `observe` after post-processing and before export. It
 checks each exported allocation against the ranges covered by the
@@ -227,11 +226,21 @@ so the layout pass resolves storage ranges after the walk. The visitor batches
 MessagePack records without changing their byte order and tracks references
 before reusing the encoding of empty hook dictionaries.
 
-### Adding handlers
+### Qualifying another model
 
-Keep handlers in [`walk.py`](walk.py). Both visitors use `COMMON_HANDLERS`.
-Validation also uses `_STATE_HANDLERS` and a lazy factory selected from
-`_MODEL_HANDLERS` by `LoadSpec.model_class`. Map an exact helper class to
+Exercise the checkpoint loader and post-processing, then verify export,
+installation on meta, and validation against the raw model. If the model
+matches an existing profile, add one entry to `SNAPSHOT_MODELS`. For example,
+a dense model qualified for the same layouts and helper types can use
+`DENSE_TP`. Use `STATIC_MOE` only for models verified with its dispatcher,
+runners and expert placement rules. For different requirements define a
+`SnapshotProfile` with the narrower capabilities. The shared runtime checks,
+including the EPLB exclusion, apply to every profile.
+
+Keep traversal handlers in [`walk.py`](walk.py). Both visitors use
+`COMMON_HANDLERS`. Each validation walk starts with a fresh copy of
+`STATE_HANDLERS` and adds only its profile's handlers.
+Map an exact helper class to
 `ModelWalker.fields` if `vars(obj)` fully describes it. For runtime objects,
 write a handler that emits their logical state and calls `walk.visit` for
 children. A validation handler alone cannot make a value replayable.

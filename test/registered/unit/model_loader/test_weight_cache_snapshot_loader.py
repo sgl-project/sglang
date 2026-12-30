@@ -26,6 +26,7 @@ from sglang.srt.weight_cache import (
 )
 from sglang.srt.weight_cache.config import build_load_spec
 from sglang.srt.weight_cache.coordinator import RankMessage, decode_payloads, sync_ranks
+from sglang.srt.weight_cache.model_support import DENSE_TP, SNAPSHOT_MODELS
 from sglang.srt.weight_cache.protocol import weight_cache_incompatibility
 from sglang.srt.weight_cache.schema import (
     SNAPSHOT_REVISION,
@@ -343,9 +344,7 @@ class TestWeightSnapshotLoader(CustomTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         # The stand-in config has no model class: let it stand for a supported one.
-        supported = mock.patch.object(
-            config, "_SNAPSHOT_MODEL_CLASSES", config._SNAPSHOT_MODEL_CLASSES | {""}
-        )
+        supported = mock.patch.dict(SNAPSHOT_MODELS, {"": DENSE_TP})
         supported.start()
         self.addCleanup(supported.stop)
 
