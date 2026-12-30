@@ -39,14 +39,9 @@ register_amd_ci(est_time=40, suite="base-b-test-1-gpu-small-amd-mi35x")
 # Detect the target hardware defensively: a non-ROCm / non-gfx95 (or otherwise
 # broken) environment simply skips this test.
 try:
-    from sglang.srt.models.deepseek_common.utils import (
-        _use_aiter,
-        _use_aiter_bpreshuffle_gfx95,
-    )
+    from sglang.srt.utils.aiter import use_aiter_bpreshuffle_gfx95
 
-    _HAS_PATH = (
-        _use_aiter and _use_aiter_bpreshuffle_gfx95 and torch.cuda.is_available()
-    )
+    _HAS_PATH = use_aiter_bpreshuffle_gfx95() and torch.cuda.is_available()
 except Exception:
     _HAS_PATH = False
 
@@ -61,6 +56,13 @@ if _HAS_PATH:
         QuarkW8A8Fp8,
     )
     from sglang.srt.models.deepseek_common.utils import _is_per_channel_dynamic_fp8
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.layer_boundary.residual.add_norm import (
+        Fp8Input,
+        NormQuantReadout,
+    )
+    from sglang.srt.layers.layernorm import GemmaRMSNorm
+    from sglang.srt.models import qwen3_5
 
 # (input, output) widths for the two ColumnParallelLinear attn projections.
 _PROJ_WIDTHS = {"q_b": (1536, 12288), "kv_b": (512, 16384)}
@@ -133,6 +135,66 @@ class TestPerTokenFp8LayerRouting(CustomTestCase):
                         torch.testing.assert_close(
                             fused.float(), ref.float(), rtol=2e-2, atol=2e-2
                         )
+
+
+    def _gemma_norm(self, hidden, device):
+        norm = GemmaRMSNorm(hidden, eps=1e-6).to(device)
+        norm.weight.weight_loader(
+            norm.weight, torch.randn(hidden, device=device) * 0.1
+        )
+        return norm
+
+    def test_qwen35_entry_read_feeds_quark_per_token_proj(self):
+        """A Qwen3.5 input-norm read feeding a Quark per-token FP8 projection must
+        hand it a per-token tuple or plain activations, never 1x128 group scales,
+        whether or not SGLANG_USE_AITER_FP8_PER_TOKEN is set."""
+        device = "cuda"
+        K, N = _PROJ_WIDTHS["q_b"]
+        layer = self._build_quark_linear(K, N, device)
+        norm = self._gemma_norm(K, device)
+        for per_token in (False, True):
+            for M in (1, 4):
+                with self.subTest(per_token=per_token, tokens=M):
+                    with envs.SGLANG_USE_AITER_FP8_PER_TOKEN.override(per_token):
+                        accepts = qwen3_5._linear_accepts_quant_tuple(layer)
+                        read = NormQuantReadout(
+                            fp8_input=Fp8Input.TUPLE if accepts else None,
+                            quant_format=qwen3_5._detect_fused_ar_quant_format(layer),
+                        )
+                        x = torch.randn(M, K, dtype=torch.bfloat16, device=device)
+                        normed, _ = read.read(x, norm)
+                        out, _ = layer(
+                            qwen3_5._select_fused_ar_input_for_linear(normed, layer)
+                        )
+                        ref, _ = layer(norm(x.clone()))
+                    self.assertEqual(accepts, per_token)
+                    torch.testing.assert_close(
+                        out.float(), ref.float(), rtol=5e-2, atol=5e-2
+                    )
+
+    def test_keep_bf16_read_emits_bf16_sidecar(self):
+        """A first-layer read (no fused all-reduce) declaring TUPLE_AND_BF16 must
+        return (bf16, quant, scale) so the unquantized sibling projection (GDN
+        in_proj_ba) gets a real bf16 tensor, for both the FP8 group and MXFP4 formats."""
+        device = "cuda"
+        hidden, M = 2048, 4
+        norm = self._gemma_norm(hidden, device)
+        for quant_format in ("fp8", "mxfp4"):
+            with self.subTest(quant_format=quant_format):
+                read = NormQuantReadout(
+                    fp8_input=Fp8Input.TUPLE_AND_BF16, quant_format=quant_format
+                )
+                x = torch.randn(M, hidden, dtype=torch.bfloat16, device=device)
+                out, _ = read.read(x, norm)
+                self.assertIsInstance(out, tuple)
+                self.assertEqual(len(out), 3)
+                bf16 = out[0]
+                self.assertIsInstance(bf16, torch.Tensor)
+                self.assertEqual(bf16.dtype, torch.bfloat16)
+                self.assertEqual(list(bf16.shape), [M, hidden])
+                torch.testing.assert_close(
+                    bf16.float(), norm(x.clone()).float(), rtol=2e-2, atol=2e-2
+                )
 
 
 if __name__ == "__main__":

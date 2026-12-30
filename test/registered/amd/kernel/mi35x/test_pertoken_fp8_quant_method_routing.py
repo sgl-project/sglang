@@ -36,14 +36,9 @@ try:
     from sglang.srt.layers.quantization.quark.schemes.quark_w8a8_fp8 import (
         QuarkW8A8Fp8,
     )
-    from sglang.srt.models.deepseek_common.utils import (
-        _use_aiter,
-        _use_aiter_bpreshuffle_gfx95,
-    )
+    from sglang.srt.utils.aiter import use_aiter_bpreshuffle_gfx95
 
-    _HAS_PATH = (
-        _use_aiter and _use_aiter_bpreshuffle_gfx95 and torch.cuda.is_available()
-    )
+    _HAS_PATH = use_aiter_bpreshuffle_gfx95() and torch.cuda.is_available()
 except Exception:
     _HAS_PATH = False
 

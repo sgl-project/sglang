@@ -206,10 +206,10 @@ def _update_and_read_residual_plain(
 
 
 def _update_and_read_residual_aiter_mxfp4(
-    norm, hidden_states, residual, post_residual_addition
+    norm, hidden_states, residual, post_residual_addition, keep_bf16=False
 ):
     # post_residual_addition is not applied on this path.
-    output, *_, residual_out = fused_rms_mxfp4_quant(
+    output, normed, _, residual_out = fused_rms_mxfp4_quant(
         hidden_states,
         _norm_weight(norm),
         norm.variance_epsilon,
@@ -217,7 +217,10 @@ def _update_and_read_residual_aiter_mxfp4(
         None,
         None,
         residual,
+        output_unquantized_inp1=keep_bf16,
     )
+    if keep_bf16:
+        output = (normed, *output)
     return output, hidden_states if residual is None else residual_out
 
 
@@ -230,9 +233,18 @@ def _update_and_read_residual_aiter_fp8_group(
     unless the norm is a Gemma norm."""
     needs_bf16 = get_attn_tp_context().is_dsa
     if isinstance(norm, GemmaRMSNorm):
-        return _hip.gemma_norm_fp8(
-            norm, hidden_states, residual, post_residual_addition, "fp8", needs_bf16
+        output, residual_out = _hip.gemma_norm_fp8(
+            norm,
+            hidden_states,
+            residual,
+            post_residual_addition,
+            "fp8",
+            keep_bf16=needs_bf16 or keep_bf16,
         )
+        if keep_bf16:
+            # gemma_norm_fp8 emits (fp8, scale, bf16); the projection reads (bf16, fp8, scale).
+            output = (output[2], output[0], output[1])
+        return output, residual_out
     emit_transposed_scale = emit_transposed_bpreshuffle_scale(
         hidden_states.shape[0],
         on_bpreshuffle_gfx95=_use_aiter_bpreshuffle_gfx95,
@@ -247,7 +259,7 @@ def _update_and_read_residual_aiter_fp8_group(
         group_size=128,
         dtype_quant=torch.float8_e4m3fn,
         res1=residual,
-        output_unquantized_inp1=needs_bf16,
+        output_unquantized_inp1=needs_bf16 or keep_bf16,
         transpose_scale=emit_transposed_scale,
     )
     if emit_transposed_scale:
@@ -363,7 +375,7 @@ def _norm_quant_kernel(quant_format: str, keep_bf16: bool = False):
     if _is_sm100_supported and quant_format == "fp8_ue8m0":
         return _update_and_read_residual_cuda_fp8_group
     if _use_aiter and _is_gfx95_supported and "mxfp4" in quant_format:
-        return _update_and_read_residual_aiter_mxfp4
+        return partial(_update_and_read_residual_aiter_mxfp4, keep_bf16=keep_bf16)
     if _use_aiter and _is_gfx95_supported and quant_format == "fp8":
         return partial(_update_and_read_residual_aiter_fp8_group, keep_bf16=keep_bf16)
     # The per-token kernel has no bf16 side output, so a layer needing the

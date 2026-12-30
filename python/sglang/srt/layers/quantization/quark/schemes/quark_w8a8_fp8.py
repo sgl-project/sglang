@@ -31,8 +31,6 @@ _use_aiter = use_aiter()
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
 
-    from sglang.kernels.ops.gemm.smallm_fp8_gfx950 import smallm_fp8_gemm_enabled
-
 
 class QuarkW8A8Fp8(QuarkLinearScheme):
     def __init__(
@@ -204,14 +202,12 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # Activations must be a plain bf16 tensor: per-channel FP8 (weight_scale
-        # [N, 1]) is gated off the aiter fused RMSNorm+quant kernel upstream by
-        # _is_block_scale_fp8, so the per-token quant happens in apply_fp8_linear.
-        # The one exception is the per-token (fp8, scale [M, 1]) pair that the
-        # Qwen3.5 producers send to the gfx950 small-M FP8 GEMM (smallm_fp8_gfx950).
+        # Under aiter, per-token producers may send a pre-quantized (fp8, scale
+        # [M, 1]) pair; apply_fp8_linear routes it to the small-M GEMM when that
+        # is enabled, else to gemm_a8w8_bpreshuffle.
         input_scale = layer.input_scale
         pre_quant_output_dtype = None
-        if isinstance(x, tuple) and _use_aiter and smallm_fp8_gemm_enabled():
+        if isinstance(x, tuple) and _use_aiter:
             # The fused RMSNorm+per-token-quant producer emits (fp8, scale) or
             # (fp8, scale, orig_dtype); the dtype slot, when present, sets the
             # GEMM output dtype (matches the native Fp8LinearMethod contract).
@@ -226,11 +222,9 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
                 and input_scale.dtype == torch.float32
                 and input_scale.numel() == x.shape[0]
             ), "quark W8A8 FP8 only accepts a per-token (fp8, scale) tuple"
-        assert not isinstance(x, tuple), (
-            "quark W8A8 FP8 linear received a pre-quantized tuple; a fused "
-            "RMSNorm+quant producer was not gated off by _is_block_scale_fp8 "
-            "(per-channel FP8 must fall through to the plain bf16 path)."
-        )
+        assert not isinstance(
+            x, tuple
+        ), "quark W8A8 FP8 linear received a pre-quantized tuple without aiter"
         if _is_hip and layer.weight_scale is None:
             # Dequantized at load; weight is [in, out] like the fp8 path's.
             output = torch.matmul(x, layer.weight)

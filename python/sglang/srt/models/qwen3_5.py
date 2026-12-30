@@ -342,10 +342,14 @@ def _linear_accepts_quant_tuple(linear: nn.Module) -> bool:
         if scheme.__class__.__name__ == "QuarkW4A4MXFP4":
             return True
         # Quark w8a8 FP8 with per-token (dynamic) activations consumes a
-        # pre-quantized (fp8, scale) tuple via apply_fp8_linear's aiter a8w8
-        # bpreshuffle path (e.g. MXFP4-AttnFP8 qkv_proj). Per-tensor / static
-        # quark has no tuple path.
-        return bool(getattr(scheme, "per_token", False))
+        # pre-quantized (fp8, scale[m, 1]) tuple via apply_fp8_linear's aiter a8w8
+        # bpreshuffle path (e.g. MXFP4-AttnFP8 qkv_proj), only with the per-token
+        # fold on; per-group scales would break it. Per-tensor / static quark
+        # has no tuple path.
+        return (
+            bool(getattr(scheme, "per_token", False))
+            and envs.SGLANG_USE_AITER_FP8_PER_TOKEN.get()
+        )
     return False
 
 
@@ -431,11 +435,9 @@ def _detect_fused_ar_quant_format(linear) -> str:
     if weight.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
         if not _linear_accepts_quant_tuple(linear):
             return ""
-        # Block-quantized (1x128) consumers always use the per-group path,
-        # regardless of the per-token env flag.
-        if getattr(getattr(linear, "quant_method", None), "block_quant", False):
-            return "fp8"
-        if get_bool_env_var("SGLANG_USE_AITER_FP8_PER_TOKEN", "false"):
+        # Quark per-token FP8 takes one scale per token, never the 1x128 group
+        # scales; Fp8LinearMethod block / MXFP8 consumers take the group scales.
+        if type(linear.quant_method).__name__ == "QuarkLinearMethod":
             return "fp8_per_token"
         return "fp8"
     # Unquantized (e.g. bf16) consumer: no fused quant epilogue applies. Must

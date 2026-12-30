@@ -25,14 +25,9 @@ register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 try:
     import sglang.srt.layers.quantization.fp8_utils as fp8u
-    from sglang.srt.models.deepseek_common.utils import (
-        _use_aiter,
-        _use_aiter_bpreshuffle_gfx95,
-    )
+    from sglang.srt.utils.aiter import use_aiter_bpreshuffle_gfx95
 
-    _HAS_FOLD_PATH = (
-        _use_aiter and _use_aiter_bpreshuffle_gfx95 and torch.cuda.is_available()
-    )
+    _HAS_FOLD_PATH = use_aiter_bpreshuffle_gfx95() and torch.cuda.is_available()
 except Exception:
     _HAS_FOLD_PATH = False
 
