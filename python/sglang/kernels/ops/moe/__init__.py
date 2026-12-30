@@ -23,6 +23,7 @@ for _op, _mod, _caps in (
     ("moe.expert_rmsnorm_weighted_sum_indexed", "ep_moe_kernels", spec.CUDA_OR_HIP),
     ("moe.shared_expert_gate", None, spec.CUDA_SM90_PLUS),
     ("moe.beam_decode_gemv", None, spec.CUDA_SM103_ONLY),
+    ("moe.w8a8_int8_gfx115x_decode", "w8a8_int8_gfx115x", spec.HIP_ONLY),
 ):
     register_op(_op, KernelBackend.TRITON, _caps, module=_mod)
 del _op, _mod, _caps

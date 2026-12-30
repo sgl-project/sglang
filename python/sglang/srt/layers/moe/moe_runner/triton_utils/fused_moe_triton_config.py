@@ -11,11 +11,18 @@ import triton
 from packaging.version import InvalidVersion, Version
 
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import get_device_name, is_gfx95_supported, is_hip, is_xpu
+from sglang.srt.utils import (
+    get_device_name,
+    is_gfx115_supported,
+    is_gfx95_supported,
+    is_hip,
+    is_xpu,
+)
 
 logger = logging.getLogger(__name__)
 _is_hip = is_hip()
 _is_gfx95 = _is_hip and is_gfx95_supported()
+_is_gfx115 = _is_hip and is_gfx115_supported()
 _is_xpu = is_xpu()
 _LOW_SMEM_FP8_DEFAULT_CUTOFF_BYTES = 128 * 1024
 
@@ -287,6 +294,20 @@ def get_default_config(
                 "num_stages": 2 if _is_hip else 3,
             }
     else:
+        if (
+            _is_gfx115
+            and dtype == "int8_w8a8"
+            and E == 256
+            and K in (512, 2048)
+            and M > E
+        ):
+            bn = 32 if M <= 1500 else 64 if M <= 3000 else 128
+            return {
+                "BLOCK_SIZE_M": 64,
+                "BLOCK_SIZE_N": bn,
+                "BLOCK_SIZE_K": 128,
+                "GROUP_SIZE_M": 8,
+            }
         config = {
             "BLOCK_SIZE_M": 64,
             "BLOCK_SIZE_N": 64,

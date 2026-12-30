@@ -20,7 +20,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsLinearScheme,
 )
 from sglang.srt.layers.quantization.utils import requantize_with_max_scale
-from sglang.srt.utils import is_cpu, is_cuda, is_hip
+from sglang.srt.utils import is_cpu, is_cuda, is_gfx115_supported, is_hip
 
 __all__ = [
     "CompressedTensorsW8A8Int8",
@@ -31,8 +31,13 @@ __all__ = [
 _is_cuda = is_cuda()
 _is_cpu = is_cpu()
 _is_hip = is_hip()
+_is_gfx115_hip = _is_hip and is_gfx115_supported()
 if _is_cuda:
     from sgl_kernel import int8_scaled_mm
+if _is_gfx115_hip:
+    from sglang.kernels.ops.gemm.w8a8_int8_gfx115x import (
+        w8a8_int8_gfx115x_linear,
+    )
 
 
 def _int8_scaled_mm_hip(
@@ -266,6 +271,12 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
                 x.dtype,
                 True,
             )
+
+        if _is_gfx115_hip and self.strategy == QuantizationStrategy.CHANNEL:
+            if not self.is_static_input_scheme and self.input_symmetric:
+                return w8a8_int8_gfx115x_linear(
+                    x, layer.weight, layer.weight_scale, bias
+                )
 
         x_q, x_scale = per_token_quant_int8(x)
         if _is_hip:

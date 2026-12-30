@@ -631,6 +631,12 @@ register_op(
     "gemm.int8_scaled_mm_via_int_mm", KernelBackend.TRITON, module="int8_kernel"
 )
 register_op(
+    "gemm.w8a8_int8_gfx115x_linear",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    module="w8a8_int8_gfx115x",
+)
+register_op(
     "gemm.muse_spark_router_gemv",
     KernelBackend.CUTE_DSL,
     spec.CUDA_SM10X,
