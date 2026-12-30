@@ -1,19 +1,20 @@
 """Elastic-EP joiners skip only the solo FlashInfer autotune warmup forward.
 
-A solo joiner can load existing per-rank tactics without entering the NIXL
-rendezvous. A target whose warmup is deferred to cohort recapture must still
-run the autotune forward together with the primary.
+A solo joiner loads existing per-rank tactics into AutoTuner without entering
+the NIXL rendezvous. A target whose warmup is deferred to cohort recapture
+still runs the autotune forward together with the primary.
 """
 
+import json
 import logging
-import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from flashinfer.autotuner import AutoTuner, _collect_metadata
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -32,6 +33,7 @@ from sglang.srt.model_executor.runner import (  # noqa: E402
     flashinfer_autotune as autotune,
 )
 from sglang.srt.runtime_context import get_context, get_exec, get_parallel  # noqa: E402
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -46,8 +48,7 @@ class _FakeModelRunner:
         self.model_config = SimpleNamespace(
             hf_config=SimpleNamespace(), quantization=None
         )
-        self.spec_algorithm = Mock()
-        self.spec_algorithm.is_speculative.return_value = False
+        self.spec_algorithm = SpeculativeAlgorithm.NONE
 
     _elastic_cuda_graph_enabled = ModelRunner._elastic_cuda_graph_enabled
     _joiner_ready_is_deferred = ModelRunner._joiner_ready_is_deferred
@@ -91,18 +92,13 @@ class TestElasticEpJoinerFlashInferAutotune(CustomTestCase):
         self.cache_root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(autotune.envs.SGLANG_CACHE_DIR.override(str(self.cache_root)))
         self.enterContext(autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(True))
-        tuner_module = ModuleType("flashinfer.autotuner")
-        tuner_module.AutoTuner = Mock()
-        self.load = tuner_module.AutoTuner.get.return_value.load_configs
-        self.load.return_value = True
-        self.enterContext(
-            patch.dict(
-                sys.modules,
-                {
-                    "flashinfer": ModuleType("flashinfer"),
-                    "flashinfer.autotuner": tuner_module,
-                },
-            )
+        self.tuner = AutoTuner.get()
+        self.tuner.clear_cache()
+        self.addCleanup(self.tuner.clear_cache)
+
+    def _write_cache(self, path: Path, key: str, tactic: int) -> None:
+        path.write_text(
+            json.dumps({"_metadata": _collect_metadata(), key: ["TestRunner", tactic]})
         )
 
     def _graph_config(self, decode):
@@ -128,13 +124,15 @@ class TestElasticEpJoinerFlashInferAutotune(CustomTestCase):
 
     def test_solo_joiner_loads_cache(self):
         path = autotune.flashinfer_autotune_cache_path(self.mr)
-        path.touch()
+        self._write_cache(path, "solo_op", 7)
         with self.assertLogs(autotune.logger, level="INFO") as logs:
             self.warmup(Backend.DISABLED).assert_not_called()
-        self.load.assert_called_once_with(str(path))
+        self.assertEqual(self.tuner._file_configs, {"solo_op": ("TestRunner", 7)})
         self.assertIn("loaded cached tactics", logs.output[0])
 
     def test_primary_and_deferred_joiner_both_tune(self):
+        path = autotune.flashinfer_autotune_cache_path(self.mr)
+        self._write_cache(path, "solo_op", 7)
         for joiner, decode in (
             (False, Backend.DISABLED),
             (False, Backend.FULL),
@@ -150,15 +148,15 @@ class TestElasticEpJoinerFlashInferAutotune(CustomTestCase):
                 self.assertTrue(autotune.should_run_flashinfer_autotune(self.mr))
                 self.warmup(decode).assert_called_once()
                 self.assertTrue(self.mr._kernel_warmed_up)
-                self.load.assert_not_called()
+                self.assertEqual(self.tuner._file_configs, {})
 
     def test_speculative_draft_joiner_loads_draft_cache(self):
         target_path = autotune.flashinfer_autotune_cache_path(self.mr)
         self.mr.is_draft_worker = True
-        self.mr.spec_algorithm.is_speculative.return_value = True
+        self.mr.spec_algorithm = SpeculativeAlgorithm.EAGLE
         path = autotune.flashinfer_autotune_cache_path(self.mr)
         self.assertNotEqual(path, target_path)
-        path.touch()
+        self._write_cache(path, "draft_op", 3)
         with (
             get_exec().graph.override(
                 cuda_graph_config=self._graph_config(Backend.FULL)
@@ -173,47 +171,52 @@ class TestElasticEpJoinerFlashInferAutotune(CustomTestCase):
             )
             self.warmup(Backend.FULL).assert_not_called()
         self.kernels.assert_called_once_with(self.mr, for_speculative_draft=True)
-        self.load.assert_called_once_with(str(path))
+        self.assertEqual(self.tuner._file_configs, {"draft_op": ("TestRunner", 3)})
         self.assertIn("loaded cached tactics", logs.output[0])
         self.assertIn(str(path), logs.output[0])
 
-    def test_missing_cache_in_readonly_directory(self):
-        self.cache_root.chmod(0o555)
-        self.addCleanup(self.cache_root.chmod, 0o755)
+    def test_missing_cache_in_unwritable_directory(self):
+        blocker = self.cache_root / "not_a_directory"
+        blocker.write_text("")
         with (
-            patch.object(Path, "mkdir", side_effect=PermissionError) as mkdir,
+            autotune.envs.SGLANG_CACHE_DIR.override(str(blocker)),
             self.assertLogs(autotune.logger, level="INFO") as logs,
         ):
             self.assertFalse(autotune.maybe_load_flashinfer_autotune_cache(self.mr))
-        mkdir.assert_not_called()
-        self.load.assert_not_called()
-        self.assertEqual(logs.records[0].levelno, logging.INFO)
+        self.assertEqual(self.tuner._file_configs, {})
+        self.assertEqual([record.levelno for record in logs.records], [logging.INFO])
         self.assertIn("serving with defaults", logs.output[0])
 
-    def test_cache_load_outcomes(self):
+    def test_cache_load_fallbacks(self):
         path = autotune.flashinfer_autotune_cache_path(self.mr)
-        path.touch()
-        for outcome, loaded, level, reason in (
-            (None, True, logging.INFO, "loaded cached tactics"),
-            (False, False, logging.INFO, "did not match"),
-            (OSError("unreadable"), False, logging.WARNING, "unreadable"),
-            (ValueError("corrupt"), False, logging.WARNING, "corrupt"),
+        meta = _collect_metadata()
+        mismatched = json.dumps(
+            {
+                "_metadata": {
+                    **meta,
+                    "flashinfer_version": f"{meta['flashinfer_version']}-mismatch",
+                },
+                "stale_op": ["TestRunner", 5],
+            }
+        )
+        for content, level, reason in (
+            (mismatched, logging.INFO, "did not match"),
+            ("{not valid json", logging.WARNING, "failed to load cached tactics"),
         ):
             with (
-                self.subTest(outcome=outcome),
+                self.subTest(reason=reason),
                 self.assertLogs(autotune.logger) as logs,
             ):
-                self.load.reset_mock()
-                self.load.side_effect = [outcome]
-                self.assertIs(
-                    autotune.maybe_load_flashinfer_autotune_cache(self.mr), loaded
-                )
-                self.load.assert_called_once_with(str(path))
+                self.tuner.clear_cache()
+                path.write_text(content)
+                self.assertFalse(autotune.maybe_load_flashinfer_autotune_cache(self.mr))
+                self.assertEqual(self.tuner._file_configs, {})
                 self.assertEqual([record.levelno for record in logs.records], [level])
                 self.assertIn(reason, logs.output[0])
 
     def test_disabled_cache_or_autotune_skips_load(self):
-        autotune.flashinfer_autotune_cache_path(self.mr).touch()
+        path = autotune.flashinfer_autotune_cache_path(self.mr)
+        self._write_cache(path, "disabled_op", 9)
         for setting in (
             autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(False),
             get_exec().kernel.override(disable_flashinfer_autotune=True),
@@ -222,7 +225,7 @@ class TestElasticEpJoinerFlashInferAutotune(CustomTestCase):
         ):
             with self.subTest(setting=setting), setting:
                 self.assertFalse(autotune.maybe_load_flashinfer_autotune_cache(self.mr))
-                self.load.assert_not_called()
+                self.assertEqual(self.tuner._file_configs, {})
 
 
 if __name__ == "__main__":
