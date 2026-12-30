@@ -9,6 +9,13 @@ import torch
 from torch import nn
 from torch.utils.weak import WeakTensorKeyDictionary
 
+try:
+    from sglang.kernels.ops.diffusion.gemm import (
+        magi2_tma_swiglu7_triton as _sm120_tma_swiglu7,
+    )
+except ImportError:
+    _sm120_tma_swiglu7 = None
+
 from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     SpShard,
     build_shard_plan,
@@ -1971,3 +1978,92 @@ class Magi2PostAdapter(nn.Module):
         if layout.audio_index.numel():
             audio = projected[:, num_video:].index_select(0, layout.audio_index)
         return video, audio
+
+
+@torch._dynamo.disable()
+def _run_modality_sm120_tma_swiglu7_linear(
+    proj: Magi2ModalityLinear,
+    x: torch.Tensor,
+    modality_ids: torch.Tensor,
+) -> torch.Tensor | None:
+    mod = _sm120_tma_swiglu7
+    w = proj.weight
+    if proj.num_modality == 1:
+        return mod.launch_sm120_tma_swiglu7_linear(
+            x, w, alpha=SWIGLU7_ALPHA, limit=SWIGLU7_LIMIT
+        )
+    w3d = w.view(proj.num_modality, proj.out_features, proj.in_features)
+    if modality_ids.numel() == 1:
+        return mod.launch_sm120_tma_swiglu7_linear(
+            x,
+            w3d[_single_modality_id(modality_ids)],
+            alpha=SWIGLU7_ALPHA,
+            limit=SWIGLU7_LIMIT,
+        )
+    runs = modality_runs(modality_ids)
+    if len(runs) == 1:
+        return mod.launch_sm120_tma_swiglu7_linear(
+            x, w3d[runs[0][2]], alpha=SWIGLU7_ALPHA, limit=SWIGLU7_LIMIT
+        )
+    if not any(count >= mod.SM120_TMA_MIN_ROWS for _, count, _ in runs):
+        return None
+    inter = proj.out_features // 2
+    out = torch.empty((x.shape[0], inter), dtype=x.dtype, device=x.device)
+    for start, count, mod_id in runs:
+        x_slice = x.narrow(0, start, count)
+        out_slice = out.narrow(0, start, count)
+        if count >= mod.SM120_TMA_MIN_ROWS:
+            mod.launch_sm120_tma_swiglu7_linear(
+                x_slice,
+                w3d[mod_id],
+                alpha=SWIGLU7_ALPHA,
+                limit=SWIGLU7_LIMIT,
+                out=out_slice,
+            )
+        else:
+            mod.fallback_swiglu7_linear(
+                x_slice,
+                w3d[mod_id],
+                alpha=SWIGLU7_ALPHA,
+                limit=SWIGLU7_LIMIT,
+                out=out_slice,
+            )
+    return out
+
+
+def try_modality_sm120_tma_swiglu7_linear(
+    proj: Magi2ModalityLinear,
+    x: torch.Tensor,
+    modality_ids: torch.Tensor,
+) -> torch.Tensor | None:
+    """Run SM120 persistent TMA BF16 GEMM + contiguous SwiGLU7 per modality slice.
+
+    Returns ``None`` when the device, dtypes, shapes, or modality run lengths do not
+    qualify so the caller can keep its standard ``_swiglu_linear`` path without extra
+    allocations or Dynamo graph breaks on non-SM120 GPUs.
+    """
+    mod = _sm120_tma_swiglu7
+    if mod is None:
+        return None
+    w = proj.weight
+    if (
+        not x.is_cuda
+        or x.ndim != 2
+        or x.dtype != torch.bfloat16
+        or not w.is_cuda
+        or w.dtype != torch.bfloat16
+        or w.device != x.device
+        or x.shape[0] < mod.SM120_TMA_MIN_ROWS
+        or x.shape[1] != proj.in_features
+        or proj.in_features <= 0
+        or proj.out_features <= 0
+        or proj.in_features % 64 != 0
+        or proj.out_features % 256 != 0
+        or not mod.is_sm120_nvidia_device(
+            x.device.index
+            if x.device.index is not None
+            else torch.cuda.current_device()
+        )
+    ):
+        return None
+    return _run_modality_sm120_tma_swiglu7_linear(proj, x, modality_ids)

@@ -63,6 +63,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     quantize_activation_fp8,
     register_modality_runs,
     slice_modality_ids,
+    try_modality_sm120_tma_swiglu7_linear,
 )
 from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
     SWIGLU7_ALPHA,
@@ -3094,6 +3095,14 @@ class _Dense(nn.Module):
     def _forward_dense(self, x, ids, *, skip_pre_norm: bool = False):
         if not skip_pre_norm:
             x = _pre_norm(self.pre_norm, x, ids)
+        if (
+            request_allows("high")
+            and not torch.is_grad_enabled()
+            and isinstance(self.gate_up_proj, Magi2ModalityLinear)
+        ):
+            act = try_modality_sm120_tma_swiglu7_linear(self.gate_up_proj, x, ids)
+            if act is not None:
+                return self.down_proj(act, ids)
         return _swiglu_linear(self.down_proj, self.gate_up_proj(x, ids), ids)
 
 

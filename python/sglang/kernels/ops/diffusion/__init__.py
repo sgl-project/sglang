@@ -295,6 +295,7 @@ _EXPORTS: dict[str, str] = {
     "lingbot_vla_routed_experts": "gemm.lingbot_vla_moe_triton",
     "try_winograd_conv3d": "conv.winograd_conv3d_triton",
     "magi2_bf16x3_linear": "gemm.magi2_bf16x3_linear_triton",
+    "magi2_sm120_tma_swiglu7_linear": "gemm.magi2_tma_swiglu7_triton",
     "prepare_magi2_bf16x3_weight": "gemm.magi2_bf16x3_linear_triton",
     "magi2_pack_bf16": "gemm.magi2_expert_pack_triton",
     "magi2_unpack_bf16": "gemm.magi2_expert_pack_triton",
@@ -714,6 +715,11 @@ _register(
     spec.CUDA_SM9X_SM10X
     | spec.HIP_ONLY
     | frozenset({spec.CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
+)
+_register(
+    "magi2_sm120_tma_swiglu7_linear",
+    KernelBackend.TRITON,
+    frozenset({spec.CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
 )
 _register(
     "magi2_moe_sm103_fp8_ranked",
