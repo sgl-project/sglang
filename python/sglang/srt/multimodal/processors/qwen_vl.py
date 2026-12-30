@@ -1391,46 +1391,54 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             preprocess_cache_enabled=self.mm_preprocess_cache.enabled,
         )
 
-        artifacts = []
-        for (
-            entry,
-            feature,
-            grid,
-            feature_hash,
-            packed_spec,
-            deferred_spec,
-            (_, oom_retried),
-        ) in zip(
-            entries,
-            features,
-            image_grid_thw,
-            feature_hashes,
-            packed_specs,
-            deferred_specs,
-            exec_statuses,
-        ):
-            model_specific_data: dict[str, Any] = {"image_grid_thw": grid.unsqueeze(0)}
-            if deferred_spec is not None:
-                model_specific_data[DEFERRED_IMAGE_PREPROCESS_KEY] = deferred_spec
-            elif packed_spec is not None:
-                model_specific_data[PACKED_PIXEL_PATCHES_KEY] = packed_spec
-            artifacts.append(
-                QwenVLImagePreprocessArtifact(
-                    content_digest=entry.content_digest,
-                    artifact_key=entry.artifact_key,
-                    feature_hash=feature_hash,
-                    feature=feature,
-                    model_specific_data=model_specific_data,
-                    cache_feature=(
-                        copy_to_host(feature)
-                        if entry.retain
-                        and not oom_retried
-                        and feature.device.type == "cuda"
-                        else None
-                    ),
-                    cpu_oom_fallback=oom_retried,
-                )
+        artifacts = [
+            QwenVLImagePreprocessArtifact(
+                content_digest=entry.content_digest,
+                artifact_key=entry.artifact_key,
+                feature_hash=feature_hash,
+                feature=feature,
+                model_specific_data=(
+                    {
+                        "image_grid_thw": grid.unsqueeze(0),
+                        DEFERRED_IMAGE_PREPROCESS_KEY: deferred_spec,
+                    }
+                    if deferred_spec is not None
+                    else (
+                        {
+                            "image_grid_thw": grid.unsqueeze(0),
+                            PACKED_PIXEL_PATCHES_KEY: packed_spec,
+                        }
+                        if packed_spec is not None
+                        else {"image_grid_thw": grid.unsqueeze(0)}
+                    )
+                ),
+                cache_feature=(
+                    copy_to_host(feature)
+                    if entry.retain
+                    and not oom_retried
+                    and feature.device.type == "cuda"
+                    else None
+                ),
+                cpu_oom_fallback=oom_retried,
             )
+            for (
+                entry,
+                feature,
+                grid,
+                feature_hash,
+                packed_spec,
+                deferred_spec,
+                (_, oom_retried),
+            ) in zip(
+                entries,
+                features,
+                image_grid_thw,
+                feature_hashes,
+                packed_specs,
+                deferred_specs,
+                exec_statuses,
+            )
+        ]
         return artifacts
 
     def compose_image_artifacts(
