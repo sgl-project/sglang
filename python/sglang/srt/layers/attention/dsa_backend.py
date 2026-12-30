@@ -541,6 +541,7 @@ class DSAMetadata:
     # decode top-k transform. None unless the SGL top-k v2 path is enabled.
     topk_v2_plan: Optional[torch.Tensor] = None
     paged_mqa_chunk_resolved: bool = False
+    paged_mqa_is_flashinfer: bool = False
     paged_mqa_chunk_units: Optional[int] = None
     paged_mqa_chunk_schedules: Optional[Tuple[torch.Tensor, ...]] = None
     topk_v2_chunk_plans: Optional[Tuple[torch.Tensor, ...]] = None
@@ -761,20 +762,15 @@ def _resolve_dsa_triton_union(*, union: int, deterministic: bool) -> int:
 
 
 def _build_paged_mqa_schedules_and_plans(
-    be,
-    fm,
-    method,
-    cache_lens,
-    exp_lens,
-    ext_lens,
-    real_pt,
-    ctx_2d,
-    *,
-    build_schedule,
-    in_graph,
-) -> dict:
-    if method != TopkTransformMethod.PAGED or not getattr(
-        be, "_uses_paged_mqa_indexer", False
+    be, fm, method, cache_lens, exp_lens, ext_lens, real_pt, ctx_2d, *, build_schedule, in_graph
+) -> dict:  # fmt: skip
+    paged_mode = (
+        fm.is_decode_or_idle() or fm.is_target_verify() or fm.is_draft_extend_v2()
+    )
+    if (
+        not paged_mode
+        or method != TopkTransformMethod.PAGED
+        or not getattr(be, "_uses_paged_mqa_indexer", False)
     ):
         return {"topk_v2_plan": be._build_topk_v2_plan(exp_lens)}
     bs, q_off = cache_lens.shape[0], sum(ext_lens)
@@ -782,31 +778,17 @@ def _build_paged_mqa_schedules_and_plans(
     fi, tv = be._uses_flashinfer_paged_mqa_logits(fm), fm.is_target_verify()
     dg = not (be._paged_mqa_logits_backend.is_aiter() or _is_xpu or fi)
     dg_nat = (
-        not fi
-        and is_cuda()
-        and tv
-        and nn >= 2
-        and ctx_2d is not None
-        and ctx_2d.shape == (bs, nn)
-    )
+        not fi and is_cuda() and tv and nn >= 2 and ctx_2d is not None and ctx_2d.shape == (bs, nn)
+    )  # fmt: skip
     u_rows, n_units = (nn, bs) if (dg_nat or (fi and tv and nn >= 2)) else (1, q_off)
-    dcp_ok = (
-        be.attn_dcp_size > 1
-        and u_rows <= 8
-        and n_units <= 1024
-        and get_platform().is_sm100
-    )
+    dcp_ok = be.attn_dcp_size > 1 and u_rows <= 8 and n_units <= 1024 and get_platform().is_sm100  # fmt: skip
     max_u = resolve_num_sms() if (dg and is_cuda() and not dcp_ok) else None
     dev = exp_lens.device.index or 0
 
     def _budget() -> int:
         if in_graph or be.attn_dcp_size > 1:
             b = mqa_logits_static_budget_bytes(device_index=dev)
-            return (
-                min(b, MQA_LOGITS_CAPTURE_MAX_BYTES)
-                if (in_graph and be.attn_dcp_size == 1)
-                else b
-            )
+            return min(b, MQA_LOGITS_CAPTURE_MAX_BYTES) if (in_graph and be.attn_dcp_size == 1) else b  # fmt: skip
         c = getattr(be, "_mqa_logits_budget_bytes", None)
         if c is None:
             c = be._mqa_logits_budget_bytes = {}
@@ -815,34 +797,34 @@ def _build_paged_mqa_schedules_and_plans(
         return c[dev]
 
     cu = mqa_logits_paged_chunk_units(
-        num_units=n_units,
-        unit_rows=u_rows,
-        max_seq_len=max_k,
-        get_budget_bytes=_budget,
-        rocm=_is_hip,
-        max_units_per_call=max_u,
-    )
+        num_units=n_units, unit_rows=u_rows, max_seq_len=max_k,
+        get_budget_bytes=_budget, rocm=_is_hip, max_units_per_call=max_u,
+    )  # fmt: skip
     if cu is None:
         sched = (
             (
                 be._compute_flashinfer_paged_mqa_schedule(fm, cache_lens)
                 if fi
-                else resolve_paged_mqa_logits_metadata_fn()(
-                    ctx_2d, 64, resolve_num_sms()
-                )
+                else resolve_paged_mqa_logits_metadata_fn()(ctx_2d, 64, resolve_num_sms())
             )
             if build_schedule
             else None
-        )
-        p0 = be._build_topk_v2_plan(exp_lens)
+        )  # fmt: skip
         return {
             "paged_mqa_schedule_metadata": sched,
-            "topk_v2_plan": p0,
+            "topk_v2_plan": be._build_topk_v2_plan(exp_lens),
             "paged_mqa_chunk_resolved": True,
+            "paged_mqa_is_flashinfer": fi,
         }
     bounds = [(u0, min(u0 + cu, n_units)) for u0 in range(0, n_units, cu)]
     scheds = None
-    if build_schedule and not fi and ctx_2d is not None:
+    if build_schedule and fi:
+        s_list = tuple(
+            be._compute_flashinfer_paged_mqa_schedule(fm, cache_lens[u0:u1])
+            for u0, u1 in bounds
+        )
+        scheds = s_list if all(s is not None for s in s_list) else None
+    elif build_schedule and ctx_2d is not None:
         fn, sms = resolve_paged_mqa_logits_metadata_fn(), resolve_num_sms()
         scheds = tuple(fn(ctx_2d[u0:u1], 64, sms) for u0, u1 in bounds)
     plans = tuple(
@@ -853,6 +835,7 @@ def _build_paged_mqa_schedules_and_plans(
         "paged_mqa_schedule_metadata": None,
         "topk_v2_plan": None,
         "paged_mqa_chunk_resolved": True,
+        "paged_mqa_is_flashinfer": fi,
         "paged_mqa_chunk_units": cu,
         "paged_mqa_chunk_schedules": scheds,
         "topk_v2_chunk_plans": plans,
@@ -1220,8 +1203,15 @@ class DeepseekSparseAttnBackend(
             or not callable(getattr(model, "modules", None))
             or any(isinstance(m, (Indexer, IndexerKPool)) for m in model.modules())
         )
-        self._paged_mqa_logits_backend = DSAPagedMQALogitsBackend.resolve(
-            get_exec().kernel.dsa_paged_mqa_logits_backend
+        use_fp4_idx = get_exec().kernel.enable_fp4_indexer or getattr(
+            hf_config, "use_fp4_indexer", False
+        )
+        self._paged_mqa_logits_backend = (
+            DSAPagedMQALogitsBackend.DEEPGEMM
+            if use_fp4_idx
+            else DSAPagedMQALogitsBackend.resolve(
+                get_exec().kernel.dsa_paged_mqa_logits_backend
+            )
         )
         self._paged_mqa_num_heads: int | None = None
         if model is not None and callable(getattr(model, "modules", None)):
@@ -1230,6 +1220,7 @@ class DeepseekSparseAttnBackend(
             )
             if first_indexer is not None:
                 self._paged_mqa_num_heads = first_indexer.n_heads
+                self._paged_mqa_logits_backend = first_indexer.paged_mqa_logits_backend
         self.flashmla_kv_num_q_heads = _flashmla_kv_padded_heads(self.num_q_heads)
         self._trtllm_fused_q = (
             _is_cuda
@@ -1806,6 +1797,17 @@ class DeepseekSparseAttnBackend(
         if forward_mode is not None and self._uses_flashinfer_paged_mqa_logits(
             forward_mode
         ):
+            if metadata.paged_mqa_chunk_schedules is not None:
+                step = metadata.paged_mqa_chunk_units
+                lens = metadata.cache_seqlens_int32
+                for idx, dst in enumerate(metadata.paged_mqa_chunk_schedules):
+                    s0 = idx * step
+                    self._compute_flashinfer_paged_mqa_schedule(
+                        forward_mode, lens[s0 : s0 + step], out=dst
+                    )
+                return
+            if metadata.paged_mqa_chunk_units is not None:
+                return
             new_schedule = self._compute_flashinfer_paged_mqa_schedule(
                 forward_mode,
                 metadata.cache_seqlens_int32,
@@ -1878,21 +1880,19 @@ class DeepseekSparseAttnBackend(
         # metadata object is never dispatched to the v2 helper, so there is
         # nothing to refresh.
         if metadata.topk_v2_chunk_plans is not None:
+            from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+
             off = 0
             for plan in metadata.topk_v2_chunk_plans:
                 n = plan.shape[0] - 1
-                plan.copy_(
-                    self._build_topk_v2_plan(
-                        metadata.dsa_seqlens_expanded[off : off + n]
-                    )
-                )
+                plan_topk_v2(metadata.dsa_seqlens_expanded[off : off + n], out=plan)
                 off += n
             return
         if metadata.topk_v2_plan is None:
             return
         from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 
-        metadata.topk_v2_plan.copy_(plan_topk_v2(metadata.dsa_seqlens_expanded))
+        plan_topk_v2(metadata.dsa_seqlens_expanded, out=metadata.topk_v2_plan)
 
     def _get_fused_topk_page_table(self, topk_indices: torch.Tensor) -> torch.Tensor:
         if (

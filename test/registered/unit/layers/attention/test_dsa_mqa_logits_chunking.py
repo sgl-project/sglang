@@ -168,15 +168,21 @@ def test_cp_store_score_and_chunked_paged_metadata_reuse():
         physical_page_size=64, attn_dcp_size=1, _uses_flashinfer_paged_mqa_logits=lambda _m: False,
         _build_topk_v2_plan=lambda l: torch.cat([l[:1] * 0 + l.numel(), l]),
     )  # fmt: skip
-    seq, pt = (
-        torch.arange(1, 7, dtype=torch.int32),
-        torch.zeros(12, 2, dtype=torch.int32),
-    )
+    seq, pt = torch.arange(1, 7, dtype=torch.int32), torch.zeros(12, 2, dtype=torch.int32)  # fmt: skip
     exp, ctx = seq.repeat_interleave(2), seq.unsqueeze(1).expand(-1, 2).contiguous()
     m = "sglang.srt.layers.attention.dsa_backend."
     m_sched = mock.patch(m + "resolve_paged_mqa_logits_metadata_fn", lambda: lambda c, _b, _s: c.sum(1, True))  # fmt: skip
     m_bud = mock.patch(m + "mqa_logits_static_budget_bytes", lambda **_k: 1 << 30)
-    with mock.patch(m + "is_cuda", lambda: True), mock.patch(m + "resolve_num_sms", lambda: 4), m_sched, m_bud:  # fmt: skip
+    m_plan = mock.patch(
+        "sglang.kernels.ops.attention.dsv4.topk.plan_topk_v2",
+        lambda l, _t=-1, *, out=None: out.copy_(torch.cat([l[:1] * 0 + l.numel(), l])),
+    )
+    with mock.patch(m + "is_cuda", lambda: True), mock.patch(m + "resolve_num_sms", lambda: 4), m_sched, m_bud, m_plan:  # fmt: skip
+        ext_pl = _build_paged_mqa_schedules_and_plans(
+            be, ForwardMode.EXTEND, TopkTransformMethod.PAGED, seq, exp,
+            [2] * 6, pt, None, build_schedule=False, in_graph=False,
+        )  # fmt: skip
+        assert set(ext_pl) == {"topk_v2_plan"}
         pl = _build_paged_mqa_schedules_and_plans(
             be, ForwardMode.TARGET_VERIFY, TopkTransformMethod.PAGED, seq, exp,
             [2] * 6, pt, ctx, build_schedule=True, in_graph=True,
@@ -185,15 +191,27 @@ def test_cp_store_score_and_chunked_paged_metadata_reuse():
         md = DSAMetadata(
             64, seq, 1, 128, seq, seq, None, pt, exp, exp, exp, [2] * 6, exp + 10, **pl
         )
-        bufs = (*md.paged_mqa_chunk_schedules, *md.topk_v2_chunk_plans)
-        ptrs = [t.data_ptr() for t in bufs]
+        ptrs = [t.data_ptr() for t in (*md.paged_mqa_chunk_schedules, *md.topk_v2_chunk_plans)]  # fmt: skip
         DeepseekSparseAttnBackend._refresh_paged_mqa_schedule_metadata(be, md, ctx + 5)
         DeepseekSparseAttnBackend._refresh_topk_v2_plan(be, md)
-        assert [t.data_ptr() for t in bufs] == ptrs
-        assert [p[1:].tolist() for p in md.topk_v2_chunk_plans] == [
-            (exp[:8] + 10).tolist(),
-            (exp[8:] + 10).tolist(),
-        ]
+        assert [t.data_ptr() for t in (*md.paged_mqa_chunk_schedules, *md.topk_v2_chunk_plans)] == ptrs  # fmt: skip
+        assert [s.tolist() for s in md.paged_mqa_chunk_schedules] == [(ctx[a:b] + 5).sum(1, True).tolist() for a, b in ((0, 4), (4, 6))]  # fmt: skip
+        assert [p[1:].tolist() for p in md.topk_v2_chunk_plans] == [(exp[a:b] + 10).tolist() for a, b in ((0, 8), (8, 12))]  # fmt: skip
+        fi_be = NS(
+            **{**be.__dict__, "_uses_flashinfer_paged_mqa_logits": lambda _m: True},
+            _compute_flashinfer_paged_mqa_schedule=lambda _m, l, out=None: out.copy_(l + 1) if out is not None else l + 1,
+        )  # fmt: skip
+        with mock.patch(m + "mqa_logits_paged_chunk_units", lambda **_k: 4):
+            fpl = _build_paged_mqa_schedules_and_plans(
+                fi_be, ForwardMode.TARGET_VERIFY, TopkTransformMethod.PAGED, seq, exp,
+                [2] * 6, pt, ctx, build_schedule=True, in_graph=True,
+            )  # fmt: skip
+        fmd = DSAMetadata(64, seq + 3, 1, 128, seq, seq, None, pt, exp, exp, exp, [2] * 6, exp, **fpl)  # fmt: skip
+        fptrs = [t.data_ptr() for t in fmd.paged_mqa_chunk_schedules]
+        DeepseekSparseAttnBackend._refresh_paged_mqa_schedule_metadata(fi_be, fmd, ctx, forward_mode=ForwardMode.TARGET_VERIFY)  # fmt: skip
+        assert fmd.paged_mqa_schedule_metadata is None
+        assert [t.data_ptr() for t in fmd.paged_mqa_chunk_schedules] == fptrs
+        assert [s.tolist() for s in fmd.paged_mqa_chunk_schedules] == [(seq[a:b] + 4).tolist() for a, b in ((0, 4), (4, 6))]  # fmt: skip
 
 
 if __name__ == "__main__":

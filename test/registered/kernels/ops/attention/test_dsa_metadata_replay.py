@@ -176,7 +176,7 @@ class TestDSAMetadataReplay(CustomTestCase):
 
     def test_chain_draft_steps_update_distinct_lengths_in_place(self):
         from sglang.srt.layers.attention.dsa_backend import (
-            DeepseekSparseMultiStepBackend,
+            DeepseekSparseAttnMultiStepBackend,
         )
 
         seq, req = inputs(*ROUNDS[0])
@@ -192,7 +192,7 @@ class TestDSAMetadataReplay(CustomTestCase):
             fb = SimpleNamespace(
                 batch_size=BS, req_pool_indices=req, seq_lens=seq, seq_lens_cpu=None
             )
-            DeepseekSparseMultiStepBackend._init_forward_metadata_replay(multi, fb)
+            DeepseekSparseAttnMultiStepBackend._init_forward_metadata_replay(multi, fb)
             for idx, (step, ptrs) in enumerate(zip(steps, step_ptrs)):
                 exp = torch.tensor(
                     [l + idx + 1 for l in lengths], device="cuda", dtype=torch.int32

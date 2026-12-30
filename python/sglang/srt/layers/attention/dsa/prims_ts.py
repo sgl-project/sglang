@@ -153,6 +153,7 @@ class PrimsTSSparseMLA:
         sm_scale: float,
         kv_scale: float,
         out: Optional[torch.Tensor] = None,
+        _lse: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """q [rows, H, 576] E4M3; kv_cache raw rows viewable as [N, 576] E4M3;
         indices [rows, K] int32 cache rows (-1 holes); lengths [rows] int32 <= K.
@@ -171,13 +172,17 @@ class PrimsTSSparseMLA:
                 f"Prims-TS output buffer must be contiguous bfloat16 {(rows, heads, 512)} "
                 f"on {q.device}; got {tuple(out.shape)} {out.dtype} on {out.device}"
             )
-        lse = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
+        lse = (
+            torch.empty((rows, heads), dtype=torch.float32, device=q.device)
+            if _lse is None
+            else _lse
+        )
         if rows == 0:
             return out, lse
         if rows > SPARSE_MLA_MAX_ROWS_PER_LAUNCH:
             for s in range(0, rows, SPARSE_MLA_MAX_ROWS_PER_LAUNCH):
                 e = min(s + SPARSE_MLA_MAX_ROWS_PER_LAUNCH, rows)
-                _, lse[s:e] = self.forward(
+                self.forward(
                     q=q[s:e],
                     kv_cache=kv_cache,
                     indices=indices[s:e],
@@ -185,6 +190,7 @@ class PrimsTSSparseMLA:
                     sm_scale=sm_scale,
                     kv_scale=kv_scale,
                     out=out[s:e],
+                    _lse=lse[s:e],
                 )
             return out, lse
         width = indices.shape[1]

@@ -438,29 +438,20 @@ class TestGlm47SchemaTypes(CustomTestCase):
         from xgrammar import Grammar
         from xgrammar.testing import _is_grammar_accept_string as accept
 
-        from sglang.srt.entrypoints.openai.protocol import (
+        from sglang.srt.entrypoints.openai.protocol import (  # fmt: skip
             ToolChoice,
             ToolChoiceFuncName,
         )
         from sglang.srt.function_call.function_call_parser import FunctionCallParser
-        from sglang.srt.function_call.glm4_moe_detector import (
+        from sglang.srt.function_call.glm4_moe_detector import (  # fmt: skip
             GlmSpecialTokenConfig,
             generate_glm_grammar,
         )
 
         mk = lambda n, p: Tool(type="function", function=Function(name=n, parameters=p))
-        t1 = mk(
-            "ping",
-            {
-                "type": "object",
-                "properties": {"x": {"type": "string"}},
-                "required": ["x"],
-            },
-        )
+        t1 = mk("ping", {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]})  # fmt: skip
         parser = FunctionCallParser([t1, mk("noop", {"type": "object"})], "glm47")
-        call = (
-            "<tool_call>ping<arg_key>x</arg_key><arg_value>ok</arg_value></tool_call>"
-        )
+        call = "<tool_call>ping<arg_key>x</arg_key><arg_value>ok</arg_value></tool_call>"  # fmt: skip
         named = ToolChoice(type="function", function=ToolChoiceFuncName(name="ping"))
         for ch, bad in (
             (named, "P</think><tool_call>noop</tool_call>"),
@@ -471,27 +462,15 @@ class TestGlm47SchemaTypes(CustomTestCase):
                 [accept(g, s) for s in ("P</think>" + call, "P</think>hi" + call, bad)],
                 [True, False, False],
             )
-        self.assertTrue(
-            accept(
-                Grammar.from_ebnf(
-                    parser.get_structure_constraint("auto", True, True)[1]
-                ),
-                "P</think>hi" + call,
-            )
-        )
+        g_auto = Grammar.from_ebnf(parser.get_structure_constraint("auto", True, True)[1])  # fmt: skip
+        self.assertTrue(accept(g_auto, "P</think>hi" + call))
         ebnf = generate_glm_grammar(
-            True,
-            functions=[t1.function],
-            special_tokens=GlmSpecialTokenConfig(),
-            required=True,
-            chat_template_version="glm45",
-            accommodate_chat_template=True,
-            allow_multiple_assistant_turns=False,
-        )
-        g45, c45 = (
-            Grammar.from_ebnf(ebnf),
-            "\n<tool_call>ping\n<arg_key>x</arg_key>\n<arg_value>ok</arg_value>\n</tool_call>",
-        )
+            True, functions=[t1.function], special_tokens=GlmSpecialTokenConfig(),
+            required=True, chat_template_version="glm45",
+            accommodate_chat_template=True, allow_multiple_assistant_turns=False,
+        )  # fmt: skip
+        g45 = Grammar.from_ebnf(ebnf)
+        c45 = "\n<tool_call>ping\n<arg_key>x</arg_key>\n<arg_value>ok</arg_value>\n</tool_call>"  # fmt: skip
         self.assertEqual(
             [accept(g45, "\n<think>P</think>" + s) for s in (c45, "\nhi" + c45)],
             [True, False],

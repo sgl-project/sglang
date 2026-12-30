@@ -2162,18 +2162,25 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 return self._get_mqa_logits_budget_bytes(device_index)
 
             attn_meta = getattr(metadata, "attn_metadata", None)
-            if getattr(attn_meta, "paged_mqa_chunk_resolved", False):
+            plan_ok = (
+                getattr(attn_meta, "paged_mqa_chunk_resolved", False)
+                and getattr(attn_meta, "paged_mqa_is_flashinfer", False)
+                == use_flashinfer
+            )
+            if plan_ok:
                 chunk_units = attn_meta.paged_mqa_chunk_units
             else:
                 chunk_units = mqa_logits_paged_chunk_units(
-                    num_units=num_units,
-                    unit_rows=unit_rows,
-                    max_seq_len=max_seq_len,
-                    get_budget_bytes=_paged_budget_bytes,
-                    rocm=_is_hip,
+                    num_units=num_units, unit_rows=unit_rows, max_seq_len=max_seq_len,
+                    get_budget_bytes=_paged_budget_bytes, rocm=_is_hip,
                     max_units_per_call=max_units_backend,
-                )
-            chunk_schedules = getattr(attn_meta, "paged_mqa_chunk_schedules", None)
+                )  # fmt: skip
+            chunk_schedules = (
+                getattr(attn_meta, "paged_mqa_chunk_schedules", None)
+                if plan_ok
+                else None
+            )
+            full_sched = schedule_metadata if (attn_meta is None or plan_ok) else None
 
             def _compute_paged_logits_chunk(
                 u0: int, u1: int, is_chunked: bool, chunk_idx: int = 0
@@ -2204,42 +2211,26 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         cq, kv_cache_fp8, cw, seqlens_32_2d[r0:r1], cbt,
                         None, max_seq_len, clean_logits=False,
                     )  # fmt: skip
+                ps = (
+                    (chunk_schedules[chunk_idx] if chunk_schedules is not None else None)
+                    if is_chunked
+                    else full_sched
+                )  # fmt: skip
                 if use_flashinfer:
                     sl_i32 = metadata.get_seqlens_int32()[u0:u1]
                     nn_fi = next_n if request_grouped else 1
-                    sm_fi = None if is_chunked else schedule_metadata
                     return flashinfer_paged_mqa_logits(
                         cq, kv_cache_fp8, cw, sl_i32, cbt, max_seq_len,
                         q_offset=c_rows, B=c_units, next_n=nn_fi,
-                        is_target_verify=is_target_verify, schedule_meta=sm_fi,
+                        is_target_verify=is_target_verify, schedule_meta=ps,
                     )  # fmt: skip
-                ps = (
-                    (
-                        chunk_schedules[chunk_idx]
-                        if chunk_schedules is not None
-                        else None
-                    )
-                    if is_chunked
-                    else schedule_metadata
-                )
                 c2d = seqlens_32_2d[u0:u1] if use_dg_native else seqlens_32_2d[r0:r1]
                 cs = (
-                    resolve_paged_mqa_logits_metadata_fn()(
-                        c2d, blocksize, self.sm_count
-                    )
+                    resolve_paged_mqa_logits_metadata_fn()(c2d, blocksize, self.sm_count)
                     if (_is_cuda and ps is None)
                     else ps
-                )
-                dg_pos = (
-                    self._paged_mqa_logits,
-                    cq,
-                    kv_cache_fp8,
-                    cw,
-                    c2d,
-                    cbt,
-                    cs,
-                    max_seq_len,
-                )
+                )  # fmt: skip
+                dg_pos = (self._paged_mqa_logits, cq, kv_cache_fp8, cw, c2d, cbt, cs, max_seq_len)  # fmt: skip
                 if use_dg_native:
                     return deepgemm_paged_mqa_logits_native(
                         *dg_pos, q_offset=c_rows, B=c_units, next_n=next_n
@@ -2260,36 +2251,28 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             is_chunked: bool,
             chunk_idx: int = 0,
         ) -> torch.Tensor:
-            cplan = (
-                (chunk_plans[chunk_idx] if chunk_plans is not None else None)
-                if is_chunked
-                else metadata.attn_metadata.topk_v2_plan
-            )
             if dcp_size > 1:
+                full_plan = getattr(metadata.attn_metadata, "topk_v2_plan", None)
+                cplan = (
+                    (chunk_plans[chunk_idx] if chunk_plans is not None else None)
+                    if is_chunked
+                    else full_plan
+                )
                 ll, gl = seqlens_32_2d.view(-1)[r0:r1], seqlens_32.view(-1)[r0:r1]
-                if (
-                    is_chunked
-                    and cplan is None
-                    and metadata.attn_metadata.topk_v2_plan is not None
-                ):
+                if is_chunked and cplan is None and full_plan is not None:
                     from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 
                     cplan = plan_topk_v2(ll)
                 cbt = block_tables[r0:r1] if is_chunked else block_tables
                 dlen = metadata.attn_metadata.dcp_topk_length[r0:r1]
                 return dcp_local_topk(
-                    logits_chunk[: r1 - r0],
-                    ll,
-                    gl,
-                    cbt,
-                    self.index_topk,
-                    page_size,
-                    cplan,
-                    dlen,
-                )
+                    logits_chunk[: r1 - r0], ll, gl, cbt,
+                    self.index_topk, page_size, cplan, dlen,
+                )  # fmt: skip
             lengths_chunk = seqlens_32[r0:r1] if is_chunked else seqlens_32
             self._mask_init_and_local_tokens(logits_chunk, lengths_chunk)
             if is_chunked:
+                cplan = chunk_plans[chunk_idx] if chunk_plans is not None else None
                 return metadata.topk_transform(
                     logits_chunk, self.index_topk, ke_offset=lengths_chunk,
                     row_slice=slice(r0, r1), topk_v2_plan=cplan,

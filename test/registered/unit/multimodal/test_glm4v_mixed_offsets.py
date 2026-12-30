@@ -121,28 +121,29 @@ def test_glm4v_disagg_and_split_items_rebuild_mrope():
         image_token_id=im, video_token_id=vd, video_start_token_id=vs, video_end_token_id=ve,
         rope_scaling={"mrope_section": [8, 12, 12]}, vision_config=SimpleNamespace(spatial_merge_size=2),
     )  # fmt: skip
-    mm, raw_im, ig6 = (
-        {Modality.IMAGE: torch.zeros(6, 8)},
-        [2, ims, im, ime, 3],
-        torch.tensor([[1, 4, 6]]),
-    )
+    mm, raw_im, ig6 = {Modality.IMAGE: torch.zeros(6, 8)}, [2, ims, im, ime, 3], torch.tensor([[1, 4, 6]])  # fmt: skip
     out = p.get_mm_data(raw_im, mm, img_grid_thw=ig6)
-    assert (out.input_ids, out.mrope_position_delta.item()) == (
-        [2, ims, *([im] * 6), ime, 3],
-        -3,
-    )
+    assert (out.input_ids, out.mrope_position_delta.item()) == ([2, ims, *([im] * 6), ime, 3], -3)  # fmt: skip
     txt = "describe <|begin_of_video|><|video|><|end_of_video|> the screen"
+    frames = [[np.zeros((56, 56, 3), dtype=np.uint8)] * 4]
     v_meta = [glm4v_module._glm_video_metadata(10, 2.0, 5.0, [0, 2, 4, 6])]
-    loc = hf_p(
-        text=[txt], videos=[[np.zeros((56, 56, 3), dtype=np.uint8)] * 4],
-        video_metadata=v_meta, do_sample_frames=False, return_tensors="pt",
-    )  # fmt: skip
+    loc = hf_p(text=[txt], videos=frames, video_metadata=v_meta, do_sample_frames=False, return_tensors="pt")  # fmt: skip
     l_pos, l_del = glm4v_module.MRotaryEmbedding.get_rope_index_glm4v(
         loc["input_ids"], p.hf_config, None, loc["video_grid_thw"], None
     )
+    from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
+    from sglang.srt.disaggregation.encoder.server import _build_mm_aux_data
+
+    async def _fake_load(_items):
+        return frames, {"do_sample_frames": False, "return_metadata": True, "video_metadata": v_meta}  # fmt: skip
+
+    enc = SimpleNamespace(model_type="glm4v", video_processor=hf_p.video_processor, preproc_executor=None, _flatten_and_load_videos=_fake_load)  # fmt: skip
+    enc_out = asyncio.run(EncoderPreprocessor._process_video_items(enc, ["vid"], None))
+    aux = _build_mm_aux_data(enc_out, "glm4v")
+    assert aux["video_timestamps"] == [[0.0, 2.0]]
     dis = p.get_validated_mm_data(
         tok.encode(txt, add_special_tokens=False), {Modality.VIDEO: torch.zeros(8, 8)},
-        video_grid_thw=loc["video_grid_thw"], video_timestamps=[[0.0, 2.0]],
+        video_grid_thw=enc_out["video_grid_thw"], **aux,
     )  # fmt: skip
     assert dis.input_ids == loc["input_ids"][0].tolist()
     assert torch.equal(dis.mrope_positions, l_pos.squeeze(1)) and torch.equal(dis.mrope_position_delta, l_del)  # fmt: skip

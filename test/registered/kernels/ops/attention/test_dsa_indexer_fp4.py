@@ -121,23 +121,12 @@ class TestDSAIndexerFp4(CustomTestCase):
             if fp4 and forward_mode == ForwardMode.EXTEND:
                 from sglang.srt.layers.attention import mqa_logits_utils as mu
 
-                q = torch.randn(
-                    2,
-                    indexer.n_heads,
-                    indexer.head_dim,
-                    device=self.device,
-                    dtype=self.dtype,
-                )
-                w = torch.rand(
-                    2, indexer.n_heads, device=self.device, dtype=torch.float32
-                )
+                nh, hd = indexer.n_heads, indexer.head_dim
+                q = torch.randn(2, nh, hd, device=self.device, dtype=self.dtype)
+                w = torch.rand(2, nh, device=self.device, dtype=torch.float32)
                 kv = (
-                    torch.zeros(
-                        4, indexer.head_dim // 2, device=self.device, dtype=torch.uint8
-                    ),
-                    torch.ones(
-                        4, indexer.head_dim // 32, device=self.device, dtype=torch.uint8
-                    ),
+                    torch.zeros(4, hd // 2, device=self.device, dtype=torch.uint8),
+                    torch.ones(4, hd // 32, device=self.device, dtype=torch.uint8),
                 )
                 ks = torch.zeros(2, device=self.device, dtype=torch.int32)
                 ref = indexer._mqa_logits(q, kv, w, ks, ks + 4)
