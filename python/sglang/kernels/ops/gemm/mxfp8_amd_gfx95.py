@@ -97,6 +97,53 @@ def _mxfp8_linear_kernel(
     )
 
 
+# Programs that run at once on MI355X (256 CUs) for a tiling whose LDS allows one per CU
+# (256 x 256 x 128 and 512-wide K tiles).
+_ONE_PER_CU_SLOTS = 256
+# (N, K) -> ((first M, last M, (BLOCK_M, BLOCK_N, BLOCK_K, num_warps)), ...), measured on MI355X.
+_MID_TILING = {
+    (16384, 2048): (
+        (33, 64, (64, 64, 512, 4)),
+        (65, 72, (128, 64, 256, 8)),
+    ),  # GLM-5.4 q_b, unsplit (DP attention)
+}
+
+
+def _wide_m_tiling(M: int, N: int, K: int) -> tuple[int, int, int, int]:
+    """(BLOCK_M, BLOCK_N, BLOCK_K, num_warps) for M > 32, measured on MI355X.
+
+    A grid that does not fill the device is paced by one program's K loop, so it takes
+    wide K tiles and small programs; a full grid takes 128 x 128 or 256 x 256 output tiles
+    for operand reuse, the latter only when its last round of programs is >= 80 % used.
+    """
+    wide_k = 256 if K % 256 == 0 and K >= 1024 else 128
+    if M > 72 and K % 512 == 0 and K >= 1024:
+        for block_m, block_n, num_warps in ((32, 32, 2), (64, 32, 4), (64, 64, 4)):
+            if triton.cdiv(M, block_m) * triton.cdiv(N, block_n) <= _ONE_PER_CU_SLOTS:
+                return block_m, block_n, 512, num_warps
+    if triton.cdiv(M, 64) * triton.cdiv(N, 64) <= 512:
+        return 64, 64, wide_k, 4
+    if triton.cdiv(M, 128) * triton.cdiv(N, 128) <= 256:
+        return 128, 128, wide_k, 8
+    programs = triton.cdiv(M, 256) * triton.cdiv(N, 256)
+    rounds = triton.cdiv(programs, _ONE_PER_CU_SLOTS)
+    if K >= 1024 and programs >= 192 and 5 * programs >= 4 * rounds * _ONE_PER_CU_SLOTS:
+        return 256, 256, 128, 4
+    # 33..72 rows were measured with 128-wide K tiles only
+    return 128, 128, wide_k if M > 72 else 128, 8
+
+
+def _gemm_tiling(M: int, N: int, K: int) -> tuple[int, int, int, int]:
+    for first_m, last_m, tiling in _MID_TILING.get((N, K), ()):
+        if first_m <= M <= last_m:
+            return tiling
+    if M > _DECODE_GEMV_MAX_ROWS:
+        return _wide_m_tiling(M, N, K)
+    if M <= 512 and (K >= 4096 or (N == 6144 and K in (2048, 3072))):
+        return 64, 64, 128, 4
+    return 64, 128, 128, 8
+
+
 def _run_mxfp8_linear_kernel(
     x_q: torch.Tensor,  # [M, K] fp8 e4m3
     x_scale: torch.Tensor,  # [M, K//32] uint8 (E8M0)
@@ -107,11 +154,7 @@ def _run_mxfp8_linear_kernel(
     M, K = x_q.shape
     N = w.shape[0]
     out = torch.empty((M, N), dtype=out_dtype, device=x_q.device)
-    BLOCK_M, BLOCK_K = 64, 128
-    if M <= 512 and (K >= 4096 or (N == 6144 and K in (2048, 3072))):
-        BLOCK_N, num_warps = 64, 4
-    else:
-        BLOCK_N, num_warps = 128, 8
+    BLOCK_M, BLOCK_N, BLOCK_K, num_warps = _gemm_tiling(M, N, K)
     grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))
     _mxfp8_linear_kernel[grid](
         x_q,
