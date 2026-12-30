@@ -2639,6 +2639,23 @@ class TestGptOssDetector(unittest.TestCase):
         self.assertEqual(normal, "An apple <")
         self.assertEqual(calls, [])
 
+    def test_streaming_finish_does_not_flush_complete_harmony_marker(self):
+        """A complete Harmony marker left buffered at EOF (e.g. max_tokens right
+        after <|end|><|start|> or a lone <|channel|>) must not leak as normal text."""
+        normal, calls = self._stream(
+            ["<|channel|>analysis<|message|>thinking<|end|><|start|>"]
+        )
+        self.assertEqual(normal, "")
+        self.assertEqual(calls, [])
+
+        normal, calls = self._stream(["<|channel|>"])
+        self.assertEqual(normal, "")
+        self.assertEqual(calls, [])
+
+        normal, calls = self._stream(["<|start|>"])
+        self.assertEqual(normal, "")
+        self.assertEqual(calls, [])
+
 
 def _glm_weather_tool():
     return function_tool(

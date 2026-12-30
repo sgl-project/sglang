@@ -199,7 +199,7 @@ class GptOssDetector(BaseFormatDetector):
             self.harmony_parser._buffer = ""
             return StreamingParseResult(normal_text=buf, calls=[])
         if isinstance(self.harmony_parser.strategy, CanonicalStrategy) and any(
-            tok.startswith(buf) for tok in _HARMONY_GUARD_TOKENS
+            len(buf) < len(tok) and tok.startswith(buf) for tok in _HARMONY_GUARD_TOKENS
         ):
             self.harmony_parser._buffer = ""
             return StreamingParseResult(normal_text=buf, calls=[])
