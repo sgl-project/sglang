@@ -1893,8 +1893,9 @@ class DeepseekV2MoE(nn.Module):
         )
 
         if hidden_states.shape[0] > 0:
+            ascend_ops = _is_npu and self.moe_a2a_backend.is_ascend_ops()
             topk_output = None
-            if _is_npu:
+            if ascend_ops:
                 topk_output = try_mega_gate(
                     self, hidden_states, input_ids_global, forward_batch
                 )
@@ -1919,17 +1920,13 @@ class DeepseekV2MoE(nn.Module):
                         torch.cuda.current_stream().wait_event(shared_event)
                 else:
                     shared_output = self._forward_shared_experts(hidden_states)
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if topk_output is None and self.is_hash
-                else {}
-            )
+
             if topk_output is None:
-                if (
-                    _is_npu
-                    and self.moe_a2a_backend.is_ascend_ops()
-                    and not self.is_hash
-                ):
+                if self.is_hash:
+                    topk_output = self.topk(
+                        hidden_states, router_logits, input_ids=input_ids_global
+                    )
+                elif ascend_ops:
                     topk_output = ascend_ops_topk(
                         self,
                         hidden_states,
@@ -1938,7 +1935,7 @@ class DeepseekV2MoE(nn.Module):
                         forward_batch,
                     )
                 else:
-                    topk_output = self.topk(hidden_states, router_logits, **topk_kwargs)
+                    topk_output = self.topk(hidden_states, router_logits)
         else:
             topk_output = self.topk.empty_topk_output(
                 hidden_states.device,

@@ -133,16 +133,11 @@ def try_mega_gate(
     moe, hidden_states, input_ids, forward_batch
 ) -> StandardTopKOutput | None:
     """Fuse the gate projection and routing for AscendOps, or use the regular router."""
-    if not moe.moe_a2a_backend.is_ascend_ops():
-        return None
-
     if not mega_gate.should_use_mega_gate(moe, hidden_states, forward_batch):
         return None
     if hidden_states.shape[0] > _MEGA_GATE_MAX_TOKENS:
         return None
-    routing = mega_gate.run_mega_gate(
-        moe, hidden_states, input_ids, forward_batch=forward_batch, ascend_ops=True
-    )
+    routing = mega_gate.run_mega_gate(moe, hidden_states, input_ids, ascend_ops=True)
     if routing is None:
         return None
 
@@ -208,7 +203,7 @@ def fused_topk_npu(
     # un-biased scores. norm_type=2 fuses softplus/sqrt/topk/gather/norm/cast.
     if topk_config.scoring_func == "sqrtsoftplus":
         routed_scaling_factor = (
-            topk_config.routed_scaling_factor
+            float(topk_config.routed_scaling_factor)
             if topk_config.apply_routed_scaling_factor_on_output
             else 1.0
         )
@@ -218,7 +213,7 @@ def fused_topk_npu(
             k=k_routed,
             bias=correction_bias.float() if correction_bias is not None else None,
             norm_type=2,
-            routed_scaling_factor=float(routed_scaling_factor),
+            routed_scaling_factor=routed_scaling_factor,
         )
         if image_mask is not None:
             # CANN accepts one bias vector per call, not one per token.
@@ -227,10 +222,11 @@ def fused_topk_npu(
                 k=k_routed,
                 bias=image_bias,
                 norm_type=2,
-                routed_scaling_factor=float(routed_scaling_factor),
+                routed_scaling_factor=routed_scaling_factor,
             )
-            topk_weights = torch.where(image_mask[:, None], image_weights, topk_weights)
-            topk_ids = torch.where(image_mask[:, None], image_ids, topk_ids)
+            image_mask = image_mask[:, None]
+            topk_weights = torch.where(image_mask, image_weights, topk_weights)
+            topk_ids = torch.where(image_mask, image_ids, topk_ids)
         topk_weights = topk_weights.to(torch.float32)
 
     # Fast path: simple top-k without grouped routing and bias. The op applies
@@ -390,12 +386,7 @@ def _finalize_topk_npu(
     # expert zero can exceed per-expert capacity in fused dispatch backends.
     _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
     recorder_ids = routed_ids
-    if (
-        num_token_non_padded is not None
-        # Check the configured mode because recording can start after capture.
-        # The graph must already mask padded expert IDs with -1 for the recorder.
-        and get_exec().moe.expert_distribution_recorder_mode is not None
-    ):
+    if num_token_non_padded is not None and _expert_recording_configured():
         rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
         recorder_ids = routed_ids.masked_fill(
             (rows >= num_token_non_padded)[:, None], -1

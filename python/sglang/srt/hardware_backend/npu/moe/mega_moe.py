@@ -398,32 +398,25 @@ def _prepare_inputs(
     return x.contiguous(), ids, weights, None if is_arch35 else active.to(torch.int8)
 
 
-def _can_fast_prepare(
+def _valid_fast_prepare_shapes(
     x: torch.Tensor,
     state: _MegaMoEState,
     config: MoeRunnerConfig,
     is_arch35: bool,
     num_token_non_padded: Optional[torch.Tensor],
 ) -> bool:
-    """Check the TopK contract and shapes for the fast prep path."""
-    if not state.valid_topk_ids or state.ep_size < 2:
-        return False
     ids, weights = state.topk_ids, state.topk_weights
-    if x.dim() != 2 or ids.dim() != 2 or weights.dim() != 2:
+    if x.dim() != 2 or ids.dim() != 2 or ids.shape != weights.shape:
         return False
     rows = x.shape[0]
-    if not (0 < rows <= state.buffer_capacity):
+    if not (0 < rows <= state.buffer_capacity) or ids.shape[0] != rows:
         return False
-    if ids.shape[0] != rows or weights.shape[0] != rows:
-        return False
-    if ids.shape[1] != weights.shape[1] or not (0 < ids.shape[1] <= config.num_experts):
+    if not (0 < ids.shape[1] <= config.num_experts):
         return False
     if num_token_non_padded is None:
         # arch35 needs the count to zero padded rows of x.
         return not is_arch35
-    if num_token_non_padded.device != x.device or num_token_non_padded.numel() != 1:
-        return False
-    return True
+    return num_token_non_padded.device == x.device and num_token_non_padded.numel() == 1
 
 
 def _uses_batched_dispatch(
@@ -485,14 +478,13 @@ def _supports_compact_index_rows(
     num_experts: int,
     topk: int,
     *,
-    valid_soc: bool,
     batched: bool,
     quantized: bool,
     int4: bool,
 ) -> bool:
     # Mirrors the provider's CompactIndex shape and window checks at
     # ops-transformer e833181ce (batched and legacy dispatch).
-    if not (valid_soc and quantized and not int4 and 0 < state.ep_size <= 16):
+    if not (quantized and not int4 and 0 < state.ep_size <= 16):
         return False
     if not (0 < num_experts <= (512 if batched else 1024)):
         return False
@@ -581,31 +573,28 @@ def _prepare_inputs_fast(
     num_token_non_padded: Optional[torch.Tensor],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     rows = x.shape[0]
-    topk = state.topk_ids.shape[1]
     ids = state.topk_ids.to(torch.int32).contiguous()
     weights = state.topk_weights.float().contiguous()
 
     if is_arch35:
         # arch35 rejects x_active_mask; zero padded rows of x instead.
         active = get_active_mask(rows, num_token_non_padded, dtype=torch.bool)
-        x = torch.where(active[:, None], x, 0)
-        mask = None
-    else:
-        if not compact_index and rows < state.buffer_capacity:
-            pad = state.buffer_capacity - rows
-            padding_ids = get_padding_expert_ids(
-                topk, ids.device, expert_start=state.padding_expert_start
-            )
-            x, ids, weights = _pad_inputs(x, ids, weights, pad, padding_ids)
-            mask_rows = state.buffer_capacity
-        else:
-            mask_rows = rows
-        if num_token_non_padded is not None:
-            mask = get_active_mask(mask_rows, num_token_non_padded)
-        elif rows < mask_rows:
-            mask = _get_static_active_mask(mask_rows, rows, x.device)
-        else:
-            mask = None
+        return torch.where(active[:, None], x, 0).contiguous(), ids, weights, None
+
+    if not compact_index and rows < state.buffer_capacity:
+        padding_ids = get_padding_expert_ids(
+            ids.shape[1], ids.device, expert_start=state.padding_expert_start
+        )
+        x, ids, weights = _pad_inputs(
+            x, ids, weights, state.buffer_capacity - rows, padding_ids
+        )
+
+    mask_rows = x.shape[0]
+    mask = None
+    if num_token_non_padded is not None:
+        mask = get_active_mask(mask_rows, num_token_non_padded)
+    elif rows < mask_rows:
+        mask = _get_static_active_mask(mask_rows, rows, x.device)
     return x.contiguous(), ids, weights, mask
 
 
@@ -630,7 +619,6 @@ def run_mega_moe(
     layer = config.layer
     kernel = layer.w2_kernel
     is_arch35 = is_npu_arch35()
-    valid_compact_index_soc = _is_valid_compact_index_soc()
     rows = x.shape[0]
     weight_types = {}
     quantized = False
@@ -666,12 +654,6 @@ def run_mega_moe(
 
     shared_args = get_forward().npu_mega_moe_shared_args if is_arch35 else None
 
-    # Skip resolving the count when the fast-prep contract already fails.
-    num_token_non_padded = (
-        get_num_token_non_padded()
-        if state.valid_topk_ids and state.ep_size >= 2
-        else None
-    )
     topk = state.topk_ids.shape[1]
     sym_buffer = _get_symm_buffer(
         x.device,
@@ -683,8 +665,12 @@ def run_mega_moe(
         quant_dtype,
     )
     compact_index = False
-    if _can_fast_prepare(x, state, config, is_arch35, num_token_non_padded):
-        if not is_arch35 and valid_compact_index_soc:
+    fast_candidate = state.valid_topk_ids and state.ep_size >= 2
+    num_token_non_padded = get_num_token_non_padded() if fast_candidate else None
+    if fast_candidate and _valid_fast_prepare_shapes(
+        x, state, config, is_arch35, num_token_non_padded
+    ):
+        if not is_arch35 and _is_valid_compact_index_soc():
             batched = _uses_batched_dispatch(
                 x.shape[1],
                 config.intermediate_size_per_partition,
@@ -696,7 +682,6 @@ def run_mega_moe(
                 state,
                 config.num_experts,
                 topk,
-                valid_soc=valid_compact_index_soc,
                 batched=batched,
                 quantized=quantized,
                 int4=int4,
