@@ -153,14 +153,14 @@ def use_hopper_fp8_block_gemv(
     if not (
         1 <= m <= _MAX_M
         and tuple(block_size) == (128, 128)
-        and (128 <= k <= _MAX_K or k == _WIDE_K)
+        and (128 <= k <= _MAX_K or k in (5120, _WIDE_K))
         # An odd K block count above one can neither split across warps nor unroll the
         # loads; DeepGEMM wins there on H200 (K=384: GEMV takes 1.1x-1.4x the time).
         and (k == 128 or k % 256 == 0)
         and n >= 16
     ):
         return False
-    if k == _WIDE_K and not (m <= 8 and n <= _WIDE_K_MAX_N):
+    if k in (5120, _WIDE_K) and not (m <= 8 and n <= _WIDE_K_MAX_N):
         return False
     # Past M=8 a second column group doubles MMA work; it wins only for small N.
     if m > 8 and n > 1536:
