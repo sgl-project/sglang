@@ -19,18 +19,6 @@ from sglang.kernels.ops.gemm.vidu_s3_int8 import sm90_gemm_available
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
     BaseBreakableCudaGraphRunner,
 )
-from sglang.multimodal_gen.runtime.distributed.communication_op import (
-    gather_sequence as gather_sequence,
-)
-from sglang.multimodal_gen.runtime.distributed.communication_op import (
-    reduce_scatter_sequence as reduce_scatter_sequence,
-)
-from sglang.multimodal_gen.runtime.distributed.communication_op import (
-    sequence_counts as sequence_counts,
-)
-from sglang.multimodal_gen.runtime.distributed.communication_op import (
-    split_sequence as split_sequence,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 Mode = Literal["prefill", "decode"]
@@ -776,9 +764,7 @@ class CaptionEmbedding(nn.Module):
         return self.y_proj(prompt)
 
 
-# Head collectives on a caller-owned process group; sequence collectives
-# (sequence_counts, split_sequence, gather_sequence, reduce_scatter_sequence)
-# are re-exported from runtime.distributed.communication_op.
+# Head collectives on a caller-owned process group.
 
 
 def sequence_to_heads(

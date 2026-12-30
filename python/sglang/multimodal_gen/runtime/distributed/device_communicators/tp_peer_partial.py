@@ -379,7 +379,6 @@ def defers_reduce(layer) -> bool:
         and type(layer.quant_method) is UnquantizedLinearMethod
         and layer.tp_size == 2
         and layer.reduce_results
-        and not layer.sequence_parallel
     )
 
 

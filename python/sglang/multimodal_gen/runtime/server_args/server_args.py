@@ -4623,62 +4623,45 @@ class ServerArgs(DisaggServerArgsMixin):
             )
 
         fsdp_domain_size = self.sp_degree * self.cfg_parallel_degree
-        if self.tp_size > 1 or self.dp_size > 1:
-            if self.use_fsdp_inference and self.tp_size > 1 and fsdp_domain_size == 1:
-                raise ValueError(
-                    "--use-fsdp-inference cannot shard across --tp-size "
-                    "boundaries and requires sp_degree * cfg_parallel_degree > 1 "
-                    f"(got tp_size={self.tp_size}, dp_size={self.dp_size}, "
-                    f"sp_degree={self.sp_degree}, "
-                    f"cfg_parallel_degree={self.cfg_parallel_degree})"
-                )
-            if (
-                self.hsdp_replicate_dim < 1
-                or self.hsdp_replicate_dim > fsdp_domain_size
-                or fsdp_domain_size % self.hsdp_replicate_dim != 0
-            ):
-                raise ValueError(
-                    f"FSDP domain size (sp_degree * cfg_parallel_degree = "
-                    f"{fsdp_domain_size}) must be >= and divisible by "
-                    f"hsdp_replicate_dim ({self.hsdp_replicate_dim})"
-                )
-            if (
-                self.hsdp_shard_dim < 1
-                or self.hsdp_shard_dim > fsdp_domain_size
-                or fsdp_domain_size % self.hsdp_shard_dim != 0
-            ):
-                raise ValueError(
-                    f"FSDP domain size (sp_degree * cfg_parallel_degree = "
-                    f"{fsdp_domain_size}) must be >= and divisible by "
-                    f"hsdp_shard_dim ({self.hsdp_shard_dim})"
-                )
-            if (
-                self.use_fsdp_inference
-                and self.hsdp_replicate_dim * self.hsdp_shard_dim != fsdp_domain_size
-            ):
-                raise ValueError(
-                    f"hsdp_replicate_dim ({self.hsdp_replicate_dim}) * "
-                    f"hsdp_shard_dim ({self.hsdp_shard_dim}) must equal "
-                    f"sp_degree * cfg_parallel_degree ({fsdp_domain_size})"
-                )
-        else:
-            if (
-                self.hsdp_replicate_dim > self.num_gpus
-                or self.num_gpus % self.hsdp_replicate_dim != 0
-            ):
-                raise ValueError(
-                    f"num_gpus ({self.num_gpus}) must be >= and divisible by "
-                    f"hsdp_replicate_dim ({self.hsdp_replicate_dim})"
-                )
+        scoped_fsdp = self.tp_size > 1 or self.dp_size > 1
+        if (
+            scoped_fsdp
+            and self.use_fsdp_inference
+            and self.tp_size > 1
+            and fsdp_domain_size == 1
+        ):
+            raise ValueError(
+                "--use-fsdp-inference cannot shard across --tp-size "
+                "boundaries and requires sp_degree * cfg_parallel_degree > 1 "
+                f"(got tp_size={self.tp_size}, dp_size={self.dp_size}, "
+                f"sp_degree={self.sp_degree}, "
+                f"cfg_parallel_degree={self.cfg_parallel_degree})"
+            )
 
-            if (
-                self.hsdp_shard_dim > self.num_gpus
-                or self.num_gpus % self.hsdp_shard_dim != 0
-            ):
+        fsdp_bound = fsdp_domain_size if scoped_fsdp else self.num_gpus
+        bound_label = (
+            f"FSDP domain size (sp_degree * cfg_parallel_degree = {fsdp_bound})"
+            if scoped_fsdp
+            else f"num_gpus ({fsdp_bound})"
+        )
+        for dim_name, dim_value in (
+            ("hsdp_replicate_dim", self.hsdp_replicate_dim),
+            ("hsdp_shard_dim", self.hsdp_shard_dim),
+        ):
+            if dim_value < 1 or dim_value > fsdp_bound or fsdp_bound % dim_value != 0:
                 raise ValueError(
-                    f"num_gpus ({self.num_gpus}) must be >= and divisible by "
-                    f"hsdp_shard_dim ({self.hsdp_shard_dim})"
+                    f"{bound_label} must be >= and divisible by {dim_name} ({dim_value})"
                 )
+        if (
+            scoped_fsdp
+            and self.use_fsdp_inference
+            and self.hsdp_replicate_dim * self.hsdp_shard_dim != fsdp_domain_size
+        ):
+            raise ValueError(
+                f"hsdp_replicate_dim ({self.hsdp_replicate_dim}) * "
+                f"hsdp_shard_dim ({self.hsdp_shard_dim}) must equal "
+                f"sp_degree * cfg_parallel_degree ({fsdp_domain_size})"
+            )
 
         if self.num_gpus % self.dp_size != 0:
             raise ValueError(

@@ -10,6 +10,7 @@ import torch
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 
+from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import LTX2PipelineConfig
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.distributed import group_coordinator
@@ -32,6 +33,29 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.l
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.platforms.cpu import CpuPlatform
+from sglang.multimodal_gen.runtime.server_args import (
+    ServerArgs,
+    set_global_server_args,
+)
+from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
+
+
+def _ltx2_stage_server_args(
+    *,
+    enable_cfg_parallel: bool = True,
+    enable_breakable_cuda_graph: bool = False,
+    kv_gather_degree: int = 1,
+    tp_size: int = 1,
+    num_heads: int = 32,
+):
+    return SimpleNamespace(
+        enable_cfg_parallel=enable_cfg_parallel,
+        enable_breakable_cuda_graph=enable_breakable_cuda_graph,
+        kv_gather_degree=kv_gather_degree,
+        tp_size=tp_size,
+        pipeline_config=LTX2PipelineConfig(),
+        _dit_num_attention_heads=lambda: num_heads,
+    )
 
 
 class _Sdpa:
@@ -79,7 +103,7 @@ def _check_folded_topology(rank, rendezvous):
         assert ps.get_sp_world_size() == 1
 
         stage = object.__new__(LTX2RefinementStage)
-        stage.server_args = SimpleNamespace(enable_cfg_parallel=True)
+        stage.server_args = _ltx2_stage_server_args(enable_cfg_parallel=True)
         stage.vae = None
         min_tokens = 2 * CFG_SP_MIN_TOKENS_PER_RANK
         short, long = (
@@ -170,7 +194,7 @@ def test_auto_cfg_sp_is_limited_to_measured_execution_mode(
     platform, graph, tokens_per_rank
 ):
     stage = object.__new__(LTX2RefinementStage)
-    stage.server_args = SimpleNamespace(
+    stage.server_args = _ltx2_stage_server_args(
         enable_cfg_parallel=True, enable_breakable_cuda_graph=graph
     )
     stage.vae = None
@@ -192,7 +216,9 @@ def test_auto_cfg_sp_is_limited_to_measured_execution_mode(
         patch.object(
             denoising_av,
             "get_cfg_sequence_parallel_group",
-            return_value=SimpleNamespace(world_size=2),
+            return_value=SimpleNamespace(
+                world_size=2, ulysses_world_size=2, ring_world_size=1
+            ),
         ),
     ):
         result = stage.parallelism_type_for(batch)
@@ -203,6 +229,155 @@ def test_auto_cfg_sp_is_limited_to_measured_execution_mode(
         else StageParallelismType.MAIN_RANK_ONLY
     )
     assert result is expected
+
+
+def _build_ltx2_refinement_stage(
+    *, num_heads: int | None = None, **server_args_kwargs
+) -> tuple[LTX2RefinementStage, ServerArgs]:
+    config = LTX2PipelineConfig()
+    if num_heads is not None:
+        config.dit_config.arch_config.num_attention_heads = num_heads
+    with (
+        mock_cuda_platform(),
+        patch.object(PipelineConfig, "from_kwargs", side_effect=lambda _: config),
+        patch.object(ServerArgs, "_model_default_uses_cfg", return_value=True),
+    ):
+        server_args = ServerArgs.from_kwargs(model_path="/fake", **server_args_kwargs)
+    set_global_server_args(server_args)
+    stage = LTX2RefinementStage(
+        transformer=None, scheduler=None, distilled_sigmas=[1.0, 0.0], vae=None
+    )
+    return stage, server_args
+
+
+@pytest.mark.parametrize(
+    ("num_heads", "kv_gather_degree", "expected"),
+    [
+        (30, 1, StageParallelismType.MAIN_RANK_ONLY),
+        (32, 1, StageParallelismType.SEQUENCE_PARALLEL_OVER_CFG_RANKS),
+        (30, 2, StageParallelismType.SEQUENCE_PARALLEL_OVER_CFG_RANKS),
+    ],
+)
+def test_cfg_sp_head_divisibility_gate(num_heads, kv_gather_degree, expected):
+    """Folding onto Ulysses must skip when local heads do not divide ulysses_world_size."""
+    extra = (
+        {"kv_gather_degree": kv_gather_degree}
+        if kv_gather_degree > 1
+        else {"ulysses_degree": 2}
+    )
+    stage, _ = _build_ltx2_refinement_stage(
+        num_heads=num_heads,
+        num_gpus=4,
+        cfg_parallel_degree=2,
+        sp_degree=2,
+        use_fsdp_inference=False,
+        **extra,
+    )
+    batch = Req(
+        sampling_params=SamplingParams(),
+        latents=torch.empty(1, 4 * CFG_SP_MIN_TOKENS_PER_RANK, 1),
+    )
+    with (
+        patch.object(denoising_av.current_platform, "is_hopper", return_value=True),
+        patch.object(
+            denoising_av,
+            "get_cfg_sequence_parallel_group",
+            return_value=SimpleNamespace(
+                world_size=4, ulysses_world_size=4, ring_world_size=1
+            ),
+        ),
+    ):
+        assert stage.parallelism_type_for(batch) is expected
+
+
+@pytest.mark.parametrize(
+    ("video_frames", "audio_tokens", "expected"),
+    [
+        # LTX-2.3 121 frames @ 24 fps: 16 video frames, 126 audio tokens.
+        # Folding ring=2 -> ring=4 would pad audio to 128 and pass an explicit mask.
+        (16, 126, StageParallelismType.MAIN_RANK_ONLY),
+        (18, 128, StageParallelismType.MAIN_RANK_ONLY),
+        (16, 128, StageParallelismType.SEQUENCE_PARALLEL_OVER_CFG_RANKS),
+    ],
+)
+def test_cfg_sp_ring_fold_skips_when_padding_mask_would_be_introduced(
+    video_frames, audio_tokens, expected
+):
+    """Folding onto ring > 1 must skip when video frames or audio tokens would require padding."""
+    stage, server_args = _build_ltx2_refinement_stage(
+        num_gpus=4,
+        cfg_parallel_degree=2,
+        sp_degree=2,
+        ulysses_degree=1,
+        ring_degree=2,
+        use_fsdp_inference=False,
+    )
+    config = server_args.pipeline_config
+    # 24 x 32 latent spatial grid = 768 tokens/frame -> 16 frames = 12,288 > 4 * 2304.
+    height = config.vae_scale_factor * config.patch_size * 24
+    width = config.vae_scale_factor * config.patch_size * 32
+    tokens_per_frame = 24 * 32
+    batch = Req(
+        sampling_params=SamplingParams(),
+        height=height,
+        width=width,
+        latents=torch.empty(1, video_frames * tokens_per_frame, 1),
+        audio_latents=torch.empty(1, audio_tokens, 1),
+    )
+    with (
+        patch.object(denoising_av.current_platform, "is_hopper", return_value=True),
+        patch.object(
+            denoising_av,
+            "get_cfg_sequence_parallel_group",
+            return_value=SimpleNamespace(
+                world_size=4, ulysses_world_size=1, ring_world_size=4
+            ),
+        ),
+    ):
+        assert stage.parallelism_type_for(batch) is expected
+
+
+def test_ltx2_refinement_keeps_fsdp_shard_group_in_lockstep_for_dp_cfg_fallback():
+    """Below the CFG->SP threshold, FSDP sharded across CFG ranks must run REPLICATED."""
+    stage_dp_cfg, dp_cfg_fsdp = _build_ltx2_refinement_stage(
+        num_gpus=4,
+        dp_size=2,
+        cfg_parallel_degree=2,
+        use_fsdp_inference=True,
+    )
+    assert dp_cfg_fsdp.dit_cpu_offload is False
+    assert dp_cfg_fsdp.hsdp_shard_dim == 2
+
+    short_batch = Req(
+        sampling_params=SamplingParams(),
+        latents=torch.empty(1, 2 * CFG_SP_MIN_TOKENS_PER_RANK - 2, 1),
+    )
+    with (
+        patch.object(denoising_av.current_platform, "is_hopper", return_value=True),
+        patch.object(
+            denoising_av,
+            "get_cfg_sequence_parallel_group",
+            return_value=SimpleNamespace(
+                world_size=2, ulysses_world_size=2, ring_world_size=1
+            ),
+        ),
+    ):
+        assert (
+            stage_dp_cfg.parallelism_type_for(short_batch)
+            is StageParallelismType.REPLICATED
+        )
+
+    # When HSDP shards strictly within SP (hsdp_shard_dim == sp_degree == 2),
+    # CFG rank 0's SP group never waits on CFG rank 1, so MAIN_RANK_ONLY remains valid.
+    stage_hsdp, _ = _build_ltx2_refinement_stage(
+        num_gpus=4,
+        cfg_parallel_degree=2,
+        sp_degree=2,
+        hsdp_replicate_dim=2,
+        hsdp_shard_dim=2,
+        use_fsdp_inference=True,
+    )
+    assert stage_hsdp.parallelism_type is StageParallelismType.MAIN_RANK_ONLY
 
 
 @pytest.mark.skipif(

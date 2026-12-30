@@ -735,6 +735,51 @@ def get_cfg_sequence_parallel_group() -> SequenceParallelGroupCoordinator | None
     return _CFG_SP
 
 
+def _resolve_2d_fsdp_subgroups(
+    hsdp_replicate_dim: int,
+    hsdp_shard_dim: int,
+) -> tuple[ProcessGroup, ProcessGroup, list[list[int]]]:
+    assert (
+        _SP_CFG is not None
+        and _SP_CFG_GROUP_RANKS is not None
+        and _CFG is not None
+        and _SP is not None
+    )
+    if hsdp_replicate_dim == _CFG.world_size and hsdp_shard_dim == _SP.world_size:
+        my_grid = [
+            _SP_CFG.ranks[r * hsdp_shard_dim : (r + 1) * hsdp_shard_dim]
+            for r in range(hsdp_replicate_dim)
+        ]
+        return _CFG.device_group, _SP.device_group, my_grid
+
+    my_rank = get_world_group().rank
+    backend = torch.distributed.get_backend(get_world_group().device_group)
+    rep_pg = None
+    shard_pg = None
+    my_grid = None
+    for domain_ranks in _SP_CFG_GROUP_RANKS:
+        grid = [
+            domain_ranks[r * hsdp_shard_dim : (r + 1) * hsdp_shard_dim]
+            for r in range(hsdp_replicate_dim)
+        ]
+        for s in range(hsdp_shard_dim):
+            rep_ranks = [grid[r][s] for r in range(hsdp_replicate_dim)]
+            pg = new_device_group(rep_ranks, backend)
+            if my_rank in rep_ranks:
+                rep_pg = pg
+                _FSDP_EXTRA_PGS.append(pg)
+        for r in range(hsdp_replicate_dim):
+            shard_ranks = grid[r]
+            pg = new_device_group(shard_ranks, backend)
+            if my_rank in shard_ranks:
+                shard_pg = pg
+                _FSDP_EXTRA_PGS.append(pg)
+        if my_rank in domain_ranks:
+            my_grid = grid
+    assert rep_pg is not None and shard_pg is not None and my_grid is not None
+    return rep_pg, shard_pg, my_grid
+
+
 def get_fsdp_device_mesh(
     hsdp_replicate_dim: int,
     hsdp_shard_dim: int,
@@ -778,40 +823,9 @@ def get_fsdp_device_mesh(
             mesh_dim_names=("shard",),
         )
     else:
-        assert _CFG is not None and _SP is not None
-        my_rank = get_world_group().rank
-        if hsdp_replicate_dim == _CFG.world_size and hsdp_shard_dim == _SP.world_size:
-            rep_pg = _CFG.device_group
-            shard_pg = _SP.device_group
-            my_grid = [
-                _SP_CFG.ranks[r * hsdp_shard_dim : (r + 1) * hsdp_shard_dim]
-                for r in range(hsdp_replicate_dim)
-            ]
-        else:
-            backend = torch.distributed.get_backend(get_world_group().device_group)
-            rep_pg = None
-            shard_pg = None
-            my_grid = None
-            for domain_ranks in _SP_CFG_GROUP_RANKS:
-                grid = [
-                    domain_ranks[r * hsdp_shard_dim : (r + 1) * hsdp_shard_dim]
-                    for r in range(hsdp_replicate_dim)
-                ]
-                for s in range(hsdp_shard_dim):
-                    rep_ranks = [grid[r][s] for r in range(hsdp_replicate_dim)]
-                    pg = new_device_group(rep_ranks, backend)
-                    if my_rank in rep_ranks:
-                        rep_pg = pg
-                        _FSDP_EXTRA_PGS.append(pg)
-                for r in range(hsdp_replicate_dim):
-                    shard_ranks = grid[r]
-                    pg = new_device_group(shard_ranks, backend)
-                    if my_rank in shard_ranks:
-                        shard_pg = pg
-                        _FSDP_EXTRA_PGS.append(pg)
-                if my_rank in domain_ranks:
-                    my_grid = grid
-            assert rep_pg is not None and shard_pg is not None and my_grid is not None
+        rep_pg, shard_pg, my_grid = _resolve_2d_fsdp_subgroups(
+            hsdp_replicate_dim, hsdp_shard_dim
+        )
         mesh = DeviceMesh.from_group(
             [rep_pg, shard_pg],
             device_type,
