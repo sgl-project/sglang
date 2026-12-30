@@ -477,7 +477,12 @@ sgl-eval run ruler2 \\
       const tp8 = raw.match.strategy === "low-latency";
       const env = ["SGLANG_USE_AITER=1", "SGLANG_SET_CPU_AFFINITY=0"];
       if (tp8) {
-        env.push("SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST=1", "OMP_NUM_THREADS=4", "OPENBLAS_NUM_THREADS=1");
+        env.push(
+          "SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE=1",
+          "SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST=1",
+          "OMP_NUM_THREADS=4",
+          "OPENBLAS_NUM_THREADS=1",
+        );
       }
       return {
         ...raw,
