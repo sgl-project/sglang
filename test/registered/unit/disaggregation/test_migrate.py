@@ -6,6 +6,7 @@ step) and the HTTP between two engines are stood in for by ``Engine``.
 """
 
 import contextlib
+import dataclasses
 import json
 import os
 import threading
@@ -172,6 +173,28 @@ ENGINES, DOWN, POSTS, KEYS = (
 IDLE = []  # how long each relay let its target be silent
 
 
+class BareScheduler(Scheduler):
+    """A decode engine's scheduler without a model: ``Engine`` gives it what a hand-over reads."""
+
+    def __init__(self):
+        pass
+
+
+class BareDetokenizer(DetokenizerManager):
+    """The detokenizer behind the scheduler's output socket, without sockets or a model's tokenizer: ``Engine``
+    gives it a table and a tokenizer of its own."""
+
+    def __init__(self):
+        pass
+
+
+class PreallocQueue(DecodePreallocQueue):
+    """The engine's preallocation queue as far as it names a request's prefill DP rank and builds its receiver."""
+
+    def __init__(self, kv_manager, transfer_backend=None):
+        self.kv_manager, self.transfer_backend = kv_manager, transfer_backend
+
+
 class Engine:
     """A decode engine as far as migration touches it. ``s`` is a Scheduler with what migration and the output path
     use: its request lists, retirer, output streamer and reasoning-token counter. ``script[k]`` is the token the
@@ -187,7 +210,7 @@ class Engine:
             patched,
         )
         ENGINES[self.url] = self
-        s = self.s = object.__new__(Scheduler)
+        s = self.s = BareScheduler()
         empty_request_lists(s)
         s.server_args = NS(
             host="0.0.0.0", port=port, enable_pd_role_switch=True, url=lambda: self.url
@@ -219,17 +242,19 @@ class Engine:
             release(req, checkpoint=checkpoint)
 
         s.request_retirer.release = released
-        s.batch_result_processor = object.__new__(SchedulerBatchResultProcessor)
-        object.__setattr__(
-            s.batch_result_processor,
-            "model_config",
-            NS(
-                think_end_ids=[THINK_END],
-                self_opened_think_start_ids=None,
-                think_end_lookahead_id=None,
-                think_start_ids=None,
-                think_implicit_end_ids=None,
-            ),
+        # the reasoning-token counter reads the model's think ids; nothing else of the processor is run here
+        components = dataclasses.fields(SchedulerBatchResultProcessor)
+        s.batch_result_processor = SchedulerBatchResultProcessor(
+            **{
+                **dict.fromkeys(f.name for f in components if f.init),
+                "model_config": NS(
+                    think_end_ids=[THINK_END],
+                    self_opened_think_start_ids=None,
+                    think_end_lookahead_id=None,
+                    think_start_ids=None,
+                    think_implicit_end_ids=None,
+                ),
+            }
         )
         s.output_streamer = SchedulerOutputStreamer(
             send_to_detokenizer=NS(send_output=self.send),
@@ -247,8 +272,15 @@ class Engine:
             enable_hicache_storage=lambda: False,
         )
         # what Scheduler.is_fully_idle, abort_request and handle_pd_role_switch read
-        s.request_receiver = object.__new__(SchedulerRequestReceiver)
-        object.__setattr__(s.request_receiver, "input_blocker", None)
+        s.request_receiver = SchedulerRequestReceiver(
+            recv_from_tokenizer=None,
+            recv_skipper=None,
+            input_blocker=None,
+            max_recv_per_poll=0,
+            get_last_batch=lambda: None,
+            rust_server_mode=False,
+            use_multimodal_ipc=False,
+        )
         (
             s.pause_state,
             s.mm_receiver,
@@ -266,7 +298,7 @@ class Engine:
             mock.MagicMock(),
             mock.MagicMock(),
         )
-        self.detokenizer = object.__new__(DetokenizerManager)
+        self.detokenizer = BareDetokenizer()
         self.detokenizer.detokenize_state_table = DetokenizeStateTable(capacity=1 << 16)
         (
             self.detokenizer.vocab_size,
@@ -1649,9 +1681,12 @@ class EngineB(Case):
     def test_a_handed_over_request_names_the_prefill_dp_rank_nobody_registered(self):
         # The engine's own resolution, for a prefill engine with four DP ranks that are not routed by room: it
         # registers a room's rank with its bootstrap server when a request arrives there under that room.
-        queue = object.__new__(DecodePreallocQueue)
-        queue.kv_manager = NS(
-            prefill_info_table={"p1:9000": NS(dp_size=4, follow_bootstrap_room=False)}
+        queue = PreallocQueue(
+            NS(
+                prefill_info_table={
+                    "p1:9000": NS(dp_size=4, follow_bootstrap_room=False)
+                }
+            )
         )
         # a gateway's request: the prefill engine has it too, and its bootstrap server is asked
         self.assertIsNone(queue._resolve_prefill_dp_rank(request("r")))

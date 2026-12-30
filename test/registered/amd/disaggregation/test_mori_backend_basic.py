@@ -298,6 +298,24 @@ class TestMoriPpDsaStatePairing(CustomTestCase):
                 manager._submit_batch_transfer_plan.assert_not_called()
 
 
+class _RetargetManager(mori_conn.MoriKVManager):
+    """A prefill rank's manager without a transport: TestMoriRetarget gives it
+    what an ABORT, a transfer's rows and a send read."""
+
+    def __init__(self):
+        pass
+
+
+class _RetargetSender(mori_conn.MoriKVSender):
+    """The sender of a request that came long before the bootstrap timeout."""
+
+    def __init__(self, manager, room):
+        self.kv_mgr, self.bootstrap_room = manager, room
+        self.curr_idx, self._owns_bootstrap_room = 2, True
+        self.init_time = 0.0
+        self.conclude_state, self.trace_ctx = None, Mock()
+
+
 class TestMoriRetarget(unittest.TestCase):
     """A decode engine gives a room up with the request kept (ABORT with
     ``keep``, a hand-over between decode engines): the room is the next
@@ -307,7 +325,7 @@ class TestMoriRetarget(unittest.TestCase):
     PAGES = np.array([4, 5], dtype=np.int32)
 
     def _manager(self):
-        manager = object.__new__(mori_conn.MoriKVManager)
+        manager = _RetargetManager()
         manager.disaggregation_mode = DisaggregationMode.PREFILL
         manager.is_mla_backend = False
         manager.enable_deferred_decode_kv_release = True
@@ -521,12 +539,7 @@ class TestMoriRetarget(unittest.TestCase):
 
     def _sender(self, manager):
         manager.defer_decode_allocation, manager.bootstrap_timeout = False, 1
-        sender = object.__new__(mori_conn.MoriKVSender)
-        sender.kv_mgr, sender.bootstrap_room = manager, self.ROOM
-        sender.curr_idx, sender._owns_bootstrap_room = 2, True
-        sender.init_time = 0.0  # the request came long before the bootstrap timeout
-        sender.conclude_state, sender.trace_ctx = None, Mock()
-        return sender
+        return _RetargetSender(manager, self.ROOM)
 
     def test_a_plain_abort_ends_the_request_of_a_room_that_was_given_up(self):
         """The engine that handed the request over sends it (no ACK asked) when

@@ -19,7 +19,6 @@ import torch
 from sglang.srt.disaggregation import migrate
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.decode import (
-    DecodePreallocQueue,
     DecodeRequest,
     DecodeTransferQueue,
 )
@@ -61,6 +60,13 @@ class Engine(tm.Engine):
         self.s.send_control_output = lambda output, recv_req: self.replies.append(
             output
         )
+
+
+class CommitQueue(DecodeTransferQueue):
+    """The engine's transfer queue as far as it commits a transfer to its request."""
+
+    def __init__(self):
+        pass
 
 
 class Receiver:
@@ -950,8 +956,7 @@ class EngineB(Case):
         self.assertFalse(migrate.resume_in(b.s, req))  # no rebootstrap: the KV comes
         self.assertEqual((req.to_finish, req.pd_migrate_resumed_len), (None, None))
         # its receiver, and none after it, keeps the request at the prefill engine when it aborts
-        prealloc = object.__new__(DecodePreallocQueue)
-        prealloc.transfer_backend, prealloc.kv_manager = None, NS()
+        prealloc = tm.PreallocQueue(NS())
         keeps = []
         for _ in range(2):
             prealloc.queue = IndexedReqList(
@@ -1024,7 +1029,7 @@ class EngineB(Case):
         b = Engine(30001, SCRIPT)
 
         def commit(req, token=41):
-            queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
+            queue = CommitQueue()
             queue.scheduler = NS(
                 batch_result_processor=b.s.batch_result_processor,
                 kv_checksum_computer=None,

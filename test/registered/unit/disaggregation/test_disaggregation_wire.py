@@ -5304,15 +5304,20 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
         manager._deferred_abort_ack_tracker = {}
         manager._deferred_abort_generation = 0
         sent = []
-        receiver = object.__new__(CommonKVReceiver)
-        receiver.kv_mgr, receiver.bootstrap_room = manager, 5
-        receiver.bootstrap_infos = [{"rank_ip": "10.0.0.1", "rank_port": 6000}]
-        receiver.init_time, receiver._abort_generation = 1.0, None
-        receiver.abort_notified = False
-        receiver._connect_to_bootstrap_server = lambda info: (
-            SimpleNamespace(send_multipart=sent.append),
-            threading.Lock(),
-        )
+
+        class Receiver(CommonKVReceiver):
+            # what an ABORT reads: the room, the prefill rank's address, its rows published
+            def __init__(self):
+                self.kv_mgr, self.bootstrap_room = manager, 5
+                self.bootstrap_infos = [{"rank_ip": "10.0.0.1", "rank_port": 6000}]
+                self.init_time, self._abort_generation = 1.0, None
+                self.abort_notified = False
+                self._connect_to_bootstrap_server = lambda info: (
+                    SimpleNamespace(send_multipart=sent.append),
+                    threading.Lock(),
+                )
+
+        receiver = Receiver()
 
         def negotiated(version, attn_tp_size=1):
             receiver.prefill_info = SimpleNamespace(
