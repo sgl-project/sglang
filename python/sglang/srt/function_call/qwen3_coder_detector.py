@@ -12,8 +12,11 @@ from sglang.srt.function_call.core_types import (
 )
 from sglang.srt.function_call.utils import (
     convert_string_union_value,
+    find_xml_parameter_end,
     get_schema_properties,
     infer_type_from_json_schema,
+    iter_xml_function_bodies,
+    iter_xml_parameters,
     safe_literal_eval,
 )
 
@@ -34,13 +37,6 @@ class Qwen3CoderDetector(BaseFormatDetector):
 
         # Regex for non-streaming fallback
         self.tool_call_regex = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
-        self.tool_call_function_regex = re.compile(
-            r"<function=(.*?)</function>|<function=(.*)$", re.DOTALL
-        )
-        self.tool_call_parameter_regex = re.compile(
-            r"<parameter=(.*?)(?:</parameter>|(?=<parameter=)|(?=</function>)|$)",
-            re.DOTALL,
-        )
 
         # Streaming State
         # Base class already initializes _buffer, we just use it directly
@@ -89,21 +85,75 @@ class Qwen3CoderDetector(BaseFormatDetector):
 
     def _parameter_boundary(self, value: str, start: int = 0) -> tuple[int, int, bool]:
         """Return the safe end offset, consumed tag length, and whether it ended."""
+        boundary = find_xml_parameter_end(
+            value[start:],
+            parameter_prefix=self.parameter_prefix,
+            parameter_end=self.parameter_end_token,
+            function_end=self.function_end_token,
+            expected_parameters=self._properties,
+        )
+        if boundary is not None:
+            end_pos, consumed = boundary
+            return start + end_pos, consumed, True
+
+        pending = self._pending_parameter_boundary(value, start)
+        if pending is not None:
+            return pending, 0, False
+
         tags = (
             self.parameter_end_token,
             self.parameter_prefix,
             self.function_end_token,
         )
-        ends = [(i, t) for t in tags if (i := value.find(t, start)) >= 0]
-        if ends:
-            end, tag = min(ends)
-            return end, len(tag) if tag == self.parameter_end_token else 0, True
         # Keep only a possible partial end tag, and the optional framing newline.
         end = len(value)
         tag_start = value.rfind("<", max(start, end - max(map(len, tags))))
         if tag_start != -1 and any(t.startswith(value[tag_start:]) for t in tags):
             end = tag_start
         return end - int(end > start and value[end - 1] == "\n"), 0, False
+
+    def _pending_parameter_boundary(self, value: str, start: int) -> Optional[int]:
+        followers_by_tag = (
+            (
+                self.parameter_end_token,
+                (
+                    self.parameter_prefix,
+                    self.function_end_token,
+                    self.tool_call_end_token,
+                    self.tool_call_start_token,
+                ),
+            ),
+            (
+                self.function_end_token,
+                (
+                    self.tool_call_end_token,
+                    self.tool_call_start_token,
+                    "<function=",
+                ),
+            ),
+        )
+        pending = None
+        for tag, followers in followers_by_tag:
+            search = start
+            while True:
+                pos = value.find(tag, search)
+                if pos == -1:
+                    break
+                after = pos + len(tag)
+                while after < len(value) and value[after].isspace():
+                    after += 1
+                remainder = value[after:]
+                if not remainder or any(
+                    follower.startswith(remainder) or remainder.startswith(follower)
+                    for follower in followers
+                ):
+                    if pending is None or pos < pending:
+                        pending = pos
+                    break
+                search = after
+        if pending is None:
+            return None
+        return pending - int(pending > start and value[pending - 1] == "\n")
 
     def has_tool_call(self, text: str) -> bool:
         return self.tool_call_start_token in text
@@ -249,29 +299,24 @@ class Qwen3CoderDetector(BaseFormatDetector):
             tool_idx = 0
             for tool_content in raw_tool_calls:
                 # Find function calls
-                funcs = self.tool_call_function_regex.findall(tool_content)
-                for func_match in funcs:
-                    if self.continued_tool_call and not func_match[0]:
-                        continue
-                    func_body = func_match[0] or func_match[1]
-                    if ">" not in func_body:
-                        continue
-
-                    name_end = func_body.index(">")
-                    func_name = func_body[:name_end]
-                    params_str = func_body[name_end + 1 :]
-
+                for func_name, params_str in iter_xml_function_bodies(
+                    tool_content,
+                    function_prefix=self.tool_call_prefix,
+                    function_end=self.function_end_token,
+                    include_unclosed=not self.continued_tool_call,
+                ):
                     param_config, parameters = self._get_arguments_config(
                         func_name, tools
                     )
                     parsed_params = {}
 
-                    for p_match in self.tool_call_parameter_regex.findall(params_str):
-                        if ">" not in p_match:
-                            continue
-                        p_idx = p_match.index(">")
-                        p_name = p_match[:p_idx]
-                        p_val = p_match[p_idx + 1 :]
+                    for p_name, p_val in iter_xml_parameters(
+                        params_str,
+                        parameter_prefix=self.parameter_prefix,
+                        parameter_end=self.parameter_end_token,
+                        function_end=self.function_end_token,
+                        expected_parameters=param_config,
+                    ):
                         # Remove prefixing and trailing \n
                         if p_val.startswith("\n"):
                             p_val = p_val[1:]
