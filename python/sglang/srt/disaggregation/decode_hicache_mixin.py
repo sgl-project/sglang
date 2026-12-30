@@ -27,7 +27,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
 )
 from sglang.srt.mem_cache.common import _req_radix_key
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.mem_cache.decode_prealloc import pre_alloc_fill_len
 
 if TYPE_CHECKING:
     from sglang.srt.disaggregation.decode import DecodeRequest
@@ -95,96 +95,27 @@ def _get_kv_source_sync_groups(obj: Any) -> list[Any]:
     if not (dist.is_available() and dist.is_initialized()):
         return []
 
-    tree_cache = getattr(obj, "tree_cache", None)
-    cache_controller = (
-        getattr(tree_cache, "cache_controller", None)
-        if tree_cache is not None
-        else None
-    )
-
-    candidates: list[Any] = [getattr(obj, "gloo_group", None)]
-    if tree_cache is not None:
-        candidates.extend(
-            [
-                getattr(tree_cache, "attn_cp_group", None),
-                getattr(tree_cache, "attn_tp_group", None),
-                getattr(tree_cache, "tp_group", None),
-            ]
+    # Follow UnifiedRadixCache._all_reduce_attn_groups. Reducing again over
+    # the enclosing TP group is redundant and can cross attention replicas.
+    cache = obj.tree_cache
+    groups = [
+        group
+        for group in (
+            getattr(cache, "attn_cp_group", None),
+            getattr(cache, "attn_tp_group", None),
         )
-    if cache_controller is not None:
-        candidates.extend(
-            [
-                getattr(cache_controller, "attn_cp_group", None),
-                getattr(cache_controller, "attn_tp_group", None),
-                getattr(cache_controller, "tp_group", None),
-            ]
-        )
-
-    groups: list[Any] = []
-    seen_rank_sets: set[tuple[int, ...]] = set()
-    for group in candidates:
-        if group is None:
-            continue
-        try:
-            if dist.get_world_size(group=group) <= 1:
-                continue
-            ranks = tuple(dist.get_process_group_ranks(group))
-        except Exception:
-            continue
-        if ranks in seen_rank_sets:
-            continue
-        seen_rank_sets.add(ranks)
-        groups.append(group)
+        if group is not None and dist.get_world_size(group) > 1
+    ]
+    if not groups:
+        group = getattr(cache, "tp_group", None)
+        if group is not None and dist.get_world_size(group) > 1:
+            groups.append(group)
     return groups
 
 
-def _is_pp_multi_stage(obj: Any) -> bool:
-    """Return True when decode runs with pipeline parallelism (``pp_size > 1``).
-
-    Checks local attributes, ``pp_group`` world size, and published
-    ``RuntimeContext`` parallel topology without failing when ``RuntimeContext``
-    is unpublished (e.g. unit tests).
-    """
-    tree_cache = getattr(obj, "tree_cache", None)
-    cache_controller = (
-        getattr(tree_cache, "cache_controller", None)
-        if tree_cache is not None
-        else None
-    )
-    scheduler = getattr(obj, "scheduler", None)
-
-    for owner in (obj, scheduler, tree_cache, cache_controller):
-        if owner is None:
-            continue
-        pp_size = getattr(owner, "pp_size", None)
-        if isinstance(pp_size, int) and not isinstance(pp_size, bool) and pp_size > 1:
-            return True
-
-    if dist.is_available() and dist.is_initialized():
-        for owner in (obj, scheduler, tree_cache, cache_controller):
-            if owner is None:
-                continue
-            pp_group = getattr(owner, "pp_group", None)
-            if pp_group is None:
-                continue
-            try:
-                if dist.get_world_size(group=pp_group) > 1:
-                    return True
-            except Exception:
-                continue
-
-    try:
-        if get_context().is_config_namespace_published("parallel"):
-            return int(get_parallel().pp_size) > 1
-    except Exception:
-        pass
-    return False
-
-
-def _all_reduce_min_tensor(obj: Any, tensor: torch.Tensor) -> torch.Tensor:
-    for group in _get_kv_source_sync_groups(obj):
-        dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=group)
-    return tensor
+def _is_pp_multi_stage(queue: Any) -> bool:
+    # Admission is staggered across PP stages. Never synchronize their worker queues.
+    return getattr(queue, "pp_size", 1) > 1
 
 
 def _all_reduce_min_int(obj: Any, value: int) -> int:
@@ -218,23 +149,10 @@ def _is_storage_restore_disabled(
 class DecodeHiCachePreallocMixin:
     """HiCache hooks for ``DecodePreallocQueue``: issue prefetch + reserve tokens."""
 
-    def _attach_kv_source_selector(self, transfer_queue: Any) -> DecodeKVSourceSelector:
-        get_selector = getattr(transfer_queue, "_get_kv_source_selector", None)
-        selector = get_selector() if callable(get_selector) else None
-        if not isinstance(selector, DecodeKVSourceSelector):
-            selector = DecodeKVSourceSelector()
-        self._kv_source_selector = selector
-        return selector
-
-    def _get_kv_source_selector(self) -> DecodeKVSourceSelector:
-        selector = getattr(self, "_kv_source_selector", None)
-        if selector is None:
-            selector = DecodeKVSourceSelector()
-            try:
-                self._kv_source_selector = selector
-            except AttributeError:
-                pass
-        return selector
+    _kv_source_selector: Optional[DecodeKVSourceSelector] = None
+    _batch_admitted_restore_tokens = 0
+    _batch_admitted_direct_tokens = 0
+    _batch_admitted_direct_reqs = 0
 
     def _is_storage_prefetch_rate_limited(self) -> bool:
         tree_cache = getattr(self, "tree_cache", None)
@@ -247,23 +165,18 @@ class DecodeHiCachePreallocMixin:
             return False
         return bool(cache_controller.prefetch_rate_limited())
 
-    def _begin_admission_batch_load(self) -> None:
-        self._batch_admitted_restore_tokens = 0
-        self._batch_admitted_direct_tokens = 0
-        self._batch_admitted_direct_reqs = 0
-
-    def _end_admission_batch_load(self) -> None:
+    def _reset_admission_batch_load(self) -> None:
         self._batch_admitted_restore_tokens = 0
         self._batch_admitted_direct_tokens = 0
         self._batch_admitted_direct_reqs = 0
 
     @contextlib.contextmanager
     def _track_admission_batch_load(self):
-        self._begin_admission_batch_load()
+        self._reset_admission_batch_load()
         try:
             yield
         finally:
-            self._end_admission_batch_load()
+            self._reset_admission_batch_load()
 
     def _note_batch_admitted_load(
         self, prefix_match: Optional[DecodePrefixMatch], fill_len: int
@@ -274,55 +187,34 @@ class DecodeHiCachePreallocMixin:
         )
         promised = prefix_match.decode_prefix_len if prefix_match is not None else 0
         direct_tokens = max(0, int(fill_len) - promised)
-        self._batch_admitted_restore_tokens = (
-            getattr(self, "_batch_admitted_restore_tokens", 0) + restore_tokens
-        )
-        if direct_tokens > 0:
-            self._batch_admitted_direct_tokens = (
-                getattr(self, "_batch_admitted_direct_tokens", 0) + direct_tokens
-            )
-            self._batch_admitted_direct_reqs = (
-                getattr(self, "_batch_admitted_direct_reqs", 0) + 1
-            )
+        self._batch_admitted_restore_tokens += restore_tokens
+        if direct_tokens:
+            self._batch_admitted_direct_tokens += direct_tokens
+            self._batch_admitted_direct_reqs += 1
 
     def _collect_kv_source_load_state(self) -> KVSourceLoadState:
-        pending_restore_tokens = int(
-            getattr(self, "_batch_admitted_restore_tokens", 0) or 0
-        )
-        inflight_direct_tokens = int(
-            getattr(self, "_batch_admitted_direct_tokens", 0) or 0
-        )
-        inflight_direct_reqs = int(getattr(self, "_batch_admitted_direct_reqs", 0) or 0)
-        transfer_queue = getattr(self, "transfer_queue", None)
-        if transfer_queue is not None and hasattr(transfer_queue, "queue"):
-            for dr in transfer_queue.queue.items():
-                pm = getattr(dr, "prefix_match", None)
-                if pm is not None and getattr(dr, "hicache_restore_lock", None) is None:
-                    pending_restore_tokens += pm.restore_token_count
-                # Do not charge direct link backlog once kv_receiver has already
-                # completed (request is only waiting on local HiCache restore).
-                if getattr(dr, "direct_transfer_done", False):
-                    continue
-                req_obj = getattr(dr, "req", None)
-                if req_obj is not None:
-                    req_fill = len(getattr(req_obj, "origin_input_ids", ()))
-                    promised = pm.decode_prefix_len if pm is not None else 0
-                    direct_toks = max(0, req_fill - promised)
-                    if direct_toks > 0:
-                        inflight_direct_tokens += direct_toks
-                        inflight_direct_reqs += 1
+        pending_restore_tokens = self._batch_admitted_restore_tokens
+        inflight_direct_tokens = self._batch_admitted_direct_tokens
+        inflight_direct_reqs = self._batch_admitted_direct_reqs
+        for dr in self.transfer_queue.queue.items():
+            pm = dr.prefix_match
+            if pm is not None and dr.hicache_restore_lock is None:
+                pending_restore_tokens += pm.restore_token_count
+            # A completed sender no longer consumes link capacity while L2/L3 drains.
+            if dr.direct_transfer_done:
+                continue
+            promised = pm.decode_prefix_len if pm is not None else 0
+            direct_tokens = pre_alloc_fill_len(dr.req) - promised
+            if direct_tokens > 0:
+                inflight_direct_tokens += direct_tokens
+                inflight_direct_reqs += 1
 
-        tree_cache = getattr(self, "tree_cache", None)
-        ongoing_prefetch = getattr(tree_cache, "ongoing_prefetch", None)
-        ongoing_prefetch_count = (
-            len(ongoing_prefetch) if ongoing_prefetch is not None else 0
+        tree_cache = self.tree_cache
+        ongoing_prefetch = getattr(tree_cache, "ongoing_prefetch", {})
+        ongoing_prefetch_count = len(ongoing_prefetch)
+        ongoing_prefetch_tokens = sum(
+            len(op.prefetch_key) for op in ongoing_prefetch.values()
         )
-        ongoing_prefetch_tokens = 0
-        if ongoing_prefetch:
-            for op in ongoing_prefetch.values():
-                pk = getattr(op, "prefetch_key", None)
-                if pk is not None:
-                    ongoing_prefetch_tokens += len(pk)
 
         l3_rate_limited = DecodeHiCachePreallocMixin._is_storage_prefetch_rate_limited(
             self
@@ -448,9 +340,11 @@ class DecodeHiCachePreallocMixin:
             # storage prefetches across stages without deadlocking Stage 0.
             # Fall back to deterministic L2-only full/threshold selection.
             avail_l3 = 0
+            if policy == KVSourcePolicy.AUTO:
+                policy = KVSourcePolicy.FULL_STORAGE
 
         # Default FULL_STORAGE without ratio/page caps defers short L3 spans to
-        # _start_hicache_prefetch (preserving existing storage-prefetch tests),
+        # _start_hicache_prefetch until the request is admitted,
         # while always enforcing load_back_threshold and absolute alignment.
         default_full_storage = (
             policy == KVSourcePolicy.FULL_STORAGE
@@ -465,7 +359,7 @@ class DecodeHiCachePreallocMixin:
             policy, restore_ratio, max_restore_pages
         ):
             selected_l2, selected_l3 = 0, 0
-        elif pp_multi_stage or default_full_storage:
+        elif default_full_storage:
             selected_l2, selected_l3 = DecodeKVSourceSelector.clamp_restore_span(
                 avail_l2 + avail_l3,
                 l1_prefix_len=l1_prefix_len,
@@ -480,8 +374,12 @@ class DecodeHiCachePreallocMixin:
                 enforce_prefetch_threshold=False,
             )
         else:
-            load_state = DecodeHiCachePreallocMixin._collect_kv_source_load_state(self)
-            selector = DecodeHiCachePreallocMixin._get_kv_source_selector(self)
+            load_state = (
+                self._collect_kv_source_load_state()
+                if policy == KVSourcePolicy.AUTO
+                else KVSourceLoadState()
+            )
+            selector = self._kv_source_selector
             req_fill_len = (
                 fill_len
                 if fill_len is not None
@@ -536,6 +434,9 @@ class DecodeHiCachePreallocMixin:
         """
         prefix_indices = self.tree_cache.prefix_device_indices(req)
         l1_prefix_len = len(prefix_indices)
+        if not self.scheduler.enable_decode_hicache:
+            # The setting is stage-wide. Unlike a local cache miss it needs no vote.
+            return DecodePrefixMatch(prefix_indices, 0, 0, result.last_device_node)
         avail_l2 = result.host_hit_length
 
         policy = KVSourcePolicy.parse(
@@ -561,7 +462,6 @@ class DecodeHiCachePreallocMixin:
         if (
             not pp_multi_stage
             and not storage_restore_disabled
-            and self.scheduler.enable_decode_hicache
             and bool(getattr(self.tree_cache, "enable_storage", False))
             and not DecodeHiCachePreallocMixin._is_storage_prefetch_rate_limited(self)
         ):
@@ -600,7 +500,8 @@ class DecodeHiCachePreallocMixin:
                         )
                         want_l3_probe = 0
 
-        want_l3_probe = _all_reduce_min_int(self, want_l3_probe)
+        if not pp_multi_stage and getattr(self.tree_cache, "enable_storage", False):
+            want_l3_probe = _all_reduce_min_int(self, want_l3_probe)
         avail_l3 = 0
         if want_l3_probe == 1:
             try:
@@ -639,9 +540,9 @@ class DecodeHiCachePreallocMixin:
             else max(1, int(getattr(self.tree_cache, "page_size", 1)))
         )
         fill_len = len(req.origin_input_ids)
-        select_fn = getattr(self, "_select_decode_restore_span", None)
-        if select_fn is not None:
-            selected_l2, selected_l3 = select_fn(
+        selected_l2, selected_l3 = (
+            DecodeHiCachePreallocMixin._select_decode_restore_span(
+                self,
                 req,
                 l1_prefix_len=l1_prefix_len,
                 l2_host_hit_length=avail_l2,
@@ -649,18 +550,7 @@ class DecodeHiCachePreallocMixin:
                 fill_len=fill_len,
                 align_size=eff_align,
             )
-        else:
-            selected_l2, selected_l3 = (
-                DecodeHiCachePreallocMixin._select_decode_restore_span(
-                    self,
-                    req,
-                    l1_prefix_len=l1_prefix_len,
-                    l2_host_hit_length=avail_l2,
-                    l3_storage_hit_length=avail_l3,
-                    fill_len=fill_len,
-                    align_size=eff_align,
-                )
-            )
+        )
 
         return DecodePrefixMatch(
             prefix_indices=prefix_indices,
@@ -738,7 +628,10 @@ class DecodeHiCachePreallocMixin:
                     can_prefetch = 0
 
         # Collective preflight BEFORE enqueuing on any rank's background worker.
-        can_prefetch = _all_reduce_min_int(self, can_prefetch)
+        if not _is_pp_multi_stage(self) and getattr(
+            self.tree_cache, "enable_storage", True
+        ):
+            can_prefetch = _all_reduce_min_int(self, can_prefetch)
         if can_prefetch == 0:
             if prefix_match is not None:
                 prefix_match.l3_storage_hit_length = 0
@@ -824,26 +717,8 @@ class HiCacheRestoreGatedKVReceiver:
 
     def poll(self) -> KVPoll:
         poll = self.decode_req.kv_receiver.poll()
-        if poll == KVPoll.Transferring:
-            if (
-                getattr(self.decode_req, "direct_transfer_active_start_time", None)
-                is None
-            ):
-                try:
-                    self.decode_req.direct_transfer_active_start_time = time.monotonic()
-                except AttributeError:
-                    pass
-        elif poll == KVPoll.Success:
-            if getattr(self.decode_req, "direct_transfer_done_time", None) is None:
-                try:
-                    self.decode_req.direct_transfer_done_time = time.monotonic()
-                except AttributeError:
-                    pass
-            if not getattr(self.decode_req, "direct_transfer_done", False):
-                try:
-                    self.decode_req.direct_transfer_done = True
-                except AttributeError:
-                    pass
+        if poll == KVPoll.Success:
+            self.decode_req.direct_transfer_done = True
             restore_status = self.decode_req.hicache_restore_status
             if restore_status == HiCacheRestoreResult.PENDING:
                 return KVPoll.Transferring
@@ -855,94 +730,31 @@ class HiCacheRestoreGatedKVReceiver:
 class DecodeHiCacheTransferMixin:
     """HiCache hooks for ``DecodeTransferQueue``: drive restore state machine."""
 
-    def _attach_kv_source_selector(self, transfer_queue: Any) -> DecodeKVSourceSelector:
-        get_selector = getattr(transfer_queue, "_get_kv_source_selector", None)
-        selector = get_selector() if callable(get_selector) else None
-        if not isinstance(selector, DecodeKVSourceSelector):
-            selector = DecodeKVSourceSelector()
-        self._kv_source_selector = selector
-        return selector
-
-    def _get_kv_source_selector(self) -> DecodeKVSourceSelector:
-        selector = getattr(self, "_kv_source_selector", None)
-        if selector is None:
-            selector = DecodeKVSourceSelector()
-            try:
-                self._kv_source_selector = selector
-            except AttributeError:
-                pass
-        return selector
+    _kv_source_selector: Optional[DecodeKVSourceSelector] = None
 
     def _observe_hicache_restore_done(self, dr: DecodeRequest) -> None:
-        start_time = getattr(dr, "hicache_restore_start_time", None)
-        pm = getattr(dr, "prefix_match", None)
+        start_time = dr.hicache_restore_start_time
+        pm = dr.prefix_match
         if start_time is None or pm is None or not pm.needs_local_restore:
             return
         duration_s = time.monotonic() - start_time
         dr.hicache_restore_start_time = None
-        selector = getattr(self, "_kv_source_selector", None)
+        selector = self._kv_source_selector
         if selector is not None:
             selector.observe_storage_restore(
                 pm.l2_host_hit_length, pm.l3_storage_hit_length, duration_s
             )
 
     def _observe_direct_transfer_done(self, dr: DecodeRequest, fill_len: int) -> None:
-        pm = getattr(dr, "prefix_match", None)
-        promised = pm.decode_prefix_len if pm is not None else 0
-        direct_tokens = max(0, fill_len - promised)
-
-        # Snapshot and clear timestamps regardless of whether this sample is usable.
-        active_start = getattr(dr, "direct_transfer_active_start_time", None)
-        done_time = getattr(dr, "direct_transfer_done_time", None)
-        for attr in (
-            "direct_transfer_active_start_time",
-            "direct_transfer_start_time",
-            "direct_transfer_done_time",
-        ):
-            if hasattr(dr, attr):
-                try:
-                    setattr(dr, attr, None)
-                except AttributeError:
-                    pass
-
-        if direct_tokens <= 0:
+        # Poll timestamps include queueing and the gap between early prefix and
+        # suffix sends. Only the sender knows how long the KV copies took.
+        pm = dr.prefix_match
+        direct_tokens = fill_len - (pm.decode_prefix_len if pm else 0)
+        if direct_tokens <= 0 or self._kv_source_selector is None:
             return
-        selector = getattr(self, "_kv_source_selector", None)
-        if selector is None:
-            return
-
-        duration_s: Optional[float] = None
-        kv_receiver = getattr(dr, "kv_receiver", None)
-        if kv_receiver is not None:
-            pop_metric = getattr(kv_receiver, "pop_transfer_metric", None)
-            if callable(pop_metric):
-                metric = pop_metric()
-                if (
-                    isinstance(metric, (int, float))
-                    and not isinstance(metric, bool)
-                    and math.isfinite(metric)
-                    and metric > 0.0
-                ):
-                    duration_s = float(metric)
-            if duration_s is None:
-                lat = getattr(kv_receiver, "transfer_latency_s", None)
-                if (
-                    isinstance(lat, (int, float))
-                    and not isinstance(lat, bool)
-                    and math.isfinite(lat)
-                    and lat > 0.0
-                ):
-                    duration_s = float(lat)
-
-        # Only fall back to wall-clock timing when KVPoll.Transferring was actually
-        # observed. Dropping samples that jump directly WaitingForInput -> Success
-        # avoids poisoning the direct-link EWMA with prefill queue/compute wait.
-        if duration_s is None and active_start is not None:
-            end_time = done_time if done_time is not None else time.monotonic()
-            duration_s = end_time - active_start
-
+        duration_s = dr.kv_receiver.kv_transfer_duration_s
         if duration_s is not None:
-            selector.observe_direct_transfer(direct_tokens, duration_s)
+            self._kv_source_selector.observe_direct_transfer(direct_tokens, duration_s)
 
     def _clean_hicache_prefetch_resources(self, decode_req: DecodeRequest) -> None:
         if (

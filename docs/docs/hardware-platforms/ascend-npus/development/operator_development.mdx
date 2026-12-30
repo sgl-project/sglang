@@ -1,6 +1,6 @@
 ---
 title: "Operator Development"
-description: "How to develop custom operators (Ascend C / Triton) for Ascend NPU and integrate them into the SGLang inference engine."
+description: "How to develop custom operators (Ascend C / Triton / torch_native) for Ascend NPU and integrate them into the SGLang inference engine."
 ---
 
 ## Overview
@@ -10,11 +10,17 @@ operator library provided by the SGLang framework for Ascend NPU. It includes
 two types of operator implementations:
 
 1. **Ascend C operators**: High-performance C++ kernels written in Ascend C,
-   compiled into `libsgl_kernel_npu.so`, and registered through PyTorch's custom
-   operator mechanism (`TORCH_LIBRARY_FRAGMENT`). Called in SGLang via
-   `torch.ops.npu.<op_name>()`.
-2. **Triton operators**: Python kernels written in Triton, adapted for Ascend
-   NPU. Called directly via `from sgl_kernel_npu.xxx import ...`.
+   built as CANN operator packages, with a Torch adapter compiled into
+   `libsgl_kernel_npu.so` that binds them to PyTorch. In the legacy flow, the
+   kernels are compiled directly into that shared library. Operators are
+   registered through PyTorch's custom operator mechanism
+   (`TORCH_LIBRARY_FRAGMENT`) and called in SGLang via `torch.ops.npu.<op_name>()`.
+2. **Python operators**: Python implementations adapted for Ascend NPU,
+   including Triton kernels and independent `torch_native` reference
+   implementations. Public APIs live under
+   `sgl_kernel_npu.operators.<domain>` and dispatch through the registry in
+   `sgl_kernel_npu.operators.utils.registry`; backend modules live under
+   `sgl_kernel_npu.implementation`.
 
 When SGLang detects an NPU device, it automatically loads `sgl_kernel_npu` and
 uses its operators in place of GPU counterparts, providing optimized inference
@@ -22,41 +28,54 @@ on Ascend hardware.
 
 ## Directory Structure
 
-<Note>
-The identifiers `sgl_kenel_npu_ops.h`, `KernalHelloworld`, and `retrive_*` (e.g., `retrive_index`,
-`retrive_next_token`, `retrive_next_sibling`) in this guide match the spelling used in the
-upstream [SGL-Kernel-NPU](https://github.com/sgl-project/sgl-kernel-npu) repository and are kept verbatim for consistency.
-</Note>
-
 ```text
 sgl-kernel-npu/
 ├── csrc/                          # Ascend C operator C++ sources
 │   ├── CMakeLists.txt             # Build configuration
-│   ├── pytorch_extensions.cpp     # PyTorch op registration (core integration file)
-│   └── <op_name>/                 # One directory per operator
-│       ├── op_host/               # Host-side code (validation, tiling, launch)
-│       │   ├── <op_name>.cpp
-│       │   └── tiling/            # Optional: tiling data
-│       └── op_kernel/             # Device-side code (Ascend C kernel on AI Core)
-│           └── <op_name>_kernel.cpp
+│   ├── cmake/                     # sgl_register_operator() declarations and domains
+│   ├── pytorch_extensions.cpp     # Legacy PyTorch op registration
+│   ├── <domain>/<op_name>/        # One declared operator directory (e.g. examples/elu)
+│   │   ├── CMakeLists.txt         # sgl_register_operator() declaration
+│   │   ├── torch_adapter.cpp      # torch.ops.npu schema and binding
+│   │   ├── op_host/               # Host-side code (OpDef, inference, tiling)
+│   │   └── op_kernel/             # Device-side code (Ascend C kernel on AI Core)
+│   └── <op_name>/                 # Not-yet-migrated legacy operator directories
 ├── include/
-│   └── sgl_kenel_npu_ops.h        # C++ interface declarations
+│   └── sgl_kenel_npu_ops.h        # C++ interface declarations (legacy flow)
 ├── python/
 │   └── sgl_kernel_npu/
 │       └── sgl_kernel_npu/
 │           ├── __init__.py        # Loads libsgl_kernel_npu.so
-│           ├── attention/         # Triton attention kernels
-│           ├── norm/              # Triton normalization kernels
-│           ├── activation/        # Triton activation kernels
-│           ├── fla/               # Triton linear attention kernels
-│           ├── mamba/             # Triton Mamba kernels
-│           ├── moe/               # Triton MoE kernels
-│           └── sample/            # Triton speculative decoding kernels
+│           ├── operators/         # Public Python APIs by domain
+│           │   ├── attention/
+│           │   ├── norm/
+│           │   ├── activation/
+│           │   ├── mamba/
+│           │   ├── moe/
+│           │   ├── sample/
+│           │   ├── speculative/
+│           │   └── ...
+│           ├── implementation/    # Backend implementations
+│           │   ├── triton/        # Triton kernels by domain
+│           │   ├── torch_native/  # Independent PyTorch references
+│           │   ├── cannbot-dsl/   # Vendored CANNBot-DSL kernels
+│           │   └── ...
+│           └── ...                # Legacy top-level modules (deprecated)
 ├── tests/
-│   └── python/sgl_kernel_npu/     # One test file per operator
-├── build.sh                       # Build script
+│   └── python/operators/          # <domain>/test_<op_name>.py
+├── setup.py                       # Build script for new operators (requires --arch-version)
+├── build.sh                       # Legacy packaging (-a kernels); other targets remain active
 └── CMakeLists.txt                 # Root CMake configuration
 ```
+
+<Note>
+Not all operators have been migrated to the `csrc/<domain>/<op_name>/` layout yet:
+many older operators are still flat under `csrc/<op_name>/` and use the legacy flow
+(`EXEC_KERNEL_CMD` in `op_host`, declarations in `include/sgl_kenel_npu_ops.h`,
+registration in `csrc/pytorch_extensions.cpp`, and the legacy
+`bash build.sh -a kernels` build). Do not follow that flow for new operators; it is
+kept only for compatibility.
+</Note>
 
 ## Developing Ascend C Operators
 
@@ -68,87 +87,104 @@ A complete Ascend C operator consists of two parts:
   data pre-processing, tiling, and kernel launch.
 
 We recommend starting with the
-[helloworld Example Operator](https://github.com/sgl-project/sgl-kernel-npu/tree/main/csrc/helloworld)
-example, a simple operator that performs element-wise addition on two tensors.
+[ELU Example Operator](https://github.com/sgl-project/sgl-kernel-npu/tree/main/csrc/examples/elu)
+example, a complete declarative Ascend C operator that performs element-wise ELU
+on two dtypes. The upstream
+[ELU tutorial](https://github.com/sgl-project/sgl-kernel-npu/blob/main/docs/developer_guide/ascendc_operator_tutorial.md)
+walks through every file in detail.
 
 ### Step 1: Create the operator directory and files
 
-Create a new operator directory under `csrc/`, following the `op_host/` +
+Create a new operator directory directly under a registered domain in
+`csrc/` (for example `csrc/examples/<op_name>/`), following the `op_host/` +
 `op_kernel/` structure:
 
 ```text
-csrc/<op_name>/
+csrc/<domain>/<op_name>/
+├── CMakeLists.txt     # sgl_register_operator() declaration
+├── torch_adapter.cpp  # torch.ops.npu schema and binding
 ├── op_host/
-│   └── <op_name>.cpp
+│   └── <op_name>.cpp  # OpDef, shape/dtype inference, tiling
 └── op_kernel/
-    └── <op_name>_kernel.cpp
+    ├── <op_name>_tiling.h   # Tiling data shared by host and kernel
+    └── kernel_<op_name>.cpp # Ascend C kernel entry
 ```
+
+The snippets below follow `csrc/examples/elu/`. `csrc/examples` is already a
+registered domain in `csrc/cmake/domains.cmake`, so a new directory under it
+needs no framework edit.
 
 ### Step 2: Write the Device-side Kernel (op_kernel)
 
 Device-side code runs on AI Core and follows the Ascend C programming model. The
 core structure is a class with `Init()` and `Process()` methods, plus an
-`extern "C"` entry function.
-
-Using helloworld as an example:
+`extern "C"` entry function. The entry receives the workspace and tiling
+arguments and obtains its parameters through `GET_TILING_DATA`:
 
 ```cpp
-// csrc/helloworld/op_kernel/kernel_helloworld.cpp
+// csrc/examples/elu/op_kernel/kernel_elu.cpp (excerpt)
+#include "elu_tiling.h"
 #include "kernel_operator.h"
 
 constexpr int32_t BUFFER_NUM = 2;
 
-class KernalHelloworld {
+template <typename T>
+class KernelElu {
 public:
-    __aicore__ inline KernalHelloworld() {}
+    __aicore__ inline KernelElu() {}
 
-    __aicore__ inline void Init(GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t totalLength)
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR y,
+                                const optiling::SglEluTilingData &tiling)
     {
-        // Compute workload for current block
-        this->blockLength = totalLength / AscendC::GetBlockNum();
-        this->tileNum = 8;
-        this->tileLength = this->blockLength / this->tileNum / BUFFER_NUM;
-
-        // Set global memory buffers
-        xGm.SetGlobalBuffer((__gm__ half *)x + this->blockLength * AscendC::GetBlockIdx(), this->blockLength);
-        yGm.SetGlobalBuffer((__gm__ half *)y + this->blockLength * AscendC::GetBlockIdx(), this->blockLength);
-        zGm.SetGlobalBuffer((__gm__ half *)z + this->blockLength * AscendC::GetBlockIdx(), this->blockLength);
-
-        // Initialize pipeline queues
-        pipe.InitBuffer(inQueueX, BUFFER_NUM, this->tileLength * sizeof(half));
-        pipe.InitBuffer(inQueueY, BUFFER_NUM, this->tileLength * sizeof(half));
-        pipe.InitBuffer(outQueueZ, BUFFER_NUM, this->tileLength * sizeof(half));
+        this->tileLength = tiling.tileLength;
+        this->alpha = static_cast<T>(tiling.alpha);
+        this->blockIdx = AscendC::GetBlockIdx();
+        // Resolve this core's element range from tiling.baseLength / extraBlocks.
+        // ...
+        xGm.SetGlobalBuffer((__gm__ T *)x + this->start, this->length);
+        yGm.SetGlobalBuffer((__gm__ T *)y + this->start, this->length);
+        pipe.InitBuffer(inQueueX, BUFFER_NUM, this->tileLength * sizeof(T));
+        pipe.InitBuffer(outQueueY, BUFFER_NUM, this->tileLength * sizeof(T));
+        pipe.InitBuffer(tmpBufA, this->tileLength * sizeof(T));
+        pipe.InitBuffer(tmpBufB, this->tileLength * sizeof(T));
     }
 
     __aicore__ inline void Process()
     {
-        int32_t loopCount = this->tileNum * BUFFER_NUM;
-        for (int32_t i = 0; i < loopCount; i++) {
-            CopyIn(i);    // Move data from Global Memory to Local Memory
-            Compute(i);   // Compute on Local Memory
-            CopyOut(i);   // Move results back to Global Memory
+        for (uint32_t offset = 0; offset < this->length; offset += this->tileLength) {
+            uint32_t curLength = this->length - offset;
+            if (curLength > this->tileLength) {
+                curLength = this->tileLength;
+            }
+            CopyIn(offset, curLength);
+            Compute(curLength);
+            CopyOut(offset, curLength);
         }
     }
 
 private:
-    __aicore__ inline void CopyIn(int32_t progress) { /* data copy-in... */ }
-    __aicore__ inline void Compute(int32_t progress) { /* core computation... */ }
-    __aicore__ inline void CopyOut(int32_t progress) { /* data copy-out... */ }
+    __aicore__ inline void CopyIn(uint32_t offset, uint32_t curLength) { /* DataCopyPad GM -> UB */ }
+    __aicore__ inline void Compute(uint32_t curLength) { /* vector compute on UB */ }
+    __aicore__ inline void CopyOut(uint32_t offset, uint32_t curLength) { /* DataCopyPad UB -> GM */ }
 
 private:
     AscendC::TPipe pipe;
-    AscendC::TQue<AscendC::TPosition::VECIN, BUFFER_NUM> inQueueX, inQueueY;
-    AscendC::TQue<AscendC::TPosition::VECOUT, BUFFER_NUM> outQueueZ;
-    AscendC::GlobalTensor<half> xGm, yGm, zGm;
-    uint32_t blockLength, tileNum, tileLength;
+    AscendC::TQue<AscendC::TPosition::VECIN, BUFFER_NUM> inQueueX;
+    AscendC::TQue<AscendC::TPosition::VECOUT, BUFFER_NUM> outQueueY;
+    AscendC::TBuf<AscendC::QuePosition::VECCALC> tmpBufA;
+    AscendC::TBuf<AscendC::QuePosition::VECCALC> tmpBufB;
+    AscendC::GlobalTensor<T> xGm;
+    AscendC::GlobalTensor<T> yGm;
+    uint32_t tileLength, blockIdx, start, length;
+    T alpha;
 };
 
-// Entry function: the compile tool auto-generates aclrtlaunch_<op_name>.h from this name
-extern "C" __global__ __aicore__ void helloworld(
-    GM_ADDR x, GM_ADDR y, GM_ADDR z, uint32_t totalLength)
+extern "C" __global__ __aicore__ void sgl_elu(GM_ADDR x, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
 {
-    KernalHelloworld op;
-    op.Init(x, y, z, totalLength);
+    REGISTER_TILING_DEFAULT(optiling::SglEluTilingData);
+    GET_TILING_DATA(data, tiling);
+    KernelElu<DTYPE_X> op;
+    op.Init(x, y, data);
     op.Process();
 }
 ```
@@ -157,206 +193,365 @@ extern "C" __global__ __aicore__ void helloworld(
 
 - Class methods must be marked with `__aicore__`, indicating they run on AI Core.
 - Use `AscendC::TPipe` + `AscendC::TQue` to build a pipeline that overlaps data
-  movement and computation.
-- The entry function must be declared `extern "C" __global__ __aicore__`. The
-  compile tool generates a host-callable launch header
-  `aclrtlaunch_<func_name>.h` from the function name.
-- Simple operators (e.g., helloworld, cache_assign, lora) do not need extra
-  workspace memory. Complex operators (e.g., mla_preprocess, alloc_extend,
-  build_tree) require temporary workspace memory and are compiled separately in
-  `CMakeLists.txt`.
+  movement and computation. `DataCopyPad` handles partial tails without host
+  padding.
+- The host tiling code sizes `tileLength` from six UB buffers: double-buffered
+  `inQueueX` and `outQueueY` (2 + 2) plus `tmpBufA` and `tmpBufB` (1 + 1). Keep
+  the buffer count in sync if you add scratch tensors.
+- The entry name is the `CANN_OP_TYPE` (`SglElu`) in lower snake case (`sgl_elu`),
+  and its argument order is inputs, outputs, workspace, tiling. `DTYPE_X` is
+  substituted for each dtype combination declared by the OpDef.
+- Keep the tiling layout in a header shared by host and kernel, and assert its
+  size so a field addition cannot silently change the ABI.
 
 For more in-depth Ascend C programming knowledge, refer to the
 [Ascend C Kernel Development Guide](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/850alpha001/opdevg/Ascendcopdevg/atlas_ascendc_10_0001.html).
 
 ### Step 3: Write the Host-side Code (op_host)
 
-Host-side code is responsible for passing PyTorch Tensors to the kernel and
-launching it. The key macro is `EXEC_KERNEL_CMD` (located in
-`csrc/utils/torch_helper.h`).
+Host-side code provides the CANN OpDef, shape/dtype inference, and tiling. The
+same file can serve all three roles, as in `csrc/examples/elu/op_host/elu.cpp`:
 
 ```cpp
-// csrc/helloworld/op_host/helloworld.cpp
-#include "defines.h"                   // Provides HOST_API macro
-#include "torch_helper.h"              // Provides EXEC_KERNEL_CMD macro
-#include "aclrtlaunch_helloworld.h"    // Auto-generated by compile tool
+// csrc/examples/elu/op_host/elu.cpp (excerpt)
+#include "../op_kernel/elu_tiling.h"
+#include "register/op_def_registry.h"
+#include "sgl_operator_config.h"
+#include "tiling/platform/platform_ascendc.h"
 
-namespace sglang {
-namespace npu_kernel {
-
-HOST_API at::Tensor helloworld(const at::Tensor &x, const at::Tensor &y)
+namespace optiling {
+static ge::graphStatus TilingElu(gert::TilingContext *context)
 {
-    // Create output tensor
-    at::Tensor z = at::empty_like(x);
+    // After validating dtype/shape/attributes and computing numel, tileLength,
+    // and blockDim, fill SglEluTilingData:
+    auto *raw = context->GetRawTilingData();
+    auto *workspace = context->GetWorkspaceSizes(1);
+    auto *tiling = context->GetTilingData<SglEluTilingData>();
+    tiling->totalLength = static_cast<uint32_t>(numel);
+    tiling->tileLength = tileLength;
+    // Fill the remaining tiling fields (blockDim, baseLength, extraBlocks, alpha).
+    raw->SetDataSize(sizeof(SglEluTilingData));
+    context->SetBlockDim(blockDim);
+    context->SetTilingKey(0);
+    workspace[0] = 0;
+    return ge::GRAPH_SUCCESS;
+}
+}  // namespace optiling
 
-    // Define block count
-    uint32_t blockDim = 8;
-
-    // Compute total element count
-    uint32_t totalLength = 1;
-    for (uint32_t size : x.sizes()) {
-        totalLength *= size;
+namespace ops {
+static ge::graphStatus InferShape(gert::InferShapeContext *context)
+{
+    const auto *xShape = context->GetInputShape(0);
+    auto *yShape = context->GetOutputShape(0);
+    if (!xShape || !yShape) {
+        return ge::GRAPH_FAILED;
     }
-
-    // Launch kernel via EXEC_KERNEL_CMD macro
-    EXEC_KERNEL_CMD(helloworld, blockDim, x, y, z, totalLength);
-    return z;
+    *yShape = *xShape;
+    return ge::GRAPH_SUCCESS;
+}
+static ge::graphStatus InferDataType(gert::InferDataTypeContext *context)
+{
+    context->SetOutputDataType(0, context->GetInputDataType(0));
+    return ge::GRAPH_SUCCESS;
 }
 
-} // namespace npu_kernel
-} // namespace sglang
+class SglElu : public OpDef {
+public:
+    explicit SglElu(const char *name) : OpDef(name)
+    {
+        this->Input("x")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND});
+        this->Attr("alpha").AttrType(OPTIONAL).Float(1.0f);
+        this->Output("y")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND});
+        this->SetInferShape(InferShape).SetInferDataType(InferDataType);
+        this->AICore().SetTiling(optiling::TilingElu);
+        for (const auto *config : SGL_CANN_CONFIGS) {
+            this->AICore().AddConfig(config);
+        }
+    }
+};
+
+OP_ADD(SglElu);
+}  // namespace ops
 ```
 
 **Key points:**
 
-- The namespace must be `sglang::npu_kernel`.
-- Function signatures follow the pattern
-  `at::Tensor <op_name>(const at::Tensor &input, ...)`.
-- For operators with multiple outputs, use
-  `std::tuple<at::Tensor, at::Tensor, ...>` or non-const reference parameters.
+- The `CANN_OP_TYPE` (`SglElu`) drives the generated ACLNN interfaces
+  (`aclnnSglEluGetWorkspaceSize`, `aclnnSglElu`) and headers
+  (`aclnn_sgl_elu.h`).
+- Each `DataType` list entry is a dtype combination, so the SDK compiles the
+  kernel per declared combination. `SGL_CANN_CONFIGS` covers every compute unit
+  of the selected architecture.
+- Attribute order in the generated ACLNN interface is inputs, attributes,
+  outputs — the Torch adapter must match it.
 
-### Step 4: Declare the C++ Interface (include/sgl_kenel_npu_ops.h)
+### Step 4: Register the PyTorch Custom Operator (torch_adapter.cpp)
 
-Add the operator function declaration in `include/sgl_kenel_npu_ops.h`:
-
-```cpp
-// include/sgl_kenel_npu_ops.h
-namespace sglang {
-namespace npu_kernel {
-
-at::Tensor helloworld(const at::Tensor &x, const at::Tensor &y);
-
-} // namespace npu_kernel
-} // namespace sglang
-```
-
-### Step 5: Register the PyTorch Custom Operator (pytorch_extensions.cpp)
-
-Register the operator in `csrc/pytorch_extensions.cpp` in two steps: define the
-schema and bind the implementation.
+The Torch adapter validates inputs, allocates the output, queries and runs the
+generated ACLNN interface on the current NPU stream, and declares the
+`torch.ops.npu` schema. No shared registration file needs editing.
 
 ```cpp
-// csrc/pytorch_extensions.cpp
+// csrc/examples/elu/torch_adapter.cpp (excerpt)
+#include "aclnn_runtime.h"
+#include "aclnn_sgl_elu.h"
+
 namespace {
+at::Tensor elu(const at::Tensor &x, double alpha)
+{
+    TORCH_CHECK(x.device().type() == c10::DeviceType::PrivateUse1, "x must be on an NPU");
+    // Validate dtype, rank, contiguity, alpha, and ND format, then:
+    auto y = at_npu::native::empty_with_format(x.sizes(), x.options(), ACL_FORMAT_ND, true);
 
-// 1. Define operator schema (used by torch.compile, etc.)
+    static auto query = reinterpret_cast<decltype(&aclnnSglEluGetWorkspaceSize)>(
+        sgl_cann::op_api_symbol("aclnnSglEluGetWorkspaceSize"));
+    static auto execute = reinterpret_cast<decltype(&aclnnSglElu)>(
+        sgl_cann::op_api_symbol("aclnnSglElu"));
+    const auto dtype = x.scalar_type() == at::kFloat ? ACL_FLOAT : ACL_FLOAT16;
+    auto xDesc = sgl_cann::tensor_descriptor(x, dtype);
+    auto yDesc = sgl_cann::tensor_descriptor(y, dtype);
+    uint64_t workspaceSize = 0;
+    aclOpExecutor *executor = nullptr;
+    // Argument order: inputs, attributes, outputs.
+    auto status = query(xDesc.get(), static_cast<float>(alpha), yDesc.get(), &workspaceSize, &executor);
+    // Allocate workspace, record streams, and run execute() via OpCommand::RunOpApi.
+    // ...
+    return y;
+}
+}  // namespace
+
 TORCH_LIBRARY_FRAGMENT(npu, m)
 {
-    m.def("helloworld(Tensor x, Tensor y) -> Tensor");
-    // ... other operator schemas ...
+    m.def("elu(Tensor x, float alpha=1.0) -> Tensor");
 }
-
-// 2. Bind implementation for the PrivateUse1 device (i.e., NPU)
 TORCH_LIBRARY_IMPL(npu, PrivateUse1, m)
 {
-    m.impl("helloworld", TORCH_FN(sglang::npu_kernel::helloworld));
-    // ... other operator implementations ...
+    m.impl("elu", &elu);
 }
-
-} // namespace
 ```
 
-**Schema conventions:**
+**Key points:**
 
 - The namespace is fixed to `npu`. In SGLang, operators are called via
   `torch.ops.npu.<op_name>()`.
-- Output tensor parameters use the `Tensor(a!)` mutating annotation.
-- Optional parameters use the `Tensor?` annotation, with `c10::optional<T>`
-  handling in the impl.
-- For detailed schema syntax, see the
+- The device name is fixed to `PrivateUse1` (PyTorch NPU backend identifier).
+- Keep the input/output descriptors, tensor handles, and workspace alive until
+  the async launch completes (`record_stream` and lambda capture).
+- For schema syntax, see the
   [PyTorch Custom Ops Schema Reference](https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/native/README.md#func).
 
-**Implementation binding rules:**
+### Step 5: Declare the Operator in CMake
 
-- The device name is fixed to `PrivateUse1` (PyTorch NPU backend identifier).
-- Use the `TORCH_FN` macro to bind to the implementation function.
-- For complex operators with optional parameters, use lambda expressions to
-  unpack the arguments.
-
-### Step 6: Update the Build Configuration (csrc/CMakeLists.txt)
-
-Add the new operator's source files to `csrc/CMakeLists.txt`:
-
-**For operators not requiring workspace** (simple operators), add kernel source
-to `no_workspace_kernel`:
+New operators are registered with `sgl_register_operator()` in a per-operator
+`CMakeLists.txt` under a registered domain directory. All domain directories
+except `data_move` call `sgl_discover_operators()` from their `CMakeLists.txt`, so
+CMake discovers direct operator children automatically; no shared source list
+needs editing. The `data_move` domain registers its operators directly with
+`sgl_register_operator()` (some share adapter and source files). See the upstream
+[CMake declaration reference](https://github.com/sgl-project/sgl-kernel-npu/blob/main/docs/developer_guide/csrc_operator_cmake.md)
+for all fields and execution units (`AICORE`, `AICPU`, `HOST`, `CCE`).
 
 ```cmake
-ascendc_library(no_workspace_kernel STATIC
-    # ... existing kernel files ...
-    ${PROJECT_OP_SRC_BASE}/<op_name>/op_kernel/<op_name>_kernel.cpp
+# csrc/examples/elu/CMakeLists.txt
+sgl_register_operator(
+    ID elu
+    EXECUTION_UNIT AICORE
+    CANN_OP_TYPE SglElu
+    TORCH_ADAPTER torch_adapter.cpp
+    SUPPORTED_ARCHS 2201
+    OPDEF_SOURCES op_host/elu.cpp
+    INFER_SOURCES op_host/elu.cpp
+    TILING_SOURCES op_host/elu.cpp
+    KERNEL_SOURCES op_kernel/kernel_elu.cpp
 )
 ```
 
-**For operators requiring workspace** (complex operators), add kernel source to
-`workspace_kernel`; this target is compiled with the `-DHAVE_WORKSPACE -DHAVE_TILING`
-flags:
+- `ID` is the identifier passed to `setup.py --ops`.
+- `SUPPORTED_ARCHS` lists only the architectures that were actually validated
+  (`2201` for A2/A3, `3510` for A5). Use `sgl_register_operator_variant()` to
+  supply architecture-specific kernel sources.
+- `TORCH_ADAPTER` points to the file that declares and binds the
+  `torch.ops.npu.<op_name>` schema with `TORCH_LIBRARY_FRAGMENT` /
+  `TORCH_LIBRARY_IMPL`; no shared `csrc/pytorch_extensions.cpp` edit is required.
+- The domain directory must be registered in `csrc/cmake/domains.cmake`. For
+  AICORE operators, use a CANN domain such as `examples`, `activation`,
+  `attention`, `sampler`, `mamba`, `speculative`, or `mem_cache`; `norm` and
+  `data_move` are HOST domains.
 
-```cmake
-ascendc_library(workspace_kernel STATIC
-    # ... existing kernel files ...
-    ${PROJECT_OP_SRC_BASE}/<op_name>/op_kernel/<op_name>_kernel.cpp
-)
+<Note>
+The legacy `no_workspace_kernel` / `workspace_kernel` targets and the `OP_SRCS`
+list live in `cmake/legacy_kernels.cmake`. They are built by
+`bash build.sh -a kernels` and also by `bash build.sh` with no arguments (the
+`all` target) on arch 2201; `csrc/CMakeLists.txt` includes that file only when
+`csrc` is built as part of the repository-root CMake project. Do not add new
+operators there.
+</Note>
 
-ascendc_compile_definitions(workspace_kernel PRIVATE
-    -DHAVE_WORKSPACE
-    -DHAVE_TILING
-)
+### Step 6: Expose the Python API
+
+Add the implementation and public API under the matching domain so Python code
+imports it from `sgl_kernel_npu.operators.<domain>`. Register both the native
+backend and an independent `torch_native` reference, and restrict the native
+backend to architectures it actually supports:
+
+```python
+# python/sgl_kernel_npu/sgl_kernel_npu/operators/examples/elu.py
+import torch
+
+from ..utils.generation import Generation
+from ..utils.registry import get_impl_by_name, register_impl, register_operator
+
+_IMPL_NAME = "examples.elu"
+_A2_A3_ONLY = {Generation.ARCH22}
+
+
+@register_impl(_IMPL_NAME, "auto", supported_generations=_A2_A3_ONLY)
+@register_impl(_IMPL_NAME, "ascendc", supported_generations=_A2_A3_ONLY)
+def _ascendc_impl(x, alpha):
+    return torch.ops.npu.elu(x, float(alpha))
+
+
+@register_impl(_IMPL_NAME, "torch_native")
+def _torch_native_impl(x, alpha):
+    from ...implementation.torch_native.examples.elu import elu as reference
+    return reference(x, alpha)
+
+
+@register_operator(_IMPL_NAME)
+def elu(x, alpha=1.0, *, impl="auto"):
+    # Validate x and alpha, then dispatch by impl.
+    return get_impl_by_name(_IMPL_NAME, impl)(x, alpha)
 ```
 
-**Add host source files to `OP_SRCS`:**
+Export `elu` from `operators/examples/__init__.py` and provide the independent
+reference in
+`implementation/torch_native/examples/elu.py`. Use `impl="auto"` for the default
+backend and keep `impl` keyword-only.
 
-```cmake
-FILE(GLOB OP_SRCS
-    # ... existing host files ...
-    ${PROJECT_OP_SRC_BASE}/<op_name>/op_host/<op_name>.cpp
-)
-```
+### Step 7: Build, Install, and Test
 
-### Step 7: Build
-
-Build following the steps in the
-[python/sgl_kernel_npu/README.md](https://github.com/sgl-project/sgl-kernel-npu/blob/main/python/sgl_kernel_npu/README.md):
+Build with the repository-root `setup.py` following the
+[build guide](https://github.com/sgl-project/sgl-kernel-npu/blob/main/docs/build.md):
 
 ```bash
 cd sgl-kernel-npu
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
-# Build all modules
-bash build.sh
+# Build only your operator while developing
+python3 setup.py --make-clean --arch-version 2201 \
+  --ops elu --without-third-party
+
+# Or build everything supported for the architecture
+python3 setup.py --arch-version 2201
 
 # Install the sgl_kernel_npu wheel
-pip install output/sgl_kernel_npu*.whl
+python3 -m pip install --force-reinstall --no-deps output/sgl_kernel_npu-*.whl
 ```
 
-The compiled `libsgl_kernel_npu.so` is copied into
-`python/sgl_kernel_npu/sgl_kernel_npu/lib/` and loaded by the Python package.
+`--arch-version` is required for builds and `--plan` (except standalone `--make-clean`):
+`2201` targets A2/A3 (arch22) and `3510` targets A5 (arch35). Use `--make-clean`
+when changing the architecture or native operator selection in the same checkout.
+The wheel stages `libsgl_kernel_npu.so` into the package's `lib/` directory, where
+the Python package loads it.
 
-## Developing Triton Operators
+Test the public API through the shared accuracy/performance helpers, as shown in
+`tests/python/operators/examples/test_elu.py`:
 
-Triton operators are located under `python/sgl_kernel_npu/sgl_kernel_npu/`,
-organized by function category:
+```python
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("torch_npu")
+
+from tests.python.utils.accuracy import check_accuracy
+from tests.python.utils.performance import check_performance
+
+perf_shape = [(1, 4096)]
+
+
+def generate_data(shape, dtype):
+    x = torch.randn(shape, dtype=dtype, device="npu")
+    return (x,)
+
+
+@pytest.mark.parametrize(
+    "shape, dtype",
+    [
+        pytest.param((1, 4096), torch.float32, id="llm-activation-width-4096"),
+        pytest.param((7, 1025), torch.float16, id="unaligned-tail-1025"),
+    ],
+)
+def test_elu(shape, dtype):
+    from sgl_kernel_npu.operators.examples import elu
+
+    (x,) = generate_data(shape, dtype)
+    executor = check_accuracy(elu, args=(x,), kwargs={"alpha": 1.0})
+    check_performance(executor, enable_perf=shape in perf_shape)
+```
+
+```bash
+python -m pytest tests/python/operators/examples/test_elu.py --skip-acc-check=false --enable-perf=false -v -s
+```
+
+<Note>
+`bash build.sh -a kernels` builds the deprecated legacy kernel wheel. Running
+`bash build.sh` without arguments selects `all`, which includes that wheel on
+arch 2201; `all` is unsupported on arch 3510. The `deepep`, `memory-saver`, and
+`attentions` targets remain current for those components. Use `setup.py` for new
+operators, not `build.sh`.
+</Note>
+
+## Developing Python Operators
+
+The Python package is split into a public `operators/` layer and a backend
+`implementation/` layer:
 
 ```text
 python/sgl_kernel_npu/sgl_kernel_npu/
-├── attention/     # Attention (decode_attention, sinks_attention)
-├── norm/          # Normalization (rmsnorm, fused_qk_norm, l1_norm)
-├── activation/    # Activation (swiglu_oai, swiglu_quant)
-├── fla/           # Linear attention (chunk, cumsum, wy_fast)
-├── mamba/         # Mamba-related (causal_conv1d, state_update)
-├── moe/           # MoE-related (mul_add, zero_experts)
-└── sample/        # Speculative decoding (verify_tree_greedy)
+├── operators/              # Public Python APIs by domain
+│   ├── attention/          # Attention (paged_attention, flash_mla, ...)
+│   ├── norm/               # Normalization (rmsnorm_bias, split_qkv_rmsnorm_rope, ...)
+│   ├── activation/         # Activation (swiglu_oai, swiglu_quant, ...)
+│   ├── mamba/              # Mamba (causal_conv1d, ...)
+│   ├── moe/                # MoE (moe_gating_top_k, ...)
+│   ├── sample/             # Sampling (top_k_renorm_prob, ...)
+│   ├── speculative/        # Speculative decoding (build_tree, verify_tree_greedy, ...)
+│   └── ...
+├── implementation/         # Backend implementations
+│   ├── triton/             # Triton kernels, organized by domain
+│   ├── torch_native/       # Independent PyTorch reference implementations
+│   ├── cannbot-dsl/        # Vendored CANNBot-DSL kernels
+│   └── ...
+└── ...                     # Legacy top-level modules (deprecated)
 ```
 
 **Development steps:**
 
-1. Create a new `.py` file in the appropriate category subdirectory.
-2. Write the kernel using the Triton language, using existing operators in the
-   same directory as templates.
-3. Export functions in the corresponding `__init__.py` if needed.
-4. Write tests under `tests/python/sgl_kernel_npu/`.
+1. Put the Triton kernel in `implementation/triton/<domain>/<op_name>.py`.
+2. Add the public API in `operators/<domain>/<op_name>.py`: register the Triton
+   implementation (and an independent `torch_native` reference) and expose the
+   function with keyword-only `impl="auto"`, as shown in the upstream
+   [contribution guide](https://github.com/sgl-project/sgl-kernel-npu/blob/main/docs/developer_guide/contribution_guide.md).
+3. Export the function from `operators/<domain>/__init__.py`.
+4. Write tests under `tests/python/operators/<domain>/test_<op_name>.py`.
 
 **Note:** Many Triton operators are adapted from SGLang's GPU Triton kernels
-(e.g., comments in `fla/utils.py` note the original source). Pay special
-attention to differences between NPU and GPU when adapting.
+(e.g., comments in `implementation/triton/...` note the original source). Pay
+special attention to differences between NPU and GPU when adapting.
+
+New operators must be exposed as public APIs under `sgl_kernel_npu.operators`;
+SGLang imports operators from `sgl_kernel_npu.operators.<domain>`. The only
+remaining production imports of legacy top-level modules use
+`sgl_kernel_npu.sparsity_driven_kv_offload` (`fused_manager.py` and
+`fp8_kv_manager.py`). Do not add new legacy imports.
 
 ## Integrating Operators into SGLang
 
@@ -370,42 +565,70 @@ the kernel, registering the torch op, building), and installing the
 import torch
 import sgl_kernel_npu  # Importing the package triggers libsgl_kernel_npu.so loading
 
-# The helloworld kernel reads input tensors as fp16
+# The ELU kernel accepts fp16 or fp32 tensors
 x = torch.randn(2048, dtype=torch.float16, device="npu")
-y = torch.randn(2048, dtype=torch.float16, device="npu")
 
 # Call the operator
-result = torch.ops.npu.helloworld(x, y)
+result = torch.ops.npu.elu(x, 1.0)
 ```
 
-Real-world usage in SGLang (from `sglang/srt/speculative/eagle_utils.py`):
+Or use the public Python API, which also provides the `torch_native` reference:
 
 ```python
-torch.ops.npu.build_tree_kernel_efficient(
-    parent_list, selected_index, verified_seq_len, tree_mask,
-    positions, retrive_index, retrive_next_token,
-    retrive_next_sibling, topk, depth, draft_token_num, tree_mask_mode
+from sgl_kernel_npu.operators.examples import elu
+
+result = elu(x, alpha=1.0)
+```
+
+Real-world usage in SGLang (from `python/sglang/kernels/ops/speculative/spec_tree.py`):
+
+```python
+from sgl_kernel_npu.operators.speculative import build_tree
+
+build_tree(
+    parent_list.to(dtype=torch.int64),
+    top_scores_index,
+    seq_lens,
+    tree_mask,
+    positions,
+    retrieve_index,
+    retrieve_next_token,
+    retrieve_next_sibling,
+    topk,
+    spec_steps,
+    num_verify_tokens,
+    tree_mask_mode,
 )
 ```
 
-### Triton Operator Integration
+### Python Operator Integration
 
-Import and call directly via Python:
-
-```python
-from sgl_kernel_npu.attention.decode_attention import decode_attention_fwd
-from sgl_kernel_npu.norm.rmsnorm_bias import rmsnorm_bias
-from sgl_kernel_npu.mamba.causal_conv1d import causal_conv1d_fwd
-
-# Direct function call
-output = decode_attention_fwd(q, k, v, ...)
-```
-
-Real-world usage in SGLang (from `sglang/srt/models/llama.py`):
+Import the public API from `sgl_kernel_npu.operators.<domain>` and call it
+directly via Python:
 
 ```python
-from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
+from sgl_kernel_npu.operators.attention import paged_attention
+from sgl_kernel_npu.operators.mamba import causal_conv1d
+from sgl_kernel_npu.operators.norm import rmsnorm_bias
+
+# Direct function call; impl="auto" selects the default backend
+output = rmsnorm_bias(x, weight, bias, eps=1e-6)
 ```
+
+Real-world usage in SGLang (from `python/sglang/srt/models/llama.py`):
+
+```python
+from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
+```
+
+Tree-based speculative decoding operators such as `build_tree` and
+`verify_tree_greedy` are exposed publicly under
+`sgl_kernel_npu.operators.speculative`. Import them from that package instead of
+using the legacy `build_tree_efficient_native` / `verify_tree_greedy_native` in
+top-level `speculative.py` or `verify_tree_greedy` in `sample/verify_tree_greedy.py`.
+Speculative sampling helpers such as
+`markov_sample_step_triton` are still available from
+`sgl_kernel_npu.operators.sample`.
 
 ### sgl-kernel-npu Wheel Update Process
 
@@ -415,53 +638,39 @@ require a multi-PR workflow:
 1. **Submit sgl-kernel-npu PR**: Add/modify operators in the sgl-kernel-npu
    repository, ensuring all tests pass.
 2. **Bump sgl-kernel-npu version**: Update the version number in sgl-kernel-npu.
-   Merging triggers an automatic PyPI release.
+   Publishing a GitHub release triggers the release workflow, which builds the
+   release packages and attaches them to that GitHub release (there is no PyPI
+   package).
 3. **Reference the new version in SGLang**:
-   - Update the `sgl-kernel-npu` version requirement in SGLang's
-     `python/pyproject.toml`.
+   - Update the `SGLANG_KERNEL_NPU_TAG` argument in
+     [`docker/npu.Dockerfile`](https://github.com/sgl-project/sglang/blob/main/docker/npu.Dockerfile)
+     and the `SGLANG_KERNEL_NPU_TAG` default in
+     [`scripts/ci/npu/npu_ci_install_dependency.sh`](https://github.com/sgl-project/sglang/blob/main/scripts/ci/npu/npu_ci_install_dependency.sh)
+     to the new sgl-kernel-npu release tag.
+   - Also update the `SGLANG_KERNEL_NPU_TAG` build-arg in
+     [`.github/workflows/release-docker-npu.yml`](https://github.com/sgl-project/sglang/blob/main/.github/workflows/release-docker-npu.yml)
+     and
+     [`.github/workflows/release-docker-npu-nightly.yml`](https://github.com/sgl-project/sglang/blob/main/.github/workflows/release-docker-npu-nightly.yml),
+     which override the Dockerfile default.
    - Use the new operator in SGLang code.
 
 If not urgent, you can wait for a regular release (typically within one week).
 
 ## Writing Unit Tests
 
-Each operator needs a corresponding unit test under
-`tests/python/sgl_kernel_npu/`, using Python's `unittest` framework.
-
-Test file naming convention: `test_<op_name>.py`
-
-```python
-# tests/python/sgl_kernel_npu/test_helloworld.py
-import unittest
-import torch
-import sgl_kernel_npu
-
-class TestHelloworld(unittest.TestCase):
-    def test_helloworld_basic(self):
-        x = torch.randn(2048, dtype=torch.float16, device="npu")
-        y = torch.randn(2048, dtype=torch.float16, device="npu")
-
-        z = torch.ops.npu.helloworld(x, y)
-        expected = x + y
-
-        torch.testing.assert_close(z, expected)
-
-if __name__ == "__main__":
-    unittest.main()
-```
-
-Run tests:
-
-```bash
-python tests/python/sgl_kernel_npu/test_helloworld.py
-```
+Each operator needs a corresponding test under `tests/python/operators/<domain>/`,
+using pytest and the shared accuracy/performance helpers. Test file naming
+convention: `test_<op_name>.py`. See
+[`tests/python/README.md`](https://github.com/sgl-project/sgl-kernel-npu/blob/main/tests/python/README.md)
+and `tests/python/operators/examples/test_elu.py`.
 
 **Testing checklist:**
 
-- Cover typical input shapes (power-of-2 sizes and non-standard sizes).
-- Cover different data types (bf16 / fp16, etc.).
+- Import the operator through its public API (`sgl_kernel_npu.operators.<domain>`), not a backend module.
+- Cover typical input shapes (production widths and unaligned tails) and every supported dtype.
 - For operators with in-place behavior, verify correctness of output tensors.
-- Compare against PyTorch native computation to verify accuracy.
+- Compare against the independent `torch_native` reference to verify accuracy.
+- Check accuracy first, then performance; select performance shapes with a separate `perf_shape` list.
 
 ## Code Style
 
@@ -482,11 +691,14 @@ submitting a PR.
 
 ### C++ Code Style
 
-- Use the C++17 standard.
-- Place all operator implementations under the `sglang::npu_kernel` namespace.
+- Use C++17 (or C++20 when building against PyTorch 2.14 or newer).
 - Follow existing code style; format using `.clang-format`.
-- Use `TORCH_CHECK` for error checking (not the standard GE `OP_ADD` macros).
-- Do not include unnecessary GE registration code (e.g., `OP_ADD()` macros).
+- Use `TORCH_CHECK` for error checking in Torch adapters.
+- Keep the operator's OpDef, inference, tiling, kernel, and Torch adapter in its
+  own `csrc/<domain>/<op_name>/` directory; do not edit shared framework files.
+- The legacy `sglang::npu_kernel` namespace and the legacy guidance to avoid GE
+  `OP_ADD()` macros apply only to the `pytorch_extensions.cpp` flow. Declarative
+  operators register their OpDef with `OP_ADD()` in `op_host`.
 
 ### Python Code Style
 
@@ -494,6 +706,9 @@ submitting a PR.
 - Use snake_case for file and function names.
 - When adapting from SGLang GPU code, note the original source in the file
   header.
+- Expose new operators from `sgl_kernel_npu.operators.<domain>` with keyword-only
+  `impl="auto"`; to make Ascend C the default, move the `auto` registration to the
+  Ascend C implementation.
 
 ### General Principles
 
@@ -533,5 +748,6 @@ submitting a PR.
 - [SGL-Kernel-NPU Contribution Guide](https://github.com/sgl-project/sgl-kernel-npu/blob/main/docs/developer_guide/contribution_guide.md)
 - [Ascend C Kernel Development Guide](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/850alpha001/opdevg/Ascendcopdevg/atlas_ascendc_10_0001.html)
 - [PyTorch Custom Ops Schema Reference](https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/native/README.md#func)
-- [helloworld Example Operator](https://github.com/sgl-project/sgl-kernel-npu/tree/main/csrc/helloworld)
+- [ELU Example Operator](https://github.com/sgl-project/sgl-kernel-npu/tree/main/csrc/examples/elu)
+- [ELU Operator Tutorial](https://github.com/sgl-project/sgl-kernel-npu/blob/main/docs/developer_guide/ascendc_operator_tutorial.md)
 - [SGLang Contribution Guide](/docs/hardware-platforms/ascend-npus/development/contribution_guide)

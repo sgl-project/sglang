@@ -23,8 +23,12 @@ from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
+    PrefillServerInfo,
 )
+from sglang.srt.disaggregation.common.header import TransportId, WireCodec
+from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
 from sglang.srt.disaggregation.common.staging_handler import DecodeStagingHandler
+from sglang.srt.disaggregation.decode import _AsyncMetadataSender
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
@@ -35,7 +39,9 @@ from sglang.srt.disaggregation.nixl.conn import (
 )
 from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.srt.runtime_context import get_context
+from sglang.test.mooncake_utils import attach_mooncake_transport
 from sglang.test.mori_stub import mori_stub
+from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -79,7 +85,13 @@ class _FetchingReceiver(_ConcreteReceiver):
         self, prefill_dp_rank, prefill_cp_rank, target_tp_rank, target_pp_rank
     ):
         self.fetch_count += 1
-        return {"rank_ip": "10.0.0.1", "rank_port": 2001, "pp_rank": target_pp_rank}
+        # the real fetch stamps each row with its reply's generation
+        return {
+            "rank_ip": "10.0.0.1",
+            "rank_port": 2001,
+            "pp_rank": target_pp_rank,
+            "generation": 0,
+        }
 
     def _register_kv_args(self):
         return True
@@ -101,6 +113,18 @@ def _fetching_receiver(connection_pool):
     receiver.target_pp_ranks = [0]
     receiver._connection_pool_entries = {}
     receiver.fetch_count = 0
+    # init() sets it first; a real PrefillServerInfo so fields main's code
+    # reads but this test does not set keep their dataclass defaults.
+    receiver.prefill_info = PrefillServerInfo(
+        attn_tp_size=1,
+        attn_cp_size=1,
+        dp_size=1,
+        pp_size=1,
+        page_size=None,
+        kv_cache_dtype=None,
+        follow_bootstrap_room=False,
+        generation=0,
+    )
     return receiver
 
 
@@ -146,6 +170,7 @@ class TestReceiverConnectionPool(CustomTestCase):
         receiver.bootstrap_addr = "prefill:8998"
         receiver.prefill_info = prefill_info
         receiver.kv_mgr.prefill_info_table = prefill_info_table
+        receiver.kv_mgr._note_prefill_generation = Mock()
         receiver.invalidate_cached_bootstrap_infos()
         self.assertIs(prefill_info_table["prefill:8998"], prefill_info)
 
@@ -160,7 +185,9 @@ class TestReceiverConnectionPool(CustomTestCase):
             payload = {"rank_ip": "10.0.0.2", "rank_port": 2002}
             if remote_policy is not None:
                 payload["watermark_policy"] = remote_policy
-            resp = SimpleNamespace(status_code=200, json=lambda p=payload: dict(p))
+            resp = SimpleNamespace(
+                status_code=200, headers={}, json=lambda p=payload: dict(p)
+            )
             session = SimpleNamespace(get=lambda *args, **kwargs: resp)
             with patch(
                 "sglang.srt.disaggregation.common.conn._get_bootstrap_session",
@@ -233,6 +260,33 @@ class TestReceiverControlMessages(CustomTestCase):
             engine_desc_blob=b"engine-desc",
             mem_desc_blobs=lambda keys: [mori_descs[key.kind] for key in keys],
         )
+        if backend == "mooncake":
+            attach_mooncake_transport(
+                manager,
+                SimpleNamespace(
+                    batch_register=lambda ptrs, lengths: 0,
+                    get_session_id=lambda: "mooncake-peer",
+                ),
+                kv=manager.kv_args.kv_data_ptrs,
+                aux=manager.kv_args.aux_data_ptrs,
+                state=manager.kv_args.state_data_ptrs,
+                sessions=(),
+            )
+        elif backend == "nixl":
+            manager.enable_unified_memory = False
+            attach_nixl_transport(
+                manager,
+                SimpleNamespace(
+                    name="nixl-peer",
+                    get_agent_metadata=lambda: b"agent-desc",
+                    register_memory=lambda descs, kind: descs,
+                ),
+                gpu_id=manager.kv_args.gpu_id,
+                kv=manager.kv_args.kv_data_ptrs,
+                aux=manager.kv_args.aux_data_ptrs,
+                state=manager.kv_args.state_data_ptrs,
+                peers=(),
+            )
         receiver = CommonKVReceiver(manager, "prefill:8998", 17)
         receiver.required_dst_info_num = 3
         receiver.bootstrap_infos = [
@@ -486,25 +540,72 @@ class TestReceiverControlMessages(CustomTestCase):
                     self.assertEqual(info.dst_kv_layer_ids, [7])
                     continue
                 if backend == "nixl":
-                    frames = frames[1:]
-                    parse_register = nixl_legacy.parse_register
+                    info = nixl_legacy.parse_register(frames[1:]).layout
                 else:
-                    parse_register = mooncake_legacy.parse_register
-                info = parse_register(frames)
-                self.assertEqual(info.dst_aux_item_lens, [64] if exchange else None)
-                self.assertEqual(info.dst_kv_item_lens, [16])
-                self.assertEqual(info.dst_state_item_lens, [[32]])
-                self.assertTrue(info.dst_draft_rows_dcp_collapsed)
+                    info = mooncake_legacy.parse_register(frames).layout
+                reported = (
+                    info.aux_item_lens,
+                    info.kv_item_lens,
+                    info.state_item_lens,
+                    info.draft_rows_dcp_collapsed,
+                )
+                self.assertEqual(
+                    reported, ([64] if exchange else None, [16], [[32]], True)
+                )
                 if backend == "mooncake":
                     self.assertEqual(info.num_draft_entries, 0)
                     # A peer that predates the draft-count field parses None.
-                    legacy_info = parse_register(frames[:-2])
+                    legacy_info = mooncake_legacy.parse_register(frames[:-2]).layout
                     self.assertIsNone(legacy_info.num_draft_entries)
-                    self.assertEqual(legacy_info.dst_kv_item_lens, [16])
-                    with_draft = parse_register(frames[:-2] + [b"1"])
+                    self.assertEqual(legacy_info.kv_item_lens, [16])
+                    with_draft = mooncake_legacy.parse_register(
+                        frames[:-2] + [b"1"]
+                    ).layout
                     self.assertEqual(with_draft.num_draft_entries, 1)
                 if backend == "nixl":
-                    self.assertEqual(info.dst_state_data_lens, [[512]])
+                    self.assertEqual(info.state_data_lens, [[512]])
+
+    def test_async_metadata_delivery_and_failure(self):
+        """The sender delivers real transfer frames and isolates a failed room."""
+        ok, sent = self._make_receiver("mooncake")
+        cancelled, cancelled_frames = self._make_receiver("mooncake")
+        failed, _ = self._make_receiver("mooncake")
+        after, after_frames = self._make_receiver("mooncake")
+        failed.kv_mgr.failure_lock = threading.Lock()
+        failed.kv_mgr.failure_records = {}
+        ok.init_time = 1.0
+        cancelled._send_cancelled = True
+
+        def fail_send(_frames):
+            raise RuntimeError("socket send failed")
+
+        failed._connect_to_bootstrap_server = lambda _: (
+            SimpleNamespace(send_multipart=fail_send),
+            threading.Lock(),
+        )
+        args = (np.array([2, 4], dtype=np.int32),)
+        kwargs = {"aux_index": 9}
+        sender = _AsyncMetadataSender()
+        try:
+            for receiver in (failed, cancelled, ok):
+                sender.submit(receiver, args, kwargs)
+        finally:
+            sender.close()
+        self.assertGreater(ok.init_time, 1.0)
+        self.assertIsNone(ok.conclude_state)
+        self.assertEqual(cancelled_frames, [])
+        self.assertIsNone(cancelled.init_time)
+        self.assertEqual(failed.conclude_state, KVPoll.Failed)
+        self.assertIn(
+            "socket send failed", failed.kv_mgr.failure_records[failed.bootstrap_room]
+        )
+        sender.submit(after, args, kwargs)
+        self.assertIsNotNone(after.init_time)
+        for frames_by_port in (sent, after_frames):
+            self.assertEqual([port for port, _ in frames_by_port], [6000, 6001, 6002])
+            transfer = mooncake_legacy.parse_transfer(frames_by_port[0][1])
+            self.assertEqual(transfer.dst_kv_indices.tolist(), [2, 4])
+            self.assertEqual(transfer.dst_aux_index, 9)
 
     def test_metadata_wire_is_preserved_for_all_peers(self):
         for backend in self.backends:
@@ -566,6 +667,33 @@ class TestReceiverControlMessages(CustomTestCase):
                             )
                         self.assertEqual(frames, expected)
 
+    def test_metadata_publish_restarts_waiting_timeout(self):
+        receiver, _ = self._make_receiver("mooncake")
+        receiver.kv_mgr.waiting_timeout = 5
+        receiver.init_time = 1.0
+        with patch("sglang.srt.disaggregation.common.conn.time.time", return_value=5.0):
+            receiver.send_metadata(np.array([2], dtype=np.int32), aux_index=9)
+        with patch("sglang.srt.disaggregation.common.conn.time.time", return_value=8.0):
+            self.assertIsNone(receiver._check_waiting_timeout())
+
+    def test_cancelled_metadata_send_preserves_cached_bootstrap_infos(self):
+        receiver, _ = self._make_receiver("mooncake")
+        key = "prefill:8998_0_0_0"
+        receiver.kv_mgr.connection_lock = threading.Lock()
+        receiver.kv_mgr.connection_pool = {key: receiver.bootstrap_infos}
+        receiver._connection_pool_entries = dict(receiver.kv_mgr.connection_pool)
+        sock = Mock()
+
+        def connect(_):
+            receiver.conclude_state = KVPoll.Failed
+            return sock, threading.Lock()
+
+        receiver._connect_to_bootstrap_server = connect
+        receiver.send_metadata(np.array([2], dtype=np.int32), aux_index=9)
+
+        sock.send_multipart.assert_not_called()
+        self.assertIs(receiver.kv_mgr.connection_pool[key], receiver.bootstrap_infos)
+
     def test_failed_metadata_send_drops_cached_bootstrap_infos(self):
         """A failed metadata send must make the next request refetch prefill
         bootstrap infos instead of reusing the stale cached ones."""
@@ -604,7 +732,69 @@ class TestCommonReceiverLifecycle(CustomTestCase):
             bootstrap_room=17, status=KVPoll.Success, prefill_rank=4
         )
         self.assertEqual(receiver.poll(), KVPoll.Success)
-        self.assertEqual(manager.prefill_response_tracker[17], {3, 4})
+        self.assertEqual(set(manager.prefill_response_tracker[17]), {3, 4})
+        self.assertIsNone(receiver.kv_transfer_duration_s)
+
+    def test_kv_status_excludes_time_between_chunks(self):
+        for cls, transport in (
+            (MooncakeKVManager, TransportId.MOONCAKE),
+            (NixlKVManager, TransportId.NIXL),
+        ):
+            timed = cls.timed_status_version
+            for version in (
+                LEGACY_WIRE,
+                WireVersion(1, timed - 1),
+                WireVersion(1, timed),
+            ):
+                with self.subTest(transport=transport, version=version):
+                    sender, manager = _manager(cls), _manager(cls)
+                    sender._prefill_unique_rank = lambda: 3
+                    sender.wire_codec = manager.wire_codec = WireCodec(
+                        transport=transport,
+                        versions=cls.supported_versions,
+                        bodies=cls.wire_bodies,
+                    )
+                    receiver = CommonKVReceiver(manager, "prefill:8998", 17)
+                    manager.required_prefill_response_num_table[17] = 1
+                    manager.update_status(17, KVPoll.WaitingForInput)
+                    record = sender.send_record(17)
+                    # Two sends of 2 ms and 3 ms, with suffix computation between them.
+                    with patch(
+                        "sglang.srt.disaggregation.common.conn.time.perf_counter",
+                        side_effect=[1.002, 10.003],
+                    ):
+                        record.record_kv_send(1.0)
+                        record.record_kv_send(10.0)
+                    frames = sender._encode_kv_status_message(
+                        bootstrap_room=17,
+                        status=KVPoll.Success,
+                        failure_reason=None,
+                        version=version,
+                    )
+                    manager._on_decode_inbound(manager._parse_decode_inbound(frames))
+                    self.assertEqual(receiver.poll(), KVPoll.Success)
+                    if version.transport_ver == timed:
+                        self.assertAlmostEqual(receiver.kv_transfer_duration_s, 0.005)
+                    else:
+                        self.assertIsNone(receiver.kv_transfer_duration_s)
+                    receiver.clear()
+                    self.assertIsNone(receiver.kv_transfer_duration_s)
+
+    def test_kv_duration_requires_all_ranks_and_uses_slowest(self):
+        for slow in (None, 0.008):
+            receiver, manager = self._make_receiver()
+            manager.required_prefill_response_num_table[17] = 2
+            for rank, duration in ((3, 0.005), (3, 0.030), (4, slow)):
+                manager.apply_prefill_status(
+                    bootstrap_room=17,
+                    status=KVPoll.Success,
+                    prefill_rank=rank,
+                    kv_transfer_duration_s=duration,
+                )
+                if rank == 3:
+                    self.assertIsNone(receiver.kv_transfer_duration_s)
+            self.assertEqual(receiver.poll(), KVPoll.Success)
+            self.assertEqual(receiver.kv_transfer_duration_s, slow)
 
     def test_chunk_ready_round_trip(self):
         _, manager = self._make_receiver()

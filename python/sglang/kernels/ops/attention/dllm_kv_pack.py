@@ -18,6 +18,7 @@ def _pack_kv(
     KD,
     VD,
     CU,
+    NUM_ROWS,
     H: tl.constexpr,
     D: tl.constexpr,
     KS: tl.constexpr,
@@ -30,7 +31,9 @@ def _pack_kv(
     VBH: tl.constexpr,
     TILE: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid % NUM_ROWS
+    tile = pid // NUM_ROWS
     qs = tl.load(QO + row).to(tl.int64)
     qe = tl.load(QO + row + 1).to(tl.int64)
     ps = tl.load(KI + row).to(tl.int64)
@@ -38,37 +41,41 @@ def _pack_kv(
     prefix = pe - ps
     length = prefix + qe - qs
     start = ps + qs
-    offsets = tl.program_id(1).to(tl.int64) * TILE + tl.arange(0, TILE)
+    if tile == 0:
+        tl.store(CU + row, start)
+        if row == NUM_ROWS - 1:
+            tl.store(CU + row + 1, pe + qe)
+    base_off = tile * TILE
+    if base_off >= length * (H * D):
+        return
+    offsets = base_off + tl.arange(0, TILE)
     token, head, channel = offsets // (H * D), offsets // D % H, offsets % D
     slot = tl.load(IDS + ps + token, token < prefix, other=0).to(tl.int64)
     kp = tl.load(KB + slot * KBS + head * KBH + channel, token < prefix, other=0)
     vp = tl.load(VB + slot * VBS + head * VBH + channel, token < prefix, other=0)
-    current = qs + token - prefix
-    kc = tl.load(
-        K + current * KS + head * KH + channel,
-        (token >= prefix) & (token < length),
-        other=0,
-    )
-    vc = tl.load(
-        V + current * VS + head * VH + channel,
-        (token >= prefix) & (token < length),
-        other=0,
-    )
+    cur = token >= prefix
+    cur_idx = tl.where(cur, token - prefix, 0)
+    cur_m = cur & (token < length)
+    kc = tl.load(K + (qs + cur_idx) * KS + head * KH + channel, cur_m, other=0)
+    vc = tl.load(V + (qs + cur_idx) * VS + head * VH + channel, cur_m, other=0)
     tl.store(
         KD + start * H * D + offsets, tl.where(token < prefix, kp, kc), token < length
     )
     tl.store(
         VD + start * H * D + offsets, tl.where(token < prefix, vp, vc), token < length
     )
-    if tl.program_id(1) == 0:
-        tl.store(CU + row, start)
-        if row == tl.num_programs(0) - 1:
-            tl.store(CU + row + 1, pe + qe)
 
 
 def pack_prefix_current(k, v, kb, vb, qo, ki, ids, kd, vd, cu, max_length):
     h, d = k.shape[1:]
-    _pack_kv[(qo.numel() - 1, triton.cdiv(max_length * h * d, 1024))](
+    num_rows = qo.numel() - 1
+    if max_length == 0:
+        cu.zero_()
+        return
+    if num_rows <= 0:
+        return
+    num_tiles = triton.cdiv(max_length * h * d, 1024)
+    _pack_kv[(num_tiles * num_rows,)](
         k,
         v,
         kb,
@@ -79,6 +86,7 @@ def pack_prefix_current(k, v, kb, vb, qo, ki, ids, kd, vd, cu, max_length):
         kd,
         vd,
         cu,
+        num_rows,
         h,
         d,
         k.stride(0),
@@ -89,5 +97,5 @@ def pack_prefix_current(k, v, kb, vb, qo, ki, ids, kd, vd, cu, max_length):
         kb.stride(1),
         vb.stride(0),
         vb.stride(1),
-        TILE=1024,
+        1024,
     )

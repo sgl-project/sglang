@@ -42,10 +42,10 @@ import threading
 import time
 from array import array
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
 from types import SimpleNamespace
 from typing import Any, Optional
 
+import msgspec
 import torch
 
 from sglang.srt.disaggregation.base import KVPoll
@@ -87,8 +87,7 @@ POISON_SENTINEL = -1.0
 POLICIES = ("direct", "full_storage", "split", "auto")
 
 
-@dataclass(frozen=True)
-class LinkRegime:
+class LinkRegime(msgspec.Struct, frozen=True):
     """Physical hardware bandwidth & latency parameters for link-ratio sensitivity sweeps."""
 
     name: str
@@ -169,8 +168,7 @@ def _fill_kv_pattern_inplace(
     return int((n_cols + k_max + k_max * n_cols) * 4)
 
 
-@dataclass
-class CellBuffers:
+class CellBuffers(msgspec.Struct):
     """All tensors owned by one measured benchmark cell (100% memory-accounted)."""
 
     prefill_src_kv: torch.Tensor
@@ -1153,7 +1151,8 @@ def _simulate_regime_cell(
             if s_l2 + s_l3 > 0:
                 selector.observe_storage_restore(s_l2, s_l3, dur_storage)
             if d_toks > 0:
-                selector.observe_direct_transfer(d_toks, dur_direct)
+                dr.kv_receiver.kv_transfer_duration_s = dur_direct
+                transfer_q._observe_direct_transfer_done(dr, fill_len)
 
     def _submit_one(idx: int) -> tuple[float, int, int, float]:
         nonlocal l3_free_at, l2_free_at, direct_free_at, prefill_free_at
@@ -1359,7 +1358,9 @@ def run_link_ratio_sensitivity_sweep(
     return {
         "mode": "simulated_link_ratio_sweep",
         "kv_bytes_per_token": kv_bytes_per_token,
-        "regimes": {name: asdict(REGIMES[name]) for name in regime_names},
+        "regimes": {
+            name: msgspec.structs.asdict(REGIMES[name]) for name in regime_names
+        },
         "rows": rows,
     }
 

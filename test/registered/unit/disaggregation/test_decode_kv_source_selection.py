@@ -10,7 +10,6 @@ from unittest.mock import Mock
 
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
@@ -46,7 +45,7 @@ from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 from sglang.test.tree_slots import tree_slots_of
 
 register_cpu_ci(est_time=25, suite="base-a-test-cpu")
@@ -115,6 +114,7 @@ class _CPUController:
 class _QueueHarness(DecodeHiCachePreallocMixin, DecodeHiCacheTransferMixin):
     def __init__(self, cache: UnifiedRadixCache):
         self.tree_cache = cache
+        self._kv_source_selector = DecodeKVSourceSelector()
         self.scheduler = SimpleNamespace(enable_decode_hicache=True)
         self._items = []
         self.transfer_queue = SimpleNamespace(
@@ -251,7 +251,7 @@ def _tp_sync_worker(rank: int, store: str):
             f"rank {rank} expected symmetric abort call, got {aborted}"
         )
 
-        # Round-2 Finding 1(b): Asymmetric L2 hit (0 on rank 0 vs 64 on rank 1) must
+        # Asymmetric L2 hit (0 on rank 0 vs 64 on rank 1) must
         # NOT hang on an early return; both ranks converge cleanly to (0, 0).
         tree_cache.enable_storage = False
         tree_cache.load_back_threshold = 64
@@ -272,7 +272,7 @@ def _tp_sync_worker(rank: int, store: str):
             f"asymmetric L2 hit diverged: {gathered_asym}"
         )
 
-        # Round-2 Finding 1(a)+(b): Asymmetric rate-limiting on rank 1 must preflight
+        # Asymmetric rate-limiting on rank 1 must preflight
         # BEFORE query_storage_hit_length AND BEFORE prefetch_from_storage, leaving
         # 0 operations enqueued on rank 0's worker queue.
         l3_queries = []
@@ -311,7 +311,7 @@ def _tp_sync_worker(rank: int, store: str):
         )
         assert (pm_rl_pre.l2_host_hit_length, pm_rl_pre.l3_storage_hit_length) == (0, 0)
 
-        # Round-3 Finding 1: Staggered PP=2, TP=1 (Stage 0 runs admission completely
+        # Staggered PP=2, TP=1 (Stage 0 runs admission completely
         # BEFORE Stage 1 starts, matching scheduler_pp_mixin.py). Must NOT deadlock
         # on pp_group, must disable decode-side L3 prefetch, and both stages must
         # choose the exact same deterministic L2-only prefix despite divergent EWMA!
@@ -343,7 +343,7 @@ def _tp_sync_worker(rank: int, store: str):
             has_ongoing_prefetch=lambda h: False,
         )
         pp_harness = _QueueHarness(pp_tree_cache)
-        pp_harness.scheduler = SimpleNamespace(enable_decode_hicache=True, pp_size=2)
+        pp_harness.pp_size = 2
         pp_harness._kv_source_selector = selector  # same divergent EWMA per rank
         pp_res = SimpleNamespace(
             host_hit_length=256,
@@ -385,7 +385,7 @@ def _tp_sync_worker(rank: int, store: str):
             f"staggered PP=2 stages diverged: {gathered_pp}"
         )
 
-        # Round-3 Findings 2 & 3: Real UnifiedRadixCache on 2 Gloo ranks.
+        # Real UnifiedRadixCache on 2 Gloo ranks.
         allocator = TokenToKVPoolAllocator(
             size=1024, dtype=torch.float32, device="cpu", kvcache=None, need_sort=False
         )
@@ -438,7 +438,7 @@ def _tp_sync_worker(rank: int, store: str):
         tokens = array("q", range(256))
         root_node = radix_cache.root_node
 
-        # Finding 2: Single-rank batch_exists exception inside query_storage_hit_length
+        # Single-rank batch_exists exception inside query_storage_hit_length
         # must NOT skip _all_reduce_attn_groups or hang rank 0; both ranks return 0.
         hit_len = radix_cache.query_storage_hit_length(
             root_node, list(tokens[:128]), last_hash=None
@@ -463,7 +463,7 @@ def _tp_sync_worker(rank: int, store: str):
         radix_cache.inc_host_lock_ref = _tracked_inc
         radix_cache.dec_host_lock_ref = _tracked_dec
 
-        # Finding 3a: Single-rank wait.expired=True inside prefetch_from_storage must
+        # Single-rank wait.expired=True inside prefetch_from_storage must
         # decline before submit_prefetch on ALL ranks (0/0 ops queued) and release
         # rank 0's anchor host lock cleanly!
         handle_exp = CacheRequestHandle("r3-expired", 1)
@@ -484,7 +484,7 @@ def _tp_sync_worker(rank: int, store: str):
             f"rank {rank} leaked host_lock_ref: balance={lock_balance[0]}"
         )
 
-        # Finding 3b: Single-rank preparation exception inside prefetch_from_storage
+        # Single-rank preparation exception inside prefetch_from_storage
         # (e.g. build_hicache_transfers / _build_sidecar_transfers failure on rank 1)
         # must decline cleanly across ranks with 0/0 ops enqueued and zero lock leak!
         handle_err = CacheRequestHandle("r3-prep-err", 2)
@@ -798,9 +798,25 @@ class TestDecodeKVSourceSelector(CustomTestCase):
         self.assertEqual(rate_limited.selected_l3_tokens, 0)
         self.assertGreater(rate_limited.selected_l2_tokens, 0)
 
+    def test_auto_considers_page_above_intersection(self):
+        # The paths cross at 58 tokens. With 64-token pages and the default
+        # alignment, the next page beats both direct and full restoration.
+        selector = DecodeKVSourceSelector(
+            KVSourceCostConfig(direct_tok_per_s=200_000, l2_tok_per_s=200_000)
+        )
+        decision = selector.select(
+            policy=KVSourcePolicy.AUTO,
+            l1_prefix_len=0,
+            l2_host_hit_length=256,
+            l3_storage_hit_length=0,
+            fill_len=256,
+            page_size=64,
+        )
+        self.assertEqual(decision.selected_restore_tokens, 64)
+
     def test_absolute_endpoint_alignment_and_threshold_invariants(self):
         selector = DecodeKVSourceSelector()
-        # Finding 5 concrete check: l1=128, avail_l2=1024, align_size=256 ->
+        # l1=128, avail_l2=1024, align_size=256 ->
         # absolute decode_prefix_len = l1 + s must be divisible by 256 (e.g. 768, NOT 896!).
         for policy in KVSourcePolicy:
             d = selector.select(
@@ -1038,9 +1054,7 @@ class TestDecodeHiCacheSourceSelectionIntegration(CustomTestCase):
                 self.cache.prefix_device_indices(dr.req).long(),
             )
             self.assertGreaterEqual(
-                self.queue._get_kv_source_selector().snapshot_stats()[
-                    "l2_observations"
-                ],
+                self.queue._kv_source_selector.snapshot_stats()["l2_observations"],
                 1,
             )
             self.cache.unlock(dr.req.lock)
@@ -1073,7 +1087,7 @@ class TestDecodeHiCacheSourceSelectionIntegration(CustomTestCase):
     def test_l2_only_does_not_call_prefetch_rate_limited_and_direct_skips_l3_query(
         self,
     ):
-        # Finding 2: Real HiCacheController without storage_backend raises AttributeError
+        # Real HiCacheController without storage_backend raises AttributeError
         # inside prefetch_rate_limited() when enable_storage=False.
         self._seed_prefix(l1_len=128, l2_len=512)
 
@@ -1104,7 +1118,7 @@ class TestDecodeHiCacheSourceSelectionIntegration(CustomTestCase):
                         self.assertGreaterEqual(pm.l2_host_hit_length, 0)
                         self.assertLessEqual(pm.l2_host_hit_length, 512)
 
-        # Finding 2b: When enable_storage=True and policy="direct" (or ratio=0 / max_pages=0),
+        # When enable_storage=True and policy="direct" (or ratio=0 / max_pages=0),
         # query_storage_hit_length must not be queried at all.
         self.cache.enable_storage = True
         self.cache.is_backuped = lambda node: True
@@ -1122,10 +1136,53 @@ class TestDecodeHiCacheSourceSelectionIntegration(CustomTestCase):
             self.assertEqual((pm.l2_host_hit_length, pm.l3_storage_hit_length), (0, 0))
         query_mock.assert_not_called()
 
+    def test_pp_restores_only_the_capped_l2_prefix(self):
+        """Staggered pipeline stages must honor page and ratio caps without probing L3."""
+        self.queue.pp_size = 2
+        with (
+            envs.SGLANG_DISAGG_DECODE_HICACHE_RESTORE_RATIO.override(0.5),
+            envs.SGLANG_DISAGG_DECODE_HICACHE_MAX_RESTORE_PAGES.override(1),
+        ):
+            for policy in ("auto", "full_storage", "split"):
+                with (
+                    self.subTest(policy=policy),
+                    envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override(policy),
+                ):
+                    span = self.queue._select_decode_restore_span(
+                        SimpleNamespace(),
+                        l1_prefix_len=128,
+                        l2_host_hit_length=512,
+                        l3_storage_hit_length=512,
+                        fill_len=1280,
+                        align_size=self.cache.page_size,
+                    )
+                    self.assertEqual(span, (self.cache.page_size, 0))
+
+    def test_radix_only_match_needs_no_peer(self):
+        """A pure L1 match must work even if no peer enters HiCache admission."""
+        from unittest.mock import patch
+
+        self.queue.scheduler.enable_decode_hicache = False
+        self._seed_prefix(l1_len=128, l2_len=0)
+        req = Req(
+            rid="l1-only",
+            origin_input_text="",
+            origin_input_ids=self.tokens[:256],
+            sampling_params=SamplingParams(max_new_tokens=4),
+        )
+        result = match_kv_cache(req, self.cache, req.origin_input_ids)
+        with patch(
+            "sglang.srt.disaggregation.decode_hicache_mixin._get_kv_source_sync_groups",
+            side_effect=AssertionError("radix-only admission entered a collective"),
+        ):
+            match = self.queue._build_decode_prefix_match(req, result)
+        self.assertEqual(match.decode_prefix_len, 128)
+        self.assertFalse(match.needs_local_restore)
+
     def test_load_back_threshold_enforced_and_post_prefetch_fallback_clears_short_l2(
         self,
     ):
-        # Finding 3 exact repro: page=1, load_back_threshold=10, L1=128, L2=8, L3=284.
+        # page=1, load_back_threshold=10, L1=128, L2=8, L3=284.
         tree_cache = SimpleNamespace(
             page_size=1,
             prefetch_threshold=256,
@@ -1174,7 +1231,7 @@ class TestDecodeHiCacheSourceSelectionIntegration(CustomTestCase):
     def test_concurrent_shared_prefix_remainder_below_load_back_threshold_succeeds(
         self,
     ):
-        # Finding 4 exact repro: page_size=1, load_back_threshold=10, L1=128.
+        # page_size=1, load_back_threshold=10, L1=128.
         # Req 1 promises 144 (+16), Req 2 promises 148 (+20). Once Req 1 loads 16
         # into L1 (144), Req 2 has only 4 host tokens left (< threshold 10) and must
         # still load them via ignore_threshold=True rather than failing!
@@ -1274,123 +1331,68 @@ class TestDecodeHiCacheSourceSelectionIntegration(CustomTestCase):
         self.assertEqual(dr2.req.prefix_len, 148)
         cache.sanity_check()
 
-    def test_direct_telemetry_excludes_prefill_wait_and_hicache_restore_gate(self):
-        # Finding 6: Direct transfer duration uses raw receiver Transferring -> Success
-        # timestamps (or backend metric) and ignores HiCache restore gating wait and
-        # zero-payload transfers.
+    def test_direct_telemetry_uses_only_sender_time(self):
         selector = DecodeKVSourceSelector(
             KVSourceCostConfig(direct_tok_per_s=100_000.0, ewma_alpha=0.5)
         )
         self.queue._kv_source_selector = selector
-
-        # 1. Backend metric takes precedence
-        dr_metric = DecodeRequest(
-            req=SimpleNamespace(rid="m1"),
-            kv_receiver=SimpleNamespace(pop_transfer_metric=lambda: 0.010),
-            prefix_match=DecodePrefixMatch(
-                prefix_indices=torch.zeros(0, dtype=torch.int32),
-                l2_host_hit_length=0,
-                l3_storage_hit_length=0,
-                last_device_node=0,
-            ),
-            direct_transfer_start_time=0.0,  # huge bogus wait if misused
+        pm = DecodePrefixMatch(
+            prefix_indices=torch.zeros(0, dtype=torch.int32),
+            l2_host_hit_length=512,
+            l3_storage_hit_length=0,
+            last_device_node=0,
         )
-        self.queue._observe_direct_transfer_done(dr_metric, fill_len=2000)
-        self.assertEqual(selector.snapshot_stats()["direct_observations"], 1)
-        # 2000 / (0.010 - 0.0005) ≈ 210.5k -> EWMA(100k, 210.5k) ≈ 155.3k
-        self.assertGreater(selector.direct_tok_per_s, 140_000.0)
+        # A prefix sent early can leave the receiver in Transferring for an
+        # entire prefill pass. Polling cannot yield a link-rate sample.
+        with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
+            polls = iter([KVPoll.WaitingForInput, KVPoll.Transferring, KVPoll.Success])
+            dr = DecodeRequest(
+                req=SimpleNamespace(rid="untimed"),
+                kv_receiver=SimpleNamespace(
+                    poll=lambda: next(polls), kv_transfer_duration_s=None
+                ),
+                prefix_match=pm,
+                hicache_restore_status=HiCacheRestoreResult.READY,
+            )
+            gated = HiCacheRestoreGatedKVReceiver(dr)
+            self.assertEqual(gated.poll(), KVPoll.WaitingForInput)
+            self.assertEqual(gated.poll(), KVPoll.Transferring)
+            self.assertEqual(gated.poll(), KVPoll.Success)
+            self.queue._observe_direct_transfer_done(dr, fill_len=2512)
+            self.assertEqual(selector.snapshot_stats()["direct_observations"], 0)
 
-        # 2. Raw receiver Transferring -> Success excludes HiCache restore gating wait
-        polls = iter(
-            [
-                KVPoll.WaitingForInput,
-                KVPoll.Transferring,
-                KVPoll.Success,
-                KVPoll.Success,
-            ]
-        )
-        dr_gated = DecodeRequest(
-            req=SimpleNamespace(rid="m2"),
-            kv_receiver=SimpleNamespace(poll=lambda: next(polls)),
-            prefix_match=DecodePrefixMatch(
-                prefix_indices=torch.zeros(0, dtype=torch.int32),
-                l2_host_hit_length=512,
-                l3_storage_hit_length=0,
-                last_device_node=0,
+        # Mooncake and NIXL can jump straight to Success while L2 is pending.
+        polls = iter([KVPoll.WaitingForInput, KVPoll.Success])
+        dr = DecodeRequest(
+            req=SimpleNamespace(
+                rid="timed", origin_input_ids=list(range(2512)), output_ids=[]
             ),
+            kv_receiver=SimpleNamespace(
+                poll=lambda: next(polls), kv_transfer_duration_s=0.010
+            ),
+            prefix_match=pm,
             hicache_restore_status=HiCacheRestoreResult.PENDING,
-            direct_transfer_start_time=10.0,
         )
-        gated = HiCacheRestoreGatedKVReceiver(dr_gated)
+        gated = HiCacheRestoreGatedKVReceiver(dr)
         self.assertEqual(gated.poll(), KVPoll.WaitingForInput)
-        self.assertIsNone(dr_gated.direct_transfer_active_start_time)
         self.assertEqual(gated.poll(), KVPoll.Transferring)
-        self.assertIsNotNone(dr_gated.direct_transfer_active_start_time)
-        # Raw receiver completes while HiCache restore is STILL PENDING!
-        self.assertEqual(gated.poll(), KVPoll.Transferring)
-        self.assertIsNotNone(dr_gated.direct_transfer_done_time)
-        # Simulate a long 5s HiCache restore wait before commit: telemetry must only
-        # observe (done_time - active_start_time), NOT 5s!
-        dr_gated.direct_transfer_active_start_time = 100.0
-        dr_gated.direct_transfer_done_time = 100.010  # 10ms pure wire transfer
-        self.queue._observe_direct_transfer_done(dr_gated, fill_len=2512)
-        self.assertEqual(selector.snapshot_stats()["direct_observations"], 2)
-        self.assertGreater(selector.direct_tok_per_s, 150_000.0)
+        self.assertTrue(dr.direct_transfer_done)
+        self.queue._items = [dr]
+        load = self.queue._collect_kv_source_load_state()
+        self.assertEqual(load.inflight_direct_tokens, 0)
+        self.assertEqual(load.inflight_direct_reqs, 0)
+        self.assertEqual(load.pending_restore_tokens, 512)
 
-        # 3. Zero direct payload (fill_len == decode_prefix_len) must be skipped
-        obs_before = selector.snapshot_stats()["direct_observations"]
-        dr_zero = DecodeRequest(
-            req=SimpleNamespace(rid="m3"),
-            kv_receiver=SimpleNamespace(transfer_latency_s=0.005),
-            prefix_match=DecodePrefixMatch(
-                prefix_indices=torch.zeros(0, dtype=torch.int32),
-                l2_host_hit_length=512,
-                l3_storage_hit_length=0,
-                last_device_node=0,
-            ),
+        self.queue._observe_direct_transfer_done(dr, fill_len=2512)
+        self.assertEqual(selector.snapshot_stats()["direct_observations"], 1)
+        self.assertAlmostEqual(
+            selector.direct_tok_per_s, (100_000.0 + 2000 / 0.0095) / 2
         )
-        self.queue._observe_direct_transfer_done(dr_zero, fill_len=512)
-        self.assertEqual(selector.snapshot_stats()["direct_observations"], obs_before)
-
-        # 4. Round-2 Finding 3: WaitingForInput -> Success without observing
-        # KVPoll.Transferring (and no backend metric) MUST drop the sample rather
-        # than falling back to metadata-publish time (which includes prefill wait).
-        rate_before = selector.direct_tok_per_s
-        obs_before = selector.snapshot_stats()["direct_observations"]
-        jump_polls = iter([KVPoll.WaitingForInput, KVPoll.Success])
-        dr_jump = DecodeRequest(
-            req=SimpleNamespace(rid="m4", origin_input_ids=list(range(2512))),
-            kv_receiver=SimpleNamespace(poll=lambda: next(jump_polls)),
-            prefix_match=DecodePrefixMatch(
-                prefix_indices=torch.zeros(0, dtype=torch.int32),
-                l2_host_hit_length=512,
-                l3_storage_hit_length=0,
-                last_device_node=0,
-            ),
-            hicache_restore_status=HiCacheRestoreResult.PENDING,
-            direct_transfer_start_time=0.0,  # huge prefill wait if mistakenly used
-        )
-        gated_jump = HiCacheRestoreGatedKVReceiver(dr_jump)
-        self.assertEqual(gated_jump.poll(), KVPoll.WaitingForInput)
-        # Direct transfer completes; gate holds request for pending HiCache restore.
-        self.assertEqual(gated_jump.poll(), KVPoll.Transferring)
-        self.assertTrue(dr_jump.direct_transfer_done)
-        self.assertIsNone(dr_jump.direct_transfer_active_start_time)
-        # Because direct_transfer_done is True, _collect_kv_source_load_state must NOT
-        # count this request as active direct backlog, while still counting restore tokens.
-        self.queue._items = [dr_jump]
-        load_waiting_restore = self.queue._collect_kv_source_load_state()
-        self.assertEqual(load_waiting_restore.inflight_direct_tokens, 0)
-        self.assertEqual(load_waiting_restore.inflight_direct_reqs, 0)
-        self.assertEqual(load_waiting_restore.pending_restore_tokens, 512)
-        self.queue._items = []
-
-        self.queue._observe_direct_transfer_done(dr_jump, fill_len=2512)
-        self.assertEqual(selector.snapshot_stats()["direct_observations"], obs_before)
-        self.assertEqual(selector.direct_tok_per_s, rate_before)
+        self.queue._observe_direct_transfer_done(dr, fill_len=512)
+        self.assertEqual(selector.snapshot_stats()["direct_observations"], 1)
 
     def test_intra_iteration_admission_batch_load_visibility(self):
-        # Finding 7: Admitting multiple requests in the same pass before moving to
+        # Admitting multiple requests in the same pass before moving to
         # transfer_queue must accumulate pending_restore_tokens and inflight_direct_tokens
         # so subsequent requests in the same batch see the updated load!
         self._seed_prefix(l1_len=128, l2_len=1024)
@@ -1443,61 +1445,23 @@ class TestDecodeHiCacheSourceSelectionIntegration(CustomTestCase):
     def test_match_prefix_and_lock_uses_allocator_page_size_without_dcp_double_scale(
         self,
     ):
-        # Finding 5: DecodePreallocQueue._match_prefix_and_lock must pass
+        # DecodePreallocQueue._match_prefix_and_lock must pass
         # token_to_kv_pool_allocator.page_size directly (already DCP-scaled)
         # and must not call get_parallel().
         self._seed_prefix(l1_len=128, l2_len=512)
-        q = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        q.tree_cache = self.cache
-        q.scheduler = SimpleNamespace(enable_decode_hicache=True)
+        q = self.queue
+        q.preallocator = SimpleNamespace(prefix_limit=lambda req: None)
         q.token_to_kv_pool_allocator = SimpleNamespace(page_size=256)
-        q._uses_swa_tail_prealloc = lambda: False
-
-        captured_align = []
-        orig_build = DecodeHiCachePreallocMixin._build_decode_prefix_match
-
-        def _spy_build(self_obj, req, result, *, max_prefix_len=None, align_size=None):
-            captured_align.append(align_size)
-            return orig_build(
-                self_obj,
-                req,
-                result,
-                max_prefix_len=max_prefix_len,
-                align_size=align_size,
-            )
-
-        q._build_decode_prefix_match = lambda req, result, **kw: _spy_build(
-            q, req, result, **kw
-        )
         req = Req(
             rid="dcp-align",
             origin_input_text="",
             origin_input_ids=self.tokens[:704],
             sampling_params=SamplingParams(max_new_tokens=4),
         )
-        pm = q._match_prefix_and_lock(req)
-        self.assertEqual(captured_align, [256])
+        pm = DecodePreallocQueue._match_prefix_and_lock(q, req)
+        self.assertEqual(pm.decode_prefix_len, 512)
         self.assertEqual(pm.decode_prefix_len % 256, 0)
         self.cache.unlock(req.lock)
-
-    def test_unbound_simplenamespace_works_without_runtime_context(self):
-        self._seed_prefix(l1_len=128, l2_len=512)
-        req = Req(
-            rid="ns-req",
-            origin_input_text="",
-            origin_input_ids=self.tokens[:704],
-            sampling_params=SamplingParams(max_new_tokens=4),
-        )
-        result = match_kv_cache(req, self.cache, req.origin_input_ids)
-        ns = SimpleNamespace(
-            scheduler=SimpleNamespace(enable_decode_hicache=True),
-            tree_cache=self.cache,
-        )
-        with envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override("split"):
-            pm = DecodeHiCachePreallocMixin._build_decode_prefix_match(ns, req, result)
-        self.assertEqual(pm.available_l2_host_hit_length, 512)
-        self.assertEqual(pm.l2_host_hit_length, 256)
-        self.assertEqual(pm.l3_storage_hit_length, 0)
 
     def test_start_hicache_prefetch_guards_partial_l2_split(self):
         tree_cache = SimpleNamespace(
@@ -1530,11 +1494,9 @@ class TestDecodeHiCacheSourceSelectionIntegration(CustomTestCase):
         self.assertFalse(pm.prefetch_registered)
 
     def test_tp_divergent_ewma_synchronized_across_ranks(self):
-        # Finding 1 (Round 1 + Round 2): 2-rank Gloo mp.spawn covering divergent EWMA,
-        # asymmetric L2 hits, asymmetric rate-limit preflight (0/0 prefetches enqueued),
-        # and PP=2 TP=1 synchronization.
+        """Divergent local decisions must converge without blocking the next PP stage."""
         with tempfile.TemporaryDirectory() as directory:
-            mp.spawn(_tp_sync_worker, args=(directory + "/store",), nprocs=2)
+            fork_ranks(_tp_sync_worker, args=(directory + "/store",), nprocs=2)
 
     def _load_bench_module(self):
         import importlib.util
@@ -1555,7 +1517,7 @@ class TestDecodeHiCacheSourceSelectionIntegration(CustomTestCase):
         return mod
 
     def test_benchmark_memory_plan_fits_colab_t4_budget(self):
-        # Round-2 Finding 2 + Round-3 Finding 4: Verify full-mode CUDA matrix plan
+        # Verify the full benchmark memory plan
         # stays <= 2.0 GiB VRAM & <= 2.0 GiB host RAM AND actual allocated tensors
         # plus chunked init scratch strictly match plan and fit within budget!
         mod = self._load_bench_module()
@@ -1597,7 +1559,7 @@ class TestDecodeHiCacheSourceSelectionIntegration(CustomTestCase):
         self.assertLessEqual(float(buffers.prefill_src_kv.max().item()), 127.0)
 
     def test_benchmark_barrier_start_timestamp_and_active_branch_latency(self):
-        # Round-3 Finding 5: Barrier action records t0 atomically before releasing
+        # Barrier action records t0 atomically before releasing
         # workers, and inactive branches (0 tokens) never pollute latency.
         import time
         from concurrent.futures import ThreadPoolExecutor

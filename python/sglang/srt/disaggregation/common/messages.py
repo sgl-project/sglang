@@ -79,6 +79,11 @@ class KvStatus(_Message):
     failure_reason: Optional[str] = None
 
 
+class TimedKvStatus(KvStatus):
+    # Sum of synchronous KV sends, excluding waits between prefill chunks.
+    kv_transfer_duration_s: Optional[float] = None
+
+
 class AbortNotification(_Message):
     """Decode rank -> prefill rank. The return address and generation are absent
     when decode does not wait for an ack."""

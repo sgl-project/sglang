@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.common.messages import (
     KvStatus,
     StagingReq,
     StagingRsp,
+    TimedKvStatus,
     Watermark,
     WireChunkReady,
     WireError,
@@ -54,6 +55,15 @@ def shared_bodies(
 ) -> Dict[Tuple[MsgType, int], Type[msgspec.Struct]]:
     """The shared bodies, keyed as a backend's ``wire_bodies`` is."""
     return {(t, transport_ver): body for t, body in SHARED_BODY_TYPES.items()}
+
+
+def timed_status_bodies(
+    transport_ver: int,
+) -> Dict[Tuple[MsgType, int], Type[msgspec.Struct]]:
+    return {
+        **shared_bodies(transport_ver),
+        (MsgType.KV_STATUS, transport_ver): TimedKvStatus,
+    }
 
 
 # ======== REGISTER ========

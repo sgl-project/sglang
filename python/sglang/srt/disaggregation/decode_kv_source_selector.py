@@ -22,9 +22,10 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
+
+import msgspec
 
 logger = logging.getLogger(__name__)
 
@@ -61,8 +62,7 @@ class KVSourceChoice(str, Enum):
     SPLIT = "split"
 
 
-@dataclass(frozen=True)
-class KVSourceLoadState:
+class KVSourceLoadState(msgspec.Struct, frozen=True):
     """Live decode-node queue and backpressure snapshot at admission time."""
 
     pending_restore_tokens: int = 0
@@ -94,8 +94,7 @@ def _validate_non_negative_finite(name: str, value: float) -> None:
         raise ValueError(f"{name} must be a non-negative finite number, got {value!r}")
 
 
-@dataclass(frozen=True)
-class KVSourceCostConfig:
+class KVSourceCostConfig(msgspec.Struct, frozen=True):
     """Physical cost model defaults and EWMA bounds (all rates in tokens/sec).
 
     Defaults correspond to an ~8B GQA model (~128 KB KV/token) on a datacenter
@@ -185,8 +184,7 @@ class KVSourceCostConfig:
             )
 
 
-@dataclass(frozen=True)
-class KVSourceDecision:
+class KVSourceDecision(msgspec.Struct, frozen=True):
     """Result of decode KV source selection for a single request."""
 
     choice: KVSourceChoice
@@ -208,12 +206,6 @@ def _floor_align(value: int, align: int) -> int:
     if align <= 1 or value <= 0:
         return max(0, value)
     return (value // align) * align
-
-
-def _ceil_align(value: int, align: int) -> int:
-    if align <= 1 or value <= 0:
-        return max(0, value)
-    return ((value + align - 1) // align) * align
 
 
 class DecodeKVSourceSelector:
@@ -493,22 +485,23 @@ class DecodeKVSourceSelector:
 
         raw_totals: set[int] = {0, max_total, min(avail_l2, max_total)}
 
+        # Valid spans must be page multiples and end at an aligned absolute
+        # position. Their spacing is the LCM even when L1 shifts the first one.
+        step = math.lcm(page_size, eff_align)
+
         def _add_near_s(s_float: float) -> None:
             if not math.isfinite(s_float):
                 return
-            abs_end = l1 + s_float
-            lo_end = _floor_align(int(math.floor(abs_end)), eff_align)
-            hi_end = _ceil_align(int(math.ceil(abs_end)), eff_align)
-            if lo_end > l1:
-                raw_totals.add(lo_end - l1)
-            if hi_end > l1:
-                raw_totals.add(hi_end - l1)
+            # clamp_restore_span rounds down. Shift the upper target by one
+            # stride minus one to include the first feasible point above s.
+            raw_totals.add(math.floor(s_float))
+            raw_totals.add(math.ceil(s_float) + step - 1)
 
         # Threshold boundaries
         if load_back_threshold > 0:
             _add_near_s(float(load_back_threshold))
         if l3_allowed and avail_l3 > 0:
-            min_l3_total = avail_l2 + max(eff_align, prefetch_threshold)
+            min_l3_total = avail_l2 + max(1, prefetch_threshold)
             if min_l3_total <= max_total:
                 _add_near_s(float(min_l3_total))
 

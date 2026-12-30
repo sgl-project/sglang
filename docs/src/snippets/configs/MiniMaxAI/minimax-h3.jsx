@@ -208,7 +208,7 @@ return {
   hardware: [
     { id: "a100", label: "A100", vram: "80GB", vendor: "ampere" },
     { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
-    { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "consumer" },
+    { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
     { id: "rtx6000ada", label: "RTX 6000 Ada", vram: "48GB", vendor: "consumer" },
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
     { id: "rtx4090", label: "RTX 4090", vram: "24GB", vendor: "consumer" },
@@ -222,7 +222,6 @@ return {
     { id: "rtx3060", label: "RTX 3060", vram: "12GB", vendor: "consumer" },
     { id: "b70", label: "Arc Pro B70", vram: "32GB", vendor: "intel" },
   ],
-  groupHardware: false,
 
   matchDims: [],
 
@@ -828,7 +827,9 @@ return {
       let automaticAttention = "FlashAttention (auto)";
       if (["mi300x", "mi355x"].includes(s.hw)) {
         automaticAttention = "AITER (auto)";
-      } else if (topology.ring_degree === 1 && ["b200", "b300", "gb200", "gb300"].includes(s.hw)) {
+      } else if (topology.ring_degree === 1 && ["b200", "gb200"].includes(s.hw)) {
+        automaticAttention = "FlashInfer cute-dsl (main) / cuDNN / FA (auto)";
+      } else if (topology.ring_degree === 1 && ["b300", "gb300"].includes(s.hw)) {
         automaticAttention = "Dynamic cuDNN / FA (auto)";
       } else if (topology.ring_degree === 1 && ["rtx5090", "rtx4090"].includes(s.hw)) {
         automaticAttention = "Torch SDPA (auto)";
@@ -903,51 +904,61 @@ return {
       target: "curl",
       label: "FL2VA first frame URI",
       default: "file:///data/minimax-h3/first-frame.png",
+      showWhen: (s) => s.mode === "i2va" || s.mode === "fl2va",
     },
     LAST_FRAME: {
       target: "curl",
       label: "FL2VA last frame URI",
       default: "file:///data/minimax-h3/last-frame.png",
+      showWhen: (s) => s.mode === "l2va" || s.mode === "fl2va",
     },
     INPUT_VIDEO: {
       target: "curl",
       label: "First video URI",
       default: "file:///data/minimax-h3/video-1.mp4",
+      showWhen: (s) => ["v2v", "video_audio", "mixed_ref"].includes(s.mode),
     },
     INPUT_VIDEO_START_SECONDS: {
       target: "curl",
       label: "First video start (seconds)",
       default: "0",
+      showWhen: (s) => ["v2v", "video_audio", "mixed_ref"].includes(s.mode),
     },
     SECOND_INPUT_VIDEO: {
       target: "curl",
       label: "Second video URI (mixed ref)",
       default: "file:///data/minimax-h3/video-2.mp4",
+      showWhen: (s) => s.mode === "mixed_ref",
     },
     SECOND_INPUT_VIDEO_START_SECONDS: {
       target: "curl",
       label: "Second video start (seconds)",
       default: "0",
+      showWhen: (s) => s.mode === "mixed_ref",
     },
     REFERENCE_IMAGE: {
       target: "curl",
       label: "First reference image URI",
       default: "file:///data/minimax-h3/reference-1.png",
+      showWhen: (s) => ["ref_image", "ref_image_audio", "mixed_ref"].includes(s.mode),
     },
     SECOND_REFERENCE_IMAGE: {
       target: "curl",
       label: "Second reference image URI",
       default: "file:///data/minimax-h3/reference-2.png",
+      showWhen: (s) => s.mode === "mixed_ref",
     },
     REFERENCE_AUDIO: {
       target: "curl",
       label: "First reference audio URI",
       default: "file:///data/minimax-h3/reference-1.mp3",
+      showWhen: (s) => ["ref_image_audio", "audio_only", "mixed_ref"].includes(s.mode),
     },
     SECOND_REFERENCE_AUDIO: {
       target: "curl",
       label: "Second reference audio URI",
       default: "file:///data/minimax-h3/reference-2.mp3",
+      showWhen: (s) => s.mode === "mixed_ref",
     },
   },
 
@@ -1081,7 +1092,7 @@ return {
 
   // Publish Docker only after the platform's H3 image/command has been validated.
   runModes: (s) =>
-    ["mi300x", "mi355x", "gb200", "gb300", "xeon"].includes(s.hw)
+    ["mi300x", "mi355x", "gb200", "gb300", "dgx-spark", "xeon"].includes(s.hw)
       ? ["python"]
       : ["docker", "python"],
 
