@@ -6,6 +6,8 @@ import queue
 import threading
 import unittest
 from collections import namedtuple
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -52,7 +54,12 @@ class TestPiecePut(CustomTestCase):
         )
         self.hf = PretrainedConfig()
         self.hf.rope_parameters = {"rope_theta": 10000.0}
-        model = SimpleNamespace(
+        self.snapshots = Path(self.enterContext(TemporaryDirectory())) / "snapshots"
+        folder = self.snapshots / ("a" * 40)
+        folder.mkdir(parents=True)
+        (folder / "config.json").touch()
+        self.model = SimpleNamespace(
+            model_path=str(folder),
             hf_config=self.hf,
             revision="a" * 40,
             dtype=torch.bfloat16,
@@ -61,7 +68,9 @@ class TestPiecePut(CustomTestCase):
             pointer_head=None,
         )
         self.enterContext(
-            get_context().override_server_args(_model_config=model, load_format="auto")
+            get_context().override_server_args(
+                _model_config=self.model, load_format="auto"
+            )
         )
         self.cfg = HiCacheStorageConfig(
             tp_rank=0,
@@ -126,6 +135,30 @@ class TestPiecePut(CustomTestCase):
         e4m3 = prefix()
         self.cfg.kv_cache_dtype = torch.float8_e5m2
         self.assertNotEqual(prefix(), e4m3)
+
+    def test_stale_local_revision(self):
+        original = pieceput.PiecePutPages(self.backend).prefix
+        other = self.snapshots / ("b" * 40)
+        other.mkdir()
+        (other / "config.json").touch()
+        self.model.model_path = str(other)
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            pieceput.PiecePutPages(self.backend)
+        self.model.revision = None
+        self.assertNotEqual(pieceput.PiecePutPages(self.backend).prefix, original)
+
+    def test_hub_aliases_share_the_loaded_snapshot(self):
+        local = pieceput.PiecePutPages(self.backend).prefix
+        folder = self.model.model_path
+        self.model.model_path = "org/model"
+        with patch(
+            "sglang.srt.model_loader.loader.loaded_checkpoint_files",
+            return_value=(folder, ()),
+        ) as loaded:
+            for revision in (None, "main", "release", "a" * 40):
+                self.model.revision = revision
+                self.assertEqual(pieceput.PiecePutPages(self.backend).prefix, local)
+                loaded.assert_called_with("org/model", revision)
 
     def test_layout_and_snapshot_read(self):
         ptrs, sizes = self.pool.get_page_buffer_meta(self.slots)
@@ -211,6 +244,17 @@ class TestPiecePut(CustomTestCase):
             pieceput.attach(initialize, group, ())
             self.assertIsNotNone(self.backend.begin_shared_backup)
             self.store.unregister_buffer.assert_called_once()
+            self.store.batch_piece_put.assert_called_once()
+            # Each native buffer (8 bytes) fits, but the full TP page (32) does not.
+            self.store.batch_piece_put.side_effect = lambda items: [
+                -1 if items[0].target.total_size > 16 else 0
+            ]
+            pieceput.attach(initialize, group, ())
+            self.assertIsNone(self.backend.begin_shared_backup)
+            self.assertEqual(self.backend._tag_keys(["page"]), native_keys)
+            item = self.store.batch_piece_put.call_args.args[0][0]
+            self.assertEqual(item.target.total_size, 32)
+            self.store.batch_piece_put.reset_mock()
             with patch.object(pieceput.mmap, "mmap", side_effect=OSError()):
                 pieceput.attach(initialize, group, ())
             self.assertFalse(vote.call_args.args[1])
@@ -218,7 +262,7 @@ class TestPiecePut(CustomTestCase):
             self.backend._use_custom_replica_config = True
             pieceput.attach(initialize, group, ())
             self.assertIsNone(self.backend.begin_shared_backup)
-            self.store.batch_piece_put.assert_called_once()
+            self.store.batch_piece_put.assert_not_called()
 
     def _backup_controller(self, cls):
         class BackupController(cls):

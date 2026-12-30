@@ -130,14 +130,17 @@ and restores both buffers from a single snapshot. The page becomes readable
 when all ranges commit. This reduces primary KV keys by 75% at TP2, 87.5%
 at TP4 and 93.75% at TP8. KV bytes and auxiliary objects are unchanged.
 
-Each TP group selects the layout at attach time after checking for matching
-keys and probing registered writes and reads. Prefill and decode offload
-derive the same keys from the checkpoint revision, resolved model settings
-(including RoPE), logical KV dtype and page format. Compatible Hub and local
-snapshot paths can share pages. For local weights, use an HF
-`snapshots/<40-hex-commit>` directory or pass the matching 40-character
-commit SHA with `--revision`. Without a verified revision, or with
-`--modelopt-quant` or `--rl-quant-profile`, the backend uses native keys.
+At attach time, all TP ranks write one temporary page at its actual size
+and read back a marker. If the Store cannot allocate the combined page,
+the whole group uses native keys before the first backup.
+
+Prefill and decode workers derive keys from the loaded checkpoint, resolved
+model settings (including RoPE), logical KV dtype and page format. A Hub
+alias and a local HF `snapshots/<40-hex-commit>` path share pages when they
+resolve to the same snapshot. A local `--revision` alone cannot identify
+the weights. The backend uses native keys if it cannot verify the snapshot,
+if a commit SHA conflicts with it, or if `--modelopt-quant` or
+`--rl-quant-profile` is set.
 
 PiecePut keys use `sglang-piece-v1:<digest>:<page_hash>`. Setting
 `extra_backend_tag` to `team-a` adds a visible `team-a_` prefix for filtering

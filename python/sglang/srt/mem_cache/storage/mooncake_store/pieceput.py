@@ -46,16 +46,22 @@ def _model_identity():
     ):
         raise ValueError("weights are not identified by the checkpoint")
     hf = model.hf_config
-    revision = getattr(hf, "_commit_hash", None) or model.revision
-    if not re.fullmatch(r"[0-9a-f]{40}", revision or ""):
-        path = Path(model.model_path).resolve()
-        if not (
-            path.parent.name == "snapshots"
-            and re.fullmatch(r"[0-9a-f]{40}", path.name)
-            and (path / "config.json").is_file()
-        ):
-            raise ValueError("unknown checkpoint revision")
-        revision = path.name
+    # A Hub alias and a local path can load the same snapshot. The default
+    # loader opens local directories directly, regardless of --revision.
+    from sglang.srt.model_loader.loader import loaded_checkpoint_files
+
+    loaded = loaded_checkpoint_files(model.model_path, model.revision)
+    folder = Path(loaded[0] if loaded else model.model_path).resolve()
+    revision = folder.name
+    if not (
+        folder.parent.name == "snapshots"
+        and re.fullmatch(r"[0-9a-f]{40}", revision)
+        and (loaded or (folder / "config.json").is_file())
+    ):
+        raise ValueError("unknown checkpoint revision")
+    for ref in (model.revision, getattr(hf, "_commit_hash", None)):
+        if ref and re.fullmatch(r"[0-9a-fA-F]{40}", ref) and ref.lower() != revision:
+            raise ValueError("checkpoint revision conflicts with loaded snapshot")
 
     def strip_metadata(fields):
         for key in ("_name_or_path", "name_or_path", "transformers_version"):
@@ -313,20 +319,22 @@ def attach(initialize, group, pools):
             _all_ready(group, False)
 
 
-def _probe(pages, group, rank, size):
-    """Exercise registered writes and snapshot reads once, outside the I/O path."""
+def _probe(pages, group, rank):
+    """Check that the allocator accepts a full TP page before the first backup."""
     store = pages.store
     key = "sglang-probe:" + pages.epoch
     scratch = None
     registered = wrote = False
     try:
         try:
-            scratch = mmap.mmap(-1, mmap.PAGESIZE)
+            scratch = mmap.mmap(-1, max(mmap.PAGESIZE, pages.rank_bytes))
             ptr = ctypes.addressof(ctypes.c_ubyte.from_buffer(scratch))
-            registered = store.register_buffer(ptr, mmap.PAGESIZE) == 0
+            registered = store.register_buffer(ptr, len(scratch)) == 0
             scratch[0] = rank + 1
-            target = pages.PieceTarget(rank, size, key)
-            item = pages.PutItem(key, [ptr], 1, target=target)
+            target = pages.PieceTarget(pages.offset, pages.total_bytes, key)
+            item = pages.PutItem(
+                key, [ptr, ptr + pages.k_bytes], pages.k_bytes, target=target
+            )
             wrote = registered and store.batch_piece_put([item]) == [0]
         except Exception:
             logger.debug("Mooncake PiecePut probe failed", exc_info=True)
@@ -335,7 +343,7 @@ def _probe(pages, group, rank, size):
         try:
             snapshot = store.prepare_get_into_ranges_snapshot([key])
             result = store.get_into_ranges_from_snapshot(
-                snapshot, [ptr], [[key]], [[[1]]], [[[rank]]], [[[1]]]
+                snapshot, [ptr], [[key]], [[[1]]], [[[pages.offset]]], [[[1]]]
             )
             read = (
                 result == [[[1]]]
@@ -397,7 +405,7 @@ def select_tp_pages(backend, group):
     if pages is None or any(not peer or peer[0] != pages.prefix for peer in offers):
         return None
     pages.epoch = offers[0][1]
-    if not _probe(pages, group, cfg.tp_rank, cfg.tp_size):
+    if not _probe(pages, group, cfg.tp_rank):
         logger.info("Mooncake primary KV route=native reason=probe failed")
         return None
     logger.info("Mooncake primary KV route=pieceput writers=%d", cfg.tp_size)
