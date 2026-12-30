@@ -2395,6 +2395,7 @@ class ModelConfig:
             "compressed-tensors",
             "experts_int8",
             "w8a8_int8",
+            "w8a8_int8_online",
             "w8a8_fp8",
             "moe_wna16",
             "w4afp8",

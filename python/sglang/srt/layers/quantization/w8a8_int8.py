@@ -25,6 +25,7 @@ from sglang.srt.layers.quantization.base_config import (
 from sglang.srt.layers.quantization.compressed_tensors.utils import should_ignore_layer
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.quantization.utils import register_w8a8_moe_weights
+from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cpu,
@@ -62,6 +63,30 @@ if _is_cuda:
 
 
 logger = logging.getLogger(__name__)
+
+_ONLINE_INT8_UPDATE_UNSUPPORTED_ERROR = (
+    "Online weight updates are not supported with online INT8 quantization: "
+    "reloading BF16 weights into quantized layers would leave the INT8 weight "
+    "bytes and their channel scales inconsistent. Restart the engine with the "
+    "new checkpoint."
+)
+
+
+def quantize_weight_to_int8_per_channel(
+    weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 2D dense weight to symmetric per-output-channel INT8.
+
+    Returns ``(weight_int8, scale)``: ``weight_int8`` is the transposed
+    ``(input, output)`` int8 view that CUTLASS ``int8_scaled_mm`` consumes as
+    its column-major B operand, and ``scale`` is fp32 of shape ``(output, 1)``.
+    Zero output channels get a finite scale floor so they stay zero, not NaN.
+    """
+    weight_fp32 = weight.float()
+    amax = weight_fp32.abs().amax(dim=1, keepdim=True)
+    scale = (amax / 127.0).clamp_min(torch.finfo(torch.float32).tiny)
+    weight_int8 = torch.round(weight_fp32 / scale).clamp_(-127, 127).to(torch.int8).t()
+    return weight_int8, scale
 
 
 class W8A8Int8Config(QuantizationConfig):
@@ -123,6 +148,48 @@ class W8A8Int8Config(QuantizationConfig):
 
     def get_scaled_act_names(self) -> List[str]:
         return []
+
+
+class W8A8Int8OnlineConfig(W8A8Int8Config):
+    """Online W8A8 INT8 for dense linears of a BF16 checkpoint.
+
+    Weights are loaded in the checkpoint dtype and quantized once after
+    loading to symmetric per-output-channel INT8; activations use the existing
+    dynamic per-token INT8 path with CUTLASS ``int8_scaled_mm``. This gives
+    pre-SM89 GPUs (where checkpoint FP8 has no tensor-core path) an INT8
+    tensor-core dense path without an offline quantization step. MoE expert
+    layers are rejected.
+    """
+
+    @classmethod
+    def get_name(cls) -> str:
+        return "w8a8_int8_online"
+
+    @classmethod
+    def get_supported_act_dtypes(cls) -> List[torch.dtype]:
+        return [torch.bfloat16]
+
+    def get_quant_method(
+        self,
+        layer: torch.nn.Module,
+        prefix: str,
+    ) -> Optional[QuantizeMethodBase]:
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+
+        if isinstance(layer, LinearBase):
+            if not _is_cuda:
+                raise ValueError(
+                    "w8a8_int8_online requires a CUDA device with the "
+                    "sgl_kernel int8_scaled_mm kernel."
+                )
+            return W8A8Int8OnlineLinearMethod(self)
+        if isinstance(layer, FusedMoE):
+            raise ValueError(
+                "w8a8_int8_online only quantizes dense linear layers; "
+                "routed-expert layers are not supported."
+            )
+        return None
 
 
 class W8A8Int8LinearMethod(LinearMethodBase):
@@ -222,6 +289,45 @@ class W8A8Int8LinearMethod(LinearMethodBase):
         )
 
         return output.view(output_shape)
+
+
+class W8A8Int8OnlineLinearMethod(W8A8Int8LinearMethod):
+    """Load the checkpoint dtype, then quantize the dense weight to INT8.
+
+    The parameter layout after ``process_weights_after_loading`` matches
+    ``W8A8Int8LinearMethod`` so ``apply`` is reused unchanged.
+    """
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ):
+        weight = Parameter(
+            torch.empty(
+                sum(output_partition_sizes),
+                input_size_per_partition,
+                dtype=params_dtype,
+            ),
+            requires_grad=False,
+        )
+        set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
+        layer.register_parameter("weight", weight)
+        set_weight_attrs(weight, extra_weight_attrs)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        weight = layer.weight.data
+        if weight.dtype == torch.int8:
+            return
+        weight_int8, weight_scale = quantize_weight_to_int8_per_channel(weight)
+        layer.weight = Parameter(weight_int8, requires_grad=False)
+        layer.weight_scale = Parameter(weight_scale, requires_grad=False)
+        layer._derived_weight_cache_error = _ONLINE_INT8_UPDATE_UNSUPPORTED_ERROR
 
 
 class W8A8Int8MoEMethod(FusedMoEMethodBase):
