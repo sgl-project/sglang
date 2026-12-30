@@ -208,6 +208,7 @@ def _publish_prefetch_completion(
                     operation.hash_value = operation.hash_value[
                         : completed_tokens // controller.page_size
                     ]
+                    operation.completed_tokens = completed_tokens
                     operation.storage_hit_count = completed_tokens
                     state.ready_event.set()
                     if state.release_requested:
@@ -553,12 +554,10 @@ class C_HiCacheController(BaseHook):
                         target_hashes = operation.hash_value[
                             : completed_tokens // self.page_size
                         ]
-                        pool_xfers = getattr(operation, "pool_transfers", None)
-                        if pool_xfers and hasattr(
-                            self.storage_backend, "batch_exists_v2"
-                        ):
+                        if hasattr(self.storage_backend, "batch_exists_v2"):
                             hit_pages = self.storage_backend.batch_exists_v2(
-                                target_hashes, pool_xfers
+                                target_hashes,
+                                getattr(operation, "pool_transfers", None),
                             ).kv_hit_pages
                         elif hasattr(self.storage_backend, "batch_exists"):
                             hit_pages = self.storage_backend.batch_exists(target_hashes)

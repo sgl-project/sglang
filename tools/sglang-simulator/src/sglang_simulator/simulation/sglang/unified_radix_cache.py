@@ -7,6 +7,8 @@ from sglang_simulator.simulation.sglang.cache_controller import (
     resolve_multi_rank_prefetch_tokens,
 )
 
+_NO_POOL_VERDICT = 1 << 30
+
 
 def _active_completion_sync_groups(cache, controller) -> list:
     groups = getattr(controller, "prefetch_completion_sync_groups", None)
@@ -160,22 +162,23 @@ class C_UnifiedRadixCacheHook(BaseHook):
                     for ack in list(controller.ack_prefetch_queue.queue):
                         if ack is not None and ack.operation is operation:
                             matched_ack = ack
-                    has_pool_hits = int(
-                        matched_ack is not None and matched_ack.pool_hits is not None
+                    local_pool_hits = (
+                        None if matched_ack is None else matched_ack.pool_hits
                     )
+                    has_pool_hits = int(local_pool_hits is not None)
                     vote = torch.tensor(
-                        [local_tokens, has_pool_hits], dtype=torch.int64, device="cpu"
+                        [local_tokens, -has_pool_hits], dtype=torch.int64, device="cpu"
                     )
                     _min_reduce_storage_votes(self, controller, vote)
                     agreed_tokens = min(local_tokens, int(vote[0].item()))
-                    agreed_has_pool_hits = bool(vote[1].item())
+                    any_has_pool_hits = int(vote[1].item()) < 0
                     operation.completed_tokens = agreed_tokens
                     full_kv_tokens = len(operation.hash_value) * self.page_size
                     if matched_ack is not None:
                         matched_ack.completed_tokens = agreed_tokens
-                        if agreed_tokens < full_kv_tokens or not agreed_has_pool_hits:
+                        if agreed_tokens < full_kv_tokens:
                             matched_ack.pool_hits = None
-                    if agreed_tokens == full_kv_tokens and agreed_has_pool_hits:
+                    if agreed_tokens == full_kv_tokens and any_has_pool_hits:
                         schema_fn = getattr(controller, "_host_pool_schema", None)
                         ctrl_reduce = getattr(controller, "_all_reduce", None)
                         sync_groups = _active_completion_sync_groups(self, controller)
@@ -184,13 +187,33 @@ class C_UnifiedRadixCacheHook(BaseHook):
                             and callable(ctrl_reduce)
                             and sync_groups
                         ):
-                            names = schema_fn(
-                                controller.prefetch_completion_sync_groups
-                            )
+                            names = [
+                                n
+                                for n in schema_fn(
+                                    controller.prefetch_completion_sync_groups
+                                )
+                                if n != "kv"
+                            ]
                             if names:
+                                entry_map = getattr(
+                                    getattr(controller, "mem_pool_host", None),
+                                    "entry_map",
+                                    None,
+                                )
                                 packed = torch.tensor(
                                     [
-                                        int(matched_ack.pool_hits.get(name, 0))
+                                        int((local_pool_hits or {}).get(name, 0))
+                                        if (
+                                            (
+                                                local_pool_hits is not None
+                                                and name in local_pool_hits
+                                            )
+                                            or (
+                                                entry_map is not None
+                                                and name in entry_map
+                                            )
+                                        )
+                                        else _NO_POOL_VERDICT
                                         for name in names
                                     ],
                                     dtype=torch.int64,
@@ -199,8 +222,16 @@ class C_UnifiedRadixCacheHook(BaseHook):
                                 ctrl_reduce(
                                     packed, torch.distributed.ReduceOp.MIN, sync_groups
                                 )
-                                for name, pages in zip(names, packed.tolist()):
-                                    matched_ack.pool_hits[name] = int(pages)
+                                if local_pool_hits is not None:
+                                    for name, pages in zip(names, packed.tolist()):
+                                        if pages != _NO_POOL_VERDICT and (
+                                            name in local_pool_hits
+                                            or (
+                                                entry_map is not None
+                                                and name in entry_map
+                                            )
+                                        ):
+                                            local_pool_hits[name] = int(pages)
                     if agreed_tokens < full_kv_tokens:
                         operation.pool_transfers_done = False
                         pool_res = getattr(operation, "pool_storage_result", None)

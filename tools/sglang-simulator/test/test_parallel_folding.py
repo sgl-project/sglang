@@ -1153,6 +1153,60 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
         assert full_ack.pool_hits == {PoolName.SWA: 0}
         assert full_kv_op.pool_storage_result.extra_pool_hit_pages == {PoolName.SWA: 0}
         ctrl.ack_prefetch_queue.get_nowait()
+
+        # Asymmetric PP hybrid stage (PP0 holds only KV; PP1 holds KV + SWA) must
+        # contribute _NO_POOL_VERDICT on PP0 rather than wiping PP1's SWA hits.
+        ctrl._host_pool_schema = lambda _groups: [PoolName.KV, PoolName.SWA]
+        seen_sidecar_votes = []
+
+        def _asym_pp_reduce(tensor, _op, _groups):
+            if tensor.numel() == 2:
+                tensor[1] = -1
+            else:
+                seen_sidecar_votes.append(int(tensor[0].item()))
+                tensor[0] = min(int(tensor[0].item()), 2)
+
+        ctrl._all_reduce = _asym_pp_reduce
+        ctrl.mem_pool_host = SimpleNamespace(
+            size_per_token=100, entry_map={PoolName.KV: object()}
+        )
+        pp0_op = SimpleNamespace(
+            request_id="r_pp_asym_stage0",
+            _terminated_flag=False,
+            completed_tokens=0,
+            host_indices=torch.arange(32),
+            hash_value=["h0", "h1"],
+            pool_storage_result=PoolTransferResult.empty(),
+            pool_transfers_done=True,
+        )
+        pp0_ack = SimpleNamespace(operation=pp0_op, completed_tokens=32, pool_hits=None)
+        ctrl.ack_prefetch_queue.put(pp0_ack)
+        ucache._handle_prefetch_result(pp0_op)
+        assert seen_sidecar_votes == [1 << 30] and pp0_ack.pool_hits is None
+        ctrl.ack_prefetch_queue.get_nowait()
+
+        ctrl.mem_pool_host = SimpleNamespace(
+            size_per_token=100,
+            entry_map={PoolName.KV: object(), PoolName.SWA: object()},
+        )
+        pp1_op = SimpleNamespace(
+            request_id="r_pp_asym_stage1",
+            _terminated_flag=False,
+            completed_tokens=0,
+            host_indices=torch.arange(32),
+            hash_value=["h0", "h1"],
+            pool_storage_result=PoolTransferResult.empty(),
+            pool_transfers_done=False,
+        )
+        pp1_ack = SimpleNamespace(
+            operation=pp1_op, completed_tokens=32, pool_hits={PoolName.SWA: 2}
+        )
+        ctrl.ack_prefetch_queue.put(pp1_ack)
+        ucache._handle_prefetch_result(pp1_op)
+        assert pp1_ack.pool_hits == {PoolName.SWA: 2}
+        assert pp1_op.pool_storage_result.extra_pool_hit_pages == {PoolName.SWA: 2}
+        ctrl.ack_prefetch_queue.get_nowait()
+        ctrl.mem_pool_host = SimpleNamespace(size_per_token=100)
     finally:
         ucache.pp_size = 1
         del ctrl._sync_prefetch_hit_query
