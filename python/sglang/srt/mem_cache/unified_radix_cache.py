@@ -3854,6 +3854,8 @@ class UnifiedRadixCache(BasePrefixCache):
         self.storage_prefetch_retries.cancel(req_id)
 
         can_submit = 1
+        rate_limited = False
+        storage_read_metadata = None
         early_return_value: Optional[bool] = None
         has_early_decision = False
         anchor_lock_params = None
@@ -3950,8 +3952,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 elif not buffer_mode and self.cache_controller.prefetch_rate_limited():
                     if stats is not None:
                         stats["declined_rate_limited"] += 1
-                    # Paced: the limiter clears as transfers finish, not on the next pass.
-                    self.storage_prefetch_retries.poll_miss(req_id, storage_hit_end)
+                    rate_limited = True
                     can_submit = 0
                 else:
                     # Buffer mode holds no tree state during the fetch: buffers are
@@ -4004,6 +4005,15 @@ class UnifiedRadixCache(BasePrefixCache):
                     )
                     aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
                     aux_xfers.extend(sidecar_xfers)
+                    # Namespace hashing can fail locally. Finish it before the
+                    # vote so no peer has already queued work when it fails.
+                    storage_read_metadata = self._storage_read_metadata(
+                        kv_hints,
+                        prefetch_key,
+                        matched_prefix_tokens,
+                        last_hash,
+                        media_identity,
+                    )
             except Exception as e:
                 if not has_collective:
                     if anchor_lock_params is not None:
@@ -4017,21 +4027,23 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
                 can_submit = 0
 
+        # A retry enters the same collectives. Schedule it on every rank
+        # only when capacity is the sole reason for declining the operation.
+        can_retry = can_submit or rate_limited
         if has_collective:
-            ready = torch.tensor([can_submit], dtype=torch.int)
+            ready = torch.tensor([can_submit, can_retry], dtype=torch.int)
             self._all_reduce_attn_groups(ready, torch.distributed.ReduceOp.MIN)
-            if ready.item() == 0:
-                if anchor_lock_params is not None:
-                    self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
-                if any(
-                    x.host_indices is not None and x.host_indices.numel() > 0
-                    for x in aux_xfers
-                ):
-                    self.cache_controller.append_host_mem_release(extra_pools=aux_xfers)
-                return early_return_value if has_early_decision else None
-        elif can_submit == 0:
+            can_submit, can_retry = ready.tolist()
+        if not can_submit:
+            if can_retry:
+                self.storage_prefetch_retries.poll_miss(req_id, storage_hit_end)
             if anchor_lock_params is not None:
                 self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
+            if any(
+                x.host_indices is not None and x.host_indices.numel() > 0
+                for x in aux_xfers
+            ):
+                self.cache_controller.append_host_mem_release(extra_pools=aux_xfers)
             return early_return_value if has_early_decision else None
 
         # Built after the hit query, from its hit page keys; passed only when
@@ -4057,9 +4069,7 @@ class UnifiedRadixCache(BasePrefixCache):
             aux_xfers or None,
             assume_stored=assume_stored,
             media_identity=media_identity,
-            storage_read_metadata=self._storage_read_metadata(
-                kv_hints, prefetch_key, matched_prefix_tokens, last_hash, media_identity
-            ),
+            storage_read_metadata=storage_read_metadata,
             **event_kwargs,
         )
         operation = submission.operation

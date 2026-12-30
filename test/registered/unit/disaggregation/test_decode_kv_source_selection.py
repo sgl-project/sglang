@@ -436,7 +436,7 @@ def _tp_sync_worker(rank: int, store: str):
 
         radix_cache.cache_controller = _GlooStorageController()
         tokens = array("q", range(256))
-        root_node = radix_cache.root_node
+        root_node = radix_cache.root_node_handle()
 
         # Single-rank batch_exists exception inside query_storage_hit_length
         # must NOT skip _all_reduce_attn_groups or hang rank 0; both ranks return 0.
@@ -511,6 +511,35 @@ def _tp_sync_worker(rank: int, store: str):
             )
         finally:
             radix_cache._build_sidecar_transfers = orig_sidecar
+        handle = CacheRequestHandle("read-metadata", 3)
+        read_metadata = radix_cache._storage_read_metadata
+        if rank == 1:
+            radix_cache._storage_read_metadata = Mock(
+                side_effect=RuntimeError("failed to bind storage metadata")
+            )
+        try:
+            radix_cache.prefetch_from_storage(handle, root_node, list(tokens[:128]))
+        finally:
+            radix_cache._storage_read_metadata = read_metadata
+        assert submit_calls == []
+        assert lock_balance[0] == 0
+
+        # A retry must be scheduled by every participant or by none.
+        handle = CacheRequestHandle("retry", 4)
+        radix_cache.cache_controller.rate_limited = rank == 1
+        radix_cache.prefetch_from_storage(handle, root_node, list(tokens[:128]))
+        waiting = [
+            SimpleNamespace(rid="head"),
+            SimpleNamespace(rid=handle.rid, storage_prefetch_retry_attempts=0),
+        ]
+        retries = radix_cache.storage_prefetch_retries
+        assert not retries.pop_ready(waiting, interval=1, max_attempts=2)
+        assert retries.pop_ready(waiting, interval=1, max_attempts=2) == [
+            (waiting[1], None)
+        ]
+        assert submit_calls == []
+        assert lock_balance[0] == 0
+
         radix_cache.sanity_check()
     finally:
         dist.destroy_process_group()
