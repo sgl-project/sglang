@@ -2629,8 +2629,12 @@ class DeepseekV2AttentionMLA(
                     indexer_kwargs["enable_flashindexer"] = True
                 self.indexer = indexer_cls(**indexer_kwargs)
                 if is_glm_moe_dsa(config) and indexer_cls is not IndexerKPool:
-                    # Reuse Kimi-K3's gfx950 and CUDA row thresholds.
-                    if _use_aiter_gfx942:
+                    if _use_aiter_gfx95:
+                        # Amortize the padded slot all-gather on MI355X TP4/TP8.
+                        self.indexer.tp_split_min_rows = 256
+                        self.indexer.tp_split_min_scores = 24 * 1024 * 1024
+                        self.indexer.tp_split_min_saved_scores_per_shard_row = 16 * 1024
+                    elif _use_aiter_gfx942:
                         self.indexer.tp_split_min_rows = 64
                     elif _is_cuda:
                         self.indexer.tp_split_min_rows = 1024

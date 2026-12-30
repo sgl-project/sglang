@@ -1,9 +1,22 @@
 from __future__ import annotations
 
+import bisect
 import contextlib
+import itertools
 import logging
+import math
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import torch
 from einops import rearrange
@@ -124,6 +137,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.aiter import use_aiter, use_aiter_gfx95, use_aiter_gfx942
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import async_h2d
 
 logger = logging.getLogger(__name__)
 _FUSED_FP8_WRITER_LOGGED = False
@@ -232,6 +246,137 @@ class _IndexerTpSplit(NamedTuple):
     row_hi: int
     rows_per_rank: List[int]
     gather: bool = True  # False: rows stay local (backend ShardQ)
+
+
+class _TpSplitPlanMemo:
+    """Memoizes per-forward (bounds, sizes) or None across increasing layer IDs."""
+
+    def __init__(self) -> None:
+        self._key: Optional[Tuple[Any, ...]] = None
+        self._last_layer_id = -1
+        self._value: Optional[Tuple[List[int], List[int]]] = None
+
+    def get(
+        self,
+        key: Tuple[Any, ...],
+        layer_id: int,
+        compute: Callable[[], Optional[Tuple[List[int], List[int]]]],
+    ) -> Optional[Tuple[List[int], List[int]]]:
+        if key != self._key or layer_id <= self._last_layer_id:
+            self._key = key
+            self._value = compute()
+        self._last_layer_id = layer_id
+        return self._value
+
+
+_tp_split_plan_memo = _TpSplitPlanMemo()
+
+
+def _kv_balanced_scores_and_bounds(
+    seq_lens_cpu: torch.Tensor,
+    extend_lens: List[int],
+    num_rows: int,
+    parts: int,
+    min_scores: int = 0,
+    min_saved_per_shard_row: int = 0,
+) -> Optional[Tuple[List[int], List[int]]]:
+    """Computes total MQA scores and kv_balanced_row_bounds in O(#requests + parts log #requests)
+    without allocating O(num_rows) per-token CPU tensors, or None if gated out."""
+    seq_list = seq_lens_cpu.tolist()
+    if len(extend_lens) != len(seq_list):
+        if min_scores or min_saved_per_shard_row:
+            return None
+        bounds = kv_balanced_row_bounds(seq_lens_cpu, extend_lens, num_rows, parts)
+        return bounds, [hi - lo for lo, hi in zip(bounds[:-1], bounds[1:])]
+
+    scores = 0
+    row_pos = 0
+    req_kv_cum = [0]
+    req_row_starts: List[int] = []
+    req_cached: List[int] = []
+    fast_ok = True
+    for seq, ext in zip(seq_list, extend_lens, strict=True):
+        if ext < 0 or seq < ext:
+            fast_ok = False
+            break
+        if ext:
+            cached = seq - ext
+            scores += ext * (2 * cached + ext + 1) // 2
+            req_kv_cum.append(scores)
+            req_row_starts.append(row_pos)
+            req_cached.append(cached)
+            row_pos += ext
+
+    if not fast_ok or row_pos != num_rows:
+        if min_scores:
+            return None
+        bounds = kv_balanced_row_bounds(seq_lens_cpu, extend_lens, num_rows, parts)
+        sizes = [hi - lo for lo, hi in zip(bounds[:-1], bounds[1:])]
+        if min_saved_per_shard_row and (
+            scores * (parts - 1) < parts * max(sizes) * min_saved_per_shard_row
+        ):
+            return None
+        return bounds, sizes
+
+    if scores < min_scores:
+        return None
+    # Pigeonhole lower bound: parts * max(sizes) >= num_rows.
+    if min_saved_per_shard_row and (
+        scores * (parts - 1) < num_rows * min_saved_per_shard_row
+    ):
+        return None
+
+    cuts: List[int] = []
+    for r in range(1, parts):
+        target = scores * r // parts
+        idx = bisect.bisect_right(req_kv_cum, target) - 1
+        rem = target - req_kv_cum[idx]
+        b = 2 * req_cached[idx] + 1
+        k = (math.isqrt(8 * rem + b * b) - b) // 2
+        cuts.append(req_row_starts[idx] + k)
+
+    bounds = [0]
+    for r, cut in enumerate(cuts, start=1):
+        bounds.append(min(max(cut, bounds[-1] + 1), num_rows - (parts - r)))
+    bounds.append(num_rows)
+    sizes = [hi - lo for lo, hi in zip(bounds[:-1], bounds[1:])]
+    if min_saved_per_shard_row and (
+        scores * (parts - 1) < parts * max(sizes) * min_saved_per_shard_row
+    ):
+        return None
+    return bounds, sizes
+
+
+def _paged_chunk_requests(
+    extend_cu_cpu: List[int],
+    start: int,
+    end: int,
+    device: torch.device,
+    *,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    allow_slice: bool,
+) -> Tuple[
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Union[slice, List[int]],
+]:
+    """Selects only the requests overlapping [start, end) for PAGED top-k transforms,
+    avoiding O(chunk_rows * max_seqlen_k) page_table_1 expansion and blocking H2D copies."""
+    req_lo = bisect.bisect_right(extend_cu_cpu, start) - 1
+    req_hi = bisect.bisect_left(extend_cu_cpu, end)
+    batch_idx: Union[slice, List[int]] = (
+        slice(req_lo, req_hi) if allow_slice else list(range(req_lo, req_hi))
+    )
+    if cu_seqlens_q is not None and cu_seqlens_q.shape[0] == len(extend_cu_cpu):
+        cu_q_topk = (cu_seqlens_q[req_lo : req_hi + 1].to(torch.int32) - start).clamp_(
+            min=0, max=end - start
+        )
+        return None, cu_q_topk, batch_idx
+    q_lens = [
+        min(extend_cu_cpu[r + 1], end) - max(extend_cu_cpu[r], start)
+        for r in range(req_lo, req_hi)
+    ]
+    return async_h2d(q_lens, dtype=torch.int32, device=device), None, batch_idx
 
 
 if _is_cuda or _is_hip:
@@ -557,7 +702,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # Prefill extends with at least this many rows split the indexer (logits and
         # top-k) across the attention-TP ranks; None never splits.
         self.tp_split_min_rows: Optional[int] = None
+        # Optional floors on total batch scores and critical-path saved scores
+        # ((scores * (tp - 1) / tp) / max(rows_per_rank)).
         self.tp_split_min_scores = 0
+        self.tp_split_min_saved_scores_per_shard_row = 0
         if config is not None:
             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
@@ -2516,6 +2664,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 shard_q_bounds=getattr(
                     getattr(metadata, "attn_metadata", None), "shard_q_bounds", None
                 ),
+                layer_id=layer_id,
             )
             if tp_split is None:
                 row_lo, row_hi = 0, q_offset
@@ -2596,9 +2745,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             max_rows = min(max_rows, q_offset)
 
         global_topk_offset = metadata.attn_metadata.topk_indices_offset
-        cu_seqlens_q_full = None
+        extend_cu_cpu = None
         if global_topk_offset is None and not _is_mlu:
-            cu_seqlens_q_full = torch.ones(q_offset, dtype=torch.int32, device=device)
+            extend_lens_cpu = metadata.get_dsa_extend_len_cpu()
+            if extend_lens_cpu is not None and sum(extend_lens_cpu) == q_offset:
+                extend_cu_cpu = [0, *itertools.accumulate(extend_lens_cpu)]
 
         assert seq_lens_expanded.shape[0] == q_offset, (
             f"seq_lens_expanded length mismatch: {seq_lens_expanded.shape[0]} != {q_offset}"
@@ -2610,12 +2761,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         dst, dst_base = topk_dst, 0
         if tp_split is not None and tp_split.gather:
-            if _use_aiter_gfx95:
-                gather_buf, dst = dsa_indexer_hip.tp_split_topk_rows(
-                    tp_split, row_hi - row_lo, self.index_topk, device
-                )
-            elif _use_aiter_gfx942:
-                # as gfx950's, with the buffer held to a byte bound
+            if _use_aiter_gfx95 or _use_aiter_gfx942:
                 gather_buf, dst = dsa_indexer_hip.tp_split_topk_rows(
                     tp_split,
                     row_hi - row_lo,
@@ -2720,18 +2866,61 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 start = end
                 continue
 
-            # RAGGED: use global offset; PAGED: construct local cu_seqlens_q per chunk
+            # RAGGED: use global offset; PAGED: slice overlapping requests (or rows for v2 / FlashInfer)
+            is_dsa_meta = isinstance(metadata, DSAIndexerMetadata)
+            unfused_topk = is_dsa_meta and (
+                not envs.SGLANG_DSA_FUSE_TOPK.get() or metadata.force_unfused_topk
+            )
+            topk_offset_chunk = None
+            cu_seqlens_q_chunk = None
+            cu_seqlens_q_topk_chunk = None
+            batch_idx_chunk = None
             if global_topk_offset is not None:
-                # RAGGED path
-                topk_offset_chunk = global_topk_offset[start:end]
-                cu_seqlens_q_chunk = None
-                batch_idx_chunk = None
+                if not unfused_topk:
+                    topk_offset_chunk = global_topk_offset[start:end]
+            elif unfused_topk or (start == 0 and end == q_offset):
+                pass
+            elif (
+                is_dsa_meta
+                and token_to_batch_idx is not None
+                and (
+                    metadata.topk_backend.is_flashinfer()
+                    or (
+                        metadata.topk_backend.should_use_topk_v2()
+                        and 0 < self.index_topk <= 2048
+                        and logits_chunk.dtype == torch.float32
+                        and logits_chunk.stride(1) == 1
+                        and logits_chunk.stride(0) % 4 == 0
+                    )
+                )
+            ):
+                batch_idx_chunk = token_to_batch_idx[start:end]
+            elif extend_cu_cpu is not None:
+                cu_seqlens_q_chunk, cu_seqlens_q_topk_chunk, batch_idx_chunk = (
+                    _paged_chunk_requests(
+                        extend_cu_cpu,
+                        start,
+                        end,
+                        device,
+                        cu_seqlens_q=(
+                            metadata.attn_metadata.cu_seqlens_q if is_dsa_meta else None
+                        ),
+                        allow_slice=(
+                            is_dsa_meta and metadata.topk_backend.is_sgl_kernel()
+                        ),
+                    )
+                )
             else:
-                # PAGED path: treat each token as a length-1 sequence
-                topk_offset_chunk = None
-                cu_seqlens_q_chunk = cu_seqlens_q_full[start:end]
+                cu_seqlens_q_chunk = torch.ones(
+                    end - start, dtype=torch.int32, device=device
+                )
                 batch_idx_chunk = token_to_batch_idx[start:end]
 
+            topk_kwargs = (
+                {"cu_seqlens_q_topk_override": cu_seqlens_q_topk_chunk}
+                if cu_seqlens_q_topk_chunk is not None
+                else {}
+            )
             raw_topk_chunk = metadata.topk_transform(
                 logits_chunk,
                 self.index_topk,
@@ -2740,6 +2929,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 ke_offset=lengths_chunk,
                 batch_idx_list=batch_idx_chunk,
                 topk_indices_offset_override=topk_offset_chunk,
+                **topk_kwargs,
             )
             dst[start - dst_base : end - dst_base] = raw_topk_chunk
             del logits_chunk
@@ -2932,6 +3122,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         forward_batch: ForwardBatch,
         q_offset: int,
         shard_q_bounds: Optional[List[int]] = None,
+        layer_id: Optional[int] = None,
     ) -> Optional[_IndexerTpSplit]:
         # Every input is identical across the group, so all ranks take the same
         # branch and the all-gather cannot diverge.
@@ -2971,28 +3162,43 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         ):
             return None
-        if self.tp_split_min_scores:
-            scores = sum(
-                extend * (2 * seq - extend + 1) // 2
-                for seq, extend in zip(
-                    forward_batch.seq_lens_cpu.tolist(),
-                    forward_batch.extend_seq_lens_cpu,
-                )
+        min_scores = self.tp_split_min_scores
+        min_saved = self.tp_split_min_saved_scores_per_shard_row
+
+        def _compute_plan() -> Optional[Tuple[List[int], List[int]]]:
+            return _kv_balanced_scores_and_bounds(
+                forward_batch.seq_lens_cpu,
+                forward_batch.extend_seq_lens_cpu,
+                q_offset,
+                tp,
+                min_scores=min_scores,
+                min_saved_per_shard_row=min_saved,
             )
-            if scores < self.tp_split_min_scores:
-                return None
-        bounds = kv_balanced_row_bounds(
-            forward_batch.seq_lens_cpu,
-            forward_batch.extend_seq_lens_cpu,
-            q_offset,
-            tp,
-        )
+
+        if layer_id is None:
+            plan = _compute_plan()
+        else:
+            key = (
+                id(forward_batch),
+                forward_batch.seq_lens_cpu.data_ptr(),
+                q_offset,
+                tp,
+                min_rows,
+                min_scores,
+                min_saved,
+            )
+            plan = _tp_split_plan_memo.get(
+                key=key, layer_id=layer_id, compute=_compute_plan
+            )
+        if plan is None:
+            return None
+        bounds, sizes = plan
         rank = group.rank_in_group
         print_info_once(
             "DSA indexer: prefill logits/top-k rows split across attn-TP "
-            f"(tp={tp}) for extends of at least {min_rows} rows"
+            f"(tp={tp}, min_rows={min_rows}, min_scores={min_scores}, "
+            f"min_saved_per_shard_row={min_saved})"
         )
-        sizes = [hi - lo for lo, hi in zip(bounds[:-1], bounds[1:])]
         return _IndexerTpSplit(group, bounds[rank], bounds[rank + 1], sizes)
 
     def _forward_cuda_k_only(
