@@ -623,15 +623,20 @@ class TestSamplingMask(SamplingMaskTestMixin, CustomTestCase):
         response = self._post_generate({"top_k": _TOP_K, "top_p": _TOP_P}, stream=True)
         self.assertEqual(response.status_code, 200, response.text)
 
-        output_ids = []
-        for line in response.iter_lines():
-            if not line.startswith(b"data: ") or line[6:] == b"[DONE]":
-                continue
-            chunk = json.loads(line[6:])
-            output_ids = chunk["output_ids"]
-            self._assert_sampling_masks(output_ids, chunk["meta_info"])
-
-        self.assertEqual(len(output_ids), _MAX_NEW_TOKENS)
+        chunks = [
+            json.loads(line[6:])
+            for line in response.iter_lines()
+            if line.startswith(b"data: ") and line[6:] != b"[DONE]"
+        ]
+        for chunk in chunks:
+            self.assertEqual(
+                len(chunk["meta_info"]["output_token_sampling_logprobs"]),
+                len(chunk["output_ids"]),
+            )
+        for chunk in chunks[:-1]:
+            self.assertNotIn("output_sampling_mask_logprobs", chunk["meta_info"])
+        self.assertEqual(len(chunks[-1]["output_ids"]), _MAX_NEW_TOKENS)
+        self._assert_sampling_masks(chunks[-1]["output_ids"], chunks[-1]["meta_info"])
 
     def test_top_p_only_returns_the_exact_nucleus(self):
         # Scale the model logits down and separate the first three ranks.

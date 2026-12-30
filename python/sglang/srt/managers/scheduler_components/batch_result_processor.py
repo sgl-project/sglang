@@ -105,6 +105,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Support logprobs of a captured row whose request returns no mask.
+_NO_SUPPORT = np.empty(0, dtype=np.float32)
+
 
 def _top_logprobs_to_lists(val, idx):
     # Top logprobs arrive as a per-row tensor list, or as one [rows, k] tensor
@@ -1824,13 +1827,12 @@ class SchedulerBatchResultProcessor:
             )
         else:
             selected_logprobs = selected_logprobs.tolist()
-            no_support = np.empty(0, dtype=np.float32)
             for row, batch_index in enumerate(batch_indices):
                 status = statuses[row]
                 if reqs[batch_index].return_sampling_mask:
                     length, row_support = lengths[row], next(support_rows)
                 else:
-                    length, row_support = 0, no_support
+                    length, row_support = 0, _NO_SUPPORT
                     if status == SamplingMaskStatus.OVERFLOW:
                         status = SamplingMaskStatus.OK
                 status_by_batch[batch_index] = status

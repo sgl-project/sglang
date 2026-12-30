@@ -336,9 +336,10 @@ class GenerateReqInput:
     # return_logprob, whose logprobs are taken before those filters.
     return_sampling_logprobs: Optional[Union[List[bool], bool]] = None
     # Whether to return each output token's sampling support with its logprobs
-    # under that distribution. Also sets return_sampling_logprobs. The support is
-    # omitted when top-k (greedy included), top-p and min-p filter nothing, as
-    # every token is then a candidate.
+    # under that distribution. Also sets return_sampling_logprobs. A cumulative
+    # stream returns the support in its last chunk only. The support is omitted
+    # when top-k (greedy included), top-p and min-p filter nothing, as every token
+    # is then a candidate.
     return_sampling_mask: Optional[Union[List[bool], bool]] = None
     # Removed: any value but None is rejected.
     sampling_logprobs_mode: Optional[Any] = None

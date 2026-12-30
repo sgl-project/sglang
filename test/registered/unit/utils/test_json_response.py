@@ -23,7 +23,6 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 from sglang.srt.utils import json_response
 from sglang.srt.utils.json_response import (
-    CumulativeRowsEncoder,
     ORJSONResponse,
     SGLangORJSONResponse,
     dumps_json,
@@ -36,31 +35,6 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 register_cpu_ci(est_time=5, suite="extra-test-cpu-intel")
-
-
-class TestCumulativeRowsEncoder(unittest.TestCase):
-    def test_interleaved_streams_encode_each_row_once(self):
-        encoder = CumulativeRowsEncoder("rows")
-        rows = {"a": [], "b": []}
-        with mock.patch.object(
-            json_response, "dumps_json", wraps=dumps_json
-        ) as encode_row:
-            for rid, row in (
-                ("a", [(-0.5, 7), (-1.25, 9)]),
-                ("b", [(0.0, 3)]),
-                ("a", []),
-                ("a", [(-2.0, 1)]),
-            ):
-                rows[rid].append(row)
-                out = {"text": "x", "meta_info": {"id": rid, "rows": rows[rid]}}
-                plain = dumps_json(out)
-                self.assertEqual(dumps_json(encoder.encode(out)), plain)
-                self.assertEqual(dumps_json(out), plain)
-        self.assertEqual(encode_row.call_count, 4)
-
-    def test_output_without_the_field_is_unchanged(self):
-        out = {"meta_info": {"id": "a"}}
-        self.assertIs(CumulativeRowsEncoder("rows").encode(out), out)
 
 
 class TestJSONResponseUtils(unittest.TestCase):

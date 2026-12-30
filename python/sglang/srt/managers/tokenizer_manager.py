@@ -624,6 +624,7 @@ def _add_sampling_output_to_meta_info(
     state: ReqState,
     chunk: Optional[SamplingMaskChunk],
     finished: bool,
+    incremental_streaming: bool = False,
 ):
     obj = state.obj
     if chunk is not None:
@@ -646,7 +647,8 @@ def _add_sampling_output_to_meta_info(
                     return_b64=obj.return_flat_raw_sampling_mask_b64,
                 )
             )
-    elif obj.return_sampling_mask:
+    elif obj.return_sampling_mask and (finished or incremental_streaming):
+        # A cumulative stream would resend every earlier row with each chunk.
         meta_info["output_sampling_mask_logprobs"] = state.output_sampling_mask_logprobs
 
 
@@ -4870,6 +4872,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     state,
                     None if output_sampling_mask is None else output_sampling_mask[i],
                     finished=recv_obj.finished_reasons[i] is not None,
+                    incremental_streaming=self.incremental_streaming_output,
                 )
 
             if not isinstance(recv_obj, BatchEmbeddingOutput):

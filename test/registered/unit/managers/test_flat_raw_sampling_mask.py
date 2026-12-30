@@ -126,6 +126,30 @@ class TestSamplingOutputMetaInfo(CustomTestCase):
                     nested_rows,
                 )
 
+    def test_only_an_incremental_stream_returns_rows_before_the_end(self):
+        chunk = _chunk(_ROWS[0])
+        for finished, incremental in (
+            (False, False),
+            (False, True),
+            (True, False),
+        ):
+            with self.subTest(finished=finished, incremental=incremental):
+                meta_info = {}
+                _add_sampling_output_to_meta_info(
+                    meta_info,
+                    _make_state(),
+                    chunk,
+                    finished=finished,
+                    incremental_streaming=incremental,
+                )
+                self.assertEqual(
+                    "output_sampling_mask_logprobs" in meta_info,
+                    finished or incremental,
+                )
+                self.assertEqual(
+                    len(meta_info["output_token_sampling_logprobs"]), len(_ROWS[0])
+                )
+
     def test_a_request_finished_without_rows_gets_empty_arrays(self):
         state = _make_state(return_flat_raw_sampling_mask=True)
 
