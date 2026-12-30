@@ -75,6 +75,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.model_loader.utils import stage_retained_weight
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
@@ -953,10 +954,10 @@ class GptOssForCausalLM(nn.Module):
                 ):
                     yield name, weight
                 else:
-                    # Held until all experts finish streaming; copy to a
-                    # standalone host tensor so retained weights do not pin
-                    # VRAM or RunAI host ring slots.
-                    normal_weights.append((name, weight.detach().to("cpu", copy=True)))
+                    # Held until all experts finish streaming; offload GPU
+                    # tensors and detach RunAI host slots while keeping mmap
+                    # CPU tensors as zero-copy views.
+                    normal_weights.append((name, stage_retained_weight(weight)))
 
         mxfp4_loaded_params = self._load_mxfp4_experts_weights(experts(weights))
         self._load_normal_weights(

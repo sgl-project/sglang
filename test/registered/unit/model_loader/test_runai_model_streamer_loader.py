@@ -1,13 +1,16 @@
 import concurrent.futures
+import gc
 import sys
 import tempfile
 import threading
 import types
 import unittest
+import weakref
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
+import numpy as np
 import torch
 
 import sglang.srt.model_loader.loader as loader_mod
@@ -22,6 +25,7 @@ from sglang.srt.models.deepseek_v4 import (
     _dequant_fp8_wo_a_streaming,
 )
 from sglang.srt.models.deepseek_v4_nextn import DeepseekV4ForCausalLMNextN
+from sglang.srt.runtime_context import get_context, get_model
 from sglang.srt.utils import runai_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -355,6 +359,55 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                     max_outstanding=1,
                     max_outstanding_bytes=16,
                 )
+
+    def test_stage_retained_weight_preserves_mmap_and_clones_runai_slots(self):
+        """Retaining a CPU tensor must stay zero-copy for mmap loaders while
+        cloning away from RunAI host ring slots (including inside worker threads)."""
+
+        class TrackableSlot(np.ndarray):
+            pass
+
+        # Unpublished runtime context and file-backed mmap loaders keep views.
+        mapped = torch.arange(8, dtype=torch.float32)
+        self.assertIs(model_loader_utils.stage_retained_weight(mapped), mapped)
+        override = get_context().override_server_args(
+            load_format=LoadFormat.SAFETENSORS.value
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        self.assertIs(model_loader_utils.stage_retained_weight(mapped), mapped)
+
+        # RunAI host streaming clones retained views so backing ring slots can die,
+        # and maybe_executor_submit propagates the per-model load_format scope.
+        big_slot = np.zeros(2 * 1024 * 1024, dtype=np.uint8).view(TrackableSlot)
+        slot_ref = weakref.ref(big_slot)
+        view = torch.from_numpy(big_slot[:32]).view(torch.float32)
+        view.copy_(mapped)
+        del big_slot
+
+        staged_box: list[torch.Tensor] = []
+        futures: list[concurrent.futures.Future] = []
+        with (
+            get_model().override(load_format=LoadFormat.RUNAI_STREAMER),
+            concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            model_loader_utils.maybe_executor_submit(
+                executor=executor,
+                futures=futures,
+                use_async=True,
+                func=lambda t: staged_box.append(
+                    model_loader_utils.stage_retained_weight(t)
+                ),
+                func_args=(view,),
+            )
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+
+        del view
+        gc.collect()
+        self.assertIsNone(slot_ref())
+        self.assertEqual(len(staged_box), 1)
+        torch.testing.assert_close(staged_box[0], mapped)
 
     def test_deepseek_v4_streaming_dequant_fp8_wo_a_pairs_weight_and_scale(self):
         weight = torch.eye(128, dtype=torch.float32).to(torch.float8_e4m3fn)

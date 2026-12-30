@@ -6,6 +6,7 @@
 
 import concurrent.futures
 import contextlib
+import contextvars
 import itertools
 import logging
 import weakref
@@ -19,8 +20,10 @@ from transformers.dynamic_module_utils import (
     resolve_trust_remote_code,
 )
 
+from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.configs.model_config import ModelConfig, ModelImpl
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.runtime_context import get_context, get_model
 from sglang.srt.utils import get_device_sm
 
 logger = logging.getLogger(__name__)
@@ -329,6 +332,35 @@ def should_async_load(weight: torch.Tensor) -> bool:
     return device.type == "cpu"
 
 
+_RUNAI_HOST_SLOT_LOAD_FORMATS = (
+    LoadFormat.RUNAI_STREAMER.value,
+    LoadFormat.REMOTE.value,
+)
+
+
+def _uses_runai_host_slots() -> bool:
+    if not get_context().is_config_namespace_published("model"):
+        return False
+    load_format = get_model().load_format
+    value = (
+        load_format.value if isinstance(load_format, LoadFormat) else str(load_format)
+    )
+    return value.lower() in _RUNAI_HOST_SLOT_LOAD_FORMATS
+
+
+def stage_retained_weight(
+    tensor: torch.Tensor, *, offload_to_cpu: bool = True
+) -> torch.Tensor:
+    """Prepare a weight retained across stream iterations without pinning VRAM
+    or RunAI host ring slots; file-backed mmap CPU tensors stay zero-copy views.
+    """
+    if offload_to_cpu and tensor.device.type != "cpu":
+        return tensor.detach().to("cpu")
+    if tensor.device.type == "cpu" and _uses_runai_host_slots():
+        return tensor.detach().clone()
+    return tensor
+
+
 # Caps per-rank queued async weight-load work so fast readers (e.g. RunAI
 # owned=True host slots) cannot outpace H2D copies or expert conversion and OOM.
 DEFAULT_MAX_ASYNC_LOAD_FUTURES = 16
@@ -420,16 +452,18 @@ def maybe_executor_submit(
             max_outstanding_bytes=max_outstanding_bytes,
         )
 
-        # Capture current CUDA device and restore it in the worker thread;
-        # torch.cuda.current_device() is thread-local (pytorch/pytorch#56588).
+        # Capture current CUDA device and ContextVars (e.g. per-model
+        # load_format scope) so worker threads match the parent thread
+        # (pytorch/pytorch#56588).
         current_device = (
             torch.cuda.current_device() if torch.cuda.is_available() else None
         )
+        ctx = contextvars.copy_context()
 
         def device_aware_wrapper(*call_args, **call_kwargs):
             if current_device is not None:
                 torch.cuda.set_device(current_device)
-            return func(*call_args, **call_kwargs)
+            return ctx.run(func, *call_args, **call_kwargs)
 
         future = executor.submit(device_aware_wrapper, *args, **func_kwargs)
         _ASYNC_LOAD_FUTURE_BYTES[future] = incoming_bytes

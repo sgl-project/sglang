@@ -35,6 +35,7 @@ from sglang.srt.layers.quantization.utils import (
     per_tensor_dequantize,
 )
 from sglang.srt.layers.utils.common import copy_or_rebind_param
+from sglang.srt.model_loader.utils import stage_retained_weight
 from sglang.srt.utils.common import temp_set_env
 
 logger = logging.getLogger(__name__)
@@ -626,12 +627,6 @@ class ModelOptNvFp4OnlineFusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
         separately, so those pairs are staged until both sides have arrived.
         """
 
-        def stage_pending_tensor(tensor: torch.Tensor) -> torch.Tensor:
-            # Copy to a standalone host tensor while waiting for cross-file
-            # pairs so staged halves do not pin VRAM, stacked buffers, or RunAI
-            # host ring slots.
-            return tensor.detach().to("cpu", copy=True)
-
         pending_w13_weights = {}
         pending_w13_lock = threading.Lock()
         pending_fp8_weights = {}
@@ -725,7 +720,7 @@ class ModelOptNvFp4OnlineFusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 if pending is None:
                     pending_w13_weights[pending_key] = (
                         param,
-                        stage_pending_tensor(loaded_weight),
+                        stage_retained_weight(loaded_weight),
                         weight_name,
                         shard_id,
                         expert_id,
@@ -803,7 +798,7 @@ class ModelOptNvFp4OnlineFusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 if weight_scale is None:
                     pending_fp8_weights[key] = (
                         param,
-                        stage_pending_tensor(loaded_weight),
+                        stage_retained_weight(loaded_weight),
                         weight_name,
                         shard_id,
                         expert_id,
@@ -825,7 +820,9 @@ class ModelOptNvFp4OnlineFusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             with pending_fp8_lock:
                 pending = pending_fp8_weights.pop(key, None)
                 if pending is None:
-                    pending_fp8_weight_scales[key] = stage_pending_tensor(loaded_weight)
+                    pending_fp8_weight_scales[key] = stage_retained_weight(
+                        loaded_weight
+                    )
                     return
 
             log_quantization_start()
