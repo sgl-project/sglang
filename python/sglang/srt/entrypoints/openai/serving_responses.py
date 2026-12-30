@@ -672,26 +672,25 @@ class OpenAIServingResponses(OpenAIServingChat):
             param=param,
         )
 
-    def _known_model_names(self) -> set[str]:
-        """Model ids a caller may address, mirroring what ``/v1/models`` lists."""
-        names = {self.tokenizer_manager.served_model_name}
-        registry = getattr(self.tokenizer_manager, "lora_registry", None)
-        if registry is not None:
-            names.update(registry.get_all_adapters().keys())
-        return names
-
-    def _validate_model(self, model: Optional[str]) -> Optional[ORJSONResponse]:
-        """Reject an unknown ``model``, as the Responses API does.
-
-        ``None`` means "whatever is loaded". A LoRA adapter may be addressed
-        either by name or through the ``base-model:adapter`` form.
-        """
-        if model is None:
+    def _resolve_model(self, request: ResponsesRequest) -> Optional[ORJSONResponse]:
+        """Resolve a registered adapter by name or as served-model:adapter."""
+        model = request.model
+        served = self.tokenizer_manager.served_model_name
+        if model is None or model == served:
+            request._lora_path = None
             return None
-        base_model, _ = self._parse_model_parameter(model)
-        known = self._known_model_names()
-        if model in known or base_model in known:
-            return None
+
+        registry = self.tokenizer_manager.lora_registry
+        if model and registry is not None:
+            adapters = registry.get_all_adapters()
+            if model in adapters:
+                request._lora_path = model
+                return None
+            base, adapter = self._parse_model_parameter(model)
+            if base == served and adapter and adapter in adapters:
+                request._lora_path = adapter
+                return None
+
         return self.create_error_response(
             message=f"The model '{model}' does not exist",
             err_type="invalid_request_error",
@@ -757,7 +756,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "background=true requires store=true.", param="store"
             )
 
-        model_error = self._validate_model(request.model)
+        model_error = self._resolve_model(request)
         if model_error is not None:
             return model_error
         if request.model is None:
@@ -1184,6 +1183,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             stream=stream,
             rid=request.request_id,
             session_id=request.session_id,
+            lora_path=request._lora_path,
             extra_key=request.extra_key,
             cache_salt=request.cache_salt,
             bootstrap_host=request.bootstrap_host,
@@ -4171,6 +4171,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 stream=adapted_request.stream,
                 rid=request_id,
                 session_id=adapted_request.session_id,
+                lora_path=adapted_request.lora_path,
                 extra_key=adapted_request.extra_key,
                 cache_salt=adapted_request.cache_salt,
                 return_logprob=adapted_request.return_logprob,

@@ -53,6 +53,7 @@ from sglang.srt.entrypoints.search.web_tools import (
 )
 from sglang.srt.entrypoints.tool import Tool
 from sglang.srt.environ import envs
+from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
 from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
     process_content_for_template_format,
@@ -1804,6 +1805,51 @@ def test_harmony_browser_result_continues_a_non_streaming_response():
         ("message", "completed"),
     ]
     assert browser.calls == ["browser.search"]
+
+
+@pytest.mark.parametrize("model,stream", [("style", False), ("x:style", True)])
+def test_lora_selection_survives_tool_turns(model, stream):
+    """Both spellings must select the adapter before and after a tool result."""
+    serving = _browsing_serving(
+        _FakeBrowserTool(),
+        _browser_call_ids("browser.search", {"query": "sglang"}),
+        _harmony_turn_ids(
+            Message.from_role_and_content(Role.ASSISTANT, "ok").with_channel("final")
+        ),
+        stream=stream,
+    )
+    manager = serving.tokenizer_manager
+    adapter = LoRARef(lora_name="style", lora_path="/style")
+    manager.lora_registry = LoRARegistry([adapter])
+    generate = manager.generate_request
+    paths = []
+
+    async def capture(request, raw_request=None):
+        paths.append(request.lora_path)
+        async for chunk in generate(request, raw_request):
+            yield chunk
+
+    manager.generate_request = capture
+    request = _browse_request(stream=stream).model_copy(update={"model": model})
+    response = asyncio.run(create_response_result(serving, request))
+
+    assert response.status == "completed"
+    assert response.model == model
+    assert paths == ["style", "style"]
+
+
+@pytest.mark.parametrize("model", ["x:missing", "other:style", "style:style"])
+def test_unknown_lora_model_returns_404(response_serving, model):
+    """Unknown adapters and adapters used as a base must fail before generation."""
+    serving = response_serving()
+    serving.tokenizer_manager.lora_registry = LoRARegistry(
+        [LoRARef(lora_name="style", lora_path="/style")]
+    )
+    request = ResponsesRequest(model=model, input="hi", store=False)
+    response = asyncio.run(serving.create_responses(request))
+    assert isinstance(response, ORJSONResponse)
+    assert response.status_code == 404
+    assert meteorjson.loads(response.body)["error"]["param"] == "model"
 
 
 def test_an_undispatched_tool_call_is_not_reported_as_completed():

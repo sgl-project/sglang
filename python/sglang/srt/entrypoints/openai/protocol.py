@@ -2214,6 +2214,7 @@ ResponseInputOutputItem: TypeAlias = Union[
 class ResponsesRequest(PDRoutingFields):
     """Request body for v1/responses endpoint."""
 
+    _lora_path: Optional[str] = PrivateAttr(default=None)
     _tool_state: ResponseToolState = PrivateAttr(default_factory=ResponseToolState)
     # By call_id, the name the model called a tool by when the output item
     # reports another; the stored history replays the call under it.
