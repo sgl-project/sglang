@@ -17,7 +17,7 @@ from sglang.srt.disaggregation.common.conn import (
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.negotiation import negotiate_versions
-from sglang.srt.disaggregation.utils import get_spec_kv_layout
+from sglang.srt.disaggregation.utils import get_pd_model_identity, get_spec_kv_layout
 from sglang.test.test_utils import CustomTestCase, published_topology
 
 PAGE = 64
@@ -25,6 +25,8 @@ DSPARK = {
     "algorithm": "DSPARK",
     "num_draft_entries": 6,
 }
+REV_A = "9f5fb381869af92331669c76bc0fab55d6ce2d63"
+REV_B = "6f54247043512e1226da692eec6bde78ab1f3f8a"
 SENTINEL_QUERY = dict.fromkeys(
     ("prefill_dp_rank", "prefill_cp_rank", "target_tp_rank", "target_pp_rank"), "-1"
 )
@@ -225,6 +227,58 @@ class TestSpecKVLayoutBootstrap(CustomTestCase):
             400,
         )
         self.assertEqual(route(server)[0], 503)
+
+
+class TestPDModelIdentity(CustomTestCase):
+    def test_identity_names_the_revision_only_when_pinned(self):
+        with published_topology():
+            self.assertEqual(get_pd_model_identity(), "dummy")
+        with published_topology(revision=REV_A):
+            self.assertEqual(get_pd_model_identity(), f"dummy@{REV_A}")
+
+    def test_decode_refuses_a_prefill_serving_another_revision(self):
+        """A decode must not read KV a prefill computed with other weights."""
+        cases = {
+            "same revision": (f"m@{REV_B}", True),
+            "another revision": (f"m@{REV_A}", False),
+            "prefill predates the check": (None, True),
+        }
+        for name, (remote, accepted) in cases.items():
+            with self.subTest(name):
+                manager = decode_manager({})
+                manager.model_identity = f"m@{REV_B}"
+                extra = {} if remote is None else {"model_identity": remote}
+                with patch(
+                    "sglang.srt.disaggregation.common.conn.requests.get",
+                    return_value=prefill_info(None, **extra),
+                ):
+                    self.assertEqual(
+                        manager.try_ensure_parallel_info("prefill:8998"), accepted
+                    )
+                self.assertEqual(len(manager.prefill_info_table), int(accepted))
+
+    def test_bootstrap_server_reports_the_prefill_identity(self):
+        server = bootstrap_server()
+        row = dict(
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            attn_cp_size=1,
+            attn_cp_rank=0,
+            attn_dp_size=1,
+            attn_dp_rank=0,
+            pp_size=1,
+            pp_rank=0,
+            system_dp_size=1,
+            system_dp_rank=0,
+            rank_ip="10.0.0.1",
+            rank_port=17000,
+            page_size=PAGE,
+            kv_cache_dtype="auto",
+        )
+        self.assertEqual(register(server, row, model_identity=f"m@{REV_A}").status, 200)
+        status, payload = route(server)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["model_identity"], f"m@{REV_A}")
 
 
 class TestVersionNegotiation(CustomTestCase):

@@ -40,6 +40,7 @@ from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_model,
     get_spec,
 )
 from sglang.srt.utils import is_npu
@@ -2298,6 +2299,14 @@ def get_pd_kv_layout(token_to_kv_pool) -> Optional[str]:
     if isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool):
         return token_to_kv_pool.pd_kv_layout()
     return None
+
+
+def get_pd_model_identity() -> str:
+    """The model path, plus the revision when pinned, that both PD roles must serve."""
+    model = get_model()
+    return (
+        f"{model.model_path}@{model.revision}" if model.revision else model.model_path
+    )
 
 
 def prepare_abort(req: Req, error_message: str, status_code=None):

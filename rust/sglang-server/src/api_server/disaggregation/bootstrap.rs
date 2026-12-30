@@ -52,6 +52,9 @@ struct PrefillServerInfo {
     transport_vers: Option<Vec<[u16; 2]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kv_layout: Option<String>,
+    /// The checkpoint the prefill serves; omitted when its ranks predate it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_identity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dsv41_spec_layout: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -141,6 +144,7 @@ struct Topology {
     /// Inclusive `[min, max]` `Transport Ver` under each `header_vers` entry.
     transport_vers: Option<Vec<[u16; 2]>>,
     kv_layout: Option<String>,
+    model_identity: Option<String>,
     dsv41_spec_layout: Option<serde_json::Value>,
     spec_kv_layout: Option<serde_json::Value>,
     watermark_policy: Option<String>,
@@ -248,6 +252,8 @@ struct Route {
     #[serde(default)]
     kv_layout: Option<String>,
     #[serde(default)]
+    model_identity: Option<String>,
+    #[serde(default)]
     dsv41_spec_layout: Option<serde_json::Value>,
     #[serde(default)]
     spec_kv_layout: Option<serde_json::Value>,
@@ -338,6 +344,9 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         }
         if topo.kv_layout.is_none() {
             topo.kv_layout = body.kv_layout.clone();
+        }
+        if topo.model_identity.is_none() {
+            topo.model_identity = body.model_identity.clone();
         }
         if topo.prefill_http_port.is_none() {
             topo.prefill_http_port = body.prefill_http_port;
@@ -459,6 +468,7 @@ async fn route_get(
             header_vers: topo.header_vers.clone(),
             transport_vers: topo.transport_vers.clone(),
             kv_layout: topo.kv_layout.clone(),
+            model_identity: topo.model_identity.clone(),
             dsv41_spec_layout: topo.dsv41_spec_layout.clone(),
             spec_kv_layout: topo.spec_kv_layout.clone(),
             watermark_policy: topo.watermark_policy.clone(),
@@ -787,6 +797,14 @@ mod tests {
         let info = sentinel_info(addr);
         assert_eq!(info["aux_item_lens"], lens);
         assert_eq!(info["transfer_backend"], "mooncake");
+    }
+
+    #[test]
+    fn model_identity_reaches_decode() {
+        let (_rt, addr) = start_on_free_port();
+        let body = put_route(serde_json::json!({"model_identity": "m@rev-a"}));
+        assert_eq!(request(addr, "PUT", "/route", Some(&body)).0, 200);
+        assert_eq!(sentinel_info(addr)["model_identity"], "m@rev-a");
     }
 
     #[test]
