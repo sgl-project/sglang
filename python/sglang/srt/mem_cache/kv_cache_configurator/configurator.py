@@ -1599,7 +1599,6 @@ class KVCacheConfigurator:
             get_memory().enable_unified_memory
             and host_has_fusable_full_pool
             and not self.is_draft_worker
-            and not _draft_kv_outside_unified_arena()
             and (
                 self.spec_algorithm.is_eagle() or self.spec_algorithm.is_dflash_family()
             )
@@ -4250,7 +4249,6 @@ class KVCacheConfigurator:
                     int(r.layer_info.num_effective_layers) > 0
                     for r in self.draft_runners
                 )
-                and not _draft_kv_outside_unified_arena()
             ):
                 raise ValueError(
                     "Unified KV sizing requires the draft payload in the storage "
