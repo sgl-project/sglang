@@ -2762,12 +2762,13 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if (
             not is_fake
             and not decode_req.is_rebootstrap
-            and decode_req.req.return_sampling_mask
-            and output_token_sampling_mask_len[0] == 0
+            and decode_req.req.captures_sampling
+            and output_token_sampling_mask_len[0]
+            < (1 if decode_req.req.return_sampling_mask else 0)
         ):
             error_msg = (
-                "Prefill returned no sampling mask for a request that filters sampling "
-                "on decode. Configure --preferred-sampling-params and "
+                "Prefill returned no sampling logprob or mask for a request that returns "
+                "it on decode. Configure --preferred-sampling-params and "
                 "--sampling-defaults identically on prefill and decode."
             )
             logger.error(error_msg)

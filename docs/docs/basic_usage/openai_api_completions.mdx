@@ -432,7 +432,7 @@ A filtered `return_sampling_mask` request must limit its candidates in one of tw
 
 If a token of a `return_sampling_mask` request has more candidates than `--sampling-mask-max-tokens`, the request aborts with HTTP 400. Lower `top_p` or `top_k`, or raise the limit.
 
-With speculative decoding, only DFlash and DSpark support these flags, and a filtered `return_sampling_mask` request requires a finite `top_k`. The MLX backend refuses either flag. With prefill/decode disaggregation, set `SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1` on both servers, and start them with the same `--preferred-sampling-params` and `--sampling-defaults`: decode aborts a `return_sampling_mask` request that it filters and prefill does not.
+With speculative decoding, only DFlash and DSpark support these flags, and a filtered `return_sampling_mask` request requires a finite `top_k`. The MLX backend refuses either flag. With prefill/decode disaggregation, set `SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1` on both servers, and start them with the same `--preferred-sampling-params` and `--sampling-defaults`: decode aborts a request if prefill did not capture the sampling logprob or mask it returns.
 
 For `return_sampling_mask`, a custom logit processor other than `DisallowedTokensLogitsProcessor` is refused; `return_sampling_logprobs` alone accepts other custom logit processors.
 

@@ -5479,11 +5479,15 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     ([logprob], [mask], [mask_logprobs]),
                 )
 
-    def test_decode_refuses_a_handoff_without_the_mask_it_returns(self):
-        """The slot held a mask before; decode must not take it for this request's."""
-        for row in ({}, {"sampling_logprob": -0.75}):
+    def test_decode_refuses_a_handoff_without_the_fields_it_returns(self):
+        """The slot held a row before; decode must not take it for this request's."""
+        for row, returns_mask in (
+            ({}, True),
+            ({}, False),
+            ({"sampling_logprob": -0.75}, True),
+        ):
             with (
-                self.subTest(row=row),
+                self.subTest(row=row, returns_mask=returns_mask),
                 envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True),
             ):
                 buffers = self._sampling_mask_buffers(max_sampling_mask_tokens=4)
@@ -5497,10 +5501,12 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 )
                 buffers.set_buf(self._make_req(None, **row))
 
-                req, aborted = self._commit_sampling_handoff(buffers)
+                req, aborted = self._commit_sampling_handoff(
+                    buffers, returns_mask=returns_mask
+                )
 
                 (reason,) = aborted
-                self.assertIn("returned no sampling mask", reason.message)
+                self.assertIn("returned no sampling logprob or mask", reason.message)
                 self.assertEqual(req.output_ids, [])
 
         # The same handoff serves a request that returns the logprob alone.

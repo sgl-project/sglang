@@ -120,20 +120,19 @@ async fn pd_generate_merges_prefill_input_logprobs() {
     ];
     let app = radix_router(&workers, HashTree::new());
 
-    for (return_logprob, expected) in [
-        (
-            true,
-            json!([[null, 1, null], [-0.5, 2, null], [-0.25, 3, null]]),
-        ),
-        (false, json!([[-0.25, 3, null]])),
+    let merged = json!([[null, 1, null], [-0.5, 2, null], [-0.25, 3, null]]);
+    for (flag, enabled, expected) in [
+        ("return_logprob", true, &merged),
+        ("return_sampling_logprobs", true, &merged),
+        ("return_logprob", false, &json!([[-0.25, 3, null]])),
     ] {
-        let body = json!({"input_ids": [1, 2, 3], "return_logprob": return_logprob});
+        let body = json!({"input_ids": [1, 2, 3], flag: enabled});
         let res = send(&app, "POST", &body).await;
         assert_eq!(res.status(), StatusCode::OK);
         let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
         assert_eq!(
-            response["meta_info"]["input_token_logprobs"], expected,
-            "return_logprob={return_logprob}"
+            &response["meta_info"]["input_token_logprobs"], expected,
+            "{flag}={enabled}"
         );
     }
 }
