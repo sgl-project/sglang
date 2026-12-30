@@ -13,8 +13,8 @@ from packaging.version import InvalidVersion, Version
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import (
     get_device_name,
-    is_gfx115_supported,
     is_gfx95_supported,
+    is_gfx115_supported,
     is_hip,
     is_xpu,
 )
