@@ -107,6 +107,8 @@ def kill_process_tree(
     include_parent: bool = True,
     skip_pid: int = None,
     wait_timeout: Optional[float] = 60,
+    *,
+    self_exit_code: int = 1,
 ):
     """Kill the process and all its child processes.
 
@@ -115,8 +117,11 @@ def kill_process_tree(
     returning without waiting leaves the GPU context, the pinned host memory
     and the ports held for seconds; pass `None` only where blocking is
     unacceptable, such as a `__del__`. The `parent_pid == os.getpid()` branch
-    calls `sys.exit(0)` and cannot wait for itself -- use
-    `include_parent=False` if child reap must finish first.
+    sends SIGKILL to itself and, if that does not terminate the process (e.g.
+    Linux container PID 1 ignores self-sent SIGKILL), calls
+    `os._exit(self_exit_code)` directly so failures do not report exit 0 and
+    background-thread callers still terminate the process; it cannot wait for
+    itself -- use `include_parent=False` if child reap must finish first.
     """
     logger.info(
         f"kill_process_tree called: parent_pid={parent_pid}, "
@@ -147,7 +152,10 @@ def kill_process_tree(
         try:
             if parent_pid == os.getpid():
                 itself.kill()
-                sys.exit(0)
+                # Linux container PID 1 ignores self-sent SIGKILL; exit the whole
+                # process directly without flushing stdio (flushing from a SIGQUIT
+                # handler or into a backpressured log pipe can deadlock).
+                os._exit(self_exit_code)
 
             itself.kill()
 
