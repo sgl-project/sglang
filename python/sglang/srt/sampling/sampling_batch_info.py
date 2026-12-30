@@ -15,6 +15,7 @@ from sglang.srt.sampling.custom_logit_processor import (
 from sglang.srt.sampling.logit_bias import LogitBiasRows
 from sglang.srt.sampling.penalties import PenaltyRows
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.srt.sampling.watermarking.batch_layout import seed_and_commit_masks
 from sglang.srt.sampling.watermarking.interface import WatermarkPrefill, WatermarkRows
 from sglang.srt.sampling.watermarking.runtime import build_watermark_prefill
 from sglang.srt.utils.device import async_h2d
@@ -240,6 +241,9 @@ class SamplingBatchInfo(msgspec.Struct, frozen=True, eq=False):
         )
 
         mask_rows = [i for i, r in enumerate(reqs) if r.return_sampling_logprobs]
+        if mask_rows and not any(seed_and_commit_masks(reqs, num_prefill_rows)[1]):
+            # Unfinished prompt chunks commit no token to describe.
+            mask_rows = []
         capture_rows = [
             j for j, i in enumerate(mask_rows) if reqs[i].return_sampling_mask
         ]

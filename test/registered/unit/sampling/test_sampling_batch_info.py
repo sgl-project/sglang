@@ -448,6 +448,24 @@ class TestStepBuilds(CustomTestCase):
         self.assertIsNone(info.sampling_mask_batch_indices)
         self.assertIsNone(info.sampling_mask_top_ks)
 
+    def test_a_step_of_unfinished_prompt_chunks_captures_nothing(self):
+        chunk = make_sampling_req(
+            origin_input_ids=[1, 2, 3], return_sampling_logprobs=True
+        )
+        chunk.full_untruncated_fill_ids = chunk.origin_input_ids
+        running = make_sampling_req(return_sampling_logprobs=True)
+        for reqs, extend_end, captured in (
+            ([chunk], 2, None),
+            ([chunk], 3, [0]),
+            ([chunk, running], 2, [0, 1]),
+        ):
+            with self.subTest(reqs=len(reqs), extend_end=extend_end):
+                chunk.extend_end = extend_end
+                rows = SamplingBatchInfo.for_launch(
+                    reqs, vocab_size=VOCAB_SIZE, device=DEVICE, num_prefill_rows=1
+                ).sampling_mask_batch_indices
+                self.assertEqual(None if rows is None else rows.tolist(), captured)
+
     def test_only_a_captured_top_p_one_row_skips_the_renorm(self):
         for top_ps, captured, skips in (
             ((1.0, 0.9), 0, True),
