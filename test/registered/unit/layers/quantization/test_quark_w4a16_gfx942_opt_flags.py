@@ -2,10 +2,10 @@
 
 The table only changes which tiles triton_kernels picks, so the existing W4A16
 tests (8 experts, hidden 512) never reach it. These tests pin the lookup for the
-two MiniMax-M3.1-Flash shapes, check which constraints each GEMM call sees, check
-that a caller's own triton_kernels flags or constraints take precedence, and on
-gfx942 compare tuned and default outputs across the 512 / 513 token cutoff, where
-the tile size changes.
+MiniMax-M3.1-Flash and Qwen3.8-Flash-Next shapes, check which constraints each
+GEMM call sees, check that a caller's own triton_kernels flags or constraints
+take precedence, and on gfx942 compare tuned and default outputs: one size in every
+bucket for the Qwen3.8 shapes, 512 and 513 tokens for the MiniMax ones.
 """
 
 import sys
@@ -19,7 +19,7 @@ import torch
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd")
+register_amd_ci(est_time=90, stage="base-b", runner_config="1-gpu-small-amd")
 
 try:
     import triton_kernels  # noqa: F401
@@ -47,7 +47,15 @@ TP2_INTERMEDIATE, TP4_INTERMEDIATE = 1536, 768
 SHAPES = {
     "tp2": (NUM_EXPERTS, HIDDEN, TP2_INTERMEDIATE),
     "tp4": (NUM_EXPERTS, HIDDEN, TP4_INTERMEDIATE),
+    # Qwen3.8-Flash-Next: 512 routed experts plus the fused shared expert, hidden
+    # 2560, intermediate 640 before TP.
+    "qwen38_tp2": (513, 2560, 320),
+    "qwen38_tp4": (513, 2560, 160),
 }
+# MiniMax-M3.1's clamped SwiGLU-OAI; the Qwen3.8 shapes use plain SiLU.
+CLAMPED_SHAPES = ("tp2", "tp4")
+# Qwen3.8 routes each token to 10 of the 512 routed experts plus the shared one.
+QWEN38_ROUTED, QWEN38_TOP_K = 512, 10
 GEMMS = ("w13", "w2")
 
 # (num_tokens, bucket): both sides of every cutoff, then the open-ended last bucket.
@@ -73,6 +81,9 @@ BUCKET_CASES = (
     (12289, 16384),
     (1 << 20, 16384),
 )
+# On the device, one size a bucket. The last bucket has no upper limit, so its size is
+# past 16384.
+DEVICE_TOKENS = (1, 8, 32, 128, 512, 513, 2048, 4096, 8192, 24576)
 
 # Buckets where the table keeps the defaults on purpose.
 EMPTY_ENTRIES = (
@@ -156,8 +167,17 @@ def _dispatch(num_tokens: int, hidden: int, num_experts: int, seed: int = 0):
         )
         * 0.1
     )
-    logits = torch.randn(num_tokens, num_experts, device="cuda", generator=g)
-    topk_weights, topk_ids = torch.topk(logits.softmax(-1), TOP_K, dim=-1)
+    if num_experts == QWEN38_ROUTED + 1:
+        logits = torch.randn(num_tokens, QWEN38_ROUTED, device="cuda", generator=g)
+        topk_weights, topk_ids = torch.topk(logits.softmax(-1), QWEN38_TOP_K, dim=-1)
+        shared_weight = torch.rand(num_tokens, 1, device="cuda", generator=g)
+        topk_weights = torch.cat((topk_weights, shared_weight), dim=-1)
+        topk_ids = torch.cat(
+            (topk_ids, torch.full_like(topk_ids[:, :1], QWEN38_ROUTED)), -1
+        )
+    else:
+        logits = torch.randn(num_tokens, num_experts, device="cuda", generator=g)
+        topk_weights, topk_ids = torch.topk(logits.softmax(-1), TOP_K, dim=-1)
     return StandardDispatchOutput(
         hidden_states=x,
         hidden_states_scale=None,
@@ -179,7 +199,7 @@ def _apply_with_stub(scheme, hidden, intermediate, num_tokens, fail_on=None):
 
 @_needs_hip_triton_kernels
 class TestGfx942TileTableLookup(unittest.TestCase):
-    def test_every_bucket_of_both_shapes_and_gemms(self):
+    def test_every_bucket_of_every_shape_and_gemm(self):
         for shape in SHAPES:
             table = _gfx942_table(shape)
             self.assertIs(table, _GFX942_W4A16_OPT_FLAGS[SHAPES[shape]])
@@ -232,8 +252,17 @@ class TestGfx942TileTableLookup(unittest.TestCase):
             ):
                 self.assertIsNone(_w4a16_opt_flags_table(*SHAPES["tp2"]))
         with mock.patch.object(quark_w4a4_mxfp4_moe, "_arch", "gfx942"):
-            # The existing W4A16 fixture, its EP shard, and MiniMax-M3.1 at TP8.
-            for shape in ((8, 512, 256), (4, 512, 256), (128, 6144, 384)):
+            # The existing W4A16 fixture, its EP shard, both models at TP8, Qwen3.8
+            # at TP1, and Qwen3.8 at TP2 / TP4 with the shared expert unfused.
+            for shape in (
+                (8, 512, 256),
+                (4, 512, 256),
+                (128, 6144, 384),
+                (513, 2560, 80),
+                (513, 2560, 640),
+                (512, 2560, 320),
+                (512, 2560, 160),
+            ):
                 with self.subTest(shape=shape):
                     self.assertIsNone(_w4a16_opt_flags_table(*shape))
         self.assertEqual(_w4a16_opt_flags(None, "w13", 32), {})
@@ -346,7 +375,8 @@ def _is_gfx942() -> bool:
     return torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == "gfx942"
 
 
-def _random_weights(intermediate: int, seed: int) -> dict:
+def _random_weights(shape: str, seed: int) -> dict:
+    num_experts, hidden, intermediate = SHAPES[shape]
     g = torch.Generator(device="cuda").manual_seed(seed)
 
     def u8(shape, low=0, high=256):
@@ -356,25 +386,27 @@ def _random_weights(intermediate: int, seed: int) -> dict:
 
     # Scales stay near e8m0 bias 127 so outputs remain finite.
     return {
-        "w13_weight": u8((NUM_EXPERTS, 2 * intermediate, HIDDEN // 2)),
-        "w2_weight": u8((NUM_EXPERTS, HIDDEN, intermediate // 2)),
-        "w13_weight_scale": u8((NUM_EXPERTS, 2 * intermediate, HIDDEN // 32), 118, 124),
-        "w2_weight_scale": u8((NUM_EXPERTS, HIDDEN, intermediate // 32), 118, 124),
+        "w13_weight": u8((num_experts, 2 * intermediate, hidden // 2)),
+        "w2_weight": u8((num_experts, hidden, intermediate // 2)),
+        "w13_weight_scale": u8((num_experts, 2 * intermediate, hidden // 32), 118, 124),
+        "w2_weight_scale": u8((num_experts, hidden, intermediate // 32), 118, 124),
     }
 
 
-def _build_layer(intermediate: int):
+def _build_layer(shape: str):
     scheme = QuarkW4A4MXFp4MoE(
         weight_config={"qscheme": "per_group"},
         input_config={"qscheme": "per_group", "is_dynamic": True},
     )
     layer = torch.nn.Module()
-    for name, tensor in _random_weights(intermediate, seed=0).items():
+    for name, tensor in _random_weights(shape, seed=0).items():
         layer.register_parameter(name, torch.nn.Parameter(tensor, requires_grad=False))
-    # MiniMax-M3.1's clamped SwiGLU-OAI.
-    config = MoeRunnerConfig(
-        activation="silu", gemm1_alpha=1.702, gemm1_clamp_limit=7.0
-    )
+    if shape in CLAMPED_SHAPES:
+        config = MoeRunnerConfig(
+            activation="silu", gemm1_alpha=1.702, gemm1_clamp_limit=7.0
+        )
+    else:
+        config = MoeRunnerConfig(activation="silu")
     scheme.create_moe_runner(layer, config)
     scheme.process_weights_after_loading(layer)
     return scheme, layer
@@ -413,18 +445,16 @@ class _OptFlagsSpy:
 class TestGfx942TunedTilesOnDevice(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.layers = {
-            shape: _build_layer(intermediate)
-            for shape, (_, _, intermediate) in SHAPES.items()
-        }
+        cls.layers = {shape: _build_layer(shape) for shape in SHAPES}
 
     def _run(self, shape, num_tokens, tuned: bool):
         scheme, layer = self.layers[shape]
+        num_experts, hidden, _ = SHAPES[shape]
         table = scheme._w4a16_tile_table
         if not tuned:
             scheme._w4a16_tile_table = None
         try:
-            dispatch_output = _dispatch(num_tokens, HIDDEN, NUM_EXPERTS, seed=1)
+            dispatch_output = _dispatch(num_tokens, hidden, num_experts, seed=1)
             with _OptFlagsSpy() as spy:
                 out = scheme.apply_weights(layer, dispatch_output).hidden_states
             torch.cuda.synchronize()
@@ -440,19 +470,24 @@ class TestGfx942TunedTilesOnDevice(unittest.TestCase):
                     scheme._w4a16_tile_table, _GFX942_W4A16_OPT_FLAGS[SHAPES[shape]]
                 )
 
-    def test_tuned_matches_default_across_the_512_cutoff(self):
+    def test_tuned_matches_default(self):
+        # Plain SiLU never takes moe.w4a16_experts_gfx942, so the Qwen3.8 decode
+        # buckets run in triton_kernels too.
         for shape in SHAPES:
             table = self.layers[shape][0]._w4a16_tile_table
-            for num_tokens in (512, 513):
+            sizes = (512, 513) if shape in CLAMPED_SHAPES else DEVICE_TOKENS
+            for num_tokens in sizes:
                 with self.subTest(shape=shape, num_tokens=num_tokens):
                     default, default_spy = self._run(shape, num_tokens, tuned=False)
                     tuned, tuned_spy = self._run(shape, num_tokens, tuned=True)
                     self.assertTrue(torch.isfinite(default).all())
-                    for gemm, tile in zip(GEMMS, tuned_spy.tiles):
-                        for key, dim in zip(("block_m", "block_n", "block_k"), tile):
-                            want = _w4a16_opt_flags(table, gemm, num_tokens).get(key)
-                            if want is not None:
-                                self.assertEqual(dim, want, (gemm, key))
+                    # Both GEMMs ran in triton_kernels, with every flag of the entry.
+                    self.assertEqual(len(default_spy.flags), len(GEMMS))
+                    self.assertEqual(len(tuned_spy.flags), len(GEMMS))
+                    for gemm, flags in zip(GEMMS, tuned_spy.flags):
+                        entry = _w4a16_opt_flags(table, gemm, num_tokens)
+                        picked = {key: getattr(flags, key) for key in entry}
+                        self.assertEqual(picked, entry, gemm)
                     scale = default.float().abs().max().item()
                     torch.testing.assert_close(
                         tuned.float(),
@@ -460,11 +495,24 @@ class TestGfx942TunedTilesOnDevice(unittest.TestCase):
                         rtol=2e-2,
                         atol=2e-2 * scale,
                     )
-                    self.assertEqual(default_spy.tiles[0][2], 128)
                     if num_tokens == 512:
+                        self.assertEqual(default_spy.tiles[0][2], 128)
                         self.assertEqual(tuned_spy.tiles[0][2], 256)
-                    else:
+                    elif num_tokens == 513:
+                        self.assertEqual(default_spy.tiles[0][2], 128)
                         self.assertNotEqual(tuned_spy.tiles[0][2], 256)
+
+    def test_last_bucket_repeats_bit_for_bit(self):
+        # At 20480 tokens the default block_m is still 64. A tile that is wrong only
+        # in some runs passes one comparison with a tolerance.
+        for shape in SHAPES:
+            if shape in CLAMPED_SHAPES:
+                continue
+            with self.subTest(shape=shape):
+                first, _ = self._run(shape, 20480, tuned=True)
+                for _ in range(20):
+                    again, _ = self._run(shape, 20480, tuned=True)
+                    self.assertTrue(torch.equal(again, first))
 
     def test_outer_explicit_flags_run_unchanged(self):
         # Before the fix, the inner table scope made make_opt_flags assert here.
