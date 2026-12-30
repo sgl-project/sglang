@@ -212,6 +212,7 @@ def _dsv41_a3_ops():
     )
     from sgl_kernel_npu.operators.indexer import (
         lightning_indexer_v2,
+        lightning_indexer_v2_metadata,
         sparse_lightning_indexer,
     )
 
@@ -219,6 +220,7 @@ def _dsv41_a3_ops():
         attention=sparse_flash_mla,
         metadata=sparse_flash_mla_metadata,
         indexer=lightning_indexer_v2,
+        indexer_metadata=lightning_indexer_v2_metadata,
         sparse_indexer=sparse_lightning_indexer,
     )
 
@@ -1946,6 +1948,14 @@ class LowRatioCompressAscendBackendMixin:
                 **kwargs,
             )
         elif candidate_indices is None:
+            if shard is None:
+                kernel_metadata = getattr(
+                    self.forward_metadata, "kernel_metadata", None
+                )
+                if kernel_metadata is not None:
+                    li_metadata = kernel_metadata.get(f"c{ratio}a_li_metadata")
+                    if li_metadata is not None:
+                        kwargs["metadata"] = li_metadata
             indices, _ = _dsv41_a3_ops().indexer(
                 q, k, w, self._dsv4_index_topk, **kwargs
             )
@@ -2087,6 +2097,78 @@ class LowRatioCompressAscendBackendMixin:
             return final[:bs].to(torch.int64)
         return forward_batch.seq_lens.to(torch.int64)
 
+    def _dsv41_a3_index_kernel_metadata(
+        self, forward_batch: ForwardBatch, *, kv_lens: Optional[torch.Tensor] = None
+    ) -> dict:
+        """Build reusable A3 BF16 LI V2 dispatch metadata for eager prefill.
+
+        Non-candidate low-ratio layers (e.g. C2 layers 2/8/14 in V4.1 Flash)
+        share identical query/KV geometry within a batch, so building the
+        schedule once lets all layers reuse it.
+        """
+        fm = self.forward_metadata
+        cu_seqlens_q = fm.actual_seq_lengths_q_pa
+        if cu_seqlens_q is None:
+            return {}
+        if getattr(fm, "dsv41_cp_kv_lens", None) is not None:
+            return {}
+        mode = getattr(forward_batch, "forward_mode", None)
+        if mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            return {}
+        if torch.npu.is_current_stream_capturing():
+            return {}
+        cu_q_cpu = getattr(fm, "actual_seq_lengths_q_pa_cpu", None)
+        if cu_q_cpu is not None and len(cu_q_cpu) >= 2:
+            # AICPU fast arch22 admission rejects batches where every request
+            # has query length <= 2; skip the metadata launch on the host.
+            if not any(
+                int(cu_q_cpu[i + 1]) - int(cu_q_cpu[i]) > 2
+                for i in range(len(cu_q_cpu) - 1)
+            ):
+                return {}
+        a3_ops = _dsv41_a3_ops()
+        metadata_fn = getattr(a3_ops, "indexer_metadata", None)
+        if metadata_fn is None:
+            return {}
+        seq_lens = (
+            self._dsv41_a3_kv_lengths(forward_batch)
+            if kv_lens is None
+            else kv_lens.to(torch.int32)
+        )
+        seq_lens_cpu = (
+            getattr(forward_batch, "seq_lens_cpu", None) if kv_lens is None else None
+        )
+        min_kv_len = (
+            int(seq_lens_cpu.min())
+            if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0
+            else None
+        )
+        candidate_ratio = self._dsv41_candidate_ratio()
+        out: dict = {}
+        for ratio in self._dsv41_low_ratios():
+            if ratio == candidate_ratio:
+                continue
+            # AICPU fast arch22 admission requires seqused_k >= 2048 per req.
+            if min_kv_len is not None and min_kv_len < 2048 * ratio:
+                continue
+            out[f"c{ratio}a_li_metadata"] = metadata_fn(
+                num_heads_q=self._dsv4_index_n_heads,
+                num_heads_k=1,
+                head_dim=self._dsv4_index_head_dim,
+                topk=self._dsv4_index_topk,
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_k=(seq_lens // ratio).to(torch.int32),
+                cmp_residual_k=(
+                    (seq_lens % ratio).to(torch.int32) if ratio > 1 else None
+                ),
+                batch_size=int(forward_batch.batch_size),
+                layout_q="TND",
+                layout_k="PA_BBND",
+                mask_mode=3,
+                cmp_ratio=ratio,
+            )
+        return out
+
     def _dsv41_index_kernel_metadata(
         self, forward_batch: ForwardBatch, *, kv_lens: Optional[torch.Tensor] = None
     ) -> dict:
@@ -2096,8 +2178,7 @@ class LowRatioCompressAscendBackendMixin:
         first.
         """
         if not is_npu_arch35():
-            # arch22 LI V2/V3 and SLI do not consume a metadata tensor.
-            return {}
+            return self._dsv41_a3_index_kernel_metadata(forward_batch, kv_lens=kv_lens)
         fm = self.forward_metadata
         cu_seqlens_q = fm.actual_seq_lengths_q_pa
         if cu_seqlens_q is None:
@@ -2632,6 +2713,50 @@ class LowRatioCompressAscendBackendMixin:
             return cached
         return attn_sink.reshape(-1).to(torch.float32)
 
+    def _dsv41_a3_can_skip_output_mask(
+        self, forward_batch: ForwardBatch, fm, num_rows: int
+    ) -> bool:
+        """Return True when host metadata proves all ``num_rows`` are live.
+
+        Non-CP eager prefill slices ``attention_q`` to ``cu_seqlens_q[-1]``
+        (which equals ``extend_num_tokens``), excluding any TP/MLP-sync tail
+        padding. Skipping ``masked_fill`` avoids a full-tensor read+write per
+        layer without introducing any device-to-host sync.
+        """
+        if num_rows <= 0:
+            return False
+        if getattr(fm, "dsv41_cp_live_mask", None) is not None:
+            return False
+        if getattr(fm, "dsv41_cp_kv_lens", None) is not None:
+            return False
+        if getattr(fm, "replay_window", None) is not None:
+            return False
+        if torch.npu.is_current_stream_capturing():
+            return False
+        mode = getattr(forward_batch, "forward_mode", None)
+        if mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            return False
+        extend_num_tokens = getattr(forward_batch, "extend_num_tokens", None)
+        if extend_num_tokens is None or int(extend_num_tokens) != num_rows:
+            return False
+        cu_q_cpu = getattr(fm, "actual_seq_lengths_q_pa_cpu", None)
+        if cu_q_cpu is None or len(cu_q_cpu) == 0 or int(cu_q_cpu[-1]) != num_rows:
+            return False
+        return True
+
+    def _dsv41_a3_output_live_mask(
+        self, forward_batch: ForwardBatch, fm, num_rows: int
+    ) -> torch.Tensor:
+        live = getattr(fm, "dsv41_cp_live_mask", None)
+        if live is not None:
+            return live
+        cached = getattr(fm, "_dsv41_a3_live_mask", None)
+        if cached is not None and cached.shape[0] == num_rows:
+            return cached
+        live = forward_batch.out_cache_loc.reshape(-1)[:num_rows] >= self.page_size
+        fm._dsv41_a3_live_mask = live
+        return live
+
     def _forward_low_ratio_attention(
         self,
         q: torch.Tensor,
@@ -2678,13 +2803,13 @@ class LowRatioCompressAscendBackendMixin:
                 softmax_scale=layer.scaling,
                 **kwargs,
             )
-            live = getattr(fm, "dsv41_cp_live_mask", None)
-            if live is None:
-                live = (
-                    forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
-                    >= self.page_size
+            if not self._dsv41_a3_can_skip_output_mask(
+                forward_batch, fm, attention_q.shape[0]
+            ):
+                live = self._dsv41_a3_output_live_mask(
+                    forward_batch, fm, attention_q.shape[0]
                 )
-            attn_out = attn_out.masked_fill(~live[:, None, None], 0)
+                attn_out = attn_out.masked_fill(~live[:, None, None], 0)
             if attn_out.shape[0] < q.shape[0]:
                 attn_out = F.pad(
                     attn_out, (0, 0, 0, 0, 0, q.shape[0] - attn_out.shape[0])
