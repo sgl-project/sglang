@@ -5,6 +5,9 @@ from typing import Callable, Optional
 import torch
 
 from sglang.kernels.ops.kv_canary.consts import (
+    OBS_INCOMPLETE,
+    OBS_PADDING,
+    OBS_PLANNED,
     REQ_POOL_IDX_PADDING,
     TOKEN_TO_KV_SLOT_PADDING,
     UNBOUND_ROW,
@@ -132,6 +135,13 @@ def launch_canary_plan_kernels_torch_reference(
     verify_plan_out.enable.fill_(
         -1 if invalid else int(total_verify <= verify_capacity)
     )
+
+    if write_plan_out.observations is not None and (
+        invalid or total_verify > verify_capacity
+    ):
+        write_plan_out.observations[:bs, 0].masked_fill_(
+            active.to(write_plan_out.observations.device), OBS_INCOMPLETE
+        )
 
     total_write = int(write_plan_out.write_offsets[min(bs, write_req_capacity)].item())
     num_write_rows = min(total_write, int(out_cache_loc.shape[0]))
@@ -318,7 +328,14 @@ def _materialize_write_metadata(
         prefix_len = int(prefix_lens_host[r].item())
         extend_len = int(extend_seq_lens_host[r].item())
 
-        if rpi == REQ_POOL_IDX_PADDING or extend_len <= 0:
+        if write_plan_out.observations is not None:
+            write_plan_out.observations[r, 0] = (
+                OBS_PADDING if rpi == REQ_POOL_IDX_PADDING else OBS_PLANNED
+            )
+            write_plan_out.observations[r, 1] = 0
+        if rpi == REQ_POOL_IDX_PADDING or (
+            extend_len <= 0 and write_plan_out.observations is None
+        ):
             seed_slots_list.append(-1)
             continue
 
