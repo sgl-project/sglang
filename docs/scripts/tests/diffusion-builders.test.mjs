@@ -677,11 +677,11 @@ test("Wan preserves standard, multi-GPU, Ascend and LoRA recipes", () => {
   const h3 = get("/MiniMax/MiniMax-H3.mdx");
   assert.equal(
     resolve(h3, { hw: "b200", gpus_per_node: 4 }).builder.resolvedSettings.attention,
-    "FlashInfer cute-dsl / cuDNN / FA (auto)",
+    "FlashInfer cute-dsl (main) / cuDNN / FA (auto)",
   );
   assert.equal(
     resolve(h3, { hw: "gb200", gpus_per_node: 4 }).builder.resolvedSettings.attention,
-    "FlashInfer cute-dsl / cuDNN / FA (auto)",
+    "FlashInfer cute-dsl (main) / cuDNN / FA (auto)",
   );
   assert.equal(
     resolve(h3, { hw: "b300", gpus_per_node: 8 }).builder.resolvedSettings.attention,

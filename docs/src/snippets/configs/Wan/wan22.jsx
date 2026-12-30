@@ -23,6 +23,8 @@ export const config = (() => {
     if (s.placement && s.placement !== "auto") return s.placement;
     return NVIDIA_DATACENTER.includes(s.hw) ? "resident" : "offload";
   };
+  const isFp8Verified = (s, placement = resolvedPlacementOf(s)) =>
+    ["b200", "b300"].includes(s.hw) && s.variant === "t2v-14b" && placement === "resident";
   const plan = (s) => {
     const small = !s.variant.endsWith("14b");
     const ascend = ["a2", "a3"].includes(s.hw);
@@ -80,7 +82,7 @@ export const config = (() => {
         }
         if (s.precision === "fp8") {
           flags.push("--quantization fp8");
-          if (!["b200", "b300"].includes(s.hw) || placement !== "resident" || s.variant !== "t2v-14b") {
+          if (!isFp8Verified(s, placement)) {
             warnings.push(
               "Online FP8 (--quantization fp8) is validated for resident single-node B200/B300 T2V A14B; other combinations run unverified.",
             );
@@ -134,7 +136,7 @@ export const config = (() => {
     s.variant === "t2v-14b" &&
     s.lora === "none" &&
     resolvedPlacementOf(s) === "resident" &&
-    (s.precision === "bf16" || (s.precision === "fp8" && ["b200", "b300"].includes(s.hw)));
+    (s.precision === "bf16" || (s.precision === "fp8" && isFp8Verified(s)));
   const nvidiaRecipes = [
     ...["b200", "b300"].flatMap((hw) => [
       { id: `${hw}-resident-1`, hw, nodes: 1, gpus_per_node: 1, placement: "resident", tp_size: 1, ulysses_degree: 1, ring_degree: 1, verifiedWhen: nvidiaVerified },
@@ -219,19 +221,16 @@ export const config = (() => {
             id: "bf16",
             label: "BF16",
             recommended: true,
-            description: "Reference BF16 weights for both 14B experts, UMT5 text encoder, and VAE.",
+            description: "Reference BF16 weights for both 14B experts and the UMT5 text encoder, with native VAE precision (FP32 for T2V A14B).",
           },
           {
             id: "fp8",
             label: "Online FP8",
-            soft: (s) =>
-              !["b200", "b300"].includes(s.hw) ||
-              resolvedPlacementOf(s) !== "resident" ||
-              s.variant !== "t2v-14b",
+            soft: (s) => !isFp8Verified(s),
             softReason:
               "Validated for resident single-node B200/B300 T2V A14B. Other hardware, variants, and placements accept --quantization fp8 but have not been through a verification round.",
             description:
-              "Online per-channel FP8 quantization of DiT linear weights with dynamic per-token activations (--quantization fp8); dense attention, UMT5 text encoder, and VAE stay BF16.",
+              "Online per-channel FP8 quantization of DiT linear weights with dynamic per-token activations (--quantization fp8); dense attention and UMT5 stay BF16, and the VAE keeps native precision (FP32 for T2V A14B).",
           },
         ],
       },
