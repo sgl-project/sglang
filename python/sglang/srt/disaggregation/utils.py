@@ -728,7 +728,11 @@ def state_indices_per_entry(
 
 
 def all_reduce_flags(
-    flags: List[int], group: dist.ProcessGroup, op: dist.ReduceOp
+    flags: List[int],
+    group: dist.ProcessGroup,
+    op: dist.ReduceOp,
+    *,
+    while_reducing: Optional[Callable[[], None]] = None,
 ) -> List[int]:
     """Reduce one small int per entry across `group`; every rank must pass the
     same number of entries in the same order. Empty or single-rank: unchanged."""
@@ -736,13 +740,27 @@ def all_reduce_flags(
         return flags
 
     tensor_to_reduce = torch.tensor(flags, dtype=torch.int32, device="cpu")
-    dist.all_reduce(tensor_to_reduce, op=op, group=group)
+    if while_reducing is None:
+        dist.all_reduce(tensor_to_reduce, op=op, group=group)
+    else:
+        work = dist.all_reduce(tensor_to_reduce, op=op, group=group, async_op=True)
+        try:
+            while_reducing()
+        finally:
+            work.wait()
     return tensor_to_reduce.tolist()
 
 
-def _all_reduce_polls(polls: List[int], group: dist.ProcessGroup) -> List[int]:
+def _all_reduce_polls(
+    polls: List[int],
+    group: dist.ProcessGroup,
+    *,
+    while_reducing: Optional[Callable[[], None]] = None,
+) -> List[int]:
     """MIN-reduce poll states so no rank commits ahead of its peers."""
-    return all_reduce_flags(flags=polls, group=group, op=dist.ReduceOp.MIN)
+    return all_reduce_flags(
+        flags=polls, group=group, op=dist.ReduceOp.MIN, while_reducing=while_reducing
+    )
 
 
 def poll_and_all_reduce(
@@ -750,6 +768,8 @@ def poll_and_all_reduce(
     gloo_group: dist.ProcessGroup,
     decode_reqs=None,
     metadata_buffers: Optional[MetadataBuffers] = None,
+    *,
+    snapshots: Optional[dict[int, tuple]] = None,
 ):
     # at a certain prob, the poll is failed to simulate failure
     polls = _poll_with_failure_injection(pollers)
@@ -757,7 +777,17 @@ def poll_and_all_reduce(
     # Apply metadata gate on the decode requests to downgrade Success → Transferring for requests whose metadata hasn't landed.
     if decode_reqs is not None and metadata_buffers is not None:
         _apply_metadata_gate(polls, decode_reqs, metadata_buffers)
-    return _all_reduce_polls(polls, gloo_group)
+    if snapshots is None or KVPoll.Success not in polls:
+        return _all_reduce_polls(polls, gloo_group)
+
+    def while_reducing():
+        for i, poll in enumerate(polls):
+            if poll == KVPoll.Success:
+                snapshots[i] = metadata_buffers.get_buf(
+                    decode_reqs[i].metadata_buffer_index
+                )
+
+    return _all_reduce_polls(polls, gloo_group, while_reducing=while_reducing)
 
 
 def poll_and_all_reduce_attn_cp_tp_group(

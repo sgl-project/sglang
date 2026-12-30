@@ -2588,6 +2588,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     enable_staging: bool = False
     _metadata_sender: Optional[_AsyncMetadataSender] = None
     _on_disagg_decode_commit = None
+    _overlap_metadata_copy = False
 
     def __init__(
         self,
@@ -2613,6 +2614,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         self.request_retirer = request_retirer
         self.enable_host_receive = (
             get_disagg().disaggregation_decode_host_receive_threshold < 1
+        )
+        self._overlap_metadata_copy = (
+            get_parallel().attn_tp_size > 1
+            and get_parallel().pp_size == 1
+            and not self.enable_host_receive
+            and not metadata_buffers.on_device
         )
         self.tree_cache = tree_cache
         full_pool = tree_cache.token_to_kv_pool_allocator.get_kvcache()
@@ -2717,7 +2724,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             draft_worker=self.scheduler.spec_worker,
         )
 
-    def _commit_transfer_to_req(self, decode_req: DecodeRequest):
+    def _commit_transfer_to_req(
+        self, decode_req: DecodeRequest, *, snapshot: Optional[tuple] = None
+    ):
         # Keep the checksum before the metadata slot is freed; it is verified
         # when the request enters a batch.
         idx = decode_req.metadata_buffer_index
@@ -2741,7 +2750,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             output_hidden_states,
             output_dsa_topk_indices,
             output_bootstrap_room,
-        ) = self.metadata_buffers.get_buf(idx)
+        ) = snapshot if snapshot is not None else self.metadata_buffers.get_buf(idx)
 
         # Validate bootstrap_room to detect context corruption
         actual_room = output_bootstrap_room[0].item()
@@ -2902,12 +2911,15 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return [HiCacheRestoreGatedKVReceiver(dr) for dr in self.queue.items()]
         return [dr.kv_receiver for dr in self.queue.items()]
 
-    def _poll_with_metadata_gate(self) -> List[int]:
+    def _poll_with_metadata_gate(
+        self, snapshots: Optional[dict[int, tuple]] = None
+    ) -> List[int]:
         return poll_and_all_reduce(
             self._pollers(),
             self.gloo_group,
             decode_reqs=list(self.queue.items()),
             metadata_buffers=self.metadata_buffers,
+            snapshots=snapshots,
         )
 
     def _poll_with_staging(self) -> list:
@@ -3025,8 +3037,14 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 ]
             )
 
+        # Queue positions are stable for this poll only. A peer can still veto
+        # a local success, so discard unused snapshots at the end of the poll.
+        snapshots = None
         if self.enable_staging:
             polls = self._poll_with_staging()
+        elif self._overlap_metadata_copy:
+            snapshots = {}
+            polls = self._poll_with_metadata_gate(snapshots)
         else:
             polls = self._poll_with_metadata_gate()
 
@@ -3134,7 +3152,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     ):
                         num_host_staged_landed += 1
                         continue
-                self._commit_transfer_to_req(decode_req)
+                if snapshots is None:
+                    self._commit_transfer_to_req(decode_req)
+                else:
+                    self._commit_transfer_to_req(decode_req, snapshot=snapshots[i])
                 # The peer wrote its last byte.
                 end_network_transfer(
                     kv_storage_of(

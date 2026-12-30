@@ -482,7 +482,12 @@ class TestDecodeHiCacheRestoreGate(CustomTestCase):
             queue.scheduler = scheduler
 
             def reduce_with_peer(
-                pollers, group, decode_reqs=None, metadata_buffers=None
+                pollers,
+                group,
+                decode_reqs=None,
+                metadata_buffers=None,
+                *,
+                snapshots=None,
             ):
                 return [min(int(p.poll()), int(peer_poll)) for p in pollers]
 
@@ -746,7 +751,10 @@ def _metadata_transfer_queue(queue):
     with patch(
         "sglang.srt.disaggregation.decode.get_parallel",
         return_value=SimpleNamespace(
-            attn_tp_group=SimpleNamespace(cpu_group=queue.gloo_group), tp_rank=0
+            attn_tp_group=SimpleNamespace(cpu_group=queue.gloo_group),
+            attn_tp_size=1,
+            pp_size=1,
+            tp_rank=0,
         ),
     ):
         transfer = DecodeTransferQueue(

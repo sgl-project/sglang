@@ -1324,7 +1324,7 @@ class TestAllocationIntegration(CustomTestCase):
             bootstrap_room=1,
         )
 
-        def reduce(flags, group, op):
+        def reduce(flags, group, op, *, while_reducing=None):
             pick = min if op == torch.distributed.ReduceOp.MIN else max
             return [pick(f, p) for f, p in zip(flags, peer_released[group])]
 
