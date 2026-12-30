@@ -1593,6 +1593,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 attention_backend=None,
                 prefill_attention_backend=None,
                 decode_attention_backend=None,
+                speculative_algorithm=None,
             )
             with (
                 self.subTest(quant_method=config["quant_method"]),
@@ -1607,6 +1608,29 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 self.assertEqual(
                     declared["attention_backend"] == "fa4", kv_dtype == torch.bfloat16
                 )
+
+    def test_gpt_oss_sm120_tree_drafts_stay_on_triton(self):
+        """A tree draft with page_size > 1 fails to start on FA4."""
+        for topk, expected in ((1, "fa4"), (4, "triton")):
+            args = SimpleNamespace(
+                dtype="auto",
+                kv_cache_dtype="bf16",
+                moe_runner_backend="triton",
+                attention_backend=None,
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+                speculative_algorithm="EAGLE3",
+                speculative_eagle_topk=topk,
+            )
+            with (
+                self.subTest(topk=topk),
+                override_platform(is_sm100=False, is_sm90=False, is_sm120=True),
+            ):
+                declarations = collect_model_override_declarations(
+                    "GptOssForCausalLM", args, hf_config=None
+                )
+                declared = {k: v for _, d in declarations for k, v in d.items()}
+                self.assertEqual(declared["attention_backend"], expected)
 
     def test_backend_page_size_preserves_dsa_target_with_trtllm_mha_draft(self):
         from sglang.srt.arg_groups import overrides as overrides_module

@@ -34,9 +34,14 @@ def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
             overrides["attention_backend"] = "fa3"
         # FA4 on SM120 fails to start with an FP8 KV cache (#45871). "auto" is BF16
         # for MXFP4 checkpoints, while others can declare an FP8 cache.
-        elif get_platform().is_sm120 and (
-            cfg.kv_cache_dtype in ("bf16", "bfloat16")
-            or (cfg.kv_cache_dtype == "auto" and is_mxfp4_quant_format)
+        # Tree drafts need Triton, FA4 rejects them with page_size > 1.
+        elif (
+            get_platform().is_sm120
+            and (
+                cfg.kv_cache_dtype in ("bf16", "bfloat16")
+                or (cfg.kv_cache_dtype == "auto" and is_mxfp4_quant_format)
+            )
+            and (cfg.speculative_algorithm is None or cfg.speculative_eagle_topk == 1)
         ):
             overrides["attention_backend"] = "fa4"
         elif is_cpu() and get_platform().has_amx:
