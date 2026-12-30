@@ -137,6 +137,8 @@ def try_mega_gate(
         return None
     if hidden_states.shape[0] > _MEGA_GATE_MAX_TOKENS:
         return None
+    if not moe.is_hash and not _use_visual_bias(moe, input_ids, forward_batch):
+        input_ids = None
     routing = mega_gate.run_mega_gate(moe, hidden_states, input_ids, ascend_ops=True)
     if routing is None:
         return None
@@ -151,19 +153,21 @@ def try_mega_gate(
     )
 
 
+def _use_visual_bias(moe, input_ids, forward_batch) -> bool:
+    if moe.gate.e_score_correction_bias_vl is None or input_ids is None:
+        return False
+    # A captured prefill bucket can replay different image positions.
+    return forward_batch is None or (
+        forward_batch.forward_mode.is_extend_without_speculative()
+        and (is_in_prefill_graph_scope() or forward_batch.contains_mm_inputs())
+    )
+
+
 def ascend_ops_topk(moe, hidden_states, logits, input_ids, forward_batch):
     """Keep visual correction bias when the fused router falls back."""
-    image_bias = moe.gate.e_score_correction_bias_vl
-    if image_bias is None or input_ids is None:
+    if not _use_visual_bias(moe, input_ids, forward_batch):
         return moe.topk(hidden_states, logits)
-    if forward_batch is not None:
-        is_prefill = forward_batch.forward_mode.is_extend_without_speculative()
-        if not is_prefill or not (
-            is_in_prefill_graph_scope() or forward_batch.contains_mm_inputs()
-        ):
-            return moe.topk(hidden_states, logits)
 
-    # A captured bucket can replay different image positions. Select on device.
     image = get_image_mask(logits.shape[0], input_ids, moe.config.image_token_id)
     bound, dispatch_info = moe.topk.routing_inputs()
     get_forward().set("npu_moe_valid_topk_ids", True)
@@ -175,7 +179,7 @@ def ascend_ops_topk(moe, hidden_states, logits, input_ids, forward_batch):
         expert_location_dispatch_info=dispatch_info,
         layer_id=moe.layer_id,
         image_mask=image,
-        image_bias=image_bias,
+        image_bias=moe.gate.e_score_correction_bias_vl,
     )
 
 
