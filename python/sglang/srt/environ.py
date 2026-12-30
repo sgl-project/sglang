@@ -1564,7 +1564,9 @@ class Envs:
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
     # Gather only page starts when building NPU prefill block tables.
-    SGLANG_NPU_ENABLE_PREFILL_PAGE_TABLE_GATHER = EnvBool(False)
+    SGLANG_ENABLE_NPU_PREFILL_PAGE_TABLE_GATHER = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_NPU_ENABLE_PREFILL_PAGE_TABLE_GATHER"
+    )
     # Use CANN FlashAttention with device-side sequence lengths for non-MLA GQA.
     # Enable only on CANN 9.2.x with an sgl-kernel-npu build that provides
     # flash_attn and flash_attn_metadata. Leave disabled on other CANN versions.
@@ -2410,12 +2412,22 @@ class Envs:
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
-    SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE = EnvBool(False)
-    SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE = EnvBool(False)
+    SGLANG_ENABLE_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE"
+    )
+    SGLANG_ENABLE_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE"
+    )
     # Opt in to the shared Triton Engram hash kernel on NPU architecture 35.
-    SGLANG_NPU_ENGRAM_HASH_TRITON = EnvBool(False)
-    SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE = EnvBool(False)
-    SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_DEQUANT = EnvBool(False)
+    SGLANG_ENABLE_NPU_ENGRAM_HASH_TRITON = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_NPU_ENGRAM_HASH_TRITON"
+    )
+    SGLANG_ENABLE_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE"
+    )
+    SGLANG_ENABLE_NPU_ENGRAM_OFFLOAD_FUSED_DEQUANT = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_DEQUANT"
+    )
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)
 
@@ -2448,7 +2460,9 @@ class Envs:
     # Unset: bf16 on SM100 (with bf16 head weights), fp32 elsewhere.
     SGLANG_OPT_DSV41_BF16_INDEX_LOGITS = EnvBool(None)
     # Experimental NPU prefill graph metadata fusion.
-    SGLANG_NPU_DSV41_FUSED_PREFILL_WINDOW = EnvBool(False)
+    SGLANG_ENABLE_NPU_DSV41_FUSED_PREFILL_WINDOW = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_NPU_DSV41_FUSED_PREFILL_WINDOW"
+    )
     # Use the shared FP8 scorer and ragged top-k for Hopper prefill candidates.
     SGLANG_OPT_DSV41_SM90_DEEPGEMM_PREFILL = EnvBool(False)
     # Prefill index top-k by the sampled-threshold indexers of kernels/ops/attention/dsa/litetopk_prefill

@@ -124,7 +124,7 @@ def _cuda_kernels(t: torch.Tensor) -> bool:
 
 def _npu_triton_hash(t: torch.Tensor, ngram_size: int, num_heads: int) -> bool:
     """Enable the shared hash kernel on NPU architecture 35 when requested."""
-    if t.device.type != "npu" or not envs.SGLANG_NPU_ENGRAM_HASH_TRITON.get():
+    if t.device.type != "npu" or not envs.SGLANG_ENABLE_NPU_ENGRAM_HASH_TRITON.get():
         return False
     # The launcher tiles N and H independently, even for equal (N - 1) * H.
     if (
@@ -1541,8 +1541,8 @@ def _engram_column_exchange_phase(
 ) -> Optional[str]:
     # ALL_REDUCE is the configured lookup; eligible batches can route IDs to
     # column owners instead. Other batches still need the configured fallback.
-    prefill = envs.SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE.get()
-    decode = envs.SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE.get()
+    prefill = envs.SGLANG_ENABLE_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE.get()
+    decode = envs.SGLANG_ENABLE_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE.get()
     if (
         not (prefill or decode)
         or config.placement != EngramPlacement.GPU

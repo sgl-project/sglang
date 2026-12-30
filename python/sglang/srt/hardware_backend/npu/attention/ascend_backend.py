@@ -133,7 +133,7 @@ def _is_ngram_verify(spec_info: Optional[SpecInput]) -> bool:
 
 def _use_prefill_page_table_gather(mode: ForwardMode) -> bool:
     return (
-        envs.SGLANG_NPU_ENABLE_PREFILL_PAGE_TABLE_GATHER.get()
+        envs.SGLANG_ENABLE_NPU_PREFILL_PAGE_TABLE_GATHER.get()
         and mode.is_extend_without_speculative()
         and is_npu_arch35()
     )

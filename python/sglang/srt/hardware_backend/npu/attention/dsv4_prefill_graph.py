@@ -597,7 +597,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
         if (
-            envs.SGLANG_NPU_DSV41_FUSED_PREFILL_WINDOW.get()
+            envs.SGLANG_ENABLE_NPU_DSV41_FUSED_PREFILL_WINDOW.get()
             and self.positions_token.device.type == "npu"
             and is_npu_arch35()
             and self.win_sparse_indices.shape[-1] <= 1024

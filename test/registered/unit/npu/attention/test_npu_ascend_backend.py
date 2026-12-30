@@ -801,7 +801,7 @@ class TestGenerateAlibiBias(CustomTestCase):
 
 class TestPrefillMetadata(CustomTestCase):
     def test_arch35_page_gather_requires_opt_in_and_non_speculative_extend(self):
-        flag = envs.SGLANG_NPU_ENABLE_PREFILL_PAGE_TABLE_GATHER
+        flag = envs.SGLANG_ENABLE_NPU_PREFILL_PAGE_TABLE_GATHER
         use_gather = ascend_backend._use_prefill_page_table_gather
         self.assertFalse(flag.default)
         with patch.object(ascend_backend, "is_npu_arch35", return_value=True):
@@ -871,7 +871,7 @@ class TestPrefillMetadata(CustomTestCase):
             for enabled, arch35 in ((False, True), (True, False), (True, True)):
                 with (
                     self.subTest(mode=mode, enabled=enabled, arch35=arch35),
-                    envs.SGLANG_NPU_ENABLE_PREFILL_PAGE_TABLE_GATHER.override(enabled),
+                    envs.SGLANG_ENABLE_NPU_PREFILL_PAGE_TABLE_GATHER.override(enabled),
                     patch.object(mod, "is_npu_arch35", return_value=arch35),
                 ):
                     backend.init_forward_metadata(batch)

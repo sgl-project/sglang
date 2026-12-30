@@ -146,7 +146,7 @@ class EngramOffloadManager:
         buffers: _OffloadForwardBuffers,
     ) -> None:
         if not (
-            envs.SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE.get()
+            envs.SGLANG_ENABLE_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE.get()
             and is_npu_arch35()
             and ids.dtype == torch.int64
             and self._fused_encode is not None
@@ -617,7 +617,7 @@ class NpuEngramOffloadBackend:
             raise RuntimeError(f"[engram_offload] entry_gather failed with code {ret}")
         staged = buffers.staging[: count * self._table.entry_bytes]
         if (
-            envs.SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_DEQUANT.get()
+            envs.SGLANG_ENABLE_NPU_ENGRAM_OFFLOAD_FUSED_DEQUANT.get()
             and is_npu_arch35()
             and self._code_dtype == torch.float8_e4m3fn
             and self._table.entry_bytes == self._dim

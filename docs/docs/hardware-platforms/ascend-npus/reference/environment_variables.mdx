@@ -53,37 +53,37 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
-      <td><code>SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE</code></td>
+      <td><code>SGLANG_ENABLE_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE</code></td>
       <td>Set to <code>1</code> on every rank of an eligible 950PR or 950DT Prefill worker to route Engram hash IDs to column owners and return the vectors with two all-to-all exchanges. See <a href="#engram-column-exchange">Engram column exchange</a> for requirements.</td>
       <td><code>false</code></td>
     </tr>
     <tr>
-      <td><code>SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE</code></td>
+      <td><code>SGLANG_ENABLE_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE</code></td>
       <td>Set to <code>1</code> on every rank of an eligible 950PR or 950DT Decode worker to use direct Engram column exchange for eligible Decode and target-verify batches. See <a href="#engram-column-exchange">Engram column exchange</a> for requirements.</td>
       <td><code>false</code></td>
     </tr>
     <tr>
-      <td><code>SGLANG_NPU_ENGRAM_HASH_TRITON</code></td>
+      <td><code>SGLANG_ENABLE_NPU_ENGRAM_HASH_TRITON</code></td>
       <td>Use the Triton Engram hash kernel on 950PR and 950DT NPUs when the maximum n-gram size and the number of heads are both powers of two. Other layouts use PyTorch.</td>
       <td><code>false</code></td>
     </tr>
     <tr>
-      <td><code>SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE</code></td>
+      <td><code>SGLANG_ENABLE_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE</code></td>
       <td>Fuse ID encoding for CPU-offloaded Engram tables with INT64 indices on 950PR and 950DT NPUs. Requires the <a href="#fused-operators-for-npu-architecture-35">fused encode operator</a>.</td>
       <td><code>false</code></td>
     </tr>
     <tr>
-      <td><code>SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_DEQUANT</code></td>
+      <td><code>SGLANG_ENABLE_NPU_ENGRAM_OFFLOAD_FUSED_DEQUANT</code></td>
       <td>Fuse FP8 row dequantization after gathering CPU-offloaded Engram rows on 950PR and 950DT NPUs. See <a href="#fused-operators-for-npu-architecture-35">operator and layout requirements</a>.</td>
       <td><code>false</code></td>
     </tr>
     <tr>
-      <td><code>SGLANG_NPU_DSV41_FUSED_PREFILL_WINDOW</code></td>
+      <td><code>SGLANG_ENABLE_NPU_DSV41_FUSED_PREFILL_WINDOW</code></td>
       <td>Fuse sliding-window indices and compressed lengths for DeepSeek V4.1 Prefill graphs on 950PR and 950DT NPUs. See <a href="#fused-operators-for-npu-architecture-35">operator and window requirements</a>.</td>
       <td><code>false</code></td>
     </tr>
     <tr>
-      <td><code>SGLANG_NPU_ENABLE_PREFILL_PAGE_TABLE_GATHER</code></td>
+      <td><code>SGLANG_ENABLE_NPU_PREFILL_PAGE_TABLE_GATHER</code></td>
       <td>Gather only page starts when building block tables on 950PR and 950DT NPUs for non-speculative Prefill, including mixed batches. When disabled or ineligible, the backend uses its existing block-table construction.</td>
       <td><code>false</code></td>
     </tr>
@@ -359,14 +359,16 @@ Batches that do not meet these conditions use the configured lookup. For
 example, to enable the Prefill option before starting a Prefill worker:
 
 ```bash
-export SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE=1
+export SGLANG_ENABLE_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE=1
 ```
 
-For a Decode worker, set `SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE=1` instead.
+For a Decode worker, set `SGLANG_ENABLE_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE=1` instead.
 
 ## Fused operators for NPU architecture 35
 
-These operators target the 950PR and 950DT series.
+These operators target the 950PR and 950DT series. The seven Engram and prefill
+options above default to off. Earlier switch names still work as deprecated
+aliases. When both names are set, the `SGLANG_ENABLE_NPU_*` value takes precedence.
 
 Set each switch independently to `1` before starting the worker. Install a
 compatible `sgl-kernel-npu` wheel that exports the corresponding operator.
@@ -374,15 +376,15 @@ If the installed wheel lacks an operator or the input is ineligible, SGLang
 uses the existing implementation for that operation. Errors raised by a
 selected operator still propagate.
 
-- `SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE` uses
+- `SGLANG_ENABLE_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE` uses
   `sgl_kernel_npu.operators.embedding.engram_offload_encode` for INT64 IDs.
   The fallback encodes the IDs before copying them into the gather buffer.
-- `SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_DEQUANT` uses
+- `SGLANG_ENABLE_NPU_ENGRAM_OFFLOAD_FUSED_DEQUANT` uses
   `sgl_kernel_npu.operators.embedding.engram_offload_dequant` for FP8 E4M3FN
   rows with INT64 indices and contiguous scales. The row dimension must be
   a power of two of at least 32, with one byte per element and no row padding.
   Other layouts use the existing dequantization path.
-- `SGLANG_NPU_DSV41_FUSED_PREFILL_WINDOW` uses
+- `SGLANG_ENABLE_NPU_DSV41_FUSED_PREFILL_WINDOW` uses
   `sgl_kernel_npu.operators.indexer.fill_window_and_cmp_lengths` for windows
   up to 1024 entries when every compression ratio is 1 or 2. The fallback
   builds the window and compressed lengths separately.

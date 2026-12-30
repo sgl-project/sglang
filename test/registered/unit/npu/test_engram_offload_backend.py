@@ -76,8 +76,12 @@ class TestEngramColumnExchangeConfig(CustomTestCase):
             ),
         )
         self.enterContext(envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False))
-        self.enterContext(envs.SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE.override(True))
-        self.enterContext(envs.SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE.override(False))
+        self.enterContext(
+            envs.SGLANG_ENABLE_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE.override(True)
+        )
+        self.enterContext(
+            envs.SGLANG_ENABLE_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE.override(False)
+        )
         self.enterContext(
             patch.object(engram_mod, "get_parallel", return_value=self.parallel)
         )
@@ -114,7 +118,7 @@ class TestEngramColumnExchangeConfig(CustomTestCase):
         for target, field, value in cases:
             with self.subTest(field=field), patch.object(target, field, value):
                 self.assertIsNone(phase(self.config, cols))
-        with envs.SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE.override(False):
+        with envs.SGLANG_ENABLE_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE.override(False):
             self.assertIsNone(phase(self.config, cols))
         with patch.object(npu_utils, "is_npu_arch35", return_value=False):
             self.assertIsNone(phase(self.config, cols))
@@ -125,7 +129,7 @@ class TestEngramColumnExchangeConfig(CustomTestCase):
         self.disagg.disaggregation_mode = "decode"
         self.spec.speculative_algorithm = "DSPARK"
         self.assertIsNone(phase(self.config, cols))
-        with envs.SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE.override(True):
+        with envs.SGLANG_ENABLE_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE.override(True):
             self.assertEqual(phase(self.config, cols), "decode")
             with patch.object(self.disagg, "enable_pd_role_switch", True):
                 self.assertIsNone(phase(self.config, cols))
@@ -138,7 +142,7 @@ class TestEngramColumnExchangeConfig(CustomTestCase):
 class TestEngramHashDispatch(CustomTestCase):
     def test_hash_requires_supported_geometry_and_opt_in_on_arch35(self):
         ids = SimpleNamespace(device=SimpleNamespace(type="npu"))
-        flag = envs.SGLANG_NPU_ENGRAM_HASH_TRITON
+        flag = envs.SGLANG_ENABLE_NPU_ENGRAM_HASH_TRITON
         with patch.object(npu_utils, "is_npu_arch35", return_value=True):
             with flag.override(False):
                 self.assertFalse(engram_mod._npu_triton_hash(ids, 4, 8))
@@ -189,7 +193,7 @@ class TestEngramHashDispatch(CustomTestCase):
             out_cache_loc=torch.tensor([1, 0], device="npu"),
         )
         hashes, histories = [], []
-        with envs.SGLANG_NPU_ENGRAM_HASH_TRITON.override(enabled):
+        with envs.SGLANG_ENABLE_NPU_ENGRAM_HASH_TRITON.override(enabled):
             for step, token in enumerate((MM_PAD_SHIFT_VALUE, 7)):
                 batch.positions = torch.tensor([step, 0], device="npu")
                 ids = torch.tensor([token, 9], device="npu")
