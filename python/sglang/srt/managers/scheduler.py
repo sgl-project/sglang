@@ -3712,6 +3712,11 @@ class Scheduler(
             waiting_queue_prefix_matched=lambda: (
                 self.schedule_planner.waiting_queue_prefix_matched(self.waiting_queue)
             ),
+            get_num_waiting_queue_prefix_matched=lambda: (
+                self.schedule_planner.num_waiting_queue_prefix_matched(
+                    self.waiting_queue
+                )
+            ),
             get_recent_cache_hit_rate=lambda: (
                 self.metrics_reporter.recent_cache_hit_rate
             ),

@@ -441,6 +441,21 @@ class SchedulePlanner:
             or self.tree_cache.supports_fast_match_prefix()
         )
 
+    def num_waiting_queue_prefix_matched(self, waiting_queue: List[Req]) -> int:
+        """Leading requests of the ranked queue whose prefix match is fresh
+        from the latest ranking pass; the rest keep stale or no match."""
+        if self.waiting_queue_prefix_matched(waiting_queue):
+            return len(waiting_queue)
+        if (
+            self._is_lpm
+            and not self.bounded_lpm_active
+            and len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
+            and get_disagg().disaggregation_mode != "decode"
+        ):
+            # _sort_lpm_with_priority matched only the head window.
+            return WAITING_QUEUE_PREFIX_MATCH_MAX
+        return 0
+
     def _rank_bounded_batch(self, batch: List[Req]) -> None:
         temporary_deprioritized = self._compute_prefix_matches(
             batch, self.ranker.match_plan.leader_key
