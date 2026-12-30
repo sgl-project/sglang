@@ -5,6 +5,7 @@ import pytest
 import sgl_kernel  # noqa: F401
 import torch
 
+from sglang.srt.utils import cpu_has_amx_support
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.cpu_test_utils import make_non_contiguous, precision
 
@@ -394,6 +395,7 @@ class TestFusedRMSNormGated:
         weight: torch.Tensor,
         variance_epsilon: float = eps,
         gate: Optional[torch.Tensor] = None,
+        activation: str = "silu",
     ) -> torch.Tensor:
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.to(torch.float32)
@@ -401,21 +403,95 @@ class TestFusedRMSNormGated:
         # Norm before gate
         hidden_states = hidden_states * torch.rsqrt(variance + variance_epsilon)
         hidden_states = weight * hidden_states.to(input_dtype)
-        hidden_states = hidden_states * torch.nn.functional.silu(gate.to(torch.float32))
+        gate_f32 = gate.to(torch.float32)
+        if activation == "sigmoid":
+            hidden_states = hidden_states * torch.sigmoid(gate_f32)
+        else:
+            hidden_states = hidden_states * torch.nn.functional.silu(gate_f32)
 
         return hidden_states.to(input_dtype)
 
+    @pytest.mark.parametrize("activation", ["silu", "swish", "sigmoid"])
     @pytest.mark.parametrize("dtype", DTYPES, ids=DTYPE_IDS)
-    @pytest.mark.parametrize("hidden_size", [64, 1024 + 13])
+    @pytest.mark.parametrize("hidden_size", [64, 128, 1024 + 13])
     @pytest.mark.parametrize("batch_size", [32, 121])
-    def test_fused_rmsnorm_gated(self, batch_size, hidden_size, dtype):
+    def test_fused_rmsnorm_gated(self, batch_size, hidden_size, dtype, activation):
         x = torch.randn([batch_size, hidden_size], dtype=dtype)
         x = make_non_contiguous(x)
         weight = torch.randn(hidden_size, dtype=dtype)
         gate = torch.randn([batch_size, hidden_size], dtype=dtype)
 
-        out = torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(x, weight, gate, eps)
-        ref_out = self._forward_native(x, weight, eps, gate)
+        out = torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(
+            x, weight, gate, eps, activation
+        )
+        ref_out = self._forward_native(x, weight, eps, gate, activation=activation)
+
+        atol = rtol = precision[ref_out.dtype]
+        torch.testing.assert_close(ref_out, out, atol=atol, rtol=rtol)
+
+    @pytest.mark.skipif(
+        not cpu_has_amx_support(),
+        reason="FusedRMSNormGated CPU path requires Intel AMX support.",
+    )
+    @pytest.mark.parametrize("activation", ["silu", "sigmoid"])
+    @pytest.mark.parametrize("dtype", DTYPES, ids=DTYPE_IDS)
+    def test_fused_rmsnorm_gated_module_nd(self, dtype, activation):
+        from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
+
+        num_tokens, num_heads, head_dim = 17, 8, 128
+        x = torch.randn([1, num_tokens, num_heads, head_dim], dtype=dtype)
+        gate = torch.randn([num_tokens, num_heads, head_dim], dtype=dtype)
+        norm = FusedRMSNormGated(head_dim, eps=eps, activation=activation, dtype=dtype)
+        norm.weight.data.normal_()
+
+        out = norm(x, gate)
+        ref_out = self._forward_native(
+            x.reshape(-1, head_dim),
+            norm.weight,
+            eps,
+            gate.reshape(-1, head_dim),
+            activation=activation,
+        ).reshape(x.shape)
+
+        assert out.shape == x.shape
+        atol = rtol = precision[ref_out.dtype]
+        torch.testing.assert_close(ref_out, out, atol=atol, rtol=rtol)
+
+
+class TestMambaGatedRMSNorm:
+    def _forward_native(
+        self,
+        x: torch.Tensor,
+        gate: torch.Tensor,
+        weight: torch.Tensor,
+        group_size: int,
+        variance_epsilon: float = eps,
+    ) -> torch.Tensor:
+        input_dtype = x.dtype
+        v = x.float() * torch.nn.functional.silu(gate.float())
+        ngroups = x.shape[-1] // group_size
+        v_g = v.view(x.shape[0], ngroups, group_size)
+        var = v_g.pow(2).mean(dim=-1, keepdim=True)
+        out = (v_g * torch.rsqrt(var + variance_epsilon)).view_as(x)
+        return (out * weight.float()).to(input_dtype)
+
+    @pytest.mark.parametrize("dtype", DTYPES, ids=DTYPE_IDS)
+    @pytest.mark.parametrize(
+        "hidden_size,group_size",
+        [(2048, 256), (1024, 1024), (195, 65), (4608, 4608)],
+    )
+    @pytest.mark.parametrize("batch_size", [1, 13])
+    def test_mamba_gated_rmsnorm(self, batch_size, hidden_size, group_size, dtype):
+        x = make_non_contiguous(torch.randn([batch_size, hidden_size], dtype=dtype))
+        # Strided split-like view for gate (common in Mamba2 in_proj split)
+        gate_full = torch.randn([batch_size, hidden_size * 2], dtype=dtype)
+        gate = gate_full[:, :hidden_size]
+        weight = torch.randn(hidden_size, dtype=dtype)
+
+        out = torch.ops.sgl_kernel.mamba_gated_rmsnorm_cpu(
+            x, gate, weight, group_size, eps
+        )
+        ref_out = self._forward_native(x, gate, weight, group_size, eps)
 
         atol = rtol = precision[ref_out.dtype]
         torch.testing.assert_close(ref_out, out, atol=atol, rtol=rtol)

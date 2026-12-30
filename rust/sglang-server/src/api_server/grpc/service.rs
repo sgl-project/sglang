@@ -2336,6 +2336,7 @@ mod tests {
         assert!(info.allow_auto_truncate);
         assert!(info.skip_tokenizer_init);
         assert_eq!(info.num_reserved_tokens, 4);
+        assert_eq!(info.proto_version, sglang_api_types::VERSION);
     }
 
     /// gRPC `GetServerInfo` advertises the same nonempty owning-runtime id on

@@ -6,6 +6,7 @@ description: "Find deployment recipes for VLMs and MLLMs, diffusion language mod
 ---
 
 import { cookbookModelIndex } from "/src/snippets/cookbook/model-index.jsx";
+import { providerMarks } from "/src/snippets/cookbook/provider-marks.jsx"
 import { ModelDirectory } from "/src/snippets/_model_directory.jsx"
 
 <div className="sgc-anchor-targets" aria-hidden="true">
@@ -24,4 +25,4 @@ import { ModelDirectory } from "/src/snippets/_model_directory.jsx"
 
 Browse featured tasks, or [browse all cookbook models by modality](/cookbook/browse/by-modality).
 
-<ModelDirectory index={cookbookModelIndex} mode="use-cases" />
+<ModelDirectory index={cookbookModelIndex} mode="use-cases" marks={providerMarks} />
