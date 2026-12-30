@@ -117,6 +117,8 @@ if _is_mlu:
 # full message) would otherwise fire once per distinct quant method.
 _deferred_finalize_info_logged = False
 
+_PENDING_FP8_SHARED_LOCK = threading.Lock()
+
 
 def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
     # The LoRA MoE runner applies routed scaling in its own finalize.
@@ -554,7 +556,6 @@ class FusedMoE(torch.nn.Module):
         self._mega_moe_w4a4 = is_w4a4_mxfp4_megamoe_enabled()
         self._pending_fp8_shared_weights: dict[tuple[int, str], torch.Tensor] = {}
         self._pending_fp8_shared_scales: dict[tuple[int, str], torch.Tensor] = {}
-        self._pending_fp8_shared_lock = threading.Lock()
 
         assert intermediate_size % self.moe_tp_size == 0
         self.intermediate_size_per_partition = intermediate_size // self.moe_tp_size
@@ -1277,7 +1278,8 @@ class FusedMoE(torch.nn.Module):
             return False
 
         key = (expert_id, shard_id)
-        with self._pending_fp8_shared_lock:
+        # Two loader threads can bring the weight and the scale at the same time.
+        with _PENDING_FP8_SHARED_LOCK:
             if is_weight:
                 fp8_weight = loaded_weight
                 fp8_scale = self._pending_fp8_shared_scales.pop(key, None)
@@ -1583,11 +1585,12 @@ class FusedMoE(torch.nn.Module):
                 param=param,
                 weight_name=weight_name,
             )
+        if isinstance(method, FusedMoEMethodBase):
             method.maybe_restore_flashinfer_bi_w13_for_load(
                 layer=self,
                 param=param,
             )
-        elif isinstance(method, Fp8MoEMethod) and (self.use_flashinfer_trtllm_moe):
+        if isinstance(method, Fp8MoEMethod) and self.use_flashinfer_trtllm_moe:
             # Drop the GPU mxfp8 shuffle-index cache on every reload for mxfp8 trtllm, trtllm_routed
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 clear_mxfp8_shuffle_index_cache,
@@ -1929,6 +1932,7 @@ class FusedMoE(torch.nn.Module):
                 param=param,
                 weight_name=weight_name,
             )
+        if isinstance(method, FusedMoEMethodBase):
             method.maybe_restore_flashinfer_bi_w13_for_load(
                 layer=self,
                 param=param,

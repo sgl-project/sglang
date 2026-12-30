@@ -24,7 +24,11 @@ from sglang.multimodal_gen.test.runner.diffusion_suite_runner import (
     PartitionAssignment,
     build_local_partition_assignment,
 )
-from sglang.multimodal_gen.test.runner.pytest_runner import _server_log_chunks
+from sglang.multimodal_gen.test.runner.pytest_runner import (
+    _server_log_chunks,
+    parse_junit_xml_for_case_results,
+    parse_junit_xml_for_executed_cases,
+)
 from sglang.multimodal_gen.test.server.gpu_cases import (
     CUDA_STANDALONE_FILES,
     PARAMETRIZED_CASE_GROUPS,
@@ -513,6 +517,55 @@ def test_coverage_uses_latest_partition_report(
     )
     assert not complete
     assert missing == {"1-gpu": {"old-only"}}
+
+
+def test_coverage_counts_only_disabled_skips(tmp_path, monkeypatch):
+    """Only a case disabled on purpose may be skipped; any other skip fails coverage."""
+    junit_xml = tmp_path / "junit.xml"
+    junit_xml.write_text(
+        textwrap.dedent("""\
+        <testsuites><testsuite>
+          <testcase name="test_diffusion_generation[ran]"/>
+          <testcase name="test_diffusion_generation[disabled]">
+            <skipped message="covered elsewhere"/>
+          </testcase>
+          <testcase name="test_diffusion_generation[runtime]">
+            <skipped message="required diffusers pipeline class is not available"/>
+          </testcase>
+        </testsuite></testsuites>
+        """)
+    )
+    executed = parse_junit_xml_for_executed_cases(str(junit_xml))
+    results = parse_junit_xml_for_case_results(str(junit_xml))
+    assert results == {"ran": "pass", "disabled": "skip", "runtime": "skip"}
+
+    report_dir = tmp_path / "reports/sglang/multimodal_gen/test"
+    report_dir.mkdir(parents=True)
+    monkeypatch.setattr(
+        run_suite, "__file__", str(report_dir / "runner/diffusion_suite_runner.py")
+    )
+    run_suite.write_execution_report(
+        "1-gpu",
+        0,
+        1,
+        executed_cases=executed,
+        case_results=results,
+        disabled_cases={"disabled": "covered elsewhere"},
+    )
+
+    monkeypatch.syspath_prepend(str(_PLANNER_DIR))
+    namespace = runpy.run_path(str(_PLANNER_DIR / "verify_diffusion_coverage.py"))
+    reports = namespace["load_execution_reports"](tmp_path / "reports")
+    complete, missing = namespace["verify_coverage"](
+        {"1-gpu": {"ran", "disabled", "runtime"}},
+        namespace["collect_executed_cases"](reports),
+    )
+    assert not complete
+    assert missing == {"1-gpu": {"runtime"}}
+    assert namespace["print_results_summary"](
+        namespace["collect_case_results"](reports),
+        namespace["collect_disabled_cases"](reports),
+    ) == (1, 0, 0)
 
 
 def test_two_gpu_cases_have_h100_full_test_time_estimates():

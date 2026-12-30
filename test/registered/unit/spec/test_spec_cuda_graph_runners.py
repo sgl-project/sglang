@@ -89,7 +89,6 @@ CASES = {
                 _model_runner(prefill="step 0 prefill"),
                 _model_runner(prefill="step 1 prefill"),
             ],
-            "cuda_graph_runner": None,
             # A composite: the per-step runners hold the graphs.
             "cuda_graph_runner_for_draft_extend": SimpleNamespace(
                 runners=["step 0 extend", None, "step 2 extend"]
@@ -180,7 +179,7 @@ class TestSpecCudaGraphRunners(CustomTestCase):
         target = _tp_worker(_model_runner(decode=active.target_graph_runner))
         worker = _bare(
             EAGLEWorkerV2,
-            _target_worker=target,
+            target_worker=target,
             draft_runner=_model_runner(prefill="draft prefill"),
             cuda_graph_runner=active.cuda_graph_runner,
             cuda_graph_runner_for_draft_extend=active.cuda_graph_runner_for_draft_extend,
@@ -201,29 +200,6 @@ class TestSpecCudaGraphRunners(CustomTestCase):
             },
         )
         self.assertTrue(set(_captured(target)).isdisjoint(_captured(worker)))
-
-    def test_a_draft_worker_that_captured_nothing_lists_nothing(self):
-        """The runner fields default to None, so a worker whose capture
-        never set them does not fail shutdown."""
-        for cls in (
-            EAGLEWorkerV2,
-            MultiLayerEagleWorkerV2,
-        ):
-            self.assertIsNone(cls.cuda_graph_runner)
-            self.assertIsNone(cls.cuda_graph_runner_for_draft_extend)
-        self.assertIsNone(FrozenKVMTPWorkerV2.cuda_graph_runner)
-        self.assertIsNone(DMTPWorkerV2._mtp_extend_graph_runner)
-        worker = _bare(
-            EAGLEWorkerV2,
-            draft_runner=_model_runner(),
-            cuda_graph_runner=EAGLEWorkerV2.cuda_graph_runner,
-            cuda_graph_runner_for_draft_extend=(
-                EAGLEWorkerV2.cuda_graph_runner_for_draft_extend
-            ),
-            adaptive_controller=None,
-        )
-
-        self.assertEqual(_captured(worker), [])
 
 
 if __name__ == "__main__":

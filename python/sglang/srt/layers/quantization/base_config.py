@@ -135,6 +135,17 @@ class SchemeLinearMethodMixin:
 
 class FusedMoEMethodBase(QuantizeMethodBase):
     runner: MoeRunner | None = None
+    _bi_state: Optional[object] = None
+
+    def maybe_restore_flashinfer_bi_w13_for_load(
+        self,
+        layer: torch.nn.Module,
+        param: torch.nn.Parameter,
+    ) -> None:
+        if self._bi_state is not None:
+            self._bi_state.maybe_restore_for_param_load(
+                layer, param, layer.moe_runner_config
+            )
 
     def create_weights(
         self,
@@ -212,6 +223,9 @@ class QuantizationConfig(ABC):
     # absorption in ``load_weights`` / ``post_load_weights``), so a method may
     # quantize each weight as soon as it is loaded.
     model_quantize_while_loading: bool = False
+    # Why a model built with this config rejects online weight updates; None
+    # means it accepts them.
+    derived_weight_cache_error: Optional[str] = None
 
     def __init__(self):
         super().__init__()

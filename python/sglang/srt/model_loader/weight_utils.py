@@ -2210,8 +2210,15 @@ def initialize_dummy_weights(
             continue
         if torch.is_floating_point(param):
             # Neutral FP4 global scales keep fused gate/up projections compatible.
+            # Static activation scales must be positive: random ones can be
+            # negative or give ~1000x reciprocals.
             if name.endswith(
-                ("weight_scale_inv", "weight_scale_2", "weight_global_scale")
+                (
+                    "weight_scale_inv",
+                    "weight_scale_2",
+                    "weight_global_scale",
+                    "input_scale",
+                )
             ):
                 param.fill_(1.0)
                 continue

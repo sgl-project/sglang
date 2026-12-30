@@ -28,7 +28,7 @@ import logging
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.utils.device import get_available_gpu_memory
+from sglang.srt.utils.device import get_available_gpu_memory, is_gfx1250_supported
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +94,11 @@ def _on_compilation(*, src, metadata, metadata_group, times, cache_hit) -> None:
 def _on_kernel_load(module, function, name, metadata_group, hash) -> None:
     if not _serving_started:
         return
+
+    if is_gfx1250_supported() and not torch.cuda.is_current_stream_capturing():
+        # The ROCm runtime flushes the GPU's code cache when it loads a kernel. On
+        # gfx1250 that flush can hang for good while other work is in flight.
+        torch.cuda.synchronize()
 
     free_gb = None
     if torch.cuda.is_available():
