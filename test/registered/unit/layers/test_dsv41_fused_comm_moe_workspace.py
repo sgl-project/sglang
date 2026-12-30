@@ -34,6 +34,7 @@ def _rank():
 def test_workspace_failure_on_one_rank_fails_every_rank(monkeypatch):
     import torch.distributed._symmetric_memory as symm_mem
 
+    from sglang.kernels.ops.communication import dsv41_fused_comm_moe as kernels
     from sglang.srt.layers.communication.dsv41_fused_comm_moe import Workspace
 
     rank = _rank()
@@ -48,6 +49,7 @@ def test_workspace_failure_on_one_rank_fails_every_rank(monkeypatch):
             dist.group.WORLD,
             rank,
             torch.device("cuda", rank),
+            kernels.DECODE_LAYOUT,
         )
     assert ("rank 2" in str(err.value)) == (rank == 2)
     dist.barrier()  # every rank got here

@@ -4,16 +4,18 @@
 The layers ``take_layer`` admits run these kernels (``sglang.kernels.ops.communication.dsv41_fused_comm_moe``) in place of
 DeepGEMM's SM90 MXFP4 MegaMoE; every other layer, and every other configuration, keeps MegaMoE unchanged. Like MegaMoE, a layer
 keeps this rank's rows: the router runs on them, the shared expert runs on them (on the MoE's alternate stream under CUDA graph
-capture) and the layer returns this rank's rows of the routed sum. In between, only the routing (6 ids + 6 weights, 48 B per row)
-is all-gathered; the kernels push each row (E4M3) to the ranks hosting one of its experts, write each partial straight into the
-owner rank's staging slot and sum in fixed order.
+capture) and the layer returns this rank's rows of the routed sum. In between, a decode node all-gathers the routing (6 ids + 6
+weights, 48 B per row; the prefill kernels send the ids themselves); the kernels push each row (E4M3) to the ranks hosting one of
+its experts, write each partial straight into the owner rank's staging slot and sum in fixed order.
 
-Only decode nodes of a PD deployment take layers (``--disaggregation-mode decode`` without ``--enable-pd-role-switch``);
-prefill nodes, servers that serve both phases and role-switching servers keep MegaMoE. Preparing replaces MegaMoE's weight
-transform, so only one layout is ever resident. A call that does not fit one kernel call runs as several. Decisions depend only on
+Only P/D nodes take layers: a prefill node (``--disaggregation-mode prefill``) prepares them in the prefill kernels' layout, a
+decode node in the decode kernels' layout (a node that serves both, or one started with ``--enable-pd-role-switch``, keeps
+MegaMoE: one phase would run the other phase's kernels). Preparing replaces MegaMoE's weight transform, so only one layout is
+ever resident. A prefill node sizes its staging for the step's rows per rank (``max_prefill_buffer_tokens``, 2048 to 8192 rows).
+A call that does not fit one kernel call runs as several; rows stay on their rank. Decisions depend only on
 the layer and the global row counts, so all ranks decide the same. Draft layers keep MegaMoE; so does every layer
 under a load format that bypasses the model's own weight loading or moves its state_dict (listed below) or with a weight cache,
-and a layer with an expert matrix that spans more exponents than the layout keeps (decided on all ranks together). The kernels'
+and a layer with an expert matrix that spans more exponents than the layouts keep (decided on all ranks together). The kernels'
 layout lives outside the module parameters, so weight export is refused for a model with such layers. The symmetric-memory
 workspace of the EP group (``Workspace``) is built by the first such layer and shared by all of them.
 """
@@ -56,24 +58,26 @@ _EXPORT_ERROR = (
 
 
 class Workspace:
-    """Symmetric buffers of the kernels: gathered rows, staging of the partial sums and flags (130 MiB per rank), and the
-    compiled kernels. Collective: every rank of the EP group builds it once, in the same order. A rank that cannot allocate
-    the buffers makes every rank raise (no rank waits for a peer that has given up)."""
+    """Symmetric buffers of the kernels: gathered rows, staging of the partial sums and flags (decode 130 MiB per rank; prefill
+    40 MiB + 60 KiB per staged row, 160 MiB at 2048 rows per rank), and the compiled kernels of one mode. Collective: every rank
+    of the EP group builds it once, in the same order. A rank that cannot allocate the buffers makes every rank raise (no rank
+    waits for a peer that has given up)."""
 
     def __init__(
         self,
         group: torch.distributed.ProcessGroup,
         rank: int,
         device: torch.device,
+        layout: kernels.Layout,
     ):
         import torch.distributed._symmetric_memory as symm_mem
 
         try:
-            xg = symm_mem.empty((kernels.XG_BYTES,), dtype=torch.uint8, device=device)
+            xg = symm_mem.empty((layout.xg_bytes,), dtype=torch.uint8, device=device)
             stg = symm_mem.empty(
-                (kernels.STG_ELEMS,), dtype=torch.bfloat16, device=device
+                (layout.stg_elems,), dtype=torch.bfloat16, device=device
             )
-            flags = symm_mem.empty((kernels.F_INTS,), dtype=torch.int64, device=device)
+            flags = symm_mem.empty((layout.f_ints,), dtype=torch.int64, device=device)
             error = None
         except Exception as e:  # reported on every rank below
             error = e
@@ -99,14 +103,15 @@ class Workspace:
         self.group = group
         self.rank = rank
         self.device = device
+        self.layout = layout
         self.sms = torch.cuda.get_device_properties(device).multi_processor_count
         self.xg = ptr(handles[0], torch.uint8)
         self.stg = ptr(handles[1], torch.bfloat16)
         self.fl = ptr(handles[2], torch.int64)
         self.flags = flags
-        self.work_d = {}  # scratch bytes per row count
+        self.work_d = {}  # decode: scratch bytes per row count
         self._keep = (xg, stg, handles)
-        kernels.build()
+        kernels.build(device, layout.prefill)
         torch.cuda.synchronize(device)
 
 
@@ -136,8 +141,9 @@ def _serving_supported(
         and all_counts
         and load_format not in _LOAD_FORMATS_KEEP_MEGAMOE
         and weight_cache_mode == "off"  # cached weights skip the loaders
-        # Decode kernels only: a node that also runs prefill, or may switch to it, keeps MegaMoE.
-        and disaggregation_mode == "decode"
+        # The layout is picked at load: a node serving both phases, or switching role later,
+        # would run one phase on the other phase's kernels.
+        and disaggregation_mode in ("prefill", "decode")
         and not pd_role_switch
     )
 
@@ -250,19 +256,36 @@ def _fits_layout(experts, weights, scales_exact: bool) -> bool:
     return not (misses or inexact)
 
 
+def _workspace_layout(*, disaggregation_mode: str, prefill_rows: int) -> kernels.Layout:
+    """The workspace layout of a P/D node. prefill_rows: the new rows one rank runs in a prefill step (the chunk after the
+    DP division, 0 without chunking); a step with more rows runs as several calls."""
+    if disaggregation_mode == "prefill":
+        return kernels.prefill_layout(prefill_rows)
+    return kernels.DECODE_LAYOUT
+
+
 def take_layer(experts) -> bool:
     """At weight loading, in place of MegaMoE's SM90 MXFP4 weight transform: whether this layer runs the fused kernels. If so its
     local experts are laid out for them and the checkpoint weights released; the first such layer builds the workspace (collective)."""
     global _ws
     if not _layer_supported(experts):
         return False
-    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.runtime_context import (
+        get_disagg,
+        get_parallel,
+        max_prefill_buffer_tokens,
+    )
 
     p = get_parallel()
     if p.moe_ep_rank != p.tp_rank:
         raise RuntimeError(
             f"fused-comm MoE needs EP rank = TP rank, got EP rank {p.moe_ep_rank} on TP rank {p.tp_rank}"
         )
+    layout = _workspace_layout(
+        disaggregation_mode=get_disagg().disaggregation_mode,
+        prefill_rows=max_prefill_buffer_tokens(),
+    )
+    prefill = layout.prefill
     dev = experts.w13_weight.device
     group = p.tp_group
     w13_scale, w13_exact = _e8m0_bytes(experts.w13_weight_scale_inv.data)
@@ -276,13 +299,24 @@ def take_layer(experts) -> bool:
     if not _fits_layout(experts, weights, w13_exact and w2_exact):
         return False
     if (
-        _ws is None or _ws.group is not group.device_group or _ws.device != dev
+        _ws is None
+        or _ws.group is not group.device_group
+        or _ws.device != dev
+        or _ws.layout != layout
     ):  # none yet, or one of an earlier runtime in this process
         t = time.time()
         _ws = None
-        _ws = Workspace(group.device_group, group.rank_in_group, dev)
-        logger.info("fused-comm MoE: workspace ready, %.1f s", time.time() - t)
-    st = kernels.prepare_decode_weights(**weights)
+        _ws = Workspace(group.device_group, group.rank_in_group, dev, layout)
+        logger.info(
+            "fused-comm MoE: workspace ready (%s kernels, %d rows per rank), %.1f s",
+            "prefill" if prefill else "decode",
+            layout.rows_rank,
+            time.time() - t,
+        )
+    if prefill:
+        st = kernels.prepare_prefill_weights(**weights, ep_rank=p.moe_ep_rank)
+    else:
+        st = kernels.prepare_decode_weights(**weights)
     del weights
     for name in (
         "w13_weight",
@@ -355,8 +389,11 @@ def run(
         tw2 = tw.new_zeros((mr, kernels.TOPK))
         tw2[:n] = tw[:n]
         x, ids, tw = x2, ids2, tw2
-    all_ids, all_tw = _exchange_routing(get_parallel().tp_group, ids, tw, sizes)
-    out = kernels.run_split(_ws, st, x.contiguous(), all_ids, all_tw, sizes)
+    if _ws.layout.prefill:  # the kernels exchange the routing
+        ids, tw = ids.contiguous(), tw.contiguous()
+    else:
+        ids, tw = _exchange_routing(get_parallel().tp_group, ids, tw, sizes)
+    out = kernels.run_split(_ws, st, x.contiguous(), ids, tw, sizes)
     return out[:m] if m < mr else out
 
 
@@ -397,14 +434,14 @@ def forward(
         from sglang.srt.models.deepseek_v4_replay_tail import in_replay_tail_graph
 
         if in_replay_tail_graph():
-            # A decode node started with an explicit prefill graph backend captures prefill graphs whose late
-            # layers run in a DecoderReplayTail graph, which under MegaMoE publishes one count: every rank runs
-            # the largest rank's bucket.
+            # A prefill node's SWA bounded replay, and the prefill graphs a decode node started with an explicit
+            # prefill graph backend captures, run late layers in a DecoderReplayTail graph, which under MegaMoE
+            # publishes one count: every rank runs the largest rank's bucket.
             sizes = sizes * kernels.W
     if len(sizes) != kernels.W:
         raise ValueError(f"fused-comm MoE needs every rank's row count, got {sizes}")
-    # The routing all-gather exchanges rows over the DP ranks as a DP gather does; a decode node
-    # started with an explicit prefill graph backend captures prefill graphs through this layer.
+    # The layer exchanges rows over the DP ranks as a DP gather does; a prefill node,
+    # or a decode node started with an explicit prefill graph backend, captures prefill graphs through this layer.
     note_dp_exchange_in_prefill_graph()
     stream = _shared_stream(moe, hidden_states.shape[0])
     if stream is not None:

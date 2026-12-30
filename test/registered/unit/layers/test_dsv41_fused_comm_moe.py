@@ -1,6 +1,6 @@
 """DeepSeek-V4.1-Flash fused-communication routed experts under --moe-a2a-backend megamoe: which serving configurations take the
-kernels, which expert matrices fit their layout, and how a call that does not fit one kernel call is split (each rank must issue
-the same calls). The kernels are covered on 4 GPUs in test/registered/kernels/ops/communication/test_dsv41_fused_comm_moe.py."""
+kernels, which expert matrices fit their layouts, how a prefill node sizes its workspace, and how a call that does not fit one
+kernel call is split (each rank must issue the same calls). The kernels are covered on 4 GPUs in test/registered/kernels/ops/communication/test_dsv41_fused_comm_moe.py."""
 
 import unittest
 from types import SimpleNamespace
@@ -24,11 +24,11 @@ H = kernels.H
 class TestSplit(CustomTestCase):
     """A call that does not fit one kernel call runs as several, each rank's rows in order, none over the kernels' limits."""
 
-    def _split(self, sizes, rank, rows=0):
+    def _split(self, sizes, rank, rows=0, layout=kernels.DECODE_LAYOUT):
         calls = []
 
         def run(ws, st, x, ids, tw, part):
-            self.assertTrue(kernels.fits(part))
+            self.assertTrue(kernels.fits(layout, part))
             calls.append((x.clone(), ids.clone(), tw.clone(), list(part)))
             return x * 2
 
@@ -36,9 +36,12 @@ class TestSplit(CustomTestCase):
         ids = torch.arange(M * 6, dtype=torch.int32).view(M, 6)
         tw = ids.float() / 7
         x = torch.randn(sizes[rank], H, dtype=torch.bfloat16)
+        if layout.prefill:  # takes the routing of this rank's rows only
+            a = sum(sizes[:rank])
+            ids, tw = ids[a : a + sizes[rank]], tw[a : a + sizes[rank]]
         with patch.object(kernels, "run", run):
             out = kernels.run_split(
-                SimpleNamespace(rank=rank), {}, x, ids, tw, sizes, rows
+                SimpleNamespace(rank=rank, layout=layout), {}, x, ids, tw, sizes, rows
             )
         self.assertTrue(torch.equal(out, x * 2))
         return x, ids, tw, calls
@@ -71,12 +74,69 @@ class TestSplit(CustomTestCase):
         self.assertEqual(
             [c[3] for c in self._split([4100, 10, 0, 0], 0)[3]],
             [[2038, 10, 0, 0], [2038, 0, 0, 0], [24, 0, 0, 0]],
-        )  # parts fill MAXM rows in all: a solo rank needs a quarter of the calls of 512 per rank
+        )  # parts fill MAXM_D rows in all: a solo rank needs a quarter of the calls of 512 per rank
+
+    def test_prefill_parts(self):
+        """Prefill: at most rows_rank rows per rank and ROWS_ALL in all per part; lone and uneven steps up to rows_rank run as one."""
+        lay = kernels.prefill_layout(4096)
+        for sizes, parts in (
+            ([4096] * 4, [[2048] * 4, [2048] * 4]),
+            ([4096, 4096, 4096, 0], [[2730, 2730, 2730, 0], [1366, 1366, 1366, 0]]),
+            ([4096, 4096, 100, 0], [[4046, 4046, 100, 0], [50, 50, 0, 0]]),
+            ([4097, 0, 0, 0], [[4096, 0, 0, 0], [1, 0, 0, 0]]),
+            ([8192, 0, 0, 0], [[4096, 0, 0, 0], [4096, 0, 0, 0]]),
+            ([2048] * 4, [[2048] * 4]),
+            ([3552, 0, 0, 0], [[3552, 0, 0, 0]]),
+            ([850, 2424, 6554, 372], [[850, 2424, 4096, 372], [0, 0, 2458, 0]]),
+        ):  # fmt: skip
+            with self.subTest(sizes=sizes):
+                for rank in range(4):
+                    x, ids, tw, calls = self._split(sizes, rank, layout=lay)
+                    self.assertEqual([c[3] for c in calls], parts)
+                    for k, want in enumerate(
+                        (x, ids, tw)
+                    ):  # each rank's own rows, in order
+                        self.assertTrue(
+                            torch.equal(torch.cat([c[k] for c in calls]), want)
+                        )
+        lay = kernels.prefill_layout(8192)
+        self.assertEqual(
+            [c[3] for c in self._split([8192, 0, 0, 0], 0, layout=lay)[3]],
+            [[8192, 0, 0, 0]],
+        )  # one call when staging holds a whole rank's step
+
+
+class TestPrefillLayout(CustomTestCase):
+    """A prefill node stages the rows one rank runs in a step, kept in 2048..8192 (no bound: 8192); decode keeps 2048 rows, 130 MiB."""
+
+    def test_rows_per_rank(self):
+        for tokens, rows in ((0, 8192), (1024, 2048), (2048, 2048), (4096, 4096), (5000, 5000), (16384, 8192)):  # fmt: skip
+            with self.subTest(tokens=tokens):
+                self.assertEqual(kernels.prefill_layout(tokens).rows_rank, rows)
+
+    def test_sizes(self):
+        mib = lambda lay: (lay.xg_bytes + 2 * lay.stg_elems + 4 * lay.f_ints) / 2**20
+        self.assertAlmostEqual(mib(kernels.DECODE_LAYOUT), 130.0, delta=0.1)
+        self.assertAlmostEqual(mib(kernels.prefill_layout(2048)), 160.1, delta=0.1)
+        self.assertAlmostEqual(mib(kernels.prefill_layout(4096)), 280.1, delta=0.1)
+        # Flags and the gathered rows of a prefill call span ROWS_ALL rows, the prefill kernels' MOE_MAXM.
+        lay = kernels.prefill_layout(4096)
+        self.assertEqual((lay.rows_all, lay.f_done), (kernels.ROWS_ALL,) * 2)
+
+    def test_layout_by_role(self):
+        """A decode node keeps the 2048-row layout whatever the chunk; a prefill node stages its per-rank chunk."""
+        layout = lambda mode, rows: fused._workspace_layout(
+            disaggregation_mode=mode, prefill_rows=rows
+        )
+        self.assertEqual(layout("decode", 4096), kernels.DECODE_LAYOUT)
+        self.assertEqual(layout("decode", 0), kernels.DECODE_LAYOUT)
+        self.assertEqual(layout("prefill", 4096), kernels.Layout(True, 4096))
+        self.assertEqual(layout("prefill", 0), kernels.Layout(True, 8192))
 
 
 class TestServingConfig(CustomTestCase):
     """The kernels take the layers only in the configuration they are built for: EP4 x attention DP4 on one node under MegaMoE,
-    every rank's row counts each forward, weights loaded by the model's own loader, and a PD decode node."""
+    every rank's row counts each forward, weights loaded by the model's own loader, and a PD prefill or decode node."""
 
     BUILT_FOR = dict(
         nnodes=1,
@@ -106,6 +166,7 @@ class TestServingConfig(CustomTestCase):
     def test_built_for_configuration(self):
         self.assertTrue(self._ok())
         self.assertTrue(self._ok(load_format="safetensors"))
+        self.assertTrue(self._ok(disaggregation_mode="prefill"))
 
     def test_everything_else_keeps_megamoe(self):
         for parallel, serving in (
@@ -114,7 +175,8 @@ class TestServingConfig(CustomTestCase):
             ({}, dict(megamoe=False)), ({}, dict(runner_auto=False)), ({}, dict(eplb=True)), ({}, dict(all_counts=False)),
             ({}, dict(load_format="sharded_state")), ({}, dict(load_format="presharded")), ({}, dict(load_format="remote")),
             ({}, dict(load_format="remote_instance")), ({}, dict(load_format="ipc_cache")), ({}, dict(weight_cache_mode="client")),
-            ({}, dict(disaggregation_mode="prefill")), ({}, dict(disaggregation_mode="null")), ({}, dict(pd_role_switch=True)),
+            ({}, dict(disaggregation_mode="null")), ({}, dict(pd_role_switch=True)),
+            ({}, dict(disaggregation_mode="prefill", pd_role_switch=True)),
         ):  # fmt: skip
             with self.subTest(parallel=parallel, serving=serving):
                 self.assertFalse(self._ok(parallel, **serving))

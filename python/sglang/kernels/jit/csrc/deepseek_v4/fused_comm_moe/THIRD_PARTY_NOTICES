@@ -1,20 +1,29 @@
 Third-party notices: DeepSeek-V4.1-Flash fused-communication MoE kernels in this directory
 ==========================================================================================
 
-decode_sm90.cuh (built by load_jit from python/sglang/kernels/ops/communication/dsv41_fused_comm_moe.py) contains parts
-that follow humming-kernels 0.1.18 (https://github.com/vllm-project/humming), licensed under the Apache License,
-Version 2.0, the license of SGLang (see LICENSE at the root of this repository). They are attributed here as derived.
+decode_sm90.cuh (built by load_jit) and prefill_sm90.cuh (compiled by NVRTC), both from
+python/sglang/kernels/ops/communication/dsv41_fused_comm_moe.py, contain parts that follow humming-kernels 0.1.18
+(https://github.com/vllm-project/humming), licensed under the Apache License, Version 2.0, the license of SGLang (see
+LICENSE at the root of this repository). They are attributed here as derived.
 humming-kernels 0.1.18 (source distribution and wheel) ships its LICENSE and no NOTICE file, so there is no NOTICE text
 to carry over.
 
-Parts and the humming-kernels sources they follow:
+Parts of decode_sm90.cuh and the humming-kernels sources they follow:
 - decode() (FP4 x 2^offset -> E4M3 with two prmt tables) -> datatype/dequant_fused.cuh, fused_dequant_for_mxfp4
 - wgmma_rs (weights in registers, token rows in shared memory) -> mma/wgmma.cuh
 - the mbarrier, bulk-copy and wgmma ptx helpers -> utils/ptx/{barrier,shared,wgmma}.cuh
 - moe_kernel's split into a loading thread and computing warpgroups around a ring (Ring) -> kernel/humming_ws.cuh
 
+Parts of prefill_sm90.cuh (as listed in its header) and the humming-kernels sources they follow:
+- lut_of, fp4_to_e4m3 (FP4 x 2^offset -> E4M3 with two prmt tables) -> datatype/dequant_fused.cuh,
+  fused_dequant_for_mxfp4
+- Mma (weights in registers, token rows in shared memory) -> mma/wgmma.cuh
+- the ptx helpers -> utils/ptx/{barrier,shared,wgmma}.cuh
+- the split into a loading thread and computing warpgroups around a ring -> kernel/humming_ws.cuh
+
 Changes made in SGLang:
 - The parts were written into one routed MoE layer for MXFP4 weights and per-row E4M3 activations with a clamped
-  SwiGLU, with its own weight layout (prepare_decode_weights) and work tables.
+  SwiGLU, with its own weight layouts (prepare_decode_weights, prepare_prefill_weights), work tables, and prefill
+  tile forms and work lists.
 - The expert-parallel gather and combine over symmetric memory were fused into the kernels.
 - Later fixes are recorded in the git history of these files.
