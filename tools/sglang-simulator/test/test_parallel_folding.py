@@ -730,6 +730,17 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
             self.prefetch_queue.queue.clear()
             self.prefetch_hit_queue.queue.clear()
 
+        def _stop_storage_threads(self):
+            for q_name in (
+                "prefetch_queue",
+                "backup_queue",
+                "prefetch_buffer",
+                "prefetch_sync_queue",
+            ):
+                q = getattr(self, q_name, None)
+                if q is not None:
+                    q.put_nowait(None)
+
         def terminate_prefetch(self, op):
             op._terminated_flag = True
             return op.completed_tokens, op.hash_value
@@ -833,7 +844,16 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
     assert "__storage_hit_query__" not in request_stats_manager.stats
 
     # Base operations without pool_transfers, sidecar completion, and chunked release.
+    ctrl.prefetch_sync_queue = Queue()
+    ctrl._stop_storage_threads()
+    assert (
+        ctrl.prefetch_queue.empty()
+        and ctrl.backup_queue.empty()
+        and ctrl.prefetch_buffer.empty()
+        and ctrl.prefetch_sync_queue.empty()
+    )
     base_backup = SimpleNamespace(id=1)
+    ctrl.backup_queue.put(None)
     ctrl.backup_queue.put(base_backup)
     ctrl.handle_backup_operation()
     assert ctrl.ack_backup_queue.get_nowait() is base_backup

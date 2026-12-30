@@ -41,6 +41,19 @@ def _reset_sim_prefetch_state(controller) -> None:
     controller.sim_last_prefetch_offline_clock = None
 
 
+def _drain_stop_sentinels(controller) -> None:
+    for name in (
+        "prefetch_queue",
+        "backup_queue",
+        "prefetch_buffer",
+        "prefetch_sync_queue",
+    ):
+        q = getattr(controller, name, None)
+        if q is not None and hasattr(q, "mutex") and hasattr(q, "queue"):
+            with q.mutex:
+                q.queue = type(q.queue)(item for item in q.queue if item is not None)
+
+
 def _record_req_storage_stat(operator, field_name: str, value: int) -> None:
     if not is_pp_rank_zero():
         return
@@ -295,6 +308,7 @@ class C_HiCacheController(BaseHook):
 
         def wrapped_stop_storage_threads(self, *args, **kwargs):
             result = original_stop_storage_threads(self, *args, **kwargs)
+            _drain_stop_sentinels(self)
             _reset_sim_prefetch_state(self)
             return result
 
@@ -316,7 +330,7 @@ class C_HiCacheController(BaseHook):
                 try:
                     operation = self.backup_queue.get(block=False)
                     if operation is None:
-                        return
+                        continue
 
                     if not self.backup_skip or getattr(
                         operation, "pool_transfers", None
@@ -385,7 +399,7 @@ class C_HiCacheController(BaseHook):
                 try:
                     operation = self.prefetch_queue.get(block=False)
                     if operation is None:
-                        break
+                        continue
 
                     if getattr(self, "prefetch_hit_queue", None) is not None:
                         if operation._terminated_flag:
