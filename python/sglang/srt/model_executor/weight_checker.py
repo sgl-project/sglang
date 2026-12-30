@@ -69,6 +69,8 @@ _NON_PERSISTENT_BUFFER_PATTERNS = (
     "inv_freq",
     "freqs_cis",
     "expert_mask_gpu",
+    # the SwiGLU table of moe.w4a16_experts_gfx942, computed and not loaded
+    "w4a16_activation_table",
     # MRotaryEmbedding's int64 rotary-lane -> position-axis map
     "axis_map",
 )

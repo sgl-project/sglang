@@ -32,18 +32,23 @@ from sglang.test.ci.ci_register import register_amd_ci
 register_amd_ci(est_time=90, stage="base-a-jit-kernel-benchmark", runner_config="amd")
 
 LAYERS = 10
-# MiniMax-M3.1 at TP4, the one shape the kernel covers.
+# MiniMax-M3.1 at TP4 and Mistral-Large-4 at TP8, the one shape the kernel covers.
 EXPERTS, HIDDEN, INTERMEDIATE, TOP_K = 128, 6144, 768, 4
 # rows of a step -> the pool its rows draw experts from, sized for the experts hit;
 # 8, 16 and 32 rows hit 19, 35 and 56, as 1, 2 and 4 recorded steps hit 20, 35, 55.
 POOLS = {1: 4, 2: 16, 4: 24, 8: 26, 16: 46, 32: 64, 64: 128}
+# (alpha, clamp limit): the clamped SwiGLU-OAI of MiniMax-M3.1, the plain SwiGLU of
+# Mistral-Large-4. Each has its own gate/up kernel.
+ACTIVATIONS = {"oai": (1.702, 7.0), "plain": (None, None)}
 
 
 # LAYERS schemes over random weights of the covered shape: (scheme, layer module).
+# The weights are the same for both activations.
 @functools.cache
-def _layers():
+def _layers(activation: str):
+    alpha, limit = ACTIVATIONS[activation]
     config = MoeRunnerConfig(
-        activation="silu", gemm1_alpha=1.702, gemm1_clamp_limit=7.0, top_k=TOP_K
+        activation="silu", gemm1_alpha=alpha, gemm1_clamp_limit=limit, top_k=TOP_K
     )
     built = []
     for seed in range(LAYERS):
@@ -101,9 +106,10 @@ def _batch(rows: int, seed: int, turn: int) -> StandardDispatchOutput:
     )
 
 
-@marker.parametrize("rows", list(POOLS), [1, 8, 32])
+@marker.parametrize("activation", list(ACTIVATIONS))
+@marker.parametrize("rows", list(POOLS), [1, 8, 32, 64])
 @marker.benchmark("provider", ["triton", "flydsl"], gate=["flydsl"])
-def benchmark(rows: int, provider: str):
+def benchmark(activation: str, rows: int, provider: str):
     hip = current_arch().hip
     if hip is None or hip.gcn_arch != "gfx942":
         marker.skip("requires gfx942")
@@ -111,7 +117,7 @@ def benchmark(rows: int, provider: str):
         import triton_kernels  # noqa: F401
     except ImportError:
         marker.skip("requires triton_kernels")
-    layers = _layers()
+    layers = _layers(activation)
     kernels = [scheme._w4a16_experts for scheme, _ in layers]
     assert all(kernel is not None for kernel in kernels)
     turns = EXPERTS // POOLS[rows]

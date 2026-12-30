@@ -62,7 +62,8 @@ class W4a16Experts(msgspec.Struct, frozen=True):
     s13: int
     w2: int
     s2: int
-    # The f32 table gate_up reads: _sigmoid_table or _silu_table.
+    # The f32 table gate_up reads, one for all layers: _sigmoid_table or _silu_table.
+    # Not a weight: a caller that releases GPU memory has to restore its bytes in place.
     act_table: torch.Tensor
     kernels: _Kernels
     # The tensors that own the bytes behind the addresses.

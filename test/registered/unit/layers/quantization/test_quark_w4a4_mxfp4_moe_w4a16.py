@@ -24,6 +24,10 @@ from sglang.srt.layers.quantization.quark.schemes import quark_w4a4_mxfp4_moe
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
     QuarkW4A4MXFp4MoE,
 )
+from sglang.srt.managers.scheduler_components.weight_updater import (
+    _export_static_state,
+    _import_static_state,
+)
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -365,6 +369,35 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
                 self.assert_matches_triton_kernels(
                     scheme=scheme, layer=layer, batch=batch, from_kernel=from_kernel
                 )
+
+    def test_the_kernel_gives_the_same_bits_after_the_weights_were_released(self):
+        # Released weights come back at their old addresses with other bytes. The caller
+        # loads the weights again; everything else the kernel reads must be a buffer.
+        for config in ({}, dict(gemm1_alpha=None, gemm1_clamp_limit=None)):
+            with self.subTest(config=config):
+                scheme, layer = self._covered(**config)
+                batch = self._batch(8)
+                want = _run(scheme, layer, **batch)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    replayed = _run(scheme, layer, **batch)
+
+                static_state = _export_static_state(layer)
+                experts = scheme._w4a16_experts
+                weights = [owner.clone() for owner in experts.owners]
+                for tensor in (*experts.owners, experts.act_table):
+                    tensor.zero_()
+                for owner, saved in zip(experts.owners, weights):
+                    owner.copy_(saved)
+                _import_static_state(layer, static_state)
+
+                graph.replay()
+                torch.cuda.synchronize()
+                self.assertTrue(torch.equal(replayed, want))
+                self.assertTrue(torch.equal(_run(scheme, layer, **batch), want))
+                # A layer prepared afterwards shares the table.
+                later = self._covered(**config)
+                self.assertTrue(torch.equal(_run(*later, **batch), want))
 
     def test_a_row_that_names_an_expert_twice_counts_it_as_triton_kernels_does(self):
         # No router does this; the two paths must still agree on what it means.

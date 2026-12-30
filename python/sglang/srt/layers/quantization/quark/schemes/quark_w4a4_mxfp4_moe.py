@@ -1575,6 +1575,11 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             limit=self._w4a16_clamp_limit if clamped else None,
         )
         if experts is not None:
+            # The kernel reads this table by address. Released weights come back with
+            # other bytes, and only the model's buffers are saved and restored.
+            layer.register_buffer(
+                "w4a16_activation_table", experts.act_table, persistent=False
+            )
             logger.info_once(
                 "Quark MXFP4 W4A16 on gfx942: batches of up to "
                 f"{_W4A16_EXPERTS_GFX942_MAX_ROWS} rows run in "
