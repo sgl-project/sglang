@@ -2432,11 +2432,13 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
         # matches the device (isArchCompatible: Sm100a->100, Sm100f->100/103,
         # Sm103a->103, Sm107a->107 in its Rubin build), and fused_moe/api.py names
         # the set outright: _TRTLLM_ROUTED_ARCHS and _TRTLLM_ROUTED_FP8_ARCHS are
-        # both (100, 103, 107) at the 0.7.6.post1 pin, under "the outer JIT module
-        # compiles for major 12 as well, but those cubins fail at runtime on
-        # SM120/121", and SM110/120/121 are said there to "need upstream cubins
-        # first". At the 0.7.2 pin this arm was first written against, that FP8
-        # tuple was (100, 103). The launcher's own gate admits major 12, so the
+        # both (100, 103, 107) at every pin since 0.7.2 except that FP8 tuple, which
+        # was (100, 103) there -- re-read at 0.7.7 and 0.7.8, and 0.7.8 is what main
+        # pins now. It is also why the batch-invariant runner #60094 wired up for
+        # mxfp8 is no alternative here: its own MOE_MXFP8_ARCHS is ((10, 0), (10, 3),
+        # (10, 7)). "The outer JIT module compiles for major 12 as well, but those
+        # cubins fail at runtime on SM120/121", and SM110/120/121 "need upstream
+        # cubins first". The launcher's own gate admits major 12, so the
         # refusal lands at the first MoE call, in that runner's constructor
         # (trtllm_batched_gemm_runner.cu): "the trtllm-gen batched GEMM cubin
         # manifest contains no kernels runnable on sm120". The modelopt_fp4 arm
