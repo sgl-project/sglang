@@ -1478,6 +1478,15 @@ class TestGenerateReqInputNormalization(CustomTestCase):
         self.assertEqual(req.token_ids_logprob, [[7, 8, 9], [4, 5, 6]])
         self.assertEqual(req.return_hidden_states, [False, True])
 
+        req = GenerateReqInput(
+            text=["Hello", "World"],
+            return_logprob=True,
+            token_ids_logprob=[[], [7, 8]],
+        )
+        req.normalize_batch_and_arguments()
+        self.assertIsNone(req[0].token_ids_logprob)
+        self.assertEqual(req[1].token_ids_logprob, [7, 8])
+
     def test_custom_logit_processor_normalization(self):
         """Test normalization of custom_logit_processor."""
         # Test single processor
