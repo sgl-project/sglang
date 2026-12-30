@@ -399,6 +399,10 @@ class TestHarmonyParser(CustomTestCase):
         self.assertEqual(normal_events[0].content, "Unable to fetch weather data")
 
 
+def _event_content(events, kind):
+    return "".join(e.content for e in events if e.event_type == kind)
+
+
 class TestIntegrationScenarios(CustomTestCase):
     """Integration tests for realistic Harmony parsing scenarios."""
 
@@ -499,19 +503,11 @@ class TestIntegrationScenarios(CustomTestCase):
             events_chunked.extend(parser2.parse(chunk))
 
         # Compare semantic content rather than exact event structure
-        reasoning_oneshot = "".join(
-            e.content for e in events_oneshot if e.event_type == "reasoning"
-        )
-        normal_oneshot = "".join(
-            e.content for e in events_oneshot if e.event_type == "normal"
-        )
+        reasoning_oneshot = _event_content(events_oneshot, "reasoning")
+        normal_oneshot = _event_content(events_oneshot, "normal")
 
-        reasoning_chunked = "".join(
-            e.content for e in events_chunked if e.event_type == "reasoning"
-        )
-        normal_chunked = "".join(
-            e.content for e in events_chunked if e.event_type == "normal"
-        )
+        reasoning_chunked = _event_content(events_chunked, "reasoning")
+        normal_chunked = _event_content(events_chunked, "normal")
 
         self.assertEqual(reasoning_chunked, reasoning_oneshot)
         self.assertEqual(normal_chunked, normal_oneshot)
@@ -532,19 +528,11 @@ class TestIntegrationScenarios(CustomTestCase):
             events_chunked.extend(parser2.parse(chunk))
 
         # Combine content by type for comparison
-        reasoning_oneshot = "".join(
-            e.content for e in events_oneshot if e.event_type == "reasoning"
-        )
-        normal_oneshot = "".join(
-            e.content for e in events_oneshot if e.event_type == "normal"
-        )
+        reasoning_oneshot = _event_content(events_oneshot, "reasoning")
+        normal_oneshot = _event_content(events_oneshot, "normal")
 
-        reasoning_chunked = "".join(
-            e.content for e in events_chunked if e.event_type == "reasoning"
-        )
-        normal_chunked = "".join(
-            e.content for e in events_chunked if e.event_type == "normal"
-        )
+        reasoning_chunked = _event_content(events_chunked, "reasoning")
+        normal_chunked = _event_content(events_chunked, "normal")
 
         # Account for whitespace differences due to streaming - compare trimmed content
         self.assertEqual(reasoning_oneshot.strip(), reasoning_chunked.strip())
@@ -602,9 +590,7 @@ class TestEdgeCases(CustomTestCase):
             all_events.extend(events)
 
         # Combine all reasoning content
-        reasoning_content = "".join(
-            e.content for e in all_events if e.event_type == "reasoning"
-        )
+        reasoning_content = _event_content(all_events, "reasoning")
 
         # Should preserve the space before the quote
         self.assertIn('typed "wapppa"', reasoning_content)

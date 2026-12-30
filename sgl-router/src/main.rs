@@ -15,6 +15,7 @@ use sgl_router::{
     server::{
         app::build_router,
         app_context::{AppContext, ChatRouting},
+        mm_prefetch::MmPrefetcher,
         shutdown::drain_for_termination,
     },
     state::{
@@ -403,6 +404,19 @@ fn build_app_context(
         && external_kv_indexer_client.is_none())
     .then(|| RadixTreePrefixProvider::new(engine_state.tree(), Arc::clone(&block_size_oracle)));
     app_context.prefix_index = external_kv_indexer_client;
+    app_context.mm_prefetch = config
+        .proxy
+        .mm_prefetch
+        .enabled
+        .then(|| {
+            MmPrefetcher::new(
+                config.proxy.mm_prefetch.clone(),
+                Arc::clone(&app_context.metrics),
+            )
+        })
+        .transpose()
+        .context("build the image prefetch client")?
+        .map(Arc::new);
     app_context.radix_tree_prefix_provider = (config.model.policy == PolicyKind::CacheAware
         && config
             .model

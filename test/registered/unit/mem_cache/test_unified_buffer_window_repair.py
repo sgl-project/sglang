@@ -13,6 +13,9 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -233,18 +236,19 @@ class TestUnifiedBufferWindowRepairAdmission(CustomTestCase):
             tree_cache=cache,
             token_to_kv_pool_allocator=allocator,
             running_batch=running,
-            new_token_ratio=1.0,
+            estimator=DecodeTokenEstimator.fixed(1.0),
             rem_input_tokens=10_000,
             rem_chunk_tokens=None,
             num_mixed_decode_tokens=0,
             priority_scheduling_preemption_threshold=0,
         )
 
-        verdict = adder.add_one_req(
+        outcome = adder.add_one_req(
             req, has_chunked_req=False, truncation_align_size=None
         )
 
-        self.assertIs(verdict, AddReqResult.CONTINUE)
+        self.assertTrue(outcome.admitted)
+        self.assertIs(outcome.scan_verdict, AddReqResult.CONTINUE)
         self.assertIsNotNone(
             cache.tree_core.get_component_device_value(head_node, SWA),
             "the reclaim stripped a window row the staged plan kept",

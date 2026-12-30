@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
@@ -24,6 +25,7 @@ import torch
 
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.storage.supernode.peer import PeerTier, create_peer_tier
+from sglang.srt.mem_cache.unified_cache.linker_config import parse_supernode_fallbacks
 from sglang.srt.mem_cache.unified_cache.linker_factory import (
     create_unified_cache_linker,
 )
@@ -38,34 +40,6 @@ logger = logging.getLogger(__name__)
 # Arbitrary concurrency bounds for background peer/fallback lookup probes.
 _LOOKUP_WORKER_THREADS = 4
 _MAX_INFLIGHT_LOOKUPS = 32
-
-
-def _parse_fallback_specs(config: dict[str, Any]) -> list[dict[str, Any]]:
-    has_mooncake = config.get("mooncake") is not None
-    has_single = config.get("fallback_linker") is not None
-    has_list = config.get("fallback_linkers") is not None
-    if sum((has_mooncake, has_single, has_list)) > 1:
-        raise ValueError(
-            "Configure at most one of 'mooncake', 'fallback_linker', or 'fallback_linkers'"
-        )
-    if has_mooncake:
-        mooncake_cfg = config["mooncake"]
-        if not isinstance(mooncake_cfg, dict):
-            raise ValueError("Supernode 'mooncake' config must be a JSON object")
-        return [{"backend": "mooncake", "config": dict(mooncake_cfg)}]
-    if has_single:
-        spec = config["fallback_linker"]
-        if not isinstance(spec, dict):
-            raise ValueError("Supernode 'fallback_linker' must be a JSON object")
-        return [spec]
-    if has_list:
-        specs = config["fallback_linkers"]
-        if not isinstance(specs, list) or not all(isinstance(s, dict) for s in specs):
-            raise ValueError(
-                "Supernode 'fallback_linkers' must be a list of JSON objects"
-            )
-        return list(specs)
-    return []
 
 
 def _create_fallback_linkers(
@@ -144,7 +118,7 @@ class SupernodeLinker(UnifiedCacheLinker):
             record_transfer_ready=self.record_transfer_ready,
             forward_stream=forward_stream,
         )
-        fallback_specs = _parse_fallback_specs(config)
+        fallback_specs = parse_supernode_fallbacks(config)
         self.fallback_linkers, self.offload_linker = _create_fallback_linkers(
             server_args,
             params,
@@ -230,28 +204,17 @@ class SupernodeLinker(UnifiedCacheLinker):
         return tuple(hits)
 
     @staticmethod
-    def _fallback_suffix_ends(
-        rows: list[list[int]],
-        num_peers: int,
-        num_fallbacks: int,
-        num_pages: int,
-    ) -> list[list[int]]:
-        # For each fallback tier and split point, keep the furthest legal ending
-        # in the contiguous covered run immediately following that split.
-        fallback_suffix_ends: list[list[int]] = []
-        for fb_idx in range(num_fallbacks):
-            row_base = 2 * (num_peers + fb_idx)
-            fb_pages, fb_ends = rows[row_base : row_base + 2]
-            suffix_end = [0] * (num_pages + 1)
-            end = 0
-            for page in range(num_pages, 0, -1):
-                if not fb_pages[page]:
-                    end = 0
-                elif fb_ends[page] and not end:
-                    end = page
-                suffix_end[page - 1] = end
-            fallback_suffix_ends.append(suffix_end)
-        return fallback_suffix_ends
+    def _suffix_ends(available: list[int], endpoints: list[int]) -> list[int]:
+        # For each prefix length, find the last valid endpoint before the next gap.
+        suffix_end = [0] * len(available)
+        end = 0
+        for page in range(len(available) - 1, 0, -1):
+            if not available[page]:
+                end = 0
+            elif endpoints[page] and not end:
+                end = page
+            suffix_end[page - 1] = end
+        return suffix_end
 
     def select_prefetch_path(
         self, result, num_pages, prefetch_size, reduce
@@ -264,77 +227,123 @@ class SupernodeLinker(UnifiedCacheLinker):
         if isinstance(result, tuple):
             for row, pages in zip(mask, result, strict=True):
                 row[[page for page in pages if 0 < page <= affordable_pages]] = 1
+        # A page or endpoint is usable only if every rank reports it.
         reduce(mask, torch.distributed.ReduceOp.MIN)
         rows = mask.tolist()
 
+        # _discover lists peers first, then storage tiers. For each source,
+        # even rows mark available pages and odd rows mark valid prefix ends.
+        coverage = list(zip(rows[::2], rows[1::2], strict=True))
         num_peers = len(self.sources)
-        fallback_suffix_ends = self._fallback_suffix_ends(
-            rows=rows,
-            num_peers=num_peers,
-            num_fallbacks=len(self.fallback_linkers),
-            num_pages=num_pages,
-        )
+        storage_paths = [
+            (linker, available, self._suffix_ends(available, endpoints))
+            for linker, (available, endpoints) in zip(
+                self.fallback_linkers, coverage[num_peers:], strict=True
+            )
+        ]
 
-        best_pages, best_peer, best_split, best_fallback = 0, None, 0, None
-        for fb_idx, suffix_end in enumerate(fallback_suffix_ends):
-            if suffix_end[0] > best_pages:
-                best_pages, best_fallback = suffix_end[0], fb_idx
+        total_pages = peer_pages = 0
+        peer_index = None
+        suffix_linker = None
+        # A zero-length peer prefix means storage must start at page 1.
+        for linker, _, suffix_end in storage_paths:
+            if suffix_end[0] > total_pages:
+                total_pages = suffix_end[0]
+                suffix_linker = linker
 
-        for peer in range(num_peers):
-            covered, endpoints = rows[2 * peer : 2 * peer + 2]
-            max_contiguous = 0
+        for peer, (covered, endpoints) in enumerate(coverage[:num_peers]):
+            contiguous_pages = 0
             for page in range(1, num_pages + 1):
                 if not covered[page]:
                     break
-                max_contiguous = page
-            for split in range(max_contiguous, 0, -1):
-                if endpoints[split] and split >= best_pages:
-                    best_pages, best_peer, best_split, best_fallback = (
-                        split,
-                        peer,
-                        split,
-                        None,
-                    )
-                for fb_idx, suffix_end in enumerate(fallback_suffix_ends):
-                    if suffix_end[split] > best_pages:
-                        best_pages, best_peer, best_split, best_fallback = (
-                            suffix_end[split],
-                            peer,
-                            split,
-                            fb_idx,
-                        )
-        return best_pages, partial(
+                contiguous_pages = page
+
+            # Prefer a peer-only read on ties. A storage suffix must extend the prefix.
+            for prefix_pages in range(contiguous_pages, 0, -1):
+                if endpoints[prefix_pages] and prefix_pages >= total_pages:
+                    total_pages = peer_pages = prefix_pages
+                    peer_index = peer
+                    suffix_linker = None
+                for linker, _, suffix_end in storage_paths:
+                    if suffix_end[prefix_pages] > total_pages:
+                        total_pages = suffix_end[prefix_pages]
+                        peer_pages = prefix_pages
+                        peer_index = peer
+                        suffix_linker = linker
+
+        retry_linker = None
+        if peer_pages:
+            for linker, available, suffix_end in storage_paths:
+                # Only the tier supplying the last page needs a valid endpoint.
+                if peer_pages == total_pages:
+                    can_retry = suffix_end[0] == total_pages
+                else:
+                    # Page numbers start at 1. The suffix supplies the endpoint,
+                    # so the retry needs only pages 1 through peer_pages.
+                    can_retry = all(available[1 : peer_pages + 1])
+                if can_retry:
+                    retry_linker = linker
+                    break
+
+        return total_pages, partial(
             self._prefetch,
-            peer=best_peer,
-            split=best_split,
-            fallback=best_fallback,
+            peer_index=peer_index,
+            peer_pages=peer_pages,
+            suffix_pages=total_pages - peer_pages,
+            suffix_linker=suffix_linker,
+            retry_linker=retry_linker,
         )
 
     def _prefetch(
         self,
         transfers: list[PoolTransfer],
-        peer: int | None,
-        split: int,
-        fallback: int | None,
+        peer_index: int | None,
+        peer_pages: int,
+        suffix_pages: int,
+        suffix_linker: UnifiedCacheLinker | None,
+        retry_linker: UnifiedCacheLinker | None,
     ) -> Future[bool] | None:
-        pages = len(next(t for t in transfers if t.name == PoolName.KV).keys)
         logger.debug(
             "Supernode prefetch plan: peer_tokens=%d fallback_tokens=%d fallback=%s",
-            split * self.page_size,
-            (pages - split) * self.page_size,
-            type(self.fallback_linkers[fallback]).__name__
-            if fallback is not None
-            else None,
+            peer_pages * self.page_size,
+            suffix_pages * self.page_size,
+            type(suffix_linker).__name__ if suffix_linker is not None else None,
         )
-        if not split:
-            return self.fallback_linkers[fallback].prefetch(transfers)
-        if split == pages:
-            return self.peer_tier.prefetch(transfers, peer)
+        if peer_index is None:
+            return suffix_linker.prefetch(transfers)
 
-        peer_transfers, fallback_transfers = [], []
+        if suffix_linker is None:
+            peer_transfers = transfers
+        else:
+            peer_transfers, suffix_transfers = self._split_transfers(
+                transfers, suffix_pages
+            )
+
+        try:
+            peer_future = self.peer_tier.prefetch(peer_transfers, peer_index)
+        except Exception:
+            logger.warning("Supernode peer prefetch submission failed", exc_info=True)
+            peer_future = None
+
+        retry_peer = None
+        if retry_linker is not None:
+            retry_peer = partial(
+                _submit_storage, retry_linker.prefetch_direct, peer_transfers
+            )
+
+        if suffix_linker is None:
+            return _join_transfers(peer_future, retry_peer=retry_peer)
+
+        suffix_future = _submit_storage(suffix_linker.prefetch, suffix_transfers)
+        return _join_transfers(peer_future, suffix_future, retry_peer=retry_peer)
+
+    def _split_transfers(
+        self, transfers: list[PoolTransfer], suffix_pages: int
+    ) -> tuple[list[PoolTransfer], list[PoolTransfer]]:
+        peer_transfers, suffix_transfers = [], []
         for transfer in transfers:
             # Logical transfers cover a suffix of the selected prefix.
-            cut = max(0, split - (pages - len(transfer.keys)))
+            cut = max(0, len(transfer.keys) - suffix_pages)
             slot = cut * self.pools[transfer.name].page_size
             if cut:
                 peer_transfers.append(
@@ -345,26 +354,19 @@ class SupernodeLinker(UnifiedCacheLinker):
                     )
                 )
             if cut < len(transfer.keys):
-                fallback_transfers.append(
+                suffix_transfers.append(
                     replace(
                         transfer,
                         keys=transfer.keys[cut:],
                         device_indices=transfer.device_indices[slot:],
                     )
                 )
-        peer_future = self.peer_tier.prefetch(peer_transfers, peer)
-        try:
-            fallback_future = self.fallback_linkers[fallback].prefetch(
-                fallback_transfers
-            )
-        except Exception:
-            logger.warning(
-                "Supernode fallback prefetch submission failed for %s",
-                type(self.fallback_linkers[fallback]).__name__,
-                exc_info=True,
-            )
-            fallback_future = None
-        return _join_transfers(peer_future, fallback_future)
+        return peer_transfers, suffix_transfers
+
+    def eviction_scope(self, transfers: list[PoolTransfer]):
+        if self.peer_tier is None:
+            return super().eviction_scope(transfers)
+        return self.peer_tier.guard.eviction_scope(transfers)
 
     def publish_inserted_kv(self, transfers: list[PoolTransfer]) -> Future[None] | None:
         if self.peer_tier is None:
@@ -419,29 +421,78 @@ class SupernodeLinker(UnifiedCacheLinker):
             fallback.close()
 
 
-def _join_transfers(*transfers: Future[bool] | None) -> Future[bool] | None:
+def _submit_storage(
+    submit: PrefetchSubmitFn, transfers: list[PoolTransfer]
+) -> Future[bool] | None:
+    try:
+        return submit(transfers)
+    except Exception:
+        logger.warning("Supernode storage prefetch submission failed", exc_info=True)
+        return None
+
+
+_RetryPeer = Callable[[], Future[bool] | None]
+
+
+class _PrefetchFuture(Future[bool]):
+    def __init__(self, pending: int, all_submitted: bool):
+        super().__init__()
+        self._pending = pending
+        self._success = all_submitted
+        self._lock = threading.Lock()
+        self._discarded = threading.Event()
+        self.set_running_or_notify_cancel()
+
+    def cancel(self) -> bool:
+        # Skip pending retries, but keep slots reserved until active writes finish.
+        self._discarded.set()
+        return False
+
+    def finish(self, child: Future[bool], retry: _RetryPeer | None = None) -> None:
+        try:
+            success = child.result() is True
+        except Exception:
+            success = False
+
+        if (
+            not success
+            and retry is not None
+            and not child.cancelled()
+            and not self._discarded.is_set()
+        ):
+            backup = retry()
+            if backup is not None:
+                # The retry takes the peer's place in the pending count.
+                backup.add_done_callback(self.finish)
+                return
+
+        with self._lock:
+            self._success &= success
+            self._pending -= 1
+            if not self._pending:
+                self.set_result(self._success)
+
+
+def _join_transfers(
+    peer: Future[bool] | None,
+    *suffix: Future[bool] | None,
+    retry_peer: _RetryPeer | None = None,
+) -> Future[bool] | None:
+    if peer is None and retry_peer is not None:
+        peer = retry_peer()
+        retry_peer = None
+    if not suffix and retry_peer is None:
+        return peer
+
+    transfers = (peer, *suffix)
     pending = sum(future is not None for future in transfers)
     if not pending:
         return None
-    result: Future[bool] = Future()
-    # A running result cannot be cancelled while a child may still write slots.
-    result.set_running_or_notify_cancel()
-    landed = pending == len(transfers)
-    lock = threading.Lock()
-
-    def finish(child):
-        nonlocal pending, landed
-        with lock:
-            try:
-                success = child.result() is True
-            except Exception:
-                success = False
-            landed &= success
-            pending -= 1
-            if pending == 0:
-                result.set_result(landed)
-
-    for child in transfers:
+    # A missing submission fails the plan, but other writes must still finish.
+    result = _PrefetchFuture(pending, all_submitted=pending == len(transfers))
+    if peer is not None:
+        peer.add_done_callback(partial(result.finish, retry=retry_peer))
+    for child in suffix:
         if child is not None:
-            child.add_done_callback(finish)
+            child.add_done_callback(result.finish)
     return result

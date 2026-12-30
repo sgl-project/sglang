@@ -7,7 +7,7 @@ import threading
 import time
 import zlib
 from array import array
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import replace
 from http import HTTPStatus
@@ -29,6 +29,7 @@ import torch
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import isend_outside_profiler
+from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.managers.cache_controller import CacheOperation
@@ -346,6 +347,20 @@ class UnifiedRadixCache(BasePrefixCache):
         self._enable_metrics_flag = params.enable_metrics
         self.enable_storage_metrics = False
         self.storage_metrics_collector: Optional[StorageMetricsCollector] = None
+        # While a checkpoint inserts a pending SWA branch below interior resume
+        # points, the lowest such point: the branch cleanup keeps its window.
+        self._swa_branch_frontier: Optional[int] = None
+        # Inside `_deferring_backups`: BackupKV actions are dropped (an unpublished
+        # request's tree insert keeps the L3 backup off its bootstrap path).
+        self._defer_backups = False
+        self._deferred_publish_end: Optional[int] = None
+        self._checkpoint_keeps_window = False
+        self._keep_window_end: Optional[int] = None
+        # Inside `_l1_only_insert`: the radix-key length the insert ends at; the
+        # BackupKV node ending there is recorded in `_l1_only_nodes`, whose
+        # backups write no SWA window (SGLANG_SWA_INTERIOR_POINTS_L1_ONLY).
+        self._l1_only_end: Optional[int] = None
+        self._l1_only_nodes: OrderedDict = OrderedDict()
         self.extra_metric_labels = None
 
         assert params.tree_slots is not None
@@ -471,8 +486,9 @@ class UnifiedRadixCache(BasePrefixCache):
         self.pp_size = params.pp_size
         # Rounds of PP-sync sends to keep un-waited: the PP loop's own run-ahead,
         # since a gloo send only completes once the next rank posts its recv.
-        self.pp_sync_window = max(1, params.pp_size + params.pp_async_batch_depth)
-        self.work_rounds: deque[list[torch.distributed.Work]] = deque([[]])
+        self.pp_sync_send_window = PPSyncSendWindow(
+            params.pp_size + params.pp_async_batch_depth
+        )
 
         # HiCache D↔H defaults (overridden by init_hicache)
         self.cache_controller: Optional[HybridCacheController] = None
@@ -537,14 +553,6 @@ class UnifiedRadixCache(BasePrefixCache):
         if not reduced and self.tp_world_size > 1:
             torch.distributed.all_reduce(tensor, op=op, group=self.tp_group)
 
-    def _bound_async_work(self) -> None:
-        self.work_rounds.append([])
-        # wait() returns when the receiver has posted its recv; waiting on anything
-        # younger than the window would tie this rank's round to the next rank's.
-        while len(self.work_rounds) > self.pp_sync_window:
-            for work in self.work_rounds.popleft():
-                work.wait()
-
     def _all_reduce(self, data: torch.Tensor, tp_reduce_op: torch.distributed.ReduceOp):
         """
         Synchronize data across all TP and PP ranks.
@@ -581,7 +589,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 group=self.pp_group,
                 tag=tag,
             )
-            self.work_rounds[-1].append(send_work)
+            self.pp_sync_send_window.add((send_work,))
 
     def init_cache_linker(self, cache_linker: UnifiedCacheLinker) -> None:
         """Attach an external KV store directly to the device pools."""
@@ -623,6 +631,8 @@ class UnifiedRadixCache(BasePrefixCache):
         for event in self._backup_copy_events:
             event.synchronize()
         self._backup_copy_events = []
+        # Parked slots go back now: a reap after the pool clear would free them twice.
+        self._reap_parked_mamba_slots()
         self.tree_core.reset()
         self.session_refs.reset()
 
@@ -712,11 +722,6 @@ class UnifiedRadixCache(BasePrefixCache):
             ) = HybridCacheController.parse_storage_backend_extra_config(
                 get_memory().hicache_storage_backend_extra_config
             )
-            if server_args.file_storage_path:
-                storage_extra_config = dict(storage_extra_config or {})
-                storage_extra_config.setdefault(
-                    "file_storage_path", server_args.file_storage_path
-                )
 
         attach_hybrid_pool_to_unified_cache(
             self,
@@ -853,12 +858,25 @@ class UnifiedRadixCache(BasePrefixCache):
         ],
     )
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
+        # A failed private match can release the row, so capture eligibility
+        # before matching. The shared tree always needs its own replay tail.
+        private_key = self.decoder_swa_bounded_replay and self.session.will_lend_record(
+            params.req
+        )
         result = self.session.try_match_prefix(params)
         if result is not None:
             return result
+        if private_key:
+            end = max(
+                0, len(params.key.token_ids) - self.window_reprefill_tail_tokens()
+            )
+            if end < len(params.key):
+                params = replace(params, key=params.key[:end])
         return self._match_tree(params)
 
     def _match_tree(self, params: MatchPrefixParams) -> MatchResult:
+        if getattr(params.req, "eviction_request", None) is not None:
+            return self.tree_core.empty_match_result
         if self.disable:
             return self.tree_core.empty_match_result
         result = self.tree_core.match_prefix(params)
@@ -1006,7 +1024,16 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus(same_params=True, same_results=True)
     def evict(self, params: EvictParams) -> EvictResult:
+        if params.mamba_num > 0:
+            self._reap_parked_mamba_slots()
         return self._evict(params)
+
+    def _reap_parked_mamba_slots(self) -> None:
+        # Host-only checkpoints need the HiCache controller; without it nothing parks.
+        if self.cache_controller is not None and self._mamba_host_only_checkpoint():
+            # Host-only keeps no device Mamba state in the tree, so the slots a finished
+            # request parked (its checkpoint still copying to host) are the only reclaim.
+            self.components[ComponentType.MAMBA].reap_parked_slots(force=True)
 
     @rank_consensus(same_params=True, same_results=True)
     def evict_for_alloc(self, demand: KVDemand) -> EvictResult:
@@ -1021,6 +1048,8 @@ class UnifiedRadixCache(BasePrefixCache):
         """
         if self.disable:
             return EvictResult()
+        if demand.state_slots > 0:
+            self._reap_parked_mamba_slots()
         return super().evict_for_alloc(demand)
 
     def reclaim_jointly(
@@ -1383,13 +1412,24 @@ class UnifiedRadixCache(BasePrefixCache):
         self._accumulate_tracker(tracker, result.tracker)
         return result.node_id, result.made_progress
 
+    def _linker_eviction_scope(self, node_id: NodeId):
+        # Capture the original device rows before the tree removes the node.
+        return (
+            self.linker.eviction_scope(node_id)
+            if self.linker is not None
+            else nullcontext()
+        )
+
     def _evict_device_leaf(
         self, node_id: NodeId, tracker: dict[ComponentType, int]
     ) -> Optional[BackupKV]:
         """Evict one device leaf, consuming its step result; returns the
         deferred write-back BackupKV when one must run before the demote."""
+        scope = self._linker_eviction_scope(node_id)
         result = self.tree_core.evict_device_leaf(node_id, self.is_write_back)
-        self._apply_eviction_result(result)
+        # A write-back request keeps the node resident until demotion.
+        with scope if result.backup_kv is None else nullcontext():
+            self._apply_eviction_result(result)
         if self._tracks_write_through_unbacked_evictions():
             self._record_dropped_tokens(
                 result.unbacked_tokens,
@@ -1400,8 +1440,10 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _demote(self, node_id: NodeId, tracker: dict[ComponentType, int]) -> None:
         """Demote a backed-up node, consuming its step result."""
+        scope = self._linker_eviction_scope(node_id)
         result = self.tree_core.demote(node_id)
-        self._apply_eviction_result(result)
+        with scope:
+            self._apply_eviction_result(result)
         self._accumulate_tracker(tracker, result.tracker)
 
     def _drop_subtree_no_host(
@@ -1743,6 +1785,26 @@ class UnifiedRadixCache(BasePrefixCache):
         self._apply_eviction_result(result)
         lock.swa_released = True
 
+    def session_windows_cover(
+        self, kv: ReqKvInfo, lock: Optional[TreeLock], depth: int
+    ) -> bool:
+        """Check each window against its original hole and tree lock receipt."""
+        for component in self.window_slots():
+            size = self.components[component].sliding_window_size
+            start = max(0, depth - size)
+            if start < kv.cache_protected_len and (
+                lock is None
+                or lock.swa_released
+                or component in lock.receipt.skipped_lock_components
+                or component not in lock.receipt.component_lock_uuids
+            ):
+                return False
+            pool = self.window_sub_pool_of_slot(component)
+            lo = kv.window_dead_lo(self.logical_page_size)
+            if max(start, lo) < min(depth, kv.get_evicted_seqlen(pool)):
+                return False
+        return True
+
     def release_swa_prefix_lock(self, req: Req) -> None:
         """The request's window has moved past its prefix: leave the prefix's
         SWA evictable. A session turn releases its slot's lock, once per session."""
@@ -1815,6 +1877,9 @@ class UnifiedRadixCache(BasePrefixCache):
         # A restore's host-to-device copy may still be writing this row's
         # pages; they must not return to the allocator before it finishes.
         self._finish_restore(kv)
+        # Retained windows lie below the window cursor, which the row free
+        # treats as already given back.
+        self._free_retained_windows(kv)
         if len(self.window_slots()) > 1:
             # Window pools never run under logical-page KV sharding.
             self.kv_storage().free_row(kv, ranges)
@@ -1856,7 +1921,341 @@ class UnifiedRadixCache(BasePrefixCache):
     def checkpoint(self, req: Req, *, up_to: int, **kwargs) -> None:
         if self.session.try_checkpoint(req, up_to=up_to, **kwargs):
             return
-        self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
+        positions = self._interior_resume_points(req, up_to=up_to)
+        above_branch: list[int] = []
+        if positions:
+            branch = req.swa_branching_seqlen
+            if branch is not None:
+                # A pending SWA branch truncates any insert that reaches it: insert
+                # it on its own, so the first point above it keeps its own window,
+                # and keep the branch cleanup off the windows of the points above.
+                branch_end = branch + int(self.tree_core.is_eagle)
+                if req.kv.cache_protected_len < branch_end < up_to:
+                    above_branch = [p for p in positions if p > branch_end]
+                    if above_branch:
+                        positions = sorted(set(positions) | {branch_end})
+        deferred_end = self._deferred_publish_end if self._defer_backups else None
+        l1_only = envs.SGLANG_SWA_INTERIOR_POINTS_L1_ONLY.get() and bool(
+            self.window_slots()
+        )
+        window = (
+            max(
+                self.components[slot].sliding_window_size
+                for slot in self.window_slots()
+            )
+            if l1_only
+            else 0
+        )
+        effective_up_to = (
+            min(up_to, req.bidir_prefix_len) if req.bidir_prefix_len >= 0 else up_to
+        )
+        aligned_end = (
+            max(0, effective_up_to - int(self.tree_core.is_eagle))
+            // self.page_size
+            * self.page_size
+        )
+        if deferred_end is not None:
+            end = deferred_end
+        elif self._checkpoint_keeps_window:
+            end = aligned_end
+        else:
+            end = max(
+                aligned_end,
+                len(req.origin_input_ids) // self.page_size * self.page_size,
+            )
+        with self._keeping_window_end(
+            aligned_end if self._checkpoint_keeps_window else None
+        ):
+            with self._branch_frontier(min(above_branch) if above_branch else None):
+                for position in positions:
+                    # Release retained rows below this point's window before
+                    # `_checkpoint_into_tree` runs: duplicate-prefix inserts free
+                    # owner Full KV rows (requiring window rows already released)
+                    # and rebind `req_to_token` to canonical tree rows.
+                    for slot in self.window_slots():
+                        comp = self.components[slot]
+                        ws = max(
+                            self._window_start(position, comp.sliding_window_size),
+                            req.kv.cache_protected_len,
+                        )
+                        self._free_retained_windows(
+                            req.kv, below=ws, sub_pool=comp.window_sub_pool
+                        )
+                    covers = self._retained_covers(req, position)
+                    prev_protected = req.kv.cache_protected_len
+                    self._checkpoint_into_tree(
+                        req,
+                        up_to=position,
+                        interior=True,
+                        window_starts={ct: ws for ct, (_, _, ws) in covers.items()},
+                        l1_only=l1_only and end - position >= window,
+                    )
+                    if req.kv.cache_protected_len > prev_protected:
+                        self._consume_retained_covers(
+                            req, covers, req.kv.cache_protected_len
+                        )
+            if positions and self.metrics_collector is not None:
+                self.metrics_collector.increment_swa_interior_resume_points(
+                    len(positions)
+                )
+            if l1_only and end - up_to >= window:
+                kwargs["l1_only"] = True
+            self._free_retained_windows(req.kv, below=aligned_end)
+            self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
+        self._free_retained_windows(req.kv, below=req.kv.cache_protected_len)
+
+    @contextmanager
+    def _l1_only_insert(self, end: Optional[int]):
+        """Within this block, the BackupKV node ending at radix-key length
+        ``end`` is recorded as device-only for SWA (`backup_skips_swa`)."""
+        saved = self._l1_only_end
+        self._l1_only_end = end
+        try:
+            yield
+        finally:
+            self._l1_only_end = saved
+
+    _L1_ONLY_NODES_CAP = 1 << 17
+
+    def _mark_l1_only(self, node_ids) -> None:
+        end = self._l1_only_end
+        # A backup chain runs parent before child: the insert's own node is last.
+        node = node_ids[-1]
+        (path,) = self.tree_core.collect_path_info([node])
+        if not path or path[-1].node_id != node or path[-1].path_end != end:
+            return
+        self._l1_only_nodes[node] = None
+        if len(self._l1_only_nodes) > self._L1_ONLY_NODES_CAP:
+            self._l1_only_nodes.popitem(last=False)
+
+    def backup_skips_swa(self, node_id: NodeId) -> bool:
+        """The node ends at a device-only interior resume point: its L3 backup
+        writes Full KV only."""
+        return node_id in self._l1_only_nodes
+
+    @contextmanager
+    def _keeping_window_end(self, end: Optional[int]):
+        saved = self._keep_window_end
+        self._keep_window_end = end
+        try:
+            yield
+        finally:
+            self._keep_window_end = saved
+
+    def _unmark_l1_only_window(self, action: BackupKV) -> BackupKV:
+        """Under ``keeping_checkpoint_window()``, clear the L1-only mark on any
+        node along the checkpoint path whose pages overlap the sliding window
+        behind the checkpoint end. Any unmarked ancestor already absent from
+        ``action.node_ids`` (e.g. previously backed up Full-only) is prepended
+        so its SWA pages reach L3 alongside the new suffix."""
+        if (
+            not self._l1_only_nodes
+            or not self.window_slots()
+            or self._keep_window_end is None
+        ):
+            return action
+        window = max(
+            self.components[slot].sliding_window_size for slot in self.window_slots()
+        )
+        (path,) = self.tree_core.collect_path_info([action.node_ids[-1]])
+        if not path:
+            return action
+        window_floor = self._window_start(self._keep_window_end, window)
+        existing = set(action.node_ids)
+        extra: list[NodeId] = []
+        for info in path:
+            if info.path_end <= window_floor:
+                continue
+            if info.node_id in self._l1_only_nodes:
+                self._l1_only_nodes.pop(info.node_id)
+                if info.node_id not in existing:
+                    extra.append(info.node_id)
+        if not extra:
+            return action
+        return BackupKV(node_ids=extra + list(action.node_ids))
+
+    @contextmanager
+    def keeping_checkpoint_window(self):
+        saved = self._checkpoint_keeps_window
+        self._checkpoint_keeps_window = True
+        try:
+            yield
+        finally:
+            self._checkpoint_keeps_window = saved
+
+    @contextmanager
+    def _deferring_backups(self, publish_end: int):
+        """Within this block tree inserts queue no L3 backup."""
+        saved = self._defer_backups, self._deferred_publish_end
+        self._defer_backups, self._deferred_publish_end = True, publish_end
+        try:
+            yield
+        finally:
+            self._defer_backups, self._deferred_publish_end = saved
+
+    @contextmanager
+    def _branch_frontier(self, point: Optional[int]):
+        """Within this block the SWA branch cleanup does not retire the window
+        behind ``point`` (`swa_branch_free_frontier`); nests by minimum."""
+        saved = self._swa_branch_frontier
+        if point is not None:
+            self._swa_branch_frontier = point if saved is None else min(saved, point)
+        try:
+            yield
+        finally:
+            self._swa_branch_frontier = saved
+
+    def swa_branch_free_frontier(self, forward_key_len: int) -> int:
+        """How far the SWA branch cleanup may retire a request's window rows:
+        its forward, or up to the lowest interior point still to be inserted
+        or kept above the branch."""
+        if self._swa_branch_frontier is None:
+            return forward_key_len
+        return min(forward_key_len, self._swa_branch_frontier)
+
+    # ---- Retained windows (SGLANG_SWA_RETAIN_WINDOWS_ONLY) ----
+
+    def _window_start(self, position: int, window: int) -> int:
+        return max(0, position - window) // self.page_size * self.page_size
+
+    def _retained_covers(
+        self, req: Req, position: int
+    ) -> dict[ComponentType, tuple[str, tuple[int, int], int]]:
+        """Per window component, the retained range holding the window behind
+        ``position`` and that window's start, when the window is below the
+        request's cursor (held as a retained range, not as live tail rows)."""
+        covers = {}
+        for slot in self.window_slots():
+            comp = self.components[slot]
+            # Rows below the tree-owned prefix are the tree's already (a lower
+            # point's window); the rest of the window is retained up to the
+            # cursor and live past it.
+            ws = max(
+                self._window_start(position, comp.sliding_window_size),
+                req.kv.cache_protected_len,
+            )
+            need_end = min(position, req.kv.get_evicted_seqlen(comp.window_sub_pool))
+            if ws >= need_end:
+                continue
+            for start, end in req.kv.retained_window_ranges(comp.window_sub_pool):
+                if start <= ws and need_end <= end:
+                    covers[comp.component_type] = (
+                        comp.window_sub_pool,
+                        (start, end),
+                        ws,
+                    )
+                    break
+        return covers
+
+    def _window_retained(self, req: Req, position: int) -> bool:
+        """Every window behind ``position`` is still the request's: retained
+        below its cursor (and live above it)."""
+        if not envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.get():
+            return False
+        return len(self._retained_covers(req, position)) == len(self.window_slots())
+
+    def _consume_retained_covers(
+        self,
+        req: Req,
+        covers: dict[ComponentType, tuple[str, tuple[int, int], int]],
+        position: int,
+    ) -> None:
+        """The tree took ``[window start, position)`` of each cover (adopted, or
+        freed as a duplicate of a node it had): the request gives the rest of
+        the range below ``position`` back and keeps what lies above it."""
+        row = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
+        for sub_pool, (start, end), ws in covers.values():
+            if position <= start:
+                continue
+            req.kv.drop_retained_window(sub_pool, start, end)
+            if start < ws:
+                cut = min(ws, position)
+                self.kv_storage().free_window_rows(
+                    sub_pool, row[start:cut], start_pos=start
+                )
+            if position < end:
+                req.kv.add_retained_window(sub_pool, position, end)
+
+    def _free_retained_windows(
+        self,
+        kv: ReqKvInfo,
+        *,
+        below: Optional[int] = None,
+        sub_pool: Optional[str] = None,
+    ) -> None:
+        """Give back retained window rows: those below ``below`` (the tree owns
+        that prefix now, so nothing else frees them), or all of them."""
+        if not any(kv.retained_windows.values()):
+            return
+        row = self.req_to_token_pool.req_to_token[kv.req_pool_idx]
+        pools = [sub_pool] if sub_pool is not None else list(kv.retained_windows)
+        for pool in pools:
+            for start, end in kv.retained_window_ranges(pool):
+                cut = end if below is None else min(end, below)
+                if cut <= start:
+                    continue
+                kv.drop_retained_window(pool, start, end)
+                self.kv_storage().free_window_rows(
+                    pool, row[start:cut], start_pos=start
+                )
+                if cut < end:
+                    kv.add_retained_window(pool, cut, end)
+
+    def _interior_resume_points(self, req: Req, *, up_to: int) -> list[int]:
+        """Positions in ``(cache_protected_len, up_to)`` where a checkpoint keeps
+        one sliding window of SWA KV, so a later prompt that diverges inside
+        this span resumes from the nearest one instead of the previous chunk
+        boundary.
+
+        An unfinished checkpoint frees the SWA rows behind its end's window, so
+        without these points a whole chunk leaves only the window at its end.
+        A finished request's final insert keeps all its live SWA rows; there
+        the points only split the span into grid-sized nodes, so SWA eviction
+        tombstones one segment at a time and the other points stay usable.
+
+        A position qualifies when it is on the ``SGLANG_SWA_RESUME_POINT_INTERVAL``
+        grid, inside the prompt, and the request still holds live SWA rows for
+        the whole window behind it in every window sub-pool. The rows are
+        checked against the request's eviction cursor, so a finished request
+        whose decode already retired its prompt windows yields none, while a PD
+        prefill worker's final chunk (no decode ran) yields them all.
+        """
+        interval = envs.SGLANG_SWA_RESUME_POINT_INTERVAL.get()
+        if (
+            interval <= 0
+            or self.disable
+            or not self.supports_swa()
+            or self.is_mamba_enabled
+            or not self.supports_prefix_sharing()
+            or req.skip_radix_cache_insert
+        ):
+            return []
+        assert interval % self.page_size == 0, (
+            f"SGLANG_SWA_RESUME_POINT_INTERVAL={interval} must be a multiple of "
+            f"page_size={self.page_size}"
+        )
+        # Interior checkpoints are unfinished inserts; past the prompt a finished
+        # request's re-checkpoint of a cut-off SWA branch would run as a final one.
+        end = min(up_to, len(req.origin_input_ids))
+        start = req.kv.cache_protected_len
+        floor = start
+        for slot in self.window_slots():
+            comp = self.components[slot]
+            assert isinstance(comp, SWAComponent)
+            evicted = req.kv.get_evicted_seqlen(comp.window_sub_pool)
+            floor = max(floor, evicted + comp.sliding_window_size)
+        first = (floor + interval - 1) // interval * interval
+        live = [p for p in range(max(first, interval), end, interval) if p > start]
+        if not envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.get():
+            return live
+        held = [
+            p
+            for p in range(
+                (start // interval + 1) * interval, min(first, end), interval
+            )
+            if self._window_retained(req, p)
+        ]
+        return held + live
 
     def lease_checkpoint_state_slots(self, reqs: Sequence[Req]):
         mamba = self.components.get(ComponentType.MAMBA)
@@ -1879,12 +2278,28 @@ class UnifiedRadixCache(BasePrefixCache):
         is_finished = req.finished()
         self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
         if is_finished:
+            if self.enable_session_radix_cache and req.kv.cache_inserted_len > 0:
+                from sglang.srt.managers.req_types import FINISH_ABORT
+
+                if not isinstance(req.finished_reason, FINISH_ABORT):
+                    self.session_refs.register_session_ref(req=req, leaf=req.last_node)
             self._release_request_mamba(req)
 
-    def _checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
+    def _checkpoint_into_tree(
+        self,
+        req: Req,
+        *,
+        up_to: int,
+        interior: bool = False,
+        window_starts: Optional[dict[ComponentType, int]] = None,
+        l1_only: bool = False,
+        **kwargs,
+    ) -> None:
         # A finished request hands its component state (mamba) to the tree
         # instead of forking it, and the tree frees what the request still held.
-        is_finished = req.finished()
+        # An interior resume point is an unfinished insert even for a finished
+        # request: its final insert follows it.
+        is_finished = req.finished() and not interior
         if req.bidir_prefix_len >= 0:
             up_to = min(up_to, req.bidir_prefix_len)
         token_ids = req.full_untruncated_fill_ids[:up_to]
@@ -1939,6 +2354,9 @@ class UnifiedRadixCache(BasePrefixCache):
 
         if (
             not is_finished
+            # A finished request's final insert keeps every live SWA row; its
+            # interior points only split the span so eviction can drop it piecewise.
+            and not (interior and req.finished())
             and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
         ):
             # The frontier lands a page below page_floor(pre_len + 1), which has to
@@ -1962,6 +2380,11 @@ class UnifiedRadixCache(BasePrefixCache):
             return
 
         kv_indices = kv_indices_orig[:effective_cache_len]
+        if window_starts:
+            # An interior point whose window is a retained range below the
+            # cursor: the insert takes only that window's rows as live SWA.
+            for ct, ws in window_starts.items():
+                insert_params.set_evicted_seqlen(ct, ws)
 
         radix_key = radix_key.page_aligned(self.page_size)
         page_aligned_len = len(radix_key)
@@ -1969,6 +2392,11 @@ class UnifiedRadixCache(BasePrefixCache):
 
         insert_params.key = radix_key
         insert_params.value = values
+        if insert_params.mamba_reuse_value is not None:
+            # Cleanup must not free the tree's borrowed slot.
+            insert_params = replace(
+                insert_params, mamba_value=insert_params.mamba_reuse_value
+            )
         reuse_existing_mamba = False
         if self._mamba_host_only_checkpoint():
             mamba = self.components.get(ComponentType.MAMBA)
@@ -1979,7 +2407,10 @@ class UnifiedRadixCache(BasePrefixCache):
         if reuse_existing_mamba:
             insert_params.allow_missing_mamba = True
         try:
-            with self._linker_offload_skip_prefix(req, token_ids):
+            with (
+                self._linker_offload_skip_prefix(req, token_ids),
+                self._l1_only_insert(page_aligned_len if l1_only else None),
+            ):
                 result = self.insert(insert_params)
         finally:
             if reuse_existing_mamba:
@@ -2000,8 +2431,21 @@ class UnifiedRadixCache(BasePrefixCache):
                     req=req, is_finished=is_finished, insert_params=cleanup_params
                 )
             return
-        req.kv.record_insert(page_aligned_len)
+        req.kv.record_insert(page_aligned_len, result.prefix_len)
         last_node = result.last_device_node
+        if (
+            result.swa_branch_inserted
+            and insert_params.swa_branching_seqlen is not None
+            and self.metrics_collector is not None
+        ):
+            # Full KV reached the branch point, but prefill resumed from the
+            # matched SWA window below it and recomputed the gap.
+            self.metrics_collector.increment_swa_dependency_miss_tokens(
+                max(
+                    0,
+                    insert_params.swa_branching_seqlen - req.num_matched_prefix_tokens,
+                )
+            )
 
         if is_finished and page_aligned_len < req.bidir_prefix_len <= len(token_ids):
             # A bidir request reuses a state block only when all of it matched,
@@ -2096,12 +2540,6 @@ class UnifiedRadixCache(BasePrefixCache):
             self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
             return
 
-        if self.enable_session_radix_cache and is_finished:
-            from sglang.srt.managers.req_types import FINISH_ABORT
-
-            if not isinstance(req.finished_reason, FINISH_ABORT):
-                self.session_refs.register_session_ref(req=req, leaf=last_node)
-
         # After the last prefill chunk, decode retires the request's own window, so
         # the rest of the forward must enter the tree now to keep a window at its end.
         if (
@@ -2185,7 +2623,33 @@ class UnifiedRadixCache(BasePrefixCache):
             if req.skip_radix_cache_insert:
                 req.swa_branching_seqlen = None
             elif branch_end <= len(token_ids):
-                self.checkpoint(req, up_to=branch_end)
+                # The points of this chunk above the branch stay for the
+                # retirement below; the branch cleanup must not free them.
+                above = [
+                    p
+                    for p in self._interior_resume_points(req, up_to=len(token_ids))
+                    if p > branch_end
+                ]
+                with self._branch_frontier(min(above) if above else None):
+                    self.checkpoint(req, up_to=branch_end)
+        if (
+            envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.get()
+            and not req.skip_radix_cache_insert
+        ):
+            # The chunk's interior points go into the device tree now, up to the
+            # highest one: the tree owns their windows (evictable, shared with
+            # concurrent requests) instead of the request holding them until it
+            # publishes. Their L3 backup is deferred to keep it off the decode
+            # bootstrap path; the publishing insert's backup chain covers them.
+            publish_end = len(req.origin_input_ids) // self.page_size * self.page_size
+            points = [
+                p
+                for p in self._interior_resume_points(req, up_to=len(token_ids))
+                if p < publish_end
+            ]
+            if points:
+                with self._deferring_backups(publish_end):
+                    self.checkpoint(req, up_to=points[-1])
         insert_params = InsertParams(
             prev_prefix_len=req.kv.cache_protected_len,
             priority=req.priority or 0,
@@ -2208,13 +2672,71 @@ class UnifiedRadixCache(BasePrefixCache):
             is_bigram=self.tree_core.is_eagle,
         )
         if envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
-            for comp in self._components_tuple:
-                comp.free_out_of_window_slots(req, len(radix_key) - 1, insert_params)
+            # Unpublished chunks keep the SWA rows from the highest interior
+            # resume point on, so the checkpoint that publishes them (after
+            # bootstrap, or at release) still finds its window live.
+            if envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.get():
+                # Keep only the window behind each interior point: points x
+                # window rows, however long the unpublished span.
+                ranges = self._unpublished_retain_ranges(req, len(radix_key))
+                for comp in self._components_tuple:
+                    comp.free_out_of_window_slots(
+                        req, len(radix_key) - 1, insert_params, retain_ranges=ranges
+                    )
+            else:
+                retain_from = self._unpublished_resume_floor(req, len(radix_key))
+                for comp in self._components_tuple:
+                    comp.free_out_of_window_slots(
+                        req, len(radix_key) - 1, insert_params, retain_from=retain_from
+                    )
 
         for comp in self._components_tuple:
             comp.cleanup_after_caching_req(
                 req, is_finished=False, insert_params=insert_params
             )
+
+    def _unpublished_retain_ranges(self, req: Req, up_to: int) -> list[tuple[int, int]]:
+        """The windows behind the interior points of ``(cache_protected_len,
+        up_to)``, merged where they overlap, for an unpublished request to keep
+        (SGLANG_SWA_RETAIN_WINDOWS_ONLY)."""
+        window_slots = self.window_slots()
+        if not window_slots:
+            return []
+        points = self._interior_resume_points(req, up_to=up_to)
+        if not points:
+            return []
+        window = max(self.components[slot].sliding_window_size for slot in window_slots)
+        merged: list[tuple[int, int]] = []
+        for p in points:
+            ws = self._window_start(p, window)
+            if merged and ws <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], p))
+            else:
+                merged.append((ws, p))
+        return merged
+
+    def _unpublished_resume_floor(self, req: Req, up_to: int) -> Optional[int]:
+        """The lowest row an unpublished request keeps so its highest interior
+        resume point in ``(cache_protected_len, up_to)`` stays publishable: the
+        start of the window behind it. ``None`` without points.
+
+        An optimistic prefill does not checkpoint while its decode bootstrap is
+        pending (`advance_unpublished_req`), so the write-through L3 backup stays
+        off the bootstrap path. Its chunks therefore leave no resume point
+        unless their windows survive until the request publishes. Window rows
+        retire as one watermark, so keeping a point keeps every row above it:
+        only the highest point is kept, which bounds the extra rows to one
+        interval plus one window. Keeping the lowest point held the whole
+        unpublished span and could fill the window pool with a request that
+        cannot run.
+        """
+        points = self._interior_resume_points(req, up_to=up_to)
+        if not points:
+            return None
+        window = max(
+            self.components[slot].sliding_window_size for slot in self.window_slots()
+        )
+        return points[-1] - window
 
     # ---- Internal Helpers ----
 
@@ -2275,6 +2797,18 @@ class UnifiedRadixCache(BasePrefixCache):
             for indices in action.indices:
                 storage.free_owner_rows(indices)
         elif isinstance(action, BackupKV):
+            if self._l1_only_end is not None and action.node_ids:
+                self._mark_l1_only(action.node_ids)
+            if self._defer_backups:
+                # Unpublished insert: the publishing insert's backup chain runs
+                # to the root over these never-backed-up nodes.
+                return
+            if (
+                self._keep_window_end is not None
+                and self._l1_only_end is None
+                and action.node_ids
+            ):
+                action = self._unmark_l1_only_window(action)
             if self.linker is not None:
                 self.linker.offload_nodes(action.node_ids)
             elif self.buffer_pipeline is None and not self.is_write_back:
@@ -3353,7 +3887,10 @@ class UnifiedRadixCache(BasePrefixCache):
         buffer_mode = self.host_memory_mode == "buffer_only"
         if request in self.ongoing_prefetch or (
             self.buffer_pipeline is not None
-            and self.buffer_pipeline.has_staged(request)
+            and (
+                self.buffer_pipeline.has_staged(request)
+                or self.buffer_pipeline.has_active_stream(request)
+            )
         ):
             return
         # Prefix-covered writes justify extending a known hit to the left,
@@ -3529,19 +4066,28 @@ class UnifiedRadixCache(BasePrefixCache):
             # grants occupancy later at hit-alloc time, sized to the hit.
             self.cache_controller.prefetch_tokens_occupied += len(prefetch_key)
 
-    def _start_storage_prefetch_wait(self, operation: PrefetchOperation) -> None:
+    def _start_storage_prefetch_wait(
+        self, request: CacheRequestHandle, requested_tokens: int
+    ) -> None:
         if (
             self.prefetch_stop_policy == "timeout"
-            and operation.handle not in self._storage_prefetch_wait
+            and request not in self._storage_prefetch_wait
         ):
             # Start at the first blocked admission poll; refetches keep this budget.
-            pages = operation.stats_requested_tokens // self.page_size
+            pages = requested_tokens // self.page_size
             wait = _StoragePrefetchWait(
                 timeout_s=self.prefetch_timeout_base
                 + pages * self.prefetch_timeout_per_page,
             )
             wait.timer.observe(ready=False)
-            self._storage_prefetch_wait[operation.handle] = wait
+            self._storage_prefetch_wait[request] = wait
+
+    def _storage_prefetch_wait_expired(self, request: CacheRequestHandle) -> bool:
+        wait = self._storage_prefetch_wait.get(request)
+        return wait is not None and (
+            wait.expired
+            or (wait.timer.running and wait.timer.elapsed() > wait.timeout_s)
+        )
 
     def _prefetch_deadline_expired(self, operation: PrefetchOperation) -> bool:
         if operation.host_indices is not None and (
@@ -3549,20 +4095,19 @@ class UnifiedRadixCache(BasePrefixCache):
         ):
             # KV landed: cutting the pending sidecar read would salvage nothing.
             return False
-        wait = self._storage_prefetch_wait.get(operation.handle)
-        return wait is not None and (
-            wait.expired
-            or (wait.timer.running and wait.timer.elapsed() > wait.timeout_s)
-        )
+        return self._storage_prefetch_wait_expired(operation.handle)
 
-    def _mark_prefetch_deadline_expired(self, operation: PrefetchOperation) -> None:
-        operation.deadline_expired = True
-        self.storage_prefetch_retries.cancel(operation.handle.rid)
+    def _record_storage_prefetch_deadline(self, request: CacheRequestHandle) -> None:
+        self.storage_prefetch_retries.cancel(request.rid)
         # Only a rank-agreed verdict can suppress retries, including on peers
         # that have not reached their conditional admission poll yet.
         self._storage_prefetch_wait.setdefault(
-            operation.handle, _StoragePrefetchWait()
+            request, _StoragePrefetchWait()
         ).expired = True
+
+    def _mark_prefetch_deadline_expired(self, operation: PrefetchOperation) -> None:
+        operation.deadline_expired = True
+        self._record_storage_prefetch_deadline(operation.handle)
 
     @rank_consensus(same_results=True)
     def _can_terminate_prefetch(self, operation: PrefetchOperation) -> bool:
@@ -3582,58 +4127,71 @@ class UnifiedRadixCache(BasePrefixCache):
             return wait is not None and wait.expired
         return True
 
-    def _vote_prefetch_deadlines(self) -> None:
-        """One MAX vote per tick over every live prefetch's `timeout` budget.
+    def _storage_deadline_candidates(
+        self,
+    ) -> dict[CacheRequestHandle, Optional[PrefetchOperation]]:
+        candidates: dict[CacheRequestHandle, Optional[PrefetchOperation]] = {
+            request: info.operation for request, info in self.ongoing_prefetch.items()
+        }
+        if self.buffer_pipeline is not None:
+            for request in self.buffer_pipeline.active_stream_requests():
+                candidates.setdefault(request, None)
+        return candidates
 
-        Wall clocks differ across ranks: PP0 decides per operation, TP takes
-        MAX (any rank timed out) and _all_reduce relays the verdict along PP.
-        The packed tensor has one slot per `ongoing_prefetch` entry in
-        insertion order; this tick's ready-count sync asserted that set is
-        rank-identical (_hicache_sync_digest), and the drain between them
-        only retires in lockstep. With no live prefetch no rank issues a
-        collective. A wait that has not started yet (no blocked poll on PP0)
-        contributes 0 until the next tick. An expired operation is terminated
-        here so the transfer worker and the hit drain stop spending on it;
-        its retirement stays with the admission poll or the drain.
+    def _vote_prefetch_deadlines(self) -> None:
+        """Vote once per tick for active reads and streams parked between reads.
+
+        Only PP0 supplies local votes. Its TP ranks take MAX and _all_reduce
+        relays the verdict along PP. A stream with a storage operation uses the
+        normal termination path. A stream between operations is retired here on
+        every rank, even if only one rank has polled it.
         """
-        if self.prefetch_stop_policy != "timeout" or not self.ongoing_prefetch:
+        if self.prefetch_stop_policy != "timeout":
             return
-        operations = [info.operation for info in self.ongoing_prefetch.values()]
-        expired = [0] * len(operations)
+        candidates = self._storage_deadline_candidates()
+        if not candidates:
+            return
+        expired = [0] * len(candidates)
         if self.pp_rank == 0:
             expired = [
-                int(self._prefetch_deadline_expired(operation))
-                for operation in operations
+                int(
+                    self._prefetch_deadline_expired(operation)
+                    if operation is not None
+                    else self._storage_prefetch_wait_expired(request)
+                )
+                for request, operation in candidates.items()
             ]
         verdicts = torch.tensor(expired, dtype=torch.int, device="cpu")
         self._all_reduce(verdicts, torch.distributed.ReduceOp.MAX)
-        for operation, verdict in zip(operations, verdicts.tolist()):
-            if verdict:
+        for (request, operation), verdict in zip(candidates.items(), verdicts.tolist()):
+            if not verdict:
+                continue
+            if operation is None:
+                self._record_storage_prefetch_deadline(request)
+                assert self.buffer_pipeline is not None
+                self.buffer_pipeline.cancel_stream(request, reason="deadline")
+            else:
                 self._mark_prefetch_deadline_expired(operation)
                 self.cache_controller.terminate_prefetch(operation)
 
     def _hicache_sync_digest(self) -> int:
-        """Value piggybacked on the ready-count MIN sync: equal on every rank
-        iff the write_back reclaim victim order matched and, when the deadline
-        vote reads it, so did the live prefetch set (`ongoing_prefetch` in
-        insertion order). The admission polls retire per request, so a rank
-        that left the loop earlier than its peers (#30760) is caught here, in
-        the same tick on every rank, instead of hanging in a vote of a
-        different length. Fits int64: 42-bit digest * 1000003 + crc32."""
+        """Fold the deadline vote's candidate order and phases into the ready digest."""
         digest = self.tree_core.write_back_duplicate_reclaim_digest
-        if (
-            self.enable_storage
-            and self.prefetch_stop_policy == "timeout"
-            and self.ongoing_prefetch
-        ):
-            live = "\0".join(
-                f"{handle.rid}\0{handle.attempt_id}" for handle in self.ongoing_prefetch
-            )
-            digest = digest * 1000003 + zlib.crc32(live.encode()) + 1
+        if self.enable_storage and self.prefetch_stop_policy == "timeout":
+            candidates = self._storage_deadline_candidates()
+            if candidates:
+                live = "\0".join(
+                    f"{handle.rid}\0{handle.attempt_id}\0{int(operation is not None)}"
+                    for handle, operation in candidates.items()
+                )
+                digest = digest * 1000003 + zlib.crc32(live.encode()) + 1
         return digest
 
     def has_ongoing_prefetch(self, handle: CacheRequestHandle) -> bool:
-        return handle in self.ongoing_prefetch
+        return handle in self.ongoing_prefetch or (
+            self.buffer_pipeline is not None
+            and self.buffer_pipeline.has_active_stream(handle)
+        )
 
     def bind_prefetch_ticket(self, req_id: str, decision: bool = True) -> None:
         # PP0 also records misses/skips; only hits travel with the request relay.
@@ -3735,6 +4293,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 return span
         if self.buffer_pipeline is None:
             return None
+        stream_span = self.buffer_pipeline.waiting_stream_span(request)
+        if stream_span is not None:
+            return stream_span
         info = self.ongoing_prefetch.get(request)
         if info is not None:
             if info.host_indices is None:
@@ -3760,26 +4321,57 @@ class UnifiedRadixCache(BasePrefixCache):
             return self._check_pp_prefetch_progress(request)
 
         if request not in self.ongoing_prefetch:
+            if (
+                self.buffer_pipeline is not None
+                and self.buffer_pipeline.has_active_stream(request)
+            ):
+                if self.prefetch_stop_policy == "wait_complete":
+                    return False
+                if self.prefetch_stop_policy == "timeout":
+                    self._start_storage_prefetch_wait(
+                        request, self.buffer_pipeline.stream_requested_tokens(request)
+                    )
+                    return False
+                self.buffer_pipeline.cancel_stream(request, reason="best_effort")
+                return True
             return True
 
         operation = self.ongoing_prefetch[request].operation
 
         if not operation.is_terminated():
             if not self._can_terminate_prefetch(operation):
-                self._start_storage_prefetch_wait(operation)
+                self._start_storage_prefetch_wait(
+                    request, operation.stats_requested_tokens
+                )
                 return False
             if self.prefetch_stop_policy == "timeout":
                 self._mark_prefetch_deadline_expired(operation)
 
         self.cache_controller.terminate_prefetch(operation)
         if operation.host_indices is None:
-            if operation.deadline_expired:
+            if (
+                self.buffer_pipeline is not None
+                and self.buffer_pipeline.has_active_stream(request)
+            ):
+                reason = "deadline" if operation.deadline_expired else "best_effort"
+                self.buffer_pipeline.cancel_stream(request, reason=reason)
+            elif operation.deadline_expired:
                 self._finish_storage_prefetch(request, 0, reason="deadline")
             else:
                 self.storage_prefetch_retries.poll_miss(request.rid)
             self.revoke_pending_prefetch(request)
         else:
             self._handle_prefetch_result(operation)
+        if self.buffer_pipeline is not None and self.buffer_pipeline.has_active_stream(
+            request
+        ):
+            if self.prefetch_stop_policy == "best_effort":
+                self.buffer_pipeline.cancel_stream(request, reason="best_effort")
+                return True
+            if self.prefetch_stop_policy == "timeout" and operation.deadline_expired:
+                self.buffer_pipeline.cancel_stream(request, reason="deadline")
+                return True
+            return False
         return True
 
     def _handle_prefetch_result(self, operation: PrefetchOperation) -> None:
@@ -4133,6 +4725,10 @@ class UnifiedRadixCache(BasePrefixCache):
             self.prefetch_loaded_storage_start_by_reqid.pop(request, None),
         )
 
+    def pop_prefetch_rejected_tokens(self, request: CacheRequestHandle) -> int:
+        """Pop the HBM-rejected token count recorded for a failed prefetch."""
+        return self.linker.rejected_tokens.pop(request, 0) if self.linker else 0
+
     def staged_storage_prefix_end(self, request: CacheRequestHandle) -> int:
         if self.buffer_pipeline is None:
             return 0
@@ -4159,6 +4755,8 @@ class UnifiedRadixCache(BasePrefixCache):
             and self.cache_controller.release_pp_prefetch(rid)
         ):
             return
+        if self.buffer_pipeline is not None:
+            self.buffer_pipeline.cancel_stream(request)
         if (
             self.buffer_pipeline is not None
             and self.buffer_pipeline.release_staged_hold(request)
@@ -4196,6 +4794,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if info.anchor_lock_params is not None:
             self.dec_host_lock_ref(info.anchor_node_id, info.anchor_lock_params)
         if self.buffer_pipeline is not None:
+            self.buffer_pipeline.cancel_stream(request)
             self.buffer_pipeline.pop_prefix_ctx(request)
             self.buffer_pipeline.release_anchor_lock(request)
         cc = self.cache_controller
@@ -4419,8 +5018,14 @@ class UnifiedRadixCache(BasePrefixCache):
         # storage hit there, not device_covered.
         return info, hit_tokens - trim_tokens, original_hit_tokens
 
-    def revoke_pending_prefetch(self, request: CacheRequestHandle) -> None:
-        self._finish_storage_prefetch(request, fulfilled_tokens=0, reason="dropped")
+    def revoke_pending_prefetch(
+        self, request: CacheRequestHandle, *, reason: Optional[str] = None
+    ) -> None:
+        if self.buffer_pipeline is not None:
+            self.buffer_pipeline.cancel_stream(request, reason=reason)
+        self._finish_storage_prefetch(
+            request, fulfilled_tokens=0, reason=reason or "dropped"
+        )
         info = self.ongoing_prefetch.get(request)
         if info is None:
             return
@@ -4530,10 +5135,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     # Live tree already covers the span: nothing left to
                     # splice, so skip the storage read.
                     self._prefetch_outcome_stats["declined_device_covered"] += 1
-                    self._finish_storage_prefetch(
-                        request, fulfilled_tokens=0, reason="device_covered"
-                    )
-                    self.revoke_pending_prefetch(request)
+                    # A stream may already have published earlier chunks.
+                    self.revoke_pending_prefetch(request, reason="device_covered")
                     return True
                 info, hit_tokens, aux_hit_tokens = self._trim_buffer_prefetch_full_head(
                     request, info, operation, full_match_len, hit_tokens
@@ -4708,7 +5311,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 written = [req or 0 for req in requested]
             else:
                 written = [
-                    min(op.completed_tokens, req or 0)
+                    self._backup_written_tokens(op, req)
                     for op, req in zip(acked, requested)
                 ]
             if n_backup is not None:
@@ -4780,6 +5383,9 @@ class UnifiedRadixCache(BasePrefixCache):
             self._all_reduce_attn_groups(data, torch.distributed.ReduceOp.MIN)
         else:
             self._all_reduce(data, torch.distributed.ReduceOp.MIN)
+
+    def _backup_written_tokens(self, operation, requested: Optional[int]) -> int:
+        return min(operation.completed_tokens, requested or 0)
 
     def _backup_requested_tokens_of(self, operation_id: int) -> Optional[int]:
         """Requested KV tokens of an acked storage write; None for a write no
@@ -5083,7 +5689,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self._storage_unreported_rounds = 0
 
     def _sync_hicache_ready_counts(
-        self,
+        self, *, extra_counts: tuple[int, ...] = ()
     ) -> tuple[int, int, tuple[int, ...], tuple[PoolName, ...]]:
         cc = self.cache_controller
         extra_release_queues = getattr(cc, "extra_host_mem_release_queues", {})
@@ -5124,8 +5730,13 @@ class UnifiedRadixCache(BasePrefixCache):
                 >= _STORAGE_KV_EVENT_DRAIN_INTERVAL_S
             )
             event_column = (0 if due else 1,)
+        storage_queue_sizes += extra_counts
         counts_end = 2 + len(storage_queue_sizes)
-        exchange = self._shm_count_exchange()
+        exchange = (
+            self._shm_count_exchange(width=counts_end + len(event_column) + 2)
+            if extra_counts
+            else self._shm_count_exchange()
+        )
         if exchange is not None:
             values = [
                 write_acks,
@@ -5177,7 +5788,7 @@ class UnifiedRadixCache(BasePrefixCache):
             extra_pool_names,
         )
 
-    def _shm_count_exchange(self) -> Optional[ShmTagExchange]:
+    def _shm_count_exchange(self, *, width: int = 0) -> Optional[ShmTagExchange]:
         # Only the single-group, single-stage layout; anything else keeps the gloo reduce.
         if self.pp_size > 1 or self.cache_controller is None:
             return None
@@ -5194,8 +5805,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # Across hosts the leaders' all_gather beats an all-rank gloo reduce (measured at TP8);
         # the request broadcast stays on gloo there, a one-source broadcast does not gain.
         # A publishing backend's event column makes a dense storage row 9 wide.
-        width = 8 + int(self.storage_kv_events_enabled)
-        return get_shm_exchange(group, "hicache", multihost=True, width=width)
+        # An exchange is cached by group and name, not by row width.
+        kind = f"hicache_{width}" if width else "hicache"
+        width = max(width, 8 + int(self.storage_kv_events_enabled))
+        return get_shm_exchange(group, kind, multihost=True, width=width)
 
     def _storage_event_gather_groups(self) -> list:
         """The attention groups the storage KV event drain gathers over.
@@ -5276,23 +5889,28 @@ class UnifiedRadixCache(BasePrefixCache):
             and get_disagg().disaggregation_mode != "decode"
         )
 
+    def _write_back_wait_streams(self) -> tuple:
+        """The streams that wait on a stream-fenced copy: the forward stream (and
+        through it the load stream), and the current stream when needed."""
+        cc = self.cache_controller
+        # Without overlap the forward and state copies run on the current stream.
+        # Frees that act at once take effect on the current stream too.
+        if (
+            cc.forward_on_fence_stream
+            and not self.token_to_kv_pool_allocator.frees_act_at_once
+        ):
+            return (cc.write_fence_stream,)
+        return (device_module.current_stream(), cc.write_fence_stream)
+
     def _fence_write_back_on_streams(self) -> None:
         """Submit queued write-backs and order the forward stream (and through it
         the load stream) behind them instead of blocking the host on the copies."""
         cc = self.cache_controller
         cc.start_writing()
-        # Without overlap the forward and state copies run on the current stream.
-        # Frees that act at once take effect on the current stream too.
-        current_stream = (
-            None
-            if cc.forward_on_fence_stream
-            and not self.token_to_kv_pool_allocator.frees_act_at_once
-            else device_module.current_stream()
-        )
+        streams = self._write_back_wait_streams()
         for ack in cc.ack_write_queue:
-            if current_stream is not None:
-                current_stream.wait_event(ack.finish_event)
-            cc.write_fence_stream.wait_event(ack.finish_event)
+            for stream in streams:
+                stream.wait_event(ack.finish_event)
             for ack_id in ack.node_ids:
                 if ack_id in self.ongoing_write_through:
                     self._finish_write_through_ack(ack_id)
@@ -5400,6 +6018,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 "write_back duplicate-reclaim victims diverged across TP ranks"
             )
 
+        if self._mamba_host_only_checkpoint():
+            self.components[ComponentType.MAMBA].reap_parked_slots()
         while finish_count > 0:
             ack = cc.ack_load_queue.pop(0)
             ack.finish_event.synchronize()
@@ -5599,7 +6219,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         if self.enable_storage:
             self._raise_if_storage_workers_died()
-        self._bound_async_work()
+        self.pp_sync_send_window.begin_round()
         if self.enable_storage:
             self._open_pp_ready_store()
         # Backups queued outside process_batch_result: the chunked-prefill stash
@@ -5614,6 +6234,8 @@ class UnifiedRadixCache(BasePrefixCache):
         ) = self._sync_hicache_ready_counts()
         self.writing_check(finish_count=write_finish_count)
         self.loading_check(finish_count=load_finish_count)
+        if self.buffer_pipeline is not None:
+            self.buffer_pipeline.flush_pending_stream_loads()
 
         if self.enable_storage and storage_queue_sizes:
             n_storage_hit, n_ack_prefetch, n_backup, n_release = storage_queue_sizes[:4]
@@ -5666,7 +6288,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def _commit_pp_linker_offloads(self) -> None:
         # PP0 commits the offloads every rank of every stage acked and sends the
         # decision down the pipeline, so all stages unlock the same nodes.
-        self._bound_async_work()
+        self.pp_sync_send_window.begin_round()
         linker = self.linker
         linker.publish_completed_offloads()
         decision = torch.zeros(2, dtype=torch.int64, device="cpu")
@@ -6025,6 +6647,9 @@ class UnifiedRadixCache(BasePrefixCache):
     def release_session(self, session_id: str) -> None:
         self.session.release_session(session_id)
 
+    def streaming_session_reusable_prefix_len(self, session_id: str) -> Optional[int]:
+        return self.session.reusable_prefix_len(session_id)
+
     def session_records(self) -> dict[str, ReqKvInfo]:
         return {sid: slot.kv for sid, slot in self.session.slots.items()}
 
@@ -6092,9 +6717,14 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def mamba_protected_size(self) -> int:
-        return self.tree_core.mamba_protected_size() + (
+        size = self.tree_core.mamba_protected_size() + (
             self.linker.prefetch_size(PoolName.MAMBA) if self.linker is not None else 0
         )
+        if self._mamba_host_only_checkpoint():
+            # Parked slots (a finished request's checkpoint still copying to host)
+            # are neither free, evictable nor held by a request.
+            size += self.components[ComponentType.MAMBA].parked_slot_count()
+        return size
 
     def total_size(self) -> tuple[int, int]:
         return self.tree_core.total_size()

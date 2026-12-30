@@ -18,6 +18,7 @@ from sglang.srt.managers.scheduler_components.load_inquirer import (
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
+    move,
 )
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
@@ -69,6 +70,7 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             get_stats=None,
             get_request_lists=None,
             get_disagg_decode_prealloc_queue=None,
+            get_disagg_prefill_bootstrap_queue=None,
             get_spec_total_num_accept_tokens=None,
             get_spec_total_num_forward_ct=None,
             get_total_prefill_uncached_tokens=None,
@@ -111,11 +113,17 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
                     CacheRequestHandle("waiting", 0)
                 )
 
-    def get_full_loads(self, prealloc=(), host_pool_blocked=False, **overrides):
-        """A decode inquirer's whole snapshot, with ``prealloc`` queued."""
+    def get_full_loads(
+        self,
+        prealloc=(),
+        host_pool_blocked=False,
+        disaggregation_mode=DisaggregationMode.DECODE,
+        **overrides,
+    ):
+        """An inquirer's whole snapshot (decode by default), with ``prealloc`` queued."""
         prealloc = decode_queue(ListKind.PD_PREALLOC, list(prealloc))
         inquirer = replace(
-            self.make_inquirer(disaggregation_mode=DisaggregationMode.DECODE),
+            self.make_inquirer(disaggregation_mode=disaggregation_mode),
             pool_stats_observer=SimpleNamespace(
                 get_pool_stats=lambda: SimpleNamespace(
                     get_kv_token_stats=lambda: (0, 0.0)
@@ -129,16 +137,18 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
                 host_pool_blocked=host_pool_blocked,
                 transfer_queue=SimpleNamespace(num_host_staged_landed=2),
             ),
-            get_request_lists=lambda: {
-                ListKind.WAITING: [],
-                ListKind.PD_PREALLOC: prealloc,
-                ListKind.PD_RECEIVING: decode_queue(ListKind.PD_RECEIVING),
-                ListKind.PD_RETRACTED: IndexedReqList(ListKind.PD_RETRACTED),
+            **{
+                "get_request_lists": lambda: {
+                    ListKind.WAITING: [],
+                    ListKind.PD_PREALLOC: prealloc,
+                    ListKind.PD_RECEIVING: decode_queue(ListKind.PD_RECEIVING),
+                    ListKind.PD_RETRACTED: IndexedReqList(ListKind.PD_RETRACTED),
+                },
+                "get_total_prefill_uncached_tokens": lambda: 0,
+                "get_total_prefill_busy_us": lambda: 0,
+                "get_decode_moment_totals": lambda: (0,),
+                **overrides,
             },
-            get_total_prefill_uncached_tokens=lambda: 0,
-            get_total_prefill_busy_us=lambda: 0,
-            get_decode_moment_totals=lambda: (0,),
-            **overrides,
         )
         module = "sglang.srt.managers.scheduler_components.load_inquirer"
         with (
@@ -148,6 +158,37 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             patch(f"{module}.get_parallel", return_value=SimpleNamespace(dp_rank=0)),
         ):
             return inquirer.get_loads()
+
+    def test_prefill_loads_report_reserved_bootstrap_requests(self):
+        """Prefill reports the bootstrap requests decode reserved KV for that
+        wait on a metadata buffer, apart from the whole bootstrap queue."""
+        bootstrap = IndexedReqList(ListKind.PD_BOOTSTRAP)
+        move(
+            [
+                FakeReq(
+                    seqlen=seqlen,
+                    num_matched_prefix_tokens=0,
+                    cache_request_handle=CacheRequestHandle("bootstrap", i),
+                )
+                for i, seqlen in enumerate((10, 20, 30))
+            ],
+            bootstrap,
+        )
+        loads = self.get_full_loads(
+            disaggregation_mode=DisaggregationMode.PREFILL,
+            get_request_lists=lambda: {
+                ListKind.WAITING: [],
+                ListKind.PD_BOOTSTRAP: bootstrap,
+                ListKind.PD_ROOM_WAITERS: [],
+                ListKind.PD_SENDING: [],
+            },
+            get_disagg_prefill_bootstrap_queue=lambda: SimpleNamespace(
+                num_reserved_reqs=2
+            ),
+        )
+        self.assertEqual(loads.disaggregation.mode, "prefill")
+        self.assertEqual(loads.disaggregation.prefill_bootstrap_queue_reqs, 3)
+        self.assertEqual(loads.disaggregation.prefill_bootstrap_reserved_reqs, 2)
 
     def decode_loads(self, host_pool_blocked=False, input_arrived=True):
         ready, pending = FakeReq(seqlen=30), FakeReq(seqlen=70)
@@ -173,6 +214,20 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
     def test_decode_loads_report_a_full_host_pool_holding_a_ready_request(self):
         loads = self.decode_loads(host_pool_blocked=True)
         self.assertEqual(loads.disaggregation.decode_host_pool_blocked, 1)
+
+    def test_gang_moments_are_reported_by_the_gang_leader_once_it_stepped(self):
+        """Only attention-DP rank 0 keeps gang moments, and like the rank's
+        own moments they are absent until the first counted step."""
+        for gang, expected in (
+            ([2.0, 32.0, 62500.0, 544.0, 1e6], [2.0, 32.0, 62500.0, 544.0, 1e6]),
+            ([0.0] * 5, None),
+            (None, None),
+        ):
+            with self.subTest(gang=gang):
+                loads = self.get_full_loads(
+                    get_decode_moment_gang_totals=lambda gang=gang: gang
+                )
+                self.assertEqual(loads.decode_moments_gang, expected)
 
     def get_loads_with_used_tokens(self, inquirer, num_used_tokens):
         inquirer = replace(

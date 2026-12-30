@@ -30,11 +30,11 @@ This section provides deployment configurations optimized for different hardware
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, quantization method, and capabilities. SGLang supports serving GLM-5.1 on NVIDIA H100, H200, B300, GB300, and AMD MI300X/MI325X/MI355X GPUs. For Ascend Atlas 800I A3 NPUs, see [Ascend NPU Deployment](#ascend-npu-deployment) below.
 
-import { GLM51Deployment } from '/src/snippets/autoregressive/glm-51-deployment.jsx'
+import { config as glm51Config } from "/src/snippets/configs/zai-org/glm-51.jsx";
 import { Deployment } from '/src/snippets/_deployment.jsx'
 import { config as ascendConfig } from '/src/snippets/configs/zai-org/glm-5.1-ascend.jsx'
 
-<GLM51Deployment />
+<Deployment config={glm51Config} />
 
 <Warning>
   All recipes here run the DSA indexer top-k on the default `--dsa-topk-backend sgl-kernel`. Other top-k backend choices have not been fully validated on GLM-5.1.
@@ -48,8 +48,8 @@ GLM-5.1 also runs on **Atlas 800I A3** with the msModelSlim W4A8 checkpoint. One
 
 | Deployment | Hardware | What it starts | Best-practice entry |
 | --- | --- | --- | --- |
-| **PD Mixed** | 2 × A3 (32 dies) | one server that both prefills and decodes | [W4A8 16P 3.5k+1.5k, TPOT 50 ms](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1#glm-5-1-w4a8-16p-in3k5-out1k5-50ms) |
-| **PD Disagg · Prefill** + **PD Disagg · Decode** | 4 × A3 (64 dies) | a 1P1D pair — one two-node server per role — fronted by a router | [W4A8 1P1D 32P 65k+1.5k (90% prefix cache hit rate), TPOT 25 ms](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1#glm-5-1-w4a8-1p1d-32p-in65k-out1k5-prefix90-25ms) |
+| **PD Mixed** | 2 × A3 (32 dies) | one server that both prefills and decodes | [W4A8 16Cards 3.5k+1.5k, TPOT 50ms](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1#glm-5-1-w4a8-16cards-in3k5-out1k5-50ms) |
+| **PD Disagg · Prefill** + **PD Disagg · Decode** | 4 × A3 (64 dies) | a 1P1D pair — one two-node server per role — fronted by a router | [W4A8 1P1D 32Cards 65k+1.5k (90% prefix cache hit rate), TPOT 25ms](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1#glm-5-1-w4a8-1p1d-32cards-in65k-out1k5-prefix90-25ms) |
 
 <Deployment config={ascendConfig} />
 

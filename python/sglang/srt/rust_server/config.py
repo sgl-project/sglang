@@ -23,6 +23,7 @@ from sglang.srt.entrypoints.v1_loads import (
     _num_accelerators_per_dp_rank,
 )
 from sglang.srt.environ import envs
+from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.load_snapshot import ShmLoadSnapshotWriter
 from sglang.srt.managers.utils import compute_num_reserved_tokens
 from sglang.srt.mem_cache.hicache_storage import PoolName
@@ -63,6 +64,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# The choices of ``--log-requests-level``.
+LOG_REQUESTS_LEVELS = (0, 1, 2, 3)
+
 
 def _build_server_args(
     scheduler: Scheduler,
@@ -94,6 +98,7 @@ def _build_server_args(
         "prefill": ext.DisaggregationMode.Prefill,
         "decode": ext.DisaggregationMode.Decode,
     }[get_disagg().disaggregation_mode]
+    kv_event_block_size = scheduler.page_size * get_parallel().dcp_size
     deployment_info = {
         "disaggregation_bootstrap_port": get_disagg().disaggregation_bootstrap_port,
         "node_rank": get_parallel().node_rank,
@@ -129,7 +134,11 @@ def _build_server_args(
         # initialized KV publisher directly instead of calling get_init_info()
         # on a partially initialized scheduler.
         "kv_event_sources": scheduler.kv_events_publisher.local_kv_event_sources(
-            scheduler.page_size * get_parallel().dcp_size
+            kv_event_block_size
+        ),
+        # Private to this process: the listener reports only the gRPC stream.
+        "kv_event_relay": scheduler.kv_events_publisher.local_kv_event_relay(
+            kv_event_block_size
         ),
         # Every Rust listener of the deployment (`RustServer.gather_server_endpoints`).
         "rust_server_endpoints": scheduler.rust_server_endpoints,
@@ -165,6 +174,30 @@ def _build_server_args(
             if get_serving().enable_http2
             else None
         ),
+        tls=(
+            ext.TlsConfig(
+                port=get_serving().ssl_port,
+                certfile=get_serving().ssl_certfile,
+                keyfile=get_serving().ssl_keyfile,
+                client_auth=(
+                    ext.TlsClientAuth(
+                        ca_certs=get_serving().ssl_ca_certs,
+                        allowed_client_identities=list(
+                            get_serving().ssl_allowed_client_identities
+                        ),
+                    )
+                    if get_serving().ssl_client_auth == "required"
+                    else None
+                ),
+                refresh=get_serving().enable_ssl_refresh,
+            )
+            if get_serving().ssl_port is not None
+            else None
+        ),
+        plaintext_listener_routes={
+            "all": ext.PlaintextListenerRoutes.All,
+            "probe": ext.PlaintextListenerRoutes.Probe,
+        }[get_serving().plaintext_listener_routes],
         grpc_port=get_serving().grpc_port,
         grpc_response_timeout_secs=get_serving().grpc_response_timeout_secs,
         api_key=get_serving().api_key,
@@ -181,6 +214,7 @@ def _build_server_args(
         enable_cache_report=get_serving().enable_cache_report,
         tokenizer_worker_num=get_serving().tokenizer_worker_num,
         detokenizer_worker_num=get_serving().detokenizer_worker_num,
+        tokenizer_backend=get_serving().tokenizer_backend,
         skip_tokenizer_init=get_serving().skip_tokenizer_init,
         skip_server_warmup=get_serving().skip_server_warmup,
         vlm_warmup_image_base64=vlm_warmup_image_base64,
@@ -195,6 +229,9 @@ def _build_server_args(
         ),
         enable_request_header_overrides=envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get(),
         enable_request_decompression=envs.SGLANG_ENABLE_REQUEST_DECOMPRESSION.get(),
+        mm_family_admission_high_water=envs.SGLANG_MM_FAMILY_ADMISSION_HIGH_WATER.get(),
+        mm_queue_capacity=envs.SGLANG_MM_QUEUE_CAPACITY.get(),
+        mm_queue_full_shed=envs.SGLANG_MM_QUEUE_FULL_SHED.get(),
         incremental_streaming_output=get_serving().incremental_streaming_output,
         disaggregation_mode=disaggregation_mode,
         model_config=ext.ModelConfig(
@@ -258,7 +295,11 @@ def _build_server_args(
         deployment_info=json.dumps(deployment_info),
         launch_server_info=_launch_server_info(scheduler),
         launch_model_info=json.dumps(
-            msgspec_to_builtins(build_model_info_fields(mc, scheduler.server_args)),
+            msgspec_to_builtins(
+                build_model_info_fields(
+                    mc, scheduler.server_args, mm_processor=scheduler._mm_processor
+                )
+            ),
             default=str,
         ),
         load_snapshot_path=shm_writer.path if shm_writer else None,
@@ -269,20 +310,7 @@ def _build_server_args(
         metrics=(
             _build_metrics_config(ext) if get_observability().enable_metrics else None
         ),
-        request_log=(
-            ext.RequestLogConfig(
-                **request_log_settings(
-                    get_observability().log_requests_level,
-                    request_class,
-                    get_observability().log_requests_format,
-                ),
-                **_request_log_targets(
-                    get_observability().log_requests_target, port_offset
-                ),
-            )
-            if get_observability().log_requests
-            else None
-        ),
+        **_request_logging(ext, request_class or GenerateReqInput, port_offset),
         crash_dump=bool(get_observability().crash_dump_folder),
         server_added_custom_params=list(server_added_custom_params),
     )
@@ -311,6 +339,48 @@ def vlm_warmup_image_base64(scheduler: Scheduler) -> Optional[str]:
     return _get_vlm_warmup_image_base64(model_info)
 
 
+def _request_logging(
+    ext: ModuleType, request_class: type, port_offset: int
+) -> Dict[str, Any]:
+    """The request log the launch asks for, and what ``/configure_logging``
+    changes it and turns on the request dumps from: every level's settings in
+    both formats, and what a dumped request object holds."""
+    level = get_observability().log_requests_level
+    log_format = get_observability().log_requests_format
+    targets = _request_log_targets(get_observability().log_requests_target, port_offset)
+    modes = {
+        (mode_level, mode_format): ext.RequestLogConfig(
+            **request_log_settings(mode_level, request_class, mode_format), **targets
+        )
+        for mode_level in LOG_REQUESTS_LEVELS
+        for mode_format in ("text", "json")
+    }
+    return dict(
+        request_log=(
+            modes[level, log_format] if get_observability().log_requests else None
+        ),
+        runtime_logging=ext.RuntimeLoggingConfig(
+            log_requests_level=level,
+            json=log_format == "json",
+            modes=[
+                (mode_level, settings) for (mode_level, _), settings in modes.items()
+            ],
+            request_module=request_class.__module__,
+            request_defaults=request_dump_defaults(request_class),
+        ),
+    )
+
+
+def request_dump_defaults(request_class: type) -> List[Tuple[str, str]]:
+    """The attributes of a normalized ``request_class`` request, each with its
+    value as JSON when the client sets none: what a request dump's objects hold
+    beneath the client's own values."""
+    request = request_class(text="")
+    request.normalize_batch_and_arguments()
+    unset = vars(request) | {"rid": None, "text": None}
+    return [(name, json.dumps(value)) for name, value in unset.items()]
+
+
 def request_log_settings(
     level: int, request_class: Optional[type], log_format: str = "text"
 ) -> Dict[str, Any]:
@@ -323,7 +393,6 @@ def request_log_settings(
         ChatCompletionRequest,
         CompletionRequest,
     )
-    from sglang.srt.managers.io_struct import GenerateReqInput
 
     request_class = request_class or GenerateReqInput
     logger = RequestLogger(
@@ -466,6 +535,7 @@ def _build_metrics_config(ext: ModuleType):
         bucket_e2e_request_latency=obs.bucket_e2e_request_latency,
         bucket_prompt_tokens=token_buckets(obs.prompt_tokens_buckets),
         bucket_generation_tokens=token_buckets(obs.generation_tokens_buckets),
+        mount_metrics_route=obs.metrics_server_port is None,
     )
 
 
