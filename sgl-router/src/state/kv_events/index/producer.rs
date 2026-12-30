@@ -209,8 +209,8 @@ impl KvEventIndex {
         // and the consumer would then filter its own copy of that batch as
         // already-reflected, losing a `BlockRemoved` permanently. Reading them
         // first makes the watermark lag the tree instead: the consumer replays
-        // deltas the snapshot already has, and insert/remove are idempotent,
-        // so it converges.
+        // deltas the snapshot already has. That converges,
+        // because a snapshot carries no copy counts: a store it already has is counted once.
         let cursor_by_worker: Vec<(KvWorkerId, i64)> = self
             .cursors
             .lock()

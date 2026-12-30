@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use serde::{Deserialize, Serialize};
 
 use super::{add_tiers, now_millis, shard_of, tally_tiers, HashTree, KvWorkerId, NodeId};
-use super::{TierCounts, Tiers, N_SHARDS, ROOT_ID};
+use super::{StoreCount, TierCounts, Tiers, N_SHARDS, ROOT_ID};
 
 /// One node of a tree snapshot, as produced by
 /// [`HashTree::export_snapshot`] and consumed by
@@ -254,7 +254,7 @@ impl HashTree {
                         continue;
                     };
                     carriers.clear();
-                    carriers.extend(node.workers.iter().map(|(w, tiers)| {
+                    carriers.extend(node.workers.iter().map(|(w, hold)| {
                         let idx = match worker_index.get(w) {
                             Some(&idx) => idx,
                             None => {
@@ -264,7 +264,7 @@ impl HashTree {
                                 idx
                             }
                         };
-                        (idx, tiers.bits())
+                        (idx, hold.tiers.bits())
                     }));
                     // Deterministic order; tiers ride along.
                     carriers.sort_unstable();
@@ -421,8 +421,12 @@ impl HashTree {
                             if tiers.is_empty() {
                                 continue;
                             }
-                            let added =
-                                add_tiers(&mut node.workers, &worker_table[w as usize], tiers);
+                            let added = add_tiers(
+                                &mut node.workers,
+                                &worker_table[w as usize],
+                                tiers,
+                                StoreCount::Uncounted,
+                            );
                             tally_tiers(&mut booked[w as usize], added);
                         }
                         node.last_used.store(now, Ordering::Relaxed);
@@ -535,7 +539,8 @@ mod tests {
             restored.prefix_depths(None, &extended),
             HashMap::from([(worker.clone(), 3)])
         );
-        // An idempotent replay must not keep credit after its removal.
+        // Idempotent replays must not keep credit after their removal.
+        restored.store_event(&worker, &event);
         restored.store_event(&worker, &event);
         restored.remove_event(&worker, &[100, 101, 102], Tiers::ALL);
         assert!(restored.prefix_depths(None, &extended).is_empty());

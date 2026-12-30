@@ -1426,6 +1426,7 @@ fn apply_batch(
         let lost = (seq - p - 1) as u64;
         if lost > 0 {
             tally.record_lost_batches(lost);
+            tree.forget_copies(worker);
             warn!(
                 worker = ?worker,
                 seq,
