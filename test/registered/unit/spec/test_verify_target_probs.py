@@ -9,7 +9,7 @@ and the probability values are the same."""
 import math
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -18,7 +18,7 @@ import torch.nn.functional as F
 import sglang.kernels.ops.sampling.topk as topk_ops
 from sglang.kernels.ops.speculative.dspark import dspark_accept
 from sglang.srt.runtime_context import get_context
-from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.speculative.dflash_utils import (
     _adjust_top_p_for_top_k,
@@ -324,6 +324,31 @@ def test_dspark_capture_describes_the_top_p_accept():
             accept_lens=torch.full((bs,), width, device=device),
         )
         torch.testing.assert_close(output.selected_logprobs, drawn[..., token].log())
+
+
+def test_dspark_accept_and_capture_keep_the_tail_of_a_top_p_one_row():
+    """The top-p kernel rounds the tail of a ``top_p=1`` row away."""
+    device = _DEVICES[-1]
+    _skip_unsupported_top_p(device, True)
+    bs, width, vocab = 8, 4, 128256
+    logits = _random_logits(device, bs * width, vocab, seed=53) / 4
+    info = Mock(
+        spec=SamplingBatchInfo,
+        temperatures=torch.ones((bs, 1), device=device),
+        top_ps=torch.tensor([1.0] * (bs - 1) + [0.9], device=device),
+        facts=SamplingFacts(need_top_p=True),
+        sampling_seeds=None,
+        request_filtered_rows=None,
+        sampling_mask_batch_indices=torch.arange(bs, device=device),
+    )
+    drawn = _dspark_accept_target_probs(logits, info, bs=bs, width=width)
+    captured = dspark_verify_target_probs(
+        next_token_logits=logits, sampling_info=info, draft_token_num=width, bs=bs
+    )
+    for probs in (drawn, captured):
+        assert torch.all(probs[:-1] > 0)
+        assert torch.any(probs[-1] == 0)
+    torch.testing.assert_close(drawn, captured)
 
 
 @pytest.mark.skipif(not is_cuda(), reason="the seeded accept is CUDA only")
