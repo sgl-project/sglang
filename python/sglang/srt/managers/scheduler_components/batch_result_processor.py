@@ -1725,11 +1725,11 @@ class SchedulerBatchResultProcessor:
         )
         if not isinstance(masks, list):
             # One committed token: a speculative prefill, or a non-speculative step.
-            selected_logprobs, masks, support_logprobs = (
-                [selected_logprobs],
-                [masks],
-                [support_logprobs],
-            )
+            if num_visible:
+                req.sampling_mask_rows.append(
+                    selected_logprobs, masks, support_logprobs
+                )
+            return
         for token in range(num_visible):
             req.sampling_mask_rows.append(
                 selected_logprobs[token], masks[token], support_logprobs[token]
@@ -1756,11 +1756,12 @@ class SchedulerBatchResultProcessor:
         assert len(batch_indices) == len(num_accept_tokens)
         for row, batch_index in enumerate(batch_indices):
             num_tokens = num_accept_tokens[row]
-            row_lengths = [0] * num_tokens
-            row_support = np.empty((num_tokens, 0), dtype=np.float32)
             if reqs[batch_index].return_sampling_mask:
                 row_lengths = lengths[row][:num_tokens]
                 row_support = next(support_rows)
+            else:
+                row_lengths = [0] * num_tokens
+                row_support = np.empty((num_tokens, 0), dtype=np.float32)
             status = max(statuses[row][:num_tokens])
             status_by_batch[batch_index] = status
             if status == SamplingMaskStatus.OK:
@@ -1823,14 +1824,15 @@ class SchedulerBatchResultProcessor:
             )
         else:
             selected_logprobs = selected_logprobs.tolist()
+            no_support = np.empty(0, dtype=np.float32)
             for row, batch_index in enumerate(batch_indices):
-                status, length = statuses[row], 0
-                row_support = np.empty(0, dtype=np.float32)
+                status = statuses[row]
                 if reqs[batch_index].return_sampling_mask:
-                    length = lengths[row]
-                    row_support = next(support_rows)
-                elif status == SamplingMaskStatus.OVERFLOW:
-                    status = SamplingMaskStatus.OK
+                    length, row_support = lengths[row], next(support_rows)
+                else:
+                    length, row_support = 0, no_support
+                    if status == SamplingMaskStatus.OVERFLOW:
+                        status = SamplingMaskStatus.OK
                 status_by_batch[batch_index] = status
                 if status == SamplingMaskStatus.OK:
                     selected_by_batch[batch_index] = selected_logprobs[row]
