@@ -91,6 +91,223 @@ def _is_sm103_device(device_index: int) -> bool:
     return get_device_capability(device_index) == (10, 3)
 
 
+@lru_cache(maxsize=None)
+def _is_sm100_device(device_index: int) -> bool:
+    return get_device_capability(device_index) == (10, 0)
+
+
+# Pre-tuned B200 (SM100a) W4A8 ClampedRelu2 SwapAB tactics used strictly as a
+# fallback when FlashInfer's AutoTuner has no cached entry for the token bucket
+# (e.g. prefill buckets above decode autotune max_bs, or --disable-flashinfer-autotune).
+# Key: (num_experts, top_k, hidden_size, intermediate_size_per_partition).
+_SM100_W4A8_FALLBACK_TACTICS: dict[
+    tuple[int, int, int, int], dict[int, tuple[Any, ...]]
+] = {
+    # Flash TP4 (512E top-10, H=1536, N_local=1792), 19 buckets (1..32768)
+    (512, 10, 1536, 1792): {
+        1: (16, ((256, 16), (2, 1), False), ((128, 16), (1, 1), False), (8, 8), False),
+        2: (16, ((128, 16), (1, 1), False), ((128, 16), (1, 1), False), (4, 8), True),
+        4: (16, ((256, 16), (2, 1), False), ((256, 16), (2, 1), False), (4, 8), False),
+        8: (16, ((256, 16), (2, 1), False), ((256, 16), (2, 1), False), (8, 8), False),
+        16: (16, ((512, 16), (2, 1), False), ((256, 16), (2, 1), False), (4, 8), False),
+        32: (16, ((512, 16), (2, 1), False), ((512, 16), (2, 1), False), (4, 8), True),
+        64: (16, ((512, 16), (2, 1), False), ((512, 16), (2, 1), False), (4, 4), True),
+        128: (16, ((512, 16), (2, 1), False), ((512, 16), (2, 1), False), (4, 4), True),
+        256: (16, ((512, 16), (2, 1), False), ((512, 16), (2, 1), False), (4, 4), True),
+        512: (16, ((512, 16), (2, 1), False), ((512, 16), (2, 1), False), (4, 4), True),
+        768: (32, ((512, 32), (2, 1), False), ((512, 32), (2, 1), False), (4, 4), True),
+        1024: (
+            32,
+            ((512, 32), (2, 1), False),
+            ((512, 32), (2, 1), False),
+            (4, 4),
+            True,
+        ),
+        2048: (
+            64,
+            ((256, 64), (2, 1), False),
+            ((512, 64), (2, 1), False),
+            (8, 4),
+            True,
+        ),
+        3072: (
+            64,
+            ((512, 64), (2, 1), False),
+            ((256, 64), (2, 1), False),
+            (4, 8),
+            True,
+        ),
+        4096: (
+            128,
+            ((256, 128), (2, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 8),
+            False,
+        ),
+        7168: (
+            128,
+            ((256, 128), (2, 1), False),
+            ((256, 128), (2, 1), False),
+            (8, 8),
+            False,
+        ),
+        8192: (
+            256,
+            ((256, 256), (2, 1), False),
+            ((256, 256), (2, 1), False),
+            (8, 4),
+            True,
+        ),
+        16384: (
+            128,
+            ((256, 128), (2, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 4),
+            True,
+        ),
+        32768: (
+            128,
+            ((256, 128), (2, 1), False),
+            ((256, 128), (2, 1), False),
+            (8, 4),
+            True,
+        ),
+    },
+    # Nano TP1 (512E top-10, H=768, N_local=4096), 23 buckets (1..32768)
+    (512, 10, 768, 4096): {
+        1: (16, ((256, 16), (2, 1), False), ((128, 16), (1, 1), False), (8, 4), False),
+        2: (16, ((128, 16), (1, 1), False), ((256, 16), (2, 1), False), (4, 8), False),
+        4: (16, ((256, 16), (2, 1), False), ((128, 16), (1, 1), False), (4, 4), False),
+        8: (16, ((512, 16), (2, 1), False), ((128, 16), (1, 1), False), (8, 8), False),
+        16: (32, ((256, 32), (2, 1), False), ((128, 32), (1, 1), False), (8, 4), False),
+        32: (16, ((512, 16), (2, 1), False), ((256, 16), (2, 1), False), (8, 4), False),
+        64: (16, ((512, 16), (2, 1), False), ((256, 16), (2, 1), False), (8, 4), False),
+        128: (
+            16,
+            ((512, 16), (2, 1), False),
+            ((256, 16), (2, 1), False),
+            (8, 4),
+            False,
+        ),
+        256: (
+            16,
+            ((512, 16), (2, 1), False),
+            ((256, 16), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+        512: (
+            16,
+            ((512, 16), (2, 1), False),
+            ((256, 16), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+        768: (
+            16,
+            ((512, 16), (2, 1), False),
+            ((256, 16), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+        1024: (
+            32,
+            ((512, 32), (2, 1), False),
+            ((256, 32), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+        1280: (
+            32,
+            ((512, 32), (2, 1), False),
+            ((256, 32), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+        1536: (
+            32,
+            ((512, 32), (2, 1), False),
+            ((256, 32), (2, 1), False),
+            (4, 4),
+            False,
+        ),
+        1792: (
+            64,
+            ((512, 64), (2, 1), False),
+            ((256, 64), (2, 1), False),
+            (8, 4),
+            True,
+        ),
+        2048: (
+            64,
+            ((512, 64), (2, 1), False),
+            ((256, 64), (2, 1), False),
+            (8, 4),
+            True,
+        ),
+        2560: (
+            64,
+            ((512, 64), (2, 1), False),
+            ((256, 64), (2, 1), False),
+            (8, 8),
+            True,
+        ),
+        3072: (
+            64,
+            ((512, 64), (2, 1), False),
+            ((256, 64), (2, 1), False),
+            (8, 8),
+            True,
+        ),
+        3584: (
+            128,
+            ((256, 128), (2, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 4),
+            True,
+        ),
+        4096: (
+            128,
+            ((256, 128), (2, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 4),
+            True,
+        ),
+        8192: (
+            64,
+            ((512, 64), (2, 1), False),
+            ((256, 64), (2, 1), False),
+            (8, 4),
+            True,
+        ),
+        16384: (
+            128,
+            ((256, 128), (2, 1), False),
+            ((256, 128), (2, 1), False),
+            (8, 8),
+            True,
+        ),
+        32768: (
+            128,
+            ((256, 128), (2, 1), False),
+            ((256, 128), (2, 1), False),
+            (4, 4),
+            True,
+        ),
+    },
+}
+
+
+def _w4a8_fallback_tactics_for_device(
+    device_index: int,
+) -> Optional[dict[tuple[int, int, int, int], dict[int, tuple[Any, ...]]]]:
+    if _is_sm103_device(device_index):
+        return _SM103_W4A8_FALLBACK_TACTICS
+    if _is_sm100_device(device_index):
+        return _SM100_W4A8_FALLBACK_TACTICS
+    return None
+
+
 # Pre-tuned GB300 (SM103a) W4A8 ClampedRelu2 SwapAB tactics used strictly as a
 # fallback when FlashInfer's AutoTuner has no cached entry for the token bucket
 # (e.g. prefill buckets above decode autotune max_bs when
@@ -627,7 +844,7 @@ def _resolve_w4a8_fallback_tactic(
     probe_inputs: list[Any],
     seq_len: int,
 ) -> Optional[tuple[Any, ...]]:
-    """Return a pre-tuned SM103a W4A8 tactic only on an AutoTuner cache miss.
+    """Return a pre-tuned Blackwell (SM100a / SM103a) W4A8 tactic only on an AutoTuner cache miss.
 
     Live autotuned winners always take priority; during tuning mode or on any
     cache hit, returns None so ``wrapper.run`` delegates to ``AutoTuner``.
@@ -646,7 +863,8 @@ def _resolve_w4a8_fallback_tactic(
     dev_idx = (
         x.device.index if x.device.index is not None else torch.cuda.current_device()
     )
-    if not _is_sm103_device(dev_idx):
+    tables = _w4a8_fallback_tactics_for_device(dev_idx)
+    if tables is None:
         return None
     shape_key = (
         wrapper.num_experts,
@@ -654,7 +872,7 @@ def _resolve_w4a8_fallback_tactic(
         wrapper.hidden_size,
         wrapper.intermediate_size,
     )
-    table = _SM103_W4A8_FALLBACK_TACTICS.get(shape_key)
+    table = tables.get(shape_key)
     if table is None:
         return None
 
@@ -1054,16 +1272,21 @@ def ensure_cutedsl_wrapper(
             if dev.index is not None
             else (torch.cuda.current_device() if dev.type == "cuda" else -1)
         )
-        layer._cutedsl_wrapper._sm103_w4a8_tactic_eligible = (
+        fallback_tables = (
+            _w4a8_fallback_tactics_for_device(dev_idx) if dev.type == "cuda" else None
+        )
+        layer._cutedsl_wrapper._w4a8_tactic_eligible = (
             quant_mode == "w4a8"
             and swap_ab
             and layer.num_local_experts == layer.num_experts
             and dev.type == "cuda"
-            and _is_sm103_device(dev_idx)
             and not get_exec().deterministic.enable_deterministic_inference
             and (
-                shape_key in _SM103_W4A8_LARGE_M_NO_SWAP_AB_TACTICS
-                or shape_key in _SM103_W4A8_FALLBACK_TACTICS
+                (
+                    _is_sm103_device(dev_idx)
+                    and shape_key in _SM103_W4A8_LARGE_M_NO_SWAP_AB_TACTICS
+                )
+                or (fallback_tables is not None and shape_key in fallback_tables)
             )
         )
 
@@ -1221,7 +1444,7 @@ def fused_experts_none_to_flashinfer_cutedsl_fp4(
     fc2_input_scale = None if quant_info.quant_mode == "w4a16" else quant_info.a2_scale
     run_wrapper = quant_info.wrapper
     tactic = None
-    if getattr(run_wrapper, "_sm103_w4a8_tactic_eligible", False):
+    if getattr(run_wrapper, "_w4a8_tactic_eligible", False):
         probe_inputs = [
             x_fp4,
             x_sf,
