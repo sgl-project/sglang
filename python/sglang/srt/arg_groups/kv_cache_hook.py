@@ -261,8 +261,12 @@ def handle_kv4_compatibility(server_args: Any) -> None:
 
         from sglang.srt.configs.model_config import is_deepseek_dsa
 
-        if not is_deepseek_dsa(model_config_of(server_args).hf_config):
-            raise ValueError("--kv-cache-dtype mxfp4 requires a DSA model.")
+        model_config = model_config_of(server_args)
+        if (
+            not is_deepseek_dsa(model_config.hf_config)
+            or mambaish_config(model_config) is not None
+        ):
+            raise ValueError("--kv-cache-dtype mxfp4 requires a non-hybrid DSA model.")
         if cfg.dcp_size > 1:
             raise ValueError(
                 "--kv-cache-dtype mxfp4 is not supported with --dcp-size > 1."

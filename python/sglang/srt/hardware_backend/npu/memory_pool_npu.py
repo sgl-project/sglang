@@ -2191,8 +2191,6 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
         fp8_cast_on_write: bool = False,
         use_fp4_indexer: bool = False,
         enable_index_k_sharding: bool = False,
-        kv_capability: Optional[PackedQuantKvCapability] = None,
-        indexer_quant_mode: Optional[int] = None,
     ):
         # Accepted for signature compatibility with the in-tree DSATokenToKVPool
         # contract; the NPU indexer kernels manage fp8 latent + fp32 per-tile
@@ -2231,8 +2229,6 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
             index_head_dim=index_head_dim,
             index_page_size=page_size // index_kpool,
             indexer_layer_ids=indexer_layer_ids,
-            kv_capability=kv_capability,
-            indexer_quant_mode=indexer_quant_mode,
             kv_cache_dim=kv_cache_dim,
             index_kpool=index_kpool,
             index_kpool_compress=index_kpool_compress,

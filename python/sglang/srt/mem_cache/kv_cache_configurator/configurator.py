@@ -3229,7 +3229,6 @@ class KVCacheConfigurator:
                     kv_cache_dim=sizing_helpers.calculate_mla_kv_cache_dim(
                         model_config=self.model_config,
                         kv_cache_dtype=self.kv_cache_dtype,
-                        kv_cache_dtype_str=self.kv_cache_dtype_str,
                     ),
                     index_kpool=dsa_index_kpool,
                     index_kpool_compress=get_dsa_index_kpool_compress(
@@ -3350,27 +3349,7 @@ class KVCacheConfigurator:
                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
                 qsa_max_rows_per_request=max_speculative_num_draft_tokens() or 1,
             )
-        if self.kv_cache_dtype_str == "mxfp4":
-            from sglang.srt.hardware_backend.npu.memory_pool_npu import (
-                NPUDSATokenToKVPool,
-                NPUMLATokenToKVPool,
-            )
-            from sglang.srt.mem_cache.kv_cache_dtype import resolve_indexer_quant_mode
-
-            # Use the DSA pool's compact index-K mapping for KPool as well.
-            if full_pool_class is NPUMLATokenToKVPool:
-                full_pool_class = NPUDSATokenToKVPool
-            full_pool_class = partial(
-                full_pool_class,
-                indexer_quant_mode=resolve_indexer_quant_mode(
-                    self.server_args.indexer_kv_cache_dtype,
-                    self.kv_cache_dtype,
-                    main_kv_cache_dtype_str=self.kv_cache_dtype_str,
-                    kpool_compressed=extra_args["index_kpool"] > 1
-                    and extra_args["index_kpool_compress"],
-                ),
-            )
-        if self.kv_cache_dtype_str in ("hif8", "mxfp4"):
+        if self.kv_cache_dtype_str == "hif8":
             from sglang.srt.hardware_backend.npu.kv_capability import (
                 resolve_npu_kv_capability,
             )
