@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
 import math
+import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, List
 
@@ -37,6 +38,7 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.utils.device import is_sm120
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
@@ -515,6 +517,65 @@ def _build_checkpoint_weight_schema(layer_config: dict[str, Any]):
     return schema
 
 
+def _humming_prefix_candidates(prefix: str) -> tuple[str, ...]:
+    candidates = [prefix]
+    if prefix.endswith(".lm_head"):
+        candidates.append("lm_head")
+    if prefix.startswith("language_model.model."):
+        tail = prefix[len("language_model.model.") :]
+        candidates.append("model.language_model." + tail)
+        candidates.append("model." + tail)
+    elif prefix.startswith("model.language_model."):
+        tail = prefix[len("model.language_model.") :]
+        candidates.append("language_model.model." + tail)
+        candidates.append("model." + tail)
+    elif prefix.startswith("model."):
+        tail = prefix[len("model.") :]
+        candidates.append("model.language_model." + tail)
+    return tuple(dict.fromkeys(candidates))
+
+
+def _is_mixed_modelopt_cfg(config: dict[str, Any]) -> bool:
+    return (
+        config.get("quant_method") in ("modelopt", "modelopt_mixed")
+        and str(config.get("quant_algo", "")).upper() == "MIXED_PRECISION"
+    )
+
+
+def _resolve_mixed_modelopt_layer(
+    config: dict[str, Any], prefix: str, key: str
+) -> dict[str, Any] | None:
+    quantized_layers = config.get("quantized_layers") or {}
+    if not quantized_layers:
+        return None
+    matched_target = None
+    layer_info = None
+    for cand in _humming_prefix_candidates(prefix):
+        if cand in quantized_layers:
+            matched_target = cand
+            layer_info = quantized_layers[cand]
+            break
+    if layer_info is None:
+        return None
+    if str(layer_info.get("quant_algo", "")).upper() != "NVFP4":
+        return None
+    for group_cfg in (config.get("config_groups") or {}).values():
+        targets = group_cfg.get("targets") or []
+        if matched_target in targets or any(
+            c in targets for c in _humming_prefix_candidates(prefix)
+        ):
+            sub = group_cfg.get(key)
+            if sub is None:
+                return None
+            out = dict(sub)
+            out["quant_method"] = "modelopt"
+            out["quant_algo"] = "NVFP4"
+            if "group_size" in layer_info:
+                out["group_size"] = layer_info["group_size"]
+            return out
+    return None
+
+
 class HummingConfig(QuantizationConfig):
     packed_modules_mapping = {}
 
@@ -609,6 +670,12 @@ class HummingConfig(QuantizationConfig):
         if self.is_layer_skipped(config, prefix):
             return None
 
+        if _is_mixed_modelopt_cfg(config):
+            resolved = _resolve_mixed_modelopt_layer(config, prefix, "weights")
+            if resolved is None:
+                return None
+            return _build_checkpoint_weight_schema(resolved)
+
         if "config_groups" in config:
             group_config = compressed_tensors_get_config(config, "weights")
             if group_config is None:
@@ -632,6 +699,16 @@ class HummingConfig(QuantizationConfig):
     def get_layer_input_schema(self, config: dict[str, Any], prefix: str):
         if self.is_layer_skipped(config, prefix):
             return None
+        if _is_mixed_modelopt_cfg(config):
+            resolved = _resolve_mixed_modelopt_layer(
+                config, prefix, "input_activations"
+            )
+            if resolved is None:
+                resolved = _resolve_mixed_modelopt_layer(config, prefix, "weights")
+            if resolved is None:
+                return None
+            _lazy_import_humming()
+            return BaseInputSchema.from_config(resolved)
         if "config_groups" in config:
             group_config = compressed_tensors_get_config(config, "input_activations")
             if group_config is None and config["quant_method"] == "modelopt":
@@ -731,6 +808,18 @@ class HummingConfig(QuantizationConfig):
 
             if force_weight_schema is not None and force_input_schema is None:
                 force_input_schema = HummingInputSchema()
+            elif force_input_schema is None and is_sm120():
+                w_algo = getattr(weight_schema, "quant_algo", "").lower()
+                w_method = getattr(weight_schema, "quant_method", "").lower()
+                if (
+                    w_algo == "nvfp4"
+                    and os.environ.get("SGLANG_HUMMING_NVFP4_W4A16", "0") == "1"
+                ) or (
+                    w_method == "fp8"
+                    and os.environ.get("SGLANG_HUMMING_FP8_W8A16", "1") == "1"
+                ):
+                    _lazy_import_humming()
+                    force_input_schema = HummingInputSchema()
 
             return HummingLayerQuantizationConfig(
                 weight_schema=weight_schema,
