@@ -484,6 +484,7 @@ class TestUnifiedRadixCacheEventPlumbing(CustomTestCase):
         cache.hicache_storage_pass_prefix_keys = False
         cache._build_sidecar_transfers = lambda *args: []
         cache.inc_host_lock_ref = MagicMock()
+        cache.dec_host_lock_ref = MagicMock()
         cache.ongoing_backup = {}
         cache._backup_requested_tokens = {}
         cache.page_size = 2
@@ -536,6 +537,10 @@ class TestUnifiedRadixCacheEventPlumbing(CustomTestCase):
                     [5, 6, 7, 8],
                     last_hash="0b" * 32,
                     matched_prefix_tokens=[1, 2],
+                )
+                # A declined submission leaves the anchor with the caller.
+                cache.dec_host_lock_ref.assert_called_once_with(
+                    0, cache.inc_host_lock_ref.return_value.to_dec_params.return_value
                 )
                 kwargs = controller.submit_prefetch.call_args.kwargs
                 self.assertNotIn("kv_event_metadata", kwargs)

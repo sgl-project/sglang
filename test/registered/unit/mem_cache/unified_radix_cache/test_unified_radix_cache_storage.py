@@ -1931,18 +1931,17 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
             storage_dir=storage_dir,
             prefetch_threshold=threshold,
         )
-        decode = SimpleNamespace(
-            scheduler=SimpleNamespace(enable_decode_hicache=True), tree_cache=cons
-        )
+        decode = DecodeHiCachePreallocMixin()
+        decode.scheduler = SimpleNamespace(enable_decode_hicache=True)
+        decode.tree_cache = cons
         for stored, promised in ((short_hit, 0), (long_hit, len(long_hit))):
             req = self._make_req(cons_rtp)
             req.origin_input_ids = array("q", stored + list(range(5000, 5016)))
             result = match_kv_cache(req, cons, req.origin_input_ids)
-            match = DecodeHiCachePreallocMixin._build_decode_prefix_match(
-                decode, req, result
-            )
-            self.assertEqual(match.l3_storage_hit_length, len(stored))
-            DecodeHiCachePreallocMixin._start_hicache_prefetch(decode, req, match)
+            match = decode._build_decode_prefix_match(req, result)
+            self.assertEqual(match.available_l3_storage_hit_length, len(stored))
+            self.assertEqual(match.l3_storage_hit_length, promised)
+            decode._start_hicache_prefetch(req, match)
             self.assertEqual(match.decode_prefix_len, promised)
             if promised:
                 self._run_prefetch_to_completion(cons, req.cache_request_handle)

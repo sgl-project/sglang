@@ -40,6 +40,7 @@ from sglang.srt.disaggregation.common.messages import (
     KvStatus,
     StagingReq,
     StagingRsp,
+    TimedKvStatus,
     Watermark,
     WireAuxData,
 )
@@ -4333,7 +4334,12 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
                 )
 
         manager.kv_args.dsa_kv_format = "raw_fp8:512:64"
-        for version in (LEGACY_WIRE, self.HV1_TV1, WireVersion(1, 2)):
+        for version in (
+            LEGACY_WIRE,
+            self.HV1_TV1,
+            WireVersion(1, 2),
+            WireVersion(1, 3),
+        ):
             with self.subTest(version=version):
                 info = manager._parse_prefill_inbound(
                     manager.build_registration_frames(version=version)
@@ -4626,7 +4632,12 @@ class TestNixlWireHv1Tv1(_RegistrationWireTests, CustomTestCase):
         export. Change either with a new Transport Ver."""
         self.assertEqual(
             NixlKVManager.wire_bodies,
-            {**common_v1.shared_bodies(1), **common_v1.shared_bodies(2)},
+            {
+                **common_v1.shared_bodies(1),
+                **common_v1.shared_bodies(2),
+                **common_v1.shared_bodies(3),
+                (MsgType.KV_STATUS, 3): TimedKvStatus,
+            },
         )
         self.assertEqual(
             {

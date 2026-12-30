@@ -63,6 +63,7 @@ from sglang.srt.disaggregation.common.messages import (
     KvStatus,
     StagingReq,
     StagingRsp,
+    TimedKvStatus,
     Watermark,
     WireChunkReady,
     WireError,
@@ -271,13 +272,24 @@ class SendRecord:
     page move can tell when the engine is done with one send's rows; and the
     sends held until decode's transfer info is complete."""
 
-    __slots__ = ("queued", "finished", "held", "dropped_for_decode_prefix")
+    __slots__ = (
+        "queued",
+        "finished",
+        "held",
+        "dropped_for_decode_prefix",
+        "kv_transfer_duration_s",
+    )
 
     def __init__(self) -> None:
         self.queued = 0
         self.finished = 0
         self.held: Optional[list] = None
         self.dropped_for_decode_prefix = False
+        self.kv_transfer_duration_s = 0.0
+
+    def record_kv_send(self, started_at: float) -> None:
+        # All chunks of a room run serially on the same transfer worker.
+        self.kv_transfer_duration_s += time.perf_counter() - started_at
 
 
 _DEFERRED_ALLOCATION_STATE_TYPES = frozenset(
@@ -358,6 +370,7 @@ def _new_success_times(
 class CommonKVManager(BaseKVManager):
     # Header Ver -> inclusive (min, max) Transport Ver this transport speaks
     # under it; a transport adds Header Ver 1 (hv1) once it gains an hv1 codec.
+    timed_status_version: Optional[int] = None
     supported_versions: SupportedVersions = LEGACY_VERSIONS
     # (Msg Type, Transport Ver) -> body struct of each hv1 message it speaks.
     wire_bodies: Dict[Tuple[MsgType, int], type] = {}
@@ -445,6 +458,19 @@ class CommonKVManager(BaseKVManager):
             self.supported_versions,
             envs.SGLANG_DISAGGREGATION_MAX_HEADER_VER.get(),
         )
+        # Only adaptive decode requests the timed status. Prefill can serve
+        # both versions on the same worker, including during a rolling upgrade.
+        if (
+            disaggregation_mode == DisaggregationMode.DECODE
+            and self.timed_status_version is not None
+            and 1 in self.supported_versions
+            and envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.get().strip().lower()
+            != "auto"
+        ):
+            self.supported_versions = {
+                **self.supported_versions,
+                1: (1, self.timed_status_version - 1),
+            }
         self.wire_codec = WireCodec(
             transport=TransportId[self.transfer_backend.upper()],
             versions=self.supported_versions,
@@ -618,7 +644,7 @@ class CommonKVManager(BaseKVManager):
             self.session_pool: Dict = defaultdict(requests.Session)
             self.session_pool_lock = threading.Lock()
             self.addr_to_rooms_tracker: Dict[str, Set[int]] = defaultdict(set)
-            self.prefill_response_tracker: Dict[int, Set[int]] = {}
+            self.prefill_response_tracker: Dict[int, Dict[int, Optional[float]]] = {}
             # Deferred KV release: room -> current generation and ranks that
             # ACKed. The generation rejects an old request's late ACK after room
             # reuse.
@@ -1572,15 +1598,22 @@ class CommonKVManager(BaseKVManager):
         version: WireVersion = LEGACY_WIRE,
     ) -> List[bytes]:
         if version.header_ver > 0:
-            return self.wire_codec.encode(
-                KvStatus(
-                    room=bootstrap_room,
-                    status=int(status),
-                    prefill_rank=self._prefill_unique_rank(),
-                    failure_reason=failure_reason,
-                ),
-                version=version,
-            )
+            rank = self._prefill_unique_rank()
+            if version.transport_ver == self.timed_status_version:
+                record = (self._send_records or {}).get(bootstrap_room)
+                duration_s = None
+                if (
+                    status == KVPoll.Success
+                    and record is not None
+                    and not self.enable_staging
+                ):
+                    duration_s = record.kv_transfer_duration_s or None
+                body = TimedKvStatus(
+                    bootstrap_room, int(status), rank, failure_reason, duration_s
+                )
+            else:
+                body = KvStatus(bootstrap_room, int(status), rank, failure_reason)
+            return self.wire_codec.encode(body, version=version)
         parts = [
             str(bootstrap_room).encode("ascii"),
             str(int(status)).encode("ascii"),
@@ -1623,6 +1656,11 @@ class CommonKVManager(BaseKVManager):
             status=status.status,
             prefill_rank=status.prefill_rank,
             failure_reason=status.failure_reason,
+            kv_transfer_duration_s=(
+                status.kv_transfer_duration_s
+                if isinstance(status, TimedKvStatus)
+                else None
+            ),
         )
 
     def send_kv_status_message(
@@ -1780,6 +1818,7 @@ class CommonKVManager(BaseKVManager):
         status: int,
         prefill_rank: int,
         failure_reason: Optional[str] = None,
+        kv_transfer_duration_s: Optional[float] = None,
     ) -> None:
         """Decode-side handling of one prefill rank's bootstrap/transfer status."""
         if bootstrap_room not in self.request_status:
@@ -1801,7 +1840,12 @@ class CommonKVManager(BaseKVManager):
             expected_response_num = self.required_prefill_response_num_table.get(
                 bootstrap_room
             )
-            completed_ranks.add(prefill_rank)
+            if (
+                kv_transfer_duration_s is not None
+                and not 0 < kv_transfer_duration_s < float("inf")
+            ):
+                kv_transfer_duration_s = None
+            completed_ranks.setdefault(prefill_rank, kv_transfer_duration_s)
             if expected_response_num is None:
                 logger.warning(
                     "No expected prefill response count for room %s, prefill rank %s",
@@ -3700,7 +3744,7 @@ class CommonKVReceiver(BaseKVReceiver):
             self.conclude_state = KVPoll.Failed
             return
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].add(self.bootstrap_room)
-        self.kv_mgr.prefill_response_tracker.setdefault(self.bootstrap_room, set())
+        self.kv_mgr.prefill_response_tracker.setdefault(self.bootstrap_room, {})
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Bootstrapping)
 
     def init(self, prefill_dp_rank: int):
@@ -3794,6 +3838,20 @@ class CommonKVReceiver(BaseKVReceiver):
                     )
         except zmq.ZMQError:
             self.abort()
+
+    @property
+    def kv_transfer_duration_s(self) -> Optional[float]:
+        # Parallel senders finish at the slowest rank. A partial sample would
+        # overestimate bandwidth, so skip it if any rank omitted timing.
+        responses = self.kv_mgr.prefill_response_tracker.get(self.bootstrap_room)
+        if (
+            not responses
+            or len(responses)
+            != self.kv_mgr.required_prefill_response_num_table.get(self.bootstrap_room)
+            or None in responses.values()
+        ):
+            return None
+        return max(responses.values())
 
     def _dropped_aux_row(self) -> bool:
         rooms = self.kv_mgr._dropped_aux_rooms

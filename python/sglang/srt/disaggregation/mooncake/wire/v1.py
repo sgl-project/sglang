@@ -28,10 +28,13 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 from sglang.srt.disaggregation.mooncake.wire.legacy import AuxData
 
 TRANSPORT_VER = 1
+TIMED_STATUS_VER = 2
 
 BODIES = {
     **common_v1.shared_bodies(TRANSPORT_VER),
     (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
+    **common_v1.timed_status_bodies(TIMED_STATUS_VER),
+    (MsgType.AUX_DATA, TIMED_STATUS_VER): WireAuxData,
 }
 
 

@@ -209,6 +209,10 @@ class CacheOperation:
         return self.priority < other.priority
 
 
+class UnfinishedLoadError(RuntimeError):
+    """A submitted host-to-device copy could not be drained after an error."""
+
+
 class HiCacheAck(NamedTuple):
     start_event: device_module.Event
     finish_event: device_module.Event
@@ -1364,24 +1368,33 @@ class HiCacheController:
             transfer_layer_id_max=self.transfer_layer_id_max,
         )
 
-        if self.kv_storage is not None:
-            self.kv_storage.record_host_transfer(
-                completion.finish_event, transfers, writes=True
-            )
-            # The submitted copy now orders moves of the rows it loads into.
-            self.kv_storage.end_load_reservations()
+        try:
+            if self.kv_storage is not None:
+                self.kv_storage.record_host_transfer(
+                    completion.finish_event, transfers, writes=True
+                )
+                # The submitted copy now orders moves of the rows it loads into.
+                self.kv_storage.end_load_reservations()
 
-        self.ack_load_queue.append(
-            HiCacheAck(
-                start_event=completion.start_event,
-                finish_event=completion.finish_event,
-                node_ids=op.node_ids,
-                num_tokens=len(op.device_indices),
-                timing_enabled=completion.timing_enabled,
-                num_tokens_by_pool=self._num_tokens_by_pool(op),
-                num_bytes=self._transfer_num_bytes(op),
+            self.ack_load_queue.append(
+                HiCacheAck(
+                    start_event=completion.start_event,
+                    finish_event=completion.finish_event,
+                    node_ids=op.node_ids,
+                    num_tokens=len(op.device_indices),
+                    timing_enabled=completion.timing_enabled,
+                    num_tokens_by_pool=self._num_tokens_by_pool(op),
+                    num_bytes=self._transfer_num_bytes(op),
+                )
             )
-        )
+        except Exception:
+            # The copy outlives submission. Before handing its rows back to
+            # rollback, drain this batch even if we could not publish its ACK.
+            try:
+                completion.finish_event.synchronize()
+            except Exception as exc:
+                raise UnfinishedLoadError("Could not drain submitted KV load") from exc
+            raise
         return producer_id
 
     def evict_host(self, host_indices: torch.Tensor, backup_only: bool = True) -> int:

@@ -25,6 +25,8 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     PrefillServerInfo,
 )
+from sglang.srt.disaggregation.common.header import TransportId, WireCodec
+from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
 from sglang.srt.disaggregation.common.staging_handler import DecodeStagingHandler
 from sglang.srt.disaggregation.decode import _AsyncMetadataSender
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -730,7 +732,76 @@ class TestCommonReceiverLifecycle(CustomTestCase):
             bootstrap_room=17, status=KVPoll.Success, prefill_rank=4
         )
         self.assertEqual(receiver.poll(), KVPoll.Success)
-        self.assertEqual(manager.prefill_response_tracker[17], {3, 4})
+        self.assertEqual(set(manager.prefill_response_tracker[17]), {3, 4})
+        self.assertIsNone(receiver.kv_transfer_duration_s)
+
+    def test_kv_status_excludes_time_between_chunks(self):
+        for cls, transport in (
+            (MooncakeKVManager, TransportId.MOONCAKE),
+            (NixlKVManager, TransportId.NIXL),
+        ):
+            timed = cls.timed_status_version
+            for version in (
+                LEGACY_WIRE,
+                WireVersion(1, timed - 1),
+                WireVersion(1, timed),
+            ):
+                with self.subTest(transport=transport, version=version):
+                    sender, manager = _manager(cls), _manager(cls)
+                    sender._prefill_unique_rank = lambda: 3
+                    sender.wire_codec = manager.wire_codec = WireCodec(
+                        transport=transport,
+                        versions=cls.supported_versions,
+                        bodies=cls.wire_bodies,
+                    )
+                    receiver = CommonKVReceiver(manager, "prefill:8998", 17)
+                    manager.required_prefill_response_num_table[17] = 1
+                    manager.update_status(17, KVPoll.WaitingForInput)
+                    record = sender.send_record(17)
+                    # Two sends of 2 ms and 3 ms, with suffix computation between them.
+                    with patch(
+                        "sglang.srt.disaggregation.common.conn.time.perf_counter",
+                        side_effect=[1.002, 10.003],
+                    ):
+                        record.record_kv_send(1.0)
+                        record.record_kv_send(10.0)
+                    frames = sender._encode_kv_status_message(
+                        bootstrap_room=17,
+                        status=KVPoll.Success,
+                        failure_reason=None,
+                        version=version,
+                    )
+                    manager._on_decode_inbound(manager._parse_decode_inbound(frames))
+                    self.assertEqual(receiver.poll(), KVPoll.Success)
+                    if version.transport_ver == timed:
+                        self.assertAlmostEqual(receiver.kv_transfer_duration_s, 0.005)
+                    else:
+                        self.assertIsNone(receiver.kv_transfer_duration_s)
+                    receiver.clear()
+                    self.assertIsNone(receiver.kv_transfer_duration_s)
+
+    def test_kv_duration_requires_all_ranks_and_uses_slowest(self):
+        for slow, expected in (
+            (None, None),
+            (0.0, None),
+            (-0.1, None),
+            (float("nan"), None),
+            (float("inf"), None),
+            (0.008, 0.008),
+        ):
+            receiver, manager = self._make_receiver()
+            manager.required_prefill_response_num_table[17] = 2
+            for rank, duration in ((3, 0.005), (3, 0.030), (4, slow)):
+                manager.apply_prefill_status(
+                    bootstrap_room=17,
+                    status=KVPoll.Success,
+                    prefill_rank=rank,
+                    kv_transfer_duration_s=duration,
+                )
+                if rank == 3:
+                    self.assertIsNone(receiver.kv_transfer_duration_s)
+            self.assertEqual(receiver.poll(), KVPoll.Success)
+            self.assertEqual(receiver.kv_transfer_duration_s, expected)
 
     def test_chunk_ready_round_trip(self):
         _, manager = self._make_receiver()

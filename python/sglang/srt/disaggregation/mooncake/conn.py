@@ -278,7 +278,8 @@ def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
-    supported_versions = {0: (0, 0), 1: (1, 1)}
+    timed_status_version = mooncake_v1.TIMED_STATUS_VER
+    supported_versions = {0: (0, 0), 1: (1, timed_status_version)}
     wire_bodies = mooncake_v1.BODIES
 
     # Implements teardown() below, so runtime PD role switching is supported.
@@ -3783,11 +3784,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             layout
                         )
-                        if (
-                            len(kv_chunk.prefill_kv_indices) == 0
-                            or not self.kv_args.kv_data_ptrs
-                            or skip_kv
-                        ):
+                        has_payload = (
+                            len(kv_chunk.prefill_kv_indices) > 0
+                            and bool(self.kv_args.kv_data_ptrs)
+                            and not skip_kv
+                        )
+                        kv_start = time.perf_counter() if has_payload else None
+                        if not has_payload:
                             ret = 0
                         elif is_dcp_transfer:
                             pack_buffer = (
@@ -3889,6 +3892,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             )
                             break
 
+                        if kv_start is not None and kv_chunk.send_record is not None:
+                            kv_chunk.send_record.record_kv_send(kv_start)
                         if kv_chunk.is_last_chunk:
                             # Without group sharing, each layer-split rank owns
                             # index-K that every decode rank needs.

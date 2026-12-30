@@ -30,6 +30,7 @@ def _stage(first_rank: bool, succeeded, failed, prev=None):
     """A PP stage whose own receivers report `succeeded` / `failed` rids."""
     return SimpleNamespace(
         pp_group=SimpleNamespace(is_first_rank=first_rank),
+        enable_decode_hicache=False,
         disagg_decode_transfer_queue=SimpleNamespace(
             queue=decode_queue(ListKind.PD_RECEIVING)
         ),

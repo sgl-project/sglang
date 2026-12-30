@@ -392,7 +392,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     # ABORT handler defers the ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
     enable_unified_memory: bool = False
-    supported_versions = {0: (0, 0), 1: (1, 2)}
+    timed_status_version = nixl_v1.TIMED_STATUS_VER
+    supported_versions = {0: (0, 0), 1: (1, timed_status_version)}
     wire_bodies = nixl_v1.BODIES
 
     def __init__(
@@ -1598,6 +1599,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                 )
 
                         src_prefill_kv_indices = kv_chunk.prefill_kv_indices
+                        kv_start = time.perf_counter()
 
                         if (
                             staging_strategy is not None
@@ -1661,6 +1663,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                 chunked_dst_kv_indice,
                             )
 
+                        if not is_dcp_transfer and kv_chunk.send_record is not None:
+                            kv_chunk.send_record.record_kv_send(kv_start)
+
                     if kv_chunk.is_last_chunk:
                         if kv_chunk.prefill_aux_index is None:
                             raise RuntimeError("Missing aux index for last chunk")
@@ -1689,7 +1694,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                             )
 
                 if dcp_reqs and not staging_deferred:
+                    kv_start = time.perf_counter()
                     self._send_kvcache_dcp_windows(kv_chunk, dcp_reqs, worker_index)
+                    if kv_chunk.send_record is not None:
+                        kv_chunk.send_record.record_kv_send(kv_start)
 
                 if staging_deferred:
                     # The chunk stays counted across retries.
