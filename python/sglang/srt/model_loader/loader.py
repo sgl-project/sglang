@@ -740,7 +740,7 @@ class DefaultModelLoader(BaseModelLoader):
             allow_patterns = ["*.pt"]
         elif load_format == LoadFormat.DUMMY:
             raise ValueError(
-                f"DUMMY load_format should use DummyModelLoader and not call _prepare_weights"
+                "DUMMY load_format should use DummyModelLoader and not call _prepare_weights"
             )
         else:
             raise ValueError(f"Unknown load_format: {load_format}")

@@ -3873,18 +3873,30 @@ class KimiK3LinearModel(nn.Module):
             shard_shared = (
                 _replicates_shared_experts() and (config.num_shared_experts or 0) > 0
             )
-            moe_layers = [l for l in range(num_layers) if _is_moe_layer(config, l)]
+            moe_layers = [
+                layer_id
+                for layer_id in range(num_layers)
+                if _is_moe_layer(config, layer_id)
+            ]
             self.dense_dwdp = DenseDwdp(
                 group_size=dwdp_size,
                 kda_layers=(
                     []
                     if tp_only
-                    else [l for l in config.linear_layer_ids if l < num_layers]
+                    else [
+                        layer_id
+                        for layer_id in config.linear_layer_ids
+                        if layer_id < num_layers
+                    ]
                 ),
                 mla_layers=(
                     []
                     if tp_only
-                    else [l for l in config.full_attention_layer_ids if l < num_layers]
+                    else [
+                        layer_id
+                        for layer_id in config.full_attention_layer_ids
+                        if layer_id < num_layers
+                    ]
                 ),
                 shared_expert_layers=moe_layers if shard_shared else (),
                 latent_layers=(

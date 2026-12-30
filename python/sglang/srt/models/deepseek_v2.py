@@ -44,6 +44,10 @@ from sglang.kernels.ops.activation.silu_and_mul_clamp import (
     silu_and_mul_clamp,
     silu_and_mul_contig_post_quant,
 )
+from sglang.kernels.ops.gemm.fused_a_gemm import (
+    fused_a_gemm_weight_eligible,
+    linear_with_fused_a_gemm,
+)
 from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
 from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
@@ -285,11 +289,6 @@ elif _is_npu:
     )
 else:
     pass
-
-from sglang.kernels.ops.gemm.fused_a_gemm import (
-    fused_a_gemm_weight_eligible,
-    linear_with_fused_a_gemm,
-)
 
 logger = logging.getLogger(__name__)
 
