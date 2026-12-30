@@ -85,6 +85,11 @@ def one_rank(*, rank=0, size=1, ep_size=1, stage=0, stages=1, fused_shared=False
         ),
         get_model().override(shared_experts=shared),
         patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True),
+        # DeepSeek's scaled position tables ask for an accelerator. A CPU runner has none.
+        patch(
+            "sglang.srt.layers.rotary_embedding.rope_variant.get_device",
+            return_value="cpu",
+        ),
     ):
         yield
 
