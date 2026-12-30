@@ -299,5 +299,207 @@ class TestFlashinferRunnerDispatchFormats(CustomTestCase):
                         self.assertIs(result.hidden_states, workspace)
 
 
+class TestFlashinferFusedA2AWiring(CustomTestCase):
+    @staticmethod
+    def _make_cutedsl_inputs(runner_mod, wrapper):
+        weight = torch.empty(0)
+        quant_info = runner_mod.CuteDslFp4MoeQuantInfo(
+            w13_weight=weight,
+            w2_weight=weight,
+            w13_weight_sf=weight,
+            w2_weight_sf=weight,
+            w1_alpha=weight,
+            w2_alpha=weight,
+            a1_scale=weight,
+            a2_scale=weight,
+            wrapper=wrapper,
+            quant_mode="w4a4",
+        )
+        hidden = torch.zeros((4, 8), dtype=torch.uint8)
+        scales = torch.zeros((4, 1), dtype=torch.uint8)
+        topk = StandardTopKOutput(
+            torch.ones((4, 2), dtype=torch.float32),
+            torch.zeros((4, 2), dtype=torch.int32),
+            None,
+        )
+        return quant_info, hidden, scales, topk
+
+    def test_cutedsl_forwards_precomputed_routing_and_unfinalized_output(self):
+        from sglang.srt.layers.moe.moe_runner import flashinfer_cutedsl as runner_mod
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+        from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+            FlashinferCombineInput,
+            FlashinferDispatchOutput,
+        )
+
+        class _FakeUnfinalized:
+            def __init__(self, gemm2_output: torch.Tensor):
+                self.gemm2_output = gemm2_output
+
+        captured: dict = {}
+        gemm2_buf = torch.ones((4, 16), dtype=torch.bfloat16)
+
+        def fake_run(**kwargs):
+            captured.update(kwargs)
+            return _FakeUnfinalized(gemm2_buf)
+
+        wrapper = SimpleNamespace(
+            run=fake_run,
+            use_fused_finalize=False,
+            swap_ab=True,
+            get_cached_tile_size=lambda n: 128 if n == 4 else None,
+        )
+        quant_info, hidden, scales, topk = self._make_cutedsl_inputs(
+            runner_mod, wrapper
+        )
+        sentinel_routing = object()
+        learned_tiles: dict[int, int] = {}
+        workspace = torch.full((4, 16), -1.0, dtype=torch.bfloat16)
+        dispatch = FlashinferDispatchOutput(
+            hidden,
+            scales,
+            topk,
+            moe_output=workspace,
+            precomputed_routing=sentinel_routing,
+            return_unfinalized=True,
+            learned_tile_sizes=learned_tiles,
+        )
+        with (
+            patch.object(runner_mod, "use_flashinfer_fused_a2a", True),
+            patch.object(runner_mod, "CuteDslUnfinalizedMoEOutput", _FakeUnfinalized),
+        ):
+            result = runner_mod.fused_experts_flashinfer_to_flashinfer_cutedsl_fp4(
+                dispatch, quant_info, MoeRunnerConfig()
+            )
+
+        self.assertIsInstance(result, FlashinferCombineInput)
+        self.assertIsInstance(result.unfinalized_output, _FakeUnfinalized)
+        self.assertIs(result.hidden_states, gemm2_buf)
+        self.assertIs(captured["precomputed_routing"], sentinel_routing)
+        self.assertTrue(captured["return_unfinalized"])
+        self.assertEqual(learned_tiles, {4: 128})
+        self.assertTrue(bool((workspace == -1.0).all()))
+
+    def test_cutedsl_graceful_fallback_without_flashinfer_fused_a2a(self):
+        from sglang.srt.layers.moe.moe_runner import flashinfer_cutedsl as runner_mod
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+        from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+            FlashinferCombineInput,
+            FlashinferDispatchOutput,
+        )
+
+        captured: dict = {}
+
+        def fake_run(**kwargs):
+            captured.update(kwargs)
+            return torch.full((4, 16), 2.0, dtype=torch.bfloat16)
+
+        quant_info, hidden, scales, topk = self._make_cutedsl_inputs(
+            runner_mod, SimpleNamespace(run=fake_run)
+        )
+        workspace = torch.zeros((4, 16), dtype=torch.bfloat16)
+        dispatch = FlashinferDispatchOutput(
+            hidden,
+            scales,
+            topk,
+            moe_output=workspace,
+            precomputed_routing=object(),
+            return_unfinalized=True,
+            learned_tile_sizes={},
+        )
+        with (
+            patch.object(runner_mod, "use_flashinfer_fused_a2a", False),
+            patch.object(runner_mod, "CuteDslUnfinalizedMoEOutput", None),
+        ):
+            result = runner_mod.fused_experts_flashinfer_to_flashinfer_cutedsl_fp4(
+                dispatch, quant_info, MoeRunnerConfig()
+            )
+
+        self.assertIsInstance(result, FlashinferCombineInput)
+        self.assertIsNone(result.unfinalized_output)
+        self.assertIs(result.hidden_states, workspace)
+        self.assertNotIn("precomputed_routing", captured)
+        self.assertNotIn("return_unfinalized", captured)
+        self.assertTrue(bool((workspace == 2.0).all()))
+
+    def test_dispatcher_combine_routes_unfinalized_output_and_residual_fold(self):
+        """combine() delegates unfinalized outputs to finalize_and_combine_permuted."""
+        from sglang.srt.layers.moe.token_dispatcher import flashinfer as disp_mod
+
+        dispatcher = object.__new__(disp_mod.FlashinferDispatcher)
+        dispatcher.quant_config = {}
+        dispatcher.runner_backend = None
+        dispatcher._shared_fold_ctx = None
+        dispatcher._shared_folded = False
+
+        unfin = SimpleNamespace(
+            gemm2_output=torch.zeros((8, 1024), dtype=torch.bfloat16),
+            expanded_idx_to_permuted_idx=torch.zeros((4, 2), dtype=torch.int32),
+            topk_scales=torch.ones((4, 2), dtype=torch.float32),
+            input_is_expanded=False,
+            enable_pdl=True,
+        )
+        expected_out = torch.ones((2, 1024), dtype=torch.bfloat16)
+        shared = torch.full((2, 1024), 3.0, dtype=torch.bfloat16)
+        calls: list[dict] = []
+
+        for accept_residual in (True, False):
+            with self.subTest(accept_residual=accept_residual):
+                calls.clear()
+
+                def fake_finalize(*args, **kwargs):
+                    calls.append(kwargs)
+                    return expected_out
+
+                dispatcher.active_moe_a2a = SimpleNamespace(
+                    can_finalize_and_combine_permuted=lambda *a, **k: accept_residual,
+                    finalize_and_combine_permuted=fake_finalize,
+                )
+                dispatcher.set_shared_fold_context(shared, None)
+                with patch.object(disp_mod, "use_flashinfer_fused_a2a", True):
+                    out = dispatcher.combine(
+                        disp_mod.FlashinferCombineInput(
+                            hidden_states=unfin.gemm2_output, unfinalized_output=unfin
+                        )
+                    )
+                self.assertIs(out, expected_out)
+                self.assertEqual(len(calls), 1)
+                self.assertIs(calls[0]["residual"], shared if accept_residual else None)
+                self.assertEqual(dispatcher.consume_shared_folded(), accept_residual)
+                self.assertFalse(dispatcher.consume_shared_folded())
+
+    def test_dispatcher_fp4_quant_stash_matches_tensor_identity(self):
+        """Stashed alt-stream FP4 quant is popped only for the exact source tensor."""
+        from sglang.srt.layers.moe.token_dispatcher import flashinfer as disp_mod
+
+        dispatcher = object.__new__(disp_mod.FlashinferDispatcher)
+        dispatcher._stashed_fp4_quant = None
+
+        src = torch.zeros((4, 16), dtype=torch.bfloat16)
+        other = torch.zeros((4, 16), dtype=torch.bfloat16)
+        q = torch.zeros((4, 8), dtype=torch.uint8)
+        q_sf = torch.zeros((4, 1), dtype=torch.uint8)
+        ev = object()
+        waited: list = []
+
+        dispatcher.stash_fp4_quant(src, q, q_sf, ev)
+        self.assertIsNone(dispatcher.pop_fp4_quant(other))
+        # Mismatch clears the stash so stale entries cannot leak across layers.
+        self.assertIsNone(dispatcher.pop_fp4_quant(src))
+
+        dispatcher.stash_fp4_quant(src, q, q_sf, ev)
+        with patch.object(
+            torch.cuda,
+            "current_stream",
+            return_value=SimpleNamespace(wait_event=lambda e: waited.append(e)),
+        ):
+            popped = dispatcher.pop_fp4_quant(src)
+        self.assertIsNotNone(popped)
+        self.assertIs(popped[0], q)
+        self.assertIs(popped[1], q_sf)
+        self.assertEqual(waited, [ev])
+        self.assertIsNone(dispatcher.pop_fp4_quant(src))
+
+
 if __name__ == "__main__":
     unittest.main()
