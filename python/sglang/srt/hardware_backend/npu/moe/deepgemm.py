@@ -169,10 +169,22 @@ class DeepGemmMegaMoE:
     """Own one layer's packed weights and share the EP buffer across layers."""
 
     def __init__(self, config: MoeRunnerConfig, capacity: int):
+        from deep_gemm import get_num_sms
         from deep_gemm.mega import inference
 
         parallel = get_parallel()
         _validate_runtime_config(config, parallel)
+        # Older MegaMoE kernels assert 32 AI cores only at the first launch.
+        # Check the launch API before replacing the checkpoint weights.
+        if (
+            get_num_sms() == 28
+            and "num_ai_cores" not in signature(inference.fp8_fp4_mega_moe).parameters
+        ):
+            raise ValueError(
+                "28-core MegaMoE requires a DeepGEMM-Ascend build with num_ai_cores "
+                "support. Install a compatible build or select the CANN provider."
+            )
+
         self.ops = inference
         self._quantize = torch.ops.npu.npu_dynamic_mx_quant
         self.group = parallel.tp_group.device_group
