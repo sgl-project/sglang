@@ -319,7 +319,7 @@ class TestOutputRankHostCache(CustomTestCase):
                 local = dispatcher.dispatch(
                     torch.ones(len(ids), 4), topk
                 ).topk_output.topk_ids
-            offset = rank * config.num_local_experts
+            offset = rank * dispatcher.num_local_routed_experts
             for row, local_ids in zip(combined, local.tolist()):
                 row.extend(offset + i for i in local_ids if i != -1)
 
