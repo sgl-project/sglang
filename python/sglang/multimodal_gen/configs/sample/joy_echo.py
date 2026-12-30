@@ -35,9 +35,7 @@ class JoyEchoSamplingParams(LTX2SamplingParams):
 
     @classmethod
     def video_request_extra_fields(cls) -> frozenset[str]:
-        return super().video_request_extra_fields() | frozenset(
-            {"enable_memory_bank", "reset_memory_bank"}
-        )
+        return super().video_request_extra_fields() | frozenset({"enable_memory_bank"})
 
     def _validate(self) -> None:
         super()._validate()
