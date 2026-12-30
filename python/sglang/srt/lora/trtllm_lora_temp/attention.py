@@ -3,7 +3,7 @@
 These are monkey-patched onto :class:`QKVParallelLinearWithLoRA` and
 :class:`RowParallelLinearWithLoRA` by
 :func:`sglang.srt.lora.trtllm_lora_temp.install_two_stream_overrides` when
-``SGLANG_LORA_TWO_STREAM=1``. The saved-original forward methods are
+``SGLANG_EXPERIMENTAL_LORA_OPTI=1``. The saved-original forward methods are
 preserved and called for batches where two-stream isn't active.
 """
 

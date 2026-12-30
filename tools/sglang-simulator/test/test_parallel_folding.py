@@ -1,11 +1,17 @@
 """Focused unit tests for CP/DCP/DP folding and attention-DP tp_rank layout."""
 
+import json
+import pickle
 import sys
-from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
+import pytest
+from sglang_simulator.compat import (
+    apply_simulator_server_args,
+    attach_target_execution_config,
+    capture_target_execution_config,
+)
 from sglang_simulator.simulation.manager import ConfigManager
 from sglang_simulator.simulation.sglang.hook_bootstrap import (
     install_simulator_runtime_hooks,
@@ -14,6 +20,8 @@ from sglang_simulator.simulation.sglang.parallel import (
     model_parallel_layout,
     simulation_server_args,
 )
+from sglang_simulator.simulation.sglang.utils import resolve_scheduler_config
+from sglang_simulator.spec import DataType
 
 
 def _base_server_kwargs() -> dict:
@@ -33,7 +41,8 @@ def _base_server_kwargs() -> dict:
     )
 
 
-def test_parallel_folds_cp_dcp_and_attn_dp(monkeypatch):
+@pytest.mark.parametrize("strategy", ["zigzag", "interleave"])
+def test_parallel_folds_cp_dcp_and_attn_dp(monkeypatch, strategy):
     install_simulator_runtime_hooks()
     from sglang.srt.server_args import ServerArgs
 
@@ -52,7 +61,7 @@ def test_parallel_folds_cp_dcp_and_attn_dp(monkeypatch):
             tp_size=8,
             attn_cp_size=8,
             enable_prefill_cp=True,
-            cp_strategy="zigzag",
+            cp_strategy=strategy,
         )
     )
     assert cp8.tp_size == 1
@@ -71,7 +80,7 @@ def test_parallel_folds_cp_dcp_and_attn_dp(monkeypatch):
             tp_size=8,
             attn_cp_size=4,
             enable_prefill_cp=True,
-            cp_strategy="zigzag",
+            cp_strategy=strategy,
         )
     )
     assert cp4.tp_size == 1
@@ -106,7 +115,7 @@ def test_parallel_folds_cp_dcp_and_attn_dp(monkeypatch):
             attn_dp_size=2,
             attn_cp_size=4,
             enable_prefill_cp=True,
-            cp_strategy="zigzag",
+            cp_strategy=strategy,
             chunked_prefill_size=8192,
         )
     )
@@ -121,82 +130,506 @@ def test_parallel_folds_cp_dcp_and_attn_dp(monkeypatch):
     assert dp_cp.resolved_dict()["chunked_prefill_size"] == 4096
 
 
-def test_model_parallel_layout_sets_attn_tp_and_cp_groups():
-    class _FakeGroup:
-        def __init__(self, width: int = 1):
-            self.world_size = width
-            self.ranks = list(range(width))
+@pytest.mark.parametrize(
+    "cp, ep, lane, expected_tp, cp_ranks, ep_ranks",
+    [
+        (4, 8, 0, 4, [12, 13, 14, 15], list(range(8, 16))),
+        (1, 2, 0, 4, [12], [8, 12]),
+        (2, 2, 3, 7, [13, 15], [11, 15]),
+    ],
+)
+def test_model_parallel_layout(cp, ep, lane, expected_tp, cp_ranks, ep_ranks):
+    from sglang.srt.runtime_context import get_parallel
 
-    class _FakeParallel:
-        def __init__(self, attn_dp_rank: int = 0):
-            self.tp_size = 1
-            self.tp_rank = attn_dp_rank
-            self.ep_size = 1
-            self.moe_ep_size = 1
-            self.attn_tp_size = 1
-            self.attn_tp_rank = 0
-            self.attn_dp_size = 1
-            self.attn_dp_rank = attn_dp_rank
-            self.attn_cp_size = 1
-            self.attn_cp_rank = 0
-            self.enable_cp_tp_group_sharing = False
-            self.moe_tp_size = 1
-            self.tp_group = _FakeGroup(1)
-            self.attn_tp_group = _FakeGroup(1)
-            self.attn_cp_group = _FakeGroup(1)
-            self.moe_ep_group = _FakeGroup(1)
-            self.moe_tp_group = _FakeGroup(1)
+    topology = SimpleNamespace(
+        tp_size=8,
+        ep_size=ep,
+        attn_dp_size=2,
+        attn_cp_size=cp,
+        enable_cp_tp_group_sharing=False,
+        ep_join_rank_offset=0,
+    )
+    # Replica 1 on PP stage 1, with either a folded or a retained TP lane.
+    cpu_width = 8 if lane else 2
+    cpu_group = SimpleNamespace(world_size=cpu_width, ranks=list(range(cpu_width)))
+    with get_parallel().override(
+        pp_size=2,
+        pp_rank=1,
+        tp_size=cpu_width,
+        tp_rank=cpu_width // 2 + lane,
+        attn_dp_size=2,
+        attn_dp_rank=1,
+        attn_cp_size=1,
+        attn_cp_rank=0,
+        attn_tp_size=cpu_width // 2,
+        attn_tp_rank=lane,
+        tp_group=cpu_group,
+        attn_tp_group=SimpleNamespace(),
+        attn_cp_group=SimpleNamespace(),
+        moe_ep_group=SimpleNamespace(),
+        moe_tp_group=SimpleNamespace(),
+    ) as parallel:
+        with model_parallel_layout(SimpleNamespace(_simulator_parallel=topology)):
+            assert parallel.tp_rank == expected_tp
+            assert parallel.attn_tp_size == 4 // cp
+            assert parallel.attn_cp_group.ranks == cp_ranks
+            assert parallel.moe_ep_group.ranks == ep_ranks
+            for name in ("tp", "attn_tp", "attn_cp", "moe_ep", "moe_tp"):
+                group = getattr(parallel, f"{name}_group")
+                assert group.world_size == getattr(parallel, f"{name}_size")
+                assert group.rank_in_group == getattr(parallel, f"{name}_rank")
+                assert group.ranks[group.rank_in_group] == group.rank == 8 + expected_tp
+        assert parallel.tp_group is cpu_group
+        assert parallel.tp_size == cpu_width
+        assert parallel.attn_tp_rank == lane
+        assert parallel.attn_cp_size == 1
 
-        @contextmanager
-        def override(self, **fields):
-            saved = {k: getattr(self, k) for k in fields}
-            for k, v in fields.items():
-                setattr(self, k, v)
+
+@pytest.mark.parametrize(
+    "nodes, tp, ep, cp, expected",
+    [(4, 8, 1, 1, 8), (4, 8, 8, 1, 8), (4, 8, 1, 4, 8), (2, 4, 4, 1, 2)],
+)
+def test_multi_host_worker_layout(monkeypatch, nodes, tp, ep, cp, expected):
+    install_simulator_runtime_hooks()
+    from sglang.srt.entrypoints.engine import _calculate_rank_ranges
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.server_args import ServerArgs
+
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "BLOCKING")
+    monkeypatch.setattr(ConfigManager, "_raw_config", {})
+    workers = []
+    for node in range(nodes):
+        args = simulation_server_args(
+            ServerArgs(
+                **_base_server_kwargs(),
+                tp_size=tp,
+                ep_size=ep,
+                attn_dp_size=2,
+                attn_cp_size=cp,
+                enable_prefill_cp=cp > 1,
+                cp_strategy="zigzag" if cp > 1 else None,
+                nnodes=nodes,
+                node_rank=node,
+                dist_init_addr="127.0.0.1:50123",
+            )
+        )
+        args.resolve_once()
+        args.check_server_args()
+        assert args.tp_size == expected
+        assert args.attn_cp_size == 1
+        if cp > 1:
+            assert args._simulator_parallel.attn_cp_size == cp
+        with get_parallel().override(nnodes=nodes, tp_size=expected, pp_size=1):
+            pp_ranks, tp_ranks, _, _ = _calculate_rank_ranges(node)
+        assert pp_ranks and tp_ranks
+        workers.extend(tp_ranks)
+    assert workers == list(range(expected))
+
+
+@pytest.mark.parametrize("dp,policy", [(2, 0.3), (4, 1.0)])
+def test_attention_dp_resolves_scheduler_options_once(monkeypatch, dp, policy):
+    install_simulator_runtime_hooks()
+    from sglang.srt.server_args import ServerArgs
+
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "BLOCKING")
+    monkeypatch.setattr(ConfigManager, "_raw_config", {})
+    original = ServerArgs(
+        **_base_server_kwargs(),
+        tp_size=4,
+        ep_size=4,
+        attn_dp_size=dp,
+        chunked_prefill_size=8192 * dp,
+        schedule_conservativeness=policy,
+    )
+    folded = simulation_server_args(original)
+    folded.resolve_once()
+    resolved = folded.resolved_dict()
+    assert resolved["chunked_prefill_size"] == 8192
+    assert (
+        resolved["schedule_conservativeness"]
+        == original.resolved_dict()["schedule_conservativeness"]
+    )
+
+
+@pytest.mark.parametrize(
+    "tp,dcp,budget_mb,rows",
+    [
+        (8, 1, 576, 32768),
+        (8, 4, 576, 8192),
+        (16, 1, 576, 32768),
+        (16, 4, 576, 16384),
+        (16, 4, 36, 1024),
+        (16, 4, None, 1024),
+    ],
+)
+def test_dcp_pool_sizing(monkeypatch, tp, dcp, budget_mb, rows):
+    install_simulator_runtime_hooks()
+    import torch
+
+    from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+    from sglang.srt.runtime_context import create_context, get_parallel, use_context
+    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    monkeypatch.setattr(ConfigManager, "_raw_config", {})
+    args = simulation_server_args(
+        ServerArgs(
+            **_base_server_kwargs(),
+            tp_size=tp,
+            dcp_size=dcp,
+            page_size=16,
+            max_total_tokens=1027 if budget_mb is None else None,
+        )
+    )
+    args.resolve_once()
+    if budget_mb is None:
+        monkeypatch.setattr(
+            ConfigManager,
+            "_platform_config",
+            SimpleNamespace(device=SimpleNamespace(hbm_capacity_gb=None)),
+        )
+    else:
+        # Leave a partial page after the last 16-row boundary.
+        budget = budget_mb * 1024**2 + 4 * 18 * 1024
+        monkeypatch.setattr(
+            KVCacheConfigurator, "_profile_available_bytes", lambda *_: budget
+        )
+    groups = {
+        f"{name}_group": SimpleNamespace()
+        for name in ("tp", "attn_tp", "attn_cp", "moe_ep", "moe_tp")
+    }
+    with (
+        use_context(create_context(args, role="scheduler")),
+        get_parallel().override(pp_rank=0, attn_dp_rank=0, attn_tp_rank=0, **groups),
+        model_parallel_layout(args),
+    ):
+        model = ModelConfig.from_server_args(args)
+        kvc = KVCacheConfigurator(
+            device="cpu",
+            gpu_id=0,
+            attn_dp_size=1,
+            pp_size=1,
+            pp_group=None,
+            model=None,
+            model_config=model,
+            server_args=args,
+            kv_cache_dtype=torch.bfloat16,
+            model_dtype=torch.bfloat16,
+            page_size=16,
+            sliding_window_size=None,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            is_draft_worker=False,
+            post_capture_kv_active=False,
+            spec_aux_config=None,
+            is_hybrid_swa=False,
+            is_hybrid_swa_compress=False,
+            use_mla_backend=False,
+            layer_info=SimpleNamespace(
+                num_effective_layers=36, draft_owns_its_depth=False
+            ),
+            forward_stream=None,
+            req_to_token_pool=None,
+            sampling_params_pool=None,
+            token_to_kv_pool_allocator=None,
+            memory_pool_config=None,
+        )
+        config, _ = kvc._resolve_memory_pool_config(0)
+        sizes = kvc._derive_pool_sizes(config=config)
+        assert sizes.max_running_requests == kvc.resolve_max_num_reqs(rows)
+        assert sizes.max_total_num_tokens == rows * dcp
+        assert config.max_total_num_tokens == rows
+        assert get_parallel().attn_dcp_size == 1
+        if dcp > 1:
+            # Reusing the same physical budget must not widen it a second time.
+            assert kvc._derive_pool_sizes(config=config) == sizes
+            kvc.is_hybrid_swa = True
+            assert kvc._derive_pool_sizes(config=config).max_total_num_tokens == rows
+
+
+def _setup_folding_test(monkeypatch):
+    install_simulator_runtime_hooks()
+    monkeypatch.setattr(ConfigManager, "_raw_config", {})
+    if sys.platform == "darwin":
+        monkeypatch.setattr(
+            "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+            lambda _device: 80 * 1024,
+        )
+
+
+def _fold_fields(launch_command=None, **overrides):
+    from sglang.srt.server_args import ServerArgs
+
+    fields = {**_base_server_kwargs(), **overrides}
+    target_exec = capture_target_execution_config(fields)
+    apply_simulator_server_args(fields)
+    raw = ServerArgs(**fields)
+    if launch_command is not None:
+        raw._launch_command = launch_command
+    attach_target_execution_config(raw, target_exec)
+    return simulation_server_args(raw)
+
+
+def test_execution_flags_preserved_across_cpu_folding_and_pickle(monkeypatch):
+    from sglang_simulator.simulation.types import SchedulerConfig
+
+    _setup_folding_test(monkeypatch)
+    fake_model_cfg = SimpleNamespace(dtype="torch.bfloat16", quantization="fp8")
+    launch_cmd = ["--model-path", _base_server_kwargs()["model_path"], "--tp-size", "8"]
+    native_opts = {
+        "attention_backend": "fa3",
+        "sampling_backend": "flashinfer",
+        "moe_runner_backend": "flashinfer_trtllm",
+        "moe_a2a_backend": "deepep",
+        "quantization": "fp8",
+        "enable_eplb": True,
+        "ep_num_redundant_experts": 16,
+        "dcp_comm_backend": "a2a",
+        "dcp_replicate_q_proj": True,
+    }
+    folded = _fold_fields(
+        launch_command=launch_cmd,
+        tp_size=8,
+        ep_size=8,
+        dcp_size=4,
+        kv_cache_dtype="fp8_e4m3",
+        disable_decode_cuda_graph=True,
+        cuda_graph_backend_decode="full",
+        **native_opts,
+    )
+    cpu_neutral = {
+        "attention_backend": "torch_native",
+        "sampling_backend": "pytorch",
+        "moe_runner_backend": "auto",
+        "moe_a2a_backend": "none",
+        "enable_eplb": False,
+        "ep_num_redundant_experts": 0,
+        "dcp_comm_backend": None,
+        "disable_decode_cuda_graph": True,
+        "cuda_graph_backend_decode": None,
+        "cuda_graph_config": None,
+        "_launch_command": launch_cmd,
+    }
+    assert all(getattr(folded, k) == v for k, v in cpu_neutral.items())
+    folded.resolve_once()
+
+    # Preserved native intent survives multiprocessing.spawn pickling.
+    sched = resolve_scheduler_config(pickle.loads(pickle.dumps(folded)), fake_model_cfg)
+    assert (sched.data_type, sched.kv_cache_data_type) == (DataType.BF16, DataType.FP8)
+    assert (sched.dcp_size, sched.decode_cuda_graph_enabled) == (4, True)
+    assert all(getattr(sched, f"native_{k}") == v for k, v in native_opts.items())
+
+    # Default CUDA graph semantics stay consistent with and without a snapshot.
+    standalone = SchedulerConfig()
+    default_folded = _fold_fields(
+        tp_size=1, disable_prefill_cuda_graph=False, disable_decode_cuda_graph=False
+    )
+    default_sched = resolve_scheduler_config(default_folded, fake_model_cfg)
+    assert (
+        default_sched.prefill_cuda_graph_enabled,
+        default_sched.decode_cuda_graph_enabled,
+    ) == (standalone.prefill_cuda_graph_enabled, standalone.decode_cuda_graph_enabled)
+
+    # --cuda-graph-config precedence, DeepEP normal disable, PP prefill default,
+    # and fail-closed validation on invalid JSON backend strings.
+    cg_cases = (
+        (
+            {"decode": {"backend": "disabled"}},
+            {"cuda_graph_backend_decode": "full"},
+            True,
+            False,
+        ),
+        (
+            {"prefill": {"backend": "disabled"}, "decode": {"backend": "full"}},
+            {"disable_decode_cuda_graph": True},
+            False,
+            True,
+        ),
+        (
+            None,
+            {"tp_size": 4, "moe_a2a_backend": "deepep", "deepep_mode": "normal"},
+            False,
+            False,
+        ),
+        (None, {"pp_size": 2}, False, True),
+        (None, {"pp_size": 2, "cuda_graph_backend_prefill": "breakable"}, True, True),
+    )
+    for cg_json, extra, exp_pre, exp_dec in cg_cases:
+        kw = {
+            "tp_size": 1,
+            "cuda_graph_config": cg_json,
+            "disable_prefill_cuda_graph": False,
+            "disable_decode_cuda_graph": False,
+            **extra,
+        }
+        cg = _fold_fields(**kw)
+        assert (
+            cg.cuda_graph_config,
+            cg.cuda_graph_backend_decode,
+            cg.disable_decode_cuda_graph,
+        ) == (None, None, True)
+        cg.resolve_once()
+        s = resolve_scheduler_config(cg, fake_model_cfg)
+        assert (s.prefill_cuda_graph_enabled, s.decode_cuda_graph_enabled) == (
+            exp_pre,
+            exp_dec,
+        )
+    with pytest.raises(ValueError, match="not allowed"):
+        apply_simulator_server_args(
+            {
+                **_base_server_kwargs(),
+                "cuda_graph_config": {"decode": {"backend": "disable"}},
+            }
+        )
+
+
+def test_moe_validation_and_redundant_experts_meta_memory(tmp_path, monkeypatch):
+    from sglang_simulator.compat import CPU_MOE_OVERRIDES
+    from sglang_simulator.simulation.sglang.meta_layout import (
+        build_meta_model,
+        storage_bytes,
+    )
+
+    from sglang.srt import runtime_context as rc
+    from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.distributed import parallel_state as ps
+    from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+    from sglang.srt.utils.network import get_free_port
+
+    _setup_folding_test(monkeypatch)
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "BLOCKING")
+    fake_model_cfg = SimpleNamespace(dtype="torch.bfloat16", quantization=None)
+
+    # Valid MoE/EPLB/Waterfill/FlashInfer combos expand EP=TP & neutralize in resolved_dict().
+    checked_keys = (
+        "moe_a2a_backend",
+        "enable_eplb",
+        "ep_dispatch_algorithm",
+        "enable_waterfill",
+        "flashinfer_a2a_dispatch_type",
+    )
+    for opts, exp in (
+        ({"moe_a2a_backend": "deepep"}, ("deepep", False, None)),
+        ({"moe_a2a_backend": "deepep", "ep_size": 4}, ("deepep", False, None)),
+        ({"enable_waterfill": True}, ("deepep", True, None)),
+        (
+            {
+                "moe_a2a_backend": "deepep",
+                "enable_eplb": True,
+                "ep_dispatch_algorithm": "static",
+            },
+            ("deepep", False, "static"),
+        ),
+        (
+            {
+                "attn_dp_size": 2,
+                "moe_a2a_backend": "flashinfer_nvlink_one_sided",
+                "quantization": "mxfp8",
+                "moe_runner_backend": "flashinfer_trtllm",
+                "flashinfer_a2a_dispatch_type": "mxfp8",
+            },
+            ("flashinfer_nvlink_one_sided", False, None),
+        ),
+    ):
+        folded = _fold_fields(tp_size=8, **opts)
+        folded.resolve_once()
+        folded.check_server_args()
+        r = folded.resolved_dict()
+        assert (folded.ep_size, folded.moe_a2a_backend) == (1, "none")
+        assert all(r[k] == CPU_MOE_OVERRIDES[k] for k in checked_keys)
+        s = resolve_scheduler_config(folded, fake_model_cfg)
+        assert (s.ep_size, s.moe_tp_size) == (8, 1)
+        assert (
+            s.native_moe_a2a_backend,
+            s.native_enable_waterfill,
+            s.native_ep_dispatch_algorithm,
+        ) == exp
+
+    # Structural MoE/EPLB invariants fail closed before CPU override (kernel/runner
+    # matrices are intentionally not duplicated as static allowlists).
+    for bad in (
+        {
+            "tp_size": 8,
+            "moe_a2a_backend": "deepep",
+            "enable_eplb": True,
+            "expert_distribution_recorder_mode": "per_token",
+        },
+        {"tp_size": 8, "moe_a2a_backend": "none", "ep_dispatch_algorithm": "static"},
+        {
+            "tp_size": 8,
+            "moe_a2a_backend": "deepep",
+            "flashinfer_a2a_dispatch_type": "mxfp8",
+        },
+        {"tp_size": 1, "ep_size": 1, "enable_eplb": True},
+    ):
+        with pytest.raises(ValueError):
+            apply_simulator_server_args({**_base_server_kwargs(), **bad})
+
+    # Redundant experts and A2A replicated shared-expert sizing are restored inside
+    # model_parallel_layout() and cleaned up on exit.
+    moe_dir = tmp_path / "tiny-qwen2-moe"
+    moe_dir.mkdir()
+    (moe_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["Qwen2MoeForCausalLM"],
+                "model_type": "qwen2_moe",
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "moe_intermediate_size": 128,
+                "shared_expert_intermediate_size": 128,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "num_experts": 16,
+                "num_experts_per_tok": 2,
+                "decoder_sparse_step": 1,
+                "vocab_size": 1024,
+                "max_position_embeddings": 2048,
+                "torch_dtype": "bfloat16",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _meta_weight_bytes(*, a2a: str, redundant: int) -> int:
+        folded = _fold_fields(
+            model_path=str(moe_dir),
+            tp_size=4,
+            ep_size=4,
+            moe_a2a_backend=a2a,
+            ep_num_redundant_experts=redundant,
+            disable_shared_experts_fusion=True,
+        )
+        assert (folded.ep_num_redundant_experts, folded.moe_a2a_backend) == (0, "none")
+        ctx = rc.create_context(folded, role="scheduler", ranks=rc.SpawnRanks(0))
+        with rc.use_context(ctx):
+            ps.init_distributed_environment(
+                1, 0, f"tcp://127.0.0.1:{get_free_port()}", 0, "gloo"
+            )
             try:
-                yield
+                ps.initialize_model_parallel(backend="gloo")
+                with model_parallel_layout(folded):
+                    assert (
+                        rc.get_parallel().ep_size,
+                        rc.get_exec().moe.ep_num_redundant_experts,
+                        get_moe_a2a_backend().value,
+                    ) == (4, redundant, a2a)
+                    nbytes = storage_bytes(
+                        build_meta_model(ModelConfig.from_server_args(folded), "cpu")
+                    )
+                assert rc.get_exec().moe.ep_num_redundant_experts == 0
+                assert get_moe_a2a_backend().is_none()
+                return nbytes
             finally:
-                for k, v in saved.items():
-                    setattr(self, k, v)
+                ps.destroy_model_parallel()
+                ps.destroy_distributed_environment()
 
-    fake_parallel = _FakeParallel(attn_dp_rank=1)
-    server_args = SimpleNamespace(
-        _simulator_parallel=SimpleNamespace(
-            tp_size=8,
-            ep_size=8,
-            attn_dp_size=2,
-            attn_cp_size=4,
-            enable_cp_tp_group_sharing=False,
-        )
-    )
-    with patch("sglang.srt.runtime_context.get_parallel", return_value=fake_parallel):
-        with model_parallel_layout(server_args):
-            assert fake_parallel.tp_size == 8
-            assert fake_parallel.tp_rank == 4
-            assert fake_parallel.ep_size == 8
-            assert fake_parallel.attn_dp_size == 2
-            assert fake_parallel.attn_cp_size == 4
-            assert fake_parallel.attn_tp_size == 1
-            assert fake_parallel.attn_tp_group.world_size == 1
-            assert fake_parallel.attn_cp_group.world_size == 4
-            assert fake_parallel.moe_ep_group.world_size == 8
-    assert fake_parallel.tp_size == 1
-    assert fake_parallel.tp_rank == 1
-    assert fake_parallel.attn_cp_size == 1
-
-    # DP=2 without CP (TP=8, attn_dp=2, attn_tp=4): rank 1 must remap tp_rank to 4.
-    dp2_rank1 = _FakeParallel(attn_dp_rank=1)
-    dp2_args = SimpleNamespace(
-        _simulator_parallel=SimpleNamespace(
-            tp_size=8,
-            ep_size=8,
-            attn_dp_size=2,
-            attn_cp_size=1,
-            enable_cp_tp_group_sharing=False,
-        )
-    )
-    with patch("sglang.srt.runtime_context.get_parallel", return_value=dp2_rank1):
-        with model_parallel_layout(dp2_args):
-            assert dp2_rank1.tp_size == 8
-            assert dp2_rank1.attn_tp_size == 4
-            assert dp2_rank1.tp_rank == 4
-    assert dp2_rank1.tp_rank == 1
+    one_expert_bytes = 3 * 256 * 128 * 2
+    none_0 = _meta_weight_bytes(a2a="none", redundant=0)
+    deepep_0 = _meta_weight_bytes(a2a="deepep", redundant=0)
+    deepep_4 = _meta_weight_bytes(a2a="deepep", redundant=4)
+    # DeepEP replicates shared_expert per rank (+3/4 of a full MLP vs TP=4 sharding).
+    assert deepep_0 - none_0 == one_expert_bytes * 3 // 4
+    # 16 -> 20 experts across EP=4 adds 1 local BF16 routed expert.
+    assert deepep_4 - deepep_0 == one_expert_bytes
