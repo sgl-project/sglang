@@ -10,6 +10,7 @@ from typing import ClassVar
 import torch
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.models.dits.ovis_image import OvisImageConfig
 from sglang.multimodal_gen.configs.models.encoders.qwen3 import Qwen3TextConfig
 from sglang.multimodal_gen.configs.models.vaes.flux import FluxVAEConfig
@@ -19,7 +20,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.base import (
     pack_latents_2x2,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 
 OVIS_IMAGE_SYSTEM_PROMPT = (
     "Describe the image by detailing the color, quantity, text, shape, size, "
