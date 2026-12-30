@@ -1090,6 +1090,59 @@ class TestEvictionConcurrencyRaces(FastFileTestBase):
         self.assertEqual(b._evictor.snapshot()["entries"], 1)
         self.assertEqual(b._evictor.snapshot()["total_bytes"], 0)
 
+    def test_refused_duplicate_write_clears_stale_positive_metadata(self):
+        b = self.make_backend(
+            max_size="64",
+            evict_high_watermark=1.0,
+            evict_low_watermark=1.0,
+            enable_metadata_cache=True,
+            metadata_ttl=-1.0,
+        )
+        suffixed_peer = b._get_suffixed_key("peer")
+        peer_path = b._page_path(suffixed_peer)
+        with open(peer_path, "wb") as f:
+            f.write(b"\x01" * 64)
+
+        # Prime positive metadata hint from the untracked file, then reserve
+        # the full 64-byte capacity for a different pending write so a fallback
+        # rewrite of "peer" is refused by admission control.
+        self.assertTrue(b.exists("peer"))
+        self.assertTrue(b.metadata_cache.contains(suffixed_peer))
+
+        pending_key = self._distinct_stripe_key(b, suffixed_peer)
+        suffixed_pending = b._get_suffixed_key(pending_key)
+        self.assertTrue(b._evictor.reserve(suffixed_pending, 64, key=pending_key))
+        try:
+            original_getsize = os.path.getsize
+            unlinked = {"done": False}
+
+            def unlink_after_first_getsize(path):
+                size = original_getsize(path)
+                if path == peer_path and not unlinked["done"]:
+                    unlinked["done"] = True
+                    os.unlink(peer_path)
+                return size
+
+            with mock.patch("os.path.getsize", side_effect=unlink_after_first_getsize):
+                self.assertFalse(b.set("peer", _t(64, fill=5)))
+
+            self.assertFalse(b.exists("peer"))
+            self.assertFalse(b.metadata_cache.contains(suffixed_peer))
+            snap = b._evictor.snapshot()
+            self.assertEqual(snap["total_bytes"], 64)
+            self.assertEqual(snap["pending_writes"], 1)
+        finally:
+            b._evictor.abort(suffixed_pending)
+
+        self.assertTrue(b.set("fresh", _t(64, fill=8)))
+        out = b.get("fresh", _t(64))
+        self.assertIsNotNone(out)
+        self.assertTrue(torch.all(out == 8))
+        snap = b._evictor.snapshot()
+        self.assertEqual(snap["total_bytes"], 64)
+        self.assertEqual(snap["entries"], 1)
+        self.assertEqual(snap["pending_writes"], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
