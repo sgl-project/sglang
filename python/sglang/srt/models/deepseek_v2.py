@@ -1876,9 +1876,7 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states = post_experts_all_reduce(final_hidden_states)
         return final_hidden_states
 
-    def _deepep_topk_kwargs(self, input_ids, forward_batch):
-        if self.is_hash:
-            return {"input_ids": input_ids}
+    def _deepep_visual_topk_kwargs(self, input_ids, forward_batch):
         if (
             _is_npu
             and self.moe_a2a_backend.is_ascend_ops()
@@ -1932,8 +1930,10 @@ class DeepseekV2MoE(nn.Module):
                         torch.cuda.current_stream().wait_event(shared_event)
                 else:
                     shared_output = self._forward_shared_experts(hidden_states)
-            topk_kwargs = self._deepep_topk_kwargs(
-                input_ids=input_ids_global, forward_batch=forward_batch
+            topk_kwargs = (
+                {"input_ids": input_ids_global}
+                if self.is_hash
+                else self._deepep_visual_topk_kwargs(input_ids_global, forward_batch)
             )
             topk_output = self.topk(
                 hidden_states,
