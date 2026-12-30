@@ -428,13 +428,14 @@ class TestSamplingParamsNormalize(CustomTestCase):
             (r"\d{4}-\d{2}", 7),
             (r"(foo|bar)\d{2}", 5),
             (r"(?P<end>END)", 3),
+            (r"[^x]", 1),
             (r"\(a\+\)\+b", 6),
             ("(?x)END # (a+)+b", 3),
             ("\u505c\u6b62", 2),
             ("", 0),
         ]
         if sys.version_info >= (3, 11):
-            cases.extend(((r"(?>END)", MAX_LEN), (r"a++b", MAX_LEN + 1)))
+            cases.extend(((r"(?>END)", 3), (r"a{2,3}+", 3), (r"a++b", MAX_LEN + 1)))
         for pattern, bound in cases:
             with self.subTest(pattern=pattern):
                 sp = SamplingParams(stop_regex=pattern)
@@ -551,13 +552,18 @@ class TestRegexMaxLength(CustomTestCase):
             ("((ab))", 2),
             ("^abc$", 3),
             (r"(foo|bar)\d{2}", 5),
+            ("[^x]", 1),
+            ("[^x]{2,3}", 3),
+            ("(?>STOP)", 4),
+            ("a{2,3}+", 3),
+            ("a{2,4}+b", 5),
             ("a*", MAX_LEN),
         )
         for pattern, expected in exact_cases:
             with self.subTest(pattern=pattern):
                 self.assertEqual(get_max_seq_length(pattern), expected)
 
-        for unbounded in ("ab+c{3}", "(?=a)b"):
+        for unbounded in ("ab+c{3}", "(?=a)b", "a++b", "(?>a*)b", "[^a]+"):
             with self.subTest(unbounded=unbounded):
                 self.assertGreaterEqual(get_max_seq_length(unbounded), MAX_LEN)
 
