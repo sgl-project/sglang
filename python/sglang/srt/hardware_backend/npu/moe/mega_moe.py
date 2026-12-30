@@ -89,7 +89,8 @@ def deepgemm_workspace_capacity(capacity: int, decode_capacity: int) -> int:
         return capacity
     prefill = get_exec().graph.cuda_graph_config.prefill
     if prefill.backend == Backend.BREAKABLE:
-        tile_rows = max(tile_rows, max(prefill.bs or [prefill.max_bs or 0]))
+        graph_rows = max(prefill.bs) if prefill.bs else prefill.max_bs or 0
+        tile_rows = max(tile_rows, graph_rows)
     return min(capacity, max(tile_rows, decode_capacity))
 
 
@@ -102,11 +103,9 @@ def _prepare_deepgemm_workspace(provider, device, is_draft):
 
 def _draft_workspace_base(buffers, provider):
     # DSPARK runs draft and verify in sequence. Each needs its own route views.
-    if get_spec().speculative_algorithm != "DSPARK":
-        return None
-    # The key also isolates Combine modes that cannot share scratch storage.
+    # The key isolates Combine modes that cannot share scratch storage.
     target = buffers.get(provider.buffer_key(is_draft=False))
-    if target is None:
+    if target is None or get_spec().speculative_algorithm != "DSPARK":
         return None
     layout, base = target
     draft = provider.geometry
@@ -276,8 +275,7 @@ def prepare_arch35_workspace(model, device) -> None:
             _prepare_deepgemm_workspace(
                 dispatcher.fused_experts, torch.device(device), is_draft=False
             )
-            continue
-        if isinstance(getattr(layer, "w2_kernel", None), NPUW4A4MXFP4MoEMethod):
+        elif isinstance(getattr(layer, "w2_kernel", None), NPUW4A4MXFP4MoEMethod):
             fp4 = _get_float4_e2m1fn_x2_dtype()
             if type(fp4) is not int:
                 raise RuntimeError("MegaMoE MXFP4 requires the torch_npu FP4 enum")

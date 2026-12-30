@@ -1154,12 +1154,14 @@ class DeepseekV2MoE(nn.Module):
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
 
-        self._combine_includes_shared = False
-        if _is_npu and self.moe_a2a_backend.is_ascend_ops():
-            provider = self.experts.dispatcher.fused_experts
-            if provider is not None:
-                provider.configure_layer(self)
-                self._combine_includes_shared = True
+        provider = (
+            self.experts.dispatcher.fused_experts
+            if _is_npu and self.moe_a2a_backend.is_ascend_ops()
+            else None
+        )
+        self._combine_includes_shared = provider is not None
+        if provider is not None:
+            provider.configure_layer(self)
 
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
@@ -1884,27 +1886,6 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states = post_experts_all_reduce(final_hidden_states)
         return final_hidden_states
 
-    def _launch_deepep_shared_experts(
-        self, hidden_states: torch.Tensor
-    ) -> tuple[Optional[torch.Tensor], Optional[torch.cuda.Event]]:
-        if self._combine_includes_shared:
-            return None, None
-        if self.alt_stream is None:
-            return self._forward_shared_experts(hidden_states), None
-
-        current = torch.cuda.current_stream()
-        self.alt_stream.wait_stream(current)
-        with torch.cuda.stream(self.alt_stream):
-            output = self._forward_shared_experts(hidden_states)
-            # Keep the allocation alive across the eager MoE graph break.
-            output.record_stream(self.alt_stream)
-            event = self.alt_stream.record_event()
-        if is_in_breakable_cuda_graph():
-            # Both sides of the event must be captured before the graph break.
-            current.wait_event(event)
-            return output, None
-        return output, event
-
     def forward_deepep(
         self,
         hidden_states: torch.Tensor,
@@ -1913,6 +1894,7 @@ class DeepseekV2MoE(nn.Module):
     ) -> torch.Tensor:
         shared_output = None
         shared_event = None
+        return_combined = False
         sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
         sbo_overlap_dispatch_flag = (
             sbo_enabled_flag and SboFlags.enable_dispatch_shared_one_stream_overlap()
@@ -1925,9 +1907,23 @@ class DeepseekV2MoE(nn.Module):
             # router_logits: (num_tokens, n_experts)
             router_logits = self.gate(hidden_states, forward_batch=forward_batch)
             if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
-                shared_output, shared_event = self._launch_deepep_shared_experts(
-                    hidden_states
-                )
+                if self._combine_includes_shared:
+                    # Combine owns both routed scaling and the shared FFN.
+                    return_combined = True
+                elif self.alt_stream is not None:
+                    current = torch.cuda.current_stream()
+                    self.alt_stream.wait_stream(current)
+                    with torch.cuda.stream(self.alt_stream):
+                        shared_output = self._forward_shared_experts(hidden_states)
+                        # Keep the allocation alive across the eager MoE graph break.
+                        shared_output.record_stream(self.alt_stream)
+                        shared_event = self.alt_stream.record_event()
+                    if is_in_breakable_cuda_graph():
+                        # Record and wait must belong to the same capture.
+                        current.wait_event(shared_event)
+                        shared_event = None
+                else:
+                    shared_output = self._forward_shared_experts(hidden_states)
             topk_kwargs = (
                 {"input_ids": input_ids_global}
                 if getattr(self, "is_hash", False)
@@ -2099,8 +2095,7 @@ class DeepseekV2MoE(nn.Module):
             topk_output=topk_output,
         )
 
-        if hidden_states.shape[0] > 0 and self._combine_includes_shared:
-            # Combine already scaled the routed sum and added the shared FFN.
+        if return_combined:
             return final_hidden_states
 
         if shared_event is not None:

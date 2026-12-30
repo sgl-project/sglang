@@ -43,10 +43,6 @@ def fused_topk_npu(
         and not use_grouped_topk
         and correction_bias is None
     )
-    needs_routed_scaling = (
-        topk_config.apply_routed_scaling_factor_on_output
-        and topk_config.routed_scaling_factor not in (None, 1.0)
-    )
 
     # The NPU gates select routed experts only; shared columns are appended in
     # _finalize_topk_npu according to the backend's shared-slot layout.
@@ -75,7 +71,10 @@ def fused_topk_npu(
         topk_weights = topk_weights.to(torch.float32)
 
     # The softmax-only op cannot scale routed weights before a shared FFN sum.
-    elif plain_softmax and not needs_routed_scaling:
+    elif plain_softmax and (
+        not topk_config.apply_routed_scaling_factor_on_output
+        or topk_config.routed_scaling_factor in (None, 1.0)
+    ):
         topk_weights, topk_ids, _ = torch.ops.npu.npu_moe_gating_top_k_softmax(
             router_logits,
             k=k_routed,
