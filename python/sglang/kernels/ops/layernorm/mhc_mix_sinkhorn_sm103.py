@@ -1,4 +1,4 @@
-"""SM103a mHC projection (BF16x2 compensated TMA GEMM) and Sinkhorn reduction."""
+"""SM100a/SM103a mHC projection (BF16x2 compensated TMA GEMM) and Sinkhorn reduction."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def _module():
 
 
 def pack_hc_weight_sm103(w_hi: torch.Tensor, w_mid: torch.Tensor) -> torch.Tensor:
-    """Pack BF16x2 mHC projection weights into the SM103a 128-slice TMA layout."""
+    """Pack BF16x2 mHC projection weights into the SM100a/SM103a 128-slice TMA layout."""
     with torch.no_grad():
         packed = torch.zeros(
             (_SLICES_TMA, 48, _WEIGHT_STRIDE_TMA),
@@ -82,7 +82,7 @@ def hc_mix_stats_sinkhorn_sm103(
     rms_eps: float,
     hc_eps: float,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute mHC (pre, post, comb) coefficients via SM103a 128-slice TMA GEMM."""
+    """Compute mHC (pre, post, comb) coefficients via SM100a/SM103a 128-slice TMA GEMM."""
     m, k = x.shape
     pre = torch.empty((m, 4), device=x.device, dtype=torch.float32)
     post = torch.empty_like(pre)

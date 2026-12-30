@@ -1,4 +1,4 @@
-"""SM103a fast mHC HC-mix and Sinkhorn decode kernel tests."""
+"""SM100a/SM103a fast mHC HC-mix and Sinkhorn decode kernel tests."""
 
 import sys
 from unittest.mock import patch
@@ -9,13 +9,14 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.test.ci.ci_register import register_cuda_ci
 
+register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 register_cuda_ci(est_time=20, stage="base-c", runner_config="2-gpu-gb300")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.cuda is None
-    or not current_arch().is_sm(10, 3),
-    reason="SM103a-specific mHC HC-mix/Sinkhorn kernel requires SM103a",
+    or not (current_arch().is_sm(10, 0) or current_arch().is_sm(10, 3)),
+    reason="mHC HC-mix/Sinkhorn kernel requires SM100a or SM103a",
 )
 
 HIDDEN = 5120
@@ -118,6 +119,39 @@ def test_hc_mix_sinkhorn_sm103_repack_and_cuda_graph():
     torch.testing.assert_close(g_pre, pre2, rtol=0, atol=0)
     torch.testing.assert_close(g_post, post2, rtol=0, atol=0)
     torch.testing.assert_close(g_comb, comb2, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("m", [1, 3, 7, 15, 31, 64, 192, 256])
+def test_hc_mix_sinkhorn_sm103_doubly_stochastic_invariants(m: int):
+    from sglang.kernels.ops.layernorm import mhc_mix_sinkhorn_sm103 as sm103
+    from sglang.kernels.ops.layernorm.mhc import split_bf16_hc_weight
+
+    for large_logits in (False, True):
+        x, w, scale, base = _hc_mix_inputs(m, large_logits=large_logits, seed=2026)
+        parts = split_bf16_hc_weight(w)
+        w_packed = sm103.pack_hc_weight_sm103(parts[0], parts[1])
+
+        pre, post, comb = sm103.hc_mix_stats_sinkhorn_sm103(
+            x, w_packed, scale, base, EPS, EPS
+        )
+        assert pre.shape == (m, 4) and post.shape == (m, 4) and comb.shape == (m, 4, 4)
+        assert torch.isfinite(pre).all()
+        assert torch.isfinite(post).all()
+        assert torch.isfinite(comb).all()
+        assert bool((pre >= EPS).all() and (pre <= 1.0 + 2 * EPS).all())
+        assert bool((post >= 0.0).all() and (post <= 2.0 + 2 * EPS).all())
+        # Each iteration ends with column normalization. Large logits can
+        # require more than 20 iterations for the rows to converge.
+        torch.testing.assert_close(
+            comb.sum(dim=-2), torch.ones((m, 4), device="cuda"), rtol=1e-4, atol=1e-4
+        )
+        if not large_logits:
+            torch.testing.assert_close(
+                comb.sum(dim=-1),
+                torch.ones((m, 4), device="cuda"),
+                rtol=1e-3,
+                atol=1e-3,
+            )
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-// SM103a mHC projection (BF16x2 compensated TMA GEMM) and Sinkhorn reduction.
+// SM100a/SM103a mHC projection (BF16x2 compensated TMA GEMM) and Sinkhorn reduction.
 #pragma once
 
 #include <sgl_kernel/tensor.h>
@@ -40,13 +40,9 @@ SGL_DEVICE float rcp_fast(float const x) {
   return out;
 }
 
-SGL_DEVICE float2 f32x2_rcp(float2 const a) {
-  return make_float2(rcp_fast(a.x), rcp_fast(a.y));
-}
-
 SGL_DEVICE float ld_global_cg(float const* const ptr) {
   float val;
-  asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(ptr));
+  asm("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(ptr));
   return val;
 }
 
@@ -178,30 +174,19 @@ __global__ void __launch_bounds__(kGemmWarps * 32, 2) hc_gemm_tma_kernel(
   }
 }
 
-SGL_DEVICE void sinkhorn_col_norm(float2 (&mat)[4][2], float2 const eps2) {
-  using device::math::add_f32x2;
-  using device::math::mul_f32x2;
-  float2 const cs01 = add_f32x2(add_f32x2(add_f32x2(mat[0][0], mat[1][0]), add_f32x2(mat[2][0], mat[3][0])), eps2);
-  float2 const cs23 = add_f32x2(add_f32x2(add_f32x2(mat[0][1], mat[1][1]), add_f32x2(mat[2][1], mat[3][1])), eps2);
-  float2 const ics01 = f32x2_rcp(cs01);
-  float2 const ics23 = f32x2_rcp(cs23);
-#pragma unroll
-  for (int32_t r = 0; r < 4; ++r) {
-    mat[r][0] = mul_f32x2(mat[r][0], ics01);
-    mat[r][1] = mul_f32x2(mat[r][1], ics23);
-  }
+SGL_DEVICE float sinkhorn_col_norm_lane(float const val, float const hc_eps) {
+  constexpr uint32_t kCombMask = 0x0000ffffu;
+  float cs = val + __shfl_xor_sync(kCombMask, val, 4);
+  cs = cs + __shfl_xor_sync(kCombMask, cs, 8);
+  return val * rcp_fast(cs + hc_eps);
 }
 
-SGL_DEVICE void sinkhorn_row_col_step(float2 (&mat)[4][2], float2 const eps2, float const hc_eps) {
-  using device::math::mul_f32x2;
-#pragma unroll
-  for (int32_t r = 0; r < 4; ++r) {
-    float const irs = rcp_fast((mat[r][0].x + mat[r][0].y) + (mat[r][1].x + mat[r][1].y) + hc_eps);
-    float2 const irs2 = make_float2(irs, irs);
-    mat[r][0] = mul_f32x2(mat[r][0], irs2);
-    mat[r][1] = mul_f32x2(mat[r][1], irs2);
-  }
-  sinkhorn_col_norm(mat, eps2);
+SGL_DEVICE float sinkhorn_row_col_step_lane(float const val, float const hc_eps) {
+  constexpr uint32_t kCombMask = 0x0000ffffu;
+  float rs = val + __shfl_xor_sync(kCombMask, val, 1);
+  rs = rs + __shfl_xor_sync(kCombMask, rs, 2);
+  float const row_normed = val * rcp_fast(rs + hc_eps);
+  return sinkhorn_col_norm_lane(row_normed, hc_eps);
 }
 
 __global__ void __launch_bounds__(kReduceWarps * 32) hc_reduce_sinkhorn_kernel(
@@ -220,25 +205,26 @@ __global__ void __launch_bounds__(kReduceWarps * 32) hc_reduce_sinkhorn_kernel(
   int32_t const lane = tid & 31;
 
   __shared__ float smem_red[kReduceWarps][32];
-  __shared__ float smem_base[24];
-  __shared__ float smem_scale[3];
 
-  if (tid < 24) {
-    smem_base[tid] = base[tid];
-  }
-  if (tid < 3) {
-    smem_scale[tid] = scale[tid];
-  }
+  // Prefetch static layer vectors into warp-0 registers while waiting on primary TMA GEMM.
+  float const base_reg = (tid < 24) ? base[tid] : 0.0f;
+  float const scale_reg = (tid < 3) ? scale[tid] : 0.0f;
 
   device::PDLWaitPrimary<true>();
+  // Let the dependent kernel start its independent work during the reduction.
+  device::PDLTriggerSecondary<true>();
 
+  constexpr int32_t kSlicesPerWarp = kSlices / kReduceWarps;
+  static_assert(kSlicesPerWarp == 8, "Balanced 8-way register reduction expects 8 slices/warp");
   float acc = 0.0f;
   if (lane < 25) {
-    float const* const row_part = part + static_cast<int64_t>(row) * kSlices * 32;
+    float const* const row_part = part + static_cast<int64_t>(row) * kSlices * 32 + lane;
+    float v[kSlicesPerWarp];
 #pragma unroll
-    for (int32_t s = warp; s < kSlices; s += kReduceWarps) {
-      acc += ld_global_cg(row_part + s * 32 + lane);
+    for (int32_t i = 0; i < kSlicesPerWarp; ++i) {
+      v[i] = ld_global_cg(row_part + (warp + i * kReduceWarps) * 32);
     }
+    acc = ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7]));
   }
   smem_red[warp][lane] = acc;
   __syncthreads();
@@ -246,71 +232,64 @@ __global__ void __launch_bounds__(kReduceWarps * 32) hc_reduce_sinkhorn_kernel(
   if (warp == 0) {
     float val = 0.0f;
     if (lane < 25) {
+      static_assert(kReduceWarps == 16, "Balanced 16-way smem reduction expects 16 warps");
+      float s[kReduceWarps];
 #pragma unroll
       for (int32_t w = 0; w < kReduceWarps; ++w) {
-        val += smem_red[w][lane];
+        s[w] = smem_red[w][lane];
       }
-      smem_red[0][lane] = val;
+      float const s01 = s[0] + s[1];
+      float const s23 = s[2] + s[3];
+      float const s45 = s[4] + s[5];
+      float const s67 = s[6] + s[7];
+      float const s89 = s[8] + s[9];
+      float const sab = s[10] + s[11];
+      float const scd = s[12] + s[13];
+      float const sef = s[14] + s[15];
+      val = ((s01 + s23) + (s45 + s67)) + ((s89 + sab) + (scd + sef));
     }
-    __syncwarp();
 
-    if (lane == 0) {
-      float const sq = smem_red[0][24];
-      float const inv_rms = rsqrtf(sq * inv_k + rms_eps);
-      float const s_pre = smem_scale[0] * inv_rms;
-      float const s_post = smem_scale[1] * inv_rms;
-      float const s_comb = smem_scale[2] * inv_rms;
+    float const sq = __shfl_sync(0xffffffffu, val, 24);
+    float const inv_rms = rsqrtf(sq * inv_k + rms_eps);
+    float const s_pre = __shfl_sync(0xffffffffu, scale_reg, 0) * inv_rms;
+    float const s_post = __shfl_sync(0xffffffffu, scale_reg, 1) * inv_rms;
+    float const s_comb = __shfl_sync(0xffffffffu, scale_reg, 2) * inv_rms;
 
-      float4 const pre_v = make_float4(
-          rcp_fast(1.0f + __expf(-(smem_red[0][0] * s_pre + smem_base[0]))) + hc_eps,
-          rcp_fast(1.0f + __expf(-(smem_red[0][1] * s_pre + smem_base[1]))) + hc_eps,
-          rcp_fast(1.0f + __expf(-(smem_red[0][2] * s_pre + smem_base[2]))) + hc_eps,
-          rcp_fast(1.0f + __expf(-(smem_red[0][3] * s_pre + smem_base[3]))) + hc_eps);
-      *reinterpret_cast<float4*>(pre_out + static_cast<int64_t>(row) * 4) = pre_v;
-
-      float4 const post_v = make_float4(
-          2.0f * rcp_fast(1.0f + __expf(-(smem_red[0][4] * s_post + smem_base[4]))),
-          2.0f * rcp_fast(1.0f + __expf(-(smem_red[0][5] * s_post + smem_base[5]))),
-          2.0f * rcp_fast(1.0f + __expf(-(smem_red[0][6] * s_post + smem_base[6]))),
-          2.0f * rcp_fast(1.0f + __expf(-(smem_red[0][7] * s_post + smem_base[7]))));
-      *reinterpret_cast<float4*>(post_out + static_cast<int64_t>(row) * 4) = post_v;
-
-      float2 const eps2 = make_float2(hc_eps, hc_eps);
-      float2 mat[4][2];
-#pragma unroll
-      for (int32_t r = 0; r < 4; ++r) {
-        int32_t const base_idx = 8 + r * 4;
-        float const l0 = smem_red[0][base_idx + 0] * s_comb + smem_base[base_idx + 0];
-        float const l1 = smem_red[0][base_idx + 1] * s_comb + smem_base[base_idx + 1];
-        float const l2 = smem_red[0][base_idx + 2] * s_comb + smem_base[base_idx + 2];
-        float const l3 = smem_red[0][base_idx + 3] * s_comb + smem_base[base_idx + 3];
-        float const mx = fmaxf(fmaxf(l0, l1), fmaxf(l2, l3));
-        float const e0 = __expf(l0 - mx);
-        float const e1 = __expf(l1 - mx);
-        float const e2 = __expf(l2 - mx);
-        float const e3 = __expf(l3 - mx);
-        float const inv_s = rcp_fast((e0 + e1) + (e2 + e3));
-        float2 const inv_s2 = make_float2(inv_s, inv_s);
-        mat[r][0] = device::math::fma_f32x2(make_float2(e0, e1), inv_s2, eps2);
-        mat[r][1] = device::math::fma_f32x2(make_float2(e2, e3), inv_s2, eps2);
+    if (lane < 8) {
+      float const s_pp = (lane < 4) ? s_pre : s_post;
+      float const sig = rcp_fast(1.0f + __expf(-(val * s_pp + base_reg)));
+      if (lane < 4) {
+        pre_out[static_cast<int64_t>(row) * 4 + lane] = sig + hc_eps;
+      } else {
+        post_out[static_cast<int64_t>(row) * 4 + (lane - 4)] = 2.0f * sig;
       }
+    }
 
-      // Match upstream 20-step Sinkhorn: initial row softmax + eps, col norm, then 19 (row, col) steps.
-      sinkhorn_col_norm(mat, eps2);
+    int32_t const src_lane = (lane < 16) ? (8 + lane) : 0;
+    float const c_sum = __shfl_sync(0xffffffffu, val, src_lane);
+    float const c_base = __shfl_sync(0xffffffffu, base_reg, src_lane);
+
+    // One lane per entry of the row-major 4x4 matrix. XOR 1/2 walks a row and 4/8 a column.
+    if (lane < 16) {
+      constexpr uint32_t kCombMask = 0x0000ffffu;
+      float const l = c_sum * s_comb + c_base;
+      float mx = fmaxf(l, __shfl_xor_sync(kCombMask, l, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(kCombMask, mx, 2));
+      float const e = __expf(l - mx);
+      float es = e + __shfl_xor_sync(kCombMask, e, 1);
+      es = es + __shfl_xor_sync(kCombMask, es, 2);
+      float m_val = fmaf(e, rcp_fast(es), hc_eps);
+
+      // Normalize columns after the row softmax, then run 19 row/column steps.
+      m_val = sinkhorn_col_norm_lane(m_val, hc_eps);
 #pragma unroll
       for (int32_t i = 0; i < 19; ++i) {
-        sinkhorn_row_col_step(mat, eps2, hc_eps);
+        m_val = sinkhorn_row_col_step_lane(m_val, hc_eps);
       }
 
-      float4* const c_dst = reinterpret_cast<float4*>(comb_out + static_cast<int64_t>(row) * 16);
-#pragma unroll
-      for (int32_t r = 0; r < 4; ++r) {
-        c_dst[r] = make_float4(mat[r][0].x, mat[r][0].y, mat[r][1].x, mat[r][1].y);
-      }
+      comb_out[static_cast<int64_t>(row) * 16 + lane] = m_val;
     }
   }
-
-  device::PDLTriggerSecondary<true>();
 }
 
 }  // namespace mhc_mix_sm103
