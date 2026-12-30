@@ -18,7 +18,7 @@ from sglang.multimodal_gen.configs.models.dits.wan_animate_2 import (
     WanAnimate2Config,
 )
 from sglang.multimodal_gen.runtime.distributed import get_sp_world_size
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     gather_seq,
     shard_seq,
 )
