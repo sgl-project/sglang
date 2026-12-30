@@ -26,6 +26,9 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 def _make_scheduler():
     scheduler = Scheduler.__new__(Scheduler)
+    scheduler.weight_updater = SimpleNamespace(
+        take_held_control_requests=lambda received: received
+    )
     scheduler.gracefully_exit = False
     scheduler.pause_state = PauseState()
     scheduler._sched_idled = False
