@@ -291,15 +291,23 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                 )
 
     def test_gfx942_short_prefills_replay_graphs_by_default(self):
-        cfg = self.resolve(platform="gfx942", checkpoint="quark_mxfp4")
-        self.assertEqual(cfg.cuda_graph_backend_prefill, "breakable")
-        self.assertEqual(
-            cfg.cuda_graph_bs_prefill,
-            [4, 8, 16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 256],
-        )
+        for ranks in (4, 8):
+            with self.subTest(ranks=ranks):
+                cfg = self.resolve(
+                    platform="gfx942",
+                    checkpoint="quark_mxfp4",
+                    tp_size=ranks,
+                    ep_size=ranks,
+                )
+                self.assertEqual(cfg.cuda_graph_backend_prefill, "breakable")
+                self.assertEqual(
+                    cfg.cuda_graph_bs_prefill,
+                    [4, 8, 16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 256],
+                )
         for options in (
             {"platform": "amd"},
-            {"tp_size": 8, "ep_size": 8},
+            {"tp_size": 2, "ep_size": 2},
+            {"tp_size": 8, "ep_size": 4},
             {"pp_size": 2},
             {"enable_two_batch_overlap": True},
             {"enable_lora": True},

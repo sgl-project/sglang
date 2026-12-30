@@ -113,8 +113,8 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
 
 
 def _use_gfx942_prefill_graph_default(cfg: Any) -> bool:
-    """True only for the validated gfx942 Muse Spark recipe (TP4/EP4, single node, no
-    prefill-graph flag). Setting a prefill backend here counts as explicit, so the graph
+    """True only for the validated gfx942 Muse Spark recipes (TP4/EP4 and TP8/EP8, single
+    node, no prefill-graph flag). Setting a prefill backend here counts as explicit, so the graph
     compatibility and disaggregation-role rules never re-check it; every opt-out they would
     otherwise apply (decode role, attention-DP, DCP/CP, DWDP, LoRA, two-batch overlap) is
     therefore gated here instead."""
@@ -127,7 +127,8 @@ def _use_gfx942_prefill_graph_default(cfg: Any) -> bool:
         and cfg.cuda_graph_bs_prefill is None
         and cfg.cuda_graph_max_seq_len_prefill is None
         and cfg.cuda_graph_prefill_max_context is None
-        and cfg.tp_size == cfg.ep_size == 4
+        and cfg.tp_size == cfg.ep_size
+        and cfg.tp_size in (4, 8)
         and cfg.pp_size == cfg.dp_size == 1
         and cfg.attn_dp_size == 1
         and cfg.dcp_size == cfg.attn_cp_size == 1
