@@ -467,6 +467,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     sizing_helpers.calculate_mla_kv_cache_dim(
                         model_config=draft_mc,
                         kv_cache_dtype=draft_dtype,
+                        kv_cache_dtype_str=draft_dtype_str,
                     )
                     * torch._utils._element_size(draft_dtype)
                     * draft_num_layers
@@ -626,6 +627,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             kv_cache_dim = sizing_helpers.calculate_mla_kv_cache_dim(
                 model_config=model_config,
                 kv_cache_dtype=kv_cache_dtype,
+                kv_cache_dtype_str=self.kv_cache_dtype_str,
             )
             per_layer_bytes = kv_cache_dim * kv_size
             cell_size = per_layer_bytes * effective_num_layers
@@ -923,7 +925,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             indexer_ratio = parse_hisparse_config().host_to_device_ratio
 
         if allocate_all_layers or not sizing_helpers.should_elide_dsa_index_k(
-            is_draft_worker=kvc.is_draft_worker, kv_cache_dtype=dtype
+            is_draft_worker=kvc.is_draft_worker,
+            kv_cache_dtype=dtype,
+            kv_cache_dtype_str=kv_cache_dtype_str,
         ):
             num_indexer_layers = num_layers
         else:
